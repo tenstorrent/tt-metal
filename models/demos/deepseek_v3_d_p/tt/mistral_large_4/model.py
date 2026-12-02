@@ -336,7 +336,15 @@ class TtModel:
             return m["router"].take_indices() if cfg.is_moe(i) else None
 
         overlap_on = settings.get("MOE_OVERLAP") != "off"
-        if cfg.is_moe(i) and settings.get("MOE_REDUCE") == "fused":
+        if cfg.is_moe(i) and settings.get("MOE_IMPL") == "block":
+            # one MoE block call gives routed + shared; the router and shared-expert steps hand its tensors on
+            fns.update(
+                router=lambda c, x: x,
+                experts=lambda c, x, r: m["experts"](x, c.start, end, meta=meta),
+                shared_expert=lambda c, x: x,
+                moe_combine=lambda c, a, b: a,
+            )
+        elif cfg.is_moe(i) and settings.get("MOE_REDUCE") == "fused":
             # the experts' group partial is added into the shared expert's fp32 partial and one
             # reduce_scatter sums both; experts_out is that partial, shared_out the block's MoE output
             def shared_fused(c, x, ex):

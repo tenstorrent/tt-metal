@@ -263,6 +263,19 @@ TABLE = {
         ("bfloat4_b", "bfloat8_b"),
         "routed expert weights; bfloat4_b fits all 72 layers on one Galaxy, bfloat8_b does not",
     ),
+    "MOE_IMPL": Setting(
+        "ttnn",
+        ("ttnn", "block"),
+        "ttnn: router, routed experts (experts.py) and shared expert as separate steps; block: one call of the shared "
+        "MoE block (moe_block.py; needs ML4_FABRIC=torus_xy, ML4_FABRIC_PAYLOAD=12352, an L1_SMALL carve-out and a "
+        "complete expert cache)",
+    ),
+    "MOE_BLOCK_PADDING": Setting(
+        "skip",
+        ("skip", "compute"),
+        "MOE_IMPL=block on a partial chunk: skip: its padding rows are not routed or computed (the block reads the "
+        "chunk's start / end); compute: every row goes through the block, as with MOE_IMPL=ttnn",
+    ),
     "EXPERTS_IMPL": Setting(
         "unified",
         ("unified", "loop"),

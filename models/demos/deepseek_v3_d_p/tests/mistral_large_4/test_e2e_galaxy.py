@@ -135,10 +135,18 @@ def mesh_device():
     fabric.set_from_env()  # ML4_FABRIC / ML4_FABRIC_PAYLOAD; default 1D ring
     # ML4_TRACE_REGION_MB reserves a trace region; 0 (default) = traces allocated from DRAM as captured
     region = int(os.environ.get("ML4_TRACE_REGION_MB", "0")) * 1024 * 1024
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4), **({"trace_region_size": region} if region else {}))
+    # ML4_L1_SMALL_SIZE: the L1_SMALL carve-out (bytes) the MoE block's persistent words need (MOE_IMPL=block)
+    l1_small = int(os.environ.get("ML4_L1_SMALL_SIZE", "0"))
+    kw = {"trace_region_size": region} if region else {}
+    if l1_small:
+        kw["l1_small_size"] = l1_small
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4), **kw)
     try:
         yield mesh
     finally:
+        from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+
+        release_blocks(mesh)  # (the MoE block's resources go before the mesh)
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
@@ -446,6 +454,8 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
         }
         print(f"case {n} {cases[n]}: {case_res[n]['meta_vs_eager_real_rows']}", flush=True)
     res["cases"] = case_res
+    if os.environ.get("ML4_E2E_CASES_OUT"):  # (the cases' real rows, eager, to compare across runs)
+        torch.save({n: e[0][e[2]] for n, e in case_eager.items()}, os.environ["ML4_E2E_CASES_OUT"])
 
     # (4) one trace for every chunk
     meta.write(0, 0, chunk)

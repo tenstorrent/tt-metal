@@ -338,6 +338,21 @@ def _new_module(mesh, spec, layer: int, step: str, **cache):
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.residual import TtResidualAdd
 
         return TtResidualAdd()
+    if step in ("router", "shared_expert", "experts"):
+        from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
+
+        if settings.get("MOE_IMPL") == "block":
+            from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import moe_block
+
+            if step != "experts":
+                return moe_block.Passthrough()
+            return moe_block.TtMoEBlockLayer(
+                mesh,
+                Config(spec.hf_dir),
+                layer,
+                lambda i, keys: _layer_weights(spec, i, keys),
+                experts_cache_dir(spec, layer),
+            )
     if step in ("mlp", "shared_expert"):
         from models.demos.deepseek_v3_d_p.tt.mistral_large_4.mlp import TtMlp
 
