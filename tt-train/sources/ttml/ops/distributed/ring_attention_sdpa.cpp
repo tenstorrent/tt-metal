@@ -143,7 +143,7 @@ struct ContiguousSaved {
 
 // FP32 sum of the grads of ring steps >= 1. Summing the bf16 kernel outputs in bf16 would round the full running
 // magnitude every step.
-RingGrads contiguous_backward_ring_steps(ContiguousSaved& saved, const ttnn::Tensor& global_intermediates) {
+RingGrads contiguous_backward_ring_steps(const ContiguousSaved& saved, const ttnn::Tensor& global_intermediates) {
     using ttnn_fixed::distributed::RingShiftDirection;
     const ttnn::Tensor& query = saved.tensors.query->get_value();
     const ttnn::Tensor& key = saved.tensors.key->get_value();
@@ -158,9 +158,11 @@ RingGrads contiguous_backward_ring_steps(ContiguousSaved& saved, const ttnn::Ten
         .query = ttnn::empty_like(query), .key = ttnn::empty_like(key), .value = ttnn::empty_like(value)};
 
     const uint32_t cp_axis = saved.ring.cp_axis;
+    ttnn::Tensor k_current = saved.k_current;
+    ttnn::Tensor v_current = saved.v_current;
     for (uint32_t step = saved.ring.ring_size - 1U; step >= 1U; --step) {
-        const ttnn::Tensor& k = saved.k_steps.empty() ? saved.k_current : saved.k_steps[step];
-        const ttnn::Tensor& v = saved.v_steps.empty() ? saved.v_current : saved.v_steps[step];
+        const ttnn::Tensor& k = saved.k_steps.empty() ? k_current : saved.k_steps[step];
+        const ttnn::Tensor& v = saved.v_steps.empty() ? v_current : saved.v_steps[step];
         // Devices the causal schedule skips at this step do not run the kernels, so their step grads must be zero.
         ttnn::copy(zero.query, step_grads.query);
         ttnn::copy(zero.key, step_grads.key);
@@ -185,10 +187,8 @@ RingGrads contiguous_backward_ring_steps(ContiguousSaved& saved, const ttnn::Ten
         accum.value = ttnn::add(accum.value, ttnn::typecast(step_grads.value, kFp32));
 
         if (saved.k_steps.empty() && step > 1U) {
-            saved.k_current =
-                ttnn_fixed::distributed::ring_shift(saved.k_current, cp_axis, RingShiftDirection::Forward);
-            saved.v_current =
-                ttnn_fixed::distributed::ring_shift(saved.v_current, cp_axis, RingShiftDirection::Forward);
+            k_current = ttnn_fixed::distributed::ring_shift(k_current, cp_axis, RingShiftDirection::Forward);
+            v_current = ttnn_fixed::distributed::ring_shift(v_current, cp_axis, RingShiftDirection::Forward);
         }
         accum.key = ttnn_fixed::distributed::ring_shift(accum.key, cp_axis, RingShiftDirection::Forward);
         accum.value = ttnn_fixed::distributed::ring_shift(accum.value, cp_axis, RingShiftDirection::Forward);
@@ -196,7 +196,7 @@ RingGrads contiguous_backward_ring_steps(ContiguousSaved& saved, const ttnn::Ten
     return accum;
 }
 
-void contiguous_backward(ContiguousSaved& saved) {
+void contiguous_backward(const ContiguousSaved& saved) {
     // Standard ring-flash-attention backward: every step gets the UNSCALED upstream gradient, the GLOBAL forward
     // output, and the GLOBAL logsumexp. The sdpa_bw kernels recompute P = exp(scale*QK^T - lse) from the supplied lse,
     // so the global lse yields the global attention weights restricted to this chunk's columns, and
@@ -275,7 +275,7 @@ autograd::TensorPtr ring_attention_sdpa_contiguous(
                                           .k_steps = std::move(k_steps),
                                           .v_steps = std::move(v_steps),
                                           .ring = ring,
-                                          .mask_type = mask_type}]() mutable { contiguous_backward(saved); };
+                                          .mask_type = mask_type}]() { contiguous_backward(saved); };
     out->set_node(autograd::add_backward_node(std::move(grad_fn), out, query, key, value));
     return out;
 }
@@ -506,7 +506,7 @@ void accumulate_zigzag_grads(const ZigZagGradBuffers& buffers, ZigZagGradAccum& 
     accum.value.second = ttnn::add(accum.value.second, ttnn::typecast(buffers.grad_V_chunk[1], kFp32));
 }
 
-void zigzag_backward(ZigZagSaved& saved) {
+void zigzag_backward(const ZigZagSaved& saved) {
     using ttnn_fixed::distributed::RingShiftDirection;
     const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(concat_seq(saved.lse));
     const ZigZagBackwardInputs in{
@@ -519,15 +519,17 @@ void zigzag_backward(ZigZagSaved& saved) {
     ZigZagGradAccum accum = make_zigzag_grad_accum(buffers);
 
     const uint32_t cp_axis = saved.ring.cp_axis;
+    SeqHalves k_current = saved.k_current;
+    SeqHalves v_current = saved.v_current;
     for (uint32_t step = saved.ring.ring_size - 1U; step >= 1U; --step) {
-        const SeqHalves& k = saved.k_steps.empty() ? saved.k_current : saved.k_steps[step];
-        const SeqHalves& v = saved.v_steps.empty() ? saved.v_current : saved.v_steps[step];
+        const SeqHalves& k = saved.k_steps.empty() ? k_current : saved.k_steps[step];
+        const SeqHalves& v = saved.v_steps.empty() ? v_current : saved.v_steps[step];
         zigzag_backward_step(in, k, v, step, saved.ring, buffers);
         accumulate_zigzag_grads(buffers, accum);
 
         if (saved.k_steps.empty() && step > 1U) {
-            saved.k_current = ring_shift_halves(saved.k_current, cp_axis, RingShiftDirection::Forward);
-            saved.v_current = ring_shift_halves(saved.v_current, cp_axis, RingShiftDirection::Forward);
+            k_current = ring_shift_halves(k_current, cp_axis, RingShiftDirection::Forward);
+            v_current = ring_shift_halves(v_current, cp_axis, RingShiftDirection::Forward);
         }
         accum.key = ring_shift_halves(accum.key, cp_axis, RingShiftDirection::Forward);
         accum.value = ring_shift_halves(accum.value, cp_axis, RingShiftDirection::Forward);
@@ -588,7 +590,7 @@ autograd::TensorPtr ring_attention_sdpa_zigzag(
                                           .v_current = std::move(v_current),
                                           .k_steps = std::move(k_steps),
                                           .v_steps = std::move(v_steps),
-                                          .ring = ring}]() mutable { zigzag_backward(saved); };
+                                          .ring = ring}]() { zigzag_backward(saved); };
     out->set_node(autograd::add_backward_node(std::move(grad_fn), out, query, key, value));
     return out;
 }
