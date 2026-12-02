@@ -285,6 +285,9 @@ def test_preview_pass_time(mesh_device):
             "moesum": (lambda on: tm_mod.MOE_SUM_AR.update(on=on), lambda: tm_mod.MOE_SUM_AR["on"]),
             "mhccoef": (lambda on: tm_mod.MHC_COEF.update(on=on), lambda: tm_mod.MHC_COEF["on"]),
         }
+        # eltwise + moesum + mhccoef together (all on vs all off)
+        group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
+        switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
         ab_list = [n for n in ab_names.replace("+", ",").split(",") if n in switches]
         if "eltwise" in ab_list and "mhccoef" not in ab_list:
             ab_list.append("mhccoef")  # the eltwise A/B also measures the mHC coefficient pass
