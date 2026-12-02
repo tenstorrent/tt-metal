@@ -1749,3 +1749,7 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - Framework item: overseer files created under the ledger dir while an agent runs are blamed on the agent (see memory rule: queue such edits outside the ledger dir next time).
 - SKILL.md: added the owner's plain-words status rule.
 - Host RAM available 299 GB. Resuming --until VF.4.
+
+## 22:40 UTC: resume died on a dependency cycle (framework F323)
+- Releasing the test_cache_starts update (FIX.48) placed it with VF.1's deps (MN.1P) AND made the Python cleanup (CU.1, still STOPPED) wait on it: a cycle; the orchestrator crashed at start. No device time lost.
+- Fixed the ledger by hand (CU.1 no longer waits on FIX.48; FIX.48 runs after the standalone step's check, before the final verification) and the framework (F323 + selftest, reproduced the cycle without the fix). Relaunched --until VF.4.

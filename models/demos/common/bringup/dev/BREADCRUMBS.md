@@ -3118,3 +3118,8 @@ test_cache_starts at the attention component step, so no 8x4 gate ran it. P.42 (
 the default and updated the contract tests the 8x4 gates ran, not this one: it sat stale for a month and failed on
 its first 8x4 run (VF.1). `validate` now reports every contract_tests.yaml test that no gate of the ledger runs
 (__main__.contract_coverage). Selftest: test_contract_coverage.py.
+
+- F323 (2026-12-02, DeepSeek-V4.1 FIX.48): a released fix gated on a later, unpassed task (VF.1) took that task's deps
+  (F126: MN.1P), and F206 also made the first open task (CU.1, STOPPED after a passed gate) depend on the fix: a cycle,
+  the resume died in topo_order. `_place_fixes` now skips the F206 link when the open task is upstream of the fix's deps.
+  Selftest: test_overseer.py::test_a_fix_gated_on_a_later_task_does_not_make_the_open_task_wait_on_it.

@@ -2935,6 +2935,17 @@ def _recorded_metrics(orch: Orchestrator):
     return recorded
 
 
+def _upstream(tasks: dict, roots: list[str]) -> set[str]:
+    """Every task the given tasks wait on, directly or not, the given ones included (F323)."""
+    seen, todo = set(), list(roots)
+    while todo:
+        t = todo.pop()
+        if t not in seen and t in tasks:
+            seen.add(t)
+            todo += list(tasks[t].get("deps") or [])
+    return seen
+
+
 def _place_fixes(orch: Orchestrator) -> bool:
     """F77: every queued overseer fix becomes a ledger task placed just before the first unpassed task."""
     jobs = OV.take_fixes(orch.spec.ledger_dir)
@@ -2959,7 +2970,9 @@ def _place_fixes(orch: Orchestrator) -> bool:
         tasks[job["id"]] = spec["tasks"][at]
         # F206: the task it is placed before depends on it, so it is in --until's scope and runs first (with every
         # gate task passed nothing else depended on it: DeepSeek-V4.1 FIX.6 was skipped and X.1 ran first)
-        if first in tasks and first != job["id"]:
+        # F323 (2026-12-02, DeepSeek-V4.1 FIX.48): not when the fix itself waits on that task (it took a later gate
+        # task's deps, F126): the link closed a cycle (FIX.48 -> MN.1P -> ... -> CU.1 -> FIX.48) and the resume died
+        if first in tasks and first != job["id"] and first not in _upstream(tasks, fix.get("deps") or []):
             tasks[first]["deps"] = list(dict.fromkeys(list(tasks[first].get("deps") or []) + [job["id"]]))
         orch.echo(
             f"[{job['id']}] placed by the overseer before {first}: {job['title']} (gate: {', '.join(job['gate'])})"

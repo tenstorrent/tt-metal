@@ -1952,6 +1952,48 @@ tasks:
       ladder_lanes8x1k_tok_s_p*: '> 0'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
+- id: FIX.48
+  title: 'OWNER 2026-12-02 (approved): update the frozen contract test test_cache_starts for the 8x4 snapshot window (WINDOW_KV_KEEP=snapshot128)'
+  step: overseer_fix
+  role: overseer
+  precheck: false
+  deps:
+  - MN.1P
+  gate:
+    cmd: BRINGUP_TASK=VF.1 BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py
+    metrics:
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      determinism_max_abs_diff*: == 0
+      contract_checks_failed*: == 0
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+  device: true
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py
+  - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/parts.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md
+  brief:
+    details: 'OWNER APPROVED editing this frozen test (2026-12-02). Diagnosis: results/analysis_20261202/cache_starts_diag.md.
+      The 8x4 default serves a 128-row window snapshot [cap-128, cap); the test reads the 192-row ring via state.served(...)[''0_window_kv'']
+      (tt/model.py to_host) and applies per-position rules (rows below start unchanged, all rows vs golden, the pulled-back
+      rewrite) to a ring that evicts by design; it went stale at P.42 (09295c85752), which updated test_adapter_acks / test_kv_layout
+      / test_runner_contract but not this test or parts.py. CHANGE: for a window config with snapshot=True (caches.py), log
+      the three per-position window rules as n/a (as test_runner_contract.py ~line 361 does) and instead, after every turn,
+      compare the served snapshot (snapshot_host(), C.snapshot_failures(..., C.snapshot_cap(end), ...)); optionally check
+      the ring''s last min(192, end-start) rows vs the golden. Leave the compressed KV and index K rules exactly as they are
+      (they keep every position and passed). parts.check_turn is shared with xing40_a4b_d_p''s contract tests: keep their
+      behaviour unchanged (branch on the snapshot flag only). Update serving_contract.md line ~61 (it still quotes the seed''s
+      starts). Run only VF.1#test_cache_starts on the device (resident runner); no other device tests.'
+    gate_tasks:
+    - VF.1
+    claim:
+      units:
+      - VF.1#test_cache_starts
+      selftests: []
 - id: VF.1
   title: 'OWNER 2026-12-02: final verification of the converged branch (1/4, chunk 5120, 40 layers): accuracy vs the reference
     limits, determinism, contract, cross-branch vs the old model_bringup (mb_cl1_5120), DG.1''s outstanding 5120 tests (served
@@ -1963,6 +2005,7 @@ tasks:
   ab_mode: none
   deps:
   - MN.1P
+  - FIX.48
   paths: []
   gate:
     cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py

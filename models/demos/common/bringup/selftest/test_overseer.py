@@ -449,3 +449,27 @@ def test_a_fix_is_not_placed_before_a_perf_pick_whose_ab_is_measured(orch):  # n
     ids = list(o.led.tasks())
     assert ids.index("P.1") < ids.index("FIX.1") < ids.index("C.2"), ids
     assert "FIX.1" not in (o.led.task("P.1").get("deps") or []) and "FIX.1" in o.led.task("C.2")["deps"]
+
+
+def test_a_fix_gated_on_a_later_task_does_not_make_the_open_task_wait_on_it(orch):  # noqa: F811
+    """F323: a fix gated on a later task (it takes that task's deps, F126) was also made a dep of the first open task
+    (F206), which that later task itself waits on: a cycle (DeepSeek-V4.1 FIX.48 -> MN.1P -> ... -> CU.1 -> FIX.48)."""
+    o = orch(
+        [impl_task(), impl_task(id="C.2", deps=["C.1"]), impl_task(id="C.3", deps=["C.2"])],
+        {
+            "C.1.implement.1.md": {"write": {"src/impl.txt": "0.999"}},
+            "FIX.1.overseer.1.md": {"write": {"src/impl.txt": "0.9995"}},
+        },
+    )
+    real = o.run_agent
+
+    def overseer_queues_meanwhile(task, role, attempt, brief, **kw):
+        if task["id"] == "C.1":
+            led = {t: o.led.task(t) for t in o.led.tasks()}
+            OV.queue_fix(o.spec.bringup_dir, "Update the frozen test.", ["C.3"], tasks=led)
+        return real(task, role, attempt, brief, **kw)
+
+    o.run_agent = overseer_queues_meanwhile
+    assert o.run() == DONE
+    assert o.led.task("FIX.1")["deps"] == ["C.2"] and "FIX.1" not in (o.led.task("C.2").get("deps") or [])
+    assert o.led.state()["FIX.1"]["status"] == "PASS" and o.led.state()["C.3"]["status"] == "PASS"
