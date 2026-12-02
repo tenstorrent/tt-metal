@@ -90,7 +90,10 @@ def test_dflash2_e2e(mesh_device, tp, enable_trace, isl):
     logger.info(f"text={decode(tokenizer, tokens)[:300]!r}")
     logger.info(f"E2E agreement={agreement:.4f} first_divergence={first_div} mean_accept={stats['mean_accept']:.2f}")
     gen.close()
-    assert agreement >= 0.95, f"agreement {agreement:.3f}, first divergence at {first_div}"
+    # Teacher forcing continues with the speculative tokens after a mismatch, so a partial agreement does not show equal
+    # continuations: every successor must match (a mismatch is logged above with the plain top-2 gap).
+    assert hits, "no successors compared"
+    assert first_div is None, f"{len(hits) - sum(hits)} of {len(hits)} successors differ, first divergence at {first_div}"
     assert stats["mean_accept"] >= 3.0, f"mean accept {stats['mean_accept']:.2f}"
 
 
@@ -207,7 +210,7 @@ def test_dflash2_step_api(mesh_device, tp):
         )
     gen.release_traces()
     gen.close()
-    assert agreement >= 0.99, f"agreement {agreement:.3f}, first divergence at {first_div}"
+    assert hits and first_div is None, f"agreement {agreement:.3f}, first divergence at {first_div}"
 
 
 @pytest.mark.timeout(3600)
@@ -286,8 +289,9 @@ def test_dflash2_decline_then_steps(mesh_device, tp):
     )
     gen.release_traces()
     gen.close()
-    assert agreement >= 0.99, f"agreement {agreement:.3f}"
-    assert agree2 >= 0.99, f"decline agreement {agree2:.3f}"
+    # Same engine, same drafter: the step loop must reproduce generate() token for token, also after a declined propose.
+    assert n > 0 and agreement == 1.0, f"agreement {agreement:.3f}"
+    assert n2 > 0 and agree2 == 1.0, f"decline agreement {agree2:.3f}"
     assert len(out2) >= MAX_NEW or out2[-1] in gen.stop_ids
 
 
