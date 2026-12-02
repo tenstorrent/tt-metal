@@ -88,7 +88,7 @@ def test_per_program_converts_words_to_bytes_over_queues_and_cores():
     assert p.cores[(25, 25)].tx_wire_bytes == 120 * 96
     assert p.cores[(25, 25)].queues[("TXQ_WORD_CNT", 1)] == 20
     assert p.resends == 2 and p.drops == 1
-    assert p.tx_wire_gbps == pytest.approx(150 * 96 / 1_000_000)
+    assert not hasattr(p, "tx_wire_gbps") and not p.remote_host_traffic
 
 
 def test_wormhole_word_is_16_bytes():
@@ -151,6 +151,14 @@ def test_not_finished_wrap_risk_and_unchecked_flags_decode():
     assert not p.byte_count_wrap_risk
 
 
+def test_remote_host_traffic_flag_decodes():
+    rows = _rows(
+        ((25, 25), "TXQ_WORD_CNT", 0, 1), flags=eth_counters.FLAG_REMOTE_HOST_TRAFFIC
+    )
+    (p,) = eth_counters.per_program(rows, "blackhole")
+    assert p.remote_host_traffic and not p.overlapped
+
+
 def test_byte_counter_wrap_flag_is_separate_from_the_word_counters():
     rows = _rows(
         ((25, 25), "TXQ_WORD_CNT", 0, 1), flags=eth_counters.FLAG_BYTE_COUNT_WRAP_RISK
@@ -200,7 +208,7 @@ def test_capture_constants_come_from_the_header():
     assert eth_counters.TRAFFIC_LOG == "eth_traffic.csv"
     assert eth_counters.RUN_LOG == "eth_run.csv"
     flags = [v for k, v in constants.items() if k.startswith("FLAG_")]
-    assert len(flags) == len(set(flags)) == 8
+    assert len(flags) == len(set(flags)) == 9
     assert constants["TRAFFIC_HEADER"].split(",")[:4] == [
         "device_id",
         "program_id",
