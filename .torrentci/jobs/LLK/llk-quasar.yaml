@@ -1,0 +1,83 @@
+---
+# The Quasar LLK tests on the ttsim simulator, no card, in two pytest-split groups.
+jobs:
+  - id: llk-quasar-g1
+    name: LLK Quasar on ttsim (1/2)
+    description: Run PR Gate LLK Quasar tests group 1/2 on the ttsim simulator (no card)
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        resources:
+          requests:
+            cpu: '32'
+            memory: 40Gi
+            ephemeral-storage: 20Gi
+          limits:
+            memory: 40Gi
+            ephemeral-storage: 30Gi
+    env:
+      - name: CHIP_ARCH
+        value: quasar
+      # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: quasar
+        timeout: 15m
+        kind: shell
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests &&
+              ./run_ttsim_regression.sh -a quasar -n 40 -t 10 --no-html -- --splits 2 --group 1
+  - id: llk-quasar-g2
+    name: LLK Quasar on ttsim (2/2)
+    description: Run PR Gate LLK Quasar tests group 2/2 on the ttsim simulator (no card)
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        resources:
+          requests:
+            cpu: '32'
+            memory: 40Gi
+            ephemeral-storage: 20Gi
+          limits:
+            memory: 40Gi
+            ephemeral-storage: 30Gi
+    env:
+      - name: CHIP_ARCH
+        value: quasar
+      # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: quasar
+        timeout: 15m
+        kind: shell
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests &&
+              ./run_ttsim_regression.sh -a quasar -n 40 -t 10 --no-html -- --splits 2 --group 2
