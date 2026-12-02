@@ -21,11 +21,16 @@ try:
 
 except ImportError as orig:
     # A missing build-dir _ttml, or a stale one that fails to load (a pip install plus a leftover .pth), falls back
-    # to the _ttml this package ships. With none shipped (the dev layout), raise the build-dir _ttml's own error (an
-    # undefined symbol, a missing dependency), not the fallback's misleading circular-import error.
+    # to the _ttml this package ships. A packaged install never has a top-level _ttml, so when orig is just that
+    # "not found", it carries no diagnostic value: raise the fallback's own error instead, so a broken packaged
+    # extension's real cause (an undefined symbol, a missing dependency) isn't replaced by this misleading message.
+    # Otherwise orig is the build-dir _ttml's own load error (the dev layout, which ships no packaged fallback), so
+    # raise that.
     try:
         from . import _ttml
     except ImportError:
+        if isinstance(orig, ModuleNotFoundError) and orig.name == "_ttml":
+            raise
         raise orig from None
     # The packaged extension registers itself and its submodules as ttml._ttml.*, but the subpackages import them as
     # _ttml.*, so alias them under the top-level name too.
