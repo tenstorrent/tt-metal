@@ -65,6 +65,17 @@ from .common import DRAM, SP_AXIS, TP_AXIS
 from .cores import max_grid, sub_cores, to_tile
 from .settings import settings
 
+
+def mode() -> str:
+    """The effective HISTORY_GATHER (P1D item G, 2026-12-02): rows (one whole-mesh high_bw_all_gather, cluster_axis
+    None) needs a 2D fabric (TT_FATAL high_bw_all_gather_device_operation.cpp:540 on FABRIC_1D / _RING [M mock .32]),
+    so on a 1D fabric rows runs as rows_axes (stock per-axis gathers, TP then SP). Every model reader of the setting
+    goes through here (the fabric is open by the time a model is built)."""
+    from . import route_1d
+
+    m = settings.get("HISTORY_GATHER")
+    return "rows_axes" if m == "rows" and route_1d.is_1d() else m
+
 WIDTH = 512  # a compressed row (bf16)
 REC = 320  # P.77: a bfloat4_b row record (ttnn.bringup.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
 PACK_BUCKET = 2048  # P.77: a whole-history pack covers [0, L) rounded up to this (few prepared programs, ~R / 2048)
