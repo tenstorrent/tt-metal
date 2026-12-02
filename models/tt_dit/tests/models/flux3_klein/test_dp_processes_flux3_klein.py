@@ -86,15 +86,6 @@ def test_a_group_runs_the_sequence_on_its_ring_axis():
         assert (types[sp_axis], types[tp_axis]) == ("RING", "LINE")
 
 
-def test_line_axes_are_the_descriptor_lines_longer_than_2_chips():
-    for shape, line_axes in dp.GROUP_LINE_AXES.items():
-        if shape == dp.LINE_GROUP_SHAPE:  # every CCL is a line through the pipeline's topology (serve test)
-            assert line_axes == ()
-            continue
-        types = re.search(r"dim_types: \[ (\w+), (\w+) \]", dp.MESH_GRAPH_DESCRIPTORS[shape].read_text()).groups()
-        assert line_axes == tuple(axis for axis, kind in enumerate(types) if kind == "LINE" and shape[axis] > 2)
-
-
 @pytest.mark.parametrize(
     ("shape", "fabric"),
     [((4, 2), "FABRIC_1D_RING"), ((4, 4), "FABRIC_2D_TORUS_Y"), ((2, 4), "FABRIC_1D")],
@@ -167,7 +158,6 @@ def test_serve_warms_every_group_before_ready_and_closes_the_mesh(monkeypatch, g
     kw = {
         "sp_axis": 0,
         "tp_axis": 1,
-        "axis_topologies": {},
         "upsample": False,
         "free_other_sizes": warmup is True,  # every size, or one
     }

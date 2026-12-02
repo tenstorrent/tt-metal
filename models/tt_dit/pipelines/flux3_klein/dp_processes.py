@@ -36,9 +36,6 @@ SERVE_DEFAULTS = {
 }
 # Each group shape's (sp_axis, tp_axis): the sequence runs on the group's ring axis.
 GROUP_AXES = {(4, 2): (0, 1), (2, 2): (0, 1)}
-# Each group shape's longer axes that close no ring (the LINE dims of its mesh graph descriptor): their CCLs run as
-# lines.
-GROUP_LINE_AXES = {(4, 2): (), (2, 2): ()}
 # DP8: (2, 2) groups, two per process on a 2 x 4 block (QUARTER_PCIE_IDS). No axis closes a ring: the block opens on
 # FABRIC_1D and its pipelines run every CCL as a line (topology Linear).
 LINE_GROUP_SHAPE = (2, 2)
@@ -148,7 +145,6 @@ def open_groups(
                     submesh,
                     sp_axis=sp_axis,
                     tp_axis=tp_axis,
-                    axis_topologies={axis: ttnn.Topology.Linear for axis in GROUP_LINE_AXES[group_shape]},
                     **({"topology": ttnn.Topology.Linear} if group_shape == LINE_GROUP_SHAPE else {}),
                     **pipeline_kwargs,
                 )

@@ -234,7 +234,6 @@ class Flux3KleinPipeline:
         sp_axis: int = 1,
         tp_axis: int = 0,
         topology: ttnn.Topology = ttnn.Topology.Ring,
-        axis_topologies: dict[int, ttnn.Topology] | None = None,
         num_links: int = 2,
         upsample: bool = False,
         free_other_sizes: bool = False,
@@ -258,9 +257,7 @@ class Flux3KleinPipeline:
         encoder_parallel = EncoderParallelConfig(
             tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis)
         )
-        encoder_ccl = CCLManager(
-            mesh_device=mesh_device, num_links=num_links, topology=topology, axis_topologies=axis_topologies
-        )
+        encoder_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         encoder = build_flux3_klein_text_encoder(
             shared,
             mesh_device=mesh_device,
@@ -272,9 +269,7 @@ class Flux3KleinPipeline:
         self._text_encoder = encoder
         self._prompt_encoder = Flux3KleinPromptEncoder(encoder, shared, mesh_device)
 
-        self._ccl = CCLManager(
-            mesh_device=mesh_device, num_links=num_links, topology=topology, axis_topologies=axis_topologies
-        )
+        self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         parallel = DiTGParallelConfigNoCFG(
             tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
             sequence_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),
@@ -299,9 +294,7 @@ class Flux3KleinPipeline:
             )
             self._transformers[model] = transformer
 
-        vae_ccl = CCLManager(
-            mesh_device=mesh_device, num_links=num_links, topology=topology, axis_topologies=axis_topologies
-        )
+        vae_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         self._vae = Flux3KleinVae(
             shared,
             device=mesh_device,
