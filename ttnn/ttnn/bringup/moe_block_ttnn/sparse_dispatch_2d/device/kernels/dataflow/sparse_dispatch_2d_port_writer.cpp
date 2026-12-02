@@ -56,15 +56,25 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
+#include "../../../../common/kernels/route_1d.hpp"
+#if P1D_FABRIC_IS_1D
+#include "tt_metal/fabric/hw/inc/linear/api.h"
+#else
 #include "tt_metal/fabric/hw/inc/mesh/api.h"
+#endif
 
 namespace sparse_dispatch {
 
 // The fabric sends go through the public mesh API: each header is filled once per packet (the rows' by the
 // tt_fabric::linear::to_noc_* helpers, which resolve the DRAM address for the fabric router's NoC, SYS-1419), and the
 // *_with_state call with no update mask waits for a free slot and sends the payload, then the header. The route is set
-// once a header (fabric_set_unicast_route), not per packet.
+// once a header (p1d::route), not per packet. P1D (relpf/P1D_PLAN.md): every send is ONE hop to the neighbour on this
+// port's link, so on a 1D fabric the same sends go through the linear API with hops = 1 (same signatures).
+#if P1D_FABRIC_IS_1D
+namespace fabric_mesh = tt::tt_fabric::linear::experimental;
+#else
 namespace fabric_mesh = tt::tt_fabric::mesh::experimental;
+#endif
 
 struct SenderArgs {
     uint32_t out_addr;
@@ -214,10 +224,10 @@ void send(const SenderArgs& args, CONN& conn) {
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[group];
     for (uint32_t h = 0; h < group; ++h) {
         hdrs[h] = PacketHeaderPool::allocate_header();
-        (void)fabric_set_unicast_route(hdrs[h], args.dst_chip_id, args.dst_mesh_id);
+        p1d::route(hdrs[h], args.dst_chip_id, args.dst_mesh_id, 1);  // (the neighbour: one hop on this link)
     }
     volatile tt_l1_ptr PACKET_HEADER_TYPE* mhdr = PacketHeaderPool::allocate_header();
-    (void)fabric_set_unicast_route(mhdr, args.dst_chip_id, args.dst_mesh_id);
+    p1d::route(mhdr, args.dst_chip_id, args.dst_mesh_id, 1);
     // fence: tell the neighbour's opposite port this chip has started; wait for the same from it
     hdrs[0]->to_noc_unicast_atomic_inc(
         NocUnicastAtomicIncCommandHeader{get_noc_addr(args.ready_x, args.ready_y, ready_addr), 1, true});
