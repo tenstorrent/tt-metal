@@ -1,0 +1,113 @@
+name: "[probe] P/D RDMA loopback, host vs container"
+
+# Throwaway probe for vLLM P/D CI. Never merge. Runs only on pushes to the probe branch.
+# Question: why does an RDMA RC loopback to the runner's own RoCE address fail in the job container?
+#   A: on the runner host, no container
+#   B: in the CI image with --network host
+#   C: in the CI image with the default bridge network (control; reproduces the job container)
+# Host memory only: no /dev/tenstorrent, no tt-metal, no device reset, no host configuration change.
+# Files only under /tmp/pdlb-<run id>, removed at the end.
+
+on:
+  push:
+    branches: [viktorpus/pd-rdma-ci-probe]
+    paths: [.github/workflows/pd-rdma-loopback-probe.yaml]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  loopback:
+    runs-on: ["arch-blackhole", "pipeline-functional", "topology-6u", "in-service"]
+    timeout-minutes: 25
+    env:
+      IMAGE: ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:25ed880963fd0a95e8c02e4bc1ca7180f01899bb
+      W: /tmp/pdlb-${{ github.run_id }}
+      NIC: bnxt_re0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Host facts
+        run: |
+          echo "FACT runner=$RUNNER_NAME host=$(hostname) kernel=$(uname -r) user=$(id -un) groups=$(id -Gn | tr ' ' ,) memlock=$(ulimit -l)"
+          echo "FACT /dev/infiniband: $(ls -l /dev/infiniband 2>&1 | tr '\n' ';')"
+          echo "FACT host ibv_rc_pingpong: $(command -v ibv_rc_pingpong || echo none); libnl: $(ldconfig -p | grep -c 'libnl-route-3.so.200')"
+          echo "FACT bnxt_re: $(cat /sys/module/bnxt_re/srcversion 2>/dev/null) fw: $(cat /sys/class/infiniband/$NIC/fw_ver 2>/dev/null)"
+          echo "FACT docker: $(docker version --format '{{.Server.Version}}' 2>&1)"
+          for i in 0 1 2 3; do
+            echo "FACT gid $i $(cat /sys/class/infiniband/$NIC/ports/1/gids/$i) $(cat /sys/class/infiniband/$NIC/ports/1/gid_attrs/types/$i 2>/dev/null) $(cat /sys/class/infiniband/$NIC/ports/1/gid_attrs/ndevs/$i 2>/dev/null)"
+          done
+          ip -br addr | sed 's/^/FACT ip /'
+
+      - name: Image
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            export DOCKER_CONFIG=$RUNNER_TEMP/pdlb-docker
+            mkdir -p $DOCKER_CONFIG
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker pull -q "$IMAGE"
+          fi
+          echo "FACT image present: $(docker image inspect --format '{{.Id}}' "$IMAGE")"
+
+      - name: Build rdma-core v50.0 in the image, usable on the host
+        run: |
+          mkdir -p $W
+          docker run --rm -v $W:$W -e W=$W "$IMAGE" bash -c '
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq > /dev/null
+            apt-get install -y -qq --no-install-recommends cmake ninja-build pkg-config libnl-3-dev libnl-route-3-dev libudev-dev python3 git ca-certificates > /dev/null
+            git clone -q --depth 1 -b v50.0 https://github.com/linux-rdma/rdma-core.git $W/rdma-core
+            cd $W/rdma-core && EXTRA_CMAKE_FLAGS="-DNO_PYVERBS=1 -DNO_MAN_PAGES=1" bash build.sh > $W/build.log 2>&1
+            mkdir -p $W/extra && cp -a /usr/lib/x86_64-linux-gnu/libnl-3.so.200* /usr/lib/x86_64-linux-gnu/libnl-route-3.so.200* $W/extra/
+            chmod -R a+rX $W'
+          ls $W/rdma-core/build/bin/ibv_rc_pingpong
+          cat > $W/lb.sh <<'EOF'
+          #!/bin/bash
+          # lb.sh LABEL: RC loopback to this host's own IPv4 RoCE v2 GID, v50.0 tools, host memory.
+          L=$1; B=$W/rdma-core/build
+          export LD_LIBRARY_PATH=$B/lib:$W/extra
+          G=""
+          for f in /sys/class/infiniband/$NIC/ports/1/gids/*; do
+            i=$(basename $f); g=$(cat $f 2>/dev/null) || continue
+            t=$(cat /sys/class/infiniband/$NIC/ports/1/gid_attrs/types/$i 2>/dev/null)
+            [ -z "$G" ] && [ "$t" = "RoCE v2" ] && echo "$g" | grep -q "0000:0000:0000:0000:0000:ffff" && G=$i
+          done
+          echo "RESULT $L netns=$(readlink /proc/self/ns/net) addr=$(hostname -I 2>/dev/null) gid_index=${G:-none} uid=$(id -u) memlock=$(ulimit -l)"
+          [ -n "$G" ] || exit 0
+          for V in "-s 64 -n 10" "-s 4096 -n 10 -m 1024" "-s 4096 -n 10 -m 4096"; do
+            timeout 60 $B/bin/ibv_rc_pingpong -d $NIC -g $G $V > /tmp/lb-srv-$$.log 2>&1 &
+            SP=$!
+            sleep 3
+            timeout 60 $B/bin/ibv_rc_pingpong -d $NIC -g $G $V 127.0.0.1 > /tmp/lb-cli-$$.log 2>&1
+            E=$?
+            wait $SP; ES=$?
+            echo "RESULT $L [$V] client exit $E: $(tr '\n' ' ' < /tmp/lb-cli-$$.log)"
+            echo "RESULT $L [$V] server exit $ES: $(tr '\n' ' ' < /tmp/lb-srv-$$.log)"
+            rm -f /tmp/lb-srv-$$.log /tmp/lb-cli-$$.log
+          done
+          EOF
+          chmod a+rx $W/lb.sh
+
+      - name: "A: loopback on the runner host"
+        run: W=$W NIC=$NIC bash $W/lb.sh A-host
+
+      - name: "B: loopback in the image, --network host"
+        run: |
+          docker run --rm --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1 \
+            -v $W:$W -e W=$W -e NIC=$NIC "$IMAGE" bash $W/lb.sh B-container-hostnet
+
+      - name: "C: loopback in the image, bridge network (control)"
+        run: |
+          docker run --rm --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1 \
+            -v $W:$W -e W=$W -e NIC=$NIC "$IMAGE" bash $W/lb.sh C-container-bridge
+
+      - name: Clean up
+        if: always()
+        run: |
+          [ -d "$W" ] && docker run --rm -v /tmp:/tmp "$IMAGE" rm -rf "$W"
+          ls -d $W 2>/dev/null && echo "FACT cleanup incomplete" || echo "FACT cleanup done"
