@@ -13,6 +13,7 @@ transformation followed by top-k selection to assign tokens to experts.
 import torch
 
 import ttnn
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
 
 
@@ -135,7 +136,7 @@ class TopKRouter:
         # Use L1 for decode (small tensors), DRAM for prefill (large sequences)
         is_decode = actual_tokens <= 128
         mem_config = ttnn.L1_MEMORY_CONFIG if is_decode else ttnn.DRAM_MEMORY_CONFIG
-        router_logits = ttnn.linear(
+        router_logits = prefetch.experimental_linear(
             hidden_states,
             self.weight,
             bias=self.bias,

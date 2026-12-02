@@ -19,6 +19,7 @@ from models.experimental.ops.quasar.gpt_oss.utils.substate import substate
 from models.tt_transformers.tt.common import copy_host_to_device, rope_scaling_model_factory
 from models.tt_transformers.tt.rope import RotarySetup
 
+from . import prefetch
 from .layer import DecoderLayer
 from .rms_norm import RMSNorm
 
@@ -227,6 +228,10 @@ class Model:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=self.mesh_config.column_parallel(mesh_device),
         )
+        prepared_lm_head = prefetch.prepare_dense_weight(self.lm_head_weight)
+        if prepared_lm_head is not self.lm_head_weight:
+            self.lm_head_weight.deallocate(True)
+            self.lm_head_weight = prepared_lm_head
 
         # Initialize on-device sampling (supported when padded per-device vocab fits in 64K)
         self._supports_on_device_sampling = per_device_padded <= 64 * 1024
@@ -424,7 +429,7 @@ class Model:
         # Final norm and lm_head
         hidden_states = self.norm(hidden_states)
         pcc_log.log_op("norm", hidden_states, self.mesh_device)
-        logits = ttnn.matmul(hidden_states, self.lm_head_weight, dtype=ttnn.bfloat8_b)
+        logits = prefetch.experimental_matmul(hidden_states, self.lm_head_weight, dtype=ttnn.bfloat8_b)
         pcc_log.log_op("lm_head", logits, self.mesh_device)
         hidden_states.deallocate(True)
         self._prefill_sampling_active = False
