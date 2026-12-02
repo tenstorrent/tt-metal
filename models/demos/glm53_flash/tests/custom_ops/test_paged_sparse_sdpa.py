@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""``custom_ops/paged_sparse_sdpa`` (the sparse DSA prefill attention over the paged latent cache, a model-local generic
+"""``custom_ops/paged_sparse_sdpa`` (the sparse DSA prefill attention over the paged latent cache, sparse_sdpa's paged_kv
 op) vs ``ttnn.transformer.sparse_sdpa`` on the whole-prefix ROW_MAJOR copy (the stock contract): bit-identical output
 at the DSA shapes (H = 32 heads, K_DIM = V_DIM = 512, 128-row chunks, 512 pools of 4 + a tail pool + sentinels), a
 second user's slot (identity page table), a short index row (one active chunk), a second call with new indices
