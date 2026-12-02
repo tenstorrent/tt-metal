@@ -354,22 +354,93 @@ def rank_comparison_records_name(rank: int, world_size: int) -> str:
     return f"comparison_records{_rank_file_suffix(rank, world_size)}.json"
 
 
+# report_metadata key naming the run that wrote a comparison-only database (see write_comparison_records).
+_COMPARISON_RUN_ID_METADATA_KEY = "comparison_run_id"
+_comparison_run_id_by_pid: dict[int, str] = {}
+
+
+def comparison_run_id() -> str:
+    """This process's run id, ``<host>-<pid>-<random>``, which ``write_comparison_records`` tags its database with.
+
+    Made once per process (and again in a forked child, whose pid differs). On a multi-rank run only rank 0 writes the
+    database, so its id stands for the whole run and the ranks don't need to agree on one."""
+    pid = os.getpid()
+    if pid not in _comparison_run_id_by_pid:
+        _comparison_run_id_by_pid[pid] = f"{socket.gethostname()}-{pid}-{secrets.token_hex(4)}"
+    return _comparison_run_id_by_pid[pid]
+
+
+def _comparison_run_id_of(db_path: Path) -> Optional[str]:
+    """The run id the database at ``db_path`` was tagged with; None when there is none, or it can't be read."""
+    try:
+        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT value FROM report_metadata WHERE key = ?", (_COMPARISON_RUN_ID_METADATA_KEY,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def _add_comparison_records(
+    conn: sqlite3.Connection, records_by_rank: list[tuple[int, dict]], extra_metadata: dict[str, str]
+) -> None:
+    cursor = conn.cursor()
+    create_database_schema(cursor)
+    save_database_schema_version(cursor)
+    cursor.executemany("INSERT OR REPLACE INTO report_metadata (key, value) VALUES (?, ?)", extra_metadata.items())
+    for rank, records in records_by_rank:
+        import_tensor_comparison_records(cursor, records, rank=rank)
+    conn.commit()
+
+
 def write_comparison_records(db_path: Union[str, Path], records_by_rank: list[tuple[int, dict]]) -> None:
-    """Add comparison-mode records to the database at ``db_path``, creating it if needed, in one transaction.
+    """Write comparison-mode records into the database at ``db_path``, all of them or none.
 
     ``records_by_rank`` is a list of ``(rank, records)``, each ``records`` as ``ttnn.graph`` keeps them. Both
     ``ttnn.graph.flush_comparison_records_to_db`` on a single process and ``import_rank_comparison_records`` on a
-    multi-rank run write through this."""
-    conn = sqlite3.connect(db_path)
+    multi-rank run write through this.
+
+    The database is tagged with the id of the run that wrote it (``comparison_run_id``). A database this run wrote is
+    added to: tests that share a report_name flush into one directory, and each one's records must stay. Any other
+    database at ``db_path`` (an earlier run's, one with no tag, or one that can't be read) is replaced by a new one,
+    built under an importing name and moved into place, as ``import_report`` does. Report directory names only go down
+    to the minute, so a rerun can land in the same directory; its tensor ids start over, and adding them to the earlier
+    run's rows failed on the UNIQUE constraint (tenstorrent/ttnn-visualizer#2287).
+    """
+    db_path = Path(db_path)
+    run_id = comparison_run_id()
+    with _directory_lock(db_path.parent):
+        if db_path.is_file() and _comparison_run_id_of(db_path) == run_id:
+            conn = sqlite3.connect(db_path)
+            try:
+                _add_comparison_records(conn, records_by_rank, {})
+            finally:
+                conn.close()
+            return
+        replaced = db_path.exists()
+
+    _remove_orphaned_importing_files(db_path.parent)
+    # yaml_dir is the database's own directory, so publishing also removes YAMLs a replaced graph report recorded.
+    staged = _StagedImport(db_path, db_path.parent)
     try:
-        cursor = conn.cursor()
-        create_database_schema(cursor)
-        save_database_schema_version(cursor)
-        for rank, records in records_by_rank:
-            import_tensor_comparison_records(cursor, records, rank=rank)
-        conn.commit()
+        conn = _connect_without_sqlite_locking(staged.importing_db_path)
+        try:
+            _add_comparison_records(
+                conn,
+                records_by_rank,
+                {_COMPARISON_RUN_ID_METADATA_KEY: run_id, _YAML_FILES_METADATA_KEY: json.dumps([])},
+            )
+        finally:
+            conn.close()
+        staged.publish()
     finally:
-        conn.close()
+        staged.close()
+    if replaced:
+        logger.warning(f"Replaced {db_path}, written by an earlier run, with this run's comparison records")
 
 
 def import_rank_comparison_records(
@@ -382,8 +453,8 @@ def import_rank_comparison_records(
 
     In comparison-only mode on a multi-rank run each rank writes its records to its own file, since the ranks would
     otherwise all write the same database at once; rank 0 merges them here, tagging each rank's rows with its rank.
-    Like ``ttnn.graph.flush_comparison_records_to_db`` on a single process, it adds to an existing database, and creates
-    none when there is nothing to add.
+    Like ``ttnn.graph.flush_comparison_records_to_db`` on a single process, it adds to a database this run wrote and
+    replaces one an earlier run wrote (see ``write_comparison_records``), and writes none when there is nothing to add.
 
     ``ranks`` are the 0-based ranks that wrote a file, and each must be there. Without it, every rank of ``world_size``
     whose file exists is merged. Files are opened by name rather than found by listing the directory: on a filesystem

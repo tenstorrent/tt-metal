@@ -1605,6 +1605,103 @@ class TestGraphReportFixtureMultiRankTeardown:
         ]
 
 
+class TestComparisonRecordsRerun:
+    """A comparison-only database is tagged with the run that wrote it. The same run adds to it, as tests sharing a
+    report_name must; a later run, such as a rerun landing in the same minute's report directory, replaces it rather
+    than failing on the UNIQUE constraint with tensor ids that started over (tenstorrent/ttnn-visualizer#2287)."""
+
+    @staticmethod
+    def _new_run(monkeypatch, module=graph_report):
+        """Stand in for a new process: the next write makes a new run id."""
+        monkeypatch.setattr(module, "_comparison_run_id_by_pid", {})
+
+    @staticmethod
+    def _local_rows(db_path):
+        return _query_db(
+            db_path, "SELECT tensor_id, rank FROM local_tensor_comparison_records ORDER BY tensor_id, rank"
+        )
+
+    @staticmethod
+    def _run_id_of(db_path):
+        return _query_db(db_path, "SELECT value FROM report_metadata WHERE key = 'comparison_run_id'")
+
+    def test_the_same_run_adds_to_its_database(self, tmp_path):
+        db_path = tmp_path / "db.sqlite"
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(7))])
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(8))])
+        assert self._local_rows(db_path) == [(7, 0), (8, 0)]
+        assert self._run_id_of(db_path) == [(graph_report.comparison_run_id(),)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+
+    def test_a_rerun_replaces_the_earlier_runs_database(self, monkeypatch, tmp_path):
+        db_path = tmp_path / "db.sqlite"
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(7))])
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(8))])
+        earlier_run_id = self._run_id_of(db_path)
+        self._new_run(monkeypatch)
+        warnings = []
+        monkeypatch.setattr(graph_report, "logger", SimpleNamespace(warning=warnings.append))
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(7))])
+        assert self._local_rows(db_path) == [(7, 0)]
+        assert _query_db(db_path, "SELECT tensor_id FROM tensors") == [(107,)]
+        assert self._run_id_of(db_path) == [(graph_report.comparison_run_id(),)] != earlier_run_id
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+        assert len(warnings) == 1 and "written by an earlier run" in warnings[0]
+
+    def test_a_single_process_rerun_flushes_without_error(self, monkeypatch, tmp_path):
+        """The flush the graph report fixture runs on teardown, twice into one directory with a new process between."""
+        # A single process, also when the test itself runs in a distributed job.
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (0, 1))
+        for _ in range(2):
+            monkeypatch.setattr(ttnn.graph, "_comparison_records_data", json.loads(json.dumps(_COMPARISON_RECORDS)))
+            db_path = ttnn.graph.flush_comparison_records_to_db(tmp_path)
+            self._new_run(monkeypatch, ttnn.graph_report)
+        assert _query_db(db_path, "SELECT tensor_id, golden_tensor_id, rank FROM local_tensor_comparison_records") == [
+            (1, 1001, 0)
+        ]
+
+    def test_a_multi_rank_rerun_replaces_the_database(self, monkeypatch, tmp_path):
+        """Rank 0 merges every rank's records; the rerun's ranks write the same tensor ids again. Before the run id,
+        rank 0 failed here with a UNIQUE constraint error, seen on a two-rank Blackhole LoudBox run."""
+        TestComparisonOnlyMultiRank._write_rank_files(tmp_path, {0: 7, 1: 8})
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        self._new_run(monkeypatch)
+        TestComparisonOnlyMultiRank._write_rank_files(tmp_path, {0: 7, 1: 8})
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert self._local_rows(db_path) == [(7, 0), (8, 1)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+
+    @pytest.mark.parametrize("earlier", ["untagged", "not a database"])
+    def test_a_database_no_run_tagged_is_replaced(self, tmp_path, earlier):
+        """As one a graph report import, or a flush before the run id, wrote; or one that can't be read."""
+        db_path = tmp_path / "db.sqlite"
+        if earlier == "untagged":
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE leftover (x int)")
+            conn.commit()
+            conn.close()
+        else:
+            db_path.write_text("not a database")
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(7))])
+        assert self._local_rows(db_path) == [(7, 0)]
+        assert _query_db(db_path, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'leftover'") == [(0,)]
+
+    def test_a_failed_replacement_leaves_the_earlier_database(self, monkeypatch, tmp_path, expect_error):
+        """The new database is built under an importing name, so a failure publishes nothing and leaves nothing."""
+        db_path = tmp_path / "db.sqlite"
+        graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(7))])
+        self._new_run(monkeypatch)
+
+        def fail(cursor, records, rank=0):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(graph_report, "import_tensor_comparison_records", fail)
+        with expect_error(sqlite3.OperationalError, "disk I/O error"):
+            graph_report.write_comparison_records(db_path, [(0, TestComparisonOnlyMultiRank._records(8))])
+        assert self._local_rows(db_path) == [(7, 0)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+
+
 class TestComparisonOnlyMultiRank:
     """Comparison-only mode on a multi-rank run: each rank writes its own records file, and rank 0 merges them into
     db.sqlite, instead of every rank writing comparison_records.json and opening the shared database at once."""
@@ -1764,8 +1861,8 @@ class TestComparisonOnlyMultiRank:
         assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
 
     def test_a_row_the_database_holds_keeps_every_ranks_file(self, tmp_path, expect_error):
-        """Rank 1's file is valid but repeats a row already merged (as from a rerun of the same test): nothing is added
-        for either rank, and both files are kept, as the only copy of their records."""
+        """Rank 1's file is valid but repeats a row this run already merged: nothing is added for either rank, and both
+        files are kept, as the only copy of their records. (A rerun is a new run, and replaces the database instead.)"""
         self._write_rank_files(tmp_path, {0: 7, 1: 8})
         db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
         self._write_rank_files(tmp_path, {0: 9, 1: 8})
