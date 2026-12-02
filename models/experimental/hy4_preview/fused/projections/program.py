@@ -111,6 +111,7 @@ def recommended_fidelity(fmt, left7):
 
 
 CYCLE_NS = 1.0  # wall-clock cycles of HY4_TIMING are 1 ns on Blackhole (1 GHz reference)
+WALL_CLOCK_MHZ = 1350  # the cores' wall clock counts AICLK cycles (the layer tests' stamps: 1350 MHz)
 
 
 @dataclass
@@ -135,6 +136,7 @@ class Unit:
         0  # done group of a unit that writes the output buffer: it counts in word 1 + done of the hub's go tensor
     )
     fidelity: str = None  # a key of FIDELITY for this unit, whatever the program's setting says
+    stat_to: str = None  # FIN_STAT_HEAD: the name of the FIN_STAT_TAIL unit that continues this unit's lane sums
 
     @property
     def k_tiles(self):
@@ -231,6 +233,7 @@ class ProjProgram:
         cb_base=0,
         weights=None,
         rows=L.ROWS,
+        act_unicast=False,
     ):
         """For a caller that puts the units into a program of its own (fused/layer_attn); every default is the
         stand-alone program as it was:
@@ -260,6 +263,14 @@ class ProjProgram:
         self.fidelity, self.pre_rounded = fidelity, pre_rounded
         self.device, self.units = device, list(units)
         self.x_tiles, self.out_tiles, self.act_tiles = x_tiles, out_tiles, act_tiles
+        # ring: (blocks a unit's streamer holds in its ring, blocks in flight beyond one), or "all": every unit's ring
+        # holds the unit's whole stream (at most 15 blocks, one transaction id each), so that the stream has ended
+        # before the release wherever the release comes later than the stream takes (a layer program: the units wait
+        # for a cross-chip step) and the unit's matmul never waits for DRAM
+        # act_unicast: a first-stage unit writes its activation tiles to the units that read them (those that wait
+        # for its counter) and counts on those cores only, by unicasts, instead of the multicast over the rectangle
+        # (kernels/proj_writer.cpp): for a group whose first-stage units end together (the query group's nope units)
+        self.act_unicast = bool(act_unicast)
         self.fmt, self.terms, self.ring = fmt, terms, ring
         self.max_block = max_block  # bytes of a streamed block (it is read as equal NOC packets of at most 16 KB)
         self.tile_bytes = L.TILE_BYTES[fmt]
@@ -346,6 +357,9 @@ class ProjProgram:
         if hub_buffers is None:
             self.set_params()
         self._program = None
+        # microseconds the units' weight streams wait after the program's start (proj_reader.cpp hold_cycles; a
+        # caller sets it before descriptor(): fused/layer_attn on the root chip, whose site fetches from DRAM first)
+        self.reader_hold_us = 0.0
 
     def hub_buffer_bytes(self):
         """Bytes of each hub buffer (what `hub_buffers` addresses must have room for)."""
@@ -402,7 +416,8 @@ class ProjProgram:
         lo, hi = pl.noc[(x0, y0)], pl.noc[(x1, y1)]
         mc = [lo.x, lo.y, hi.x, hi.y, (x1 - x0 + 1) * (y1 - y0 + 1) - 1]
         h_crs = _crs([self.hub])
-        gr, gx = self.ring
+        ring_all = self.ring == "all"
+        gr, gx = (0, 1) if ring_all else self.ring
         CB_X, CB_META, CB_ACT, CB_CTL, CB_W, CB_SC, CB_OUT, CB_STAT = (self.cb[name] for name in CB_IDS)
 
         cbs = [  # the whole-grid buffers first: the same address on every core
@@ -450,6 +465,9 @@ class ProjProgram:
             n_blocks = blocks_per_term * self.terms
             block_tiles = kb * ct
             block_bytes = block_tiles * self.tile_bytes
+            if ring_all:
+                assert n_blocks <= 15, f"ring='all': {n_blocks} blocks, a ring holds 15 (raise max_block)"
+                gr = max(n_blocks, gx + 2)
             cb_in = CB_ACT if src_act else CB_X
             in_push = self.act_tiles if src_act else self.x_tiles
             has_const = L.fin_has_const(fin)
@@ -459,12 +477,32 @@ class ProjProgram:
             ]
             if has_const:
                 cbs.append(self._cb(CB_SC, cores, ttnn.float32, 4096, 1))
-            if fin == L.FIN_STAT:
+            if fin in L.STAT_FINS:
                 cbs.append(self._cb(CB_STAT, cores, ttnn.float32, 2 * self.row_tile, 1, row_tile=True))
             r_rt, w_rt, c_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for i in members:
                 u, c = self.units[i], self.core_of[i]
-                r_rt[c.x][c.y] = [self.weights.buffer_address(), self.bank_of[i], vcs[i], self.offset_of[i]]
+                r_rt[c.x][c.y] = [
+                    self.weights.buffer_address(),
+                    self.bank_of[i],
+                    vcs[i],
+                    self.offset_of[i],
+                    int(round(self.reader_hold_us * WALL_CLOCK_MHZ)),
+                ]
+                consumers = []
+                if self.act_unicast and u.dst_act:
+                    consumers = [
+                        self._noc(self.core_of[k]) for k, v in enumerate(self.units) if v.src_act and v.wait[0] == u.ctr
+                    ]
+                    assert consumers, f"unit {u.name}: nobody waits for counter {u.ctr}"
+                if u.fin == L.FIN_STAT_HEAD:
+                    # the unit that continues its lane sums (proj_writer.cpp: the sums go into that unit's constant
+                    # page at the address of its own, so the two must have the same buffers)
+                    tails = [k for k, v in enumerate(self.units) if v.name == u.stat_to and v.fin == L.FIN_STAT_TAIL]
+                    assert len(tails) == 1 and not u.dst_act, (u.name, u.stat_to)
+                    tail = self.units[tails[0]]
+                    assert (tail.k_tiles, tail.ct, self.schedule(tail)) == (k_tiles, ct, schedule), (u.name, tail.name)
+                    consumers = [self._noc(self.core_of[tails[0]])]
                 w_rt[c.x][c.y] = [
                     u.out_tile,
                     out_addr,
@@ -475,7 +513,8 @@ class ProjProgram:
                     stat_addr,
                     go_addr,
                     1 + u.done,
-                ]
+                    len(consumers),
+                ] + [n.x | (n.y << 16) for n in consumers]
                 c_rt[c.x][c.y] = [u.in_first, u.aux]
             reader_ct = [CB_W, n_blocks, block_tiles, block_bytes, packets(block_bytes), gr, gx]
             writer_ct = [cb_in, CB_META, CB_CTL, CB_SC, CB_OUT, CB_STAT, CB_ACT, in_push, n_blocks, fin, ct]
@@ -600,7 +639,7 @@ def f32_bits(v):
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def pre_units(w, gate_ct=2, gate_done=0):
+def pre_units(w, gate_ct=2, gate_done=0, qa_split=False):
     """The pre group: every unit takes the broadcast x.
 
     in    input buffer: x [8, 6144] as 192 BF16 row tiles, NOT normalised (what the iHC site's pre-mix leaves: its
@@ -615,8 +654,19 @@ def pre_units(w, gate_ct=2, gate_done=0):
           factors the scan takes as multipliers: fused/indexer_scan/CONTRACT.md "fold = False").
           statistic tile (FP32): the lane sums of q_a's squares (layout.stat_tile_lanes).
     Tiles 0..2, 19..22 and the statistic tile are the chip's payload of Xa; the gate stays on the chip (post group).
+
+    qa_split: q_a on TWO cores, one output tile each (the unit's 384 tile products are what the group's hand-over
+    waits for on a shared layer: 6.0 us from the release against the pool unit's 3.7). The same matmuls, tile by
+    tile; the statistic is one chain of FP32 adds over the two tiles in order, so the unit of tile 0 ("q_a",
+    FIN_STAT_HEAD) hands its lane sums to the unit of tile 1 ("q_a.1", FIN_STAT_TAIL, the group's LAST unit), which
+    starts its own sums from them behind its matmul and writes the statistic tile: every bit as from one unit.
     """
-    units = [Unit("q_a", w["q_a"], 2, fin=L.FIN_STAT, rnd=RND_7, out_tile=PRE_QA)]
+    if qa_split:
+        units = [
+            Unit("q_a", w["q_a"][:, : L.TILE], 1, fin=L.FIN_STAT_HEAD, rnd=RND_7, out_tile=PRE_QA, stat_to="q_a.1")
+        ]
+    else:
+        units = [Unit("q_a", w["q_a"], 2, fin=L.FIN_STAT, rnd=RND_7, out_tile=PRE_QA)]
     if "pool" in w:
         units.append(Unit("pool", w["pool"], 1, fin=L.FIN_SCALE, out_tile=PRE_POOL))
     for n in range(0, PRE_GATE_TILES, gate_ct):
@@ -642,6 +692,8 @@ def pre_units(w, gate_ct=2, gate_done=0):
                 left7=True,
             ),
         ]
+    if qa_split:  # (the last unit: the others keep their cores and their DRAM banks)
+        units.append(Unit("q_a.1", w["q_a"][:, L.TILE :], 1, fin=L.FIN_STAT_TAIL, rnd=RND_7, out_tile=PRE_QA + 1))
     return units
 
 
@@ -763,12 +815,13 @@ def post_units(w, value_ct=4, o_ct=4):
     return units
 
 
-def pre_program(device, w, gate_ct=2, gate_done=0, **kw):
+def pre_program(device, w, gate_ct=2, gate_done=0, qa_split=False, **kw):
     """gate_done: the done group of the gate units (default 0: one count for all output units). With 1, done group 0
     is the units whose tiles are Xa's payload (q_a, the pool tile, the index query) and group 1 the gate units, which
-    stay on the chip for the post group."""
+    stay on the chip for the post group. qa_split: pre_units."""
     act_tiles = IDX_TILES if "idx_q" in w else 0
-    return ProjProgram(device, pre_units(w, gate_ct, gate_done), PRE_X_TILES, pre_out_tiles(w), act_tiles, **kw)
+    units = pre_units(w, gate_ct, gate_done, qa_split)
+    return ProjProgram(device, units, PRE_X_TILES, pre_out_tiles(w), act_tiles, **kw)
 
 
 def combine(programs):
