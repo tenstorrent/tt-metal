@@ -51,8 +51,9 @@ std::mutex window_count_mutex;
 std::unordered_map<ChipId, uint32_t> window_count;
 
 uint32_t pcie_noc_xy(tt::umd::Cluster& cluster, ChipId chip) {
-    const auto pcie = cluster.get_soc_descriptor(chip).get_cores(CoreType::PCIE, CoordSystem::TRANSLATED).front();
-    return abi::noc_xy(pcie.x, pcie.y);
+    const auto pcie = cluster.get_soc_descriptor(chip).get_cores(CoreType::PCIE, CoordSystem::TRANSLATED);
+    TT_FATAL(!pcie.empty(), "drisc_service: chip {} has no PCIe core", chip);
+    return abi::noc_xy(pcie.front().x, pcie.front().y);
 }
 
 static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
