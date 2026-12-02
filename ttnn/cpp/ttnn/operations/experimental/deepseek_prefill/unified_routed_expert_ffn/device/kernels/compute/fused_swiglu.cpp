@@ -1230,6 +1230,7 @@ void kernel_main() {
             // multiply_phase left the unpacker on (cb_gate_intermed, cb_partials_up);
             // matmul_block_init does not re-program data formats, so reset the down
             // operands here (in1 -> SrcA, in0 -> SrcB) before the matmul.
+            {
             DeviceZoneScopedN("C-down");
             reconfig_data_format(cb_in1_down, cb_in0_down_full);
             matmul_block_init(
@@ -1264,6 +1265,7 @@ void kernel_main() {
                 /*m_subblocks=*/re_m_valid,
                 /*n_subblocks=*/d_valid_n_subblocks,
                 cb_down_bias);
+            }
         }  // end chunk loop
 
 #ifdef FUSE_BIAS
