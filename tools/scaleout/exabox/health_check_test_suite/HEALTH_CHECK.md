@@ -171,9 +171,13 @@ from the counters as the reset left them.
   tray that dropped under the load) and runs the pair test on them again at
   10 s per pair, with no new round of pairs started after 300 s in total (a round
   under way finishes) (`links_sweep`); pairs the cap does not reach are SKIP,
-  never PASS. Under `--skip-reset` the sweep runs with no reset
-  first, on the unit as it is. Then one whole-box fabric open and close
-  (`links_fabric`).
+  never PASS, and so is a pair test with no linked pair found. A `busbar`
+  hang or CCL failure runs the sweep even when the first UMD discovery failed,
+  since the reset is what can bring the chips back. Under `--skip-reset` the
+  sweep runs with no reset first, on the unit as it is. Each pair program sees
+  only its two chips and runs without `TT_MESH_GRAPH_DESC_PATH`, so its 2-chip
+  topology is discovered, not taken from a whole-box descriptor. Then one
+  whole-box fabric open and close (`links_fabric`).
 
 Each program runs in a process group of its own, so that a hung one is stopped
 with everything it started. The suite stops those groups on its way out too:
@@ -906,8 +910,8 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | Check | Rule | On fail |
 |---|---|---|
 | `busbar_<step>` (`qb`, `mix`, `step`, `heavy`, `code`) | The step's program exits 0, prints no `<NAME> FAIL` line, and exits within its planned length plus 300 s | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
-| `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends` |
-| `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure: a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, or when the cap left pairs not reached (listed in `not_reached`). |
+| `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **SKIP** when UMD finds no linked pair (no link was tested). |
+| `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
 | `links_fabric` | One whole-box fabric open and close | **FAIL** on a non-zero exit, a FAIL line or a hang |
 
 ### GDDR

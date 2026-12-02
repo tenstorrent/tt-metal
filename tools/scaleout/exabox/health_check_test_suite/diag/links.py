@@ -109,11 +109,9 @@ def name_chips(report: dict) -> None:
 
 def _start_pair(d: Path, lab: str, idx: list[int], seconds: int) -> subprocess.Popen:
     """The 2-chip all-gather of the chips at UMD indices *idx*, logging to <d>/<lab>.log."""
-    env = {
-        **os.environ,
-        "TT_VISIBLE_DEVICES": ",".join(map(str, idx)),
-        "TT_METAL_OPERATION_TIMEOUT_SECONDS": str(OP_TIMEOUT_S),
-    }
+    # A whole-box TT_MESH_GRAPH_DESC_PATH (torus-cabled units) would replace the pair's own discovered 2-chip topology.
+    env = {k: v for k, v in os.environ.items() if k != "TT_MESH_GRAPH_DESC_PATH"}
+    env.update(TT_VISIBLE_DEVICES=",".join(map(str, idx)), TT_METAL_OPERATION_TIMEOUT_SECONDS=str(OP_TIMEOUT_S))
     # Run as an argv list, no shell: a galaxy/ program, ints, paths under *d* and a label of UMD's BDFs.
     argv = [
         sys.executable,
@@ -145,7 +143,7 @@ def pair_test(
 ) -> bool:
     """One 2-chip all-gather per linked pair, *seconds* each, a round at a time; with *cap_s*, no round starts after
     cap_s s and its pairs are reported not reached. Adds one check (FAIL on a failed or hung pair, else SKIP when a pair
-    was not reached, else PASS); True when a pair failed or hung."""
+    was not reached or UMD found no pair at all, else PASS); True when a pair failed or hung."""
     rounds, failed, missed, check = pairs(disc["links"]), [], [], f"links_{name}"
     n = sum(len(r) for r in rounds)
     if dry_run:
@@ -201,14 +199,15 @@ def pair_test(
     what = "; ".join(f"{f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}" for f in failed)
     if missed:
         what = "; ".join(filter(None, (what, f"{len(missed)} of {n} pairs not reached in the {cap_s} s cap")))
-    status = FAIL if failed else SKIP if missed else PASS
+    status = FAIL if failed else SKIP if missed or not n else PASS
     emit_result(check, status, suffix=f"({time.time() - t0:.1f}s, {n} pairs)")
     phase.add(
         Check(
             name=check,
             status=status,
             ip="eth",
-            details=what[:400] or f"{n} linked pairs, {len(rounds)} rounds",
+            details=what[:400]
+            or (f"{n} linked pairs, {len(rounds)} rounds" if n else "UMD found no linked chip pair: no link tested"),
             data={
                 "pairs": n,
                 "rounds": len(rounds),
@@ -253,11 +252,12 @@ def run_links(phase: Phase, out: Path, fault: bool, reset, dry_run: bool = False
     """Pair test; on a failed or hung pair here, or *fault* (a bus-bar hang or CCL failure: busbar.link_fault), *reset* (the
     glx_reset; "" when it ran clean or was skipped on purpose, else why not) and the sweep (PAIR_S per pair, SWEEP_S in
     total), which is skipped with that reason; then the fabric open/close. The sweep tests the links discovered after
-    the reset, which can bring back a tray that dropped under the load."""
+    the reset, which can bring back a tray that dropped under the load; so a *fault* sweeps even when the first
+    discovery failed (a hang can leave the chips unreadable until that reset)."""
     disc = _discover(phase, "links_pair", dry_run)
     if disc is not None:
         fault |= pair_test(phase, out / "links", "pair", PAIR_S, disc, dry_run)
-    if fault and disc is not None:
+    if fault:
         why = reset()
         if why:
             phase.add(Check(name="links_sweep", status=SKIP, details=why, ip="eth"))

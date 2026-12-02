@@ -430,6 +430,38 @@ class TestLinks(unittest.TestCase):
         self.assertEqual([c.status for c in sweep], [FAIL])
         self.assertIn("UMD discovery failed", sweep[0].details)
 
+    def test_a_fault_sweeps_even_when_the_first_discovery_failed(self):
+        after = {"bdfs": {0: "0000:01:00.0"}, "links": {}}
+        for fault, want in ((False, []), (True, ["sweep"])):
+            phase, resets, tested = Phase(name="links"), [], []
+            with mock.patch.object(
+                links, "discover", side_effect=[RuntimeError("chips unreadable"), after]
+            ), mock.patch.object(
+                links, "pair_test", lambda phase, out, name, *a, **kw: tested.append(name) or False
+            ), mock.patch.object(
+                links, "fabric_open"
+            ):
+                links.run_links(phase, Path("/tmp"), fault, lambda: resets.append(1) or "")
+            self.assertEqual((tested, len(resets)), (want, len(want)))
+            self.assertEqual([(c.name, c.status) for c in phase.checks], [("links_pair", FAIL)])
+
+    def test_no_pair_found_is_skip_never_pass(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            phase = Phase(name="links")
+            self.assertFalse(links.pair_test(phase, Path(d), "pair", 1, {"bdfs": {0: "0000:01:00.0"}, "links": {}}))
+        c = phase.checks[0]
+        self.assertEqual((c.status, c.data["pairs"]), (SKIP, 0))
+        self.assertIn("no link tested", c.details)
+
+    def test_pair_programs_do_not_get_the_whole_box_mesh_descriptor(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+            links.os.environ, {"TT_MESH_GRAPH_DESC_PATH": "/torus.textproto", "KEEP_ME": "1"}
+        ), mock.patch.object(links, "start_group") as sg:
+            links._start_pair(Path(d), "01:00.0-41:00.0", [0, 8], 10)
+        env = sg.call_args.kwargs["env"]
+        self.assertNotIn("TT_MESH_GRAPH_DESC_PATH", env)
+        self.assertEqual((env["TT_VISIBLE_DEVICES"], env["KEEP_ME"]), ("0,8", "1"))
+
     def test_hung_probes_share_one_budget_and_leave_nothing_running(self):
         bdfs = [f"0000:0{a}:00.0" for a in range(1, 7)]
         disc = {"bdfs": dict(enumerate(bdfs)), "links": {c: {0: [c ^ 1, 0]} for c in range(6)}}  # 3 pairs, 1 round
