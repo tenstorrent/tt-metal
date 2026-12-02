@@ -141,25 +141,44 @@ def truncate_src_mantissa(values: torch.Tensor) -> torch.Tensor:
     return truncate_mantissa(values, SRC_MANT_BITS)
 
 
+#: What each integer format saturates to, from the format's own width. Not from
+#: the dtype holding it: torch has no uint16 or uint32, so UInt16 and UInt32 sit
+#: in int32 and int64, whose ranges are far wider than the format can hold and
+#: would let a negative through. Signed formats stop at ``min + 1``, since the
+#: register is sign-magnitude and the most negative value has no encoding.
+INT_FORMAT_RANGE = {
+    DataFormat.Int8: (-127, 127),
+    DataFormat.UInt8: (0, 255),
+    DataFormat.Int16: (-32767, 32767),
+    DataFormat.UInt16: (0, 65535),
+    DataFormat.Int32: (-(2**31) + 1, 2**31 - 1),
+    DataFormat.UInt32: (0, 2**32 - 1),
+}
+
+
 def saturate_to_integer(
     values: torch.Tensor, dtype: torch.dtype, dest_format: DataFormat
 ) -> torch.Tensor:
-    """Clamp into `dtype`'s range, then narrow. The hardware saturates.
+    """Clamp into `dest_format`'s range, then narrow. The hardware saturates.
 
-    A plain cast would wrap instead, landing 200 at -56 in Int8. Signed formats
-    clamp to ``[min + 1, max]``, since the register is sign-magnitude and the
-    most negative value has no encoding.
+    A plain cast would wrap instead, landing 200 at -56 in Int8.
     """
-    info = torch.iinfo(dtype)
-    low = info.min if dest_format.name.startswith("U") else info.min + 1
+    bounds = INT_FORMAT_RANGE.get(dest_format)
+    if bounds is None:
+        raise ValueError(
+            f"no saturation range for {dest_format}. Add it to "
+            f"INT_FORMAT_RANGE; falling back to the holding dtype's range "
+            f"would be wrong for any format torch has no dtype for."
+        )
+    low, high = bounds
     if values.is_floating_point():
         # float64, because int32's max is not representable in float32. That
         # would round the bound up to 2**31 and leave the cast undefined, which
         # is the bug being fixed. NaN survives a clamp, so map it first.
         values = torch.nan_to_num(
-            values.double(), nan=0.0, posinf=float(info.max), neginf=float(low)
+            values.double(), nan=0.0, posinf=float(high), neginf=float(low)
         )
-    return values.clamp(low, info.max).to(dtype)
+    return values.clamp(low, high).to(dtype)
 
 
 #: Per float dtype: the integer type its bits view as, its mantissa width, the
