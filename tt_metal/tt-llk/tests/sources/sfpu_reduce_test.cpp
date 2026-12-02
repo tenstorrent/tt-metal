@@ -248,8 +248,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             is_fp32_dest_acc_en,
                             static_cast<DataFormat>(formats.pack_dst)>(BLOCK_CT_DIM, BLOCK_RT_DIM);
                     }
-                    // Wait for and consume one valid per tile; the unpack side sets TILE_CNT of them.
-                    _perf_math_loop_clear_valid<true, false>(1);
+                    if (REDUCE_DIM == ReduceDim::REDUCE_COL || tile == 0)
+                    {
+                        // A reduce just ran, which gives the unpack mock time to publish this valid.
+                        TTI_CLEARDVALID(1, 0);
+                    }
+                    else
+                    {
+                        // A row block's remaining tiles skip the reduce, so wait for each valid.
+                        _perf_math_loop_clear_valid<true, false>(1);
+                    }
                 }
             }
             _llk_math_eltwise_sfpu_done_();
