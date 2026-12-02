@@ -145,7 +145,7 @@
   skus:
     bh_quietbox_2:
       timeout: 50
-      tier: 3
+      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
   budget_type: vllm
@@ -164,6 +164,30 @@
   server-default-top-k: 32
   additional-server-args: "--max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 4096 --long_prefill_token_threshold 4096 --async-scheduling"
   additional-structured-output-args: "--num-prompts 128"
+  extra-env: "VLLM_LOGGING_LEVEL=DEBUG"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 50
+      tier: 2
+  owner_id: U08TJ70UFRT # Harry Andrews
+  team: models
+  budget_type: vllm
+
+- name: "Gemma4-12B (host grammar baseline, batch=1 control)"
+  model: google/gemma-4-12B-it
+  coherence-test: true
+  structured-output: true
+  expect-grammar-sampling: host
+  server-timeout: 20
+  benchmark-timeout: 5
+  structured-output-timeout: 25
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"sample_on_device_mode": "decode_only", "fabric_config": "FABRIC_1D", "trace_region_size": 768000000}'
+  server-default-top-k: 32
+  additional-server-args: "--max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 4096 --long_prefill_token_threshold 4096 --no-async-scheduling"
+  additional-structured-output-args: "--num-prompts 16 --max-concurrency 1"
   extra-env: "VLLM_LOGGING_LEVEL=DEBUG"
   multimodal: false
   skus:
