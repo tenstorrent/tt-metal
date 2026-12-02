@@ -2,7 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Write K/V rows of a decode-heads tensor into a paged cache with PagedUpdateRows (batch 1, P rows)."""
+"""Write K/V rows of a decode-heads tensor into a paged cache with PagedUpdateRows (batch 1, P rows).
+
+PagedUpdateRows is the Gemma 4 custom op (models/demos/gemma4/custom_ops/paged_update_rows, its kernels and
+planners in custom_ops/grid.py), reused as is: like tt/attention.py, which already builds on gemma4's attention
+helpers, this model depends on the gemma4 package for it. If that op moves (for example to models/common), this is
+the only import to change; tests/test_dflash2_host.py::test_gemma4_paged_update_rows_importable fails first.
+"""
 
 import ttnn
 from models.demos.gemma4.custom_ops.paged_update_rows import PagedUpdateRows
