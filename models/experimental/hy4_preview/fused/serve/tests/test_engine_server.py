@@ -55,6 +55,8 @@ def free_port():
 @pytest.mark.skipif(not os.path.isdir(MODEL_DIR), reason="the tokenizer's directory is not here")
 def test_board_path_with_a_stand_in(tmp_path):
     port = free_port()
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     proc = subprocess.Popen(
         [sys.executable, "-c", DRIVER, "--port", str(port), "--engine", "board", "--engine-arg", "layers=6",
          "--set", "time_scale=0.0", "--out", str(tmp_path), "--model-dir", MODEL_DIR],
@@ -176,6 +178,7 @@ def test_reasoning_split(tmp_path):
     filler = think + [end] + answer
     T, A, N = len(think), len(answer), len(think) + 1 + len(answer)
     port = free_port()
+    # bearer:disable python_lang_os_command_injection
     proc = subprocess.Popen(
         [sys.executable, "-c", SPLIT_DRIVER, "--port", str(port), "--engine", "board", "--engine-arg", "layers=6",
          "--set", "time_scale=0.0", "--set", "block_max=1", "--out", str(tmp_path), "--model-dir", MODEL_DIR],

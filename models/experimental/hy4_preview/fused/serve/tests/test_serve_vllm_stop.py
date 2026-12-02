@@ -137,7 +137,8 @@ def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
     it has SEEN the lock free for the tier's grace time, never as a blocked flock that jumps the queue. A lock file
     of the test's own, a quiet check that says yes, the stand-in for vllm: no device."""
     lock = tmp_path / "test.lock"
-    holder = subprocess.Popen(["flock", str(lock), "sleep", "3"])
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "3"])  # nosec B603
     time.sleep(0.5)
     t0 = time.time()
     proc, fake, log = launch(

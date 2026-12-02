@@ -54,6 +54,8 @@ def request(loop, ids, max_new, **kw):
 
 def prompt(seed, n):
     rng = random.Random(seed)
+    # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+    # bearer:disable python_lang_weak_random
     return [rng.randrange(1000) for _ in range(n)]
 
 
@@ -349,22 +351,30 @@ def test_soak_random_arrivals_and_cancels():
     jobs = []
 
     def launch(ids):
+        # bearer:disable python_lang_weak_random
         m = rng.randrange(1, 25)
         req, sink = request(loop, ids, m)
         jobs.append((ids, m, sink, req))
+        # bearer:disable python_lang_weak_random
         if rng.random() < 1 / 6:
+            # bearer:disable python_lang_weak_random
             threading.Timer(rng.random() * 0.3, loop.cancel, [req]).start()
+        # bearer:disable python_lang_weak_random
         if rng.random() < 0.3:
+            # bearer:disable python_lang_weak_random
             threading.Event().wait(rng.random() * 0.004)
 
     for i in range(200):
+        # bearer:disable python_lang_weak_random
         launch(prompt(1000 + i, rng.randrange(1, 30)))
     for job in jobs:
         job[2].wait()
     finished = [j for j in jobs if j[2].finish == "length"]
     for i in range(100):
+        # bearer:disable python_lang_weak_random
         ids = prompt(2000 + i, rng.randrange(1, 30))
         if i % 2 == 0:  # continue a finished conversation: its row may still hold it (prefix reuse)
+            # bearer:disable python_lang_weak_random
             base = finished[-1 - rng.randrange(12)]
             ids = base[0] + base[2].tokens + ids[:3]
         launch(ids)

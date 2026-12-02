@@ -64,6 +64,8 @@ class Board:
         args = [str(WRAPPER), name, "scripted", str(self.port), "--model-arg", f"close_marker={self.marker}"]
         for a in model_args:
             args += ["--model-arg", a]
+        # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+        # bearer:disable python_lang_os_command_injection
         return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=e)
 
     def wait_healthy(self, proc, seconds=60):

@@ -89,7 +89,8 @@ async def main():
     except OSError:
         skip = 0
     # a prompt length a request: 301, 318, 335, .. (one pass of the stack each)
-    prompts = [[LOW + rng.randrange(SPAN) for _ in range(301 + 17 * k)] for k in range(args.requests)]
+    # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+    prompts = [[LOW + rng.randrange(SPAN) for _ in range(301 + 17 * k)] for k in range(args.requests)]  # nosec B311
     limits = [LIMITS[k % len(LIMITS)] for k in range(args.requests)]
     by_length = {len(p): n for p, n in zip(prompts, limits)}
     timeout = aiohttp.ClientTimeout(total=1800)

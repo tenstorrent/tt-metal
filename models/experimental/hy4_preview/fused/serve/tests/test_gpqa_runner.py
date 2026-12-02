@@ -44,6 +44,8 @@ def expected(row):
     """(user prompt, target, the scripted model's letter): written here a second time, apart from the runner."""
     options = [row["Correct Answer"], row["Incorrect Answer 1"], row["Incorrect Answer 2"], row["Incorrect Answer 3"]]
     seed = int.from_bytes(hashlib.sha256(row["Question"].encode()).digest()[:8], "big")
+    # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+    # bearer:disable python_lang_weak_random
     random.Random(seed).shuffle(options)
     prompt = (
         "Answer the following multiple choice question. The last line of your response should be of the following "
@@ -220,6 +222,8 @@ def test_missing_data_stops_without_a_connection(tmp_path):
     strace = subprocess.run(["which", "strace"], capture_output=True, text=True).stdout.strip()
     if strace:
         cmd = [strace, "-f", "-e", "trace=connect", "-o", str(trace)] + cmd
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
     assert p.returncode != 0 and "The GPQA-Diamond questions are not on this host." in p.stderr
     assert not (tmp_path / "out").exists()

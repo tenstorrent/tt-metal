@@ -160,6 +160,8 @@ def test_command_line_parameters(tmp_path):
         "--decode-between", "2", "--out", str(tmp_path / "out"),
     ]  # fmt: skip
     log = open(tmp_path / "server.log", "w")
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     proc = subprocess.Popen(args, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{port}"
     try:
