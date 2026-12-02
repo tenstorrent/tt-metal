@@ -62,9 +62,16 @@ def save(obj, path):
     os.replace(str(path) + ".tmp", path)
 
 
+def flat(x):
+    """A dump item (a tensor, or a list of them: one per keyframe) as one flat tensor."""
+    if isinstance(x, (list, tuple)):
+        return torch.cat([flat(y) for y in x])
+    return torch.as_tensor(x).detach().flatten()
+
+
 def gap(name, mine, theirs):
     """One log line: how far a reference tensor is from the device job's dump of the same thing."""
-    mine, theirs = mine.detach().float().flatten(), theirs.detach().float().flatten()
+    mine, theirs = flat(mine).float(), flat(theirs).float()
     if mine.numel() != theirs.numel():
         r.log(f"gap {name}: sizes differ, reference {mine.numel()} device {theirs.numel()}")
         return None
@@ -123,12 +130,13 @@ def cmd_encode(a):
     r.log(f"presentation: {len(token_ids)} tokens ({len(label_ids)} label, {len(vision_ids)} vision block, "
           f"{len(prompt_ids)} prompt), vision grid {grid.tolist()}")
     theirs = dev(a, "presentation")
-    if theirs is not None:
-        same = theirs["input_ids"].flatten().tolist() == token_ids
-        tags = torch.as_tensor(theirs["tags"]).flatten().tolist() == token_tags
+    if theirs is not None:  # the device's _build_presentation: input ids, tags, mm token types, pixel values, grid
+        their_ids, their_tags, _, their_pixels, their_grid = theirs
+        same = flat(their_ids).long().tolist() == token_ids
+        tags = flat(their_tags).long().tolist() == token_tags
         r.log(f"device presentation: token ids {'equal' if same else 'DIFFER'}, tags {'equal' if tags else 'DIFFER'}, "
-              f"grid {torch.as_tensor(theirs['grid_thw']).tolist()}")
-        gap("vision pixel values", vision["pixel_values"], theirs["pixel_values"])
+              f"grid {flat(their_grid).long().tolist()}")
+        gap("vision pixel values", vision["pixel_values"], their_pixels)
         assert same and tags, "the device job presented other tokens: not the same request"
     r.log("loading the text encoder as fp32")
     encoder = Qwen3VLForConditionalGeneration.from_pretrained(str(Path(a.models, "text_encoder")),
@@ -205,14 +213,18 @@ def cmd_run(a):
         noise_from = "the reference's own draw (seed, official order)"
         theirs = dev(a, "noise")
         if theirs is not None:
-            gaps = [gap("start noise, start-frame rows", cond_noise_rows, torch.as_tensor(theirs["condition"])),
+            # the device draws the condition noise in latent layout (not rows): compare it both ways
+            their_cond = flat(theirs["condition"]).float()
+            if their_cond.numel() == cond_noise.numel() and torch.equal(their_cond, cond_noise.flatten()):
+                their_cond = cond_noise_rows.flatten()
+            gaps = [gap("start noise, start-frame rows", cond_noise_rows, their_cond),
                     gap("start noise, video rows", video_rows, theirs["video"]),
                     gap("start noise, sound rows", audio_rows, theirs["audio"])]
             if any(g is None or g > 0 for g in gaps):
-                assert all(g is not None for g in gaps), "the device's start noise has another shape"
-                cond_noise_rows = torch.as_tensor(theirs["condition"]).float().reshape(cond_noise_rows.shape)
-                video_rows = theirs["video"].float().reshape(video_rows.shape)
-                audio_rows = theirs["audio"].float().reshape(audio_rows.shape)
+                assert all(g is not None for g in gaps[1:]), "the device's start noise has another shape"
+                assert gaps[0] == 0, "the device's start-frame noise differs: its layout is not known here"
+                video_rows = flat(theirs["video"]).float().reshape(video_rows.shape)
+                audio_rows = flat(theirs["audio"]).float().reshape(audio_rows.shape)
                 noise_from = "the device job's dump (the reference's own draw was not bit-equal)"
             else:
                 noise_from = "the reference's own draw, bit-equal to the device job's"
@@ -291,6 +303,12 @@ def cmd_decode(a):
         assert (int(saved["F"]), int(saved["H"]), int(saved["W"])) == (s["F"], s["H"], s["W"]), (saved["F"], saved["H"], saved["W"])
     else:
         rows = saved["video_rows"].float()
+    patch = tuple(config["patch_size"])
+    want = s["F"] * (s["H"] // patch[1]) * (s["W"] // patch[2])
+    assert rows.shape[0] >= want, (rows.shape, want)
+    if rows.shape[0] > want:
+        r.log(f"{rows.shape[0]} rows, {want} wanted: the rows past them (padding) are dropped")
+        rows = rows[:want]
     vae = AutoencoderKLMiniMaxH3.from_pretrained(str(Path(a.models, "vae")), torch_dtype=torch.float32).eval()
     lat = packing.unpatchify_video_tokens(rows, s["F"], s["H"], s["W"], config["in_channels"], tuple(config["patch_size"]))
     mean = torch.tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1)

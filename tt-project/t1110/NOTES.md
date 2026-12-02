@@ -33,6 +33,13 @@ No push: a measure and a look.
   if a repainting cell fits about 3 h of CPU, else notify the sizing and propose the nearest cell. Cell order changed
   for it before job 008 started (seed 44 cells added).
 - Job budget: 2 jobs plus one retry. Chain `ctl` (T1110_MAXJOBS=2) is job 1 and its retry; a second chain is job 2.
+- Reference hours, measured (one fp32 block on 4 threads through fasth3-cpu, `time/*.log`; x 50 blocks x 8 forwards):
+  8 s at 448x256 29.1 s a block = 3.2 h (0.40 h a forward); 10 s at 448x256 38.8 s = 4.3 h (0.54 h a forward);
+  10 s at 672x384 114.6 s = 12.7 h (1.6 h a forward). By the same scaling 4 s at 1344x768 and 10 s at 896x512 are
+  about 28 h, 10 s at 1344x768 about 4.6 days. Plus the encode (127 s measured at 448x256), the 40 G load, the decodes.
+- 16:02 PST encode smoke test passed (`test/`, 448x256: 376 tokens, vision grid 1x16x28, 127 s).
+- 16:08 PST sweep check (update item 4): see the note of that time; job 008 was queued at 15:48 PST, before the
+  update, behind jobs 005-007 of other tasks.
 
 ## Next step
 1. When `chain1110-ctl.done` exists: read `dev/renders.jsonl` and `dev/run.last.log` (dense confirmed by the log lines with
@@ -40,9 +47,10 @@ No push: a measure and a look.
    chart; `ttp notify` it.
 2. Pick the cheapest cell that repaints (stills and kept_min < 0.40) whose reference fits about 3 h (hours from
    `time/*.log`: 50 blocks x 8 forwards x one block's seconds). None: notify the sizing, propose the nearest cell, stop.
-3. Reference of the picked cell, detached, through fasth3-cpu:
-   `ref1110.py encode --key dev/<cell>.key0.png --prompt-file in/prompt-video.txt --dev dev/<cell> --out ref-<cell>/embeds.pt`,
-   then `run --ckpt /home/sulphur/models/v1/v1tm025.safetensors --embeds ... --key ... --dev dev/<cell> --out ref-<cell>`
-   (saves `fwd<i>.pt` after each forward, resumes), then `decode` of `ref-<cell>/final.pt` and of `dev/<cell>.rows.pt`
-   (same fp32 torch VAE), `mp4`, strips, bgkept.
+3. Reference of the picked cell, detached (one fasth3-cpu process at a time; device-clip post work first, the lock is
+   per task): `ttp detach ref1110 --cores 4 --idle-ok ... -- bash tt-project/t1110/refrun1110.sh <cell>`. It writes
+   `/home/smarton/fasth3/data/t1110/ref-<cell>/` (`<step>.log`, `<step>.done`, `fwd<i>.pt` after each forward: a
+   rerun resumes) and ends with `all.done`. Steps: the device's final rows through the fp32 torch VAE
+   (`clips/dev-latents-torchvae-mystic025-dense-<cell>.mp4`), encode, run, decode, `clips/ref-fp32torch-mystic025-exact-<cell>.mp4`,
+   strips and bgkept lines for both.
 4. `TABLE.txt`, the answer by RULE.txt, `ttp notify`, `ttp obligation receipt o379`, result.json.
