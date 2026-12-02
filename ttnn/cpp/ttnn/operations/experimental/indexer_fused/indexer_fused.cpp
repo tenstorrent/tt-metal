@@ -8,15 +8,18 @@
 #include <string>
 #include <string_view>
 
+#include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/indestructible.hpp>
 
 #include "device/indexer_fused_device_operation.hpp"
 #include "device/indexer_fused_program_factory.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -215,6 +218,16 @@ Resolved resolve(
         "topology",
         static_cast<int>(topology),
         "[Linear, Ring]");
+    if (ring) {
+        const auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh);
+        if (ttnn::ccl::get_axis_topology(*mesh, fabric_config, tp_axis) != Topology::Ring) {
+            value_error(fmt::format(
+                "indexer_fused: topology=Ring needs a fabric that wraps the TP axis (mesh axis {}) with its closing "
+                "link wired; {} does not, use Linear",
+                tp_axis,
+                enchantum::to_string(fabric_config)));
+        }
+    }
     refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
     refuse_unless(cfg.fp32_dest_acc_en, "fp32_dest_acc_en", cfg.fp32_dest_acc_en, "[True]");
     refuse_unless(

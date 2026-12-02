@@ -176,7 +176,9 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             epsilon (float): LayerNorm epsilon. Defaults to 1e-6.
             rope_tensors (dict, optional): cos_matrix, sin_matrix, trans_matrix (bfloat16 TILE DRAM interleaved).
             rotation (ttnn.Tensor, optional): (128, 128) rotation, given together with rope_tensors.
-            topology (ttnn.Topology): Linear or Ring. Defaults to Linear.
+            topology (ttnn.Topology): Linear or Ring. Defaults to Linear. Ring on a TP group of 3 or more needs the
+                open fabric to wrap tp_axis with its closing link wired (FABRIC_2D_TORUS_X for axis 1,
+                FABRIC_2D_TORUS_Y for axis 0, FABRIC_2D_TORUS_XY for both); otherwise it is refused (ValueError).
             num_links (int, optional): fabric links per hop, 1 or 2; the usable links up to 2 when None.
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.

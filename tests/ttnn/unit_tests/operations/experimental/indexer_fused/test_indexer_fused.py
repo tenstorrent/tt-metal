@@ -12,6 +12,11 @@
   every k entry into two packets; the other tests run at the arch maximum, one packet per entry).
 - test_fabric_config: the models' cells under FABRIC_2D, FABRIC_2D_TORUS_X and FABRIC_2D_TORUS_Y (the rest of the suite
   opens FABRIC_2D_TORUS_XY), with each topology the fabric allows along the TP axis.
+- test_ring_refused: topology=Ring along a TP axis the open fabric does not wrap is refused before anything runs, also
+  where the box's links would close the ring.
+- test_rows_per_chip_sweep / test_rows_per_chip_limit: on a TP group of 4, every rows-per-SP-chip size up to each model's
+  L1 limit runs and every larger one is refused up front; the largest accepted size is checked for accuracy.
+- post_commit marks the fast tier: one production cell per model on the TP ring, a Ring refusal and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
 """
@@ -23,13 +28,18 @@ import itertools
 import pytest
 import torch
 import ttnn
+from loguru import logger
 
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
+    FABRIC_WRAP_AXES,
     NUM_LAYERS,
     NUM_USERS,
+    TILE,
     IndexerCase,
     cell_feasible,
+    system_mesh_shape,
+    tp_axis_of,
     device_torch,
     ring_mock_meshes,
     run_indexer_fused,
@@ -129,11 +139,13 @@ def _ring_mock_cells():
                     }
                     if cell_feasible(inputs, axes, mesh_shape) is not None:
                         continue
+                    fast = mesh_shape[1] > 1 and topology == ttnn.Topology.Ring and num_links == 2
                     cases.append(
                         pytest.param(
                             mesh_shape,
                             inputs,
                             axes,
+                            marks=[pytest.mark.post_commit] if fast else [],
                             id=f"{mesh_shape[0]}x{mesh_shape[1]}-{_shape_id(inputs)}-{_axes_id(axes)}",
                         )
                     )
@@ -236,6 +248,122 @@ def _fabric_cells():
 def test_fabric_config(fabric_config, mesh_shape, inputs, axes, mesh_device):
     assert ttnn.get_fabric_config(mesh_device) == fabric_config
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
+
+
+def _ring_refused_cells():
+    """Ring along every TP axis this box can close as a ring (FABRIC_CONFIG wraps it) under each other 2D fabric that
+    does not wrap it."""
+    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
+    inputs, variant = _RING_MOCK_CASES[0]
+    cases = []
+    for fabric in OTHER_FABRICS:
+        for mesh_shape, sp_axis in meshes:
+            axes = {
+                "dtype": ttnn.bfloat16,
+                "weight_dtype": ttnn.bfloat8_b,
+                "layout": ttnn.TILE_LAYOUT,
+                "variant": variant,
+                "fp32_dest_acc_en": True,
+                "sp_axis": sp_axis,
+                "topology": ttnn.Topology.Ring,
+                "num_links": 2,
+            }
+            if cell_feasible(inputs, axes, mesh_shape) is not None or tp_axis_of(sp_axis) in FABRIC_WRAP_AXES[fabric]:
+                continue
+            shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
+            fast = fabric == ttnn.FabricConfig.FABRIC_2D and mesh_shape is not None and mesh_shape[1] > 1
+            cases.append(
+                pytest.param(
+                    fabric,
+                    mesh_shape,
+                    inputs,
+                    axes,
+                    marks=[pytest.mark.post_commit] if fast else [],
+                    id=f"{str(fabric).split('.')[-1]}-{shape_id}-sp_axis={sp_axis}",
+                )
+            )
+    return cases
+
+
+@pytest.mark.parametrize("fabric_config,mesh_shape,inputs,axes", _ring_refused_cells())
+def test_ring_refused(fabric_config, mesh_shape, inputs, axes, mesh_device, expect_error):
+    """A Ring along a TP axis the fabric does not wrap is refused: the fabric was not opened to route that ring, even
+    where a cable closes it."""
+    assert ttnn.get_fabric_config(mesh_device) == fabric_config
+    case = IndexerCase(inputs, mesh_device=mesh_device, **axes)
+    with expect_error(ValueError, "topology=Ring needs a fabric that wraps the TP axis"):
+        case.call()
+
+
+# Largest rows per SP chip each model's production cell (bfloat8_b weights, 2 links) plans into L1 on a TP group of 4.
+# The chunk is these rows times the SP extent; production runs 640 (4x4 stage) or fewer.
+ROWS_LIMIT = {"kimi_k3_1": 5120, "glm_5_3": 4224}
+_ROWS_MODELS = {"kimi_k3_1": (_K31, "nope"), "glm_5_3": (_GLM, "rope_hadamard")}
+
+
+def _tp4_cell():
+    """(mesh_shape, sp_axis, topology) of a TP group of 4 on this box, Ring where it closes one, else None."""
+    meshes = [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()] + [(None, sp_axis) for sp_axis in (0, 1)]
+    for topology in (ttnn.Topology.Ring, ttnn.Topology.Linear):
+        for mesh_shape, sp_axis in meshes:
+            shape = mesh_shape or system_mesh_shape()
+            axes = {"topology": topology, "sp_axis": sp_axis}
+            if shape[tp_axis_of(sp_axis)] == 4 and cell_feasible(_inputs(640, _K31), axes, mesh_shape) is None:
+                return mesh_shape, sp_axis, topology
+    return None
+
+
+def _rows_cells():
+    tp4 = _tp4_cell()
+    if tp4 is None:
+        return []
+    mesh_shape, sp_axis, topology = tp4
+    return [pytest.param(mesh_shape, sp_axis, topology, model, id=model) for model in _ROWS_MODELS]
+
+
+def _rows_axes(model, sp_axis, topology):
+    return {
+        "dtype": ttnn.bfloat16,
+        "weight_dtype": ttnn.bfloat8_b,
+        "layout": ttnn.TILE_LAYOUT,
+        "variant": _ROWS_MODELS[model][1],
+        "fp32_dest_acc_en": True,
+        "sp_axis": sp_axis,
+        "topology": topology,
+        "num_links": 2,
+    }
+
+
+@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
+def test_rows_per_chip_sweep(mesh_shape, sp_axis, topology, model, mesh_device, expect_error):
+    """Every rows-per-SP-chip size (whole tiles per TP rank) up to twice the model's limit: up to ROWS_LIMIT the op
+    plans and runs, above it the planner refuses (ValueError) before anything is allocated or launched."""
+    G = 4
+    step = TILE * G
+    limit = ROWS_LIMIT[model]
+    for S in range(step, 2 * limit + 1, step):
+        case = IndexerCase(
+            _inputs(S, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
+        )
+        if S <= limit:
+            for t in case.call():
+                ttnn.deallocate(t)
+            ttnn.synchronize_device(mesh_device)
+        else:
+            with expect_error(ValueError, "does not fit L1"):
+                case.call()
+        del case
+    logger.info(f"{model}: {limit} rows per SP chip plan into L1 on a TP group of {G}; {limit + step} are refused")
+
+
+@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
+def test_rows_per_chip_limit(mesh_shape, sp_axis, topology, model, mesh_device):
+    """The largest accepted size, where L1 is tightest, over the whole chunk schedule."""
+    run_indexer_fused(
+        _inputs(ROWS_LIMIT[model], _ROWS_MODELS[model][0]),
+        mesh_device=mesh_device,
+        **_rows_axes(model, sp_axis, topology),
+    )
 
 
 # ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, Linear along TP, on the system mesh ----
@@ -440,6 +568,7 @@ def _refusals():
     ]
 
 
+@pytest.mark.post_commit
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
 @pytest.mark.parametrize("modify,error,message", _refusals())
 def test_refusal(modify, error, message, sp_axis, mesh_device, expect_error):
@@ -450,6 +579,7 @@ def test_refusal(modify, error, message, sp_axis, mesh_device, expect_error):
         case.call(**overrides)
 
 
+@pytest.mark.post_commit
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
 def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
     """NoPE with 96 heads needs 6 q tiles per Q core in one fp32 DEST row: refused, not a kernel compile error."""
