@@ -73,7 +73,7 @@ launch = router_counters.unpack_launch(header_payload, {0: pair_0_payload, 1: pa
 router_counters.decode_router_launch("blackhole", launch)   # counts per NoC and port, totals, what a count is
 ```
 
-Labels are the port name (`OUT_PORT1`) or the port name with the channel (`OUT_PORT1_VC1`) when the channels were kept apart. `router_metrics.compute_router_metrics(counts)` gives `router_out_count` and `router_in_count`, the sums over the captured output and input ports; a side that was not captured reads `None`. `decode_router_launch` also returns `count_kind` (`HEAD_FLIT`, or `UNKNOWN` on Quasar where the count is not measured) so that a count is never read as bytes or taken for flits. `perf_counter_analysis.decode_router_counter_markers(rows, arch)` returns one row per launch and NoC.
+Labels are the port name (`OUT_PORT1`) or the port name with the channel (`OUT_PORT1_VC1`) when the channels were kept apart. `router_metrics.compute_router_metrics(counts)` gives `router_out_count` and `router_in_count`, the sums over the captured output and input ports; a side that was not captured reads `None`. `decode_router_launch` also returns `count_kind` (`HEAD_FLIT`, or `UNKNOWN` on Quasar where the count is not measured) so that a count is never read as bytes or taken for flits. `perf_counter_analysis.decode_router_counter_markers(rows, arch)` returns one row per launch and NoC. `tools/tracy/process_ops_logs.py` runs it through `perf_counter_analysis.write_router_counters_report` and writes `router_counters_report.csv` next to the ops report, one row per launch, core and NoC with the columns of the decoder (`device`, `run host id`, `core x`, `core y`, `RISC`, `record time`, `noc`, the port labels and the totals). A run without the option writes no file.
 
 ## 6. Checking on a card
 
@@ -91,6 +91,6 @@ Keep the channels apart (`0x102FFFF` and `0x101FFFF` fit in one capture) to see 
 - Blackhole: which port is the row direction and which the column direction.
 - Blackhole: the VC index on a hop in the middle of a route, and the VCs of responses (section 2).
 - Blackhole: whether the upper word is the carry of one 64-bit counter.
-- Blackhole: the layout of the range (two ports, 16 channels, lower and upper word) and the position of the dateline bit in the channel index. The public ISA lists the range and gives no layout.
+- Blackhole: the layout of the range (two ports, 16 channels, lower and upper word) and the position of the dateline bit in the channel index. The public ISA lists the range and gives no layout, reported as [tt-isa-documentation#92](https://github.com/tenstorrent/tt-isa-documentation/issues/92).
 - Blackhole: what the counts on VC 9 beyond the issued requests are.
 - Whether anything else on the tile touches the counters: nothing in tt-metal resets them.

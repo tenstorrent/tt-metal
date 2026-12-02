@@ -34,12 +34,35 @@ constexpr uint32_t kVcMask = kOption & llk::perf::router::VC_MASK_ALL;
 constexpr bool kPerVc = (kOption & llk::perf::router::PER_VC) != 0;
 constexpr uint32_t kTotal = llk::perf::router::value_count(kOption);
 constexpr uint32_t kPairs = (kTotal + 1) / 2;
-constexpr uint32_t kReservedWords = (1 + kPairs) * TS_DATA_MARKER_WORDS;
+constexpr uint32_t kReservedWords = ROUTER_COUNTERS_HOLD_BACK_WORDS;
+static_assert(kReservedWords == (1 + kPairs) * TS_DATA_MARKER_WORDS, "one header marker and one marker per pair");
 static_assert((kOption & ~llk::perf::router::OPTION_VALID) == 0, "unknown bits in the router counter option");
 static_assert(kBanks.size() != 0, "the router counter option selects no bank this architecture has");
 static_assert(kVcMask != 0, "the router counter option selects no virtual channel");
 static_assert(
     kTotal <= llk::perf::router::MAX_VALUES, "too many router counter values: select fewer banks or channels");
+
+// The tt-llk table keeps its own copy of the register map; this build checks it against the metal header.
+#define ROUTER_BANK_MATCHES(i, reg) \
+    (llk::perf::router::router_banks[i].offset == (reg(0) - NOC_REGS_START_ADDR) && \
+     (reg(1) - reg(0)) == llk::perf::router::ROUTER_VC_STRIDE)
+static_assert(
+    llk::perf::router::ROUTER_REGS_BASE == NOC_REGS_START_ADDR &&
+        llk::perf::router::ROUTER_NOC_STRIDE == NOC_INSTANCE_OFFSET,
+    "router counter registers do not start where the NoC registers do");
+#if defined(ARCH_BLACKHOLE)
+static_assert(
+    ROUTER_BANK_MATCHES(0, PORT1_FLIT_COUNTER_LOWER) && ROUTER_BANK_MATCHES(1, PORT2_FLIT_COUNTER_LOWER),
+    "router_banks disagrees with the PORT_FLIT_COUNTER registers");
+#else
+static_assert(
+    ROUTER_BANK_MATCHES(0, PORT1_OUT_FLIT_COUNTER) && ROUTER_BANK_MATCHES(1, PORT2_OUT_FLIT_COUNTER) &&
+        ROUTER_BANK_MATCHES(2, PORT3_OUT_FLIT_COUNTER) && ROUTER_BANK_MATCHES(3, PORT4_OUT_FLIT_COUNTER) &&
+        ROUTER_BANK_MATCHES(4, PORT1_IN_FLIT_COUNTER) && ROUTER_BANK_MATCHES(5, PORT2_IN_FLIT_COUNTER) &&
+        ROUTER_BANK_MATCHES(6, PORT3_IN_FLIT_COUNTER) && ROUTER_BANK_MATCHES(7, PORT4_IN_FLIT_COUNTER),
+    "router_banks disagrees with the PORT_FLIT_COUNTER registers");
+#endif
+#undef ROUTER_BANK_MATCHES
 
 }  // namespace router_counters
 }  // namespace kernel_profiler
