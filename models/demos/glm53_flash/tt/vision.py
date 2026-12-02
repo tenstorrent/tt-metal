@@ -411,6 +411,7 @@ class TtVisionAttention(LightweightModule):
             cu_window_seqlens=cu_window,
             program_config=self.sdpa_cfg,
             compute_kernel_config=self.hifi4,
+            precision=ttnn.SDPAPrecision.ACCURATE,
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
