@@ -19,11 +19,13 @@ MODEL="${1:?${USAGE}}"
 RUN_NAME="${MODEL}${VARIANT}"
 # First entry is the default; membership is the validation. These models support sc1 only.
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
-# configs keep the one-stage-per-galaxy layout for hand comparisons. GLM-5.3's sc4 and sc1 are 8x4 stages, its
-# production layout; its _4x4 configs run 4x4 stages, two per galaxy.
+# configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
+# [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
+# _rr configs [RING,RING] 4x4 stages.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
-  kimi_k3|kimi_k3_1)   MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
+  kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
+  kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
@@ -54,19 +56,46 @@ manifest_env() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["env"][sys.argv[2]])' "${MANIFEST}" "$1"
 }
 
+# The SC4 [RING,RING] carve (sc4_4x4_rr_mgd): 8 [4,4] stages, the odd (seam) ones on two hosts each, so 12 ranks; the 4x4
+# tray-half cache serves it (same mesh coordinates, only the fabric differs). Stages run SP on mesh axis 1, the placement
+# the [RING,RING] baselines were taken at; a caller's PREFILL_SP_AXIS still overrides it.
+sc4_rr_layout() {
+  PP_RR=1
+  PP_4X4_HOSTS=4
+  PP_RANKS=12
+  [ -n "${SP_AXIS_KNOB}" ] || SP_AXIS_KNOB=1
+  RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
+  RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
+  # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
+  RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
+  # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
+  # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
+  # per forward reports through the completion router.
+  if [ "${VARIANT%_packed*}" != "${VARIANT}" ]; then
+    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
+  else
+    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
+  fi
+  # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
+  # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
+  RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
+  PRODUCER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2;"
+}
+
 # Kimi-K3's and Kimi-K3.1's stage layout for ${CONFIG}: <cache root> <cache model name> <8x4 slots> <checkpoint>.
 # The manifests describe a 4x4 stage: SP=4 on the mesh axis they name (K3's axis 1, K3.1's axis 0), 2560-token
 # chunks (640 tokens per chip), and the slots that layout fits. Runner and producer both read them.
 kimi_layout() {
   CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
   case "${CONFIG}" in
-    sc4|sc1)
+    sc4|sc1|sc4_rr)
       # Two ranks per galaxy, one per tray half, bound by tt-run discovery against the 4x4
       # descriptor: 8 stages of 12 layers (9 on the last) for sc4, and sc4's first two for sc1, at
-      # sc4's slot count.
+      # sc4's slot count. sc4_rr runs the same 8 stages on the [RING,RING] carve.
       PP_4X4_HOSTS=1
       [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
       PP_RANKS=$((2 * PP_4X4_HOSTS))
+      [ "${CONFIG}" = sc4_rr ] && sc4_rr_layout
       # The cache the runner resolves for a [4,4] stage on 16 visible chips: below the model directory, the
       # checkpoint's at the TP axis (KimiK3Adapter.weight_cache_key). The key reads the checkpoint's index on Weka, so
       # the pre-launch probe resolves it on each host, as it checks the cache there.
@@ -224,29 +253,9 @@ case "${MODEL}" in
           # The same unfused norm as the SC4 [RING,RING] stages.
           RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
         elif [ "${CONFIG}" = sc4_rr ]; then
-          # [RING,RING]: 8 stages, the odd (seam) ones on two hosts each, so 12 ranks; the 4x4 tray-half cache
-          # serves it (same mesh coordinates, only the fabric differs).
-          PP_RR=1
-          PP_RANKS=12
-          RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
-          RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
-          # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
-          RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
-          # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
-          # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
-          # per forward reports through the completion router.
-          if [ "${VARIANT}" = _packed ] || [ "${VARIANT}" = _packed4 ]; then
-            RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
-          else
-            RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
-          fi
-          # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
-          # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
-          RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
-          PRODUCER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2;"
+          sc4_rr_layout
         fi
-        # [RING,RING] stages run SP on mesh axis 1, the placement their baselines and the 4x4_sp1 cache were taken at;
-        # glm53_4x4.json's axis is the tray-half stages'. A caller's PREFILL_SP_AXIS still overrides it.
+        # glm53_4x4.json's axis is the tray-half stages'; [RING,RING] stages run SP on mesh axis 1 (sc4_rr_layout).
         if [ "${PP_RR}" = 1 ] && [ -z "${SP_AXIS_KNOB}" ]; then SP_AXIS_KNOB=1; fi
         # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key: 4x4, plus _sp1 for SP on
         # axis 1). Checked non-empty on every host before launch.
@@ -303,8 +312,8 @@ case "${MODEL}" in
       # slot fewer than kimi_k3_1.json, for the traced packed forward's scratch slot. Same golden and PCC gate. 4x4
       # only: on the 8x4 layout's 5,120-token chunks the budget would pack two, not the four production runs.
       case "${CONFIG}" in
-        sc1|sc4) ;;
-        *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4) only" >&2; exit 2 ;;
+        sc1|sc4|sc4_rr) ;;
+        *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
     fi
@@ -530,7 +539,7 @@ cleanup() {
       fi
       "${GANTT_PY}" "${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/scripts/plot_pipeline_trace.py" \
         --ranklogs "${RANKLOGS}" --real-chunks "${REAL_CHUNKS}" \
-        -o "${GANTT_DIR}/${RUN_NAME}_pipeline_gantt.png" \
+        -o "${GANTT_DIR}/${RUN_NAME}_${CONFIG}_pipeline_gantt.png" \
         || echo "gantt render failed (non-fatal)"
       if [ -n "${GANTT_TMP}" ]; then
         rm -rf "${GANTT_TMP}"
@@ -967,7 +976,18 @@ if [ "${RUNNER_RC}" -ne 0 ]; then
   echo "runner exited non-zero after producer success (rc=${RUNNER_RC})" >&2
   exit "${RUNNER_RC}"
 fi
+if [ "${PCC_GATE_RC}" -ne 0 ]; then
+  exit "${PCC_GATE_RC}"
+fi
 if [ "${PERF_GATE_RC}" -ne 0 ]; then
+  # A job running several launches sets PREFILL_PERF_MISSES to a file it checks after the last one: a launch whose
+  # only failure is a perf gate lists itself there and exits 0, since its devices came through the run cleanly and
+  # the next launch can still measure.
+  if [ -n "${PREFILL_PERF_MISSES:-}" ]; then
+    echo "${RUN_NAME}_${CONFIG}: perf gate rc=${PERF_GATE_RC}" >> "${PREFILL_PERF_MISSES}"
+    echo "perf gate missed (rc=${PERF_GATE_RC}); listed in ${PREFILL_PERF_MISSES}, the job fails after its last launch" >&2
+    exit 0
+  fi
   exit "${PERF_GATE_RC}"
 fi
-exit "${PCC_GATE_RC}"
+exit 0
