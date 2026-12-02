@@ -7,15 +7,20 @@ r1  HyperFlow as its authors run it: the official Diffusers MiniMax-H3 modular p
 r3  LightX2V at 4 forwards on the same official pipeline: the stock blocks, the adapter as an unmerged PEFT adapter,
     video shift 6 (the file's own value), 5 sigma points.
 
-Both: fp32 on CPU. The text encoder runs first and is freed before the transformer loads (the authors' own split,
+With --image the workflow is fl2va (a start frame, stretched onto the canvas by the pipeline's own resize step), as
+the authors' examples/generate_fl2va.py picks it; without, t2va.
+
+Both: fp32 on CPU (the authors' examples load bf16 for a GPU). The text encoder runs first and is freed before the transformer loads (the authors' own split,
 examples/common.py CONDITIONER_BLOCKS), so two runs fit in memory side by side.
 
 Nothing in the pipeline is changed. Three passive recorders only: the noise draws (randn_tensor in before_denoise),
-and the transformer's inputs, outputs and seconds per forward.
+and the transformer's inputs, outputs and seconds per forward. A relaunch (the host may reboot) reads the conditioning
+and every forward already on disk back, each forward only when its saved input equals the one the loop hands it.
 
 Run with the reference venv's python, -I, from a folder that is not one of the downloaded trees.
 """
 import argparse
+import functools
 import gc
 import hashlib
 import json
@@ -35,7 +40,8 @@ ap.add_argument("--weights", required=True)
 ap.add_argument("--seed", type=int, default=42)
 ap.add_argument("--height", type=int, default=256)
 ap.add_argument("--width", type=int, default=448)
-ap.add_argument("--num-frames", type=int, default=107)
+ap.add_argument("--num-frames", type=int, default=124, help="the official pipeline takes 120 to 360 (5 to 15 s)")
+ap.add_argument("--image", default=None, help="start frame: the fl2va workflow, as the authors' generate_fl2va.py")
 ap.add_argument("--threads", type=int, default=4)
 ap.add_argument("--lx-shift", type=float, default=6.0)
 ap.add_argument("--dry", action="store_true", help="build the blocks and read the files, load no model")
@@ -83,14 +89,15 @@ def sha(tensor):
 prompt = Path(a.prompt_file).read_text()
 say(f"{a.which}: diffusers {diffusers.__version__}, torch {torch.__version__}, {a.threads} threads, "
     f"prompt sha256 {hashlib.sha256(prompt.encode()).hexdigest()[:16]} ({len(prompt)} chars), seed {a.seed}, "
-    f"{a.width}x{a.height}, {a.num_frames} frames")
+    f"{a.width}x{a.height}, {a.num_frames} frames, start frame {a.image}")
 
+workflow = "fl2va" if a.image else "t2va"
 if a.which == "r1":
     from hyperflow_h3 import hyperflow_blocks, load_hyperflow_lora
 
-    blocks = hyperflow_blocks("t2va")
+    blocks = hyperflow_blocks(workflow)
 else:
-    blocks = MiniMaxH3Blocks().get_workflow("t2va")
+    blocks = MiniMaxH3Blocks().get_workflow(workflow)
 
 # The authors' split (examples/common.py): the text encoder is its own pipeline, run first and freed.
 head = InsertableDict()
@@ -109,34 +116,58 @@ if a.dry:
     say(f"conditioner inputs: {[(p.name, p.default) for p in conditioner_blocks.inputs if p.name]}")
     sys.exit(0)
 
-# ---- text encoder ----
-t = time.time()
-conditioner = conditioner_blocks.init_pipeline(a.model, components_manager=None)
-conditioner.load_components(**load_kwargs)
-say(f"text encoder loaded in {time.time() - t:.0f}s")
-t = time.time()
-cond_inputs = {p.name for p in conditioner.blocks.inputs if p.name}
-state = conditioner(**{k: v for k, v in dict(prompt=prompt).items() if k in cond_inputs})
-say(f"conditioned in {time.time() - t:.0f}s; state keys {sorted(state.values)}")
-progress(stage="text", seconds=round(time.time() - t, 1))
-del conditioner
-gc.collect()
+def must_have(p):
+    """A component diffusers could not create is left None with only a warning: stop here, not minutes later."""
+    missing = [c.name for c in p.blocks.expected_components if getattr(p, c.name, None) is None]
+    if missing:
+        raise SystemExit(f"components did not load: {missing}; see the diffusers warning above")
 
-# ---- the rest: transformer, VAEs ----
-t = time.time()
-pipe = blocks.init_pipeline(a.model, components_manager=None)
-pipe.load_components(**load_kwargs)
-transformer = pipe.transformer
-if transformer is None:
-    raise SystemExit("transformer did not load; see the diffusers warning above")
-say(f"components loaded in {time.time() - t:.0f}s; transformer dtype {next(transformer.parameters()).dtype}")
 
 call_kwargs = dict(
+    prompt=prompt,
     num_frames=a.num_frames,
     generator=torch.Generator().manual_seed(a.seed),
     height=a.height,
     width=a.width,
 )
+if a.image:
+    from diffusers.utils import load_image
+
+    call_kwargs["image"] = load_image(a.image)
+    say(f"start frame {a.image}: {call_kwargs['image'].size}, sha256 "
+        f"{hashlib.sha256(Path(a.image).read_bytes()).hexdigest()[:16]}")
+
+# ---- text encoder ----
+# The conditioning is kept beside the outputs, so a relaunch after a later failure does not load the encoder again.
+text_state = out / "text-state.pt"
+if text_state.exists():
+    from diffusers.modular_pipelines.modular_pipeline import PipelineState
+
+    state = PipelineState(**torch.load(text_state, weights_only=False))
+    say(f"conditioning read from {text_state.name}; state keys {sorted(state.values)}")
+else:
+    t = time.time()
+    conditioner = conditioner_blocks.init_pipeline(a.model, components_manager=None)
+    conditioner.load_components(**load_kwargs)
+    must_have(conditioner)
+    say(f"text encoder loaded in {time.time() - t:.0f}s")
+    t = time.time()
+    cond_inputs = {p.name for p in conditioner.blocks.inputs if p.name}
+    state = conditioner(**{k: v for k, v in call_kwargs.items() if k in cond_inputs and k != "generator"})
+    say(f"conditioned in {time.time() - t:.0f}s; state keys {sorted(state.values)}")
+    progress(stage="text", seconds=round(time.time() - t, 1))
+    torch.save(dict(values=state.values, kwargs_mapping=state.kwargs_mapping), text_state)
+    del conditioner
+    gc.collect()
+
+# ---- the rest: transformer, VAEs ----
+t = time.time()
+pipe = blocks.init_pipeline(a.model, components_manager=None)
+pipe.load_components(**load_kwargs)
+must_have(pipe)
+transformer = pipe.transformer
+say(f"components loaded in {time.time() - t:.0f}s; transformer dtype {next(transformer.parameters()).dtype}")
+
 if a.which == "r1":
     metadata = load_hyperflow_lora(pipe, a.weights)
     say(f"HyperFlow {metadata.version}: rank {metadata.lora_rank}, alpha {metadata.lora_alpha}, gate {metadata.gate}, "
@@ -219,6 +250,9 @@ def after_forward(module, args, kwargs, output):
     i = forward["n"]
     forward["n"] += 1
     timestep = kwargs.get("timestep")
+    if forward.pop("replayed", False):
+        say(f"forward {i + 1}: read back from forward{i:02d}.pt (its input equals the loop's)")
+        return
     torch.save(
         {
             "x": kwargs["hidden_states"].detach().float().clone(),
@@ -235,6 +269,24 @@ def after_forward(module, args, kwargs, output):
     progress(stage="forward", index=i + 1, seconds=round(seconds, 1))
 
 
+_forward = transformer.forward
+
+
+@functools.wraps(_forward)  # the official loop reads the layout arguments off forward's signature
+def forward_or_replay(*args, **kwargs):
+    saved = out / f"forward{forward['n']:02d}.pt"
+    if saved.exists():
+        kept = torch.load(saved)
+        if torch.equal(kept["x"], kwargs["hidden_states"].float()) and torch.equal(
+            kept["xa"], kwargs["audio_hidden_states"].float()
+        ):
+            forward["replayed"] = True
+            return kept["v"].to(kwargs["hidden_states"].dtype), kept["va"].to(kwargs["audio_hidden_states"].dtype)
+        say(f"{saved.name} is on disk but its input differs from the loop's: computed again")
+    return _forward(*args, **kwargs)
+
+
+transformer.forward = forward_or_replay
 transformer.register_forward_pre_hook(before_forward, with_kwargs=True)
 transformer.register_forward_hook(after_forward, with_kwargs=True)
 
@@ -269,7 +321,8 @@ subprocess.run(
 )
 record = dict(
     which=a.which, diffusers=diffusers.__version__, torch=torch.__version__, threads=a.threads, seed=a.seed,
-    height=a.height, width=a.width, num_frames=a.num_frames, frames=len(video), recipe=recipe,
+    height=a.height, width=a.width, num_frames=a.num_frames, frames=len(video), recipe=recipe, workflow=workflow,
+    image=a.image,
     prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
     noise_sha256=[sha(d) for d in draws], noise_shapes=[list(d.shape) for d in draws],
     video_sigmas=[float(s) for s in pipe.scheduler.sigmas], audio_sigmas=[float(s) for s in pipe.audio_scheduler.sigmas],
