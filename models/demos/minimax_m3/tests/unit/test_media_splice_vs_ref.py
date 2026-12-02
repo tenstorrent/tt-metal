@@ -375,21 +375,23 @@ class FlakyStore(Store):
         return super().fetch_batch(requests)
 
 
-@pytest.mark.parametrize("bad", ["missing", "wrong_size", "rejected_key", "unreadable_key"])
+@pytest.mark.parametrize("bad", ["missing", "wrong_size", "corrupt_value", "rejected_key", "unreadable_key"])
 def test_bad_media_fails_only_its_chunk(bad):
-    """A packed forward of two slots: the chunk whose image cannot be served is reported once through the failure
-    sink, and the other slot's image is still spliced."""
+    """A packed forward of two slots: the chunk with two images that cannot be served is reported once through the
+    failure sink, by its slot and range, and the other slot's image is still spliced."""
     sp, chunk = 2, 128
     good, other = bytes([1]) * 32, bytes([2]) * 32
     embs = {good: torch.randn(40, HIDDEN).to(torch.bfloat16)}
     if bad == "wrong_size":
         embs[other] = torch.randn(10, HIDDEN).to(torch.bfloat16)
-    if bad in ("rejected_key", "unreadable_key"):  # stored, but the store rejects or cannot read the key
+    if bad in ("corrupt_value", "rejected_key", "unreadable_key"):  # stored, but unusable or not readable
         embs[other] = torch.randn(20, HIDDEN).to(torch.bfloat16)
-    chunks = [PrefillChunk(0, 0, chunk), PrefillChunk(1, 0, chunk)]
-    refs = [MediaRef(0, 10, 50, good), MediaRef(1, 20, 40, other)]
+    chunks = [PrefillChunk(2, 0, chunk), PrefillChunk(5, 64, 154)]
+    refs = [MediaRef(0, 10, 50, good), MediaRef(1, 84, 104, other), MediaRef(1, 120, 140, other)]
     errors = {"rejected_key": ValueError("not valid UTF-8"), "unreadable_key": StoreUnavailable("2 replicas")}
     store = RejectingStore(embs, other, errors[bad]) if bad in errors else Store(embs)
+    if bad == "corrupt_value":
+        store.values[other] = bytes([7]) + store.values[other][1:]  # an unknown media kind
     runtime = runtime_with(store, sp=sp, chunk_size=chunk, mesh_shape=(sp, 1))
     failed, plans, order = [], [], []
     runtime._chunk_failure_sink = SimpleNamespace(
@@ -399,11 +401,24 @@ def test_bad_media_fails_only_its_chunk(bad):
 
     TtPrefillRuntime._media_splice(runtime, chunks, refs)
 
-    assert failed == [(1, 0, chunk)]
+    assert failed == [(5, 64, 154)]
     assert order == ["refill", "failed"], "the report waits on the ring, so the other images are copied first"
     u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
     want = plan_media_splice(refs[:1], chunks, u16, sp, chunk // sp)
     assert len(plans) == 1 and torch.equal(plans[0].lookup, want.lookup)
+
+
+def test_a_forward_whose_every_chunk_fails_reports_them_and_splices_nothing():
+    """One chunk per forward, the default: any image that cannot be served fails the whole forward's media."""
+    chunks = [PrefillChunk(4, 256, 300)]
+    refs = [MediaRef(0, 260, 280, bytes([3]) * 32)]
+    runtime = runtime_with(Store({}), sp=2, chunk_size=128, mesh_shape=(2, 1))
+    failed = []
+    runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
+    runtime._media_splice_buffers = SimpleNamespace(refill=lambda plan: pytest.fail("nothing is left to splice"))
+
+    assert TtPrefillRuntime._media_splice(runtime, chunks, refs) is None
+    assert failed == [(4, 256, 300)]
 
 
 def test_the_layer_completion_sink_also_takes_chunk_failures():

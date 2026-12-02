@@ -246,18 +246,21 @@ class MooncakeEmbeddingReader:
         return out
 
     def _grow_read_buffer(self, nbytes: int) -> None:
-        """Make the read buffer at least nbytes, doubling it; it never shrinks, so a long run registers a new buffer
-        only a handful of times."""
+        """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
+        registered; it never shrinks, so a long run registers a new buffer only a handful of times."""
         if nbytes <= self._read_buffer.nbytes:
             return
-        size = max(nbytes, 2 * self._read_buffer.nbytes)
+        doubled = max(nbytes, 2 * self._read_buffer.nbytes)
         if self._read_buffer.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
             self._client.unregister_buffer(self._read_buffer.ctypes.data)
             self._read_buffer = np.empty(0, dtype=np.uint8)
             self.stats.read_buffer_bytes = 0
-        buffer = np.empty(size, dtype=np.uint8)
-        rc = self._client.register_buffer(buffer.ctypes.data, size)
-        if rc != 0:
+        for size in dict.fromkeys((doubled, nbytes)):
+            buffer = np.empty(size, dtype=np.uint8)
+            rc = self._client.register_buffer(buffer.ctypes.data, size)
+            if rc == 0:
+                break
+        else:
             raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size

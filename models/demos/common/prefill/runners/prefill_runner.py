@@ -1491,7 +1491,7 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
         )
         source_desc = "D2H device records"
     else:
-        # Host-callback transport: the only one MiniMax-M3 and GPT-OSS have.
+        # Host-callback transport (PREFILL_LAYER_ACK_D2H=0).
         if getattr(runtime, "set_layer_completion_sink", None) is None:
             raise RuntimeError(
                 f"runtime {type(runtime).__name__} does not implement set_layer_completion_sink(sink), "
