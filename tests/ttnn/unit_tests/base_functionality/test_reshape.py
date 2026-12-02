@@ -1411,6 +1411,12 @@ def test_reshape_tiled_keeps_last_dim(input_shape, output_shape, dtype, buffer_t
     # uint32 comes back as torch.uint32, which torch does not compare with
     # int32.
     assert torch.equal(ttnn.to_torch(y).to(torch_input.dtype), torch_input.reshape(output_shape))
+    # The tile padding is zero, as from_torch pads the input. Rows past the
+    # output's dim -2 hold no stale rows of another output tile.
+    padded = y.cpu().to_torch_with_padded_shape().to(torch_input.dtype)
+    expected = torch.zeros(padded.shape, dtype=torch_input.dtype)
+    expected[..., : output_shape[-2], : output_shape[-1]] = torch_input.reshape(output_shape)
+    assert torch.equal(padded, expected)
 
 
 @pytest.mark.parametrize("output_sharded", [True, False], ids=["to_sharded", "to_interleaved"])
