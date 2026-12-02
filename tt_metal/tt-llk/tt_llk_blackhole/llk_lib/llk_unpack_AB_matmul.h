@@ -458,6 +458,7 @@ inline void _llk_unpack_AB_matmul_(
 
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
+        asm volatile("nop\n nop\n nop\n nop");
         std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
         std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
         if constexpr (kernel_broadcast_a > 0)
