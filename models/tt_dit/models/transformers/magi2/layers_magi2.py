@@ -104,11 +104,18 @@ def matmul(x: ttnn.Tensor, w: ttnn.Tensor, *, compute, dtype, bias: ttnn.Tensor 
                     if cfg is not None:
                         return ttnn.matmul(x, w, program_config=cfg, dtype=dtype, compute_kernel_config=compute)
                 elif x.dtype == ttnn.bfloat16 and w.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
-                    from ....utils.matmul import get_matmul_config, get_matmul_core_grid
+                    from ....utils.matmul import _compute_heuristic_blocking, get_matmul_core_grid
 
-                    dev = x.device()
+                    grid = get_matmul_core_grid(x.device())
                     m, k, n = math.prod(xs[:-1]), xs[-1], ws[-1]
-                    cfg = get_matmul_config(m, k, n, get_matmul_core_grid(dev), use_heuristic=True)
+                    mb, kb, nb, (sh, sw) = _compute_heuristic_blocking(m, k, n, grid.x, grid.y)
+                    t1, t_out = _TILE_BYTES[w.dtype], _TILE_BYTES.get(dtype, 4096)
+                    # halve the N block while the CBs (double-buffered in / out, fp32 intermediate) exceed ~1.2 MB
+                    while (2 * mb * kb * 2048 + 2 * kb * nb * t1 + mb * nb * (2 * t_out + 4096) > 1200 << 10
+                           and nb % 2 == 0 and nb // 2 >= sw and (nb // 2) % sw == 0):  # fmt: skip
+                        nb //= 2
+                    cfg = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh,
+                                                   subblock_w=sw, compute_with_storage_grid_size=grid)  # fmt: skip
                     return ttnn.experimental.minimal_matmul(x, w, config=cfg, dtype=dtype, compute_kernel_config=compute)
             except Exception as e:  # noqa: BLE001 - any rejection: ttnn's auto config for this shape from then on
                 _MM_BAD.add(key)

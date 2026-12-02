@@ -307,7 +307,8 @@ def test_preview_pass_time(mesh_device):
             "mm_narrow": (lambda on: layers_magi2.MM.update(narrow=on), mm_state),
             "mm_wide": (lambda on: layers_magi2.MM.update(wide=on), mm_state),
         }
-        for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
+        # (the matmul blockings are compared on the fused path below: this host-read path is host-bound)
+        for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches and not n.startswith("mm")]:
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
             for on in (False, True):
@@ -388,6 +389,28 @@ def test_preview_pass_time(mesh_device):
             fused_trace["max_diff"] = [float((a - b).abs().max()) for to, uo in zip(traced_out, untraced_out)
                                        for a, b in zip(to, uo)]  # fmt: skip
             fused_trace["traced_passes"] = model.traced_passes
+            # same-job A/B of the matmul blockings on this path (MAGI2_AB=mm...): off then on, untraced and traced
+            for name in [n for n in ab_names.replace("+", ",").split(",") if n.startswith("mm") and n in switches]:
+                setter, engaged = switches[name]
+                res, outs = {"engaged_before": engaged()}, {}
+                for on in (False, True):
+                    tag = "on" if on else "off"
+                    model.trace = False
+                    model.release_trace()
+                    setter(on)
+                    batched_pass()
+                    res[f"{tag}_untraced"] = [batched_pass()[0] for _ in range(3)]
+                    model.trace = True
+                    batched_pass()  # capture
+                    res[f"{tag}_traced"] = [batched_pass()[0] for _ in range(3)]
+                    outs[tag] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+                res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs["on"], outs["off"])
+                                             for a, b in zip(o1, o2)]  # fmt: skip
+                res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["on"], outs["off"])
+                                        for a, b in zip(o1, o2)]  # fmt: skip
+                res["engaged_after"] = engaged()
+                fused_trace[f"ab_{name}"] = res
+                logger.info(f"FUSED PATH {name} A/B: {res}")
         except Exception as e:  # noqa: BLE001
             fused_trace["error"] = f"{type(e).__name__}: {e}"
         finally:
