@@ -889,8 +889,7 @@ public:
         return std::filesystem::path(simulator).filename().string();
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
-    // ttsim, the functional simulator: UMD picks its backend when TT_METAL_SIMULATOR names a .so
-    // library; a directory selects the RTL simulator or emulator instead.
+    // UMD picks ttsim over RTL emulation by the .so extension.
     bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
 
     bool get_erisc_iram_enabled() const {
