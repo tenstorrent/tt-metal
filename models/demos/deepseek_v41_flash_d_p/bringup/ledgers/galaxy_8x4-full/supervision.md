@@ -1516,3 +1516,13 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   above); single-request host time (9-11 ms exposed a chunk, untouched since Phase 1) as a possible task.
 - Resident runner stopped cleanly before the reset.
 - 07:4x Owner silent on the reset: resumed PK8.2 without it (driver leak ~62 GiB, ~3 GiB a long run); I pause at an attempt / task boundary before ~75 GiB and ask for the reset. Resident runner restarted (ready).
+- 08:59 PK8.2 PASS -> 50e202ae76e, ACCEPTED (bit-identical by construction, gate passed, both layouts gain). Attribution
+  8x1k vs 4x2k: the glued window send copied every segment's carry and ring pieces to every chip (attn_region +1.9 ms),
+  the snapshot broadcast (+1.2-1.4), per-segment served writes (+0.9), engram_rows decodes (+0.8 at 131k), and at 1M
+  ~+5 ms of per-history index-key decodes / packs (booked in attention by the rt profiler, K-83; not the 8-lane
+  sparse_sdpa). Change: GLUED_CARRY_CHIPS=on (layer_send fork option GLUED_CHIP_FILTER: a chip copies only its own
+  carries / pieces; op 0.228 -> 0.061 ms). A/B walls 4x2k / 8x1k: 131k 100.3 -> 98.9 / 105.6 -> 102.9; 524k 110.2 ->
+  108.8 / 116.8 -> 114.0; 1M 121.3 -> 121.4 / 134.5 -> 130.1. Gap 8x1k - 4x2k: +5.3 -> +4.0, +6.6 -> +5.2, +13.2 -> +8.7
+  ms. persist_l1 env reads fixed (OV-111). Left: snapshot fan-out (layout change), batched served writes (multi-target
+  fork call), decodes at 1M (only by keeping decoded keys across chunks).
+- 09:0x Run reached --until PK8.2 and stopped. Queue empty. Driver leak ~67 GiB: good moment for the owner's reset.
