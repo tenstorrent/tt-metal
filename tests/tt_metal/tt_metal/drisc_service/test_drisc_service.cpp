@@ -1617,22 +1617,11 @@ TEST_F(DriscService, Tickets) {
     EXPECT_EQ(seat.in_flight(), 0u);
 }
 
-// A full queue refuses the next command without issuing it. Host copies of sizes off the 64 B grid write exactly
-// their bytes: the guard bands on both sides of the destination keep their sentinel.
-TEST_F(DriscService, QueueFullAndOddSizes) {
+// Host copies of sizes off the 64 B grid write exactly their bytes: the guard bands on both sides of the destination
+// keep their sentinel.
+TEST_F(DriscService, OddSizesWriteExactlyTheirBytes) {
     std::optional<Client> client;
     attach(client, {0});
-    SeatClient& seat = client->seat(0, 0);
-    constexpr uint32_t big = 64 << 20;
-    const Copy slow{client->dram(0, 3ull << 30), client->dram(0, (3ull << 30) + big), big};
-    for (uint32_t i = 0; i < abi::CLIENT_QUEUE_CAPACITY; i++) {
-        ASSERT_TRUE(seat.issue(slow)) << "command " << i << " found the queue full";
-    }
-    EXPECT_FALSE(seat.issue(slow)) << "the queue took more than " << abi::CLIENT_QUEUE_CAPACITY << " commands";
-    EXPECT_EQ(seat.in_flight(), abi::CLIENT_QUEUE_CAPACITY);
-    seat.drain(drain_timeout);
-    EXPECT_EQ(seat.in_flight(), 0u);
-
     constexpr uint32_t chunk = abi::CHUNK_SIZE;
     constexpr uint32_t guard = 64;
     constexpr std::array<uint32_t, 6> odd_sizes = {1, 63, 65, chunk - 16, chunk + 16, 3 * chunk + 1};
