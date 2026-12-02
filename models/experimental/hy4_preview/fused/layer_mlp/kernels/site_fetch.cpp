@@ -25,6 +25,10 @@
 // first norm-weight page, the first fn^T page.
 // HY4_SITE_FETCH_STAMPS=<address of 4 persistent L1 words of this core>: wall clock, low word: 0 start, 1 the hold
 // over, 2 the own jobs' pages in, 3 the last relay written.
+// HY4_SITE_FETCH_PAUSE_AT=<cycles>, HY4_SITE_FETCH_PAUSE_LEN=<cycles> (site_fetch.py append_relay(pause=); A
+// MEASUREMENT, the layer's HY4_MLP_CHAIN_PAUSE_US): the relay issues no round while the wall clock is in [AT, AT + LEN)
+// behind this kernel's start, and its last write has left before it stops: the program's own x leaves the chip in
+// that window. Once a launch; a kernel that comes by later than the window's end does not stop.
 // HY4_SITE_FETCH_WAIT=<semaphore id> (site_fetch.py append_relay(wait=)): the relay jobs go to a range that the
 // program's OWN resident site reads until it has handed its x over (the next program's entry into the chain's
 // range inside a HEAD with a resident site). Every site core counts itself in this core's semaphore when it has
@@ -61,6 +65,10 @@ void kernel_main() {
     constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
     stamp(0);
+#ifdef HY4_SITE_FETCH_PAUSE_AT
+    const uint32_t pause_t0 = get_timestamp_32b();
+    bool paused = false;
+#endif
     const uint32_t hold = get_arg_val<uint32_t>(0);
     if (hold != 0) {
         const uint32_t t0 = get_timestamp_32b();
@@ -145,6 +153,14 @@ void kernel_main() {
         }
         const uint32_t dst = base + get_arg_val<uint32_t>(a + 1);
         for (uint32_t p0 = 0; p0 < pages; p0 += chunk, ++round) {
+#ifdef HY4_SITE_FETCH_PAUSE_AT
+            if (!paused && get_timestamp_32b() - pause_t0 >= HY4_SITE_FETCH_PAUSE_AT) {
+                noc_async_write_barrier();
+                while (get_timestamp_32b() - pause_t0 < HY4_SITE_FETCH_PAUSE_AT + HY4_SITE_FETCH_PAUSE_LEN) {
+                }
+                paused = true;
+            }
+#endif
             const uint32_t n = pages - p0 < chunk ? pages - p0 : chunk;
             const uint32_t half = scratch + (round & 1u) * chunk * PAGE;
             for (uint32_t i = 0; i < n; ++i) {

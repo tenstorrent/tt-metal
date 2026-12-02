@@ -131,6 +131,12 @@ HUB_EARLY_DEFAULT = os.environ.get("HY4_MLP_HUB_EARLY", "1") != "0"
 # us the fetch of the NEXT attention site (into the chain's arena range, by the root's reduce cores: what the site
 # reader's tail did) waits after the launch. HY4_MLP_CHAIN_HOLD_US.
 CHAIN_HOLD_US = float(os.environ.get("HY4_MLP_CHAIN_HOLD_US", "0"))
+# HY4_MLP_CHAIN_PAUSE_US=<at>,<length> (A MEASUREMENT; unset: the kernel's text as it is): that fetch issues nothing
+# while the wall clock is in [at, at + length) us behind the launch (kernels/site_fetch.cpp HY4_SITE_FETCH_PAUSE_AT):
+# the relay out of the way of the program's own broadcast X1' without the whole relay starting later.
+_pause = [float(v) for v in os.environ.get("HY4_MLP_CHAIN_PAUSE_US", "").split(",") if v]
+assert len(_pause) in (0, 2), _pause
+CHAIN_PAUSE_US = tuple(_pause) if _pause else None
 
 
 def moe_defaults(arena: bool) -> dict:
@@ -953,6 +959,7 @@ class MlpLayer:
             site.chain["address"],
             self.root_reduce,
             hold_us=self.chain_hold_us,
+            pause=CHAIN_PAUSE_US,
             stamps=self.fetch_stamps,
             # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
             # (only a site built with the tail: an unsplit site's root reader takes any count in that word for its
