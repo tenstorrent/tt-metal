@@ -6,6 +6,7 @@
 
 #include <initializer_list>
 #include <tt_stl/move_only_function.hpp>
+#include <tt_stl/optional_reference.hpp>
 #include <tt_stl/span.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -21,15 +22,15 @@
 #include <vector>
 
 #include <hostdevcommon/common_values.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_config.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 // UMD: re-exports tt::ARCH (used in MeshDevice::arch return type).
 #include <tt-umd/types/arch.hpp>
 // UMD: re-exports CoreType (used in MeshDevice::virtual_core_from_logical_core parameter).
@@ -57,6 +58,10 @@ class ThreadPool;
 struct TraceDescriptor;
 
 namespace distributed {
+
+namespace multihost {
+class DistributedContext;
+}  // namespace multihost
 
 class MeshCommandQueue;
 class MeshDeviceView;
@@ -239,6 +244,11 @@ public:
         "get_device_ids instead. This will be removed after 2026-11-19.")]]
     std::vector<IDevice*> get_devices() const;
     tt_fabric::FabricNodeId get_fabric_node_id(const MeshCoordinate& coord) const;
+
+    // Sub-context over the ranks driving this mesh's devices, or nullopt when this rank drives all of them. Created on
+    // first use, collectively across the co-owners. The mesh owns the context: the reference is valid only while the
+    // mesh is alive, and ownership is not shared with the caller.
+    ttsl::optional_reference<const multihost::DistributedContext> coowner_context() const;
 
     DeviceIds get_device_ids() const;
 

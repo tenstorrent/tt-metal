@@ -9,8 +9,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "tt-metalium/tensor/host_tensor.hpp"
-#include "tt-metalium/tensor/tensor_apis.hpp"
+#include "tt-metalium/memory/tensor/host_tensor.hpp"
+#include "tt-metalium/memory/tensor/tensor_apis.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/tensor/host_buffer/functions.hpp"
@@ -20,18 +20,18 @@
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/core/core.hpp"
 
-#include "tt-metalium/shape.hpp"
-#include "tt-metalium/math.hpp"
-#include "tt-metalium/distributed_host_buffer.hpp"
-#include "tt-metalium/host_buffer.hpp"
-#include "tt-metalium/memory_pin.hpp"
-#include "tt-metalium/mesh_buffer.hpp"
-#include "tt-metalium/mesh_coord.hpp"
-#include "tt-metalium/mesh_device.hpp"
-#include "tt-metalium/mesh_command_queue.hpp"
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
-#include <tt-metalium/float8.hpp>
+#include "tt-metalium/vocabulary/shape.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/memory/buffer/distributed_host_buffer.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "tt-metalium/memory/utils/memory_pin.hpp"
+#include "tt-metalium/memory/buffer/mesh_buffer.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
+#include "tt-metalium/execution/mesh_command_queue.hpp"
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
 
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/span.hpp>
@@ -322,10 +322,9 @@ std::string to_string_impl(const ttnn::Tensor& tensor) {
     }
 
     const auto& mesh_device = storage.get_mesh_tensor().device();
-    // TODO: Uncomment after the distributed tensors migration to tt-metal is complete.
-    // if (mesh_device->num_devices() == 1) {
-    //     return to_string<T>(ttnn::distributed::get_device_tensors(cpu_tensor).at(0));
-    // }
+    if (mesh_device.num_devices() == 1) {
+        return to_string_impl<T>(cpu_tensor);
+    }
 
     const ttnn::Tensor row_major_tensor = get_row_major_tensor(cpu_tensor);
     const auto strides = row_major_tensor.tensor_spec().compute_strides();

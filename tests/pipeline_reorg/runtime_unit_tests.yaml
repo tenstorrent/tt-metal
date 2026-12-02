@@ -214,6 +214,7 @@
   cmd: |
     TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_device --gtest_filter='*PinnedMemory*'
     ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='*PinnedMemory*'
+    TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='SlowDispatchMeshBufferTest.*'
     ./build/test/tt_metal/unit_tests_api --gtest_filter='*PinnedMemory*'
     ./build/test/tt_metal/unit_tests_tensor --gtest_filter='*ReadOnly*:*UniformCopyToDevice_ReusesPinnedMemoryCacheEntries:*UniformCopyToHost_ReusesPinnedMemoryCacheEntries'
   skus:
@@ -406,6 +407,16 @@
       --gtest_filter='UnitMeshCQSingleCard*Fixture.*'
   skus:
     wh_galaxy:
+      timeout: 10
+  owner_id: U099A7FMKL2 # Manish Sudumbrekar
+  team: runtime
+  budget_type: unit
+
+# --- DispatchContext Tests (SD) ---
+- name: runtime_sd_dispatch_context
+  cmd: TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='*DispatchContext*'
+  skus:
+    bh_p150b_civ2:
       timeout: 10
   owner_id: U099A7FMKL2 # Manish Sudumbrekar
   team: runtime

@@ -49,6 +49,7 @@ Conventions (mirror ``tests/vad_variant_ops/``):
 from __future__ import annotations
 
 import math
+import os
 
 import pytest  # noqa: F401  (re-exported convenience for op files)
 import torch  # noqa: F401
@@ -115,6 +116,60 @@ EMU_MAX_ELEMS = 48 * 48 * 256
 
 # conv2d / max_pool2d allocate from the device L1-small region.
 OFT_L1_SMALL_SIZE = 32768
+
+
+# =============================================================================
+# bfloat8_b stand-ins (Quasar has no block-float formats)
+# =============================================================================
+
+# Quasar has no bfloat8_b (``is_supported_quasar`` in tt_backend_api_types.cpp), so a bfloat8_b
+# case is rejected before the op runs. The same three env switches as the gpt_oss / qwen3_vl /
+# panoptic_deeplab suites pick what bfloat8_b is run as instead (set at most one):
+#
+#   * ``TTNN_GRAPH_OPS_BF8_AS_BF16=1``   bfloat8_b -> bfloat16
+#   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8R=1`` bfloat8_b -> MXFP8R (``ttnn.mxfp8_e5m2``, 5-bit exponent)
+#   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1`` bfloat8_b -> MXFP8P (``ttnn.mxfp8_e4m3``, 4-bit exponent)
+#
+# The switches apply on every architecture, so a stand-in can also be checked on Wormhole /
+# Blackhole. Only the files that call ``bf8_dtype`` honour them.
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "") not in ("", "0", "false", "False")
+
+
+BF8_AS_BF16 = _env_flag("TTNN_GRAPH_OPS_BF8_AS_BF16")
+BF8_AS_MXFP8R = _env_flag("TTNN_GRAPH_OPS_BF8_AS_MXFP8R")
+BF8_AS_MXFP8P = _env_flag("TTNN_GRAPH_OPS_BF8_AS_MXFP8P")
+if BF8_AS_BF16 + BF8_AS_MXFP8R + BF8_AS_MXFP8P > 1:
+    raise ValueError(
+        "set at most one of TTNN_GRAPH_OPS_BF8_AS_BF16, TTNN_GRAPH_OPS_BF8_AS_MXFP8R, TTNN_GRAPH_OPS_BF8_AS_MXFP8P"
+    )
+
+# ttnn dtype that bfloat8_b is replaced with, or None when no switch is set.
+BF8_STAND_IN = (
+    ttnn.bfloat16 if BF8_AS_BF16 else ttnn.mxfp8_e5m2 if BF8_AS_MXFP8R else ttnn.mxfp8_e4m3 if BF8_AS_MXFP8P else None
+)
+
+# Block-float dtypes: values share a per-block exponent, so results get the looser PCC floor.
+BLOCK_FLOAT_DTYPES = (ttnn.bfloat8_b, ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
+
+
+def bf8_dtype(name: str):
+    """The ttnn dtype for ``DTYPES`` key ``name``, with bfloat8_b replaced by the switch's stand-in."""
+    dtype = DTYPES[name]
+    if dtype == ttnn.bfloat8_b and BF8_STAND_IN is not None:
+        return BF8_STAND_IN
+    return dtype
+
+
+def xfail_bf8_on_quasar(*names: str) -> None:
+    """xfail on Quasar when a bfloat8_b case runs with no ``TTNN_GRAPH_OPS_BF8_AS_*`` switch set."""
+    if BF8_STAND_IN is None and "bfp8" in names:
+        xfail_on_quasar(
+            "Quasar has no bfloat8_b format; set TTNN_GRAPH_OPS_BF8_AS_BF16, "
+            "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P to run it as a stand-in"
+        )
 
 
 # =============================================================================

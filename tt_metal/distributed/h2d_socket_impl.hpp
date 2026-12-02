@@ -16,12 +16,12 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "tt_metal/distributed/core_writer.hpp"
 
@@ -105,9 +105,7 @@ public:
     void notify_receiver_unfenced();
     void barrier(std::optional<uint32_t> timeout_ms);
     // True when pages go through the socket's own receiver window rather than the cluster.write_core fallback.
-    bool writes_through_window() const {
-        return receiver_core_window_ != nullptr || (core_writer_ != nullptr && core_writer_->windowed());
-    }
+    bool writes_through_window() const;
 
 private:
     H2DSocketImpl() = default;
