@@ -120,17 +120,18 @@ def main(label, note=None):
     shown = [r for r in new if r["anchors"]]
     if note and shown:
         say = lambda ok: "pass" if ok else "MISS"
+        # Under 2000 characters: a longer alert is cut (job 056's was).
         text = [f"H3 reference job with a start and a last picture (task 1115), {MODEL.get(label, label)}, 6 s 1344x768, tree {shown[0]['tree'][:12]}: "
-                f"{len(shown)} new strip(s). Numbers by the relayer's fsheet.py on the crf 17 export; RULE.txt asks NCC > {NCC_MIN} on frame 0 (P1) "
-                f"and on the last frame (P3)."]
+                f"{len(shown)} new strip(s) in {OUT}/strips/ (<clip>.jpg), clips in clips/. RULE.txt asks NCC > {NCC_MIN} on frame 0 (P1) and on "
+                f"the last frame (P3). Per clip: frame 0 NCC/PSNR, frame 8 NCC, last frame NCC/PSNR."]
         for r in shown:
-            part = f"- {r['strip']} | {r['case']}, {r['forwards']} steps, seed {r['seed']}, {r['design']}, {' + '.join(r['anchors'])}, attention {r['attention'].split(' (')[0]}: "
-            part += f"frame 0 NCC {r['ncc_first']:.3f} PSNR {r['psnr_first']:.1f} dB, P1 {say(r['P1'])}; frame 8 NCC {r['ncc_frame8']:.3f}"
+            part = f"- {r['name']}{' (dense)' if r['attention'].startswith('dense') else ''}: {r['ncc_first']:.3f}/{r['psnr_first']:.1f} dB {say(r['P1'])}, f8 {r['ncc_frame8']:.3f}"
             if r["P3"] is not None:
-                part += f"; last frame NCC {r['ncc_last']:.3f} PSNR {r['psnr_last']:.1f} dB, P3 {say(r['P3'])}"
+                part += f", last {r['ncc_last']:.3f}/{r['psnr_last']:.1f} dB {say(r['P3'])}"
             text.append(part)
-        text.append("Not checked yet: P2 (no jump or fade after frame 0), P4 (the character follows the sheet) and the background are read from "
-                    "the stills next, by an AI; no VBench; the other models. Nothing is landed. Clips are beside the strips in ../clips/.")
+        text.append("Name: model-case-steps-request-seed (a1 = sheet + start picture, a2 = sheet + start + last picture). Not checked yet: no jump or fade "
+                    "after frame 0, the character and the background, read from the stills next by an AI; no VBench. The argument is on ltx-rt "
+                    "(3159993419c8, judged on Mystic).")
         Path(note).write_text("\n".join(text) + "\n")
     return 1 if failed else 0
 

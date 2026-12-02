@@ -35,7 +35,7 @@ def main():
     for r in rows:
         j = judged.get(r["name"], {})
         anchors = r["anchors"]
-        request = "sheet only" if not anchors else f"{r['design'].split(' ')[0]}: sheet+{'+'.join(anchors)}"
+        request = "sheet only" if not anchors else f"{r['design'].split(' ')[0].rstrip(':')}: sheet+{'+'.join(anchors)}"
         by_request = r["attention"].startswith("dense by request")  # H3_SOL_DENSE_JOB=1: a row of its own, in no cell
         attention = "dense-job" if by_request else "dense" if r["attention"].startswith("dense") else "sol"
         p1, p3 = r["P1"], r["P3"]
