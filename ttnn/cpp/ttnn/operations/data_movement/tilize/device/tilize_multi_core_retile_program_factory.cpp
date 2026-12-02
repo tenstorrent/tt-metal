@@ -84,9 +84,10 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreRetileProgramFactory::cr
     const uint32_t output_slice_height = output_padded_shape.rank() >= 2 ? output_padded_shape[-2] : 1;
     TT_FATAL(input_slice_height % in_tile_height == 0, "Tensor height must be divisible by input tile height");
     TT_FATAL(output_slice_height % out_tile_height == 0, "Tensor height must be divisible by output tile height");
-    const uint32_t num_slices = a.physical_volume() / (input_slice_height * tensor_width);
+    // 64-bit products: a slice of 2^32 or more elements would wrap a 32-bit one to zero.
+    const uint32_t num_slices = a.physical_volume() / (static_cast<uint64_t>(input_slice_height) * tensor_width);
     TT_FATAL(
-        output.physical_volume() / (output_slice_height * tensor_width) == num_slices,
+        output.physical_volume() / (static_cast<uint64_t>(output_slice_height) * tensor_width) == num_slices,
         "Retile input and output must have the same number of outer slices");
 
     const uint32_t tiles_per_block = tensor_width / in_tile_width;

@@ -1623,6 +1623,8 @@ _RETILE_GRIDS = {
 @pytest.mark.parametrize("grid_name", list(_RETILE_GRIDS))
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.uint32], ids=str)
 def test_tilize_retile_outer_slices(device, input_tile_height, output_tile_height, tensor_shape, grid_name, dtype):
+    if is_quasar() and dtype == ttnn.float32:
+        pytest.skip("Quasar rejects a FLOAT32 retile; test_tilize_32bit_tiny_tile_rejected_on_quasar covers that")
     torch_input = _retile_input(tensor_shape, dtype)
     tt_input = ttnn.from_torch(
         torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile([input_tile_height, 32])
