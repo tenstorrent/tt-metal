@@ -10,13 +10,13 @@
 #include <string>
 #include <utility>
 
-#include <tt-metalium/allocator.hpp>  // Allocator::get_bank_size (real L1 bank, not nominal l1_size_per_core)
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>  // tt::tile_size (DFB ring-extent cap for no-spill conv)
+#include <tt-metalium/mesh/allocator.hpp>  // Allocator::get_bank_size (real L1 bank, not nominal l1_size_per_core)
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>  // tt::tile_size (DFB ring-extent cap for no-spill conv)
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -676,6 +676,19 @@ Result conv2d_L1(
         compute_config_.value_or(get_conv_default_compute_kernel_config(device, input_tensor_.dtype(), weight_dtype));
 
     const auto compute_grid_size = device->compute_with_storage_grid_size();
+
+    // The Quasar matmul has no width-sharded in0 path, so a 1x1 conv cannot run on a width-sharded input (e.g. a
+    // 2x1 grid, where max_pool2d picks WIDTH_SHARDED). Move it to DRAM interleaved; the conv then runs as an
+    // interleaved matmul, like a 1x1 conv on an interleaved input.
+    if (mm_conv && !conv_config.shard_layout.has_value() && input_tensor.is_sharded() &&
+        input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
+        Tensor interleaved_input =
+            ttnn::operations::experimental::quasar::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
+        if (conv_config.deallocate_activation && !input_tensor.memory_config().is_dram()) {
+            input_tensor.deallocate(/*force*/ true);
+        }
+        input_tensor = interleaved_input;
+    }
 
     bool auto_shard = false;
     if (!input_tensor.is_sharded() && !conv_config.shard_layout.has_value()) {

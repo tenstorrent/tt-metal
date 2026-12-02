@@ -246,6 +246,21 @@ inline void stream(const std::uint32_t kind0, const std::uint32_t kind1, const s
     }
 }
 
+// periods x (paired handshakes of both sources, then b_only SrcB ones), the same order on both sides
+template <bool PRODUCE>
+inline void ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
+{
+    const std::uint32_t period = paired + b_only;
+    LLK_ASSERT(period <= ZMASK_BITS, "a period fits the zmask");
+    if (period == 0 || period > ZMASK_BITS)
+    {
+        return; // also without LLK_ASSERT: a period over the zmask would make stream() loop forever
+    }
+    // SrcB where bit j is set; no shifts by 32 for an all-paired or an all-B period
+    const std::uint32_t pattern = b_only == 0 ? 0u : (b_only == ZMASK_BITS ? ~0u : ((1u << b_only) - 1) << paired);
+    stream<PRODUCE>(SRC_AB, SRC_B, pattern, period, periods);
+}
+
 // The matmul mocks' Wormhole scheme (see _perf_unpack_matmul_mock): per kt step, the reused tiles two at a time, each
 // burst followed (unpack) or preceded (math) by the reloaded tiles. kind0 = reload, kind1 = reuse.
 template <bool PRODUCE>
@@ -493,6 +508,60 @@ inline void _perf_math_stream_clear_valid(std::uint32_t iterations)
 #endif
     _perf_math_loop_clear_valid<clear_a, clear_b>(iterations);
 }
+
+// periods x (paired handshakes of both sources, then b_only SrcB ones): one MOP stream on Wormhole isolate runs, else the RISC-V loop
+template <PerfRunType RUN_TYPE>
+inline void _perf_unpack_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
+{
+#if defined(ARCH_WORMHOLE)
+    if constexpr (perf_mock_mop<RUN_TYPE>())
+    {
+        return llk_perf_mock::ab_then_b<true>(paired, b_only, periods);
+    }
+#endif
+    for (std::uint32_t period = 0; period < periods; ++period)
+    {
+        _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(paired);
+        _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(b_only);
+    }
+}
+
+template <PerfRunType RUN_TYPE>
+inline void _perf_math_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
+{
+#if defined(ARCH_WORMHOLE)
+    if constexpr (perf_mock_mop<RUN_TYPE>())
+    {
+        return llk_perf_mock::ab_then_b<false>(paired, b_only, periods);
+    }
+#endif
+    for (std::uint32_t period = 0; period < periods; ++period)
+    {
+        _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(paired);
+        _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(b_only);
+    }
+}
+
+#if defined(LLK_TRISC_MATH) && !defined(ARCH_QUASAR)
+#include "cmath_common.h"
+
+// UNPACK_ISOLATE math stand-in for unpack to dest with 32-bit input: only the Dest handshake the datacopy does per tile, at
+// dst_first + tile % dst_count in each loop. Only called where perf_mock_mop holds (Wormhole): Blackhole's datacopy also zeroes
+// Dest per face, so its stand-in keeps it.
+inline void _perf_math_unpack_to_dest_handshakes(
+    const std::uint32_t loops, const std::uint32_t tiles, const std::uint32_t dst_count, const std::uint32_t dst_first = 0)
+{
+    for (std::uint32_t loop = 0; loop < loops; ++loop)
+    {
+        for (std::uint32_t tile = 0; tile < tiles; ++tile)
+        {
+            ckernel::math::math_unpack_to_dest_math_ready();
+            ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::DestReg>(dst_first + tile % dst_count);
+            ckernel::math::math_unpack_to_dest_tile_ready();
+        }
+    }
+}
+#endif
 
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
