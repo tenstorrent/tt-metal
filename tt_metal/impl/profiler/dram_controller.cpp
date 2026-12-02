@@ -96,7 +96,7 @@ std::optional<std::filesystem::path> state_directory() {
             return std::filesystem::path(runtime);
         }
     }
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / fmt::format("tt_metal_{}", geteuid());
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / fmt::format("tt_metal_{}", geteuid());
     mkdir(dir.c_str(), 0700);
     if (private_to_caller(dir)) {
         return dir;

@@ -102,7 +102,7 @@ std::optional<LaunchTracker::Open> LaunchTracker::take(Token token) {
     if (!pending_ || (token != nullptr && pending_->token != token)) {
         return std::nullopt;
     }
-    std::optional<Open> out = std::move(pending_);
+    std::optional<Open> out = pending_;
     pending_.reset();
     return out;
 }
@@ -235,7 +235,7 @@ void write_log(std::string_view name, std::string_view header, const std::functi
     const std::filesystem::path dir = get_profiler_logs_dir();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const bool started = g_started_logs.find(name) != g_started_logs.end();
+    const bool started = g_started_logs.contains(name);
     std::ofstream out(dir / name, started ? std::ios::app : std::ios::trunc);
     if (!started) {
         out << header << "\n";
