@@ -55,10 +55,10 @@ struct AllToAllMatmulResources {
 //   weight                 (1, H, L, V) replicated: ALL heads; bfloat8_b TILE DRAM interleaved
 //   topology               of the chips along cluster_axis (cluster_axis 0 or 1; the other mesh axis may be anything):
 //                          Ring if the fabric wraps that axis, Linear if it does not; num_links: 2
-//   memory_config          L1 interleaved (the default for this direction; nothing else)
+//   memory_config          L1 interleaved (the default for this direction) or DRAM interleaved
 //   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
 //   resources              from all_to_all_matmul_resources with in_dim=2, out_dim=1 (required)
-// Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1 interleaved. Shapes: H divisible by G, T/L/V multiples of
+// Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, in memory_config. Shapes: H divisible by G, T/L/V multiples of
 // 32, V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x (1, 64, 512, 256)),
 // on a 4-chip ring.
 Tensor all_to_all_matmul(
