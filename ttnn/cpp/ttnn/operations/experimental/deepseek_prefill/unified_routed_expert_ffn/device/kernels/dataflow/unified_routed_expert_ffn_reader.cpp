@@ -30,6 +30,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "../adaptive_chunk.hpp"
 #include "../weight_runs.hpp"
 
@@ -162,7 +163,13 @@ void kernel_main() {
     // A block size that changed between experts would overshoot fifo_limit, which
     // only wraps on exact equality — see the note in adaptive_chunk.hpp.
     constexpr uint32_t g_in0_block_tiles_max = per_core_M_max * in0_block_w_gu;
-    constexpr uint32_t act_tiles_max = per_core_M_max * in0_block_w_d;
+    // cb_activated holds this core's per_core_N_gu-wide slice of the hidden (one block per chunk).
+    constexpr uint32_t act_tiles_max = per_core_M_max * per_core_N_gu;
+    // One down K-block spanning every grid column (the host's one_down_block): each M-row core multicasts its
+    // activated slice into its column offset of every row core's block at once, one handshake round per chunk.
+    // Otherwise (in0_block_w_d == per_core_N_gu) one K-block per column, column kb sending block kb.
+    constexpr bool one_down_block = in0_block_w_d != per_core_N_gu;
+    static_assert(!one_down_block || in0_block_w_d == per_core_N_gu * GRID_X_NOC, "one down block spans the row");
     // cb_in0_down_full stays sized to the compile-time MAX per-core M: the down
     // matmul keeps a full ring and MAC-skips rows >= the runtime per_core_M, so
     // the reader pushes the full block (filling only per_core_M runtime rows via
@@ -441,6 +448,53 @@ void kernel_main() {
     Semaphore<> mcast_done_sem(get_arg_val<uint32_t>(MCAST_SEM_RT + 1));
     uint32_t mc_seq = 0;
 
+    // prefetch_gu (weight senders, one down block, writer multicast, UP_SPLIT): before waiting on this chunk's
+    // activated slice, reserve the NEXT chunk's (next non-empty expert's) first gate/up K-block slot, release the
+    // writer's `up` read into it and issue this RISC's `gate` read, so both DRAM reads overlap the gate/up matmul and
+    // the activated exchange instead of starting after them. The next chunk's first K-block then only barriers and
+    // multicasts. gu_prefetched marks it.
+    constexpr bool prefetch_gu = get_named_compile_time_arg_val("prefetch_gu") != 0;
+    static_assert(!prefetch_gu || (one_down_block && writer_mcasts_in1 && up_split), "prefetch_gu needs that mode");
+    bool gu_prefetched = false;
+    const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
+    const uint32_t gate_col_end =
+        (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
+    // Issue (no barrier) gate K-block kb of the expert behind `acc` into L1 at l1_w_gate. N-OOB hidden padding
+    // columns (col >= N_gate_tiles_full == down's K_down_tiles) are left UNWRITTEN: their gate output lands on a down
+    // K position the down matmul never reduces (see the compute's real_k_tiles bound), so the stale L1 is dropped.
+    // Mirrors the down-weight K-OOB skip below.
+    auto issue_gate_block = [&](const auto& acc, uint32_t kb, uint32_t l1_w_gate) {
+        for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
+            GuRuns::read(
+                noc_read,
+                acc,
+                kb * in0_block_w_gu + k,
+                N_gate_tiles_full,
+                gate_col0,
+                gate_col_end,
+                l1_w_gate,
+                gate_tile_bytes);
+            l1_w_gate += per_core_N_gu * gate_tile_bytes;
+        }
+    };
+    // Weight sender: the slot handshake ahead of a gate/up K-block's reads -- the writer's `up` read released into
+    // the reserved slot, and (writer multicast) the slot's previous multicast drained.
+    auto start_gu_block = [&]() {
+        if constexpr (up_split) {
+            ++up_seq;
+            up_go_sem.set(up_seq);
+        }
+        if constexpr (writer_mcasts_in1) {
+            // cb_in1_* is double-buffered, so the block numbered mc_seq reuses the slot mc_seq-2 used, and THAT
+            // block's multicast must have drained. Waiting on mc_seq-2 rather than mc_seq is what lets this DRAM
+            // read overlap the writer's multicast of the previous block.
+            ++mc_seq;
+            if (mc_seq >= 3) {
+                mcast_done_sem.wait_min(mc_seq - 2);
+            }
+        }
+    };
+
     // ======================= per-local-expert loop =======================
     // Per expert we resolve its global id (idx_table[e]), token count
     // (counts[global_id]), region offset (start[global_id]) and per-expert
@@ -678,6 +732,7 @@ void kernel_main() {
         }
 
         for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
+            DeviceZoneScopedN("R-gu");  // profiler zones: no code unless the device profiler is on
             // tilize_once ownership of this K-block.
             const uint32_t x_owner_gx = x_owner_of(kb);
             const bool is_x_owner = tilize_once && (my_nt_gu == x_owner_gx);
@@ -692,10 +747,14 @@ void kernel_main() {
                 cb_in1_up_obj.reserve_back(g_in1_block_num_tiles);
             }
 
+            // prefetch_gu: this K-block's slot, `up` release and `gate` read were issued during the previous chunk.
+            const bool block_prefetched = kb == 0 && gu_prefetched;
+            gu_prefetched = gu_prefetched && !block_prefetched;
+
             // UP_SPLIT: slot reserved -> release writer to read `up` on NoC 1,
             // concurrent with the reader's NoC-0 `gate` read below.
             if constexpr (up_split) {
-                if (is_in1_sender) {
+                if (is_in1_sender && !block_prefetched) {
                     ++up_seq;
                     up_go_sem.set(up_seq);
                 }
@@ -831,36 +890,21 @@ void kernel_main() {
                     // multicast must have drained. Waiting on mc_seq-2 rather than mc_seq is
                     // what lets this DRAM read overlap the writer's multicast of the previous
                     // block, which is the whole point.
-                    ++mc_seq;
-                    if (mc_seq >= 3) {
-                        mcast_done_sem.wait_min(mc_seq - 2);
+                    if (!block_prefetched) {
+                        ++mc_seq;
+                        if (mc_seq >= 3) {
+                            mcast_done_sem.wait_min(mc_seq - 2);
+                        }
                     }
                 } else {
                     in1_ready_sem.wait(in1_num_receivers);
                     in1_ready_sem.set(0);
                 }
 
-                // DRAM read gate region first.
-                uint32_t l1_w_gate = cb_in1_gate_obj.get_write_ptr();
-                const uint32_t gate_block_start = l1_w_gate;
-                // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
-                // are left UNWRITTEN: their gate output lands on a down K position the down
-                // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
-                // is dropped. Mirrors the down-weight K-OOB skip below.
-                const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
-                const uint32_t gate_col_end =
-                    (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
-                for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                    GuRuns::read(
-                        noc_read,
-                        gate_acc,
-                        kb * in0_block_w_gu + k,
-                        N_gate_tiles_full,
-                        gate_col0,
-                        gate_col_end,
-                        l1_w_gate,
-                        gate_tile_bytes);
-                    l1_w_gate += per_core_N_gu * gate_tile_bytes;
+                // DRAM read gate region first (issued during the previous chunk when prefetched).
+                const uint32_t gate_block_start = cb_in1_gate_obj.get_write_ptr();
+                if (!block_prefetched) {
+                    issue_gate_block(gate_acc, kb, gate_block_start);
                 }
                 // `up` slot. LEGACY: reader reads it on NoC 0. UP_SPLIT: writer
                 // already read it on NoC 1; reader just takes the L1 start and
@@ -963,11 +1007,17 @@ void kernel_main() {
 
             // Step 3: receivers wait for both valid semaphores and push.
             if (tilize_once ? !is_x_owner : !is_in0_sender) {
-                in0_valid_sem.wait(IN0_VALID);
+                {
+                    DeviceZoneScopedN("R-in0valid");
+                    in0_valid_sem.wait(IN0_VALID);
+                }
                 x_stage_obj.push_back(g_in0_block_tiles_max);
             }
             if (!is_in1_sender) {
-                in1_valid_sem.wait(IN1_VALID);
+                {
+                    DeviceZoneScopedN("R-in1valid");
+                    in1_valid_sem.wait(IN1_VALID);
+                }
                 cb_in1_gate_obj.push_back(g_in1_block_num_tiles);
                 if constexpr (reader_mcasts_up) {
                     cb_in1_up_obj.push_back(g_in1_block_num_tiles);
@@ -988,6 +1038,7 @@ void kernel_main() {
         // phase-4 mcast waits forever for acks that were eaten.
         if constexpr (writer_mcasts_in1) {
             if (is_in1_sender) {
+                DeviceZoneScopedN("R-mcdone");
                 mcast_done_sem.wait_min(mc_seq);
             }
         }
@@ -1013,6 +1064,7 @@ void kernel_main() {
         const uint32_t intermed_tile_bytes = cb_in0_down_full_obj.get_tile_size();
 
         for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
+            DeviceZoneScopedN("R-down");
             const bool is_act_sender = (my_nt_d == kb);
 
             cb_in1_down_obj.reserve_back(d_in1_block_num_tiles);
@@ -1036,7 +1088,20 @@ void kernel_main() {
                 in1_valid_sem.set(0);
                 in1_ready_sem.up(noc, in1_sender_nx, in1_sender_ny, 1);
             }
-            if (!is_act_sender) {
+            if constexpr (one_down_block) {
+                // Every row core sends its slice into this block: ack all the others (they each wait for
+                // GRID_X - 1 acks). act_valid is cleared first: no sender increments it before this core's ack.
+                act_valid_sem.set(0);
+                for (uint32_t c = 0; c < GRID_X_NOC; ++c) {
+                    if (c != my_nt_d) {
+                        act_ready_sem.up(
+                            noc,
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 0),
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 1),
+                            1);
+                    }
+                }
+            } else if (!is_act_sender) {
                 act_valid_sem.set(0);
                 const uint32_t sender_nx = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 0);
                 const uint32_t sender_ny = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 1);
@@ -1117,6 +1182,88 @@ void kernel_main() {
                         in1_mcast_ny_end,
                         in1_num_receivers);
                 }
+            }
+
+            if constexpr (one_down_block) {
+                // Steps 4+5, one down block: this core multicasts its per_core_N_gu slice of every live row m
+                // (cb_activated row m) to tiles [m * in0_block_w_d + my_nt_d * per_core_N_gu, + per_core_N_gu) of
+                // every row core's block, itself included. The data multicasts are acked (write barrier) before
+                // the valid increments go out, so a receiver that counts GRID_X - 1 increments has every other
+                // slice; its own landed at the barrier. Rows past per_core_M are MAC-skipped by the down matmul.
+                const uint32_t slice_bytes = per_core_N_gu * intermed_tile_bytes;
+                if constexpr (prefetch_gu) {
+                    // The next chunk: this expert's next one, else the next non-empty expert's first.
+                    if (is_in1_sender) {
+                        uint32_t next_e = local_expert_id;
+                        if (chunk + 1 >= effective_chunks) {
+                            next_e = experts_per_chip;
+                            for (uint32_t e = local_expert_id + 1; e < experts_per_chip; ++e) {
+                                if (adaptive_chunk::count_in_band(
+                                        counts_ptr[idx_ptr[e]], min_active_tokens, max_active_tokens) > 0) {
+                                    next_e = e;
+                                    break;
+                                }
+                            }
+                        }
+                        if (next_e < experts_per_chip) {
+                            cb_in1_gate_obj.reserve_back(g_in1_block_num_tiles);
+                            cb_in1_up_obj.reserve_back(g_in1_block_num_tiles);
+                            start_gu_block();
+                            const auto next_gate_acc = TensorAccessor(
+                                gate_args,
+                                get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 0 * experts_per_chip + next_e),
+                                gate_tile_bytes);
+                            issue_gate_block(next_gate_acc, 0, cb_in1_gate_obj.get_write_ptr());
+                            gu_prefetched = true;
+                        }
+                    }
+                }
+                {
+                    DeviceZoneScopedN("R-actwait");
+                    cb_activated_obj.wait_front(act_tiles_max);
+                }
+                {
+                    DeviceZoneScopedN("R-actready");
+                    act_ready_sem.wait(GRID_X_NOC - 1);
+                }
+                act_ready_sem.set(0);
+                const uint32_t src_l1 = cb_activated_obj.get_read_ptr();
+                for (uint32_t m = 0; m < per_core_M; ++m) {
+                    noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                        CoreLocalMem<uint32_t>(src_l1 + m * slice_bytes),
+                        cb_in0_down_full_obj,
+                        slice_bytes,
+                        GRID_X_NOC,
+                        {.offset_bytes = 0},
+                        {.noc_x_start = mrow_first_nx,
+                         .noc_y_start = mrow_first_ny,
+                         .noc_x_end = mrow_last_nx,
+                         .noc_y_end = mrow_last_ny,
+                         .offset_bytes = (m * in0_block_w_d + my_nt_d * per_core_N_gu) * intermed_tile_bytes},
+                        /*linked=*/false);
+                }
+                noc.async_write_barrier();
+                for (uint32_t c = 0; c < GRID_X_NOC; ++c) {
+                    if (c != my_nt_d) {
+                        act_valid_sem.up(
+                            noc,
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 0),
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 1),
+                            1);
+                    }
+                }
+                cb_activated_obj.pop_front(act_tiles_max);
+                {
+                    DeviceZoneScopedN("R-actvalid");
+                    act_valid_sem.wait(GRID_X_NOC - 1);
+                }
+                cb_in0_down_full_obj.push_back(d_in0_block_num_tiles);
+                if (!is_in1_sender) {
+                    DeviceZoneScopedN("R-dnvalid");
+                    in1_valid_sem.wait(IN1_VALID);
+                }
+                cb_in1_down_obj.push_back(d_in1_block_num_tiles);
+                continue;
             }
 
             // Step 4: activated L1 mcast (sender for this K-block = gx==kb). Runs

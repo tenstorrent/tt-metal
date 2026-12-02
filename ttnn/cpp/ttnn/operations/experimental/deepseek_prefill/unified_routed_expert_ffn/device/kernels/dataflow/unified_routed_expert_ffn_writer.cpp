@@ -39,6 +39,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "../adaptive_chunk.hpp"
 #include "../weight_runs.hpp"
 
@@ -259,6 +260,128 @@ void kernel_main() {
     // Gate/up blocks only, for the same cross-chunk reason down_seq exists.
     uint32_t mc_seq = 0;
 
+    // ---- Drain one chunk's cb_out (down matmul output) to DRAM ----
+    // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller divisor
+    // for the tail); chunk starts are uniform at chunk*chunk_M_max.
+    // Contiguous row map: this core owns rows [row0, row0 + per_core_M).
+    auto drain_chunk = [&](uint32_t row_offset_tiles, uint32_t count_tiles, uint32_t chunk) {
+        DeviceZoneScopedN("W-drain");  // profiler zones: no code unless the device profiler is on
+        const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
+        const uint32_t row0 = chunk * chunk_M_max + my_mt * per_core_M;
+        const uint32_t col0 = my_nt_d * per_core_N_d;
+        // The DOWN matmul packs and pushes the FULL compile-time-MAX ring (its
+        // L1_ACC needs full-ring cycling), so DRAIN all d_in1_num_subblocks_M
+        // rows to keep cb_out balanced — but only WRITE the first per_core_M
+        // (runtime) rows; the rest are MAC-skipped zeros that map onto other
+        // cores' rows and must not be emitted (the local_row < per_core_M guard below).
+        const uint32_t sb_m_bound = d_in1_num_subblocks_M;
+        if constexpr (output_row_major) {
+            // Same row guards as the tile path below (d_out_subblock_h == 1, so sb_m is the tile-row);
+            // the column guard becomes the segment width: this core's real columns only.
+            const uint32_t seg_bytes = (down_col_end > down_col0 ? down_col_end - down_col0 : 0) * RM_COL_BYTES;
+            for (uint32_t sb_m = 0; sb_m < sb_m_bound; ++sb_m) {
+                cb_out_buf.wait_front(per_core_N_d);
+                const uint32_t row = row0 + sb_m;
+                const uint32_t dst_row = row_offset_tiles + row;
+                if (sb_m < per_core_M && seg_bytes > 0 && row < M_tiles_full && row < count_tiles) {
+                    ASSERT(dst_row < dst_M_tiles);
+                    if (dst_row < dst_M_tiles) {
+                        for (uint32_t r = 0; r < TILE_HEIGHT; ++r) {
+                            // The zero row belongs to the zero-row write alone, even inside a region's padded
+                            // last tile-row (whose rows past the count are written here too).
+                            if (has_zero_row && dst_row * TILE_HEIGHT + r == zero_output_row) {
+                                continue;
+                            }
+                            noc.async_write(
+                                cb_out_buf,
+                                out_acc,
+                                seg_bytes,
+                                {.offset_bytes = r * rm_l1_row_stride},
+                                {.page_id = dst_row * TILE_HEIGHT + r, .offset_bytes = col0 * RM_COL_BYTES});
+                        }
+                    }
+                }
+                noc.async_writes_flushed();
+                cb_out_buf.pop_front(per_core_N_d);
+            }
+            return;
+        }
+        for (uint32_t sb_m = 0; sb_m < sb_m_bound; ++sb_m) {
+            for (uint32_t sb_n = 0; sb_n < d_in1_num_subblocks_N; ++sb_n) {
+                const uint32_t this_w = (sb_n + 1 == d_in1_num_subblocks_N) ? d_out_subblock_w_tail : d_out_subblock_w;
+                const uint32_t this_tiles = this_w * d_out_subblock_h;
+                cb_out_buf.wait_front(this_tiles);
+                uint32_t subblock_tile_offset = 0;
+                for (uint32_t i = 0; i < d_out_subblock_h; ++i) {
+                    for (uint32_t j = 0; j < this_w; ++j) {
+                        const uint32_t local_row = sb_m * d_out_subblock_h + i;
+                        const uint32_t row = row0 + local_row;
+                        const uint32_t col = col0 + sb_n * d_out_subblock_w + j;
+                        // `row` indexes the FFN *input* (x) tile-rows; the
+                        // destination tile-row adds the per-expert region
+                        // offset.
+                        const uint32_t dst_row = row_offset_tiles + row;
+                        // Bounds that decide whether this is a real output tile
+                        // for this expert:
+                        //   * col < N_down_tiles_full: GRID_X=11 ceil_div
+                        //     produces phantom output cols past actual N.
+                        //   * row < M_tiles_full: ceil_div of M produces a
+                        //     last-chunk tail past actual M when
+                        //     M_tiles_full doesn't divide chunk_M_tiles.
+                        //   * row < count_tiles: the last chunk's per_core_M
+                        //     rows extend past count_tiles when count_tiles
+                        //     is not chunk-aligned.
+                        //   * local_row < per_core_M: cb_out carries per_core_M_max
+                        //     rows (full ring); rows past the runtime per_core_M
+                        //     are zeros that belong to other cores — never write.
+                        //     The bound is on the tile-ROW, not on sb_m: a subblock
+                        //     spans d_out_subblock_h rows, so comparing the subblock
+                        //     index would pass the whole subblock holding the first
+                        //     out-of-range row.
+                        if (local_row < per_core_M && col < N_down_tiles_full && row < M_tiles_full &&
+                            row < count_tiles) {
+                            // The destination tile-row must stay inside the
+                            // (possibly shared) output buffer. ttnn::insert
+                            // asserted the whole-slice fit
+                            // (start_tile_idx + num_tiles <= global_num_tiles);
+                            // assert the per-tile equivalent so an over-capacity
+                            // region offset fails loudly in watcher builds. The
+                            // guard below keeps Release builds safe (skip the OOB
+                            // write rather than corrupt DRAM, since ASSERT is a
+                            // no-op there).
+                            ASSERT(dst_row < dst_M_tiles);
+                            if (dst_row < dst_M_tiles) {
+                                const uint32_t tile_idx = dst_row * N_down_tiles_full + col;
+                                noc.async_write(
+                                    cb_out_buf,
+                                    out_acc,
+                                    out_tile_bytes,
+                                    {.offset_bytes = subblock_tile_offset},
+                                    {.page_id = tile_idx});
+                            }
+                        }
+                        subblock_tile_offset += out_tile_bytes;
+                    }
+                }
+                // Wait for the writes to LEAVE this core (departed sender);
+                // doesn't wait for the DRAM round-trip. Safe to reuse the L1
+                // slot now — the NoC has captured the data. ~10x faster than
+                // noc_async_write_barrier per subblock at small per_core_M.
+                noc.async_writes_flushed();
+                cb_out_buf.pop_front(this_tiles);
+            }
+        }
+    };
+
+    // pipe_out: drain chunk c's output only after this RISC has fed chunk c+1's weights (the `up` read and the
+    // gate/up multicast, the down K-rows). In the plain order a weight-sender core's feed of chunk c+1 waited for
+    // chunk c's whole down matmul and output, so the next chunk's (next expert's) weight read and multicast never
+    // overlapped compute. cb_out then holds two chunks of output (the host sizes it), so the compute kernel never
+    // waits on this deferred drain. Output bytes and their order per row are unchanged.
+    constexpr bool pipe_out = get_named_compile_time_arg_val("pipe_out") != 0;
+    bool pending = false;
+    uint32_t pending_row_offset = 0, pending_count_tiles = 0, pending_chunk = 0;
+
     // ======================= per-local-expert loop =======================
     // Drain every local expert's down-matmul output (and, for UP_SPLIT sender
     // cores, feed its `up` weights) into the shared output buffer at the
@@ -296,6 +419,7 @@ void kernel_main() {
                 // mcasts on NoC 0. Only a NoC-1 DRAM read here (fabric-safe); the
                 // reader owns cb_in1_up reserve/push.
                 if (is_up_sender) {
+                    DeviceZoneScopedN("W-up");
                     // The CB write pointer is PER-RISC and the reader owns push, so
                     // the writer's get_write_ptr never advances. Replicate the
                     // reader's cadence: cb_in1_up is double-buffered, one push per
@@ -436,118 +560,24 @@ void kernel_main() {
                 }
             }
 
-            // ---- Drain cb_out (down matmul output) to DRAM ----
-            // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller
-            // divisor for the tail); chunk starts are uniform at chunk*chunk_M_max.
-            // Contiguous row map: this core owns rows [row0, row0 + per_core_M).
-            const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
-            const uint32_t row0 = chunk * chunk_M_max + my_mt * per_core_M;
-            const uint32_t col0 = my_nt_d * per_core_N_d;
-            // The DOWN matmul packs and pushes the FULL compile-time-MAX ring (its
-            // L1_ACC needs full-ring cycling), so DRAIN all d_in1_num_subblocks_M
-            // rows to keep cb_out balanced — but only WRITE the first per_core_M
-            // (runtime) rows; the rest are MAC-skipped zeros that map onto other
-            // cores' rows and must not be emitted (the local_row < per_core_M guard below).
-            const uint32_t sb_m_bound = d_in1_num_subblocks_M;
-            if constexpr (output_row_major) {
-                // Same row guards as the tile path below (d_out_subblock_h == 1, so sb_m is the tile-row);
-                // the column guard becomes the segment width: this core's real columns only.
-                const uint32_t seg_bytes = (down_col_end > down_col0 ? down_col_end - down_col0 : 0) * RM_COL_BYTES;
-                for (uint32_t sb_m = 0; sb_m < sb_m_bound; ++sb_m) {
-                    cb_out_buf.wait_front(per_core_N_d);
-                    const uint32_t row = row0 + sb_m;
-                    const uint32_t dst_row = row_offset_tiles + row;
-                    if (sb_m < per_core_M && seg_bytes > 0 && row < M_tiles_full && row < count_tiles) {
-                        ASSERT(dst_row < dst_M_tiles);
-                        if (dst_row < dst_M_tiles) {
-                            for (uint32_t r = 0; r < TILE_HEIGHT; ++r) {
-                                // The zero row belongs to the zero-row write alone, even inside a region's padded
-                                // last tile-row (whose rows past the count are written here too).
-                                if (has_zero_row && dst_row * TILE_HEIGHT + r == zero_output_row) {
-                                    continue;
-                                }
-                                noc.async_write(
-                                    cb_out_buf,
-                                    out_acc,
-                                    seg_bytes,
-                                    {.offset_bytes = r * rm_l1_row_stride},
-                                    {.page_id = dst_row * TILE_HEIGHT + r, .offset_bytes = col0 * RM_COL_BYTES});
-                            }
-                        }
-                    }
-                    noc.async_writes_flushed();
-                    cb_out_buf.pop_front(per_core_N_d);
+            // ---- Drain cb_out (down matmul output) to DRAM: this chunk now, or (pipe_out, weight-sender
+            // cores) the previous chunk, after this chunk's weight feed above ----
+            if (pipe_out && is_up_sender) {
+                if (pending) {
+                    drain_chunk(pending_row_offset, pending_count_tiles, pending_chunk);
                 }
-                continue;
-            }
-            for (uint32_t sb_m = 0; sb_m < sb_m_bound; ++sb_m) {
-                for (uint32_t sb_n = 0; sb_n < d_in1_num_subblocks_N; ++sb_n) {
-                    const uint32_t this_w =
-                        (sb_n + 1 == d_in1_num_subblocks_N) ? d_out_subblock_w_tail : d_out_subblock_w;
-                    const uint32_t this_tiles = this_w * d_out_subblock_h;
-                    cb_out_buf.wait_front(this_tiles);
-                    uint32_t subblock_tile_offset = 0;
-                    for (uint32_t i = 0; i < d_out_subblock_h; ++i) {
-                        for (uint32_t j = 0; j < this_w; ++j) {
-                            const uint32_t local_row = sb_m * d_out_subblock_h + i;
-                            const uint32_t row = row0 + local_row;
-                            const uint32_t col = col0 + sb_n * d_out_subblock_w + j;
-                            // `row` indexes the FFN *input* (x) tile-rows; the
-                            // destination tile-row adds the per-expert region
-                            // offset.
-                            const uint32_t dst_row = row_offset_tiles + row;
-                            // Bounds that decide whether this is a real output tile
-                            // for this expert:
-                            //   * col < N_down_tiles_full: GRID_X=11 ceil_div
-                            //     produces phantom output cols past actual N.
-                            //   * row < M_tiles_full: ceil_div of M produces a
-                            //     last-chunk tail past actual M when
-                            //     M_tiles_full doesn't divide chunk_M_tiles.
-                            //   * row < count_tiles: the last chunk's per_core_M
-                            //     rows extend past count_tiles when count_tiles
-                            //     is not chunk-aligned.
-                            //   * local_row < per_core_M: cb_out carries per_core_M_max
-                            //     rows (full ring); rows past the runtime per_core_M
-                            //     are zeros that belong to other cores — never write.
-                            //     The bound is on the tile-ROW, not on sb_m: a subblock
-                            //     spans d_out_subblock_h rows, so comparing the subblock
-                            //     index would pass the whole subblock holding the first
-                            //     out-of-range row.
-                            if (local_row < per_core_M && col < N_down_tiles_full && row < M_tiles_full &&
-                                row < count_tiles) {
-                                // The destination tile-row must stay inside the
-                                // (possibly shared) output buffer. ttnn::insert
-                                // asserted the whole-slice fit
-                                // (start_tile_idx + num_tiles <= global_num_tiles);
-                                // assert the per-tile equivalent so an over-capacity
-                                // region offset fails loudly in watcher builds. The
-                                // guard below keeps Release builds safe (skip the OOB
-                                // write rather than corrupt DRAM, since ASSERT is a
-                                // no-op there).
-                                ASSERT(dst_row < dst_M_tiles);
-                                if (dst_row < dst_M_tiles) {
-                                    const uint32_t tile_idx = dst_row * N_down_tiles_full + col;
-                                    noc.async_write(
-                                        cb_out_buf,
-                                        out_acc,
-                                        out_tile_bytes,
-                                        {.offset_bytes = subblock_tile_offset},
-                                        {.page_id = tile_idx});
-                                }
-                            }
-                            subblock_tile_offset += out_tile_bytes;
-                        }
-                    }
-                    // Wait for the writes to LEAVE this core (departed sender);
-                    // doesn't wait for the DRAM round-trip. Safe to reuse the L1
-                    // slot now — the NoC has captured the data. ~10x faster than
-                    // noc_async_write_barrier per subblock at small per_core_M.
-                    noc.async_writes_flushed();
-                    cb_out_buf.pop_front(this_tiles);
-                }
+                pending = true;
+                pending_row_offset = row_offset_tiles;
+                pending_count_tiles = count_tiles;
+                pending_chunk = chunk;
+            } else {
+                drain_chunk(row_offset_tiles, count_tiles, chunk);
             }
         }  // end chunk loop
     }  // end per-local-expert loop
+    if (pending) {
+        drain_chunk(pending_row_offset, pending_count_tiles, pending_chunk);
+    }
     // Ensure all outstanding writes complete at the destination before the
     // kernel returns (the next dispatched op may read this output).
     noc.async_write_barrier();

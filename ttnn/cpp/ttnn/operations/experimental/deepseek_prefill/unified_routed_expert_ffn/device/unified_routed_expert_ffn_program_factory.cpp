@@ -312,9 +312,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
 
     (void)K_down_tiles;  // actual K_down; used by reader for OOB; suppress unused warning here
 
-    // down-matmul K-block width (= gate N per-core slice). Independent of the
-    // adaptive levers below.
-    const uint32_t in0_block_w_d = per_core_N_gu;
+    // down-matmul K-block width: one gate N per-core slice (one K-block per grid column, the column that computed
+    // it sends it), or -- one_down_block, chosen after the L1 fit below -- the whole padded K in one block that every
+    // column fills with its slice at once.
+    uint32_t in0_block_w_d = per_core_N_gu;
+    TT_FATAL(
+        K_down_tiles_padded == per_core_N_gu * GRID_X,
+        "K_down_tiles_padded ({}) must be per_core_N_gu ({}) x GRID_X ({})",
+        K_down_tiles_padded,
+        per_core_N_gu,
+        GRID_X);
     TT_FATAL(
         K_down_tiles_padded % in0_block_w_d == 0,
         "K_down_tiles_padded ({}) must be divisible by in0_block_w_d ({})",
@@ -388,10 +395,19 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         "width ({})",
         per_core_N_d,
         d_out_subblock_w);
-    const uint32_t cb_out_tiles =
-        op.output_row_major
-            ? per_core_N_d * cb_out_stage_count
-            : d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d) * cb_out_stage_count;
+    // pipe_out (precise mode): weight-sender writers drain a chunk's output only after feeding the next chunk's
+    // weights (see the writer), so cb_out holds two whole chunks of output rows (per_core_M each) and the compute
+    // kernel never waits on the deferred drain. Cleared by UNIFIED_ROUTED_EXPERT_NO_PIPE=1 (A/B).
+    const bool pipe_out = op.precise && op.pipe_out;
+    const auto cb_out_tiles_for = [&](uint32_t M) -> uint32_t {
+        if (pipe_out) {
+            return per_core_N_d * d_out_subblock_h * M * 2;
+        }
+        return op.output_row_major
+                   ? per_core_N_d * cb_out_stage_count
+                   : d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d) * cb_out_stage_count;
+    };
+    uint32_t cb_out_tiles = cb_out_tiles_for(per_core_M);
     // ROW_MAJOR output rows, in bytes (bf16), and the writer's zero-row source.
     const uint32_t rm_out_row_bytes = N_down_tiles_full * TILE * 2;
     const bool has_zero_row = op.output_row_major && op.zero_output_row != std::numeric_limits<uint32_t>::max();
@@ -469,7 +485,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_gu
         total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_up
         total += static_cast<uint64_t>(M * per_core_N_d) * partials_d_tile_size;            // cb_mm_partials_d
-        total += static_cast<uint64_t>(cb_out_tiles) * out_tile_size;                       // cb_out
+        total += static_cast<uint64_t>(cb_out_tiles_for(M)) * out_tile_size;                // cb_out
         total += static_cast<uint64_t>(M * in0_block_w_d * 2) * intermed_tile_size;         // cb_in0_down_full
         // Bias CBs (FUSE_BIAS): single-buffered, per_core_N_gu (gate/up) + per_core_N_d
         // (down) tiles. Keep in sync with the CB allocations in the "Bias CBs" section.
@@ -567,9 +583,29 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         }
     }
 
+    // One down K-block (precise mode): small-hidden experts (MAGI-2: hidden 1280, 96 experts per chip with a few
+    // hundred rows each) spend most of their time in the GRID_X serialized per-column handshake rounds of the down
+    // phase, not in math. With the whole down K in one block there is one round per chunk. Taken only when the
+    // larger down CBs fit at the same gate/up K-block width and at least half the per-column per_core_M.
+    bool one_down_block = false;
+    if (op.precise && op.one_down_block && GRID_X > 1) {
+        in0_block_w_d = K_down_tiles_padded;
+        const auto [one_M, one_w] = fit_config(per_core_M);
+        // Any per_core_M that fits: on MAGI-2's shape only per_core_M 1 does (measured: the half-M rule kept the
+        // per-column blocks, whose 11 serialized activated rounds were ~2/3 of each chunk's down phase), and most of
+        // its experts fit one M=1 chunk (256 rows) anyway.
+        if (one_M != 0 && one_w == fit_w) {
+            fit_M = one_M;
+            one_down_block = true;
+        } else {
+            in0_block_w_d = per_core_N_gu;
+        }
+    }
+
     per_core_M = fit_M;
     in0_block_w_gu = fit_w;
     chunk_M_tiles = per_core_M * GRID_Y;
+    cb_out_tiles = cb_out_tiles_for(per_core_M);
 
     // in0_block_w_gu must divide K_gate_tiles (the gate/up K-loop bound); the
     // divisor-snap after the short_seq picker and the L1 guard above both
@@ -849,9 +885,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     check_ring("cb_gate_intermed", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
     check_ring("cb_partials_gu", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
     check_ring("cb_partials_up", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
-    // The reader drains cb_activated one down K-block at a time; in0_block_w_d ==
-    // per_core_N_gu makes that granule the whole block, which this pins.
-    check_ring("cb_activated", gu_out_block_num_tiles, per_core_M * in0_block_w_d);
+    // The reader drains cb_activated (this core's per_core_N_gu slice) once per chunk, as one whole block, in
+    // both down modes.
+    check_ring("cb_activated", gu_out_block_num_tiles, per_core_M * per_core_N_gu);
     // Down partials and the output ring repeat on a whole output row when the N-subblock
     // grid is ragged, and on a single subblock when it is exact.
     const uint32_t d_row_granule = d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d);
@@ -1040,7 +1076,12 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     reader_kernel_desc.core_ranges = core_range_set;
     reader_kernel_desc.compile_time_args = std::move(reader_ct_args);
     reader_kernel_desc.defines = std::move(reader_defines);
-    reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}};
+    // prefetch_gu: weight senders issue the next chunk's first gate/up K-block reads before the activated exchange
+    // (see the reader). Needs the one-down-block, writer-multicast, UP_SPLIT mode. Cleared by
+    // UNIFIED_ROUTED_EXPERT_NO_PREFETCH=1 (A/B).
+    const bool prefetch_gu = op.precise && op.prefetch_gu && one_down_block && kWriterMcastsIn1 && up_mode == 2;
+    reader_kernel_desc.named_compile_time_args = {
+        {"cb_x_tilized", CB_X_TILIZED}, {"prefetch_gu", static_cast<uint32_t>(prefetch_gu)}};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     // Writer compile-time args (must match writer's get_compile_time_arg_val order).
@@ -1118,6 +1159,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
+    writer_kernel_desc.named_compile_time_args = {{"pipe_out", static_cast<uint32_t>(pipe_out)}};
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
 
     // Compute kernel compile-time args: positional + named CB ids.
