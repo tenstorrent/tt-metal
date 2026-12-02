@@ -1596,8 +1596,8 @@ class OpConfig:
     uniform_spec: bool = False
 
 
-# Dest Half + FP32 dest holds 4 tiles of 32x32, so the unary perf size is [64, 64]
-# (4 tiles) on every architecture; the WH/BH unary and typecast perf tests use it too.
+# Dest Half + FP32 dest holds 4 tiles of 32x32, so the Quasar unary perf size is
+# [64, 64] (4 tiles); the WH/BH unary and typecast perf tests sweep it as well.
 TENSOR_DIMS = ([32, 32], [64, 64])
 PERF_INPUT_DIMENSIONS_UNARY = [[64, 64]]
 DEST_SYNC_MODES = (DestSync.Half, DestSync.Full)
