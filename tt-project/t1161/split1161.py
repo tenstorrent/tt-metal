@@ -35,8 +35,12 @@ def device(stem):
 
 def cpu(folder):
     f = torch.load(folder / "forward00.pt", weights_only=True)
-    same = torch.equal(f["x"], f0["x"]) and torch.equal(f["xa"], f0["xa"]) and torch.equal(f["timestep"], f0["timestep"])
-    assert same, f"{folder}: forward 1's input is not r3's"
+    assert torch.equal(f["timestep"].float(), f0["timestep"].float()), f"{folder}: forward 1's timestep is not r3's"
+    for key in ("x", "xa"):  # a bf16 transformer may be handed its input rounded to bf16
+        off = float((f[key].double() - f0[key].double()).norm() / f0[key].double().norm())
+        assert off < 5e-3, f"{folder}: forward 1's {key} is {off:.4f} off r3's"
+        if off:
+            print(f"{folder.name}: forward 1's {key} is {off:.5f} rel rms off r3's (rounding)")
     return {"video": factor["video"] * f["v"].double().reshape(-1, 96), "audio": factor["audio"] * f["va"].double().reshape(-1, 32)}
 
 
@@ -47,6 +51,8 @@ for name, load, path in (
     ("device, authors' embeddings", device, R / "out/lx.d/lx.d-c4-s42-auth"),
     ("authors' code, authors' embeddings as bf16", cpu, R / "cpu-auth-bf16"),
     ("authors' code, device's embeddings", cpu, R / "cpu-own"),
+    ("authors' code, transformer in bf16", cpu, R / "cpu-t-bf16"),
+    ("authors' code, adapter merged our way", cpu, R / "cpu-merged"),
 ):
     probe = path / "forward00.pt" if load is cpu else path.with_name(path.name + ".fwd.pt")
     if probe.exists():
