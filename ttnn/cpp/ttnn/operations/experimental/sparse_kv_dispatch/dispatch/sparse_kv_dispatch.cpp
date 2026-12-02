@@ -64,14 +64,9 @@ Tensor sparse_kv_dispatch(
 
 bool is_sparse_kv_dispatch_supported(
     MeshDevice* mesh_device, uint32_t stripe_chunk, uint32_t max_rows, uint32_t num_links) {
-    // placement reads every chip's cores: all local (no multi-host mesh; checked first, the grid queries below need a
-    // local chip)
+    // A mesh shared by several hosts is supported: each host reads its own chips' cores for the placement, and the
+    // ranks exchange them (build_placement). The checks below use the mesh's grid and the fabric's routes only.
     const auto shape = mesh_device->shape();
-    for (const auto& c : tt::tt_metal::distributed::MeshCoordinateRange(shape)) {
-        if (!mesh_device->is_local(c)) {
-            return false;
-        }
-    }
     if (num_links < 1 || num_links > 2 || shape.mesh_size() > kPlanTableMaxDevices ||
         !stripe_chunk_ok(stripe_chunk, max_rows) || !plan_word_ranks_fit(shape.mesh_size(), stripe_chunk, max_rows) ||
         !plan_fits(mesh_device, max_rows)) {
