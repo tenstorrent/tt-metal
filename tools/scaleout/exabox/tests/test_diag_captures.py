@@ -313,7 +313,9 @@ class TestHscJudge(unittest.TestCase):
         live = (self.f.d / "out" / "captures" / "peaks.live").read_text().splitlines()  # what the caller's run log gets
         self.assertEqual(len(live), 2, live)
         self.assertTrue(live[0].startswith("stage-end\tC9\tHSC peak after C9: IOUT peak A (A6h) t1/0x40 187.5 "), live)
-        self.assertTrue(live[1].startswith("stage-end\tC9\tHSC peak vs limits after C9, A (A6h of 4Ah warn / 46h trip): "))
+        self.assertTrue(
+            live[1].startswith("stage-end\tC9\tHSC peak vs limits after C9, A (A6h of 4Ah warn / 46h trip): ")
+        )
         said = [c.args[0] for c in lg.call_args_list]
         peak = [x for x in said if x.startswith("HSC peak after C9: IOUT peak A (A6h) ")]
         self.assertEqual(len(peak), 1, said)
