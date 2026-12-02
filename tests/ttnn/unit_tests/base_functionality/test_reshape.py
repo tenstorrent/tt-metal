@@ -1442,3 +1442,35 @@ def test_reshape_host_tile_explicit_padded_shape_is_a_view(op_name):
     assert list(output.shape) == [1, 1, 60, 50]
     assert list(output.padded_shape) == [1, 1, 64, 64]
     assert_exact(torch_input[:, :, :60, :50], ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+def test_reshape_host_tile_after_explicit_padded_shape(op_name):
+    """A plain reshape of a host tensor that carries a caller-chosen padded shape re-tiles it: its buffer holds more
+    tiles than the new shape's standard spec describes."""
+    reshape = _HOST_RESHAPE_OPS[op_name]
+    torch.manual_seed(0)
+    torch_input = torch.randn((2, 64, 64), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    relabelled = reshape(input_tensor, ttnn.Shape([2, 32, 64]), ttnn.Shape([2, 64, 64]))
+    output = reshape(relabelled, (1, 64, 64))
+
+    assert list(output.padded_shape) == [1, 64, 64]
+    assert_exact(torch_input[:, :32, :].reshape(1, 64, 64), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+@pytest.mark.parametrize(
+    "dtype, pad_value",
+    [(ttnn.bfloat16, 7.0), (ttnn.float32, 7.0), (ttnn.uint32, 5), (ttnn.int32, -3.0)],
+    ids=["bfloat16", "float32", "uint32", "int32"],
+)
+def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
+    """A host reshape that moves values between tiles fills the new tile padding with pad_value, as the device path
+    does."""
+    input_tensor = _host_tile_input((1, 1, 32, 64), dtype)
+    output = _HOST_RESHAPE_OPS[op_name](input_tensor, (1, 1, 16, 128), pad_value=pad_value)
+
+    assert list(output.padded_shape) == [1, 1, 32, 128]
+    assert_exact(ttnn.to_torch(input_tensor).reshape(1, 1, 16, 128), ttnn.to_torch(output))
+    assert (output.to_torch_with_padded_shape()[..., 16:, :] == pad_value).all()
