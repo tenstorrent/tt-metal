@@ -10,6 +10,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 
 CHUNK_SIZE = 32
 PROTOCOL_NAMES = ("v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay", "t_inv")
@@ -237,22 +238,15 @@ def assert_runtime_contract(
         output_addresses.add(output.buffer_address())
     assert len(output_addresses) == len(first)
 
-    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-    traced = run()
-    ttnn.end_trace_capture(device, trace_id, cq_id=0)
-    for _ in range(2):
-        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
-    ttnn.synchronize_device(device)
+    assert_deterministic(device, run, name="runtime contract", outputs=names)
 
-    for name, golden, first_tt, traced_tt in zip(names, expected, first, traced, strict=True):
+    for name, golden, first_tt in zip(names, expected, first, strict=True):
         actual = ttnn.to_torch(first_tt)
         assert_accurate(
             golden.float(), actual.float(), name=name, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse_threshold
         )
-        assert_equal(actual, ttnn.to_torch(traced_tt), name=f"{name} trace replay", bitwise=True)
     for index, (snapshot, tensor) in enumerate(zip(snapshots, inputs, strict=True)):
         assert_equal(snapshot, ttnn.to_torch(tensor), name=f"input {index} immutability", bitwise=True)
-    ttnn.release_trace(device, trace_id)
     return first
 
 
