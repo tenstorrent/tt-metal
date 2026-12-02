@@ -66,7 +66,11 @@ BATCH_MAX_SEQ = 1032192  # the longest rung: 1024000 + a chunk
 SHIFT = 4096  # segment k reads the text from k x SHIFT (as the packed ladder)
 REPLAY = 128
 CELLS = ("lanes4x2k_p131072", "lanes4x2k_p1024000", "lanes4x1792s_p786432", "single8192_p524288")
-LENS = {"lanes4x2k": (2048, 2048, 2048, 2048), "lanes4x1792s": (1792, 1792, 1792, 1792, 1024)}
+LENS = {
+    "lanes4x2k": (2048, 2048, 2048, 2048),
+    "lanes4x1792s": (1792, 1792, 1792, 1792, 1024),
+    "lanes8x1k": (1024,) * 8,  # PK8.1: eight 1024-token requests (4 chips each)
+}
 FOCUS = ("history_gather", "indexer_keys")
 SPIKE_X = 2.0  # a spike: > SPIKE_X x the median
 MIN_MED_MS = 0.05  # sections below this median are not spike-counted (a 2x of a few us is noise)

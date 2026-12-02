@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .settings import settings as _settings
+
 LANES = 4  # v1: up to 4 segments a chunk (owner)
 LANE_ROWS = 2048  # v1: <= 2048 new tokens a segment (owner)
 WINDOW = 128  # the sliding window (tt/attention.WINDOW, cfg.window)
@@ -353,7 +355,9 @@ def history_bytes_per_chip(
 
 
 # ============================================================================================= glued (PB.7)
-GLUED_MAX = 6  # PB.7 (owner 2026-11-20): up to 6 segments a glued chunk
+# PB.7 (owner 2026-11-20): up to 6 segments a glued chunk; PK8.1 (OWNER 2026-12-01): 8 (PACKED_SEGS_MAX, load-time;
+# 6 = before)
+GLUED_MAX = int(_settings.get("PACKED_SEGS_MAX"))
 
 
 def real_prefix(chunk: int, sp: int, v: torch.Tensor) -> tuple[list[int], bool]:

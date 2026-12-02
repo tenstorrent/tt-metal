@@ -30,6 +30,7 @@ import torch
 import ttnn
 
 from .common import DRAM, SP_AXIS, TP_AXIS
+from .packed import GLUED_MAX
 
 NCORES = 4  # cores a chip (data movement; a [NCORES, 1] row from (0, 0))
 MAX_PIECES = 4
@@ -215,7 +216,8 @@ def lane_rows(table: ttnn.Tensor, starts, n: int) -> ttnn.Tensor:
 
 
 # ---------------------------------------------------------------------------------------------- PB.7C: glued pieces
-GMAXP = 8  # GluedRows: pieces an SP row (a glued chunk's segments, <= 6, and its tail pad)
+# GluedRows: pieces an SP row (a glued chunk's segments, <= GLUED_MAX, and its tail pad): 8 at 6 segments, PK8.1 10
+GMAXP = GLUED_MAX + 2
 GWORDS = 1 + 2 * GMAXP  # GluedRows: values an SP row [pieces, (source unit, units | destination unit << 16) x GMAXP]
 
 _GKERNEL = r"""
@@ -364,7 +366,7 @@ class GluedRows:
         io = []
         for t, o in zip(tables, outs):
             io += [t, o]
-        ttnn.chunk_program(io, plan, vals)
+        ttnn.bringup.chunk_program(io, plan, vals)
         return outs
 
     def _build(self, table, out, common: bool = False):

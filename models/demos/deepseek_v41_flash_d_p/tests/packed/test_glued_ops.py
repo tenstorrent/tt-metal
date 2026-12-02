@@ -184,6 +184,14 @@ def test_glued_ops(mesh_device):
             carries = [(0, 64), (128, 32), None, (0, 0), (256, 96), None]
             carry = [torch.roll(tails[0], -64, 0), torch.roll(tails[1], -32, 0), None, tails[3]]
             carry += [torch.roll(tails[4], -96, 0), None]
+        if S > 6:  # PK8.1: segments 6 and 7 active (the fork's t6 / t7 paths); 7 shares segment 6's carry tensor
+            pieces += [[(R - 32, 32 * it, 32)], [(64, 96, 32)]]
+            use_ring += [ring_t[6], ring_t[7]]
+            t67 = rep(torch.cat([tails[6], tails[7]], dim=0))
+            use_tail += [t67, t67]
+            carries += [(0, 32 * it), (128, 0)]
+            carry += [torch.roll(tails[6], -32 * it, 0), tails[7]]
+            tail_t = tail_t + [t67]
         snd(region, rows_t, use_tail, use_ring, pieces, carries)
         greg = _host(region)
         grings = [_host(t) for t in ring_t]
@@ -199,7 +207,7 @@ def test_glued_ops(mesh_device):
                 if carries[s] is not None:
                     want[128 + R + 128 * s : 128 + R + 128 * (s + 1)] = carry[s]
             ok = torch.equal(greg[q].reshape(-1, 512), want)
-            for s in (0, 1, 3, 4):
+            for s in (0, 1, 3, 4) + ((6, 7) if S > 6 else ()):
                 wr = rings0[s].clone()
                 for s0, d0, m in pieces[s]:
                     wr[d0 : d0 + m] = own[r, c, s0 : s0 + m]

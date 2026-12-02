@@ -43,9 +43,10 @@ from __future__ import annotations
 
 import ttnn
 
+from .packed import GLUED_MAX
 from .settings import settings
 
-NS = 6  # segment slots a call (tt/packed.GLUED_MAX)
+NS = GLUED_MAX  # segment slots a call (tt/packed.GLUED_MAX, PK8.1: PACKED_SEGS_MAX)
 NONE = 0xF  # map value: not a destination
 BATCH = 4  # chunks a port reads before sending them (one header each)
 SPIN = 1 << 28  # polls of a bounded wait (seconds)
@@ -480,7 +481,7 @@ class OwnedSend:
             assert v == NONE or 0 <= v < len(entries), (q, e)
             words[q // 8] |= v << (4 * (q % 8))
         vals = locs + los + his + words
-        ttnn.chunk_program([out, loc0], pp, vals)
+        ttnn.bringup.chunk_program([out, loc0], pp, vals)
 
 
 _SEND: dict = {}

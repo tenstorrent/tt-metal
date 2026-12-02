@@ -43,6 +43,16 @@ def _layouts(chunk: int, R: int, rnd: random.Random) -> list:
     out.append(GluedChunk(chunk, (Segment(1, 128, 129), Segment(2, 64, 64 + 700), Segment(3, 0, 1))))
     out.append(GluedChunk(chunk, tuple(Segment(10 + k, 64 * k * 37, 64 * k * 37 + 1300) for k in range(6))))
     out.append(GluedChunk(chunk, (Segment(1, 139264, 139264 + chunk),)))
+    from models.demos.deepseek_v41_flash_d_p.tt.packed import GLUED_MAX
+
+    if GLUED_MAX >= 8 and chunk >= 8192:  # PK8.1: eight segments back to back, and chip-aligned (8 x 1024; 8 mixed)
+        out.append(GluedChunk(chunk, tuple(Segment(70 + k, 64 * k * 41, 64 * k * 41 + 900 + 7 * k) for k in range(8))))
+        A = R
+        out.append(GluedChunk(chunk, tuple(Segment(80 + k, 139264, 139264 + 1024) for k in range(8)), align=A))
+        mix = (200, 1, 1024, 777, 40, 1500, 256, 1000)
+        out.append(
+            GluedChunk(chunk, tuple(Segment(90 + k, 4096 * k, 4096 * k + n) for k, n in enumerate(mix)), align=A)
+        )
     L = chunk // 4
     out.append(ChunkDescriptor.packed(chunk, [Segment(30 + k, 139264 + 64 * k, 139264 + 64 * k + L) for k in range(4)]))
     out.append(ChunkDescriptor.packed(chunk, [Segment(40 + k, 4096 * k, 4096 * k + 1536 + 37 * k) for k in range(4)]))

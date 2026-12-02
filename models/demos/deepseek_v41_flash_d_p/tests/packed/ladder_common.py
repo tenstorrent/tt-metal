@@ -44,6 +44,12 @@ CASES = {
     # PB.LAD (OWNER 2026-11-22): four 1792-token requests (7 whole chips each, no pad row) + the 5th request's first
     # 1024 tokens (4 chips; its rest continues in a later chunk) = 8192 real tokens, no padding anywhere
     "4x1792s": (1792, 1792, 1792, 1792, 1024),
+    # PK8.1 (OWNER 2026-12-01): eight 1024-token requests (4 whole chips each on the 8x4, no pad row): GLUED_MAX 8
+    "8x1k": (1024,) * 8,
+    # PK8.1 (OV-110: host time a chunk against the segment count, 8192 real tokens, whole chips each): 1 / 2 / 6
+    "1x8k": (8192,),
+    "2x4k": (4096, 4096),
+    "6x1k3": (1536, 1536, 1280, 1280, 1280, 1280),
 }
 REPLAY = 128  # resumed: write_start = start + 128 (DeepSeek's Encoder SWA Bounded Replay)
 SPLIT_POS = 139264  # the host split's history (AgentX p50)
@@ -338,13 +344,17 @@ def _phases(prof: dict) -> dict:
     return dict(out)
 
 
-def packed_ladder(runtime, kv, mesh, layers, path: str, lens, make_desc, text, shift: int, cap: int, split=False):
+def packed_ladder(
+    runtime, kv, mesh, layers, path: str, lens, make_desc, text, shift: int, cap: int, split=False, dram=None
+):
     """One packed path's ladder (module docstring). ``lens``: the segments' new tokens; ``make_desc(segs)``: the chunk
     of those Segments in chunk order (ChunkDescriptor.packed for the fixed lanes, GluedChunk for the glued path);
     segment k reads ``text`` from k x ``shift`` (different stretches of the session) and sits in serving slot k of
     ``kv`` (runtime.state: the same slot states for the harness and the serving entry); the segments' order in the
     chunk rotates by one every iteration (no lane / row keeps a slot). ``split``: the serving entry's host split at
-    SPLIT_POS. Returns the table rows [(h, row dict or None, reason)]."""
+    SPLIT_POS. ``dram`` (PK8.1): ``dram(path, h, n, run)`` after each rung's steady walls, ``run(on_layer)`` one steady
+    chunk at h (its previous chunk already run) for the allocator's peak; returns a dict for the row (``row["dram"]``).
+    Returns the table rows [(h, row dict or None, reason)]."""
     import ttnn
     from models.demos.common.bringup.testing import profiler
     from models.demos.deepseek_v41_flash_d_p.tt import history_gather
@@ -376,7 +386,9 @@ def packed_ladder(runtime, kv, mesh, layers, path: str, lens, make_desc, text, s
             sts.append(states[k])
         return make_desc(segs), ids, sts
 
-    def harness(h: int, prev: bool, ws: bool, prof: bool = False, hs: HostSplit | None = None, back=None):
+    def harness(
+        h: int, prev: bool, ws: bool, prof: bool = False, hs: HostSplit | None = None, back=None, on_layer=None
+    ):
         desc, ids, sts = chunk(h, prev, ws, back)
         inp = PD.make_input(mesh, desc, ids)  # (the engine's H2D: before the clock)
         model.sync()
@@ -390,7 +402,7 @@ def packed_ladder(runtime, kv, mesh, layers, path: str, lens, make_desc, text, s
         res = None
         try:
             nat = PD.ids_from_input(mesh, inp, desc)  # (module attributes: HostSplit wraps them)
-            PD.run_chunk(model, desc, nat, sts, layers, last=False, inp=inp)
+            PD.run_chunk(model, desc, nat, sts, layers, last=False, inp=inp, on_layer=on_layer)
             t1 = time.time()
             model.sync()
             wall = (time.time() - t0) * 1e3
@@ -484,6 +496,10 @@ def packed_ladder(runtime, kv, mesh, layers, path: str, lens, make_desc, text, s
                 record(f"ladder_{path}_device_ms_p{h}", round(st["device"], 2))
                 record(f"ladder_{path}_host_exposed_ms_p{h}", round(st["wall"] - st["device"], 1))
                 record(f"ladder_{path}_gathers_p{h}", st["gathers"])
+                if dram is not None:  # PK8.1: the allocator's DRAM a chip at this rung (every segment's slot held)
+                    harness(h, True, False)
+                    row["dram"] = dram(path, h, n, lambda on_layer: harness(h, False, False, on_layer=on_layer))
+                    it[0] += 1
                 if acks is not None:
 
                     def one_serving():
@@ -614,6 +630,7 @@ def ladder_table(path: str, title: str, rows: list) -> str:
         "exposed host ms",
         "serving wall ms (prefill entry + D2H ack)",
         "gathers traced",
+        "DRAM a chip GiB: peak measured / serving model / free (PK8.1)",
     ]
     lines = [f"# Ladder {path}: {title}", "", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for h, r, why in rows:
@@ -622,9 +639,11 @@ def ladder_table(path: str, title: str, rows: list) -> str:
             continue
         st, rs, sv = r["steady"], r["resumed"], r.get("serving")
         sw = "-" if sv is None else f"{sv['wall']:.1f}"
+        d = r.get("dram")
+        dr = "-" if d is None else f"{d['peak_gib']} / {d['serving_gib']} / {d['free_gib']}"
         lines.append(
             f"| {h} | {st['wall']:.1f} ({st['spread']:.1f}) | {st['new'] / (st['wall'] / 1e3):.0f} | {rs['wall']:.1f} | "
-            f"{st['device']:.1f} | {st['wall'] - st['device']:.1f} | {sw} | {st['gathers']} |"
+            f"{st['device']:.1f} | {st['wall'] - st['device']:.1f} | {sw} | {st['gathers']} | {dr} |"
         )
     table = "\n".join(lines)
     record(f"ladder_{path}_table", table)  # (the metric only: the owner's report is written from the metrics)

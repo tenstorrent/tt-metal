@@ -41,9 +41,10 @@ import time
 
 import ttnn
 
+from .packed import GLUED_MAX
 from .settings import settings
 
-NS = 6  # entry slots a piece (tt/owned_gather.NS)
+NS = GLUED_MAX  # entry slots a piece (tt/owned_gather.NS; PK8.1: tt/packed.GLUED_MAX)
 NW = 8  # destination-map words (8 chips a word: 64 chips)
 TW = 64  # words a piece (a table page: 256 B)
 NSLOT = 12  # deadline slots (arrival counters on the home core; GZ.1: 3 a source, its keys / history / tails)

@@ -170,7 +170,7 @@ class Stamps:
             plan = self._pp[where] = native_plan(self.mesh, K_STAMP, list(self.cores[where]))
         i = self.n % self.SLOTS
         self.n += 1
-        ttnn.chunk_program([self.buf], plan, [i])
+        ttnn.bringup.chunk_program([self.buf], plan, [i])
         return i
 
     def read(self) -> list:

@@ -871,6 +871,130 @@ def _case(model, mesh, layers, case: str, text, dram, cap: int, proj=None) -> di
 
 
 # ---------------------------------------------------------------------------------------------- PB.9C the ladder
+def full_layers() -> list:
+    """Every layer of the served model (the spec's)."""
+    return list(S.layers())
+
+
+def _ladder_dram_probe(mesh, model, full: list, kv, nslots: int, runtime, capacity: int):
+    """PK8.1 (OWNER 2026-12-01: DRAM a chip at n concurrent histories): a callback for ladder_common.packed_ladder.
+    After the load (model + the engine's KV cache of ``nslots`` slots at the walls' capacity) it records the
+    allocator's DRAM a chip; at each rung it runs one steady chunk under the peak sampler (_peak_run: sampled before
+    every DRAM free and after every layer) and records, a path and history h:
+        ladder_<path>_dram_peak_gib_p<h>      the measured peak a chip (the layers this load holds, nslots slots)
+        ladder_<path>_dram_serving_gib_p<h>   the serving model's: + the layers this load does not hold, - the served
+                                              caches of the nslots - n slots the chunk does not use (n allocated)
+        ladder_<path>_dram_free_gib_p<h>      the allocator's capacity minus the serving figure
+    The layers this load does not hold (_unloaded_serving): each one's weights as a held layer of its kind
+    (_Unloaded's weights, its per-slot state NOT used: a serving slot's state is a view over the engine's served
+    caches, one tensor a config for every layer and slot (tt/runners/kv_contract.slabs), so _Unloaded's walk of a
+    slot state counts that whole tensor a layer and a slot), the history buffer of its kind's held source (one a
+    source, shared by every slot: history_gather._BUF), and its served caches when the contract does not serve it.
+    The slots' capacity sizes everything history-long at the load (served caches, history buffers, index keys and
+    their block maxima, the RoPE tables), not the rung's history: the figures are the same at every rung of a path;
+        ladder_<path>_dram_cap_gib            the part of the serving figure sized by the capacity (``capacity``)
+        ladder_<path>_dram_max_ctx            the capacity at which the serving figure reaches the allocator's
+                                              capacity, that part scaled linearly (a projection, n slots)
+    None when the allocator view is unavailable."""
+    from models.demos.deepseek_v41_flash_d_p.tests.bringup.test_dram import _dram_tensors
+
+    dram = _dram(mesh)
+    if dram is None:
+        return None
+    proj = _Unloaded(model, full)
+    served = sum(b for b, _p in _dram_tensors({f"served.{k}": v for k, v in kv.contract.by_config.items()}).values())
+    per_slot = served / max(1, nslots)
+    load = dram.per_chip()
+    capg = dram.capacity / GIB
+    metrics.record("ladder_dram_capacity_gib", round(capg, 3))
+    metrics.record("ladder_dram_load_gib_max", round(max(load) / GIB, 3))
+    metrics.record("ladder_dram_load_gib_min", round(min(load) / GIB, 3))
+    metrics.record("ladder_dram_served_slot_gib", round(per_slot / GIB, 4), slots=nslots, source=dram.source)
+    print(
+        f"LADDER DRAM a chip after the load: {max(load) / GIB:.3f} GiB (min {min(load) / GIB:.3f}; {nslots} slots of "
+        f"served caches, {per_slot / GIB:.4f} GiB a slot); capacity {capg:.3f} GiB; per-chip source {dram.source}",
+        flush=True,
+    )
+
+    from models.demos.deepseek_v41_flash_d_p.tt import history_gather as _hg
+
+    served_ids = set(int(i) for i in getattr(kv, "layer_ids", full))
+    scale_re = re.compile(r"_kbuf|_bmax|rope\.(sin|cos)")  # (history buffers: _BUF, below)
+    held_t = _dram_tensors({f"L{i}": b for i, b in model.blocks.items()} | {"model": model})
+    # capacity-sized model tensors' bytes a chip: all of them (cap_held), and per held layer the ones only its block
+    # reaches (own_cap: what a missing layer charged as that layer adds; a table shared by several blocks, e.g. a
+    # RoPE table, is not added again, as _Unloaded's weights)
+    cap_all = sum(b for b, p in held_t.values() if scale_re.search(p))
+    owners, per = defaultdict(set), {}
+    for i, blk in model.blocks.items():
+        per[i] = _dram_tensors({f"L{i}": blk}, skip={id(model), id(mesh)})
+        for a in per[i]:
+            owners[a].add(i)
+    own_cap = {
+        i: sum(b for a, (b, p) in f.items() if len(owners[a]) == 1 and scale_re.search(p)) for i, f in per.items()
+    }
+    top = sorted(held_t.values(), reverse=True)[:12]
+    print("LADDER DRAM largest tensors a chip: " + "; ".join(f"{p} {b / 2**20:.0f} MiB" for b, p in top), flush=True)
+
+    def _unloaded_serving(n: int) -> tuple:
+        w, how = proj.bytes(None, 0)  # (weights only: no slot state, 0 slots)
+        hist = defaultdict(int)  # held layer -> its history buffers' bytes a chip (keys (rows, layer))
+        hit = _hg._BUF.get(id(mesh))
+        for key, buf in hit[1].items() if hit is not None and hit[0] is mesh else ():
+            if isinstance(key, tuple) and len(key) == 2 and all(isinstance(x, int) for x in key):
+                hist[key[1]] += int(buf.rows) * int(buf.width)
+        h_add = sum(hist.get(j, 0) for j in how.values())
+        miss_served = [i for i in how if i not in served_ids]
+        s_add = per_slot * n * len(miss_served) / max(1, len(served_ids))  # (the n live slots' share)
+        k_add = sum(own_cap.get(j, 0) for j in how.values())  # (their own index keys / maxima / tables: in weights)
+        hist_all = sum(hist.values())
+        return w + h_add + s_add, {
+            "weights": w,
+            "history": h_add,
+            "served": s_add,
+            "how": how,
+            "cap_unloaded": h_add + s_add + k_add,
+            "cap_held": hist_all + cap_all,
+        }
+
+    def cb(path: str, h: int, n: int, run) -> dict:
+        before = dram.per_chip()
+        peak, where = _peak_run(dram, run)
+        extra, parts = _unloaded_serving(n)
+        spare = (nslots - n) * per_slot
+        meas, dep = peak / GIB, (peak + extra - spare) / GIB
+        capb = parts["cap_unloaded"] + parts["cap_held"] + n * per_slot  # (the live slots' served caches: held + not)
+        max_ctx = int(capacity * (1 + (capg - dep) * GIB / capb)) if capb > 0 else 0
+        out = {
+            "before_gib": round(max(before) / GIB, 3),
+            "peak_gib": round(meas, 3),
+            "unloaded_gib": round(extra / GIB, 3),
+            "unloaded_parts_gib": {k: round(v / GIB, 3) for k, v in parts.items() if k != "how"},
+            "spare_slots_gib": round(spare / GIB, 3),
+            "serving_gib": round(dep, 3),
+            "free_gib": round(capg - dep, 3),
+            "cap_gib": round(capb / GIB, 3),
+            "max_ctx": max_ctx,
+            "where": where,
+        }
+        metrics.record(f"ladder_{path}_dram_peak_gib_p{h}", out["peak_gib"], where=where)
+        metrics.record(f"ladder_{path}_dram_serving_gib_p{h}", out["serving_gib"])
+        metrics.record(f"ladder_{path}_dram_free_gib_p{h}", out["free_gib"])
+        metrics.record(f"ladder_{path}_dram_cap_gib", out["cap_gib"], capacity=capacity)
+        metrics.record(f"ladder_{path}_dram_max_ctx", out["max_ctx"], capacity=capacity, slots=n)
+        print(
+            f"LADDER {path} p{h} DRAM a chip: before the chunk {out['before_gib']} GiB, peak {out['peak_gib']} GiB "
+            f"({where}); serving model ({n} slots, + {out['unloaded_gib']} GiB unloaded layers, - {out['spare_slots_gib']}"
+            f" GiB of {nslots - n} unused slots) {out['serving_gib']} GiB, free {out['free_gib']} of {capg:.3f} GiB; "
+            f"unloaded parts {out['unloaded_parts_gib']}; sized by the capacity {capacity}: {out['cap_gib']} GiB -> "
+            f"{n} slots fit up to ~{max_ctx} tokens (linear projection)",
+            flush=True,
+        )
+        return out
+
+    return cb
+
+
 def _ladder(mesh, layers, monkeypatch) -> None:
     """PB.9C / PB.9G: the packed ladder (tests/packed/ladder_common.packed_ladder) through the serving runtime's slots
     (adapter.build_runtime through the model's one load path; its KV cache of one slot a segment at the walls'
@@ -890,7 +1014,11 @@ def _ladder(mesh, layers, monkeypatch) -> None:
         "4x2k",
         "4x1600s",
         "4x1792s",
-    }, f"test_packed_walls' ladder runs 4x2k / 4x1600s / 4x1792s (got {cases})"
+        "8x1k",
+        "1x8k",
+        "2x4k",
+        "6x1k3",
+    }, f"test_packed_walls' ladder runs 4x2k / 4x1600s / 4x1792s / 8x1k / 1x8k / 2x4k / 6x1k3 (got {cases})"
     chips = settings.get("PACKED_CHIPS")
     deploy = int(S.get("deploy.seq") or S.get("target.seq"))
     cap = _cap(deploy)
@@ -906,6 +1034,7 @@ def _ladder(mesh, layers, monkeypatch) -> None:
     pos = L.positions()
     text = PositionGolden(S, (nmax - 1) * SHIFT + max(pos) + 2048 + CHUNK, CHUNK).tokens()
     kv = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=hf, params=params)
+    dram_cb = _ladder_dram_probe(mesh, model, full_layers(), kv, nmax, runtime, want)  # PK8.1: DRAM a chip a rung
     all_rows = []
     try:
         for case in cases:
@@ -921,12 +1050,15 @@ def _ladder(mesh, layers, monkeypatch) -> None:
                     layers,
                     path,
                     lens,
-                    (lambda segs: ChunkDescriptor.packed(CHUNK, segs))
-                    if case == "4x2k"
-                    else (lambda segs: GluedChunk(CHUNK, tuple(segs))),
+                    (
+                        (lambda segs: ChunkDescriptor.packed(CHUNK, segs))
+                        if case == "4x2k"
+                        else (lambda segs: GluedChunk(CHUNK, tuple(segs)))
+                    ),
                     text,
                     SHIFT,
                     cap,
+                    dram=dram_cb,
                 )
             L.record(f"packed_fallback_chunks_{path}", int(PD.STATS["fallback"]))
             what = {
@@ -934,6 +1066,10 @@ def _ladder(mesh, layers, monkeypatch) -> None:
                 "4x1600s": "four 1600-token segments + a 1024-row split piece, each at history h",
                 "4x1792s": "four 1792-token segments (7 whole chips each) + a 1024-token split piece (4 chips), "
                 "8192 real tokens (no pad row), each at history h",
+                "8x1k": "eight 1024-token segments (4 whole chips each, PK8.1), 8192 real tokens, each at history h",
+                "1x8k": "one 8192-token segment (32 chips, PK8.1 host-vs-segments), at history h",
+                "2x4k": "two 4096-token segments (16 chips each, PK8.1 host-vs-segments), each at history h",
+                "6x1k3": "six segments 1536 / 1536 / 1280 x 4 (6 / 6 / 5 x 4 chips, PK8.1 host-vs-segments), each at h",
             }[case]
             L.ladder_table(path, f"{what} (chip-aligned lanes, PACKED_CHIPS={chips})", rows)
             all_rows += rows

@@ -122,6 +122,15 @@ PAD_ID, starts every segment at a 32-aligned position (as today) and splits a re
 left at a kv block inside them (the continuation starts there, its own write_start); at most GLUED_SEGS (6) segments
 and chunk / R chips a chunk. The model derives off_k itself from the header (lengths), so no new field is needed.
 
+PK8.1 (OWNER 2026-12-01): at most **8** segments a chunk (tt/settings.py PACKED_SEGS_MAX 8, 6 = before; 8 x 1024 =
+4 chips each on the 8x4). The header grows to 1 + 4 x 8 = 33 words: HDR_WORDS = 48 (192 bytes; rounded up to 16
+words, at least 32: 32 at 6 segments), so the G1 ask becomes "48 words after each SP row's ids" at 8 segments. Every
+buffer sized by the cap follows it (carry blocks, ring slots, scratch tails / rings, key buffers and sdpa lanes, the
+snapshot multi's arrival counters, the owned send's and the gather engine's entry slots, GluedRows pieces, the history
+tail buffer, the derive's outputs and ChipRows table slots); the native derive / glued ids / glued send kernels take
+it from the bring-up forks ttnn.bringup.chunk_program / layer_send (a plan option; 6 = the source programs). Warm-up
+(runtime.compile) runs segment counts 1..8 (warm_glued_chunks); a chunk of more than 8 segments raises.
+
 Contents: 1 geometry and the key fact, 2 the descriptor, 3 per-chunk quantities, 4 non-row-local ops, 5 attention and
 the cross-chip pieces, 6 pipelining and hiding per-segment costs, 7 DRAM at 1M, 8 8192 on today's tree, 9 test plan,
 10 projected time, 11 owner decisions, 12 PB.2-PB.4 estimates.

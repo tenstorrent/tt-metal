@@ -1937,6 +1937,9 @@ class TtDS41Model:
             assert st is not None, f"lane {lane}: no slot state"
             run_end = prefill_end(s.end)
             if run_end <= s.start:  # (PREFILL_END=cap: nothing below cap: its snapshot at cap and its acks only)
+                # DS41-446 (PK8.1): its engram tails as of run_end (a fresh 1-token request in a reused slot would keep
+                # the previous occupant's tails; note_tokens of no ids: history untouched, tails from history < run_end)
+                st.note_tokens(ids[:0], run_end, run_end)
                 idle.append(SegRun(lane, s, st, run_end))
                 continue
             off = desc.lane_off(lane) if glued else lane * lr

@@ -1664,3 +1664,55 @@
   same in and out of a region (score_config(gathered=True) skips the in-region grid change). 0 builds measured.
 - Re-run: see results/GZ.1_report.md "Re-run" (test_gather_engine_ab.py with GE_SIDES off/on) and
   `python -m models.demos.deepseek_v41_flash_d_p.tests.perf.gz1_feasibility <GE_RAW json> --md out.md`.
+
+## PK8.1 (perf, attempt 1, 2026-12-02): 8 requests a packed chunk (PACKED_SEGS_MAX 8; 6 = before)
+- Expected per chunk (written before any device run), 8 x 1024 vs 4 x 2048 at the same history, the same 8192 rows:
+  device ~+0.5 to +1.5 ms (the row-local work is the same; each chip still receives ONE segment's history a source, so
+  the gather bytes a chip are the same; what grows is per segment: 8 snapshot sets in the one multi program, 8 served
+  writes, 8 decoded index-key sets (half the rows each), the derive's 8 entries); host ~+1.5 to +4 ms (OV-110: the
+  engram job is one C++ call a segment, +0.6 ms a segment on the worker, DS41-410; more gather-engine pieces, ~2 x the
+  per-segment Python of the packed call), so walls +1 to +4 ms (tok/s -1 to -4 %). 4 x 2048 itself: ~0 (the cap only
+  sizes load-time buffers; the derive / glued ids / glued send programs take the 8-slot form, a few more scratch key
+  shards and lanes in the ring indexer / sparse_sdpa calls). DRAM: ~+0.2 GiB a chip of index keys at 1M and +0.16 GiB
+  a slot of served caches (P.32: 0.156 GiB a slot at 1M) over 4 segments; 8 expected to fit at 1M.
+- Needs the full 21-layer load (the walls ladder at 51200 .. 1024000, both cases, in ONE load; DRAM at each rung in
+  the same run) because the costs that move are the per-segment history gathers, the decoded keys and the served
+  writes of real slot histories; correctness first on the cold no-rebuild (8-segment layouts) and the fast tier.
+- Where the cap lives: tt/packed.GLUED_MAX (now PACKED_SEGS_MAX), packed_glued.GLUED_SEGS (carry blocks, ring slots,
+  scratch tails / rings, key buffers, sdpa lanes), glued_derive.GLUED_SEGS / HDR_WORDS (32 -> 48 words: n + 4 x 8 = 33)
+  / slot(), snapshot_send.MAX_SEGS (4 arrival counters a segment), owned_gather.NS, gather_engine.NS (piece words 43
+  of 64 at 8), lane_rows.GMAXP (segments + 2), runners/adapter.compile's warm slots (min(GLUED_MAX, num_users)),
+  packed_device.warm_glued_chunks (counts 1..8), history_gather's tail buffer (2 x GLUED_MAX stripes). And in two
+  NATIVE ops outside this task's paths (ttnn/cpp/ttnn/operations/chunk_program: derive.cpp / glued_ids.cpp
+  `NSEG = 6` and a 128-byte header read; ttnn/cpp/ttnn/operations/layer_send: glued_send.cpp `tail[6]`, accessors
+  t0..t5): forked (agent rule 6) as ttnn.bringup.chunk_program / layer_send (chunk_program_ttnn, layer_send_ttnn), the
+  cap a plan option (default 6 = the source's programs); the model calls the forks everywhere.
+- Results (results/PK8.1_report.md): op tests at 8 (forks on the mesh): derive 50 layouts x 2 header sources, glued
+  ids 50 layouts, glued send 2 runs (segments 6-7 active): 0 mismatches. Cold no-rebuild strict + lanes8x1k / lanes8mix:
+  0 builds. Fast tier with an 8-segment 5th chunk: bit-exact vs alone after DS41-446 (an idle segment kept the slot's
+  stale engram tails: begin_packed now calls note_tokens(ids[:0], run_end, run_end) for it). Ladder 8x1k vs 4x2k:
+  walls +5 to +11 ms (tok/s -4 to -8 %), device +4 to +10 ms, exposed host flat (1/2/4/6/8 segments at 131k: 10.0 /
+  12.0 / 12.9 / 13.5 / 13.0 ms). The expected saving above was too optimistic on device (+1.5 ms expected; measured
+  ~+1.2 ms a segment at 131k, and at 1M attention +5.5 ms), right on host.
+- DRAM: every history-long buffer is sized by the slot CAPACITY at the load, so the measured peak is the same at
+  every rung (within 0.06 GiB); 8 slots at 1M capacity: 23.29 GiB a chip serving, 8.55 GiB free of 31.83; 4: 21.92 /
+  9.91; 8 slots would reach the allocator at ~3.06M tokens a slot (weights 18.8 GiB fixed, +4.5 GiB per 1M). The walls'
+  old projection (_Unloaded.bytes with the slot state) charged the served-cache tensor (one per config, every layer
+  and slot) per layer and per slot since the engine-cache states: the ladder probe charges weights + history + served
+  of the missing layers instead (test_packed_walls._ladder_dram_probe; _Unloaded unchanged for the cases).
+- Gather hiding at 8 (test_gather_engine_ab, call-time sides, one load): the engine gains more than at 4 (786k +1.85
+  ms, 1M +3.66 ms; 524k +0.34 ms over 20 rounds, a 10-round -1.75 was noise; 262k with MIN_HIST 0: +0.06): one
+  default kept (engine on from 393216) for every segment count.
+- Per-chunk values this change touches (rule 20): the chunk header's segment fields (n + slot / start / end / gws a
+  segment, 8 now: 48 header words = 192 B after the W ids) ride in the engine's uint32 input [SP, 1, W + 48] that the
+  server uploads; the derive kernel reads them on the device (HDR_BYTES a compile-time define, the same for every
+  chunk) and derives every table (ids order, piece tables, lane rows, snapshot / served ranges); the glued ids / glued
+  send / gather-engine programs take their per-segment entries from those device tables (8 slots always, unused ones
+  inert); no per-chunk value enters a program key. Segment counts warmed: 1..8 (runtime.compile ->
+  warm_glued_chunks; 8 needs a slot capacity >= 139712). An idle segment's engram tail is host state of its slot
+  (note_tokens: the host engram path's own tail, as before).
+- Core maps: unchanged by the forks (derive, glued ids, glued send: data movement only, the same cores as the source
+  ops; no matmul core added).
+- Re-run: `gate PK8.1 --spec .../galaxy_8x4-full/spec.yaml --check`; host vs segments: the walls test with
+  LADDER_POS=131072,524288 LADDER_CASES=1x8k,2x4k,4x2k,6x1k3,8x1k; gather hiding at 8: test_gather_engine_ab with
+  GE_CELLS=lanes8x1k_p262144,...,lanes8x1k_p1024000 (commands in the report).

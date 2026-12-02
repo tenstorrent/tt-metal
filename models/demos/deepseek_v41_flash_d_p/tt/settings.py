@@ -1742,6 +1742,19 @@ TABLE = {
         "chip), the A/B's previous side. Replay (encoder) segments run in the one call either way; the fixed 2048-row "
         "lanes and path (b) (per-segment moves) are removed: a chunk the one call cannot run raises. Default on",
     ),
+    "PACKED_SEGS_MAX": Setting(
+        8,
+        (8, 6),
+        "PK8.1 (OWNER 2026-12-01: 8 requests a packed chunk, 8 x 1024 tokens on 4 chips each), read ONCE at import "
+        "(LOAD-TIME: it sizes load-time buffers and programs). The most segments (requests) a packed / glued chunk "
+        "holds: tt/packed.GLUED_MAX, tt/packed_glued.GLUED_SEGS and everything sized by it (the chunk header's words "
+        "tt/glued_derive.HDR_WORDS: 1 + 4 a segment rounded up to 16 = 48 at 8, 32 at 6; one carry block, one ring "
+        "slot, one tail slot, one key buffer, one snapshot arrival counter set a segment; the derive / ids kernels' "
+        "segment slots; the owned send's and the gather engine's segment slots; GluedRows pieces; the history tail "
+        "buffer; the warm-up's segment counts 1..N). A chunk with more segments raises. 8 = the default; 6 = the cap "
+        "and sizing before PK8.1 (the bring-up forks chunk_program_ttnn / layer_send_ttnn then run their option-off "
+        "programs, the same programs as the original ttnn.chunk_program / ttnn.layer_send)",
+    ),
     "COMMON_VALUE_SLOTS": Setting(
         "on",
         ("on", "off"),

@@ -59,6 +59,7 @@ from .attention import SENTINEL, WINDOW, _upload
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
 from .cores import sub_cores, to_rm
+from .packed import GLUED_MAX
 from .packed_onecall import (
     ONE_RING,
     OneCall,
@@ -75,7 +76,7 @@ from .page_copy import dyn
 from .rope import GluedStarts
 from .settings import settings
 
-GLUED_SEGS = 6  # segments a glued chunk (tt/packed.GLUED_MAX); one carry block and one ring slot each
+GLUED_SEGS = GLUED_MAX  # segments a glued chunk (tt/packed.GLUED_MAX, PK8.1: PACKED_SEGS_MAX); one carry block and one ring slot each
 RING_PIECES = 4  # ring pieces a segment (tt/window_send.RING_PIECES)
 MAX_PIECES = 8  # ChipRows: row pieces a table
 TABLE_WORDS = 32  # ChipRows: words a table (count + 3 x MAX_PIECES)
@@ -858,7 +859,7 @@ class GluedSend:
             consts = [self.page, self.seg, self.nseg, WINDOW, self.batch, self.slot, self.q_rows, S]
             consts += [self.COPY_BATCH, RING_PIECES]
             self._nplan = native_plan(self.mesh, K_GLUED, self._hops, consts, [self._sem_addr])
-        ttnn.layer_send(io, self._nplan, self._values(S, carries, tsel, pieces))
+        ttnn.bringup.layer_send(io, self._nplan, self._values(S, carries, tsel, pieces))
 
     @staticmethod
     def _values(S: int, carries: list, tsel: list, pieces: list) -> list:

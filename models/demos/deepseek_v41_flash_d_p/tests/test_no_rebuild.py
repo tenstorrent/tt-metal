@@ -40,6 +40,9 @@ stays steady):
                   from the slot's ring (attention._ring_carry_pages)
     one1600       the same, 1600 tokens (a partial chunk end)
     lanes2x3k     the sibling kind: two 3072-token segments (12 chips each) at such starts
+    lanes8x1k     PK8.1: eight 1024-token segments (4 chips each)
+    lanes8mix     PK8.1: eight segments of 200, 1, 1024, 777, 40, 1500, 256, 1000 tokens (1-chip, 1-token, acks-only and
+                  padded segments; 22 chips)
 Metrics: no_rebuild_pass_<path> (1 / 0; also single<chunk> for the single-request check above) and
 program_builds_after_warmup_<path> (program-cache entries + prepare_program calls in the path's fresh chunks),
 packed_ids_uploads_<path>, no_rebuild_rows_<path>, no_rebuild_probe_<path> (the ops that built).
@@ -105,6 +108,10 @@ PACKED_PATHS = (
     ("one4k", (4096,)),
     ("one1600", (1600,)),
     ("lanes2x3k", (3072, 3072)),
+    # PK8.1 (OWNER 2026-12-01): eight requests a chunk (GLUED_MAX 8): eight 1024-token requests (4 chips each), and
+    # eight mixed: 1-chip (200, 40, 256), 1-token (its chip idle), cap <= start (40: acks only) and padded segments
+    ("lanes8x1k", (1024,) * 8),
+    ("lanes8mix", (200, 1, 1024, 777, 40, 1500, 256, 1000)),
 )
 PACKED_KINDS = ("steady", "resumed", "steady")
 

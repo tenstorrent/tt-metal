@@ -41,7 +41,7 @@ K_PAGE_COPY, K_GLUED_ROWS, K_IDS, K_GLUED_IDS, K_DERIVE, K_OWNED, K_PAGE_MULTI =
 def native_plan(mesh, kind: int, consts, groups=(), sems=()):
     """NC.7: the ttnn.chunk_program plan of one program instance (made once; its hash once)."""
     R, C = tuple(mesh.shape)
-    return ttnn._ttnn.operations.chunk_program.chunk_program_plan(
+    return ttnn.bringup.chunk_program_plan(
         kind, int(R), int(C), [int(x) for x in consts], [[int(x) for x in g] for g in groups], [int(x) for x in sems]
     )
 
@@ -205,7 +205,7 @@ class PageCopy:
         plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
         if plan is None:
             plan = self._nplan = native_plan(self.mesh, K_PAGE_COPY, [self.page, self.batch, NCORES])
-        ttnn.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
+        ttnn.bringup.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
 
 
 def _geo(t: ttnn.Tensor) -> tuple:
@@ -276,7 +276,7 @@ def page_copy_many(segs: list) -> None:
     for src, dst, s0, d0, n in segs:
         io += [src, dst]
         vals += [int(s0), int(d0), int(n)]
-    ttnn.chunk_program(io, hit[1], vals)
+    ttnn.bringup.chunk_program(io, hit[1], vals)
 
 
 def pages_of(src: ttnn.Tensor, s0: int, n: int, shape: list) -> ttnn.Tensor:
@@ -444,7 +444,7 @@ class IdsReorder:
         plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
         if plan is None:
             plan = self._nplan = native_plan(self.mesh, K_IDS, [self.w // 32, self.sp, self.vmax])
-        ttnn.chunk_program(io, plan, vals)
+        ttnn.bringup.chunk_program(io, plan, vals)
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out
@@ -603,8 +603,12 @@ class GluedIdsReorder:
         plan = self._nplans.get(bool(cap))
         if plan is None:
             ct = [self.w, self.sp, self.vmax, self.hdr, self.block, int(bool(cap)), self.align]
+            from .packed import GLUED_MAX
+
+            if GLUED_MAX != 6:  # PK8.1: the fork's option (segment slots); 6: the program before
+                ct.append(GLUED_MAX)
             plan = self._nplans[bool(cap)] = native_plan(self.mesh, K_GLUED_IDS, ct)
-        ttnn.chunk_program(io, plan, [])
+        ttnn.bringup.chunk_program(io, plan, [])
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out

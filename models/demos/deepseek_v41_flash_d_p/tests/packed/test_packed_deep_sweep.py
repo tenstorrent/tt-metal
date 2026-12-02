@@ -5,15 +5,16 @@
 over many compositions (tests/packed/isolation_common.py: the contract, the two worlds, what is compared; every
 segment against the same request alone through the serving entry, bit-exact; DECODER_SKIP=decode).
 
-Part 1, ORDERS: six requests, each a history chunk and a step chunk of one kind:
+Part 1, ORDERS: eight requests (PK8.1; six before), each a history chunk and a step chunk of one kind:
     P1 steady [2048, 4096)   P2 replay [1920, 4096) write_start 2048   P3 1 chip [256, 456)
     P4 split part [1024, 2048)   P5 1 token [512, 513)   P6 acks only [1024, 1064) (cap 1024)
-  their history chunks packed together (27 chips), then their step chunk (24 chips), in all 24 orders of P1-P4
-  (P5 / P6 at rotating places), every order in another assignment of a 12-slot pool (slots reused by other requests
+    P7 1 chip [256, 512)   P8 [512, 1024)
+  their history chunks packed together (30 chips), then their step chunk (27 chips), in all 24 orders of P1-P4
+  (P5 - P8 at rotating places), every order in another assignment of a 12-slot pool (slots reused by other requests
   of other kinds: leftovers of every kind under every kind). 48 packed chunks against 12 alone ones.
-Part 2, FUZZ (seed fixed, reproducible): 14 packed chunks of up to 6 segments of an arrival stream of requests (fresh,
+Part 2, FUZZ (seed fixed, reproducible): 14 packed chunks of up to 8 segments (PK8.1; 6 before) of an arrival stream of requests (fresh,
   continued, split at a chip boundary and continued in the next chunk, replayed, 1 chip, 1 token, acks only, partial
-  last chunks), slots from a pool of 8 reused as requests end, segment order shuffled; a long request L whose first
+  last chunks), slots from a pool of 10 reused as requests end, segment order shuffled; a long request L whose first
   five chunks are whole chunks (8192 rows, 32 chips) and which then joins the packed chunks at history 40960
   (long-history gathers, the long candidate pool). Bystanders: every chunk, one idle slot holding a request's data
   (whole slabs before / after the chunk), and a canary slot nothing uses (before the first chunk / after the last).
@@ -48,12 +49,14 @@ S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's accuracy load: every layer, with the determinism check, OV-61)
 MAX_SEQ = _ft.MAX_SEQ
-BATCH_MAX_SEQ = 114688  # (the load covers the slots' capacity: test_packed_fast_tier MAX_SEQ)
+BATCH_MAX_SEQ = _ft.BATCH_MAX_SEQ  # (the load covers the slots' capacity: test_packed_fast_tier MAX_SEQ)
 CHIP = 256
 POOL_ORDERS = list(range(6, 18))  # part 1's packed slots (6..17)
-POOL_FUZZ = [0, 1, 2, 3, 4, 5, 18, 19]  # part 2's packed slots (the warm-up's junk slots 0-5 among them)
-CANARY = 20
-FIRST_ALONE = 21
+# part 2's packed slots (the warm-up's junk slots 0-7 among them); PK8.1: 10 (8 segments a chunk, slots freed a chunk late)
+POOL_FUZZ = [0, 1, 2, 3, 4, 5, 18, 19, 20, 21]
+CANARY = 22
+FIRST_ALONE = 23
+SEGS = 8  # PK8.1 (OWNER 2026-12-01): segments a packed chunk (tt/packed.GLUED_MAX)
 SEED = 20261121
 FUZZ_CHUNKS = 14
 BYSTANDERS = 6  # idle-slot windows checked (whole slabs before / after), besides the canary
@@ -66,6 +69,9 @@ KINDS = {
     "P4": ((0, 1024, None), (1024, 2048, None)),
     "P5": ((0, 512, None), (512, 513, None)),
     "P6": ((0, 1024, None), (1024, 1064, None)),
+    # PK8.1: two more, so every part-1 chunk holds 8 segments (hist 30 chips, step 27)
+    "P7": ((0, 256, None), (256, 512, None)),
+    "P8": ((0, 512, None), (512, 1024, None)),
 }
 
 
@@ -84,6 +90,8 @@ def orders_plan():
         order = list(perm)
         order.insert(j % 5, "P5")
         order.insert((j * 2 + 1) % 6, "P6")
+        order.insert((j * 3 + 2) % 7, "P7")  # (PK8.1)
+        order.insert((j * 7 + 5) % 8, "P8")
         names = {}
         for k, kind in enumerate(KINDS):
             n = f"{kind}o{j}"
@@ -120,7 +128,7 @@ def fuzz_plan(text_len: int):
             l_pos += 2048
         # continue active requests (a split remainder first)
         for name in list(active):
-            if len(segs) >= 6:
+            if len(segs) >= SEGS:
                 break
             a = active[name]
             if rnd.random() < 0.25 and not a["rest"]:
@@ -156,7 +164,7 @@ def fuzz_plan(text_len: int):
                 if a["pos"] != kind_end:  # (a continuing request's chunk ends on a kv block)
                     segs[-1] = (name, p, a["pos"], ws)
         # new arrivals
-        while len(segs) < 6 and free and chips < 32:
+        while len(segs) < SEGS and free and chips < 32:
             n = rnd.choice([2048, 1024, 512, 256, 2560])
             split = rnd.random() < 0.3 and n >= 1024
             first = n // 2 // CHIP * CHIP if split else n

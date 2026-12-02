@@ -1,0 +1,162 @@
+{
+ "used": [
+  {
+   "id": "DS41-372",
+   "how": "the warm-up's continued 8-segment kind needs a slot capacity >= 139712: fast tier MAX_SEQ / BATCH_MAX_SEQ 114688 -> 147456, deep sweep follows it",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-353",
+   "how": "a model-class change (begin_packed) and the forks' new nanobind entries: relied on the runner's fresh process (C++ build / settings change restart) rather than the in-place reload",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-343",
+   "how": "the glued send's 8-slot form keeps one tensor per entry slot (segments 6/7 share a carry tensor in the op test, as the snapshot does) and the sdpa / indexer lane lists stay padded with repeats of lane 0, bound once",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-436",
+   "how": "forks registered through fork_op's bringup_nanobind (no new source on the ttnn target's unity build); the build passed first time",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-410",
+   "how": "expected host cost of 8 segments (engram job +0.6 ms a segment) written before the runs; measured exposed host flat 4 -> 8",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "gather hiding judged by the device-clock stamps (exposed, stamped compute), rt-profiled device ms diagnostic only; the host-vs-segments table carries the wall - device caveat",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the DRAM per chip of a packed serving load is sized by the slot capacity at load (served caches, history buffers, index keys, RoPE), not by the rung's history: a ladder 'DRAM at history h' is flat",
+  "tests/packed/test_packed_walls._Unloaded's per-slot state charge walks an engine-cache slot state into the served-cache tensor of every layer and slot (since the engine caches): it over-counts per layer and per slot (4 slots at 1M: +9.6 GiB)",
+  "an op test or a gate unit run alone (--unit) loads the model inside the fast tier's timed wall (330 s cap): ~140-180 s of load counted; the shared full check does not"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "the 6-entry limits in derive.cpp / glued_ids.cpp / glued_send.cpp were extended in forks (ttnn/ttnn/bringup/chunk_program_ttnn, layer_send_ttnn: segment count and header bytes as plan options, 8-slot glued send), no padding of work around them; 8x1k runs 8 real 1024-token segments (8192 real tokens, no pad row)"
+  },
+  {
+   "id": "OV-110",
+   "answer": "done",
+   "evidence": "results/PK8.1_report.md 'Host time a chunk against the segment count': exposed host at 131072 10.0 / 12.0 / 12.9 / 13.5 / 13.0 ms for 1 / 2 / 4 / 6 / 8 segments, at 524288 9.9 / 13.4 / 12.2 / 10.3 / 10.2; the ladder 4x2k vs 8x1k exposed host next to the walls (within -0.6 .. +3.6 ms, flat on the 4 -> 8 step of the same run)"
+  }
+ ],
+ "cited_only": [
+  "DS41-446"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PK8.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T03:39:48",
+  "head": "280b6ce375b",
+  "touched": [
+   "models/demos/common/bringup/knowledge/known_issues.md",
+   "models/demos/common/bringup/knowledge/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK8.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK8.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PK8.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_glued_derive_ops.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_glued_ids_ops.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_glued_ops.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_section_jitter.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/glued_derive.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/lane_rows.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/page_copy.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/snapshot_send.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/window_send.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/bringup_nanobind.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/CMakeLists.txt",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/README.md",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/chunk_program.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/chunk_program.hpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/chunk_program_nanobind.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/chunk_program_nanobind.hpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_device_operation.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_device_operation.hpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_program_factory.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_program_factory.hpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/derive.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/glued_ids.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/glued_rows.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/ids_reorder.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/owned_common.hpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/owned_home.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/owned_port.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/page_copy.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/page_multi.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/device/kernels/stamp.cpp",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/sources.cmake",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/tests/__init__.py",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/tests/source.yaml",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/tests/unit/__init__.py",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/tests/unit/test_glued_derive_ops.py",
+   "ttnn/ttnn/bringup/chunk_program_ttnn/tests/unit/test_glued_ids_ops.py",
+   "ttnn/ttnn/bringup/layer_send_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/layer_send_ttnn/CMakeLists.txt",
+   "ttnn/ttnn/bringup/layer_send_ttnn/README.md",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/glued_ring.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/glued_send.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/snap_home.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/snap_home_dyn.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/snap_home_multi.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/snap_port.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/snap_port_dyn.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/snap_port_multi.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/window_copy.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/window_send.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/kernels/window_send_fused.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_device_operation.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_device_operation.hpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_program_factory.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/device/layer_send_program_factory.hpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/layer_send.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/layer_send.hpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/layer_send_nanobind.cpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/layer_send_nanobind.hpp",
+   "ttnn/ttnn/bringup/layer_send_ttnn/sources.cmake",
+   "ttnn/ttnn/bringup/layer_send_ttnn/tests/__init__.py",
+   "ttnn/ttnn/bringup/layer_send_ttnn/tests/source.yaml",
+   "ttnn/ttnn/bringup/layer_send_ttnn/tests/unit/__init__.py",
+   "ttnn/ttnn/bringup/layer_send_ttnn/tests/unit/test_glued_ops.py"
+  ]
+ }
+}

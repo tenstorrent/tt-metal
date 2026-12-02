@@ -413,11 +413,13 @@ class DS41PrefillRuntime:
 
         if pos_dynamic() and packed_on() and glued_on() and self.gap_feed is None:
             # PB.9X (rule 20, OV-68): every packed chunk runs glued; its programs depend on a finite set of layout
-            # kinds (segment counts 1..6, fresh / continued requests, 1-token / idle segments: warm_glued_chunks), all
+            # kinds (segment counts 1..GLUED_MAX (PK8.1: 8), fresh / continued requests, 1-token / idle segments: warm_glued_chunks), all
             # warmed here in slots 0.. (junk KV there before serving, as the single chunks in slot 0)
             import torch
 
-            slots = list(range(min(6, int(kv_cache.contract.num_users))))
+            from ..packed import GLUED_MAX
+
+            slots = list(range(min(GLUED_MAX, int(kv_cache.contract.num_users))))
             descs = list(warm_glued_chunks(c, slots, m, self.mesh_device, replay=self.model.skip_mode == "decode"))
             # PB.BM: the first layout twice more, on the block path and on the plain one (both paths' programs)
             for n_, desc in enumerate(descs[:1] * 2 + descs):

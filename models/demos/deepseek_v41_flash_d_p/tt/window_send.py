@@ -234,7 +234,7 @@ K_WINDOW, K_WINDOW_FUSED, K_SNAP_STATIC, K_SNAP_DYN, K_SNAP_MULTI, K_GLUED = ran
 def native_plan(mesh, kind: int, hops: list, consts: list, sems: list, pattern=(), wraps=(False, False)):
     """NC.3: the ttnn.layer_send plan of one send instance (made once; its hash once)."""
     R, C = tuple(mesh.shape)
-    return ttnn._ttnn.operations.layer_send.layer_send_plan(
+    return ttnn.bringup.layer_send_plan(
         kind, R, C, bool(wraps[0]), bool(wraps[1]), hops, [int(x) for x in consts], [int(x) for x in sems],
         [int(x) for x in pattern],
     )  # fmt: skip
@@ -443,7 +443,7 @@ class WindowSend:
         if self._nfplan is None:
             consts = self._consts() + [self.copy_cores, COPY_BATCH, RING_PIECES, WINDOW_ROW0]
             self._nfplan = native_plan(self.mesh, K_WINDOW_FUSED, self._hops, consts, [self._sem_addr])
-        ttnn.layer_send(io, self._nfplan, vals)
+        ttnn.bringup.layer_send(io, self._nfplan, vals)
 
     def __call__(self, region: ttnn.Tensor, tail: ttnn.Tensor) -> None:
         assert self._geom(region) == [self.pages, self.page_bytes], (region.shape, self.pages)
@@ -451,4 +451,4 @@ class WindowSend:
         io = [region, tail]
         if self._nplan is None:
             self._nplan = native_plan(self.mesh, K_WINDOW, self._hops, self._consts(), [self._sem_addr])
-        ttnn.layer_send(io, self._nplan, [])
+        ttnn.bringup.layer_send(io, self._nplan, [])

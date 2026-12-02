@@ -47,9 +47,12 @@ import ttnn
 
 from .ccl import pin
 from .common import DRAM, SP_AXIS, TP_AXIS
+from .packed import GLUED_MAX
 
-HDR_WORDS = 32  # header words: n + 4 x GLUED_SEGS fields, padded to 128 bytes
-GLUED_SEGS = 6
+GLUED_SEGS = GLUED_MAX  # PK8.1: PACKED_SEGS_MAX (8; 6 before)
+# header words: n + 4 x GLUED_SEGS fields, rounded up to 16 words (64 bytes) and at least 32: 32 (128 bytes) at 6
+# segments, 48 (192 bytes) at 8 (PK8.1: the G1 ask's 32 words hold 7 segments at most)
+HDR_WORDS = max(32, -(-(1 + 4 * GLUED_SEGS) // 16) * 16)
 N_TABLES = 64  # (tt/packed_glued: ChipRows tables a chunk, words a table)
 TABLE_WORDS = 32
 WINDOW = 128
@@ -74,12 +77,13 @@ def slot(kind: str, p: int, phased: bool = False, long_: bool = False) -> int:
     """The ChipRows table slot of the idx program's piece tables: 'phase' (pass p's rows rolled to the alone chip
     rows), 'keep' (pass p's top-k rows -> its segment's rows; phased or not), 'cand' (the candidate pool's keep rows of
     the chips whose pool is long / short)."""
+    S = GLUED_SEGS  # (PK8.1: the derive kernel's slots follow its segment count; 6: the slots before)
     if kind == "phase":
         return p
     if kind == "keep":
-        return 6 + 6 * int(phased) + p
+        return S + S * int(phased) + p
     assert kind == "cand", kind
-    return 18 + 12 * int(long_) + 6 * int(phased) + p
+    return 3 * S + 2 * S * int(long_) + S * int(phased) + p
 
 
 def header_words(desc) -> list:
@@ -681,8 +685,10 @@ class Derive:
         plan = self._nplans.get(key)
         if plan is None:
             ct = [self.chunk, self.sp, self.tp, self.R, self.block, self.align]
+            if GLUED_SEGS != 6:  # PK8.1: the fork's option (segment slots, header bytes); 6: the program before
+                ct += [GLUED_SEGS, 4 * HDR_WORDS]
             plan = self._nplans[key] = native_plan(self.mesh, K_DERIVE, ct, secs)
-        ttnn.chunk_program(io, plan, vals)
+        ttnn.bringup.chunk_program(io, plan, vals)
 
     def run(self, kind: str, params: tuple = (), values: tuple = ()) -> list:
         """The outputs of ``kind`` for this chunk (made once a chunk per (kind, params, values))."""

@@ -5,7 +5,7 @@
 ISOLATION AT CHIP BOUNDARIES on the serving entry (tests/packed/isolation_common.py: the contract, the two worlds,
 what is compared).
 
-Four packed chunks (8192 rows, 32 chips of 256 rows; every segment its whole chips), real text, DECODER_SKIP=decode,
+Five packed chunks (8192 rows, 32 chips of 256 rows; every segment its whole chips), real text, DECODER_SKIP=decode,
 each segment against the same request alone (a one-segment chunk in a slot of its own, the same boundaries):
 
     chunk 0  A[0,4096) 16 chips | B[0,1024) | C[0,256) 1 chip | H[0,2048) | D[0,512)            31 chips, 5 segments
@@ -15,6 +15,8 @@ each segment against the same request alone (a one-segment chunk in a slot of it
              D[1536,2560) split part 2                                                         20 chips (12 empty)
     chunk 3  H[2048,4096) (parked through chunks 1-2) | B[3072,3112) acks only (cap 3072) |
              G[2048,2304) 1 chip exactly | A[10112,12288) replay (write_start 10240) | K[0,1024) in E's slot  23 chips
+    chunk 4  PK8.1, EIGHT segments: K[1024,2048) | L[0,1) 1 token | A[12288,13312) | N[0,200) 1 chip |
+             H[4096,4352) 1 chip | D[2560,3584) | M[0,777) padded | G[2304,3328)                    23 chips
 A replay is a resumed request as tt-d-gen sends it: its history [0, P) written, the chunk starting P - 128 (the window
 replayed), write_start P (rows below P are never written by the chunk; a replay of rows nothing wrote would read the
 slot's own leftovers, which legitimately differ between a reused and a fresh slot).
@@ -53,11 +55,12 @@ S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's accuracy load: every layer, with the determinism check, OV-61)
 CHUNK = 8192
-# the slots' capacity: the engine's warm-up (runtime.compile -> tt/packed_device.warm_glued_chunks) needs >= ~112k (its
-# continued 6-segment kinds and its "far" kinds; below it the far kinds raise on a negative start, DS41-372); the load's
-# tables reach it through BATCH_MAX_SEQ (core/batch.hints; the accuracy load was 64512)
-MAX_SEQ = 114688
-BATCH_MAX_SEQ = 114688
+# the slots' capacity: the engine's warm-up (runtime.compile -> tt/packed_device.warm_glued_chunks) needs >= ~112k for
+# its continued 6-segment kinds and its "far" kinds (below it the far kinds raise on a negative start, DS41-372); PK8.1
+# (GLUED_MAX 8): its continued 8-segment kind (histories 2 x 8192 x 8 + 448) ends at 139712, so 147456 (18 chunks); the
+# load's tables reach it through BATCH_MAX_SEQ (core/batch.hints; the accuracy load was 64512)
+MAX_SEQ = 147456
+BATCH_MAX_SEQ = 147456
 CANARY = 9
 REQS = {  # name: (text offset, packed slot)
     "A": (0, 6),
@@ -68,6 +71,10 @@ REQS = {  # name: (text offset, packed slot)
     "H": (25000, 2),
     "G": (22000, 7),  # C's slot, after C's last chunk
     "K": (30000, 8),  # E's slot, after E's last chunk
+    # PK8.1: chunk 4's fresh requests, in warm-up junk slots (3-5: runtime.compile's glued kinds wrote them)
+    "L": (34000, 3),
+    "M": (36000, 4),
+    "N": (40000, 5),
 }
 CHUNKS = [
     [("A", 0, 4096, None), ("B", 0, 1024, None), ("C", 0, 256, None), ("H", 0, 2048, None), ("D", 0, 512, None)],
@@ -85,6 +92,18 @@ CHUNKS = [
         ("G", 2048, 2304, None),
         ("A", 10112, 12288, 10240),
         ("K", 0, 1024, None),
+    ],
+    # PK8.1 (OWNER 2026-12-01: 8 requests a chunk): eight segments, five continuing (A, H, G, K, D) and three fresh in
+    # reused slots (L 1 token, M 777 padded to 4 chips, N 1 chip)
+    [
+        ("K", 1024, 2048, None),
+        ("L", 0, 1, None),
+        ("A", 12288, 13312, None),
+        ("N", 0, 200, None),
+        ("H", 4096, 4352, None),
+        ("D", 2560, 3584, None),
+        ("M", 0, 777, None),
+        ("G", 2304, 3328, None),
     ],
 ]
 BYSTANDERS = [(2, 0, 3), (8, 1, 3), (CANARY, -1, 4)]  # (slot, after chunk a, before chunk b)

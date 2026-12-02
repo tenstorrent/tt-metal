@@ -622,7 +622,7 @@ def test_gather_engine_ab(mesh_device, monkeypatch):
     worse, wworse, mism, builds = 0, 0, 0, 0
     for c, sm in sums.items():
         case, p = c.rsplit("_p", 1)
-        tag_ = f"p{p}" if case == "lanes4x2k" else f"s1792_p{p}"
+        tag_ = {"lanes4x2k": f"p{p}", "lanes8x1k": f"8x1k_p{p}"}.get(case, f"s1792_p{p}")  # (PK8.1: 8 x 1024)
         off, on = sm["off"], sm["on"]
         _record(f"ge_exposed_ms_off_{tag_}", round(off["exposed"], 3))
         _record(f"ge_exposed_ms_on_{tag_}", round(on["exposed"], 3))
@@ -676,7 +676,7 @@ class _Clock:
             plan = self.plans[core] = native_plan(self.mesh, K_STAMP, list(core))
         i = self.n % self.SLOTS
         self.n += 1
-        ttnn.chunk_program([self.buf], plan, [i])
+        ttnn.bringup.chunk_program([self.buf], plan, [i])  # (PK8.1: the model's native_plan is the fork's)
         return i
 
     def read(self) -> list:
