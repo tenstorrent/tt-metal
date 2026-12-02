@@ -56,6 +56,7 @@ from .layers_magi2 import (
     to_f32,
 )
 from .mhc_mix import mhc_mix
+from .mhc_stats import mhc_post_stats, mhc_stats
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 
@@ -78,6 +79,31 @@ MHC_COEF = {"on": os.environ.get("MAGI2_MHC_COEF", "1") != "0"}
 # PostAdapter norms by MultiModalityRMSNorm.exact (exact fp32 row sums, generic_op apply); MAGI2_POST_EXACT=0 for
 # the ttnn ops (ttnn.sum's FPU reduce). Not bit-identical: the sums of squares are summed in another order.
 POST_EXACT = {"on": os.environ.get("MAGI2_POST_EXACT", "1") != "0"}
+# mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
+# generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
+# a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
+LAYERFUSE = {"on": os.environ.get("MAGI2_LAYERFUSE", "1") != "0", "stats": True,
+             # with "on": the post mix also makes the next _h's statistics (mhc_post_stats: the new streams read once)
+             "post": os.environ.get("MAGI2_LAYERFUSE_POST", "1") != "0",
+             # with "on": the MoE head split / merge as one tile permutation each (heads_kernel.py, bit-identical)
+             "heads": os.environ.get("MAGI2_LAYERFUSE_HEADS", "1") != "0"}  # fmt: skip
+
+
+_POST_CHECKED: dict = {}  # padded shape -> mhc_post_stats' streams were bitwise mhc_mix's on the first call
+
+
+def _heads(x: ttnn.Tensor, heads: int, head_dim: int, to_heads: bool) -> ttnn.Tensor:
+    """split_heads (to_heads) / merge_heads, by the tile permutation kernel when LAYERFUSE allows."""
+    if LAYERFUSE["on"] and LAYERFUSE["heads"]:
+        from .heads_kernel import can_permute, permute_heads
+
+        if can_permute(x, head_dim):
+            try:
+                return permute_heads(x, heads, to_heads)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to reshape + permute
+                LAYERFUSE["heads"] = False
+                logger.warning(f"permute_heads failed, using reshape + permute: {type(e).__name__}: {e}")
+    return split_heads(x, heads, head_dim) if to_heads else merge_heads(x)
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -1068,7 +1094,7 @@ class CoreMultiHeadMoE(Module):
         lay, hl, d, sec = self.layout, self.local_heads, self.d, self.sections
         if sec:
             sec.start()
-        x_heads = split_heads(x, hl, d)  # [1, hl, R, d]
+        x_heads = _heads(x, hl, d, True)  # [1, hl, R, d]
         weights = self.route(x_heads)  # [1, hl, R, E] fp32
         if sec:
             sec.mark("route_topk_weights")
@@ -1089,7 +1115,7 @@ class CoreMultiHeadMoE(Module):
             out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
             if sec:
                 sec.mark("reduce_scatter")
-            return merge_heads(out)
+            return _heads(out, hl, d, False)
         # Every device's expert loads (host sync): the tiers and each device's experts in load order.
         load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
         state = self.spec.get(n) if self.speculate and self.ranked is not None else None
@@ -1294,6 +1320,8 @@ class PreviewLayer(Module):
         self.fold_norm = FOLD_MHC_NORM  # mHC norm weight folded into the projection (_h)
         self._folded: dict[int, ttnn.Tensor] = {}
         self.sections: Sections | None = None  # opt-in time per mHC / sublayer section (profiling)
+        self.next_layer: tuple = ()  # (the next PreviewLayer,) in a PreviewBlock
+        self._stats = None  # (s, phi, ss, p): s's mHC statistics, made by the post mix before (LAYERFUSE)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         n = MHC_STREAMS
@@ -1337,9 +1365,22 @@ class PreviewLayer(Module):
         if not self.fold_norm:
             y = norm(s, masks if norm.num_modality > 1 else None)
             return matmul(y, phi.data, dtype=ttnn.float32, compute=self.compute)
-        ms = ttnn.multiply(sumsq(s), 1.0 / norm.dim)
+        phi_f = self._phi_folded(phi)
+        ss = p = None
+        hit, self._stats = self._stats, None
+        if hit is not None and hit[0] is s and hit[1] is phi:
+            ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats)
+        elif LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
+            try:
+                ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the separate ops
+                LAYERFUSE["stats"] = False
+                logger.warning(f"mhc_stats failed, using row_sumsq + matmul: {type(e).__name__}: {e}")
+        if ss is None:
+            ss = sumsq(s)
+            p = matmul(s, phi_f, dtype=ttnn.float32, compute=self.compute)
+        ms = ttnn.multiply(ss, 1.0 / norm.dim)
         rs = ttnn.rsqrt(ttnn.add(ms, norm.eps))
-        p = matmul(s, self._phi_folded(phi), dtype=ttnn.float32, compute=self.compute)
         if norm.num_modality > 1:
             nw, r = phi.data.shape[-1], p.shape[2]
             p = select_rows([ttnn.slice(p, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + nw]) for m in range(norm.num_modality)],
@@ -1403,6 +1444,16 @@ class PreviewLayer(Module):
             out = term if out is None else ttnn.add(out, term)
         return to_bf16(out)
 
+    def _stats_target(self, where: str):
+        """(layer, phi) of the _h that reads this sublayer's post-mix output: this layer's MLP one after attention,
+        the next layer's attention one after the MLP; None without a next layer or with the fold off."""
+        if not LAYERFUSE["on"]:
+            return None
+        layer = self if where == "attn" else (self.next_layer[0] if self.next_layer else None)
+        if layer is None or not layer.fold_norm or not layer.affine:
+            return None
+        return layer, layer.mhc_phi_fused_mlp if where == "attn" else layer.mhc_phi_fused_attn
+
     def _post(self, s: ttnn.Tensor, h: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """s'_i = sum_j h_res_ij s_j + h_post_i * out, h_post / h_res rounded to bf16; returns bf16 [1, 1, R, 12288]."""
         n, r = MHC_STREAMS, h.shape[2]
@@ -1413,7 +1464,29 @@ class PreviewLayer(Module):
                                                       fused=True))  # fmt: skip
             if out.memory_config().is_sharded():
                 out = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
-            return mhc_mix(s, h_res, n, y=to_bf16(out), post=hp, n_out=n, post_off=n)
+            y = to_bf16(out)
+            target = self._stats_target(where)
+            if target is not None and LAYERFUSE["post"]:
+                layer, phi = target
+                try:
+                    # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
+                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n)
+                    shape_key = tuple(s.padded_shape)
+                    if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's
+                        ref = mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
+                        dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+                        same = bool((dev(s_new).view(torch.int16) == dev(ref).view(torch.int16)).all())
+                        _POST_CHECKED[shape_key] = same
+                        logger.info(f"mhc_post_stats self-check {shape_key}: bitwise equal to mhc_mix: {same}")
+                        if not same:
+                            LAYERFUSE["post"] = False
+                            return ref
+                    layer._stats = (s_new, phi, ss, p)
+                    return s_new
+                except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
+                    LAYERFUSE["post"] = False
+                    logger.warning(f"mhc_post_stats failed, using mhc_mix: {type(e).__name__}: {e}")
+            return mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
         scale, bias = self.affine[where]["post"]
         h_post = ttnn.slice(h, [0, 0, 0, n], [1, 1, r, 2 * n])
         h_post = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_post, scale), bias)), 2.0))
@@ -1529,6 +1602,9 @@ class PreviewBlock(Module):
     def __init__(self, layout: MeshLayout, layer_ids: list[int], **moe_kwargs):
         super().__init__()
         self.layers = ModuleList(PreviewLayer(layout, i, **moe_kwargs) for i in layer_ids)
+        layers = list(self.layers)
+        for a, b in zip(layers, layers[1:]):
+            a.next_layer = (b,)  # (a tuple: not a child module) its MLP post mix also gives b's first mHC statistics
 
     def forward(self, s, rope, masks, logical_n):
         for layer in self.layers:

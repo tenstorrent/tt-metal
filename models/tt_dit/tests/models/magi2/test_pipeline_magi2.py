@@ -317,6 +317,23 @@ def test_preview_pass_time(mesh_device):
         switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
         switches["rope"] = (lambda on: ek_mod.ROPE.update(on=on), lambda: ek_mod.ROPE["on"])
         switches["postexact"] = (lambda on: tm_mod.POST_EXACT.update(on=on), lambda: tm_mod.POST_EXACT["on"])
+        from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+
+        # a21, everything off (the tip: mix mode 0, row_sumsq + matmul) vs everything on (mix mode 2, mhc_stats,
+        # mhc_post_stats); "mixonly": mix mode 2 vs 0 with the stats fusions off
+        def _a21(on, mix=True, fuse=True):
+            if mix:
+                mix_mod.MIX.update(mode=2 if on else 0)
+            if fuse:
+                tm_mod.LAYERFUSE.update(on=on)
+
+        a21_state = lambda: (mix_mod.MIX["mode"], sorted(mix_mod._BAD_MODES), dict(tm_mod.LAYERFUSE))  # noqa: E731
+        switches["a21"] = (_a21, a21_state)
+        switches["mixonly"] = (lambda on: (_a21(False, mix=False), _a21(on, fuse=False)), a21_state)
+        # the lossless a21 changes (MAGI2_LAYERFUSE: mhc_stats, mhc_post_stats, head permutes), mix mode as set (0)
+        switches["mixfpu"] = (lambda on: _a21(on, mix=False), a21_state)
+        # mhc_post_stats alone (the others on)
+        switches["layerfuse"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(post=on)), a21_state)
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
 
