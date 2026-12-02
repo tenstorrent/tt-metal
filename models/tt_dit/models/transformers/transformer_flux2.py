@@ -317,7 +317,8 @@ class Flux2Transformer(Module):
         # count at run time. A split layer would reduce-scatter its 128 output
         # channels over the token rows (too few channels to scatter over TP 8),
         # and that reduce-scatter compiles a program per token count. The
-        # weights are 0.75 MB.
+        # weights are inner_dim x 128 in bfloat16, 0.75 MiB for klein 4B and
+        # 1.5 MiB for FLUX.2-dev.
         self.proj_out = Linear(inner_dim, out_channels, bias=False, mesh_device=device)
 
         self.device = device
