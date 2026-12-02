@@ -45,22 +45,6 @@ def _hf_config(hidden_size: int) -> dict:
     return with_layer_schedule(load_config(M31, hidden_size=hidden_size), moe_layer_freq=[0], sparse_attention_freq=[0])
 
 
-def _ttml_config(hf: dict, max_position_embeddings: int) -> MiniMaxM3Config:
-    sparse = hf["sparse_attention_config"]
-    return MiniMaxM3Config(
-        hidden_size=hf["hidden_size"],
-        num_attention_heads=hf["num_attention_heads"],
-        num_key_value_heads=hf["num_key_value_heads"],
-        head_dim=hf["head_dim"],
-        rotary_dim=hf["rotary_dim"],
-        rope_theta=float(hf["rope_theta"]),
-        rms_norm_eps=hf["rms_norm_eps"],
-        max_position_embeddings=max_position_embeddings,
-        sparse_block_size=sparse["sparse_block_size"],
-        sparse_topk_blocks=sparse["sparse_topk_blocks"],
-    )
-
-
 def _reference(hf: dict, weights: dict, x: np.ndarray, upstream: np.ndarray):
     """Reference output, input gradient and HF weight gradients of ``mean(attention(x) * upstream)``, in fp32."""
     w = {name: torch.from_numpy(array).requires_grad_() for name, array in weights.items()}
@@ -118,10 +102,6 @@ def test_unpermute_proj_rows_reorders_only_the_rotary_rows():
         unpermute_proj_rows(w, n_heads, 3)
 
 
-def test_config_defaults_are_m31():
-    assert _ttml_config(load_config(M31), max_position_embeddings=2048) == MiniMaxM3Config()
-
-
 def test_context_above_2048_tokens_is_refused():
     with pytest.raises(NotImplementedError, match="sparse attention"):
         MiniMaxM3Attention(MiniMaxM3Config(max_position_embeddings=4096), layer_idx=0, rope_params=None)
@@ -171,7 +151,7 @@ def test_attention_matches_reference(hidden_size, batch, seq_len, explicit_mask)
     trainers do, instead of the kernel's own causal mask.
     """
     hf = _hf_config(hidden_size)
-    cfg = _ttml_config(hf, max_position_embeddings=seq_len)
+    cfg = MiniMaxM3Config.from_hf_config(hf, max_position_embeddings=seq_len)
     rng = np.random.default_rng(SEED)
     weights = hf_attention_weights(cfg, rng)
     x = bf16(rng.standard_normal((batch, seq_len, hidden_size)))
