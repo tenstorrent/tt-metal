@@ -309,7 +309,16 @@ class Scan:
     )
 
     def __init__(
-        self, mesh_device, cfg: ScanConfig, keys, slots, coords=None, chip_index=None, core_of=None, frames=None
+        self,
+        mesh_device,
+        cfg: ScanConfig,
+        keys,
+        slots,
+        coords=None,
+        chip_index=None,
+        core_of=None,
+        frames=None,
+        tables=None,
     ):
         self.mesh_device, self.cfg, self.keys = mesh_device, cfg, keys
         self.reader_noc = ttnn.NOC.NOC_1 if cfg.reader_noc else ttnn.NOC.NOC_0
@@ -325,7 +334,17 @@ class Scan:
         self.slots = list(slots)
         assert len(self.slots) == cfg.users
         shape = tuple(keys.shape)
-        assert shape[1:] == (1, cfg.stripe_rows, KEY_DIM) and max(self.slots) < shape[0], (shape, self.slots)
+        # tables (with frames=(Geometry, rank)): the users' tables at the start, and the key cache is then read through
+        # tables ONLY: it may have fewer slots than ``users`` x layers (a pool of frames: kv_store/frames.py Store,
+        # key_slots_for), and ``slots`` addresses nothing (the reader's argument is the layer's slot step).
+        self.paged = tables is not None
+        assert not self.paged or (
+            frames is not None and not isinstance(frames[0], int)
+        ), "tables: frames=(Geometry, rank)"
+        assert shape[1:] == (1, cfg.stripe_rows, KEY_DIM) and (self.paged or max(self.slots) < shape[0]), (
+            shape,
+            self.slots,
+        )
         rows, cols = tuple(mesh_device.shape)
         self.coords = [(r, c) for r in range(rows) for c in range(cols)] if coords is None else list(coords)
         self.chip_index = chip_index or (lambda coord: coord[0] * cols + coord[1])
@@ -356,7 +375,14 @@ class Scan:
                 geometry = kv_frames.Geometry.contiguous(kind, cfg.stripe_rows // kv_frames.FRAME_ROWS)
             self.geometry = geometry
             self.frame_tables = kv_device.FrameTables(mesh_device, self.cores, rows=cfg.users)
-            if geometry.frame_stride == 1:
+            if tables is not None:
+                assert len(tables) == cfg.users and geometry.frame_stride == 1
+                assert (
+                    shape[0] % geometry.kind.layers == 0
+                    and cfg.stripe_rows == geometry.slot_stride * kv_frames.FRAME_ROWS
+                )
+                self.set_frames(tables)
+            elif geometry.frame_stride == 1:
                 self.set_frames([geometry.identity_table(u) for u in range(cfg.users)])
 
         U = cfg.users
@@ -492,7 +518,7 @@ class Scan:
         every full-indexer layer of a step, a descriptor per layer."""
         cfg, mesh = self.cfg, self.mesh_device
         slots = self.slots if slots is None else list(slots)
-        assert len(slots) == cfg.users and max(slots) < tuple(self.keys.shape)[0], slots
+        assert len(slots) == cfg.users and (self.paged or max(slots) < tuple(self.keys.shape)[0]), slots
         scores_only = 1 if cfg.mode == "scores" else 0
         cores = _core_set(self.cores)
         noc = {core: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*core)) for core in self.cores}
