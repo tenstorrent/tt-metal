@@ -303,9 +303,149 @@
    "four": "to_qkv off only",
    "source": "this task, chain oq",
    "record": "/home/smarton/fasth3/data/t1150/out/v1t.oq/v1t-ex4s-10-f8-a-s44.json"
+  },
+  "m8a-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain ma",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025/v1tm025-ex4s-10-f8-a-s44.json"
+  },
+  "m8b-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.b-ex4s-10-f8-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four off",
+   "scene": "ex4",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain mb",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025.b/v1tm025-ex4s-10-f8-a-s44.json"
+  },
+  "m8a-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four on",
+   "scene": "alley",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain ma",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025/v1tm025-alley-10-f8-a-s6.json"
+  },
+  "m8b-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1tm025.b-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax + Mystic 8 forwards, the four off",
+   "scene": "alley",
+   "model": "ErosMax + Mystic 0.25 (v1tm025)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain mb",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1tm025.b/v1tm025-alley-10-f8-a-s6.json"
+  },
+  "t4a-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-ex4s-10-f4-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four on",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-ex4s-10-f4-a-s44.json"
+  },
+  "t4b-ex4": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-ex4s-10-f4-a-s44.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four off",
+   "scene": "ex4",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-ex4s-10-f4-a-s44.json"
+  },
+  "t4a-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-alley-10-f4-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four on",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-alley-10-f4-a-s6.json"
+  },
+  "t4b-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-alley-10-f4-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 4 forwards, the four off",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 4,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-alley-10-f4-a-s6.json"
+  },
+  "t8a-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, the four on",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "on",
+   "source": "this task, chain e0",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t/v1t-alley-10-f8-a-s6.json"
+  },
+  "t8b-alley": {
+   "path": "/home/smarton/fasth3/private/four-defaults/clips/v1t.b-alley-10-f8-a-s6.mp4",
+   "label": "blx04 (task 1150, served tree): ErosMax 8 forwards, the four off",
+   "scene": "alley",
+   "model": "ErosMax low-step file (v1t)",
+   "forwards": 8,
+   "four": "off",
+   "source": "this task, chain e1",
+   "record": "/home/smarton/fasth3/data/t1150/out/v1t.b/v1t-alley-10-f8-a-s6.json"
   }
  },
  "pairs": [
+  {
+   "name": "own-m8-ex4",
+   "a": "m8a-ex4",
+   "b": "m8b-ex4",
+   "scene": "ex4",
+   "title": "ErosMax + Mystic, 8 forwards, hedgehog start frame, seed 44: ours on blx04 (cell mystic8-ex4)",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-m8-alley",
+   "a": "m8a-alley",
+   "b": "m8b-alley",
+   "scene": "alley",
+   "title": "ErosMax + Mystic, 8 forwards, alley, seed 6: ours on blx04 (cell mystic8-alley)",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t4-ex4",
+   "a": "t4a-ex4",
+   "b": "t4b-ex4",
+   "scene": "ex4",
+   "title": "ErosMax low-step file, 4 forwards, hedgehog start frame, seed 44: ours on blx04",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t4-alley",
+   "a": "t4a-alley",
+   "b": "t4b-alley",
+   "scene": "alley",
+   "title": "ErosMax low-step file, 4 forwards, alley, seed 6: ours on blx04",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
+  {
+   "name": "own-v1t8-alley",
+   "a": "t8a-alley",
+   "b": "t8b-alley",
+   "scene": "alley",
+   "title": "ErosMax low-step file, 8 forwards, alley, seed 6: ours on blx04",
+   "counts": "counts: both clips ours on blx04, one encode, the same start noise; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+  },
   {
    "name": "own-v1t8-ex4",
    "a": "j155",

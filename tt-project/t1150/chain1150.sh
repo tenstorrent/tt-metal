@@ -8,7 +8,7 @@
 # Launch: ttp detach --idle-ok "waits on the blx04 broker" <name> -- bash chain1150.sh <name> <label> <plan> ...
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1150; P=/home/smarton/fasth3/tt-metal/tt-project
-N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}; CAP=8
+N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}; CAP=12
 SHA=${T1150_SHA:-$(cat $R/tree-9cf21b09f31b/COMMIT)}; RUN=run1150.sh; TREE="ltx-rt"
 export FH_URGENT_TASK=t1150
 source $P/harness/templates/chain/chainlib.sh

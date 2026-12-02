@@ -19,6 +19,12 @@
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
+# Clips added to a label's jobs, those already in blx04's line too (the 09:15 PST 12-02 update: the 4-forward clips ride
+# the split's all-on and all-off jobs): extra-<label>.plan joins the plan, extra-<label>.opt the optional plan. The
+# job's log names both as it ran them (plan=, opt=).
+X=/home/smarton/fasth3/tt-metal/tt-project/t1150
+[ ! -s "$X/extra-$LABEL.plan" ] || PLAN=$PLAN,$(tr -d ' \n' < "$X/extra-$LABEL.plan")
+[ ! -s "$X/extra-$LABEL.opt" ] || OPT=${OPT:+$OPT,}$(tr -d ' \n' < "$X/extra-$LABEL.opt")
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1150; D=$P/t1150
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build); JIT=$R/jit
@@ -48,13 +54,16 @@ TURBO=/home/sulphur/models/v1/v1t.safetensors; MYSTIC=/home/sulphur/models/v1/v1
 export T1150_ADAPTER=
 MODEL=${LABEL%%.*}; VARIANT=; [ "$MODEL" = "$LABEL" ] || VARIANT=${LABEL#*.}
 export T1150_LOAD_KEYS=
+# no low-res first stage in any arm (the 09:15 PST 12-02 update: full attention, H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0);
+# serving sets the same on ErosMax's 10 s 4-forward text job, the only cell with a low-res default (LOWRES_DEFAULTS)
+export MINIMAX_H3_LOWRES_STEPS=0
 case $MODEL in
 v1t) export H3_TRANSFORMER_FILE=$TURBO H3_TRANSFORMER_LAYOUT=comfy_pruned H3_SOL_ATTN=0
-  T1150_LOAD_KEYS="H3_SOL_ATTN"
+  T1150_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_LOWRES_STEPS"
   LEAF=comfy_pruned_v1t_$(stat -Lc %s $TURBO 2>/dev/null)_resident_adaln ;;
 v1tm025) export H3_TRANSFORMER_FILE=$MYSTIC H3_TRANSFORMER_LAYOUT=comfy_pruned
   export H3_SOL_ATTN=0 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160
-  T1150_LOAD_KEYS="H3_SOL_ATTN H3_SOL_TAU H3_SOL_DENSE_STEPS"
+  T1150_LOAD_KEYS="H3_SOL_ATTN H3_SOL_TAU H3_SOL_DENSE_STEPS MINIMAX_H3_LOWRES_STEPS"
   LEAF=comfy_pruned_v1tm025_$(stat -Lc %s $MYSTIC 2>/dev/null)_resident_adaln ;;
 *) echo "T1150_INPUT unknown label $LABEL"; exit 2 ;;
 esac
@@ -84,7 +93,7 @@ for f in $H3_TRANSFORMER_FILE $T1150_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/buil
   [ -e "$f" ] || { echo "T1150_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1150_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
-[ "$BUDGET" != check ] || { echo "T1150 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, adapter ${T1150_ADAPTER:-none}, file ${H3_TRANSFORMER_FILE:-none}, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"; exit 0; }
+[ "$BUDGET" != check ] || { echo "T1150 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, adapter ${T1150_ADAPTER:-none}, file ${H3_TRANSFORMER_FILE:-none}, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"; exit 0; }
 DRIVER=$D/drive_t1150.py
 if [ "${T1150_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1150_${LABEL}_collect.py

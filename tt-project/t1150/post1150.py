@@ -7,6 +7,9 @@
                                        crops, frame-difference images, detail crops, face crops, PSNR between the arms
   post1150.py method                   /home/smarton/chat-run/method.py on every hedgehog clip not measured yet (one start picture)
   post1150.py index                    clips/index.jsonl: one row a clip, every field copied from its job record or lane log
+  post1150.py tell <pair> ...          pairs/tell-<pair>.txt: the chat text of a pair (numbers by script; no still read)
+  post1150.py tellsplit                pairs/tell-split.txt: the split by the numbers
+  post1150.py proof                    pairs/proof.json: each pair of our own clips, its arms proved from the job logs' load_switches= lines
   post1150.py table                    TABLE.txt and pages/index.html (verdicts by RULE.txt's margins; reads from reads.json)
 
 Clips and pairs are listed in pairs1150.json beside this file. Nothing here opens a device or writes outside
@@ -341,6 +344,142 @@ def index():
     return rows
 
 
+BROKER = Path("/var/log/tt-device-broker")
+RECORDS = TMP.parent / "out"
+FOUR = {"MINIMAX_H3_AGMM_MODE": "accurate", "MINIMAX_H3_QKV_MM_FIDELITY": "hifi2", "MINIMAX_H3_FF_UP_MM_FIDELITY": "hifi2", "MINIMAX_H3_SDPA_MM_FIDELITY": "hifi2"}
+SHORT = {"MINIMAX_H3_AGMM_MODE": "matmul mode", "MINIMAX_H3_QKV_MM_FIDELITY": "to_qkv", "MINIMAX_H3_FF_UP_MM_FIDELITY": "FF-up", "MINIMAX_H3_SDPA_MM_FIDELITY": "SDPA"}
+
+
+def job_log(job, label):
+    """The broker's log of the job a record names (job ids repeat over the weeks: the newest log whose LABEL= line is the
+    record's label) and the header lines run1150.sh printed into it before the model was built."""
+    logs = sorted(BROKER.glob(f"*_{job}.log"), key=lambda q: q.stat().st_mtime, reverse=True) if job else []
+    for log in logs:
+        head = dict(re.findall(r"\[stdout\] (LABEL|SHA|job|plan|opt|load_switches)=(.*)", log.read_text(errors="replace")[:20000]))
+        if head.get("LABEL") == label:
+            return str(log), head
+    return None, {}
+
+
+def proof():
+    """Every pair whose two clips are this task's: each arm's switches from its job log's load_switches= line, which of the
+    four that line turns off, and the start noise of the two records compared. Nothing here is typed in by hand."""
+    c, out = cfg(), {}
+    mine = str(RECORDS)
+    for p in c["pairs"]:
+        A, B = c["clips"][p["a"]], c["clips"][p["b"]]
+        if not all(str(v.get("record", "")).startswith(mine) and Path(v["record"]).exists() for v in (A, B)):
+            continue
+        arms, why = {}, []
+        for arm, v in (("A", A), ("B", B)):
+            r = json.loads(Path(v["record"]).read_text())
+            log, head = job_log(r.get("job"), r.get("label"))
+            sw = dict(x.split("=", 1) for x in head.get("load_switches", "").split() if "=" in x)
+            off = sorted(SHORT[k] for k, val in FOUR.items() if sw.get(k) == val)
+            want = {"on": [], "off": sorted(SHORT.values())}.get(v["four"])
+            if want is None:  # a split arm: "<name> off only"
+                want = sorted(n for n in SHORT.values() if v["four"].startswith(n + " off only"))
+            steps = r.get("step_s") or []
+            first = {}  # what the model's first block held after the load, as the driver read it (information beside the log line)
+            try:
+                loads = [json.loads(x) for x in (Path(v["record"]).parent / "setup.jsonl").read_text().splitlines() if x.strip()]
+                loads = [x for x in loads if x.get("kind") == "load" and str(x.get("job")) == str(r.get("job"))]
+                first = {k: str(val) for k, val in ((loads[-1].get("applied") or {}) if loads else {}).items()
+                         if k in ("qkv_fidelity", "ff1_fidelity", "ff1_pin_fidelity", "sdpa_fidelity", "agmm_mode_resolved", "use_fused_agmm")}
+            except Exception as e:
+                first = {"error": f"{type(e).__name__}: {e}"[:160]}
+            arms[arm] = {"job": r.get("job"), "label": r.get("label"), "log": log, "load_switches": head.get("load_switches", "").strip(),
+                         "plan": head.get("plan"), "opt": head.get("opt"), "commit": head.get("SHA"), "off": off,
+                         "four": "the four on" if not off else "the four off" if len(off) == 4 else "only " + ", ".join(off) + " off",
+                         "noise_sha256": r.get("noise_sha256"), "forwards": r.get("forwards"), "render_s": r.get("render_s"),
+                         "forward_median_s": round(float(np.median(steps)), 3) if steps else None, "warnings": r.get("warnings") or [], "first_block": first}
+            for ok, text in ((log is not None, f"{arm}: no broker log of job {r.get('job')} names label {r.get('label')}"),
+                             (off == want, f"{arm}: the log turns off {off or 'none'}, the pair expects {want or 'none'}"),
+                             (sw.get("H3_SOL_ATTN") == "0" and sw.get("MINIMAX_H3_LOWRES_STEPS") == "0", f"{arm}: not full attention without a low-res stage in the log"),
+                             (r.get("token") in (head.get("plan", "") + "," + head.get("opt", "")).split(","), f"{arm}: the clip {r.get('token')} is not in the job's plan"),
+                             (r.get("forwards") == v["forwards"], f"{arm}: {r.get('forwards')} forwards ran, {v['forwards']} expected"),
+                             (not r.get("warnings"), f"{arm}: record warnings {r.get('warnings')}")):
+                if not ok:
+                    why.append(text)
+        same = bool(arms["A"]["noise_sha256"]) and arms["A"]["noise_sha256"] == arms["B"]["noise_sha256"]
+        if not same:
+            why.append(f"start noise differs: A {arms['A']['noise_sha256']}, B {arms['B']['noise_sha256']}")
+        out[p["name"]] = {"ok": not why, "why": why, "same_noise": same, **arms}
+        print(f"POST1150 proof {p['name']}: {'ok' if not why else 'FAILED ' + '; '.join(why)}", flush=True)
+    dst = OUT / "pairs" / "proof.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_text(json.dumps(out, indent=1))
+    os.replace(tmp, dst)
+    return out
+
+
+def tell(names):
+    """pairs/tell-<name>.txt: the chat text of each named pair from the files the other steps wrote. Numbers and verdicts by
+    script only: no still is read here, and the text says so."""
+    c, rows = cfg(), {r["key"]: r for r in index()}
+    meth = method_rows()
+    got = json.loads((OUT / "pairs" / "pairs.json").read_text()) if (OUT / "pairs" / "pairs.json").exists() else {}
+    proved = proof()
+    for p in c["pairs"]:
+        name = p["name"]
+        if name not in names:
+            continue
+        A, B, g, q = c["clips"][p["a"]], c["clips"][p["b"]], got.get(name) or {}, proved.get(name)
+        if not g:
+            print(f"POST1150 tell {name}: the pair is not made", flush=True)
+            continue
+        t = [f"task #1150 pair {name}: {p['title']}. Both clips ours (blx04 through the broker, served tree 9cf21b09f31b, full attention, no low-res stage).",
+             f"A {A['path']}", f"B {B['path']}", f"Pair video with the difference videos under it: {g['video']}"]
+        if q:
+            t.append("Arms by script from the job logs' load_switches= lines: " + "; ".join(
+                f"{arm} = job {q[arm]['job']}, {q[arm]['four']}" + (f" ({' '.join(x for x in q[arm]['load_switches'].split() if x.split('=')[0] in FOUR)})" if q[arm]["off"] else
+                                                                  " (the line names none of the four, so the tree's defaults ran)")
+                for arm in ("A", "B")) + f". Same start noise: {'yes' if q['same_noise'] else 'NO'} ({', '.join(d.get('video', '?') for d in (q['A']['noise_sha256'] or []))}). "
+                     + ("Proof ok." if q["ok"] else "PROOF FAILED: " + "; ".join(q["why"]) + "."))
+            t.append(f"Device seconds a clip from the job records: A {q['A']['render_s']}, B {q['B']['render_s']}; a forward (median of {q['A']['forwards']}): "
+                     f"A {q['A']['forward_median_s']} s, B {q['B']['forward_median_s']} s. No timing run: a job's first clip holds its set-up.")
+        else:
+            t.append("PROOF NOT MADE: no job record of ours for one of the clips.")
+        t.append(f"PSNR of luma between A and B at frames 0/8/24/120/240: {g['psnr']} dB.")
+        if p["scene"] == "ex4" and A["path"] in meth and B["path"] in meth:
+            v = verdicts(meth[A["path"]], meth[B["path"]])
+            pc = lambda xs: "/".join("%+.0f%%" % (100 * x) for x in xs)
+            t.append(f"method.py, by the numbers of RULE.txt: detail at frames 24/120 A {v['detail']['a']}, B {v['detail']['b']} ({pc(v['detail']['rel'])}): {v['detail']['by_numbers']}; "
+                     f"brightness (luma mean against the start picture) A {v['brightness']['a_mean']}, B {v['brightness']['b_mean']}: {v['brightness']['by_numbers']}; "
+                     f"static text/leaves A {v['static']['a']}, B {v['static']['b']} ({pc(v['static']['rel'])}): {v['static']['by_numbers']}.")
+        elif p["scene"] == "ex4":
+            t.append("method.py numbers: not made (see TABLE.txt).")
+        kinds = [k for k in ("detail", "temporal-sign", "temporal-flowers", "framediff-text", "framediff-leaves", "face", "temporal-stone", "temporal-door", "strip")
+                 if (OUT / "crops" / f"{name}-{k}.png").exists()]
+        t.append(f"Stills: {OUT}/crops/{name}-<kind>.png, kinds: {', '.join(kinds)}" + (" (face = 4x crops of frames 150-154, the same box in A and B)" if "face" in kinds else "") + ".")
+        t.append("This text is by script: numbers only. The by-eye half of RULE.txt (the 4x crops, her face) is not read yet; the read follows. Nobody watched motion.")
+        t.append(f"Page {OUT}/pages/index.html#{name}; table {OUT}/TABLE.txt")
+        dst = OUT / "pairs" / f"tell-{name}.txt"
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text("\n".join(t) + "\n")
+        os.replace(tmp, dst)
+        print(f"POST1150 tell {name}: {dst} ({len(' '.join(t))} characters)", flush=True)
+
+
+def tell_split():
+    """pairs/tell-split.txt: the split by the numbers (split_lines), once the six arms have their method.py rows."""
+    c, rows, meth = cfg(), {r["key"]: r for r in index()}, method_rows()
+    lines = split_lines(c, rows, meth)
+    proved = proof()
+    ok = {n: proved.get(n, {}).get("ok") for n in ("split-ends", "split-ox", "split-og", "split-of", "split-oq")}
+    t = ["task #1150, the split by the numbers: ErosMax 8 forwards, hedgehog start frame, seed 44, served tree 9cf21b09f31b, full attention; each arm has one of the four off "
+         "and the other three named on (v1t = the four on, v1t.b = the four off, ox = ring SDPA, og = matmul mode, of = FF-up, oq = to_qkv).", *lines,
+         "Arms proved by script from the job logs' load_switches= lines: " + ", ".join(f"{n} {'ok' if v else 'NOT PROVED' if v is None else 'FAILED'}" for n, v in ok.items()) + ".",
+         "RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it. Numbers by script; "
+         "the crops are not read yet; nobody watched motion.", f"Table {OUT}/TABLE.txt; page {OUT}/pages/index.html#split-numbers"]
+    dst = OUT / "pairs" / "tell-split.txt"
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_text("\n".join(t) + "\n")
+    os.replace(tmp, dst)
+    print(f"POST1150 tell split: {dst}", flush=True)
+
+
 def rel(a, b):
     return (b - a) / a if a else 0.0
 
@@ -414,6 +553,7 @@ def table():
     c, rows = cfg(), {r["key"]: r for r in index()}
     meth, got = method_rows(), json.loads((OUT / "pairs" / "pairs.json").read_text()) if (OUT / "pairs" / "pairs.json").exists() else {}
     reads = json.loads((HERE / "reads1150.json").read_text()) if (HERE / "reads1150.json").exists() else {}
+    proved = proof()
     txt = ["TABLE.txt of FastH3 task 1150 (order 2483): the four ComfyUI-layout speed defaults off (B) against on (A).",
            "Every number is from method.py on the clip files (one start picture), every verdict by RULE.txt beside this file.",
            "Reads of stills and crops are an AI's. Nobody watched motion. tt-metal main and the CPU reference are out of this task's scope.", ""]
@@ -448,6 +588,14 @@ def table():
             line += f"; a forward (median of the record's step times): A {fwd[0]}, B {fwd[1]} (a blx04 job's clip time holds its first-clip set-up, so compare the forwards)"
         txt.append("   " + line)
         page.append(f"<p>{html.escape(line)}</p>")
+        if name in proved:
+            q = proved[name]
+            line = ("arms from the job logs' load_switches= lines (by script): " + "; ".join(
+                f"{arm} blx04 job {q[arm]['job']} ({q[arm]['log']}): {q[arm]['four']} [{q[arm]['load_switches']}]" for arm in ("A", "B"))
+                + f"; the same start noise: {'yes' if q['same_noise'] else 'NO'} ({q['A']['noise_sha256']}); proof "
+                + ("ok" if q["ok"] else "FAILED: " + "; ".join(q["why"])))
+            txt.append("   " + line)
+            page.append(f"<p>{html.escape(line)}</p>")
         page.append("<table><tr><th></th><th>A</th><th>B</th></tr>" + "".join(
             f"<tr><td>{k}</td><td>{html.escape(str(ra.get(k)))}</td><td>{html.escape(str(rb.get(k)))}</td></tr>"
             for k in ("job", "video_id", "box_host", "served_mode", "steps", "label", "commit", "arm_env", "load_switches", "first_block", "noise_sha256", "sampler",
@@ -502,4 +650,4 @@ def table():
 
 if __name__ == "__main__":
     what = sys.argv[1]
-    {"pairs": lambda: pairs(sys.argv[2:]), "method": method, "index": index, "table": table}.get(what, lambda: export_label(what))()
+    {"pairs": lambda: pairs(sys.argv[2:]), "method": method, "index": index, "proof": proof, "table": table, "tell": lambda: tell(sys.argv[2:]), "tellsplit": tell_split}.get(what, lambda: export_label(what))()

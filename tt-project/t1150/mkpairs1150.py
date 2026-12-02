@@ -57,9 +57,27 @@ for key, label, what, four in ARMS:
     clip(key, f"{OUT}/clips/{label}-ex4s-10-f8-a-s44.mp4", f"blx04 (task 1150, served tree): ErosMax 8 forwards, {what}", "ex4", EM, 8, four, f"this task, chain {key}",
          record=f"{R50}/{label}/v1t-ex4s-10-f8-a-s44.json")
 
+# this task's own pairs on the served tree (the 09:15 PST 12-02 update): ErosMax + Mystic at 8 forwards, the low-step ErosMax
+# file at 4 forwards and its alley clip at 8, the four on (A) against the four off (B); full attention, no low-res stage
+NEW = (("m8", "v1tm025", MY, 8, "ErosMax + Mystic 8 forwards", "chain ma", "chain mb"), ("t4", "v1t", EM, 4, "ErosMax 4 forwards", "chain e0", "chain e1"),
+       ("t8", "v1t", EM, 8, "ErosMax 8 forwards", "chain e0", "chain e1"))
+for short, stem, model, fw, what, ca, cb in NEW:
+    for scene, tok in (("ex4", f"ex4s-10-f{fw}-a-s44"), ("alley", f"alley-10-f{fw}-a-s6")):
+        if (short, scene) == ("t8", "ex4"):
+            continue  # that pair is the split's ends (e0, e1)
+        for arm, label, text, four, chain in (("a", stem, "the four on", "on", ca), ("b", stem + ".b", "the four off", "off", cb)):
+            clip(f"{short}{arm}-{scene}", f"{OUT}/clips/{label}-{tok}.mp4", f"blx04 (task 1150, served tree): {what}, {text}", scene, model, fw, four, f"this task, {chain}",
+                 record=f"{R50}/{label}/{stem}-{tok}.json")
+
 OURS = "counts: both clips ours on blx04, one encode, the same start noise"
 FD = "front door: f301 against f302, same request; static regions get no verdict (only f301 filters its encode)"
 HEDGE, ALLEY = "hedgehog start frame, seed 44", "alley, seed 6"
+OWN = OURS + "; served tree 9cf21b09f31b, this task's driver, full attention, no low-res stage"
+pair("own-m8-ex4", "m8a-ex4", "m8b-ex4", "ex4", f"ErosMax + Mystic, 8 forwards, {HEDGE}: ours on blx04 (cell mystic8-ex4)", OWN)
+pair("own-m8-alley", "m8a-alley", "m8b-alley", "alley", f"ErosMax + Mystic, 8 forwards, {ALLEY}: ours on blx04 (cell mystic8-alley)", OWN)
+pair("own-v1t4-ex4", "t4a-ex4", "t4b-ex4", "ex4", f"ErosMax low-step file, 4 forwards, {HEDGE}: ours on blx04", OWN)
+pair("own-v1t4-alley", "t4a-alley", "t4b-alley", "alley", f"ErosMax low-step file, 4 forwards, {ALLEY}: ours on blx04", OWN)
+pair("own-v1t8-alley", "t8a-alley", "t8b-alley", "alley", f"ErosMax low-step file, 8 forwards, {ALLEY}: ours on blx04", OWN)
 pair("own-v1t8-ex4", "j155", "j165", "ex4", f"ErosMax low-step file, 8 forwards, {HEDGE}: blx04 jobs 155 and 165 of task 1125", OURS + " (tree 3159993419c8, task 1125's driver)")
 pair("fd-v1t8-ex4", "fd301-v1t8-ex4", "fd302-v1t8-ex4", "ex4", f"ErosMax low-step file, 8 steps, {HEDGE}: front door", FD, static_verdict=False, b_filtered="fd302-v1t8-ex4-f")
 pair("fd-v1t8-alley", "fd301-v1t8-alley", "fd302-v1t8-alley", "alley", f"ErosMax low-step file, 8 steps, {ALLEY}: front door", FD)
