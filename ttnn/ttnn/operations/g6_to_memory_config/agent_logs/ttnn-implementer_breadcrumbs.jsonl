@@ -41,3 +41,4 @@
 {"event":"test_run","what":"R3 final, median of 3","result":"2183 260.2, 2184 203.2, 2179 141.3, 2182 52.1, 2178 22.4, bf16 interleaved 31.0 us; unit 87/87; golden slice 19/19; bit-exact","ts":"2026-11-27T15:11:57-05:00"}
 {"event":"test_run","status":"pass","tests":"unit dir 97/97 + decode_plans 6/6 + zero-program tmc 10/10 + golden slice 182/182","refinement":4,"ts":"2026-12-01T21:45:08+01:00"}
 {"event":"refinement_complete","refinement":4,"outcome":"x","q2179_us":[143.5,124.3],"q2181_us":[63.7,57.8],"q2180_us":[67.8,61.1],"q2177_ns":[3274,3221],"q2163_ns":[993,951],"q2162_ns":[1230,1064],"ts":"2026-12-01T21:53:52+01:00"}
+{"event":"test_run","refinement":5,"status":"pass","detail":"retime 3x61: Q2064 0.92x, Q2127 0.785x, Q2161 0.698x of stock; full A/B no regression; golden -k l1_interleaved 86 passed; unit dir 103 passed","ts":"2026-12-02T11:07:17+01:00"}

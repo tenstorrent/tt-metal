@@ -265,3 +265,16 @@ No kernel_lib helper applies (whole pages moved as bytes, no compute phase) and 
 
 ### Experiments (committed, `perf_experiments/`)
 `bounce_claim_prefetch/` (null), `bounce_write_path/` (bench with output poisoning, `test_bw_exact.py`), `valid_face_rows/` (op copy, pad probe `BENCH_PAD=1`, `test_vfr_synthetic.py`: bf16/bf8b/bf4b x H 1/5/16/20/31 x 4 regimes), `fanin_reshard/` (12x10 hook `BENCH_GRID`, per-core span and plan tools).
+
+## Refinement 5 — Beat stock on the three INTERLEAVED L1 -> WIDTH_SHARDED L1 decode cases (Q2064, Q2127, Q2161)
+- Date: 2026-12-02
+- What was done: Ablation first: an empty owner kernel takes 87 ns, the address walk with reads stubbed 385 ns, the full call 970 ns, and h = 1 costs the same as h = 16. So the 12-20 ns gap to stock was not setup: the pull was bound per transaction, with 17 serial one-packet reads on one RISC per owner, each address going through the interleaved accessor (a divide by 110 L1 banks). Two levers, both limited to a pull_shard from an L1 interleaved source:
+  (1) `PULL_L1_BANK_MOVERS = 2`: each owner's pages are split between NCRISC/NoC0 and BRISC/NoC1, reusing the existing two-mover pull config and owner_share_args. Measured with the accessor walk: 976/1004/1009 -> 891/766/685 ns. The same change on DRAM-interleaved sources was mixed, up to +68 % (Q2092 1186 -> 1950, Q2099 1253 -> 2109) because NoC1 DRAM reads are slow, so DRAM sources keep one mover.
+  (2) `PULL_L1_BANK_ADDRESSES`: per page of the mover's walk, the host passes the bank core's NoC xy and the byte offset as RT args (reusing run_address_args, at most RUN_ADDRESS_MAX_RUNS pages per mover). The page walk of g6::owner_walk now reads them when run_address_at != 0, and ASSERTs them against the accessor under --dev. Measured: one mover 970 -> 925 ns; on top of two movers 1-2 %.
+  Tried and dropped: a push by every L1 bank core (push_bank into the sharded target) took 1728 / 1391 / 1158 ns, because of the full-grid launch and the sharded accessor's address math.
+  Measurement tools: perf_experiments/decode_pull_interleaved/ (the knob-settable A/B harness wrapper, a summarizer, run.sh).
+- Accuracy achieved: bit-exact (the golden "exact" check) on [1,1,16,4352], [1,1,8,4352] and [1,1,1,4352], L1 interleaved -> width-sharded 8c 32x544
+- Golden test progress: slice -k l1_interleaved 86/86 passed, plus the DRAM-interleaved 31x4352 representative. Unit dir 103/103. The to_memory_config half of the g6_slice zero-program test passes, 10/10, run from a temporary copy: ttnn.operations.g6_slice is not in this checkout, so the file itself cannot be collected here.
+- Perf (device ns medians, 3 sessions x 61 launches, alternating side order): Q2064 stock ~958 -> ours 883-887 (0.92-0.93x), Q2127 ~958 -> 753 (0.785x), Q2161 ~958 -> 668-670 (0.698x). Full A/B with 21 launches: all 105 cases faster than stock, none more than 3 % slower than ab_final.json.
+- Issues encountered: tests/ttnn/unit_tests/operations/g6_slice/test_g6_zero_program_forms.py does not import in this checkout (no ttnn.operations.g6_slice). This is a checkout issue that predates this refinement.
+- Tests added: none. The existing golden cells cover the new path, and the --dev run exercises the address ASSERT.
