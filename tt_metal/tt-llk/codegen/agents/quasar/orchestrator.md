@@ -140,6 +140,7 @@ Grep that output for `{op}` (and its synonyms) to find the matching line:
 - Blackhole/Wormhole use letter-based names (`llk_unpack_A.h`); Quasar uses
   semantic names (`llk_unpack_unary_operand.h`) — expect to eyeball nearby
   matches rather than get an exact string hit.
+- The output includes each arch's `experimental/` folders. Prefer an exact `{op}` match there over a near-named non-experimental kernel (e.g. `topk_xl` is `ckernel_sfpu_topk_xl.h` under `sfpu/experimental/`, not `ckernel_sfpu_topk.h`). For a non-SFPU `experimental/` reference, write the Quasar dest under `tt_llk_quasar/llk_lib/experimental/`.
 - `{kernel_path}` is the matching path **exactly as `execute_step_discover_kernels` printed it** — tt-llk-relative and directly openable from `tt_metal/tt-llk`: e.g. `tt_llk_{arch}/common/inc/sfpu/ckernel_sfpu_gelu.h`, `tt_llk_{arch}/llk_lib/llk_math_matmul.h`, or (metal-layer) `../hw/ckernels/{arch}/metal/llk_api/llk_sfpu/ckernel_sfpu_{op}.h`. Do **not** strip or rewrite the prefix — every consumer opens this value directly.
 - **SFPU only — `ckernel_sfpu_{op}.h` exists for the same `{ref_arch}` in both
   the tt-llk-layer and metal-layer loop output** → use the metal-layer file as
