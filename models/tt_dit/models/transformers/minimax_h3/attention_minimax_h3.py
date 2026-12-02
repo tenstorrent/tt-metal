@@ -132,11 +132,13 @@ class MiniMaxH3Attention(Module):
         agmm_mode: AgmmMode | str | None = None,
         matmul_profile: str | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        sdpa_topology: ttnn.Topology | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
         `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`), with `matmul_profile="image"` applying the
-        image overrides (`IMAGE_AGMM_PINS`)."""
+        image overrides (`IMAGE_AGMM_PINS`). `sdpa_topology` is the ring joint SDPA's (default: the CCL manager's);
+        the op hangs on a ring of two devices, so SP=2 needs `ttnn.Topology.Linear` (the same link pair)."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -298,15 +300,11 @@ class MiniMaxH3Attention(Module):
             and self.exp_ring_num_passes <= self.exp_ring_max_passes
         )
         self._exp_sdpa_program_configs: dict[int, ttnn.SDPAProgramConfig | None] = {}
-        # Ring joint SDPA hangs with a ring of two (a 4x2 DP replica's SP pair); two chips are the same link pair as a
-        # line, which the op supports, so SP=2 runs it as a line. MINIMAX_H3_RING_SDPA_TOPOLOGY overrides.
-        sdpa_topology = os.environ.get("MINIMAX_H3_RING_SDPA_TOPOLOGY", "").lower()
-        if sdpa_topology:
-            self.ring_sdpa_topology = {"ring": ttnn.Topology.Ring, "linear": ttnn.Topology.Linear}[sdpa_topology]
-        elif parallel_config.sequence_parallel.factor == 2:
-            self.ring_sdpa_topology = ttnn.Topology.Linear
-        else:
-            self.ring_sdpa_topology = ccl_manager.topology
+        self.ring_sdpa_topology = ccl_manager.topology if sdpa_topology is None else sdpa_topology
+        if self.use_ring and parallel_config.sequence_parallel.factor == 2 and self.ring_sdpa_topology == ttnn.Topology.Ring:
+            raise ValueError(
+                "ring joint SDPA hangs on a ring of two devices: at SP=2 pass sdpa_topology=ttnn.Topology.Linear"
+            )
 
         self.sdpa_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),

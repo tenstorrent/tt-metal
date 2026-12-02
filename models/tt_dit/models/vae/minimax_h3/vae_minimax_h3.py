@@ -101,6 +101,27 @@ class MiniMaxH3VaeConfig:
         self.frame_overlap = max(self.token_overlap * self.temporal_compression_ratio - self.frame_pre_padding, 0)
 
     @classmethod
+
+    def vit_decoder(self):
+        """The ViT decoder's architecture (`decoder_minimax_h3.ViTDecoderConfig`)."""
+        from .decoder_minimax_h3 import ViTDecoderConfig
+
+        return ViTDecoderConfig(
+            in_channels=self.latent_channels,
+            out_channels=self.out_channels,
+            patch_size=self.spatial_compression_ratio,
+            patch_size_t=self.decoder_patch_size_t,
+            num_layers=self.decoder_num_layers,
+            num_heads=self.decoder_num_attention_heads,
+            head_dim=self.decoder_attention_head_dim,
+            num_register_tokens=self.decoder_num_register_tokens,
+            ffn_mult=self.decoder_ffn_mult,
+            rope_theta=self.decoder_rope_theta,
+            rope_dim_ratio=self.decoder_rope_dim_ratio,
+            rope_num_axes=self.decoder_rope_num_axes,
+            eps=self.decoder_norm_eps,
+        )
+
     def from_pretrained(cls, path: str | os.PathLike) -> "MiniMaxH3VaeConfig":
         cfg = json.loads((Path(path) / "config.json").read_text())
         return cls(**{k: v for k, v in cfg.items() if not k.startswith("_")})
@@ -455,27 +476,13 @@ class MiniMaxH3Vae:
 
         num_frames, height, width = self.decode_unit_shape()
         seq_len = padded_sequence_length(num_frames * height * width, self.config.decoder_num_register_tokens + 1)
-        # The largest SDPA chunk that tiles the padded sequence: 192 for the video tile (1824), 96 for the image
-        # tile (288 = 256 patches + 5 suffix, padded).
         sdpa_chunk = next(c for c in (192, 160, 128, 96, 64, 32) if seq_len % c == 0)
         return MiniMaxH3ViTDecoder3d(
             num_frames=num_frames,
             height=height,
             width=width,
-            in_channels=self.config.latent_channels,
-            out_channels=self.config.out_channels,
-            patch_size=self.config.spatial_compression_ratio,
-            patch_size_t=self.config.decoder_patch_size_t,
-            num_layers=self.config.decoder_num_layers,
-            num_heads=self.config.decoder_num_attention_heads,
-            head_dim=self.config.decoder_attention_head_dim,
-            num_register_tokens=self.config.decoder_num_register_tokens,
-            ffn_mult=self.config.decoder_ffn_mult,
-            rope_theta=self.config.decoder_rope_theta,
-            rope_dim_ratio=self.config.decoder_rope_dim_ratio,
-            rope_num_axes=self.config.decoder_rope_num_axes,
+            config=self.config.vit_decoder(),
             sdpa_chunk=sdpa_chunk,
-            eps=self.config.decoder_norm_eps,
             mesh_device=self.mesh_device,
         )
 
@@ -930,10 +937,7 @@ class MiniMaxH3Vae:
 
         num_frames, height, width = latent_shape
         mark = time.perf_counter()
-        # `.float()` per tile rather than once over the whole batch: the batch is 32 x 22 MB and
-        # upcasting it whole allocates a 5 GB fp32 intermediate only to slice it 32 ways. The blend
-        # still runs in fp32, so this is numerically identical -- the device output is bf16 either
-        # way, and upcasting earlier adds no information.
+        # Upcast per tile: upcasting the whole batch first would allocate a 5 GB fp32 intermediate.
         tiles = [
             unpatchify(
                 out[index : index + 1].float(),

@@ -212,9 +212,6 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             max_sequence_length = _arena_rows(arena_caps)
         self.dynamic_length = dynamic_length
         self.bucket_denoise = not dynamic_length
-        # Persistent CCL buffers: without them every all-gather-matmul host-syncs the device first (150 per DiT
-        # step at 4K, ~0.45 ms of idle device each). The eager loops run inside `transient_ping_pong_buffers`, so
-        # the per-length pairs they add are freed after each request and do not accumulate across lengths.
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
         # Keep the latents and the Euler update on device (same bits as the host update); see _denoise_image.
         self.device_latents = device_latents
@@ -247,13 +244,11 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         self.last_program_cache_misses: dict[str, int] = {}
 
         self.ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
-        # The text encoder, vision tower and VAE share this manager. Their ring joint SDPA hangs with a ring of two (a
-        # 4x2 DP replica's SP pair), and two chips are the same link pair as a line, so SP=2 runs them as lines while
-        # the DiT keeps the ring. H3_IMAGE_ENCODER_TOPOLOGY (ring | linear) overrides.
-        encoder_default = ttnn.Topology.Linear if self.sp_factor == 2 else topology
-        encoder_topology = {"ring": ttnn.Topology.Ring, "linear": ttnn.Topology.Linear}.get(
-            os.environ.get("H3_IMAGE_ENCODER_TOPOLOGY", "").lower(), encoder_default
-        )
+        # Ring joint SDPA hangs on a ring of two devices (a 4x2 DP replica's SP pair). Two chips are the same link pair
+        # as a line, so at SP=2 every ring SDPA -- the DiT's and the encoders' -- runs as a line; the DiT's other
+        # collectives keep the ring.
+        self._sdpa_topology = ttnn.Topology.Linear if self.sp_factor == 2 else None
+        encoder_topology = self._sdpa_topology or topology
         self.encoder_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=encoder_topology)
         # The base `encode_prompt` frees this manager's transient ping-pong pairs after every encode (on video it is
         # shared by the VAE and the vision tower); here nothing else allocates through it, so the scope is a no-op.
@@ -306,8 +301,6 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
         )
         self._transformer = self._build_transformer()
-        # Prompts arrive padded to a warmed presentation rung, so the token refiner runs at that rung rather than
-        # at the 32768-row prompt arena (0.25 s a request at the cap).
         self._transformer.refine_at_input_length = True
         if self.host_adaln:
             self._host_modulation = self._build_host_modulation()
@@ -350,6 +343,7 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             # takes the video pins instead, for an A/B.
             matmul_profile=None if os.environ.get("H3_IMAGE_MATMUL_PROFILE") == "video" else "image",
             host_modulation=self.host_adaln,
+            sdpa_topology=self._sdpa_topology,
         )
 
     def _select_bucket(self, seq_len: int) -> int:

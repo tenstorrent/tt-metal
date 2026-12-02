@@ -241,6 +241,7 @@ class MiniMaxH3Transformer3DModel(Module):
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
         host_modulation: bool = False,
+        sdpa_topology: ttnn.Topology | None = None,
     ) -> None:
         """`host_modulation`: the blocks hold no adaLN projections (13B params; 6.5 GB per chip at TP=4); every
         forward takes a `modulation_key` whose tables the host supplied (`set_modulation`, `HostModulation`).
@@ -374,6 +375,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
                     host_modulation=host_modulation,
+                    sdpa_topology=sdpa_topology,
                 )
                 for _ in range(num_layers)
             ]

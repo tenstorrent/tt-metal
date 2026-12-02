@@ -355,28 +355,20 @@ def build_visual_encoder(config: dict, mesh_device, num_frames: int, **overrides
 
 
 def build_visual_decoder(config: dict, mesh_device, **overrides):
-    from ....models.vae.minimax_h3.decoder_minimax_h3 import MiniMaxH3ViTDecoder3d
+    """The video VAE's ViT decoder at the decode tile; `overrides` replace `ViTDecoderConfig` fields."""
+    import dataclasses
 
-    kwargs = dict(
+    from ....models.vae.minimax_h3.decoder_minimax_h3 import MiniMaxH3ViTDecoder3d
+    from ....models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3VaeConfig
+
+    decoder_config = dataclasses.replace(MiniMaxH3VaeConfig(**config).vit_decoder(), **overrides)
+    return MiniMaxH3ViTDecoder3d(
         num_frames=DECODE_LATENT_FRAMES,
         height=LATENT_TILE,
         width=LATENT_TILE,
-        in_channels=config["latent_channels"],
-        out_channels=config["out_channels"],
-        patch_size=16,
-        patch_size_t=4,
-        num_layers=config["decoder_num_layers"],
-        num_heads=config["decoder_num_attention_heads"],
-        head_dim=config["decoder_attention_head_dim"],
-        num_register_tokens=config["decoder_num_register_tokens"],
-        ffn_mult=config["decoder_ffn_mult"],
-        rope_theta=config["decoder_rope_theta"],
-        rope_dim_ratio=config["decoder_rope_dim_ratio"],
-        eps=config["decoder_norm_eps"],
+        config=decoder_config,
         mesh_device=mesh_device,
     )
-    kwargs.update(overrides)
-    return MiniMaxH3ViTDecoder3d(**kwargs)
 
 
 def build_audio_decoder(config: dict, mesh_device, **overrides):

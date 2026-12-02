@@ -90,6 +90,7 @@ class MiniMaxH3TransformerBlock(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         host_modulation: bool = False,
+        sdpa_topology: ttnn.Topology | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
@@ -151,6 +152,7 @@ class MiniMaxH3TransformerBlock(Module):
             agmm_mode=agmm_mode,
             matmul_profile=matmul_profile,
             vsa_config=vsa_config,
+            sdpa_topology=sdpa_topology,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
