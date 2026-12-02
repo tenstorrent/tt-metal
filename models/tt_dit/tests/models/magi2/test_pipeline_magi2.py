@@ -177,7 +177,9 @@ def _low_precision_compare(model, batched_pass) -> dict:
     (MAGI2_LP_* env vars, see Magi2PreviewTransformer.low_precision_env) on the same input: its time and its velocity
     against the lossless one (PCC, relative RMSE). MAGI2_LP_SWEEP="name:KEY=v+KEY=v;name2:..." measures several
     configurations in turn (bf8 weights, once set, stay). Changes the model, so it runs last."""
-    if os.environ.get("MAGI2_LP_COMPARE") != "1":
+    # or a file lp_compare.txt next to the test (for a job already queued)
+    lp_file = os.path.exists(os.path.join(os.path.dirname(__file__), "lp_compare.txt"))
+    if os.environ.get("MAGI2_LP_COMPARE") != "1" and not lp_file:
         return {}
     # "+" separates keys too (sbatch --export splits on commas)
     sweep = [item.split(":", 1) if ":" in item else (item, item)
