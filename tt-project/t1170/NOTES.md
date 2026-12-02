@@ -54,8 +54,9 @@ Clean estimate PCC against ComfyUI, forwards 1-4:
 
 1. Read `out/done.json`, `out/rows.jsonl`, the end of `out/run.log`. Exit 3: hand off with the estimate. Exit 75:
    wait on memory. Exit 2: read the STOP line.
-2. Build the per-forward table (control row; forwards 1-4 under our frequencies: clean PCC video and audio, raw PCC
-   video and audio, seconds), beside the #1162 rows above. Save it under
+2. Build the per-forward table: `python3 -I -B tt-project/t1170/table1170.py /home/smarton/fasth3/data/t1170/out/rows.jsonl`
+   (control row; forwards 1-4 under our frequencies: clean PCC video and audio, raw PCC video and audio, seconds;
+   beside the #1162 rows above; tried on made-up rows only). Save it under
    `/home/smarton/fasth3/private/turbo-sampler/reference/`.
 3. Read it by the spec's step 2:
    - ComfyUI's audio moves as much as the device arms did (0.93-0.99): the audio rows under the bar are the
