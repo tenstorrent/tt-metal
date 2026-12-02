@@ -40,10 +40,10 @@ X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
 NAME = re.compile(r"^([a-z0-9]+)-(ex1|ex4s|ex4|c4)-(6|10)-f(\d+)-([a-z][a-z0-9]*)-s(\d+)$")
-RANK = {"a": 0, "b": 5, "c": 6, "d": 7, "d12": 7.5, "e": 8}  # sparse to dense; any other arm (a ladder step) sits between a and b
-DESC = {"a": "as served", "b": "all dense", "c": "all dense, no low-res", "d": "c + main fidelity, no AdaLN precompute", "d12": "d at the vendor's video shift", "e": "tt-metal main"}
+RANK = {"a": 0, "b": 5, "c": 6, "cp": 6.5, "d": 7, "dp": 7.2, "d12": 7.5, "e": 8}  # sparse to dense; any other arm (a ladder step) sits between a and b
+DESC = {"a": "tree defaults of 9cf21b09f31b", "cp": "c, official prompt format", "dp": "d, official prompt format", "b": "all dense", "c": "all dense, no low-res", "d": "c + main fidelity, no AdaLN precompute", "d12": "d at video shift 12 (not the vendor's setting)", "e": "tt-metal main"}
 WIN, GRID, EDGE, NF = 256, 64, 32, 8
-KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
+KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256", "prompt_format", "prompt_chars", "text_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
         "latent_sha256", "crc32", "audio_sha256", "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "attention_log", "tree", "speed_defaults", "variant")
 
@@ -275,8 +275,10 @@ def look():
                 print(f"LOOK1122 {key}: arms {list(arms)} windows { {k: (v['x'], v['y']) for k, v in regions[key]['windows'].items()} }", flush=True)
             names = list(arms)
             dense = [a for a in names if a in "bcde"]
-            wanted = [(x, "a") for x in names if x not in ("a", "d12") and "a" in arms] + list(zip(dense[1:], dense[:-1]))
+            wanted = [(x, "a") for x in names if x not in ("a", "d12", "cp", "dp") and "a" in arms] + list(zip(dense[1:], dense[:-1]))
             wanted += [("d12", "d")] if "d12" in arms and "d" in arms else []  # the shift pair: one start noise, shift 12 left, shift 6 right
+            # the prompt-format pairs: one start noise and one text, official format left, plain right
+            wanted += [(x + "p", x) for x in "cd" if x + "p" in arms and x in arms]
             for left, right in wanted:
                 out = OUT / "pairs" / f"{key}-{left}-vs-{right}.mp4"
                 if out.exists():

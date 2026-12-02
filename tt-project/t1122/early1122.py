@@ -8,8 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script
 import facts1122  # noqa: E402
 
 OUT = Path("/home/smarton/fasth3/private/served-vs-dense")
-ARM = {"a": "as served", "b": "every forward dense", "c": "every forward dense, no low-res first forwards", "d": "c + main's matmul fidelity, no step cache, no AdaLN precompute",
-       "d12": "d at the vendor script's video shift 12, beside d at our shift 6", "e": "tt-metal main"}
+ARM = {"a": "tree defaults of served commit 9cf21b09f31b, before sulphur's switch", "cp": "c with the same text in MiniMax's official start-frame prompt format", "dp": "d with the same text in MiniMax's official start-frame prompt format", "b": "every forward dense", "c": "every forward dense, no low-res first forwards", "d": "c + main's matmul fidelity, no step cache, no AdaLN precompute",
+       "d12": "d at video shift 12, beside d at shift 6: not the vendor's setting (the vendor recommends 6 for this adapter)", "e": "tt-metal main"}
 rows = {}
 for line in (OUT / "clips" / "index.jsonl").read_text().splitlines():
     r = json.loads(line)
