@@ -3,7 +3,7 @@
 State at the first hand-off, 2026-12-02 about 08:55 PST. Nothing rendered yet: all device jobs wait in FastH3's
 queue on blx04 behind the pairs of user msg 2483 (and blx04 is held by live streams on and off).
 
-## What runs detached (run folder tt-project/state/runs/4185)
+## What runs detached (run folder tt-project/state/runs/4224)
 
 | chain (rc file) | what it submits | output |
 | --- | --- | --- |
@@ -46,3 +46,25 @@ Per chain: tt-project/t1151/<label>.{log,state,results,ran,done}. A job's record
 4. Trim /home/smarton/fasth3/data/t1151 (jit, jit-main, tmp, stage_e_lx tiles) and close or keep ledger entries #6965, #6966.
 5. `ttp obligation progress o413 ...` and `o440 ...` every 2 h (last: see the hand-off), receipts when the report is checked.
 6. `tt-project/harness/bin/tp-commit --check` lists none of t1151's files; remove tmp scratch.
+
+## Run 4224 (2026-12-02, after the host reboot at 09:55 PST)
+- Nothing had rendered before the reboot: no job of this task was ever submitted (queue gate, then the broker's recovery).
+  All five detached jobs were relaunched with the same commands under run folder 4224; blx04 broker jobs 233 (lx) and
+  234 (hf) were queued at 10:05 PST behind 8 jobs; gr, mlx and mhf submit when FastH3's queue gate has room.
+- `t1151-prog` (tt-project/t1151/prog1151.sh, detached too) reports each finished job to o413 and o440; nothing to do for it.
+- Spec update (coordinator, about 08:45 PST): the lift no longer waits for the user. Pass rule written BEFORE any lift
+  clip existed: /home/smarton/fasth3/private/darkening-proof/RULE-LIFT.txt (sha256 def7a6481c2b...). Never rewrite it.
+  At the judging wake, before any trim of out/: evaluate its 7 lines per form (g/h +1, c/d +2, s/t shadow) on both models.
+  Lines 1, 3-6 come from device-lx.json / device-hf.json and TABLE.txt; line 2 (clipping) is not in the reads yet: count
+  it from each arm's `<name>.start.png` (RGB values pushed to 255) and frame 0's stored luma outside 16-235.
+  - A pass: the chosen form lands as its own small commit: in `pipeline_minimax_h3.py`, where the start picture (`image=`,
+    not `last_image=`, not references) is prepared before the VAE encode; it must match `start_picture()` in
+    tt-project/t1151/drive_t1151.py (full-range RGB add before the encode; shadow form `rint(3.1 - 0.0115*Y)`); on by
+    default for start-frame requests, an env switch that turns it off, a CPU test by exact id, `ttp checks --target
+    origin/ltx-rt` on the exact commit, one more broker job (600 s, preemptable) of the default path on the landing head
+    (the update orders it; it is beyond the chain's cap of 6, so submit it with blx04-submit.sh after device lint),
+    `ttp push --detach`, `ttp note "landed: ..."`, one note to sulphur with the switch name (`[Authored by AI]`).
+  - A miss: nothing lands; REPORT.txt gives the forms as a proposal with the playable pairs and the fit table.
+  Estimate from task 1136's numbers (not a result): +1 and +2 likely miss the 0.5 band at one end; shadow-weighted is close.
+- Budget: the task had about $36 left at this hand-off. Do the guard landing and the lift verdict first, REPORT.txt next;
+  keep reads narrow (TABLE.txt and post.txt before any per-clip file; one sheet per model).
