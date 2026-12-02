@@ -4,15 +4,17 @@
 """A traced step through SubDeviceTraceController, which also captures models that load sub-device managers
 mid-forward. capture(): attach the controller, run `compile_runs` untimed calls, then capture one call into `output`.
 Allocate anything a replay writes into before capture(): a buffer allocated while the trace is live can land on its
-scratch. Leaving the `with` ends an open capture, syncs, releases and frees `output`; a
-cleanup error never replaces the error in flight."""
+scratch. Leaving the `with` ends an open capture, syncs, releases the trace and `output`; a cleanup error never replaces
+the error in flight. What the step returned is dropped, not freed: a fresh output goes with its last reference, and a
+buffer the caller still holds, such as a cache the step writes in place and returns, stays allocated. (deallocate,
+even with force=False, frees a tensor the caller holds when the step returns that same object.)"""
 
 import time
 
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
+from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 
@@ -38,7 +40,7 @@ class TracedStep:
         if self._attach is not None:
             self._attach(self.controller)
         for _ in range(self.compile_runs):
-            free(self.step())
+            self.step()  # dropped, not freed (see the module docstring)
         ttnn.synchronize_device(self.mesh_device)
         self._capturing = True
         self.controller.begin_capture()
@@ -58,7 +60,7 @@ class TracedStep:
                 self._capturing = False
             except Exception as e:  # still capturing: release() would raise, so skip it
                 logger.warning(f"ending the failed capture failed: {e}")
-        cleanup = [self._detach, lambda: free(self.output)]
+        cleanup = [self._detach]
         if not self._capturing:
             drain(self.mesh_device)
             cleanup.insert(0, self.controller.release)

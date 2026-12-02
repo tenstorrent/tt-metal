@@ -24,8 +24,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     pack_complement,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tt.kda.config import kimi_k3_program_config
 from models.demos.deepseek_v3_d_p.tt.kda.recurrence import _sp_links
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import (
@@ -593,8 +592,7 @@ def test_relay_chunk_scan_determinism(mesh_device, case):
     def step():
         return _run(relay, transforms, actual_start)
 
-    failure = check_determinism(mesh_device, step, lambda: TracedStep(mesh_device, step))
-    assert failure is None, failure
+    assert_deterministic(mesh_device, step, name=f"relay chunk scan {case}", outputs=["output", "carry"])
 
 
 # Device time of one relay call: its program's slowest chip under the realtime profiler, the median over single calls,
