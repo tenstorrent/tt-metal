@@ -99,6 +99,9 @@ def sft_collate_fn(
     examples: list,
     max_seq_len: int,
     pad_token_id: int,
+    mapper: Optional[Any] = None,
+    batch_size: Optional[int] = None,
+    pad_to: Optional[int] = None,
 ) -> Batch:
     """Collate a list of SFT examples into a :class:`Batch` with ttml tensors.
 
@@ -120,17 +123,31 @@ def sft_collate_fn(
     3. Normalises ``loss_mask`` so that ``mean(loss * loss_mask)`` equals the
        per-completion-token loss regardless of batch composition.
 
+    ``mapper`` (a ``ttnn`` mesh mapper) distributes the three tensors over the mesh, sharding the
+    batch dim across the data-parallel devices as ``causal_lm_collate_fn`` does. ``batch_size``
+    pads a short batch (the last one of a dataloader that keeps every example) with fully masked
+    rows up to that size, so the batch still splits evenly over the data-parallel devices and
+    its loss is the mean over its real tokens alone. ``pad_to`` pads every batch to that
+    sequence length instead of its longest example's: device attention needs a whole number of
+    32-token tiles, and one shape for every batch compiles its programs once.
+
     Returns a :class:`Batch` with ttml tensors in the standard shapes:
 
     * ``input_ids``  — ``[B, 1, 1, T]`` uint32
     * ``labels``     — ``[B, T]``        uint32
     * ``loss_mask``  — ``[B, 1, T, 1]`` bfloat16
     """
-    batch_size = len(examples)
+    if batch_size is not None and len(examples) > batch_size:
+        raise ValueError(f"sft_collate_fn: {len(examples)} examples for a batch of {batch_size}")
+    batch_size = batch_size if batch_size is not None else len(examples)
     seq_len = min(
         max(len(e["input_ids"]) for e in examples),
         max_seq_len,
     )
+    if pad_to is not None:
+        if pad_to < seq_len:
+            raise ValueError(f"sft_collate_fn: pad_to={pad_to} is shorter than the batch's {seq_len} tokens")
+        seq_len = pad_to
 
     input_ids_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
     labels_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
@@ -153,22 +170,14 @@ def sft_collate_fn(
     if total > 0:
         loss_mask_np *= (batch_size * seq_len) / total
 
+    # The mapper is passed only when given: a call without one is the single-device call it always was.
+    extra = (mapper,) if mapper is not None else ()
     return Batch(
         input_ids=ttml.autograd.Tensor.from_numpy(
-            input_ids_np.reshape(batch_size, 1, 1, seq_len),
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.UINT32,
+            input_ids_np.reshape(batch_size, 1, 1, seq_len), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, *extra
         ),
-        labels=ttml.autograd.Tensor.from_numpy(
-            labels_np,
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.UINT32,
-        ),
-        loss_mask=ttml.autograd.Tensor.from_numpy(
-            loss_mask_np,
-            ttnn.Layout.TILE,
-            ttnn.DataType.BFLOAT16,
-        ),
+        labels=ttml.autograd.Tensor.from_numpy(labels_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, *extra),
+        loss_mask=ttml.autograd.Tensor.from_numpy(loss_mask_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, *extra),
     )
 
 
