@@ -6,7 +6,7 @@
 // reader; the only change is that the per-dim tile counter lives in a local array rather than a scratchpad.
 //   * input tiles -> bound DataflowBuffer `dfb::in` (produced here, untilized by the compute kernel).
 //   * source      -> bound TensorAccessor `tensor::src` (the interleaved tiled input).
-//   * per-dim geometry (num_unpadded/num_padded/id_per_dim seed) -> positional runtime varargs.
+//   * per-dim geometry (num_unpadded/num_padded/id_per_dim seed) -> runtime array args.
 // Tiles past this core's share of the row are skipped (left as whatever the DFB held), as in the shared op.
 
 #include <stdint.h>
@@ -25,17 +25,14 @@ void kernel_main() {
     const uint32_t num_tiles_per_barrier = get_arg(args::num_tiles_per_barrier);
     const uint32_t num_tiles_per_row_this_core = get_arg(args::num_tiles_per_row_this_core);
 
-    // Positional runtime varargs: [ num_unpadded[0..num_dims) , num_padded[0..num_dims) ,
-    //   id_per_dim[0..num_dims) ]. id_per_dim is advanced as the read walks the input, so all three are
-    //   copied into local arrays (the host rejects ranks other than 4).
+    // id_per_dim is advanced as the read walks the input, so it is copied into a local array (the host
+    // rejects ranks other than 4).
+    const auto num_unpadded_sticks = get_arg(args::num_unpadded_sticks);
+    const auto num_padded_sticks = get_arg(args::num_padded_sticks);
     constexpr uint32_t MAX_RANK = 8;
-    uint32_t num_unpadded_sticks[MAX_RANK];
-    uint32_t num_padded_sticks[MAX_RANK];
     uint32_t id_per_dim[MAX_RANK];
     for (uint32_t j = 0; j < num_dims; ++j) {
-        num_unpadded_sticks[j] = get_vararg(j);
-        num_padded_sticks[j] = get_vararg(num_dims + j);
-        id_per_dim[j] = get_vararg(2 * num_dims + j);
+        id_per_dim[j] = get_arg(args::id_per_dim)[j];
     }
 
     const auto s0 = TensorAccessor(tensor::src);

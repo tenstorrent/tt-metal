@@ -15,14 +15,15 @@
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/math.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <ranges>
+#include <string>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <vector>
 
@@ -32,7 +33,7 @@ using namespace tt::tt_metal;
 namespace ttnn::prim::qsr {
 
 // Depth of the input and untilized DFBs, in rows of tiles.
-const uint32_t cb_buffer_size = 4;
+const uint32_t dfb_depth_rows = 4;
 
 static std::vector<std::tuple<std::vector<uint32_t>, std::vector<uint32_t>, std::vector<uint32_t>>>
 get_padded_slice_runtime_args_tile_sharded_output(
@@ -353,9 +354,26 @@ const ScratchpadSpecName PST_ZERO{"padded_slice_tile_zero"};
 const TensorParamName PST_INPUT{"padded_slice_tile_input"};
 const TensorParamName PST_OUTPUT{"padded_slice_tile_output"};
 // Layout of the legacy per-core argument vectors built above (the reader's first entry is the source
-// address, which the Metal-2 kernel takes from its tensor binding instead).
-constexpr uint32_t kReaderVarargsBase = 6;
-constexpr uint32_t kWriterVarargsBase = 5;
+// address, which the Metal-2 kernel takes from its tensor binding instead). Each vector ends with three
+// num_dims-long blocks, which become the runtime array args named below, in order.
+constexpr uint32_t kPstReaderArraysBase = 6;
+constexpr uint32_t kPstWriterArraysBase = 5;
+const std::array<std::string, 3> kPstReaderArrayNames = {"num_unpadded_sticks", "num_padded_sticks", "id_per_dim"};
+const std::array<std::string, 3> kPstWriterArrayNames = {"output_coord", "output_start_in_input", "output_end"};
+
+// Copies the per-dim blocks that start at `base` in `args` into the node's runtime array args.
+void add_pst_array_args_for_node(
+    KernelRunArgs& run,
+    const CoreCoord& core,
+    const std::vector<uint32_t>& args,
+    uint32_t base,
+    uint32_t num_dims,
+    const std::array<std::string, 3>& names) {
+    for (uint32_t k = 0; k < names.size(); ++k) {
+        const auto first = args.begin() + base + (k * num_dims);
+        run.runtime_array_arg_values[names[k]][core] = std::vector<uint32_t>(first, first + num_dims);
+    }
+}
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_program_artifacts(
@@ -373,10 +391,10 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
     const ttnn::Shape& input_padded_shape = a.padded_shape();
     TT_FATAL(
         input_padded_shape.rank() == 4, "Input tensor must be rank 4 for padded_slice operation with tiled inputs");
-    tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
-    uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
-    tt::DataFormat output_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
-    uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
+    tt::DataFormat input_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
+    uint32_t input_single_tile_size = tt::tile_size(input_data_format);
+    tt::DataFormat output_data_format = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
+    uint32_t output_single_tile_size = tt::tile_size(output_data_format);
 
     TT_FATAL(
         input_padded_shape[3] % tt::constants::TILE_WIDTH == 0,
@@ -431,14 +449,14 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
         DataflowBufferSpec{
             .unique_id = PST_IN,
             .entry_size = input_single_tile_size,
-            .num_entries = cb_buffer_size * max_num_tiles_per_row,
-            .data_format_metadata = input_cb_data_format,
+            .num_entries = dfb_depth_rows * max_num_tiles_per_row,
+            .data_format_metadata = input_data_format,
         },
         DataflowBufferSpec{
             .unique_id = PST_UNTILIZED,
             .entry_size = output_single_tile_size,
-            .num_entries = cb_buffer_size * max_num_tiles_per_row,
-            .data_format_metadata = output_cb_data_format,
+            .num_entries = dfb_depth_rows * max_num_tiles_per_row,
+            .data_format_metadata = output_data_format,
         },
     };
     // Zero source for the channel padding at the end of each output row: one row plus room to match the
@@ -467,22 +485,26 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
         .source =
             "ttnn/cpp/ttnn/operations/experimental/quasar/padded_slice/device/kernels/dataflow/"
             "padded_slice_reader_tiled_interleaved_start_id.cpp"};
-    reader.dfb_bindings = {ProducerOf(PST_IN, "in")};
+    reader.dfb_bindings = {
+        DFBBinding{.dfb_spec_name = PST_IN, .accessor_name = "in", .endpoint_type = DFBEndpointType::PRODUCER}};
     reader.tensor_bindings = {TensorBinding{.tensor_parameter_name = PST_INPUT, .accessor_name = "src"}};
     reader.compile_time_args = {{"num_tiles_per_row", max_num_tiles_per_row}};
     reader.runtime_arg_schema = {
-        .runtime_arg_names = {
-            "num_dims", "start_id", "num_tiles_per_core", "num_tiles_per_barrier", "num_tiles_per_row_this_core"}};
-    // Three num_dims-long blocks: num_unpadded_sticks, num_padded_sticks, then the id_per_dim seed.
-    reader.advanced_options.num_runtime_varargs = 3 * num_dims;
-    reader.hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
+        .runtime_arg_names =
+            {"num_dims", "start_id", "num_tiles_per_core", "num_tiles_per_barrier", "num_tiles_per_row_this_core"},
+        .runtime_array_args = {
+            {.name = kPstReaderArrayNames[0], .size = num_dims},
+            {.name = kPstReaderArrayNames[1], .size = num_dims},
+            {.name = kPstReaderArrayNames[2], .size = num_dims}}};
+    reader.hw_config = ttnn::create_reader_datamovement_config();
 
     KernelSpec writer{
         .unique_id = PST_WRITER,
         .source =
             "ttnn/cpp/ttnn/operations/experimental/quasar/padded_slice/device/kernels/dataflow/"
             "writer_unary_sharded_padded_tiled.cpp"};
-    writer.dfb_bindings = {ConsumerOf(PST_UNTILIZED, "untilized")};
+    writer.dfb_bindings = {DFBBinding{
+        .dfb_spec_name = PST_UNTILIZED, .accessor_name = "untilized", .endpoint_type = DFBEndpointType::CONSUMER}};
     writer.tensor_bindings = {TensorBinding{.tensor_parameter_name = PST_OUTPUT, .accessor_name = "out"}};
     writer.scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = PST_ZERO, .accessor_name = "zero"}};
     writer.compile_time_args = {
@@ -492,11 +514,15 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
         {"output_row_size_bytes", output_row_size_bytes},
         {"l1_alignment", l1_alignment}};
     writer.runtime_arg_schema = {
-        .runtime_arg_names = {
-            "total_num_tiles", "num_tiles_per_read", "num_sticks_this_core", "padded_channels_elems", "misalignment"}};
-    // Three num_dims-long blocks: the output_coord seed, output_start_in_input, then output_end.
-    writer.advanced_options.num_runtime_varargs = 3 * num_dims;
-    writer.hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
+        .runtime_arg_names =
+            {"total_num_tiles", "num_tiles_per_read", "num_sticks_this_core", "padded_channels_elems", "misalignment"},
+        .runtime_array_args = {
+            {.name = kPstWriterArrayNames[0], .size = num_dims},
+            {.name = kPstWriterArrayNames[1], .size = num_dims},
+            {.name = kPstWriterArrayNames[2], .size = num_dims}}};
+    // The writer only reads the untilized DFB's address and never hands the DFB to the NoC, so implicit sync
+    // has nothing to count.
+    writer.hw_config = ttnn::create_writer_datamovement_config();
 
     spec.kernels = {compute, reader, writer};
     spec.work_units = {
@@ -526,8 +552,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
              {"num_tiles_per_core", r[3]},
              {"num_tiles_per_barrier", r[4]},
              {"num_tiles_per_row_this_core", r[5]}});
-        reader_run.advanced_options.runtime_varargs[core] =
-            std::vector<uint32_t>(r.begin() + kReaderVarargsBase, r.end());
+        add_pst_array_args_for_node(reader_run, core, r, kPstReaderArraysBase, num_dims, kPstReaderArrayNames);
 
         AddRuntimeArgsForNode(compute_run.runtime_arg_values, core, {{"total_blocks", c[0]}});
 
@@ -539,8 +564,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
              {"num_sticks_this_core", w[2]},
              {"padded_channels_elems", w[3]},
              {"misalignment", w[4]}});
-        writer_run.advanced_options.runtime_varargs[core] =
-            std::vector<uint32_t>(w.begin() + kWriterVarargsBase, w.end());
+        add_pst_array_args_for_node(writer_run, core, w, kPstWriterArraysBase, num_dims, kPstWriterArrayNames);
         i++;
     }
 

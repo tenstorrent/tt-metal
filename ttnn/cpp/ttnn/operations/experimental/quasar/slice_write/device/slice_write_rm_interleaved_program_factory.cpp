@@ -4,10 +4,11 @@
 
 #include "slice_write_rm_interleaved_program_factory.hpp"
 
+#include <array>
 #include <cstdint>
+#include <string>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -190,6 +191,11 @@ const DFBSpecName SWI_IN_DFB{"slice_write_in_dfb"};
 const ScratchpadSpecName SWI_ROWS{"slice_write_rows"};
 const KernelSpecName SWI_READER{"slice_write_reader"};
 const KernelSpecName SWI_WRITER{"slice_write_writer"};
+// The writer's per-core argument vector ends with four num_dims-long blocks, which become these runtime
+// array args, in order.
+constexpr uint32_t kSwiWriterArraysBase = 9;
+const std::array<std::string, 4> kSwiWriterArrayNames = {
+    "num_unpadded_sticks", "num_padded_sticks", "id_per_dim", "rev_stride"};
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::create_program_artifacts(
@@ -213,7 +219,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
     auto [num_cores, all_cores, core_group_1, core_group_2, num_sticks_per_core_group_1, num_sticks_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_unpadded_sticks);
 
-    tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
+    tt::DataFormat data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
 
     uint32_t input_row_size_bytes = input_padded_shape[-1] * input.element_size();
     const uint32_t output_row_size_bytes = output.padded_shape()[-1] * output.element_size();
@@ -228,12 +234,12 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
                                     : ::hal::get_l1_alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
 
-    // If begins is not aligned, the CB entries are padded so each stick can be shifted to the destination's
+    // If begins is not aligned, the DFB entries are padded so each stick can be shifted to the destination's
     // alignment after it is read.
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();
     uint32_t page_alignment_offset = begins_bytes % src_buffer_alignment;
 
-    uint32_t cb_page_size = tt::round_up(input_row_size_bytes + page_alignment_offset, alignment);
+    uint32_t dfb_entry_size = tt::round_up(input_row_size_bytes + page_alignment_offset, alignment);
 
     uint32_t num_input_pages = std::max(num_sticks_per_core_group_1, num_sticks_per_core_group_2);
     uint32_t num_read_per_barrier = 0;
@@ -241,11 +247,12 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
         // Round up num_input_pages so that it takes the max of both core groups.
         auto num_input_pages_pad32 = tt::round_up(num_input_pages, 32);
         const uint32_t num_sticks_per_core_read =
-            tt::tt_metal::merge_num_sticks_to_read(num_input_pages_pad32, cb_page_size, max_read_size);
+            tt::tt_metal::merge_num_sticks_to_read(num_input_pages_pad32, dfb_entry_size, max_read_size);
         num_read_per_barrier = num_input_pages_pad32 / num_sticks_per_core_read;
     }
 
     const bool last_dim_strided = stride[-1] != 1;
+    const uint32_t num_dims = static_cast<uint32_t>(input_padded_shape.rank());
     const uint32_t row_scratch_stride = tt::round_up(output_row_size_bytes, alignment);
 
     // ---- ProgramSpec ----
@@ -259,9 +266,9 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
     // Input sticks: reader produces, writer drains (double-buffered worth of one barrier's reads).
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = SWI_IN_DFB,
-        .entry_size = cb_page_size,
+        .entry_size = dfb_entry_size,
         .num_entries = std::max(num_read_per_barrier * 2, 1u),
-        .data_format_metadata = cb_data_format,
+        .data_format_metadata = data_format,
     });
 
     // Output rows read back for a strided last dim. The writer both fills and drains them, so they live in a
@@ -278,7 +285,8 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
             "ttnn/cpp/ttnn/operations/experimental/quasar/slice_write/device/kernels/dataflow/"
             "slice_write_reader_interleaved.cpp"};
     reader.tensor_bindings = {TensorBinding{.tensor_parameter_name = SWI_IN, .accessor_name = "src"}};
-    reader.dfb_bindings = {ProducerOf(SWI_IN_DFB, "in0")};
+    reader.dfb_bindings = {
+        DFBBinding{.dfb_spec_name = SWI_IN_DFB, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}};
     reader.compile_time_args = {{"page_offset", page_alignment_offset}};
     reader.runtime_arg_schema = {
         .runtime_arg_names = {
@@ -288,6 +296,8 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
             "num_sticks_per_core_read",
             "num_read_per_barrier",
             "start_id"}};
+    // Implicit sync stays off: the reader moves one stick (sub-tile) per NoC read, which stalls implicit
+    // credit accounting on Quasar (see create_reader_datamovement_config).
     reader.hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
 
     KernelSpec writer{
@@ -296,7 +306,8 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
             "ttnn/cpp/ttnn/operations/experimental/quasar/slice_write/device/kernels/dataflow/"
             "slice_write_writer_interleaved_strided.cpp"};
     writer.tensor_bindings = {TensorBinding{.tensor_parameter_name = SWI_OUT, .accessor_name = "dst"}};
-    writer.dfb_bindings = {ConsumerOf(SWI_IN_DFB, "in0")};
+    writer.dfb_bindings = {
+        DFBBinding{.dfb_spec_name = SWI_IN_DFB, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER}};
     writer.scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SWI_ROWS, .accessor_name = "rows"}};
     writer.compile_time_args = {
         {"alignment_offset", page_alignment_offset},
@@ -305,18 +316,21 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
         {"last_dim_strided", last_dim_strided ? 1u : 0u},
         {"row_scratch_stride", row_scratch_stride}};
     writer.runtime_arg_schema = {
-        .runtime_arg_names = {
-            "output_stick_size",
-            "input_stick_size",
-            "stick_size_offset",
-            "num_dims",
-            "start_id",
-            "num_sticks_per_core",
-            "num_sticks_per_core_read",
-            "num_read_per_barrier"}};
-    const uint32_t num_dims = static_cast<uint32_t>(input_padded_shape.rank());
-    // Per-dim geometry tail (num_unpadded, num_padded, id_per_dim, rev_stride).
-    writer.advanced_options.num_runtime_varargs = 4 * num_dims;
+        .runtime_arg_names =
+            {"output_stick_size",
+             "input_stick_size",
+             "stick_size_offset",
+             "num_dims",
+             "start_id",
+             "num_sticks_per_core",
+             "num_sticks_per_core_read",
+             "num_read_per_barrier"},
+        .runtime_array_args = {
+            {.name = kSwiWriterArrayNames[0], .size = num_dims},
+            {.name = kSwiWriterArrayNames[1], .size = num_dims},
+            {.name = kSwiWriterArrayNames[2], .size = num_dims},
+            {.name = kSwiWriterArrayNames[3], .size = num_dims}}};
+    // Implicit sync stays off for the same reason as the reader: the writer moves sticks, not tiles.
     writer.hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
 
     spec.kernels = {reader, writer};
@@ -368,7 +382,11 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::
              {"num_sticks_per_core", w[6]},
              {"num_sticks_per_core_read", w[7]},
              {"num_read_per_barrier", w[8]}});
-        writer_run.advanced_options.runtime_varargs[core] = std::vector<uint32_t>(w.begin() + 9, w.end());
+        for (uint32_t k = 0; k < kSwiWriterArrayNames.size(); ++k) {
+            const auto first = w.begin() + kSwiWriterArraysBase + (k * num_dims);
+            writer_run.runtime_array_arg_values[kSwiWriterArrayNames[k]][core] =
+                std::vector<uint32_t>(first, first + num_dims);
+        }
     }
     run_args.kernel_run_args.push_back(reader_run);
     run_args.kernel_run_args.push_back(writer_run);

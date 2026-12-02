@@ -10,19 +10,19 @@
 //                       (LocalTensorAccessor) with NoC self-reads.
 //   * padding row    -> node-local Scratchpad `scratch::zero`, zeroed once (under a lock, so the zeros reach
 //                       L1 before the NoC reads them) and copied into each row's channel tail.
-//   * per-dim geometry (output_coord seed, output_start_in_input, output_end) -> positional runtime varargs.
+//   * per-dim geometry (output_coord seed, output_start_in_input, output_end) -> runtime array args.
 
 #include <stdint.h>
 #include <algorithm>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
 #include "api/scratchpad.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "api/tensor/noc_traits.h"
 #include "api/tile_constants.h"
 #include "experimental/kernel_args.h"
-#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 void kernel_main() {
     constexpr uint32_t is_non_aligned = get_arg(args::is_non_aligned);
@@ -38,20 +38,18 @@ void kernel_main() {
     const uint32_t padded_channels_elems = get_arg(args::padded_channels_elems);
     const uint32_t misalignment = get_arg(args::misalignment);
 
-    // Vararg blocks, num_dims each: the output_coord start, output_start_in_input, output_end.
+    // output_coord is advanced as the write walks the output, so it is copied into a local array.
+    const auto output_start_in_input = get_arg(args::output_start_in_input);
+    const auto output_end = get_arg(args::output_end);
     uint32_t output_coord[num_dims];
-    uint32_t output_start_in_input[num_dims];
-    uint32_t output_end[num_dims];
     for (uint32_t j = 0; j < num_dims; ++j) {
-        output_coord[j] = get_vararg(j);
-        output_start_in_input[j] = get_vararg(num_dims + j);
-        output_end[j] = get_vararg(2 * num_dims + j);
+        output_coord[j] = get_arg(args::output_coord)[j];
     }
 
     Noc noc;
     DataflowBuffer dfb_untilized(dfb::untilized);
     LocalTensorAccessor<uint8_t> out_shard(tensor::out);
-    Scratchpad<uint8_t> zero_buf(scratch::zero);  // NB: local must not be named `zero` (shadows scratch::zero)
+    Scratchpad<volatile uint8_t> zero_buf(scratch::zero);  // NB: local must not be named `zero` (shadows scratch::zero)
 
     const uint32_t tile_size = dfb_untilized.get_tile_size();
     const uint32_t read_size = tile_size * num_tiles_per_read;
@@ -70,6 +68,11 @@ void kernel_main() {
     uint32_t rows_remaining = num_sticks_this_core;
     uint32_t tiles_read = 0;
     UnicastEndpoint self_ep;
+    // Source address for a NoC read from this node's own L1 (NOC 0 and NOC 1 use different coordinates).
+    const uint8_t noc_id = noc.get_noc_id();
+    auto self_src = [noc_id](uint32_t addr) {
+        return noc_traits_t<UnicastEndpoint>::src_args_type{.noc_x = my_x[noc_id], .noc_y = my_y[noc_id], .addr = addr};
+    };
     while (tiles_read < total_num_tiles && rows_remaining > 0) {
         const uint32_t width_start_in_input = output_start_in_input[1] + output_coord[1];
         const uint32_t width_tile_start_in_input = width_start_in_input - (width_start_in_input % tile_height);
@@ -94,7 +97,7 @@ void kernel_main() {
                     self_ep,
                     out_shard,
                     output_row_size_bytes,
-                    experimental::local_addr(current_src_l1 + misalignment, noc.get_noc_id()),
+                    self_src(current_src_l1 + misalignment),
                     {.offset_bytes = current_write_offset});
                 current_src_l1 += block_row_size;
                 current_write_offset += output_row_size_bytes;
@@ -104,7 +107,7 @@ void kernel_main() {
                 self_ep,
                 out_shard,
                 read_rows_size * block_row_size,
-                experimental::local_addr(noc_read_src_base, noc.get_noc_id()),
+                self_src(noc_read_src_base),
                 {.offset_bytes = write_offset});
         }
         if (padded_channels_bytes > 0) {
