@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Arm B of task 1135's A/B: the authors' HyperFlow run with our loader's weights in place of the exact merge.
 
-This file is tt-project/t1124/ref1124.py (task 1124's reference run with the authors' code) plus three additions,
-each marked `# t1135`; `diff tt-project/t1124/ref1124.py tt-project/t1135/ab1135.py` shows nothing else:
+This file was copied from tt-project/t1124/ref1124.py (task 1124's reference run with the authors' code) as of commit
+8cb258de3749, plus three additions, each marked `# t1135`:
   --ours-dir  a folder of <base key>.pt files, the bf16 weights our loader hands to the device (saved by
               `merge1135.py hash`). After the authors' loader has added the adapter as a side branch, every adapted
               Linear that has a file gets that weight (as fp32, exact) as its base weight and its side branch set

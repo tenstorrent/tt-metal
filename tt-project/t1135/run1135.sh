@@ -1,4 +1,5 @@
 #!/bin/bash
+# Record of the first run; superseded by stages1135.sh beside it.
 # Task 1135, step 1: measure both adapters' merges (CPU only), then load each a second time.
 # One heavy process at a time, nice 19, on cores 56-59 (task 1124's renders hold 28-31 and 60-63).
 set -u
