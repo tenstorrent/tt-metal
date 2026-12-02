@@ -1,9 +1,9 @@
 What differs between a device row and a reference row, besides the name
 - Device: bf16 on the Blackhole, the tree's dense attention, the device's text encoder and VAE, frames in yuv420p.
   Reference: fp32 torch on the CPU, exact attention, the released text encoder and the torch VAE, frames in rgb24.
-- The row 'device rows through the torch VAE' takes the device clip's final video rows and decodes them with the torch
-  VAE: beside the device row it shows what the VAE and the frame format change, beside the reference row what the
-  8 forwards on the device change.
+- The table has no row that takes the device clip's final video rows through the torch VAE (see 'Not run'). So the
+  device row and the reference row differ in the 8 forwards and in the VAE and frame format at once. The final-rows PCC
+  lines above compare the two before any VAE.
 
 What the lower size could hide
 - The cell has 8,064 video rows, the served 10 s 1344x768 clip 72,576 (nine times as many). A port fault that needs
@@ -20,7 +20,9 @@ What the lower size could hide
 
 Not run, and why
 - The reference at the served cell (10 s 1344x768): about 4.6 days on 4 CPU threads, scaled from the measured time
-  a block. 10 s 896x512 and 4 s 1344x768: about 28 h each. 10 s 672x384: 12.7 h. The picked cell took 5.4 h.
+  a block. 10 s 896x512 and 4 s 1344x768: about 28 h each. 10 s 672x384: 12.7 h. The picked cell took 5.8 h by the clock (16:58 to 22:46 PST 12-01: 8 forwards of 33 to 39 min,
+  20 min for the VAE decode, 21 min for the preview's decode, about 13 min lost to blx04's reboot at 22:03 PST, which
+  the run survived through its block checkpoint).
 - Plain Turbo's reference at the picked cell (about 5 h): cut by the coordinator at 21:45 PST 12-01. A newer order
   (message id 2312: the shimmer of the 8-forward models) needs CPU cores 16-23 for a reference run of the authors' code.
   So this table has no fp32 row for plain Turbo: it cannot say by itself 'Mystic repaints, Turbo does not'.
@@ -29,6 +31,9 @@ Not run, and why
 - Exabox CPUs: at 17:16 PST 12-01 bh-glx-120-a07u02 was drained and bh-glx-120-a07u08 down; no job was queued there.
 - A second device render of the picked cell with the rows saved after every forward (device against reference, forward
   by forward): the rule's line does not need it. 2 device jobs ran in this task (008 and 031), none after 18:19 PST.
+- The device clip's final rows through the torch VAE (about 20 min): started after the reference's own decode and
+  stopped by this task at 22:50 PST 12-01, 4 minutes in. Both clips read repainted, so the row could not change the
+  answer, and the stop freed cores 16-23 for message id 2312's reference run.
 - VBench or any other score: not ordered. No playback was watched.
 
 Beside this table: other tasks' results on the same repaint (their data, not checked here)

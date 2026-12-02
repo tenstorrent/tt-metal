@@ -2,7 +2,9 @@
 
 Case: LTX ex4 (hedgehog), start frame only, video-half prompt, Mystic 0.25 (`/home/sulphur/models/v1/v1tm025.safetensors`),
 8 forwards all dense. Tree: ltx-rt tip 2c54fa19e0ee (copy: `/home/smarton/fasth3/data/t1110/tree-2c54fa19e0ee`).
-No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the answer is checked).
+No push: a measure and a look. Serves o379 (progress lines only; no receipt: coordinator, 22:10 PST 12-01).
+
+**DONE 23:00 PST 12-01 (run 4104). Answer: the reference repaints. Nothing of this task runs. Read `TABLE.txt` first.**
 
 ## Where things are
 - Rule, written 15:19 PST 12-01 before any new clip was opened, never rewritten:
@@ -102,7 +104,27 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
   looked); progress lines only. `data/t1110/jit/` removed at 22:26 PST (no device job of ours is left; the broker's queue
   read none of ours). `table-notes.txt` carries the cut. Steps P and C below are dropped.
 
+- 22:46 the reference clip was in (`ref.done`: forward 8, the torch VAE decode, the crf 17 export, strip, bgkept).
+- 22:47-23:00 run 4104 (step B): strip read by RULE.txt beside the device strip: **repainted at 50% and at 100%**, the
+  Greenfield sign gone from the 25% still on, plant shelves in its place; kept_50 / kept_100 / kept_min 0.247 / 0.206 /
+  0.171. The device clip beside it: repainted / repainted, 0.231 / 0.219 / 0.201. By the rule: REFERENCE REPAINTS, so the
+  weights or the recipe, not our port, at 10 s 448x256 seed 44. Row added to `ROWS.tsv`.
+  The device-rows-through-torch-VAE decode (the step after `ref.done`, about 20 min) was **stopped by this run at 22:50
+  PST**, 4 minutes in (`ttp detach --stop tt-project/state/runs/4095/ref1110.rc`, ended 137): it could not change the
+  answer and it held cores 16-23, which message id 2312's reference run needs. So there is no `all.done`, no
+  `dev-latents-torchvae-...` strip and no such row; `ref-10s-448x256-s44/decode-dev.log` is the stopped step's log.
+  `fin1110.sh` ran at 22:50 PST: `final-pcc.jsonl` (device Mystic final rows against the reference's: PCC 0.909 whole,
+  0.871 in the top 45% band; the reference's forward-1 prediction against its own final rows 0.862; the device's plain
+  Turbo rows against the Mystic reference 0.891) and `strips/sheet-10s-448x256-s44.png` (4 strips).
+  `TABLE.txt` written 22:55 PST from `table-answer.txt`, `table-head.txt`, `table-notes.txt`. One notify (normal) with the
+  answer and the sheet path; o379 progress at 22:58 PST, no receipt. Scratch `/tmp/t1110.wHSLUi` removed.
+  Left on disk for a later task: the reference's rows after every forward (`ref-10s-448x256-s44/fwd1..8.pt`, `final.pt`,
+  `x0_f1.pt`, `start.pt`) and the device's final rows (`dev/10s-448x256-s44.rows.pt`). Not found by this task: which
+  forward opens the 0.909 gap between device and reference (it needs a device job that saves the rows of every forward).
+
 ## Next steps
+None: the task is done. The list below is the plan as it stood; B ran in run 4104 without its torch-VAE row, P and C were
+cut (coordinator, 21:45 and 22:10 PST 12-01). Do not start `refturbo1110` or `refpre1110`.
 A. Done in run 4063 (18:39-18:55 PST).
 B. At `ref-10s-448x256-s44/ref.done` (`wake1110.sh R`; the device-rows-through-torch-VAE strip follows at `all.done`,
    about 20 min later: write its row when it is there, `bash tt-project/t1110/fin1110.sh` after `all.done`): read `strips/ref-fp32torch-mystic025-exact-10s-448x256-s44.png` and

@@ -1,0 +1,27 @@
+t1110 TABLE: does the fp32 torch reference with the Mystic 0.25 weights repaint the start frame's background?
+Written 22:55 PST 2026-12-01 by task #1110. The look is an AI's (Claude), on stills, not playback, not a person's.
+
+Answer by RULE.txt: REFERENCE REPAINTS, at 10 s, 448x256, seed 44, 8 forwards (a third of the served size a side).
+- The fp32 torch reference (the official diffusers modules, exact attention, torch VAE, the served Mystic 0.25 file) reads
+  repainted at 50% and at 100%. The Greenfield sign is gone from the 25% still on. Where it was: two shelves of potted
+  flowers, a pale wall and a green band along the top edge. kept_50 / kept_100 / kept_min 0.247 / 0.206 / 0.171 (band:
+  repainted; stills and measure agree).
+- The device clip of the same cell (blx04, ltx-rt 2c54fa19e0ee, 8 forwards all dense) reads repainted at 50% and at 100%
+  in the same way: 0.231 / 0.219 / 0.201.
+- Which way it points (fixed in RULE.txt before the clips were opened): the repaint comes with the weights or the recipe
+  (8 forwards, this sigma list, the start-frame input), not from our port to the device. At this cell the model repaints
+  without any of our device code: no device forward, no device attention, no device text encoder, no device VAE.
+- The two clips are the same kind of clip, not the same picture. The reference keeps the wood-panel wall and the white
+  card right of the rabbit (part of landmark B); the device clip shows stacked cardboard boxes there. Before the VAE
+  the two clips' final video rows have PCC 0.909 (0.871 in the sign-and-wall band). The device's plain Turbo clip
+  against the same Mystic reference has 0.891 (0.861): the same weights on the device come only a little closer to the
+  reference than another model's render does. This task did not find which forward opens that gap.
+- The reference's early preview (its prediction after forward 1 of 8, sent 18:48 PST) read repainted / repainted too:
+  the repaint is already in the first forward's prediction.
+
+What this answer does not show (each in the notes at the end)
+- Not 'Mystic against Turbo'. Plain Turbo repaints at this cell on the device too (row in the table), and Turbo's fp32
+  reference was cut. The cell says 'not the port'; it does not say 'the Mystic add-on'.
+- Not the served size. The cell has 8,064 video rows, the served 10 s 1344x768 clip 72,576. A port fault that needs the
+  long sequence, the sparse attention path or the full-size VAE tiles cannot show here.
+- One case, one seed, five stills a clip.
