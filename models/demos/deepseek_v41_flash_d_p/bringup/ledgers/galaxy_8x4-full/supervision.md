@@ -1598,3 +1598,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   host stalls on both, DS41-457); cold no-rebuild 5120 PASS. MB worktree removed. Carry list in CV.1_report section 4.
 - 13:5x Applied CO.1 (carry-over, CPU) -> DG.1 (deps CO.1) -> GR.1. Run --until CO.1, then force-update model_bringup :=
   this branch (owner approved; backup pushed: model_bringup_backup_20261202), then resume --until GR.1.
+- 14:0x CO.1 PASS -> b169d927fa7 (MB-only tests, 5120 sweep recipe, MM_TUNED160 call-time in hooks.py, results/MB_ledger/ archive + README, single-branch README). CONVERGED (owner approved): dnijemcevic/model_bringup force-updated (lease on 0b09a80c16f) to this branch's tip; dnijemcevic/model_bringup_batching kept as an alias at the same commit; backup origin dnijemcevic/model_bringup_backup_20261202 = 0b09a80c16f.
