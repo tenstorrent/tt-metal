@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import ast
 import collections
+import importlib.util
 import json
 import math
 import re
@@ -441,6 +442,12 @@ OP_EXPR: dict[str, str] = {
 FILE_NAME = {"ttnn.Tensor.__getitem__": "test_tensor_getitem"}
 
 
+def base_op_name(name: str) -> str:
+    """A capture taken on Quasar records the forks (``ttnn.experimental.quasar.conv2d``). Key cases by the
+    current-gen name, as for a Wormhole/Blackhole capture: the suite's runtime routes them back to the fork."""
+    return name.replace("ttnn.experimental.quasar.", "ttnn.", 1)
+
+
 def file_stem(op: str) -> str:
     if op in FILE_NAME:
         return FILE_NAME[op]
@@ -529,7 +536,7 @@ def build_cases(capture: Path, verbose=False):
 
     # Pass 2: build one case per distinct call.
     for record in records:
-        op = record["name"]
+        op = base_op_name(record["name"])
         raw_counts[op] += 1
         if op in SKIP_OPS:
             continue
@@ -643,7 +650,7 @@ def {test_name}(ttnn_mesh_device, reset_seeds, case):
 
 
 # Ops the model runs through the Quasar fork with no program config on Quasar: their files also run every case
-# that way (graph_case.run_case_without_program_config).
+# that way (graph_case.run_case_without_program_config), when the suite's runtime provides that runner.
 _NO_PROGRAM_CONFIG_OPS = frozenset({"ttnn.linear", "ttnn.matmul"})
 
 _NO_PROGRAM_CONFIG_TEST = """
@@ -799,6 +806,14 @@ def runtime_module(out_dir: Path, explicit: str | None = None) -> str:
     raise SystemExit(f"cannot derive an import path for --out {out_dir} (no repo root above it); pass --runtime-module")
 
 
+def runtime_has_no_program_config_runner(module: str) -> bool:
+    """Whether ``{module}.graph_case`` defines ``run_case_without_program_config`` (read, not imported)."""
+    spec = importlib.util.find_spec(f"{module}.graph_case")
+    if spec is None or spec.origin is None:
+        return False
+    return "def run_case_without_program_config(" in Path(spec.origin).read_text()
+
+
 def write_op_file(
     out_dir: Path, capture: Path, op: str, cases, raw_count, dropped, dropped_kwargs, module: str, extra_args: str = ""
 ):
@@ -818,7 +833,7 @@ def write_op_file(
         cases=render_cases(cases),
         test_name=stem,
     )
-    if op in _NO_PROGRAM_CONFIG_OPS:
+    if op in _NO_PROGRAM_CONFIG_OPS and runtime_has_no_program_config_runner(module):
         text += _NO_PROGRAM_CONFIG_TEST.format(test_name=stem)
     path = out_dir / f"{stem}.py"
     path.write_text(text)
