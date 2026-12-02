@@ -115,7 +115,6 @@ void kernel_main() {
     constexpr bool ring_completion = topology == tt::tt_fabric::Topology::Ring && axis != ReplicateGroup::NONE;
     if constexpr (write_page_by_page) {
         // if the writer is directly sending the metadata to its output buffer, we just wait for the semaphore to be set
-        // Device 2.0 migration: legacy primitive retained: global_semaphore_address is a GlobalSemaphore address.
         noc_semaphore_wait(
             (uint32_t*)global_semaphore_address,
             ring_completion ? dispatch_devices + 1 : (token_end_idx - token_start_idx) * dispatch_devices);
@@ -123,7 +122,6 @@ void kernel_main() {
     } else {
         // if the writer is sending the metadata to the intermediate buffer, we need to write our metadata to the final
         // buffer
-        // Device 2.0 migration: legacy primitive retained: global_semaphore_address is a GlobalSemaphore address.
         noc_semaphore_wait(
             (uint32_t*)global_semaphore_address, ring_completion ? dispatch_devices + 1 : dispatch_devices);
         noc_semaphore_set((uint32_t*)global_semaphore_address, 0);

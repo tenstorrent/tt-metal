@@ -84,8 +84,6 @@ inline void send_completion_credits(
     } else {
         for (uint32_t device_idx = DeviceBeginIdx; device_idx < DeviceEndIdx; device_idx += DeviceStride) {
             if (device_idx == LinearizedMeshCoord) {
-                // Device 2.0 migration: legacy primitive retained: global_noc_semaphore_addr is a GlobalSemaphore
-                // address.
                 noc_semaphore_inc(global_noc_semaphore_addr, 1);
                 noc.async_atomic_barrier();
             } else if (is_configured_target<LinearizedMeshCoord, MeshRows, MeshCols, ReplicateAxis>(device_idx)) {
@@ -187,7 +185,6 @@ void kernel_main() {
             reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_base + i * sizeof(PACKET_HEADER_TYPE));
     }
     cb_packet_header.push_back(3);
-    // Device 2.0 migration: legacy primitive retained: init_semaphore_addr is a GlobalSemaphore address.
     const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore_addr);
 
     open_direction_connections_barrier(directions, fabric_connections);
@@ -203,7 +200,6 @@ void kernel_main() {
     cb_local_experts.wait_front(1);
     auto local_experts_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_local_experts.get_read_ptr());
     bool needs_barrier = false;
-    // Device 2.0 migration: legacy primitive retained: init_semaphore_addr is a GlobalSemaphore address.
     noc_semaphore_wait((uint32_t*)init_semaphore_addr, replicate_group_devices - 1);
     noc_semaphore_set((uint32_t*)init_semaphore_addr, 0);
 
@@ -290,7 +286,6 @@ void kernel_main() {
     if (needs_barrier) {
         noc.async_write_barrier();
     }
-    // Device 2.0 migration: legacy primitive retained: global_semaphore_addr is a GlobalSemaphore address.
     const uint64_t global_noc_semaphore_addr = get_noc_addr(global_semaphore_addr);
     // Signal completion to the other devices in the replicate group (see send_completion_credits).
     detail::send_completion_credits<
@@ -318,7 +313,6 @@ void kernel_main() {
     // 2D unicast = 1 self-inc + (replicate_group_devices - 1) remotes = replicate_group_devices.
     constexpr uint32_t expected_credits =
         (topology == tt::tt_fabric::Topology::Linear) ? (replicate_group_devices - 1) : replicate_group_devices;
-    // Device 2.0 migration: legacy primitive retained: global_semaphore_addr is a GlobalSemaphore address.
     noc_semaphore_wait(semaphore_ptr, expected_credits);
     noc_semaphore_set(semaphore_ptr, 0);
 }

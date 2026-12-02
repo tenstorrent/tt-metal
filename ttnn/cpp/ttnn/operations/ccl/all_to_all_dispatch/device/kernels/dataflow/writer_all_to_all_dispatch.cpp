@@ -58,7 +58,6 @@ inline void dispatch_metadata_local_device(
         {.page_id = global_token});
     noc.async_write_barrier();
     if (increment) {
-        // Device 2.0 migration: legacy primitive retained: global_noc_semaphore_address is a GlobalSemaphore address.
         noc_semaphore_inc(global_noc_semaphore_address, 1);
         noc.async_atomic_barrier();
     }
@@ -227,7 +226,6 @@ void kernel_main() {
     open_direction_connections_barrier(directions, fabric_connections);
 
     // Send initialization semaphore to configured targets for synchronization
-    // Device 2.0 migration: legacy primitive retained: init_semaphore_address is a GlobalSemaphore address.
     const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore_address);
     send_init_semaphore_to_configured_targets<
         linearized_mesh_coord,
@@ -240,7 +238,6 @@ void kernel_main() {
 
     // Wait for all devices to complete initialization synchronization
     bool needs_barrier = false;
-    // Device 2.0 migration: legacy primitive retained: init_semaphore_address is a GlobalSemaphore address.
     noc_semaphore_wait((uint32_t*)init_semaphore_address, dispatch_devices - 1);
     noc_semaphore_set((uint32_t*)init_semaphore_address, 0);
 
@@ -321,7 +318,6 @@ void kernel_main() {
     }
     // Send our selected experts tensor to all other devices and signal that we are done dispatching the input tokens
     // with a semaphore
-    // Device 2.0 migration: legacy primitive retained: global_semaphore_address is a GlobalSemaphore address.
     uint64_t global_noc_semaphore_address = get_noc_addr(global_semaphore_address);
 
     // Ring: payloads to the antipode alternate arcs (routing tie), so a credit on the metadata packet could
@@ -397,8 +393,6 @@ void kernel_main() {
         if constexpr (ring_completion) {
             // Local credit, once the local writes have landed.
             noc.async_write_barrier();
-            // Device 2.0 migration: legacy primitive retained: global_noc_semaphore_address is a GlobalSemaphore
-            // address.
             noc_semaphore_inc(global_noc_semaphore_address, 1);
             noc.async_atomic_barrier();
         }
@@ -408,8 +402,6 @@ void kernel_main() {
 
         uint32_t core_offset_md_l1_addr = cb_metadata.get_read_ptr() + (dispatch_index * indices_size) +
                                           (token_start_idx * aligned_indices_page_size);
-        // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of local L1 for a fabric
-        // packet
         uint64_t noc_core_offset_md_write_addr = get_noc_addr(core_offset_md_l1_addr);
 
         for (uint32_t d = device_begin_idx; d < device_end_idx; d += device_stride) {
@@ -457,7 +449,6 @@ void kernel_main() {
         }
         // Need to wait for the local flushed metadata write.
         noc.async_write_barrier();
-        // Device 2.0 migration: legacy primitive retained: global_noc_semaphore_address is a GlobalSemaphore address.
         noc_semaphore_inc(global_noc_semaphore_address, 1);
         noc.async_atomic_barrier();
     }
