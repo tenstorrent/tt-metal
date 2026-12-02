@@ -11,6 +11,7 @@
 #include <ostream>
 #include <set>
 #include <string_view>
+#include <vector>
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
@@ -100,6 +101,14 @@ private:
 // Slow dispatch hooks. begin_program runs right before the go signal of a program, end_pending when the cores of the
 // launch in flight are idle (only that launch when a token is given), release when the context closes.
 void begin_program(MetalContext& ctx, IDevice& device, const Program& program);
+
+// True when any capture family is enabled.
+bool enabled(const tt::llrt::RunTimeOptions& rtoptions);
+
+// begin_program of every device of a mesh workload in one pass, called after all of them are staged and before any
+// go signal, so no device starts later than another by the time a family needs to open its window and a family's
+// first-launch setup never runs next to a device that already runs.
+void begin_programs(MetalContext& ctx, const std::vector<IDevice*>& devices, const Program& program);
 void end_pending(MetalContext& ctx, ChipId chip, Token token = nullptr);
 void release(MetalContext& ctx);
 
