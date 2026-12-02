@@ -55,7 +55,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_bcast": "perf_bcast"},
     },
     "perf_block_max8": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "calls",
             "dest_acc",
@@ -71,6 +71,7 @@ PERF_TEST_SCHEMAS = {
             "inject_negative_zero",
             "loop_factor",
             "marker",
+            "out_of_place",
             "tile_cnt",
             "unpack_to_dest",
             "valid_scores",
