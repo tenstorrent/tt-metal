@@ -87,6 +87,10 @@ EXPERT_KERNEL = {"on": os.environ.get("MAGI2_EXPERT_KERNEL", "1") != "0"}
 # The fused path's combine as expert_kernel.combine (reads routed rows only; fp32 routing weights, fp32 sums) instead
 # of post_combine_reduce; MAGI2_COMBINE_KERNEL=0 for the op.
 COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
+# Routing index of the fused MoE path as two generic_ops plus a combine that derives its rows from the routing weights
+# (expert_kernel.routing_index / combine_idx), instead of _fused_inputs' index ops and the combine row index; needs
+# both kernels above. Bit-identical. MAGI2_EXPIDX=1 to turn on.
+EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "0") == "1"}
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
 # generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
 # a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
@@ -511,6 +515,21 @@ class CoreMultiHeadMoE(Module):
         lay, hl, d, ec = self.layout, self.local_heads, self.d, self.local_experts
         n = x_all.shape[2]
         rm = ttnn.ROW_MAJOR_LAYOUT
+        if (EXPIDX["on"] and COMBINE_KERNEL["on"] and EXPERT_KERNEL["on"] and self.fused_compute is None
+                and not self.bf8_experts and expert_kernel.index_supported(wl)):  # fmt: skip
+            # routing index as kernels (expert_kernel.routing_index / combine_idx): the same rows, bit-identical
+            EXPIDX["calls"] = EXPIDX.get("calls", 0) + 1
+            x_row_index, counts, tables = expert_kernel.routing_index(wl)
+            x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
+            y = self._routed_rows(x_rm, x_row_index, counts, n)
+            if self.sections:
+                self.sections.mark("fused_experts")
+            for t in (x_row_index, counts):
+                ttnn.deallocate(t)
+            combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, ec))
+            for t in (y, tables[0], tables[1]):
+                ttnn.deallocate(t)
+            return ttnn.reshape(combined, [1, hl, n, d])
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)
         y = self._routed_rows(x_rm, x_row_index, counts, n)
         if self.sections:

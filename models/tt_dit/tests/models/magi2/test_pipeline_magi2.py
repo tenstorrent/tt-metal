@@ -341,6 +341,8 @@ def test_preview_pass_time(mesh_device):
 
         switches["expk"] = (_set_expk, lambda: [tm_mod.EXPERT_KERNEL["on"], tm_mod.COMBINE_KERNEL["on"]])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
+        # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
+        switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
         group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
         switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
         from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod

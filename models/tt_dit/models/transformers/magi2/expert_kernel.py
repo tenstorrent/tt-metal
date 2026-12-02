@@ -156,6 +156,169 @@ def combine(y: ttnn.Tensor, row_index: ttnn.Tensor, weights: ttnn.Tensor, skip_r
     return ttnn.generic_op(io, program)
 
 
+# ---- routing index as kernels (MAGI2_EXPIDX): replaces CoreMultiHeadMoE._fused_inputs' index ops (sum, cumsum,
+# where, transpose, typecast, scatter, slice) and the combine row index (where, add, typecast, to_layout) with two
+# small generic_ops on the routing weights wl [1, hl, n, 32] fp32 TILE (routed = wl > 0, as ttnn.gtz):
+#   scan (mhc_kernels/reader_expidx_scan.cpp): per (head, token chunk) core the chunk's counts, per-tile prefixes
+#     and per-expert token lists; gather (reader_expidx_gather.cpp): per expert the concatenated lists = x_row_index,
+#     and the counts. The same x_row_index / counts as the ops (rows in token order per expert).
+# combine_idx (reader_combine_idx.cpp + the combine's compute / writer) derives each routed token's y row from wl and
+# the scan's tables instead of a row index tensor: the same rows and fp32 weights as combine(), so bit-identical.
+
+IX_EC = 32  # local experts per head (one fp32 tile column of wl)
+
+
+def index_supported(wl: ttnn.Tensor) -> bool:
+    """wl [1, hl, n, 32] fp32 TILE interleaved, n a multiple of 32, enough cores for one per expert + 1."""
+    if wl.layout != ttnn.TILE_LAYOUT or wl.dtype != ttnn.float32 or wl.memory_config().is_sharded():
+        return False
+    if wl.shape[-1] != IX_EC or wl.shape[-2] % TILE or len(wl.shape) != 4:
+        return False
+    grid = wl.device().compute_with_storage_grid_size()
+    return grid.x * grid.y > wl.shape[1] * IX_EC
+
+
+def _index_geometry(device, hl: int, n: int) -> tuple[int, int, int]:
+    """(tiles per head T, chunks per head P, list page words LMAX)."""
+    grid = device.compute_with_storage_grid_size()
+    t = n // TILE
+    p = max(1, min(t, (grid.x * grid.y) // hl))
+    base, rem = divmod(t, p)
+    return t, p, (base + (1 if rem else 0)) * TILE
+
+
+def _all_cores(grid):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+
+
+def _u32(device, shape) -> ttnn.Tensor:
+    return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device,
+                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+
+
+def routing_index(wl: ttnn.Tensor):
+    """wl [1, hl, n, 32] fp32 TILE -> (x_row_index [1, hl * 32 * n], counts [1, hl * 32], tables), uint32 row-major:
+    the same values as CoreMultiHeadMoE._fused_inputs; tables = (cnt, ltab, P) for combine_idx."""
+    device = wl.device()
+    hl, n = wl.shape[1], wl.shape[2]
+    g = hl * IX_EC
+    t, p, lmax = _index_geometry(device, hl, n)
+    grid = device.compute_with_storage_grid_size()
+    cores = _all_cores(grid)
+    cnt = _u32(device, [hl * p, IX_EC])
+    ltab = _u32(device, [hl * t, IX_EC])
+    lists = _u32(device, [hl * p * IX_EC, lmax])
+    counts = _u32(device, [1, g])
+    xri = _u32(device, [1, g * n])
+    defines = [("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
+               ("IX_GRID_Y", str(grid.y))]  # fmt: skip
+    acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
+
+    def cb(index, nbytes):
+        nbytes = (nbytes + 63) // 64 * 64
+        return ttnn.CBDescriptor(total_size=nbytes, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=nbytes)])  # fmt: skip
+
+    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, _layouts([wl]))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        ntmax = t // p + (1 if t % p else 0)
+        scan = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KERNEL_DIR, "reader_expidx_scan.cpp"), core_ranges=cores,
+            compile_time_args=[0, 1, 2] + acc(wl) + acc(cnt) + acc(ltab) + acc(lists), runtime_args=ttnn.RuntimeArgs(),
+            common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
+        scan_cbs = [cb(0, 2 * F32_TILE), cb(1, IX_EC * lmax * 4), cb(2, (1 + ntmax) * IX_EC * 4)]
+        gather = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KERNEL_DIR, "reader_expidx_gather.cpp"), core_ranges=cores,
+            compile_time_args=[0, 1, 2] + acc(cnt) + acc(lists) + acc(counts) + acc(xri),
+            runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(),
+            defines=defines)  # fmt: skip
+        gather_cbs = [cb(0, hl * p * IX_EC * 4), cb(1, p * lmax * 4), cb(2, max(n, g) * 4)]
+        base = zlib.crc32(repr(key[:1] + key[2:]).encode())
+        hit = _PROGRAMS[key] = (scan, scan_cbs, base | (0x6D686324 << 32), gather, gather_cbs,
+                                base | (0x6D686325 << 32))  # fmt: skip
+    scan, scan_cbs, scan_hash, gather, gather_cbs, gather_hash = hit
+    scan.common_runtime_args = [wl.buffer_address(), cnt.buffer_address(), ltab.buffer_address(),
+                                lists.buffer_address()]  # fmt: skip
+    program = ttnn.ProgramDescriptor(kernels=[scan], semaphores=[], cbs=scan_cbs)
+    program.custom_program_hash = scan_hash
+    ttnn.generic_op([wl, lists, ltab, cnt], program)
+    gather.common_runtime_args = [cnt.buffer_address(), lists.buffer_address(), counts.buffer_address(),
+                                  xri.buffer_address()]  # fmt: skip
+    program = ttnn.ProgramDescriptor(kernels=[gather], semaphores=[], cbs=gather_cbs)
+    program.custom_program_hash = gather_hash
+    ttnn.generic_op([cnt, lists, counts, xri], program)
+    ttnn.deallocate(lists)
+    return xri, counts, (cnt, ltab, p)
+
+
+def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Tensor:
+    """combine() with the row index derived in the reader from wl [1, hl, n, 32] fp32 TILE and routing_index's
+    tables (no row index / row-major weight tensors): the same rows and weights, bit-identical. -> [1, 1, hl * n, d]
+    bf16 TILE in DRAM."""
+    from .mhc_mix import _plan, _work_defines
+
+    cnt, ltab, p = tables
+    d = y.shape[-1]
+    hl, n = wl.shape[1], wl.shape[2]
+    t_rows = hl * n
+    assert y.dtype == ttnn.bfloat16 and d % TILE == 0 and n % TILE == 0
+    device = y.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [y, wl, cnt, ltab, out]
+    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, _layouts(io))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total, dt = t_rows // TILE, d // TILE
+        _, cores = _plan(total, grid)
+        defines = _work_defines(total, grid) + [("EX_SLOTS", str(slots)), ("IX_T", str(n // TILE)),
+                                                ("IX_P", str(p)), ("IX_N", str(n))]  # fmt: skip
+
+        def cb(index, pages, dtype, page):
+            return ttnn.CBDescriptor(
+                total_size=pages * page,
+                core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+            )
+
+        scr = F32_TILE + 2 * 128 + d * 2 + 2 * 32 * slots * 4 + p * 128 + 128
+        cbs = [
+            cb(CC_XRM, slots * dt, ttnn.bfloat16, BF16_TILE),
+            cb(CC_W, 2 * slots, ttnn.float32, F32_TILE),
+            cb(CC_META, 2, ttnn.uint32, 64),
+            cb(CC_SCR, 1, ttnn.uint32, (scr + 63) // 64 * 64),
+            cb(CC_X, slots * dt, ttnn.bfloat16, BF16_TILE),
+            cb(CC_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
+        ]
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
+        reader_ct = [CC_XRM, CC_W, CC_META, CC_SCR, dt, y.shape[0]] + acc(y) + acc(wl) + acc(cnt) + acc(ltab)
+        writer_ct = [CC_OUT, dt, 1] + acc(out)
+        compute_ct = [CC_XRM, CC_W, CC_META, CC_X, CC_OUT, dt]
+        compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_combine_idx.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=defines),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=defines),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_combine.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
+                                  defines=defines),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686326 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [y.buffer_address(), wl.buffer_address(), cnt.buffer_address(),
+                                      ltab.buffer_address()]  # fmt: skip
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
 def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
     x_rm, x_row_index, counts, gu, dn, y = io
     device = x_rm.device()

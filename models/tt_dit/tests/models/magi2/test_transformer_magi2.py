@@ -280,11 +280,24 @@ def test_preview_moe_layer(mesh_device):
         if name in ("a2a", "heads"):
             assert diff == 0.0, (name, diff)
     tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = True
+    expidx = tm.EXPIDX["on"]
+    tm.EXPIDX["on"] = False
     out_expk = tok.to_host(moe(tok.to_device(x), tok.masks))
     assert torch.equal(_device_topk(core, tok.n), dev_idx)
     logger.info(f"expert kernel: max |expk - fused op| {float((out_expk - out_fused).abs().max())}, "
                 f"max |expk - tiered| {float((out_expk - out).abs().max())}")  # fmt: skip
     check("preview_moe_layer_expk", out_expk, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    if os.environ.get("MAGI2_EXPIDX_TEST") == "1":  # routing index as kernels (a24): bit-identical to the index ops
+        tm.EXPIDX["on"] = True
+        calls = tm.EXPIDX.get("calls", 0)
+        out_expidx = tok.to_host(moe(tok.to_device(x), tok.masks))
+        tm.EXPIDX["on"] = expidx
+        assert tm.EXPIDX.get("calls", 0) > calls, "routing index kernels not engaged"
+        logger.info(f"routing index kernels: max |expidx - expk| {float((out_expidx - out_expk).abs().max())}")
+        check("preview_moe_layer_expidx", out_expidx, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n,
+              agreement=agreement)  # fmt: skip
+        assert torch.equal(out_expidx, out_expk)
+    tm.EXPIDX["on"] = expidx
     tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"] = expk, combk
     core.fused_experts = False
     # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
@@ -449,6 +462,94 @@ def test_expert_kernel_time(mesh_device):
             json.dump(results, f, indent=1)
     for res in results.values():  # the kernels accumulate in fp32 (op: tf32 copies) and weigh by fp32 (op: bf16)
         assert res["pcc_on_vs_off"] >= 0.9999, res
+
+
+@GALAXY
+@pytest.mark.timeout(1200)
+def test_expert_index_kernel(mesh_device):
+    """Routing index as kernels (expert_kernel.routing_index / combine_idx, MAGI2_EXPIDX) vs the index ops
+    (_fused_inputs + the combine row index) at the pass test's rows (n = 14,848 per head group and device), Zipf 1.2
+    and uniform routing: x_row_index (the routed entries) and counts equal, the routed part's output bit-identical;
+    per-call times (synchronized, mean of 10) of the index alone and of the whole routed part, off vs on."""
+    import json
+    import time
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    state = {
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    }
+    core.load_torch_state_dict(state)
+    del state
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    dev_all = lambda t: [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    saved = (tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"], tm.EXPIDX["on"])
+    tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = True
+    results = {}
+    try:
+        for s in (1.2, 0.0):
+            wl_host = _zipf_routing(hl, n, e, ec, core.top_k, s, gen)
+            wl = layout.replicated(wl_host)
+            mask = ttnn.gtz(wl)
+            assert expert_kernel.index_supported(wl)
+            _, _, xri_ops, counts_ops = core._fused_inputs(x_all, mask)
+            xri_k, counts_k, tables = expert_kernel.routing_index(wl)
+            c_ops = [t.view(-1).long() for t in dev_all(counts_ops)]
+            c_k = [t.view(-1).long() for t in dev_all(counts_k)]
+            ref = (wl_host > 0).sum(2).view(-1).long()  # [hl * ec]
+            res = {"counts_equal": all(torch.equal(a, b) for a, b in zip(c_ops, c_k)),
+                   "counts_match_host": torch.equal(c_k[0], ref), "max_load": int(ref.max())}  # fmt: skip
+            xo, xk = dev_all(xri_ops)[0].view(-1).long(), dev_all(xri_k)[0].view(-1).long()
+            routed = torch.zeros(hl * ec * n, dtype=torch.bool)
+            for g in range(hl * ec):
+                routed[g * n : g * n + int(ref[g])] = True
+            res["x_row_index_routed_equal"] = torch.equal(xo[routed], xk[routed])
+            res["x_row_index_all_equal"] = torch.equal(xo, xk)
+            for t in (xri_k, counts_k, tables[0], tables[1]):
+                ttnn.deallocate(t)
+
+            def timed(fn):  # ms per call, mean of 10 synchronized calls
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                return round((time.time() - t0) * 100, 3)
+
+            def kidx():
+                xri, cnt, tabs = expert_kernel.routing_index(wl)
+                for t in (xri, cnt, tabs[0], tabs[1]):
+                    ttnn.deallocate(t)
+
+            res["index_ops_ms"] = timed(lambda: core._fused_inputs(x_all, mask))
+            res["index_kernels_ms"] = timed(kidx)
+            outs = {}
+            for on in (False, True):
+                tm.EXPIDX["on"] = on
+                res[f"routed_and_combine_ms_{'on' if on else 'off'}"] = timed(lambda: core._fused_experts(x_all, wl, mask))
+                outs[on] = dev_all(core._fused_experts(x_all, wl, mask))
+            res["bit_identical"] = all(torch.equal(a, b) for a, b in zip(outs[True], outs[False]))
+            res["max_diff_on_vs_off"] = max(float((a.float() - b.float()).abs().max()) for a, b in zip(outs[True], outs[False]))
+            logger.info(f"EXPIDX zipf {s}: {res}")
+            results[f"zipf_{s}"] = res
+    finally:
+        tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"], tm.EXPIDX["on"] = saved
+    out_dir = os.environ.get("MAGI2_OUTPUT")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "expidx.json"), "w") as f:
+            json.dump(results, f, indent=1)
+    for res in results.values():
+        assert res["counts_equal"] and res["counts_match_host"] and res["x_row_index_routed_equal"], res
+        assert res["bit_identical"], res
 
 
 @GALAXY
