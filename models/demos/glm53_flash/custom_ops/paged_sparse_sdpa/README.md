@@ -1,4 +1,4 @@
-# paged_sparse_sdpa (model-local generic op)
+# paged_sparse_sdpa (ttnn.transformer.sparse_sdpa with paged_kv)
 
 The sparse DSA prefill attention (`ttnn.transformer.sparse_sdpa`) takes its keys as ONE dense ROW_MAJOR tensor
 `kv [1,1,T,512]` indexed by token id, so every DSA layer of every prefill chunk copied the user's whole prefix out
@@ -19,21 +19,15 @@ Scalars: `slot_block0` = the user's first physical block (the identity page tabl
 `slot_block0 + id // 32`), `blocks_per_seq` (ids outside the user's pages read as zero rows), `v_dim`, `scale`,
 `k_chunk_size` (128), `pool` (4).
 
-Kernels (`kernels/`): `compute_paged_sparse_sdpa.cpp` is tt-metal's `sparse_sdpa_compute.cpp` with one compile-time
-switch (`PAGED` at `sparse_sdpa::compute_ct_arg::END`): the K chunk arrives already tiled in `cb_k_in`, so the per-chunk
-K tilize is skipped; QK, masks, online softmax, PV, SALAD and the normalize are the stock code. `writer_...` is the
-stock writer without the dual-NoC K-half gather and the attention sink. `reader_...` keeps the stock per-token flow
-(Q rows, index row, nv = the first sentinel, the control message, the boundary mask tile) and gathers each 128-row
-K chunk out of the cache's tiles: a 4-token pool is 4 consecutive rows inside one 16-row face of the source block and
-of the destination tile, so a pool is 32 reads of 128 contiguous bytes (16 tiles x 2 face columns; Blackhole's DRAM
-reads need 64-byte alignment, which 1-row reads would break). Rows at or past nv are zeroed in L1 after the gather
-(the masked keys must be finite), as the stock reader zero-fills its sentinel suffix. The CB set and the compute's
-argument layout mirror the stock program factory (`sparse_sdpa_program_factory.cpp`), with `cb_k_rm` a 64-byte dummy.
+The op is `ttnn.transformer.sparse_sdpa(q, cache, indices, v_dim, kv_format=BF16, scale, k_chunk_size,
+paged_kv=SparsePagedKV(slot_block0, blocks_per_seq, pool))`: the stock op's reader gathers each K chunk's pools out of
+the cache's tiles into the recipe's K tiles (a 4-token pool is 4 consecutive rows inside one 16-row face of the source
+block and of the destination tile: one read of 128 contiguous bytes per tile and face column, the 64-byte DRAM
+alignment Blackhole needs; the writer gathers the odd head-dim tiles on its NoC), zeroes the rows at or past nv, and
+compute skips the K tilize. Everything else is the stock sparse_sdpa (the precision recipes; default STANDARD).
 
-Contract: bit-identical to `ttnn.transformer.sparse_sdpa(q, user_rows_rm, indices)` on the same data (same compute
-kernel, same tiles); the index rows must have the pool structure above (the indexer's `expand_pools` output).
-Cost: the gather issues 8x the NoC transactions of the stock 1 KiB row reads (single NoC in this first version);
-the stock op's whole-prefix copy (~13 ms per layer-chunk at 1 M) disappears.
+Contract: bit-identical to `ttnn.transformer.sparse_sdpa(q, user_rows_rm, indices)` on the same data (the same K tiles
+and recipe steps); the index rows must have the pool structure above (the indexer's `expand_pools` output).
 
 Test: `tests/custom_ops/test_paged_sparse_sdpa.py` (single chip: the op vs the stock op on the ROW_MAJOR copy at the
 DSA shapes, pools + a short tail + sentinels, several users' slots, a second call with new indices).
