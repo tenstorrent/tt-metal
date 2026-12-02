@@ -408,17 +408,19 @@ def test_bad_media_fails_only_its_chunk(bad):
     assert len(plans) == 1 and torch.equal(plans[0].lookup, want.lookup)
 
 
-def test_a_forward_whose_every_chunk_fails_reports_them_and_splices_nothing():
-    """One chunk per forward, the default: any image that cannot be served fails the whole forward's media."""
-    chunks = [PrefillChunk(4, 256, 300)]
-    refs = [MediaRef(0, 260, 280, bytes([3]) * 32)]
+@pytest.mark.parametrize("n_chunks", [1, 2])
+def test_a_forward_whose_every_chunk_fails_reports_them_and_splices_nothing(n_chunks):
+    """At one chunk per forward, the default, any image that cannot be served fails the whole forward's media; in a
+    packed forward every chunk is reported once."""
+    chunks = [PrefillChunk(4, 256, 300), PrefillChunk(7, 0, 90)][:n_chunks]
+    refs = [MediaRef(0, 260, 280, bytes([3]) * 32), MediaRef(1, 10, 30, bytes([4]) * 32)][:n_chunks]
     runtime = runtime_with(Store({}), sp=2, chunk_size=128, mesh_shape=(2, 1))
     failed = []
     runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
     runtime._media_splice_buffers = SimpleNamespace(refill=lambda plan: pytest.fail("nothing is left to splice"))
 
     assert TtPrefillRuntime._media_splice(runtime, chunks, refs) is None
-    assert failed == [(4, 256, 300)]
+    assert failed == [(4, 256, 300), (7, 0, 90)][:n_chunks]
 
 
 def test_the_layer_completion_sink_also_takes_chunk_failures():
