@@ -97,17 +97,71 @@ FIXED_WIDTH_L1_FORMATS: FrozenSet[DataFormat] = frozenset(
 )
 
 
+#: Every keyword `_call_accepted` is ever asked to forward. A packer may take
+#: any subset.
+PACKER_GEOMETRY_KEYWORDS = frozenset(
+    {"num_faces", "face_r_dim", "use_srcs", "dest_acc", "twos_complement", "tile_count"}
+)
+
+#: Packer parameters this package deliberately leaves at their default, listed
+#: so that a parameter arriving by accident is still caught.
+#:
+#: ``block_size``: a block float shares one exponent across 16 datums on every
+#: architecture here, which is the packers' own default.
+PACKER_DEFAULTED_KEYWORDS = frozenset({"block_size"})
+
+
+def _check_packer_signatures(packers: Dict[DataFormat, Callable]) -> None:
+    """Refuse a packer `_call_accepted` cannot be trusted to call correctly.
+
+    Filtering by name is silent when it goes wrong: rename a packer's
+    parameter and the call falls back to that parameter's default, and a
+    packer declaring ``**kwargs`` accepts everything while receiving nothing.
+    Both give a plausible-looking wrong answer. Checked once at import, so the
+    failure lands on whoever changed the signature.
+    """
+    for l1_format, fn in packers.items():
+        parameters = inspect.signature(fn).parameters
+        var_keyword = [
+            name
+            for name, p in parameters.items()
+            if p.kind is inspect.Parameter.VAR_KEYWORD
+        ]
+        if var_keyword:
+            raise TypeError(
+                f"{fn.__name__} ({l1_format}) declares **{var_keyword[0]}, so "
+                f"_call_accepted cannot tell what it wants and would pass it "
+                f"nothing. Name the geometry parameters it takes."
+            )
+        # The first parameter is the tensor; the rest must be nameable.
+        unknown = sorted(
+            set(list(parameters)[1:])
+            - PACKER_GEOMETRY_KEYWORDS
+            - PACKER_DEFAULTED_KEYWORDS
+        )
+        if unknown:
+            raise TypeError(
+                f"{fn.__name__} ({l1_format}) takes {unknown}, which "
+                f"_call_accepted never passes, so it would silently default. "
+                f"Pass it from the call sites and add it to "
+                f"PACKER_GEOMETRY_KEYWORDS, or say it is meant to default by "
+                f"adding it to PACKER_DEFAULTED_KEYWORDS."
+            )
+
+
 def _call_accepted(fn: Callable, tensor: torch.Tensor, **kwargs):
     """Call `fn` passing only the keyword arguments it declares.
 
     The packers take different subsets of the tile geometry, so filtering by
     signature keeps one call site instead of a branch per format group.
-
-    Matches on **name**: rename a packer's parameter and the call quietly falls
-    back to that parameter's default.
+    Matching is by name, and `_check_packer_signatures` is what keeps those
+    names honest.
     """
     accepted = _accepted_parameters(fn)
     return fn(tensor, **{k: v for k, v in kwargs.items() if k in accepted})
+
+
+_check_packer_signatures(PACKERS)
 
 
 def datums_per_tile(
@@ -122,8 +176,22 @@ def tile_dimensions_for(num_faces: int, face_r_dim: int) -> list:
 
     Faces tile the 32-datum row before they stack, so up to two sit side by
     side and the rest go underneath.
+
+    `num_faces` alone cannot tell ``(16, 32)`` from ``(32, 16)``, and this
+    returns the first. Nothing downstream can tell either: every branch of
+    `calculate_tile_size_bytes` keys on ``rows * cols`` but the 4-bit integer
+    one, and that uses ``min(rows, 16)``, which lands on the same answer for
+    both. Pass the shape itself if that ever stops being true.
     """
     faces_c = min(num_faces, MAX_NUM_FACES_C_DIM)
+    if num_faces % faces_c:
+        # Otherwise the floor divide drops a face and this disagrees with
+        # datums_per_tile, which multiplies by all of them.
+        raise ValueError(
+            f"num_faces={num_faces} does not tile: faces fill rows of "
+            f"{MAX_NUM_FACES_C_DIM} before they stack, so a tile holds a "
+            f"multiple of {faces_c} of them."
+        )
     return [(num_faces // faces_c) * face_r_dim, faces_c * FACE_C_DIM]
 
 
@@ -186,6 +254,10 @@ def pack_to_l1(
                 f"of {per_tile}-datum tiles at num_faces={num_faces}, "
                 f"face_r_dim={face_r_dim}. Pass tile_count to pack a prefix."
             )
+    elif tile_count < 0:
+        # Truthy, so it would sail past the `if tile_count` guards below and
+        # slice a suffix off the tensor instead of a prefix.
+        raise ValueError(f"tile_count={tile_count} is negative.")
     elif tile_count * per_tile > flat.numel():
         raise ValueError(
             f"tile_count={tile_count} needs {tile_count * per_tile} datums, but "
