@@ -299,13 +299,13 @@ class DataTransferBlocks:
             srcA, srcB, phase, dest_format, self._phase_memo
         )
 
-    def fpu_warn_split_unmodelled(self, op_name: str) -> None:
+    def fpu_warn_split_unmodelled(self, trace_label: str) -> None:
         """Say so when a multiply here falls back to the exact product.
 
         The warning blames whoever asked for the multiply. See
         :func:`.units.warn.caller_stacklevel`.
         """
-        self.arch.fpu.warn_split_unmodelled(op_name)
+        self.arch.fpu.warn_split_unmodelled(trace_label)
 
 
 # Architecture factories, not subclasses: a subclass would reintroduce somewhere

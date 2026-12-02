@@ -68,14 +68,14 @@ def fidelity_phases(math_fidelity: MathFidelity) -> range:
     return range(FIDELITY_PHASES[math_fidelity])
 
 
-def warn_unmodelled_split(op_name: str, arch_name: str) -> None:
+def warn_unmodelled_split(trace_label: str, arch_name: str) -> None:
     """Warn that this architecture's multiply is the exact product.
 
     "HiFi4 included" is not a slip: Wormhole's and Blackhole's per-phase masks
     never reach SrcA's least significant bit, so no fidelity there is exact.
     """
     warnings.warn(
-        f"{arch_name} computes {op_name} as an exact product: this "
+        f"{arch_name} computes {trace_label} as an exact product: this "
         f"architecture's per-phase mantissa split is not modelled, so "
         f"math_fidelity is ignored and the result is more accurate than the "
         f"device at every fidelity, HiFi4 included. Treat it as a reference, "

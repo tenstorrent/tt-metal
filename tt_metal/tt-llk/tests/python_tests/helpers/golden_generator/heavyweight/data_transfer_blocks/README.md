@@ -269,7 +269,7 @@ decides the answer.
 | `blocks.fpu_phases(math_fidelity)` | The phase indices to run. `LoFi` is one phase and `HiFi4` is four. |
 | `blocks.fpu_operand_halves(srcA, srcB, phase)` | The mantissa window each operand contributes on one phase, with non-finite lanes already resolved. For a caller that has to arrange the halves before multiplying, such as a matmul slicing one K face out of them, rather than one that just wants the phase's product. |
 | `blocks.fpu_partial_product(srcA, srcB, phase, dest_format=None)` | One whole fidelity phase (window, multiply, flush) so the multiply itself never leaves the unit. `dest_format` applies the pre-carry denormal flush, for a product that *is* a lane result. A matmul passes nothing and does not use this, since it needs the halves unmultiplied. |
-| `blocks.fpu_warn_split_unmodelled(op_name)` | Says so when a multiply falls back to the exact product. |
+| `blocks.fpu_warn_split_unmodelled(trace_label)` | Says so when a multiply falls back to the exact product. |
 
 ### Integer arithmetic is integer
 
@@ -311,7 +311,7 @@ multiply and the matmul because the two decompose identically.
 | `pre_carry_dead_lanes(srcA, srcB, min_exponent)` | The lanes the flush rule kills. Depends on the operands alone, so one multiply needs it once however many phases it runs. |
 | `fidelity_phases(math_fidelity)` | A `range` of phase numbers. `FIDELITY_PHASES` maps a fidelity to a count, and `PHASE_OPERAND_HALVES` names each phase's two halves, **biggest term first**, so stopping early drops what was contributing least. |
 | `non_finite_lanes(srcA, srcB)` | Where either operand is non-finite, so the split and flush rules can skip them. |
-| `warn_unmodelled_split(op_name, arch_name)` | The warning text for an architecture whose split this package does not model. |
+| `warn_unmodelled_split(trace_label, arch_name)` | The warning text for an architecture whose split this package does not model. |
 
 #### `split_mantissa`: why subtract rather than mask
 

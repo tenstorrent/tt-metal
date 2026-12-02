@@ -131,21 +131,25 @@ class Fpu:
         """The phase indices a multiply at `math_fidelity` runs."""
         return fidelity_phases(math_fidelity)
 
-    def warn_split_unmodelled(self, op_name: str) -> None:
+    def warn_split_unmodelled(self, trace_label: str) -> None:
         """Say so when a multiply here falls back to the exact product.
 
         Silent unless the multiplier is genuinely unmodelled. An integer
         multiply also skips the phase loop but is exact on the device too, so
         warning there would be wrong. See :func:`.warn.caller_stacklevel`.
 
-        `op_name` is the caller's trace label, not a :class:`MathOperation`:
-        the operations layer passes ``"matmul"``, ``"eltwise:elwmul"`` and
-        ``"eltwise_reuse_dest"``, and only the middle one names an operation
-        the enum has.
+        `trace_label` names the caller in the warning text, and is a string
+        rather than an enum for two reasons. It is not a closed set: the
+        operations layer composes ``"eltwise:elwmul"`` and ``"matmul[p0k1]"``
+        from a pipeline kind, an operation and face indices. And the closed
+        part of it -- datacopy, eltwise, matmul, reuse-dest -- names the
+        *pipelines*, which live a layer above this one. Enumerating them here
+        would have the blocks importing their own callers. Enumerate it where
+        the labels are built instead.
         """
         if self.mantissa_split is not None:
             return
-        warn_unmodelled_split(op_name, self.l1.name)
+        warn_unmodelled_split(trace_label, self.l1.name)
 
     def operand_halves(
         self,
