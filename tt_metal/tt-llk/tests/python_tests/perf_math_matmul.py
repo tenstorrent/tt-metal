@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from itertools import chain, product
 
 import pytest
@@ -271,7 +272,7 @@ def test_perf_math_matmul(
             # TILE_LOOP mean/median/max on a WH card (counters off).  Every
             # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
             # factoring path remains exercised.
-            LOOP_FACTOR(128),
+            LOOP_FACTOR(int(os.environ.get("RC_LOOP_FACTOR", "128"))),
         ],
         variant_stimuli=StimuliConfig(
             None,
