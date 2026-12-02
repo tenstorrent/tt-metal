@@ -258,6 +258,9 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   per forward, noise-*.pt, r3.mp4, record.json, DONE). Expected end about 11:15 PST. If it dies (exit 75: host
   memory), start it again the same way: forwards on disk are replayed. Root commit 23f61b0cac7c holds ref1140.sh and
   tell1140.sh's new line.
+- 09:31 PST: the official pipeline loaded the Sulphur 3 folder (ref1140.log: "components loaded in 30s; transformer
+  dtype torch.float32") and put LightX2V on it ("LightX2V adapter: 312 modules, rank 128, alpha 8.0, video shift 6.0,
+  audio shift 3.0"); the forwards run.
 - tell1140.sh prints `JUDGE ref` once ref1140.done exists (marker R/told/JUDGED-ref). What JUDGE ref does:
   1. Read record.json (noise_sha256 must equal #1124's 8372250e..., 9449f1c3..., dfddd5cf...) and r3.mp4.
   2. Against #1124's base reference r3.mp4 (same noise): frame luma over frames 0-8. Our device clips of Sulphur 3 +
