@@ -67,7 +67,8 @@ void bind_reshape(nb::module_& mod) {
                 For a ROW_MAJOR input whose last dimension differs from `X`:
 
                 - When both are multiples of 8, the larger must be a multiple of the smaller. An input in DRAM then
-                  needs a last dimension that is a multiple of 32 for ``BFLOAT16``, or of 16 for ``FLOAT32``.
+                  needs rows that are a multiple of 32 bytes on Wormhole, or of 64 bytes on Blackhole: a last
+                  dimension that is a multiple of 16 or 32 for ``BFLOAT16``, and of 8 or 16 for ``FLOAT32``.
                 - Otherwise, the input must be ``BFLOAT16``.
 
             Memory Support:
