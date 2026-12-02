@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ttnn
 
+from ttnn._ttnn.operations.creation import zeros_like as _native_zeros_like
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from . import g6_zeros_like_program_descriptor as _pd
@@ -154,6 +155,22 @@ def describe_plan(input_tensor):
 
 
 # ---------------------------------------------------------------------------
+# Host-written forms (Refinement 5)
+# ---------------------------------------------------------------------------
+#
+# Native zeros_like launches no device program for every ROW_MAJOR call (probed black-box on BH, both call
+# forms, DRAM and L1, bf16 / fp32, ranks 1-4): it fills on the host and writes the bytes in with
+# Tensor::to_device (new output) or copy_to_device (into optional_tensor's own buffer). Every TILE call
+# launches a UnaryDeviceOperation. No device program can beat a host write in device time, so for exactly
+# the host-written forms this op returns native's result through the C++ creation binding that
+# ttnn.zeros_like wraps. It does not use the public name, because a model shim may rebind that name to this op.
+
+
+def _native_writes_from_host(input_tensor):
+    return input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -161,6 +178,16 @@ def describe_plan(input_tensor):
 def g6_zeros_like(input_tensor: ttnn.Tensor, *, optional_tensor: ttnn.Tensor = None) -> ttnn.Tensor:
     validate(input_tensor, optional_tensor=optional_tensor)
 
+    if _native_writes_from_host(input_tensor):
+        if optional_tensor is not None:
+            return _native_zeros_like(input_tensor, optional_tensor=optional_tensor)
+        return _native_zeros_like(input_tensor)
+
+    return _device_zeros_like(input_tensor, optional_tensor)
+
+
+def _device_zeros_like(input_tensor, optional_tensor=None):
+    """The device program (any TILE or ROW_MAJOR interleaved form); the public entry uses it for TILE only."""
     if optional_tensor is not None:
         output_tensor = optional_tensor
     else:

@@ -12,6 +12,7 @@ import pytest
 import torch
 import ttnn
 
+from ttnn.operations.g6_zeros_like.g6_zeros_like import _device_zeros_like
 from ttnn.operations.g6_zeros_like import g6_zeros_like
 from ttnn.operations.g6_zeros_like import g6_zeros_like_program_descriptor as pd
 
@@ -239,7 +240,7 @@ def test_profile_rm_bank_run_chunks(device, monkeypatch, chunk_floor, head_pages
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     for _ in range(PROFILE_CALLS):
-        out = g6_zeros_like(x)
+        out = _device_zeros_like(x)  # ROW_MAJOR: public entry is host-written since R5
         ttnn.synchronize_device(device)
         ttnn.deallocate(out)
     ttnn.ReadDeviceProfiler(device)

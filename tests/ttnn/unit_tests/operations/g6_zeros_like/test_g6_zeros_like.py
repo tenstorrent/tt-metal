@@ -16,6 +16,7 @@ import pytest
 import torch
 import ttnn
 
+from ttnn.operations.g6_zeros_like.g6_zeros_like import _device_zeros_like
 from ttnn.operations.g6_zeros_like import SUPPORTED, describe_plan, g6_zeros_like
 from ttnn.operations.g6_zeros_like import g6_zeros_like_program_descriptor as pd
 
@@ -291,9 +292,12 @@ def _raw_bits(t):
     return t.view(torch.int32) if t.element_size() == 4 else t.view(torch.int16)
 
 
+# path "device" forces the device program (still the tuned path for a ROW_MAJOR call made without the
+# host-write shortcut, e.g. the perf lamps); "public" is the entry point (ROW_MAJOR: native host write, R5).
+@pytest.mark.parametrize("path", ["public", "device"])
 @pytest.mark.parametrize("with_optional_tensor", [False, True], ids=["new_output", "into_optional"])
 @pytest.mark.parametrize("form", list(_NEW_FORMS))
-def test_row_major_and_l1_forms_match_native(device, form, with_optional_tensor):
+def test_row_major_and_l1_forms_match_native(device, form, with_optional_tensor, path):
     shape, dtype, layout, memory_config = _NEW_FORMS[form]
     torch.manual_seed(SEED)
     x = _to_device(torch.randn(shape), device, dtype, layout=layout, memory_config=memory_config)
@@ -303,7 +307,8 @@ def test_row_major_and_l1_forms_match_native(device, form, with_optional_tensor)
         optional = _to_device(
             torch.full(shape, float("nan")), device, dtype, layout=layout, memory_config=memory_config
         )
-    out = g6_zeros_like(x, optional_tensor=optional)
+    fn = g6_zeros_like if path == "public" else (lambda t, optional_tensor: _device_zeros_like(t, optional_tensor))
+    out = fn(x, optional_tensor=optional)
     if optional is not None:
         assert out.buffer_address() == optional.buffer_address()
     native = ttnn.zeros_like(x)
@@ -327,3 +332,42 @@ def test_row_major_bank_run_uses_chunk_floor(device):
     assert p.zero_scratch_bytes == max(pd.MIN_BANK_RUN_CHUNK_BYTES, pd.ZERO_SCRATCH_PAGES * p.page_size)
     # The TILE float32 production plan is untouched by the floor: one 4 KiB page.
     assert pd.plan(_fp32(device)).zero_scratch_bytes == 4096
+
+
+# Refinement 5: native zeros_like launches no device program for every ROW_MAJOR call (host fill +
+# to_device / copy_to_device), and one program for every TILE call. g6_zeros_like must match that exactly:
+# no program on the host-written forms (output identical to native's), its own program everywhere else.
+_PROGRAM_FORMS = {
+    "rm_bf16_1x3x2560_dram": (((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 0),
+    "rm_bf16_1x3x2560_l1": (((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG), 0),
+    "rm_fp32_rank1_dram": (((3000,), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 0),
+    "rm_bf16_1x3x7_dram": (((1, 3, 7), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 0),
+    "tile_fp32_rank3_dram": (((12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 1),
+    "tile_bf8_5x1x32x256_l1": (((5, 1, 32, 256), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG), 1),
+}
+
+
+@pytest.mark.parametrize("with_optional_tensor", [False, True], ids=["new_output", "into_optional"])
+@pytest.mark.parametrize("form", list(_PROGRAM_FORMS))
+def test_host_written_forms_launch_no_program(device, form, with_optional_tensor):
+    (shape, dtype, layout, memory_config), want_programs = _PROGRAM_FORMS[form]
+    torch.manual_seed(SEED)
+    x = _to_device(torch.randn(shape), device, dtype, layout=layout, memory_config=memory_config)
+    optional = None
+    if with_optional_tensor:
+        optional = _to_device(
+            torch.full(shape, float("nan")), device, dtype, layout=layout, memory_config=memory_config
+        )
+    device.clear_program_cache()
+    ttnn.synchronize_device(device)
+    out = g6_zeros_like(x, optional_tensor=optional)
+    ttnn.synchronize_device(device)
+    # A program launch always builds a program-cache entry on a cleared cache; a host write never does.
+    assert device.num_program_cache_entries() == want_programs
+    if optional is not None:
+        assert out.buffer_address() == optional.buffer_address()
+    native = ttnn.zeros_like(x)
+    for attr in ("shape", "padded_shape", "dtype", "layout"):
+        assert getattr(out, attr) == getattr(native, attr)
+    assert out.memory_config() == native.memory_config()
+    assert torch.equal(_raw_bits(ttnn.to_torch(out)), _raw_bits(ttnn.to_torch(native)))

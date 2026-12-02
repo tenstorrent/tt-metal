@@ -134,3 +134,26 @@
   - `test_row_major_bank_run_uses_chunk_floor`.
   - `test_validation_errors`: drops the now-legal cases (RM, rank 3, L1 input) and adds TILE rank 1, RM height-sharded, and an RM optional shape mismatch.
   - `test_g6_zeros_like_perf.py`: `test_profile_vs_stock` (ours and stock alternating, 6 forms) and `test_profile_rm_bank_run_chunks` (chunk floor × head).
+
+## Refinement 5 — Launch no program where native zeros_like writes the tensor from the host (Qwen 2244, 2246)
+- Date: 2026-12-02
+- What was done:
+  - Probed native black-box on BH with the program-cache entry delta and a graph capture. Native launches **no device program for every ROW_MAJOR call**, and one UnaryDeviceOperation for every TILE call.
+    - A new output is written by `Tensor::to_device`; an optional_tensor is filled in place by `copy_to_device`, keeping the same buffer.
+    - Forms probed: RM bf16 (1,3,2560) DRAM and L1, RM fp32 (1,12,128,128) DRAM, RM fp32 rank 1 (3000,), and RM bf16 (1,3,7) unaligned, each in both call forms. Also TILE fp32 DRAM and L1, TILE bf8b, and TILE bf16 (1,3,2560).
+  - `g6_zeros_like` returns native's result for exactly those forms. The rule is `_native_writes_from_host` = layout ROW_MAJOR. It calls `ttnn._ttnn.operations.creation.zeros_like`, the C++ binding the public `ttnn.zeros_like` FastOperation wraps, never the public name.
+  - Zero-program forms (a tie by design) are all ROW_MAJOR interleaved calls, including Qwen 2244 and 2246 (1,3,2560) bf16 DRAM.
+  - Reused: validate(), the whole device path (descriptor and kernel unchanged). Added: the host-write branch, and `_device_zeros_like` (the device path as its own function, so the RM kernel path stays testable and perf-measurable).
+  - Trade-off: a ROW_MAJOR call can no longer be trace-captured, the same as native (its host write is refused under trace capture).
+- Accuracy achieved: bit-exact. Output equal to native in shape, padded shape, dtype, layout, memory config and bytes, on all forms and paths tested. PCC = 1.0.
+- Device ns (this checkout, `test_profile_vs_stock`, 12 calls per side, median of 11):
+  - RM forms: 0 programs ours, 0 programs stock (before: 1 program, ~0.49 us on Q2244/2246).
+  - TILE fp32 (1,12,128,128) DRAM: 2107 ours vs 5052 stock.
+  - TILE fp32 (1,12,128,128) L1: 2034 ours vs 2281 stock.
+  - The r9 A/B harness is pinned to the base checkout and chip 3, so it was not rerun from this lane.
+- Golden test progress: the suite is TILE-only and its code path is unchanged; 6/6 cells as in R4. Not rerun.
+- Issues encountered: none.
+- Tests added:
+  - `test_g6_zeros_like.py::test_host_written_forms_launch_no_program`: 6 forms × 2 call forms. On a cleared program cache, RM gives 0 entries and TILE gives 1, and the output matches native.
+  - `test_row_major_and_l1_forms_match_native` is now parametrized over `path` (public / device), so the RM device kernel keeps its correctness coverage.
+  - `test_profile_rm_bank_run_chunks` now drives `_device_zeros_like`.
