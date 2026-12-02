@@ -95,6 +95,12 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
   Scratch: none left (the old `/tmp/t1110.NjBGfR` went with the reboot; run 4095's was removed at its hand-off, 22:15 PST).
 - 22:15 run 4095 handed off waiting on `wake1110.sh R` (the reference clip, `ref.done`). `table-notes.txt` says the picked
   cell took 5.4 h: put the measured time there at step B (start 16:58 PST, about 13 min lost to the reboot).
+- 22:23 run 4097 (woken by the coordinator's 22:10 PST update): the Mystic reference is finished (forward 8, decode), the
+  strips read, the table written, one notify, then done. **Turbo's reference is cut** (coordinator, 21:45 PST: message id
+  2312's reference run of the authors' code needs cores 16-23): never start `refturbo1110` or `refpre1110` again; the cell
+  goes into `cells_unrunnable`. **No receipt on o379** (the order stays open until the fix is served and the user has
+  looked); progress lines only. `data/t1110/jit/` removed at 22:26 PST (no device job of ours is left; the broker's queue
+  read none of ours). `table-notes.txt` carries the cut. Steps P and C below are dropped.
 
 ## Next steps
 A. Done in run 4063 (18:39-18:55 PST).
@@ -107,7 +113,7 @@ B. At `ref-10s-448x256-s44/ref.done` (`wake1110.sh R`; the device-rows-through-t
    strip, `export:` line), the answer by RULE.txt, what the half size could hide (both models repaint on seed 44 at half
    size, so the cell says nothing about Mystic against Turbo; a port fault that needs many rows, 72,576 video rows at 10 s
    1344x768 against 8,064 here, would not show; the '31 k against 3.5 k' of an earlier note was the 4 s count), what was not run (full size 4.6 days, the 28 h cell, ctl2); `ttp notify` (normal, under
-   2000 characters, the rest in the sheet) with the sheet path; `ttp obligation receipt o379`. Then wait on `wake1110.sh P`.
+   2000 characters, the rest in the sheet) with the sheet path; `ttp obligation progress o379` (no receipt: coordinator 22:10 PST). Then clean up, `tp-commit --check`, done.
 P. At `refpre1110.rc` (`wake1110.sh P`, about 04:15 PST 12-02): read
    `strips/ref-fp32torch-mystic025-exact-10s-896x512-prediction-f1.png` beside `strips/dev-mystic025-dense-10s-896x512.png`
    (kept / repainted) and `strips/dev-turbo-dense-10s-896x512.png` (kept / kept): does the fp32 Mystic prediction lose the

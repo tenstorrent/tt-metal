@@ -21,9 +21,11 @@ What the lower size could hide
 Not run, and why
 - The reference at the served cell (10 s 1344x768): about 4.6 days on 4 CPU threads, scaled from the measured time
   a block. 10 s 896x512 and 4 s 1344x768: about 28 h each. 10 s 672x384: 12.7 h. The picked cell took 5.4 h.
-- Plain Turbo's reference at the picked cell (about 5 h) and forward 1 of the Mystic reference at 10 s 896x512 seed 42
-  with its preview (about 5 h): both were queued behind this reference, went down with blx04's reboot at 22:03 PST 12-01
-  and were not started again. The coordinator's 21:20 PST decision leaves Turbo's reference for after this table.
+- Plain Turbo's reference at the picked cell (about 5 h): cut by the coordinator at 21:45 PST 12-01. A newer order
+  (message id 2312: the shimmer of the 8-forward models) needs CPU cores 16-23 for a reference run of the authors' code.
+  So this table has no fp32 row for plain Turbo: it cannot say by itself 'Mystic repaints, Turbo does not'.
+- Forward 1 of the Mystic reference at 10 s 896x512 seed 42 with its preview (about 5 h): queued behind this reference,
+  went down with blx04's reboot at 22:03 PST 12-01 and was not started again (the same cores, the same reason).
 - Exabox CPUs: at 17:16 PST 12-01 bh-glx-120-a07u02 was drained and bh-glx-120-a07u08 down; no job was queued there.
 - A second device render of the picked cell with the rows saved after every forward (device against reference, forward
   by forward): the rule's line does not need it. 2 device jobs ran in this task (008 and 031), none after 18:19 PST.
