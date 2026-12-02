@@ -104,6 +104,15 @@ H3: the base-model work ordered by message id 2334 may change the clean end.
 | 10Eros-Max (HF TenStrip/10Eros-Max) | Turbo files "have a hybrid turbo delta fusion baked in"; samplers listed for beta_5: "Euler/simple 4-8 steps", "res_multistep/simple 6-8 steps (my go-to for best motion quality)"; "12/3 shift, 8 step Euler/Simple or Er/SGM" for 8stepTurbo versions; beta_7 "prone to 'flickering' in the background"; Turbo "some more jagged noise"; non-Turbo steps and speed-adapter strength not stated | served Turbo: 8 forwards, Euler, 12/3 |
 | Mystic V5 | no V5 card readable without a login (HF yufusoft/MysticXXX_MMH3-V5: "No model card"; civitai search: HTTP 403). A re-upload's V2/V4 card (HF lynaNSFW/mysticxxx_MM_H3): "Recommended strength: 0.5 - 0.9 (I usually run 0.75-0.8)", "Turbo LoRAs can change the look, adjust strength as needed." | the a5 recipe (LightX2V 0.75 + Mystic 1.0, 12 res_multistep) comes from the chat, not from a page I could read |
 
+Adapter files against the authors' published files (23:35 PST 12-01; Hugging Face file lists read without a login, our
+files hashed again on disk: `/home/smarton/fasth3/data/t1123/check/adapters.sha256`). sha256 and size are equal for:
+- HyperFlow 8step v1.0 (`VideoRebirthAI/hyperflow`): 9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447, 2795328008 B.
+- LightX2V fl2v 4step v1.3 768p bf16 (`lightx2v/Minimax-h3-Turbo`): 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b, 1383677808 B.
+- LightX2V ref2v 4step v1.0 768p bf16 (same repo): e470d3043fb3b8b4f8f77be39e3498071d18f09fd8658150eeb5bc6bb9a32d43, 1383677808 B.
+- LightX2V fl2v 4step v1.0 768p (same repo): 1bdabc2e... as in the list (our copy's hash from the earlier check, not rehashed here).
+This says the files are the authors'. It says nothing about how the tree applies them: no clip and no CPU comparison
+by this task (task #1124 holds the CPU references).
+
 ## Jobs (blx04 broker)
 
 - 102: a1, submitted 23:06 PST 12-01 by detached chain `chain1123-a1b`. Plan ex4 start frame and text, seeds 42 and 43;
