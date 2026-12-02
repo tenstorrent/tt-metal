@@ -57,45 +57,36 @@ class Pack:
         block_float_via_bfp8: bool = False,
         early_conversion: Optional[Mapping[DataFormat, Tuple[int, bool]]] = None,
     ) -> None:
-        #: Legal ``Dest -> L1`` pairs, the pack-side counterpart of the
-        #: unpacker's table. Empty means unmodelled.
+        # Legal ``Dest -> L1`` pairs.
         self.to_l1_formats = to_l1_formats or {}
 
-        #: Whether a set bit in an edge-mask register masks the datum.
-        #: False on Wormhole/Blackhole, True on Quasar.
+        # Whether a set bit in an edge-mask register masks the datum.
         self.edge_mask_masked_when_set = edge_mask_masked_when_set
 
-        #: Whether the harness promotes an exponent-B input with a Float16
-        #: output to a 32-bit Dest. Every architecture except Quasar.
+        # Whether the harness promotes an exponent-B input with a Float16
+        # output to a 32-bit Dest.
         self.promotes_outlier_to_32_bit_dest = promotes_outlier_to_32_bit_dest
 
-        #: Whether the gasket converts a 32-bit Dest before the packer sees it,
-        #: so the packer reads the *output* format rather than Dest's. True on
-        #: Wormhole and Blackhole, False on Quasar, whose packer converts
-        #: directly. It decides which format the ReLU threshold is encoded in.
+        # Whether the gasket converts a 32-bit Dest before the packer sees it,
+        # so the packer reads the *output* format rather than Dest's.
         self.gasket_converts_wide_dest = gasket_converts_wide_dest
 
-        #: Output formats this packer truncates toward zero. The codecs in
-        #: :mod:`helpers.pack` round, because they were written to lay down
-        #: stimuli rather than to model this conversion, so a format listed
-        #: here is quantized before they see it.
+        # Output formats this packer truncates toward zero.
         self.truncating_outputs = truncating_outputs
 
-        #: Output formats truncated only out of a **16-bit** Dest. From a
-        #: 32-bit one the gasket has already converted, so the packer has
-        #: nothing left to truncate and rounds instead.
+        # Output formats truncated only out of a 16-bit Dest. From a 32-bit
+        # one the gasket has already converted, so the packer has nothing left
+        # to truncate and rounds instead.
         self.truncating_from_16_bit_dest = truncating_from_16_bit_dest
 
-        #: Whether Bfp4 and Bfp2 are made by converting to Bfp8 first and then
-        #: dropping bits, rather than converting straight to the output width.
+        # Whether Bfp4 and Bfp2 are made by converting to Bfp8 first and then
+        # dropping bits, rather than converting straight to the output width.
         self.block_float_via_bfp8 = block_float_via_bfp8
 
-        #: What the early conversion keeps, by output format: the explicit
-        #: mantissa bits, and whether getting there rounds. The packer converts
-        #: in two stages and runs ReLU and the edge mask between them, so a
-        #: datum meets the threshold already narrowed. Keyed by output format
-        #: because that is what the intermediate tracks. An absent format has
-        #: no early conversion, and the effects see Dest.
+        # What the early conversion keeps, by output format: the explicit
+        # mantissa bits, and whether getting there rounds. ReLU and the edge
+        # mask run between the two stages, so a datum meets the threshold
+        # already narrowed.
         self.early_conversion = early_conversion or {}
 
         self.l1 = l1
@@ -112,9 +103,8 @@ class Pack:
     def check_pack_pair(self, dest_format: DataFormat, l1_format: DataFormat) -> None:
         """Refuse a ``Dest -> L1`` pair this architecture's packer cannot do.
 
-        Without it a Float16 Dest packed to Float32, or an Int32 Dest packed to a
-        float, returns bytes that decode to believable numbers for a conversion the
-        hardware refuses. The rows are worth reading rather than inferring. See
+        Without it a Float16 Dest packed to Float32 returns bytes that decode
+        to believable numbers for a conversion the hardware refuses. See
         `README.md`, "What the packer will and will not convert".
         """
         if not self.to_l1_formats:
@@ -133,8 +123,8 @@ class Pack:
         """The format the packer reads out of Dest.
 
         Usually Dest's own. With a 32-bit Dest on an architecture whose gasket
-        converts first, the packer instead reads the output format, which is
-        what the ReLU threshold is then encoded in. Mirrors ``infer_pack_in``.
+        converts first, it reads the output format instead, which is what the
+        ReLU threshold is then encoded in.
         """
         if self.gasket_converts_wide_dest and dest_format in DEST_32_BIT_FORMATS:
             return l1_format
@@ -145,10 +135,9 @@ class Pack:
     ) -> None:
         """Refuse the 16-bit Dest the harness would have promoted away.
 
-        ``TestConfig`` turns ``dest_acc`` on for an exponent-B input with a Float16
-        output, so the device runs a 32-bit Dest. A Float16_b Dest is the tell.
-        Without this the golden models bf16 while the device ran fp32, and the
-        precision gap shows up as an arithmetic disagreement.
+        ``TestConfig`` turns ``dest_acc`` on for an exponent-B input with a
+        Float16 output, so the device runs a 32-bit Dest and a Float16_b Dest
+        is the tell. Unchecked, the gap looks like an arithmetic bug.
         """
         if (
             self.promotes_outlier_to_32_bit_dest
@@ -182,11 +171,7 @@ class Pack:
         datum just above the threshold that narrows onto it is flushed.
 
         `dest_format` cannot be inferred from `l1_format`: Dest follows the
-        *unpacker's* output, never the pack format. Use ``Unpack.dest_format_for``
-        to derive it from the input side.
-
-        `stoch_rnd` is accepted so a caller can describe the hardware it is
-        comparing against, but any mode other than ``No`` **warns**, including
+        *unpacker's* output. Any `stoch_rnd` other than ``No`` warns, including
         ``Fpu``, which randomises the Dest write rather than this block's.
         """
         self.l1.check_dest_format(dest_format)

@@ -8,8 +8,8 @@ one unit per hardware stage, injected into :class:`.DataTransferBlocks`.
 
 The architectures differ in three things today: which L1 formats they hold, the
 unpacker's legality tables, and how wide the FPU's multiplier is per fidelity
-phase. They are listed side by side here on purpose, so "how does Blackhole
-differ from Wormhole" is a diff rather than a walk through two files.
+phase. They sit side by side so comparing two is a diff, not a walk through
+two files.
 """
 
 from abc import ABC, abstractmethod
@@ -75,8 +75,7 @@ class ArchGolden(ABC):
 
 
 # ----------------------------------------------------------------------
-# Quasar: MX formats, no block float. Asking for a Bfp here raises rather
-# than quietly quantizing to something the hardware cannot store.
+# Quasar: MX formats, no block float. Asking for a Bfp raises.
 # ----------------------------------------------------------------------
 
 _QUASAR_L1 = L1Support(
@@ -103,12 +102,11 @@ class QuasarArch(ArchGolden):
 
     l1 = _QUASAR_L1
 
-    # Integers stay in their own width, and Int32 unpacks to Dest or SrcS only.
-    # MxFp4's 2x register formats are omitted: the hardware produces them, but
-    # this golden has no model of their datum layout, so it refuses them rather
+    # Integers stay in their own width. Int32 is absent: it unpacks to Dest or
+    # SrcS only. MxFp4's 2x register formats are omitted -- the hardware makes
+    # them, this golden has no model of their layout, so it refuses them rather
     # than answering with the plain-MxFp4 one. hardware_src_formats is the
-    # shared table that says so, and it keeps this one from ever claiming more
-    # than the device does.
+    # shared table that says which is which.
     unpack = Unpack(
         _QUASAR_L1,
         to_src_formats={
@@ -142,10 +140,8 @@ class QuasarArch(ArchGolden):
     )
     fpu = Fpu(_QUASAR_L1, mantissa_split=(7, 7), dest_ties_away=False)
 
-    #: Quasar inverts the edge-mask register, so a set bit masks the datum,
-    #: the opposite of Wormhole and Blackhole. And ``TestConfig`` skips the
-    #: outlier promotion here, so a Float16_b Dest packed to Float16 is a
-    #: state this device really runs.
+    #: Quasar inverts the edge-mask register, so a set bit masks the datum.
+    #: ``TestConfig`` also skips the outlier promotion here.
     pack = Pack(
         _QUASAR_L1,
         to_l1_formats={
@@ -179,16 +175,13 @@ _WH_BH_EARLY_CONVERSION = {
     DataFormat.Float32: (FP32_MANTISSA_BITS, True),
     DataFormat.Tf32: (SRC_MANT_BITS, True),
     DataFormat.Float16_b: (BF16_MANT_BITS, True),
-    # Block floats leave early as E8M6; the late stage applies the shared block
-    # exponent as a bit-slice, so it drops the low bits on every architecture.
     DataFormat.Bfp8_b: (E8M6_MANT_BITS, True),
     DataFormat.Bfp4_b: (E8M6_MANT_BITS, True),
     DataFormat.Bfp2_b: (E8M6_MANT_BITS, True),
 }
 
-# The multiplier's phase split, as (srcA, srcB) mantissa bits per phase. srcA
-# reaches only 9 of the 10 the register holds, which is why no fidelity here is
-# exact, unlike Quasar where the four phases rebuild the operands.
+# The multiplier's phase split, as (srcA, srcB) mantissa bits per phase, with
+# srcA reaching only 9 of the 10 the register holds.
 _WH_BH_MANTISSA_SPLIT = (4, 6)
 _WH_BH_MULTIPLIER_SRCA_BITS = 9
 
@@ -271,10 +264,6 @@ class BlackholeArch(ArchGolden):
         multiplier_srcA_bits=_WH_BH_MULTIPLIER_SRCA_BITS,
         dest_ties_away=True,
     )
-    # The packer truncates these on the card where the stimuli codecs round.
-    # The three block floats come along because they leave by the same
-    # conversion: their lattice is a shared block exponent rather than a
-    # mantissa width, but it is floored the same way.
     pack = Pack(
         _BLACKHOLE_L1,
         early_conversion=_WH_BH_EARLY_CONVERSION,

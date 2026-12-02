@@ -20,26 +20,19 @@ from helpers.bfp_format_utils import (
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation, format_dict
 
-#: Explicit mantissa bits in an IEEE float32, the width every mask is cut from.
 FP32_MANTISSA_BITS = 23
 
 #: Explicit mantissa bits a src-register datum holds (the datum is 19 bits:
 #: 1 sign + 8 exponent + 10 mantissa).
 SRC_MANT_BITS = 10
 
-#: Explicit mantissa bits a bf16 datum holds.
 BF16_MANT_BITS = 7
 
-#: Explicit mantissa bits of E8M6, the per-datum intermediate the packer
-#: narrows to before it shares a block float's exponent.
 E8M6_MANT_BITS = 6
 
-#: Largest magnitude an INT8-shaped src datum reaches. Sign-magnitude, so -128
-#: has no encoding on this path.
 INT8_MAX_MAGNITUDE = 127
 
-#: Formats the unpacker can land in a src register. ``Float16_b`` is an alias
-#: for Tf32 here, so it keeps 10 mantissa bits rather than bf16's 7.
+#: Formats the unpacker can land in a src register.
 SRC_STORAGE_FORMATS = frozenset(
     {DataFormat.Float16, DataFormat.Float16_b, DataFormat.Tf32}
 )
@@ -72,8 +65,7 @@ def truncate_mantissa(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     """Keep the top `keep_bits` mantissa bits and zero the rest.
 
     Truncation, not rounding. Every narrowing on the register paths drops the
-    low bits rather than folding them in, so this one primitive is behind all
-    of them.
+    low bits, so this one primitive is behind all of them.
     """
     raw = values.to(torch.float32).contiguous().view(torch.int32)
     return (raw & ~((1 << (FP32_MANTISSA_BITS - keep_bits)) - 1)).view(torch.float32)
@@ -82,15 +74,9 @@ def truncate_mantissa(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
 def round_mantissa_away(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     """Round to `keep_bits` mantissa bits, ties away from zero.
 
-    IEEE and torch both round ties to *even*. Some FPUs round ties away from
-    zero instead, which only shows up when the dropped bits are exactly half an
-    ULP. Random data almost never lands there, but an add or subtract of two
-    datums already on the target grid lands there often.
-
-    Adding half an ULP to the bit pattern and truncating gives ties-away,
-    because a float is sign-magnitude: the add grows the magnitude whatever the
-    sign. Carries into the exponent are correct, so a round up at the top of a
-    binade moves to the next one.
+    IEEE and torch round ties to even, some FPUs away from zero. Random data
+    almost never lands on a tie, but an add of two datums already on the target
+    grid does. See `README.md`, "storage.py".
     """
     dropped = FP32_MANTISSA_BITS - keep_bits
     wide = values.to(torch.float32)
@@ -136,12 +122,7 @@ def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
 
 
 def mantissa_ties(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
-    """Where rounding to `keep_bits` lands exactly half an ULP from both sides.
-
-    The only place the rounding mode is observable. Everywhere else ties-to-even
-    and ties-away agree, so a model that has not pinned the mode down is still
-    right until one of these appears.
-    """
+    """Where rounding to `keep_bits` lands exactly half an ULP from both sides."""
     dropped = FP32_MANTISSA_BITS - keep_bits
     wide = values.to(torch.float32)
     low = wide.contiguous().view(torch.int32) & ((1 << dropped) - 1)
@@ -158,9 +139,9 @@ def saturate_to_integer(
 ) -> torch.Tensor:
     """Clamp into `dtype`'s range, then narrow. The hardware saturates.
 
-    A plain cast would wrap instead: 200 narrowed to Int8 lands as -56. Signed
-    formats clamp to ``[min + 1, max]`` because the register is sign-magnitude
-    and the most negative two's-complement value has no encoding.
+    A plain cast would wrap instead, landing 200 at -56 in Int8. Signed formats
+    clamp to ``[min + 1, max]``, since the register is sign-magnitude and the
+    most negative value has no encoding.
     """
     info = torch.iinfo(dtype)
     low = info.min if dest_format.name.startswith("U") else info.min + 1
@@ -188,11 +169,9 @@ def flush_subnormals(
 ) -> torch.Tensor:
     """Zero anything below the smallest normal of `dtype`, or of `values` itself.
 
-    Neither the FPU nor the unpacker writes a denormal. By default the
-    threshold comes from the tensor's own dtype, which suits a flush applied
-    after the narrowing cast. Pass `dtype` to flush against a narrower format
-    while still holding the wide value, needed wherever the cast rounds,
-    since rounding can lift the top of the subnormal range past a later flush.
+    Neither the FPU nor the unpacker writes a denormal. Pass `dtype` to flush
+    against a narrower format while still holding the wide value, needed
+    wherever the cast rounds. See `README.md`, "storage.py".
     """
     layout = _FLOAT_LAYOUT.get(values.dtype)
     against = _FLOAT_LAYOUT.get(dtype or values.dtype)
@@ -228,29 +207,23 @@ def flush_subnormals(
 def as_dest_acc(dest_acc: Union[bool, DestAccumulation]) -> bool:
     """Normalise an accumulation setting to a plain bool.
 
-    Takes the enum as well as a bool, and you want it: ``DestAccumulation``
-    defines no ``__bool__``, so ``DestAccumulation.No`` is **truthy** and reads
-    as "accumulation on" wherever a plain ``if`` tests it.
+    Use it: ``DestAccumulation`` defines no ``__bool__``, so
+    ``DestAccumulation.No`` is **truthy** under a plain ``if``.
     """
     if isinstance(dest_acc, DestAccumulation):
         return dest_acc is DestAccumulation.Yes
     return bool(dest_acc)
 
 
-#: Explicit mantissa bits a 16-bit Dest slot keeps. Mirrors the harness's
-#: ``sfpu_domains._FORMAT_MANTISSA_BITS``, which the lightweight golden uses
-#: for the same purpose. A 32-bit Dest keeps everything and is absent.
+# Explicit mantissa bits a 16-bit Dest slot keeps.
 DEST_MANTISSA_BITS = {
     DataFormat.Float16: SRC_MANT_BITS,
     DataFormat.Float16_b: BF16_MANT_BITS,
     DataFormat.Tf32: SRC_MANT_BITS,
 }
 
-#: Explicit mantissa bits an L1 float format holds, for the formats whose
-#: lattice is a plain mantissa width. The block-scaled families are absent on
-#: purpose: their step is set by an exponent shared across the block, so a
-#: per-datum mantissa width does not describe them. See
-#: :data:`L1_BLOCK_MAGNITUDE_BITS` for the block-float ones.
+# Explicit mantissa bits an L1 float format holds, for the formats whose
+# lattice is a plain mantissa width.
 L1_MANTISSA_BITS = {
     DataFormat.Float32: FP32_MANTISSA_BITS,
     DataFormat.Tf32: SRC_MANT_BITS,
@@ -259,9 +232,7 @@ L1_MANTISSA_BITS = {
     DataFormat.Fp8_e4m3: 3,
 }
 
-#: Lowest exponent each of those formats holds as a normal. Below it the
-#: lattice step stops halving and stays fixed, so a relative mantissa width no
-#: longer describes it.
+#: Lowest exponent each of those formats holds as a normal.
 L1_MIN_NORMAL_EXP = {
     DataFormat.Float32: -126,
     DataFormat.Tf32: -126,
@@ -270,22 +241,16 @@ L1_MIN_NORMAL_EXP = {
     DataFormat.Fp8_e4m3: -6,
 }
 
-#: Datums a block-float format shares one exponent across.
+# Datums a block-float format shares one exponent across.
 BFP_BLOCK_SIZE = 16
 
-#: Magnitude bits a block-float datum stores, the sign bit excluded. The block
-#: exponent carries the scale, so the leading bit is stored rather than implied
-#: and Bfp8_b's 7 bits are worth 6 explicit mantissa bits plus that one.
+# Magnitude bits a block-float datum stores, the sign bit excluded.
 L1_BLOCK_MAGNITUDE_BITS = {
     DataFormat.Bfp8_b: 7,
     DataFormat.Bfp4_b: 3,
     DataFormat.Bfp2_b: 1,
 }
 
-#: Explicit mantissa bits a src register keeps per format. The ISA documents a
-#: BF16 src datum as overlaid onto Tf32 with the low three mantissa bits
-#: zeroed, which is the 7 below. Quasar overrides it to 10 on the strength of
-#: its own gasket, which that document does not cover. See :mod:`.arch`.
 SRC_MANTISSA_BITS = {
     DataFormat.Float16: SRC_MANT_BITS,
     DataFormat.Float16_b: BF16_MANT_BITS,
@@ -301,12 +266,10 @@ def to_src_storage(
     """Apply the precision a src-register datum can hold.
 
     Two losses, both the unpacker's: the mantissa truncates, and the Float16
-    family's 5-bit exponent saturates or flushes what falls outside it.
-    Integers pass through unchanged.
+    family's 5-bit exponent saturates or flushes. Integers pass through.
 
-    `mantissa_bits` is how many explicit bits this architecture keeps for
-    `src_format`, defaulting to :data:`SRC_MANTISSA_BITS`. It is per
-    architecture because Quasar aliases Float16_b onto Tf32.
+    `mantissa_bits` is per architecture, because Quasar aliases Float16_b onto
+    Tf32. See `README.md`, "Two src storage families".
     """
     if mantissa_bits is None:
         mantissa_bits = SRC_MANTISSA_BITS.get(src_format, SRC_MANT_BITS)
@@ -369,13 +332,11 @@ def truncate_to_l1_lattice(
 ) -> Optional[torch.Tensor]:
     """Quantize toward zero onto `l1_format`'s lattice, or None if unmodelled.
 
-    For a packer that truncates where the codec rounds. Dropping whatever the
-    format cannot hold lands the value on that format's lattice, so the codec's
-    own conversion afterwards has nothing left to round.
+    For a packer that truncates where the codec rounds. The codec's own
+    conversion afterwards then has nothing left to round.
 
-    Returns None for a format whose lattice this module does not describe: the
-    MX family, and the block floats, which go through
-    :func:`round_to_block_lattice` instead.
+    Returns None for a format with no lattice here: the MX family, and the
+    block floats, which go through :func:`round_to_block_lattice`.
     """
     keep = L1_MANTISSA_BITS.get(l1_format)
     if keep is None:
@@ -398,11 +359,8 @@ def to_dest_storage(
     """Round `values` to what a Dest slot can hold.
 
     The FPU writes no denormal, so anything below the format's smallest normal
-    lands as zero. In practice only a Float16 Dest reaches that threshold.
-
-    `ties_away` picks the rounding mode, and is per architecture. The default
-    is the IEEE one torch gives, ties to even. Blackhole rounds ties away from
-    zero on a 16-bit Dest write.
+    lands as zero. `ties_away` is per architecture, defaulting to the IEEE
+    ties-to-even torch gives.
     """
     if not isinstance(values, torch.Tensor):
         values = torch.tensor(values)
@@ -422,10 +380,8 @@ def dest_to_src_storage(
     """Re-quantize a Dest datum into a 19-bit src datum.
 
     Driven by the **Dest** format. `src_format` only decides whether a wide
-    Dest needs its exponent rebiased into the 5-bit range. Every case is
-    bit-slicing, so nothing rounds.
-
-    See `README.md`, "The feedback path", for what each Dest format costs.
+    Dest needs its exponent rebiased. Every case is bit-slicing, so nothing
+    rounds. See `README.md`, "The feedback path".
     """
     if dest_format is DataFormat.Int16:
         # Carried unchanged. The hardware borrows the bf16 label to move the
