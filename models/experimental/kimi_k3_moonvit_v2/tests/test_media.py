@@ -152,9 +152,11 @@ def test_prepare_does_not_import_ttnn():
 
 def test_device_params():
     import ttnn
+    from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_MAX_PACKET_PAYLOAD_BYTES
 
     params = KimiK3Media(MEDIA_CONFIG).device_params
     assert params["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
+    assert params["fabric_router_config"].max_packet_payload_size_bytes == RING_MAX_PACKET_PAYLOAD_BYTES
     assert params["trace_region_size"] > 0
 
 
