@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The geometry of ttnn.transformer.fused_recurrent_gated_delta_rule, checked on the host (no device): the unit map,
+the program config's rules, and the op's helper against its Python mirror."""
+
+import pytest
+
+import ttnn
+from ttnn.operations.transformer_golden import fused_recurrent_gated_delta_rule_geometry_golden as mirror
+
+Config = ttnn.transformer.FusedRecurrentGdnProgramConfig
+helper = ttnn.transformer.fused_recurrent_gated_delta_rule_geometry
+
+GRIDS = [(x, y) for x in range(1, 14) for y in range(1, 11)]  # 1 x 1 to 13 x 10
+HEADS = (1, 6, 12, 24, 32, 96, 192, 384)  # B * HV
+SLICES = (1, 2, 4)
+UNITS_PER_CORE = (None, 1, 2, 3, 4, 12)
+
+
+def _geometry(heads, grid, num_slices, units_per_core):
+    return helper(
+        batch_size=1,
+        num_value_heads=heads,
+        value_dim=128,
+        grid_size=ttnn.CoreCoord(*grid),
+        program_config=Config(num_slices=num_slices, units_per_core=units_per_core),
+    )
+
+
+@pytest.mark.parametrize("grid", GRIDS, ids=lambda g: f"{g[0]}x{g[1]}")
+def test_unit_map(grid):
+    """On every grid, for N up to 1,536: every unit is on exactly one core, a core's units are one contiguous range, the
+    ranges follow the core order, and the counts differ by at most one. The helper equals the mirror."""
+    cores = grid[0] * grid[1]
+    checked = 0
+    for heads in HEADS:
+        for num_slices in SLICES:
+            for units_per_core in UNITS_PER_CORE:
+                n = heads * num_slices
+                c = min(n, cores) if units_per_core is None else -(-n // units_per_core)
+                if c > cores:
+                    continue  # rejected: test_rules
+                geo = _geometry(heads, grid, num_slices, units_per_core)
+                ref = mirror(
+                    batch_size=1,
+                    num_value_heads=heads,
+                    value_dim=128,
+                    grid_size=grid,
+                    num_slices=num_slices,
+                    units_per_core=units_per_core,
+                )
+                got = {name: getattr(geo, name) for name in ("num_slices", "units_per_core", "num_cores", "num_units")}
+                assert got == {name: ref[name] for name in got}, (heads, num_slices, units_per_core)
+                assert geo.grid_y == grid[1] and geo.num_units == n and geo.num_cores == c
+                ranges = [geo.core_units(core) for core in range(c)]
+                assert ranges == ref["core_units"]
+                next_unit = 0
+                for first, count in ranges:
+                    assert first == next_unit and count >= 1
+                    next_unit += count
+                assert next_unit == n
+                counts = [count for _, count in ranges]
+                assert max(counts) - min(counts) <= 1 and max(counts) == geo.units_per_core
+                if units_per_core is not None:
+                    assert max(counts) <= units_per_core
+                checked += 1
+    assert checked > 0
+
+
+@pytest.mark.parametrize("batch_size, num_value_heads, num_slices", [(1, 12, 4), (2, 12, 2), (8, 12, 1), (3, 32, 4)])
+def test_unit_ids(batch_size, num_value_heads, num_slices):
+    """Unit u = (b * HV + hv) * NV + s: the slices of a head are neighbours and the heads follow in order. The helper's
+    units equal the mirror's."""
+    kwargs = dict(batch_size=batch_size, num_value_heads=num_value_heads, value_dim=128)
+    geo = helper(
+        **kwargs, grid_size=ttnn.CoreCoord(13, 10), program_config=Config(num_slices=num_slices, units_per_core=4)
+    )
+    ref = mirror(**kwargs, grid_size=(13, 10), num_slices=num_slices, units_per_core=4)
+    units = [geo.unit(u) for u in range(geo.num_units)]
+    assert units == ref["units"]
+    assert units == [(b, hv, s) for b in range(batch_size) for hv in range(num_value_heads) for s in range(num_slices)]
+    assert repr(geo).startswith("FusedRecurrentGdnGeometry(num_slices=")
+
+
+RULES = [
+    ("num_slices", dict(program_config=Config(num_slices=3)), r"num_slices must be 1, 2 or 4"),
+    ("num_slices divides", dict(value_dim=96, program_config=Config(num_slices=2)), r"must divide V / 32"),
+    ("units_per_core", dict(program_config=Config(units_per_core=0)), r"units_per_core must be at least 1"),
+    (
+        "too many cores",
+        dict(batch_size=32, program_config=Config(units_per_core=3)),
+        r"puts 384 units on 128 cores, and the grid has 110",
+    ),
+    ("value_dim", dict(value_dim=100), r"V must be a non-zero multiple of 32"),
+    ("batch", dict(batch_size=0), r"must be at least 1"),
+]
+
+
+@pytest.mark.parametrize("case", RULES, ids=[c[0] for c in RULES])
+def test_rules(case, expect_error):
+    """Each rule of the program config fails on its own message."""
+    _, kwargs, message = case
+    args = dict(batch_size=1, num_value_heads=12, value_dim=128, grid_size=ttnn.CoreCoord(11, 10))
+    with expect_error(RuntimeError, message):
+        helper(**{**args, **kwargs})

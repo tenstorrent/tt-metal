@@ -8,7 +8,10 @@
 
 #include <fmt/format.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
+
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include <string>
 
@@ -40,6 +43,67 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
                 py_opt(c.num_slices),
                 py_opt(c.units_per_core));
         });
+
+    using ttnn::transformer::FusedRecurrentGdnGeometry;
+    nb::class_<FusedRecurrentGdnGeometry>(
+        mod,
+        "FusedRecurrentGdnGeometry",
+        R"doc(The geometry ttnn.transformer.fused_recurrent_gated_delta_rule resolves for a call: N = B * HV * NV
+        units, unit u = (b * HV + hv) * NV + s, balanced over the cores 0 .. C - 1 in order. Core c is the core at
+        (c // grid_y, c % grid_y).)doc")
+        .def_ro("num_slices", &FusedRecurrentGdnGeometry::num_slices, "NV, the V-slices per head")
+        .def_ro("units_per_core", &FusedRecurrentGdnGeometry::units_per_core, "the most units a core runs")
+        .def_ro("num_cores", &FusedRecurrentGdnGeometry::num_cores, "C, the cores the call uses")
+        .def_ro("num_units", &FusedRecurrentGdnGeometry::num_units, "N = B * HV * NV")
+        .def_ro("grid_y", &FusedRecurrentGdnGeometry::grid_y)
+        .def(
+            "core_units",
+            &FusedRecurrentGdnGeometry::core_units,
+            nb::arg("core"),
+            "(first unit, unit count) of core `core`")
+        .def("unit", &FusedRecurrentGdnGeometry::unit, nb::arg("unit"), "(b, hv, s) of unit `unit`")
+        .def("__repr__", [](const FusedRecurrentGdnGeometry& g) {
+            return fmt::format(
+                "FusedRecurrentGdnGeometry(num_slices={}, units_per_core={}, num_cores={}, num_units={}, grid_y={})",
+                g.num_slices,
+                g.units_per_core,
+                g.num_cores,
+                g.num_units,
+                g.grid_y);
+        });
+
+    mod.def(
+        "fused_recurrent_gated_delta_rule_geometry",
+        [](uint32_t batch_size,
+           uint32_t num_value_heads,
+           uint32_t value_dim,
+           const tt::tt_metal::CoreCoord& grid_size,
+           uint32_t num_tokens,
+           const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
+            return ttnn::transformer::resolve_fused_recurrent_gdn_geometry(
+                batch_size, num_value_heads, value_dim, num_tokens, grid_size.x, grid_size.y, program_config);
+        },
+        nb::kw_only(),
+        nb::arg("batch_size"),
+        nb::arg("num_value_heads"),
+        nb::arg("value_dim"),
+        nb::arg("grid_size"),
+        nb::arg("num_tokens") = 1,
+        nb::arg("program_config") = nb::none(),
+        R"doc(The geometry ttnn.transformer.fused_recurrent_gated_delta_rule uses for a call of these shapes on a
+        compute grid of `grid_size` (device.compute_with_storage_grid_size()), with the program config's rules
+        checked. Host only: no device is touched.
+
+        Keyword Args:
+            batch_size (int): B.
+            num_value_heads (int): HV.
+            value_dim (int): V, a multiple of 32.
+            grid_size (ttnn.CoreCoord): the compute grid.
+            num_tokens (int): T. Default 1.
+            program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): as the op takes it.
+
+        Returns:
+            ttnn.transformer.FusedRecurrentGdnGeometry)doc");
 
     const auto* doc =
         R"doc(

@@ -25,7 +25,11 @@ struct FusedRecurrentGatedDeltaRuleParams {
     uint32_t B;        // batch rows of the call
     uint32_t H;        // key heads; value head hv reads key head hv / (HV / H)
     uint32_t HV;       // value heads
-    uint32_t BH;       // B * HV  (one Tensix core per head)
+    uint32_t BH;       // B * HV
+    // The geometry (kernels/fused_recurrent_gdn_units.hpp): BH * num_slices units on num_cores cores.
+    uint32_t num_slices;      // NV: V-slices per head
+    uint32_t units_per_core;  // the most units a core runs
+    uint32_t num_cores;       // C
     uint32_t T;        // number of tokens processed sequentially per head
     uint32_t key_dim;  // K (multiple of 32)
     uint32_t val_dim;  // V (multiple of 32)

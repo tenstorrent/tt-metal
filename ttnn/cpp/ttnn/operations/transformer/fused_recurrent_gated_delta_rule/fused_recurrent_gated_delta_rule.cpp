@@ -8,6 +8,7 @@
 
 #include "fused_recurrent_gated_delta_rule.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <tuple>
@@ -17,6 +18,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "device/fused_recurrent_gated_delta_rule_device_operation.hpp"
+#include "device/kernels/fused_recurrent_gdn_units.hpp"
 
 #include "ttnn/device.hpp"
 
@@ -27,6 +29,82 @@ namespace ttnn::transformer {
 namespace {
 
 constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
+
+// The op's pick of NV when the program config leaves it out.
+uint32_t default_num_slices(uint32_t /*heads*/, uint32_t /*Vt*/, uint32_t /*grid_cores*/) { return 1; }
+
+}  // namespace
+
+std::pair<uint32_t, uint32_t> FusedRecurrentGdnGeometry::core_units(uint32_t c) const {
+    TT_FATAL(c < num_cores, "{}: core {} is outside the {} cores of the call", kOp, c, num_cores);
+    const auto range = gdn_decode_units::core_units(num_units, num_cores, c);
+    return {range.first, range.count};
+}
+
+std::tuple<uint32_t, uint32_t, uint32_t> FusedRecurrentGdnGeometry::unit(uint32_t u) const {
+    TT_FATAL(u < num_units, "{}: unit {} is outside the {} units of the call", kOp, u, num_units);
+    const auto at = gdn_decode_units::unit_at(u, num_value_heads, num_slices);
+    return {at.b, at.hv, at.s};
+}
+
+FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
+    uint32_t batch_size,
+    uint32_t num_value_heads,
+    uint32_t value_dim,
+    uint32_t num_tokens,
+    uint32_t grid_x,
+    uint32_t grid_y,
+    const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
+    TT_FATAL(
+        batch_size >= 1 && num_value_heads >= 1 && num_tokens >= 1 && grid_x >= 1 && grid_y >= 1,
+        "{}: the batch, the value heads, the tokens and the grid must be at least 1, got B {} HV {} T {} grid {}x{}",
+        kOp,
+        batch_size,
+        num_value_heads,
+        num_tokens,
+        grid_x,
+        grid_y);
+    TT_FATAL(value_dim >= 32 && value_dim % 32 == 0, "{}: V must be a non-zero multiple of 32, got {}", kOp, value_dim);
+    const uint32_t Vt = value_dim / 32;
+    const uint32_t grid_cores = grid_x * grid_y;
+    const uint32_t heads = batch_size * num_value_heads;
+    const std::optional<uint32_t> num_slices = program_config ? program_config->num_slices : std::nullopt;
+    const std::optional<uint32_t> units_per_core = program_config ? program_config->units_per_core : std::nullopt;
+    if (num_slices) {
+        TT_FATAL(
+            *num_slices == 1 || *num_slices == 2 || *num_slices == 4,
+            "{}: program_config.num_slices must be 1, 2 or 4, got {}",
+            kOp,
+            *num_slices);
+        TT_FATAL(
+            Vt % *num_slices == 0, "{}: program_config.num_slices ({}) must divide V / 32 ({})", kOp, *num_slices, Vt);
+    }
+    TT_FATAL(
+        !units_per_core || *units_per_core >= 1,
+        "{}: program_config.units_per_core must be at least 1, got {}",
+        kOp,
+        units_per_core.value_or(0));
+    const uint32_t NV = num_slices ? *num_slices : default_num_slices(heads, Vt, grid_cores);
+    const uint32_t N = heads * NV;
+    const uint32_t C = units_per_core ? gdn_decode_units::cores_for(N, *units_per_core) : std::min(N, grid_cores);
+    TT_FATAL(
+        C <= grid_cores,
+        "{}: program_config.units_per_core ({}) puts {} units on {} cores, and the grid has {}",
+        kOp,
+        units_per_core.value_or(0),
+        N,
+        C,
+        grid_cores);
+    return FusedRecurrentGdnGeometry{
+        .num_slices = NV,
+        .units_per_core = gdn_decode_units::busiest_core_units(N, C),
+        .num_cores = C,
+        .num_units = N,
+        .grid_y = grid_y,
+        .num_value_heads = num_value_heads};
+}
+
+namespace {
 
 // The dimensions a call names, read off q and v.
 struct Dims {
@@ -139,7 +217,6 @@ uint32_t check_rules(
     bool output_per_token_state,
     const std::optional<ttnn::Tensor>& output_tensor,
     const std::optional<ttnn::Tensor>& initial_state_block_idx,
-    const std::optional<FusedRecurrentGdnProgramConfig>& program_config,
     const ttnn::Tensor& q) {
     const bool ring = initial_state_block_idx.has_value();
     uint32_t Bs = d.B;
@@ -184,22 +261,6 @@ uint32_t check_rules(
         require_plain_tiles(*output_tensor, "output_tensor");
     }
     TT_FATAL(!ring || output_per_token_state, "{}: initial_state_block_idx requires output_per_token_state", kOp);
-    // The geometry: the fields are validated as the contract defines them, and this build serves the defaults.
-    const uint32_t num_slices = program_config.has_value() ? program_config->num_slices.value_or(1u) : 1u;
-    const uint32_t units_per_core = program_config.has_value() ? program_config->units_per_core.value_or(1u) : 1u;
-    TT_FATAL(
-        num_slices == 1 || num_slices == 2 || num_slices == 4,
-        "{}: program_config.num_slices must be 1, 2 or 4, got {}",
-        kOp,
-        num_slices);
-    TT_FATAL(units_per_core >= 1, "{}: program_config.units_per_core must be at least 1, got {}", kOp, units_per_core);
-    TT_FATAL(
-        num_slices == 1 && units_per_core == 1,
-        "{}: this build runs one whole head per core: program_config.num_slices must be 1 and units_per_core 1, got "
-        "{} and {}",
-        kOp,
-        num_slices,
-        units_per_core);
     return Bs;
 }
 
@@ -224,14 +285,7 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
     const Dims d = check_shapes(q_in, k_in, v_in, g_in, beta_in);
     const uint32_t Bs = check_rules(
-        d,
-        initial_state,
-        inplace_final_state,
-        output_per_token_state,
-        output_tensor,
-        initial_state_block_idx,
-        program_config,
-        q_in);
+        d, initial_state, inplace_final_state, output_per_token_state, output_tensor, initial_state_block_idx, q_in);
 
     auto* dev = q_in.device();
     const uint32_t B = d.B;
@@ -241,6 +295,18 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     const uint32_t HV = d.HV;
     const float scale = scale_opt.has_value() ? *scale_opt : (1.0f / std::sqrt(static_cast<float>(K)));
     (void)Bs;
+    // The geometry: the program config's rules, then what this build serves.
+    const auto grid = dev->compute_with_storage_grid_size();
+    const FusedRecurrentGdnGeometry geo =
+        resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, program_config);
+    const uint32_t asked_units_per_core = program_config ? program_config->units_per_core.value_or(1u) : 1u;
+    TT_FATAL(
+        geo.num_slices == 1 && asked_units_per_core == 1,
+        "{}: this build runs one whole head per core: program_config.num_slices must be 1 and units_per_core 1, got "
+        "{} and {}",
+        kOp,
+        geo.num_slices,
+        asked_units_per_core);
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,
@@ -276,6 +342,9 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
         inplace_final_state,
         use_qk_l2norm_in_kernel,
         scale,
+        geo.num_slices,
+        geo.units_per_core,
+        geo.num_cores,
         out_mem,
         kernel_cfg);
     // res[0] is o (the caller's output_tensor when given); res[1] the state in the requested layout: the ring itself
