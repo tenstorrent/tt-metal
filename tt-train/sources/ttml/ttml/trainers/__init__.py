@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .callback import TrainerCallback
+from .dcp_checkpointing import DcpCheckpointing
 from .sft_trainer import SFTConfig, SFTTrainer
 from .grpo_trainer import (
     GRPOConfig,
