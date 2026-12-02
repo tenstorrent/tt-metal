@@ -40,6 +40,7 @@ packed_fast_fallback_chunks, packed_fast_compile_s.
 from __future__ import annotations
 
 import importlib
+import sys
 import time
 
 import pytest
@@ -49,7 +50,17 @@ from models.demos.common.bringup.reference.golden import Golden
 from models.demos.common.bringup.testing.harness import device_timeout, mesh_parametrize, spec
 from models.demos.deepseek_v41_flash_d_p.tests.packed import isolation_common as _ic
 
-_ic = importlib.reload(_ic)  # (the resident runner keeps helper modules of an earlier request: take this file's)
+
+def _fresh(mod):
+    """The helper module as this file sees it now (the resident runner keeps helper modules of an earlier request:
+    take this file's). FIX.46 (WA.4's pattern): reload only the module object registered under its name, else import
+    it fresh by name (pytest may have imported it under another name, or the package attribute may be stale)."""
+    if sys.modules.get(mod.__name__) is mod:
+        return importlib.reload(mod)
+    return importlib.import_module(mod.__name__)
+
+
+_ic = _fresh(_ic)
 
 S = spec()
 pytestmark = device_timeout(S)

@@ -1764,3 +1764,22 @@
   run_once and run_chunk take the layer list, and DECODER_SKIP=decode does not depend on the decoder count (only
   exact's last_rows does). The batching baseline came from a 25-layer load and has the same entries. The
   model_bringup copy (0b09a80c16f) still loads 0-24: it ran there directly, not in a gate.
+
+## FIX.46 (overseer): deep sweep import on the resident runner (CL.3)
+- Symptom: CL.3's gate failed at import: `importlib.reload(_ft)` in tests/packed/test_packed_deep_sweep.py raised
+  ImportError "module ...tests.packed.test_packed_fast_tier not in sys.modules". Cause (DS41-311): the resident
+  runner's purge drops leaf modules from sys.modules but leaves the package attribute, so
+  `from pkg import mod` hands back the stale module object, which `reload` refuses.
+- Change (test-only, no model code): test_packed_deep_sweep.py and test_packed_fast_tier.py take their helper modules
+  (isolation_common, test_packed_fast_tier) through `_fresh(mod)`: reload when `sys.modules[mod.__name__] is mod`,
+  else `importlib.import_module(mod.__name__)` (the WA.4 pattern of tests/woa/test_wqb_offon.py). The resident
+  runner's intent stays: each request takes this file's helpers, never an earlier request's.
+- Re-run: `gate FIX.46 --spec .../galaxy_8x4-full/spec.yaml --check` (units FIX.46#test_determinism, CL.3).
+- Second cause, found once the import worked: the gate's batch plan reads `BATCH_MAX_SEQ = <int>` from the file text
+  (core/batch.py SEQ_MARK). The deep sweep wrote `BATCH_MAX_SEQ = _ft.BATCH_MAX_SEQ`, which the plan could not read,
+  so it grouped CL.3 with test_determinism's load and F283 refused CL.3 (NeedsFreshProcess, "needs another model").
+  Fix: the literal `BATCH_MAX_SEQ = 147456` plus an import-time assert that it equals test_packed_fast_tier's.
+- Gate (FIX.46 --check): PASS, one load (40 layers, seq 147456, 146 s); determinism_max_abs_diff 0.0; CL.3 deep sweep
+  484 segments vs alone: outputs 0 mismatches (max |diff| 0.0), served 0, acks 0, bystanders 0, fallback 0; builds
+  after warm-up 0 in 183 serving calls; hide regions 221; sweep wall 1075 s (orders 48 chunks 459 s, fuzz 19 chunks 203 s).
+- Per-chunk values: none touched (test-only change).

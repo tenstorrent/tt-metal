@@ -1,0 +1,61 @@
+{
+ "used": [
+  {
+   "id": "DS41-311",
+   "how": "identified the ImportError as the resident purge leaving a stale package attribute; helpers now taken through _fresh (reload only if registered under its name, else import_module by name)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-243",
+   "how": "kept the deep sweep on the single batch load (BATCH_SHARED); made BATCH_MAX_SEQ a literal so the one-load plan loads seq 147456 for both units",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "FIX.46",
+   "answer": "done",
+   "evidence": "tests/packed/test_packed_deep_sweep.py and test_packed_fast_tier.py use _fresh(); plus literal BATCH_MAX_SEQ = 147456. gate FIX.46 --check PASS: determinism 0.0; deep sweep 484 segments, 0 mismatches of every kind, max |diff| 0.0, 0 builds after warm-up"
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only import change; no padding"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "no op added or touched (prepared programs are superseded by rule 21 anyway)"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suites run; only the gate's model-level units"
+  }
+ ],
+ "cited_only": [
+  "DS41-450"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.46",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T06:54:29",
+  "head": "12d0d5add28",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.46.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.46.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py"
+  ]
+ }
+}

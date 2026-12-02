@@ -33,6 +33,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import random
+import sys
 import time
 
 import pytest
@@ -42,14 +43,27 @@ from models.demos.common.bringup.testing.harness import device_timeout, mesh_par
 from models.demos.deepseek_v41_flash_d_p.tests.packed import isolation_common as _ic
 from models.demos.deepseek_v41_flash_d_p.tests.packed import test_packed_fast_tier as _ft
 
-_ic = importlib.reload(_ic)  # (the resident runner keeps helper modules of an earlier request: take this file's)
-_ft = importlib.reload(_ft)
+
+def _fresh(mod):
+    """The helper module as this file sees it now (the resident runner keeps helper modules of an earlier request:
+    take this file's). FIX.46 (WA.4's pattern): reload only the module object registered under its name, else import
+    it fresh by name (pytest may have imported it under another name, or the package attribute may be stale)."""
+    if sys.modules.get(mod.__name__) is mod:
+        return importlib.reload(mod)
+    return importlib.import_module(mod.__name__)
+
+
+_ic = _fresh(_ic)
+_ft = _fresh(_ft)
 
 S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's accuracy load: every layer, with the determinism check, OV-61)
 MAX_SEQ = _ft.MAX_SEQ
-BATCH_MAX_SEQ = _ft.BATCH_MAX_SEQ  # (the load covers the slots' capacity: test_packed_fast_tier MAX_SEQ)
+# (the load covers the slots' capacity: test_packed_fast_tier MAX_SEQ). FIX.46: a literal, because the gate's batch plan
+# reads it from the file text (core/batch.SEQ_MARK); an expression left the plan at the determinism load's seq
+BATCH_MAX_SEQ = 147456
+assert BATCH_MAX_SEQ == _ft.BATCH_MAX_SEQ, (BATCH_MAX_SEQ, _ft.BATCH_MAX_SEQ)
 CHIP = 256
 POOL_ORDERS = list(range(6, 18))  # part 1's packed slots (6..17)
 # part 2's packed slots (the warm-up's junk slots 0-7 among them); PK8.1: 10 (8 segments a chunk, slots freed a chunk late)

@@ -224,6 +224,12 @@
   "top5_overlap_c8192_last": 1.0,
   "top5_overlap_c8192_last_limit": 0.994286
  },
+ "CL.3": {
+  "determinism_max_abs_diff": 0.0
+ },
+ "FIX.46": {
+  "determinism_max_abs_diff": 0.0
+ },
  "GE.1": {
   "cross_branch_compared_8192": 91,
   "cross_branch_mismatch_8192": 0,

@@ -1481,3 +1481,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   sweep was refused by the one-load rule (F283: its packed model differs from the accuracy load) and the ladder process
   exited rc 1 in 4 s: my gate mixed loads. Split: CL.2 = accuracy (+ determinism, kept), CL.3 = deep sweep, CL.4 =
   ladders (packed walls + single skip_positions); PK8.2 after CL.4. F320 applied (selftests). Host RAM leak 58.9 GiB.
+- 06:2x CL.3 gate FAIL in 3 s: tests/packed/test_packed_deep_sweep.py fails at import on the resident runner (importlib.reload of test_packed_fast_tier: not in sys.modules under that name) - a test bug, not leakage. The orchestrator started a fix agent on a path-less task: paused + aborted (OV-113). Queued FIX.46 (paths: the model's tests; gate CL.3) to make the reloads robust; resume.
