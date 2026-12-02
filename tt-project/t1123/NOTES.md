@@ -5,7 +5,50 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
-# STATE NOW (run 4149, attempt 2, written 05:10 PST 12-02): renders are queued; read this section first
+# STATE NOW (run 4180, written 07:35 PST 12-02): read this section first, then the run 4149 section below
+
+**Where the rows are:** 2 of 14 jobs ran, 0 clips exported.
+- m100 (`s3m100.d`): job 160 converted the model (leaf written, load 244.3 s) and ended exit 7 by my own time guard
+  (`needs about 281 s, 273 s left`): planned. Job 183 (m100.2, the alley clip) was submitted 06:53 PST, place 4 at 07:30.
+- m025 (`s3m025.d`): job 172 ran 07:25-07:30 PST, converted the model (load 265.5 s) and ended exit 7 the same way
+  (`run.log` line 148: `T1123S out of time: s3m025-alley-10-f49-d-s6: needs about 281 s, 250 s left before the job's
+  limit (load took 265.5 s)`). m025.3 (its alley clip) is held by the new gate until job 183 leaves the queue.
+- `seq1123t` (run 4149's detached job, pid 1773589) is alive and owns both chains. Probe:
+  `ttp detach --check .../state/runs/4149/seq1123t.rc --rows .../lightx2v-10eros/clips/index.jsonl --after <rows seen>`.
+
+**Update of 07:20 PST (the user's order of 06:13 PST, message id 2483: the four ComfyUI-layout speed defaults):**
+- Both Mystic-on-Sulphur-3 rows build with the four off: `run1123s.sh` variant d sets `MINIMAX_H3_AGMM_MODE=accurate`
+  and the three matmul fidelities (to_qkv, feed-forward-up, ring attention) to `hifi4`. The update names `hifi2` as
+  the off value; `hifi4` is above it, valid for `math_fidelity_from_env`, and the same as task #1140's variant d,
+  whose plain Sulphur 3 clips (`s3-<case>-10-f49-d-s<seed>`) are the reference, so a pair differs in the Mystic weights
+  alone. Not changed, no re-render needed.
+- Proof by script from the job record: `speed1123.py [--write]` reads `switches` of each job's load row in
+  `data/t1123/out/<label>/setup.jsonl` and the job id of each clip row; output in the results folder's
+  `SPEED-DEFAULTS.txt`. Jobs 160 and 172: `the four speed defaults are off`. Run it again after every export; a clip
+  it does not print as off is labelled no clean baseline and gets no verdict.
+- At most one job of this task waits on blx04: `blx04-submit.sh` refuses (exit 75, under a flock in
+  `chains/.submit.lock`) while a job with `tt-project/t1123/` in its command is in the broker's QUEUED rows. The running
+  chains call the script afresh for every submit, so they took the rule without a restart (first refusal: m025.3 at
+  07:30:58 PST, `job 183 of this task already waits`). A chain retries every 60 s, up to 1000 times. Price: each job
+  joins the queue only once the one before it starts.
+- `hybrid1123.py` and `chain1123s.sh` were committed before this run (44f1041b5aa6, fa5c9cec84ea); this run's commits:
+  c8cfb5328b9d (submit gate), 0169f5024ce8 (speed1123.py).
+
+**The look's rule is written:** `/home/smarton/fasth3/private/lightx2v-10eros/RULE-MYSTIC-ON-S3.txt`, 07:31 PST, before
+any Mystic-on-Sulphur-3 clip existed, sha256 d4baa73712e47c5e0ed2377538138c0d23bb504dd3640488c215beb14f581c07. Never
+rewrite it. It fixes: the reference (task #1140's `s3-<case>-10-f49-d-s<seed>`), the scene detector first
+(`t1140/cut1140.py`; still windows only before a cut), the windows, the words and the verdicts (holds / does not
+hold / unclear).
+
+**Disk (07:28 PST):** my data folder holds 158 G: the two merged files (75 G) and their two leaves (76 G), which the
+coming jobs read, and 7 G of kernel caches the jobs read. Nothing was free to delete; 527 G free on `/home`.
+
+**Next step at a wake (two or more rows in `clips/index.jsonl`):** `python3 speed1123.py --write`; then per clip, by
+RULE-MYSTIC-ON-S3.txt: `cut1140.py` (python -I, from another folder, through `fasth3-cpu`), `post1123s.py --look`, the
+method beside task #1140's clips, pairs and crops; `ttp notify` each result; TABLE.txt; obligation progress; then wait
+for the next rows with `--after` raised to the rows read.
+
+# State at run 4149 (attempt 2, written 05:10 PST 12-02); still valid where the section above does not differ
 
 Scope (coordinator update 03:10 PST 12-02, orders message ids 2382 and 2385; older sections below are history):
 Step 1 done, Step 2 running detached. Everything below this section predates the re-scope.
