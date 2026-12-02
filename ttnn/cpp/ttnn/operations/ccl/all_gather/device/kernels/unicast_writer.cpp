@@ -225,8 +225,8 @@ void kernel_main() {
 
     // Commit our own NOC writes (the iter-0 local copy, plus the packet writes into the mux buffer) before
     // teardown.
-    noc_async_write_barrier();
-    noc_async_atomic_barrier();
+    noc.async_write_barrier();
+    noc.async_atomic_barrier();
 
 #ifdef USE_WORKER_MUX
     // The mux forwards our buffered packets asynchronously, and close()/graceful-termination do NOT wait for
