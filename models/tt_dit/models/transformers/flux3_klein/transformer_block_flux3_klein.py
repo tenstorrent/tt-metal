@@ -48,8 +48,12 @@ SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     2304: (256, 512),
     3328: (192, 512),
     4352: (256, 512),
+    5376: (192, 512),
     6400: (224, 512),
     8448: (224, 512),
+    10240: (224, 512),
+    11520: (160, 512),
+    14592: (224, 512),
     18688: (224, 512),
 }
 # SP4 x TP2: k 256 where a 512 K chunk would be half padding (bit-identical to (128, 512))
