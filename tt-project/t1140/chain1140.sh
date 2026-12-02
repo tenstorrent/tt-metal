@@ -20,7 +20,8 @@ FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
-state() { echo "$(ls $R/out/$LABEL/*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
+OUTD=${T1140_OUT:-$R/out/$LABEL}  # T1140_OUT: a label that keeps its clips elsewhere (the reference's device twins)
+state() { echo "$(ls $OUTD/*.json 2>/dev/null | grep -vc '/times.json$' || true) clips kept under $LABEL"; }
 ran() { sort -u $D/$N.ran 2>/dev/null | grep -c . || true; }
 ran_all() { cat $D/*.ran 2>/dev/null | sort -u | grep -c . || true; }
 device_fault_after() {
@@ -50,6 +51,7 @@ what() {  # a clip's name in plain words
 }
 post() {  # export of what the label has kept so far (CPU; one at a time through fasth3-cpu), then one notify a new clip
   local c b
+  [ "${T1140_NOPOST:-}" != 1 ] || return 0  # twins: nothing exported or sent, the JUDGE ref step reads them
   (cd $R/tmp && $P/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I $D/post1140.py --export $LABEL) >> $D/$N.post.log 2>&1 || echo "post rc=$? $(now)" >> $D/$N.post.log
   touch $D/$N.exported
   for c in $O/clips/${LABEL%%.*}-*.mp4; do
@@ -97,13 +99,13 @@ while :; do
     say "device fault after our job $CHAIN_JOB_ID: stopped, no retry"
     FAIL=99; post; exit 0
   fi
-  why=; [ ! -s $R/out/$LABEL/stopped ] || why=" ($(head -c 300 $R/out/$LABEL/stopped | tr '\n' ' '))"
+  why=; [ ! -s $OUTD/stopped ] || why=" ($(head -c 300 $OUTD/stopped | tr '\n' ' '))"
   if [ $new = 1 ]; then
     say "$N.$k job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)$why"
     ttp note "task #1140 $N: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)$why" >> $D/$N.log 2>&1 || true
   fi
   post
-  ttp progress report result --key "$N.$k" "blx04 job $CHAIN_JOB_ID ($LABEL) exit $CHAIN_JOB_EXIT: $(state); exported to $O" >> $D/$N.log 2>&1 || true
+  ttp progress report result --key "$N.$k" "blx04 job $CHAIN_JOB_ID ($LABEL) exit $CHAIN_JOB_EXIT: $(state); kept under $([ "${T1140_NOPOST:-}" = 1 ] && echo $OUTD || echo $O)" >> $D/$N.log 2>&1 || true
   [ "$CHAIN_JOB_EXIT" != 0 ] || break
   if [ "$CHAIN_JOB_EXIT" = 7 ]; then say "job $CHAIN_JOB_ID kept part of its plan: one more job renders the rest if a job is left"; continue; fi
   if [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_STATUS" = preempted ]; then

@@ -58,7 +58,7 @@ judge() {  # the JUDGE lines that are due
   local c
   ls $D/*.safety_stop > /dev/null 2>&1 && [ ! -e $R/told/JUDGED-safety ] && echo "JUDGE safety: a device fault is recorded ($(ls $D/*.safety_stop | head -1)): read it, the chains have stopped"
   [ -e $D/build1140.done ] && [ "$(cat $D/build1140.done)" != 0 ] && [ ! -e $R/told/JUDGED-build ] && echo "JUDGE build: build1140.sh ended $(cat $D/build1140.done): quote its log, no landing-head run"
-  for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln s3sw s3sr; do
+  for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln s3sw s3sr s3tf s3th; do
     [ $c = s3sw ] && [ "$(done_of $c)" = 16 ] && continue  # planned: its one job converts the weights and keeps what fits
     [ -e $D/$c.done ] && [ "$(done_of $c)" != 0 ] && [ ! -e $R/told/FAIL-$c ] && echo "JUDGE chain $c ended $(done_of $c): $(tail -1 $D/$c.results 2>/dev/null)"
   done
@@ -66,7 +66,10 @@ judge() {  # the JUDGE lines that are due
   [ -e $D/s3sw.done ] && [ -e $D/s3sr.done ] && [ ! -e $R/told/JUDGED-cut ] && echo "JUDGE cut: the seed 42, seed 43 and base-format-prompt clips are in (s3sw $(done_of s3sw), s3sr $(done_of s3sr)): scene detector, stills, the two windows, page rows, o425 milestone s3-cut-seeds"
   settled s3lx && settled s3hf && [ ! -e $R/told/JUDGED-BC ] && echo "JUDGE BC: the LightX2V and HyperFlow clips are in: read them, page, TABLE.txt"
   [ -e $D/land1140.done ] && [ ! -e $R/told/JUDGED-land ] && echo "JUDGE land: the landing-head device run ended $(cat $D/land1140.done): read the clip, then the size check and ttp push"
-  [ -e $D/ref1140.done ] && [ ! -e $R/told/JUDGED-ref ] && echo "JUDGE ref: the CPU reference of Sulphur 3 + LightX2V (ref1140.sh, authors' code, 448x256) ended $(cat $D/ref1140.done): read $R/ref-s3lx-ex4 beside task #1124's base H3 reference, then its device twin from the same noise (NOTES.md)"
+  # the reference is judged with its device twins (chains s3tf: the single file, s3th: the folder; clips under $R/twin),
+  # or without them once the time in told/REF-BY has passed
+  [ -e $D/ref1140.done ] && [ ! -e $R/told/JUDGED-ref ] && { { [ -e $D/s3tf.done ] && [ -e $D/s3th.done ]; } || [ "$(date +%s)" -ge "$(cat $R/told/REF-BY 2>/dev/null || echo 0)" ]; } &&
+    echo "JUDGE ref: the CPU reference of Sulphur 3 + LightX2V (ref1140.sh, authors' code, 448x256) ended $(cat $D/ref1140.done), twins s3tf $(done_of s3tf) s3th $(done_of s3th) (empty: still in line): read $R/ref-s3lx-ex4 beside task #1124's base H3 reference and the twins under $R/twin (NOTES.md)"
   [ -s $R/told/DEADLINE ] && [ "$(date +%s)" -ge "$(cat $R/told/DEADLINE)" ] && echo "JUDGE deadline: nothing new since the deadline: see why (broker line, chains, seq.log)"
   return 0
 }
@@ -74,7 +77,7 @@ new=""; for c in $C/*.mp4; do [ -e "$c" ] || continue; b=$(basename $c .mp4); [ 
 if [ $PROBE = 1 ]; then
   j=$(judge)
   if [ -n "$new" ] || [ -n "$j" ]; then echo "task #1140: to tell:${new:- none}; $(echo "$j" | grep -c JUDGE) to judge"; exit 0; fi
-  echo "task #1140 waits on blx04's line: chains alive: $(for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln s3sw s3sr; do [ -e $D/$c.out ] && [ ! -e $D/$c.done ] && printf '%s ' $c; done); told $(ls $R/told | grep -c '^s3')"; exit 1
+  echo "task #1140 waits on blx04's line: chains alive: $(for c in s3mw s3aa s3ae s3me s3lx s3hf s3ln s3sw s3sr s3tf s3th; do { [ -e $D/$c.out ] || [ -e $D/spec-$c.txt ]; } && [ ! -e $D/$c.done ] && printf '%s ' $c; done); told $(ls $R/told | grep -c '^s3')"; exit 1
 fi
 mkdir -p $R/told
 for b in $new; do
