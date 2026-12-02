@@ -3548,8 +3548,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // the bias add keeps reading the partials buffer via SrcA. The alias is handed to the compute
     // kernel as the MM_PARTIALS_RELOAD_ALIAS define plus its own binding, which selects the alias
     // reload path there. Without bias the reload reads the partials buffer and the flag is set on it.
-    const bool bias_reload_alias =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && bias_tensor.has_value();
+    // Quasar's buffers cannot move the alias's read pointer, so with a fused bias the reload stays on SrcA there
+    // (#67010).
+    const bool reload_partials_to_dest = fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 &&
+                                         !(device.arch() == tt::ARCH::QUASAR && bias_tensor.has_value());
+    const bool bias_reload_alias = reload_partials_to_dest && bias_tensor.has_value();
 
     // ------------------------------------------------------------------
     // Defines
@@ -4235,7 +4238,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         // below: add a Float32 buffer to the compute kernel and it needs one here too.
         if (fp32_dest_acc_en) {
             const DFBSpecName marked = bias_reload_alias ? INTERM0_ALIAS_DFB : INTERM0_DFB;
-            const bool mark = interm0_data_format == tt::DataFormat::Float32;
+            const bool mark = reload_partials_to_dest;
             auto add_if_float32 = [&](const DFBSpecName& name, tt::DataFormat fmt) {
                 if (fmt != tt::DataFormat::Float32) {
                     return;
