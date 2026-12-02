@@ -600,6 +600,12 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
         pytest.param((70, 5, 130), (9, 10, 13), 20224, id="quick-ragged-straggler"),
         pytest.param((39, 0, 414), (37, 24, 42), 45312, id="5s-1344x768"),
         pytest.param((39, 0, 1206), (107, 24, 42), 120320, id="15s-1344x768"),
+        # SCRATCH (BH discrepancy study): ref2va layouts, rung 0 = the smallest ref2va rung that holds the tiles.
+        pytest.param((6, 1010, 2330), (107, 24, 42), 0, id="15s-1img"),
+        pytest.param(REF2VA_M_10S_SEGMENTS, (72, 24, 42), 0, id="ref2va-m-10s"),
+        pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 0, id="ref2va-h-15s"),
+        # 15 s with one dense reference-video segment of N rows: where does VSA start losing?
+        *[pytest.param((39, n, 1206), (107, 24, 42), 0, id=f"15s-ref{n // 1000}k") for n in (12096, 32256, 64512, 97776)],
     ],
 )
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
@@ -625,7 +631,11 @@ def test_vsa_attention(
     vsa = attention == "vsa"
     sp = tuple(mesh_device.shape)[sp_axis]
     tp = tuple(mesh_device.shape)[tp_axis]
-    assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    if rung == 0:  # SCRATCH: ref2va layouts pick their rung from the ref2va ladder
+        rung = min(r for r in MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 if r >= vsa_min_padded_len(prefix_segments, grid, sp))
+    assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 + MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8
+    assert rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    logger.info(f"SCRATCH case seq={sum(prefix_segments) + math.prod(grid)} prefix={sum(prefix_segments)} rung={rung}")
     seq_len = sum(prefix_segments) + math.prod(grid)
 
     torch.manual_seed(0)
