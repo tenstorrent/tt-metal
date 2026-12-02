@@ -321,9 +321,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const uint32_t groupnorm_mode = static_cast<uint32_t>(ttnn::prim::GroupNormMode::TWO_PASS);
 
     // ------------------------------------------------------------------------
-    // The topology is a ring, with one line per exchanged mesh axis. Forwarder
-    // 0 exchanges over cluster_axis, forwarder 1 (two_axes only) over
-    // second_cluster_axis.
+    // There is one exchange per mesh axis, each with its own topology (ring or
+    // linear). Forwarder 0 exchanges over cluster_axis, forwarder 1 (two_axes
+    // only) over second_cluster_axis.
     // ------------------------------------------------------------------------
     struct AxisExchange {
         uint32_t cluster_axis = 0;
@@ -669,8 +669,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     // stats only, which cb_data_format pins.
     TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
     constexpr uint32_t two_pass_reciprocal = 0;
-    // The kernels read these from runtime args instead; zero them so they don't
-    // enter the kernel hash.
+    // Zero these so they don't enter the kernel hash. The kernels read most of
+    // them from runtime args instead; block_hw, per_core_M and
+    // num_cores_per_mcast_group are dead compile-time locals.
     const auto zero_size_args = [](std::unordered_map<std::string, uint32_t>& named_ct) {
         for (const char* name :
              {"per_core_M",
