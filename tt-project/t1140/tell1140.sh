@@ -4,7 +4,7 @@
 #                         else print what it waits on and exit 1 (the hand-off's retry_when).
 #   tell1140.sh           run inside a wake: sends each new clip's path once (ttp note + ttp notify, which goes out when
 #                         that run ends), marks it under told/, then prints one JUDGE line per thing a model must read.
-# Markers in $R/told: <clip name> (told), JUDGED-A (full-steps legs read), JUDGED-BC (adapter clips read), JUDGED-land,
+# Markers in $R/told: <clip name> (told), JUDGED-A (full-steps legs read), JUDGED-BC (adapter clips read), JUDGED-land, JUDGED-ref,
 # JUDGED-build, JUDGED-safety, JUDGED-cut, FAIL-<chain> (a failed chain was handled), DEADLINE (epoch: wake a model anyway).
 # A model that has dealt with a JUDGE line touches its marker; nothing else clears one.
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1140; C=/home/smarton/fasth3/private/sulphur3/clips
@@ -66,6 +66,7 @@ judge() {  # the JUDGE lines that are due
   [ -e $D/s3sw.done ] && [ -e $D/s3sr.done ] && [ ! -e $R/told/JUDGED-cut ] && echo "JUDGE cut: the seed 42, seed 43 and base-format-prompt clips are in (s3sw $(done_of s3sw), s3sr $(done_of s3sr)): scene detector, stills, the two windows, page rows, o425 milestone s3-cut-seeds"
   settled s3lx && settled s3hf && [ ! -e $R/told/JUDGED-BC ] && echo "JUDGE BC: the LightX2V and HyperFlow clips are in: read them, page, TABLE.txt"
   [ -e $D/land1140.done ] && [ ! -e $R/told/JUDGED-land ] && echo "JUDGE land: the landing-head device run ended $(cat $D/land1140.done): read the clip, then the size check and ttp push"
+  [ -e $D/ref1140.done ] && [ ! -e $R/told/JUDGED-ref ] && echo "JUDGE ref: the CPU reference of Sulphur 3 + LightX2V (ref1140.sh, authors' code, 448x256) ended $(cat $D/ref1140.done): read $R/ref-s3lx-ex4 beside task #1124's base H3 reference, then its device twin from the same noise (NOTES.md)"
   [ -s $R/told/DEADLINE ] && [ "$(date +%s)" -ge "$(cat $R/told/DEADLINE)" ] && echo "JUDGE deadline: nothing new since the deadline: see why (broker line, chains, seq.log)"
   return 0
 }
