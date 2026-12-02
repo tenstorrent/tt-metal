@@ -1,52 +1,81 @@
 # L1 Ledger: g6_unsqueeze
 
-Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes are those of `op_design.md` → Blocking Model: `lead`, `w_tile`, `tile_half`, `face_lane`, `new_axis`.
-
-Inventory. Each mover needs exactly one buffer.
-- No input-row buffer: the 64-B gather lands in row 0 of the destination face slot, and the row → column move happens in place inside that slot (Rule 3, patterns 1 and 2).
-- No output buffer: the slot is the source of the face write.
-- No compute CBs: there is no compute kernel.
+Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes from `op_design.md`:
+`w_tile` (extent `block_w_tiles`), `tile_half` (extent `halves_per_risc` = 1 per RISC), leading
+unit dims (extent 1), `in_tile_row` (only row 0), new axis (extent 1).
+`fp32_dest_acc_en`: not applicable — no compute kernel, no DEST; pages are a dataflow-only payload.
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
-| `cb_mover0_face_slots` | `staging_depth · block_w_tiles · block_tile_halves` pages of `face_bytes`. Phase 0, p1 and p2: `1 · 1 · 1` = 1 page = 1024 B. | = capacity. A block's slots are gathered together, moved, and written; each slot is live from its gather until its write has left L1. With `staging_depth = 2`, two blocks are live at once by construction. | `{lead: streams → 1 (extent 1), w_tile: spans → block_w_tiles · staging_depth, tile_half: spans → block_tile_halves, face_lane: spans → face_h rows of one face (16 values in column 0), new_axis: streams → 1 (extent 1)}` | Float32. A dataflow-only payload that never passes through DEST (there is no compute kernel), so audit 2 does not apply. The output ABI is float32. | `mover0` (RISCV_1, NoC0) | `mover0` (RISCV_1, NoC0) | whole kernel run | Cannot share with `cb_mover1_face_slots`: that CB is live at the same time on another thread, and CB ownership allows one thread per role. A page is a whole face, 16× the 64 B of values it carries. Reason: transfer quantum. The output face is the smallest single write holding its 16 column-0 rows. A 64-B page would turn each face write into 16 writes (regime `column_strip_writes`, rejected). |
-| `cb_mover1_face_slots` | `staging_depth · block_w_tiles · block_tile_halves` pages of `face_bytes`. Phase 0, p1 and p2: 1 page = 1024 B. | = capacity, for the same reason as `cb_mover0_face_slots` | `{lead: streams → 1 (extent 1), w_tile: spans → block_w_tiles · staging_depth, tile_half: spans → block_tile_halves, face_lane: spans → face_h rows of one face (16 values in column 0), new_axis: streams → 1 (extent 1)}` | Float32, dataflow-only (as above) | `mover1` (RISCV_0, NoC1) | `mover1` (RISCV_0, NoC1) | whole kernel run | Cannot share with `cb_mover0_face_slots`: the two lifetimes coincide and the owning threads differ. The page is a whole face for the same transfer-quantum reason. With `movers_per_core = 1` this CB does not exist and `cb_mover0_face_slots` carries `block_tile_halves = 2`. |
+| `cb_face_stage_half0` | `buffer_depth · block_w_tiles` pages of `face_bytes` (1024 B), `total_size = buffer_depth·block_w_tiles·face_bytes + 64` | `resident`: `block_w_tiles` faces (all in flight between the read barrier and the write barrier); `streaming`: `2·block_w_tiles` (block b being written while b+1 lands) | `{w_tile: spans → block_w_tiles; tile_half: spans → 1 (half 0 only); leading dims: streams → extent 1; in_tile_row: spans → row 0 lands in face row 0, scatter fills column 0 of the same face; new axis: streams → extent 1; blocks: streams → buffer_depth window}` | Float32 (raw fp32 bytes; dataflow-only payload, never through DEST — width must equal the tensor's 4 B element to keep bit-exactness) | reader-config kernel (`tile_half=0`) | same kernel (private scratch; no hand-off) | whole kernel | Not shared with `cb_face_stage_half1`: both live concurrently on two different RISCs (the point of the split). Input row and output face share one allocation already (in-place scatter: the 64 B row lands at row 0 of the face it becomes) — no separate input CB. +64 B: alignment slack for the 64 B DRAM-read landing |
+| `cb_face_stage_half1` | same expression | same | `{w_tile: spans → block_w_tiles; tile_half: spans → 1 (half 1 only); leading dims: streams → 1; in_tile_row: spans → row 0; new axis: streams → 1; blocks: streams → buffer_depth window}` | Float32 (same reason) | writer-config kernel (`tile_half=1`) | same kernel | whole kernel | Not shared with `cb_face_stage_half0`: concurrent lifetime on the other RISC. In-place as above. +64 B alignment slack |
 
-## Symbol table
+Implementation note (implementer): `CircularBufferConfig` requires `total_size` to be a whole
+number of pages, so each staging CB is declared with `page_size = 64 B` (the read-alignment unit;
+the CB is private scratch with no push/pop, so the page size only sizes the allocation). The byte
+capacity is unchanged: `buffer_depth·block_w_tiles·halves_per_risc·entry_bytes + 64`, where `entry_bytes` follows the
+`WRITE_SHAPE` knob (Refinement 2): `face` 1024 B (production default, unchanged), `segment` 256 B,
+`tile` 2048 B (face 2h of a staged 4096 B tile image; forces `halves_per_risc = 2`). With
+`HALVES_PER_RISC = 2` only `cb_face_stage_half0` exists and holds both halves of each tile
+(`halves_per_risc` faces per tile); the per-CB L1 share then is the whole budget.
 
-| Symbol | Bound | Predicate / source that establishes it |
-|--------|-------|----------------------------------------|
-| `face_bytes` | `face_h · face_w · elem_bytes` = 1024 | `face_h = face_w = 16` (`tile_constants.h:21-22`); `elem_bytes = 4` because SUPPORTED dtype = float32 |
-| `face_row_bytes` | `face_w · elem_bytes` = 64 | as above; must be a multiple of the 64-B DRAM read alignment (host assert) |
-| `block_w_tiles` | `1 ≤ block_w_tiles ≤ block_w_tiles_cap` | plan function: `min(max_core_w_tiles, block_w_tiles_cap)` |
-| `block_w_tiles_cap` | `floor(op_l1_budget_bytes / (movers_per_core · staging_depth · block_tile_halves · face_bytes))` = 658 at Phase 0 | L1 mechanism cap (op_design.md → Mechanism caps) |
-| `staging_depth` | ∈ {1, 2}; Phase 0 = 1 | host constant |
-| `movers_per_core` | ∈ {1, 2}; Phase 0 = 2 | host constant |
-| `block_tile_halves` | `tile_halves / movers_per_core` ∈ {2, 1}; Phase 0 = 1 | derived |
-| `op_l1_budget_bytes` | 1347776 | spec rule BB-05 (L1 the model leaves to the op) |
-| `tensor_w_tiles`, `core_w_tiles` | unbounded (W has no upper limit) | in no capacity expression. They reach the kernel only as the per-core page count, which the block loop divides into `num_blocks_this_core` blocks. |
+Capacity vs live set: capacity equals the live set (+64 B alignment slack) in both regimes; a face
+(1024 B) is staged per tile half because the output write is a whole face (2 transactions per tile);
+the 16 B-segment alternative (`WRITE_SHAPE="segment"`, a live knob) shrinks it to 32·16 B = 512 B
+per tile but measured 2.2–2.5x slower (see the Refinement 2 note below).
 
-## Total per-core footprint
+### Symbol table
 
-`L1(core) = movers_per_core · staging_depth · block_w_tiles · block_tile_halves · face_bytes = tile_halves · staging_depth · block_w_tiles · face_bytes`
+| Symbol | Bound | Established by |
+|---|---|---|
+| `face_bytes` | 1024 (16·16·4, fp32) | dtype = float32 (SUPPORTED) |
+| `buffer_depth` | 1 (`resident`) or 2 (`streaming`) | regime predicate in `select_plan()` |
+| `block_w_tiles` | `≤ cap(buffer_depth) = floor((L1_BUDGET_BYTES/2 − 64)/(buffer_depth·face_bytes))` = 658 / 329 | `select_plan()` clamp; `resident` additionally `block_w_tiles = core_w_tiles ≤ cap(1)` |
+| `core_w_tiles` | `ceil(tensor_w_tiles / num_cores)`; unbounded in W, absorbed by `streaming` | `split_work_to_cores` |
+| `L1_BUDGET_BYTES` | 1347776 | model environment (BB-05) |
 
-- Scales linearly with `block_w_tiles` and `staging_depth`. It does not depend on `movers_per_core`, which only redistributes the halves between RISCs, nor on any op dimension.
-- Phase 0, p1 and p2: `2 · 1 · 1 · 1024` = **2048 B** per mover core. Cores outside the mover rectangle use 0 B.
-- Largest reachable (huge W, block clamped): `2 · 1 · 658 · 1024` = 1347584 B ≤ 1347776 B.
+### Total per-core footprint
 
-## Data-movement budget
+`L1_op = (2 / halves_per_risc) · (buffer_depth · block_w_tiles · halves_per_risc · face_bytes + 64)` bytes
+(`halves_per_risc = 1` in production: `2 · (buffer_depth · block_w_tiles · face_bytes + 64)`). The code's cap
+generalizes the symbol-table bound to `floor((L1_BUDGET_BYTES/(2/halves_per_risc) − 64) / (buffer_depth · halves_per_risc · face_bytes))`
+(`_block_cap()` in the program descriptor).
+Scales with `block_w_tiles` and `buffer_depth` (both terms); nothing scales with W directly.
+Maximum: `resident` 2·(658·1024 + 64) = 1347712 B; `streaming` 2·(2·329·1024 + 64) = 1347712 B; both ≤ 1347776.
+Production: p1/p2 (1 tile per core) → 2·(1024 + 64) = 2176 B per core.
+
+## Data-movement budget (p1: W = 512, 16 tiles; p2 halves every number)
 
 | Tensor | DRAM crossings | Why that many | Cross-core traffic added |
 |--------|----------------|---------------|--------------------------|
-| input `x` | Once, for row 0 only: `2 · face_row_bytes` = 128 B per page, in 2 reads. p1: 2048 B of 65536 B allocated; p2: 1024 B of 32768 B. | Each face row is read once by the mover that owns its half. The 64-B read granule is exactly one face row, so no padding row (rows 1–31) crosses. | none |
-| output | Once, for faces 0 and 2 only: `2 · face_bytes` = 2048 B per page, in 2 writes. p1: 32768 B of 65536 B; p2: 16384 B of 32768 B. | Each output face that holds a value is written once from its slot. Faces 1 and 3 are pure padding and are never written. | none |
-| (core-local L1) | — | 15 word moves (60 B read, 60 B written) per (page, half), done by RISC-V loads and stores | — |
+| input (65536 B allocated, 2048 B logical) | 1 × the logical row only: 16 tiles × 2 × 64 B = 2048 B | only row 0 of faces 0/1 is read; nothing is re-read (no operand shared across blocks) | none |
+| output (65536 B allocated, 2048 B logical) | 1 × column-0 faces: 16 tiles × 2 × 1024 B = 32768 B | each face holding column 0 written once; padding faces 1/3 never written | none |
 
-Totals per tier:
+Totals per call (p1): DRAM read 2048 B, DRAM write 32768 B, NoC cross-core 0 B, core-local L1: 2048 B landed + 15·4 B·32 moved by RISC stores per core-pair.
 
-| Case | DRAM | Cross-core NoC | Core-local L1 (RISC-V moves) |
-|------|------|----------------|------------------------------|
-| p1 `(1,512)` | 34816 B in 64 transactions (32 reads × 64 B, 32 writes × 1024 B) | 0 B | 1920 B read + 1920 B written over 16 cores |
-| p2 `(1,256)` | 17408 B in 32 transactions | 0 B | 960 B + 960 B over 8 cores |
+> Cheapest-traffic split considered: `w_tile` across cores with 16 B column-segment output writes — write 8192 B instead of 32768 B (−24576 B DRAM write), same 2048 B read, 0 B cross-core, but 32 write transactions per tile instead of 2. Implemented: `w_tile` across cores + `tile_half` across the 2 RISCs with 1024 B face writes. The byte-cheaper variant is the same split with a different transfer shape, recorded as the "output write shape" perf lamp (transaction count, not bytes, is expected to dominate at 16 B); the structure (per-tile scatter into private staging) keeps it reachable by changing only the staging stride and the write size.
 
-> Cheapest-traffic split considered: `w_tile` across cores × `tile_half` across each core's two data-movement RISCs — 0 B delta per tier; it is the DRAM-boundary minimum for one-transaction face writes. Implemented: the same split, so the implemented split is the cheapest. Deferred: nothing on traffic grounds. `role_split_pipeline` (a deferred regime row) moves the same bytes and changes only which NoC carries reads and writes at DRAM-bound W, which no golden shape reaches.
+> Verifier audit (Phase 0): the deferred cheapest-traffic variant above (16 B column-segment writes,
+> −24576 B DRAM write on p1) has an *expectation* ("transaction count is expected to dominate"), not a
+> measurement, as its reason. Folded into the output-write-shape perf refinement in
+> `op_requirements.md` (Refinement 2), which must measure it and either build it or record the
+> measured reason it loses.
+>
+> **Refinement 2 (measured, settles it):** all three output write shapes are built behind
+> `WRITE_SHAPE` and measured on device (`--profile`, DEVICE KERNEL DURATION, median of 3 fresh runs;
+> shapes above the 32-tile floor, 110 cores, `resident`):
+>
+> | variant | W=14080 (440 tiles, 4/core) | W=112640 (3520 tiles, 32/core) |
+> |---|---|---|
+> | (a) `segment`, 16×16 B stateful one-packet, halves on 2 RISCs | 9263 ns | 70349 ns |
+> | (a) `segment`, halves on 1 RISC | 13687 ns | 98596 ns |
+> | **(b) `face`, 2×1024 B, halves on 2 RISCs (kept)** | **4193 ns** | **28642 ns** |
+> | (b) `face`, halves on 1 RISC | 8051 ns | 56544 ns |
+> | (c) `tile`, 1×4096 B, both halves on 1 RISC | 13225 ns | 97407 ns |
+>
+> (a) with plain `noc_async_write` instead of the stateful API: 9219–9589 ns / 69263–70254 ns, the
+> same as stateful. Issue cost does not bind it. The 16 B DRAM write transactions do: they carry
+> 4x fewer bytes and still take 2.2–2.5x longer. (c) writes 2x the bytes of (b) from one RISC and is
+> ~2x slower than (b) on one RISC. At these shapes the op is bound by output-write DRAM bytes once
+> each transaction is at least a face. (b) is the fastest of the three and stays the default.
+> Cheapest-traffic line, measured: 8192 B (segment) loses to 32768 B (face) on p1's transfer shape.
