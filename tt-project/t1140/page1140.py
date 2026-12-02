@@ -23,6 +23,7 @@ from PIL import Image, ImageDraw
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I leaves the script's folder out
 import method1140 as M  # noqa: E402
+import switch1140 as S  # noqa: E402
 
 OUT = Path("/home/smarton/fasth3/private/sulphur3")
 CACHE = Path("/home/smarton/fasth3/data/t1140/page")
@@ -33,9 +34,7 @@ PY = sys.executable
 CASES = {"alley": "the alley with the sitting person (text, seed 6)", "ex4": "the hedgehog start frame (ex4, seed 44)",
          "c4": "text cell case 4 (seed 42)",
          "ex4o": "the hedgehog start frame, seed 44, the prompt in base H3's official format (cut check)"}
-SHORT = {"d": "speed defaults off", "a": "tree defaults", "e": "tt-metal main"}
-LEG = {"d": "our tree, speed-ups off (full attention, full resolution, main's matmul setting)",
-       "e": "tt-metal main (the reference leg)", "a": "our tree, defaults as served"}
+# A leg's switches are never typed here: switch1140.py copies them from the clip's job records (title and facts below).
 # The alley: where the face and the potted plants are at frame 150, per scene (read off look/alley-f150-grid.jpg).
 ALLEY = {"s3": ((816, 436), (440, 390)), "h3full": ((532, 430), (240, 400)), "erosmaxfull": ((820, 428), (500, 390)),
          "mysticfull": ((826, 424), (490, 380)),
@@ -82,10 +81,10 @@ def columns():
             continue
         ad = r.get("adapter")
         ad = ad if isinstance(ad, str) else (ad or {}).get("name") if ad else None
-        title = "Sulphur 3" + (f" + {ad}" if ad else "") + f", {r['forwards']} forwards, " + SHORT.get(r.get("mode"), str(r.get("mode")))
+        title = "Sulphur 3" + (f" + {ad}" if ad else "") + f", {r['forwards']} forwards, " + S.short(r)
         noise = r.get("noise_sha256") or [{}]
         facts = [f"ours, driver clip (frame 0 is the model's own), job {r.get('job')}, tree {str(r.get('commit'))[:12]}",
-                 LEG.get(r.get("mode"), str(r.get("mode"))),
+                 S.line(r),
                  f"start noise sha256 video {noise[0].get('video')} audio {noise[0].get('audio')}",
                  f"shift {r.get('video_shift')}/{r.get('audio_shift')}, steps {r.get('num_inference_steps')}, low-res forwards "
                  f"{r.get('lowres_forwards')}, sparse schedule {r.get('sol_schedule')}, LoFi matmul {r.get('ring_matmul_lofi')}",
@@ -279,6 +278,11 @@ def main():
                     f"<table><tr>{''.join(cells)}</tr></table>")
     (OUT / "numbers.json").write_text(json.dumps(numbers, indent=1))
     (OUT / "TABLE.txt").write_text("".join(table))
+    (OUT / "SWITCHES.txt").write_text(
+        "The switches each clip's job really applied, copied by switch1140.py from the job's records (never typed):\n"
+        "the load record of the job (the environment the pipeline was built in), the clip record (what the request set and\n"
+        "the attention matmul fidelity as built) and the load_switches= line of the broker's job log.\n\n"
+        + "".join(f"{n}: {S.short(r)}. {S.line(r)}\n\n" for n, r in S.rows().items()))
     head = seen.get("page", "")
     (OUT / "pages").mkdir(exist_ok=True)
     (OUT / "pages" / "index.html").write_text(
@@ -288,6 +292,7 @@ def main():
         "</style><h1>Sulphur 3 (SulphurAI) on H3: the model accuracy method</h1>"
         + "".join(f"<p>{html.escape(p)}</p>" for p in head.split("\n") if p)
         + f"<p><a href='../RULE.txt'>RULE.txt</a> (written before any clip was opened) &middot; <a href='../TABLE.txt'>TABLE.txt</a> &middot; "
+        "<a href='../SWITCHES.txt'>SWITCHES.txt</a> (each job's switches, copied from its records) &middot; "
         "<a href='../numbers.json'>numbers.json</a></p>" + "".join(body))
     print("page:", OUT / "pages" / "index.html", "clips:", len(numbers))
 

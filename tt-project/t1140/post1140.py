@@ -43,7 +43,7 @@ WIN, GRID, EDGE, NF = 256, 64, 32, 8
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "arm_sinks", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "lowres_latent", "sol_schedule", "sol_asked", "ring_matmul_lofi", "noise_sha256",
         "latent_sha256", "crc32", "audio_sha256", "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "attention_log", "tree", "speed_defaults", "num_inference_steps", "video_shift", "audio_shift",
-        "video_sigmas", "audio_sigmas", "adapter", "load_env", "variant", "dense_steps", "host", "rendered")
+        "video_sigmas", "audio_sigmas", "adapter", "load_env", "load_switches", "sdpa_matmul_fidelity_built", "variant", "dense_steps", "host", "rendered")
 
 
 def run(cmd, **kw):

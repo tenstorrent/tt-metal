@@ -15,7 +15,8 @@ what() {  # a clip's name in plain words (as chain1140.sh)
   case ${b%%-*} in s3) m="Sulphur 3 (s3.safetensors)" ;; s3h) m="Sulphur 3 as a regular H3 folder" ;; s3lx) m="Sulphur 3 + LightX2V" ;;
     s3hf) m="Sulphur 3 + HyperFlow" ;; h3) m="base H3" ;; *) m=${b%%-*} ;; esac
   case $b in *-alley-*) w="the alley, text only" ;; *-ex4so-*) w="the hedgehog start frame (ex4), prompt in base H3's own format" ;; *-ex4s-*) w="the hedgehog start frame (ex4)" ;; *-c4-*) w="text cell (case 4)" ;; *) w=clip ;; esac
-  case $b in *-a-s*) w="$w, our tree at its defaults" ;; *-d-s*) w="$w, our tree with the speed defaults off" ;; *-e-s*) w="$w, tt-metal main" ;; esac
+  # which tree and which switches: copied from the clip's job records by switch1140.py, never typed here
+  w="$w, $(python3 -I $D/switch1140.py --short $b 2>/dev/null || echo 'switches not read from the job record')"
   echo "$m, $w, $(echo $b | sed -n 's/.*-\(6\|10\)-f\([0-9]*\)-.*-s\([0-9]*\)$/\1 s 1344x768, \2 forwards, seed \3/p')"
 }
 row() {  # job, tree, shift and start noise of a clip, from the index
@@ -86,7 +87,7 @@ for b in $new; do
   cut=$( (cd $R/tmp && timeout 270 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I $D/cut1140.py $C/$b.mp4 /home/smarton/fasth3/private/sulphur3/pages/cut) 2> $R/cut/$b.err | grep '^CUT ' | tail -1 | sed "s/^CUT $b: //")
   if [ -n "$cut" ]; then echo "$cut" > $R/cut/$b.txt; cut=" By script, ${cut}."; else cut=" The scene detector did not run on it ($R/cut/$b.err)."; fi
   case $b in s3-ex4s-10-f49-d-s44) ;; *-ex4s*-10-f49-*) cut="$cut For comparison: s3-ex4s-10-f49-d-s44 (our tree, seed 44, the case prompt as it was) cuts at 4.75 s." ;; esac
-  M="task #1140: new Sulphur 3 clip, $(now): $C/$b.mp4 ($(what $b); $(row $b)).$extra$cut No person or model has looked at it yet; crops and the page follow."
+  M="task #1140: new Sulphur 3 clip, $(now): $C/$b.mp4 ($(what $b); $(row $b)). $(python3 -I $D/switch1140.py --line $b 2>/dev/null | sed 's/^s/S/').$extra$cut No person or model has looked at it yet; crops and the page follow."
   ttp note "$M" > /dev/null 2>&1; ttp notify --severity normal "$M" > /dev/null 2>&1; touch $R/told/$b; echo "TOLD $b: $M"
   ttp obligation progress o425 "$(now): clip kept and sent: $C/$b.mp4 ($(what $b)).$cut" > /dev/null 2>&1
 done
