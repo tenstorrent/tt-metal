@@ -8,6 +8,7 @@
 #   line_ring  a tray half, [LINE, RING] (FABRIC_2D_TORUS_X): the production 4x4 prefill stage
 #   line_line  a tray half, [LINE, LINE] (FABRIC_2D)
 #   ring_ring  the 16-chip sub-torus, [RING, RING] (FABRIC_2D_TORUS_XY; needs its ring cables)
+#   ring_line  the sub-torus chips, [RING, LINE] (FABRIC_2D_TORUS_Y: axis 0 a ring, axis 1 a line)
 # The tray half -> chip map is per host: gen_pipeline_binding.py --layout 4x4 writes it once (Galaxy idle).
 #
 # Usage, from TT_METAL_HOME:
@@ -42,6 +43,7 @@ for layout in ${LAYOUTS//,/ }; do
     line_ring) chips=$HALF_CHIPS desc=$TOPO/single_4x4_sp1_mgd.textproto ;;
     line_line) chips=$HALF_CHIPS desc=$HERE/bh_galaxy_4x4_line_line.textproto ;;
     ring_ring) chips=$SUBTORUS_CHIPS desc=models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto ;;
+    ring_line) chips=$SUBTORUS_CHIPS desc=$HERE/bh_galaxy_4x4_subtorus_ring_line.textproto ;;
     *) echo "unknown layout $layout" >&2; exit 2 ;;
   esac
   echo "===== all_to_all_matmul 4x4 $layout: TT_VISIBLE_DEVICES=$chips"
