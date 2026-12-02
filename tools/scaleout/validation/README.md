@@ -38,6 +38,14 @@ Arguments:
   --data-size: Data size (bytes) sent across each link per iteration
   --packet-size-bytes: Packet size (bytes) sent across each link
   --sweep-traffic-configs: Sweep pre-generated traffic configurations across detected links (stress testing)
+  --max-retrains: Number of times a missing link is retrained before it is reported as unretrainable
+  --skip-retrain: Do not retrain or reset missing Ethernet links; report them and continue
+  --qsfp-module-reset: On every retrain iteration, each host first resets the QSFP-DD modules on its side of the missing links (Blackhole Galaxy)
+  --qsfp-reset-tool: Path to the tt-qsfp binary (default: tt-qsfp on PATH)
+  --qsfp-reset-settle-s: Seconds to wait after all hosts have reset their modules (default: 1)
+  --qsfp-reset-timeout-s: Timeout per tt-qsfp invocation, one per UBB (default: 120)
+  --qsfp-reset-dry-run: Print the module resets that would be issued without touching the modules
+  --qsfp-reset-via-ssh: Issue the module reset through ssh to this host (for running inside a container)
   --help: Print usage information
 
 To run on a multi-node cluster, use mpirun with a --hostfile option
@@ -53,6 +61,37 @@ Notes:
  - Alternatively, for advanced use cases, the user can specify their own traffic pattern by passing in the data and packet size arguments, along with the number of iterations they want to send traffic for
  - Live Ethernet Metrics (after every iteration of sending traffic) can be logged to the terminal by using the `--log-ethernet-metrics` argument
  - Physical Connectivity between the ASICs can be logged to the terminal by using the `--print-connectivity` argument
+
+### QSFP module reset during link retrain (Blackhole Galaxy)
+
+When validation finds links missing against the golden descriptor, it retrains them up to `--max-retrains` times: each iteration resets the Ethernet links on both ends and re-runs discovery. With `--qsfp-module-reset`, every iteration first has each host reset the QSFP-DD modules (cages) on its own side of the still-missing links, through the `tt-qsfp` tool (`reset` command, a CMIS SoftwareReset over IPMI I2C that the tool then confirms by waiting for the module to come back), then all hosts wait `--qsfp-reset-settle-s` seconds before the Ethernet link reset. Both ends of a cross-host cable are covered because each host sees its own endpoints. On-board (trace) links have no module and are left alone.
+
+`tt-qsfp` ships in the `tt-syseng-diag` Debian package, version 0.2.0 or newer (it installs to `/usr/local/bin/tt-qsfp`; `man tt-qsfp` documents it). Older builds of the same tool (`bh_glx_cable_mgmt`) have no per-cage result codes and are not supported here.
+
+Requirements and notes:
+ - The tool must be at the same path on every host (`--qsfp-reset-tool`), and each host needs passwordless `sudo` for `ipmitool`, which the tool calls. A host without either logs the failure, stops issuing module resets for the rest of the run, and continues with the Ethernet link retrain.
+ - Inside a container (for example `mpi-docker`), the process runs as the caller's uid and does not see the host's sudo rules. Pass `--qsfp-reset-via-ssh` so the tool runs on the host through `ssh <this host>`; key-based ssh to every host is already required by `mpirun`, but the container has no ssh agent, so the key itself must be readable from the caller's `$HOME`.
+ - `--qsfp-reset-dry-run` prints the exact `tt-qsfp` commands per host without touching any module. Use it first on a new cluster to confirm the UBB and cage numbering.
+ - A failed module reset never stops the Ethernet link retrain. Outcomes that cannot change within a run (tool missing, no `ipmitool`/sudo, bad arguments) disable further module resets on that host; cage-level outcomes (reset did not take, empty cage, bus fault, BMC timeout, unsupported) are retried on every iteration.
+ - Not compatible with `--skip-retrain`.
+
+Result codes: validation runs `tt-qsfp reset --format json` once per UBB and reads the per-cage `error_code` from the JSON report; the tool's exit status (the most severe code across the cages of that invocation) is the fallback when the report is missing. The outcome recorded per cage is one of:
+
+| Outcome | tt-qsfp exit / `error_code` | Meaning |
+|---|---|---|
+| `ok` | 0 / `ok` | module reset and confirmed back |
+| `failed` | 1 / `failed` | the cage answered but the reset did not take (detail carries the reason) |
+| `usage_error` | 2 | bad argument; disables module reset on the host for the run |
+| `not_present` | 3 / `not_present` | cage is empty |
+| `bus_fault` | 4 / `bus_fault` | board or bus fault |
+| `bmc_timeout` | 5 / `bmc_timeout` | the BMC did not answer |
+| `ipmi_unavail` | 6 / `ipmi_unavail` | `ipmitool` or passwordless sudo missing; disables module reset on the host for the run |
+| `not_supported` | 7 / `not_supported` | the module does not advertise the feature |
+| `timed_out` | 124 | the invocation hit `--qsfp-reset-timeout-s` |
+| `ssh_failed` | 255 with `--qsfp-reset-via-ssh` | ssh to the host failed |
+| `tool_error` | anything else | tool not found or not executable, or no usable output; disables module reset on the host for the run |
+
+Each UBB's result is logged per host (`[host] QSFP module reset ubb1: qsfp6 ok, qsfp7 failed (...)`), and the run writes a per-host `qsfp_module_reset_report_<hostname>.csv` in the output directory with the columns `Host,UBB,Port,Reset_Attempts,Reset_Ok,Last_Result,Last_Detail`.
 
 
 ## Extending to Multi-Node Clusters
@@ -87,6 +126,9 @@ The tool will generate the following output files to be viewed by the user:
 
 - `global_system_descriptor_0.yaml`: The Global System Descriptor (GSD) for the cluster. This is a YAML file containing a serialized representation of the discovered cluster state. Compute Node and Cluster information are included in this file.
 - `ethernet_metrics_report.csv`: This file contains Live Metrics collected across all links in the cluster, each time traffic was sent over the interconnect. This file is only generated when the `--log-ethernet-metrics` argument is used. Metrics include: Link Retrain Count, CRC Error Count, Corrected Codeword Count, Uncorrected Codeword Count, Mismatched Words
+- `link_retrain_report.csv`: One row per link endpoint that was retrained, with its retrain count. Only written when at least one retrain happened.
+- `unretrainable_channels.yaml`: The endpoints still missing after the retrain budget was spent. Only written on that failure path.
+- `qsfp_module_reset_report_<hostname>.csv`: One file per host, one row per QSFP-DD cage (UBB, port) with the number of module resets attempted, how many `tt-qsfp` reported as `ok`, and the last result code and detail. Only written with `--qsfp-module-reset` when at least one module reset was attempted.
 
 ## Common Usage Patterns
 
