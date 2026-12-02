@@ -23,7 +23,7 @@ import torch
 import ttnn
 
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
+from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     NUM_LAYERS,
     NUM_USERS,
     IndexerCase,
@@ -35,6 +35,12 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_fused.indexer
 )
 
 pytestmark = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_fused is Blackhole-only")
+
+
+@pytest.fixture
+def mesh_device(indexer_fused_mesh):
+    return indexer_fused_mesh
+
 
 AXES = {
     "dtype": [ttnn.bfloat16],
