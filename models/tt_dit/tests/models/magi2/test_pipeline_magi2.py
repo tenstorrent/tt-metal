@@ -332,6 +332,10 @@ def test_preview_pass_time(mesh_device):
         switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
         switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
         switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
+        # a27: the mHC streams split by columns over TP (MAGI2_COLSPLIT); engaged = still on after the passes (a
+        # failure switches it off for good with a warning) and every layer applicable
+        switches["colsplit"] = (lambda on: tm_mod.COLSPLIT.update(on=on), lambda: [
+            tm_mod.COLSPLIT["on"], all(layer.colsplit_ok() for layer in model.block.layers)])  # fmt: skip
 
         def _set_expk(on):  # expert-parallel routed experts kernel vs the fused op; one path's weights in DRAM
             tm_mod.EXPERT_KERNEL.update(on=on)
@@ -411,6 +415,8 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
         for a in attns:  # the SDPA sweep ends on the default config
             a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
+        if "colsplit" in ab_list:  # opt-in: back to its default (MAGI2_COLSPLIT) for the traced runs below
+            tm_mod.COLSPLIT.update(on=os.environ.get("MAGI2_COLSPLIT", "0") == "1")
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False

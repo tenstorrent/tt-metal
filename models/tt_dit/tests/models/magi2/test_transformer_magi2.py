@@ -1236,6 +1236,50 @@ def test_preview_layer(mesh_device, layer_idx):
 
 
 @GALAXY
+@pytest.mark.timeout(2400)
+@pytest.mark.parametrize("layer_ids", [pytest.param([0], id="mm-dense"), pytest.param([1, 2], id="mm-moe")])
+def test_preview_block_colsplit(mesh_device, layer_ids):
+    """MAGI2_COLSPLIT (the mHC streams split by columns over TP, PreviewLayer._forward_colsplit) vs the replicated
+    streams: same weights, same input, at the bf16 bars (lossless: only the fp32 summation order of the row statistics
+    changes). [1, 2]: a multi-modality dense layer then a MoE layer (the cross-layer statistics hand-off). Also the
+    stream conversion round trip (cols_local -> cols_full) bitwise."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(70 + layer_ids[-1])
+    layout = _layout(mesh_device)
+    tok = PreviewTokens(layout)
+    block = tm.PreviewBlock(layout, layer_ids)
+    for layer, idx in zip(block.layers, layer_ids):
+        nm = 3 if idx in tm.MM_LAYERS else 1
+        torch_layer = P.TransformerLayer(shim.preview_config(), idx).eval()
+        shim.randomize_(torch_layer, gen)
+        _tie_k_to_q(torch_layer.attention.linear_qkv, nm, tm.HEADS, tm.HEADS, tm.HEAD_DIM, gen)
+        layer.load_torch_state_dict(torch_layer.state_dict())
+        del torch_layer
+    s = _structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
+    s_dev = tok.to_device(s)
+    n = tm.MHC_STREAMS
+    rt = tok.to_host(layout.cols_full(layout.cols_local(s_dev, n), n))
+    assert torch.equal(rt, s.float()), "cols_local -> cols_full is not the identity"
+    saved = tm.COLSPLIT["on"]
+    try:
+        tm.COLSPLIT["on"] = False
+        ref = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        tm.COLSPLIT["on"] = True
+        assert all(layer.colsplit_ok() for layer in block.layers), "column-split path not applicable"
+        out = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        assert tm.COLSPLIT["on"], "the column-split path failed and fell back (see the warning above)"
+        again = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+    finally:
+        tm.COLSPLIT["on"] = saved
+    logger.info(f"COLSPLIT {layer_ids}: {(out != ref).float().mean().item():.3e} of outputs differ from the replicated "
+                f"path, max {(out - ref).abs().max().item():.3e}; deterministic: {torch.equal(out, again)}")  # fmt: skip
+    details = {"tokens": tok.n, "layers": str(layer_ids)}
+    check(f"preview_block_colsplit_update{layer_ids}", out - s.float(), ref - s.float(), pcc=BF16_PCC, rmse=BF16_RMSE,
+          asserted=False, **details)  # fmt: skip
+    check(f"preview_block_colsplit{layer_ids}", out, ref, pcc=BF16_PCC, rmse=BF16_RMSE, **details)
+
+
+@GALAXY
 @pytest.mark.timeout(900)
 def test_preview_adapters(mesh_device):
     """PreAdapter (per-modality fp32 linears 48 / 64 / 5120 -> 12288) and PostAdapter (fp32 norm + linear)."""
