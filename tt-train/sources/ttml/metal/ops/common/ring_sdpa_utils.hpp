@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <fmt/format.h>
+
 #include <cstdint>
 #include <string_view>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -184,8 +186,7 @@ inline void validate_ring_load_balancing(const RingAttrs& attrs, size_t chunk_co
 // Each device builds its program from the chunk it computes, and chunk-sized buffers (u_scaler) serve every chunk.
 inline void validate_same_spec(
     const ttnn::Tensor& tensor, const ttnn::Tensor& reference, std::string_view name, size_t c) {
-    TT_FATAL(
-        tensor.device() == reference.device(), "Chunk {} '{}' must be on the same mesh device as chunk 0", c, name);
+    check_same_device(tensor, reference, "RingSDPA", fmt::format("chunk {} '{}'", c, name), "chunk 0");
     TT_FATAL(
         tensor.tensor_spec() == reference.tensor_spec(),
         "Chunk {} '{}' spec {} must match chunk 0's spec {}",
@@ -203,7 +204,7 @@ inline void validate_sdpa_tensor(
     const ttnn::Tensor& query,
     ttnn::DataType required_dtype = ttnn::DataType::BFLOAT16) {
     check_device_tensor(tensor, "RingSDPA", name, {.dtypes = {required_dtype}});
-    TT_FATAL(tensor.device() == query.device(), "Tensor '{}' must be on the same mesh device as the query", name);
+    check_same_device(tensor, query, "RingSDPA", name, "query");
     TT_FATAL(
         tensor.logical_shape().rank() == 4U,
         "Tensor '{}' must have rank 4, got rank {}",
