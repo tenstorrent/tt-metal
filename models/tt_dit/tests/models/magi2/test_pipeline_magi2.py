@@ -291,6 +291,7 @@ def test_preview_pass_time(mesh_device):
         # same-job A/B of kernels (MAGI2_AB=router,sumsq): each off, then on again, the others at their defaults
         ab_names = os.environ.get("MAGI2_AB", "router" if os.environ.get("MAGI2_ROUTER_AB") == "1" else "")
         from models.tt_dit.models.transformers.magi2 import layers_magi2
+        from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
 
         def _set_router(on):
             for m in _moes(model):
@@ -299,17 +300,42 @@ def test_preview_pass_time(mesh_device):
         switches = {
             "router": (_set_router, lambda: _moes(model)[0].router_kernel),
             "sumsq": (lambda on: layers_magi2.SUMSQ.update(on=on), lambda: layers_magi2.SUMSQ["on"]),
+            "eltwise": (lambda on: layers_magi2.ELTWISE.update(on=on), lambda: layers_magi2.ELTWISE["on"]),
+            "moesum": (lambda on: tm_mod.MOE_SUM_AR.update(on=on), lambda: tm_mod.MOE_SUM_AR["on"]),
+            "mhccoef": (lambda on: tm_mod.MHC_COEF.update(on=on), lambda: tm_mod.MHC_COEF["on"]),
         }
-        for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
+        # eltwise + moesum + mhccoef together (all on vs all off)
+        group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
+        switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
+        ab_list = [n for n in ab_names.replace("+", ",").split(",") if n in switches]
+        if "eltwise" in ab_list and "mhccoef" not in ab_list:
+            ab_list.append("mhccoef")  # the eltwise A/B also measures the mHC coefficient pass
+        # the A/Bs on the pipeline default MoE path (fused routed experts) unless MAGI2_AB_FUSED=0
+        ab_fused = bool(ab_list) and os.environ.get("MAGI2_AB_FUSED", "1") == "1"
+        for m in _moes(model) if ab_fused else []:
+            m.fused_experts = True
+        for name in ab_list:
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
+            outs = {}
             for on in (False, True):
                 setter(on)
                 batched_pass()
                 res["on" if on else "off"] = [batched_pass()[0] for _ in range(3)]
+                outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+            # outputs with the kernel on vs off, same input (cond v, a, uncond v, a): bit-identical means 0
+            res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
+                                         for a, b in zip(o1, o2)]  # fmt: skip
+            res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[True], outs[False])
+                                    for a, b in zip(o1, o2)]  # fmt: skip
             res["engaged_after"] = engaged()
+            res["fused_experts"] = ab_fused
             router_ab = {**(router_ab or {}), name: res}
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
+        if ab_fused:
+            for m in _moes(model):
+                m.fused_experts = False
+                m._drop_fused()
         if os.environ.get("MAGI2_HOT_AB") == "1":  # same-job A/B: every expert on the tiered path
             for m in _moes(model):
                 m.hot = False

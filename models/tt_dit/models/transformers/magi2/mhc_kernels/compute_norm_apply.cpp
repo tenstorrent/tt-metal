@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 RMSNorm apply (eltwise_kernel.norm_apply), the arithmetic of MultiModalityRMSNorm.exact's ttnn ops:
+//     out = round((x * rs) * w)
+// x bf16 (widened exactly to fp32 in dest), rs (row-broadcast tile) and w (the row's modality weight) fp32 unpacked
+// to dest exactly, two fp32 SFPU multiplies (mul_binary_tile, as ttnn.multiply on fp32), then with OUT_BF16 the
+// fp32 -> bf16 typecast in dest (as ttnn.multiply(..., dtype=bfloat16)'s post-op typecast).
+// Dest slots (fp32, half sync: 4 tiles): 0 = acc, 1 = operand.
+
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/typecast.h"
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/dataflow/circular_buffer.h"
+
+namespace {
+constexpr uint32_t CB_X = get_compile_time_arg_val(0);
+constexpr uint32_t CB_RB = get_compile_time_arg_val(1);
+constexpr uint32_t CB_W = get_compile_time_arg_val(2);
+constexpr uint32_t CB_OUT = get_compile_time_arg_val(3);
+constexpr uint32_t CT = get_compile_time_arg_val(4);
+constexpr bool OUT_BF16 = get_compile_time_arg_val(5) != 0;
+constexpr uint32_t D_ACC = 0, D_OP = 1;
+
+FORCE_INLINE void round_to_bf16() {
+    constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
+    constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
+    typecast_tile_init<f32, bf16>();
+    typecast_tile<f32, bf16>(D_ACC);
+}
+}  // namespace
+
+void kernel_main() {
+    compute_kernel_hw_startup(CB_X, CB_OUT);
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
+    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+
+    CircularBuffer cbx(CB_X), cbrb(CB_RB), cbw(CB_W), cbo(CB_OUT);
+    uint32_t cur_r = 0xFFFFFFFFu;
+    for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
+        const uint32_t r = p / CT;
+        if (r != cur_r) {
+            if (cur_r != 0xFFFFFFFFu) {
+                cbrb.pop_front(1);
+            }
+            cbrb.wait_front(1);
+            cur_r = r;
+        }
+        cbx.wait_front(1);
+        cbw.wait_front(1);
+        tile_regs_acquire();
+        reconfig_data_format_srca(CB_X);
+        copy_init(CB_X);
+        copy_tile(CB_X, 0, D_ACC);
+        reconfig_data_format_srca(CB_RB);
+        copy_init(CB_RB);
+        copy_tile(CB_RB, 0, D_OP);
+        mul_binary_tile_init();
+        mul_binary_tile(D_ACC, D_OP, D_ACC);
+        copy_init(CB_W);
+        copy_tile(CB_W, 0, D_OP);
+        mul_binary_tile_init();
+        mul_binary_tile(D_ACC, D_OP, D_ACC);
+        if constexpr (OUT_BF16) {
+            round_to_bf16();
+        }
+        tile_regs_commit();
+        cbx.pop_front(1);
+        cbw.pop_front(1);
+        tile_regs_wait();
+        cbo.reserve_back(1);
+        pack_tile(D_ACC, CB_OUT);
+        cbo.push_back(1);
+        tile_regs_release();
+    }
+    if (cur_r != 0xFFFFFFFFu) {
+        cbrb.pop_front(1);
+    }
+}

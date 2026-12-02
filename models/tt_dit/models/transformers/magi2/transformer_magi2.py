@@ -67,6 +67,13 @@ FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
 QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
+# MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
+# different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
+MOE_SUM_AR = {"on": os.environ.get("MAGI2_MOE_SUM_AR", "1") != "0"}
+# mHC h_pre and h_post of a sublayer in one pass of 5 ops over h (per-column scale / bias / factor rows), read by the
+# stream mixes at their column offsets: no column slices (untilize / slice / tilize). Bit-identical; MAGI2_MHC_COEF=0
+# for the separate ops.
+MHC_COEF = {"on": os.environ.get("MAGI2_MHC_COEF", "1") != "0"}
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -1230,6 +1237,19 @@ class MultiHeadMoELayer(Module):
         if sec:
             sec.mark("norm_split_linear")
         moe_out = self.moe_mlp(split)
+        if MOE_SUM_AR["on"]:
+            # the three row-parallel partial sums (bf16) added on each device, then one all-reduce: the same 3 x tp
+            # bf16 partials summed in another order (instead of three all-reduces and two adds after them)
+            pm = self.merge_linear(moe_out)
+            if sec:
+                sec.mark("merge_linear")
+            x1 = self._swiglu(self.shared_expert_fc1(norm))
+            x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
+            p = ttnn.add(pm, ttnn.add(self.shared_expert_fc2(x1), self.modality_specific_shared_expert_fc2(x2, masks)))
+            out = to_bf16(self.layout.all_reduce(p))
+            if sec:
+                sec.mark("shared_experts")
+            return out
         merged = to_bf16(self.layout.all_reduce(self.merge_linear(moe_out)))
         if sec:
             sec.mark("merge_linear")
@@ -1332,8 +1352,39 @@ class PreviewLayer(Module):
         if self.sections is not None:
             self.sections.mark(name)
 
+    def _coef_rows(self, where: str) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """Per-column scale, bias and output factor [1, 1, 1, 24] fp32 for h_pre (columns 0-3) and h_post (4-7) in
+        one pass over h: (scale, bias, 1 | 2); zeros (scale, bias) / ones past column 7."""
+        hit = self.affine[where].get("rows")
+        if hit is None:
+            n = MHC_STREAMS
+            (s_pre, b_pre), (s_post, b_post) = self.affine[where]["pre"], self.affine[where]["post"]
+            w = 2 * n + n * n
+            scale, bias, factor = torch.zeros(1, 1, 1, w), torch.zeros(1, 1, 1, w), torch.ones(1, 1, 1, w)
+            scale[..., :n], scale[..., n : 2 * n] = s_pre, s_post
+            host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(-1)[:n]  # noqa: E731
+            bias[..., :n], bias[..., n : 2 * n] = host(b_pre), host(b_post)
+            factor[..., n : 2 * n] = 2.0
+            hit = self.affine[where]["rows"] = tuple(self.layout.replicated(t) for t in (scale, bias, factor))
+        return hit
+
+    def _hp(self, h: ttnn.Tensor, where: str) -> ttnn.Tensor:
+        """h_pre (columns 0-3) and h_post (4-7) of one sublayer as one bf16 [1, 1, R, 24] tensor: the same per-element
+        fp32 ops as `_pre` / `_post` (x * scale + bias, sigmoid, x 1 or 2, rounded), on all columns at once."""
+        scale, bias, factor = self._coef_rows(where)
+        return to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h, scale), bias)), factor))
+
     def _pre(self, s: ttnn.Tensor, h: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """Sublayer input sum_n h_pre_n * s_n (h_pre rounded to bf16 as the reference), bf16."""
+        if self.fused_mix and MHC_COEF["on"]:
+            try:
+                hp = self._hp(h, where)
+                out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
+                self._hp_cache = (where, h, hp)
+                return out
+            except Exception as e:  # noqa: BLE001 - falls back to the per-coefficient ops
+                MHC_COEF["on"] = False
+                logger.warning(f"mHC coefficients in one pass failed, using the separate ops: {type(e).__name__}: {e}")
         scale, bias = self.affine[where]["pre"]
         h_pre = ttnn.slice(h, [0, 0, 0, 0], [1, 1, h.shape[2], MHC_STREAMS])
         h_pre = to_bf16(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_pre, scale), bias)))
@@ -1349,6 +1400,14 @@ class PreviewLayer(Module):
     def _post(self, s: ttnn.Tensor, h: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """s'_i = sum_j h_res_ij s_j + h_post_i * out, h_post / h_res rounded to bf16; returns bf16 [1, 1, R, 12288]."""
         n, r = MHC_STREAMS, h.shape[2]
+        hit, self._hp_cache = getattr(self, "_hp_cache", None), None
+        if self.fused_mix and hit is not None and hit[0] == where and hit[1] is h:
+            hp = hit[2]
+            h_res = to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]),
+                                                      fused=True))  # fmt: skip
+            if out.memory_config().is_sharded():
+                out = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
+            return mhc_mix(s, h_res, n, y=to_bf16(out), post=hp, n_out=n, post_off=n)
         scale, bias = self.affine[where]["post"]
         h_post = ttnn.slice(h, [0, 0, 0, n], [1, 1, r, 2 * n])
         h_post = to_bf16(ttnn.multiply(ttnn.sigmoid(ttnn.add(ttnn.multiply(h_post, scale), bias)), 2.0))

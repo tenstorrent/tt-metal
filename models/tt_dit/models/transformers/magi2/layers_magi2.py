@@ -39,6 +39,19 @@ _ADD_ACT_OK = True
 # Row sums of squares of bf16 inputs (RMS norms, the mHC norm) as one generic_op (router_kernel.row_sumsq, exact fp32
 # SFPU sums) instead of typecast + multiply + ttnn.sum (FPU reduce: fp32 terms truncated); "on" is toggled by tests.
 SUMSQ = {"on": os.environ.get("MAGI2_SUMSQ_KERNEL", "1") != "0"}
+# Elementwise chains as generic_ops (eltwise_kernel.py, bit-identical): the RMSNorm apply of `exact` and MagiLinear's
+# masked K-concatenation; "on" is toggled by tests (same-job A/B), MAGI2_ELTWISE_KERNEL=0 restores the ttnn ops.
+ELTWISE = {"on": os.environ.get("MAGI2_ELTWISE_KERNEL", "1") != "0"}
+
+
+def _eltwise_ok(x: ttnn.Tensor) -> bool:
+    return (ELTWISE["on"] and x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT
+            and not x.memory_config().is_sharded() and x.shape[-1] % TILE == 0)  # fmt: skip
+
+
+def _eltwise_failed(what: str, e: Exception) -> None:
+    ELTWISE["on"] = False
+    logger.warning(f"eltwise kernel {what} failed, using the ttnn ops: {type(e).__name__}: {e}")
 
 
 def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
@@ -198,12 +211,24 @@ class MultiModalityRMSNorm(Module):
             hit = self._derived["rows"] = (w, rows)
         return hit[1]
 
+    def _weight_bcast(self) -> ttnn.Tensor:
+        """The weight (1 + w) for eltwise_kernel.norm_apply: [1, 1, 32 * M, dim] fp32, tile row m = modality m's
+        weight in all 32 rows (made once from the device weight, exact copies)."""
+        w_dev = self.weight.data
+        hit = self._derived.get("bcast")
+        if hit is None or hit[0] is not w_dev:
+            w = ttnn.to_torch(ttnn.get_device_tensors(w_dev)[0]).float().reshape(self.num_modality, 1, self.dim)
+            wb = w.expand(self.num_modality, TILE, self.dim).reshape(1, 1, TILE * self.num_modality, self.dim)
+            dev = tensor.from_torch(wb.contiguous(), device=self.mesh_device, dtype=ttnn.float32)
+            hit = self._derived["bcast"] = (w_dev, dev)
+        return hit[1]
+
     def exact(self, x: ttnn.Tensor, masks=None, *, dtype=None) -> ttnn.Tensor:
         """`forward` (rounded to `dtype`) in fewer ops with the same fp32 math: +eps as an output activation of the
         mean, the weight rows sliced once, the rounding in the last multiply. x [..., dim] -> same shape."""
         global _ADD_ACT_OK
+        x_in = x
         ss = sumsq(x)
-        x = to_f32(x)
         ms = None
         if _ADD_ACT_OK:
             try:
@@ -213,6 +238,16 @@ class MultiModalityRMSNorm(Module):
                 _ADD_ACT_OK = False
         if ms is None:
             ms = ttnn.add(ttnn.multiply(ss, 1.0 / x.shape[-1]), self.eps)
+        if x_in.dtype == ttnn.bfloat16 and _eltwise_ok(x_in) and (self.num_modality == 1 or masks is not None):
+            try:
+                from .eltwise_kernel import norm_apply
+
+                return norm_apply(x_in, ttnn.rsqrt(ms), self._weight_bcast(),
+                                  list(masks)[: self.num_modality] if self.num_modality > 1 else None,
+                                  dtype=dtype or ttnn.float32)  # fmt: skip
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
+                _eltwise_failed("norm_apply", e)
+        x = to_f32(x_in)
         y = ttnn.multiply(x, ttnn.rsqrt(ms))
         rows = self._weight_rows()
         w = rows[0] if self.num_modality == 1 else select_rows(rows, masks)
@@ -367,7 +402,16 @@ class MagiLinear(Module):
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
         if self.uses_kcat(masks):
-            xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
+            xc = None
+            if _eltwise_ok(x) and len(masks) >= self.num_modality:
+                try:
+                    from .eltwise_kernel import mask_kcat
+
+                    xc = mask_kcat(x, list(masks)[: self.num_modality])
+                except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
+                    _eltwise_failed("mask_kcat", e)
+            if xc is None:
+                xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
             y = ttnn.linear(xc, self._kcat_weight() if weight is None else weight,
                             compute_kernel_config=self.compute, dtype=dtype)  # fmt: skip
             ttnn.deallocate(xc)

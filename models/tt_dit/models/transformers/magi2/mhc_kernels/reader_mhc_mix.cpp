@@ -92,7 +92,7 @@ void kernel_main() {
             }
             for (uint32_t k = 0; k < n_coef; ++k) {
                 volatile tt_l1_ptr uint16_t* src = (k < n_comb) ? comb_w : post_w;
-                const uint32_t kc = (k < n_comb) ? k : k - n_comb;
+                const uint32_t kc = (k < n_comb) ? k + MHC_COMB_OFF : k - n_comb + MHC_POST_OFF;
                 volatile tt_l1_ptr uint16_t* dst =
                     reinterpret_cast<volatile tt_l1_ptr uint16_t*>(col_base + k * col_page);
                 for (uint32_t t = 0; t < 32; ++t) {
