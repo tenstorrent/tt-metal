@@ -3102,3 +3102,12 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   precheck ran only when one of the task's paths existed (`existing`), and a task with no paths has none.
 - Fix: Orchestrator: `existing` is true for a task with no paths (its gate is the work). Selftest:
   selftest/test_orchestrator.py::test_a_task_with_no_paths_gates_first_and_starts_no_agent (fails without the fix).
+
+## F321 (2026-12-02, DeepSeek-V4.1 VF.1): a failing verification task stops for the overseer
+A task that declares `paths: []` is a verification: F320 gates it first, but on a failure the orchestrator still
+started a fix agent that could change nothing (VF.1: test_cache_starts failed; the agent was aborted). Now a failed
+precheck of a task with a declared empty `paths` stops the task for the overseer (diagnose, queue a fix job); a task
+with no `paths` key (e.g. a plan) keeps its agent. Selftest:
+test_orchestrator.py::test_a_failing_task_with_no_paths_stops_for_the_overseer.
+Seen alongside (not fixed, pre-existing on HEAD): 15 test_perf_ab.py selftests ("stopped early: last not run") and
+test_e2e_runtime.py::test_no_runner_contract_test_takes_a_fixed_threshold (xing40 server_rules.py:393) fail.

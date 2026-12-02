@@ -576,3 +576,26 @@ def test_a_task_with_no_paths_gates_first_and_starts_no_agent(orch, sandbox):
     )
     assert o.run() == DONE
     assert orch.calls() == []
+
+
+def test_a_failing_task_with_no_paths_stops_for_the_overseer(orch, sandbox):
+    """F321 (DeepSeek-V4.1 VF.1): a verification task's gate failed and the orchestrator started a fix agent with no
+    paths, which can change nothing; it must stop for the overseer instead."""
+    o = orch(
+        [
+            {
+                "id": "V.1",
+                "title": "verify",
+                "step": "perf",
+                "role": "fix",
+                "precheck": True,
+                "ab_mode": "none",
+                "paths": [],
+                "gate": {"cmd": record_cmd(n=1), "metrics": {"n": "== 2"}},
+            }
+        ],
+        {},
+    )
+    assert o.run() == STOPPED
+    assert orch.calls() == []
+    assert o.led.status("V.1") == "STOPPED"

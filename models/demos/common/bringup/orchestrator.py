@@ -2666,6 +2666,15 @@ class Orchestrator:
             )
             if owned and pre.verdict != "PASS":
                 return self.stop_for_overseer(tid)
+            # F321 (2026-12-02, DeepSeek-V4.1 VF.1): a task with no paths is a verification: an agent can change
+            # nothing, so a failed gate stops for the overseer (diagnosis, a fix job) instead of an attempt loop
+            if pre is not None and pre.verdict != "PASS" and "paths" in task and not task["paths"]:  # declared []
+                why = (
+                    "verification task (no paths): the gate failed; no agent attempt (F321): diagnose, queue a fix job"
+                )
+                self.led.update(tid, status="STOPPED", reason=[why], history_add={"t": now(), "status": "STOPPED"})
+                self.echo(f"  [{tid}] STOPPED: {why}")
+                return STOPPED
             if (pre is None or pre.verdict != "PASS") and not self.attempt_loop(
                 task, role, self.failure_text(pre) if pre else ""
             ):
