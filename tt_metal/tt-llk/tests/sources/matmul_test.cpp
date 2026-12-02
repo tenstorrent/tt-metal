@@ -244,8 +244,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            // One block at dest index 0 is every perf_matmul point. Literal arguments keep the K loop as short as
-            // before the kernels merged; DST_INDEX and NUM_BLOCKS as runtime values cost up to 24% on WH.
+            // One block at dest index 0 is every perf_matmul point. Literal arguments keep the K loop short;
+            // DST_INDEX and NUM_BLOCKS as runtime values cost up to 24% on WH.
             if (DST_INDEX == 0 && NUM_BLOCKS == 1 && !MATMUL_ROW_MOP)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
@@ -366,7 +366,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 LLK_ASSERT(
                     is_valid_L1_address(L1_ADDRESS(buffer_Res[NUM_BLOCKS * NUM_TILES_IN_BLOCK - 1])), "pack result real-buffer top address is outside L1");
             }
-            // One block at dest index 0 on the ring is every perf_matmul point: literal tile indices, as before the merge.
+            // One block at dest index 0 on the ring is every perf_matmul point: literal tile indices.
             if (perf_ring && DST_INDEX == 0 && NUM_BLOCKS == 1)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
