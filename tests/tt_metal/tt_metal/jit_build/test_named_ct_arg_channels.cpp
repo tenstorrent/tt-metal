@@ -39,8 +39,9 @@
 
 namespace tt::tt_metal {
 
-// This fixture has external linkage because gtest's generated TEST_F classes derive from it.
-class NamedCtArgChannelsFixture : public JitBuildDeviceFixture {
+// Fixture lives in the named namespace (see jit_build_device_fixture.hpp).
+template <typename MockArch>
+class NamedCtArgChannelsFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
     struct NamedCtArtifacts {
         bool legacy_header;
@@ -52,7 +53,7 @@ protected:
         KernelDescriptor::NamedCompileTimeArgs legacy_args,
         experimental::blaze::NamedCompileTimeArgs blaze_args,
         const std::string& source) {
-        auto* device = devices_.at(0).get();
+        auto* device = this->devices_.at(0).get();
         KernelDescriptor kernel_descriptor = {
             .kernel_source = source,
             .source_type = KernelDescriptor::SourceType::SOURCE_CODE,
@@ -61,13 +62,13 @@ protected:
             .blaze_named_args = {.named_compile_time_args = std::move(blaze_args)},
             .config = DataMovementConfigDescriptor{},
         };
-        Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel_descriptor}});
+        Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel_descriptor}});
         const auto kernel = program.impl().get_kernel(0);
         program.impl().compile(device);
 
         auto& build_env_manager = MetalContext::instance(kernel->get_context_id()).build_env_manager();
         const auto recipe =
-            kernel_build_state(*kernel, kernel->get_kernel_processor_type(0)).export_target_recipe(kernel.get());
+            this->kernel_build_state(*kernel, kernel->get_kernel_processor_type(0)).export_target_recipe(kernel.get());
 
         bool legacy_force_include = false;
         for (std::size_t i = 1; i < recipe.defines.size(); ++i) {
@@ -88,7 +89,7 @@ protected:
 
     // A second logical worker core besides {0, 0}, from the queried compute grid; nullopt on a 1-core grid.
     std::optional<CoreCoord> second_worker_core() const {
-        const CoreCoord grid = devices_.at(0)->compute_with_storage_grid_size();
+        const CoreCoord grid = this->devices_.at(0)->compute_with_storage_grid_size();
         if (grid.x > 1) {
             return CoreCoord{1, 0};
         }
@@ -131,9 +132,11 @@ constexpr const char* kLegacyThrowSkip =
 
 }  // namespace
 
-TEST_F(NamedCtArgChannelsFixture, BlazeOnlyOmitsLegacyMap) {
+TYPED_TEST_SUITE(NamedCtArgChannelsFixture, JitBuildMockArchs, JitBuildMockArchName);
+
+TYPED_TEST(NamedCtArgChannelsFixture, BlazeOnlyOmitsLegacyMap) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyDescriptorSkip);
-    const auto artifacts = compile_and_inspect({}, {{"typed.value", 1}}, R"(
+    const auto artifacts = this->compile_and_inspect({}, {{"typed.value", 1}}, R"(
 #include "api/dataflow/dataflow_api.h"
 #ifdef KERNEL_COMPILE_TIME_ARG_MAP
 #error "Blaze-only kernels must not receive the legacy named CT map"
@@ -147,9 +150,10 @@ void kernel_main() {}
     EXPECT_FALSE(artifacts.legacy_force_include);
 }
 
-TEST_F(NamedCtArgChannelsFixture, LegacyFieldPreservesBothApis) {
+TYPED_TEST(NamedCtArgChannelsFixture, LegacyFieldPreservesBothApis) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyDescriptorSkip);
-    const auto artifacts = compile_and_inspect({{"legacy_value", 2}, {"legacy_value", 2}, {"legacy.scoped", 3}}, {}, R"(
+    const auto artifacts =
+        this->compile_and_inspect({{"legacy_value", 2}, {"legacy_value", 2}, {"legacy.scoped", 3}}, {}, R"(
 #include "api/dataflow/dataflow_api.h"
 static_assert(get_named_compile_time_arg_val("legacy_value") == 2);
 static_assert(get_named_compile_time_arg_val("legacy.scoped") == 3);
@@ -163,9 +167,9 @@ void kernel_main() {}
     EXPECT_TRUE(artifacts.legacy_force_include);
 }
 
-TEST_F(NamedCtArgChannelsFixture, MixedEmitsBothRepresentations) {
+TYPED_TEST(NamedCtArgChannelsFixture, MixedEmitsBothRepresentations) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyDescriptorSkip);
-    const auto artifacts = compile_and_inspect(
+    const auto artifacts = this->compile_and_inspect(
         {{"legacy.value", 3}, {"legacy.value", 3}, {"legacy.only", 6}},
         {{"typed.only", 5}},
         R"(
@@ -184,7 +188,7 @@ void kernel_main() {}
     EXPECT_TRUE(artifacts.legacy_force_include);
 }
 
-TEST_F(NamedCtArgChannelsFixture, MixedDataMovementKernelCompiles) {
+TYPED_TEST(NamedCtArgChannelsFixture, MixedDataMovementKernelCompiles) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyDescriptorSkip);
     const CoreCoord core{0, 0};
     KernelDescriptor kernel = {
@@ -200,11 +204,11 @@ TEST_F(NamedCtArgChannelsFixture, MixedDataMovementKernelCompiles) {
             },
         .config = DataMovementConfigDescriptor{},
     };
-    Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel}});
-    program.impl().compile(devices_.at(0).get());
+    Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel}});
+    program.impl().compile(this->devices_.at(0).get());
 }
 
-TEST_F(NamedCtArgChannelsFixture, LegacyBlazeKernelsCompile) {
+TYPED_TEST(NamedCtArgChannelsFixture, LegacyBlazeKernelsCompile) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyDescriptorSkip);
     const CoreCoord core{0, 0};
     KernelDescriptor data_movement = {
@@ -227,14 +231,14 @@ TEST_F(NamedCtArgChannelsFixture, LegacyBlazeKernelsCompile) {
         .defines = {{"WRITE_ADDRESS", "0"}},
         .config = ComputeConfigDescriptor{},
     };
-    Program program(*devices_.at(0), ProgramDescriptor{.kernels = {data_movement, compute}});
-    program.impl().compile(devices_.at(0).get());
+    Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {data_movement, compute}});
+    program.impl().compile(this->devices_.at(0).get());
 }
 
 // No API includes: the kernel wrapper must supply the accessors to all three TRISCs.
-TEST_F(NamedCtArgChannelsFixture, LegacyComputeArgsWithoutApiIncludes) {
+TYPED_TEST(NamedCtArgChannelsFixture, LegacyComputeArgsWithoutApiIncludes) {
     JIT_BUILD_SKIP_ON_QUASAR("legacy CreateKernelFromString/ComputeConfig: legacy kernels are rejected on Quasar");
-    Program program = CreateProgram(*devices_.at(0));
+    Program program = CreateProgram(*this->devices_.at(0));
     CreateKernelFromString(
         program,
         R"(
@@ -245,17 +249,17 @@ void kernel_main() {}
 )",
         CoreCoord{0, 0},
         ComputeConfig{.compile_args = {17, 23}, .named_compile_args = {{"value", 42}}});
-    program.impl().compile(devices_.at(0).get());
+    program.impl().compile(this->devices_.at(0).get());
 }
 
-TEST_F(NamedCtArgChannelsFixture, Metal2ComputeArgsWithoutApiIncludes) {
+TYPED_TEST(NamedCtArgChannelsFixture, Metal2ComputeArgsWithoutApiIncludes) {
     const std::string source = R"(
 static_assert(get_compile_time_arg_val(0) == 17);
 static_assert(get_compile_time_arg_val(1) == 23);
 static_assert(get_named_compile_time_arg_val("value") == 42);
 void kernel_main() {}
 )";
-    if (is_quasar()) {
+    if (this->is_quasar()) {
         // compile_time_varargs are the positional CT args, compile_time_args the named ones.
         KernelSpec kernel{
             .unique_id = KernelSpecName{"compute"},
@@ -264,7 +268,7 @@ void kernel_main() {}
             .hw_config = ComputeHardwareConfig{},
         };
         kernel.advanced_options.compile_time_varargs = {17, 23};
-        compile_single_kernel_spec(std::move(kernel));
+        this->compile_single_kernel_spec(std::move(kernel));
         return;
     }
     KernelDescriptor kernel = {
@@ -275,11 +279,11 @@ void kernel_main() {}
         .named_compile_time_args = {{"value", 42}},
         .config = ComputeConfigDescriptor{},
     };
-    Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel}});
-    program.impl().compile(devices_.at(0).get());
+    Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel}});
+    program.impl().compile(this->devices_.at(0).get());
 }
 
-TEST_F(NamedCtArgChannelsFixture, LegacyConflictingValuesFail) {
+TYPED_TEST(NamedCtArgChannelsFixture, LegacyConflictingValuesFail) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyThrowSkip);
     KernelDescriptor kernel = {
         .kernel_source = "void kernel_main() {}",
@@ -288,10 +292,10 @@ TEST_F(NamedCtArgChannelsFixture, LegacyConflictingValuesFail) {
         .named_compile_time_args = {{"legacy_value", 1}, {"legacy_value", 2}},
         .config = DataMovementConfigDescriptor{},
     };
-    EXPECT_THROW(Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
+    EXPECT_THROW(Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
 }
 
-TEST_F(NamedCtArgChannelsFixture, BlazeDuplicateNamesFail) {
+TYPED_TEST(NamedCtArgChannelsFixture, BlazeDuplicateNamesFail) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyThrowSkip);
     KernelDescriptor kernel = {
         .kernel_source = "void kernel_main() {}",
@@ -300,12 +304,12 @@ TEST_F(NamedCtArgChannelsFixture, BlazeDuplicateNamesFail) {
         .blaze_named_args = {.named_compile_time_args = {{"typed.value", 1}, {"typed.value", 1}}},
         .config = DataMovementConfigDescriptor{},
     };
-    EXPECT_THROW(Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
+    EXPECT_THROW(Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
     kernel.blaze_named_args.named_compile_time_args = {{"typed.value", 1}, {"typed.value", 2}};
-    EXPECT_THROW(Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
+    EXPECT_THROW(Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
 }
 
-TEST_F(NamedCtArgChannelsFixture, CrossFieldDuplicateFails) {
+TYPED_TEST(NamedCtArgChannelsFixture, CrossFieldDuplicateFails) {
     JIT_BUILD_SKIP_ON_QUASAR(kLegacyThrowSkip);
     KernelDescriptor kernel = {
         .kernel_source = "void kernel_main() {}",
@@ -315,11 +319,11 @@ TEST_F(NamedCtArgChannelsFixture, CrossFieldDuplicateFails) {
         .blaze_named_args = {.named_compile_time_args = {{"typed.value", 1}}},
         .config = DataMovementConfigDescriptor{},
     };
-    EXPECT_THROW(Program program(*devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
+    EXPECT_THROW(Program program(*this->devices_.at(0), ProgramDescriptor{.kernels = {kernel}}), std::runtime_error);
 }
 
-TEST_F(NamedCtArgChannelsFixture, GeneratedDescriptorsCompileWithDuplicateBuilds) {
-    const std::optional<CoreCoord> second_core = second_worker_core();
+TYPED_TEST(NamedCtArgChannelsFixture, GeneratedDescriptorsCompileWithDuplicateBuilds) {
+    const std::optional<CoreCoord> second_core = this->second_worker_core();
     if (!second_core) {
         GTEST_SKIP() << "needs two worker cores";
     }
@@ -334,11 +338,12 @@ TEST_F(NamedCtArgChannelsFixture, GeneratedDescriptorsCompileWithDuplicateBuilds
     kernel.core_ranges = CoreRange(*second_core);
     descriptor.kernels.push_back(kernel);
     // Metal 2.0 has no Blaze channel, so Quasar uses a named CT arg; names must be C++ identifiers, hence no '.'.
-    const ProgramSpec spec = duplicate_dm_kernels_spec("void kernel_main() {}", {{"typed_value", 7u}}, *second_core);
+    const ProgramSpec spec =
+        this->duplicate_dm_kernels_spec("void kernel_main() {}", {{"typed_value", 7u}}, *second_core);
     const auto make_program = [&] {
-        return is_quasar() ? build_program_from_spec(spec) : Program(*devices_.at(0), descriptor);
+        return this->is_quasar() ? this->build_program_from_spec(spec) : Program(*this->devices_.at(0), descriptor);
     };
-    auto* device = devices_.at(0).get();
+    auto* device = this->devices_.at(0).get();
 
     // Build once to put the binary on disk. Same source and args on different cores share one build.
     Program warm = make_program();
@@ -380,8 +385,8 @@ TEST_F(NamedCtArgChannelsFixture, GeneratedDescriptorsCompileWithDuplicateBuilds
     EXPECT_NO_THROW(program.impl().get_kernel(1)->binaries(build_env.build_key()));
 }
 
-TEST_F(NamedCtArgChannelsFixture, SameProgramDuplicateDoesNotRetryFailedBuild) {
-    const std::optional<CoreCoord> second_core = second_worker_core();
+TYPED_TEST(NamedCtArgChannelsFixture, SameProgramDuplicateDoesNotRetryFailedBuild) {
+    const std::optional<CoreCoord> second_core = this->second_worker_core();
     if (!second_core) {
         GTEST_SKIP() << "needs two worker cores";
     }
@@ -399,10 +404,11 @@ TEST_F(NamedCtArgChannelsFixture, SameProgramDuplicateDoesNotRetryFailedBuild) {
     ProgramDescriptor descriptor{.kernels = {kernel}};
     kernel.core_ranges = CoreRange(*second_core);
     descriptor.kernels.push_back(kernel);
-    Program program = is_quasar() ? build_program_from_spec(duplicate_dm_kernels_spec(source, {}, *second_core))
-                                  : Program(*devices_.at(0), descriptor);
+    Program program = this->is_quasar()
+                          ? this->build_program_from_spec(this->duplicate_dm_kernels_spec(source, {}, *second_core))
+                          : Program(*this->devices_.at(0), descriptor);
     JitBuildCache::inst().clear();
-    auto compiled = std::async(std::launch::async, [&] { program.impl().compile(devices_.at(0).get(), false); });
+    auto compiled = std::async(std::launch::async, [&] { program.impl().compile(this->devices_.at(0).get(), false); });
 
     // A nonblocking open succeeds only while a compiler has the FIFO open, so each success is one build.
     const auto open_build = [&] { return ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK); };
@@ -434,13 +440,13 @@ TEST_F(NamedCtArgChannelsFixture, SameProgramDuplicateDoesNotRetryFailedBuild) {
     std::filesystem::remove(fifo);
 }
 
-TEST_F(NamedCtArgChannelsFixture, PlacementFailureDoesNotStartBuilds) {
+TYPED_TEST(NamedCtArgChannelsFixture, PlacementFailureDoesNotStartBuilds) {
     // Ahead of the dispatch check: Tensix-dispatch Quasar has WORKER dispatch cores, so that check alone would
     // let the test reach the legacy-kernel fatal.
     JIT_BUILD_SKIP_ON_QUASAR(
         "builds through ProgramDescriptor, whose legacy kernels Quasar rejects; a Metal 2.0 port would fail at "
         "spec validation, not compile");
-    auto* device = devices_.at(0).get();
+    auto* device = this->devices_.at(0).get();
     auto& env = device->impl().metal_env();
     auto& context = device->impl().metal_context();
     if (!env.get_rtoptions().get_fast_dispatch() ||
@@ -462,7 +468,7 @@ TEST_F(NamedCtArgChannelsFixture, PlacementFailureDoesNotStartBuilds) {
         ProgramDescriptor descriptor{.kernels = {kernel}};
         kernel.core_ranges = CoreRange(invalid_first ? valid_core : invalid_core);
         descriptor.kernels.push_back(kernel);
-        Program program(*devices_.at(0), descriptor);
+        Program program(*this->devices_.at(0), descriptor);
         EXPECT_THROW(program.impl().compile(device, false), std::runtime_error);
         EXPECT_TRUE(program.impl().get_kernel(0)->get_full_kernel_name().empty());
         EXPECT_TRUE(program.impl().get_kernel(1)->get_full_kernel_name().empty());

@@ -11,7 +11,7 @@
 //    changes, and the kernel's JIT cache key changes. The kernel still compiles.
 //  - ProgramDescriptor: the define in KernelDescriptor::defines reaches the kernel.
 //
-// On Quasar only the define-absent case runs; see jit_build_device_fixture.hpp.
+// Runs on a mock Blackhole and a mock Quasar; on Quasar only the define-absent case runs.
 
 #include <gtest/gtest.h>
 
@@ -58,13 +58,13 @@ std::string without_flag(std::string cflags) {
 
 }  // namespace
 
-// Fixture lives in the named namespace (see test_trisc2_rvv.cpp: gcc Unity builds reject an
-// anonymous-namespace gtest base with -Werror=subobject-linkage).
-class SfpuReplayOptOutFixture : public JitBuildDeviceFixture {
+// Fixture lives in the named namespace (see jit_build_device_fixture.hpp).
+template <typename MockArch>
+class SfpuReplayOptOutFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
     // Legacy-API build (Wormhole/Blackhole only; Quasar rejects legacy compute kernels).
     std::shared_ptr<Kernel> compile_blank(bool disable_sfpu_replay_optimization) {
-        distributed::MeshDevice* device = devices_.at(0).get();
+        distributed::MeshDevice* device = this->devices_.at(0).get();
         Program program = CreateProgram(*device);
         KernelHandle handle = CreateKernel(
             program,
@@ -78,7 +78,7 @@ protected:
     }
 
     std::shared_ptr<Kernel> compile_blank_metal2() {
-        return compile_single_kernel_spec(KernelSpec{
+        return this->compile_single_kernel_spec(KernelSpec{
             .unique_id = KernelSpecName{"blank"},
             .source = std::filesystem::path(kBlankComputeKernel),
             .hw_config = ComputeHardwareConfig{},
@@ -86,31 +86,35 @@ protected:
     }
 };
 
-TEST_F(SfpuReplayOptOutFixture, DefineAbsentRecipesOmitTheFlag) {
-    auto kernel = is_quasar() ? compile_blank_metal2() : compile_blank(/*disable_sfpu_replay_optimization=*/false);
-    for (uint32_t processor_id : binary_processor_types(*kernel)) {
-        EXPECT_EQ(recipe_cflags(kernel, processor_id).find(kNoReplayFlag), std::string::npos)
+TYPED_TEST_SUITE(SfpuReplayOptOutFixture, JitBuildMockArchs, JitBuildMockArchName);
+
+TYPED_TEST(SfpuReplayOptOutFixture, DefineAbsentRecipesOmitTheFlag) {
+    auto kernel = this->is_quasar() ? this->compile_blank_metal2()
+                                    : this->compile_blank(/*disable_sfpu_replay_optimization=*/false);
+    for (uint32_t processor_id : this->binary_processor_types(*kernel)) {
+        EXPECT_EQ(this->recipe_cflags(kernel, processor_id).find(kNoReplayFlag), std::string::npos)
             << "trisc" << processor_id;
     }
 }
 
-TEST_F(SfpuReplayOptOutFixture, DefineFlagReachesEveryTriscRecipe) {
+TYPED_TEST(SfpuReplayOptOutFixture, DefineFlagReachesEveryTriscRecipe) {
     JIT_BUILD_SKIP_ON_QUASAR(kQuasarNotImplemented);
-    auto kernel_off = compile_blank(/*disable_sfpu_replay_optimization=*/false);
-    auto kernel_on = compile_blank(/*disable_sfpu_replay_optimization=*/true);
+    auto kernel_off = this->compile_blank(/*disable_sfpu_replay_optimization=*/false);
+    auto kernel_on = this->compile_blank(/*disable_sfpu_replay_optimization=*/true);
 
     // Opting out must re-key the JIT cache.
     EXPECT_NE(kernel_on->get_full_kernel_name(), kernel_off->get_full_kernel_name());
 
-    for (uint32_t processor_id : binary_processor_types(*kernel_on)) {
-        const std::string on = recipe_cflags(kernel_on, processor_id);
+    for (uint32_t processor_id : this->binary_processor_types(*kernel_on)) {
+        const std::string on = this->recipe_cflags(kernel_on, processor_id);
         EXPECT_NE(on.find(kNoReplayFlag), std::string::npos) << "trisc" << processor_id;
         // Nothing else in the recipe changes.
-        EXPECT_EQ(without_flag(on), without_flag(recipe_cflags(kernel_off, processor_id))) << "trisc" << processor_id;
+        EXPECT_EQ(without_flag(on), without_flag(this->recipe_cflags(kernel_off, processor_id)))
+            << "trisc" << processor_id;
     }
 }
 
-TEST_F(SfpuReplayOptOutFixture, ProgramDescriptorCarriesTheDefine) {
+TYPED_TEST(SfpuReplayOptOutFixture, ProgramDescriptorCarriesTheDefine) {
     JIT_BUILD_SKIP_ON_QUASAR(
         std::string(kQuasarNotImplemented) +
         "; also, ProgramDescriptor lowers to the legacy CreateKernel, which Quasar rejects");
@@ -121,10 +125,10 @@ TEST_F(SfpuReplayOptOutFixture, ProgramDescriptorCarriesTheDefine) {
         .defines = {{kNoReplayDefine, "1"}},
         .config = ComputeConfigDescriptor{},
     });
-    Program program(*devices_.at(0), descriptor);
-    program.impl().compile(devices_.at(0).get());
+    Program program(*this->devices_.at(0), descriptor);
+    program.impl().compile(this->devices_.at(0).get());
     auto kernel = program.impl().get_kernel(0);
-    EXPECT_NE(recipe_cflags(kernel, /*math*/ 1).find(kNoReplayFlag), std::string::npos);
+    EXPECT_NE(this->recipe_cflags(kernel, /*math*/ 1).find(kNoReplayFlag), std::string::npos);
 }
 
 }  // namespace tt::tt_metal

@@ -16,7 +16,7 @@
 //    knob-off compile of the same source contains none. Gated on the bundled sfpi toolchain
 //    accepting -mcpu=tt-bh-vector-tensix (older sfpi releases skip rather than fail).
 //
-// On Quasar only the knob-off recipe check runs; see jit_build_device_fixture.hpp.
+// Runs on a mock Blackhole and a mock Quasar; on Quasar only the knob-off recipe check runs.
 
 #include <gtest/gtest.h>
 
@@ -121,15 +121,14 @@ bool elf_contains_vector_instructions(const std::string& elf_path) {
 
 }  // namespace
 
-// Fixture lives in the named namespace: gtest TEST_F classes derive from it
-// with external linkage, and an anonymous-namespace base trips
-// -Werror=subobject-linkage under gcc Unity builds (merge-queue build-sweeps).
-class Trisc2RvvFixture : public JitBuildDeviceFixture {
+// Fixture lives in the named namespace (see jit_build_device_fixture.hpp).
+template <typename MockArch>
+class Trisc2RvvFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
     // Create + JIT-compile the RVV vadd kernel through the legacy API (Wormhole/Blackhole only);
     // returns the kernel (full name is set by compile).
     std::shared_ptr<Kernel> compile_rvv_kernel(bool enable_trisc2_rvv) {
-        distributed::MeshDevice* device = devices_.at(0).get();
+        distributed::MeshDevice* device = this->devices_.at(0).get();
         Program program = CreateProgram(*device);
         KernelHandle handle = CreateKernel(
             program,
@@ -153,12 +152,12 @@ protected:
             .hw_config = ComputeHardwareConfig{},
         };
         kernel_spec.advanced_options.compile_time_varargs = {kVaddScratchBase, kVaddNumElements};
-        return compile_single_kernel_spec(std::move(kernel_spec));
+        return this->compile_single_kernel_spec(std::move(kernel_spec));
     }
 
     // Path of the kernel's compiled ELF for one compute processor (0=unpack, 1=math, 2=pack).
     std::string kernel_elf_path(const std::shared_ptr<Kernel>& kernel, int processor_id) {
-        distributed::MeshDevice* device = devices_.at(0).get();
+        distributed::MeshDevice* device = this->devices_.at(0).get();
         auto& context = MetalContext::instance(kernel->get_context_id());
         auto& build_env_manager = context.build_env_manager();
         const auto& hal = context.hal();
@@ -180,49 +179,51 @@ protected:
     }
 };
 
-TEST_F(Trisc2RvvFixture, KnobOffRecipesCarryNoVectorFlags) {
-    auto kernel =
-        is_quasar() ? compile_rvv_kernel_metal2_knob_off() : compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
-    for (uint32_t processor_id : binary_processor_types(*kernel)) {
-        const std::string cflags = recipe_cflags(kernel, processor_id);
+TYPED_TEST_SUITE(Trisc2RvvFixture, JitBuildMockArchs, JitBuildMockArchName);
+
+TYPED_TEST(Trisc2RvvFixture, KnobOffRecipesCarryNoVectorFlags) {
+    auto kernel = this->is_quasar() ? this->compile_rvv_kernel_metal2_knob_off()
+                                    : this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    for (uint32_t processor_id : this->binary_processor_types(*kernel)) {
+        const std::string cflags = this->recipe_cflags(kernel, processor_id);
         EXPECT_EQ(cflags.find("vector-tensix"), std::string::npos) << "trisc" << processor_id;
         EXPECT_EQ(cflags.find("-fno-lto"), std::string::npos) << "trisc" << processor_id;
     }
 }
 
-TEST_F(Trisc2RvvFixture, KnobOnFlagsReachOnlyThePackRecipe) {
+TYPED_TEST(Trisc2RvvFixture, KnobOnFlagsReachOnlyThePackRecipe) {
     JIT_BUILD_SKIP_ON_QUASAR(kQuasarBlackholeOnly);
     if (!sfpi_supports_bh_vector_tensix()) {
         GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhVectorTensixMcpu;
     }
-    auto kernel_off = compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
-    auto kernel_on = compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
+    auto kernel_off = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    auto kernel_on = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
 
     // Opting in must re-key the JIT cache.
     EXPECT_NE(kernel_on->get_full_kernel_name(), kernel_off->get_full_kernel_name());
 
     // TRISC0/1 recipes are byte-identical with and without the knob; only TRISC2 changes.
-    EXPECT_EQ(recipe_cflags(kernel_on, 0), recipe_cflags(kernel_off, 0));
-    EXPECT_EQ(recipe_cflags(kernel_on, 1), recipe_cflags(kernel_off, 1));
-    const std::string pack_cflags = recipe_cflags(kernel_on, 2);
+    EXPECT_EQ(this->recipe_cflags(kernel_on, 0), this->recipe_cflags(kernel_off, 0));
+    EXPECT_EQ(this->recipe_cflags(kernel_on, 1), this->recipe_cflags(kernel_off, 1));
+    const std::string pack_cflags = this->recipe_cflags(kernel_on, 2);
     EXPECT_NE(pack_cflags.find(kBhVectorTensixMcpu), std::string::npos);
     EXPECT_NE(pack_cflags.find("-fno-lto"), std::string::npos);
 }
 
-TEST_F(Trisc2RvvFixture, VaddKernelCompilesToVectorCode) {
+TYPED_TEST(Trisc2RvvFixture, VaddKernelCompilesToVectorCode) {
     JIT_BUILD_SKIP_ON_QUASAR(kQuasarBlackholeOnly);
     if (!sfpi_supports_bh_vector_tensix()) {
         GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhVectorTensixMcpu;
     }
-    auto kernel_on = compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
-    EXPECT_TRUE(kernel_elf_has_vector_code(kernel_on, 2))
+    auto kernel_on = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
+    EXPECT_TRUE(this->kernel_elf_has_vector_code(kernel_on, 2))
         << "TRISC2 ELF of the opted-in kernel contains no vector instructions";
     // The vector unit is private to the pack compile: unpack/math stay scalar.
-    EXPECT_FALSE(kernel_elf_has_vector_code(kernel_on, 0));
-    EXPECT_FALSE(kernel_elf_has_vector_code(kernel_on, 1));
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_on, 0));
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_on, 1));
 
-    auto kernel_off = compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
-    EXPECT_FALSE(kernel_elf_has_vector_code(kernel_off, 2))
+    auto kernel_off = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_off, 2))
         << "knob-off TRISC2 ELF unexpectedly contains vector instructions";
 }
 
