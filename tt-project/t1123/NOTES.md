@@ -5,6 +5,38 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
+# RUN 4227 (written 10:35 PST 12-02): read this first, then the sections below
+
+- Read: 4 of 4 rows of clips/index.jsonl. Jobs used: 5 of 14 (160, 172, 183, 194, 228). The four full-steps clips of
+  Mystic on Sulphur 3 are done: TABLE.txt (state of 10:25 PST) holds all four verdicts.
+- New in this run: Mystic 1.0 on Sulphur 3, hedgehog seed 44 (job 228): DOES NOT HOLD, wrong picture (by frame 8 a
+  closer washed-out shot with a mesh pattern, the hedgehog's face melted; scene detector: no cut, flags at frames 4, 9,
+  11 inside its first-30-frames guard; the reference cuts at 4.75 s). `ttp notify` sent, obligation progress recorded
+  on o426, o425, o423, o408, o379 at 10:27 PST (next due by 12:25 PST). No note to sulphur: no arm is clean yet.
+- The sequence `seq1123u` (run 4217) runs by itself: rows m025lx (LightX2V, 4 forwards) and m025hf (HyperFlow, 8
+  forwards) on Sulphur 3 + Mystic 0.25 started 10:22-10:23 PST; their jobs wait behind 8 queued jobs of tasks #1143,
+  #1150, #1151. Then the v1n and v1nm025 rows when the disk allows.
+- Prepared for the adapter rows (RULE.txt):
+  - `regions-adapters.json` in the output folder: regions A and B picked by `crop1123.py pick` from the clean end's
+    clips (alley: /home/smarton/chat-run/hf/alley/lightx2v-alley-s6.mp4, cell `alley-t-s6`, A 640,0, B 640,256;
+    hedgehog: /home/smarton/chat-run/hf/live/lx-ex4-i2v-10s-s44.mp4, cell `ex4-i-s44`, A 256,320, B 1088,320) at
+    10:30 PST, before any adapter clip existed. Never re-pick these two cells.
+  - `look1123a.py <stack>` (stack s3m025, v1n or v1nm025): one sheet a case and region under crops/adapters/ with the
+    rows clean end / shimmer end / the same stack at full steps / each arm that exists, the frames strip, the pair
+    (full steps left, arm right), the difference video, the scene detector line, the method's lines,
+    numbers-adapters-<stack>.json. On the alley (text) it adds each arm's own pick (`own:<name>`). It ran clean with
+    the three rows that exist (sheets crops/adapters/s3m025-*.png). Note for the reading: at frames 120-127 the
+    full-steps hedgehog reference is past its cut (frame 102), so its crop shows the closer view.
+- How to run a look script: from a scratch folder,
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1123/<script>`
+  (the system python3 has no numpy). `ttp obligation list` is refused inside a run: record `progress` only.
+- Next step at a wake (wait: `--after 4`): `python3 tt-project/t1123/speed1123.py --write`; `look1123a.py s3m025`;
+  read crops/adapters/s3m025-<case>-A.png, -B.png, -own.png (alley), -frames.png and judge each new arm by RULE.txt
+  (shimmer, flicker, blur; clean / not clean / unclear; the reference is the same stack at full steps); add an
+  ADAPTER ROWS part to TABLE.txt; `ttp notify`; obligation progress; a note to sulphur (files, sha256, merge order,
+  strengths, settings) only for an arm with verdict `clean`; wait again with `--after` raised to the rows read.
+
+
 # AFTER THE REBOOT (run 4217, written 10:05 PST 12-02): read this first, then the run 4204 section below
 
 - blx04 rebooted at 09:51 PST: chip 18 left the PCIe bus after another task's job 200 ended (broker jobs 212-218:
