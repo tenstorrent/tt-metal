@@ -670,7 +670,7 @@ TABLE = {
         "(ttnn.get_eth_forwarding_direction, tt/fabric_lines.first_port); route = combine_rf's mesh-view route() "
         "(Y first), the path before: it hangs a 4x8 view (the 8x4 system mesh transposed: 4 of 4 row-end sends on the "
         "wrong port [M]); at 8x4 both pick the same ports (0 of 8 differ [M]). FABRIC_1D always plans with the "
-        "fabric's first hop (tt/fabric_lines.line_hops) and relays the row-end sends (window_send._RELAY_KERNEL)",
+        "mesh-view route (tt/route_1d.route) and relays the row-end sends (window_send._RELAY_KERNEL)",
     ),
     "CHEAP_CCL": Setting(
         "on",
