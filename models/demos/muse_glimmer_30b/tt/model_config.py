@@ -5,6 +5,7 @@
 """Model arguments, derived TP shapes, weight cache paths and lazy checkpoint loading for Muse-Glimmer-30B."""
 
 import functools
+import hashlib
 import json
 import math
 import os
@@ -330,7 +331,10 @@ class MuseGlimmerModelArgs:
                 raise PermissionError(str(path))
         except OSError as e:
             home = os.environ.get("TT_METAL_HOME", ".")
-            fallback = pathlib.Path(home) / "generated" / "muse_glimmer_tt_cache" / f"tp{self.tp}"
+            # One fallback tree per requested root: the drafter (cache_dir=<root>/dflash2) and the target reuse cache file
+            # names, so a shared fallback would let either model load the other's weights.
+            root = hashlib.sha1(os.path.abspath(str(base)).encode()).hexdigest()[:10]
+            fallback = pathlib.Path(home) / "generated" / "muse_glimmer_tt_cache" / root / f"tp{self.tp}"
             logger.warning(f"Weight cache dir {path} not writable ({e}); falling back to {fallback}")
             fallback.mkdir(parents=True, exist_ok=True)
             return fallback
