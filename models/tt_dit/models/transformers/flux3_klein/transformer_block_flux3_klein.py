@@ -35,9 +35,8 @@ RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     8960: (160, 640),
 }
 # SP4 x TP2 (DP4 groups) has no key in the shared table, whose default there is a 256 k chunk: twice SP8 x TP4's softmax
-# merges, 7 dB of image at 4096. A length neither table has takes SP8 x TP4's default k 512 (q 128, Klein's cap), and
-# the 4096 image / single-stage rows (each reference and text bucket) take the (224, 512) measured there (28.4 -> 35.3
-# dB of image vs SP8 x TP4; 4096 + 4 MP: 25.0 -> 31.2 dB).
+# merges, which costs image quality at 4096. A length neither table has takes SP8 x TP4's default k 512 (q 128, Klein's
+# cap), and the 4096 image / single-stage rows (each reference and text bucket) take (224, 512).
 SP4_TP2_RING_SDPA_CHUNKS = (128, 512)
 SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     rows: (224, 512) for rows in (16384, 16640, 16896, 17408, 17920, 18432, 20736, 20992, 21504)
@@ -57,7 +56,7 @@ SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: (128, 256)}
 # A TP pair without wrap-around (DP8's (2, 2) groups): proj_out runs as the fused matmul + reduce-scatter + gated
 # residual on a 2-device Ring with one direction per link, instead of a matmul, a standalone reduce-scatter and an
-# addcmul; this blocking (12 x 8 matmul grid, M 5 / K 8 / N 8) was swept at the 2x2 shapes
+# addcmul
 PAIR_PROJ_OUT_MMRS_CONFIGS: dict[tuple[int, int], FusedMMRSConfig] = {
     (2, 2): FusedMMRSConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
@@ -72,8 +71,8 @@ PAIR_PROJ_OUT_MMRS_CONFIGS: dict[tuple[int, int], FusedMMRSConfig] = {
 }
 # SP2 x TP2 (DP8 groups): k 256 and a q chunk per local row count so each ring step's work units fit one round of the
 # 116 cores (12 x 9 grid + the CCL row's from x 4; 2560 rows: 8 q chunks x 12 heads = 96 units) instead of two. Rows
-# past one round (1024 with references, 2048 with 10) keep k 512 with the fastest q of a q 128-320 x k 256 / 512 / 1024
-# sweep on one group (the q changes the reduction order); 8192 keeps the shared table's (224, 512)
+# past one round (1024 with references, 2048 with 10) keep k 512 with the fastest q (the q changes the reduction order);
+# 8192 keeps the shared table's (224, 512)
 SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     2560: (320, 256),
     2048: (256, 256),
@@ -93,9 +92,8 @@ LINEAR1_N_CORES = 9
 LINEAR1_MIN_ROWS = 8192
 # Gather once: at these (SP, TP) splits and per-device row counts a block all-gathers x_norm over TP once, then runs QKV
 # (split into q, k, v) and MLP-in (fused SwiGLU) as plain matmuls on the full grid with these (M, K, N, subblock h,
-# subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute: the plain
-# matmul is 44-164 us per call faster than the best all-gather matmul config swept. Same HiFi2 / fp32 accumulation;
-# the K order differs from the all-gather matmuls (not bit-identical). K blocks keep the CBs in L1.
+# subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute. Same HiFi2 /
+# fp32 accumulation; the K order differs from the all-gather matmuls (not bit-identical). K blocks keep the CBs in L1.
 GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
     (2, 2): {
         2560: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)),
@@ -311,7 +309,7 @@ class Flux3KleinTransformerBlock(Module):
         )
         entry = agmm_shape_configs.get((int(x_norm.padded_shape[-2]), HIDDEN, n_qkv + n_mlp, tp.factor))
         buffers = attn.to_qkv._ag_num_buffers_per_channel
-        if entry is not None:  # swept at this exact shape: grid, blocking (same K block) and buffers per channel
+        if entry is not None:  # this exact shape's grid, blocking (same K block) and buffers per channel
             (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), buffers = entry
             cfg = ttnn.MinimalMatmulConfig(
                 M_block_size=m_blk,

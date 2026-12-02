@@ -186,8 +186,8 @@ register_matmul_configs(
         }
     }
 )
-# SP8 x TP4 only (keyed by TP, so the transformer registers them for that layout): all-gather matmul configs swept at
-# the exact per-device shape, same output as today's config (same K block). QKV (N 2304) and MLP-in (N 4608) at the
+# SP8 x TP4 only (keyed by TP, so the transformer registers them for that layout): all-gather matmul configs for the
+# exact per-device shape, same output as today's config (same K block). QKV (N 2304) and MLP-in (N 4608) at the
 # text, reference and image rows of 1024 / 2048 / 4096, mostly 10 of the 12 M cores with N block 8 on QKV, and linear1
 # (N 6912) at 13440 rows.
 SP8_AGMM_SHAPE_CONFIGS = {
@@ -210,10 +210,9 @@ SP8_AGMM_SHAPE_CONFIGS = {
 
 
 # SP4 x TP2 only (the keys hold the TP size or the grid, not the layout, so the transformer registers them for DP4
-# groups): swept at the exact shape, same output as today's config (same K block). QKV (N 4608) and MLP-in (N 9216) at
-# the text, reference and single-stage rows of 1024 / 2048 with 0-10 references and 4096 with 1-4, mostly N block 8 on
-# the narrow rows (10 or 11 of the 12 M cores) and M block 6 or 7 where the L1 cut gave 4; proj_out's matmul (K 6144)
-# a larger M block.
+# groups): configs for the exact shape, same output as today's config (same K block). QKV (N 4608) and MLP-in
+# (N 9216) at the text, reference and single-stage rows of 1024 / 2048 with 0-10 references and 4096 with 1-4, and
+# proj_out's matmul (K 6144).
 DP4_AGMM_SHAPE_CONFIGS = {
     (256, 3072, 4608, 2): ((10, 9), (1, 8, 8, (1, 4)), 24),
     (256, 3072, 9216, 2): ((10, 9), (1, 8, 8, (1, 4)), 8),

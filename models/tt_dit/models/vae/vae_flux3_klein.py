@@ -68,11 +68,11 @@ def decoder_slice_params(sizes, h_factor: int, w_factor: int = 1) -> dict[tuple[
 
 
 # Decode sizes from which the 3 x 3 convs take their border from a boundary exchange in the halo and norm2 comes from
-# conv1's epilogue statistics (4096 decode -0.038 s; no gain at 1024 / 2048), on the mesh shapes it is
-# measured on (other shapes, e.g. a 4 x 4 half, clash its static circular buffers with L1)
+# conv1's epilogue statistics (no gain at 1024 / 2048), on the mesh shapes it runs on (other shapes, e.g. a 4 x 4 half,
+# clash its static circular buffers with L1)
 HALO_FUSION_MIN_SIZE = 4096
 HALO_FUSION_MESH_SHAPES = ((4, 8),)
-# Full-K weights plus the activation block a core can hold next to the resident DiT (the largest that fit: 1.33 MB)
+# Full-K weights plus the activation block a core can hold next to the resident DiT
 CONV_FULL_K_L1_BYTES = 1_350_000
 # Decoder convs whose double-buffered program clashes with the resident DiT's L1 (1024 x 1024, level 0)
 DECODER_SINGLE_BUFFER_CONVS = frozenset({(130, 258, 256, 128)})

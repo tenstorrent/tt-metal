@@ -82,7 +82,7 @@ MULTI_REFERENCE_TOKEN_BUCKETS = tuple(
     n * MULTI_REFERENCE_MAX_PIXELS // DOWNSAMPLING_RATIO**2 for n in (1, 2, 4, MAX_REFERENCES)
 )
 WARMUP_PROMPT = "warmup"
-# Plans (RoPE tables, modulation / row-gather indices) kept on device: ~200 MB host-built each at 4096.
+# Plans (RoPE tables, modulation / row-gather indices) kept on device: each is large and host-built at 4096.
 PLAN_CACHE_SIZE = 8
 # Traced requests (`trace`): image traces kept per pipeline (each holds its text layout's plan), and the trace region a
 # group mesh opens with for them
@@ -263,7 +263,7 @@ class Flux3KleinPipeline:
             mesh_device=mesh_device,
             parallel_config=encoder_parallel,
             ccl_manager=encoder_ccl,
-            # the TP shard is ~1.8 GB per chip: keep it resident instead of all-gathering every weight per prompt
+            # keep the TP shard resident instead of all-gathering every weight per prompt
             is_fsdp=False,
         )
         self._text_encoder = encoder
