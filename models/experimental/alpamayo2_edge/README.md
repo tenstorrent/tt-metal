@@ -147,7 +147,8 @@ of CPU time:
 uv venv --python 3.12 $VENV_DIR/alpamayo-official
 # The torch CPU index lacks some dependencies' current versions, so uv has to look on every index.
 uv pip install --python $VENV_DIR/alpamayo-official/bin/python --index-strategy unsafe-best-match \
-    -r models/experimental/alpamayo2_edge/requirements-capture.txt
+    -r models/experimental/alpamayo2_edge/requirements-capture.txt \
+    --override models/experimental/alpamayo2_edge/requirements-capture-overrides.txt
 HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 $VENV_DIR/alpamayo-official/bin/python \
     -m models.experimental.alpamayo2_edge.validation.capture_official --out /path/to/official-capture-20261201
 ```
@@ -217,7 +218,8 @@ models/experimental/alpamayo2_edge/
 ├── tests/                      # Host tests; e2e/ and pcc/ compare against the official capture
 ├── tt/                         # TTNN implementation; model_config.py holds the weight dtypes and fidelities
 ├── validation/                 # Official-model scripts (capture, input preparation) and the shared test inputs
-└── requirements-capture.txt    # The Python 3.12 environment for validation/
+├── requirements-capture.txt    # The Python 3.12 environment for validation/
+└── requirements-capture-overrides.txt  # Its torch version, over the official package's pin
 ```
 
 ## Model Structure
