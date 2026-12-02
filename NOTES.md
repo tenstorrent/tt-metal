@@ -110,3 +110,44 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
   delete. On wake: `tt-project/harness/bin/fasth3-blx04-disk; echo $?`; if a chain ended refused (d.state last line
   `refused` and its detach .rc present), relaunch it through gate1143.sh under a new name (d2, a3, c2) once the gate
   passes.
+
+## State at 05:08 PST 12-02 (run 4155, fourth part): the 04:50 PST update
+- Update of 04:50 PST (coordinator), acked: (1) the first pair is arm B (blx04 job 152) beside the chat agent's
+  front-door Mystic full alley clip as arm A; (2) once B is read, split which of the four defaults does it, and if B is
+  clean the fix is "ComfyUI-layout files leave those defaults" as its own commit; (3) one line on the low-step files.
+  New milestone `mystic-full-pair-0600` (due 06:00 PST): paths of the first pair posted, then
+  `ttp obligation receipt o426 "<evidence>" --milestone mystic-full-pair-0600` (and `--milestone mystic-full-pair`).
+- Point 1 checked: /home/smarton/chat-run/hf/alley/mysticfull-alley-s6.mp4 (mode h3-10eros-max-mystic-nt, seed 6,
+  rendered 02:26 PST 12-02 on om-f3-gbh01, video_30082, 88.2 s, serving's own release) is 1344x768, 243 frames, same
+  prompt file as our alley case. The pipeline's start noise depends only on seed and shape
+  (pipeline_minimax_h3.py:2614), so it is arm A when serving passes the seed on unchanged (task 1123's check). B's
+  noise sha must equal task 1140's seed 6 alley one: video 4e80fa05c9671667 (check it in B's record).
+- Point 3 answered (ttp note 05:02 PST): v1t and v1tm025 carry `adaln_t_table` like v1n and v1nm025, so the same four
+  defaults are on for them at 8 forwards, and H3_SOL_ATTN=0 changes none (pipeline :3931, block :161, attention :325).
+- A notify is relayed only when its run ends (daemon.py `_finish_worker` -> `relay_worker_notifies`). The detached
+  t1143-early-b belongs to run 4138, which has ended: its `ttp notify` is probably never relayed. It still writes
+  tt-project/t1143/early.b.notify.txt (the pair text). The pair notify must be sent by the wake run, which then hands
+  off at once.
+- post1143.py (commit bc9174df5ae9 on fasth3-opt): `--text <ours> <front-door row>` prints the pair text (both paths,
+  difference videos, crops, `POST1143_SEEN` as the "What I see" line, same-start check from seed/size/frames, our
+  clip's switches from its record, the front-door clip's render date, box, job, and its defaults by code). Under
+  2000 characters with a 170-character seen line on the Sulphur 3 stand-in: check `wc -c` with B's row.
+  `frames_of` now decodes with `-vsync 0`: served streams start at pts 0.083 and gave 245 frames (2 copies of frame
+  0); now 243, so `--pair` is frame-aligned. Served rows re-measured (changes under 0.05 grey levels; the old file is
+  measures.245-frames.json). A label run now also makes the crops of crops.json; B has a guess box `servedbox`
+  [760,380,224,256] (the front-door clip's box): replace it with a `woman` box after looking.
+- blx04 disk gate passes again (05:00 PST). Arm D = job 159 (chain d, 04:58 PST). Chain c (arm C) holds the gate and
+  retries under the FastH3 cap of 8; a2 (arm A) waits behind it: the order D, C, A the update asks for.
+
+## Next step on wake (replaces the list above)
+1. `cat tt-project/t1143/e.state`; read out/v1nm025.d/v1nm025-alley-10-f49-d-s6.json (noise sha, `applied`, load
+   switches) and tt-project/t1143/early.b.notify.txt. If the record exists but the text does not, run
+   `post1143.py v1nm025.d` by hand.
+2. Look at B's frames 24/120/216, its difference video, the crops beside served-mysticfull-alley-s6 and the Sulphur 3
+   clip. Fix the crop box (label `woman`), `post1143.py --crops`.
+3. `POST1143_SEEN="<one line>" post1143.py --text v1nm025-alley-10-f49-d-s6 served-mysticfull-alley-s6`, check the
+   length, `ttp notify` it; receipts for both milestones; seen.json, `--table`; `ttp obligation progress o426`.
+4. B clean: launch the four split gates (.dg/.dq/.df/.dx labels, plan alley-10-f49-<arm>-s6, one job each, under the
+   3-job limit: they go before A and C if places are short) and start the fix on a `-land` branch. B as wrong as A:
+   say so plainly; D (job 159) decides whether the raw file is wrong too.
+5. Hand off at once after the notify so it is relayed; later wakes: hedgehog (`--method`), D, C, A, E, 6 s pairs.
