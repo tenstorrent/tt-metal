@@ -428,7 +428,7 @@ def test_decode_rejects_a_position_the_model_is_not_at(wrapper, expect_error):
 
 
 def test_prefill_rejects_a_resumed_prompt_without_prefix_caching(wrapper, expect_error):
-    with expect_error(ValueError, "QWEN38_PREFIX_CACHE=1"):
+    with expect_error(ValueError, "QWEN38_PREFIX_CACHE=0"):
         wrapper.prefill_forward(
             torch.zeros(1, 4, dtype=torch.int32),
             page_table=None,
@@ -483,7 +483,7 @@ def test_max_tokens_cover_the_lanes_requests():
 
 def test_capabilities_declare_what_is_implemented():
     """Lane DP, model-owned RoPE (text only, no M-RoPE deltas), on-device sampling and speculative decoding with its own
-    (MTP) drafts; prefix caching (with its row-local KV) only with QWEN38_PREFIX_CACHE=1; nothing else."""
+    (MTP) drafts; prefix caching (with its row-local KV) unless QWEN38_PREFIX_CACHE=0; nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True

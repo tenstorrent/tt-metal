@@ -268,9 +268,10 @@ def test_a_switch_value_other_than_0_or_1_raises(raw, expect_error):
 
 
 def test_prefix_cache_switches():
-    """QWEN38_PREFIX_CACHE is off unless set; QWEN38_PREFIX_CACHE_SNAPSHOTS defaults to 4 and needs at least one."""
-    assert not rc.prefix_cache({}) and not rc.prefix_cache({rc.PREFIX_CACHE_ENV: "0"})
-    assert rc.prefix_cache({rc.PREFIX_CACHE_ENV: "1"})
+    """QWEN38_PREFIX_CACHE is on unless set to 0; QWEN38_PREFIX_CACHE_SNAPSHOTS defaults to 4 and needs at least
+    one."""
+    assert rc.prefix_cache({}) and rc.prefix_cache({rc.PREFIX_CACHE_ENV: "1"})
+    assert not rc.prefix_cache({rc.PREFIX_CACHE_ENV: "0"})
     assert rc.prefix_snapshots({}) == rc.DEFAULT_PREFIX_SNAPSHOTS == 4
     assert rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "2"}) == 2
     assert {rc.PREFIX_CACHE_ENV, rc.PREFIX_CACHE_SNAPSHOTS_ENV} <= set(rc.SWITCH_ENVS)

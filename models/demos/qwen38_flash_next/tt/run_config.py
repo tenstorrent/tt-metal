@@ -52,7 +52,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_DEVICE_SAMPLING        | sampled tokens drawn on device (vLLM)      | 0       |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_MROPE_POSITIONS_FACTOR | YaRN range from N x original positions     | 4       |
-| QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
+| QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 1       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
 | QWEN38_SPEC_POLICY            | served spec decode step width (vLLM)       | -       |
@@ -217,7 +217,7 @@ DECODE_MATMUL_CONFIGS_ENV = "QWEN38_DECODE_MATMUL_CONFIGS"
 FUSED_CANDIDATES_ENV = "QWEN38_FUSED_CANDIDATES"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
-# Prefix caching on the vLLM server (tt/prefix_cache.py), opt-in until it is validated on the Galaxy: the vLLM wrapper
+# Prefix caching on the vLLM server (tt/prefix_cache.py), on by default (0: off): the vLLM wrapper
 # declares it to vllm-tt-plugin and gives the model a pool of PREFIX_CACHE_SNAPSHOTS GDN / PLE state snapshots per user
 # (DRAM per chip: the model logs it).
 PREFIX_CACHE_ENV = "QWEN38_PREFIX_CACHE"
@@ -626,8 +626,8 @@ def fabric_payload_bytes(environ=None):
 
 
 def prefix_cache(environ=None):
-    """Prefix caching on the vLLM server (QWEN38_PREFIX_CACHE), off by default."""
-    return env_flag(PREFIX_CACHE_ENV, environ=environ)
+    """Prefix caching on the vLLM server (QWEN38_PREFIX_CACHE), on by default."""
+    return env_flag(PREFIX_CACHE_ENV, default=True, environ=environ)
 
 
 def prefix_snapshots(environ=None):
