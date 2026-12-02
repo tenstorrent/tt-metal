@@ -27,6 +27,7 @@
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
+#include "ops/concat_slice_op.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
@@ -560,6 +561,20 @@ void py_module(nb::module_& m) {
             },
             nb::arg("tensor"),
             nb::arg("shape"));
+        py_reshape.def(
+            "concat",
+            &ttml::ops::concat,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            "Concatenate rank-4 tensors along dim; backward slices the gradient back to each input.");
+        py_reshape.def(
+            "slice",
+            &ttml::ops::slice,
+            nb::arg("tensor"),
+            nb::arg("dim"),
+            nb::arg("start"),
+            nb::arg("end"),
+            "Elements [start, end) along dim; backward zero-fills the rest of the input's gradient.");
     }
 
     {
