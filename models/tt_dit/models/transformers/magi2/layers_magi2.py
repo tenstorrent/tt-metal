@@ -77,6 +77,9 @@ MM = {"narrow": _MM_ENV in ("1", "narrow"), "wide": _MM_ENV in ("1", "wide")}
 _MM_BAD: set = set()  # shapes a config was rejected for (auto config from then on)
 _TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
 _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
+# Row-parallel linears and their reduce-scatter as one fused op (MeshLayout.linear_all_reduce); opt-in
+# (MAGI2_MMRS=1) until measured; toggled by the pass test's A/B.
+MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 
 
 def _narrow_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
@@ -207,6 +210,41 @@ class MeshLayout:
         x = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
         x = self.ccl_manager.reduce_scatter(x, dim=3, mesh_axis=self.tp_axis)
         return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
+
+    def linear_all_reduce(self, lin: MagiLinear, x: ttnn.Tensor, masks=None) -> ttnn.Tensor:
+        """all_reduce(lin(x, masks)) (a row-parallel linear summed over TP, bf16); with MMRS the matmul and the
+        reduce-scatter as one fused op (tt_dit's minimal_matmul_strided_reduce_scatter_async), then the all-gather."""
+        if MMRS["on"] and self.tp > 1 and lin.bias is None and lin.weight.data.dtype == ttnn.bfloat16:
+            try:
+                xin, w = lin.operands(x, masks)
+                return self.matmul_all_reduce(xin, w, lin.compute)
+            except Exception as e:  # noqa: BLE001 - any rejection: matmul, then the all-reduce
+                MMRS["on"] = False
+                logger.warning(f"fused matmul + reduce-scatter failed, using the separate ops: {type(e).__name__}: {e}")
+        return self.all_reduce(lin(x, masks))
+
+    def matmul_all_reduce(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
+        """sum over TP of x @ w (bf16 out): fused matmul + reduce-scatter over the TP axis, then the all-gather."""
+        from ....utils.matmul import get_fused_mmrs_config
+
+        ccl = self.ccl_manager
+        m, k, n = x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1]
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        params = get_fused_mmrs_config(m, k, n, grid, ccl.num_links)
+        l1 = params.get("mm_window_blocks") is not None
+        _, out = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
+            input_tensor=x, weight_tensor=w, dim=3,
+            multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(self.tp_axis), **params,
+            memory_config_mm=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1 if l1
+                                               else ttnn.BufferType.DRAM),
+            rs_intermediate_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+            rs_output_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+            topology=ccl.topology, cluster_axis=self.tp_axis, compute_kernel_config=compute,
+            barrier_semaphore=ccl.get_barrier_semaphore(self.tp_axis), using_persistent_buffers=False,
+            dtype=ttnn.bfloat16, mm_progress_counters=ccl.get_mm_progress_counters_buffer(),
+            mm_credit_counters=ccl.get_mm_credit_counters_buffer() if l1 else None,
+        )  # fmt: skip
+        return ccl.all_gather(out, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
 
     def replicated(self, x: torch.Tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
         return tensor.from_torch(x, device=self.mesh_device, dtype=dtype, layout=layout)
@@ -491,6 +529,19 @@ class MagiLinear(Module):
             hit = self._kcat = (w, self.kcat_blocks(w, self.num_modality))
         return hit[1]
 
+    def operands(self, x: ttnn.Tensor, masks=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """(input, weight) of `forward`'s one matmul with one output per row (one modality, or K-concatenated)."""
+        if self.uses_kcat(masks):
+            from .eltwise_kernel import mask_kcat
+
+            if _eltwise_ok(x) and len(masks) >= self.num_modality:
+                xc = mask_kcat(x, list(masks)[: self.num_modality])
+            else:
+                xc = ttnn.concat([ttnn.multiply(x, mb) for mb in masks.bf16], dim=-1)
+            return xc, self._kcat_weight()
+        assert self.num_modality == 1, "operands: several modalities need the K-concatenated layout"
+        return x, self.weight.data
+
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16,
                 weight: ttnn.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
         """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities each row keeps its own (fp32).
@@ -615,6 +666,9 @@ class PartialRope:
         sin_full = torch.cat([sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1)
         self.cos = layout.rows(cos_full.view(1, 1, -1, head_dim))
         self.sin = layout.rows(sin_full.view(1, 1, -1, head_dim))
+        # sin with rotate_half's sign folded in (-sin on the first half): the table of rope_apply's in-reader rotation
+        self.half = half
+        self.sin_s = layout.rows(torch.cat([-sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim))
         p = torch.zeros(head_dim, head_dim)
         j = torch.arange(half)
         p[j + half, j] = -1.0
@@ -638,11 +692,19 @@ class PartialRope:
 
     def apply(self, x: ttnn.Tensor, *, dtype=ttnn.float32) -> ttnn.Tensor:
         """`__call__` rounded to `dtype` in its last op."""
-        rotated = matmul(x, self.rot, dtype=ttnn.float32, compute=self.compute)
         from . import eltwise_kernel as ek
 
-        if (ek.ROPE["on"] and dtype == ttnn.bfloat16 and x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT
-                and not x.memory_config().is_sharded() and not rotated.memory_config().is_sharded()):  # fmt: skip
+        kernel_ok = (ek.ROPE["on"] and dtype == ttnn.bfloat16 and x.dtype == ttnn.float32
+                     and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded())  # fmt: skip
+        half = getattr(self, "half", 0)
+        if kernel_ok and ek.ROPE_ROT["on"] and getattr(self, "sin_s", None) is not None and half % 16 == 0:
+            try:  # rotation inside the kernel (exact): no rotation matmul
+                return ek.rope_apply(x, None, self.cos, self.sin_s, half=half)
+            except Exception as e:  # noqa: BLE001 - any rejection falls back to the matmul rotation
+                ek.ROPE_ROT["on"] = False
+                logger.warning(f"rope kernel rotation failed, using the rotation matmul: {type(e).__name__}: {e}")
+        rotated = matmul(x, self.rot, dtype=ttnn.float32, compute=self.compute)
+        if kernel_ok and not rotated.memory_config().is_sharded():
             try:
                 return ek.rope_apply(x, rotated, self.cos, self.sin)
             except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
@@ -655,9 +717,9 @@ class PartialRope:
         """Each device's rows of `first` then its rows of `second` (two sequences in one set of rows)."""
         out = cls.__new__(cls)
         cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731
-        for name in ("cos", "sin", "cos_i", "sin_i"):
+        for name in ("cos", "sin", "cos_i", "sin_i", "sin_s"):
             setattr(out, name, cat(getattr(first, name), getattr(second, name)))
-        out.rot, out.compute, out.trans_mat = first.rot, first.compute, first.trans_mat
+        out.rot, out.compute, out.trans_mat, out.half = first.rot, first.compute, first.trans_mat, first.half
         return out
 
 

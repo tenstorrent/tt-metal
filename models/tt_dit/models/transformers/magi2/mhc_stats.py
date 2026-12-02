@@ -220,3 +220,144 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     out = ttnn.generic_op(io, program)
     _finish(part, ss, p, rt, nq, wt)
     return out, ss, p
+
+
+HR_X, HR_C, HR_ONE, HR_K, HR_RAW, HR_M0R, HR_M0C, HR_MX, HR_AMM, HR_ACP, HR_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16
+
+
+def hres_consts(device_put, scale: float, bias, col_sum, row_sum) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """mhc_hres' constant tiles: ([1, 1, 32, 96] fp32 = scale everywhere | bias row (row-broadcast) | ones (the reduce
+    scaler), [1, 1, 32, 64] fp32 = column-sum | row-sum matrices). bias host [32], col_sum / row_sum host [32, 32]."""
+    import torch
+
+    c = torch.zeros(32, 3 * TILE, dtype=torch.float32)
+    c[:, :TILE] = torch.tensor(scale, dtype=torch.float32)
+    c[:, TILE : 2 * TILE] = bias.float().view(1, TILE)
+    c[:, 2 * TILE :] = 1.0
+    k = torch.cat([col_sum.float().view(TILE, TILE), row_sum.float().view(TILE, TILE)], dim=1)
+    return device_put(c.view(1, 1, TILE, 3 * TILE)), device_put(k.view(1, 1, TILE, 2 * TILE))
+
+
+def mhc_hres(h: ttnn.Tensor, consts: ttnn.Tensor, ks: ttnn.Tensor, iters: int, eps: float, *, off: int = 8,
+             nn: int = 16) -> ttnn.Tensor:  # fmt: skip
+    """bf16(MHCSinkhorn(h[..., off:off + nn], fused=True)) in one generic_op: h [1, 1, R, W <= 32] fp32 ->
+    h_res [1, 1, R, nn] bf16 (one row tile per core)."""
+    from .mhc_mix import f32_bits
+
+    assert h.dtype == ttnn.float32 and h.layout == ttnn.TILE_LAYOUT and h.padded_shape[-1] == TILE
+    rp = h.padded_shape[-2]
+    device = h.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, h.shape[-2], nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         h.memory_config())  # fmt: skip
+    rt = rp // TILE
+    key = ("hres", id(device), rt, iters, float(eps), off, nn) + tuple(
+        t.memory_config().buffer_type for t in (h, consts, ks, out))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(rt, grid)
+        wd = _work_defines(rt, grid)
+        f = lambda i, n: _cb(i, n, ttnn.float32, F32_TILE, cores)  # noqa: E731
+        cbs = [f(HR_X, 2), f(HR_C, 2), f(HR_ONE, 1), f(HR_K, 2), f(HR_RAW, 1), f(HR_M0R, 2), f(HR_M0C, 2), f(HR_MX, 2),
+               f(HR_AMM, 2), f(HR_ACP, 2), _cb(HR_OUT, 2, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
+        reader_ct = [HR_X, HR_C, HR_ONE, HR_K, HR_RAW, off, nn]
+        for t in (h, consts, ks):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [HR_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        compute_ct = [HR_X, HR_C, HR_ONE, HR_K, HR_M0R, HR_M0C, HR_MX, HR_AMM, HR_ACP, HR_OUT, 2 * iters, f32_bits(eps)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (HR_X, HR_C, HR_M0C, HR_MX, HR_ACP):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_hres.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_hres.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686315 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [h.buffer_address(), consts.buffer_address(), ks.buffer_address()]
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op([h, consts, ks, out], program)
+
+
+CB_CIN, CB_CC, CB_CRS, CB_CH, CB_CHP = 0, 1, 2, 16, 17
+COEF_CONSTS = 5
+
+
+def coef_consts(device_put, inv_dim: float, eps: float, scale, bias, factor) -> ttnn.Tensor:
+    """The constant tiles of mhc_coef: [1, 1, 32, 5 * 32] fp32 = 1/dim, eps (every element), then the scale, bias and
+    factor rows (row-broadcast: every row of the tile the same 1 x W values, zeros / ones past W). `device_put`
+    maps a host tensor to a replicated device tensor; scale / bias / factor are host [W] fp32."""
+    import torch
+
+    t = torch.zeros(32, COEF_CONSTS * TILE, dtype=torch.float32)
+    t[:, 0:TILE] = torch.tensor(inv_dim, dtype=torch.float32)
+    t[:, TILE : 2 * TILE] = torch.tensor(eps, dtype=torch.float32)
+    t[:, 4 * TILE : 5 * TILE] = 1.0
+    for k, row in ((2, scale), (3, bias), (4, factor)):
+        t[:, k * TILE : k * TILE + row.numel()] = row.float().view(1, -1)
+    return device_put(t.view(1, 1, 32, COEF_CONSTS * TILE))
+
+
+def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """PreviewLayer._h's tail and _hp in one generic_op: ss [1, 1, R, 1] fp32, p [1, 1, R, W <= 32] fp32 ->
+    (h = p * rsqrt(ss / dim + eps) fp32, hp = bf16(sigmoid(h * scale + bias) * factor)), both [1, 1, R, W]."""
+    for t in (ss, p, consts):
+        assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
+    rp = p.padded_shape[-2]
+    assert p.padded_shape[-1] == TILE and ss.padded_shape[-2] == rp and rp % TILE == 0, (p.padded_shape, ss.padded_shape)
+    device, mem = p.device(), p.memory_config()
+    h = ttnn.allocate_tensor_on_device(p.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+    hp = ttnn.allocate_tensor_on_device(p.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
+    rt = rp // TILE
+    key = ("coef", id(device), rt) + tuple(t.memory_config().buffer_type for t in (ss, p, consts, h, hp))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(rt, grid)
+        wd = _work_defines(rt, grid)
+        cbs = [_cb(CB_CIN, 4, ttnn.float32, F32_TILE, cores), _cb(CB_CC, COEF_CONSTS, ttnn.float32, F32_TILE, cores),
+               _cb(CB_CRS, 2, ttnn.float32, F32_TILE, cores), _cb(CB_CH, 2, ttnn.float32, F32_TILE, cores),
+               _cb(CB_CHP, 2, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
+        reader_ct = [CB_CIN, CB_CC, COEF_CONSTS]
+        for t in (ss, p, consts):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [CB_CH, CB_CHP] + ttnn.TensorAccessorArgs(h).get_compile_time_args()
+        writer_ct += ttnn.TensorAccessorArgs(hp).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        cfg.dst_full_sync_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (CB_CIN, CB_CC, CB_CRS):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_coef.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_coef.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_coef.cpp"), core_ranges=cores,
+                                  compile_time_args=[CB_CIN, CB_CC, CB_CRS, CB_CH, CB_CHP, COEF_CONSTS],
+                                  runtime_args=ttnn.RuntimeArgs(), config=cfg, defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686314 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [ss.buffer_address(), p.buffer_address(), consts.buffer_address()]
+    kernels[1].common_runtime_args = [h.buffer_address(), hp.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op([ss, p, consts, h, hp], program)
+    return h, hp
