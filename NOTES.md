@@ -13,7 +13,7 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (03:20 PST 12-02)
+## Live jobs (04:15 PST 12-02)
 - 02:32 PST: a box-wide out-of-memory kill (kernel log: global_oom, called by a python of another tenant's device job
   126) took R1 in its decode and ex4-hf in its 4th forward, plus a sibling's reference. blx04 has 566 GB, no swap; a
   reference holds 136 GB. All finished forwards are on disk. Since then refrun.sh (root commit f11bcff0f410) starts a
@@ -21,14 +21,16 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   it (exit 75, forwards kept) once the box has under 40 GB free; ref1124.py --replay-only (REPLAY_ONLY=1) loads the
   transformer as stored and only decodes (the process stayed at 14 GB).
 - R1 is done (ref-r1/DONE 03:05 PST; ref-r1e.rc 0): frames/, r1.mp4, authors-export.mp4. Read by run 4141 (see Done).
-- ref-ex4-hf2 (run 4136's launch; .../runs/4136/ref-ex4-hf2.log, .rc): started 03:03 PST with 260 GB available,
-  replayed forwards 1-3 from disk, forward 4 since 03:04:46 PST. 5 forwards x 23 min + decode: about 05:15 PST (at the
-  latest 05:40 PST). MemAvailable 136 GB with it running (read MemAvailable, not the free column).
+- ref-ex4-hf2 (run 4136's launch; .../runs/4136/ref-ex4-hf2.log, .rc): started 03:03 PST, replayed forwards 1-3.
+  Forward 4 took 32.9 min (ended 03:37 PST), forward 5 27.3 min (ended about 04:05 PST): 5 of 8 on disk
+  (forward00-04.pt). 3 more at 27-33 min, then the decode (R1's took 16 min): clip about 05:55 PST, at the latest
+  06:30 PST. End marker ref-ex4-hf/DONE.
   Relaunch the same way if it exits 75: `ttp detach <name> --cores 8 --mem-gb 140 -- env WAIT_MEM=1 bash
   tt-project/t1124/refrun.sh r1 ref-ex4-hf 24-27,52-55 <data>/ex4-prompt.txt <data>/ex4-first-448x256.png 44`.
 - twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log): chain1124.sh per label: tw-lxe done
-  (blx04 job 127), tw-hfd is blx04 job 136 (queued 02:50 PST; 2nd in the queue at 03:13 PST), then tw-hfe (needs 150 GB of host memory), tw-lxs,
-  tw-lxd. Never jump the line.
+  (blx04 job 127), tw-hfd done (blx04 job 136, ended 03:48 PST, read by run 4150), tw-hfe is blx04 job 148 (submitted
+  03:50 PST, pending at 04:05 PST; needs 150 GB of host memory), then tw-lxs, tw-lxd. Never jump the line.
+  This broker has no `ttp devq` runner: read tw-*.state and the chain log.
 - tw-hfs is done: blx04 job 114, clips hf.s-c4-s42, hf.s-c4-s42-sol0, hf.s-ex4-s44 in out/hf.s/. Its tw-hfs.done says 1
   because run1124.sh's pass check matched a loader log line ("0 failed"); the test passed (fixed, 6c309df7b174).
   hf.s-c4-s42-sol0's record says pattern_ran "ssssssss": a driver label fault (fixed); it ran the dense ring on every
@@ -110,16 +112,33 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
   DIFF.txt has the R1 paragraph (added 03:20 PST). Notify queued (runs/4141/notify1.txt). So far nothing more to land:
   the soft HyperFlow was Sol-Attn, off by default since 81d383b479ef (task 1129).
 
+- hf.d read (run 4150, 04:10 PST; blx04 job 136; look2/look1124.jsonl rows hf.d-c4-s42, hf.d-ex4-s44; crops and look
+  stills read). Text clip: lossless f0 821, f24 779, f120 763; shares f0-12 / f24 1.05 0.83 0.85 0.83 0.91 0.78 0.79
+  0.77 0.89 0.82 0.87 0.84 0.89; luma f0 113.8, f120 +3.3; PSNR against R1 14.45 dB; crops clean and sharp like R1's,
+  same scene, other details. Start frame: f0 1133, f24 1163, f120 1187 (picture's own 1057); shares 0.974 0.951 0.977
+  1.015 1.036 1.026 1.033 1.032 1.029 1.001 1.01 1.015 1.013 (no soft start); frame 0 = 0.853 x + 13.6; still pixels
+  f0 0.860 x + 12.6 ... f120 0.853 x + 13.3; luma f0 121.7, f8 +0.5, f24 -0.2, f48 -1.7, f120 -1.1; static windows
+  (served recipe) sign text 1.18, leaves 0.54 (hf.s 1.43, 0.76).
+- sheet1124.py's latents() rewritten (run 4150): our .fwd.pt is the device's state buffer (111712 rows, the first 4144
+  are the video rows, no condition rows); the reference's x has its condition rows first (112 on ex4). It now prints
+  per forward: state and update pcc / relative rms, what bf16 state alone would give, and a size bias. All four rows
+  rebuilt (TABLE.txt lines 13, 39, 50, 79). Results and their reading: DIFF.txt, "d4 sized, d3 bounded". Short form:
+  bf16 state alone 0.2-0.6% (ruled out, no fp32-state arm queued); forward-1 velocity 8-11% rms off the authors'
+  beyond that (d3 and block numerics, not separated; task 1135); the text clip drifts to 35% by forward 7 and main's
+  LightX2V drifts likewise against its authors' run; no shrinking update. `sigmas_ours` prints null (the record has
+  no key of that name): harmless, the grid was checked from the logs before.
+- Notify queued by run 4150 (04:12 PST): the hf.d reading, the per-forward compare, ref-ex4-hf's new end.
+
 ## Next
 0. Every reading from here on in the method's forms (look1124.py prints them; give --picture for ex4), each number
    quoted only after its difference stills or crops were read.
-1. ex4-hf (about 05:15 PST): look1124.py on ref-ex4-hf/frames with --picture, stills, notify at once (clip path,
+1. ex4-hf (about 05:55 PST, at the latest 06:30 PST): look1124.py on ref-ex4-hf/frames with --picture, stills, notify at once (clip path,
    minutes), then sheet1124.py r1b-hyperflow-ex4 and the one-line answers of message id 2375 (same two curves? same
    LightX2V-over-HyperFlow gap? frame 0 faithful or the same contrast loss?). Say 448x256, 124 frames against the
    user's 1344x768, 10 s.
-2. Each twin label as its <name>.done appears (tw-hfd, tw-hfe, tw-lxs, tw-lxd): look1124.py, stills, notify.
-   tw-hfd and tw-hfe keep the latents after each forward: sheet1124.py compares them with the references' forwardNN.pt
-   (sizes d3 and d4 of DIFF.txt). LightX2V twins answer whether the device draws the colour blobs of the authors'
+2. Each twin label as its <name>.done appears (tw-hfe, tw-lxs, tw-lxd; tw-hfd is read): look1124.py, stills, notify.
+   tw-hfe keeps the latents after each forward: add its row to sheet1124.py's compare (does main's HyperFlow differ
+   from the authors' at forward 1 by the same 8-11%?). Rerun r1b-hyperflow-ex4 once ref-ex4-hf has all 8 forwards. LightX2V twins answer whether the device draws the colour blobs of the authors'
    LightX2V clips at this size.
 3. Fix cell: only if the twins differ from the references beyond what task 1129 landed (81d383b479ef). Task 1136 owns
    the port bisect and the darkening fix; task 1135 owns the bf16 adapter-merge CPU check. If nothing differs: hand
