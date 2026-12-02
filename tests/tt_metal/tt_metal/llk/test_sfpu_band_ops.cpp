@@ -203,6 +203,7 @@ std::vector<Elems> run(
     distributed::ReadShard(cq, out, out_buf, zero_coord);
     const uint32_t words_per_tile = tile_bytes / 4;
     std::vector<Elems> tiles;
+    tiles.reserve(out_tiles);
     for (uint32_t t = 0; t < out_tiles; t++) {
         tiles.push_back(from_tile_words(out.data() + t * words_per_tile, cfg.df));
     }
@@ -239,7 +240,7 @@ bool check_row_sums(const std::shared_ptr<distributed::MeshDevice>& dev, const C
             // magnitude.
             const double tol = (integer ? 0.0 : std::ldexp(mag, -20)) + store_tolerance(cfg, mag);
             const double err = std::fabs(static_cast<double>(got[r * 32]) - sum);
-            if (err > tol) {
+            if (!(err <= tol)) {
                 if (bad < 12) {
                     log_error(
                         tt::LogTest,
@@ -305,7 +306,7 @@ bool check_addcmul(const std::shared_ptr<distributed::MeshDevice>& dev, const Co
                 const double want = x + static_cast<double>(kc.value) * y * y;
                 const double mag = std::max({std::fabs(want), std::fabs(x), std::fabs(kc.value * y * y)});
                 const double tol = std::ldexp(mag, -22) + store_tolerance(cfg, mag);
-                if (std::fabs(static_cast<double>(got[i]) - want) > tol) {
+                if (!(std::fabs(static_cast<double>(got[i]) - want) <= tol)) {
                     if (bad < 12) {
                         log_error(tt::LogTest, "case {} row {} col {}: got {}, expected {}", k, r, c, got[i], want);
                     }
