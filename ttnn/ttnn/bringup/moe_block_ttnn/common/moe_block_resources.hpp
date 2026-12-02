@@ -55,6 +55,7 @@
 #include "ttnn/types.hpp"
 
 #include "mesh_routing.hpp"
+#include "mesh_routing_1d.hpp"
 #include "moe_block_config.hpp"
 #include "port_placement.hpp"
 
@@ -83,6 +84,9 @@ public:
     // the fabric's first hop from every chip to every other (mesh_routing.hpp FirstHops)
     const FirstHops& first_hops() const { return first_hops_; }
     tt::tt_fabric::FabricConfig fabric_config() const { return fabric_config_; }
+    // P1D: the fabric kind and every pair's 1D route (used by the ops only when is_1d(fabric_kind()))
+    FabricKind fabric_kind() const { return fabric_kind_; }
+    const Plan1D& plan_1d() const { return plan_1d_; }
     size_t fabric_max_payload_bytes() const { return max_payload_bytes_; }
 
     // Structural key of everything the resources were built from (config, dims, dtypes, mesh shape, wrap, fabric
@@ -163,6 +167,8 @@ private:
     MoEBlockConfig config_;
     MoEDtypes dtypes_;
     tt::tt_fabric::FabricConfig fabric_config_;
+    FabricKind fabric_kind_ = FabricKind::Mesh2D;
+    Plan1D plan_1d_;
     size_t max_payload_bytes_ = 0;
     MeshPlan plan_;
     PortLuts luts_;
