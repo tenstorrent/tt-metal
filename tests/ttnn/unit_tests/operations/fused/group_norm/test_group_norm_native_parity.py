@@ -12,6 +12,8 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * zero-volume input: cloned to memory_config, after the rank and num_groups checks native ran first.
   * bias without weight, plain or in native's packed layout, interleaved and sharded.
   * Float32 weight / bias on a sharded bf16 input (height and block, ROW_MAJOR and TILE), packed or plain.
+  * ROW_MAJOR sharded C % 32 != 0 whose shard sticks are L1-aligned (C = 40: 80 B); C = 4 (8 B sticks, padded to the
+    16 B alignment) stays refused.
 """
 
 import pytest
@@ -472,3 +474,98 @@ def test_sharded_fp32_affine_vs_bf16_affine(device, shape, layout):
     m_f32 = run(F32)
     assert device.num_program_cache_entries() == entries + 1
     assert m_f32["rms"] <= m_bf16["rms"] * 1.02, (m_f32, m_bf16)
+
+
+# --- ROW_MAJOR sharded, C % 32 != 0 -------------------------------------------------------------------------------
+
+BLOCK = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+
+# (shape, num_groups, (grid_x, grid_y), memory layout); block grids: grid_x cores split C, grid_y the rows.
+C_NON_ALIGNED_SHARDED = [
+    # native test_group_norm_channels_not_multiple_of_32[row_major_sharded-40-5]
+    pytest.param((1, 1, 1024, 40), 5, (8, 1), HEIGHT, id="height_1024x40_g5"),
+    pytest.param((2, 1, 256, 40), 5, (4, 1), HEIGHT, id="height_2x256x40_g5"),
+    pytest.param((1, 1, 1024, 80), 10, (2, 4), BLOCK, id="block_1024x80_g10_2x4"),
+    # 3 columns of 40 channels; 12 channels per group, so groups straddle shard columns
+    pytest.param((1, 1, 512, 120), 10, (3, 2), BLOCK, id="block_512x120_g10_3x2"),
+]
+
+
+def _c_non_aligned_sharded_input(device, shape, G, grid, layout_kind):
+    N, _, HW, C = shape
+    gx, gy = grid
+    shard = (N * HW // (gx * gy), C) if layout_kind == HEIGHT else (N * HW // gy, C // gx)
+    mem = shard_config(shard, grid, layout_kind, layout=RM, dtype=BF16, device=device)
+    torch.manual_seed(0)
+    x = torch.randn(shape).to(torch.bfloat16)
+    return x, create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem), mem
+
+
+@pytest.mark.parametrize("shape, G, grid, layout_kind", C_NON_ALIGNED_SHARDED)
+@pytest.mark.parametrize("inplace", [False, True], ids=["out_of_place", "in_place"])
+def test_rm_sharded_c_not_multiple_of_32(device, shape, G, grid, layout_kind, inplace):
+    x, tt_x, mem = _c_non_aligned_sharded_input(device, shape, G, grid, layout_kind)
+
+    out = ttnn.group_norm(tt_x, num_groups=G, epsilon=EPS, memory_config=mem, inplace=inplace)
+
+    assert out.memory_config() == mem
+    check_output(
+        out,
+        torch_group_norm(x.float(), G, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=RM,
+        tolerance=BF16_SHARDED_TOLERANCE,
+    )
+
+
+@pytest.mark.parametrize("shape, G, grid, layout_kind", C_NON_ALIGNED_SHARDED)
+@pytest.mark.parametrize("affine_dtype", [BF16, F32], ids=["bf16", "fp32"])
+def test_rm_sharded_c_not_multiple_of_32_affine(device, shape, G, grid, layout_kind, affine_dtype):
+    """Weight / bias packed by create_group_norm_weight_bias_rm (each shard column's channels padded to 32) give the
+    same result as plain (C,) tensors, and both match torch."""
+    x, tt_x, mem = _c_non_aligned_sharded_input(device, shape, G, grid, layout_kind)
+    C = shape[-1]
+    chunks = grid[0] if layout_kind == BLOCK else 1
+    torch_dtype = torch.float32 if affine_dtype == F32 else torch.bfloat16
+    w = torch.randn(C).to(torch_dtype)
+    b = torch.randn(C).to(torch_dtype)
+
+    def run(weight, bias):
+        return ttnn.group_norm(
+            tt_x,
+            num_groups=G,
+            weight=_rm_affine(weight, device, affine_dtype),
+            bias=_rm_affine(bias, device, affine_dtype),
+            epsilon=EPS,
+            inplace=False,
+        )
+
+    out = run(w, b)
+    packed = run(
+        ttnn.create_group_norm_weight_bias_rm(w, C, chunks), ttnn.create_group_norm_weight_bias_rm(b, C, chunks)
+    )
+
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(packed))
+    check_output(
+        out,
+        torch_group_norm(x.float(), G, gamma=w, beta=b, eps=EPS),
+        shape=list(shape),
+        dtype=BF16,
+        expected_layout=RM,
+        tolerance=BF16_SHARDED_TOLERANCE,
+    )
+
+
+def test_rm_sharded_padded_sticks_refused(device, expect_error):
+    """native test_group_norm_channels_not_multiple_of_32[row_major_sharded-4-1]: 4 bf16 channels are an 8 B stick,
+    stored at the 16 B L1 alignment, so consecutive sticks are not contiguous."""
+    C = 4
+    x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
+    core_grid = ttnn.CoreGrid(y=1, x=8)
+    sharded = ttnn.create_sharded_memory_config(
+        (1024 // 8, C), core_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+    )
+    tt_x = ttnn.from_torch(x, layout=RM, device=device, memory_config=sharded)
+    with expect_error(NotImplementedError, r"(?i)c_non_aligned.*8 B.*16 B L1 alignment"):
+        ttnn.group_norm(tt_x, num_groups=1, memory_config=sharded, core_grid=core_grid, inplace=False)

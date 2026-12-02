@@ -287,8 +287,26 @@ GroupNormParams check_support(
         if (std::string_view(alignment) == "hw_non_aligned") {
             excluded("'alignment': 'hw_non_aligned'");
         }
+        // C % 32 != 0 runs on ROW_MAJOR shards whose sticks are contiguous: compute tilizes lcm(sw, 32) / sw
+        // consecutive sticks as one tile row, so a stick padded to the L1 alignment would interleave pad bytes with
+        // channels. TILE shards and HW % 32 != 0 images stay refused.
         if (std::string_view(alignment) == "c_non_aligned") {
-            excluded("'alignment': 'c_non_aligned'");
+            if (is_tile || HW % tt::constants::TILE_HEIGHT != 0 || !placed) {
+                excluded("'alignment': 'c_non_aligned'");
+            }
+            const uint32_t stick_bytes = in_mc.shard_spec()->shape[1] * input.element_size();
+            const uint32_t l1_align = input.buffer()->alignment();
+            if (stick_bytes % l1_align != 0) {
+                throw ExcludedCell(fmt::format(
+                    "{}: unsupported combination: {{'memory_layout': {}, 'alignment': 'c_non_aligned'}}: a "
+                    "ROW_MAJOR shard stick of {} channels is {} B, not a multiple of the {} B L1 alignment, so the "
+                    "shard's sticks are padded and not contiguous",
+                    kOp,
+                    mem_layout,
+                    in_mc.shard_spec()->shape[1],
+                    stick_bytes,
+                    l1_align));
+            }
         }
     }
 
