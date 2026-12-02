@@ -9,7 +9,10 @@ A clip is a plan token <case>-<seconds>-f<forwards>-<arm>-s<seed>, its name <lab
            a  as served: what serving sent for the model at the user's renders (ltx-server release 6c2e4e1e, h3.py
               request_env): nothing for HyperFlow and LightX2V (the tree's default Sol-Attn schedule, low-res first
               forwards and LoFi matmuls); for Turbo (v1t) and Mystic 0.25 (v1tm025) H3_SOL_DENSE_JOB=1 on a text job
-              longer than 6 s at 6 or 8 forwards (Mystic: 8 or 4), nothing on a 6 s one (served_env below)
+              longer than 6 s at 6 or 8 forwards (Mystic: 8 or 4) and on a Mystic start-frame job at 8 forwards of any
+              length; nothing on a 6 s text job or on a start-frame job of the Turbo file (served_env below; until
+              03:20 PST 12-02 it left the job kind out: job 130's v1t-ex4s-10-f6-a-s44 got the switch serving does
+              not send)
            b  a with H3_SOL_ATTN=0: no sparse schedule, every forward dense (the tree's other defaults stay)
            c  b with MINIMAX_H3_LOWRES_STEPS=0: every forward dense at full resolution
            d  c's request switches in a job loaded with main's matmul fidelity, no step cache, no AdaLN precompute
@@ -66,7 +69,10 @@ MODEL = LABEL.split(".")[0]  # label = model[.variant]: the variant names the jo
 VARIANT = LABEL.split(".")[1] if "." in LABEL else ""
 LOAD_KEYS = tuple(os.environ.get("T1122_LOAD_KEYS", "").split())
 FILES = {"v1t": "EROS_MAX_V1_TURBO", "v1tm025": "EROS_MAX_V1_TURBO_MYSTIC_025"}
-SERVED_DENSE = {"v1t": (6, 8), "v1tm025": (8, 4)}  # h3.py SOL_DENSE_TURBO_CELLS / SOL_DENSE_CELLS: text, longer than 6 s
+# h3.py SOL_DENSE_TURBO_CELLS / SOL_DENSE_CELLS at 67bad3cb6~1: (job kind, forwards) -> dense on clips longer than
+# these seconds (None: any length). No entry for a start-frame job of the ErosMax file: it ran the tree's Sol default.
+SERVED_DENSE = {"v1t": {("text", 6): 6, ("text", 8): 6},
+                "v1tm025": {("image", 8): None, ("text", 8): 6, ("text", 4): 6}}
 TREE = MODEL in ADAPTERS
 
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736, 56832, 61184, 66048)
@@ -113,9 +119,12 @@ def served_env(c):
     """Serving's per-request switches for this clip (h3.py request_env): Turbo's and Mystic's dense text cells, and
     Turbo's 10 s 4-forward text job without the low-res first stage."""
     env = {}
-    if MODEL == "v1t" and (c["dur"], c["forwards"]) == (10, 4):
+    kind = "image" if c["files"] else "text"
+    if MODEL == "v1t" and (kind, c["dur"], c["forwards"]) == ("text", 10, 4):
         env["MINIMAX_H3_LOWRES_STEPS"] = "0"
-    if c["forwards"] in SERVED_DENSE.get(MODEL, ()) and c["dur"] > 6:
+    cells = SERVED_DENSE.get(MODEL, {})
+    cell = (kind, c["forwards"])
+    if cell in cells and (cells[cell] is None or c["dur"] > cells[cell]):
         env["H3_SOL_DENSE_JOB"] = "1"
     return env
 
