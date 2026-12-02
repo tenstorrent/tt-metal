@@ -1,0 +1,7 @@
+ID=t1115-m
+TASK=t1115
+CONFIG=t1115-m
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1115
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1115/run1115.sh m

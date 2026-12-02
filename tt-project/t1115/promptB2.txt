@@ -1,0 +1,13 @@
+subject_definitions:
+<Picture 2> is the first frame of [Shot 1].
+<Picture 3> is the last frame of [Shot 1].
+
+summary:
+[keyframe completion + reference generation] The target video begins from <Picture 2> and ends on <Picture 3>.
+
+retention_analysis:
+<Picture 2> ([Shot 1] first frame): fully_preserved - the whole frame is retained.
+<Picture 3> ([Shot 1] last frame): fully_preserved - the whole frame is retained.
+
+detailed_description:
+[Shot 1] The shot begins from <Picture 2>. The character, the clothing and the props are those of the reference sheet <Picture 1>. {video} The shot ends on <Picture 3>.

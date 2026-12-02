@@ -1,0 +1,4 @@
+# m.plan: the clips of label m (Mystic, v1tm025), read by run1115.sh at each job's start. A clip with a record is skipped.
+# token: <case>-f<forwards>-<r|a1|a2|b1|b2>-s<seed>[-d]   (drive_t1115.py)
+PLAN=ex2-f8-r-s42,ex2-f8-a1-s43,ex2-f8-a2-s43,ex2-f8-a1-s44,ex2-f8-a2-s44,ex2-f4-r-s42,ex2-f4-a1-s43,ex2-f4-a2-s43,ex2-f4-a1-s44,ex2-f4-a2-s44,ex2-f8-a2-s43-d
+OPT=
