@@ -1,0 +1,7 @@
+ID=t1131-j4
+TASK=t1131
+CONFIG=t1131-lx.fix
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1131
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1131/run1131.sh e1d48ddcc360fa1f8aac330d1ef70fca3c567467 lx.fix 570 ex4s-10-f4-a-s44,ex4-10-f4-a-s42 -
