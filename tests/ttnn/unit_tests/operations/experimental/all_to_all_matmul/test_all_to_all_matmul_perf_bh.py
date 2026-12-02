@@ -78,9 +78,20 @@ EXPECTED_NS = {
 
 
 # (device_params, topology): the ring runs without the line descriptor, the line only with it.
+# Skipped at collection, before the mesh fixture opens a fabric the process's descriptor cannot bring up.
 TOPOLOGIES = [
-    pytest.param(ring_device_params(trace_region_size=TRACE_REGION_BYTES), "ring", id="ring"),
-    pytest.param(line_device_params(trace_region_size=TRACE_REGION_BYTES), "line", id="line"),
+    pytest.param(
+        ring_device_params(trace_region_size=TRACE_REGION_BYTES),
+        "ring",
+        id="ring",
+        marks=pytest.mark.skipif(line_descriptor_set(), reason="ring cases run without the 1x4 line descriptor"),
+    ),
+    pytest.param(
+        line_device_params(trace_region_size=TRACE_REGION_BYTES),
+        "line",
+        id="line",
+        marks=pytest.mark.skipif(not line_descriptor_set(), reason="line cases run with the 1x4 line descriptor"),
+    ),
 ]
 TOPOLOGY = {"ring": ttnn.Topology.Ring, "line": ttnn.Topology.Linear}
 
