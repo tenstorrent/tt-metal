@@ -79,9 +79,23 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
   of the task's 5 allowed device jobs (008 and 031 ran).
 - Data folder 8.9 G at 18:50 (`jit/` 6.8 G). The 896x512 forward keeps a block checkpoint of about 0.8 G while it runs.
 
+- 22:03 the host rebooted (planned power cycle). It killed the reference at forward 8 block 29/50 and the two queued
+  jobs of run 4063 (`refpre1110`, `refturbo1110`). Forwards 1-7 and forward 8's block checkpoint (after block 20) were on disk.
+- 22:06 run 4095 relaunched only the Mystic reference: detached `ref1110` (log, rc: `tt-project/state/runs/4095/ref1110.{log,rc}`),
+  resumed after block 20 at about 39 s a block. Expected: forward 8 ends about 22:27, `ref.done` about 22:47, `all.done` about 23:07.
+- Not relaunched after the reboot, by the coordinator's 21:20 PST decision ("its Turbo reference is decided after the Mystic
+  table") and the ship-don't-study rule: `refpre1110` (forward 1 at 10s-896x512, about 5 h) and `refturbo1110` (Turbo's
+  reference, about 5 h). Both go into the table's "not run" list and the hand-off's follow-ups. Steps P and C below are
+  therefore open proposals, not planned work.
+- New in run 4095: `fin1110.py` (PCC of two sets of final rows: whole latent, top 45% band, under it, per still),
+  `sheet1110.py` (strips stacked into one sheet), `fin1110.sh [cell]` (one fasth3-cpu turn: `final-pcc.jsonl` in the result
+  folder and `strips/sheet-<cell>.png`), `wake1110.sh R <epoch>` (passes at `ref.done`; `B` now reads run 4095's rc).
+  Scratch of run 4095: the path in `tt-project/state/runs/4095/scratch.path` (the old `/tmp/t1110.NjBGfR` went with the reboot).
+
 ## Next steps
 A. Done in run 4063 (18:39-18:55 PST).
-B. At `ref-10s-448x256-s44/all.done` (`wake1110.sh B`): read `strips/ref-fp32torch-mystic025-exact-10s-448x256-s44.png` and
+B. At `ref-10s-448x256-s44/ref.done` (`wake1110.sh R`; the device-rows-through-torch-VAE strip follows at `all.done`,
+   about 20 min later: write its row when it is there, `bash tt-project/t1110/fin1110.sh` after `all.done`): read `strips/ref-fp32torch-mystic025-exact-10s-448x256-s44.png` and
    `strips/dev-latents-torchvae-mystic025-dense-10s-448x256-s44.png` beside `strips/dev-mystic025-dense-10s-448x256-s44.png`;
    add their rows to `ROWS.tsv`; if cheap, PCC of the device's final rows (`dev/10s-448x256-s44.rows.pt`) against the
    reference's `final.pt` over the whole latent and the top 45% band (a few lines with `ref1110.py`'s helpers, through
