@@ -29,7 +29,7 @@ from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rop
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
-from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config, qsa_score_configs
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config, prefill_2d_config, qsa_score_configs
 from models.demos.qwen38_flash_next.tt.ple_slots import row_slot_settle, row_slot_start, row_slot_write
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
@@ -1249,6 +1249,28 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
             self._col_proj(x, tw["wqkv"], None),
             self._decode_1d(x, tw["wk"], k_config),
             self._decode_1d(x, tw["wv"], v_config),
+        )
+
+    def _col_proj(self, x, weight, decode_progcfg):
+        """qwen36's interleaved projection. A prefill chunk whose whole per-core output block is too close to a
+        core's L1 takes its program config from the shapes (tt/matmul_configs.py prefill_2d_config): ttnn would size
+        that block from the L1 free at the call, and the same call could then compile a second program after the
+        traces were captured (the folded projection of a 1792-token row-split step, the last step of a prompt that
+        ends at max_seq_len)."""
+        config = None
+        if x.shape[-2] > tpc.TILE_SIZE and x.dtype == ttnn.bfloat16:
+            fp32_acc = getattr(self.compute_cfg, "fp32_dest_acc_en", True)
+            config = prefill_2d_config(
+                x.shape[-2], x.shape[-1], weight.shape[-1], weight.dtype, self.grid, fp32_acc=fp32_acc
+            )
+        if config is None:
+            return super()._col_proj(x, weight, decode_progcfg)
+        return ttnn.linear(
+            x,
+            weight,
+            compute_kernel_config=self.compute_cfg,
+            program_config=config,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
     def _wo_proj(self, x, weight):
