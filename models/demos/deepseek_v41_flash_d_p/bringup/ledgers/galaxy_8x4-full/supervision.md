@@ -1599,3 +1599,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 13:5x Applied CO.1 (carry-over, CPU) -> DG.1 (deps CO.1) -> GR.1. Run --until CO.1, then force-update model_bringup :=
   this branch (owner approved; backup pushed: model_bringup_backup_20261202), then resume --until GR.1.
 - 14:0x CO.1 PASS -> b169d927fa7 (MB-only tests, 5120 sweep recipe, MM_TUNED160 call-time in hooks.py, results/MB_ledger/ archive + README, single-branch README). CONVERGED (owner approved): dnijemcevic/model_bringup force-updated (lease on 0b09a80c16f) to this branch's tip; dnijemcevic/model_bringup_batching kept as an alias at the same commit; backup origin dnijemcevic/model_bringup_backup_20261202 = 0b09a80c16f.
+- 14:1x Working tree switched to dnijemcevic/model_bringup (same commit 865069aa97c; the alias pushed with it from now on). Resume --until GR.1 (DG.1, then GR.1).
