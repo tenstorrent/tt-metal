@@ -206,13 +206,14 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   for. In README and NOT CHECKED.
 - measure1122.sh rerun detached as `measure` (run 4151; rc in state/runs/4151/measure.rc): TABLE.txt gets job 137's rows
   when it ends.
-- Chain j12: started 03:55 PST by seqw (run 4142), its first submit refused: 8 FastH3 jobs already wait on blx04 (at most 8);
-  the chain retries by itself and is next of those waiting. No job id yet at 04:05 PST.
+- Chain j12: started 03:55 PST by seqw (run 4142); its submit was refused 3 times (8 FastH3 jobs already waited on blx04,
+  at most 8), then went in at 04:06:33 PST as blx04 job 149, ninth in line at 04:07 PST (one job running, each at most
+  600 s: it ends by about 05:48 PST at the worst). README lines on j12 name the job. `tt-device-mcp status -j 149`.
 - Obligations: progress filed for o408, o379 and o413 at 04:05 PST. No receipt yet: the orders are fixes this task
   does not land, and a plain receipt can close an obligation (o364 closed on task 1098's receipt with the order not met).
 
 ## Next wake (replaces the lists above)
-1. `cat j12.state`; `cat ../state/runs/4142/seqw.rc`; `cat ../state/runs/4151/measure.rc` (0: TABLE.txt has job 137's rows;
+1. `tt-device-mcp status -j 149`; `cat j12.state`; `cat ../state/runs/4142/seqw.rc`; `cat ../state/runs/4151/measure.rc` (0: TABLE.txt has job 137's rows;
    `grep -c v1tm025 /home/smarton/fasth3/private/served-vs-dense/TABLE.txt`); arm.j12.notify.txt is the facts text the
    watcher sent.
 2. j12's job ended: records of v1t-ex4s-10-f6-{a,c}-s45 (clips/index.jsonl): arm a forwards dddsss with no request switch,
