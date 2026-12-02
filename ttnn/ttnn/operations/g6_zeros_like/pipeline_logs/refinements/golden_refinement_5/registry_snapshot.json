@@ -1,0 +1,11 @@
+{
+  "supported": {
+    "dtype": [
+      "FLOAT32",
+      "BFLOAT8_B",
+      "BFLOAT16"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}

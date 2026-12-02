@@ -1,0 +1,14 @@
+{
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op_loose[1x12x128x128-dtype=FLOAT32]": {
+    "gate": "exact",
+    "math_fidelity": null
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op_loose[1x12x128x128-optional_tensor-dtype=FLOAT32]": {
+    "gate": "exact",
+    "math_fidelity": null
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op_loose[5x1x32x256-dtype=BFLOAT8_B]": {
+    "gate": "exact",
+    "math_fidelity": null
+  }
+}
