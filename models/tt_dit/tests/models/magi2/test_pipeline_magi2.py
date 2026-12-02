@@ -317,6 +317,16 @@ def test_preview_pass_time(mesh_device):
         switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
         switches["rope"] = (lambda on: ek_mod.ROPE.update(on=on), lambda: ek_mod.ROPE["on"])
         switches["postexact"] = (lambda on: tm_mod.POST_EXACT.update(on=on), lambda: tm_mod.POST_EXACT["on"])
+        # a23: MoE routing weights by all-to-all, MoE output linears as one K-concatenated matmul, RoPE rotation in
+        # the RoPE kernel; "a23" = all three together (off vs on)
+        switches["a2a"] = (lambda on: tm_mod.MOE_A2A.update(on=on), lambda: tm_mod.MOE_A2A["on"])
+        switches["moekcat"] = (lambda on: tm_mod.MOE_KCAT.update(on=on), lambda: tm_mod.MOE_KCAT["on"])
+        switches["roperot"] = (lambda on: ek_mod.ROPE_ROT.update(on=on), lambda: ek_mod.ROPE_ROT["on"])
+        # fused matmul + reduce-scatter for the row-parallel linears (opt-in MAGI2_MMRS; left at its default after)
+        switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
+        switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
+        group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
+        switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
         from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
 
         # a21, everything off (the tip: mix mode 0, row_sumsq + matmul) vs everything on (mix mode 2, mhc_stats,

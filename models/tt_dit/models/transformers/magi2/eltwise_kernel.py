@@ -136,22 +136,36 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
 RP_IN, RP_OUT = 0, 16
 # PartialRope.apply (bf16 out) as one generic_op; MAGI2_ROPE_KERNEL=0 for the ttnn ops; toggled by tests.
 ROPE = {"on": os.environ.get("MAGI2_ROPE_KERNEL", "1") != "0"}
+# The RoPE rotation (rotate_half, a +-1 permutation) built exactly inside rope_apply's reader from x's own tiles
+# (16-wide face columns), instead of PartialRope's fp32 matmul with the permutation matrix (which runs x through the
+# FPU's narrower operand registers and costs two matmuls per attention); MAGI2_ROPE_ROT=0 for the matmul. Toggled by
+# tests (same-job A/B).
+ROPE_ROT = {"on": os.environ.get("MAGI2_ROPE_ROT", "1") != "0"}
 
 
-def rope_apply(x: ttnn.Tensor, rot: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
+def rope_apply(x: ttnn.Tensor, rot: ttnn.Tensor | None, cos: ttnn.Tensor, sin: ttnn.Tensor,
+               half: int = 0) -> ttnn.Tensor:  # fmt: skip
     """round(x * cos + rot * sin) to bf16 with the fp32 arithmetic of PartialRope.apply's ttnn ops: x / rot fp32
-    [..., R, D] (rot = x @ the rotation), cos / sin fp32 [1, 1, Rt, D] (row t of x uses table row t mod Rt)."""
+    [..., R, D] (rot = x @ the rotation), cos / sin fp32 [1, 1, Rt, D] (row t of x uses table row t mod Rt).
+    rot None: the rotation is made in the reader, exactly: rot[:, k] = x[:, k + half] (k < half), x[:, k - half]
+    (half <= k < 2 half), 0 after; the -1 of rotate_half's first half must be in `sin` (half a multiple of 16)."""
+    in_place_rot = rot is None
+    if in_place_rot:
+        assert half > 0 and half % 16 == 0, half
+        rot = x
     for name, t in (("x", x), ("rot", rot), ("cos", cos), ("sin", sin)):
         _interleaved(name, t, ttnn.float32)
     D = x.padded_shape[-1]
     assert D == x.shape[-1] and D % TILE == 0 and list(rot.padded_shape) == list(x.padded_shape), x.padded_shape
+    assert not in_place_rot or 2 * half <= D, (half, D)
     assert cos.padded_shape[-1] == D and list(sin.padded_shape) == list(cos.padded_shape), cos.padded_shape
     rows, rtm = _rows(x), _rows(cos) // TILE
     assert rows % TILE == 0 and (rows // TILE) % rtm == 0, (rows, rtm)
     device = x.device()
     out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, x.memory_config())
-    io = [x, rot, cos, sin, out]
-    key = ("rope", id(device), rows // TILE, D // TILE, rtm) + tuple(t.memory_config().buffer_type for t in io)
+    io = [x, cos, sin, out] if in_place_rot else [x, rot, cos, sin, out]
+    key = ("rope", id(device), rows // TILE, D // TILE, rtm, half if in_place_rot else 0) + tuple(
+        t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -168,10 +182,11 @@ def rope_apply(x: ttnn.Tensor, rot: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Ten
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[RP_IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
         compute_cfg.unpack_to_dest_mode = modes
+        rd = wd + [("RP_ROT", str(int(in_place_rot))), ("RP_HALF_F", str(half // 16 if in_place_rot else 0))]
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_rope.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=rd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
@@ -183,6 +198,60 @@ def rope_apply(x: ttnn.Tensor, rot: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Ten
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     kernels[0].common_runtime_args = [t.buffer_address() for t in (x, rot, cos, sin)]
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
+def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+    """a [1, H, R, Da] bf16 (heads), b [1, 1, R, Cb] bf16, c [1, 1, R, Cc] bf16, masks: M fp32 [1, 1, R, 1] 0/1 row
+    masks -> [1, 1, R, H * Da + Cb + M * Cc] bf16 = concat([a's heads side by side, b, c * mask_0, ..., c * mask_M-1])
+    (MultiHeadMoELayer's K-concatenated input: merge_heads(a), the shared hidden, mask_kcat(c)), c's memory config."""
+    for name, t in (("a", a), ("b", b), ("c", c)):
+        _interleaved(name, t, ttnn.bfloat16)
+    M = len(masks)
+    assert 1 <= M <= 3
+    for i, m in enumerate(masks):
+        _interleaved(f"mask{i}", m, ttnn.float32)
+    H, R = a.padded_shape[1], a.padded_shape[2]
+    assert a.padded_shape[0] == 1 and list(b.padded_shape)[:3] == [1, 1, R] and list(c.padded_shape)[:3] == [1, 1, R]
+    for t in (a, b, c):
+        assert t.shape[-1] == t.padded_shape[-1] and t.shape[-1] % TILE == 0 and t.shape[-2] == R, t.shape
+    dt, cb, cc = a.padded_shape[-1] // TILE, b.padded_shape[-1] // TILE, c.padded_shape[-1] // TILE
+    rt, rtm = R // TILE, _rows(masks[0]) // TILE
+    assert R % TILE == 0 and rt % rtm == 0, (R, masks[0].padded_shape)
+    ct = H * dt + cb + M * cc
+    mlist = (list(masks) * 3)[:3]
+    device = c.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, ct * TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         c.memory_config())  # fmt: skip
+    io = [a, b, c, *masks, out]
+    key = ("moe_kcat", id(device), H, dt, cb, cc, rt, M, rtm) + tuple(
+        t.memory_config().buffer_type for t in [a, b, c, masks[0], out])
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(rt, grid)  # one row-tile per work unit
+        wd = _work_defines(rt, grid)
+        cbs = [_cb(cores, KC_OUT, 2 * ct, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
+        reader_ct = [KC_OUT, KC_RAW, M, H, dt, cb, cc, rt, rtm]
+        for t in [a, b, c, *mlist]:
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [KC_OUT, ct, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_moe_kcat.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686307 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address(), c.buffer_address()] + [
+        m.buffer_address() for m in mlist]
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
