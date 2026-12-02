@@ -1131,8 +1131,7 @@ def test_mk_e2e(mesh_device, monkeypatch):
         _row("plain", spec_why if spec_mode == "plain" else "no MTP step on this build", live, len(ids), ttft_s * 1e3,
              1e3 / step_ms, step_ms, f"ids {_ids_sha(outs)}")  # fmt: skip
     _spec_gate(spec_r, gates, spec_why)
-    if getattr(getattr(backend, "head", None), "outs", None) is not None:
-        _head_gather_equal(backend)
+    _head_gather_equal(backend)
     if PF_BENCH > 0:
         _pf_bench(backend, mesh_device, tok, PF_BENCH)
     if isinstance(source, TileCache) and not source.ready:
