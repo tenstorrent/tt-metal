@@ -449,3 +449,17 @@ def test_glx_mesh_dram_sharded_weight(mesh_device, M):
     ref = a_t[0, 0].float() @ w_t
     for d, got in enumerate(_all_dies(y, M, N)):
         assert pcc(got, ref) >= 0.999, f"die {d}"
+
+
+@GMESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("op, S", [("gdn_out", 128), ("l70_ff2", 512), ("gdn_out", 4096)])
+def test_glx_all_gather_matmul_multicast(mesh_device, axis, op, S):
+    """GCL: the multicast gather (debug hook CCL_MC=1; off by default, DESIGN §2.23): fused calls on fresh data (on the
+    4-die ring the hook changes nothing: the QB2 schedule runs there)."""
+    cw, _ = ag_weight(mesh_device, axis, op)
+    cw._calls.clear()
+    check_ag(mesh_device, axis, op, S, "fused", calls=2 if S < 4096 else 1, seed0=60, CCL_MC="1")
+    cw._calls.clear()
