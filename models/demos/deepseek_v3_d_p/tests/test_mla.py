@@ -26,7 +26,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import measure_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
 from models.demos.deepseek_v3_d_p.tests.reference_runners import run_reference_mla
@@ -855,22 +855,27 @@ def _run_chunked_prefill(
                 )
 
             if determinism_check:
-                # On device (tests/measure/determinism.py): RUNS eager forwards and RUNS replays of a captured one,
-                # each against the first, and the first replay against the first eager run. Collect rather than
-                # assert: one report listing every non-deterministic (user, iter).
-                failure = check_determinism(
+                # On device (tests/measure/determinism.py): eager forwards and replays of a captured one, each
+                # against the first, and the first replay against the first eager run; the output and the KVPE
+                # cache the forward writes in place. The test owns the cache: the helper compares it and never frees
+                # it. Collect rather than assert: one report listing every non-deterministic (user, iter).
+                def _step():
+                    return _forward(), tt_kvpe_cache.storage
+
+                result = measure_determinism(
                     mesh_device,
-                    _forward,
-                    lambda: TracedStep(
+                    _step,
+                    name=f"user {u} iter {i}",
+                    outputs=["hidden", "KVPE cache"],
+                    traced=lambda: TracedStep(
                         mesh_device,
-                        _forward,
+                        _step,
                         attach=mla_tt.set_trace_controller,
                         detach=lambda: mla_tt.set_trace_controller(None),
                     ),
                 )
-                logger.info(f"  user {u} iter {i}: determinism {'FAIL' if failure else 'PASS'}")
-                if failure:
-                    det_failures.append((u, i, failure))
+                logger.info(f"  {result.name}: determinism {'PASS' if result.ok else 'FAIL'}")
+                det_failures.extend(result.failures)
             if host_times is not None:
                 host_times["untraced"], host_times["traced"], host_times["trace_pcc"] = measure_host(
                     mesh_device,
@@ -913,11 +918,10 @@ def _run_chunked_prefill(
 
     if determinism_check:
         if det_failures:
-            msg = "\n".join(f"user {u} iter {i}: {failure}" for u, i, failure in det_failures)
-            pytest.fail(f"Chunked prefill is not deterministic:\n{msg}")
+            pytest.fail("Chunked prefill is not deterministic:\n" + "\n".join(det_failures))
         logger.success(
-            f"✓ Chunked prefill determinism: {RUNS} eager runs, {RUNS} replays and traced vs eager identical "
-            f"for every forward ({n_iters} iter(s) x {num_users} user(s))"
+            f"✓ Chunked prefill determinism: eager runs, trace replays and traced vs eager identical, output and "
+            f"KVPE cache, for every forward ({n_iters} iter(s) x {num_users} user(s))"
         )
         return
 
