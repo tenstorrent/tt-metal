@@ -7,12 +7,16 @@
 // x bf16 (widened exactly to fp32 in dest), rs (row-broadcast tile) and w (the row's modality weight) fp32 unpacked
 // to dest exactly, two fp32 SFPU multiplies (mul_binary_tile, as ttnn.multiply on fp32), then with OUT_BF16 the
 // fp32 -> bf16 typecast in dest (as ttnn.multiply(..., dtype=bfloat16)'s post-op typecast).
+// NA_WROW: for row-tiles of one modality the reader sends only the weight row (row 0 of the tile), broadcast over
+// the rows here by the exact fp32 unpack-to-dest row broadcast; a per-row-tile flag (CB_FLAG, 1 = mixed rows)
+// selects the full-tile copy instead.
 // Dest slots (fp32, half sync: 4 tiles): 0 = acc, 1 = operand.
 
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/typecast.h"
@@ -28,6 +32,7 @@ constexpr uint32_t CB_W = get_compile_time_arg_val(2);
 constexpr uint32_t CB_OUT = get_compile_time_arg_val(3);
 constexpr uint32_t CT = get_compile_time_arg_val(4);
 constexpr bool OUT_BF16 = get_compile_time_arg_val(5) != 0;
+constexpr uint32_t CB_FLAG = get_compile_time_arg_val(6);
 constexpr uint32_t D_ACC = 0, D_OP = 1;
 
 FORCE_INLINE void round_to_bf16() {
@@ -36,6 +41,24 @@ FORCE_INLINE void round_to_bf16() {
     typecast_tile_init<f32, bf16>();
     typecast_tile<f32, bf16>(D_ACC);
 }
+
+#if NA_WROW
+// The reader's flag word of the current row-tile, read by the unpack thread and passed to math / pack (as
+// deepseek_moe_post_combine_reduce_compute.cpp's read_tile_value_uint16).
+FORCE_INLINE uint32_t read_flag() {
+    uint32_t value = 0;
+    UNPACK({
+        uint32_t operand_id = get_operand_id(CB_FLAG);
+        uint32_t byte_address = get_local_cb_interface(operand_id).fifo_rd_ptr << 4;
+        value = reinterpret_cast<volatile uint32_t*>(byte_address)[0];
+        mailbox_write(ckernel::ThreadId::MathThreadId, value);
+        mailbox_write(ckernel::ThreadId::PackThreadId, value);
+    })
+    MATH(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    return value;
+}
+#endif
 }  // namespace
 
 void kernel_main() {
@@ -46,14 +69,25 @@ void kernel_main() {
     const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
 
     CircularBuffer cbx(CB_X), cbrb(CB_RB), cbw(CB_W), cbo(CB_OUT);
+#if NA_WROW
+    CircularBuffer cbf(CB_FLAG);
+#endif
+    uint32_t mixed = 1;
     uint32_t cur_r = 0xFFFFFFFFu;
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / CT;
         if (r != cur_r) {
             if (cur_r != 0xFFFFFFFFu) {
                 cbrb.pop_front(1);
+#if NA_WROW
+                cbf.pop_front(1);
+#endif
             }
             cbrb.wait_front(1);
+#if NA_WROW
+            cbf.wait_front(1);
+            mixed = read_flag();
+#endif
             cur_r = r;
         }
         cbx.wait_front(1);
@@ -67,8 +101,14 @@ void kernel_main() {
         copy_tile(CB_RB, 0, D_OP);
         mul_binary_tile_init();
         mul_binary_tile(D_ACC, D_OP, D_ACC);
-        copy_init(CB_W);
-        copy_tile(CB_W, 0, D_OP);
+        if (mixed) {
+            copy_init(CB_W);
+            copy_tile(CB_W, 0, D_OP);
+        } else {
+            unary_bcast_init<BroadcastType::ROW>(CB_W);
+            unary_bcast<BroadcastType::ROW>(CB_W, 0, D_OP);
+            unary_bcast_uninit<BroadcastType::ROW>(CB_W);
+        }
         mul_binary_tile_init();
         mul_binary_tile(D_ACC, D_OP, D_ACC);
         if constexpr (OUT_BF16) {
@@ -85,5 +125,8 @@ void kernel_main() {
     }
     if (cur_r != 0xFFFFFFFFu) {
         cbrb.pop_front(1);
+#if NA_WROW
+        cbf.pop_front(1);
+#endif
     }
 }

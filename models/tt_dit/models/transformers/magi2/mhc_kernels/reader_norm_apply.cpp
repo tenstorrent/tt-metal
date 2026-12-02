@@ -63,6 +63,10 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbx(cb_x), cbrb(cb_rb), cbw(cb_w), cbraw(cb_raw);
+#if NA_WROW
+    constexpr uint32_t cb_flag = NA_CB_FLAG;
+    CircularBuffer cbflag(cb_flag);
+#endif
 
     // private scratch: reserved once, never pushed
     cbraw.reserve_back(S_COUNT);
@@ -127,16 +131,34 @@ void kernel_main() {
                 }
             }
             cbrb.push_back(1);
+#if NA_WROW
+            cbflag.reserve_back(1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_flag)) = ucode == 0xFF ? 1 : 0;
+            cbflag.push_back(1);
+#endif
             cur_r = r;
         }
 
         cbw.reserve_back(1);
         const uint32_t w_dst = get_write_ptr(cb_w);
+#if NA_WROW
+        // one modality (or none): only the weight row, row 0 of faces 0 and 1 (64 bytes each); compute broadcasts it
+        if (ucode < M) {
+            const uint32_t page = ucode * Ct + c;
+            noc_async_read(s_wb.get_noc_addr(page, 0), w_dst, 64);
+            noc_async_read(s_wb.get_noc_addr(page, 1024), w_dst + 1024, 64);
+        } else if (ucode == M) {
+            noc_async_read(zero_noc, w_dst, 64);
+            noc_async_read(zero_noc, w_dst + 1024, 64);
+        } else
+#else
         if (ucode < M) {
             noc.async_read(s_wb, cbw, FP, {.page_id = ucode * Ct + c}, {.offset_bytes = 0});
         } else if (ucode == M) {
             noc_async_read(zero_noc, w_dst, FP);
-        } else {
+        } else
+#endif
+        {
             for (uint32_t k = 0; k < M; ++k) {
                 noc.async_read(s_wb, cbraw, FP, {.page_id = k * Ct + c}, {.offset_bytes = (S_W + k) * FP});
             }

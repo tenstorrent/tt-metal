@@ -312,12 +312,19 @@ def test_preview_pass_time(mesh_device):
             "mm_narrow": (lambda on: layers_magi2.MM.update(narrow=on), mm_state),
             "mm_wide": (lambda on: layers_magi2.MM.update(wide=on), mm_state),
         }
+        from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek_mod
+
+        switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
+        switches["rope"] = (lambda on: ek_mod.ROPE.update(on=on), lambda: ek_mod.ROPE["on"])
+        switches["postexact"] = (lambda on: tm_mod.POST_EXACT.update(on=on), lambda: tm_mod.POST_EXACT["on"])
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
         ab_list = [n for n in ab_names.replace("+", ",").split(",") if n in switches and not n.startswith("mm")]
         if "eltwise" in ab_list and "mhccoef" not in ab_list:
             ab_list.append("mhccoef")  # the eltwise A/B also measures the mHC coefficient pass
+        if "normwrow" in ab_list and "rope" not in ab_list:
+            ab_list.append("rope")  # the normwrow A/B also measures the RoPE kernel
         # the A/Bs on the pipeline default MoE path (fused routed experts) unless MAGI2_AB_FUSED=0
         ab_fused = bool(ab_list) and os.environ.get("MAGI2_AB_FUSED", "1") == "1"
         for m in _moes(model) if ab_fused else []:
