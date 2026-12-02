@@ -9,7 +9,7 @@
 
 namespace ttnn::prim::qsr {
 
-tt::tt_metal::ProgramDescriptor MoveProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_artifacts(
     const MoveOperationAttributes& operation_attributes,
     const MoveTensorArgs& tensor_args,
     Tensor& tensor_return_value) {
@@ -22,7 +22,7 @@ tt::tt_metal::ProgramDescriptor MoveProgramFactory::create_descriptor(
         operation_attributes.output_mem_config, output.dtype(), operation_attributes.backwards};
     const copy_args_t copy_args{input, std::make_optional(output)};
 
-    return CopyDeviceOperation::SameMemoryConfig::create_descriptor(copy_attrs, copy_args, output);
+    return CopyDeviceOperation::SameMemoryConfig::create_program_artifacts(copy_attrs, copy_args, output);
 }
 
 }  // namespace ttnn::prim::qsr
