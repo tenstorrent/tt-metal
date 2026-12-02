@@ -25,8 +25,9 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         "FusedRecurrentGdnProgramConfig",
         R"doc(Geometry of ttnn.transformer.fused_recurrent_gated_delta_rule: how the (batch, value head) work is cut
         into units and placed on the grid. A unit is one V-slice of one head; a head split into NV slices runs on
-        NV cores, and its results are bit-identical to the unsplit head's. A field left None is chosen by the op.
-        This build runs one unit per core.
+        NV cores, and its results are bit-identical to the unsplit head's. A field left None is chosen by the op:
+        it splits a head in four while the units take at most 72 cores, in two while they fit the grid, and not at
+        all otherwise. This build runs one unit per core.
 
         Keyword Args:
             num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4, a divisor of V / 32 (V / 32 / NV tile

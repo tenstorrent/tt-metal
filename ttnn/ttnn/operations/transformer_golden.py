@@ -1865,7 +1865,14 @@ def fused_recurrent_gated_delta_rule_geometry_golden(
             raise ValueError(f"num_slices ({num_slices}) must divide V / 32 ({vt})")
     if units_per_core is not None and units_per_core < 1:
         raise ValueError(f"units_per_core must be at least 1, got {units_per_core}")
-    nv = num_slices if num_slices is not None else 1
+    if num_slices is not None:
+        nv = num_slices
+    elif vt % 4 == 0 and heads * 4 <= min(grid_cores, 72):
+        nv = 4  # the op's pick: four slices up to 72 cores, two while they fit the grid, else whole heads
+    elif vt % 2 == 0 and heads * 2 <= grid_cores:
+        nv = 2
+    else:
+        nv = 1
     n = heads * nv
     c = -(-n // units_per_core) if units_per_core is not None else min(n, grid_cores)
     if c > grid_cores:

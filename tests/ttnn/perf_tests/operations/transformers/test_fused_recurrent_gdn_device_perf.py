@@ -6,11 +6,10 @@
 
 test_run_fused_recurrent_gdn (the target) runs each served decode shape between Tracy signposts: one warm-up call,
 then CALLS calls. test_device_perf_fused_recurrent_gdn (the gate, collected by the device-perf marker) runs the target
-under the device profiler and checks, per shape, the recurrence program's device kernel time (mean of launches 2..CALLS),
-the device kernel time of the whole call (every device op the wrapper issues, same mean) and the device-op count per
-call against the values stored in EXPECTED. Both bounds are enforced: a faster result also fails until the stored
-values are updated, so a PR that moves the numbers states them. The gate writes one row per shape for the device-perf
-report, in that report's columns. The report's check reads the same mean against the same bounds.
+under the device profiler and checks, per shape, the recurrence program's device kernel time (mean of launches 2..CALLS)
+and the device-op count per call against the values stored in EXPECTED. Both bounds are enforced: a faster result also
+fails until the stored values are updated, so a PR that moves the numbers states them. The gate writes one row per shape
+for the device-perf report, in that report's columns. The report's check reads the same mean against the same bounds.
 
 test_traced_replay_time (not collected by the marker) reports the host-side cost of a traced replay of the call; it is
 logged, not gated."""
@@ -19,6 +18,7 @@ import re
 import zlib
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 import pandas as pd
 import pytest
@@ -33,10 +33,11 @@ from models.common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import SHAPES, make_inputs
 
 OP = ttnn.transformer.fused_recurrent_gated_delta_rule
+Config = ttnn.transformer.FusedRecurrentGdnProgramConfig
 OP_NAME = "FusedRecurrentGatedDeltaRuleDeviceOperation"  # the recurrence program's OP CODE in the ops report
 K = V = 128
 CALLS = 6  # calls between the signposts; launch 1 is dropped, the mean of 2..CALLS is the measurement
-MARGIN = 0.05  # applied to both bounds of the two time gates
+MARGIN = 0.05  # applied to both bounds of the time gate
 TARGET = "tests/ttnn/perf_tests/operations/transformers/test_fused_recurrent_gdn_device_perf.py::test_run_fused_recurrent_gdn"
 REPORT_COLS = ("DEVICE FW", "DEVICE KERNEL", "DEVICE BRISC KERNEL")  # the durations the device-perf report takes
 
@@ -46,16 +47,22 @@ class Row:
     shape: str  # key of SHAPES (per-device head counts)
     B: int
     T: int
+    num_slices: Optional[int] = None  # V-slices per head; None is the op's pick
     layer_inputs: bool = False  # bf16 q, k, v, g and beta, with q and k normalised in the kernel
 
 
 # The served decode shapes: single-token decode at the served head counts and batch widths, and the verify path at
-# HV 12 (T = 1 + draft tokens). b32_hv12_t1 is the batch-32 serving target; it does not fit the current op (one core
-# per (b, hv)) and is skipped until it does, so the table keeps its shape. The rows take fp32 inputs with q and k
-# normalised on the host, except b1_hv12_t1_bf16_norm, which takes the inputs as the layer has them.
+# HV 12 (T = 1 + draft tokens). Every row runs the geometry the op picks, except the two that pin the slices of a
+# head: at B 1 and HV 12 the op picks four, and the nv1 and nv2 rows are the whole head and two slices of it.
+# b32_hv12_t1 is the batch-32 serving target; it does not fit the current op (one unit per core) and is skipped until
+# it does, so the table keeps its shape.
+# The rows take fp32 inputs with q and k normalised on the host, except b1_hv12_t1_bf16_norm, which takes the inputs
+# as the layer has them.
 ROWS = {
     "b1_hv12_t1": Row("qwen27b_tp4", 1, 1),
     "b1_hv12_t1_bf16_norm": Row("qwen27b_tp4", 1, 1, layer_inputs=True),
+    "b1_hv12_t1_nv1": Row("qwen27b_tp4", 1, 1, num_slices=1),
+    "b1_hv12_t1_nv2": Row("qwen27b_tp4", 1, 1, num_slices=2),
     "b8_hv12_t1": Row("qwen27b_tp4", 8, 1),
     "b32_hv12_t1": Row("qwen27b_tp4", 32, 1),
     "b1_hv6_t1": Row("qwen27b_tp8", 1, 1),
@@ -70,22 +77,23 @@ ROWS = {
 @dataclass(frozen=True)
 class Expected:
     program_us: float  # recurrence program, device kernel duration
-    chain_us: float  # every device op of one call, device kernel durations summed
     ops_per_call: int
 
 
-# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-03 (run 47123043379),
-# with the op as on main (one program per call). On a P100 b8_hv12_t1 takes 41.88, which is outside the margin.
+# Blackhole P150b, Release build with the profiler. Taken on the device-perf CI runner on 2026-12-04 (run 47314993444),
+# with the geometry the op picks (V-slices, one unit per core). On a P100 several rows are outside the margin.
 EXPECTED_BLACKHOLE = {
-    "b1_hv12_t1": Expected(program_us=18.18, chain_us=18.18, ops_per_call=1),
-    "b1_hv12_t1_bf16_norm": Expected(program_us=21.51, chain_us=21.51, ops_per_call=1),
-    "b8_hv12_t1": Expected(program_us=38.90, chain_us=38.90, ops_per_call=1),
-    "b1_hv6_t1": Expected(program_us=14.95, chain_us=14.95, ops_per_call=1),
-    "b1_hv32_t1": Expected(program_us=23.98, chain_us=23.98, ops_per_call=1),
-    "b1_hv24_t1": Expected(program_us=22.71, chain_us=22.71, ops_per_call=1),
-    "b1_hv12_t4": Expected(program_us=44.76, chain_us=44.76, ops_per_call=1),
-    "b1_hv12_t8": Expected(program_us=79.01, chain_us=79.01, ops_per_call=1),
-    "b1_hv12_t12": Expected(program_us=113.44, chain_us=113.44, ops_per_call=1),
+    "b1_hv12_t1": Expected(program_us=13.67, ops_per_call=1),
+    "b1_hv12_t1_bf16_norm": Expected(program_us=14.45, ops_per_call=1),
+    "b1_hv12_t1_nv1": Expected(program_us=18.27, ops_per_call=1),
+    "b1_hv12_t1_nv2": Expected(program_us=14.84, ops_per_call=1),
+    "b8_hv12_t1": Expected(program_us=39.10, ops_per_call=1),
+    "b1_hv6_t1": Expected(program_us=11.27, ops_per_call=1),
+    "b1_hv32_t1": Expected(program_us=24.11, ops_per_call=1),
+    "b1_hv24_t1": Expected(program_us=19.29, ops_per_call=1),
+    "b1_hv12_t4": Expected(program_us=26.03, ops_per_call=1),
+    "b1_hv12_t8": Expected(program_us=41.76, ops_per_call=1),
+    "b1_hv12_t12": Expected(program_us=57.33, ops_per_call=1),
 }
 
 
@@ -93,10 +101,21 @@ def _to_device(device, t, dtype=ttnn.float32):
     return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
+def _config(row):
+    return None if row.num_slices is None else Config(num_slices=row.num_slices)
+
+
 def _fits(device, row):
-    sh = SHAPES[row.shape]
-    grid = device.compute_with_storage_grid_size()
-    return row.B * sh.num_value_heads <= grid.x * grid.y
+    """Whether the row's units run one per core on this grid."""
+    geometry = ttnn.transformer.fused_recurrent_gated_delta_rule_geometry(
+        batch_size=row.B,
+        num_value_heads=SHAPES[row.shape].num_value_heads,
+        value_dim=V,
+        grid_size=device.compute_with_storage_grid_size(),
+        num_tokens=row.T,
+        program_config=_config(row),
+    )
+    return geometry.units_per_core == 1
 
 
 def _stage(device, row, seed):
@@ -121,6 +140,7 @@ def _call(inputs, row):
         initial_state=inputs["initial_state"],
         output_final_state=not per_token,
         output_per_token_state=per_token,
+        program_config=_config(row),
         use_qk_l2norm_in_kernel=row.layer_inputs,
     )
 
@@ -131,7 +151,7 @@ def test_run_fused_recurrent_gdn(device):
         pytest.skip("fused_recurrent_gated_delta_rule is Blackhole-only")
     for name, row in ROWS.items():
         if not _fits(device, row):
-            logger.info(f"{name}: not runnable today (B * HV exceeds the grid, one core per (b, hv)); skipped")
+            logger.info(f"{name}: not runnable today (its units exceed the grid, one unit per core); skipped")
             continue
         inputs = _stage(device, row, seed=zlib.crc32(name.encode()))
         o, state = _call(inputs, row)  # warm-up: JIT and program cache
@@ -182,20 +202,18 @@ def _mean(values):
 
 
 def _summarize(ops):
-    """From one row's region: program_us, chain_us (means over calls 2..CALLS) and ops_per_call, and the recurrence
-    program's durations in calls 2..CALLS."""
+    """From one row's region: program_us (mean over calls 2..CALLS) and ops_per_call, and the recurrence program's
+    durations in calls 2..CALLS."""
     assert len(ops) % CALLS == 0, f"{len(ops)} device ops between the signposts is not a multiple of {CALLS} calls"
     per_call = len(ops) // CALLS
-    program, chain = [], []
+    program = []
     for c in range(CALLS):
         call = ops[c * per_call : (c + 1) * per_call]
         rec = [d for code, d in call if _is_recurrence(code)]
         assert len(rec) == 1, f"call {c + 1}: {len(rec)} recurrence programs among {[code for code, _ in call]}"
         program.append(rec[0])
-        chain.append(sum(d["DEVICE KERNEL"] for _, d in call))
     measured = {
         "program_us": _mean([d["DEVICE KERNEL"] for d in program[1:]]) / 1000.0,
-        "chain_us": _mean(chain[1:]) / 1000.0,
         "ops_per_call": float(per_call),
     }
     return measured, program[1:]
@@ -237,17 +255,13 @@ def test_device_perf_fused_recurrent_gdn():
             continue
         measured, calls = _summarize(regions[name])
         logger.info(
-            f"{name}: program {measured['program_us']:.2f} us (expected {expected.program_us}), chain "
-            f"{measured['chain_us']:.2f} us (expected {expected.chain_us}), {int(measured['ops_per_call'])} device ops "
-            f"per call (expected {expected.ops_per_call})"
+            f"{name}: program {measured['program_us']:.2f} us (expected {expected.program_us}), "
+            f"{int(measured['ops_per_call'])} device ops per call (expected {expected.ops_per_call})"
         )
-        bounds = check_device_perf(
-            measured, MARGIN, {"program_us": expected.program_us, "chain_us": expected.chain_us}, assert_on_fail=False
-        )
-        for col in ("program_us", "chain_us"):
-            lo, hi = bounds[f"Lower Threshold {col}"], bounds[f"Upper Threshold {col}"]
-            if not lo <= measured[col] <= hi:
-                failures.append(f"{name}: {col} {measured[col]:.2f} outside [{lo:.2f}, {hi:.2f}]")
+        bounds = check_device_perf(measured, MARGIN, {"program_us": expected.program_us}, assert_on_fail=False)
+        lo, hi = bounds["Lower Threshold program_us"], bounds["Upper Threshold program_us"]
+        if not lo <= measured["program_us"] <= hi:
+            failures.append(f"{name}: program_us {measured['program_us']:.2f} outside [{lo:.2f}, {hi:.2f}]")
         if int(measured["ops_per_call"]) != expected.ops_per_call:
             failures.append(
                 f"{name}: {int(measured['ops_per_call'])} device ops per call, expected {expected.ops_per_call}"

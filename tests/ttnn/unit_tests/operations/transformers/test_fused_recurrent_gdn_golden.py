@@ -253,6 +253,35 @@ def test_geometry_unit_ids(batch_size, num_value_heads, num_slices):
     assert repr(geo).startswith("FusedRecurrentGdnGeometry(num_slices=")
 
 
+# (B, HV, V) -> the op's pick of NV on the 110-core grid of a p150: four slices up to 72 cores, two while they fit the
+# grid, else whole heads; NV divides V / 32.
+PICKS = [
+    ((1, 12, 128), 4),  # Qwen3.6-27B TP 4: 48 cores
+    ((1, 6, 128), 4),  # TP 8
+    ((2, 8, 128), 4),  # 35B-A3B TP 4 at B 2: 64 cores
+    ((3, 6, 128), 4),  # 72 cores
+    ((1, 24, 128), 2),  # Kimi-K3: four slices would take 96 cores
+    ((2, 12, 128), 2),
+    ((1, 32, 128), 2),  # Qwen3.5-9B: 64 cores
+    ((4, 12, 128), 2),  # 96 cores
+    ((8, 12, 128), 1),  # two slices would take 192 cores
+    ((1, 12, 64), 2),  # V / 32 = 2
+    ((1, 12, 32), 1),
+    ((1, 12, 96), 1),  # V / 32 = 3
+]
+
+
+@pytest.mark.parametrize("shape, num_slices", PICKS, ids=[f"B{s[0]}-HV{s[1]}-V{s[2]}" for s, _ in PICKS])
+def test_geometry_default_num_slices(shape, num_slices):
+    """The op's pick of NV when the program config leaves it out; the helper and the mirror agree on it."""
+    batch_size, num_value_heads, value_dim = shape
+    kwargs = dict(batch_size=batch_size, num_value_heads=num_value_heads, value_dim=value_dim)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(11, 10))
+    ref = mirror(**kwargs, grid_size=(11, 10))
+    assert geo.num_slices == ref["num_slices"] == num_slices
+    assert geo.num_units == geo.num_cores == batch_size * num_value_heads * num_slices and geo.units_per_core == 1
+
+
 RULES = [
     ("num_slices", dict(program_config=Config(num_slices=3)), r"num_slices must be 1, 2 or 4"),
     ("num_slices divides", dict(value_dim=96, program_config=Config(num_slices=2)), r"must divide V / 32"),

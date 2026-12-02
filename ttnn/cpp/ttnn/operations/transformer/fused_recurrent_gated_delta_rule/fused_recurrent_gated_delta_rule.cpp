@@ -30,8 +30,20 @@ namespace {
 
 constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 
-// The op's pick of NV when the program config leaves it out.
-uint32_t default_num_slices(uint32_t /*heads*/, uint32_t /*Vt*/, uint32_t /*grid_cores*/) { return 1; }
+// The op's pick of NV when the program config leaves it out, one unit per core. Splitting a head shortens a core's
+// compute, but the head's state bytes stay, and every extra core adds DRAM and NoC traffic. Measured on a P100 at
+// T = 1 and T = 4, fp32 and bf16 inputs, 6 to 96 heads: four slices won up to 72 cores and lost to two slices at 96;
+// two slices won wherever they fit the grid.
+constexpr uint32_t kMaxCoresFourSlices = 72;
+uint32_t default_num_slices(uint32_t heads, uint32_t Vt, uint32_t grid_cores) {
+    if (Vt % 4 == 0 && heads * 4 <= std::min(grid_cores, kMaxCoresFourSlices)) {
+        return 4;
+    }
+    if (Vt % 2 == 0 && heads * 2 <= grid_cores) {
+        return 2;
+    }
+    return 1;
+}
 
 }  // namespace
 
