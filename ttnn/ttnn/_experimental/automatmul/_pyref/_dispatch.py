@@ -321,9 +321,10 @@ class Launcher:
     (as (index, extent bytes)). The descriptor is converted in place."""
 
     def __init__(self, device, prog, slots, io, weights=()):
-        from ._guards import check_program  # NOC: K1 / K4 once per built program (DESIGN.md §2.18 NOC)
+        from ._guards import check_program, launch_geometry  # K1 / K4 / X7 / K5-K7 once per built program
+        from ._hw import probe_coords
 
-        check_program(prog)
+        check_program(prog, geo=launch_geometry(probe_coords(device), device))
         self.prog = prog
         self.nio = len(io)
         addrs = [t.buffer_address() for t in io]
@@ -427,10 +428,12 @@ class MeshLauncher:
         self.nio = len(io)
         addrs = [t.buffer_address() for t in io]
         pds = [p for _, _, p in progs]
-        from ._guards import check_program  # NOC: K1 / K4 on every die's program (DESIGN.md §2.18 NOC)
+        from ._guards import check_program, launch_geometry  # K1 / K4 / X7 / K5-K7 on every die's program
+        from ._hw import probe_coords
 
+        geo = launch_geometry(probe_coords(mesh), mesh)
         for p in pds:
-            check_program(p, "mesh program")
+            check_program(p, "mesh program", geo=geo)
         nk = len(pds[0].kernels)
         if any(len(p.kernels) != nk for p in pds):
             raise ValueError("per-die programs with different kernel lists")

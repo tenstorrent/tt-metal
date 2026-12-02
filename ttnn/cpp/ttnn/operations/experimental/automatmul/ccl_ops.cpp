@@ -25,6 +25,7 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "device/amm_hw.hpp"
 #include "device/amm_debug.hpp"
+#include "device/amm_guard.hpp"
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
@@ -208,6 +209,14 @@ struct Launch {
 };
 
 Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>& addrs, const std::string& kernel_dir) {
+    {  // GRD: K5 / K6 / K7 on every die's program before launch (DESIGN.md §1.2 K6)
+        prim::WeightLayout geo;
+        probe_geometry(mesh, geo);
+        const auto g = cost::geometry(geo);
+        for (const auto& pd : ln.dies) {
+            prim::guard::check_program(pd, g, "collective program");
+        }
+    }
     std::vector<prim::argtab::AddrSlot> slots;
     for (const auto& s : ln.slots) {
         slots.push_back(prim::argtab::AddrSlot{s.kernel, s.core, s.index, s.io});
