@@ -1,0 +1,185 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-02T06:35:42",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-02T06:35:42",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-02T06:35:42",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-02T06:35:42",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-02T06:35:42",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-02T06:35:42",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-02T06:35:42",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-02T06:35:42",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-02T06:35:42",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-02T06:35:42",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-02T06:35:42",
+   "value": 99.8
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-02T06:35:42",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-02T06:53:46",
+   "value": 1
+  },
+  "model_loads": {
+   "by": "FIX.46#test_determinism.0",
+   "ns": 1796193241818711678,
+   "pid": 3576516,
+   "t": "2026-12-02T06:34:01",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-02T06:34:01",
+   "value": 0
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-02T06:35:45",
+   "value": 1
+  },
+  "packed_deep_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_compile_s_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 52.2
+  },
+  "packed_deep_fallback_mismatches_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_grouped_ring_layers_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 3
+  },
+  "packed_deep_hide_regions_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 221
+  },
+  "packed_deep_long_pool_layers_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_one_ring_layers_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 3
+  },
+  "packed_deep_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0.0
+  },
+  "packed_deep_output_mismatches_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_program_builds_after_warmup_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_segments_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 484
+  },
+  "packed_deep_served_mismatches_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 0
+  },
+  "packed_deep_serving_calls_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 183
+  },
+  "packed_deep_sweep_s_tagentic_cc": {
+   "t": "2026-12-02T06:53:40",
+   "value": 1075.3
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-02T06:35:44",
+   "value": 147.63
+  },
+  "resident_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-02T06:53:42",
+   "value": 1.87
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-02T06:35:44",
+   "value": 1
+  },
+  "resident_model_loaded_tagentic_cc": {
+   "t": "2026-12-02T06:53:42",
+   "value": 0
+  },
+  "resident_model_s": {
+   "t": "2026-12-02T06:35:44",
+   "value": 146.52
+  },
+  "resident_model_s_tagentic_cc": {
+   "t": "2026-12-02T06:53:42",
+   "value": 1.25
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-02T06:35:44",
+   "value": 147.81
+  },
+  "resident_request_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-02T06:53:42",
+   "value": 251.29
+  }
+ },
+ "task": "CL.3"
+}

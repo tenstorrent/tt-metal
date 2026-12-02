@@ -246,7 +246,7 @@
   },
   "attempt": 1,
   "attempts": 1,
-  "duration_s": 10.2,
+  "duration_s": 4.2,
   "history": [
    {
     "reused": [
@@ -267,33 +267,36 @@
     "role": "fix",
     "status": "RESUMED",
     "t": "2026-12-02T06:19:25"
+   },
+   {
+    "reused": [
+     "CL.3#test_determinism",
+     "CL.3"
+    ],
+    "s": 4.2,
+    "status": "PASS",
+    "t": "2026-12-02T06:57:26"
    }
   ],
-  "last_run": "2026-12-02T06:18:39",
+  "last_run": "2026-12-02T06:57:23",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CL.3.log",
-  "rc": 1,
-  "reason": [
-   "  cmd rc=1 (10s), log: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CL.3.log",
-   "  reused: same code, not run (F150): CL.3#test_determinism",
-   "  units passed: CL.3#test_determinism",
-   "  units remaining: CL.3 (gate CL.3 --continue runs only these)",
-   "  device opens of CL.3 so far: 0 (0 safe-runner processes, 0 resident-runner restarts); runner model loads 0",
-   "  ok       determinism_max_abs_diff = 0.0 (need == 0)"
-  ],
+  "rc": 0,
+  "reason": [],
   "role": "fix",
   "stamp": {
    "reused": [
-    "CL.3#test_determinism"
+    "CL.3#test_determinism",
+    "CL.3"
    ],
    "units": {
-    "CL.3": "2cbbf5addd026d05",
-    "CL.3#test_determinism": "71db12588c398508"
+    "CL.3": "ffb72c257fe735ad",
+    "CL.3#test_determinism": "44bd78850cda3129"
    }
   },
-  "started": "2026-12-02T06:18:25",
-  "status": "TODO",
+  "started": "2026-12-02T06:57:19",
+  "status": "PASS",
   "units": {
-   "CL.3": "FAIL",
+   "CL.3": "PASS",
    "CL.3#test_determinism": "PASS"
   },
   "waiting": null
