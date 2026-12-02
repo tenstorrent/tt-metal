@@ -326,9 +326,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const uint32_t groupnorm_mode = static_cast<uint32_t>(ttnn::prim::GroupNormMode::TWO_PASS);
 
     // ------------------------------------------------------------------------
-    // The topology is a ring, with one line per exchanged mesh axis. Forwarder
-    // 0 exchanges over cluster_axis, forwarder 1 (two_axes only) over
-    // second_cluster_axis.
+    // There is one exchange per mesh axis, each with its own topology (ring or
+    // linear). Forwarder 0 exchanges over cluster_axis, forwarder 1 (two_axes
+    // only) over second_cluster_axis.
     // ------------------------------------------------------------------------
     struct AxisExchange {
         uint32_t cluster_axis = 0;
