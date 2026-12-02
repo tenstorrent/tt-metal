@@ -92,7 +92,9 @@ No push: a measure and a look. Serves o379 (progress every 2 h; receipt once the
   folder and `strips/sheet-<cell>.png`), `wake1110.sh R <epoch>` (passes at `ref.done`; `B` now reads run 4095's rc).
   `table1110.py` prints TABLE.txt from `ROWS.tsv`, `bgkept.jsonl`, `table-answer.txt` (hand-written at step B),
   `table-head.txt`, `table-notes.txt` and `final-pcc.jsonl`.
-  Scratch of run 4095: the path in `tt-project/state/runs/4095/scratch.path` (the old `/tmp/t1110.NjBGfR` went with the reboot).
+  Scratch: none left (the old `/tmp/t1110.NjBGfR` went with the reboot; run 4095's was removed at its hand-off, 22:15 PST).
+- 22:15 run 4095 handed off waiting on `wake1110.sh R` (the reference clip, `ref.done`). `table-notes.txt` says the picked
+  cell took 5.4 h: put the measured time there at step B (start 16:58 PST, about 13 min lost to the reboot).
 
 ## Next steps
 A. Done in run 4063 (18:39-18:55 PST).
@@ -112,5 +114,5 @@ P. At `refpre1110.rc` (`wake1110.sh P`, about 04:15 PST 12-02): read
    sign by 100% like the device's Mystic clip, or keep it like Turbo's? An early read of one forward; say how well the
    forward-1 preview matched the final clip at the picked cell (step B). A failed decode (memory): `x0_f1.pt` stays, say so.
    Add its row, rewrite `TABLE.txt`, notify. Then wait on `wake1110.sh C`.
-C. At `ref-turbo-10s-448x256-s44/all.done` (`wake1110.sh C`): add Turbo's reference row; remove `/tmp/t1110.NjBGfR` and
-   `data/t1110/jit/`; data folder under 10 G; `tp-commit --check`; result.json `done`.
+C. At `ref-turbo-10s-448x256-s44/all.done` (`wake1110.sh C`): add Turbo's reference row; remove
+   `data/t1110/jit/` (at step B's end already when P and C stay not run); data folder under 10 G; `tp-commit --check`; result.json `done`.
