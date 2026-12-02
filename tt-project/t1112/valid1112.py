@@ -29,7 +29,7 @@ def main(labels):
     for label in labels:
         pick = json.loads((R / "out" / label / "pick.json").read_text())
         rec = {"label": label, "job": pick.get("job")}
-        if label == "cand":
+        if label in ("cand", "c050", "c100"):
             rec["fused"], rec["proof_match"] = pick["fused"], pick["proof_match"]
             rec["picked_ok"] = bool(pick["proof_match"]) and pick["fused"] == pick["fused_differ_from_base"] == 82
         else:

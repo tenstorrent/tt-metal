@@ -12,7 +12,8 @@ from PIL import Image, ImageDraw, ImageFont
 R = Path(os.environ.get("T1112_DATA", "/home/smarton/fasth3/data/t1112"))  # the two overrides: this script's own test
 OUT = Path(os.environ.get("T1112_OUT", "/home/smarton/fasth3/private/fine-noise/repaint-layers"))
 W, H, FRAMES = 1344, 768, 243
-NAMES = {"attn": "attn-only", "mlp": "mlp-only", "cand": "cand-mlpfile025"}
+NAMES = {"attn": "attn-only", "mlp": "mlp-only", "cand": "cand-mlpfile025", "c050": "cand-mlpfile050",
+         "c100": "cand-mlpfile100"}
 X264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-x264-params",
         "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv", "-threads", "4"]
 TW, TH = 672, 384

@@ -50,6 +50,11 @@ case $LABEL in
 attn|mlp) export H3_TRANSFORMER_FILE=$TURBO T1112_ARM=$LABEL ;;
 cand) export H3_TRANSFORMER_FILE=$TURBO T1112_ARM=cand T1112_LORA=$LORA T1112_LORA_STRENGTH=0.25 T1112_FUSE_PROOF=$R/cand/fuse-proof.json
   DRIVER=$D/drive_t1112_cand.py ;;
+# the strength ladder (coordinator update 18:47 PST 12-01): the same file and driver at 0.5 and at 1.0, each with its own proof
+c050) export H3_TRANSFORMER_FILE=$TURBO T1112_ARM=c050 T1112_LORA=$LORA T1112_LORA_STRENGTH=0.5 T1112_FUSE_PROOF=$R/c050/fuse-proof.json
+  DRIVER=$D/drive_t1112_cand.py ;;
+c100) export H3_TRANSFORMER_FILE=$TURBO T1112_ARM=c100 T1112_LORA=$LORA T1112_LORA_STRENGTH=1.0 T1112_FUSE_PROOF=$R/c100/fuse-proof.json
+  DRIVER=$D/drive_t1112_cand.py ;;
 *) echo "T1112_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export TT_DIT_CACHE_DIR=$R/cache-$LABEL

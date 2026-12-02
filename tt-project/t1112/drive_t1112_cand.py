@@ -58,7 +58,7 @@ SETTINGS = ("MINIMAX_H3_SAMPLER", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_REFINE_
             "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_STEP_CACHE", "H3_STEPS")
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "attention: ", "anchors=", "keyframe", "ignored",
         "sampler", "canvas", "low-res first", "refine pass", "reading ")
-assert ARM == "cand", ARM
+assert ARM in ("cand", "c050", "c100"), ARM  # c050, c100: the same file at 0.5 and 1.0 (the strength ladder)
 PRE, LA, LB = "diffusion_model.", ".lora_A.weight", ".lora_B.weight"
 
 

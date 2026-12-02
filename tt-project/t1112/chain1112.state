@@ -68,3 +68,6 @@ mlp.1	job	034
 mlp.1	end	034	completed	0
 cand.1	pending
 cand.1	job	043
+cand.1	end	043	completed	0
+c050.1	pending
+c050.1	job	046

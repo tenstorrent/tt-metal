@@ -4,6 +4,51 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
 (RULE.txt written 16:13 PST 12-01 before any clip; never rewrite it, only dated lines at the end). Data folder:
 `/home/smarton/fasth3/data/t1112/` (8 G at 16:47 PST 12-01; ledger #6886).
 
+## State at the hand-off of run 4065 (19:05 PST 12-01)
+
+- Candidate at 0.25 (the author's MLP-only file fused in memory) = blx04 job 043: ended 18:45 PST, exit 0.
+  Stills read first, measure after. Seed 42: KEPT, kept_50 0.669 / kept_100 0.682 / kept_min 0.547, Turbo-like.
+  Seed 44: stills REPAINTED (sign gone from the 50% still on, a rack of potted plants on the wall), measure 0.425 /
+  0.411 / 0.407 'kept, near the line' -> disputed, the stills read is the verdict; look 'cannot tell'.
+  **The candidate at 0.25 FAILS RULE 6's first look** (repaints 1 of 2, not Mystic-like). `valid1112.py attn mlp cand`
+  exit 0. Pairs built: `pairs/pair-mystic025-left-cand-mlpfile025-right-ex4-s42.mp4`, `-s44.mp4`.
+  `ttp notify` (normal) for the candidate sent at 18:59 PST.
+- The Turbo end of this box exists: task #1109's `repaint-ltx-rt/clips/s000-f8-d-s42.mp4`, `-s44.mp4` (blx04 job 042,
+  the same commit, start-noise hashes, 243 frames, 8 forwards, dense). Read first, then measured here: seed 42 0.636 /
+  0.613 / 0.591 KEPT, seed 44 0.868 / 0.860 / 0.854 KEPT. Rows in bgkept.jsonl and TABLE.txt.
+- Coordinator update of 18:47 PST (wins over the spec): the same file at 0.5 and at 1.0, seeds 42 and 44, same cell
+  and driver; report each strength as it ends (`ttp notify`, normal); then name the lowest strength with the Mystic
+  look and the background kept on both seeds, or say none does; a pair for that strength; budget $80.
+  Optional (arm B's pick at double strength): not run, no room in a 600 s job.
+- Ladder labels: `c050` (0.5), `c100` (1.0). One job a strength (one weight build + 2 seeds is about 233 s; two
+  builds do not fit 600 s). New in this run: the `c050`/`c100` cases in run1112.sh, the labels in
+  drive_t1112_cand.py, post1112.py (clips `cand-mlpfile050-...`, `cand-mlpfile100-...`), valid1112.py, pair1112.sh
+  (`PAIR_STRENGTH=050|100`); `fuseproof1112_ladder.sh` (CPU proofs, both 'DRY1112 match true', done 19:00 PST:
+  `/home/smarton/fasth3/data/t1112/c050/fuse-proof.json`, `c100/fuse-proof.json`); `measure1112.sh <clip.mp4>...`
+  (bgkept through fasth3-cpu from a scratch folder it removes).
+- Chain: `chain1112l` = `env T1112_MAXJOBS=6 bash tt-project/t1112/chain1112.sh 2c54fa19e0ee... c050 c100`, detached
+  from run 4065 (`tt-project/state/runs/4065/chain1112l.log`, `.rc`), heartbeat `beat1112l`. It submitted
+  **blx04 job 046 (c050)** at 18:57 PST; c100 follows after c050's export in the same chain.
+- TABLE.txt and README.txt rewritten at 19:00-19:03 PST (candidate rows, this box's Turbo rows, ladder rows empty).
+
+### Next steps (a wake after `post-c050.done` exists; `retry_when` is `probe1112.sh c050 <chain rc>`)
+
+1. `cat tt-project/t1112/post-c050.done` (0 = exported) and `python_env/bin/python -I tt-project/t1112/valid1112.py attn mlp cand c050`.
+   A failed job: quote its last 20 log lines and first error line (`tt-device-mcp logs -j <id>`), fix, relaunch the
+   chain for the missing label only after `chain1112.done` exists (never edit in place a script the chain reads).
+2. Read `strips/cand-mlpfile050-ex4-i2v-10s-f8-dense-s42.jpg` and `-s44.jpg` and write the read (RULE point 1) and the
+   look line (beside the Mystic 0.25 end's strip of that seed, `repaint-ltx-rt/strips/s025-f8-d-s4N.jpg`, and the
+   Turbo end's) to reads.txt BEFORE `bash tt-project/t1112/measure1112.sh <the two clips>`; then the rows to
+   bgkept.jsonl with `source` and `measured`.
+3. `ttp notify --severity normal` for that strength: kept_50 / kept_100 / kept_min for both seeds, the stills read,
+   strip paths, Mystic-like or Turbo-like.
+4. The same for c100 once `post-c100.done` exists (if not yet: hand off `waiting` on `probe1112.sh c100 <chain rc>`).
+5. Name the lowest strength (0.25 fails; 0.5; 1.0) with the Mystic look and the background kept on both seeds, or say
+   none does. For it: `PAIR_STRENGTH=050|100 bash tt-project/t1112/pair1112.sh 42 44` (through fasth3-cpu inside).
+6. `ttp task FastH3 show 1110`: if the fp32 reference has an answer, say first what it means for this test.
+7. Final TABLE.txt, README.txt, this file; `ttp obligation receipt o379 "<evidence>"`; tp-commit; hand off `done`
+   (`no_push`), the chat `message` with the verdict, the paths and what was not done.
+
 ## State at the hand-off of run 4061 (18:40 PST 12-01)
 
 - Arm B (MLP-only) = blx04 job 034: ended 18:30 PST, exit 0, both seeds kept. `valid1112.py attn mlp` exit 0.
