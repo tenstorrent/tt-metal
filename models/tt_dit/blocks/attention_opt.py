@@ -646,6 +646,8 @@ class Attention(Module):
                 logical_l=sequence_2_length,
                 program_config=self.get_ring_sdpa_program_config(config_length),
                 compute_kernel_config=self.sdpa_compute_kernel_config,
+                # Ring joint SDPA ignores compute_kernel_config: FP32 accumulation is the ACCURATE recipe.
+                precision=ttnn.SDPAPrecision.ACCURATE if self.sdpa_compute_kernel_config.fp32_dest_acc_en else None,
                 dim=2,
                 multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(
                     self.parallel_config.sequence_parallel.mesh_axis
