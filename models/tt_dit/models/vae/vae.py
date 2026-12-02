@@ -143,8 +143,10 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     assert ctx.ccl_manager is not None
     # T follows the image size, and CCLManager's hyperparameters, whose worker
     # count is compiled into the gather's kernels, change at T = 512, within
-    # FLUX.2's size range on a BH Galaxy.
-    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=AG_LARGE_ROWS)
+    # FLUX.2's size range on a BH Galaxy. A VAE with runtime_shapes uses the
+    # large-row ones at every T; the others keep choosing by T.
+    rows = AG_LARGE_ROWS if ctx.runtime_shapes else None
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:
@@ -610,14 +612,15 @@ class VaeAttention(Module):
         if ctx.tp_axis is not None:
             assert ctx.ccl_manager is not None
 
-        # The token count follows the image size, so the projections take one
-        # matmul config for every row count where _ROW_INDEPENDENT_CONFIGS has
-        # their shape.
+        # The token count follows the image size, so with runtime_shapes the
+        # projections take one matmul config for every row count where
+        # _ROW_INDEPENDENT_CONFIGS has their shape. The table holds only FLUX.2's
+        # shapes.
         linear_args = dict(
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
             ccl_manager=ctx.ccl_manager,
-            row_independent_matmul_config=True,
+            row_independent_matmul_config=ctx.runtime_shapes,
         )
 
         # The norm runs on the local spatial shard before the H+W all-gather, so
