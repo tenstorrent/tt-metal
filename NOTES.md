@@ -166,7 +166,7 @@ Read this section first; the ones above are history.
   note, a line to sulphur that it changes no output, final receipts on o408 and o413. The variants' path on the cleanup
   head is not device-tested by this task (the park of message id 2334); attention_minimax_h3.py is byte-identical to its
   contents before the LoFi plumbing.
-- 02:25 PST: the cleanup is rebased onto the shift as 8b988449e157 on branch `...-hedgehog-clean-land` (c40ae99126ee stays
+- 02:19 PST: the cleanup is rebased onto the shift as 8b988449e157 on branch `...-hedgehog-clean-land` (c40ae99126ee stays
   on `...-hedgehog-clean`, the head job 129 renders). The rebase was clean: the shift touches three files the cleanup does
   not, and the driver passes its video shift, so job 129's render stands for 8b988449e157. Its six test files
   `388 passed, 15 subtests passed`; `ttp checks --target origin/ltx-rt` passed on 8b988449e157
@@ -175,3 +175,6 @@ Read this section first; the ones above are history.
   04cfe556fd2b). It checks that lx.clean's two records are the cleanup head at its defaults, dense at HiFi2 and the same
   bytes as lx.fix's, rebases if ltx-rt moved outside the cleanup's files, runs `ttp checks` and starts `ttp push --detach`.
   Exit 4 means the records do not match: judge, do not push. Then: `landed:` note, a line to sulphur, final receipts.
+- Obligations o408 and o413: both span more than this task (HyperFlow, the CPU comparison, the variants), so this task
+  filed milestone receipts (`lightx2v-defaults-landed`, 02:09 PST) and progress (02:01 and 02:20 PST), not a closing
+  receipt. After the cleanup lands: one more milestone receipt each, scoped to this task's part.
