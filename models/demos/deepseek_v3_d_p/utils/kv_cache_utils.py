@@ -186,13 +186,13 @@ class MlaKvCache:
         return packed
 
     def prepare_scaled_fp8_inputs(
-        self, latent: ttnn.Tensor, rope: ttnn.Tensor, *, keep_rope_tiled: bool = False
+        self, latent: ttnn.Tensor, rope: ttnn.Tensor
     ) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
-        """Quantize latent directly and expose cache fields, optionally retaining tiled RoPE."""
+        """Quantize latent directly and expose cache fields."""
         latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
             latent, round_scale_to_power_of_two=True
         )
-        rope_rm = rope if keep_rope_tiled else ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
+        rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
         return latent_fp8, scales, rope_rm
 
     def _pack_scaled_fp8(

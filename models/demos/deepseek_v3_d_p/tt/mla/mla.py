@@ -1901,7 +1901,7 @@ class ttMLA:
             tt_kv_nope,
             weight=self.kv_a_layernorm_weight,
             epsilon=self.config.rms_norm_eps,
-            # per_token_cast_to_fp8 (scaled-FP8 cache) reads L1 too
+            # the scaled-FP8 cache write quantizes it straight from L1
             memory_config=l1_if_fits(tt_kv_nope.shape, 2, 4 << 20) if kv_mem == ttnn.L1_MEMORY_CONFIG else kv_mem,
             program_config=self._block_norm_config(tt_kv_nope.shape),
             compute_kernel_config=self.default_compute_kernel_config,
@@ -1915,15 +1915,10 @@ class ttMLA:
             kv_intermediates["tt_kv_rope"] = ttnn.clone(tt_kv_rope)
 
         if self._has_indexer and not return_kv_intermediates:
-            # Keep separate fields alive until the cache writer packs them directly into storage.
-            if kvpe_cache.format == MlaKvCacheFormat.BF16_RM:
+            # Keep separate fields alive until the cache writer packs them directly into storage; for a
+            # scaled-FP8 cache the writer also quantizes the latent.
+            if kvpe_cache.format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8):
                 return (tt_kv_nope, tt_kv_rope), None, None
-            if kvpe_cache.format == MlaKvCacheFormat.SCALED_FP8:
-                fields = kvpe_cache.prepare_scaled_fp8_inputs(tt_kv_nope, tt_kv_rope, keep_rope_tiled=True)
-                ttnn.deallocate(tt_kv_nope)
-                if fields[2] is not tt_kv_rope:
-                    ttnn.deallocate(tt_kv_rope)
-                return fields, None, None
         tt_kvpe = kvpe_cache.pack(tt_kv_nope, tt_kv_rope, intermediates=kv_intermediates)
         ttnn.deallocate(tt_kv_rope)
         if self._has_indexer:
@@ -1976,12 +1971,9 @@ class ttMLA:
         # the combination is supported. The op still validates that the tensor is present.
         # Metadata (trace-safe) path: slot_idx (metadata[0]) + kv_actual_global (metadata[1]) read
         # on-device, each its own 1-element tensor. Scalar path passes host slot/kv_actual_global.
-        rope = scales = None
+        rope = None
         if isinstance(values, tuple):
-            if cache.format == MlaKvCacheFormat.SCALED_FP8:
-                values, scales, rope = values
-            else:
-                values, rope = values
+            values, rope = values
         if metadata is not None:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 cache.storage,
@@ -1994,7 +1986,6 @@ class ttMLA:
                 valid_global=metadata[2],  # actual_end tensor
                 tp_axis=tp_axis,
                 rope=rope,
-                scales=scales,
             )
         else:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -2008,7 +1999,6 @@ class ttMLA:
                 valid_global=actual_end,
                 tp_axis=tp_axis,
                 rope=rope,
-                scales=scales,
             )
 
     def _setup_output_gate(self, mesh_device) -> None:

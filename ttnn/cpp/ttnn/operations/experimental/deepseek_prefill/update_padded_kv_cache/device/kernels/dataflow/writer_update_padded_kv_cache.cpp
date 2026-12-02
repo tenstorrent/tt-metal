@@ -21,6 +21,99 @@ inline uint32_t local_cache_offset(uint32_t prefix, uint32_t coordinate, uint32_
     return slab * chunk + (coordinate < boundary ? chunk : (coordinate == boundary ? offset : 0));
 }
 
+// Extract column 0 of one fp32 tile (one value per tile row) into out[0..32).
+inline void extract_first_column(volatile tt_l1_ptr uint32_t* tile, uint32_t* out) {
+    constexpr uint32_t kFaceDim = 16;
+    for (uint32_t face_row = 0; face_row < 2; ++face_row) {
+        for (uint32_t r = 0; r < kFaceDim; ++r) {
+            out[face_row * kFaceDim + r] = tile[face_row * 2 * kFaceDim * kFaceDim + r * kFaceDim];
+        }
+    }
+}
+
+// Quantizing write: unit u is tile row u / blocks_per_row and 128-wide latent block u % blocks_per_row. Each
+// unit writes its 128 e4m3 bytes and its fp32 scale into every kept row; the row's first block also writes
+// the untilized RoPE. Cores own different blocks of a row, so the scale writes are 4-byte partial writes;
+// each is staged in L1 at the destination's offset modulo 16 (NoC writes keep the low address bits).
+template <typename Accessor>
+inline void write_quantized_units(
+    Noc& noc,
+    const Accessor& cache,
+    CircularBuffer& latent_cb,
+    uint32_t num_units,
+    uint32_t first_unit,
+    uint32_t start_idx,
+    uint32_t input_Ht,
+    uint32_t cache_HtWt,
+    uint32_t rows_to_write) {
+    constexpr uint32_t tile_height = 32;
+    constexpr uint32_t block_w = 128;
+    constexpr uint32_t scale_bytes = sizeof(float);
+    constexpr uint32_t scale_slot_bytes = 16;
+    constexpr uint32_t rope_bytes = packed::ROPE_WIDTH * sizeof(uint16_t);
+    constexpr uint32_t blocks_per_row = get_named_compile_time_arg_val("quantize_blocks_per_row");
+    constexpr uint32_t block_wt = block_w / tile_height;
+    constexpr uint32_t rope_tiles = packed::ROPE_WIDTH / tile_height;
+    static_assert(blocks_per_row * scale_bytes <= scale_slot_bytes, "a row's scales must share one 16-byte slot");
+    CircularBuffer scale_tiles(get_named_compile_time_arg_val("quantize_scale_tiles_cb"));
+    CircularBuffer scale_scratch(get_named_compile_time_arg_val("quantize_scale_scratch_cb"));
+    CircularBuffer rope_cb(get_compile_time_arg_val(8));
+    CoreLocalMem<volatile uint32_t> staged(scale_scratch.get_write_ptr());
+    uint32_t scales[tile_height];
+
+    for (uint32_t unit = first_unit; unit < first_unit + num_units; ++unit) {
+        const uint32_t block = unit / blocks_per_row;
+        const uint32_t column_block = unit % blocks_per_row;
+        const bool writes_rope = column_block == 0;
+        const uint32_t row = block % input_Ht;
+        const uint32_t first_page = (start_idx + (block / input_Ht) * cache_HtWt + row) * tile_height;
+        const bool keep = row < rows_to_write;
+
+        latent_cb.wait_front(block_wt);
+        scale_tiles.wait_front(1);
+        if (writes_rope) {
+            rope_cb.wait_front(rope_tiles);
+        }
+        if (keep) {
+            extract_first_column(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scale_tiles.get_read_ptr()), scales);
+            for (uint32_t r = 0; r < tile_height; ++r) {
+                staged[r * (scale_slot_bytes / scale_bytes) + column_block] = scales[r];
+            }
+            for (uint32_t r = 0; r < tile_height; ++r) {
+                const uint32_t destination_row = first_page + r;
+                noc.async_write(
+                    latent_cb,
+                    cache,
+                    block_w,
+                    {.offset_bytes = r * block_w},
+                    {.page_id = destination_row, .offset_bytes = column_block * block_w});
+                noc.async_write(
+                    use<CircularBuffer::AddrSelector::WRITE_PTR>(scale_scratch),
+                    cache,
+                    scale_bytes,
+                    {.offset_bytes = r * scale_slot_bytes + column_block * scale_bytes},
+                    {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH + column_block * scale_bytes});
+                if (writes_rope) {
+                    noc.async_write(
+                        rope_cb,
+                        cache,
+                        rope_bytes,
+                        {.offset_bytes = r * rope_bytes},
+                        {.page_id = destination_row,
+                         .offset_bytes = packed::LATENT_WIDTH + packed::SCALE_WIDTH * scale_bytes});
+                }
+            }
+            noc.async_write_barrier();
+        }
+        // Consume skipped units too: the reader streams the complete padded slab.
+        if (writes_rope) {
+            rope_cb.pop_front(rope_tiles);
+        }
+        scale_tiles.pop_front(1);
+        latent_cb.pop_front(block_wt);
+    }
+}
+
 }  // namespace
 
 // CB -> cache writer for the per-chip-offset kv-cache update op.
@@ -48,7 +141,7 @@ inline uint32_t local_cache_offset(uint32_t prefix, uint32_t coordinate, uint32_
 // instantiate) the unused branch — `kernel_main` is not a template, so an `if constexpr` there would
 // still instantiate the metadata branch's TensorAccessor and fail to compile the scalar program.
 // `HasValid` is a template param so the no-clamp program keeps the original loop.
-template <bool HasMeta, bool HasValid, bool HasRope, bool HasScaled, bool TiledRope>
+template <bool HasMeta, bool HasValid, bool HasRope, bool HasScaled, bool TiledRope, bool Quantize>
 static void run_writer() {
     // Index 11 follows the eleven common args in update_padded_kv_cache_device_operation.cpp,
     // where writer_kernel.emplace_common_runtime_args({dst_buffer}) appends the destination binding.
@@ -151,6 +244,12 @@ static void run_writer() {
     // which would cross into the previous head's rows. Only reachable at C > 1.
     // Exact: the program factory passes num_pages as num_blocks_per_core * Wt, so there is never a
     // partial block to drop here.
+    if constexpr (Quantize) {
+        write_quantized_units(
+            noc, s, cb, num_pages, core_blocks_written, start_idx, input_Ht, cache_HtWt, rows_to_write);
+        return;
+    }
+
     const uint32_t num_blocks = num_pages / Wt;
     for (uint32_t blk = 0; blk < num_blocks; ++blk) {
         const uint32_t block = core_blocks_written + blk;
@@ -234,6 +333,7 @@ void kernel_main() {
     constexpr bool has_valid = get_compile_time_arg_val(4);
     constexpr bool has_rope = get_compile_time_arg_val(5);
     constexpr bool has_scaled = get_compile_time_arg_val(7) != 0;
-    constexpr bool tiled_rope = get_compile_time_arg_val(8) != 0;
-    run_writer<has_metadata, has_valid, has_rope, has_scaled, tiled_rope>();
+    constexpr bool quantize = get_named_compile_time_arg_val("quantize_latent") != 0;
+    constexpr bool tiled_rope = get_compile_time_arg_val(8) != 0 && !quantize;
+    run_writer<has_metadata, has_valid, has_rope, has_scaled, tiled_rope, quantize>();
 }
