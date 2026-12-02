@@ -304,6 +304,9 @@ def test_preview_pass_time(mesh_device):
             "moesum": (lambda on: tm_mod.MOE_SUM_AR.update(on=on), lambda: tm_mod.MOE_SUM_AR["on"]),
             "mhccoef": (lambda on: tm_mod.MHC_COEF.update(on=on), lambda: tm_mod.MHC_COEF["on"]),
         }
+        from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek_mod
+
+        switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])

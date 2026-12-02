@@ -417,6 +417,7 @@ def test_eltwise_kernels(mesh_device):
     preview test geometry (rows of mixed modality and padding rows on the last devices). Logs each one's time."""
     import time
 
+    from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek
     from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
 
     layout = _layout(mesh_device)
@@ -457,14 +458,18 @@ def test_eltwise_kernels(mesh_device):
         norm.load_torch_state_dict({"weight": torch.randn(nm * dim, generator=gen) * 0.3})
         x = tok.to_device((torch.randn(tok.n, dim, generator=gen) * 2).bfloat16())
         m = tok.masks if nm > 1 else None
-        for dt in (ttnn.bfloat16, ttnn.float32):
-            results[f"norm[{nm}mod,{dim},{dt}]"] = compare(f"norm[{nm}mod,{dim},{dt}]",
-                                                           lambda: norm.exact(x, m, dtype=dt))  # fmt: skip
         qn = lm.MultiModalityRMSNorm(tm.HEAD_DIM, num_modality=nm, mesh_device=mesh_device)
         qn.load_torch_state_dict({"weight": torch.randn(nm * tm.HEAD_DIM, generator=gen) * 0.3})
         xh = torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen).bfloat16()
         xh_dev = tensor.from_torch(xh, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=sp_axes)
-        results[f"norm[{nm}mod,heads]"] = compare(f"norm[{nm}mod,heads]", lambda: qn.exact(xh_dev, m))
+        for wrow in (True, False):  # weight row + broadcast, whole weight tiles
+            ek.WROW["on"] = wrow
+            for dt in (ttnn.bfloat16, ttnn.float32):
+                name = f"norm[{nm}mod,{dim},{dt},wrow={wrow}]"
+                results[name] = compare(name, lambda: norm.exact(x, m, dtype=dt))
+            name = f"norm[{nm}mod,heads,wrow={wrow}]"
+            results[name] = compare(name, lambda: qn.exact(xh_dev, m))
+        ek.WROW["on"] = True
     for width, out in ((tm.HIDDEN, 2 * 1280), (768, tm.HIDDEN), (320, tm.HIDDEN)):
         lin = lm.MagiLinear(width, out, layout=layout, mode="replicated", num_modality=3)
         lin.load_torch_state_dict({"weight": torch.randn(3 * out, width, generator=gen) / math.sqrt(width)})

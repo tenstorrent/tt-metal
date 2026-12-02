@@ -25,7 +25,10 @@ import ttnn
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
-NA_X, NA_RB, NA_W, NA_RAW, NA_OUT = 0, 1, 2, 3, 16
+NA_X, NA_RB, NA_W, NA_RAW, NA_FLAG, NA_OUT = 0, 1, 2, 3, 4, 16
+# norm_apply reads only the weight row of one-modality row-tiles (the compute kernel broadcasts it exactly): 128 bytes
+# instead of a 4 KB tile per position. Toggled by tests (same-job A/B); MAGI2_NORM_WROW=0 reads whole tiles.
+WROW = {"on": os.environ.get("MAGI2_NORM_WROW", "1") != "0"}
 KC_OUT, KC_RAW = 16, 0
 
 _PROGRAMS: dict[tuple, tuple] = {}
@@ -78,7 +81,8 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     device = x.device()
     out = ttnn.allocate_tensor_on_device(x.shape, dtype, ttnn.TILE_LAYOUT, device, x.memory_config())
     io = [x, rs, wb, *mlist[:M if has_masks else 0], out]
-    key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16) + tuple(
+    wrow = bool(WROW["on"])
+    key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16, wrow) + tuple(
         t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -93,13 +97,15 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
             _cb(cores, NA_RB, 2, ttnn.float32, F32_TILE),
             _cb(cores, NA_W, 2, ttnn.float32, F32_TILE),
             _cb(cores, NA_RAW, 8, ttnn.float32, F32_TILE),
+            _cb(cores, NA_FLAG, 2, ttnn.uint32, 32),
             _cb(cores, NA_OUT, 2, dtype, out_page),
         ]
         reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, rtm, int(has_masks)]
         for t in [x, rs, wb, *mlist]:
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16)]
+        compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16), NA_FLAG]
+        nd = wd + [("NA_WROW", str(int(wrow))), ("NA_CB_FLAG", str(NA_FLAG))]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for index in (NA_RB, NA_W):
@@ -108,13 +114,13 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_norm_apply.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=nd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_norm_apply.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
-                                  defines=wd),
+                                  defines=nd),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686304 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
