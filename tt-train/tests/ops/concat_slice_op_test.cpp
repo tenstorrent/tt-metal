@@ -43,13 +43,18 @@ namespace {
 using Shape4 = std::vector<std::size_t>;
 
 // A BF16 device tensor of uniform values in [-1, 1].
-ttnn::Tensor make_device_tensor(const Shape4& shape, uint32_t seed) {
+ttnn::Tensor make_device_tensor(const Shape4& shape, uint32_t seed, ttnn::Layout layout = ttnn::Layout::TILE) {
     auto* device = &autograd::ctx().get_device();
-    return core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed), device);
+    return core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed), device, layout);
 }
 
-autograd::TensorPtr make_input(const Shape4& shape, uint32_t seed, bool requires_grad) {
-    return autograd::create_tensor(make_device_tensor(shape, seed), requires_grad);
+autograd::TensorPtr make_input(
+    const Shape4& shape, uint32_t seed, bool requires_grad, ttnn::Layout layout = ttnn::Layout::TILE) {
+    return autograd::create_tensor(make_device_tensor(shape, seed, layout), requires_grad);
+}
+
+std::string layout_name(ttnn::Layout layout) {
+    return layout == ttnn::Layout::ROW_MAJOR ? "RowMajor" : "Tile";
 }
 
 // Concat and slice only move data, so the device result must match the reference bit for bit.
@@ -71,6 +76,7 @@ struct ConcatCase {
     int32_t dim = 0;
     Shape4 base;                     // shape of every input outside `dim`
     std::vector<std::size_t> sizes;  // extent of each input along `dim`
+    ttnn::Layout layout = ttnn::Layout::TILE;
 };
 
 class ConcatAutogradTest : public ConcatSliceOpTest, public ::testing::WithParamInterface<ConcatCase> {};
@@ -88,7 +94,7 @@ TEST_P(ConcatAutogradTest, ForwardAndBackwardMatchReference) {
         shape[d] = p.sizes[i];
         // The middle input does not require a gradient.
         const bool requires_grad = i != 1U;
-        inputs.push_back(make_input(shape, /*seed=*/11U + static_cast<uint32_t>(i), requires_grad));
+        inputs.push_back(make_input(shape, /*seed=*/11U + static_cast<uint32_t>(i), requires_grad, p.layout));
         ref_inputs.push_back(core::to_xtensor(inputs.back()->get_value()));
     }
 
@@ -103,7 +109,7 @@ TEST_P(ConcatAutogradTest, ForwardAndBackwardMatchReference) {
     expect_equal(core::to_xtensor(out->get_value()), want, "forward");
 
     Shape4 out_shape(want.shape().begin(), want.shape().end());
-    const auto upstream = make_device_tensor(out_shape, /*seed=*/97U);
+    const auto upstream = make_device_tensor(out_shape, /*seed=*/97U, p.layout);
     const auto ref_upstream = core::to_xtensor(upstream);
     out->set_grad(upstream);
     out->backward();
@@ -112,6 +118,7 @@ TEST_P(ConcatAutogradTest, ForwardAndBackwardMatchReference) {
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         if (inputs[i]->get_requires_grad()) {
             ASSERT_TRUE(inputs[i]->is_grad_initialized()) << "input " << i;
+            EXPECT_EQ(inputs[i]->get_grad().layout(), p.layout) << "input " << i;
             expect_equal(
                 core::to_xtensor(inputs[i]->get_grad()),
                 slice_ref(ref_upstream, d, offset, offset + p.sizes[i]),
@@ -131,10 +138,14 @@ INSTANTIATE_TEST_SUITE_P(
         ConcatCase{1, {2, 1, 32, 64}, {1, 3, 2}},
         ConcatCase{2, {2, 2, 1, 64}, {32, 64, 32}},
         ConcatCase{3, {2, 1, 32, 1}, {64, 32, 96}},
-        ConcatCase{-1, {1, 1, 64, 1}, {32, 32, 64}}),
+        ConcatCase{-1, {1, 1, 64, 1}, {32, 32, 64}},
+        ConcatCase{2, {1, 2, 1, 64}, {5, 32, 27}},  // not tile-aligned
+        ConcatCase{3, {2, 1, 32, 1}, {16, 48}},     // not tile-aligned
+        ConcatCase{3, {2, 1, 32, 1}, {16, 48}, ttnn::Layout::ROW_MAJOR}),
     [](const ::testing::TestParamInfo<ConcatCase>& info) {
         const int32_t dim = info.param.dim;
-        return dim < 0 ? "DimMinus" + std::to_string(-dim) : "Dim" + std::to_string(dim);
+        const auto dim_name = dim < 0 ? "DimMinus" + std::to_string(-dim) : "Dim" + std::to_string(dim);
+        return "Case" + std::to_string(info.index) + dim_name + layout_name(info.param.layout);
     });
 
 struct SliceCase {
@@ -142,16 +153,18 @@ struct SliceCase {
     Shape4 shape;
     uint32_t start = 0;
     uint32_t end = 0;
+    ttnn::Layout layout = ttnn::Layout::TILE;
 };
 
 class SliceAutogradTest : public ConcatSliceOpTest, public ::testing::WithParamInterface<SliceCase> {};
 
-// Forward is the CPU slice; backward places the upstream gradient at [start, end) of a zero gradient.
+// Forward is the CPU slice; backward places the upstream gradient at [start, end) of a zero gradient, in the
+// upstream gradient's layout.
 TEST_P(SliceAutogradTest, ForwardAndBackwardMatchReference) {
     const auto& p = GetParam();
     const std::size_t d = p.dim < 0 ? static_cast<std::size_t>(p.dim + 4) : static_cast<std::size_t>(p.dim);
 
-    auto x = make_input(p.shape, /*seed=*/5U, /*requires_grad=*/true);
+    auto x = make_input(p.shape, /*seed=*/5U, /*requires_grad=*/true, p.layout);
     const auto ref_x = core::to_xtensor(x->get_value());
 
     auto out = slice(x, p.dim, p.start, p.end);
@@ -159,7 +172,7 @@ TEST_P(SliceAutogradTest, ForwardAndBackwardMatchReference) {
     expect_equal(core::to_xtensor(out->get_value()), want, "forward");
 
     Shape4 out_shape(want.shape().begin(), want.shape().end());
-    const auto upstream = make_device_tensor(out_shape, /*seed=*/23U);
+    const auto upstream = make_device_tensor(out_shape, /*seed=*/23U, p.layout);
     const auto ref_upstream = core::to_xtensor(upstream);
     out->set_grad(upstream);
     out->backward();
@@ -169,6 +182,8 @@ TEST_P(SliceAutogradTest, ForwardAndBackwardMatchReference) {
     sv[d] = xt::range(static_cast<std::size_t>(p.start), static_cast<std::size_t>(p.end));
     xt::strided_view(want_grad, sv) = ref_upstream;
     ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().layout(), p.layout);
+    EXPECT_EQ(x->get_grad().memory_config(), upstream.memory_config());
     expect_equal(core::to_xtensor(x->get_grad()), want_grad, "grad");
 }
 
@@ -179,8 +194,14 @@ INSTANTIATE_TEST_SUITE_P(
         SliceCase{1, {2, 4, 32, 64}, 1, 3},     // zeros on both sides, non-tile dim
         SliceCase{2, {1, 2, 128, 64}, 32, 96},  // zeros on both sides
         SliceCase{2, {1, 1, 96, 32}, 32, 96},   // runs to the end: zeros before only
-        SliceCase{-1, {1, 1, 32, 128}, 64, 96}),
-    [](const ::testing::TestParamInfo<SliceCase>& info) { return "Case" + std::to_string(info.index); });
+        SliceCase{-1, {1, 1, 32, 128}, 64, 96},
+        SliceCase{2, {1, 2, 64, 64}, 5, 37},  // not tile-aligned, zeros on both sides
+        SliceCase{3, {1, 1, 32, 64}, 0, 17},  // not tile-aligned, zeros after only
+        SliceCase{2, {1, 2, 64, 64}, 5, 37, ttnn::Layout::ROW_MAJOR},
+        SliceCase{3, {1, 1, 32, 64}, 3, 17, ttnn::Layout::ROW_MAJOR}),
+    [](const ::testing::TestParamInfo<SliceCase>& info) {
+        return "Case" + std::to_string(info.index) + layout_name(info.param.layout);
+    });
 
 // A slice of a tensor that does not require a gradient adds nothing to the graph, and gradients still reach the other
 // branch of a concat.

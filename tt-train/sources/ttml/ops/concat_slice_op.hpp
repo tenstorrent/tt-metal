@@ -11,12 +11,16 @@
 
 namespace ttml::ops {
 
-// Concatenates rank-4 tensors along `dim` (negative counts from the end). Every other dimension must match. Backward
-// hands each input that requires a gradient its slice of the output gradient.
+// Both ops take rank-4 tensors. On a device mesh, `dim`, `start` and `end` apply to each device's local (per-shard)
+// shape: concatenating or slicing along a sharded dim works shard by shard, not on the global tensor. A negative `dim`
+// counts from the end; negative (Python-style) `start` and `end` are not supported.
+
+// Concatenates tensors along `dim`. Every other dimension must match. Backward hands each input that requires a
+// gradient its slice of the output gradient.
 autograd::TensorPtr concat(const std::vector<autograd::TensorPtr>& tensors, int32_t dim);
 
-// Rows [start, end) of a rank-4 tensor along `dim` (negative counts from the end). Backward places the gradient back
-// at [start, end) of a zero gradient of the input's shape.
+// Elements [start, end) of a tensor along `dim`. Backward places the gradient at [start, end) of a zero gradient of
+// the input's shape, in the gradient's layout, memory config and mesh placement.
 autograd::TensorPtr slice(const autograd::TensorPtr& tensor, int32_t dim, uint32_t start, uint32_t end);
 
 }  // namespace ttml::ops

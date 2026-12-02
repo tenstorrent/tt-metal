@@ -8,11 +8,11 @@
 
 #include <stdexcept>
 
-#include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
-#include "core/tt_tensor_utils.hpp"
+#include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 
 namespace ttml::ops {
 
@@ -43,6 +43,15 @@ ttnn::Tensor slice_dim(const ttnn::Tensor& t, uint32_t dim, uint32_t start, uint
     begins[dim] = start;
     ends[dim] = end;
     return ttnn::slice(t, begins, ends, step);
+}
+
+// Zeros of `shape` laid out like `like` (dtype, layout, memory config, mesh placement), allocated and filled on its
+// device. ttnn::pad would keep all of that too, but it cannot pad the front of a TILE tensor.
+ttnn::Tensor zeros_like_layout(const ttnn::Tensor& like, const ttnn::Shape& shape) {
+    auto zeros = ttnn::empty(shape, like.dtype(), like.layout(), like.device(), like.memory_config());
+    zeros = ttnn::fill(zeros, 0.0F, like.memory_config(), zeros);
+    zeros.update_tensor_topology(like.tensor_topology());
+    return zeros;
 }
 
 }  // namespace
@@ -102,14 +111,13 @@ autograd::TensorPtr slice(const autograd::TensorPtr& tensor, int32_t dim, uint32
         if (!tensor->get_requires_grad()) {
             return;
         }
-        // [zeros before | grad | zeros after] along d, the input's shape.
-        auto* device = &autograd::ctx().get_device();
+        // [zeros before | grad | zeros after] along d, the input's shape, in the gradient's layout and placement.
         const auto& g = out->get_grad();
         std::vector<ttnn::Tensor> parts;
         auto zeros_of = [&](uint32_t len) {
             ttsl::SmallVector<uint32_t> dims = {shape[0], shape[1], shape[2], shape[3]};
             dims[d] = len;
-            return core::zeros(ttnn::Shape(dims), device, g.dtype());
+            return zeros_like_layout(g, ttnn::Shape(dims));
         };
         if (start > 0U) {
             parts.push_back(zeros_of(start));
