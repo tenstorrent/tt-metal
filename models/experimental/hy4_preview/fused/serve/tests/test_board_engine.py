@@ -57,6 +57,8 @@ million (HY4_BE_STAGES=million HY4_BE_MAX_SEQ=1048576 and a pool of at least 140
        them), decoded greedily next to a short conversation on another row, which must give the tokens it gives
        alone; the picks of the last full layer by where they lie; the pass at that context (probes: the same pass
        replayed back to back) against the short conversation's alone; the time to the first token.
+       HY4_BE_MILLION_AGAIN="4096,1024": the prompt's passes of that many tokens once more at equal starts, five
+       times each (the long stack's pass and the short stack's by where they start).
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -976,6 +978,22 @@ def million(eng, label):
             {0: (tokens[-1], n - 1 + len(tokens))}, answer - len(tokens), stop={0: enc.eos_id}, picks_of=0
         )
         tokens, picks = tokens + more[0], picks + picks2
+    # HY4_BE_MILLION_AGAIN (off unless set; "4096,1024": tokens a pass): the prompt's own passes ONCE MORE at equal
+    # starts (0, 65,536, 131,072, 262,144, 524,288, 786,432, where the prompt reaches), five times each: a pass of
+    # 4,096 tokens is the long stack's, one of at most the short stack's rows the short stack's when the model has
+    # one: the pass by where it starts, like for like between two builds. The conversation's frames are copied out:
+    # nothing reads the workbench's rows again (a short pass leaves the short stack's rows there).
+    again = []
+    for size in [int(v) for v in os.environ.get("HY4_BE_MILLION_AGAIN", "").split(",") if v]:
+        for lo in (0, 65536, 131072, 262144, 524288, 786432):
+            if lo + size > n:
+                continue
+            v = []
+            for _ in range(5):
+                eng.prefill_pass(lo, lo + size, ids)
+                v.append(eng.last["prefill"])
+            v.sort()
+            again.append((size, lo, round(1e3 * v[len(v) // 2], 1), round(1e3 * v[0], 1)))
     if is_mock():
         bind({})
         model.set_tables([None] * ROWS)
@@ -1045,6 +1063,12 @@ def million(eng, label):
         f"the first pass started; decode passes on the host (with the read of the picks between them): median "
         f"{1e3 * sorted(secs)[len(secs) // 2]:.1f} ms; the prefill pass by where it starts (from position, passes, "
         f"median ms): {by_start}"
+        + (
+            f"; PASSES AGAIN at equal starts, the stacks' rows {[st['rows'] for st in model.stacks]} (tokens a pass, "
+            f"from position, median ms of 5, the least): {again}"
+            if again
+            else ""
+        )
     )
     if steps_up:
         logger.info(
