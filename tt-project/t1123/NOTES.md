@@ -34,17 +34,87 @@ Shifts: a1, a2, lx run 6/3 with 5 scheduler points (4 forwards); t8 runs 12/3 wi
   hybrid (base H3 layout with the file's non-time weights swapped in, valid only if the file's table equals base H3's time
   path) or a tt-metal change. Not decided yet.
 
+# STATE at the stop (23:25 PST 12-01): PAUSED by the user's order of 22:50 PST 12-01 (message id 2334)
+
+User's words (verbatim): "Stop using sulphur/eros/mystic!! Get the lightx2v and hyperflow to work correctly first before
+worrying about sulphur and variants!" Nothing here continues until the user goes back to the variants
+(`state/user-restart-variants`). No clip of any arm was rendered, read or measured: both broker jobs were cancelled while
+still queued. No note went to sulphur.
+
+What was stopped (23:21-23:23 PST 12-01):
+- detached chains `chain1123-a1b` and `chain1123-lx` stopped with `ttp detach --stop` (rc 137 each);
+- broker jobs 102 (a1) and 104 (lx) cancelled with `tt-device-mcp kill`, both still queued, 0 device seconds used;
+- chain state files renamed to `chain1123-<label>.state.stopped-2334`, so a relaunch submits fresh jobs.
+
+What exists (kept):
+- Output folder `/home/smarton/fasth3/private/lightx2v-10eros/`: `RULE.txt` (sha256 75f31cd75a33591d..., written 22:45 PST
+  12-01 before any clip; never rewrite) and empty `clips/ crops/ pairs/ strips/`. No clip, no TABLE.txt, no README.
+- Working data `/home/smarton/fasth3/data/t1123/` (7.2 G, ledger #6925): `tree-2c54fa19e0ee` (ltx-rt tree copy),
+  `cases.json` (ex1-ex4 prompts and start frames), `frames/`, `jit/`, `dit_cache*/`, `check/a1.json` (CPU merge check),
+  `check/mod-v1n.json` (time-path check), `check/v1nm025.sha256`. `out/` is empty. No fused file was written: the adapter is
+  merged in memory by the driver.
+- Scripts here (committed): `drive_t1123.py` (the `AdapterOnFile` rig that merges an adapter onto a transformer file),
+  `run1123.sh`, `chain1123.sh`, `post1123.py`, `crop1123.py`, `strip1123.py`, `pair1123.sh`, `check1123.py`, `mod1123.py`,
+  `modb1123.py`, `meta1123.py`, `prep1123.sh`, `blx04-submit.sh`.
+- Weights, read only (sha256):
+  - `/home/sulphur/models/v1/v1n.safetensors` a4c8fcefca0628f717ddfc91cadbce7bbef6a7da1fd470d144d81ef3ca4de33f (10Eros-Max non-Turbo)
+  - `/home/sulphur/models/v1/v1nm025.safetensors` 7215ea7012f317e646888da6ef4422fb51161505b03a5987120c60cc097811fc (Mystic 0.25 fused)
+  - `/home/sulphur/models/v1/v1t.safetensors` 204b9a5de0284e15f9c539a67bb82cf8cd39a8050041d0c859aae7cfbbdb476b (Turbo)
+  - `/home/sulphur/models/mystic-h3/MysticXXX_MMH3-V5.safetensors` 4168917daeb6e570a004bc6994f73d091b9f3e887f7e946bd00c0f2f7573e5f3
+  - `/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors` 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b
+  - `.../minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors` e470d3043fb3b8b4f8f77be39e3498071d18f09fd8658150eeb5bc6bb9a32d43
+  - `.../minimax_h3_hyperflow_8step_v1.0.safetensors` 9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447
+
+What was next (when the user goes back to the variants): relaunch `chain1123.sh <commit> a1 <plan> <optional>` and `... lx ...`
+with `ttp detach <name> --idle-ok "waits on the blx04 broker"` (plans in `chain1123-<label>.log`), then steps 1-4 of
+"Next step" below. Check first that ltx-rt has not moved past 2c54fa19 in a way that changes LightX2V or HyperFlow on base
+H3: the base-model work ordered by message id 2334 may change the clean end.
+
+## More findings (CPU only, no clip)
+
+- a3/a4 (HyperFlow on the pruned files) is feasible as a hybrid: `mod1123.py` on v1n (`check/mod-v1n.json`) shows the file's
+  `adaln_mean + adaln_t_table @ adaln_basis` equals base H3's `silu(time_embedder(t))` within 0.6 % (1.9 % centred), and
+  `modb1123.py` shows block 0's AdaLN output of the file against base H3 at t = 0, 0.068, 0.5, 0.93, 1.0 differs by 3.5, 2.9,
+  2.9, 3.4, 3.8 %. The elementwise weight check (B) fails (rel 1.84-1.92) only because columns 4-7 of the file's 8-input
+  AdaLN weights are sign-flipped against the stored basis, and those columns carry almost none of the curve (table column
+  rms 0.223, 0.065, 0.024, 0.014, 0.001, 0.001, 0.000, 0.000). So 10Eros-Max kept base H3's time path nearly unchanged.
+  Hybrid rig, not built: base layout with base H3's time embedder, the file's non-time weights swapped in before the
+  HyperFlow merge, AdaLN linears unfolded to 2688 inputs (`W = W_base + (W_file[:, :4] - W_base @ B4.T) @ B4`,
+  `b = b_file - W @ mean`, B4 = first 4 rows of `adaln_basis`). In the tree this is a tt-metal change: HyperFlow needs the
+  full time path, which pruned files drop. Not run on v1nm025.
+- a5 (Mystic author's recipe, 12 res_multistep steps): the tree has no res_multistep sampler. Not built.
+- Reuse found: t1109's `s000-f8-d-s42` and `-s43` in `/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/clips/` are an
+  exact match for "v1t Turbo, 8 forwards, every forward dense, no low-res first steps, ex4 start frame, seeds 42 and 43"
+  (same tree, build, prompt, frame, shifts 12/3, export). Not opened by this task.
+
+## Sources read (cards and repos, 23:15-23:30 PST 12-01), beside what we run
+
+| item | vendor says (source) | this tree / this task |
+| --- | --- | --- |
+| LightX2V 4-step: forwards | 4 (github.com/ModelTC/Minimax-H3-Turbo README, "Recommended inference steps (NFE)"); the script passes `inference_steps + 1` scheduler points (inference_minimax_h3.py) | 4 forwards, 5 points |
+| LightX2V sampler, CFG | pipeline's own `MiniMaxH3Scheduler`; ComfyUI doc: "Sampler defaults to `euler`"; no CFG input | Euler, no CFG |
+| LightX2V shift video/audio | FL2VA 4-step v1.0 768p "6 / 3"; Ref2VA 4-step v0.1 "12 / 3"; script defaults 12 / 3 (README, inference_minimax_h3.py). The v1.3 fl2v file and the v1.0 768p ref2v file are in the HF file list but in no table: their shift is not stated | fl2v 6 / 3, ref2v 12 / 3 |
+| LightX2V strength | multiplier `lora_scale * lora_alpha / rank`, `--lora-scale` 1.0, `--lora-alpha` default 8, 128 on the v1.0 768p command; the script takes alpha from the flag only (inference_minimax_h3.py, DIFFUSERS_SETUP_AND_INFERENCE.md) | `meta1123.py`: every file has rank 128; metadata alpha is 128 in fl2v v1.0 and 8 in fl2v v1.2, v1.3 and both ref2v files; `h3_adapter_loader.py` reads the metadata alpha, so v1.3 merges at 8/128 = 0.0625, the same as the official script's default |
+| LightX2V on fine-tuned H3 files | not stated | untested (the paused arms a1, a2) |
+| HyperFlow forwards and grid | "8 forward passes on a fixed sigma grid stored in the file (video shift 12, audio shift 3)"; `DEFAULT_SIGMAS_8STEP = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)`; "Do not pass `num_inference_steps`" (github.com/Video-Rebirth/hyperflow README, src/hyperflow_h3/schedule.py) | our file's header holds the same nine values, shifts 12.0 / 3.0, `hyperflow_gate` 0.25, rank and alpha 256, 316 targets, base revision 83db0c0efe6ef9824e0e194be110346c0a9542ed |
+| HyperFlow loading | `TwoTimeEmbedder` wraps the base `time_embedder` and adds a LoRA'd copy for the endpoint r = 1 - sigma_next; LoRA on attention, feed-forward and both time embedders; "load it with `load_hyperflow_lora`, not diffusers' `load_lora_adapter`"; conditioning rows keep r = t (README, blocks.py) | the tree's `hyperflow_minimax_h3.py` contract; not compared line by line by this task (task #1124's R1 is the reference run) |
+| HyperFlow sampler, CFG | official Euler block unchanged; one forward a step, no CFG | Euler, no CFG |
+| HyperFlow on fine-tuned or pruned files, ComfyUI | not stated; "There is no official custom node for comfyUI currently." (HF VideoRebirthAI/hyperflow discussion 7) | not possible in the tree on pruned files (no time embedder) |
+| 10Eros-Max (HF TenStrip/10Eros-Max) | Turbo files "have a hybrid turbo delta fusion baked in"; samplers listed for beta_5: "Euler/simple 4-8 steps", "res_multistep/simple 6-8 steps (my go-to for best motion quality)"; "12/3 shift, 8 step Euler/Simple or Er/SGM" for 8stepTurbo versions; beta_7 "prone to 'flickering' in the background"; Turbo "some more jagged noise"; non-Turbo steps and speed-adapter strength not stated | served Turbo: 8 forwards, Euler, 12/3 |
+| Mystic V5 | no V5 card readable without a login (HF yufusoft/MysticXXX_MMH3-V5: "No model card"; civitai search: HTTP 403). A re-upload's V2/V4 card (HF lynaNSFW/mysticxxx_MM_H3): "Recommended strength: 0.5 - 0.9 (I usually run 0.75-0.8)", "Turbo LoRAs can change the look, adjust strength as needed." | the a5 recipe (LightX2V 0.75 + Mystic 1.0, 12 res_multistep) comes from the chat, not from a page I could read |
+
 ## Jobs (blx04 broker)
 
-- 102: a1, submitted 23:06 PST 12-01 by detached chain `chain1123-a1b` (rc file
-  `tt-project/state/runs/4099/chain1123-a1b.rc`). Plan ex4 start frame and text, seeds 42 and 43; optional ex1-ex3.
-- lx: detached chain `chain1123-lx` (rc `tt-project/state/runs/4099/chain1123-lx.rc`), launched 23:10 PST 12-01.
+- 102: a1, submitted 23:06 PST 12-01 by detached chain `chain1123-a1b`. Plan ex4 start frame and text, seeds 42 and 43;
+  optional ex1-ex3. Cancelled while queued at 23:23 PST 12-01 (the stop).
+- 104: lx (LightX2V on base H3, the clean end), submitted 23:10 PST 12-01 by detached chain `chain1123-lx`. Cancelled
+  while queued at 23:23 PST 12-01 (the stop).
 
 Each chain writes `chain1123-<label>.{log,jobs,results,ran,post.log}` here, and after each job exports what the job kept
 (post1123.py: x264 veryfast crf 17 from the lossless frames, strip, index row in `clips/index.jsonl`, then the frames are
 deleted).
 
-## Next step
+## Next step (held by the stop; see STATE above)
 
 1. When a job ends: `data/t1123/out/<label>/setup.jsonl` (rig: merged 312, the three shas above), `renders.jsonl`,
    `chain1123-<label>.results`, `chain1123-<label>.post.log`. A failed job: quote the last 20 log lines and first error line.
