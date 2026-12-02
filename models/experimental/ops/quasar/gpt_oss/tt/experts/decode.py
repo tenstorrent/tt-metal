@@ -6,6 +6,8 @@
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.config import Mode
 
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+
 from .config import ExpertConfig, ProgramConfig
 from .operations import apply_expert_parallel_allreduce, apply_swiglu, apply_tensor_parallel_allreduce
 from .weights import ExpertWeights
@@ -90,7 +92,7 @@ def decode_forward(
     output_tile = ttnn.Tile([32, 32])
 
     # Gate projection
-    gate = ttnn.sparse_matmul(
+    gate = prefetch.sparse_matmul(
         hidden_states,
         weights.gate_proj,
         sparsity=sparsity,
@@ -116,7 +118,7 @@ def decode_forward(
     gate = ttnn.add(gate, weights.gate_proj_bias, output_tensor=gate)
 
     # Up projection
-    up = ttnn.sparse_matmul(
+    up = prefetch.sparse_matmul(
         hidden_states,
         weights.up_proj,
         sparsity=sparsity,
@@ -148,7 +150,7 @@ def decode_forward(
     down_input = ttnn.transpose(down_input, 1, 0)
     down_input = ttnn.reshape(down_input, (1, config.num_experts, seq_len, weights.intermediate_size_per_device))
     # Down projection
-    down = ttnn.sparse_matmul(
+    down = prefetch.sparse_matmul(
         down_input,
         weights.down_proj,
         sparsity=sparsity,
