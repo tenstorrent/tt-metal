@@ -38,7 +38,8 @@ struct Op2DSliceConfig {
     // smaller than one slice still gets the full slice, clipped when written.
     // Fixed slices need an op that supports them
     // (OpSliceAttr::enable_fixed_slices), a row-major interleaved input and a
-    // tiled output, and slice_width must be a whole number of tiles.
+    // tiled output, and slice_width must be a whole number of tiles. Only
+    // conv2d supports them; pool2d and conv_transpose2d reject them.
     uint32_t slice_height = 0;
     uint32_t slice_width = 0;
 
