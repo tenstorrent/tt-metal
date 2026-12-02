@@ -65,10 +65,12 @@ Tensor moreh_clip_grad_norm(
             norm_type);
     }
     auto* device = inputs.at(0).device();
+    // fp32 accumulation by default. Wormhole then defaults to HiFi3, as the generic reduce does: HiFi4 with fp32 dest
+    // can give wrong results there (#38306).
     const auto compute_kernel_config_val = init_device_compute_kernel_config(
         device->arch(),
         compute_kernel_config,
-        tt::tt_metal::MathFidelity::HiFi4,
+        device->arch() == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3 : tt::tt_metal::MathFidelity::HiFi4,
         /*default_approx_mode=*/false,
         /*default_fp32_acc=*/true);
 
