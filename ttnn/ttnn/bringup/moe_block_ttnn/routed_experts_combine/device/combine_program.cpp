@@ -572,9 +572,10 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
                                       : plan->port_table_cb_offset + kTabCbBytes;
         plan->relay_rings_offset = align64(port_end);
         const int64_t room = static_cast<int64_t>(inputs.arena_bytes) - plan->relay_rings_offset;
-        // slots a relay sub-ring holds: at most 4 (default) or DS41_COMBINE_RELAY_DEPTH (P1D tuning; the arena's room
-        // caps it)
-        int64_t depth_cap = 4;
+        // slots a relay sub-ring holds: at most 16 on a 1D fabric (P1D 2026-12-02: bit-identical, -192 us over P's
+        // layers 0-3 vs 4 [M .46]), 4 for the 2D emulation; DS41_COMBINE_RELAY_DEPTH overrides; the arena's room caps
+        // it
+        int64_t depth_cap = is_1d(resources.fabric_kind()) ? 16 : 4;
         if (const char* e = std::getenv("DS41_COMBINE_RELAY_DEPTH"); e != nullptr && *e != '\0') {
             depth_cap = std::max<int64_t>(1, std::atoll(e));
         }
