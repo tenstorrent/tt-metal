@@ -278,22 +278,15 @@ def test_qkv_causal_conv1d_silu_work_distribution(
         assert_accurate(golden, ttnn.to_torch(output), name=name, pcc_threshold=0.999, nrmse_threshold=0.008)
 
 
-# (widths, channel_chunk_size) of the contract test's full-contract case, which the determinism test checks too.
-_CONTRACT_DETERMINISM_CASE = ((512, 256, 128), 896)
+# (widths, channel_chunk_size) per case: the production cases. "asymmetric-split" is also the contract test's
+# full-contract geometry.
+_DETERMINISM_CASES = {case.case_id: (case.widths, case.channel_chunk_size) for case in _PRODUCTION_CASES}
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        *(pytest.param((case.widths, case.channel_chunk_size), id=case.case_id) for case in _PRODUCTION_CASES),
-        pytest.param(_CONTRACT_DETERMINISM_CASE, id="asymmetric-split-full-contract"),
-    ],
-)
-def test_qkv_causal_conv1d_silu_is_deterministic(
-    zero_actual_start, device: ttnn.Device, case: tuple[tuple[int, int, int], int]
-) -> None:
+@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
+def test_qkv_causal_conv1d_silu_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
     """Repeated large outputs compared on device; cache behavior is tested separately."""
-    widths, channel_chunk_size = case
+    widths, channel_chunk_size = _DETERMINISM_CASES[case]
     _, (input_tt, history_tt, taps_tt) = qkv_device_inputs(device, widths=widths)
 
     def run() -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
@@ -307,7 +300,7 @@ def test_qkv_causal_conv1d_silu_is_deterministic(
                 actual_start=zero_actual_start,
             )
 
-    assert_deterministic(device, run, name=f"qkv {widths} chunk {channel_chunk_size}", outputs=["q", "k", "v"])
+    assert_deterministic(device, run, name=f"qkv {case}", outputs=["q", "k", "v"])
 
 
 @pytest.mark.parametrize("case", _PRODUCTION_CASES, ids=lambda case: case.case_id)

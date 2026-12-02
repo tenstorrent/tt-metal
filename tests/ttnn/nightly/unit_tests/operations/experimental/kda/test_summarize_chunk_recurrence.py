@@ -272,8 +272,8 @@ def test_summarize_chunk_recurrence_subtraction_conditioning(
     _log_summary_subtraction_conditioning(case_id, summary_oracle(host_inputs), summaries)
 
 
-# Every case whose runs must repeat exactly: (batch_heads, num_chunks, dim, bf16 outputs, seed, run_summary options),
-# with "nd-sharded-l1" options placed on the device. The contract cases are those of the contract and ND-sharded tests.
+# Per case: (batch_heads, num_chunks, dim, bf16 outputs, seed, whether the output is the ND-sharded L1 head and tail
+# placement). The regression case, the contract test's cases and the ND-sharded test's cases.
 _DETERMINISM_CASES = {
     "regression": (
         _REGRESSION_CASE.batch_heads,
@@ -281,22 +281,25 @@ _DETERMINISM_CASES = {
         _REGRESSION_CASE.dim,
         frozenset(),
         1441,
-        {},
+        False,
     ),
-    "single-chunk-fp32": (2, 1, 32, frozenset(), 811, {}),
-    "three-chunk-all-allowed-bf16": (4, 3, 64, BF16_ALLOWED, 811, {}),
-    "grouped-four-chunk": (8, 4, 32, frozenset({"v_beta", "kd", "final_decay"}), 811, {}),
-    "nd-sharded-l1-one-value-block": (4, 2, 32, frozenset(), 812, {"tail": True, "memory_config": "nd-sharded-l1"}),
-    "nd-sharded-l1-value-blocks": (4, 2, 128, frozenset(), 812, {"tail": True, "memory_config": "nd-sharded-l1"}),
+    "single-chunk-fp32": (2, 1, 32, frozenset(), 811, False),
+    "three-chunk-all-allowed-bf16": (4, 3, 64, BF16_ALLOWED, 811, False),
+    "grouped-four-chunk": (8, 4, 32, frozenset({"v_beta", "kd", "final_decay"}), 811, False),
+    "nd-sharded-l1-one-value-block": (4, 2, 32, frozenset(), 812, True),
+    "nd-sharded-l1-value-blocks": (4, 2, 128, frozenset(), 812, True),
 }
 
 
 @pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
 def test_summarize_chunk_recurrence_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
-    batch_heads, num_chunks, dim, bf16_names, seed, options = _DETERMINISM_CASES[case]
+    batch_heads, num_chunks, dim, bf16_names, seed, nd_sharded_l1 = _DETERMINISM_CASES[case]
     inputs = device_protocol(host_protocol(batch_heads, num_chunks, dim, dim, bf16_names=bf16_names, seed=seed), device)
-    if options.get("memory_config") == "nd-sharded-l1":
-        options = {**options, "memory_config": group_summary_nd_sharded(device, 2, batch_heads, dim, dim)}
+    options = (
+        {"tail": True, "memory_config": group_summary_nd_sharded(device, 2, batch_heads, dim, dim)}
+        if nd_sharded_l1
+        else {}
+    )
     assert_deterministic(
         device,
         lambda: run_summary(inputs, actual_start=zero_actual_start, **options),
