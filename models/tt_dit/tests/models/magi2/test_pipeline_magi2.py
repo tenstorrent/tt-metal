@@ -290,6 +290,10 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"FUSED EXPERTS A/B {json.dumps(fused_ab_result)}")
         # same-job A/B of kernels (MAGI2_AB=router,sumsq): each off, then on again, the others at their defaults
         ab_names = os.environ.get("MAGI2_AB", "router" if os.environ.get("MAGI2_ROUTER_AB") == "1" else "")
+        ab_file = os.path.join(os.path.dirname(__file__), "ab_extra.txt")  # more A/B names for a job already queued
+        if os.path.exists(ab_file):
+            with open(ab_file) as f:
+                ab_names = "+".join(n for n in (ab_names, f.read().strip()) if n)
         from models.tt_dit.models.transformers.magi2 import layers_magi2
         from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
 
