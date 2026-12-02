@@ -118,6 +118,20 @@ class DeepSeekV41FlashAdapter(PrefillModelAdapter):
         return exp
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        if os.environ.get("SSPORT_REMOTE"):
+            # ssport (12-02): the chunks are computed by ssinghal's release-0.25.0 prefill on another galaxy; this runner keeps
+            # the export, the KV table and the acks (tt/v41/ssport/remote_runtime.py)
+            from models.demos.deepseek_v3_d_p.tt.v41.ssport.remote_runtime import SsRemoteRuntime
+
+            return SsRemoteRuntime(
+                mesh_device,
+                hf_config.v41,
+                chunk_size=params.chunk_size,
+                max_seq_len=params.max_seq_len,
+                num_users=_physical_users(params),
+                sp_axis=params.sp_axis,
+                tp_axis=params.tp_axis,
+            )
         from models.demos.deepseek_v3_d_p.tt.v41.runtime import V41PrefillRuntime
         from models.demos.deepseek_v3_d_p.tt.v41.weights import checkpoint
 
