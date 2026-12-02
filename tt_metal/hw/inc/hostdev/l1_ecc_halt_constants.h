@@ -72,7 +72,9 @@ constexpr uint32_t l1_ecc_word_bytes = 16;
 
 // l1_ecc_halt_msg_t is an ARC tile event record. ARC forwards one with this magic to the host event ring.
 constexpr uint32_t l1_ecc_halt_record_magic = 0x54455654;  // "TEVT"
-constexpr uint16_t l1_ecc_halt_event_type = 0x1000;        // in 0x1000-0x1FFF, the firmware event types tt-metal assigns
+constexpr uint16_t l1_ecc_halt_event_type = 0x1000;        // in 0x1000-0x1FFF, the event types tt-metal assigns
+// The source ARC gives a tile's event: kind 1 (tile) in [15:12], the tile's translated x | y << 6 below it.
+constexpr uint16_t arc_event_source_tile(uint32_t x, uint32_t y) { return static_cast<uint16_t>(0x1000 | x | y << 6); }
 // The PMM message carries the record address shifted right by 9.
 constexpr uint32_t l1_ecc_halt_record_alignment = 512;
 

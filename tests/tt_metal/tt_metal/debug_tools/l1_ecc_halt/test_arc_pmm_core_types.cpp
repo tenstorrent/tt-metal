@@ -108,7 +108,7 @@ protected:
             return;
         }
         const CoreCoord t = translated(s);
-        const auto source = static_cast<uint16_t>(t.x | t.y << noc_id_bits);
+        const uint16_t source = arc_event_source_tile(t.x, t.y);
         const std::vector<uint32_t> record = record_words(s, msg_xy);
         const auto deadline = std::chrono::steady_clock::now() + arc_take_deadline;
         while (std::chrono::steady_clock::now() < deadline) {
