@@ -25,6 +25,24 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
 - For the look: the relayer's strips of those six (drift2/*.strip.jpg, mystic8d-sheet.jpg, today-sheet.jpg) show what
   'repainted' and 'kept' look like on the served tree; read one pair beside our own strips.
 
+## State at 16:15 PST 12-01 (run 4042, woken by the 15:55 PST update)
+- chain1108.sh now holds the sweep-first gate: after a job of ours ended, the next is submitted only once a job of
+  task #1109 (command matching t1109|run1109) is queued, running or newly ended on blx04; after 30 minutes with none it
+  submits and says so in a note. The chain was stopped and relaunched under run 4042 (chain1108.rundir names the run
+  folder; it adopted job 007). Job 007 (m025.1) started 16:08 PST; its first job compiles kernels cold.
+- post1108.sh sends each arm's measure and strip paths to the user by `ttp notify` as its clips land
+  (post1108.<label>.notified exists once sent; if missing after a post, send it by hand). The rule's word (kept or
+  repainted on main) needs the look: a wake sends it by a second notify, Mystic first.
+- wait1108.sh modes: `arm <label> <epoch>`, `pair <epoch>`, `end <epoch>`. After a look write the clip count into
+  looked.<label> (the third field of post1108.<label>.posted), or the arm probe passes again.
+- same1108.py (detached as same1108, run 4042; output same1108.json): the 332 tensors Turbo and Mystic share, through
+  the re-pack, identical or not. Its result goes into TABLE-notes.txt (table1108.py appends that file as it is).
+- Disk (point 4 of the update): nothing re-packed or converted is written (the transformer is converted in memory,
+  create_cache=False); the data folder holds raw frames (about 376 MB a clip) and the JIT cache only.
+- Relayer strips read at 16:14 PST for comparison (drift2/, seed 42): Mystic at 50% the Greenfield sign is half
+  hidden behind new plant shelves, at 75% and 100% the sign is gone and the wall is plant shelves (repainted); Turbo
+  keeps the sign and wall to 100% (kept).
+
 ## Files
 - run1108.sh (job), drive_t1108.py (pytest driver, copied into the main worktree for a job and removed), repack1108.py,
   chain1108.sh, blx04-submit.sh, spec-<label>.txt, post1108.sh + post1108.py (export crf 17, bgkept, strips, sheets, note).
@@ -36,7 +54,8 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
    lines and first error) before anything else. To go on after a fix: relaunch the same chain command (it adopts).
 2. For each posted arm: Read strips/look/main-<label>-ex4-s<seed>.jpg (0/50/100%), apply RULE.txt, set the bgkept
    numbers (bgkept.<label>.jsonl) beside the look. Say the look is by an AI on stills.
-3. `ttp notify` (normal, one line): seed 42 of Mystic and Turbo on main with strips/sheet-s42.jpg.
+3. `ttp notify` (normal) per arm as it is read, Mystic first: kept_min per seed, strip paths, kept or repainted on
+   main by RULE.txt; write looks.json (clip -> read, note) and looked.<label>.
 4. TABLE.txt: one row per arm and seed (tree sha, model, forwards, attention mode = main's own all-dense attention,
    NEW, kept_50 / kept_100 / kept_min, stills read, strip path), an `export:` line, that Turbo and Mystic went through
    the same re-pack, how the seed is set and how the frame conditions, what could not run and why.
