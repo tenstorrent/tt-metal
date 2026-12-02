@@ -14,6 +14,7 @@ import pytest
 import ttnn
 from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as am
 from models.tt_dit.models.transformers.minimax_h3 import transformer_block_minimax_h3 as tb
+from models.tt_dit.models.transformers.minimax_h3 import transformer_minimax_h3 as tm
 from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
 from models.tt_dit.models.vae.minimax_h3 import decoder_minimax_h3 as dm
 from models.tt_dit.models.vae.minimax_h3 import vae_minimax_h3 as vm
@@ -153,9 +154,21 @@ def test_a_pruned_checkpoint_without_its_speed_defaults_runs_like_a_full_one(mon
     assert attn["sdpa_matmul_fidelity"] is None
     assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == HIFI2
     monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
-    monkeypatch.setenv(QKV_FLAG, "lofi")
-    _, attn, _ = _block(monkeypatch, pruned_speed_defaults=False, **on_blackhole)
-    assert attn["agmm_mode"] == AgmmMode.BALANCED and attn["qkv_matmul_fidelity"] == LOFI
+    for flag in (FF_UP_FLAG, QKV_FLAG, SDPA_FLAG):
+        monkeypatch.setenv(flag, "lofi")
+    _, attn, ff = _block(monkeypatch, pruned_speed_defaults=False, **on_blackhole)
+    assert attn["agmm_mode"] == AgmmMode.BALANCED
+    assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == LOFI
+    # The attention reads the ring SDPA flag itself, over the None the block hands it.
+    assert _attention(monkeypatch, sdpa_matmul_fidelity=attn["sdpa_matmul_fidelity"]).sdpa_matmul_fidelity == LOFI
+
+
+def test_the_transformer_hands_pruned_speed_defaults_to_its_blocks(monkeypatch):
+    block = {}
+    mesh = _stub(monkeypatch, tm, "ColParallelLinear", "Linear", "MiniMaxH3TokenRefiner", "MiniMaxH3AdaLayerNormOut")
+    monkeypatch.setattr(tm, "MiniMaxH3TransformerBlock", lambda **kwargs: block.update(kwargs))
+    tm.MiniMaxH3Transformer3DModel(num_layers=1, adaln_curve=True, pruned_speed_defaults=False, **mesh)
+    assert block["pruned_speed_defaults"] is False
 
 
 def test_ff_up_and_qkv_default_off_blackhole(monkeypatch):
