@@ -4,6 +4,36 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
 (RULE.txt written 16:13 PST 12-01 before any clip; never rewrite it, only dated lines at the end). Data folder:
 `/home/smarton/fasth3/data/t1112/` (8 G at 16:47 PST 12-01; ledger #6886).
 
+## State at the hand-off of run 4072 (19:30 PST 12-01)
+
+- Ladder 0.5 (`c050`) = blx04 job 046: ended 19:24 PST, exit 0, export done (`post-c050.done` 0).
+  `valid1112.py attn mlp cand c050` exit 0 (fused 82, proof match, dense, 0 Sol lines; frames crc32 df3ec2c1 / 7c713bdc).
+  Stills read first (reads.txt, 19:26 PST), measure after. Seed 42: stills REPAINTED (a shelf with a row of potted
+  plants over the sign's lower line from the 25% still on), measure 0.578 / 0.611 / 0.546 'kept' -> disputed, the
+  stills read is the verdict; look 'cannot tell', leaning Turbo-like. Seed 44: REPAINTED (sign gone from the 25% still
+  on), measure 0.413 / 0.395 / 0.395; look Turbo-like characters on a Mystic-kind background.
+  **0.5 REPAINTS 2 of 2 seeds and is not Mystic-like.** No pair for 0.5 (a pair is for a passing strength).
+  `ttp notify` (normal) for 0.5 queued at 19:27 PST (sent when the run ends); `ttp obligation progress o379` recorded.
+- Ladder 1.0 (`c100`) = **blx04 job 052**, submitted 19:24 PST by the same chain (`chain1112l`, still running, detached
+  from run 4065); at 19:29 PST third in line behind task #1109's jobs 050 and 051.
+- Task #1110 (fp32 torch reference): no answer at 19:29 PST; asleep until about 04:15 PST 12-02.
+- TABLE.txt (0.5 rows, 1.0 rows empty) and README.txt rewritten 19:27-19:30 PST.
+
+### Next steps (a wake after `post-c100.done` exists; `retry_when` is `probe1112.sh c100 <run 4065's chain rc>`)
+
+1. `cat tt-project/t1112/post-c100.done` and `python_env/bin/python -I tt-project/t1112/valid1112.py attn mlp cand c050 c100`.
+   A failed job: its last 20 log lines and first error line before any cause.
+2. Read `strips/cand-mlpfile100-ex4-i2v-10s-f8-dense-s42.jpg` and `-s44.jpg` beside the ends' strips
+   (`repaint-ltx-rt/strips/s025-f8-d-s4N.jpg`, `s000-f8-d-s4N.jpg`); for the look, 3-way crops of frames 121 and 242
+   (Mystic 0.25 | candidate | Turbo, `crop=1000:640:172:128`, hstack, through fasth3-cpu into a `mktemp -d` folder,
+   removed after). Write the read and the look to reads.txt BEFORE `bash tt-project/t1112/measure1112.sh <the two clips>`;
+   then the rows to bgkept.jsonl with `source` and `measured`.
+3. `ttp notify --severity normal` for 1.0; fill the 1.0 rows of TABLE.txt.
+4. Name the lowest strength with the Mystic look and the background kept on both seeds (0.25 and 0.5 fail), or say
+   none does. A pair only for a passing strength: `PAIR_STRENGTH=100 bash tt-project/t1112/pair1112.sh 42 44`.
+5. `ttp task FastH3 show 1110` once more; final TABLE.txt, README.txt, this file; `ttp obligation receipt o379`;
+   tp-commit; hand off `done` (`no_push`) with the chat `message`.
+
 ## State at the hand-off of run 4065 (19:05 PST 12-01)
 
 - Candidate at 0.25 (the author's MLP-only file fused in memory) = blx04 job 043: ended 18:45 PST, exit 0.

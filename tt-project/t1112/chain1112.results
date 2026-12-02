@@ -5,3 +5,4 @@ relaunch 18:33 PST: cand
 cand.1 job=043 status=completed exit=0 rc=0 box=blx04: 2 clips kept 18:45 PST
 chain done fail=0 jobs=3: cand 2 clips kept;  18:46 PST
 relaunch 18:56 PST: c050 c100
+c050.1 job=046 status=completed exit=0 rc=0 box=blx04: 2 clips kept 19:24 PST

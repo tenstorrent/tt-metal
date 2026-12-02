@@ -40,3 +40,6 @@ T1112 check ok: cand on 2c54fa19e0ee180289df918657bcdc39161b0286, build 637749d9
 [chain] 2026-12-02 02:45:39 cand.1: job 043 ended: status completed exit 0
 T1112 check ok: c050 on 2c54fa19e0ee180289df918657bcdc39161b0286, build 637749d9365e50e6d6606036abca19e6577b39b5, arm c050, seeds 42,44, file /home/sulphur/models/v1/v1t.safetensors
 [chain] 2026-12-02 02:57:12 c050.1: submitted job 046
+[chain] 2026-12-02 03:23:48 c050.1: job 046 ended: status completed exit 0
+T1112 check ok: c100 on 2c54fa19e0ee180289df918657bcdc39161b0286, build 637749d9365e50e6d6606036abca19e6577b39b5, arm c100, seeds 42,44, file /home/sulphur/models/v1/v1t.safetensors
+[chain] 2026-12-02 03:24:43 c100.1: submitted job 052

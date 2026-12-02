@@ -71,3 +71,6 @@ cand.1	job	043
 cand.1	end	043	completed	0
 c050.1	pending
 c050.1	job	046
+c050.1	end	046	completed	0
+c100.1	pending
+c100.1	job	052
