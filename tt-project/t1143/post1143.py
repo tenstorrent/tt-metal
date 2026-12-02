@@ -265,6 +265,31 @@ def title(row):
     return f"{TITLE.get(m.group(1), m.group(1))}, {ARM.get(row.get('mode'), row.get('mode'))}, {m.group(3)} s"
 
 
+def crops():
+    """Crops named in crops.json ({clip name: {label: [x, y, w, h]}}) at frames 120 and 216, x3 with no smoothing."""
+    p = OUT / "crops.json"
+    boxes = json.loads(p.read_text()) if p.exists() else {}
+    (OUT / "crops").mkdir(parents=True, exist_ok=True)
+    clips = {r["name"]: r["clip"] for r in rows()}
+    for name, per in boxes.items():
+        for label, (x, y, w, h) in per.items():
+            for n in (120, 216):
+                dst = OUT / "crops" / f"{name}-{label}-f{n}-{x}-{y}-{w}-{h}.png"
+                if name in clips and not dst.exists():
+                    run(["ffmpeg", "-v", "error", "-y", "-i", clips[name], "-vf",
+                         f"select=eq(n\\,{n}),crop={w}:{h}:{x}:{y},scale=iw*3:ih*3:flags=neighbor", "-frames:v", "1", str(dst)])
+                    print(f"POST1143 crop {dst}", flush=True)
+
+
+def method():
+    """The chat agent's method.py on the start-frame clips (sharpness and luma fit against the start picture)."""
+    mine = [r["clip"] for r in rows() if r["scene"] == "ex4s"]
+    if mine:
+        run([sys.executable, "-I", "/home/smarton/chat-run/method.py", "/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/first.jpg",
+             str(OUT / "method-ex4s.json"), *mine])
+        print(f"POST1143 method {OUT / 'method-ex4s.json'}", flush=True)
+
+
 def page():
     (OUT / "pages").mkdir(parents=True, exist_ok=True)
     p = OUT / "measures.json"
@@ -292,7 +317,9 @@ def page():
                 f"<small>rendered {r.get('rendered')} on {r.get('box')}, job {r.get('job')}, release {str(r.get('release'))[:12]}; "
                 f"device time {r.get('render_s')} s; start noise {noise}<br>"
                 f"change per frame, static windows: {html.escape(json.dumps(m.get('static', {})))}; mean U/V at frames 24, 120: {html.escape(json.dumps(m.get('chroma', {})))}<br>"
-                f"{html.escape(switches(r))}</small></div>")
+                f"{html.escape(switches(r))}</small>"
+                + "".join(f"<br><small>{html.escape(c.name)}</small><br><img src='../crops/{c.name}' style='max-width:640px'>"
+                          for c in sorted((OUT / "crops").glob(f"{r['name']}-*.png"))) + "</div>")
     w = OUT / "windows.json"
     out.append(f"<p><small>Static windows (x, y, size at 1344x768): {html.escape(w.read_text() if w.exists() else 'none yet')}</small></p>")
     tmp = OUT / "pages" / ".index.html"
@@ -334,6 +361,11 @@ if __name__ == "__main__":
         measure()
     elif arg == "--page":
         page()
+    elif arg == "--crops":
+        crops()
+        page()
+    elif arg == "--method":
+        method()
     else:
         export_label(arg)
         measure()
