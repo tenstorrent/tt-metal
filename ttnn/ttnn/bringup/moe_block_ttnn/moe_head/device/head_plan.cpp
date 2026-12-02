@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "head_plan.hpp"
+#include <tt-logger/tt-logger.hpp>
 #include "../../common/kernels/tile_bytes.hpp"
 #include "../../common/kernels/combine_plan_words.hpp"
 #include "kernels/head_shared_words.hpp"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <string>
 #include <limits>
 #include <map>
 #include <set>
@@ -744,6 +746,18 @@ HeadFit head_plan_fit(const HeadShape& shape, int64_t arena_max, const HeadFitOp
         return fit;
     }
     const auto candidates = head_plan_layouts(shape, arena_max, true, options.min_router_iterations);
+    if (const char* e = std::getenv("DS41_HEAD_PLAN_LOG");
+        e != nullptr && std::string(e) == "1") {  // (P1D: every candidate)
+        for (const auto& c : candidates) {
+            log_info(
+                tt::LogOp,
+                "moe_head candidate: {} arena {} B predicted {} us {}",
+                describe_layout(c.layout),
+                c.arena,
+                c.predicted_us == kInfinity ? std::string("unfit") : std::to_string(int64_t(c.predicted_us)),
+                c.note);
+        }
+    }
     std::vector<HeadPlanned> fitting;
     for (const auto& planned : candidates) {
         if (planned.predicted_us != kInfinity) {

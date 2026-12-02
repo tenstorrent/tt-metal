@@ -212,10 +212,11 @@ const HeadFit& plan_moe_head(
             if (!best->planned.empty()) {  // (P1D: the chosen layout, e.g. to see DS41_HEAD_MAX_ROW_TILES take effect)
                 log_info(
                     tt::LogOp,
-                    "moe_head plan: {} ({} row blocks, predicted {:.0f} us)",
+                    "moe_head plan: {} ({} row blocks, predicted {:.0f} us){}",
                     describe_layout(best->planned[0].layout),
                     best->row_blocks,
-                    best_us);
+                    best_us,
+                    best->note.empty() ? std::string() : " | L1: " + best->note);
             }
             return *best;
         }
