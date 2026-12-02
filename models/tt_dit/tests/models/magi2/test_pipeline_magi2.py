@@ -166,6 +166,16 @@ def _fused_ab(model, mesh_device, batched_pass, result: dict) -> None:
     result["pcc_vs_tiered"] = [round(_pcc(a, b), 6) for fo, to in zip(fused_out, tiered_out) for a, b in zip(fo, to)]
     result["cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
     result["core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
+    # The fused op with its down matmul as one K-block per grid column (the op's other mode), same input.
+    os.environ["UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN"] = "1"
+    try:
+        out = batched_pass()[1]
+        result["per_column_down_pcc_vs_default"] = [round(_pcc(a, b), 6) for fo, po in zip(fused_out, out)
+                                                    for a, b in zip(fo, po)]  # fmt: skip
+        result["per_column_down_cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
+        result["per_column_down_core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
+    finally:
+        os.environ.pop("UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN", None)
     for m in _moes(model):
         m.fused_experts = False
     batched_pass()

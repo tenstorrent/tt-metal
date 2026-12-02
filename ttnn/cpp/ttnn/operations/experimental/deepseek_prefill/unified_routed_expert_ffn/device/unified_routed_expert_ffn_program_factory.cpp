@@ -312,9 +312,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
 
     (void)K_down_tiles;  // actual K_down; used by reader for OOB; suppress unused warning here
 
-    // down-matmul K-block width (= gate N per-core slice). Independent of the
-    // adaptive levers below.
-    const uint32_t in0_block_w_d = per_core_N_gu;
+    // down-matmul K-block width: one gate N per-core slice (one K-block per grid column, the column that computed
+    // it sends it), or -- one_down_block, chosen after the L1 fit below -- the whole padded K in one block that every
+    // column fills with its slice at once.
+    uint32_t in0_block_w_d = per_core_N_gu;
+    TT_FATAL(
+        K_down_tiles_padded == per_core_N_gu * GRID_X,
+        "K_down_tiles_padded ({}) must be per_core_N_gu ({}) x GRID_X ({})",
+        K_down_tiles_padded,
+        per_core_N_gu,
+        GRID_X);
     TT_FATAL(
         K_down_tiles_padded % in0_block_w_d == 0,
         "K_down_tiles_padded ({}) must be divisible by in0_block_w_d ({})",
@@ -564,6 +571,22 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         if (extra_blocks > 0 && weight_tiles / extra_blocks >= kWidenMMinTilesPerBlock) {
             fit_M = wide_M;
             fit_w = wide_w;
+        }
+    }
+
+    // One down K-block (precise mode): small-hidden experts (MAGI-2: hidden 1280, 96 experts per chip with a few
+    // hundred rows each) spend most of their time in the GRID_X serialized per-column handshake rounds of the down
+    // phase, not in math. With the whole down K in one block there is one round per chunk. Taken only when the
+    // larger down CBs fit at the same gate/up K-block width and at least half the per-column per_core_M.
+    bool one_down_block = false;
+    if (op.precise && op.one_down_block && GRID_X > 1) {
+        in0_block_w_d = K_down_tiles_padded;
+        const auto [one_M, one_w] = fit_config(per_core_M);
+        if (one_M != 0 && one_w == fit_w && one_M * 2 >= fit_M) {
+            fit_M = one_M;
+            one_down_block = true;
+        } else {
+            in0_block_w_d = per_core_N_gu;
         }
     }
 
@@ -849,9 +872,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     check_ring("cb_gate_intermed", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
     check_ring("cb_partials_gu", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
     check_ring("cb_partials_up", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
-    // The reader drains cb_activated one down K-block at a time; in0_block_w_d ==
-    // per_core_N_gu makes that granule the whole block, which this pins.
-    check_ring("cb_activated", gu_out_block_num_tiles, per_core_M * in0_block_w_d);
+    // The reader drains cb_activated (this core's per_core_N_gu slice) once per chunk, as one whole block, in
+    // both down modes.
+    check_ring("cb_activated", gu_out_block_num_tiles, per_core_M * per_core_N_gu);
+    (void)one_down_block;  // the kernels derive it from in0_block_w_d != per_core_N_gu
     // Down partials and the output ring repeat on a whole output row when the N-subblock
     // grid is ragged, and on a single subblock when it is exact.
     const uint32_t d_row_granule = d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d);

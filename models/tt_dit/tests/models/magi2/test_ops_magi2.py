@@ -450,8 +450,12 @@ def test_fused_experts_op_time(mesh_device):
     lofi = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                                                   fp32_dest_acc_en=False, packer_l1_acc=True)  # fmt: skip
 
-    def run(counts: list[int], cfg) -> float:
+    per_column_env = "UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN"  # 1: the down matmul as one K-block per grid column
+
+    def run(counts: list[int], cfg, per_column: bool = False, keep: bool = False):
         c = u32(torch.tensor(counts).view(1, g_count))
+        if per_column:
+            os.environ[per_column_env] = "1"
 
         def call():
             return ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
@@ -459,16 +463,32 @@ def test_fused_experts_op_time(mesh_device):
                 activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=x_row_index, output_row_major=True,
             )  # fmt: skip
 
-        for _ in range(2):
-            ttnn.deallocate(call())
-        ttnn.synchronize_device(dev)
-        reps = 10
-        t0 = time.perf_counter()
-        for _ in range(reps):
-            ttnn.deallocate(call())
-        ttnn.synchronize_device(dev)
+        try:
+            for _ in range(2):
+                ttnn.deallocate(call())
+            ttnn.synchronize_device(dev)
+            reps = 10
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                ttnn.deallocate(call())
+            ttnn.synchronize_device(dev)
+            ms = 1000 * (time.perf_counter() - t0) / reps
+            out = ttnn.to_torch(call()).float().view(g_count, n, d) if keep else None
+        finally:
+            os.environ.pop(per_column_env, None)
         ttnn.deallocate(c)
-        return 1000 * (time.perf_counter() - t0) / reps
+        return (ms, out) if keep else ms
+
+    # One down block (default) vs one block per grid column on the same input: valid rows only (the rest of each
+    # expert region is never written).
+    counts_check = [169] * 96
+    _, one = run(counts_check, hifi4(dev), keep=True)
+    _, per_col = run(counts_check, hifi4(dev), per_column=True, keep=True)
+    a, b = one[:, :169].flatten(), per_col[:, :169].flatten()
+    pcc = float(torch.corrcoef(torch.stack([a.double(), b.double()]))[0, 1])
+    max_diff = float((a - b).abs().max())
+    logger.info(f"one down block vs per column: PCC {pcc:.7f}, max |diff| {max_diff:.3e}, std {float(b.std()):.3e}")
+    assert torch.isfinite(a).all() and pcc >= 0.99999, (pcc, max_diff)
 
     cases = {
         "96x169 (cond mean)": [169] * 96,
@@ -482,10 +502,12 @@ def test_fused_experts_op_time(mesh_device):
         "all empty": [0] * 96,
         "skewed (3000, 1500, 800, 93x120)": [3000, 1500, 800] + [120] * 93,
     }
-    result = {}
+    result = {"one_vs_per_column_pcc": round(pcc, 7), "one_vs_per_column_max_diff": max_diff}
     for name, counts in cases.items():
         result[name] = round(run(counts, hifi4(dev)), 3)
-        logger.info(f"FUSED OP TIME {name}: {result[name]} ms ({sum(counts)} rows)")
+        result[f"{name} per-column down"] = round(run(counts, hifi4(dev), per_column=True), 3)
+        logger.info(f"FUSED OP TIME {name}: {result[name]} ms one down block, "
+                    f"{result[f'{name} per-column down']} ms per column ({sum(counts)} rows)")  # fmt: skip
     try:
         result["96x169 LoFi bf16-dest"] = round(run([169] * 96, lofi), 3)
     except Exception as e:  # noqa: BLE001
