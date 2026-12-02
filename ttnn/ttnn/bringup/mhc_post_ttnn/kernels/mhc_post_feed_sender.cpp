@@ -25,6 +25,25 @@
 
 namespace {
 
+// The route of a feed packet to group position t. 2D: by node. FABRIC_1D / FABRIC_1D_RING (p1d): the TP group is one
+// line (ring) of the mesh and a packet goes along the line of its port's side; the hops are the distance to t that
+// way. Which side is "+" (toward higher positions): the side of my 1-hop neighbour me - 1 is "-" (me > 0), the side of
+// me + 1 is "+" (me = 0). tt/ffn_feed.check_1d checks this reading against the fabric's own routes on the host.
+template <typename T>
+inline void feed_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, const T& ft, uint32_t me, uint32_t t) {
+#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
+    (void)me;
+    (void)tt::tt_fabric::fabric_set_unicast_route(
+        hdr, static_cast<uint16_t>(ft.chip_of(t)), static_cast<uint16_t>(ft.mesh));
+#else
+    const uint32_t G = ft.G;
+    const bool plus = me > 0 ? ft.side(me, t) != ft.side(me, me - 1) : ft.side(me, t) == ft.side(me, 1);
+    const uint16_t hops = static_cast<uint16_t>(plus ? (t + G - me) % G : (me + G - t) % G);
+    (void)tt::tt_fabric::fabric_set_unicast_route<false>(
+        reinterpret_cast<volatile tt_l1_ptr tt::tt_fabric::LowLatencyPacketHeader*>(hdr), hops);
+#endif
+}
+
 inline void wait_and_rearm(uint32_t addr, uint32_t n) {
     if (n == 0) {
         return;
@@ -91,8 +110,7 @@ void kernel_main() {
                 }
                 const uint32_t rxy = ft.port_xy(ft.side(t, me) * links + l);
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[0];
-                (void)fabric_set_unicast_route(
-                    hdr, static_cast<uint16_t>(ft.chip_of(t)), static_cast<uint16_t>(ft.mesh));
+                feed_route(hdr, ft, me, t);
                 hdr->to_noc_unicast_atomic_inc(
                     NocUnicastAtomicIncCommandHeader{get_noc_addr(rxy >> 16, rxy & 0xFFFFu, ready_addr), 1, true});
                 conn.wait_for_empty_write_slot();
@@ -122,8 +140,7 @@ void kernel_main() {
                 const uint32_t u_lo = ft.u_lo(t), u_hi = ft.u_hi(t);
                 flush();  // (the headers get this target's route)
                 for (uint32_t q = 0; q < num_headers; ++q) {
-                    (void)fabric_set_unicast_route(
-                        hdrs[q], static_cast<uint16_t>(ft.chip_of(t)), static_cast<uint16_t>(ft.mesh));
+                    feed_route(hdrs[q], ft, me, t);
                 }
                 uint32_t left = mhc_feed::count_tiles(t, u_lo, u_hi, l, links, rt, bw, ct, cpt);
                 if (left == 0) {

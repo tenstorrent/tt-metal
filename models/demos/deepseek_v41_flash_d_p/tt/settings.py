@@ -662,6 +662,16 @@ TABLE = {
         "program, the ring pieces as per-call values, the send reading the carry from the untilized rows "
         "(WindowSend.fused): 2 launches a layer, -280 a chunk on 8x4. Data movement only: outputs bit-identical",
     ),
+    "WINDOW_FIRST_HOP": Setting(
+        "fabric",
+        ("fabric", "route"),
+        "p1d / G2 (2026-12-02, relpf/G1P_G2.md): the port the window send (tt/window_send.WindowSend, 2D fabrics) "
+        "injects its multi-hop unicast on. fabric = the port the fabric itself routes the first hop through "
+        "(ttnn.get_eth_forwarding_direction, tt/fabric_lines.first_port); route = combine_rf's mesh-view route() "
+        "(Y first), the path before: it hangs a 4x8 view (the 8x4 system mesh transposed: 4 of 4 row-end sends on the "
+        "wrong port [M]); at 8x4 both pick the same ports (0 of 8 differ [M]). FABRIC_1D always plans with the "
+        "fabric's first hop (tt/fabric_lines.line_hops) and relays the row-end sends (window_send._RELAY_KERNEL)",
+    ),
     "CHEAP_CCL": Setting(
         "on",
         ("legacy", "on"),
