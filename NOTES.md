@@ -416,3 +416,14 @@ Order message id 2483 (06:13 PST) came first in this run.
 4. e2 (arm E): RULE.txt line 5 against arm E, `--table`, `--page`, the conclusion (which of A-E
    look right), `ttp obligation receipt o426` and progress/receipt on o439.
 5. Not started: the 6 s step-cache pairs (a `continue:` follow-up).
+
+## State 10:25 PST 12-02 (run 4226: woken by the 09:35 PST update, nothing new to read yet)
+
+- The update's steps were already done by run 4218 (oq notify, sulphur note 239d7381d581c42a).
+- 10:13 PST: job 230 (tl) place 2, job 231 (e2) place 3 behind running job 228 and quad's 229;
+  sequencer t1143-seq4 alive. Head 4e1ea29b1714 on the landing branch, origin/ltx-rt (last
+  fetched) e50d1a29a6a1.
+- GitHub ssh still down at 10:20 PST (no ssh agent: SSH_AUTH_SOCK unset). Filed as this task's
+  standing user step (`ttp notify --step credential`, check: `git -C <root> ls-remote origin ltx-rt`).
+- "Next step on wake" above is unchanged. If ssh is still down after tl is read: put the push in
+  an `on_pass_cmd` behind that check (worker-waits.md), with the `landed:` and sulphur notes.
