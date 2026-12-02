@@ -52,12 +52,8 @@ from typing import Callable, Optional
 
 import torch
 
-from models.demos.minimax_m3.utils.checkpoint import (
-    check_supported_config,
-    check_supported_quantization,
-    checkpoint_key_for,
-    load_plain,
-)
+from models.common.quantized_checkpoint import SafetensorsWeights
+from models.demos.minimax_m3.utils.checkpoint import check_supported_config, check_supported_quantization
 
 # -------------------------------------------------------------------------------------------------
 # Long-context memory controls. The only O(S^2) tensors in this reference are the attention scores
@@ -146,43 +142,10 @@ class MiniMaxM3Config:
 
 
 # --------------------------------------------------------------------------------------------
-# Weight sources: stream raw HF weights on demand so the 60-layer / 426GB checkpoint never has
-# to be fully resident. Each ``get`` returns a fresh fp32 tensor; the caller drops it per layer.
+# Weight sources: ``SafetensorsWeights`` (models/common/quantized_checkpoint.py) streams raw HF weights on demand
+# so the 60-layer / 426GB checkpoint never has to be fully resident. Each ``get`` returns a fresh fp32 tensor; the
+# caller drops it per layer.
 # --------------------------------------------------------------------------------------------
-class SafetensorsWeights:
-    """Lazy, mmap-backed accessor over a sharded ``language_model.*`` checkpoint. Quantized (MXFP8 / NVFP4)
-    weights are dequantized on read and answer to their plain ``.weight`` name (``utils/checkpoint.py``)."""
-
-    def __init__(self, model_path, prefix: str = "language_model.", dtype: torch.dtype = torch.float32):
-        from safetensors import safe_open
-
-        self._safe_open = safe_open
-        self.model_path = Path(model_path)
-        self.prefix = prefix
-        self.dtype = dtype
-        index_path = self.model_path / "model.safetensors.index.json"
-        self.weight_map = json.loads(index_path.read_text())["weight_map"]
-        self._handles: dict = {}
-
-    def _handle(self, shard: str):
-        h = self._handles.get(shard)
-        if h is None:
-            h = self._handles[shard] = self._safe_open(str(self.model_path / shard), framework="pt")
-        return h
-
-    def _raw(self, key: str) -> torch.Tensor:
-        return self._handle(self.weight_map[key]).get_tensor(key)
-
-    def _key(self, name: str) -> str:
-        return checkpoint_key_for(self.prefix + name, self.weight_map.__contains__)
-
-    def has(self, name: str) -> bool:
-        return self._key(name) in self.weight_map
-
-    def get(self, name: str) -> torch.Tensor:
-        return load_plain(self._key(name), self._raw).to(self.dtype)
-
-
 class DictWeights:
     """Wrap an in-memory ``state_dict`` (raw HF keys, no prefix) — used by unit tests."""
 
