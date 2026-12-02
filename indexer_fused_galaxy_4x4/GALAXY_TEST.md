@@ -4,6 +4,14 @@ You are on a node with a 32-chip Blackhole Galaxy. Run the tests below on branch
 `malimpic/indexer_fused_mla_layer_galaxy_4x4`, record the results in `indexer_fused_galaxy_4x4/`, and push them back
 to the same branch. You test; you do not change the op or the layer.
 
+**This is the second run.** The first run (`README.md` and `logs/` in this directory, tested at `d8818047b09`) passed
+19 of 24 cases with both stems. The other 5, all Kimi K3.1, failed with both stems in the output gate's
+`all_gather_minimal_matmul_async`: the test built the layer with its default Linear topology on both axes, and that op
+refuses Linear on an axis the fabric wraps. Commit `9dc6d6ec9f6` makes the test pass the per-axis topology of the open
+fabric (`per_axis_topology`), so every axis the fabric wraps now runs Ring, in the indexer stem and in every other
+layer op. Re-run all 24 cases with both stems and write the results to `indexer_fused_galaxy_4x4/run2/`. Leave the
+first run's files as they are.
+
 This branch is PR #67936's branch (`malimpic/indexer_fused_mla_layer`: the sparse MLA layer with the fused indexer
 stem, stacked on the op PR #67901) plus this file. Never push to either PR branch.
 
@@ -31,8 +39,18 @@ under every 2D fabric the stage can open, with SP on either mesh axis, both mode
 | Sub-torus (2 columns of every row) | `run_subtorus_4x4_tests.sh` | [RING, RING] | FABRIC_2D, TORUS_X, TORUS_Y, TORUS_XY | 16 (ids `-4x4-subtorus-`) |
 
 Case id: `<model>-4x4-<carve>-<fabric>-sp<sp_axis>`. Each fabric gives each axis Ring (wrapped) or Linear
-(`per_axis_topology` in `models/demos/deepseek_v3_d_p/tt/tt_ccl.py`), so together the cases cover every topology the
-layer can pick on a 4x4.
+(`per_axis_topology` in `models/demos/deepseek_v3_d_p/tt/tt_ccl.py`), and the test now hands that pair to the layer.
+TP is the axis that is not SP:
+
+| Fabric | sp0 (SP axis 0, TP axis 1): SP / TP | sp1 (SP axis 1, TP axis 0): SP / TP |
+|---|---|---|
+| FABRIC_2D | Linear / Linear | Linear / Linear |
+| TORUS_X (wraps axis 1) | Linear / Ring | Ring / Linear |
+| TORUS_Y (wraps axis 0) | Ring / Linear | Linear / Ring |
+| TORUS_XY | Ring / Ring | Ring / Ring |
+
+The 5 cases that failed in the first run are the ones with TP Ring. The FABRIC_2D cases are unchanged from the first
+run; they are re-run so that the table comes from one SHA.
 
 The two tray halves use disjoint chips and run in parallel. The sub-torus uses chips of both halves, so it runs alone,
 after the tray runs have exited.
@@ -45,7 +63,8 @@ after the tray runs have exited.
 - Always set `TT_METAL_OPERATION_TIMEOUT_SECONDS=60` (an op that waits longer raises instead of hanging) and wrap each
   run in `timeout`, as written below.
 - Reset the box (`tt-smi -r`) only after a hang or a timeout, and only when no test process is running on it (check
-  `pgrep -af pytest`). Never reset while the other half is still running.
+  `pgrep -af pytest`). Never reset while the other half is still running. On a tt-sbatch Galaxy, where a reset inside
+  the job container leaves the node undiscoverable (first run), do not reset: stop after the hang and record it.
 - Do not modify the op, `indexer.py`, `test_sparse_mla.py` or the runner scripts to make a run pass. A failure is a
   result: record it and push it. If a case fails for a reason outside the layer (the fabric does not come up, the
   descriptor cannot be mapped), record the exact message.
@@ -61,9 +80,10 @@ git submodule update --init --recursive
 ./build_metal.sh
 [ -d python_env ] || ./create_venv.sh
 source python_env/bin/activate
-git rev-parse --short HEAD                      # record this: the SHA you tested
+git rev-parse --short HEAD                      # record this: the SHA you tested (must contain 9dc6d6ec9f6)
+git merge-base --is-ancestor 9dc6d6ec9f6 HEAD && echo HAS_TOPOLOGY_FIX
 rm -rf /tmp/glm_5_3_mla_ref_cache /tmp/kimi_k3_1_mla_ref_cache
-mkdir -p galaxy_logs
+rm -rf galaxy_logs && mkdir -p galaxy_logs
 # The tray halves' device map, generated once while the Galaxy is idle (both halves read it):
 python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4
 ls models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml
@@ -124,6 +144,9 @@ For every log:
 - Pass / fail / skip per case id, chain vs fused.
 - Per case, the PCC lines (`grep -iE "pcc"`): fused close to chain.
 
+Compare with the first run (`README.md` in this directory): each of its 5 failures should now pass, and every case
+that passed there should still pass, with the same PCC on the FABRIC_2D cases.
+
 Classify every failure:
 
 - **Both stems fail the same case:** a gap in main's other layer ops (scorer, KV gather, sparse KV push, attention) on
@@ -134,17 +157,18 @@ Classify every failure:
 
 ## Report
 
-Write `indexer_fused_galaxy_4x4/README.md`:
+Write `indexer_fused_galaxy_4x4/run2/README.md`:
 
-- the SHA tested, the host, the date;
+- the SHA tested, the host, the date, and how the build was made if it differs from Setup;
 - one table: rows = the 24 case ids, columns = chain result, fused result, and the PCC each reports;
 - each failure with its class (above) and the first error line;
+- per case, what changed against the first run;
 - anything you had to do to the box (resets) and why.
 
-Copy `galaxy_logs/` into `indexer_fused_galaxy_4x4/logs/`. Then:
+Copy `galaxy_logs/` into `indexer_fused_galaxy_4x4/run2/logs/`. Then:
 
 ```bash
 git add indexer_fused_galaxy_4x4
-git commit -m "indexer_fused: Galaxy 4x4 layer results, every 2D fabric (tested at <SHA>)"
+git commit -m "indexer_fused: Galaxy 4x4 layer results, run 2, per-axis topology (tested at <SHA>)"
 git push origin malimpic/indexer_fused_mla_layer_galaxy_4x4
 ```
