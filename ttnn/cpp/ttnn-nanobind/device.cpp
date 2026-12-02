@@ -753,9 +753,9 @@ void device_module(nb::module_& m_device) {
         [](const MeshDevice& mesh_device,
            const distributed::MeshCoordinate& device_coord,
            bool dram,
-           bool pcie,
-           bool arc,
-           bool l2cpu,
+           uint8_t pcie,
+           uint8_t arc,
+           uint8_t l2cpu,
            uint32_t region_bytes,
            uint32_t packet_bytes) {
             namespace noc_test = tt::tt_metal::experimental::noc_test;
@@ -765,9 +765,9 @@ void device_module(nb::module_& m_device) {
                      mesh_device,
                      device_coord,
                      {.dram = dram,
-                      .pcie = pcie,
-                      .arc = arc,
-                      .l2cpu = l2cpu,
+                      .pcie = static_cast<noc_test::Use>(pcie),
+                      .arc = static_cast<noc_test::Use>(arc),
+                      .l2cpu = static_cast<noc_test::Use>(l2cpu),
                       .region_bytes = region_bytes,
                       .packet_bytes = packet_bytes})) {
                 nb::dict entry;
@@ -795,7 +795,9 @@ void device_module(nb::module_& m_device) {
         NOC integrity test destinations of the chip at ``device_coord`` beyond Tensix, Ethernet and each GDDR channel's
         preferred NIU, as dicts with ``kind`` ("dram", "pcie", "arc", "l2cpu"), ``noc0`` and ``xy`` (physical and
         kernel coordinate), ``nocs`` (per NOC, whether to target it), ``index``, ``subchannel``, ``address`` and
-        ``expected`` (ARC words a correct read returns). See tt-metalium/experimental/noc_test_endpoints.hpp.
+        ``expected`` (ARC words a correct read returns). ``pcie``, ``arc`` and ``l2cpu`` take the test settings'
+        values: 0 off, 1 on (fails with the reason when the kind cannot be tested safely), 2 on wherever it can be
+        (otherwise left out with a warning). See tt-metalium/experimental/noc_test_endpoints.hpp.
     )doc");
 
     constexpr std::string_view synchronize_device_doc = R"doc(

@@ -4,8 +4,13 @@
 
 #include <tt-metalium/experimental/noc_test_endpoints.hpp>
 
+#include <mutex>
+#include <set>
+#include <string>
 #include <tuple>
 
+#include <fmt/format.h>
+#include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-umd/types/noc_id.hpp>
 #include <tt_stl/assert.hpp>
@@ -59,6 +64,17 @@ NocEndpoint endpoint(EndpointKind kind, const metal_SocDescriptor& soc, const tt
     return {.kind = kind, .noc0 = CoreCoord(core.x, core.y), .xy = CoreCoord(t.x, t.y), .nocs = {true, true}};
 }
 
+// A kind requested with Use::ON fails with the reason; with Use::IF_SAFE it is left out and each reason logged once.
+void refuse(Use use, const std::string& reason) {
+    TT_FATAL(use != Use::ON, "{}", reason);
+    static std::mutex mutex;
+    static std::set<std::string> logged;
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (logged.insert(reason).second) {
+        log_warning(tt::LogMetal, "NOC integrity test skips these destinations: {}", reason);
+    }
+}
+
 }  // namespace
 
 std::vector<NocEndpoint> get_endpoints(
@@ -108,68 +124,82 @@ std::vector<NocEndpoint> get_endpoints(
         return out;
     }
 
-    if (o.pcie) {
-        TT_FATAL(
-            !context.rtoptions().get_fast_dispatch(),
-            "PCIe destinations need TT_METAL_SLOW_DISPATCH_MODE=1: fast dispatch keeps its queues in host channel 0");
-        // A batched PCIe write must not split into several bursts.
-        TT_FATAL(o.packet_bytes <= 16384, "PCIe destinations need NOC_TEST_PACKET_SIZE of at most 16384");
-        TT_FATAL(
-            cluster.get_num_host_channels(chip) > 0 &&
-                uint64_t(PCIE_OFFSET) + o.region_bytes <= cluster.get_host_channel_size(chip, 0),
-            "host channel 0 of chip {} is too small for the PCIe destination",
-            chip);
-        // get_cores leaves out the PCIe tile that is not in endpoint mode.
-        if (const auto cores = soc.get_cores(CoreType::PCIE, CoordSystem::NOC0); !cores.empty()) {
+    if (o.pcie != Use::OFF) {
+        constexpr auto slow_dispatch_reason =
+            "PCIe destinations need TT_METAL_SLOW_DISPATCH_MODE=1: fast dispatch keeps its queues in host channel 0";
+        if (context.rtoptions().get_fast_dispatch()) {
+            refuse(o.pcie, slow_dispatch_reason);
+        } else if (o.packet_bytes > 16384) {  // a batched PCIe write must not split into several bursts
+            refuse(o.pcie, "PCIe destinations need NOC_TEST_PACKET_SIZE of at most 16384");
+        } else if (
+            cluster.get_num_host_channels(chip) == 0 ||
+            uint64_t(PCIE_OFFSET) + o.region_bytes > cluster.get_host_channel_size(chip, 0)) {
+            refuse(o.pcie, fmt::format("host channel 0 of chip {} is too small for the PCIe destination", chip));
+        } else if (const auto cores = soc.get_cores(CoreType::PCIE, CoordSystem::NOC0); !cores.empty()) {
+            // get_cores leaves out the PCIe tile that is not in endpoint mode.
             NocEndpoint e = endpoint(EndpointKind::PCIE, soc, cores.front());
             e.address = PCIE_OFFSET;
             out.push_back(std::move(e));
         }
     }
 
-    TT_FATAL(
-        !(o.arc || o.l2cpu) || !context.rtoptions().get_watcher_enabled(),
-        "ARC and X280 destinations need the watcher off: its NOC sanitizer rejects those tiles");
+    const bool watcher = context.rtoptions().get_watcher_enabled();
+    constexpr auto watcher_reason =
+        "ARC and X280 destinations need the watcher off: its NOC sanitizer rejects those tiles";
     const auto arcs = soc.get_cores(CoreType::ARC, CoordSystem::NOC0);
-    if (o.arc && !arcs.empty()) {
-        // Read 64 B-aligned words from inside the telemetry table's tag list.
-        const uint32_t table = read_reg(soc, chip, arcs.front(), ARC_TELEMETRY_TABLE_PTR);
-        const uint32_t entries = table ? read_words(soc, chip, arcs.front(), uint64_t(table) + 4, 4).at(0) : 0;
-        NocEndpoint e = endpoint(EndpointKind::ARC, soc, arcs.front());
-        e.address = (table + READ_ONLY_BYTES - 1) / READ_ONLY_BYTES * READ_ONLY_BYTES;
-        TT_FATAL(
-            table && entries <= 4096 && uint64_t(e.address) + READ_ONLY_BYTES <= uint64_t(table) + 8 + 4ull * entries,
-            "chip {} has no ARC telemetry table to read (table {:#x}, {} entries)",
-            chip,
-            table,
-            entries);
-        e.expected = read_words(soc, chip, arcs.front(), e.address, READ_ONLY_BYTES);
-        out.push_back(std::move(e));
+    if (o.arc != Use::OFF && !arcs.empty()) {
+        if (watcher) {
+            refuse(o.arc, watcher_reason);
+        } else {
+            // Read 64 B-aligned words from inside the telemetry table's tag list.
+            const uint32_t table = read_reg(soc, chip, arcs.front(), ARC_TELEMETRY_TABLE_PTR);
+            const uint32_t entries = table ? read_words(soc, chip, arcs.front(), uint64_t(table) + 4, 4).at(0) : 0;
+            NocEndpoint e = endpoint(EndpointKind::ARC, soc, arcs.front());
+            e.address = (table + READ_ONLY_BYTES - 1) / READ_ONLY_BYTES * READ_ONLY_BYTES;
+            if (table && entries <= 4096 &&
+                uint64_t(e.address) + READ_ONLY_BYTES <= uint64_t(table) + 8 + 4ull * entries) {
+                e.expected = read_words(soc, chip, arcs.front(), e.address, READ_ONLY_BYTES);
+                out.push_back(std::move(e));
+            } else {
+                refuse(
+                    o.arc,
+                    fmt::format(
+                        "chip {} has no ARC telemetry table to read (table {:#x}, {} entries)", chip, table, entries));
+            }
+        }
     }
 
     const auto l2cpus = soc.get_cores(CoreType::L2CPU, CoordSystem::NOC0);
-    if (o.l2cpu && !l2cpus.empty()) {
-        // Whole 64 B lines (LIM ECC), and no 16 KB writes, which can hang an L2CPU tile.
-        TT_FATAL(
-            o.packet_bytes % 64 == 0 && o.packet_bytes <= 4096,
-            "X280 destinations need NOC_TEST_PACKET_SIZE of at most 4096, in multiples of 64");
-        const uint32_t reset = arcs.empty() ? 0xFF : read_reg(soc, chip, arcs.front(), ARC_L2CPU_RESET);
-        TT_FATAL(
-            (reset & 0xF0) == 0,
-            "X280 cores are running (L2CPU reset {:#x}); their LIM is only free while every tile is held in reset",
-            reset);
-        for (size_t i = 0; i < l2cpus.size(); i++) {
-            const uint32_t ways = read_reg(soc, chip, l2cpus[i], L2CPU_L3_WAY_ENABLE) & 0xF;
-            const uint32_t lim_end = L2CPU_LIM_BASE + (15 - ways) * 128 * 1024;
-            NocEndpoint e = endpoint(EndpointKind::L2CPU, soc, l2cpus[i]);
-            e.index = static_cast<int>(i);
-            e.address = L2CPU_LIM_FREE;
-            TT_FATAL(
-                uint64_t(e.address) + o.region_bytes <= lim_end,
-                "X280 tile {} has LIM only up to {:#x}",
-                e.noc0,
-                lim_end);
-            out.push_back(std::move(e));
+    if (o.l2cpu != Use::OFF && !l2cpus.empty()) {
+        if (watcher) {
+            refuse(o.l2cpu, watcher_reason);
+        } else if (o.packet_bytes % 64 != 0 || o.packet_bytes > 4096) {
+            // Whole 64 B lines (LIM ECC), and no 16 KB writes, which can hang an L2CPU tile.
+            refuse(o.l2cpu, "X280 destinations need NOC_TEST_PACKET_SIZE of at most 4096, in multiples of 64");
+        } else if (const uint32_t reset = arcs.empty() ? 0xFF : read_reg(soc, chip, arcs.front(), ARC_L2CPU_RESET);
+                   (reset & 0xF0) != 0) {
+            refuse(
+                o.l2cpu,
+                fmt::format(
+                    "X280 cores of chip {} are running (L2CPU reset {:#x}); their LIM is only free while every tile is "
+                    "held in reset",
+                    chip,
+                    reset));
+        } else {
+            for (size_t i = 0; i < l2cpus.size(); i++) {
+                const uint32_t ways = read_reg(soc, chip, l2cpus[i], L2CPU_L3_WAY_ENABLE) & 0xF;
+                const uint32_t lim_end = L2CPU_LIM_BASE + (15 - ways) * 128 * 1024;
+                NocEndpoint e = endpoint(EndpointKind::L2CPU, soc, l2cpus[i]);
+                e.index = static_cast<int>(i);
+                e.address = L2CPU_LIM_FREE;
+                if (uint64_t(e.address) + o.region_bytes > lim_end) {
+                    refuse(
+                        o.l2cpu,
+                        fmt::format("X280 tile {} of chip {} has LIM only up to {:#x}", e.noc0, chip, lim_end));
+                    continue;
+                }
+                out.push_back(std::move(e));
+            }
         }
     }
     return out;
