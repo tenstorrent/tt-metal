@@ -112,10 +112,11 @@ constexpr float EXP_21F_C2 = EXP_21F_BF16_C2;
 // A loop constant a kernel keeps in an LReg when COND, and a plain float otherwise. Kernels whose arms
 // (bf16 / fp32 dest) hoist different constants declare all of them before the loop with the arm's condition,
 // so the arm that never reads one pays nothing: a float is folded away, an sfpi::vFloat is an SFPLOADI pair
-// per call. sfpi cannot spill, so each kernel hoists only what fits beside its live data -- one LReg too
-// many is a compile error ("too few lregs"), never a slowdown. Declare these non-const: a const vFloat
+// per call. Each kernel hoists only what fits beside its live data -- one LReg too
+// many is a compile error ("there are too few lregs to hold live values"), never a slowdown. Declare these non-const: a const vFloat
 // that lives across a partially unrolled loop makes sfpi (through 7.89.0) try to spill it ("cannot write SFPU
 // object to memory").
+// See tenstorrent/tt-metal#67144.
 template <bool COND>
 using HoistedIf = std::conditional_t<COND, sfpi::vFloat, float>;
 
