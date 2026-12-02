@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Task #1150: writes reads1150.json (the by-eye lines under each pair) and sections1150.json (the page's notes and
+text sections). The reads are an AI's reads of the stills named on the page; nobody watched motion.
+Rerun, then mkpairs1150.py, then `page1150.sh table`."""
+import json
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+AI = "AI read of the stills (nobody watched motion): "
+
+reads = {
+    "own-v1t8-ex4": [
+        "RESULT: this pair shows the gain by RULE.txt (measure 1 GAIN, measure 3 GAIN, measure 2 no difference, nothing worse in B).",
+        AI + "4x hedgehog crop at frame 120: B shows eyelashes and finer fur strands that A lacks; sign crop: B a touch crisper on letter edges and small print.",
+        AI + "strip: the same scene and motion in both. Frame-difference images (text and leaves windows): A carries more and brighter specks than B, most at frame 120. The temporal sign crops are steady in both.",
+        "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that.",
+        "Both clips ran on tree 3159993419c8 with task 1125's driver, not on the served tree 9cf21b09f31b: the split below renders both ends again on the served tree.",
+    ],
+    "fd-v1t8-ex4": [
+        "RESULT: small gain in detail (+4% at frame 24, +10% at frame 120); no difference in brightness; no static verdict (f301 filters its encode, f302 does not).",
+        AI + "4x hedgehog crop at frame 120: B (f302) shows eyelashes and a little finer fur; A is smoother.",
+        "With f301's filter applied to B afterwards, B's static numbers are 33% and 28% under A's (for information: B was encoded twice then).",
+    ],
+    "fd-v1t8-alley": [
+        "RESULT: no verdict. The two arms are different pictures from frame 0 (text to video; 17 dB at frame 8; RULE.txt addendum 3).",
+        AI + "she sits far from the camera and her face is a few dozen pixels. A: smeared, the glasses a blur. B: the glasses a little more defined, the face still smeared.",
+    ],
+    "fd-v1t4-ex4": [
+        "RESULT: detail +2% at frame 24 and +9% at frame 120 (below the 3% line at frame 24: no gain by RULE.txt); no difference in brightness; no static verdict (f301's filter).",
+        AI + "4x hedgehog crop at frame 120: B shows eyelashes and teeth that A lacks; both are softer than at 8 steps.",
+    ],
+    "fd-v1t4-alley": [
+        "RESULT: no verdict. Different pictures from frame 0 (19 dB at frame 8; RULE.txt addendum 3).",
+        AI + "her face is garbled in both (the glasses a smear, the mouth a blotch); B is no better.",
+    ],
+    "fd-m8-ex4": [
+        "RESULT (cell mystic8-ex4): small gain in detail by the numbers (+9%, +12%), but the two arms take different camera paths (20 dB at frame 24, 14 dB at frame 120), so the frame-120 crops are not like for like. Static text unchanged (1.17 against 1.15). The darkening by frame 120 (-12.5 against -12.9 grey levels) is not cured; bright areas sit 1.8 and 3.7 levels further from the start picture in B.",
+        AI + "strip: in A the store sign is gone by frame 60; in B it stays at frame 60 and the camera pushes in further by frame 121. 4x crop at frame 120: B's hedgehog is larger in the frame with crisper eyes.",
+        "No Mystic 8 pair exists with both clips ours on blx04 (task 1125's job 171 is the four-on arm only), so no pair of this model counts for RULE.txt's gain.",
+    ],
+    "fd-m8-alley": [
+        "RESULT (cell mystic8-alley): no verdict. Different pictures from frame 0 (18 dB at frame 8; RULE.txt addendum 3).",
+        AI + "A: glasses and mouth roughly made out, smeared. B: glasses made out, the face smeared. No clear difference.",
+    ],
+    "s3-49-ex4": [
+        "RESULT: detail +13% at frame 24 and +20% at frame 120 by the numbers, but the scenes part after frame 60 (25 dB at frame 24, 16 dB at frame 120) and B is more than the four off (hifi4, step cache off, VAE decoder HiFi4, AdaLN precompute off). The camera moves, so the static windows are not static here: no static verdict of weight.",
+        AI + "the frame-120 crops show different framings; both are sharp.",
+        "Brightness: frame 24 -0.5 (A) against -1.7 (B); frame 120 +6.4 against +3.2.",
+        "B's proof is its load switches in task 1140's job record (the env at the build); that record holds no read-back from the built model.",
+    ],
+    "s3-49-alley": [
+        "RESULT: no verdict. Different pictures from frame 0 (14 dB; RULE.txt addendum 3).",
+        AI + "A (the four on): her face is blotched in all five frames (dark patches across eyes and nose). B: glasses and the outline of the face are defined and stable in all five, still soft. A small, far-away face.",
+    ],
+}
+
+sections = {
+    "The switches (the four off)": [
+        "MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2, MINIMAX_H3_SDPA_MM_FIDELITY=hifi2.",
+        "They are read when the model is built: in serving they are BASE_MATMUL_ENV (sulphur's ltx_server/h3.py), part of the DiT build env, set at worker start or model swap, never per request, on the boxes named in BASE_MATMUL_BOXES. f302 runs them since release c75421de8; f301 runs the four on.",
+    ],
+    "Reconcile: why the two four-on clips read differently on static regions": [
+        "Task 1125's job 155 read 0.50 / 0.36 (text / leaves), f301's clip 0.33 / 0.23. One method.py call over all clips: pairs/reconcile/method-one-call.txt.",
+        "The cause is a measuring difference, not a switch: f301 runs a temporal denoise (hqdn3d=0.0001:0.0001:6:4.5) on the streamed encode of ErosMax and Mystic (TEMPORAL_FILTER_BOXES = f301 only). The same filter on job 155's clip gives 0.303 / 0.218 against f301's 0.326 / 0.225 (within 15%: RULE.txt addendum 2). A plain re-encode of job 155 stays at 0.443 / 0.323.",
+        "No load or call switch differs between job 155 and f301's mode (start-frame jobs run no low-res stage; both use the tree's Euler sampler and full attention).",
+        "So a front-door pair (f301 against f302) gets no static verdict. From the other side: f302's four-off clip with the same filter reads 0.218 / 0.161, 33% and 28% under f301's.",
+        "Not tracked down: the front-door clip and the blx04 clip of the same arm are the same scene but not the same pixels (about 25 dB from frame 8). The split's check-route pair measures it again on the served tree.",
+    ],
+    "Cost (from job and lane logs; no timing run)": [
+        "Front door, device seconds a clip, the four on (f301) against the four off (f302), from /home/smarton/chat-run/hf/lane-*.log:",
+        "  ErosMax 8 steps: hedgehog 18.22 against 21.89 (+3.67 s, +20%); alley 16.84 against 20.37 (+3.53 s, +21%).",
+        "  ErosMax 4 steps: hedgehog 10.24 against 11.60 (+1.36 s, +13%); alley 9.81 against 11.51 (+1.69 s, +17%).",
+        "  ErosMax + Mystic 8 steps: hedgehog 18.55 against 21.34 (+2.79 s, +15%); alley 16.89 against 20.24 (+3.35 s, +20%).",
+        "blx04, task 1125's jobs 155 and 165 (ErosMax 8 forwards, tree 3159993419c8): a forward takes 1.81 s with the four on and 2.29 s with them off (+0.49 s, +27%), about +3.9 s on 8 forwards. (A blx04 job's clip time holds its first-clip set-up: compare the forwards.)",
+        "50-step builds, task 1143's job logs: tree defaults 97 to 104 s a clip; speed defaults off 123 to 146 s a clip.",
+        "Sulphur 3, 49 forwards (task 1140): 1.82 s a forward with the four on, 3.53 s with its strict arm (hifi4, step cache off): that arm's cost is not the four's cost.",
+        "Per switch: no job on record has one of the four off alone. The split's four arms give each switch's time a forward; they wait in blx04's line.",
+    ],
+    "The split (which single switch carries the gain)": [
+        "On the worst low-step pair whose clips are both ours: ErosMax, 8 forwards, hedgehog start frame, seed 44. Six one-clip jobs on the served tree 9cf21b09f31b: the four on, the four off, and each of the four off alone (ring SDPA, matmul mode, FF-up, to_qkv). RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it.",
+        "State: submitted to blx04's line at 08:17 PST 12-02; the line holds eight FastH3 jobs, so they had not started when this page was written. The pairs below named split-* and check-* fill in when they have run.",
+    ],
+    "Told to sulphur": [
+        "Note ccc4c2117fec789b (08:31 PST 12-02): the four values, that they are set at worker start through BASE_MATMUL_BOXES, the own pair's paths and numbers, f301's filter, the cost, and what is not shown (the alley face, 4 steps). Nothing was asked of sulphur: serving stays as it is until the user has looked at a pair.",
+    ],
+    "Not checked": [
+        "Nobody watched motion: every read is an AI's read of stills, crops and frame-difference images.",
+        "The legs against tt-metal main and against a CPU reference are out of this task's scope.",
+        "The alley face: no pair with both clips ours and the same start noise exists yet at 8 or 4 forwards (task 1125's job 187, its four-off alley arm, waits in the line); the front-door alley arms are different pictures.",
+        "ErosMax + Mystic 8 with both clips ours: not rendered here (the front-door clips cover both scenes).",
+        "Sulphur 3's four-off arm is task 1140's strict arm (more than the four), proved from its load env only.",
+    ],
+}
+page_notes = [
+    "Pairs that count for RULE.txt's gain: both clips ours on blx04, one encode, the same start noise. Front-door pairs (f301 against f302) and task 1140's Sulphur 3 pairs are given by path with their numbers.",
+    "The four on = as served now on f301 (full attention in both arms). The four off = AGMM accurate, to_qkv, FF-up and ring SDPA at hifi2.",
+]
+
+(HERE / "reads1150.json").write_text(json.dumps(reads, indent=1) + "\n")
+(HERE / "sections1150.json").write_text(json.dumps({"page_notes": page_notes, "sections": sections}, indent=1) + "\n")
+print(len(reads), "reads,", len(sections), "sections")

@@ -1,0 +1,43 @@
+{
+ "page_notes": [
+  "Pairs that count for RULE.txt's gain: both clips ours on blx04, one encode, the same start noise. Front-door pairs (f301 against f302) and task 1140's Sulphur 3 pairs are given by path with their numbers.",
+  "The four on = as served now on f301 (full attention in both arms). The four off = AGMM accurate, to_qkv, FF-up and ring SDPA at hifi2."
+ ],
+ "sections": {
+  "The switches (the four off)": [
+   "MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2, MINIMAX_H3_SDPA_MM_FIDELITY=hifi2.",
+   "They are read when the model is built: in serving they are BASE_MATMUL_ENV (sulphur's ltx_server/h3.py), part of the DiT build env, set at worker start or model swap, never per request, on the boxes named in BASE_MATMUL_BOXES. f302 runs them since release c75421de8; f301 runs the four on."
+  ],
+  "Reconcile: why the two four-on clips read differently on static regions": [
+   "Task 1125's job 155 read 0.50 / 0.36 (text / leaves), f301's clip 0.33 / 0.23. One method.py call over all clips: pairs/reconcile/method-one-call.txt.",
+   "The cause is a measuring difference, not a switch: f301 runs a temporal denoise (hqdn3d=0.0001:0.0001:6:4.5) on the streamed encode of ErosMax and Mystic (TEMPORAL_FILTER_BOXES = f301 only). The same filter on job 155's clip gives 0.303 / 0.218 against f301's 0.326 / 0.225 (within 15%: RULE.txt addendum 2). A plain re-encode of job 155 stays at 0.443 / 0.323.",
+   "No load or call switch differs between job 155 and f301's mode (start-frame jobs run no low-res stage; both use the tree's Euler sampler and full attention).",
+   "So a front-door pair (f301 against f302) gets no static verdict. From the other side: f302's four-off clip with the same filter reads 0.218 / 0.161, 33% and 28% under f301's.",
+   "Not tracked down: the front-door clip and the blx04 clip of the same arm are the same scene but not the same pixels (about 25 dB from frame 8). The split's check-route pair measures it again on the served tree."
+  ],
+  "Cost (from job and lane logs; no timing run)": [
+   "Front door, device seconds a clip, the four on (f301) against the four off (f302), from /home/smarton/chat-run/hf/lane-*.log:",
+   "  ErosMax 8 steps: hedgehog 18.22 against 21.89 (+3.67 s, +20%); alley 16.84 against 20.37 (+3.53 s, +21%).",
+   "  ErosMax 4 steps: hedgehog 10.24 against 11.60 (+1.36 s, +13%); alley 9.81 against 11.51 (+1.69 s, +17%).",
+   "  ErosMax + Mystic 8 steps: hedgehog 18.55 against 21.34 (+2.79 s, +15%); alley 16.89 against 20.24 (+3.35 s, +20%).",
+   "blx04, task 1125's jobs 155 and 165 (ErosMax 8 forwards, tree 3159993419c8): a forward takes 1.81 s with the four on and 2.29 s with them off (+0.49 s, +27%), about +3.9 s on 8 forwards. (A blx04 job's clip time holds its first-clip set-up: compare the forwards.)",
+   "50-step builds, task 1143's job logs: tree defaults 97 to 104 s a clip; speed defaults off 123 to 146 s a clip.",
+   "Sulphur 3, 49 forwards (task 1140): 1.82 s a forward with the four on, 3.53 s with its strict arm (hifi4, step cache off): that arm's cost is not the four's cost.",
+   "Per switch: no job on record has one of the four off alone. The split's four arms give each switch's time a forward; they wait in blx04's line."
+  ],
+  "The split (which single switch carries the gain)": [
+   "On the worst low-step pair whose clips are both ours: ErosMax, 8 forwards, hedgehog start frame, seed 44. Six one-clip jobs on the served tree 9cf21b09f31b: the four on, the four off, and each of the four off alone (ring SDPA, matmul mode, FF-up, to_qkv). RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it.",
+   "State: submitted to blx04's line at 08:17 PST 12-02; the line holds eight FastH3 jobs, so they had not started when this page was written. The pairs below named split-* and check-* fill in when they have run."
+  ],
+  "Told to sulphur": [
+   "Note ccc4c2117fec789b (08:31 PST 12-02): the four values, that they are set at worker start through BASE_MATMUL_BOXES, the own pair's paths and numbers, f301's filter, the cost, and what is not shown (the alley face, 4 steps). Nothing was asked of sulphur: serving stays as it is until the user has looked at a pair."
+  ],
+  "Not checked": [
+   "Nobody watched motion: every read is an AI's read of stills, crops and frame-difference images.",
+   "The legs against tt-metal main and against a CPU reference are out of this task's scope.",
+   "The alley face: no pair with both clips ours and the same start noise exists yet at 8 or 4 forwards (task 1125's job 187, its four-off alley arm, waits in the line); the front-door alley arms are different pictures.",
+   "ErosMax + Mystic 8 with both clips ours: not rendered here (the front-door clips cover both scenes).",
+   "Sulphur 3's four-off arm is task 1140's strict arm (more than the four), proved from its load env only."
+  ]
+ }
+}

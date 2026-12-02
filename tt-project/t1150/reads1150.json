@@ -1,0 +1,45 @@
+{
+ "own-v1t8-ex4": [
+  "RESULT: this pair shows the gain by RULE.txt (measure 1 GAIN, measure 3 GAIN, measure 2 no difference, nothing worse in B).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B shows eyelashes and finer fur strands that A lacks; sign crop: B a touch crisper on letter edges and small print.",
+  "AI read of the stills (nobody watched motion): strip: the same scene and motion in both. Frame-difference images (text and leaves windows): A carries more and brighter specks than B, most at frame 120. The temporal sign crops are steady in both.",
+  "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that.",
+  "Both clips ran on tree 3159993419c8 with task 1125's driver, not on the served tree 9cf21b09f31b: the split below renders both ends again on the served tree."
+ ],
+ "fd-v1t8-ex4": [
+  "RESULT: small gain in detail (+4% at frame 24, +10% at frame 120); no difference in brightness; no static verdict (f301 filters its encode, f302 does not).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B (f302) shows eyelashes and a little finer fur; A is smoother.",
+  "With f301's filter applied to B afterwards, B's static numbers are 33% and 28% under A's (for information: B was encoded twice then)."
+ ],
+ "fd-v1t8-alley": [
+  "RESULT: no verdict. The two arms are different pictures from frame 0 (text to video; 17 dB at frame 8; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): she sits far from the camera and her face is a few dozen pixels. A: smeared, the glasses a blur. B: the glasses a little more defined, the face still smeared."
+ ],
+ "fd-v1t4-ex4": [
+  "RESULT: detail +2% at frame 24 and +9% at frame 120 (below the 3% line at frame 24: no gain by RULE.txt); no difference in brightness; no static verdict (f301's filter).",
+  "AI read of the stills (nobody watched motion): 4x hedgehog crop at frame 120: B shows eyelashes and teeth that A lacks; both are softer than at 8 steps."
+ ],
+ "fd-v1t4-alley": [
+  "RESULT: no verdict. Different pictures from frame 0 (19 dB at frame 8; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): her face is garbled in both (the glasses a smear, the mouth a blotch); B is no better."
+ ],
+ "fd-m8-ex4": [
+  "RESULT (cell mystic8-ex4): small gain in detail by the numbers (+9%, +12%), but the two arms take different camera paths (20 dB at frame 24, 14 dB at frame 120), so the frame-120 crops are not like for like. Static text unchanged (1.17 against 1.15). The darkening by frame 120 (-12.5 against -12.9 grey levels) is not cured; bright areas sit 1.8 and 3.7 levels further from the start picture in B.",
+  "AI read of the stills (nobody watched motion): strip: in A the store sign is gone by frame 60; in B it stays at frame 60 and the camera pushes in further by frame 121. 4x crop at frame 120: B's hedgehog is larger in the frame with crisper eyes.",
+  "No Mystic 8 pair exists with both clips ours on blx04 (task 1125's job 171 is the four-on arm only), so no pair of this model counts for RULE.txt's gain."
+ ],
+ "fd-m8-alley": [
+  "RESULT (cell mystic8-alley): no verdict. Different pictures from frame 0 (18 dB at frame 8; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): A: glasses and mouth roughly made out, smeared. B: glasses made out, the face smeared. No clear difference."
+ ],
+ "s3-49-ex4": [
+  "RESULT: detail +13% at frame 24 and +20% at frame 120 by the numbers, but the scenes part after frame 60 (25 dB at frame 24, 16 dB at frame 120) and B is more than the four off (hifi4, step cache off, VAE decoder HiFi4, AdaLN precompute off). The camera moves, so the static windows are not static here: no static verdict of weight.",
+  "AI read of the stills (nobody watched motion): the frame-120 crops show different framings; both are sharp.",
+  "Brightness: frame 24 -0.5 (A) against -1.7 (B); frame 120 +6.4 against +3.2.",
+  "B's proof is its load switches in task 1140's job record (the env at the build); that record holds no read-back from the built model."
+ ],
+ "s3-49-alley": [
+  "RESULT: no verdict. Different pictures from frame 0 (14 dB; RULE.txt addendum 3).",
+  "AI read of the stills (nobody watched motion): A (the four on): her face is blotched in all five frames (dark patches across eyes and nose). B: glasses and the outline of the face are defined and stable in all five, still soft. A small, far-away face."
+ ]
+}
