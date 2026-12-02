@@ -983,6 +983,9 @@ class DeepSeekV41Model(DeepSeekV4Model):
         # A verify block's packet (_verify_packet) shares the socket, so the page holds the larger of the two.
         t = self.verify_rows
         self._verify_fields = {}
+        # A batch step's packet (_batch_packet) shares the socket too, laid out apart from the verify block's: one
+        # model takes both (DSpark rounds under light load, batch steps under heavy load).
+        self._batch_fields = {}
         if self.batch_block:
             # _batch_packet: per row its token, position, session slot and what decode_step_context's terms cannot
             # derive from those (see _batch_packet).
@@ -991,13 +994,14 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 sizes.update({f"entry{r}": t, f"dense{r}": t, f"index_pos{r}": t})
             offset = 0
             for name, size in sizes.items():
-                self._verify_fields[name] = (offset, size)
+                self._batch_fields[name] = (offset, size)
                 offset += size
-        elif self._block_verify:
-            # _block_verify_packet: the block's tokens, positions, the starts of the ratio-2 groups it closes and
-            # the drafter ring rows; every other per-row integer is a decode_step_context term of these.
+        if self._block_verify:
+            # _block_verify_packet: the block's tokens, positions, the starts of the ratio-2 groups it closes, the
+            # drafter ring rows and the session's slot; every other per-row integer is a decode_step_context term of
+            # these.
             offset = 0
-            for name, size in {"token": t, "pos": t, "start2": t // 2, "dspark_slot": t}.items():
+            for name, size in {"token": t, "pos": t, "start2": t // 2, "dspark_slot": t, "slot": 1}.items():
                 self._verify_fields[name] = (offset, size)
                 offset += size
         elif t > 1:
@@ -1011,7 +1015,10 @@ class DeepSeekV41Model(DeepSeekV4Model):
             for name, size in sizes.items():
                 self._verify_fields[name] = (offset, size)
                 offset += size
-        packet_ints = max([self._pkt_int_prefix] + [o + n for o, n in self._verify_fields.values()])
+        packet_ints = max(
+            [self._pkt_int_prefix]
+            + [o + n for fields in (self._verify_fields, self._batch_fields) for o, n in fields.values()]
+        )
         self._pkt_page_bytes = math.ceil(packet_ints * 4 / alignment) * alignment
         self._pkt_w = self._pkt_page_bytes // 4
 
@@ -3827,9 +3834,10 @@ class DeepSeekV41Model(DeepSeekV4Model):
         """
         if self._traces_compiled or self._traced_captured:
             raise RuntimeError("call prepare_spec_decode() before the decode traces are compiled")
-        if self.batch_block:
-            raise NotImplementedError("a batch_block model's blocks are B=4 batch steps (prepare_batch_decode)")
-        if self._slotted and self.verify_rows > 1:
+        if self.batch_block and self.verify_rows != 4:
+            raise NotImplementedError("a batch_block model drafts for its 4-row verify blocks: verify_rows=4")
+        if self._slotted and self.verify_rows > 1 and not self._block_verify:
+            # (The persistent stage's verify block reads and writes its session's slot, see _block_context.)
             raise NotImplementedError("several sessions' rings decode one row at a time: use verify_rows=1")
         if self.device_sampler is not None and not self._block_verify:
             raise NotImplementedError(
@@ -4119,6 +4127,10 @@ class DeepSeekV41Model(DeepSeekV4Model):
         verify_variants = self._compile_verify_traces(token_id) if verify and not self._eager_decode else []
         if self._block_verify:
             self._compile_block_verify(token_id)
+        # A batch_block model with a drafter takes both: DSpark rounds and B=4 batch steps (prepare_batch_decode).
+        batch = self.batch_block and "batch_tids" in self.submeshes_io[0]
+        if batch:
+            self._compile_batch_block(token_id)
         for sm in self.submeshes_io:
             self._spec_fixup(sm)
             if "fix_slot" in sm:
@@ -4239,6 +4251,9 @@ class DeepSeekV41Model(DeepSeekV4Model):
         self._capture_verify_traces(verify_variants)
         if self._block_verify:
             self._capture_block_verify()
+        if batch:
+            self._capture_batch_block()
+            self._batch_captured = True
         self._spec_captured = True
 
     def spec_fixup(self, rejected) -> None:
@@ -4649,6 +4664,8 @@ class DeepSeekV41Model(DeepSeekV4Model):
         Called from :meth:`prepare_spec_decode`."""
         if len(self.submeshes_io) != 1:
             raise NotImplementedError("the block verify runs on the persistent layout's one stage")
+        if "block_tids" in self.submeshes_io[0]:
+            return  # a batch_block model with a drafter: prepare_batch_decode and prepare_spec_decode both call it
         if self.device_sampler is None or self._lm_head_traced is None:
             raise NotImplementedError(
                 "the block verify sends its rows' tokens in the decode output's pages: prepare with device_sampling"
@@ -4675,7 +4692,6 @@ class DeepSeekV41Model(DeepSeekV4Model):
         one_hot = torch.zeros(1, t, 1, hc)
         one_hot[..., 0] = 1
         sm["block_pre_mix_init"] = const(one_hot)
-        sm["block_page_row"] = _device_zeros([1], device, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
         sm["block_final_gain"] = _gain_block(self.norm.weight, t, device)
         # The taps are stream means: the block hyper-connection's collapse with a uniform pre_mix, through its fused
         # norm with eps 2^40 and gain 2^20, which leaves x * (1 + O(mean(x^2) / 2^41)) -- the same factor on every
@@ -4785,14 +4801,19 @@ class DeepSeekV41Model(DeepSeekV4Model):
         positions = [p for s in sorted(starts) for p in (s, s + 1) if p < self._decode_max_seq]
         return list(dict.fromkeys(self._block_variant_key(p, kv_only) for p in positions))
 
-    def _block_verify_packet(self, ids: list[int], pos: int) -> torch.Tensor:
+    def _block_verify_packet(self, ids: list[int], pos: int, slot: Optional[int] = None) -> torch.Tensor:
+        """The verify block's INT32 socket page: its tokens at ``pos ..`` of the session in slot ``slot`` (default: the
+        resident session's), whose ring, window, ``dense_kv`` and page-table rows the block reads and writes."""
         t = self.verify_rows
+        if slot is None:
+            slot = self._resident_slot()
         positions = list(range(pos, pos + t))
         values = {
             "token": ids,
             "pos": positions,
             "start2": [p - 1 for p in positions if (p + 1) % 2 == 0],
-            "dspark_slot": [self.dspark.ring_row(0, p) for p in positions] if self.dspark is not None else [0] * t,
+            "dspark_slot": [self.dspark.ring_row(slot, p) for p in positions] if self.dspark is not None else [0] * t,
+            "slot": [slot],
         }
         packet = torch.zeros(1, 1, 1, self._pkt_w, dtype=torch.int32)
         for name, (offset, _) in self._verify_fields.items():
@@ -4801,14 +4822,20 @@ class DeepSeekV41Model(DeepSeekV4Model):
         return packet
 
     def _block_context(self, sm: dict, pkt: ttnn.Tensor, variant: tuple) -> dict:
-        """The block's per-row integers and RoPE rows, from one decode_step_context program."""
+        """The block's per-row integers and RoPE rows, from one decode_step_context program. Every row is the
+        packet's session's (its ``slot``): its ring and window slots, its ``dense_kv`` rows and its page-table row,
+        as a one-row slotted step of that session reads and writes them."""
         odd, dense, two_level, split = variant
         t, window, topk = self.verify_rows, self.sliding_window, self.config.index_topk
         win_rows = self.spec_window_rows
-        tok0, pos0, st0 = (self._verify_fields[n][0] for n in ("token", "pos", "start2"))
+        tok0, pos0, st0, slot0 = (self._verify_fields[n][0] for n in ("token", "pos", "start2", "slot"))
         sb = StepContextBuilder(pkt, sm["rope_tables"])
         sb.add_int("token", [1, t], [term(tok0 + j) for j in range(t)], ttnn.uint32)
-        sb.add_int("ring_slots", [t], [term(pos0 + j, mode="mod", div=window) for j in range(t)])
+        sb.add_int(
+            "ring_slots",
+            [t],
+            [term(pos0 + j, mode="mod", div=window, add_field=slot0, add_mul=window) for j in range(t)],
+        )
         for family in sm["rope_tables"]:
             sb.add_rope(("rope", family), family, pos0, rows=t, tile_height=t)
         zero = term(-1, mul=0)
@@ -4816,14 +4843,35 @@ class DeepSeekV41Model(DeepSeekV4Model):
             counts = [
                 term(pos0 + j, pre_add=1, mode="div", div=ratio, clamp_max=topk) if ratio else zero for j in range(t)
             ]
-            sb.add_int(("lengths", ratio), [1, 1, 1, 4 + t], [term(pos0), zero, zero, zero] + counts)
+            # [p, the slot's first ring row, its first dense_kv row (a dense group) or 0, 0, n_0 ..]
+            ring_first = term(slot0, mul=window)
+            sel_first = term(slot0, mul=topk) if ratio in dense else zero
+            sb.add_int(("lengths", ratio), [1, 1, 1, 4 + t], [term(pos0), ring_first, sel_first, zero] + counts)
         if 2 in sm["kv_ratios"]:
-            sb.add_int(("win_slot", 2), [t], [term(pos0 + j, mode="mod", div=win_rows) for j in range(t)])
-            sb.add_int(("prev_slot", 2), [1], [term(pos0, pre_add=win_rows - 1, mode="mod", div=win_rows)])
+            sb.add_int(
+                ("win_slot", 2),
+                [t],
+                [term(pos0 + j, mode="mod", div=win_rows, add_field=slot0, add_mul=_WIN_SLOT_ROWS) for j in range(t)],
+            )
+            sb.add_int(
+                ("prev_slot", 2),
+                [1],
+                [term(pos0, pre_add=win_rows - 1, mode="mod", div=win_rows, add_field=slot0, add_mul=_WIN_SLOT_ROWS)],
+            )
             sb.add_rope(("win_rope", 2), "compress", st0, rows=t // 2)
             sb.add_int(("entry", 2), [t // 2], [term(st0 + g, pre_add=1, mode="div", div=2) for g in range(t // 2)])
+            if 2 in dense:
+                # The closing groups' rows of the session's dense_kv rows (slot * index_topk ..).
+                sb.add_int(
+                    ("dense_entry", 2),
+                    [t // 2],
+                    [term(st0 + g, pre_add=1, mode="div", div=2, add_field=slot0, add_mul=topk) for g in range(t // 2)],
+                )
         if 1 in sm["kv_ratios"]:
             sb.add_int(("entry", 1), [t], [term(pos0 + j) for j in range(t)])
+            if 1 in dense:
+                sb.add_int(("dense_entry", 1), [t], [term(pos0 + j, add_field=slot0, add_mul=topk) for j in range(t)])
+        sb.add_int("page_row", [1], [term(slot0)])
         sparse_ratios = [r for r in sm["index_ratios"] if r not in dense]
         for ratio in sparse_ratios:
             sb.add_int(
@@ -4851,6 +4899,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
             "prev_slot": out.get(("prev_slot", 2)),
             "win_rope": out.get(("win_rope", 2)),
             "entry": {r: out[("entry", r)] for r in sm["kv_ratios"]},
+            "dense_entry": {r: out[("dense_entry", r)] for r in sm["kv_ratios"] if ("dense_entry", r) in out},
             "index_pos": {r: out[("index_pos", r)] for r in sparse_ratios},
             "cos_row": cos_row,
             "sin_row": sin_row,
@@ -4860,7 +4909,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
             "split": split,
             "staging": sm["block_staging"],
             "commit_rows": sm.get("block_commit_rows"),
-            "page_row": sm["block_page_row"],
+            "page_row": out["page_row"],
         }
         return ctx
 
@@ -4879,10 +4928,10 @@ class DeepSeekV41Model(DeepSeekV4Model):
             dense=is_dense,
         )
         if attn.is_kv_source:
-            # A dense group's entry is its dense_kv row too (one session).
+            # A dense group's dense_kv row: its entry in the session's rows (slot * index_topk ..).
             inputs.update(
                 entry=ctx["entry"][r],
-                dense_entry=ctx["entry"][r] if is_dense else None,
+                dense_entry=ctx["dense_entry"][r] if is_dense else None,
                 page_row=ctx["page_row"],
                 start_odd=ctx["odd"],
             )
@@ -5385,7 +5434,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
             "slot": slots,
             "win_start2": [p - 1 if (p + 1) % 2 == 0 else p for p in positions],
         }
-        for name, (_, size) in self._verify_fields.items():
+        for name, (_, size) in self._batch_fields.items():
             if name.startswith("entry"):
                 r = int(name[len("entry") :])
                 closes = [(p + 1) % r == 0 for p in positions]
@@ -5395,7 +5444,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 ]
                 values[f"index_pos{r}"] = [_SELECT_KV_RATE * max((p + 1) // r, 1) - 1 for p in positions]
         packet = torch.zeros(1, 1, 1, self._pkt_w, dtype=torch.int32)
-        for name, (offset, size) in self._verify_fields.items():
+        for name, (offset, size) in self._batch_fields.items():
             row = values[name]
             assert len(row) == size, (name, row)
             packet[0, 0, 0, offset : offset + size] = torch.tensor(row, dtype=torch.int32)
@@ -5406,7 +5455,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
         :meth:`_batch_packet` for the fields)."""
         dense, two_level, split = variant
         t, window, topk = self.verify_rows, self.sliding_window, self.config.index_topk
-        f = {name: offset for name, (offset, _) in self._verify_fields.items()}
+        f = {name: offset for name, (offset, _) in self._batch_fields.items()}
         pos0, slot0 = f["pos"], f["slot"]
         sb = StepContextBuilder(pkt, sm["rope_tables"])
         sb.add_int("token", [1, t], [term(f["token"] + j) for j in range(t)], ttnn.uint32)
@@ -5664,10 +5713,8 @@ class DeepSeekV41Model(DeepSeekV4Model):
             raise ValueError(f"a session takes one row of a batch step, got {sids}")
         if any(i >= self.config.vocab_size for i in ids):
             raise NotImplementedError("a batch step takes text tokens (an image block ranks every row with one bias)")
-        if self._host is not None:
-            raise NotImplementedError(
-                "batch steps run on the Python host path (the Rust runtime owns the Engram history)"
-            )
+        if self._host is not None and debug:
+            raise NotImplementedError("debug_batch_logits runs the step eagerly: on the Python host path")
         sm = self.submeshes_io[0]
         if not sm.get("batch_tids"):
             raise RuntimeError("capture the batch traces first (capture_batch_traces)")
@@ -5689,6 +5736,19 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 self._session_pos[sid] = pos + 1
             slots = [self._slot_of[sid] for sid in row_sids]
             tid = sm["batch_tids"][self._batch_variant_key(max(positions))]
+            if self._host is not None:
+                # On the host runtime: its stage thread replays the step, its packet thread writes the packet and
+                # hashes each row's token against that row's session (the Engram histories are its), and its Engram
+                # threads write the rows. The pad rows look up the scratch session at position 0, which only that
+                # session's rows see.
+                t0 = time.perf_counter()
+                self._host.dispatch_traces([int(tid)])
+                packet = self._batch_packet(row_ids, row_pos, slots)
+                self._host.write_rows(packet.reshape(-1).tolist(), row_ids, row_pos, slots)
+                OVERHEAD.add("batch.host_dispatch", time.perf_counter() - t0)
+                with OVERHEAD.time("compute.batch_step"):
+                    out = self._read_socket_output().reshape(-1)[:t]
+                return [int(x) for x in out[:users]]
             engram_rows = {}
             if self._engram_layers:
                 t_engram = time.perf_counter()

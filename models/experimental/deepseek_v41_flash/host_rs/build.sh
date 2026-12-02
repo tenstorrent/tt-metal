@@ -13,7 +13,10 @@ export PYO3_PYTHON="$python"
 
 cd "$here"
 cargo build --release
-cp -f target/release/libdsv41_host.so dsv41_host.abi3.so
+# A new file renamed over the old one: a server already running has the old one mapped, and writing into it in
+# place would change its code under it.
+cp -f target/release/libdsv41_host.so dsv41_host.abi3.so.tmp
+mv -f dsv41_host.abi3.so.tmp dsv41_host.abi3.so
 
 if [[ "${1:-}" == "test" ]]; then
     LD_LIBRARY_PATH="$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')" \

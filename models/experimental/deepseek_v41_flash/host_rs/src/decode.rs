@@ -17,7 +17,8 @@
 //!
 //! Besides the decode variants, a step may be any trace (`dispatch_traces`) fed a packet Python built
 //! (`write_block`): DSpark's verify block, whose packet carries several rows' tokens and positions and whose
-//! tokens each get their Engram rows, in order, like that many steps' rows.
+//! tokens each get their Engram rows, in order, like that many steps' rows. A batch step (`write_rows`) is such a
+//! block whose rows are independent sessions: row `j`'s token is hashed against its own session at its own position.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -78,6 +79,9 @@ struct Step {
     slot: i64,
     /// A packet built by the caller (a verify block's), written as is; `None`: the decode step's packet.
     page: Option<Vec<i32>>,
+    /// A batch step's rows: `(pos, slot)` of each token, each hashed against its own session; `None`: every token
+    /// is `slot`'s, at `pos ..`.
+    rows: Option<Vec<(i64, i64)>>,
 }
 
 struct Hashed {
@@ -372,7 +376,14 @@ impl DecodeHost {
                         shared.c.packets_written.fetch_add(1, Ordering::AcqRel);
                         if let Some(engram) = &engram {
                             let t1 = Instant::now();
-                            let hashes = match engram.hash(slot as usize, &step.tokens, pos as usize) {
+                            let hashed = match &step.rows {
+                                None => engram.hash(slot as usize, &step.tokens, pos as usize),
+                                Some(rows) => rows.iter().enumerate().try_fold(Vec::new(), |mut all, (j, &(p, s))| {
+                                    all.extend(engram.hash(s as usize, &step.tokens[j..j + 1], p as usize)?);
+                                    Ok(all)
+                                }),
+                            };
+                            let hashes = match hashed {
                                 Ok(h) => h,
                                 Err(e) => return shared.fail("Engram hash", e),
                             };
@@ -454,7 +465,32 @@ impl DecodeHost {
         }
         self.shared.c.queued.fetch_add(1, Ordering::AcqRel);
         self.packet_tx
-            .send(Some(Step { tokens, pos, slot, page: Some(page) }))
+            .send(Some(Step { tokens, pos, slot, page: Some(page), rows: None }))
+            .map_err(|_| "the packet writer has stopped".to_string())
+    }
+
+    /// Queue a batch step's packet as built by the caller, `page`, and its rows' Engram rows: token `tokens[j]` at
+    /// `positions[j]` of session slot `slots[j]`, each hashed against its own session (a batch-1 lookup).
+    pub fn write_rows(&self, page: Vec<i32>, tokens: Vec<i64>, positions: Vec<i64>, slots: Vec<i64>) -> Result<(), String> {
+        self.shared.check()?;
+        if page.len() > self.pkt_ints {
+            return Err(format!("a {}-word packet is past the socket's {}-word page", page.len(), self.pkt_ints));
+        }
+        if self.batch != 1 {
+            return Err(format!("a batch step's rows are one session each: the lookup is batch {}", self.batch));
+        }
+        if tokens.is_empty() || tokens.len() != positions.len() || tokens.len() != slots.len() {
+            return Err(format!(
+                "{} tokens, {} positions and {} slots: one of each per row",
+                tokens.len(),
+                positions.len(),
+                slots.len()
+            ));
+        }
+        let rows = positions.into_iter().zip(slots).collect();
+        self.shared.c.queued.fetch_add(1, Ordering::AcqRel);
+        self.packet_tx
+            .send(Some(Step { tokens, pos: 0, slot: 0, page: Some(page), rows: Some(rows) }))
             .map_err(|_| "the packet writer has stopped".to_string())
     }
 
@@ -466,7 +502,7 @@ impl DecodeHost {
         }
         self.shared.c.queued.fetch_add(1, Ordering::AcqRel);
         self.packet_tx
-            .send(Some(Step { tokens, pos, slot, page: None }))
+            .send(Some(Step { tokens, pos, slot, page: None, rows: None }))
             .map_err(|_| "the packet writer has stopped".to_string())
     }
 

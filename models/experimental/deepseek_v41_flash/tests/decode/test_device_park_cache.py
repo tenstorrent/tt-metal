@@ -283,22 +283,39 @@ def test_evict_oldest_to_host_only_when_pool_full():
     assert [c.owner for c in pool.host] == ["u_oldest", "u0"]
 
 
-def test_parse_args_persistent_moe_one_session_per_instance():
-    """The default server is the persistent MoE: one session on each instance, not one pipeline of users."""
+def test_parse_args_persistent_moe_batch_rows_per_instance(monkeypatch):
+    """The default server is the persistent MoE: a session per B=4 batch row on each instance (DSpark under light
+    load, batch steps under heavy load), not one pipeline of users. The rows are the server's, not a flag."""
     from models.experimental.deepseek_v41_flash.demo.server import (
+        _DECODE_BATCH_ROWS,
         _INSTANCES,
         _MAX_CONTEXT,
         _PERSISTENT_TOTAL_CONTEXT,
         parse_args,
     )
 
+    monkeypatch.delenv("DEEPSEEK_V41_DECODE_BATCH", raising=False)
     args = parse_args([])
-    assert args.persistent_moe and args.dspark
+    assert args.persistent_moe and args.dspark and args.rust_host
     assert args.instances == _INSTANCES
-    assert args.num_users == 1
-    assert args.max_running == 1
+    assert args.decode_batch == _DECODE_BATCH_ROWS
+    assert args.num_users == _DECODE_BATCH_ROWS
+    assert args.max_running == _DECODE_BATCH_ROWS
     assert args.max_context == _MAX_CONTEXT
-    assert args.total_context == _PERSISTENT_TOTAL_CONTEXT
+    assert args.total_context == max(_PERSISTENT_TOTAL_CONTEXT, _DECODE_BATCH_ROWS * _MAX_CONTEXT)
+
+
+def test_parse_args_persistent_moe_one_session_without_batch_rows(monkeypatch):
+    """DEEPSEEK_V41_DECODE_BATCH=0 (and one instance, whose drafter takes row 3) keep DSpark's one session per
+    instance."""
+    from models.experimental.deepseek_v41_flash.demo.server import parse_args
+
+    monkeypatch.setenv("DEEPSEEK_V41_DECODE_BATCH", "0")
+    args = parse_args([])
+    assert args.dspark and args.decode_batch == 0 and args.num_users == 1 and args.max_running == 1
+    monkeypatch.delenv("DEEPSEEK_V41_DECODE_BATCH")
+    args = parse_args(["--instances", "1"])
+    assert args.dspark and args.decode_batch == 0 and args.num_users == 1
 
 
 def test_parse_args_pipeline_256_slots_keeps_kv_pool_size():

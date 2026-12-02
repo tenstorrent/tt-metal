@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""``--decode-batch`` scheduling (:class:`~..demo.server._BatchScheduler`) without a device.
+"""Batch-step scheduling (:class:`~..demo.server._BatchScheduler`, :class:`~..demo.server._AdaptiveScheduler`) without a device.
 
 A fake model whose next token is a hash of its session's whole history stands in for ``DeepSeekV41Model``: its
 one-row steps go through the real :class:`~..demo.server.V41ChatEngine` packet path and the scheduler's output reader,
@@ -288,3 +288,37 @@ def test_batch_min_users_by_batch_size(monkeypatch):
     assert srv._batch_min_users(2) == 2
     monkeypatch.setattr(srv, "_BATCH_MIN_USERS_ENV", "1")
     assert srv._batch_min_users(4) == 1 and srv._batch_min_users(2) == 1
+
+
+def test_adaptive_scheduler_switches_by_load(monkeypatch):
+    """:class:`~..demo.server._AdaptiveScheduler` takes batch steps from ``min_users`` seated replies on, and goes back
+    to DSpark rounds only once fewer have been seated for ``_DSPARK_RAISE_SECONDS`` (at once with none); while it
+    batches, no verify round has drafts."""
+    sched = object.__new__(srv._AdaptiveScheduler)
+    sched.min_users, sched.rows = 3, 4
+    sched._batch_mode, sched._calm_since, sched._raise_since = False, None, None
+    sched._drafts = 3
+    users = [1]
+    now = [100.0]
+    monkeypatch.setattr(sched, "decoding_users", lambda: users[0])
+    monkeypatch.setattr(srv.time, "monotonic", lambda: now[0])
+    assert not sched._batch_wanted()
+    users[0] = 3
+    assert sched._batch_wanted() and sched._batch_mode
+    sched._pick_drafts()
+    assert sched._drafts == 0
+    users[0] = 2
+    assert sched._batch_wanted()  # just dropped: stays on batch steps for a while
+    now[0] += srv._DSPARK_RAISE_SECONDS / 2
+    assert sched._batch_wanted()
+    users[0] = 4
+    assert sched._batch_wanted()
+    users[0] = 2
+    now[0] += srv._DSPARK_RAISE_SECONDS / 2
+    assert sched._batch_wanted()  # the calm restarted at 4 seated
+    now[0] += srv._DSPARK_RAISE_SECONDS
+    assert not sched._batch_wanted() and not sched._batch_mode
+    users[0] = 3
+    assert sched._batch_wanted()
+    users[0] = 0
+    assert not sched._batch_wanted()  # nobody left to batch: back at once

@@ -318,6 +318,12 @@ impl PyDecodeHost {
         self.inner.write_block(page, tokens, pos, slot).map_err(err)
     }
 
+    /// Queue a batch step's packet Python built (`page`) and the Engram rows of its rows: `tokens[j]` at
+    /// `positions[j]` of session slot `slots[j]`.
+    fn write_rows(&self, page: Vec<i32>, tokens: Vec<i64>, positions: Vec<i64>, slots: Vec<i64>) -> PyResult<()> {
+        self.inner.write_rows(page, tokens, positions, slots).map_err(err)
+    }
+
     fn drain(&self, py: Python<'_>) -> PyResult<()> {
         let inner = &self.inner;
         py.allow_threads(|| inner.drain()).map_err(err)

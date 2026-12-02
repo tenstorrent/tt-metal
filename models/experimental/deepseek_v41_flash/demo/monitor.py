@@ -343,6 +343,23 @@ class Monitor:
         point["tokens_left"] = snap.get("tokens_left", 0)
         if snap.get("dspark") is not None:
             point["drafts"] = snap["dspark"]["drafts"]
+        # Per instance: its replies' decode tok/s now, and its batch steps since the last snapshot.
+        prev_states = {}
+        if self._prev is not None:
+            prev_states = {x["instance"]: x for x in self._prev[0].get("instance_states", [])}
+        for inst in snap.get("instance_states", []):
+            j = inst["instance"]
+            mine = [turn for turn in live if turn.get("instance") == j and turn["phase"] == "decode"]
+            inst["decode_tps"] = sum(turn.get("decode_tps", 0.0) for turn in mine)
+            old = prev_states.get(j)
+            if old is not None:
+                steps = inst["batch_steps"] - old["batch_steps"]
+                seconds = inst["batch_seconds"] - old["batch_seconds"]
+                inst["batch_ms"] = 1e3 * seconds / steps if steps > 0 else None
+                inst["batch_rows_per_step"] = (
+                    (inst["batch_tokens"] - old["batch_tokens"]) / steps if steps > 0 else None
+                )
+            point.setdefault("instances", {})[j] = inst["decode_tps"]
         if images:
             point["images_live"] = len(images.get("live", []))
             point["image_rows_free"] = images.get("rows_free", 0)

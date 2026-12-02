@@ -91,15 +91,19 @@ What V4.1 imposes on the serving side:
   ``--instances 1`` serves the single stage on row 4 with the drafter on row 3. The rest of this docstring describes
   the stage pipeline.
 
-  ``--decode-batch 4`` (``DEEPSEEK_V41_DECODE_BATCH``) serves up to four replies per instance at once instead of DSpark:
-  each instance is ``DeepSeekV41Model(batch_block=True)`` with ``--num-users`` (default 4) session slots plus a scratch
-  one, and the shared MoE is launched for 4-row requests without the drafter. :class:`_BatchScheduler` steps the
-  seated replies (``--max-running``, the four rows) together, one token each per B=4 batch step
-  (``decode_batch_block``: row j is reply j's token at its own position, in its own session); replies join and leave
-  between steps, prompts (the remote KV load, the tail replayed in one-row steps) run between steps one session at a
-  time, and one or two replies decode a step at a time as without batches. :class:`_Instances` counts an instance as free
-  while it has a free batch row. Batch steps run on the Python host path (``--no-rust-host``, so no web monitor), and
-  sample on device at ``--temperature``. Nov 25, one instance, short context: 11.8 ms a batch step (~340 tok/s with four
+  Each instance also takes B=4 batch steps, and the server picks between them and DSpark by load (no flag): each
+  instance is ``DeepSeekV41Model(batch_block=True)`` with its drafter, ``--num-users`` (default 4) session slots plus a
+  scratch one, and both the DSpark verify blocks and the batch steps captured (a verify block is its session's: the
+  packet names the session's slot). :class:`_AdaptiveScheduler` decodes the instance's seated replies
+  (``--max-running``, the four rows) in DSpark verify rounds while fewer than three are seated, and from three on in
+  B=4 batch steps (``decode_batch_block``: row j is reply j's token at its own position, in its own session), one token
+  each per step; replies join and leave between steps, and prompts replay in 4-row verify blocks between them, one
+  session at a time. :class:`_Instances` counts an instance as free while it has a free batch row, fewest claimed
+  first, so light load spreads one reply per instance (DSpark) before any instance batches. Batch steps run on the
+  Rust host runtime (each row's Engram looked up against its own session) and sample on device at
+  ``--temperature``. ``DEEPSEEK_V41_DECODE_BATCH=0`` turns the batch steps off (one session per instance, DSpark
+  only); with ``--no-dspark`` the instances take one-row steps under light load and batch steps under heavy load
+  (:class:`_BatchScheduler`). Nov 25, one instance, short context: 11.8 ms a batch step (~340 tok/s with four
   replies) against ~6.5 ms a one-row step.
 * Speculative decode (``--dspark``, on by default; ``--no-dspark`` or ``DEEPSEEK_V41_DSPARK=0`` turns it off). The DSpark drafter takes the
   mesh's last row, so decode runs on the first seven, and a reply decodes in verify rounds
@@ -236,7 +240,7 @@ from loguru import logger
 # - each requester routes its rows and sends the routing with the request, and the server keeps every layer's shared
 #   expert resident in L1 (persistent_moe.RequesterRouter, PersistentMoE(shared_in_l1)): 151 -> 156 tok/s for one
 #   user, 555 -> 641 tok/s for five. It takes effect on a one-row server without a prefill MoE (--no-dspark, no
-#   --decode-batch, --no-prefill); otherwise the server routes as before.
+#   batch steps, --no-prefill); otherwise the server routes as before.
 # - without DSpark, the shared expert in bfloat4_b: half its bytes per row (and what lets every layer's stay in L1), +11%
 #   for five instances decoding one-row steps (618 against 555 tok/s). DSpark keeps bfloat8_b: with bfloat4_b its
 #   rounds accept 3.02 tokens instead of 3.25, 7% fewer tok/s for one user and 5% for five
@@ -371,12 +375,12 @@ _VISION_BUILD_LOCK = threading.Lock()
 _PERSISTENT_SLOTS = 256
 # Default --num-users with --persistent-moe and no --dspark (one stage holds every user's pools).
 _NUM_USERS_PERSISTENT = 8
-# --decode-batch: the rows of a B=4 batch step (DeepSeekV41Model(batch_block=True), one session a row), and the seated
+# The rows of a B=4 batch step (DeepSeekV41Model(batch_block=True), one session a row), and the seated
 # replies from which an instance takes batch steps rather than one-row steps. Nov 25 (GSM8K, perf_client): one instance
 # alone takes a 4-row batch step in 13.7 ms (rows padded by the scratch session cost the same) against ~6.8 ms for a
 # one-row step, so two replies break even; with five instances on the shared MoE (one-row steps: ~515 tok/s in all
 # at 1-4 replies an instance) batch steps gave 478 / 546 / 668 tok/s at 2 / 3 / 4 replies an instance.
-# --decode-batch 2 takes 2-row batch steps instead (B=2: a 2-row block on the same server).
+# DEEPSEEK_V41_DECODE_BATCH=2 takes 2-row batch steps instead (B=2: a 2-row block on the same server, without DSpark).
 _DECODE_BATCH_ROWS = 4
 _DECODE_BATCH_SIZES = (2, 4)
 # From how many seated replies an instance takes batch steps: 3 at B=4 (above), both rows at B=2. The env var
@@ -462,6 +466,47 @@ def _spec_fields(spec) -> dict:
         return {}
     rounds = len(spec.stats.accepted)
     return {"drafts": spec.drafts, "tokens_per_round": spec.stats.tokens / rounds if rounds else None}
+
+
+def _instance_state(j: int, server, specs: dict) -> dict:
+    """Instance ``j``'s row of the web monitor's instance table: its sessions and seated replies, how it decodes them
+    now (``mode``: ``dspark`` verify rounds, ``batch`` steps, ``one-row`` steps, or ``idle``), its speculators' tokens
+    per round and its batch steps so far (counts and seconds, which the monitor turns into rates)."""
+    scheduler, engine = server.scheduler, server.engine
+    active = list(scheduler._active)
+    seated = scheduler.decoding_users() if hasattr(scheduler, "decoding_users") else 0
+    if isinstance(scheduler, _AdaptiveScheduler):
+        mode = "batch" if scheduler._batch_mode else "dspark"
+    elif isinstance(scheduler, _BatchScheduler):
+        mode = "batch" if scheduler._batching else "one-row"
+    elif isinstance(scheduler, _SpecScheduler):
+        mode = "dspark" if scheduler._drafts else "one-row"
+    else:
+        mode = "one-row"
+    if not seated:
+        mode = "idle"
+    rounds = sum(len(spec.stats.accepted) for spec in specs.values())
+    tokens = sum(spec.stats.tokens for spec in specs.values())
+    row = pmoe.INSTANCE_ROWS[j] if getattr(engine, "persistent_moe", False) and j < len(pmoe.INSTANCE_ROWS) else None
+    return {
+        "instance": j,
+        "mesh_row": row,
+        "sessions": len(engine.users),
+        "seats": getattr(server.pool, "max_running", None),
+        "seated": seated,
+        "prefilling": sum(1 for turn in active if turn.phase == _Turn.PREFILL),
+        "queued": server.pool.counts().get("queued", 0),
+        "mode": mode,
+        "drafts": getattr(scheduler, "_drafts", None) if engine.dspark else None,
+        "speculating": len(specs),
+        "tokens_per_round": tokens / rounds if rounds else None,
+        "batch_rows": getattr(scheduler, "rows", None) if getattr(engine, "decode_batch", 0) > 1 else None,
+        "batch_min_users": getattr(scheduler, "min_users", None),
+        "batch_steps": getattr(scheduler, "batch_steps", 0),
+        "batch_tokens": getattr(scheduler, "batch_rows", 0),
+        "batch_seconds": getattr(scheduler, "batch_seconds", 0.0),
+        "steps": scheduler.steps,
+    }
 
 
 def _host_cpus() -> list[int]:
@@ -2346,7 +2391,14 @@ class _SpecScheduler(_SlotReuse, _PrefillFirst):
             return
         self._batched = set()
         self._pick_drafts()
-        if self._drafts and not self._prefill_waiting() and self.engine.model.host_runtime_running:
+        # A block verify round is not streamed (its verify and accept are one step), so its turns take their rounds
+        # one after another (_spec_round), each paused while the others run.
+        if (
+            self._drafts
+            and not self.engine.block_verify
+            and not self._prefill_waiting()
+            and self.engine.model.host_runtime_running
+        ):
             ready = [turn for turn in self._active if self._holds_decode_seat(turn) and self._spec_budget(turn) > 0]
             if len(ready) > 1:
                 self._batched = set(ready)
@@ -2454,8 +2506,9 @@ class _SpecScheduler(_SlotReuse, _PrefillFirst):
                 elapsed = time.perf_counter() - t0
                 if elapsed > 0 and getattr(self, "_block_replay_rate", None) is not None:
                     self._block_replay_rate = 0.7 * self._block_replay_rate + 0.3 * (ran / elapsed)
-                if hasattr(model, "_spec_dirty"):
-                    model._spec_dirty.discard(user.index)
+                if hasattr(model, "_spec_dirty") and user.sid in getattr(model, "_slot_of", {}):
+                    # Its slot, not the user's index: a batch model's scratch session takes slot 0.
+                    model._spec_dirty.discard(model._slot_of[user.sid])
                 self.steps += ran
                 self._spec_accounted += ran
                 self._account(ran)
@@ -2708,7 +2761,7 @@ class _SpecScheduler(_SlotReuse, _PrefillFirst):
 
 class _BatchScheduler(_SlotReuse, _PrefillFirst):
     """:class:`_PrefillFirst` (with :class:`_SlotReuse`'s in-place rewinds) that decodes up to ``verify_rows`` (4, or 2)
-    seated replies together, one token each per B=4 (B=2) batch step (``--decode-batch``,
+    seated replies together, one token each per B=4 (B=2) batch step (with ``--no-dspark``,
     :meth:`~..tt.model.DeepSeekV41Model.decode_batch_block`): row ``j`` of the step is reply ``j``'s next token at its
     own position in its own session, and the step's per-row device picks are each reply's next token.
 
@@ -2776,11 +2829,15 @@ class _BatchScheduler(_SlotReuse, _PrefillFirst):
             for turn in waiting:
                 if turn in self._active:
                     self._capture_due(turn, self.engine.users[turn.slot])
-        self._batching = self.decoding_users() >= self.min_users and not self._prefill_waiting()
+        self._batching = self._batch_wanted() and not self._prefill_waiting()
         super()._round_turns()
         # A prompt that came in (or whose KV came back) this round goes first, as _PrefillFirst runs them.
         if self._batching and self._broken is None and not self._prefill_waiting():
             self._batch_round()
+
+    def _batch_wanted(self) -> bool:
+        """Whether this round's seated replies take a batch step (prompts waiting aside): from :attr:`min_users`."""
+        return self.decoding_users() >= self.min_users
 
     def _post_ahead(self) -> None:
         if self._batching:
@@ -2886,6 +2943,59 @@ class _BatchScheduler(_SlotReuse, _PrefillFirst):
         self._log_at = (now, self.batch_steps, self.batch_rows, self.batch_seconds)
 
 
+class _AdaptiveScheduler(_BatchScheduler, _SpecScheduler):
+    """DSpark under light load, B=4 batch steps under heavy load, on one model (``DeepSeekV41Model(batch_block=True)``
+    with its drafter, both trace sets captured): the server picks per instance, by its seated decoding replies.
+
+    While fewer than :func:`_batch_min_users` (3) replies are seated, each decodes in DSpark verify rounds
+    (:class:`_SpecScheduler`: 4-row verify steps of its own session, two or more pipelined by :meth:`_spec_batch`). From
+    that many on, every speculator is finished (its session handed back as plain decode leaves it) and the seated
+    replies take B=4 batch steps together (:class:`_BatchScheduler`), one token each per step. Fewer replies switch back
+    to DSpark only once they have stayed fewer for :data:`_DSPARK_RAISE_SECONDS`, so a reply ending just before the next
+    one is seated does not flip the instance back and forth.
+
+    A batch step writes no rows into the drafter's rings, so a reply that took batch steps drafts from stale rows of
+    its ring for its first DSpark rounds after the switch back (fewer drafts accepted until the ring has refilled;
+    the verify keeps the tokens exact). Prompts replay in 4-row verify blocks either way."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._batch_mode = False
+        self._calm_since: float | None = None  # since when fewer than min_users replies have been seated
+
+    def _batch_wanted(self) -> bool:
+        users = self.decoding_users()
+        want = users >= self.min_users
+        if want:
+            self._calm_since = None
+        elif self._batch_mode:
+            now = time.monotonic()
+            if self._calm_since is None:
+                self._calm_since = now
+            want = now - self._calm_since < _DSPARK_RAISE_SECONDS and users > 0
+        if want != self._batch_mode:
+            logger.info(
+                f"{users} seated decoding repl{'y' if users == 1 else 'ies'}: "
+                + (f"B={self.rows} batch steps" if want else "DSpark verify rounds")
+            )
+            self._batch_mode = want
+        return want
+
+    def _pick_drafts(self) -> None:
+        if self._batch_mode:
+            self._drafts = 0  # the batch steps decode the seated replies: no verify rounds
+            self._raise_since = None
+            return
+        super()._pick_drafts()
+
+    def _batch_round(self) -> None:
+        # Every speculator's rounds are read back and its session handed back first: a batch row takes the reply on
+        # from its last verified token.
+        if self._specs and not self._end_specs():
+            return
+        super()._batch_round()
+
+
 class V41GenerationServer(GenerationServer):
     """:class:`GenerationServer` that takes images in user messages (see the images section above): uploaded files
     or inline base64 parts, at most :data:`_MAX_IMAGES` per request, each expanded into its span of image rows when
@@ -2927,7 +3037,7 @@ class V41GenerationServer(GenerationServer):
             max_slots=max_slots,
         )
         if getattr(self.engine, "decode_batch", 0) > 1:
-            scheduler = _BatchScheduler
+            scheduler = _AdaptiveScheduler if self.engine.dspark else _BatchScheduler
         else:
             scheduler = _SpecScheduler if self.engine.dspark else _V41Scheduler
         self.scheduler = scheduler(self, self.scheduler.prefill_chunk, self.scheduler.decode_ahead)
@@ -3072,6 +3182,7 @@ class V41GenerationServer(GenerationServer):
         tokens_left_min = None
         broken = None
         offset = 0
+        instance_states = []
         for j, server in enumerate(self.peers):
             scheduler, pool = server.scheduler, server.pool
             # Before the active turns: see _Scheduler._retire. The newest record carries this instance's totals.
@@ -3085,6 +3196,7 @@ class V41GenerationServer(GenerationServer):
             ]
             specs = dict(getattr(scheduler, "_specs", {}))  # turn -> its DSpark speculator, while it speculates
             speculating += len(specs)
+            instance_states.append(_instance_state(j, server, specs))
             turns += [
                 {
                     "serial": turn.serial,
@@ -3139,6 +3251,7 @@ class V41GenerationServer(GenerationServer):
             "max_seq": self.engine.max_seq,
             "slots": offset,
             "instances": len(self.peers),
+            "instance_states": instance_states,
             "slot_states": slot_states,
             "users": users,
             "turns": turns,
@@ -3400,7 +3513,7 @@ class _Instances:
             counts = pool.counts()
             # Claimed slots, not running + queued: a turn between acquire and its seat is not counted in either, and
             # an instance looking idle meanwhile takes a second conversation onto its one active slot. An instance
-            # taking batch steps (--decode-batch) is free while it has a free batch row; among the free ones the
+            # taking batch steps is free while it has a free batch row; among the free ones the
             # fewest claimed go first, so replies spread over the instances and every instance's MoE requests are
             # its own users' rows.
             busy = pool.claimed()
@@ -3757,10 +3870,17 @@ class V41ChatEngine(ChatEngine):
         self.prefill_ahead = int(getattr(args, "prefill_ahead", 0) or 0)
         self.instance = instance
         self.instances = 1 if moe_server is None else len(moe_server.request_meshes)
-        # --decode-batch: B=4 batch steps (_BatchScheduler), one session a row; the model's blocks are batch steps.
+        # B=4 batch steps (one session a row) beside the DSpark verify blocks (_AdaptiveScheduler), or instead of DSpark
+        # (_BatchScheduler, --no-dspark); _parse_args picks the rows.
         self.decode_batch = int(getattr(args, "decode_batch", 0) or 0) if self.persistent_moe else 0
-        if self.decode_batch > 1 and self.dspark:
-            raise ValueError("--decode-batch and --dspark both take the 4-row blocks: pick one")
+        if (
+            self.decode_batch > 1
+            and self.dspark
+            and (self.decode_batch != _PERSISTENT_VERIFY_ROWS or moe_server is None)
+        ):
+            raise ValueError(
+                f"batch steps beside DSpark are {_PERSISTENT_VERIFY_ROWS}-row blocks on the shared server's instances"
+            )
         persistent = {}
         if self.persistent_moe:
             persistent = dict(
@@ -3937,10 +4057,10 @@ class V41ChatEngine(ChatEngine):
 
     def warmup(self) -> None:
         """:meth:`ChatEngine.warmup`; with DSpark, capture the speculative traces too (every stage's fixup and the
-        drafter's, :meth:`DeepSeekV41Model.capture_spec_traces`) along with the decode variants; with
-        ``--decode-batch``, the one-row and batch step traces (:meth:`DeepSeekV41Model.capture_batch_traces`, on the
-        model's scratch session)."""
-        if self.decode_batch > 1:
+        drafter's, :meth:`DeepSeekV41Model.capture_spec_traces`) along with the decode variants and, with batch rows,
+        the batch steps'; with batch rows and no DSpark, the one-row and batch step traces
+        (:meth:`DeepSeekV41Model.capture_batch_traces`, on the model's scratch session)."""
+        if self.decode_batch > 1 and not self.dspark:
             print("[warming up: compiling kernels and capturing decode and batch traces...]", flush=True)
             t0 = time.perf_counter()
             self.users[0].activate()
@@ -5153,8 +5273,8 @@ def parse_args(argv: list[str] | None = None):
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("DEEPSEEK_V41_PERSISTENT_MOE", "1") not in ("0", "", "false", "False"),
         help="decode on TP4 stages above the persistent TP12 MoE server (rows 5-7), --instances of them, and, with "
-        "--dspark, each reply in 4-row verify rounds (3 drafts + 1, one step) or one-row steps as --dspark-drafts "
-        "picks by load; then one session per instance, greedy on-device sampling, prompts replayed through decode "
+        "--dspark, each reply in 4-row verify rounds (3 drafts + 1, one step) under light load and B=4 batch steps of "
+        "up to four replies under heavy load; on-device sampling, prompts replayed through decode "
         f"and no --vision (default: on, --max-context {_MAX_CONTEXT}; --no-persistent-moe or "
         "DEEPSEEK_V41_PERSISTENT_MOE=0 serves the stage pipeline)",
     )
@@ -5164,19 +5284,9 @@ def parse_args(argv: list[str] | None = None):
         default=int(os.environ.get("DEEPSEEK_V41_INSTANCES", _INSTANCES)),
         help="with --persistent-moe, independent model instances sharing the TP12 MoE (rows 5-7): instance j is a whole "
         "TP4 model on mesh row 4 - j (rows 4, 3, 2, 1, 0), its DSpark drafter on the same row, with --num-users "
-        "sessions each (1 with --dspark); a request goes to the instance holding its conversation, else to the least "
+        "sessions each (default 4, its B=4 batch rows); a request goes to the instance holding its conversation, else to the least "
         "busy one. 1 serves the single stage on row 4 with the drafter on row 3 (default: DEEPSEEK_V41_INSTANCES, else "
         f"{_INSTANCES})",
-    )
-    p.add_argument(
-        "--decode-batch",
-        type=int,
-        default=int(os.environ.get("DEEPSEEK_V41_DECODE_BATCH", "0") or 0),
-        help=f"with --persistent-moe, decode up to B (4 or 2) replies per instance together, one token each "
-        f"in one B-row batch step (DeepSeekV41Model(batch_block=True)) once {_BATCH_MIN_USERS} (B=4) or 2 (B=2) decode "
-        "(DEEPSEEK_V41_BATCH_MIN_USERS); fewer decode a step at a time. Takes the block rows DSpark would (no --dspark), "
-        "runs on Python host threads (no --rust-host), and seats B replies per instance (--max-running), --num-users "
-        "then defaulting to B. 0 or 1 turns it off (default: DEEPSEEK_V41_DECODE_BATCH, else 0)",
     )
     p.add_argument(
         "--rust-host",
@@ -5238,21 +5348,18 @@ def parse_args(argv: list[str] | None = None):
         p.error(f"--dspark-drafts takes comma-separated integers, got {args.dspark_drafts!r}")
     if not args.dspark_drafts or not all(0 <= k <= _DSPARK_MAX_DRAFTS for k in args.dspark_drafts):
         p.error(f"--dspark-drafts takes 0 to {_DSPARK_MAX_DRAFTS} drafts per entry, got {args.dspark_drafts}")
-    if args.decode_batch in (0, 1):
-        args.decode_batch = 0
-    elif args.decode_batch not in _DECODE_BATCH_SIZES:
-        p.error(f"--decode-batch takes one of {_DECODE_BATCH_SIZES} (or 0 / 1: off), got {args.decode_batch}")
-    else:
-        if not args.persistent_moe:
-            p.error("--decode-batch steps the persistent-MoE instances: it needs --persistent-moe")
-        # The batch step is the DSpark 4-row block step with every row its own session: the model has no drafter.
-        if args.dspark:
-            logger.info(f"--decode-batch {args.decode_batch}: DSpark off (its 4-row blocks are batch steps)")
-            args.dspark = False
-        # The Rust host runtime owns the Engram history; batch steps look each row's up on the Python path.
-        if args.rust_host:
-            logger.info(f"--decode-batch {args.decode_batch}: host work on Python threads (--no-rust-host)")
-            args.rust_host = False
+    # The batch rows of each persistent instance: not a flag, the server's own (see _AdaptiveScheduler);
+    # DEEPSEEK_V41_DECODE_BATCH overrides them for experiments (0: off, 2: B=2 without DSpark).
+    args.decode_batch = 0
+    if args.persistent_moe:
+        rows = int(os.environ.get("DEEPSEEK_V41_DECODE_BATCH", _DECODE_BATCH_ROWS) or 0)
+        if rows not in (0, 1) and rows not in _DECODE_BATCH_SIZES:
+            p.error(f"DEEPSEEK_V41_DECODE_BATCH takes one of {_DECODE_BATCH_SIZES} (or 0 / 1: off), got {rows}")
+        if args.dspark and rows > 1 and (rows != _PERSISTENT_VERIFY_ROWS or args.instances == 1):
+            # The batch steps take the verify blocks' rows, and --instances 1 keeps its drafter on row 3.
+            logger.info(f"DSpark on: no B={rows} batch steps beside it ({args.instances} instance(s))")
+            rows = 0
+        args.decode_batch = rows if rows > 1 else 0
     if args.dspark:
         # Speculative decode accepts against the steps' logits on the host. On the stage pipeline its drafter has no
         # image rows; the persistent stage's never sees an image token (see the images item of the docstring). Its
@@ -5277,14 +5384,21 @@ def parse_args(argv: list[str] | None = None):
         if not 1 <= args.instances <= len(pmoe.INSTANCE_ROWS):
             p.error(f"--instances takes 1 to {len(pmoe.INSTANCE_ROWS)} (the mesh rows above the MoE)")
         if args.dspark:
-            # The 4-row verify: one session per instance, each round either a 4-row verify (3 drafts) or a one-row
-            # step, sampled on device at --temperature (default 1; 0 is greedy).
-            if args.num_users not in (None, 1):
-                logger.warning(
-                    f"--persistent-moe --dspark serves one session per instance: --num-users 1, not {args.num_users}"
-                )
-            args.num_users = 1
-            args.max_running = 1
+            # The 4-row verify, each round either a 4-row verify (3 drafts) or a one-row step, sampled on device at
+            # --temperature (default 1; 0 is greedy). Beside B=4 batch steps (_AdaptiveScheduler: DSpark rounds under
+            # light load, batch steps under heavy load) one slot per batch row by default (more admit prompts while
+            # the rows are full), the seats the rows; without them one session per instance.
+            if args.decode_batch:
+                if args.num_users is None:
+                    args.num_users = args.decode_batch
+                args.max_running = min(args.max_running, args.decode_batch, args.num_users)
+            else:
+                if args.num_users not in (None, 1):
+                    logger.warning(
+                        f"--persistent-moe --dspark serves one session per instance: --num-users 1, not {args.num_users}"
+                    )
+                args.num_users = 1
+                args.max_running = 1
             drafts = _PERSISTENT_VERIFY_ROWS - 1
             if "DEEPSEEK_V41_DSPARK_DRAFTS" not in os.environ and not any(
                 a.startswith("--dspark-drafts") for a in (argv if argv is not None else sys.argv)

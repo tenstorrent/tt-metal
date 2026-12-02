@@ -21,6 +21,11 @@
   .live { background: #1d3b2c; color: var(--green); }
   .stale { background: #3d3317; color: var(--yellow); }
   .down { background: #3f1d1d; color: var(--red); }
+  .mode-dspark { background: #1d3b2c; color: var(--green); }
+  .mode-batch { background: #1b2f42; color: var(--blue); }
+  .mode-one-row { background: #2c2440; color: var(--magenta); }
+  .mode-idle { background: #232933; color: var(--dim); }
+  #instances td, #instances th { padding-right: 14px; }
   .dim { color: var(--dim); }
   .spacer { flex: 1; }
   .windows button { background: var(--panel); color: var(--dim); border: 1px solid var(--line); padding: 3px 9px;
@@ -77,6 +82,8 @@
 </header>
 <main>
   <div class="banner" id="broken"></div>
+  <div class="panel" id="instances-panel" style="display:none"><h2>Instances <span class="dim" id="instances-summary"></span></h2>
+    <div class="scroll"><table id="instances"></table></div></div>
   <div class="panel"><h2>Users <span class="dim" id="slot-summary"></span></h2><div class="scroll users"><table id="slots"></table></div></div>
   <div class="panel" id="images-panel" style="display:none"><h2>Images <span class="dim" id="images-summary"></span></h2>
     <div class="row2">
@@ -354,6 +361,39 @@ function drawSlots() {
   }).join("") : `<tr><td colspan="${(state.dspark ? 11 : 10) + (multi ? 1 : 0)}" class="dim">no users yet</td></tr>`);
 }
 
+// One row per model instance: how it decodes its seated replies now (DSpark verify rounds, B=4 batch steps, one-row
+// steps or idle), its users, decode tok/s, its speculators' tokens per round and its batch steps.
+function drawInstances() {
+  const rows = (state && state.instance_states) || [];
+  $("instances-panel").style.display = rows.length ? "" : "none";
+  if (!rows.length) return;
+  const count = (m) => rows.filter((r) => r.mode === m).length;
+  const seated = rows.reduce((a, r) => a + (r.seated || 0), 0);
+  const total = rows.reduce((a, r) => a + (r.decode_tps || 0), 0);
+  const minUsers = rows.find((r) => r.batch_min_users != null);
+  $("instances-summary").textContent = `${seated} seated · ${count("dspark")} DSpark · ${count("batch")} batch · ` +
+    `${count("one-row")} one-row · ${count("idle")} idle · ${fmt(total)} tok/s` +
+    (minUsers && rows.some((r) => r.batch_rows) ? ` · batch from ${minUsers.batch_min_users} seated` : "");
+  const label = { dspark: "DSpark", batch: "batch", "one-row": "one-row", idle: "idle" };
+  $("instances").innerHTML = `<tr><th class="r">instance</th><th class="r">mesh row</th><th>mode</th>
+    <th class="r">seated</th><th class="r">prefilling</th><th class="r">queued</th><th class="r">decode tok/s</th>
+    <th class="r">tok/s/user</th><th class="r">drafts</th><th class="r">tokens/round</th><th class="r">batch ms/step</th>
+    <th class="r">rows/step</th><th class="r">batch steps</th></tr>` + rows.map((r) => {
+    const perUser = r.seated ? (r.decode_tps || 0) / r.seated : null;
+    const drafts = r.drafts == null ? "–" : r.mode === "dspark" ? `${int(r.drafts)}` +
+      (r.speculating ? ` <span class="dim">${int(r.speculating)} speculating</span>` : "") : `<span class="dim">${int(r.drafts)}</span>`;
+    return `<tr><td class="r">${r.instance}</td><td class="r">${r.mesh_row ?? ""}</td>
+      <td><span class="pill mode-${esc(r.mode)}">${label[r.mode] || esc(r.mode)}</span></td>
+      <td class="r">${int(r.seated)} / ${int(r.seats ?? r.sessions)}</td><td class="r">${int(r.prefilling)}</td>
+      <td class="r">${int(r.queued)}</td><td class="r">${fmt(r.decode_tps || 0)}</td>
+      <td class="r">${perUser == null ? "–" : fmt(perUser)}</td><td class="r">${drafts}</td>
+      <td class="r">${r.tokens_per_round == null ? "–" : fmt(r.tokens_per_round, 2)}</td>
+      <td class="r">${r.batch_ms == null ? "–" : fmt(r.batch_ms, 1)}</td>
+      <td class="r">${r.batch_rows_per_step == null ? "–" : fmt(r.batch_rows_per_step, 2)}</td>
+      <td class="r">${int(r.batch_steps)}</td></tr>`;
+  }).join("");
+}
+
 // What each stage of an image in flight is doing, in the words of the server's _ImageStatus.
 function imageDetail(e) {
   if (e.stage === "uploading") return `${fmt((e.received || 0) / 2 ** 20, 1)} / ${fmt((e.bytes || 0) / 2 ** 20, 1)} MiB received`;
@@ -483,7 +523,7 @@ async function tick() {
     if (logLines.length > 5000) logLines = logLines.slice(-5000);
     const keep = 6 * 3600; while (series.length && series[0].t < since - keep) series.shift();
     state = v.state; lastNow = v.now;
-    drawHeader(v.now); drawSlots(); drawImages(); drawCards(); drawCharts(); drawPool();
+    drawHeader(v.now); drawInstances(); drawSlots(); drawImages(); drawCards(); drawCharts(); drawPool();
     if (v.history.length || !$("history").innerHTML) drawHistory();
     if (v.log.length || !$("log").innerHTML) drawLog();
   } catch (e) {
