@@ -1633,7 +1633,7 @@ TEST_F(DriscService, QueueFullAndOddSizes) {
     seat.drain(drain_timeout);
     EXPECT_EQ(seat.in_flight(), 0u);
 
-    constexpr uint32_t chunk = 28 * 1024;
+    constexpr uint32_t chunk = abi::CHUNK_SIZE;
     constexpr uint32_t guard = 64;
     constexpr std::array<uint32_t, 6> odd_sizes = {1, 63, 65, chunk - 16, chunk + 16, 3 * chunk + 1};
     constexpr uint8_t sentinel = 0xA5;
