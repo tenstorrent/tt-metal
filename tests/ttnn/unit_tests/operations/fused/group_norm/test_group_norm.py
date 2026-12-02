@@ -12,6 +12,10 @@ input's dtype. weight / bias are (1, 1, 1, C) bf16 ROW_MAJOR tensors in DRAM, in
   * test_groupnorm_residency_regimes: shapes whose default plan is pure streaming (K = 0), partial tail residency
     (0 < K < B) or full residency, each with a cross-core combine.
   * test_groupnorm_multi_unit_per_core: U > P (cpi = 1, several blocks per core), resident and partially resident.
+  * test_groupnorm_wide_group_span: G = 2 with groups that end mid-tile, so one core holds the whole C (up to 59
+    channel tiles); the widest stream through a single-chunk input ring (plan in_depth = 1).
+  * test_groupnorm_over_64_channel_tiles_bf16: G = 1, no affine, more than 64 channel tiles on one core (68 on
+    Wormhole, 70 on Blackhole), streamed through a single-chunk input ring.
   * test_groupnorm_validation_errors: the structural ValueErrors.
 """
 
@@ -24,6 +28,7 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     TOLERANCES,
     check_output,
     create_ttnn_input_tensor,
+    group_norm_plan,
     torch_group_norm,
 )
 
@@ -165,6 +170,44 @@ def test_groupnorm_multi_unit_per_core(device, assert_regime, layout, shape, num
     _run_and_check(
         device, shape, num_groups, layout=layout, affine="gamma_beta", check_regime=assert_regime, regime=regime
     )
+
+
+# (shape, num_groups, in_depth on Wormhole, in_depth on Blackhole); None: the plan is not asserted. C = 1760 / 1888 at
+# G = 2 put 27.5 / 29.5 channel tiles in each group, so the slice is the whole C (55 / 59 tiles); a double-buffered
+# input stream misses Wormhole's L1 at 55 tiles and Blackhole's at 59. C = 1024 / 2048 / 2560 split into 2 slices.
+WIDE_SPAN_CASES = [
+    pytest.param((2, 1, 4096, 1760), 2, 1, 2, id="C1760"),
+    pytest.param((2, 1, 4096, 1888), 2, 1, 1, id="C1888"),
+    pytest.param((2, 1, 4096, 1024), 2, None, None, id="C1024"),
+    pytest.param((2, 1, 4096, 2048), 2, None, None, id="C2048"),
+    pytest.param((2, 1, 4096, 2560), 2, None, None, id="C2560"),
+]
+
+
+@pytest.mark.parametrize("shape, num_groups, wh_depth, bh_depth", WIDE_SPAN_CASES)
+def test_groupnorm_wide_group_span(device, shape, num_groups, wh_depth, bh_depth):
+    depth = wh_depth if device.arch() == ttnn.device.Arch.WORMHOLE_B0 else bh_depth
+
+    def check_plan(_regime, tt_input, groups, **kwargs):
+        plan = group_norm_plan(tt_input, groups, **kwargs)
+        if depth is not None:
+            assert plan["W"] == shape[-1] // 32 and plan["in_depth"] == depth, plan
+            assert plan["stream"] or depth != 1, plan
+
+    _run_and_check(device, shape, num_groups, layout=ttnn.TILE_LAYOUT, affine="gamma_beta", check_regime=check_plan)
+
+
+def test_groupnorm_over_64_channel_tiles_bf16(device):
+    # Past 64 channel tiles pass 2 seeds each tile across the 8-bit Z counter's 64-tile wrap; without affine maps a
+    # bf16 slice is narrow enough in L1 to get there. Per arch, the width sits mid-way in the single-chunk window.
+    wormhole = device.arch() == ttnn.device.Arch.WORMHOLE_B0
+    shape = (2, 1, 4096, 2176) if wormhole else (2, 1, 4096, 2240)
+
+    def check_plan(_regime, tt_input, groups, **kwargs):
+        plan = group_norm_plan(tt_input, groups, **kwargs)
+        assert plan["W"] == shape[-1] // 32 > 64 and plan["in_depth"] == 1 and plan["stream"], plan
+
+    _run_and_check(device, shape, 1, layout=ttnn.TILE_LAYOUT, affine="no_affine", check_regime=check_plan)
 
 
 def test_groupnorm_validation_errors(device, expect_error):

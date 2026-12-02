@@ -190,7 +190,7 @@ def test_bf8b_large(device, inputs):
     "shape, num_groups", [((2, 1, 1024, 2080), 1), ((2, 1, 1024, 2080), 4), ((2, 1, 4096, 2112), 1)]
 )
 @pytest.mark.parametrize("affine_dtype, affine_layout", [(B8, TILE), (BF16, RM)])
-def test_more_than_64_channel_tiles(device, shape, num_groups, affine_dtype, affine_layout, expect_error):
+def test_more_than_64_channel_tiles(device, shape, num_groups, affine_dtype, affine_layout):
     torch.manual_seed(0)
     C = shape[-1]
     x = ttnn.from_torch(
@@ -198,12 +198,6 @@ def test_more_than_64_channel_tiles(device, shape, num_groups, affine_dtype, aff
     )
     gamma = ttnn.from_torch(torch.randn(1, 1, 1, C).bfloat16(), dtype=affine_dtype, layout=affine_layout, device=device)
     beta = ttnn.from_torch(torch.randn(1, 1, 1, C).bfloat16(), dtype=affine_dtype, layout=affine_layout, device=device)
-    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
-        # A 65 / 66 channel-tile slice needs 1403584..1437184 B of static CBs at the minimum chunk, over the
-        # 1393056 B Wormhole CB budget (Blackhole's L1 fits it), so the op refuses these configs on Wormhole.
-        with expect_error(NotImplementedError, "no feasible column-slice count"):
-            ttnn.group_norm(x, num_groups, weight=gamma, bias=beta, epsilon=EPS)
-        return
     out = ttnn.to_torch(ttnn.group_norm(x, num_groups, weight=gamma, bias=beta, epsilon=EPS)).float()
     # Reference on the device-quantized operands.
     xq = ttnn.to_torch(x).float()

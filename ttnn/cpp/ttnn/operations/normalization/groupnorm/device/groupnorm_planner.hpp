@@ -20,6 +20,7 @@ namespace ttnn::operations::normalization::group_norm::planner {
 // Planner constants (the tunables; the source selects exactly these values).
 constexpr uint32_t CHUNK_TILES_TARGET = 32;  // streaming quantum target (tiles per chunk)
 constexpr uint32_t D_IN = 2;                 // TILE input stream depth (chunks)
+constexpr uint32_t D_IN_MIN = 1;             // last-resort TILE stream depth when D_IN chunks leave no L1 plan
 constexpr uint32_t D_RM = 2;                 // RM stick CB depth (chunks)
 constexpr uint32_t D_OUT = 2;                // output chunks at minimum (writer's share 1 + reader's share 1)
 constexpr uint32_t OUT_READER_CHUNKS = 1;
@@ -101,6 +102,7 @@ struct Plan {
     uint32_t pilot_cols = 1;
     uint32_t gather_rows = 1;
     bool exact_moments = false;
+    uint32_t in_depth = D_IN;  // TILE interleaved: ring chunks behind the resident ones while streaming
     Formats fmt;
 };
 

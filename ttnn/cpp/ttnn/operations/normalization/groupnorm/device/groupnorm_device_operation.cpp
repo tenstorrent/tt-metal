@@ -380,7 +380,8 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
         p.ring_pages,
         p.pilot_cols,
         p.gather_rows,
-        p.exact_moments);
+        p.exact_moments,
+        p.in_depth);
     return hash;
 }
 
