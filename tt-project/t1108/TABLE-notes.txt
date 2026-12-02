@@ -8,3 +8,20 @@ Same conversion path for the pair (the 15:20 and 15:55 PST updates): main's Turb
 Jobs: blx04 job 007 (Mystic 0.25, 16:08-16:18 PST 12-01) made no clip: its first clip compiled every kernel cold and pytest's 555 s
   timeout cut it in the audio decode, after the 8 forwards and the VAE decode had run (log: last lines and first error in the hand-off).
   What it compiled stays in the kernel cache; the job script now counts such a cut as out of time, and the next job goes on.
+Like for like with ltx-rt's own renders of this request (task #1109, blx04 job 016, ltx-rt 2c54fa19e0ee, read from its records at
+  17:46 PST 12-01): the start noise is the same on both trees for the same seed (sha256 of the drawn noise, seed 42: video 8373e3a61427c5c3,
+  audio 349daab088c9b032; seed 44: video 3cf73970d8b8d41b, audio 2661cf4b2d127018), so no noise was loaded from a file; the prompt is the
+  same text (1215 chars, sha256 f5588a0c87f7); the step grid is the same (video sigmas 1.0, 0.98824, 0.97297, 0.95238, 0.92308, 0.87805,
+  0.8, 0.63158, 0.0: shift 12, 9 steps passed, 8 forwards run; main's record lists 1 - sigma). What differs besides the tree: the re-pack
+  (above), and the served cells' export run and 245 frames against our 243.
+Clip time on main, a side note (Mystic 0.25, job 017, warm clip seed 43; nothing here was tuned): whole call 20.77 s = text encoder 0.30 s
+  + start-frame VAE encode 0.08 s + denoise 18.21 s + VAE decode 1.69 s + audio decode 0.40 s + 0.09 s between stages. reconcile: denoise =
+  7 forwards x 2.254 s + a first forward of 2.41 s (set-up 0.16 s) + 0.02 s; no residue over 0.1 s. Seed 44's call was 23.31 s: its VAE decode
+  took 4.04 s with the host at 5 G free memory and load 41 (host-side joining, not the device). The first clip of the process took 72.1 s
+  (first runs of each stage). Model load 208 s. ltx-rt's dense forward for the same request reads 1.81 s (task #1109, job 016: clip 16.7 s).
+  gap: this task changes no speed; against the 3.7 s target for the 10 s clip main's all-dense clip is 17.1 s over, and it opens no cut.
+Pairs for the user's own look: pairs/ex4-s<seed>-<arm>-ltxrt-served_left-main_right.mp4 (the relayer's served ltx-rt clip left, main right,
+  labelled, 1280 px wide, main's sound; Mystic and Turbo only: no ltx-rt clip of this request is on record for HyperFlow or LightX2V).
+  clips/ltxrt-served-<arm>-ex4-s<seed>.mp4 are copies of those served clips beside main's.
+The look: an AI read stills of main's clips at 0/50/100% (strips/look/), not the playing clips; nobody has watched the clips or pairs.
+  No VBench and no audio check were ordered or run.

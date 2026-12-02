@@ -58,6 +58,22 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
 - same1108.json (16:19 PST): 534 file tensors, 332 shared, 202 fused; 638 re-packed, 336 from shared tensors only, all
   336 identical for both files, 302 differ. In TABLE-notes.txt.
 
+## State at 17:50 PST 12-01 (run 4055, after job 017)
+- Job 017 (m025.2, submitted 16:40 PST, ended 17:42 PST) completed: 3 clips (seeds 42, 43, 44), load 208 s, first clip 73.6 s, warm 24.5 s.
+- Mystic 0.25 on main: REPAINTED on 3 of 3 seeds by RULE.txt. bgkept kept_min 0.199 / 0.197 / 0.200 (served ltx-rt
+  cells 0.38 / 0.59 / 0.25); the AI look at the 0/50/100% stills agrees (looks.json; seed 43 still kept at 50%).
+  Notified 17:45 PST (normal), looked.m025 = 3, interim TABLE.txt written, obligation progress recorded.
+- Like for like checked against task #1109's ltx-rt records (job 016): same start noise sha (seeds 42, 44), same step
+  grid and prompt. In TABLE-notes.txt with the stage times (warm clip 20.77 s, forward 2.254 s) and the gap line.
+- New: pairs1108.sh <m025|v1t> (served ltx-rt clip left, main right; called by post1108.sh after each arm; hf and lx
+  have no served clip). The three m025 pairs and the served copies are in the deliverable folder.
+- Chain chain1108b (pid 3046143, run 4042) is alive and retries the Turbo submit (v1t.1) once a minute: FastH3's own
+  gate refuses while two FastH3 jobs wait on blx04 (030 quad, 031 task #1110, 032 task #1109 queued at 17:45 PST).
+  Jobs started: 2 of 5; 3 left for Turbo, HyperFlow, LightX2V, no retry margin.
+- Open: Turbo is the control for the re-pack. Turbo kept on main = the Mystic LoRA at 0.25 repaints, on main too;
+  Turbo repainted on main while the served Turbo cells are kept (0.56 / 0.56 / 0.86) = the re-pack or main itself
+  is suspect, and the Mystic answer does not stand as it is.
+
 ## Files
 - run1108.sh (job), drive_t1108.py (pytest driver, copied into the main worktree for a job and removed), repack1108.py,
   chain1108.sh, blx04-submit.sh, spec-<label>.txt, post1108.sh + post1108.py (export crf 17, bgkept, strips, sheets, note).

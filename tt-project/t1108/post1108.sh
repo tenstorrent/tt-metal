@@ -52,3 +52,5 @@ if [ ! -e $D/post1108.$L.noted ] || [ "$(cat $D/post1108.$L.noted)" != "$n" ]; t
   ttp obligation progress o379 "t1108 (repainted background on tt-metal main ${SHA:0:12}): $CELL ${n:-0} of 3 start-frame clips rendered, exported and measured $(now): ${T:0:300}. Strips: $F/strips/" >> $LOG 2>&1 || true
 fi
 echo "$(now) $n" > $D/post1108.$L.posted
+# pairs for the user's own look (served ltx-rt left, main right), where a served clip of the same request exists
+bash $D/pairs1108.sh $L >> $LOG 2>&1 || true
