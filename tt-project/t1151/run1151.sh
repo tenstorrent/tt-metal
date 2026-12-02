@@ -73,6 +73,12 @@ if [ "${T1151_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and name
   rm -f $DRV; exit $rc
 fi
 grep -q '^# READY1151' $DRIVER 2>/dev/null || { echo "T1151_INPUT the driver $DRIVER is not ready"; exit 3; }
+# Kernels: while our own cache is empty, seed it once from task 1140's cache of the same build and the same
+# TT_METAL_HOME (a reflink copy; one device job runs at a time, so nobody writes it now).
+S=/home/smarton/fasth3/data/t1140/jit-tip
+if [ -z "$(find $TT_METAL_CACHE -type f -print -quit)" ] && [ -n "$(find $S -type f -print -quit 2>/dev/null)" ]; then
+  cp -a --reflink=auto $S/. $TT_METAL_CACHE/ && echo "T1151 kernels seeded from $S: $(find $TT_METAL_CACHE -type f | wc -l) files"
+fi
 left=$((START + BUDGET - $(date +%s)))
 mkdir -p $O/home $R/tmp; cd $O || exit 3
 rm -f $O/stopped $O/done
