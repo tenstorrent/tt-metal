@@ -51,7 +51,10 @@ s000) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache
   LEAF=$R/dit_cache/minimax-h3/comfy_pruned_v1t_$(stat -Lc %s $TURBO 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
   OPT=f8-d-s43,f4-d-s42,f4-d-s44,f4-d-s43 ;;
 s0[0-9][0-9]) export H3_TRANSFORMER_FILE=$TURBO TT_DIT_CACHE_DIR=$R/dit_cache_$W8 T1109_STRENGTH=0.${W8#s0}
-  LEAF=$T1109_LORA ;;
+  LEAF=$T1109_LORA
+  # job 016 (s010) took 278 s of its 600 for the load and two clips: the third seed and two 4-forward cells ride
+  # along (not f4-d-s43: five clips' lossless frames, 0.38 G each, keep the data folder under 10 G beside jit's 7.1 G)
+  OPT=f8-d-s43,f4-d-s42,f4-d-s44 ;;
 *) echo "T1109_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 if [ $SOL = 1 ]; then

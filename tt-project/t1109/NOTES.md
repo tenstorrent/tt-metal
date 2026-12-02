@@ -103,3 +103,31 @@ sent at run end, `ttp note` is live; result.json `message` is the chat answer.
   ended): the chain submits s025 when s005 has ended; #1112's ticket is ahead of s015, so its first job will have
   run by then. At the s005 wake check it in `tt-device-mcp status` / #1112's notes and say so.
 - Job 016 (s010): place 1 at 17:21 PST behind Quad's running job 015 (25 min preemptable, started about 17:18 PST).
+
+## Run 4052 (17:37-17:55 PST 12-01): strength 0.10 read and scored; the 17:39 PST update (submits retry by themselves)
+- s010 (blx04 job 016, exit 0, 277.8 s of 600: load 195 s, clips 45.6 s and 16.7 s): fuse proof ok (`fused.handed`
+  = the CPU expectation, 202 targets, `cache_written` false, `H3_SOL_ATTN` 0, `pattern_ran` dddddddd). Reads in
+  `strips/READS.txt` (written before the measure), then bgkept: seed 42 KEPT, kept_50 0.68 / kept_100 0.62 /
+  kept_min 0.56 (the Turbo clip almost still for still, not Mystic's look); seed 44 REPAINTED, 0.37 / 0.26 / 0.25
+  (from the middle the sign fades and a pegboard / plant-shelf shop replaces the wall; background Mystic-like,
+  characters Turbo-plain). Stills and bgkept agree. Note, notify (normal) and o379 progress sent. `read-s010.done` set.
+  So 0.10 does not keep the background on both seeds.
+- s015: its chain got job 032 in by itself at 17:42 PST (place 3 behind jobs 030 Quad and 031 of task #1110).
+- `run1109.sh` (renamed over, 17:44 PST, before job 032 starts): the fused labels (s0NN) now carry optional clips
+  `f8-d-s43,f4-d-s42,f4-d-s44` (the third seed and two 4-forward cells of `sweep-rest`), rendered only while the
+  job's time allows. Not f4-d-s43: five clips' lossless frames (0.38 G each) keep the data folder under 10 G beside
+  `jit` (7.1 G). At the wake EVERY exported clip of the label needs its stills read in READS.txt before
+  `read1109.sh bgkept <label>` runs (it measures all `clips/<label>-*.mp4`); seed 43 has no relayer end, its sheet
+  has one row (plus this box's 0.25 once s025 is exported). The per-strength notify still leads with seeds 42 and
+  44 at 8 forwards; seed 43 and the 4-forward cells go beside, named as such.
+- The 17:39 PST update: `preretry1109.sh <sha> s015 s005 s025`, detached as `preretry1109` (pid 3060044; log and rc
+  in `tt-project/state/runs/4052/preretry1109.{log,rc}`), tries `presubmit1109.sh` once a minute until 18:47 PST
+  for s005, then s025 (its gate is met: job 029 of task #1112 started 17:42 PST). A label is tried only while it
+  has no chain state and the label before it has its job queued or running for under 150 s (so the sweep cannot
+  start that label's chain during a try: no job twice); later it is left to its chain. On a submit the id goes in
+  `chain1109-<label>.state` as `<label>.1 job <id>` (the chain adopts it) and a `ttp note` names the job, time and
+  place. First try 17:48 PST: refused, exit 75, `a t1109 job is already running or queued on blx04` (the gate is
+  not widened yet). After 60 minutes it ends with a note; every label is then left to its chain as before.
+- At the next wake: `cat tt-project/state/runs/4052/preretry1109.log | tail`, `cat chain1109-s0*.state`, and
+  `tt-device-mcp status`: note each job id, its place in line and the PST time (the update's point 3).
+- Job count: 2 of 10 used or queued (016, 032); s005 and s025 make 4.
