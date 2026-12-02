@@ -6,6 +6,7 @@
 #include <initializer_list>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include "kernels/fused_recurrent_gdn_units.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -38,6 +39,24 @@ void FusedRecurrentGatedDeltaRuleDeviceOperation::validate_on_program_cache_miss
     const uint32_t BHT = attrs.BH * attrs.T;
     const uint32_t K = attrs.key_dim;
     const uint32_t V = attrs.val_dim;
+    // The geometry: NV divides the V tile columns, and the units are balanced over the cores.
+    const uint32_t NV = attrs.num_slices;
+    const uint32_t N = attrs.BH * NV;
+    const auto grid_size = in.q.device()->compute_with_storage_grid_size();
+    TT_FATAL(
+        (NV == 1 || NV == 2 || NV == 4) && (V / TILE_WIDTH) % NV == 0,
+        "fused_recurrent_gated_delta_rule: num_slices must be 1, 2 or 4 and divide V / 32 ({}), got {}",
+        V / TILE_WIDTH,
+        NV);
+    TT_FATAL(
+        attrs.num_cores >= 1 && attrs.num_cores <= N && attrs.num_cores <= grid_size.x * grid_size.y &&
+            attrs.units_per_core == gdn_decode_units::busiest_core_units(N, attrs.num_cores),
+        "fused_recurrent_gated_delta_rule: {} units on {} cores with up to {} per core is not a geometry of the "
+        "{}-core grid",
+        N,
+        attrs.num_cores,
+        attrs.units_per_core,
+        grid_size.x * grid_size.y);
 
     // Tensor contract: fp32 TILE interleaved (DRAM or L1), all on q's device, exact logical shapes. The
     // reader/writer index pages as [BH*T,1,K] / [BH*T,1,V] / [BH*T,1,1] / [BH,K,V]; a mismatch
@@ -288,6 +307,9 @@ std::vector<Tensor> fused_recurrent_gated_delta_rule(
     bool inplace_final_state,
     bool use_qk_l2norm_in_kernel,
     float scale,
+    uint32_t num_slices,
+    uint32_t units_per_core,
+    uint32_t num_cores,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config) {
     using OperationType = FusedRecurrentGatedDeltaRuleDeviceOperation;
@@ -306,6 +328,9 @@ std::vector<Tensor> fused_recurrent_gated_delta_rule(
         .H = H,
         .HV = HV,
         .BH = B * HV,
+        .num_slices = num_slices,
+        .units_per_core = units_per_core,
+        .num_cores = num_cores,
         .T = T,
         .key_dim = q_shape[3],
         .val_dim = v_shape[3],
