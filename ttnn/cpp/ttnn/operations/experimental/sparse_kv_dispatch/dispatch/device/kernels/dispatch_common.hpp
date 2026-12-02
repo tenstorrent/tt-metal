@@ -273,12 +273,27 @@ constexpr uint32_t stage_depth(uint32_t hop_class, uint32_t depth) {
 constexpr uint32_t stage_prefix(uint32_t hop_class, uint32_t depth) {
     return hop_class <= 1 ? 0 : kFirstForwardClassDepth + (hop_class - 2) * depth;
 }
-constexpr uint32_t worker_stage_slots(uint32_t classes, uint32_t depth) {
-    return kMeshDirections * stage_prefix(classes, depth);
+// A worker's rows move on (straight) or turn, never back toward the direction they came from: its staging holds the
+// other three directions only.
+constexpr uint32_t kStageDirections = kMeshDirections - 1;
+constexpr uint32_t stage_direction_index(uint32_t direction, uint32_t incoming_direction) {
+    return direction < incoming_direction ? direction : direction - 1;
 }
+constexpr uint32_t worker_stage_slots(uint32_t classes, uint32_t depth) {
+    return kStageDirections * stage_prefix(classes, depth);
+}
+// Slot `slot` of (outgoing direction, class) in the staging of a worker whose packets arrive from incoming_direction.
 constexpr uint32_t stage_offset(
-    uint32_t direction, uint32_t hop_class, uint32_t slot, uint32_t classes, uint32_t depth, uint32_t slot_bytes) {
-    return (direction * stage_prefix(classes, depth) + stage_prefix(hop_class, depth) + slot) * slot_bytes;
+    uint32_t direction,
+    uint32_t incoming_direction,
+    uint32_t hop_class,
+    uint32_t slot,
+    uint32_t classes,
+    uint32_t depth,
+    uint32_t slot_bytes) {
+    return (stage_direction_index(direction, incoming_direction) * stage_prefix(classes, depth) +
+            stage_prefix(hop_class, depth) + slot) *
+           slot_bytes;
 }
 // Origin slots follow all the forwarding rings, with one ring per port.
 constexpr uint32_t origin_slot_off(

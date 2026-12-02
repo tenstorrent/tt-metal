@@ -129,6 +129,7 @@ struct SlotChooser {
                                                           packet_slot_bytes)
                                                     : stage_offset(
                                                           port_direction,
+                                                          j / workers_per_link,  // (W(f, l, k): f, its incoming)
                                                           hop_class,
                                                           pulled[producer][hop_class] % stage_depth(hop_class, stage),
                                                           hop_class_count,

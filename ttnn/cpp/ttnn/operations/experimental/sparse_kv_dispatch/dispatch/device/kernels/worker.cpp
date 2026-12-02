@@ -33,6 +33,10 @@
 using dataflow_kernel_lib::addr_to_l1_ptr;
 
 constexpr uint32_t kOwnRowsBusy = 12;  // own-row entries a pass after forwarded slots moved (else 32)
+// NoC write transaction ids of a forwarded slot: its onward copies (into this core's staging) and its landing writes
+constexpr uint32_t kCopyTrid = 1, kLandingTrid = 2;
+// NoC read transaction ids: a forwarded slot's rank pages, and port q's origin rows (kOriginTrid + q)
+constexpr uint32_t kRankTrid = 1, kOriginTrid = 2;
 
 // zero a landing slot's stamps: header word 3, END's trailer word (in a data packet an entry word, which could look
 // like a stamp to a later END), and the stamp word of rows 0..n-1
@@ -233,6 +237,7 @@ struct ForwardedPackets {
     uint32_t open_slot(uint32_t outgoing_direction, uint32_t c) {
         return buffers.stage_base + stage_offset(
                                         outgoing_direction,
+                                        incoming_direction,
                                         c,
                                         published_slots[outgoing_direction][c] % stage_depth(c, stage),
                                         hop_class_count,
@@ -362,6 +367,7 @@ struct ForwardedPackets {
             // the DRAM round trip overlaps them
             // (one read a block: a slot's rows mostly come from a few blocks; landing_pages[i]: row i's page in the CB)
             uint32_t landing_pages[rows_per_packet];
+            noc_async_read_set_trid(kRankTrid);  // (waited for by id: not behind this RISC's origin row reads)
             {
                 uint32_t last_blk = ~0u;
                 uint32_t pages = 0;
@@ -381,14 +387,15 @@ struct ForwardedPackets {
                 }
             }
             // the rows
+            noc_async_write_set_trid(kCopyTrid);  // (the copies: waited for below by their own id)
             uint32_t to_publish[4] = {0, 0, 0, 0};
+            const uint32_t cc = c + 1;
             for (uint32_t i = 0; i < n; ++i) {  // (the TRISC's plan: the NoC writes and the onward entries only)
                 const auto& row_route = reinterpret_cast<volatile tt_l1_ptr RowRoute*>(packet_plan + 1)[i];
                 const uint32_t directions = row_route.directions;
                 const uint32_t m = ents[2 * i + 1];
                 const uint32_t src = slot_l1 + row_data_offset + i * row_bytes;
                 const uint32_t outgoing_count = directions & kDirectionMask;
-                const uint32_t cc = c + 1;
                 for (uint32_t o = 0; o < outgoing_count; ++o) {
                     const uint32_t outgoing_direction = (directions >> direction_shift(o)) & kDirectionMask;
                     const uint32_t dst = open_slot(outgoing_direction, cc);
@@ -403,7 +410,9 @@ struct ForwardedPackets {
                     }
                 }
             }
-            noc_async_read_barrier();  // the rank pages
+            noc_async_read_set_trid(0);
+            noc_async_read_barrier_with_trid(kRankTrid);  // the rank pages
+            noc_async_write_set_trid(kLandingTrid);
             for (uint32_t i = 0; i < n; ++i) {
                 if (e_m[i] & buffers.local_chip_mask) {
                     const uint32_t g = entry_row(e_w0[i]);
@@ -417,7 +426,11 @@ struct ForwardedPackets {
                     }
                 }
             }
-            noc_async_write_barrier();  // copies and landing writes done: the slots may be published, this one freed
+            // The onward copies must land before their slots are published; the landing writes need only have left
+            // this slot (it is freed next): their DRAM acks are waited for once, at the end, not once a packet.
+            noc_async_write_barrier_with_trid(kCopyTrid);
+            noc_async_write_flushed_with_trid(kLandingTrid);
+            noc_async_write_set_trid(0);
             for (uint32_t outgoing_direction = 0; outgoing_direction < kMeshDirections; ++outgoing_direction) {
                 if (to_publish[outgoing_direction]) {
                     publish_signal(outgoing_direction, c + 1, to_publish[outgoing_direction]);
@@ -496,42 +509,60 @@ struct OriginRows {
     uint32_t slot_base = 0;
     uint32_t local_owner = 0;  // (this chip's owner index: from the params)
     uint32_t published_slots[kPortCount]{};
+    // slots closed (full; their header written): published once their row reads (read id kOriginTrid + q) landed
+    uint32_t closed_slots[kPortCount]{};
     uint32_t open_slot_rows[kPortCount]{};
     uint32_t open_slot_address(uint32_t q) {
         return buffers.stage_base + origin_slot_off(
                                         q,
-                                        published_slots[q] % origin_stage_depth,
+                                        closed_slots[q] % origin_stage_depth,
                                         hop_class_count,
                                         stage,
                                         origin_stage_depth,
                                         packet_slot_bytes);
     }
 
-    void publish_open_slot(uint32_t q) {  // close q's open slot and publish it (its reads must have landed)
+    void close_open_slot(uint32_t q) {  // close q's open slot (published once its reads landed)
         auto* h = addr_to_l1_ptr(open_slot_address(q));
         h[kHeaderEntryCount] = open_slot_rows[q];
         h[kHeaderHopClass] = 0;
         h[kHeaderEndFlag] = 0;
         open_slot_rows[q] = 0;
-        ++published_slots[q];
-        buffers.publish_to(port_sender_x[q], port_sender_y[q], planner_index, 0, 1);
+        ++closed_slots[q];
+    }
+    void publish_closed_slots(uint32_t q) {  // (their reads must have landed)
+        if (closed_slots[q] != published_slots[q]) {
+            buffers.publish_to(
+                port_sender_x[q], port_sender_y[q], planner_index, 0, closed_slots[q] - published_slots[q]);
+            published_slots[q] = closed_slots[q];
+        }
+    }
+    // publish the closed slots of every port whose row reads have all landed
+    void publish_landed_slots() {
+        for (uint32_t q = 0; q < kPortCount; ++q) {
+            if (closed_slots[q] != published_slots[q] &&
+                ncrisc_noc_read_with_transaction_id_flushed(noc_index, kOriginTrid + q)) {
+                publish_closed_slots(q);
+            }
+        }
     }
 
     // a row for port q into its open class-0 slot (entry words e1, e2; local row `local`); false: no free slot
     bool place(uint32_t q, uint32_t e1, uint32_t e2, uint32_t local) {
         if (open_slot_rows[q] == 0 &&
-            published_slots[q] - buffers.worker_control->freed_origin_slots[q] >= origin_stage_depth) {
+            closed_slots[q] - buffers.worker_control->freed_origin_slots[q] >= origin_stage_depth) {
             return false;  // (head of line: this port's slots wait for TX)
         }
         const uint32_t dst = open_slot_address(q);
         auto* de = addr_to_l1_ptr(dst + kSlotHeaderBytes);
         de[2 * open_slot_rows[q]] = e1;
         de[2 * open_slot_rows[q] + 1] = e2;
+        noc_async_read_set_trid(kOriginTrid + q);
         noc_async_read(
             input.get_noc_addr(slot_base + local), dst + row_data_offset + open_slot_rows[q] * row_bytes, row_bytes);
+        noc_async_read_set_trid(0);
         if (++open_slot_rows[q] == rows_per_packet) {
-            noc_async_read_barrier();
-            publish_open_slot(q);
+            close_open_slot(q);  // (published by publish_landed_slots once its reads land)
         }
         return true;
     }
@@ -690,6 +721,7 @@ struct OriginRows {
         if (origin_done) {
             return false;
         }
+        publish_landed_slots();
         if (!origin_ready) {
             if (routing_params->ready == 0) {
                 return false;
@@ -776,8 +808,9 @@ struct OriginRows {
         for (uint32_t q = 0; q < kPortCount; ++q) {
             if ((active_port_mask >> q & 1) && origin_risc(q, planner_index) == class_parity &&
                 open_slot_rows[q] != 0) {
-                publish_open_slot(q);
+                close_open_slot(q);
             }
+            publish_closed_slots(q);
         }
         noc_async_atomic_barrier();  // every publish is in before done(0)
         for (uint32_t q = 0; q < kPortCount; ++q) {
@@ -1200,5 +1233,6 @@ void kernel_main() {
             break;
         }
     }
+    noc_async_write_barrier();  // every landing write has been acked (forwarding only flushes them)
     forwarded.notify_sender_finished();
 }
