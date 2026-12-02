@@ -158,6 +158,9 @@ private:
     // clears the request, writes DETACH, waits for one slot scan, and if that scan attached, for FREED. False when the
     // kernel neither scans nor stops in time, so it may still attach and write them.
     bool withdraw_attach();
+    // For a kernel that never confirmed it is done with the control page and batch: keeps them mapped and pinned until
+    // the process exits, since an unpinned IOVA can be reused by another buffer before a late write lands.
+    void leak_host_buffers();
     bool acked() const;
     std::optional<uint64_t> post(const abi::KernelCommand& command);
     bool in_own_bank(const abi::NocEndpoint& endpoint, uint32_t size) const;
@@ -187,8 +190,8 @@ private:
     bool window_tried_ = false;
     // IssuePath::Window's mapping, made on the first post(); null on Shared, past the cap, or when no TLB was free.
     std::unique_ptr<tt::umd::IoWindow> window_;
-    // Last, so it fires before the host buffers the kernel writes into are freed.
-    std::optional<ExitWrite> exit_write_;
+    // Last, so it fires before the host buffers the kernel writes into are freed. A pointer, so it can be leaked.
+    std::unique_ptr<ExitWrite> exit_write_;
 };
 
 // Test access to a SeatClient's internals.
