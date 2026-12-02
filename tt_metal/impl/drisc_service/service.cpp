@@ -36,10 +36,6 @@ namespace tt::tt_metal::internal::drisc_service {
 
 namespace {
 
-// The kernel's bounce slots are 64 B aligned and the NoC cannot shift bytes across lanes, so DRAM and PCIe sources
-// must be too. Destinations are held to the same rule.
-constexpr uint64_t command_alignment = 64;
-
 // The Blackhole PCIe tile passes NoC addresses below this to PCIe unchanged (KMD's noc_dma_limit).
 constexpr uint64_t pcie_direct_window_end = 1ULL << 58;
 
@@ -69,11 +65,11 @@ static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
 void validate_command(const abi::KernelCommand& command) {
     TT_FATAL(command.size != 0, "drisc_service: copy size is 0");
     TT_FATAL(
-        command.src_addr % command_alignment == 0 && command.dst_addr % command_alignment == 0,
+        command.src_addr % abi::NOC_ALIGNMENT == 0 && command.dst_addr % abi::NOC_ALIGNMENT == 0,
         "drisc_service: src {:#x} and dst {:#x} must be {} B aligned",
         command.src_addr,
         command.dst_addr,
-        command_alignment);
+        abi::NOC_ALIGNMENT);
     const uint64_t distance =
         command.src_addr < command.dst_addr ? command.dst_addr - command.src_addr : command.src_addr - command.dst_addr;
     TT_FATAL(
@@ -629,8 +625,7 @@ Client::Client(
         }
         bank_bases_.push_back(Endpoint(soc.get_address_offset(bank), noc_xy));
     }
-    const char* disable_precompiled = std::getenv("TT_METAL_DISABLE_PRECOMPILED_FW");
-    if (disable_precompiled != nullptr && disable_precompiled[0] == '1') {
+    if (runtime_options().get_disable_precompiled_fw()) {
         static std::once_flag warned;
         std::call_once(warned, [&] {
             log_warning(
