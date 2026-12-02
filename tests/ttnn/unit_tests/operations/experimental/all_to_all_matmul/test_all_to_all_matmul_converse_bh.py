@@ -591,3 +591,22 @@ def test_converse_output_in_dram(mesh_device, device_params, attn_shape, w_shape
         assert torch.equal(a, b), f"chip {chip}: the DRAM output differs from the L1 output"
     ttnn.deallocate(out_dram)
     ttnn.deallocate(out_l1)
+
+
+@_blackhole
+@_mesh
+def test_converse_resources_from_larger_chunk(mesh_device, device_params):
+    """Resources made for a larger chunk (more tokens per chip) serve smaller converse calls: correct, and
+    bit-identical to the same call with its own resources."""
+    kw = dict(cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1, compute_kernel_config=compute_config())
+    big = Case(mesh_device, 95, attn_shape=(1, 64, 320, 512), w_shape=(1, 64, 512, 256))
+    big_res = ttnn.experimental.all_to_all_matmul_resources(big.attn_tt, big.w_tt, **kw)
+    for t in (160, 64, 32):
+        case = Case(mesh_device, 96, attn_shape=(1, 64, t, 512), w_shape=(1, 64, 512, 256))
+        own_res = ttnn.experimental.all_to_all_matmul_resources(case.attn_tt, case.w_tt, **kw)
+        want = read_back(ttnn.experimental.all_to_all_matmul(case.attn_tt, case.w_tt, resources=own_res, **kw))
+        out = ttnn.experimental.all_to_all_matmul(case.attn_tt, case.w_tt, resources=big_res, **kw)
+        got = check_output(out, case, tag=f"T={t} with larger resources")
+        for chip, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(a, b), f"T={t} chip {chip}: differs from the call with its own resources"
+        ttnn.deallocate(out)

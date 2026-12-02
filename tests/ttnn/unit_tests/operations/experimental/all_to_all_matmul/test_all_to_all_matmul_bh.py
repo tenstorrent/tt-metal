@@ -629,3 +629,62 @@ def test_qstem_caller_errors(mesh_device, device_params, expect_error):
     q_odd = torch.randn(1, G, 96, (H // G) * (K + R)).to(torch.bfloat16)  # S/G = 24: not tile-aligned
     with expect_error(ValueError, "S/G to be a multiple of 32"):
         qstem(qstem_to_mesh(q_odd, mesh_device), w_tt, KIMI)
+
+
+def _qstem_call(shape, mesh_device, resources, seed):
+    q, w = qstem_inputs(shape, seed=seed)
+    q_tt = qstem_to_mesh(q, mesh_device)
+    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    kw = dict(cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=shape[2], compute_kernel_config=compute_config())
+    if resources is None:
+        resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
+    return q, w, q_tt, w_tt, kw, resources
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.post_commit
+def test_qstem_resources_too_small_refused(mesh_device, device_params, expect_error):
+    """Resources made for a smaller chunk do not hold the landing slots of a larger one: refused before anything is
+    compiled (the ports would otherwise write past the end of the landing scratch)."""
+    mesh_device.enable_program_cache()
+    H, K, R, N, _ = QSTEM_SMALL
+    *_, small_res = _qstem_call((H, K, R, N, 128), mesh_device, None, seed=40)
+    _, _, q_tt, w_tt, kw, _ = _qstem_call((H, K, R, N, 512), mesh_device, small_res, seed=41)
+    before = mesh_device.num_program_cache_entries()
+    with expect_error(ValueError, "landing scratch holds"):
+        ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=small_res, **kw)
+    assert mesh_device.num_program_cache_entries() == before, "a refused call compiled a program"
+
+
+@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
+@RING
+@pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
+def test_qstem_resources_from_larger_chunk(mesh_device, device_params, shape):
+    """One resources object made for the largest chunk of a call site serves its smaller chunks: each smaller call is
+    bit-identical to the same call with its own resources, eager and from a replayed trace."""
+    H, K, R, N, S = shape
+    *_, big_res = _qstem_call((H, K, R, N, 2 * S), mesh_device, None, seed=42)
+    for s in (S, 512, 256, 128):  # S/G a multiple of 32
+        small = (H, K, R, N, s)
+        q, w, q_tt, w_tt, kw, own_res = _qstem_call(small, mesh_device, None, seed=43)
+
+        def run(res):
+            return ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=res, **kw)
+
+        want = [[t.view(torch.int16) for t in per_device(x)] for x in run(own_res)]
+        got_outs = run(big_res)
+        check_qstem(*got_outs, qstem_reference(q, w, small), ttnn.bfloat16, f"S={s} with larger resources")
+        got = [[t.view(torch.int16) for t in per_device(x)] for x in got_outs]
+        assert all(
+            torch.equal(a, b) for x, y in zip(got, want) for a, b in zip(x, y)
+        ), f"S={s}: differs from own resources"
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        traced = run(big_res)
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        try:
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            rep = [[t.view(torch.int16) for t in per_device(x)] for x in traced]
+            assert all(torch.equal(a, b) for x, y in zip(rep, want) for a, b in zip(x, y)), f"S={s}: replay differs"
+        finally:
+            ttnn.release_trace(mesh_device, trace_id)
