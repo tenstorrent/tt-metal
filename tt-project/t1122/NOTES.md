@@ -190,7 +190,7 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   seqv.rc), then starts arm1122.sh, sub1122.sh and chain1122.sh as seqv1122.sh does. Expect arm a dddsss (dddsssss at 8) with no
   request switch, arm c full attention, noise sha equal in the set.
 
-## Run 4151 (03:55 to about 04:15 PST 12-02): the Mystic 0.25 file read
+## Run 4151 (03:55 to 04:10 PST 12-02): the Mystic 0.25 file read
 - Job 137 (chain j11) ended exit 0 at 03:53 PST; 13 clips exported (index.jsonl 93 rows). Records: noise sha equal inside every
   set; `arm_a_fault` empty on every arm a row (index rows have no `arm` key: take it from the clip name). a = c bit for bit
   (latent sha) on ex4 10 s (b too), ex1 10 s, ex4s 6 s, ex4s 10 s; only the two 6 s text sets ran dddsssss in arm a.
@@ -208,7 +208,7 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   when it ends.
 - Chain j12: started 03:55 PST by seqw (run 4142), its first submit refused: 8 FastH3 jobs already wait on blx04 (at most 8);
   the chain retries by itself and is next of those waiting. No job id yet at 04:05 PST.
-- Obligations: progress filed for o408, o379 and o413 at about 04:10 PST. No receipt yet: the orders are fixes this task
+- Obligations: progress filed for o408, o379 and o413 at 04:05 PST. No receipt yet: the orders are fixes this task
   does not land, and a plain receipt can close an obligation (o364 closed on task 1098's receipt with the order not met).
 
 ## Next wake (replaces the lists above)
