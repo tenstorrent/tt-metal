@@ -472,6 +472,10 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         // Float32 input: x and -k reach DEST whole (the FPU reads both only after the SFPU has shifted x).
         compute_config.unpack_to_dest_mode[cb::INPUT_F32] = UnpackToDestMode::UnpackToDestFp32;
         compute_config.unpack_to_dest_mode[cb::PILOT_ROWS] = UnpackToDestMode::UnpackToDestFp32;
+        if (is_rm) {
+            // Lossless tilize: through srcA the ring would already hold x as tf32.
+            compute_config.unpack_to_dest_mode[cb::INPUT_RM] = UnpackToDestMode::UnpackToDestFp32;
+        }
     }
     std::vector<KernelDescriptor> compute_kernels;
     for (uint32_t role = 0; role < 2; ++role) {

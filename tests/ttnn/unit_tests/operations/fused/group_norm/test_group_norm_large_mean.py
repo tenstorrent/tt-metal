@@ -96,6 +96,8 @@ PATHS = [
     ("hw_non_aligned_200x1024", (1, 1, 200, 1024), 32, dict(), (0.00555, 0.06667, 0.32971, 0.90156)),
     ("bf8b_dram_512x768", (1, 1, 512, 768), 32, dict(dtype=B8), (0.00890, 0.02724, 0.01140, 0.01095)),
     ("fp32_dram_512x768", (1, 1, 512, 768), 32, dict(dtype=F32), (0.00138, 0.00138, 0.00138, 0.00138)),
+    # ROW_MAJOR Float32 is tilized on device (lossless: UnpackToDestFp32); Welford's bar is the TILE case's.
+    ("fp32_dram_rm_512x768", (1, 1, 512, 768), 32, dict(dtype=F32, layout=RM), (0.00138, 0.00138, 0.00138, 0.00138)),
 ]
 # fmt: on
 
