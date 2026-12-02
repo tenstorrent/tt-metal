@@ -44,7 +44,7 @@ REPS = int(os.environ.get("HY4_SP_REPS", "5"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MTP = os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1"
-OUT = os.environ.get("HY4_SP_OUT", "/mnt/data/zni/hy4/logs/g50sp2_rows")
+OUT = os.environ.get("HY4_SP_OUT", "generated/hy4_preview/logs/g50sp2_rows")
 MOCK_BUILD = os.environ.get("HY4_SP_MOCK_BUILD", "0") == "1"  # (try the stack's build on the mock)
 
 galaxy = pytest.mark.parametrize(
@@ -93,7 +93,9 @@ class Pass:
 
         self.controller.replay = timed
         try:
-            self.rt.prefill_chunk(tt_in, self.kv, slot_id=0, actual_start=start, actual_end=end, metadata_msg=md, **extra)
+            self.rt.prefill_chunk(
+                tt_in, self.kv, slot_id=0, actual_start=start, actual_end=end, metadata_msg=md, **extra
+            )
             ttnn.synchronize_device(self.mesh)
         finally:
             self.controller.replay = replay
@@ -168,7 +170,11 @@ def test_stack_alone(mesh_device, rows):
             rs = bridge.runtime.cache_restripe
             logger.info(
                 f"HY4_SP {label}: built on the mock, its warm pass compiled (no sub-device windows)"
-                + ("" if rs is None else f"; re-stripe: an SP rank's {rs.slab} rows -> the cache's {rs.cache_slab}-row slab, block {rs.cache_block}, {rs.writes} index writes")
+                + (
+                    ""
+                    if rs is None
+                    else f"; re-stripe: an SP rank's {rs.slab} rows -> the cache's {rs.cache_slab}-row slab, block {rs.cache_block}, {rs.writes} index writes"
+                )
             )
             return
         from models.experimental.hy4_preview.fused.kv_store.dram_peak import DramPeak
@@ -189,7 +195,11 @@ def test_stack_alone(mesh_device, rows):
             f"{1e3 * (d2['allocated_gb'] - d1['allocated_gb']):.0f} (the capture's temporaries took at least {peak.mb} MB a "
             f"chip at their worst, {peak.samples} samples of the allocator); trace region {trace_region(mesh)}, the capture "
             f"{c.trace_bytes()} B a chip in {c.num_segments} segments {kinds}"
-            + ("" if rs is None else f"; re-stripe: an SP rank's {rs.slab} rows -> the cache's {rs.cache_slab}-row slab, block {rs.cache_block}")
+            + (
+                ""
+                if rs is None
+                else f"; re-stripe: an SP rank's {rs.slab} rows -> the cache's {rs.cache_slab}-row slab, block {rs.cache_block}"
+            )
         )
         if is_mock():
             return
@@ -211,7 +221,11 @@ def test_stack_alone(mesh_device, rows):
             "cache_layers": bridge.cache_layers,
             "indexer_types": tuple(bridge.cache_indexer_types),
             "latent": [host.latent(0, layer, total).to(torch.bfloat16) for layer in range(bridge.cache_layers)],
-            "index": {layer: host.index_key(0, layer, total).to(torch.bfloat16) for layer in range(bridge.cache_layers) if host.is_full(layer)},
+            "index": {
+                layer: host.index_key(0, layer, total).to(torch.bfloat16)
+                for layer in range(bridge.cache_layers)
+                if host.is_full(layer)
+            },
         }
         os.makedirs(OUT, exist_ok=True)
         path = os.path.join(OUT, f"rows_{rows}.pt")
@@ -264,7 +278,10 @@ def test_rows_compare():
             continue
         got = torch.load(path)
         assert (got["layers"], got["tokens"], got["cache_layers"], got["indexer_types"]) == (
-            ref["layers"], ref["tokens"], ref["cache_layers"], ref["indexer_types"]
+            ref["layers"],
+            ref["tokens"],
+            ref["cache_layers"],
+            ref["indexer_types"],
         ), "the two sessions wrote other prompts or other stacks"
         n, bad = got["tokens"], []
         for layer in range(got["cache_layers"]):

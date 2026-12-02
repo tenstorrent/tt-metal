@@ -111,19 +111,29 @@ async def main():
         ours = loop_widths(truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"], hist=d.get("hist"))
         if ours != d["width"]:
             bad_widths.append((i, d["width"], ours, truth, d["generated"]))
-        young = loop_widths(truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"], rule="young", hist=d.get("hist"))
+        young = loop_widths(
+            truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"], rule="young", hist=d.get("hist")
+        )
         differs_from_young += young != d["width"]
         wide += any(w > 1 for w in d["width"])
     print(f"requests: {len(got)} with limits {limits}; text wrong for {wrong_text or 'none'}")
     print(f"deals logged: {len(deals)} ({wide} with a block of more than one row); rule not short in {not_short}")
-    print(f"limits from the plugin's budgets equal the client's max_tokens: {len(deals) - len(bad_limits)} of {len(deals)}")
-    print(f"widths equal the serving loop's Scheduler._layout (rule short): {len(deals) - len(bad_limits) - len(bad_widths)} of {len(deals)}")
+    print(
+        f"limits from the plugin's budgets equal the client's max_tokens: {len(deals) - len(bad_limits)} of {len(deals)}"
+    )
+    print(
+        f"widths equal the serving loop's Scheduler._layout (rule short): {len(deals) - len(bad_limits) - len(bad_widths)} of {len(deals)}"
+    )
     print(f"deals where the rule young would have dealt other rows: {differs_from_young}")
     for item in (bad_limits + bad_widths)[:6]:
         print("  DIFFERS:", item)
     for d in deals[:: max(len(deals) // 4, 1)][:4]:
-        print(f"  e.g. limits {d['limits']} tokens so far {d['generated']} -> rows {d['width']} (blocks up to {d['block_max']})")
-    ok = not wrong_text and deals and not bad_limits and not bad_widths and not not_short and differs_from_young and wide
+        print(
+            f"  e.g. limits {d['limits']} tokens so far {d['generated']} -> rows {d['width']} (blocks up to {d['block_max']})"
+        )
+    ok = (
+        not wrong_text and deals and not bad_limits and not bad_widths and not not_short and differs_from_young and wide
+    )
     print("DEAL CHECK", "passed" if ok else "FAILED")
     return 0 if ok else 1
 

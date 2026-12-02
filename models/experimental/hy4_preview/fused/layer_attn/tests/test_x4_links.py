@@ -58,10 +58,14 @@ def test_column_links(mesh_device):
         logger.info(f"HY4_X4L column {c}: the 4-hop op of mesh row r goes towards higher (+) / lower (-) rows: {ties}")
         # what every chip RECEIVES: per sender core the places (in that core's order of service) of the ops meant for it
         got = {
-            r: [sorted(senders[s_][p].index(r) for s_ in range(rows) if s_ != r and r in senders[s_][p]) for p in (0, 1)]
+            r: [
+                sorted(senders[s_][p].index(r) for s_ in range(rows) if s_ != r and r in senders[s_][p]) for p in (0, 1)
+            ]
             for r in range(rows)
         }
-        logger.info(f"HY4_X4L column {c} (HY4_ATTN_COL_BAL={shim.col_bal}): the places of a chip's incoming ops, by mesh row [sender core 0, sender core 1]: {got}")
+        logger.info(
+            f"HY4_X4L column {c} (HY4_ATTN_COL_BAL={shim.col_bal}): the places of a chip's incoming ops, by mesh row [sender core 0, sender core 1]: {got}"
+        )
         logger.info(f"HY4_X4L column {c}: the groups of each sender core, in order, by mesh row: {senders}")
         for plane in (0, 1):
             up = [load.get((r, (r + 1) % rows, plane), 0) for r in range(rows)]

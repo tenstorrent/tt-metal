@@ -36,8 +36,8 @@ constexpr uint32_t log2_chunks_per_bank = get_compile_time_arg_val(1);
 // writes to the cut page in DRAM), the survivor is in the merge's survivor buffer of this core (buffer 0: the user
 // kernel read it there from the scan's root core): nothing is read from DRAM. Buffers 3 and 4 are this kernel's.
 constexpr uint32_t cb_survivor = 0;  // (merges/topk_merge.py CB_SURVIVOR: the user kernel's, never pushed)
-constexpr uint32_t cb_row = 3;  // 2048 x 4 bytes
-constexpr uint32_t cb_cut = 4;  // 64 bytes
+constexpr uint32_t cb_row = 3;       // 2048 x 4 bytes
+constexpr uint32_t cb_cut = 4;       // 64 bytes
 constexpr uint32_t ST_CUT = 41;
 #else
 constexpr uint32_t cb_survivor = 0;  // 2 x 4096 bytes

@@ -38,7 +38,7 @@
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
 #   HY4_KBUILD          the tt-metal BUILD for Python >= 3.11 whose python_env has vLLM and the plugin installed
-#                       (default /mnt/data/zni/hy4/kernel/tt-metal-py312)
+#                       (default $HY4_HOST_ROOT/hy4/kernel/tt-metal-py312)
 #   HY4_PLUGIN          a checkout of the plugin to use INSTEAD of the one the env has installed (its src/ goes first
 #                       on PYTHONPATH; the env is not changed)
 #   HY4_VLLM_CPUS       the server's processes at nice 19 on these cores (taskset -c list; mock runs beside others)
@@ -47,14 +47,15 @@
 #   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON), REASONING (1)
 #   HY4_LOCK_PRIO       the lock's tier (tools/galaxy_lock.sh; default 3: a server is a long job)
 #   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD, HY4_GALAXY_LOCK_SH
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
 [ $# -ge 1 ] || { sed -n '5,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18770}
 shift $(( $# >= 2 ? 2 : 1 ))
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BUILD=${HY4_KBUILD:-/mnt/data/zni/hy4/kernel/tt-metal-py312}
+BUILD=${HY4_KBUILD:-$HY4_HOST_ROOT/hy4/kernel/tt-metal-py312}
 tree=$(readlink -f "${HY4_KTREE:-$HERE/../../../../..}")
-LOGS=${HY4_LOGS:-/mnt/data/zni/hy4/logs}
+LOGS=${HY4_LOGS:-$HY4_HOST_ROOT/hy4/logs}
 LOCK=${HY4_LOCK:-$LOGS/galaxy.lock}
 log=$LOGS/$name.log
 MOCK=${HY4_VLLM_MOCK:-0}
@@ -68,12 +69,12 @@ if [ -n "${HY4_PLUGIN:-}" ]; then  # (a checkout of the plugin in front of the o
     [ -d "$HY4_PLUGIN/src/vllm_tt_plugin" ] || { echo "[vllm] no plugin in $HY4_PLUGIN"; exit 2; }
     export PYTHONPATH=$HY4_PLUGIN/src:$PYTHONPATH
 fi
-export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
-export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
-export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
-export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
-export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe}
-export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp}  # (a model with draft_steps)
+export TT_METAL_CACHE=$HY4_HOST_ROOT/hy4/kernel/jit-cache
+export HY4_HF_MODEL=${HY4_HF_MODEL:-$HY4_HOST_ROOT/models/Hy4-preview}
+export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-$HY4_HOST_ROOT/hy4/decode-cache/weights}
+export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-$HY4_HOST_ROOT/hy4/prefill-cache/weights}
+export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe}
+export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp}  # (a model with draft_steps)
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false
@@ -137,7 +138,7 @@ else
     # ones): a server is a long job, tier 3 (HY4_LOCK_PRIO: another tier): it takes the lock only after it has seen it
     # free for that tier's grace time, so it does not jump the queue as a blocked `flock 9` does. Plain flock where
     # the helper is not readable.
-    GALAXY_LOCK_SH=${HY4_GALAXY_LOCK_SH:-/mnt/data/zni/hy4/tools/galaxy_lock.sh}
+    GALAXY_LOCK_SH=${HY4_GALAXY_LOCK_SH:-$HY4_HOST_ROOT/hy4/tools/galaxy_lock.sh}
     if [ "${HY4_LOCK_WAIT:-1}" = 0 ]; then
         if ! flock -n 9; then
             echo "[vllm] another Hy4 device job holds the Galaxy; not waiting (HY4_LOCK_WAIT=0)"

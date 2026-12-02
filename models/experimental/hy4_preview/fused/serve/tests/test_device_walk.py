@@ -81,7 +81,9 @@ class WalkPages:
         return tokens, positions
 
     def outputs(self, ids, chain):
-        self.ids = [[ids.get(r, 0) for r in range(8)]] + [[chain.get(r, (0, 0, 0))[i] for r in range(8)] for i in range(3)]
+        self.ids = [[ids.get(r, 0) for r in range(8)]] + [
+            [chain.get(r, (0, 0, 0))[i] for r in range(8)] for i in range(3)
+        ]
 
 
 class WalkedEngine(EmulatedEngine):
@@ -146,8 +148,10 @@ class WalkedEngine(EmulatedEngine):
                 self.note(f"the request is not in the next pass: {kind}; the device would run {len(live)} stale rows")
                 self.stale.append((start, live, position, last))
         # ---- the pages: a device pass when nothing but the walk changed since the pass before, else the host's
-        same = self.page_version == self.table_version and seen == self.page_starts and all(
-            s in self.rows_of for s in seen
+        same = (
+            self.page_version == self.table_version
+            and seen == self.page_starts
+            and all(s in self.rows_of for s in seen)
         )
         if same:
             tokens, positions = self.pages.device_pass()
@@ -168,7 +172,9 @@ class WalkedEngine(EmulatedEngine):
             fed = (b.token,) + tuple(b.drafts)
             for j, r in enumerate(b.rows):
                 q = b.position + j
-                right = j == 0 or fed[j] == self.text(b.start, q)  # (row 0's token is committed: the prompt's last one at first)
+                right = j == 0 or fed[j] == self.text(
+                    b.start, q
+                )  # (row 0's token is committed: the prompt's last one at first)
                 ids[r] = self.text(b.start, q + 1) if right else WRONG
                 d = self._rng.choices((0, 1, 2, 3), weights=self._hist)[0] if right else 0
                 chain[r] = tuple(self.text(b.start, q + 2 + i) if i < d else WRONG for i in range(3))
@@ -190,7 +196,9 @@ class WalkedEngine(EmulatedEngine):
 
 
 def run(users, wants, stops=(), rows=8, block_max=4, seed=3, **kw):
-    cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=rows, block_max=block_max, kv_tokens=400 * FRAME, accept_seed=seed, **kw)
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=rows, block_max=block_max, kv_tokens=400 * FRAME, accept_seed=seed, **kw
+    )
     eng = WalkedEngine(cfg)
     eng.rows_of, eng.ended, eng.page_starts = {}, {}, set()
     sched = Scheduler(cfg, eng, eos_id=EOS)
@@ -250,11 +258,15 @@ def test_device_walk_counts():
     total = sum(eng.kinds.values())
     lines = [f"{v:6d}  {100 * v / total:5.1f} %  {k}" for k, v in sorted(eng.kinds.items(), key=lambda kv: -kv[1])]
     stale = [len(live) for _, live, _, _ in eng.stale]
-    print(f"\nHY4_WALK {eng.passes} decode passes, {total} block hand-overs of {len(reqs)} requests ({sum(wants)} tokens asked):")
+    print(
+        f"\nHY4_WALK {eng.passes} decode passes, {total} block hand-overs of {len(reqs)} requests ({sum(wants)} tokens asked):"
+    )
     print("\n".join("HY4_WALK " + line for line in lines))
     print(f"HY4_WALK passes by who writes them (the pages of fused/model/walk.py): {eng.page_passes}")
     print(f"HY4_WALK acceptance patterns (drafts, accepted) -> blocks: {dict(sorted(eng.patterns.items()))}")
-    print(f"HY4_WALK stale row-passes at request ends: {len(stale)}, rows each {sorted(set(stale))}, {sum(stale)} rows in all against {eng.rows_in_passes} served rows")
+    print(
+        f"HY4_WALK stale row-passes at request ends: {len(stale)}, rows each {sorted(set(stale))}, {sum(stale)} rows in all against {eng.rows_in_passes} served rows"
+    )
     assert all(position <= q <= last for _, live, position, last in eng.stale for q in live)
 
 
@@ -422,11 +434,15 @@ class WalkEngine(EmulatedEngine):
         self.queued = None
 
 
-def run_walk(wants, stops=(), later=(), cancel=(), rows=8, block_max=4, seed=3, clear_forced=True, faults=(), timeout=120, **kw):
+def run_walk(
+    wants, stops=(), later=(), cancel=(), rows=8, block_max=4, seed=3, clear_forced=True, faults=(), timeout=120, **kw
+):
     """wants: the requests' output limits; stops: {request: tokens before its stop token}; later: requests sent
     while the loop runs; cancel: {request: tokens after which the client cancels it}; faults: [(decode pass,
     WalkDriver.fault)]."""
-    cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=rows, block_max=block_max, kv_tokens=400 * FRAME, accept_seed=seed, **kw)
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=rows, block_max=block_max, kv_tokens=400 * FRAME, accept_seed=seed, **kw
+    )
     eng = WalkEngine(cfg, clear_forced)
     sched = Scheduler(cfg, eng, eos_id=EOS)
     assert sched._walk
@@ -502,7 +518,9 @@ def test_walk_pages_a_device_pass_does_not_take_the_hosts_rows_again():
 def test_walk_loop_serves_the_text(users, block_max):
     wants = [37, 5, 64, 1, 2, 50, 23, 41, 3, 60, 17][:users]
     stops = {i: 1 + (7 * i) % max(1, wants[i] - 1) for i in range(users) if i % 3 == 1 and wants[i] > 2}
-    eng, sched, reqs, reasons, client = run_walk(wants, stops, later={i for i in range(users) if i % 4 == 2}, block_max=block_max)
+    eng, sched, reqs, reasons, client = run_walk(
+        wants, stops, later={i for i in range(users) if i % 4 == 2}, block_max=block_max
+    )
     assert sched.fatal is None, sched.fatal
     for i, (req, why) in enumerate(zip(reqs, reasons)):
         assert why == ("stop" if i in stops else "length"), (i, why)
@@ -535,7 +553,9 @@ def test_walk_loop_falls_back_on_a_pass_it_cannot_explain():
     """The device holds a limit the host does not (a wrong page on ONE host-written pass): the pass queued behind it
     idles the block where the host's walk runs it. Seen in the read pack's fifth page; both passes' results are
     dropped, the blocks run again host-written; the text does not change."""
-    eng, sched, reqs, reasons, client = run_walk([300, 200, 120, 90, 80, 70], faults=[(5, "last"), (30, "last"), (31, "last")])
+    eng, sched, reqs, reasons, client = run_walk(
+        [300, 200, 120, 90, 80, 70], faults=[(5, "last"), (30, "last"), (31, "last")]
+    )
     assert sched.fatal is None, sched.fatal
     c = eng.wd.c
     # (a fault on a host-written pass with no pass queued behind it is overwritten by the next host-written pass unseen)
@@ -544,7 +564,9 @@ def test_walk_loop_falls_back_on_a_pass_it_cannot_explain():
     for req, why in zip(reqs, reasons):
         assert why == "length" and client.out[req.rid] == text_of(eng, req, req.max_new)
     assert sched.stats()["walk"]["fallback"] == c["fallback"]
-    print(f"\nHY4_WALKLOOP faults {c['faults']}, mismatches seen {c['mismatch']}, fallbacks {c['fallback']}: {eng.problems[0][:300]}")
+    print(
+        f"\nHY4_WALKLOOP faults {c['faults']}, mismatches seen {c['mismatch']}, fallbacks {c['fallback']}: {eng.problems[0][:300]}"
+    )
 
 
 @pytest.mark.parametrize("fault", ["below", "stop"])
@@ -555,7 +577,9 @@ def test_walk_loop_ends_cleanly_on_what_it_cannot_serve(fault):
     eng, sched, reqs, reasons, client = run_walk([300, 200], faults=[(15, fault)])
     assert sched.fatal is not None and "WalkMismatch" in sched.fatal
     # (the fault is taken by the first host-written pass behind pass 15: a request may have ended before it)
-    assert str(reasons[0]).startswith("error") and all(str(r).startswith("error") or r == "length" for r in reasons), reasons
+    assert str(reasons[0]).startswith("error") and all(
+        str(r).startswith("error") or r == "length" for r in reasons
+    ), reasons
     assert not eng.wd.in_flight and eng.queued is None, "nothing is queued when the loop ends"
     late = client.send(np.arange(10, dtype=np.int32) + 1000, 5)
     assert client.wait(late, timeout=5) == ["error: the device loop has ended"]
@@ -592,8 +616,17 @@ def test_walk_loop_counts():
         assert why == ("stop" if i in stops else "length") and got == text_of(eng, req, len(got)), i
     c, s = eng.wd.c, sched.c
     passes = s["decode_passes"]
-    print(f"\nHY4_WALKLOOP {passes} decode passes for {len(reqs)} requests, {s['tokens']} tokens, {s['prefill_passes']} prefill passes")
-    print(f"HY4_WALKLOOP the device's own passes (queued ahead, no host write): {c['device']} = {100 * c['device'] / passes:.1f} %; host-written: {c['host']}")
-    print("HY4_WALKLOOP host-written by why: " + ", ".join(f"{k[10:]} {v}" for k, v in sorted(s.items()) if k.startswith("walk_host_")))
-    print(f"HY4_WALKLOOP queued ahead and run for nobody: {c['dropped']}; stale rows {c['stale_rows']} in {c['stale_passes']} passes (rows the chips ran: {eng.chips.rows_run}); mismatches {c['mismatch']}")
+    print(
+        f"\nHY4_WALKLOOP {passes} decode passes for {len(reqs)} requests, {s['tokens']} tokens, {s['prefill_passes']} prefill passes"
+    )
+    print(
+        f"HY4_WALKLOOP the device's own passes (queued ahead, no host write): {c['device']} = {100 * c['device'] / passes:.1f} %; host-written: {c['host']}"
+    )
+    print(
+        "HY4_WALKLOOP host-written by why: "
+        + ", ".join(f"{k[10:]} {v}" for k, v in sorted(s.items()) if k.startswith("walk_host_"))
+    )
+    print(
+        f"HY4_WALKLOOP queued ahead and run for nobody: {c['dropped']}; stale rows {c['stale_rows']} in {c['stale_passes']} passes (rows the chips ran: {eng.chips.rows_run}); mismatches {c['mismatch']}"
+    )
     assert c["mismatch"] == 0 and c["host"] + c["device"] == passes

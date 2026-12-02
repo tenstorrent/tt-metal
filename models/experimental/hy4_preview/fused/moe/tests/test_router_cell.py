@@ -196,7 +196,10 @@ def test_router_cell(device):
                 ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(device)
             times.append(1e6 * (time.perf_counter() - t0) / REPLAYS)
-        ok = against_saved("timing build, random mask 0xff, after the replays", "router_cell_random_ff", result(top)) and ok
+        ok = (
+            against_saved("timing build, random mask 0xff, after the replays", "router_cell_random_ff", result(top))
+            and ok
+        )
     finally:
         ttnn.release_trace(device, trace_id)
     med = lambda values: statistics.median(values)  # noqa: E731

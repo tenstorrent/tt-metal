@@ -81,8 +81,7 @@ void kernel_main() {
     // (program.py pre_slots) the early slots that are guesses no row picked: the streamer reads nothing for them
     // (ctl[2]) and compute does not multiply (the mask rides in the second mailbox word); their zero activation
     // tiles are still counted in below. A union of such slots only is an empty union to this core: it writes zeros.
-    uint32_t dead =
-        released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_DEAD / 2] : 0;
+    uint32_t dead = released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_DEAD / 2] : 0;
     {
         uint32_t live = 0;
         for (uint32_t i = 0; i < U; ++i) {

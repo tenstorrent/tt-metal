@@ -1462,7 +1462,9 @@ class TtPrefillRuntime:
             if self.cache_restripe is not None:
                 # The row gather's index is the host's, as the MTP geometry is: written in place, on this queue,
                 # ahead of the replay that reads it.
-                assert actual_start is not None, "a short pass (cache_chunk) needs actual_start on host for its re-stripe index"
+                assert (
+                    actual_start is not None
+                ), "a short pass (cache_chunk) needs actual_start on host for its re-stripe index"
                 self.cache_restripe.write(actual_start)
             self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
             if indexer_indices is not None:

@@ -30,16 +30,30 @@ from collections import deque
 
 
 class SpinWait:
-    def __init__(self, share: float = 0.9, margin_s: float = 0.001, probe_every: int = 12, keep: int = 3,
-                 at_once_s: float = 0.0006, track: bool = False, aim_s: float = 0.0005, gain: float = 0.5,
-                 back_off_s: float = 0.001):
+    def __init__(
+        self,
+        share: float = 0.9,
+        margin_s: float = 0.001,
+        probe_every: int = 12,
+        keep: int = 3,
+        at_once_s: float = 0.0006,
+        track: bool = False,
+        aim_s: float = 0.0005,
+        gain: float = 0.5,
+        back_off_s: float = 0.001,
+    ):
         """at_once_s: a read that returns this soon after the spin found the pass already over (a read with the
         device at rest costs 0.2 to 0.4 ms: below that the pass had ended inside the spin).
         track: the spin FOLLOWS the pass instead of being a share of a probe: after every spun pass the spin of that
         row count moves by ``gain`` x (what the read still waited - ``aim_s``), so that about ``aim_s`` is left to
         sleep; a pass that ended inside its spin takes ``back_off_s`` off. Probes only start a row count (and every
         ``probe_every`` x 8 passes, as a check)."""
-        self.share, self.margin_s, self.probe_every, self.keep = float(share), float(margin_s), int(probe_every), int(keep)
+        self.share, self.margin_s, self.probe_every, self.keep = (
+            float(share),
+            float(margin_s),
+            int(probe_every),
+            int(keep),
+        )
         self.AT_ONCE_S = float(at_once_s)
         self.track, self.aim_s, self.gain, self.back_off_s = bool(track), float(aim_s), float(gain), float(back_off_s)
         self.cur = {}  # track: live rows -> the spin of the next pass with them

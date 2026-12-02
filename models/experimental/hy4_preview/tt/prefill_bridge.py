@@ -378,9 +378,20 @@ class WeightMemo:
 
             load = TtRoutedExpert.__dict__["_convert_and_cache_expert_weights"]
 
-            def routed_experts(torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device=None, **kwargs):
+            def routed_experts(
+                torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device=None, **kwargs
+            ):
                 if torch_weights is not None or device is None or cache_path is None or prefix is None:
-                    return load.__func__(torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device, **kwargs)
+                    return load.__func__(
+                        torch_weights,
+                        experts_per_chip,
+                        mesh_device,
+                        weights_dtype,
+                        cache_path,
+                        prefix,
+                        device,
+                        **kwargs,
+                    )
                 key = (str(cache_path), str(prefix), str(weights_dtype), int(experts_per_chip), device.id()) + tuple(
                     str(kwargs.get(k)) for k in ("emb_dim", "hidden_dim", "weights_dram_nd_sharded", "sp_axis")
                 )
@@ -389,7 +400,9 @@ class WeightMemo:
                     memo.routed_hits += 1
                     return held
                 memo.routed_misses += 1
-                memo.routed[key] = load.__func__(torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device, **kwargs)
+                memo.routed[key] = load.__func__(
+                    torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device, **kwargs
+                )
                 return memo.routed[key]
 
             ttnn.as_tensor = as_tensor
@@ -481,7 +494,10 @@ class PrefillBridge:
         assert self.cache_chunk in (None, CHUNK), f"cache_chunk {self.cache_chunk}: the caches' stripe is {CHUNK}'s"
         if self.cache_chunk == self.chunk:
             self.cache_chunk = None
-        assert self.cache_chunk is None or (self.chunk < CHUNK and CHUNK % self.chunk == 0), (self.chunk, self.cache_chunk)
+        assert self.cache_chunk is None or (self.chunk < CHUNK and CHUNK % self.chunk == 0), (
+            self.chunk,
+            self.cache_chunk,
+        )
         self.decode_stripe = self.chunk == CHUNK or self.cache_chunk == CHUNK  # its caches are the ones decode reads
         self._ccl = None  # (own_ccl: this stack's TT_CCL while it is not in the per-mesh slot)
         self.cache_layers = self.num_layers + self.mtp_levels  # layer slots a user has in the KVPE cache
@@ -606,7 +622,11 @@ class PrefillBridge:
             tp_axis=1,
             sparse_kv_cache_format=MlaKvCacheFormat(self.kv_format),
             **({"use_trace": True} if self.use_trace else {}),
-            **({} if self.overlap_dispatch is None else {"overlap_shared_expert_with_dispatch": bool(self.overlap_dispatch)}),
+            **(
+                {}
+                if self.overlap_dispatch is None
+                else {"overlap_shared_expert_with_dispatch": bool(self.overlap_dispatch)}
+            ),
         )
         restore = None
         if self.expert_dtype is not None:
@@ -624,7 +644,9 @@ class PrefillBridge:
         try:
             if self.memo is not None:
                 with self.memo.active():
-                    self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+                    self.runtime = adapter.build_runtime(
+                        mesh_device=self.mesh_device, hf_config=hf_config, params=params
+                    )
             else:
                 self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
         finally:
@@ -645,10 +667,16 @@ class PrefillBridge:
         try:
             if self.caches_from is not None:
                 other = self.caches_from
-                assert (other.num_users, other.max_seq_len, other.kv_format) == (self.num_users, self.max_seq_len, self.kv_format)
+                assert (other.num_users, other.max_seq_len, other.kv_format) == (
+                    self.num_users,
+                    self.max_seq_len,
+                    self.kv_format,
+                )
                 self.kv_caches = other.kv_caches
             else:
-                self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+                self.kv_caches = adapter.allocate_kv_cache(
+                    mesh_device=self.mesh_device, hf_config=hf_config, params=params
+                )
         finally:
             adapter.__dict__.pop("kv_stripe", None)
         self.runtime.compile(self.kv_caches)
@@ -662,7 +690,10 @@ class PrefillBridge:
         layout = BlockCyclicLayout()
         assert (self.stripe.num_chips, self.stripe.block) == (layout.num_chips, layout.block), self.stripe
         slots = int(self.kv_caches.kvpe.storage.shape[0]), int(self.kv_caches.index.shape[0])
-        assert slots == (self.num_users * self.cache_layers, self.num_users * len(full_layers(self.cache_indexer_types))), (
+        assert slots == (
+            self.num_users * self.cache_layers,
+            self.num_users * len(full_layers(self.cache_indexer_types)),
+        ), (
             f"the stack's caches have {slots} slots (KVPE, index) for {self.num_users} users of {self.cache_layers} "
             f"layer slots and {len(full_layers(self.cache_indexer_types))} full-indexer slots"
         )
@@ -717,7 +748,9 @@ class PrefillBridge:
                     slot_id=user,
                     actual_start=start,
                     actual_end=end,
-                    **({"mtp_tokens": self.lookahead(ids, start, end), "provided_levels": 1} if self.mtp_levels else {}),
+                    **(
+                        {"mtp_tokens": self.lookahead(ids, start, end), "provided_levels": 1} if self.mtp_levels else {}
+                    ),
                 )
         ttnn.synchronize_device(self.mesh_device)
         self.seconds.setdefault("prefill", []).append(time.perf_counter() - t0)

@@ -31,7 +31,7 @@ MOVED = ["policy", "config", "engine", "scheduler", "prompt", "server", "pass_sh
 def test_the_old_name_is_the_plugins_module(name):
     if (
         name in ("sim_policy", "sim_blocks", "summarize")
-        and not Path("/mnt/data/zni/hy4/agentx_model/sim.py").is_file()
+        and not Path("generated/hy4_preview/agentx_model/sim.py").is_file()
     ):
         pytest.skip("the simulators' base model is not on this host")
     old = importlib.import_module(f"models.experimental.hy4_preview.fused.serve.{name}")

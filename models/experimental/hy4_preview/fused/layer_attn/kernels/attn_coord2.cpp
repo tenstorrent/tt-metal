@@ -74,7 +74,7 @@ void kernel_main() {
     constexpr uint32_t IDLE = 0xFFFFFFFFu;
     Group sending[LANES] = {{IDLE, 0}, {IDLE, 0}};  // the group whose hand-overs are being made
     uint32_t left[LANES] = {0, 0}, next[LANES] = {0, 0};
-    bool open[LANES] = {false, false};  // a hand-over of the lane is with the sender
+    bool open[LANES] = {false, false};             // a hand-over of the lane is with the sender
     Group pulled[LANES] = {{IDLE, 0}, {IDLE, 0}};  // pulled ahead, waits for the lane
     Group flying[LANES] = {{IDLE, 0}, {IDLE, 0}};  // its pull is on the NoC
     [[maybe_unused]] uint32_t flying_group[LANES] = {0, 0};

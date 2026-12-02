@@ -41,8 +41,8 @@ from models.experimental.hy4_preview.fused.moe import prepare
 from models.experimental.hy4_preview.tests.common import pcc
 
 LAYER = int(os.environ.get("HY4_SHARE_LAYER", "1"))
-SHARED = os.environ.get("HY4_SHARED_STREAMS", "/mnt/data/zni/hy4/kernel/goal50/share/moe_shared")
-DUMP = Path(os.environ.get("HY4_SHARE_DUMP", "/mnt/data/zni/hy4/kernel/goal50/share/dump"))
+SHARED = os.environ.get("HY4_SHARED_STREAMS", "generated/hy4_preview/share/moe_shared")
+DUMP = Path(os.environ.get("HY4_SHARE_DUMP", "generated/hy4_preview/share/dump"))
 ROUTED = 64
 ORDER_DEFINES = {
     "paired": [],
@@ -74,11 +74,19 @@ def prefill_op_on_views(mesh_device, w_gate_up, w_down, layer, chips=(0, 6, 31),
     for i, e in enumerate(experts):
         counts[0, e], offsets[0, e] = tokens, i * tokens
     u32 = lambda t: ttnn.from_torch(
-        t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, mesh_mapper=rep,
+        t,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=rep,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     tx = ttnn.from_torch(
-        buf, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, mesh_mapper=rep,
+        buf,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=rep,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
@@ -218,7 +226,11 @@ def test_decode_shared_latency(mesh_device, order):
     from models.experimental.hy4_preview.fused.common import tracing
     from models.experimental.hy4_preview.fused.layer_mlp.program import E, HIDDEN
     from models.experimental.hy4_preview.fused.layer_mlp.tests.test_mlp_layer import site_params
-    from models.experimental.hy4_preview.fused.layer_mlp.tests.test_split import crafted_streams, recorded_cases, zero_streams
+    from models.experimental.hy4_preview.fused.layer_mlp.tests.test_split import (
+        crafted_streams,
+        recorded_cases,
+        zero_streams,
+    )
 
     mlp = MlpLayer(mesh_device, split=GROUPED, wait_limit=FIRST_WAIT, moe_defines=ORDER_DEFINES[order], **ARENA)
     if is_mock():
@@ -249,4 +261,6 @@ def test_decode_shared_latency(mesh_device, order):
         best = min(tracing.traced_ms(mesh_device, run, calls=8)["replay_ms"] * 1e3 for _ in range(3))
         assert not mlp.status()
         out[f"U={U} groups {groups}"] = round(best, 1)
-    logger.info(f"HY4_G50S decode MLP half latency, order {order}, us per call (8 calls per trace, min of 3 traces): {out}")
+    logger.info(
+        f"HY4_G50S decode MLP half latency, order {order}, us per call (8 calls per trace, min of 3 traces): {out}"
+    )

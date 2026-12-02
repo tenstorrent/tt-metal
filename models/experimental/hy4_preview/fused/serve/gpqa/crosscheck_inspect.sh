@@ -12,11 +12,12 @@
 # stops the server. inspect / openbench try to fetch files from the internet when they start (openbench's task
 # registry); this script points HTTP(S)_PROXY at a closed local port so that nothing but the local endpoint is
 # reached, and gives them an empty HOME and Hugging Face cache.
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -euo pipefail
 [ $# -ge 2 ] || { sed -n '5,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 DATA=$(realpath "$1"); X=$(realpath -m "$2"); PORT=${3:-18760}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-EVALENV=${EVALENV:-/mnt/data/zni/mm/evalenv}
+EVALENV=${EVALENV:-$HY4_HOST_ROOT/mm/evalenv}
 [ -e "$X" ] && { echo "$X exists" >&2; exit 2; }
 ss -ltn | grep -q ":$PORT " && { echo "port $PORT is in use" >&2; exit 2; }
 mkdir -p "$X/bodies" "$X/home" "$X/hf"

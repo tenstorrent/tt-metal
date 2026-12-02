@@ -115,7 +115,9 @@ def feed_audit(op, U, n_plain=None, released=True):
         rows.append(("gate_up_compute", kind, "cb_x", K_TILES if n_items else 0, K_TILES if released or early else 0))
         rows.append(("gate_up_compute", kind, "cb_w", compute_w, reader))
         # (plain_early without a release: the plain item's partial sums stay in the output buffer, nobody waits)
-        rows.append(("gate_up_writer", kind, "cb_out", 2 * len(work), 2 * (n_items if released or not early else len(work))))
+        rows.append(
+            ("gate_up_writer", kind, "cb_out", 2 * len(work), 2 * (n_items if released or not early else len(work)))
+        )
 
     # finisher f: slots f, f + NF, ..
     for f in range(NF):

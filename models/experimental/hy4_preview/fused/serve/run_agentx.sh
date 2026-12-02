@@ -5,19 +5,20 @@
 # One AgentX run against the serving loop with the emulated engine. CPU only: no device, no lock.
 #   run_agentx.sh <run name> <ci|full> [FIELD=VALUE ...]        (ServeConfig overrides, e.g. decode_pass_s=0.0263)
 # Env: PORT (default 18741), CPUS (taskset list, default 24-31,56-63), DURATION (seconds, overrides the mode's),
-#      RUNS (default /mnt/data/zni/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 10),
+#      RUNS (default $HY4_HOST_ROOT/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 10),
 #      CONCURRENCY (client lanes; replaces the kit's 16 in the argv), MAX_CONTEXT (replaces its --max-context-length).
-# The client is the MiMo kit's (read only): /mnt/data/zni/mm/agentx (venv, InferenceX, HF cache of the traces);
+# The client is the MiMo kit's (read only): $HY4_HOST_ROOT/mm/agentx (venv, InferenceX, HF cache of the traces);
 # its argv comes from the kit's agentx_cmd.py. HF is offline; the Hy4 tokenizer is served to the client from a
 # local hub cache ($RUNS/hf_hub, tokenizer files copied from the model directory), because the client refuses
 # a tokenizer PATH when HF_HUB_OFFLINE is set.
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
 NAME=$1; MODE=$2; shift 2
 TREE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)
-RUNS=${RUNS:-/mnt/data/zni/hy4/serve_runs}; OUT=$RUNS/$NAME
+RUNS=${RUNS:-$HY4_HOST_ROOT/hy4/serve_runs}; OUT=$RUNS/$NAME
 PORT=${PORT:-18741}; CPUS=${CPUS:-24-31,56-63}
-PY=/mnt/data/zni/hy4/tt-metal/python_env/bin/python
-AGENTX=/mnt/data/zni/mm/agentx; TTI=/mnt/data/zni/mm/tt-inference-server; TTIPY=/mnt/data/zni/mm/ttienv/bin/python
+PY=$HY4_HOST_ROOT/hy4/tt-metal/python_env/bin/python
+AGENTX=$HY4_HOST_ROOT/mm/agentx; TTI=$HY4_HOST_ROOT/mm/tt-inference-server; TTIPY=$HY4_HOST_ROOT/mm/ttienv/bin/python
 [ -e "$OUT" ] && { echo "$OUT exists"; exit 1; }
 ss -ltn | grep -q ":$PORT " && { echo "port $PORT is in use"; exit 1; }
 mkdir -p $OUT/server

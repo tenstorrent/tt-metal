@@ -262,7 +262,9 @@ def test_store_is_the_pool_and_the_slot_major_cache():
                 assert [slots.number(f) for f in ids] == [c.contiguous_frame(user, k) for k in range(cap)]
             # every (slot, frame) is a frame of its own: distinct bases, a layer's shards never collide
             shards = {
-                (slots.base(f) + c.slot_bytes(layer)) // kind.shard_bytes for f in range(slots.frames) for layer in range(kind.layers)
+                (slots.base(f) + c.slot_bytes(layer)) // kind.shard_bytes
+                for f in range(slots.frames)
+                for layer in range(kind.layers)
             }
             assert len(shards) == slots.frames * kind.layers == max(shards) + 1
             bench = Store(kind, 1, cap)  # the workbench: frame = k

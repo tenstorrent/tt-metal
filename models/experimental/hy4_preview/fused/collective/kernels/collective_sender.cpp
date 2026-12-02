@@ -365,8 +365,7 @@ void kernel_main() {
             }
 #ifdef HY4_COLLECTIVE_HANDOVERS
             if (has_handovers) {
-                noc_semaphore_inc(
-                    get_noc_addr(reinterpret_cast<uint32_t>(ready_word)), 0u - (1u << (2 * k + parity)));
+                noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(ready_word)), 0u - (1u << (2 * k + parity)));
                 noc_async_atomic_barrier();
                 done = --left[k] == 0;
                 volatile tt_l1_ptr uint32_t* words = hy4_collective::word(handover_table + 16 * k);

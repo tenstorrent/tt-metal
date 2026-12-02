@@ -70,7 +70,7 @@ DRAFT = os.environ.get("HY4_SHAPE_DRAFT", "1") == "1"
 STEPS = int(os.environ.get("HY4_SHAPE_STEPS", "2"))
 SPREAD = os.environ.get("HY4_SHAPE_SPREAD", "0") == "1"
 RING = int(os.environ.get("HY4_RING_EXTRA", "0"))  # (the serving form runs on the default ring)
-WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 OUT = os.environ.get("HY4_SHAPE_OUT", "")
 DEFAULT = (
     "1,1+1,1+1+1,1+1+1+1,1+1+1+1+1+1,1+1+1+1+1+1+1+1,2,3,4,2+2,3+3,4+4,2+2+2,2+2+2+2,4+2,4+2+2,4+1+1,2+1,2+1+1,3+1"
@@ -94,6 +94,8 @@ _ANSWER = [ANSWERS[0]]  # (the sweep's value now)
 
 def answer_start(context: int) -> int:
     return 0 if _ANSWER[0] == "all" else max(int(context) - int(_ANSWER[0]), 0)
+
+
 CYCLE_US = 1.0 / 1350
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
@@ -311,7 +313,9 @@ def tail_map(model, label):
     status = model.status()
     logger.info(
         f"HY4_SHAPE {label} TAIL MAP (traces of the tail's parts alone, ms, {REPLAYS} replays, least of three; level "
-        f"of the pass {model._tail_ran}): " + "; ".join(f"{name} {ms}" for name, ms in out) + served
+        f"of the pass {model._tail_ran}): "
+        + "; ".join(f"{name} {ms}" for name, ms in out)
+        + served
         + f"; status {status or 'at rest'}"
     )
     assert not status, status
@@ -383,7 +387,9 @@ def tail_stamps(model, label):
             # ---- up to P1
             aw, mw = run(base + 2)
             a.reset_words()
-            g = five(mt, mw, root, hub)  # gather: 0 start, 1 x arrived, 2 partial handed; the head before: 3 lists, 4 ids
+            g = five(
+                mt, mw, root, hub
+            )  # gather: 0 start, 1 x arrived, 2 partial handed; the head before: 3 lists, 4 ids
             red = five(mt, mw, root, red0)  # the gather's reduce on the root
             post = five(mt, mw, root, site0)  # (the post-mix program's site, if it stamps these words)
             site = five(a.t, aw, root, site0)
@@ -414,7 +420,9 @@ def tail_stamps(model, label):
 
                 TP2.stage_times(SimpleNamespace(a=a), f"tail stages {label.split('layout ')[-1]} {unit}")
             except Exception as e:  # (another piece's reader: its lines are a courtesy)
-                logger.info(f"HY4_SHAPE {label}: the attention half's stage reader did not run: {type(e).__name__}: {e}")
+                logger.info(
+                    f"HY4_SHAPE {label}: the attention half's stage reader did not run: {type(e).__name__}: {e}"
+                )
             # ---- up to the head
             _, mw = run(base + 5)
             dh = {c: five(mt, mw, c, hub) for c in st.topo.chips}

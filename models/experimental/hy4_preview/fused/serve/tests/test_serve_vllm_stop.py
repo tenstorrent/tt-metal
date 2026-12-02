@@ -128,7 +128,7 @@ def test_a_second_sigterm_changes_nothing(launch):
     assert log.read_text().count("the held SIGTERM goes to the front process") == 1
 
 
-LOCK_HELPER = Path("/mnt/data/zni/hy4/tools/galaxy_lock.sh")
+LOCK_HELPER = Path(os.environ.get("HY4_HOST_ROOT", "") + "/hy4/tools/galaxy_lock.sh")
 
 
 @pytest.mark.skipif(not LOCK_HELPER.is_file(), reason="the host's lock helper (tools/galaxy_lock.sh) is not here")

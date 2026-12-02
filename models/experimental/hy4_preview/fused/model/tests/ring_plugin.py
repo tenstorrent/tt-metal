@@ -52,7 +52,13 @@ def pytest_configure(config):
             for core, ks in per_core.items():
                 groups.setdefault(tuple(n for n, _, _ in ks), []).append(core)
             up = lambda v: -(-v // 16) * 16
-            rta = max((up(sum(4 * max(per_core[c][i][2] for c in cores) for i in range(len(names)))) for names, cores in groups.items()), default=0)
+            rta = max(
+                (
+                    up(sum(4 * max(per_core[c][i][2] for c in cores) for i in range(len(names))))
+                    for names, cores in groups.items()
+                ),
+                default=0,
+            )
             texts = {names: sum(s for _, s, _ in per_core[cores[0]]) for names, cores in groups.items()}
             text = max(texts.values(), default=0)
             top = max(texts, key=texts.get) if texts else ()
@@ -60,7 +66,9 @@ def pytest_configure(config):
             nb = rta + 16 * len(prog.semaphores) + 16 * cbs
             site = max((v for k, v in texts.items() if any(n.startswith("ihc_site:") for n in k)), default=0)
             fetch = max((v for k, v in texts.items() if any(n.startswith("site_fetch_pad:") for n in k)), default=0)
-            logger.info(f"HY4_RINGSEQ {state['n']} {id(desc)} nb {nb} text {text} site {site} fetchpad {fetch} top {','.join(top)}")
+            logger.info(
+                f"HY4_RINGSEQ {state['n']} {id(desc)} nb {nb} text {text} site {site} fetchpad {fetch} top {','.join(top)}"
+            )
             state["seen"][id(desc)] = (nb, text, site, fetch, top)
             state["n"] += 1
         except Exception as e:  # (a sizing fault must not fail the test it rides in)

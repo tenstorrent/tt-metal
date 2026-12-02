@@ -123,5 +123,9 @@ def split(before: dict, after: dict, passes: int) -> dict:
     for k, (s, n) in after.items():
         s0, n0 = before.get(k, (0.0, 0))
         if n - n0:
-            out[k] = dict(ms_a_pass=1e3 * (s - s0) / max(1, passes), calls_a_pass=(n - n0) / max(1, passes), ms_a_call=1e3 * (s - s0) / (n - n0))
+            out[k] = dict(
+                ms_a_pass=1e3 * (s - s0) / max(1, passes),
+                calls_a_pass=(n - n0) / max(1, passes),
+                ms_a_call=1e3 * (s - s0) / (n - n0),
+            )
     return out

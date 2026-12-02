@@ -759,7 +759,9 @@ def joint_descriptor(pairs):
     (and its own fabric link): ``pairs`` = [(collective, its input tensor), ...]. Returns (the MeshProgramDescriptor,
     the io tensors). For the link probe: two senders of one chip on two routing planes side by side."""
     links = [collective.link for collective, _ in pairs]
-    assert len(set(links)) == len(links), f"two senders of one program on one link: {links} (a router channel serves one)"
+    assert len(set(links)) == len(
+        links
+    ), f"two senders of one program on one link: {links} (a router channel serves one)"
     into, cores = {}, set()
     for collective, _ in pairs:
         mine = {collective.sites[0].sender_core, *collective.cores}

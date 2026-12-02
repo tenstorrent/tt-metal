@@ -810,22 +810,26 @@ class TtMoe(LightweightModule):
             )
 
         # Initialize routed expert (a sliced layer has none: its weights are the shared tensors)
-        self.routed_expert = None if self.hy4_sliced is not None else TtRoutedExpert(
-            mesh_device=mesh_device,
-            experts_per_chip=experts_per_chip,
-            global_expert_idx_table=global_expert_idx_tt,
-            emb_dim=self.routed_emb_dim,
-            hidden_dim=hidden_dim,
-            max_tokens=max_dispatched_tokens_per_expert,
-            torch_weights=routed_expert_weights,
-            activations_dtype=routed_expert_activations_dtype,
-            weights_dtype=routed_expert_weights_dtype,
-            weight_cache_path=weight_cache_path,
-            cache_name_prefix=f"layer_{layer_idx}.routed_expert",
-            activation=routed_expert_activation,
-            hybrid_token_threshold=routed_expert_hybrid_token_threshold,
-            weights_dram_nd_sharded=routed_expert_weights_dram_nd_sharded,
-            sp_axis=self.sp_axis,
+        self.routed_expert = (
+            None
+            if self.hy4_sliced is not None
+            else TtRoutedExpert(
+                mesh_device=mesh_device,
+                experts_per_chip=experts_per_chip,
+                global_expert_idx_table=global_expert_idx_tt,
+                emb_dim=self.routed_emb_dim,
+                hidden_dim=hidden_dim,
+                max_tokens=max_dispatched_tokens_per_expert,
+                torch_weights=routed_expert_weights,
+                activations_dtype=routed_expert_activations_dtype,
+                weights_dtype=routed_expert_weights_dtype,
+                weight_cache_path=weight_cache_path,
+                cache_name_prefix=f"layer_{layer_idx}.routed_expert",
+                activation=routed_expert_activation,
+                hybrid_token_threshold=routed_expert_hybrid_token_threshold,
+                weights_dram_nd_sharded=routed_expert_weights_dram_nd_sharded,
+                sp_axis=self.sp_axis,
+            )
         )
 
         # Initialize shared expert: 2D TP (TtMlp2D, every weight sharded once; hidden over the TP axis, the

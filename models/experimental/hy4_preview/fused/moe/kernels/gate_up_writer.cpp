@@ -60,8 +60,7 @@ void kernel_main() {
     // place, or that it never came; the plain item's partial sums then wait in the output buffer for the release.
     // A core without x does nothing in this launch, whatever comes later (its streamer has stopped).
     HY4_MARK(0, 0xD000);  // waiting for x
-    const bool x_in =
-        hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_X)), 1);
+    const bool x_in = hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_X)), 1);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_PRE))[0] = x_in ? 1 : 2;
     for (const auto thread :
          {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {

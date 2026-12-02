@@ -217,7 +217,7 @@ class ScriptedChatModel(ScriptedModel):
 
         from tokenizers import Tokenizer
 
-        d = Path(model_dir or os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+        d = Path(model_dir or os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview"))
         self.tokenizer = Tokenizer.from_file(str(d / "tokenizer.json"))
         cfg = json.loads((d / "tokenizer_config.json").read_text())
         self.eos_id = self.tokenizer.token_to_id(cfg["eos_token"])

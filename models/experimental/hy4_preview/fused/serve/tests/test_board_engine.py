@@ -679,7 +679,7 @@ def retrieval(eng, label):
     from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
 
     model = eng.model
-    enc = PromptEncoder(os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+    enc = PromptEncoder(os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview"))
     store = KvStore(POOL - REF, rows=ROWS)
     lengths = [int(v) for v in os.environ.get("HY4_BE_RETRIEVE", "1200,3000,6000,10000,30000,60000").split(",")]
     answer_tokens, out = 28, []

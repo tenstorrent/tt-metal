@@ -94,7 +94,9 @@ class SiteFetch:
     chunk: pages a relay moves at a time (its scratch is two chunks)."""
 
     def __init__(self, mesh_device, site, table, chunk=4):
-        assert table.gamma is not None and not getattr(table, "stream", False), "the paged table with the norms' weights"
+        assert table.gamma is not None and not getattr(
+            table, "stream", False
+        ), "the paged table with the norms' weights"
         assert site.sfpu_proj, "fn^T as fp32 pages (the SFPU projection)"
         self.mesh, self.site, self.table, self.chunk = mesh_device, site, table, int(chunk)
         self.K, self.py, self.w_pages = site.K, site.py, 4 * site.px
@@ -131,7 +133,16 @@ class SiteFetch:
         ]
 
     def kernel(
-        self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0, wait=None,
+        self,
+        jobs,
+        hold_us=0.0,
+        scratch_cb=None,
+        base_cb=None,
+        stamps=None,
+        check=None,
+        done=None,
+        pad=0,
+        wait=None,
         pause=None,
     ):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
@@ -155,27 +166,32 @@ class SiteFetch:
         for core in cores:
             mine = jobs[core]
             assert scratch_cb is not None or all(j[0] == SELF for j in mine), "a relay job needs the scratch"
-            rt[core[0]][core[1]] = [
-                int(hold_us * CYCLES_PER_US),
-                table.w.buffer_address(),
-                table.const.buffer_address(),
-                table.gamma.buffer_address(),
-                self.py,
-                self.w_pages,
-                NO_CB if scratch_cb is None else int(scratch_cb),
-                self.chunk,
-                NO_CB if base_cb is None else int(base_cb),
-                len(mine),
-            ] + [v for j in mine for v in j] + (
-                # (the run-out's code: 0xC8 in the status word's top byte when every relay core ran out)
-                [int(wait["limit"]), int(wait["root"]), int(wait["status"]), (0xC8 // len(cores)) << 24]
-                if wait
-                else []
-            ) + (
-                # (pause: (us behind the kernel's start, us): kernels/site_fetch.cpp HY4_SITE_FETCH_PAUSE)
-                [int(pause[0] * CYCLES_PER_US), int(pause[1] * CYCLES_PER_US)]
-                if pause
-                else []
+            rt[core[0]][core[1]] = (
+                [
+                    int(hold_us * CYCLES_PER_US),
+                    table.w.buffer_address(),
+                    table.const.buffer_address(),
+                    table.gamma.buffer_address(),
+                    self.py,
+                    self.w_pages,
+                    NO_CB if scratch_cb is None else int(scratch_cb),
+                    self.chunk,
+                    NO_CB if base_cb is None else int(base_cb),
+                    len(mine),
+                ]
+                + [v for j in mine for v in j]
+                + (
+                    # (the run-out's code: 0xC8 in the status word's top byte when every relay core ran out)
+                    [int(wait["limit"]), int(wait["root"]), int(wait["status"]), (0xC8 // len(cores)) << 24]
+                    if wait
+                    else []
+                )
+                + (
+                    # (pause: (us behind the kernel's start, us): kernels/site_fetch.cpp HY4_SITE_FETCH_PAUSE)
+                    [int(pause[0] * CYCLES_PER_US), int(pause[1] * CYCLES_PER_US)]
+                    if pause
+                    else []
+                )
             )
         return ttnn.KernelDescriptor(
             kernel_source=KERNEL_PAD if pad else KERNEL,
@@ -222,9 +238,9 @@ class SiteFetch:
             for c in relays:
                 end[c] = at + 2 * self.chunk * PAGE
         top = max(end.get(c, 0) for c in site_cores)
-        assert top <= offset and (offset - top) % 16 == 0, (
-            f"the site cores' buffers of this program end at {top} B: the site's data cannot be at {offset} B"
-        )
+        assert (
+            top <= offset and (offset - top) % 16 == 0
+        ), f"the site cores' buffers of this program end at {top} B: the site's data cannot be at {offset} B"
         if offset > top:
             cbs.append(plain_cb(ids[1], site_cores, offset - top))
         cbs.append(plain_cb(ids[2], site_cores, self.run_bytes, PAGE))

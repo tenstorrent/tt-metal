@@ -34,8 +34,8 @@
 // Words 10..15 are sm_mcast.cpp's.
 #ifdef SM_RSTAMP
 #define SM_RS(i) reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_RSTAMP)[(i)] = get_timestamp_32b()
-#define SM_RS_SLAB(k, j) \
-    if ((k) < 2) {       \
+#define SM_RS_SLAB(k, j)          \
+    if ((k) < 2) {                \
         SM_RS(2 + 4 * (k) + (j)); \
     }
 #else
@@ -212,7 +212,8 @@ void kernel_main() {
                     sm::kv_row_bank<BANKS, SHARD_ROWS>(page),
                     kv_addr + sm::kv_row_offset<BANKS, SHARD_ROWS>(page, STRIDE));
 #else
-                const kv_frames::Loc at = kv_frames::locate(frame_table, frame_layer_bytes, SM_ROW_ID(first + r), STRIDE);
+                const kv_frames::Loc at =
+                    kv_frames::locate(frame_table, frame_layer_bytes, SM_ROW_ID(first + r), STRIDE);
                 const uint64_t src = get_noc_addr_from_bank_id<true>(at.bank, kv_addr + at.offset);
 #endif
                 noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);
@@ -304,7 +305,8 @@ void kernel_main() {
                     sm::kv_row_bank<BANKS, SHARD_ROWS>(page),
                     kv_addr + sm::kv_row_offset<BANKS, SHARD_ROWS>(page, STRIDE));
 #else
-                const kv_frames::Loc at = kv_frames::locate(frame_table, frame_layer_bytes, SM_ROW_ID(first + r), STRIDE);
+                const kv_frames::Loc at =
+                    kv_frames::locate(frame_table, frame_layer_bytes, SM_ROW_ID(first + r), STRIDE);
                 const uint64_t src = get_noc_addr_from_bank_id<true>(at.bank, kv_addr + at.offset);
 #endif
                 noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);

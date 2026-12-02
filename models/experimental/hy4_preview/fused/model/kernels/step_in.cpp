@@ -56,11 +56,11 @@ constexpr uint32_t W_STEP = 16;       // its increments
 constexpr uint32_t W_PASSES = 32;     // its pass counter
 constexpr uint32_t TABLE_PAGE = 128;  // a position of the RoPE table: 32 cos | 32 sin, BF16
 constexpr uint32_t PAIRS = 32;
-constexpr uint32_t PIECE = 32;         // 16 BF16 values: a row of a face
-constexpr uint32_t TILE16 = 2048;      // a standard BF16 tile
-constexpr uint32_t STEP_PAGE = 128;    // a user's page of the scan's step tensor (indexer_scan scan_common.hpp)
-constexpr uint32_t STEP_CONTEXT = 4;   // its word "positions the user sees"
-constexpr uint32_t CTX_BYTES = 64;     // the half of it this kernel writes
+constexpr uint32_t PIECE = 32;        // 16 BF16 values: a row of a face
+constexpr uint32_t TILE16 = 2048;     // a standard BF16 tile
+constexpr uint32_t STEP_PAGE = 128;   // a user's page of the scan's step tensor (indexer_scan scan_common.hpp)
+constexpr uint32_t STEP_CONTEXT = 4;  // its word "positions the user sees"
+constexpr uint32_t CTX_BYTES = 64;    // the half of it this kernel writes
 constexpr uint32_t IDLE_FROM = 1u << 27;
 
 // Page `page` of an interleaved DRAM tensor (what the consumers of these tensors address them with).
@@ -157,8 +157,8 @@ void kernel_main() {
                 v[k] = src[T * PAIRS + k];
             }
             for (uint32_t t = 0; t < 2; ++t) {
-                volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                    rope_addr + T * ROW_TILE + (t * rows + r) * PIECE);
+                volatile tt_l1_ptr uint32_t* dst =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_addr + T * ROW_TILE + (t * rows + r) * PIECE);
                 for (uint32_t l = 0; l < 8; ++l) {
                     dst[l] = v[16 * t + l] | (v[16 * t + 8 + l] << 16);
                 }

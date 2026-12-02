@@ -189,7 +189,12 @@ def test_tables(mesh_device):
             write_s.append(bind(scattered, start))
             b = run(model, tokens_of, start, STEPS, 0)
             assert is_mock() or not model.status(), model.status()
-            ok.append(("B frames elsewhere against A", same(label, "B (frames elsewhere in the pool) against A (in place)", a, b)))
+            ok.append(
+                (
+                    "B frames elsewhere against A",
+                    same(label, "B (frames elsewhere in the pool) against A (in place)", a, b),
+                )
+            )
         # C0: A continued in place
         write_s.append(bind(in_place, start + STEPS))
         c0 = run(model, tokens_of, start, MORE, STEPS)
@@ -219,7 +224,9 @@ def test_tables(mesh_device):
         bind([in_place[r] if r in some else None for r in range(ROWS)], start + STEPS + MORE)
         d = run(model, tokens_of, start, 1, STEPS + MORE, rows=some)
         assert is_mock() or not model.status(), model.status()
-        ok.append(("D two rows unbound", same(label, "D (rows 2 and 5 unbound and idle) against all rows", d0, d, some, some)))
+        ok.append(
+            ("D two rows unbound", same(label, "D (rows 2 and 5 unbound and idle) against all rows", d0, d, some, some))
+        )
         # the MLP half is told the live rows (DecodeModel._set_live_rows): a pass of 8 live rows against one of 4
         bind(in_place, start + STEPS + MORE)
         ms8 = live_rows_ms(list(range(ROWS)), start + STEPS + MORE)
@@ -239,7 +246,12 @@ def test_tables(mesh_device):
                     ok.append(
                         (
                             "A against the model WITHOUT tables",
-                            same(label, f"A against the model without frame tables ({REF})", (ref["ids"], ref["logits"]), a),
+                            same(
+                                label,
+                                f"A against the model without frame tables ({REF})",
+                                (ref["ids"], ref["logits"]),
+                                a,
+                            ),
                         )
                     )
             if not TABLES:
@@ -271,7 +283,14 @@ def test_live_rows_word(mesh_device):
     """DecodeModel._set_live_rows: the MLP half's live-row word exists as a tensor the host writes, it is written
     when the set of active rows changes (not for the first step nor the step that is captured), and the rows that
     stay active get the tokens and logits they get with every row live."""
-    model = DecodeModel(mesh_device, layers=TD.LAYERS, max_positions=fr.FRAME_TOKENS, trace=TD.TRACE, keep_logits=True, mlp_split=TD.SPLIT)
+    model = DecodeModel(
+        mesh_device,
+        layers=TD.LAYERS,
+        max_positions=fr.FRAME_TOKENS,
+        trace=TD.TRACE,
+        keep_logits=True,
+        mlp_split=TD.SPLIT,
+    )
     try:
         words = model.live_row_tensors()
         assert words, "the MoE layers' MlpLayer has no row-mask word of its own (row_mask off, or the caller's buffer)"
@@ -295,7 +314,9 @@ def test_live_rows_word(mesh_device):
             part_logits = model.read_logits()
             ok = all(part[r] == full[r] and torch.equal(part_logits[r], full_logits[r]) for r in live)
             assert not model.status(), model.status()
-        model.step([toks[4][r] if r in live else None for r in range(ROWS)], [4 if r in live else 0 for r in range(ROWS)])
+        model.step(
+            [toks[4][r] if r in live else None for r in range(ROWS)], [4 if r in live else 0 for r in range(ROWS)]
+        )
         assert model._rows_mask == sum(1 << r for r in live)  # (the same set: no write)
         # the pass on the DEVICE (the step's trace replayed 20 times back to back, one synchronize; the inputs as the
         # last step left them): 8 live rows, 4, 8 again
@@ -307,7 +328,10 @@ def test_live_rows_word(mesh_device):
                 for r in range(ROWS):
                     model.reset_row(r, keep=min(model.next_position(r), 5))
                     model._next[r] = 5
-                model.step([toks[5][r] if r in rows else None for r in range(ROWS)], [5 if r in rows else 0 for r in range(ROWS)])
+                model.step(
+                    [toks[5][r] if r in rows else None for r in range(ROWS)],
+                    [5 if r in rows else 0 for r in range(ROWS)],
+                )
                 device_ms[name] = round(min(tracing.replay_ms(mesh_device, model.trace_id, 20) for _ in range(3)), 3)
             assert not model.status(), model.status()
         logger.info(

@@ -38,7 +38,9 @@ REPS = int(os.environ.get("HY4_TTFT_REPS", "5"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "1"
-OVERLAP = {"": None, "0": False, "1": True}[os.environ.get("HY4_TTFT_OVERLAP", "")]  # (PrefillBridge(overlap_dispatch=))
+OVERLAP = {"": None, "0": False, "1": True}[
+    os.environ.get("HY4_TTFT_OVERLAP", "")
+]  # (PrefillBridge(overlap_dispatch=))
 # HY4_TTFT_CASES: several builds in ONE job, each a test of its own (its own mesh): names joined by commas, a name a
 # set of flags joined by "+": "base" (the env above), "marks", "nomarks", "ov0" (overlap_dispatch False), "nosh" (no
 # shared layers), "c<chunk>".
@@ -62,6 +64,7 @@ def case_of(name):
         else:
             assert flag == "base", f"HY4_TTFT_CASES: flag {flag!r}"
     return chunk, marks, overlap, shared
+
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -218,7 +221,13 @@ def test_prefill_pass_time(mesh_device, case):
         shared = SharedLayers(mesh, SHARED)
         shared.register()
     bridge = pb.PrefillBridge(
-        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        mesh,
+        num_layers=n,
+        num_users=1,
+        max_seq_len=MAX_SEQ,
+        use_trace=True,
+        layout=LAYOUT,
+        chunk=CHUNK,
         overlap_dispatch=OVERLAP,
     )
     try:
@@ -250,7 +259,9 @@ def test_prefill_pass_time(mesh_device, case):
             names, at = [], 0
             for kind, payload in c._program:
                 if kind != c._TRACE:
-                    names.append(payload[0] if kind == c._MARK else {c._LOAD: ">load", c._CLEAR: ">clear"}.get(kind, kind))
+                    names.append(
+                        payload[0] if kind == c._MARK else {c._LOAD: ">load", c._CLEAR: ">clear"}.get(kind, kind)
+                    )
             names.append("end")
             sizes = [b - a for a, b in zip([0] + seg_bytes[:-1], seg_bytes)]
             logger.info(
@@ -350,7 +361,9 @@ def test_two_stacks(mesh_device):
         shared.register()
     memo = pb.WeightMemo()
     gb = lambda: pb.dram(mesh)["allocated_gb"]
-    first = pb.PrefillBridge(mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, memo=memo)
+    first = pb.PrefillBridge(
+        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, memo=memo
+    )
     second = None
     try:
         d = [gb()]
@@ -379,7 +392,11 @@ def test_two_stacks(mesh_device):
         for start in range(0, top, pb.CHUNK):
             long(ids, start, start + pb.CHUNK)
         for turn in range(2):
-            for name, run, new in (("4096 stack", long, pb.CHUNK), ("4096 stack", long, short), (f"{short} stack", narrow, short)):
+            for name, run, new in (
+                ("4096 stack", long, pb.CHUNK),
+                ("4096 stack", long, short),
+                (f"{short} stack", narrow, short),
+            ):
                 got = [run(ids, top, top + new) for _ in range(REPS)]
                 logger.info(
                     f"HY4_TTFT {label} turn {turn} CTX {top} {name} NEW {new}: pass min / median ms "
@@ -412,7 +429,11 @@ def test_sliced_stage_times(mesh_device):
     bridge = pb.PrefillBridge(mesh, num_layers=n, num_users=1, max_seq_len=16384, layout=LAYOUT)
     try:
         bridge.build()
-        sliced = [blk.ffn.hy4_sliced for blk in bridge.runtime.model.layers if getattr(getattr(blk, "ffn", None), "hy4_sliced", None)]
+        sliced = [
+            blk.ffn.hy4_sliced
+            for blk in bridge.runtime.model.layers
+            if getattr(getattr(blk, "ffn", None), "hy4_sliced", None)
+        ]
         assert sliced, "no sliced layer in the stack"
         # HY4_TTFT_TRIMS: variants of HY4_SHARED_TRIMS joined by ";" ("none" = the path as it was), each run on the
         # same build in turn; every sliced layer's output of the last chunk is compared with the first variant's.
@@ -456,7 +477,7 @@ def test_stack_soak(mesh_device):
     """HY4_SOAK_PASSES=<n>: the stack ALONE (no decode model, no pool), traced, replaying passes back to back: cold
     prompts of HY4_SOAK_PROMPT tokens (random token ids, a new prompt from position 0 when one is done), every pass
     full, until n passes ran or the device stops. BEFORE every replay one line (pass, prompt, start, end, UTC) is
-    written, flushed and synced to HY4_SOAK_FILE, a path OUTSIDE /mnt/data: the pass a time-out happens in is on
+    written, flushed and synced to HY4_SOAK_FILE, a path OUTSIDE the data volume (HY4_DATA_MOUNT): the pass a time-out happens in is on
     disk whatever the process can still do. HY4_SOAK_SYNC=1: a wait behind every trace segment (the time-out then
     names the segment: the line "segment k" of the file is the last one that completed). It ends in a device
     time-out when it reproduces the stack's hang: run it only when the lead has said so."""
@@ -464,7 +485,9 @@ def test_stack_soak(mesh_device):
     if is_mock() or not passes:
         pytest.skip("HY4_SOAK_PASSES=<n> on the board (it may end in a device time-out: the lead decides)")
     path = os.environ["HY4_SOAK_FILE"]
-    assert not os.path.realpath(path).startswith("/mnt/data"), "the counter file must survive an unmount of /mnt/data"
+    assert not os.path.realpath(path).startswith(
+        os.environ.get("HY4_DATA_MOUNT", "/mnt/data")
+    ), "the counter file must survive an unmount of the data volume"
     prompt = int(os.environ.get("HY4_SOAK_PROMPT", "200704"))
     by_segment = os.environ.get("HY4_SOAK_SYNC", "0") == "1"
     every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
@@ -477,7 +500,13 @@ def test_stack_soak(mesh_device):
         shared = SharedLayers(mesh, SHARED)
         shared.register()
     bridge = pb.PrefillBridge(
-        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        mesh,
+        num_layers=n,
+        num_users=1,
+        max_seq_len=MAX_SEQ,
+        use_trace=True,
+        layout=LAYOUT,
+        chunk=CHUNK,
         overlap_dispatch=OVERLAP,
     )
     out = open(path, "a", buffering=1)

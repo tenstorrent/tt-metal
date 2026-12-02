@@ -531,7 +531,7 @@ def main(argv=None) -> None:
     ap.add_argument(
         "--model-arg", action="append", default=[], metavar="KEY=VALUE", help="keyword for the factory (JSON value)"
     )
-    ap.add_argument("--model-dir", default=os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"),
+    ap.add_argument("--model-dir", default=os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview"),
                     help="tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json")  # fmt: skip
     ap.add_argument("--served-name", default="tencent/Hy4-preview")
     ap.add_argument("--no-prefix-reuse", action="store_true", help="always reset a row for a new request")

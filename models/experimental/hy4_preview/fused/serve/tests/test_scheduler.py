@@ -221,7 +221,7 @@ def test_grid_set_while_serving():
     r2 = client.send(turns(a), 2)
     client.wait(r2)
     assert r2.kind == "continue" and r2.restart == 12200 // CHUNK * CHUNK and r2.passes == 2
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # allow-pytest.raises: host-side check
         sched.set_grid(1000)
     assert sched.grid == CHUNK and sched.stats().get("store_clears", 0) == 0
     sched.set_grid(512)
@@ -477,13 +477,27 @@ def make_blocks(start=True, eos_id=None, **kw):
 
 @pytest.mark.parametrize(
     "rows, block_max, rule",
-    [(8, 2, "equal"), (8, 4, "equal"), (16, 2, "equal"), (16, 4, "equal"), (8, 4, "short"), (16, 4, "short"), (8, 2, "young"), (16, 4, "young")],
+    [
+        (8, 2, "equal"),
+        (8, 4, "equal"),
+        (16, 2, "equal"),
+        (16, 4, "equal"),
+        (8, 4, "short"),
+        (16, 4, "short"),
+        (8, 2, "young"),
+        (16, 4, "young"),
+    ],
 )
 def test_blocks_tokens_and_contract(rows, block_max, rule):
-    cfg, eng, sched, client = make_blocks(start=False, rows=rows, block_max=block_max, block_rule=rule, kv_tokens=64 * FRAME)
+    cfg, eng, sched, client = make_blocks(
+        start=False, rows=rows, block_max=block_max, block_rule=rule, kv_tokens=64 * FRAME
+    )
     rng = np.random.default_rng(8)
     wants = [37, 5, 64, 1, 2, 50, 23, 41, 3, 60, 17]
-    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), m, ignore_eos=True) for i, m in enumerate(wants)]
+    reqs = [
+        client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), m, ignore_eos=True)
+        for i, m in enumerate(wants)
+    ]
     sched.start()
     assert client.wait(*reqs) == ["length"] * len(reqs)
     for r, m in zip(reqs, wants):  # exactly the tokens asked for, whatever a block committed beyond them
@@ -530,7 +544,10 @@ def test_layout_deals_equal_blocks_first(rows, block_max, users, want):
     a row raises the pass's tokens a second (on the 8-row program every spare row does, at the measured costs)."""
     cfg, eng, sched, client = make_blocks(start=False, rows=rows, block_max=block_max, kv_tokens=64 * FRAME)
     rng = np.random.default_rng(10)
-    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), 200, ignore_eos=True) for i in range(users)]
+    reqs = [
+        client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), 200, ignore_eos=True)
+        for i in range(users)
+    ]
     sched.start()
     client.wait(*reqs)
     full = [p for p in eng.blocks_seen if len(p) == users and all(len(b.drafts) + 1 >= 1 for b, _ in p)]
@@ -576,7 +593,9 @@ def test_block_max_changed_while_serving():
     sched.set_block_max(1)
     rng = np.random.default_rng(13)
     asked = 30000
-    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), asked, ignore_eos=True) for i in range(2)]
+    reqs = [
+        client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), asked, ignore_eos=True) for i in range(2)
+    ]
     sched.start()
     seen = lambda: len(eng.blocks_seen)
 
@@ -617,7 +636,9 @@ class WatchedPrefill(CheckedEngine):
     def prefill_pass(self, start, end, ids):
         s = self.sched
         bound, ready = sum(r is not None for r in s.rows), len(s.ready)
-        assert not (ready and bound < s.cfg.rows), f"a prefill pass while {ready} prefilled requests wait beside {s.cfg.rows - bound} free rows"
+        assert not (
+            ready and bound < s.cfg.rows
+        ), f"a prefill pass while {ready} prefilled requests wait beside {s.cfg.rows - bound} free rows"
         if bound or ready:
             self.run += 1
             self.run_max = max(self.run_max, self.run)
@@ -651,7 +672,9 @@ def test_no_policy_runs_prefill_only(policy, k, wait, cap):
     """r7's run B arrival pattern under every policy (max_wait_s 0: the "or after W seconds" clause true all the time,
     as it was in the warm-up), with two requests decoding beside it: never more than the cap of prefill passes in a
     row while something can decode, never a prefilled request waiting beside a free row; every request served."""
-    cfg = ServeConfig.load(time_scale=0.0, policy=policy, policy_k=k, max_wait_s=wait, prefill_cap=cap, kv_tokens=400 * FRAME)
+    cfg = ServeConfig.load(
+        time_scale=0.0, policy=policy, policy_k=k, max_wait_s=wait, prefill_cap=cap, kv_tokens=400 * FRAME
+    )
     eng = WatchedPrefill(cfg)
     sched = Scheduler(cfg, eng)
     eng.sched = sched
@@ -676,14 +699,25 @@ def test_few_rows_policy():
     from models.experimental.hy4_preview.fused.serve import policy as pol
 
     p = pol.make("few_rows", 2, 5.0)
-    view = lambda **kw: pol.View(**{**dict(prefill_waiting=1, oldest_wait_s=0.0, rows_active=0, rows_free=8, ready=0, decode_since_prefill=0), **kw})
+    view = lambda **kw: pol.View(
+        **{
+            **dict(prefill_waiting=1, oldest_wait_s=0.0, rows_active=0, rows_free=8, ready=0, decode_since_prefill=0),
+            **kw,
+        }
+    )
     assert p.choose(view(rows_active=0)) == pol.PREFILL and p.choose(view(rows_active=2)) == pol.PREFILL
-    assert p.choose(view(rows_active=3)) == pol.DECODE and p.choose(view(rows_active=3, oldest_wait_s=5.0)) == pol.PREFILL
-    assert p.choose(view(prefill_waiting=0, rows_active=3)) == pol.DECODE and p.choose(view(prefill_waiting=0)) == pol.IDLE
+    assert (
+        p.choose(view(rows_active=3)) == pol.DECODE and p.choose(view(rows_active=3, oldest_wait_s=5.0)) == pol.PREFILL
+    )
+    assert (
+        p.choose(view(prefill_waiting=0, rows_active=3)) == pol.DECODE and p.choose(view(prefill_waiting=0)) == pol.IDLE
+    )
     assert pol.make("few_rows", 0, 2.0).choose(view(rows_active=1)) == pol.DECODE  # (0 rows: decode first)
     cfg, eng, sched, client = make(kv_tokens=64 * FRAME, policy="few_rows", policy_k=2, max_wait_s=5.0)
     rng = np.random.default_rng(16)
-    reqs = [client.send(rng.integers(0, 120000, 9000 + 100 * i).astype(np.int32), 40, ignore_eos=True) for i in range(10)]
+    reqs = [
+        client.send(rng.integers(0, 120000, 9000 + 100 * i).astype(np.int32), 40, ignore_eos=True) for i in range(10)
+    ]
     assert client.wait(*reqs) == ["length"] * 10 and all(len(client.out[r.rid]) == 40 for r in reqs)
     sched.store.check()
     sched.stop()
@@ -750,7 +784,9 @@ def test_layout_by_length():
     ge = accept_ge("agentx")
     for rows in (8, 16):
         cfg = ServeConfig.load(rows=rows, block_max=4, pass_rows=True)
-        deal = lambda users, weights, bm=4: pol.deal_rows(users, rows, bm, ge, cfg.decode_cost, cfg.draft_pass_s, 0, weights)
+        deal = lambda users, weights, bm=4: pol.deal_rows(
+            users, rows, bm, ge, cfg.decode_cost, cfg.draft_pass_s, 0, weights
+        )
         short = pol.block_weights("short", [30, 2000, 30], [0, 0, 0])
         assert deal(3, short) == ([4, 1, 3] if rows == 8 else [4, 1, 4])
         young = pol.block_weights("young", [4000] * 3, [5, 3000, 40])
@@ -768,7 +804,9 @@ def test_layout_by_length():
     both = [p for p in eng.blocks_seen if len(p) == 2]
     assert both and all(p[0][0].position < 4399 <= p[1][0].position for p in both)  # the long one first (slot 0)
     assert max(len(p[0][0].rows) for p in both) == 1 and max(len(p[1][0].rows) for p in both) == 4
-    assert max(len(b.rows) for p in eng.blocks_seen if len(p) == 1 for b, _ in p) == 4  # alone, the long one has the rows
+    assert (
+        max(len(b.rows) for p in eng.blocks_seen if len(p) == 1 for b, _ in p) == 4
+    )  # alone, the long one has the rows
     sched.stop()
     assert sched.fatal is None
 
@@ -830,7 +868,10 @@ def test_rate_rule_takes_a_row_only_while_it_pays():
     # through the scheduler: the rule's layout, and the passes counted by (conversations, rows in use)
     cfg, eng, sched, client = make_blocks(start=False, rows=8, block_max=4, block_rule="rate", kv_tokens=64 * FRAME)
     rng = np.random.default_rng(3)
-    reqs = [client.send(rng.integers(0, 120000, 4100 + 200 * i).astype(np.int32), m, ignore_eos=True) for i, m in enumerate((300, 40, 300))]
+    reqs = [
+        client.send(rng.integers(0, 120000, 4100 + 200 * i).astype(np.int32), m, ignore_eos=True)
+        for i, m in enumerate((300, 40, 300))
+    ]
     sched.start()
     assert client.wait(*reqs) == ["length"] * 3
     s = sched.stats()
@@ -848,10 +889,9 @@ def test_simulator_reports_both_client_figures():
     """sim_blocks.BlockSim: the client's two figures (per user and E2E) and the first-token median of a run; a short
     prefill pass for a small delta (cfg.prefill_short_tokens / prefill_short_s) lowers the first-token time and
     raises E2E; the passes by (conversations, rows in use) add up."""
-    import os
     from pathlib import Path
 
-    run = Path("/mnt/data/zni/hy4/serve_runs/g50e_r4_fast")
+    run = Path("generated/hy4_preview/serve_runs/g50e_r4_fast")
     if not (run / "agentx" / "profile_export.jsonl").exists():
         pytest.skip("the recorded workload is not on this host")
     from models.experimental.hy4_preview.fused.serve import sim_blocks as SB
@@ -875,12 +915,20 @@ def test_guard_policy():
     then at most max_wait_s later; the scheduler's view carries every bound request's limit and tokens so far."""
     from models.experimental.hy4_preview.fused.serve import policy as pol
 
-    view = lambda **kw: pol.View(**{**dict(prefill_waiting=1, oldest_wait_s=0.0, rows_active=2, rows_free=6, ready=0, decode_since_prefill=0), **kw})
+    view = lambda **kw: pol.View(
+        **{
+            **dict(prefill_waiting=1, oldest_wait_s=0.0, rows_active=2, rows_free=6, ready=0, decode_since_prefill=0),
+            **kw,
+        }
+    )
     p = pol.make("guard", 256, 2.0)
     assert p.choose(view(decoding=((4000, 10), (900, 800)))) == pol.PREFILL  # only long answers decode
     assert p.choose(view(decoding=((4000, 10), (120, 3)))) == pol.DECODE  # a short one is decoding
     assert p.choose(view(decoding=((120, 3),), oldest_wait_s=2.5)) == pol.PREFILL  # it has waited long enough
-    assert p.choose(view(decoding=(), rows_active=0)) == pol.PREFILL and p.choose(view(prefill_waiting=0, decoding=((120, 3),))) == pol.DECODE
+    assert (
+        p.choose(view(decoding=(), rows_active=0)) == pol.PREFILL
+        and p.choose(view(prefill_waiting=0, decoding=((120, 3),))) == pol.DECODE
+    )
     assert p.choose(view(decoding=((120, 3),), unbound=1)) == pol.DECODE  # (the two rules over every policy)
     assert "256" in p.describe()
     cfg, eng, sched, client = make(start=False, kv_tokens=64 * FRAME, policy="guard", policy_k=256, max_wait_s=30.0)
@@ -905,8 +953,16 @@ def test_sjf_queue_takes_the_shortest_job():
 
     from models.experimental.hy4_preview.fused.serve import policy as pol
 
-    q = [NS(passes_left=1, max_new=4000, admit_seq=1), NS(passes_left=2, max_new=20, admit_seq=2), NS(passes_left=1, max_new=40, admit_seq=3)]
-    assert pol.pick_prefill(q, "fifo") is q[0] and pol.pick_prefill(q, "srpt") is q[0] and pol.pick_prefill(q, "sjf") is q[2]
+    q = [
+        NS(passes_left=1, max_new=4000, admit_seq=1),
+        NS(passes_left=2, max_new=20, admit_seq=2),
+        NS(passes_left=1, max_new=40, admit_seq=3),
+    ]
+    assert (
+        pol.pick_prefill(q, "fifo") is q[0]
+        and pol.pick_prefill(q, "srpt") is q[0]
+        and pol.pick_prefill(q, "sjf") is q[2]
+    )
     assert pol.pick_prefill(q[:2], "sjf") is q[1]  # two passes and 20 tokens are less work than one pass and 4,000
     cfg, eng, sched, client = make(start=False, kv_tokens=64 * FRAME, policy="prefill_first", queue="sjf")
     rng = np.random.default_rng(31)
@@ -994,8 +1050,14 @@ def test_pass_log_names_every_device_call_of_a_prefill_pass():
     lines = log.getvalue().splitlines()
     passes = [l for l in lines if " prefill rid " in l]
     assert len(passes) == 3 == sched.stats()["prefill_passes"]
-    assert f"positions 0 .. {cfg.chunk} of {2 * cfg.chunk + 100}" in passes[0] and "prefill pass 1 since the last decode pass, 1 since ready" in passes[0]
-    assert f"positions {2 * cfg.chunk} .. {2 * cfg.chunk + 100}" in passes[2] and "prefill pass 3 since the last decode pass, 3 since ready" in passes[2]
+    assert (
+        f"positions 0 .. {cfg.chunk} of {2 * cfg.chunk + 100}" in passes[0]
+        and "prefill pass 1 since the last decode pass, 1 since ready" in passes[0]
+    )
+    assert (
+        f"positions {2 * cfg.chunk} .. {2 * cfg.chunk + 100}" in passes[2]
+        and "prefill pass 3 since the last decode pass, 3 since ready" in passes[2]
+    )
     assert any(" copy_out rid " in l for l in lines[lines.index(passes[2]) :])
 
 
@@ -1026,7 +1088,9 @@ def test_park_rule():
     assert parked([u(500), u(100), u(500), u(500)], 2) == [True, False, True, False]  # equal limits: bound first
     # the state: a stretch begins at the call that parks, and goes on
     out = pol.park_rows(eight, 5, 256, 2.0, now=10.0)
-    assert [s for _, s, _ in out] == [10.0, None, 10.0, None, None, 10.0, None, None] and all(h is None for _, _, h in out)
+    assert [s for _, s, _ in out] == [10.0, None, 10.0, None, None, 10.0, None, None] and all(
+        h is None for _, _, h in out
+    )
     carry = lambda out: [(x[0], x[1], s, h) for x, (_, s, h) in zip(eight, out)]
     out = pol.park_rows(carry(out), 5, 256, 2.0, now=11.9)
     assert [p for p, _, _ in out] == [True, False, True, False, False, True, False, False] and out[0][1] == 10.0
@@ -1076,7 +1140,9 @@ def text_engine(cfg, clock=None):
     return TextEngine()
 
 
-def park_run(longs=(700, 800, 900, 650, 750, 850), waves=((40, (90, 200)), (420, (64, 150))), hook=None, clock=None, **park):
+def park_run(
+    longs=(700, 800, 900, 650, 750, 850), waves=((40, (90, 200)), (420, (64, 150))), hook=None, clock=None, **park
+):
     """Six long answers started first; the short answers of each wave arrive on top when every long answer has at
     least the wave's number of tokens (sent from the device thread, so the run is the same every time). Blocks of
     up to 4 rows, rule short, 8 rows. park: ServeConfig's park fields (none: the configuration's defaults).
@@ -1091,7 +1157,10 @@ def park_run(longs=(700, 800, 900, 650, 750, 850), waves=((40, (90, 200)), (420,
     wants = list(longs) + [m for _, wave in waves for m in wave]
     prompts = [rng.integers(1000, 120000, 600 + 37 * i).astype(np.int32) for i in range(len(wants))]
     reqs = [client.send(p, m, ignore_eos=True) for p, m in zip(prompts, longs)]
-    pending = [(at, [len(longs) + sum(len(w) for _, w in waves[:k]) + j for j in range(len(wave))]) for k, (at, wave) in enumerate(waves)]
+    pending = [
+        (at, [len(longs) + sum(len(w) for _, w in waves[:k]) + j for j in range(len(wave))])
+        for k, (at, wave) in enumerate(waves)
+    ]
 
     def watch(req):
         inner = req.emit
@@ -1111,7 +1180,9 @@ def park_run(longs=(700, 800, 900, 650, 750, 850), waves=((40, (90, 200)), (420,
     sched.start()
     try:
         with client.cv:
-            assert client.cv.wait_for(lambda: len(reqs) == len(wants) and all(r.rid in client.done for r in reqs), 120), "requests did not end"
+            assert client.cv.wait_for(
+                lambda: len(reqs) == len(wants) and all(r.rid in client.done for r in reqs), 120
+            ), "requests did not end"
     finally:
         sched.stop()
     assert sched.fatal is None, sched.fatal
@@ -1204,9 +1275,15 @@ def test_park_texts_and_rows(k, max_s):
             assert order[i - 1][0] == "tables" and (i < 2 or order[i - 2][0] != "tables")
     last = max(i for i, p in enumerate(eng.passes) if any(s in short for s, _, _ in p))
     returned = 0  # ends of a wave of short answers at which requests were parked
-    for wave_last in [i for i in range(len(eng.passes) - 1) if any(s in short for s, _, _ in eng.passes[i]) and not any(s in short for s, _, _ in eng.passes[i + 1])]:
+    for wave_last in [
+        i
+        for i in range(len(eng.passes) - 1)
+        if any(s in short for s, _, _ in eng.passes[i]) and not any(s in short for s, _, _ in eng.passes[i + 1])
+    ]:
         behind = eng.passes[wave_last + 1]
-        alive = {q for p in eng.passes[wave_last + 1 :] for q, _, _ in p if q not in short}  # (the long answers still decoding)
+        alive = {
+            q for p in eng.passes[wave_last + 1 :] for q, _, _ in p if q not in short
+        }  # (the long answers still decoding)
         returned += any(parked for at, _, parked, _ in seen if at == wave_last)
         assert {s for s, _, _ in behind} == alive, "the parked requests did not return with the last short answer"
         assert all(not parked for at, _, parked, _ in seen if at == wave_last + 1)
@@ -1214,7 +1291,9 @@ def test_park_texts_and_rows(k, max_s):
     # the passes counted by (conversations with a row, rows in use)
     joint = run["stats"]["passes_by_users_rows"]
     assert sum(v[0] for v in joint.values()) == run["stats"]["decode_passes"] == len(eng.passes)
-    assert run["stats"]["table_writes"] == eng.ops.count("tables") and run["stats"]["park_changes"] == sum(c for _, c, _, _ in seen)
+    assert run["stats"]["table_writes"] == eng.ops.count("tables") and run["stats"]["park_changes"] == sum(
+        c for _, c, _, _ in seen
+    )
     run["sched"].store.check()
     assert all(c.pins == 0 and c.row is None for c in run["sched"].store.conversations.values())
 
@@ -1305,7 +1384,9 @@ def test_park_cancel_of_a_parked_request():
             assert why == "length" and text == right
     assert not any(q == victim.n - 1 for p in run["eng"].passes[at:] for q, _, _ in p)  # no row after it was parked
     s = run["stats"]
-    assert (s["cancelled"], s["done"], s["parked_now"]) == (1, 9, 0) and s["parks"] > 1  # (the next longest waited in its place)
+    assert (s["cancelled"], s["done"], s["parked_now"]) == (1, 9, 0) and s[
+        "parks"
+    ] > 1  # (the next longest waited in its place)
     run["sched"].store.check()
     assert all(c.pins == 0 and c.row is None for c in run["sched"].store.conversations.values())
 
@@ -1340,7 +1421,9 @@ def test_park_set_while_serving_and_without_blocks():
     assert plain["stats"]["parks"] == 0 and plain["stats"]["block_max"] == 1
 
 
-@pytest.mark.parametrize("k, max_s, stops", [(5, 0.0, False), (2, 0.0, False), (5, 0.002, False), (2, 0.0, True), (1, 0.0, True)])
+@pytest.mark.parametrize(
+    "k, max_s, stops", [(5, 0.0, False), (2, 0.0, False), (5, 0.002, False), (2, 0.0, True), (1, 0.0, True)]
+)
 def test_park_on_the_walk(k, max_s, stops):
     """The engine that serves (HY4_DM_WALK=1: the device walks the blocks, a pass on an unchanged layout is queued
     ahead; test_device_walk's emulated chips, whose cache knows which rows were written from the right token): with
@@ -1353,12 +1436,16 @@ def test_park_on_the_walk(k, max_s, stops):
     wants = [3000, 2600, 2200, 2800, 2400, 2000] + [90, 200, 64, 150, 120, 256]
     later = set(range(6, len(wants)))
     ends = {i: wants[i] - 7 * (i - 5) for i in later} if stops else {}
-    eng, sched, reqs, reasons, client = TW.run_walk(wants, ends, later=later, park_rows=k, park_max_s=max_s, block_rule="short", timeout=300)
+    eng, sched, reqs, reasons, client = TW.run_walk(
+        wants, ends, later=later, park_rows=k, park_max_s=max_s, block_rule="short", timeout=300
+    )
     assert sched.fatal is None, sched.fatal
     for i, (req, why) in enumerate(zip(reqs, reasons)):
         got = client.out.get(req.rid, [])
         assert why == ("stop" if i in ends else "length"), (i, why)
-        assert got == TW.text_of(eng, req, ends[i] - 1 if i in ends else wants[i]), f"request {i}: the committed tokens are the text"
+        assert got == TW.text_of(
+            eng, req, ends[i] - 1 if i in ends else wants[i]
+        ), f"request {i}: the committed tokens are the text"
     c = eng.wd.c
     assert c["mismatch"] == 0 and c["fallback"] == 0 and not eng.problems, eng.problems
     assert c["host"] == eng.host_writes and c["host"] + c["device"] == sched.c["decode_passes"]
@@ -1442,7 +1529,7 @@ def test_park_in_the_simulator():
     try:
         run = park_run(park_rows=5)
         assert run["texts"] == run["right"] and calls["sched"] > 0 and calls["sim"] == 0
-        path = Path("/mnt/data/zni/hy4/serve_runs/g50e_r4_fast")
+        path = Path("generated/hy4_preview/serve_runs/g50e_r4_fast")
         if not (path / "agentx" / "profile_export.jsonl").exists():
             pytest.skip("the recorded workload is not on this host")
         reqs, trees = SB.load(path)
@@ -1450,7 +1537,12 @@ def test_park_in_the_simulator():
                     prefill_per_context_token_s=0.0, kv_tokens=391 * FRAME, policy="guard", policy_k=256, max_wait_s=7.0, queue="sjf",
                     prefill_cap=8, draft_pass_s=0.0, accept_hist=(16, 28, 21, 35))  # fmt: skip
         out = {}
-        for name, over in (("off", {}), ("k5", dict(park_rows=5, park_max_s=0.0)), ("k5cap", dict(park_rows=5, park_max_s=2.0)), ("k8", dict(park_rows=8))):
+        for name, over in (
+            ("off", {}),
+            ("k5", dict(park_rows=5, park_max_s=0.0)),
+            ("k5cap", dict(park_rows=5, park_max_s=2.0)),
+            ("k8", dict(park_rows=8)),
+        ):
             cfg = ServeConfig.load(**base, **over)
             before = calls["sim"]
             sim = SB.BlockSim(reqs, trees, cfg, 8, 930.0, hold_truncated=True, stop_arrivals_at=900.0, verify=4)
@@ -1463,7 +1555,11 @@ def test_park_in_the_simulator():
     finally:
         pol.park_rows = inner
     off, k5, cap, k8 = out["off"], out["k5"], out["k5cap"], out["k8"]
-    assert off["parks"] == 0 == k8["parks"] and k8["per_user_avg"] == off["per_user_avg"] and k8["decode_passes"] == off["decode_passes"]
+    assert (
+        off["parks"] == 0 == k8["parks"]
+        and k8["per_user_avg"] == off["per_user_avg"]
+        and k8["decode_passes"] == off["decode_passes"]
+    )
     assert k5["parks"] > 20 and k5["park_changes"] > 20 and k5["parked_s"] > 0 and cap["parks"] >= k5["parks"]
     assert k5["short_rate"] > off["short_rate"] * 1.05 and k5["per_user_avg"] > off["per_user_avg"] + 1.0
     assert cap["per_user_avg"] > off["per_user_avg"] + 1.0 and abs(k5["ttft_p50"] - off["ttft_p50"]) < 0.5

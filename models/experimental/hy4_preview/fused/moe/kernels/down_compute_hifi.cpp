@@ -50,7 +50,8 @@ void kernel_main() {
     constexpr uint32_t SL = get_compile_time_arg_val(6);
 
     constexpr bool transpose = false;
-#ifdef HY4_DOWN_SHARED  // layout.py order "shared": a block is K-major, the core's columns per K tile (stream_reader.cpp)
+#ifdef HY4_DOWN_SHARED  // layout.py order "shared": a block is K-major, the core's columns per K tile
+                        // (stream_reader.cpp)
     constexpr bool read_transposed = false;
 #else
     constexpr bool read_transposed = true;  // column-major weights

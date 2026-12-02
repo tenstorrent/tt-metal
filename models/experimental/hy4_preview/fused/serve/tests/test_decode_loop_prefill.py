@@ -79,7 +79,9 @@ def test_a_prompt_longer_than_one_chunk():
     assert s["rows_prefilling"] == 0 and s["first_tokens"] == 1
     record = req.record()
     assert record["prefill_tokens"] == 9999 and record["step_tokens"] == 1 and record["reused_tokens"] == 0
-    assert 0 < record["admit_to_first_s"] <= record["ttft_s"] and s["admit_to_first_s_max"] == record["admit_to_first_s"]
+    assert (
+        0 < record["admit_to_first_s"] <= record["ttft_s"] and s["admit_to_first_s_max"] == record["admit_to_first_s"]
+    )
     assert s["recent_requests"] == [
         {"rid": req.rid, "prompt_tokens": 10_000, "reused_tokens": 0, "prefill_tokens": 9999, "prefill_passes": 3,
          "step_tokens": 1, "generated": 5, "finish": "length", "admit_to_first_s": record["admit_to_first_s"]}
@@ -413,7 +415,7 @@ def test_a_failing_prefill_ends_everything():
     # one prefill pass, the two decode passes after it, then the pass that failed: nothing touched the model after
     assert model.events == [R(0), R(1), P(1, 0, 16)] + S(0, 2) and model.prefill_passes == 1 and model.passes == 2
     assert len(sink_a.tokens) == 1  # the output of its second prompt token
-    with pytest.raises(RuntimeError, match="not running"):
+    with pytest.raises(RuntimeError, match="not running"):  # allow-pytest.raises: host-side check
         loop.submit(DecodeRequest([1], 1, Sink()))
 
 

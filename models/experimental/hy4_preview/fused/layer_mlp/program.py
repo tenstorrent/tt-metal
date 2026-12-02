@@ -382,7 +382,9 @@ class MlpLayer:
         self.payload = 2 * rows * HIDDEN
         wide = rows == ROWS16
         assert not wide or (not dense and split != "tp32"), "16 rows: a MoE layer in a grouped split"
-        heads, roots = reduce_cores if reduce_cores is not None else ((REDUCE16, ROOT_REDUCE) if wide else (REDUCE, ROOT_REDUCE))
+        heads, roots = (
+            reduce_cores if reduce_cores is not None else ((REDUCE16, ROOT_REDUCE) if wide else (REDUCE, ROOT_REDUCE))
+        )
         self.reduce, self.root_reduce = [tuple(c) for c in heads], [tuple(c) for c in roots]
         self.pair_sum = pair_sum if pair_sum is not None else (PAIR_SUM if PAIR_SUM is not None else True)
         # dense: layer 0's FFN as DENSE_SLICES always-on plain slots of two BFP4 terms each (fused/moe/prepare.py
@@ -603,10 +605,15 @@ class MlpLayer:
         # forwards x to its chip's cores packet by packet while X1' lands, instead of 98 KB behind its count; the
         # root's hub has its own slot when the root's senders start (kernels/mlp_hub.cpp HY4L_X_STREAM).
         self.x_stream = (
-            os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense and rows == L.ROWS and hasattr(self.t, "chunk")
+            os.environ.get("HY4_MLP2_XSTREAM", "0") == "1"
+            and not self.dense
+            and rows == L.ROWS
+            and hasattr(self.t, "chunk")
         )
         if os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense:
-            print(f"HY4_MLP2 x_stream {'on' if self.x_stream else 'NOT on'}: rows {rows}, transport {type(self.t).__name__}, packets of {getattr(self.t, 'chunk', None)} B, x parts {2 if self.link2 >= 2 else 1}")
+            print(
+                f"HY4_MLP2 x_stream {'on' if self.x_stream else 'NOT on'}: rows {rows}, transport {type(self.t).__name__}, packets of {getattr(self.t, 'chunk', None)} B, x parts {2 if self.link2 >= 2 else 1}"
+            )
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
         # site_tail_off (the caller of the layer programs sets it per layer: fused/model Stack.layer_programs, a
         # layer whose MLP program is followed by a HEAD with a resident, UNSPLIT site: HY4_TAIL_HEADS=1): with the
@@ -675,7 +682,12 @@ class MlpLayer:
         for name, op, coord, extra in (
             ("chip", self.op, None, {SENDER}),
             ("head", self.op, "head", set(self.reduce) | {SENDER}),
-            ("root", self.op_root, "root", set(self.root_reduce) | {SENDER} | xy(self.site.cores) | set(self.site2_cores)),
+            (
+                "root",
+                self.op_root,
+                "root",
+                set(self.root_reduce) | {SENDER} | xy(self.site.cores) | set(self.site2_cores),
+            ),
         ):
             g, d = self._kernel_cores(op, head=coord is not None)
             # a head's reduce cores may take idle cores of the MoE roles (they run nothing there), never working ones
@@ -968,7 +980,9 @@ class MlpLayer:
             # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
             # (only a site built with the tail: an unsplit site's root reader takes any count in that word for its
             # statistic's)
-            done=site.sem_base + 1 if getattr(site, "split", False) and getattr(self, "_site_terms_built", True) else None,
+            done=site.sem_base + 1
+            if getattr(site, "split", False) and getattr(self, "_site_terms_built", True)
+            else None,
         )
 
     def fetch_program(self, post=False, hold_us=0.0):

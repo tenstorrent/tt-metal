@@ -12,7 +12,6 @@ and the stream alone for each. One chip, random keys in a store of 1M positions 
 
 import json
 import os
-import sys
 
 from loguru import logger
 

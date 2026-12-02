@@ -128,7 +128,9 @@ def test_mock(mesh_device):
     case, stage = make(mesh_device, "galaxy", "four")
     case.prefill()
     case.a.run_p2(stage)
-    logger.info(f"HY4_SHAPE p2 live: the 32-chip P2 built; hand-overs per op {sorted(set(map(tuple, case.a.hand_overs.values())))}")
+    logger.info(
+        f"HY4_SHAPE p2 live: the 32-chip P2 built; hand-overs per op {sorted(set(map(tuple, case.a.hand_overs.values())))}"
+    )
 
 
 @galaxy
@@ -175,7 +177,9 @@ def test_equal(mesh_device):
     if A.is_mock():
         return
     wrong = int((out[True] != out[False]).sum())
-    logger.info(f"HY4_SHAPE p2 live against the form without it, every row live: F differs in {wrong} of {out[True].numel()}")
+    logger.info(
+        f"HY4_SHAPE p2 live against the form without it, every row live: F differs in {wrong} of {out[True].numel()}"
+    )
     assert wrong == 0
 
 
@@ -230,7 +234,5 @@ def test_latency(mesh_device):
     if out:
         logger.info(
             "HY4_SHAPE p2 latency SUMMARY (us a launch, no stamps), rows in use: as it is / X4 by the rows in use: "
-            + "; ".join(
-                f"{name}: {out[(False, name, False)]:.1f} / {out[(True, name, False)]:.1f}" for name in LIVE
-            )
+            + "; ".join(f"{name}: {out[(False, name, False)]:.1f} / {out[(True, name, False)]:.1f}" for name in LIVE)
         )

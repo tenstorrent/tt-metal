@@ -16,7 +16,6 @@ half's, through the same IhcSite object; here both are P1, with the chain's "nex
 On the mock Galaxy the programs are built and compiled; nothing runs. Log lines start with HY4_MK8A.
 """
 
-import pytest
 import torch
 from loguru import logger
 
@@ -38,7 +37,9 @@ def run_two(mesh_device, chain):
     streams = hf["streams_in"][slice(0, 8)].float()
     sites = [site_params(1), site_params(2)]
     gammas = [hy4_tensors([f"model.layers.{n}.input_layernorm.weight"])[0] for n in (1, 2)]
-    case = Case(mesh_device, chips=[(0, 0)], wait_limit=FIRST_WAIT, fidelity="recommended", site_chain=chain, timing=True)
+    case = Case(
+        mesh_device, chips=[(0, 0)], wait_limit=FIRST_WAIT, fidelity="recommended", site_chain=chain, timing=True
+    )
     a = case.a
     assert a.site_chain == chain
     # the model's form of the table: the norms' weights in it, no L1 tensor per norm
@@ -104,7 +105,9 @@ def test_split_solo(mesh_device, monkeypatch):
         return
     failed = []
     differ = [k for k in plain[0] if not torch.equal(plain[0][k], split[0][k])]
-    logger.info(f"HY4_MK8A site split solo, program 0 (site 0, fetched, with the tail and the terms): differs from the chain without the split in: {differ or 'nothing'}")
+    logger.info(
+        f"HY4_MK8A site split solo, program 0 (site 0, fetched, with the tail and the terms): differs from the chain without the split in: {differ or 'nothing'}"
+    )
     if differ:
         failed.append(("program 0", differ))
     p, c = plain[1], split[1]

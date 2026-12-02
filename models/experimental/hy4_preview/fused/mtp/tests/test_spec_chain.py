@@ -33,7 +33,6 @@ import pytest
 import torch
 from loguru import logger
 
-import ttnn
 from models.experimental.hy4_preview.fused.model.decode_model import ring_worker_l1
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.mtp import plan as P
@@ -48,7 +47,7 @@ LAYERS = int(os.environ.get("HY4_SPEC_LAYERS", "6"))
 SPLIT = os.environ.get("HY4_SPEC_SPLIT", "tp8g4")
 PROMPT = int(os.environ.get("HY4_SPEC_PROMPT", "0"))
 GEN = int(os.environ.get("HY4_SPEC_GEN", "48"))
-REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
+REC = os.environ.get("HY4_MTP_REC", "generated/hy4_preview/mtp/rec")
 NAMES = os.environ.get("HY4_SPEC_RECS", "C,A,E,L").split(",")
 # "1": the draft pass's selection is a table the host writes before it (positions lo .. own of each row); default:
 # the selection the verify pass's last full-indexer layer left (no host write)
@@ -56,11 +55,11 @@ OWN_TABLE = os.environ.get("HY4_SPEC_OWN_TABLE", "0") == "1"
 # "device": the block input on the device and the draft pass inside the verify pass's trace (DecodeModel
 # .set_draft_input: no host between verify and draft); "host" (default): the host as the relay
 INPUT = os.environ.get("HY4_SPEC_INPUT", "host")
-WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 STEPS = int(os.environ.get("HY4_SPEC_STEPS", "0"))
 # the fp32 reference's drafts of the recordings (host_reference.py's files): the device's drafts are compared with them
 # at every anchor up to which the device's tokens are the recording's
-REF = os.environ.get("HY4_SPEC_REF", "/mnt/data/zni/hy4/kernel/goal50/draft/ref")
+REF = os.environ.get("HY4_SPEC_REF", "generated/hy4_preview/draft/ref")
 WIDTH = int(os.environ.get("HY4_SPEC_WIDTH", "2"))
 # "blocks": once a round's prompts are through, its passes go through the serving loop's call
 # (DecodeModel.decode_blocks with fused/serve/engine.py Block objects) instead of spec_loop.spec_pass_device
@@ -89,7 +88,7 @@ START = int(os.environ.get("HY4_SPEC_START", "0"))
 SCATTER = os.environ.get("HY4_SPEC_FRAMES", "identity") == "scatter"
 MAXPOS = int(os.environ.get("HY4_SPEC_MAXPOS", "8192"))
 # the drafts every run handed on are kept per form of the draft's selection and compared with the other form's
-KEEP_DIR = os.environ.get("HY4_SPEC_KEEP", "/mnt/data/zni/hy4/kernel/goal50/draft/plain")
+KEEP_DIR = os.environ.get("HY4_SPEC_KEEP", "generated/hy4_preview/draft/plain")
 KEEP_TAG = os.environ.get("HY4_SPEC_KEEP_TAG", "")  # (a suffix of the kept files' names: runs of one tree and sitting)
 assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20

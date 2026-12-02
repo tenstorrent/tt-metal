@@ -107,7 +107,7 @@ FORCE_INLINE uint64_t partial_addr(const From& from, uint32_t landing_core, uint
     return from.sent ? core_addr(landing_core, address + from.place * PART_BYTES)
                      : core_addr(from.own, from.own_address);
 }
-#define HY4A_FROM_PARAM const From& from,
+#define HY4A_FROM_PARAM const From &from,
 #define HY4A_FROM_ARG from,
 #define HY4A_FROM_ROW_ARG from_row,
 #define HY4A_PARTIAL(core) partial_addr(from, core, address)
@@ -141,8 +141,7 @@ inline void pull_stage(
     uint32_t user,
     uint32_t code,
     uint32_t count,
-    HY4A_FROM_PARAM
-    [[maybe_unused]] uint32_t seq_arg = 0) {
+    HY4A_FROM_PARAM [[maybe_unused]] uint32_t seq_arg = 0) {
     (void)user;
 #ifdef HY4A_FIXED_ORDER
     // HY4A_FIXED_ORDER (PLAN.md section 19.14): the partners in ONE fixed sequence whatever order they land in (the

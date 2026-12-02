@@ -55,7 +55,9 @@ class ScriptedPoolModel:
 
     def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, **ignored):  # fmt: skip
         self.mesh = mesh_device
-        if prefill_grid is not None:  # (a pass may start on a finer grid than the chunk: PrefillDecodeModel(prefill_grid=))
+        if (
+            prefill_grid is not None
+        ):  # (a pass may start on a finer grid than the chunk: PrefillDecodeModel(prefill_grid=))
             assert self.prefill_chunk % int(prefill_grid) == 0, prefill_grid
             self.prefill_grid = int(prefill_grid)
         # the draft form: blocks of up to 2 + draft_steps rows; a draft is wrong once in ``draft_miss`` positions
@@ -129,7 +131,9 @@ class ScriptedPoolModel:
         owner = {}
         for row in ids:
             for f in row:
-                assert owner.setdefault(f, row) == row, "a frame is in the tables of two rows of different conversations"
+                assert (
+                    owner.setdefault(f, row) == row
+                ), "a frame is in the tables of two rows of different conversations"
             assert len(set(row)) == len(row), "a frame twice in a row's table"
             assert all(0 <= f < self.pool_frames for f in row), (row, self.pool_frames)
             assert len(row) <= self.bench_frames, (len(row), self.bench_frames)
@@ -147,13 +151,13 @@ class ScriptedPoolModel:
             assert row not in seen, f"row {row} twice in one pass"
             seen.add(row)
             table = self.tables[row]
-            assert 0 <= position < self.max_positions and position // FRAME < len(table), (
-                f"row {row}: position {position}, its table maps {len(table)} frames"
-            )
+            assert 0 <= position < self.max_positions and position // FRAME < len(
+                table
+            ), f"row {row}: position {position}, its table maps {len(table)} frames"
             history = np.concatenate([self.pool[f] for f in table[: position // FRAME + 1]])[:position]
-            assert (history >= 0).all(), (
-                f"row {row}: position {int(np.argmax(history < 0))} below {position} was never written on frames {table}"
-            )
+            assert (
+                history >= 0
+            ).all(), f"row {row}: position {int(np.argmax(history < 0))} below {position} was never written on frames {table}"
             self.pool[table[position // FRAME]][position % FRAME] = token
             self.mtp[table[position // FRAME]][position % FRAME] = token
             nxt = pool_token(np.append(history, np.int32(token)))

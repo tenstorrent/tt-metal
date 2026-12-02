@@ -81,7 +81,12 @@ async def main(args):
             body = {"model": "tencent/Hy4-preview", "messages": first, **extra}
             async with session.post(f"{base}/tokenize", json=dict(body, add_generation_prompt=True)) as resp:
                 theirs = (await resp.json()).get("tokens")
-            ours = [int(v) for v in PromptEncoder(args.check_prompt).prepare(dict(body, reasoning_effort=args.reasoning_effort)).ids]
+            ours = [
+                int(v)
+                for v in PromptEncoder(args.check_prompt)
+                .prepare(dict(body, reasoning_effort=args.reasoning_effort))
+                .ids
+            ]
             say("prompt_check", {"vllm": len(theirs or []), "ours": len(ours), "equal": theirs == ours})
 
         def result(r, code):
@@ -151,7 +156,10 @@ async def main(args):
         if args.steady:
             # every user already prefilled (the bursts above cached these prompts' full frames or the prompts are
             # short): a long generation of all users at once, the decode loop alone
-            prompts = [[{"role": "user", "content": f"Count upwards from {100 * (u + 1)}, one number a line."}] for u in range(args.users or 8)]
+            prompts = [
+                [{"role": "user", "content": f"Count upwards from {100 * (u + 1)}, one number a line."}]
+                for u in range(args.users or 8)
+            ]
             t0 = time.perf_counter()
             rs = await asyncio.gather(*[chat(session, base, p, args.steady, ignore_eos=True, **extra) for p in prompts])
             wall = time.perf_counter() - t0
@@ -178,7 +186,9 @@ async def main(args):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://127.0.0.1:18770")
-    ap.add_argument("--long-tokens", type=int, default=20000, help="about this many tokens in the long prompt (0: skip)")
+    ap.add_argument(
+        "--long-tokens", type=int, default=20000, help="about this many tokens in the long prompt (0: skip)"
+    )
     ap.add_argument("--answer-tokens", type=int, default=48)
     ap.add_argument("--users", type=int, default=8)
     ap.add_argument("--more", type=int, default=12)
@@ -187,7 +197,9 @@ if __name__ == "__main__":
     ap.add_argument("--steady", type=int, default=0, help="then: this many tokens for each user at once, short prompts")
     ap.add_argument("--again", action="store_true", help="the long prompt and one burst user once more: the same text?")
     ap.add_argument("--reasoning-effort", default="no_think")
-    ap.add_argument("--check-prompt", default="", help="the checkpoint directory: compare the prompt's tokens with our encoder's")
+    ap.add_argument(
+        "--check-prompt", default="", help="the checkpoint directory: compare the prompt's tokens with our encoder's"
+    )
     ap.add_argument("--stats", default="", help="the engine class's counter file (HY4_VLLM_STATS)")
     ap.add_argument("--timeout", type=float, default=3600)
     ap.add_argument("--out")

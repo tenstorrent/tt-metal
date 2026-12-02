@@ -67,7 +67,9 @@ def test_probe_links(mesh_device):
     for name, (r, c) in (("row neighbour (0, 1)", (0, 1)), ("column neighbour (1, 0)", (1, 0))):
         dst = node(r, c)
         links = list(ttnn.get_forwarding_link_indices(mesh_device, src, dst))
-        logger.info(f"HY4_COLLECTIVE links (0,0) -> {name}: direction {ttnn.get_eth_forwarding_direction(src, dst)}, link indices {links}")
+        logger.info(
+            f"HY4_COLLECTIVE links (0,0) -> {name}: direction {ttnn.get_eth_forwarding_direction(src, dst)}, link indices {links}"
+        )
         for link in links:
             desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
             args = list(ttnn.setup_fabric_connection(mesh_device, src, dst, link, desc, core))
@@ -91,6 +93,10 @@ def test_probe_links(mesh_device):
             cbs=[],
         )
         args = ttnn.setup_routing_plane_connection(mesh_device, src, [dst, dst], [0, 1], desc, 0, core)
-        logger.info(f"HY4_COLLECTIVE links: ONE manager took links 0 and 1 to the same neighbour: {len(list(args))} words")
+        logger.info(
+            f"HY4_COLLECTIVE links: ONE manager took links 0 and 1 to the same neighbour: {len(list(args))} words"
+        )
     except Exception as e:  # (the expected outcome on this build)
-        logger.info(f"HY4_COLLECTIVE links: one manager with links [0, 1] to one neighbour is REFUSED: {str(e).splitlines()[0][:200]}")
+        logger.info(
+            f"HY4_COLLECTIVE links: one manager with links [0, 1] to one neighbour is REFUSED: {str(e).splitlines()[0][:200]}"
+        )

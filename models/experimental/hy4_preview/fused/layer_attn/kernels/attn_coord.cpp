@@ -166,7 +166,8 @@ void kernel_main() {
         ++sent;
     }
 #ifndef HY4A_ROW_USERS
-#define HY4A_ROW_USERS USERS  // (program.py link2 >= 2: this sender core's row op carries the column results of 4 users)
+#define HY4A_ROW_USERS \
+    USERS  // (program.py link2 >= 2: this sender core's row op carries the column results of 4 users)
 #endif
     if (row_op != NONE) {
         if (hy4a::wait_word(hy4a::C_ROW, HY4A_ROW_USERS, hy4a::ST_ROW)) {

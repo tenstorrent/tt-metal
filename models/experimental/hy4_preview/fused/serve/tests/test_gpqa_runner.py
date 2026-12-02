@@ -19,7 +19,7 @@ import pytest
 from models.experimental.hy4_preview.fused.serve.scripted_model import GPQA_LETTERS, ScriptedChatModel
 from models.experimental.hy4_preview.fused.serve.tests.serving import MODEL_DIR, Running
 
-EVALENV = Path(os.environ.get("EVALENV", "/mnt/data/zni/mm/evalenv"))
+EVALENV = Path(os.environ.get("EVALENV", "/path/to/evalenv"))
 RUNNER = Path(__file__).resolve().parents[1] / "gpqa" / "run_gpqa.sh"
 pytestmark = pytest.mark.skipif(not (EVALENV / "bin/python").exists(), reason=f"no eval environment at {EVALENV}")
 N = 24

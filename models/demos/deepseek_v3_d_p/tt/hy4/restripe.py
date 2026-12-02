@@ -40,7 +40,11 @@ def rank_positions(start: int, sp: int, chunk_local: int) -> torch.Tensor:
     first = torch.where(
         rank < split_chip,
         torch.full_like(rank, (split_chunk + 1) * chunk_local),
-        torch.where(rank == split_chip, torch.full_like(rank, split_chunk * chunk_local + offset), torch.full_like(rank, split_chunk * chunk_local)),
+        torch.where(
+            rank == split_chip,
+            torch.full_like(rank, split_chunk * chunk_local + offset),
+            torch.full_like(rank, split_chunk * chunk_local),
+        ),
     )
     lr = first + torch.arange(chunk_local, dtype=torch.int64).unsqueeze(0)
     return (lr // chunk_local) * chunk_global + rank * chunk_local + lr % chunk_local
@@ -90,14 +94,19 @@ class CacheRestripe:
     """The short pass's cache-facing geometry and its re-striped writes, one object a stack (it lives on the stack's
     TT_CCL: ``tt_ccl.cache_restripe``; None on a stack whose chunk is the cache's)."""
 
-    def __init__(self, mesh_device, tt_ccl, *, sp_axis: int, tp_axis: int, chunk: int, cache_chunk: int, num_links: int):
+    def __init__(
+        self, mesh_device, tt_ccl, *, sp_axis: int, tp_axis: int, chunk: int, cache_chunk: int, num_links: int
+    ):
         import ttnn
 
         assert sp_axis == 0 and tp_axis == 1, "the short pass's re-stripe is built for SP on mesh axis 0 (Hy4)"
         self.mesh, self.tt_ccl, self.sp_axis, self.num_links = mesh_device, tt_ccl, sp_axis, num_links
         self.sp, self.tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
         n = self.sp * self.tp
-        assert chunk % (n * ttnn.TILE_SIZE) == 0 and cache_chunk % chunk == 0 and cache_chunk > chunk, (chunk, cache_chunk)
+        assert chunk % (n * ttnn.TILE_SIZE) == 0 and cache_chunk % chunk == 0 and cache_chunk > chunk, (
+            chunk,
+            cache_chunk,
+        )
         self.chunk, self.cache_chunk = int(chunk), int(cache_chunk)
         self.slab = self.chunk // self.sp  # rows an SP rank holds of a pass
         self.cache_slab = self.cache_chunk // self.sp  # rows of an SP rank's slab of the cache's period

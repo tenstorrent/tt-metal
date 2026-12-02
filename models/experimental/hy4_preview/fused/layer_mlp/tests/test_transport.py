@@ -41,7 +41,10 @@ ROOT_REDUCE = [(4, 6), (4, 7), (4, 8), (4, 9)]
 SITE_ORIGIN, SITE_COLS, SITE_ROWS = (5, 0), 2, 8  # the root's iHC site cores: F lands there
 CYCLE_NS = 1e3 / 1350  # the cores' wall clock counts AICLK cycles (1350 MHz), as fused/moe/tests/test_rate.py
 PLANES = int(os.environ.get("HY4_XFER_PLANES", "1"))
-SENDER2 = (6, 7)  # (free in this program on every chip but the root, where it is a site core: the root has no second sender)
+SENDER2 = (
+    6,
+    7,
+)  # (free in this program on every chip but the root, where it is a site core: the root has no second sender)
 # HY4_XFER_XPLANES=2: the BROADCAST over the two links (Transport.set_x_plane2): the root's second sender core
 # X_SENDER2 with the second half of x on link 1; every hub waits for two counts
 X_PLANES = int(os.environ.get("HY4_XFER_XPLANES", "1"))
@@ -280,4 +283,6 @@ def test_planes_layout(mesh_device):
         mode = t.feed_args(coord, 2)[0]
         assert mode == (1 if s.topo.is_head(coord) else 2), (coord, mode)
     assert t.split == len(REDUCE) // 2 and t.staging2_address == t.staging_address
-    logger.info(f"HY4_MK8 xfer two planes: {len(s.topo.chips)} programs, the second sender on {SENDER2} of {len(s.topo.chips) - 1} chips, split {t.split} of {t.parts} parts")
+    logger.info(
+        f"HY4_MK8 xfer two planes: {len(s.topo.chips)} programs, the second sender on {SENDER2} of {len(s.topo.chips) - 1} chips, split {t.split} of {t.parts} parts"
+    )

@@ -347,7 +347,9 @@ def test_stream_equal(mesh_device, rung):
                 cells = {c: a.read_xstream(c, images[c]) for c in streaming}
                 assert all(v[0] for v in cells.values()), f"step {k}: not armed for the next launch: {cells}"
                 early = sorted({v[1] for v in cells.values()})
-                logger.info(f"HY4_P1 xstream {rung} step {k}: ranges forwarded before the count, over the chips: {early}")
+                logger.info(
+                    f"HY4_P1 xstream {rung} step {k}: ranges forwarded before the count, over the chips: {early}"
+                )
                 if k > 0:
                     assert early == [cells[streaming[0]][2]], f"step {k}: {cells}"
             out.append({c: {n: t for n, t in v.items() if n != "status"} for c, v in got.items()})
@@ -745,7 +747,9 @@ def p1_latency(mesh_device, fid, streams, kw, release=False):
                 f"HY4_MK8A p1 latency [{fid}]: traced {out[(False, 8)]:.1f} us per call without stamps (8 per trace), "
                 f"{out[(False, 1)]:.1f} as a trace of its own; with stamps {out[(True, 8)]:.1f}"
             )
-            unit_times(a, [topo.root, topo.chips[len(topo.chips) // 2]], [("pre", a.pre), ("query", a.query)], f"p1 [{fid}]")
+            unit_times(
+                a, [topo.root, topo.chips[len(topo.chips) // 2]], [("pre", a.pre), ("query", a.query)], f"p1 [{fid}]"
+            )
         a.reset()
         if release:  # (several layers in one process)
             a.release()

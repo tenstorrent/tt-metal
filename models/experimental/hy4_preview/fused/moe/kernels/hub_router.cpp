@@ -421,7 +421,7 @@ void kernel_main() {
 #endif
     meta16[0] = static_cast<uint16_t>(U);
     meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
-#else   // HY4_HUB_FAST_UNION
+#else  // HY4_HUB_FAST_UNION
     // The rows' results from the picks buffer (router_writer.cpp wrote them before counting itself; the cache was
     // invalidated after the wait) as words: two ids, two weights a word. A pick of the chip's experts sets its bit in
     // a mask over the local ids and is recorded (row, local id, weight) in (row, pick) order; the union is the mask's

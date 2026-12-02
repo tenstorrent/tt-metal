@@ -274,7 +274,8 @@ void kernel_main() {
             if (here && last == sm::ceil_div(counts[u], CHUNK) - 1 && counts[u] % CHUNK) {
                 const uint32_t valid = counts[u] % CHUNK;
                 cb_reserve_back(cb_mask, 1);
-                volatile tt_l1_ptr uint16_t* mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
+                volatile tt_l1_ptr uint16_t* mask =
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
                 for (uint32_t i = 0; i < CHUNK; ++i) {
                     mask[i] = i < valid ? 0 : 0xFF80;  // -inf
                 }
@@ -285,7 +286,7 @@ void kernel_main() {
         {
             const uint32_t land_x = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
             const uint32_t land_y = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
-            constexpr uint32_t PIECE = 32;  // one row of a face of an [8, 32] BF16 tile
+            constexpr uint32_t PIECE = 32;   // one row of a face of an [8, 32] BF16 tile
             constexpr uint32_t SOURCES = 4;  // the chips of a head group: 2 heads each
             const uint32_t face_bytes = tile_bytes / 2;
             noc_async_read_one_packet_set_state(get_noc_addr(land_x, land_y, l_qland), PIECE);
@@ -374,8 +375,7 @@ void kernel_main() {
 #ifdef SM_LAYER_ROWS
                     const uint32_t head = l_qland + h * land_head + u * PIECE;
                     for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
-                        noc_async_read_one_packet_with_state(
-                            head + tf * land_face, page + tf * face_bytes + h * PIECE);
+                        noc_async_read_one_packet_with_state(head + tf * land_face, page + tf * face_bytes + h * PIECE);
                     }
 #else
                     const uint32_t head = l_qland + h * q_bytes + u * PIECE;
@@ -730,7 +730,8 @@ void kernel_main() {
             const uint32_t sx = get_common_arg_val<uint32_t>(TBL_L + 1);
             const uint32_t sy = get_common_arg_val<uint32_t>(TBL_L + 2);
             if ((slot & 1u) == 0) {
-                noc_async_write(push_from, get_noc_addr(sx, sy, slot + block * (ms_bytes + o_bytes)), ms_bytes + o_bytes);
+                noc_async_write(
+                    push_from, get_noc_addr(sx, sy, slot + block * (ms_bytes + o_bytes)), ms_bytes + o_bytes);
                 noc_async_write_barrier();
             }
             noc_semaphore_inc(get_noc_addr(l_grant), 0u - slot);

@@ -76,10 +76,10 @@ GRID = int(os.environ.get("HY4_PE_GRID", "0")) or None  # (PrefillDecodeModel(pr
 TURNS = [int(v) for v in os.environ.get("HY4_PE_TURNS", "").split(",") if v]
 ENTRIES = os.environ.get("HY4_PE_ENTRIES", "1") == "1"
 STAGES = os.environ.get("HY4_PE_STAGES", "rows,drafts").split(",")
-REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
+REC = os.environ.get("HY4_MTP_REC", "generated/hy4_preview/mtp/rec")
 NAMES = [v for v in os.environ.get("HY4_PE_REC", "C").split(",") if v]
 PROMPTS = [v for v in os.environ.get("HY4_PE_PROMPT", "").split(",") if v]
-ROWS_REF = os.environ.get("HY4_PE_ROWS", "/mnt/data/zni/hy4/kernel/goal50/draft/ref_rows")
+ROWS_REF = os.environ.get("HY4_PE_ROWS", "generated/hy4_preview/draft/ref_rows")
 GEN = int(os.environ.get("HY4_PE_GEN", "64"))
 WINDOWS = [int(v) for v in os.environ.get("HY4_PE_WINDOWS", "").split(",") if v]
 FED = os.environ.get("HY4_PE_FED", "1") == "1"
@@ -357,7 +357,9 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
             recorded = sum(a == b for a, b in zip(tokens, ahead))
             runs[arm] = (tokens, anchors, passes)
             if KEEP:
-                kept = torch.load(f"{KEEP}_{name}.pt", weights_only=False) if os.path.exists(f"{KEEP}_{name}.pt") else {}
+                kept = (
+                    torch.load(f"{KEEP}_{name}.pt", weights_only=False) if os.path.exists(f"{KEEP}_{name}.pt") else {}
+                )
                 kept[arm] = dict(tokens=tokens, passes=passes, hist=dict(hist), prompt=N, gen=GEN, device_ms=device_ms,
                                  anchors={q: d for q, (d, _) in anchors.items()}, prefill_s=times)  # fmt: skip
                 torch.save(kept, f"{KEEP}_{name}.pt")
@@ -644,7 +646,9 @@ def multi(model, label, group, work):  # noqa: C901
     arms, keep, texts = [("own", False)] + ([("level", True)] if ENTRIES else []), model.prompt_entries, {}
     for arm, level in arms:
         model.prompt_entries = keep and level
-        state = [[int(ids[N - 1]), N - 1, (), [], {}] for _, ids, N, _, _ in convs]  # token, position, drafts, out, hist
+        state = [
+            [int(ids[N - 1]), N - 1, (), [], {}] for _, ids, N, _, _ in convs
+        ]  # token, position, drafts, out, hist
         passes, spent = 0, 0.0
         try:
             while min(len(st[3]) for st in state) < gen:
@@ -695,8 +699,13 @@ def multi(model, label, group, work):  # noqa: C901
                 f"{KEEP}_multi{K}_{arm}.pt",
             )  # fmt: skip
     if "level" in texts:  # (the committed text is the verify pass's: the same whatever the layer read)
-        same = [(min(len(a), len(b)), a[: min(len(a), len(b))] == b[: min(len(a), len(b))]) for a, b in zip(texts["own"], texts["level"])]
-        logger.info(f"HY4_PE {label} MULTI {K} x {width}: the arms' committed tokens on their common length (tokens, equal): {same}")
+        same = [
+            (min(len(a), len(b)), a[: min(len(a), len(b))] == b[: min(len(a), len(b))])
+            for a, b in zip(texts["own"], texts["level"])
+        ]
+        logger.info(
+            f"HY4_PE {label} MULTI {K} x {width}: the arms' committed tokens on their common length (tokens, equal): {same}"
+        )
         assert os.environ.get("HY4_PE_ASSERT", "1") != "1" or all(ok for _, ok in same), same
 
 
@@ -708,7 +717,9 @@ def test_prompt_entries(mesh_device):
         f"[{n_layers} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames"
         + (f", layers {SHARED[0]}..{SHARED[-1]} ({len(SHARED)}) on one copy of the experts" if SHARED else "")
         + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}"
-        + "".join(f", {k[4:]}={os.environ[k]}" for k in ("HY4_DM_PACK", "HY4_DM_WALK", "HY4_TAIL_HEADS") if os.environ.get(k))
+        + "".join(
+            f", {k[4:]}={os.environ[k]}" for k in ("HY4_DM_PACK", "HY4_DM_WALK", "HY4_TAIL_HEADS") if os.environ.get(k)
+        )
         + (", tables sharded" if SHARD_TABLES else "")
         + (f", ring + {RING} B" if RING else ", the default ring")
         + (", per-role buffers]" if os.environ.get("HY4_MLP_ROLE_BUFFERS") == "1" else "]")
@@ -724,7 +735,10 @@ def test_prompt_entries(mesh_device):
     assert ENTRIES or not WINDOWS, "a window of prompt entries needs the level"
     longest = max(n for _, _, n, _ in work) if STAGES not in (["cross"], ["turns"]) else FRAME
     assert longest + GEN + 8 <= MAX_SEQ, (longest, GEN, MAX_SEQ)
-    assert POOL == "auto" or fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL, (
+    assert (
+        POOL == "auto"
+        or fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL
+    ), (
         longest,
         POOL,
     )

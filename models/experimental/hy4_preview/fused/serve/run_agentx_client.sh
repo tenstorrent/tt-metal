@@ -6,14 +6,15 @@
 # which holds the Galaxy lock; this script touches no device). run_agentx.sh's client half.
 #   run_agentx_client.sh <run name> <ci|full> <port>
 # Env: CPUS (taskset list, default 24-31,56-63), DURATION (seconds, overrides the mode's), RUNS (default
-#      /mnt/data/zni/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 0: the server's; at 10 the client starved beside other jobs at 0), CONCURRENCY (client lanes),
+#      $HY4_HOST_ROOT/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 0: the server's; at 10 the client starved beside other jobs at 0), CONCURRENCY (client lanes),
 #      MAX_CONTEXT (replaces the kit's --max-context-length 1048576: the server's longest context).
 # Writes $RUNS/<run name>/: run.log, agentx.log, agentx/ (the client's artifacts), server/stats_at_end.json.
+: "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
 NAME=$1; MODE=$2; PORT=$3
-RUNS=${RUNS:-/mnt/data/zni/hy4/serve_runs}; OUT=$RUNS/$NAME
+RUNS=${RUNS:-$HY4_HOST_ROOT/hy4/serve_runs}; OUT=$RUNS/$NAME
 CPUS=${CPUS:-24-31,56-63}
-AGENTX=/mnt/data/zni/mm/agentx; TTI=/mnt/data/zni/mm/tt-inference-server; TTIPY=/mnt/data/zni/mm/ttienv/bin/python
+AGENTX=$HY4_HOST_ROOT/mm/agentx; TTI=$HY4_HOST_ROOT/mm/tt-inference-server; TTIPY=$HY4_HOST_ROOT/mm/ttienv/bin/python
 [ -e "$OUT/agentx.log" ] && { echo "$OUT/agentx.log exists"; exit 1; }
 curl -sf -m 5 http://127.0.0.1:$PORT/health > /dev/null || { echo "no healthy server on port $PORT"; exit 1; }
 mkdir -p $OUT/server

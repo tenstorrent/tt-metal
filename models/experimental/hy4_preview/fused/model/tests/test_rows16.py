@@ -85,7 +85,13 @@ def build(
                 moe_layer=moe_from + n if real else None,
             )
         st.add_layer(
-            n, L.layer_weights(ref.weights(), None), torch.randn(64, generator=g), 2 * n, 2 * n + 1, cache_layer=n, **mlp
+            n,
+            L.layer_weights(ref.weights(), None),
+            torch.randn(64, generator=g),
+            2 * n,
+            2 * n + 1,
+            cache_layer=n,
+            **mlp,
         )
         logger.info(f"HY4_R16M mock: layer {n} added, L1 tensors {st.l1_bytes()} B per core")
     for users, set_cache in ((ROWS, st.set_cache), (2 * ROWS, st.set_cache16)):
@@ -99,9 +105,7 @@ def build(
         kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh_device, cfg))
         ttnn.deallocate(packed)
         user = (lambda u: u % ROWS) if pairs else (lambda u: u)
-        sel = hs.make_selection(
-            mesh_device, cfg, [hs.spread_ids(cfg, 8, seed=20 + user(u)) for u in range(cfg.users)]
-        )
+        sel = hs.make_selection(mesh_device, cfg, [hs.spread_ids(cfg, 8, seed=20 + user(u)) for u in range(cfg.users)])
         set_cache(cfg, kv, sel)
     _, _, cos, sin = tables(2 * ROWS)
     st.set_rope(cos[:ROWS], sin[:ROWS])
@@ -142,7 +146,9 @@ def test_mock(mesh_device, layers):
     # an 8-row step on the 16-row layout: every program, as today's step_programs
     programs = st.step_programs()
     Stack.launch(programs)
-    logger.info(f"HY4_R16M mock {layers} layer(s): the 8-row step on the 16-row layout: {len(programs)} programs compiled")
+    logger.info(
+        f"HY4_R16M mock {layers} layer(s): the 8-row step on the 16-row layout: {len(programs)} programs compiled"
+    )
     # a 16-row pass: per layer P1, P2, MLP
     n16 = 0
     for state in st.layers:

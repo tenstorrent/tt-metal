@@ -237,7 +237,9 @@ def test_link2_layout(mesh_device):
     cores_of = lambda k: {(c.x, c.y) for c in ttnn.corerange_to_cores(k.core_ranges)}
     for coord in mlp.topo.chips:
         desc, _ = mlp._chip_program(coord, post=True)
-        senders = sorted(c for k in desc.kernels if str(k.kernel_source).endswith("collective_sender.cpp") for c in cores_of(k))
+        senders = sorted(
+            c for k in desc.kernels if str(k.kernel_source).endswith("collective_sender.cpp") for c in cores_of(k)
+        )
         root = coord == mlp.topo.root
         want = [M.SENDER] + ([M.X_SENDER2] if root and mlp.link2 >= 2 else []) + ([] if root else [M.SENDER2])
         assert senders == sorted(want), (coord, senders)
@@ -247,7 +249,9 @@ def test_link2_layout(mesh_device):
         hub = desc.kernels[0]
         parts = dict(hub.defines).get("HY4L_X_PARTS", "1")
         assert parts == ("2" if mlp.link2 >= 2 else "1"), (coord, parts)
-    logger.info(f"HY4_G50 link2 = {mlp.link2}: the second senders of {len(mlp.topo.chips)} programs as said; split {mlp.t.split} of {mlp.t.parts} parts")
+    logger.info(
+        f"HY4_G50 link2 = {mlp.link2}: the second senders of {len(mlp.topo.chips)} programs as said; split {mlp.t.split} of {mlp.t.parts} parts"
+    )
 
 
 @galaxy

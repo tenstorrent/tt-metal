@@ -35,7 +35,9 @@ def enc():
 
 
 def test_a_long_chat_is_prefilled_and_its_next_turn_restarts_on_the_grid(enc):
-    factory = lambda: ScriptedChatModel(MODEL_DIR, rows=2, max_positions=40_000, prefill=True, record=True)  # noqa: E731
+    factory = lambda: ScriptedChatModel(
+        MODEL_DIR, rows=2, max_positions=40_000, prefill=True, record=True
+    )  # noqa: E731
     with Running(factory) as s:
         st = s.client.get("/stats").json()
         assert st["prefill"] == {"chunk": CHUNK, "grid": CHUNK, "min_tokens": 64, "decode_between": 4}
@@ -66,10 +68,20 @@ def test_a_long_chat_is_prefilled_and_its_next_turn_restarts_on_the_grid(enc):
         assert events[4:] == [("step", k) for k in range(steps1)]
         assert s.model.calls[0] == ((ids[-1], None), (n - 1, None))
         st = s.client.get("/stats").json()
-        assert (st["prefill_passes"], st["prefill_tokens"], st["prompt_tokens_fed"], st["passes"]) == (3, n - 1, 1, steps1)
+        assert (st["prefill_passes"], st["prefill_tokens"], st["prompt_tokens_fed"], st["passes"]) == (
+            3,
+            n - 1,
+            1,
+            steps1,
+        )
         assert st["prefill_s"] > 0 and st["step_s"] > 0 and st["first_tokens"] == 1 and st["admit_to_first_s_max"] > 0
         last = st["recent_requests"][-1]
-        assert (last["prompt_tokens"], last["reused_tokens"], last["prefill_tokens"], last["step_tokens"]) == (n, 0, n - 1, 1)
+        assert (last["prompt_tokens"], last["reused_tokens"], last["prefill_tokens"], last["step_tokens"]) == (
+            n,
+            0,
+            n - 1,
+            1,
+        )
         assert last["prefill_passes"] == 3 and last["admit_to_first_s"] == st["admit_to_first_s_sum"]
 
         # ---- turn 2, streamed: the row holds turn 1's prompt and reply; the new prompt shares the whole first
@@ -117,7 +129,9 @@ def test_a_long_chat_is_prefilled_and_its_next_turn_restarts_on_the_grid(enc):
 
 def test_the_loop_parameters_reach_the_loop(enc):
     """DecodeServer(prefill_min_tokens=, decode_between=): a prompt the default would feed by steps is prefilled."""
-    factory = lambda: ScriptedChatModel(MODEL_DIR, rows=1, max_positions=2048, prefill=True, prefill_chunk=16, prefill_grid=16)  # noqa: E731
+    factory = lambda: ScriptedChatModel(
+        MODEL_DIR, rows=1, max_positions=2048, prefill=True, prefill_chunk=16, prefill_grid=16
+    )  # noqa: E731
     with Running(factory, prefill_min_tokens=8, decode_between=1) as s:
         assert s.client.get("/stats").json()["prefill"] == {"chunk": 16, "grid": 16, "min_tokens": 8, "decode_between": 1}  # fmt: skip
         ids, _, content, reply_ids = expected(enc, USER)

@@ -19,12 +19,12 @@
 
 #include "../kernels/collective_turn.hpp"
 
-#define CHECK(c, what)                                                    \
-    do {                                                                  \
-        if (!(c)) {                                                       \
+#define CHECK(c, what)                                                      \
+    do {                                                                    \
+        if (!(c)) {                                                         \
             std::fprintf(stderr, "FAILED: %s (line %d)\n", what, __LINE__); \
-            std::exit(1);                                                 \
-        }                                                                 \
+            std::exit(1);                                                   \
+        }                                                                   \
     } while (0)
 
 struct Model {

@@ -89,7 +89,8 @@ void kernel_main() {
         const uint32_t ids_addr = get_arg_val<uint32_t>(5);
         const uint32_t walk_addr = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 0);
         for (uint32_t k = 1; k < 4; ++k) {
-            noc_async_read(TensorAccessor(ids_args, ids_addr + k * IDS, IDS).get_noc_addr(0), scratch + (2 + k) * IDS, IDS);
+            noc_async_read(
+                TensorAccessor(ids_args, ids_addr + k * IDS, IDS).get_noc_addr(0), scratch + (2 + k) * IDS, IDS);
         }
         const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
         noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
@@ -121,7 +122,8 @@ void kernel_main() {
                     const uint32_t width = (wiring[r] >> 16) & 0xFFu;
                     if (width != 0 && first + width <= 8 && pos[first] < IDLE_FROM) {
                         uint32_t a = 0;
-                        while (a + 1 < width && pos[first + a + 1] < IDLE_FROM && fed[first + a + 1] == words[first + a]) {
+                        while (a + 1 < width && pos[first + a + 1] < IDLE_FROM &&
+                               fed[first + a + 1] == words[first + a]) {
                             ++a;
                         }
                         const uint32_t q = pos[first] + a + 1 + index;

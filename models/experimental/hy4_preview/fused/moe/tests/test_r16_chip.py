@@ -96,7 +96,9 @@ def check_bases(op, label):
         "router": op.r_cores,
     }
     seen = {name: sorted({at(c) for c in cores}) for name, cores in roles.items()}
-    logger.info(f"HY4_R16 {label}: large buffer bases by role {dict((k, [hex(a) for a in v]) for k, v in seen.items())}")
+    logger.info(
+        f"HY4_R16 {label}: large buffer bases by role {dict((k, [hex(a) for a in v]) for k, v in seen.items())}"
+    )
     bases = {a for v in seen.values() for a in v}
     assert len(bases) == 1 and 0 not in bases, f"{label}: the roles' large buffers do not start at one address: {seen}"
 

@@ -19,8 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
-MODEL = os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview")
-BODIES = os.environ.get("HY4_AGENTX_BODIES", "/mnt/data/zni/hy4/serve_runs/capture1/bodies")
+MODEL = os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview")
+BODIES = os.environ.get("HY4_AGENTX_BODIES", "generated/hy4_preview/serve_runs/capture1/bodies")
 
 pytest.importorskip("vllm")
 if not os.path.isfile(os.path.join(MODEL, "tokenizer.json")):
@@ -72,9 +72,19 @@ def conversations():
     made = [{"role": "system", "content": "You are a careful assistant. " * 40}]
     turns = []
     for k in range(6):
-        made.append({"role": "user", "content": f"Question {k}: " + "explain the tide tables of a harbour in detail. " * (60 + 25 * k)})
+        made.append(
+            {
+                "role": "user",
+                "content": f"Question {k}: " + "explain the tide tables of a harbour in detail. " * (60 + 25 * k),
+            }
+        )
         turns.append(enc.render({"messages": list(made)}))
-        made.append({"role": "assistant", "content": f"Answer {k}: " + "the tide follows the moon and the shape of the coast. " * (30 + 10 * k)})
+        made.append(
+            {
+                "role": "assistant",
+                "content": f"Answer {k}: " + "the tide follows the moon and the shape of the coast. " * (30 + 10 * k),
+            }
+        )
     out = [("made up", turns)]
     by_head = {}
     for path in sorted(glob.glob(f"{BODIES}/*.json"))[:400]:
@@ -151,7 +161,12 @@ def test_a_stream_primed_with_the_prompts_end_reads_the_same(renderers):
              "def tide(t):\n    return 2.1 * math.sin(t / 12.42 * 2 * math.pi)  # metres\n"]  # fmt: skip
     outputs = [enc.encode_whole(t).tolist() for t in texts]
     outputs.append(outputs[0][3:40])  # (begins inside the text: a split character is possible)
-    outputs.append([enc.tokenizer.token_to_id("<think:opensource>")] + outputs[1][:20] + [enc.tokenizer.token_to_id("</think:opensource>")] + outputs[0][:30])
+    outputs.append(
+        [enc.tokenizer.token_to_id("<think:opensource>")]
+        + outputs[1][:20]
+        + [enc.tokenizer.token_to_id("</think:opensource>")]
+        + outputs[0][:30]
+    )
     outputs.append([int(t) for t in rng.integers(1000, 110000, 300)])
     prompts = [turns[-1] for _, turns in conversations()]
     cost = []
@@ -159,7 +174,11 @@ def test_a_stream_primed_with_the_prompts_end_reads_the_same(renderers):
         prompt_ids = enc.encode_whole(prompt_text).tolist()
         for skip in (True, False):
             for out in outputs:
-                request = SimpleNamespace(request_id="r", sampling_params=SamplingParams(max_tokens=8, skip_special_tokens=skip), prompt_token_ids=prompt_ids)
+                request = SimpleNamespace(
+                    request_id="r",
+                    sampling_params=SamplingParams(max_tokens=8, skip_special_tokens=skip),
+                    prompt_token_ids=prompt_ids,
+                )
                 pieces = []
                 for init in (trimmed, whole):
                     d = D.FastIncrementalDetokenizer.__new__(D.FastIncrementalDetokenizer)
@@ -172,5 +191,7 @@ def test_a_stream_primed_with_the_prompts_end_reads_the_same(renderers):
                 assert pieces[0] == pieces[1], (len(prompt_ids), skip, out[:6])
     n = max(c[1] for c in cost)
     first = lambda own: 1e3 * max(t for o, m, t in cost if o == own and m == n)
-    print(f"\nHY4_RENDER the first piece behind a {n}-token prompt: primed with the last {VR.PRIME_TOKENS} tokens {first(True):.2f} ms, with the whole prompt {first(False):.1f} ms")
+    print(
+        f"\nHY4_RENDER the first piece behind a {n}-token prompt: primed with the last {VR.PRIME_TOKENS} tokens {first(True):.2f} ms, with the whole prompt {first(False):.1f} ms"
+    )
     assert first(True) < first(False)

@@ -117,7 +117,7 @@ DRAFT_MB = 1700
 # chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
 # MiB a chip, a table
 TABLE_SHARD_MB = 1370
-MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
 def _ints(value) -> list:

@@ -162,7 +162,9 @@ def _one_size(device, S):
     op.trims = frozenset({"out", "skip", "xg"})
     grid = device.compute_with_storage_grid_size()
     op.grid = (grid.x, grid.y)
-    idx_rm, w_rm, offsets, x_tiles, y, counts, regions = [ttnn.to_device(t, device, memory_config=DRAM) for t in _host_tensors(a)]
+    idx_rm, w_rm, offsets, x_tiles, y, counts, regions = [
+        ttnn.to_device(t, device, memory_config=DRAM) for t in _host_tensors(a)
+    ]
     mask = _rm(a["mask"], ttnn.int32, device)
     op.local_ids = _rm(torch.arange(LOCAL).to(torch.int32), ttnn.uint32, device)
     for tag, case in (("case A", a), ("case B", b)):

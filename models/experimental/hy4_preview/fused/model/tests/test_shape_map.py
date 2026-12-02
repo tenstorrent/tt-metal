@@ -41,7 +41,6 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.layer_attn import program as A
-from models.experimental.hy4_preview.fused.layer_common import transport as tp
 from models.experimental.hy4_preview.fused.model import decode_model as DM
 from models.experimental.hy4_preview.fused.model.program import ROWS, Stack, is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
@@ -56,7 +55,9 @@ BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
 # at these contexts (test_shape_cost.py's form): the scan then reads what a conversation of that length holds
 _ctx = os.environ.get("HY4_MAP_CONTEXTS", "")
 CONTEXTS = (
-    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958] if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
+    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
+    if _ctx == "agentx"
+    else [int(v) for v in _ctx.split(",") if v]
 )
 assert len(CONTEXTS) in (0, 8), CONTEXTS
 LIVE = [int(v) for v in os.environ.get("HY4_SHAPE_LIVE", "8,6,4,3,2,1").split(",")]
@@ -292,7 +293,8 @@ def test_shape_map(monkeypatch):
                 )
             logger.info(
                 f"HY4_MAP {label} PREFIXES (IN | layers 0..k-1, ms, min of three rounds of 20): IN alone "
-                f"{min(in_ms):.3f}; " + "; ".join(f"k={k} {ms(k):.3f}" for k in sorted(times) if k)
+                f"{min(in_ms):.3f}; "
+                + "; ".join(f"k={k} {ms(k):.3f}" for k in sorted(times) if k)
                 + f"; the step's trace {min(totals[8]):.3f}"
                 + (
                     f" (HEAD with its launch {1e3 * (min(totals[8]) - ms(len(order))):.1f} us)"
@@ -383,9 +385,14 @@ def test_shape_map(monkeypatch):
 
                     from models.experimental.hy4_preview.fused.layer_attn.tests import test_p2 as TP2
 
-                    TP2.stage_times(SimpleNamespace(a=st._set_of(st.layers[max(PREFIXES) - 1])), f"step map layer {rows[-1]['layer']}")
+                    TP2.stage_times(
+                        SimpleNamespace(a=st._set_of(st.layers[max(PREFIXES) - 1])),
+                        f"step map layer {rows[-1]['layer']}",
+                    )
                 except Exception as e:  # (another piece's reader: its lines are a courtesy)
-                    logger.info(f"HY4_MAP {label}: the attention half's stage reader did not run: {type(e).__name__}: {e}")
+                    logger.info(
+                        f"HY4_MAP {label}: the attention half's stage reader did not run: {type(e).__name__}: {e}"
+                    )
 
         for live in STAGES:
             stages(live)

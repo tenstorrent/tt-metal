@@ -99,7 +99,8 @@ int main(int argc, char** argv) {
         // the row payload in two halves: each source's two stagings (4 slots each), then its landing (8 slots)
         const uint32_t HALF = hy4v::HALF;
         for (uint32_t s = 0; s < sources; ++s) {
-            std::vector<uint32_t> half_staging[2] = {std::vector<uint32_t>(HALF, STALE), std::vector<uint32_t>(HALF, STALE)};
+            std::vector<uint32_t> half_staging[2] = {
+                std::vector<uint32_t>(HALF, STALE), std::vector<uint32_t>(HALF, STALE)};
             for (uint32_t u = 0; u < USERS; ++u) {
                 if (!hy4v::is_sent(mask, u)) {
                     continue;
@@ -138,7 +139,8 @@ int main(int argc, char** argv) {
             }
             for (uint32_t u = 0; u < USERS; ++u) {
                 if (hy4v::is_sent(mask, u) && row_landing[hy4v::row_place(mask, u)] != ((s << 8) | u)) {
-                    return fail("a row read another row's column result", mask, u, row_landing[hy4v::row_place(mask, u)]);
+                    return fail(
+                        "a row read another row's column result", mask, u, row_landing[hy4v::row_place(mask, u)]);
                 }
             }
         }

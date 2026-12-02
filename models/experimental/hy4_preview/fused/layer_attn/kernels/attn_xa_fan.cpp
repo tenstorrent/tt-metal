@@ -42,7 +42,9 @@
 
 namespace {
 constexpr uint32_t NONE = 0xFFFFFFFFu;
-constexpr uint32_t ST_XA1 = 0xE2u << 24;  // the fan-out: chips' Xa payloads missing (bits 0..15: the missing chips' ids mod 16; above: how many)
+constexpr uint32_t ST_XA1 =
+    0xE2u
+    << 24;  // the fan-out: chips' Xa payloads missing (bits 0..15: the missing chips' ids mod 16; above: how many)
 constexpr uint32_t MAX_SOURCES = 32;
 constexpr uint32_t CELL = 64;  // bytes of a source's counter cell
 
@@ -90,8 +92,7 @@ void kernel_main() {
         for (uint32_t k = 0; k < n_left;) {
             const uint32_t s = sources + 4 * left[k];
             const uint32_t chip = get_arg_val<uint32_t>(s);
-            volatile tt_l1_ptr uint32_t* cell =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counters + CELL * chip);
+            volatile tt_l1_ptr uint32_t* cell = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counters + CELL * chip);
             if (cell[0] == 0) {
                 ++k;
                 continue;

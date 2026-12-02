@@ -54,7 +54,9 @@ def test_stack_l1(mesh_device):
     label = f"stack L1 [{TD.LAYERS} layers, ring {DEFAULT_RING + EXTRA} B ({EXTRA} more than the default), a probe tensor from {low} to {top} on every core]"
     bridge, stage, error = None, "build", None
     try:
-        bridge = pb.PrefillBridge(mesh, num_layers=TD.LAYERS, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout="tp32")
+        bridge = pb.PrefillBridge(
+            mesh, num_layers=TD.LAYERS, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout="tp32"
+        )
         bridge.build()
         stage = "capture"
         bridge.runtime.capture_trace(bridge.kv_caches)
@@ -64,7 +66,11 @@ def test_stack_l1(mesh_device):
     clash = [line.strip() for line in (error or "").splitlines() if "clash" in line or "circular buffer" in line]
     logger.info(
         f"HY4_STACKL1 {label}: stage reached: {stage}; "
-        + ("every program of the stack was prepared with its static buffers below the probe" if error is None else f"stopped: {(clash or [error[:400]])[0][:400]}")
+        + (
+            "every program of the stack was prepared with its static buffers below the probe"
+            if error is None
+            else f"stopped: {(clash or [error[:400]])[0][:400]}"
+        )
     )
     try:
         if bridge is not None:

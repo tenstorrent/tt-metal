@@ -3,7 +3,7 @@
 
 """The static checks of fused/moe/audit.py over the chip program's option sets, on the mock Galaxy (nothing runs):
 
-    HY4_MOCK=1 run_in_ktree.sh mlpt_audit_mock <this file>
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_galaxy.yaml> pytest <this file>
 
 Per option set the program is compiled, then: one producer and one consumer per circular buffer and core
 (cb_audit), and for every union size from 0 to the largest (with no plain slot, with the program's, and with every
@@ -103,9 +103,9 @@ def test_fidelity_handover(device):
     )
     built = {}
     for fid in ("custom_mm", "p02"):
-        os.environ["HY4_MOE_ALLOW_MASK_CUT2"] = (
-            "1"  # (the set that stalls, built on the mock only: it is what is compared)
-        )
+        os.environ[
+            "HY4_MOE_ALLOW_MASK_CUT2"
+        ] = "1"  # (the set that stalls, built on the mock only: it is what is compared)
         try:
             op = RoutedExperts(device, L.tp_share(32), fidelity=fid, **opts)
         finally:

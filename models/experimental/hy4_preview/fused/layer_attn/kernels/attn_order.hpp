@@ -60,7 +60,8 @@ inline uint32_t stage(uint32_t mask, uint32_t count, uint32_t limit, Sample samp
 // already in the buffer when its turn comes. If the bound runs out, the places not delivered yet are delivered as
 // the buffer holds them (the count is exact in every outcome). Returns the partners that never landed.
 template <typename Sample, typename Fetch, typename Deliver>
-inline uint32_t stage_placed(uint32_t mask, uint32_t count, uint32_t limit, Sample sample, Fetch fetch, Deliver deliver) {
+inline uint32_t stage_placed(
+    uint32_t mask, uint32_t count, uint32_t limit, Sample sample, Fetch fetch, Deliver deliver) {
     uint32_t remaining = mask;  // not delivered yet
     uint32_t fetched = 0;       // landed and read into their places
     uint32_t pushed = 0;
