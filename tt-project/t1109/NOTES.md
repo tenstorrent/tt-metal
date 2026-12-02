@@ -209,3 +209,11 @@ sent at run end, `ttp note` is live; result.json `message` is the chat answer.
      final`, check TABLE.txt, `ttp obligation receipt o379`, remove `/home/smarton/fasth3/data/t1109/jit` (7.1 G of
      compile cache) and `tmp/`, hand off done. Not done and to be named so: cell sweep-rest ('box time goes to the
      layer test and the controls'), the Sol rows.
+
+### The wait probe (19:10 PST 12-01)
+`probe1109.sh` (the `retry_when`) changed twice by rename: (a) it wakes the task when the driver `sweep1109c` is gone with
+labels open (`ttp detach --check tt-project/state/runs/4059/sweep1109c`: 1 = running), since no marker file would ever
+come after a kill or reboot; (b) hf waits for lx at most 45 minutes after `out/post-hf.done`, so the two adapters are read
+in one wake. Job 047 (hf) at 19:10 PST: place 3 in blx04's queue, behind 045 (task #1108) and 046 (task #1112); the broker
+was running its own fabric check. lx is submitted by the chain when hf's job has ended (sweep1109.sh goes on after a
+failed label unless its safety stop file exists).
