@@ -37,6 +37,9 @@
 // cross both matmuls as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves;
 // a bf16 / bfloat8_b output's own rounding dominates that truncation (plain combine). The pilot (-k rows,
 // cb_pilot_rows) is held through pass 2 for the centred normalize.
+// Float32 input (EXACT_MOMENTS): x never crosses srcA before the shift. It is copied to DEST as fp32 (cb_input_f32),
+// the SFPU forms x - k (pass 1: S, Q directly, no shift correction; pass 2: step A of the centred normalize, which
+// every Float32 group takes); the pilot rows and the group shift then carry k as Float32 (fp32_moments_group).
 // Every helper keeps its default INPUT_AND_OUTPUT data-format reconfig; the one boot is the matmul
 // contract compute_kernel_hw_startup<SrcOrder::Reverse>.
 
@@ -85,6 +88,9 @@ constexpr uint32_t cb_output_rm = gn_args::cb::OUTPUT_RM;  // sharded RM: the ou
 // resident tail for pass 2, followed by the re-read head - exactly the pass-2 order.
 constexpr uint32_t cb_input_tiles = gn_args::cb::INPUT_TILES;
 constexpr uint32_t cb_input_keep = gn_args::cb::INPUT_KEEP;
+// Float32 input only: a third view of the same ring, configured UnpackToDestFp32, so copy_tile puts x in DEST as fp32
+// (srcA would hold it as tf32). It is never waited, pushed or popped: f32_view_at points it at the walked view.
+constexpr uint32_t cb_input_f32 = gn_args::cb::INPUT_F32;
 constexpr uint32_t cb_output_tiles = gn_args::cb::OUTPUT_TILES;
 constexpr uint32_t cb_neg_one =
     gn_args::cb::NEG_ONE;  // constant -1 (bf16, compute-generated once): the root finalize's in0 (-k, -S)
@@ -156,8 +162,12 @@ static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 o
 // per-channel moments are split hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute
 // re-splits (GATHER_ROWS 2) or folds (1) its partial. 0 (bf16 / bfloat8_b): neither - both matmuls read the moments
 // as tf32, which a bf16 / bfloat8_b output's own rounding (2^-9 / 2^-7) dominates.
+// EXACT_MOMENTS also keeps x off srcA until it is shifted (fp32_moments_walk, centred_window): srcA holds a Float32
+// x as tf32, which biases the moments by ~2^-11 * |mean| * |mean - k| and floors the normalize at
+// ~ulp_tf32(|mean|) / std.
 constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(compute_ct::EXACT_MOMENTS) != 0;
 static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair needs the exact moments");
+static_assert(!EXACT_MOMENTS || !SHARDED, "Float32 input is DRAM / L1 interleaved only");
 constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
 constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
 constexpr uint32_t OP_SEG_END = gn_args::OP_SEG_END;
@@ -166,6 +176,8 @@ constexpr uint32_t T = CHUNK_HT * W;
 // Tiles per DEST window of the pass-2 chain a*x - b': each element runs over the whole window, so its FPU init is paid
 // once per window, not per tile. The chain clamps it to DEST.
 constexpr uint32_t CHAIN_BLOCK = DEST_AUTO_LIMIT;
+// Float32 input: the slot after the tile being shifted holds its -k, so the centred window covers one tile less.
+constexpr uint32_t P2_BLOCK = EXACT_MOMENTS ? CHAIN_BLOCK - 1 : CHAIN_BLOCK;
 
 // b' lives in cb_chan_work (the expand's second matmul writes it there).
 constexpr uint32_t cb_bprime = cb_chan_work;
@@ -292,13 +304,16 @@ ALWI void skip_chunk(uint32_t cb) {
 // copy is needed.
 constexpr uint32_t S_DST = 0;
 constexpr uint32_t Q_DST = 1;
-// Slot 3 (K) holds -k per column lane: the pilot row broadcast by MOVB2D in the last window.
+constexpr uint32_t D_DST = 2;
+constexpr uint32_t K_DST = 3;
+// Slot 3 (K) holds -k per column lane: the pilot row broadcast by MOVB2D in the last window (Float32 input: the
+// pilot tile, copied in every window; slot 2 then holds x).
 static_assert(DEST_AUTO_LIMIT >= 4, "moments window needs 4 fp32 DEST tiles (S, Q, scratch D, shift capture K)");
 // DEST rows relative to slot S_DST (fp32: 64 rows per tile slot), used as instruction DstRow immediates.
 constexpr uint32_t MOM_S_ROW = S_DST * 64;
 constexpr uint32_t MOM_Q_ROW = Q_DST * 64;
-constexpr uint32_t MOM_D_ROW = 2 * 64;
-constexpr uint32_t MOM_K_ROW = 3 * 64;
+constexpr uint32_t MOM_D_ROW = D_DST * 64;
+constexpr uint32_t MOM_K_ROW = K_DST * 64;
 // Address-mod slots 0..5 (the SFPU owns 6 / 7); every later stock init reprograms the slots it uses.
 constexpr uint32_t AM_MOM_NONE = 0;     // no change (D adds, moves)
 constexpr uint32_t AM_MOM_A8 = 1;       // srcA += 8
@@ -555,12 +570,15 @@ sfpi_inline void fold_partial_sfpu() {
 // The end of the last window: shift correction (when the window captured -k), then the COL_MASK lane mask (which
 // also clears whatever the correction made of a padding lane's unspecified pilot value), then the hi / lo split of
 // both moments (EXACT_MOMENTS; a window with no rows holds zeros, whose split is zero: nothing to do).
+// EXACT_MOMENTS accumulates Sigma (x - k)^2 directly (fp32_moments_sfpu): no correction.
 sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int vc) {
-    if (shift) {
-        shift_correct_vector<0, 0>();
-        shift_correct_vector<0, 1>();
-        shift_correct_vector<1, 0>();
-        shift_correct_vector<1, 1>();
+    if constexpr (!EXACT_MOMENTS) {
+        if (shift) {
+            shift_correct_vector<0, 0>();
+            shift_correct_vector<0, 1>();
+            shift_correct_vector<1, 0>();
+            shift_correct_vector<1, 1>();
+        }
     }
     if constexpr (COL_MASK) {
         if (vc < static_cast<int>(P)) {
@@ -577,7 +595,91 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Float32 input (EXACT_MOMENTS): the shift x - k on the SFPU, in fp32.
+// x is copied to DEST from cb_input_f32 (UnpackToDestFp32: all 23 mantissa bits) and -k from cb_pilot_rows (Float32,
+// UnpackToDestFp32; the reader writes -k into rows 0..3 of faces 0 / 1, so row-group 0 of each face / parity is the
+// -k vector of that face's 8 columns of one parity). k is the pilot sample with 9 explicit mantissa bits
+// (reader K32_MASK): the root's -k matmul reads k as an srcA multiply operand, which keeps implicit + 9 bits.
+// An SFPU vector at sfpi index 8 * face + 2 * row_group + parity holds 4 rows x 8 columns (one parity) of a face;
+// faces F and F + 2 share columns, so all 8 of their vectors of one parity pair with the same -k vector.
+
+// Pass 1, one x tile (DEST 2) into S (DEST 0) and Q (DEST 1): S += d, Q += d * d, d = x + (-k) (DEST 3). Only the
+// column sums are consumed (sfpu_reduce REDUCE_COL), so each column's 8 vectors accumulate into the row-group-0
+// vector of face FC of its parity; the other rows of S / Q keep DEST's zeros.
+template <int FC, int PAR>
+sfpi_inline void fp32_moments_group() {
+    const sfpi::vFloat nk = sfpi::dst_reg[96 + 8 * FC + PAR];
+    sfpi::vFloat s = sfpi::dst_reg[8 * FC + PAR];
+    sfpi::vFloat q = sfpi::dst_reg[32 + 8 * FC + PAR];
+#pragma GCC unroll 8
+    for (int j = 0; j < 8; ++j) {
+        const sfpi::vFloat d = sfpi::vFloat(sfpi::dst_reg[64 + 8 * (FC + 2 * (j >> 2)) + 2 * (j & 3) + PAR]) + nk;
+        s = s + d;
+        q = q + d * d;
+    }
+    sfpi::dst_reg[8 * FC + PAR] = s;
+    sfpi::dst_reg[32 + 8 * FC + PAR] = q;
+}
+sfpi_inline void fp32_moments_sfpu() {
+    fp32_moments_group<0, 0>();
+    fp32_moments_group<0, 1>();
+    fp32_moments_group<1, 0>();
+    fp32_moments_group<1, 1>();
+}
+
+// Pass 2, centred step A on the tile at the SFPU base: d = x + (-k) (-k in the next tile slot), rounded to the
+// implicit + 9 mantissa bits an srcA multiply operand keeps, so step B's MOVD2A (truncating to tf32) and multiply
+// take d exactly as rounded (round half away from zero on the magnitude bits; truncating instead nearly doubles the
+// normalize's error).
+constexpr uint32_t SRCA_MUL_HALF_ULP = 0x2000u;
+constexpr uint32_t SRCA_MUL_MASK = 0xFFFFC000u;
+template <int FC, int PAR>
+sfpi_inline void fp32_centre_group() {
+    const sfpi::vFloat nk = sfpi::dst_reg[32 + 8 * FC + PAR];
+#pragma GCC unroll 8
+    for (int j = 0; j < 8; ++j) {
+        const int i = 8 * FC + PAR + 16 * (j >> 2) + 2 * (j & 3);
+        const sfpi::vFloat d = sfpi::vFloat(sfpi::dst_reg[i]) + nk;
+        sfpi::dst_reg[i] = sfpi::as<sfpi::vFloat>(
+            (sfpi::as<sfpi::vUInt>(d) + sfpi::vUInt(SRCA_MUL_HALF_ULP)) & sfpi::vUInt(SRCA_MUL_MASK));
+    }
+}
+sfpi_inline void fp32_centre_sfpu() {
+    fp32_centre_group<0, 0>();
+    fp32_centre_group<0, 1>();
+    fp32_centre_group<1, 0>();
+    fp32_centre_group<1, 1>();
+}
 #endif
+
+// The Float32 view of the input ring fronts what the walked view x_cb fronts. Only the unpacker reads a CB's read
+// pointer, so it alone is set.
+ALWI void f32_view_at([[maybe_unused]] uint32_t x_cb) {
+#ifdef TRISC_UNPACK
+    get_local_cb_interface(get_operand_id(cb_input_f32)).fifo_rd_ptr =
+        get_local_cb_interface(get_operand_id(x_cb)).fifo_rd_ptr;
+#endif
+}
+
+// Pilot + x copies into DEST, both Float32 UnpackToDestFp32 CBs (one config serves both), then the SFPU init.
+ALWI void fp32_shift_init(uint32_t x_cb) {
+    f32_view_at(x_cb);
+    reconfig_data_format_srca(cb_pilot_rows);
+    copy_init(cb_pilot_rows);
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+}
+
+// Pass 1 of one channel tile on Float32 input: rows tile rows from ring tile row row0, channel tile c.
+ALWI void fp32_moments_walk(uint32_t row0, uint32_t rows, uint32_t c) {
+    fp32_shift_init(cb_input_tiles);
+    copy_tile(cb_pilot_rows, c, K_DST);
+    for (uint32_t r = 0; r < rows; ++r) {
+        copy_tile(cb_input_f32, (row0 + r) * W + c, D_DST);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_moments_sfpu, S_DST, ckernel::VectorMode::None)));
+    }
+}
 
 // matmul_block PostComputeFn of the collapse (runs on every thread; the SFPU work is the math thread's).
 struct SplitPartialHiLo {
@@ -616,11 +718,17 @@ NOINLINE_BLOCK_OP void moments_rows(
             cb_pop_front(cb_sum_acc, 1);
             cb_pop_front(cb_sumsq_acc, 1);
         }
-        moments_init(x_cb);
         const uint32_t rows_c = c < w_valid ? rows : 0;
-        for (uint32_t r = 0; r < rows_c; ++r) {
-            UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
-            MATH((moments_math_tile(last && r == 0)));
+        if constexpr (EXACT_MOMENTS) {
+            if (rows_c > 0) {
+                fp32_moments_walk(row0, rows_c, c);
+            }
+        } else {
+            moments_init(x_cb);
+            for (uint32_t r = 0; r < rows_c; ++r) {
+                UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
+                MATH((moments_math_tile(last && r == 0)));
+            }
         }
         MATH((math::clear_dst_reg_addr()));
         if (last) {
@@ -796,16 +904,29 @@ ALWI void p2_mul_tile(uint32_t x_cb, uint32_t xi, uint32_t w, uint32_t dst) {
 //   A  DEST[t]  = x + (-k)          add_tiles_bcast_rows (the pilot row, held through pass 2)
 //   B  DEST[t]  = DEST[t] * a       mul_reuse_dest_tiles<DEST_TO_SRCA> (DEST -> srcA, a full tile on srcB)
 //   C  DEST[t] += 0 - b''           the seed (p2_seed_*) with b'' (rows 16..31 of cb_bprime) and DEST accumulate
+// Float32 input (EXACT_MOMENTS, every group, cnt < CHAIN_BLOCK): step A copies -k into slot t + 1 and x into slot t
+// (the next tile's x then overwrites that -k), then fp32_centre_sfpu (d = x - k in fp32, rounded to what srcA
+// multiplies exactly), since srcA would hold x as tf32.
 // Tile t reads x tile xi (xi0, +1 per tile; when w wraps from wrap_at back to reset_to, xi skips the W - (wrap_at -
 // reset_to) tiles of the row it does not cover) and channel tile w (w0, +1, wrapping).
 NOINLINE_BLOCK_OP void centred_window(
     uint32_t x_cb, uint32_t cnt, uint32_t xi0, uint32_t w0, uint32_t wrap_at, uint32_t reset_to) {
     const uint32_t skip = W - (wrap_at - reset_to);
-    reconfig_data_format(x_cb, cb_pilot_rows);
-    add_bcast_rows_init(x_cb, cb_pilot_rows);
+    if constexpr (EXACT_MOMENTS) {
+        fp32_shift_init(x_cb);
+    } else {
+        reconfig_data_format(x_cb, cb_pilot_rows);
+        add_bcast_rows_init(x_cb, cb_pilot_rows);
+    }
     uint32_t xi = xi0, w = w0;
     for (uint32_t t = 0; t < cnt; ++t) {
-        add_tiles_bcast_rows(x_cb, cb_pilot_rows, xi, w, t);
+        if constexpr (EXACT_MOMENTS) {
+            copy_tile(cb_pilot_rows, w, t + 1);
+            copy_tile(cb_input_f32, xi, t);
+            MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_centre_sfpu, t, ckernel::VectorMode::None)));
+        } else {
+            add_tiles_bcast_rows(x_cb, cb_pilot_rows, xi, w, t);
+        }
         if (w + 1 == wrap_at) {
             w = reset_to;
             xi += skip + 1;
@@ -814,7 +935,13 @@ NOINLINE_BLOCK_OP void centred_window(
             ++xi;
         }
     }
-    reconfig_data_format_srcb(cb_chan_scale);
+    if constexpr (EXACT_MOMENTS) {
+        // Step B's MOVD2A reads the SFPU's results; srcA goes back to x_cb's tf32 so MOVD2A moves 19 bits.
+        MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+        reconfig_data_format(x_cb, cb_chan_scale);
+    } else {
+        reconfig_data_format_srcb(cb_chan_scale);
+    }
     mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_chan_scale);
     w = w0;
     for (uint32_t t = 0; t < cnt; ++t) {
@@ -832,7 +959,12 @@ NOINLINE_BLOCK_OP void centred_window(
 // gate the folded form's ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred
 // form wins.
 constexpr uint32_t CENTRE_MR_BITS = 0x40800000u;  // 4.0f
-ALWI bool centred_gate(uint32_t page) {
+ALWI bool centred_gate([[maybe_unused]] uint32_t page) {
+    if constexpr (EXACT_MOMENTS) {
+        // Float32: always centred. The folded form's ~2^-11 * |mean| / std term is far above a Float32 output's
+        // rounding at any mean; the centred form's error does not grow with the mean.
+        return true;
+    }
     uint32_t flag = 0;
     UNPACK({
         invalidate_l1_cache();
@@ -891,13 +1023,14 @@ ALWI uint32_t output_cb_for([[maybe_unused]] uint32_t q) {
 // DEST = x*a - b' for n tiles of x_cb from tile x0 (x0 a multiple of W: tile i is channel tile i mod W) -> out_cb.
 // The caller waits x, a and b'.
 ALWI void normalize_tiles(uint32_t x_cb, uint32_t x0, uint32_t n, uint32_t out_cb, bool centred) {
+    centred = EXACT_MOMENTS || centred;
     if (!centred) {
         p2_init(x_cb);
     }
     pack_reconfig_data_format(out_cb);
     uint32_t w = 0;
-    for (uint32_t i = 0; i < n; i += CHAIN_BLOCK) {
-        const uint32_t cnt = n - i < CHAIN_BLOCK ? n - i : CHAIN_BLOCK;
+    for (uint32_t i = 0; i < n; i += P2_BLOCK) {
+        const uint32_t cnt = n - i < P2_BLOCK ? n - i : P2_BLOCK;
         cb_reserve_back(out_cb, cnt);
         tile_regs_acquire();
         if (centred) {

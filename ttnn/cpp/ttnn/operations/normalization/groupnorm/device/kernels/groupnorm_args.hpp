@@ -30,6 +30,7 @@ constexpr uint32_t INPUT_RM = 0;
 constexpr uint32_t OUTPUT_RM = 1;     // sharded RM: the output shard
 constexpr uint32_t INPUT_TILES = 2;   // input ring, pass-1 view (alias group A)
 constexpr uint32_t INPUT_KEEP = 3;    // input ring, pass-2 view (alias group A)
+constexpr uint32_t INPUT_F32 = 4;     // input ring, Float32 input's UnpackToDestFp32 view (alias group A)
 constexpr uint32_t OUTPUT_TILES = 5;  // interleaved: the writer's output share; sharded TILE: the output shard
 constexpr uint32_t NEG_ONE = 6;       // constant -1 (bf16)
 constexpr uint32_t SUM_ACC = 7;       // alias group E

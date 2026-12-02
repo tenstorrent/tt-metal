@@ -177,8 +177,14 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         desc.cbs.push_back(shard_backed_cb(output, plan, {cb::OUTPUT_TILES}, in_df));
     } else {
         const uint32_t ring_pages = plan.ring_pages != 0 ? plan.ring_pages : planner::input_ring_pages(plan);
-        desc.cbs.push_back(plain_cb(
-            ring_pages * in_tile, cores, {{cb::INPUT_TILES, {in_df, in_tile}}, {cb::INPUT_KEEP, {in_df, in_tile}}}));
+        CBDescriptor ring = plain_cb(
+            ring_pages * in_tile, cores, {{cb::INPUT_TILES, {in_df, in_tile}}, {cb::INPUT_KEEP, {in_df, in_tile}}});
+        if (plan.exact_moments) {
+            // Float32: compute's UnpackToDestFp32 view of the same bytes (no L1).
+            ring.format_descriptors.push_back(CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb::INPUT_F32), .data_format = in_df, .page_size = in_tile});
+        }
+        desc.cbs.push_back(std::move(ring));
         if (!sharded) {
             const uint32_t chunk_bytes = T * in_tile;
             const uint32_t seq_bytes = planner::OUT_SEQ_PAGES * planner::OUT_SEQ_PAGE_BYTES;
@@ -199,7 +205,10 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         cores,
         {{cb::SUMSQ_ACC, {f32_df, F32_TILE_BYTES}}, {cb::CHAN_WORK, {f32_df, F32_TILE_BYTES}}}));
     desc.cbs.push_back(plain_cb(W * BF16_TILE_BYTES, cores, {{cb::GROUP_MAP, {bf16_df, BF16_TILE_BYTES}}}));
-    desc.cbs.push_back(plain_cb(W * BF16_TILE_BYTES, cores, {{cb::PILOT_ROWS, {bf16_df, BF16_TILE_BYTES}}}));
+    // Float32 input: the pilot rows hold a Float32 k (compute copies them to DEST; planner::pilot_tile_bytes).
+    const uint32_t pilot_tile = planner::pilot_tile_bytes(fmt);
+    desc.cbs.push_back(
+        plain_cb(W * pilot_tile, cores, {{cb::PILOT_ROWS, {plan.exact_moments ? f32_df : bf16_df, pilot_tile}}}));
     desc.cbs.push_back(plain_cb(BF16_TILE_BYTES, cores, {{cb::NEG_ONE, {bf16_df, BF16_TILE_BYTES}}}));
     desc.cbs.push_back(plain_cb(F32_TILE_BYTES, cores, {{cb::GROUP_SHIFT, {f32_df, F32_TILE_BYTES}}}));
     if (hg != 0) {
@@ -460,6 +469,15 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     compute_config.unpack_to_dest_mode.assign(kUnpackModeSlots, UnpackToDestMode::Default);
     compute_config.unpack_to_dest_mode[cb::SUM_ACC] = UnpackToDestMode::UnpackToDestFp32;
     compute_config.unpack_to_dest_mode[cb::SUMSQ_ACC] = UnpackToDestMode::UnpackToDestFp32;
+    if (plan.exact_moments) {
+        // Float32 input: x and -k reach DEST whole (the FPU reads both only after the SFPU has shifted x).
+        compute_config.unpack_to_dest_mode[cb::INPUT_F32] = UnpackToDestMode::UnpackToDestFp32;
+        compute_config.unpack_to_dest_mode[cb::PILOT_ROWS] = UnpackToDestMode::UnpackToDestFp32;
+        if (is_rm) {
+            // Lossless tilize: through srcA the ring would already hold x as tf32.
+            compute_config.unpack_to_dest_mode[cb::INPUT_RM] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
     std::vector<KernelDescriptor> compute_kernels;
     for (uint32_t role = 0; role < 2; ++role) {
         if (role_cores[role].empty()) {

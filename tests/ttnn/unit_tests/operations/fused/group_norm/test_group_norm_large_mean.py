@@ -9,10 +9,9 @@ own rounding floor (the error of the fp64 reference rounded to the output dtype)
 costs nothing at large mean. That bar is also capped at 1.02x the error of the Welford implementation this op
 replaced, so it is never looser than that one was.
 
-fp32 output has no usable rounding floor (the FPU reads fp32 as tf32), so its bar stays 1.02x Welford. fp32 at
-mean >= 10 is a known gap: x reaches srcA as tf32 and an srcA multiply operand keeps only 10 of tf32's 11 mantissa
-bits, so the moments product x * (x - k) carries a ~2^-11 * |mean| * |mean - k| variance bias and the centred normalize
-a ~ulp_tf32(|mean|) / std floor. Those cases are strict xfails.
+fp32 output has no usable rounding floor (the FPU reads fp32 as tf32), so its bar stays 1.02x Welford, at every mean:
+the op shifts a Float32 x by its pilot in fp32 on the SFPU before x reaches the FPU, so neither the moments nor the
+centred normalize carry a term in |mean|.
 """
 
 import pytest
@@ -97,22 +96,17 @@ PATHS = [
     ("hw_non_aligned_200x1024", (1, 1, 200, 1024), 32, dict(), (0.00555, 0.06667, 0.32971, 0.90156)),
     ("bf8b_dram_512x768", (1, 1, 512, 768), 32, dict(dtype=B8), (0.00890, 0.02724, 0.01140, 0.01095)),
     ("fp32_dram_512x768", (1, 1, 512, 768), 32, dict(dtype=F32), (0.00138, 0.00138, 0.00138, 0.00138)),
+    # ROW_MAJOR Float32 is tilized on device (lossless: UnpackToDestFp32); Welford's bar is the TILE case's.
+    ("fp32_dram_rm_512x768", (1, 1, 512, 768), 32, dict(dtype=F32, layout=RM), (0.00138, 0.00138, 0.00138, 0.00138)),
 ]
 # fmt: on
-
-_FP32_GAP = pytest.mark.xfail(
-    strict=True,
-    reason="fp32 x crosses srcA as tf32 before the shift (moments product bias ~2^-11*|mean|*|mean-k|, "
-    "normalize floor ~ulp_tf32(|mean|)/std); fix: fp32 shift on the SFPU",
-)
 
 
 def _cases():
     for name, shape, G, placement, welford in PATHS:
         for i, mean in enumerate(MEANS):
             per_mean = {arch: errs[i] for arch, errs in welford.items()} if isinstance(welford, dict) else welford[i]
-            marks = [_FP32_GAP] if name.startswith("fp32") and mean >= 10 else []
-            yield pytest.param(shape, G, placement, per_mean, mean, id=f"{name}-mean{mean:g}", marks=marks)
+            yield pytest.param(shape, G, placement, per_mean, mean, id=f"{name}-mean{mean:g}")
 
 
 # Wormhole's 8x8 grid leaves no stream plan for 1760 channels at G=2; 3328 channels streams there.

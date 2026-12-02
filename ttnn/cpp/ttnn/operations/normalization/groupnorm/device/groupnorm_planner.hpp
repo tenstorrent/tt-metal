@@ -51,6 +51,11 @@ struct Formats {
     bool operator==(const Formats&) const = default;
 };
 
+// cb_pilot_rows page: bf16, or Float32 for a Float32 input, whose compute (EXACT_MOMENTS) copies a Float32 -k to DEST.
+inline uint32_t pilot_tile_bytes(const Formats& f) {
+    return f.in_dtype == tt::tt_metal::DataType::FLOAT32 ? F32_TILE_BYTES : BF16_TILE_BYTES;
+}
+
 // Everything the solve reads: the tensors' geometry and formats, the caller's choices and the device's L1 budget.
 // Integers only, so equal inputs memoize to one plan.
 struct PlanInputs {

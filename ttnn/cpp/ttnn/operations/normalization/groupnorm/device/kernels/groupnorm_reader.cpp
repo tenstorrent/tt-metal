@@ -34,9 +34,10 @@
 //
 // Formats: the input is bf16 or Float32 (IN_TILE_BYTES; DRAM interleaved only for Float32), gamma /
 // beta bf16 or Float32 (AFF_ELEM), ROW_MAJOR or TILE (AFF_TILE: row 0 of each (1, C) tile carries the values, read
-// as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is always bf16: a Float32 sample's upper
-// halfword (its bf16 truncation, a valid shift). The group map, pilot rows and -1 tile stay bf16; the affine maps
-// take gamma / beta's format (cb_gamma_rows page = AMAP_TILE_BYTES).
+// as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is bf16, except for a Float32 input: there it
+// is the sample truncated to 9 explicit mantissa bits (K32_MASK), and the pilot rows are Float32 with -k on rows
+// 0..3. The group map and -1 tile stay bf16; the affine maps take gamma / beta's format (cb_gamma_rows page =
+// AMAP_TILE_BYTES).
 //
 // Raw stores: map / affine-map one-hot stores and pilot row-0 copies have no helper
 // (generate_index_tile writes a ramp, fill_tile_column writes all 32 rows); DRAM reads are TensorAccessor.
@@ -214,6 +215,11 @@ void kernel_main() {
 
     // Input element bytes (bf16 2, Float32 4; bfloat8_b: its 1-byte mantissa, the exponents sit in the tile header).
     constexpr uint32_t IN_ELEM = IN_BFP8 ? 1 : IN_TILE_BYTES / 1024;
+    // Float32 input (compute's EXACT_MOMENTS): k keeps the sample's sign, exponent and top 9 mantissa bits, so it is
+    // exact wherever it goes: an srcA multiply operand (the root's -k matmul) keeps implicit + 9 bits, and compute
+    // shifts x by it in fp32 on the SFPU.
+    constexpr bool F32_IN = !IN_BFP8 && IN_ELEM == 4;
+    constexpr uint32_t K32_MASK = 0xFFFFC000u;
     constexpr uint32_t IN_HDR_BYTES = IN_BFP8 ? BFP8_EXP_BYTES : 0;  // ahead of face 0's elements
     constexpr uint32_t IN_FACE_BYTES = IN_BFP8 ? BFP8_FACE_BYTES : IN_TILE_BYTES / 4;
     constexpr uint32_t TILE_SEGMENT_BYTES = 32 * IN_ELEM;  // 32 channels of one stick
@@ -282,7 +288,8 @@ void kernel_main() {
     const uint32_t first_resident = num_chunks - K;
     const uint32_t staging = get_write_ptr(cb_affine_staging);
     volatile tt_l1_ptr uint16_t* sv = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(staging);
-    // k per group lane (bf16 bits): pilot rows, group shift and (RM staged) the k stick are built from it.
+    // k per group lane (bf16 bits; Float32 input: K32 bits): pilot rows, group shift and (RM staged) the k stick are
+    // built from it.
     uint32_t kv[MAX_LANES];
 
     // Every run of slice lanes [v, ve) inside one half row (16 lanes) whose channels ch.. (relative to the slice's
@@ -370,7 +377,8 @@ void kernel_main() {
 
     // ---------------- Shift rows from kv: lane v -> k of its group lane ----------------
     // cb_pilot_rows (bf16): -k (sign bit flipped: exact), the srcB operand of pass 1's x + (-k), a row broadcast:
-    // the unpacker reads only row 0 (faces 0/1), so rows 1..31 are never zeroed. Padding lanes keep whatever they
+    // the unpacker reads only row 0 (faces 0/1), so rows 1..31 are never zeroed (Float32 input: rows 0..3, read by
+    // the SFPU; rows 4..31 are copied to DEST but never read). Padding lanes keep whatever they
     // held (compute masks / skips them). cb_group_shift (root, Float32): +k per group lane in row 0, 0 past the
     // unit's lanes (rows 1..31 stay zero).
     auto build_shift_rows = [&](uint32_t l0, uint32_t off0, uint32_t vc, uint32_t lanes, uint32_t blk) {
@@ -380,7 +388,13 @@ void kernel_main() {
             const uint32_t pbase = get_write_ptr(cb_pilot_rows);
             for_each_run(l0, off0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
                 const uint32_t nk16 = kv[lane] ^ 0x8000u;  // -k
-                if constexpr (CG % 2 == 0) {
+                if constexpr (F32_IN) {
+                    // -k on rows 0..3 of faces 0 / 1: compute's SFPU reads it as one 4-row vector per face and parity.
+                    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase);
+                    for (uint32_t r = 0; r < 4; ++r) {
+                        fill_lanes<1>(p + r * 16, v, ve, kv[lane] ^ 0x80000000u);
+                    }
+                } else if constexpr (CG % 2 == 0) {
                     // Even groups: lanes (v, v + 1), v even, share a group and one word of a face row.
                     fill_lanes<2>(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase), v, ve, nk16 | (nk16 << 16));
                 } else {
@@ -405,7 +419,7 @@ void kernel_main() {
             }
             volatile tt_l1_ptr uint32_t* gv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gs);
             for (uint32_t g = 0; g < 32; ++g) {
-                gv[row0_lane(g)] = g < lanes ? kv[g] << 16 : 0;
+                gv[row0_lane(g)] = g < lanes ? (F32_IN ? kv[g] : kv[g] << 16) : 0;
             }
             cb_push_back(cb_group_shift, 1);
         }
@@ -717,7 +731,11 @@ void kernel_main() {
                 const uint32_t byte =
                     IS_RM ? c * IN_ELEM
                           : (c >> 5) * PILOT_TILE_STAGE + ((c >> 4) & 1) * ROW0_READ_BYTES + (c & 15) * IN_ELEM;
-                kv[l] = sv[(byte + IN_ELEM - 2) >> 1];
+                if constexpr (F32_IN) {
+                    kv[l] = ((static_cast<uint32_t>(sv[(byte >> 1) + 1]) << 16) | sv[byte >> 1]) & K32_MASK;
+                } else {
+                    kv[l] = sv[(byte + IN_ELEM - 2) >> 1];
+                }
             }
         }
         if constexpr (IN_BFP8 && HR != 0) {
@@ -752,7 +770,7 @@ void kernel_main() {
             } else if constexpr (IN_ELEM == 4) {
                 volatile tt_l1_ptr uint32_t* kr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging);
                 for (uint32_t i = v; i < ve; ++i) {
-                    kr[i] = kv[lane] << 16;
+                    kr[i] = F32_IN ? kv[lane] : kv[lane] << 16;
                 }
             } else {
                 for (uint32_t i = v; i < ve; ++i) {
