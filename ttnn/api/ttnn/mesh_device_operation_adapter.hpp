@@ -353,7 +353,8 @@ public:
     //      and Synchronize barriers run as part of building the descriptor, and
     //      `programs` populated with per-coord ProgramDescriptors. Resources
     //      live on the descriptor itself (typed slots: `semaphores`, `buffers`)
-    //      and outlive the cached workload via the program cache.
+    //      and live as long as the cached workload, or, with the program cache
+    //      disabled, until the device has finished the workload.
     //
     // On cache hits the framework either patches buffer addresses through the
     // BufferBinding fast path (the WorkloadDescriptor variant always; the ProgramDescriptor variant when the factory
@@ -401,9 +402,10 @@ public:
         struct shared_variables_t {
             // The mesh workload descriptor — built ONCE per workload (cache
             // miss) by create_workload_descriptor() and held here so its resource
-            // members (semaphores, buffers) outlive the cached workload via
-            // the program cache.  Default-constructed (empty vectors) for
-            // ProgramDescriptor-variant factories.
+            // members (semaphores, buffers) live as long as the workload: for the
+            // life of the cache entry or, with the program cache disabled, until
+            // the device has finished the workload.  Default-constructed (empty
+            // vectors) for ProgramDescriptor-variant factories.
             tt::tt_metal::WorkloadDescriptor workload_descriptor;
             // Resolved buffer bindings for the fast cache-hit path.
             // Non-empty when the factory used emplace_runtime_args() with
@@ -1072,11 +1074,13 @@ public:
             std::size_t num_caller_global_semaphores = 0;
             // Op-owned tensors produced by the factory, parked here so the (move-only) MeshTensors
             // outlive the cache miss and every program on the occupied ranges can reference them.
-            // Shared ownership keeps the device allocation alive for the life of the cache entry.
+            // Shared ownership keeps the device allocation alive for the life of the cache entry or, with the program
+            // cache disabled, until the device has finished the workload.
             std::shared_ptr<std::vector<tt::tt_metal::MeshTensor>> op_owned_tensors;
             // GlobalSemaphores a MeshWorkloadSpecFactoryConcept factory allocated for its programs, parked here
             // (shared by every range of the workload) so they stay allocated, at the addresses its programs were
-            // given, for the life of the cache entry. Null if it allocated none.
+            // given, for the life of the cache entry or, with the program cache disabled, until the device has finished
+            // the workload. Null if it allocated none.
             std::shared_ptr<const std::vector<tt::tt_metal::GlobalSemaphore>> global_semaphores;
             // Factories with per-device run args: the state of the range the factory returned, shared by its
             // cached programs (see MeshWorkloadSpecFactoryAdapter).

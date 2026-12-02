@@ -29,9 +29,10 @@ struct ProgramArtifacts {
     tt::tt_metal::ProgramRunArgs run_params;
 
     // Tensors the factory allocates for itself, for TensorArguments in run_params to reference. They are allocated
-    // on every cache miss and held until the program cache is cleared (in practice, the whole model run), which
-    // wastes scarce memory and fragments the allocator's address space. Every further cache miss of the op
-    // allocates another copy, even an identical one, which lives just as long.
+    // on every cache miss and held until the program cache is cleared (in practice, the whole model run), or, with
+    // the program cache disabled, until the device has finished the workload. That wastes scarce memory and fragments
+    // the allocator's address space. Every further cache miss of the op allocates another copy, even an identical
+    // one, which lives just as long.
     // LEGACY ONLY: No new op should use this field. Much better to take the tensor as an input instead.
     std::vector<tt::tt_metal::MeshTensor> op_owned_tensors;
 };
@@ -49,7 +50,8 @@ struct DeviceRunArgs {
 struct MeshWorkloadArtifacts {
     // GlobalSemaphores the factory allocates, for GlobalSemaphoreArguments in run_params to reference (fill the
     // vector before taking references: growing it moves its elements). These have the same problem as
-    // ProgramArtifacts::op_owned_tensors: allocated on every cache miss and held until the cache is cleared.
+    // ProgramArtifacts::op_owned_tensors: allocated on every cache miss and held until the cache is cleared (or, with
+    // the cache disabled, until the device has finished the workload).
     // No better option exists yet: taking them from the caller (operation_attributes_t::global_semaphores) exposes
     // the op's internal synchronization in its interface, which TTNN deliberately moved away from.
     std::vector<tt::tt_metal::GlobalSemaphore> global_semaphores;

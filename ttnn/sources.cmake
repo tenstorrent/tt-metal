@@ -29,6 +29,7 @@ set(TTNN_CORE_SRCS
     core/per_device_program_merge.cpp
     core/per_device_run_args.cpp
     core/operation.cpp
+    core/uncached_workloads.cpp
     core/graph/graph_processor.cpp
     core/graph/graph_trace_utils.cpp
     core/graph/levelized_graph.cpp
@@ -267,6 +268,7 @@ set(TTNNCPP_API_HEADERS
     api/ttnn/tensor/xtensor/partition.hpp
     api/ttnn/tensor/xtensor/xtensor_all_includes.hpp
     api/ttnn/types.hpp
+    api/ttnn/uncached_workloads.hpp
     api/ttnn/tensor/py_to_tt_tensor.hpp
     cpp/ttnn/operations/copy/typecast/typecast.hpp
     cpp/ttnn/operations/creation/creation.hpp
