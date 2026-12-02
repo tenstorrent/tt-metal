@@ -106,8 +106,11 @@ void kernel_main() {
             const uint32_t left = rows - m * 32;
             const uint32_t valid = left < 32 ? left : 32;
             for (uint32_t r = 0; r < valid; ++r) {
-                noc.async_read(
-                    x_acc, CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES), ROW_BYTES, {.page_id = ids[m * 32 + r]}, {});
+                const uint32_t id = ids[m * 32 + r];
+                if (id >= EX_XN) {  // out-of-range row id: skip it, as the fused op does (its output row is unused)
+                    continue;
+                }
+                noc.async_read(x_acc, CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES), ROW_BYTES, {.page_id = id}, {});
             }
             noc.async_read_barrier();
             cbx.push_back(EX_DT);

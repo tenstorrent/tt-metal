@@ -40,6 +40,10 @@ CFG = {
 _PROGRAMS: dict[tuple, tuple] = {}
 
 
+def _layouts(tensors) -> str:
+    return repr([str(t.memory_config()) for t in tensors])
+
+
 def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tensor, groups: int, d: int, inter: int,
                     nb: int | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """Row-major [.., groups * d, inter] gate / up / down-transposed weights (per device) -> the kernel's layout:
@@ -74,7 +78,8 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [x_rm, x_row_index, counts, gu, dn, y]
-    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"])
+    # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
+    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"], _layouts(io))
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il)
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address()]
@@ -101,7 +106,7 @@ def combine(y: ttnn.Tensor, row_index: ttnn.Tensor, weights: ttnn.Tensor, skip_r
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, row_index, weights, out]
-    key = ("combine", id(device), y.shape[0], d, t_rows, e, skip_row, slots)
+    key = ("combine", id(device), y.shape[0], d, t_rows, e, skip_row, slots, _layouts(io))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -163,6 +168,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(CFG["noact"])),
+        ("EX_XN", str(x_rm.shape[0])),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page):
