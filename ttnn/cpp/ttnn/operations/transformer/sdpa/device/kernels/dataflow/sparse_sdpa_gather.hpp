@@ -560,7 +560,7 @@ FORCE_INLINE void post_samples(
 // table) and how many blocks have each count; whole levels are taken from the top. Lists the blocks above the cut
 // level, then the cut level's first ones, as global block numbers j * Owners + g; the rest of the CapG entries are
 // NO_BLOCK.
-template <uint32_t CapG, uint32_t Owners>
+template <uint32_t CapG, uint32_t Owners, uint32_t KneePct = tuning::KNEE_PCT>
 struct BlockPlan {
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
     static_assert(LEVELS <= 256, "counts are 8-bit");
@@ -590,7 +590,7 @@ struct BlockPlan {
                 }
             }
             const uint32_t pct_scale = (100u * Owners << 16) / total;  // coverage % = (covered * pct_scale) >> 16
-            uint32_t best_cost = tuning::MISS_COST * tuning::KNEE_PCT, best_level = LEVELS, best_blocks = 0;
+            uint32_t best_cost = tuning::MISS_COST * KneePct, best_level = LEVELS, best_blocks = 0;
             uint32_t taken = 0, covered = 0;
             for (uint32_t v = LEVELS - 1; v >= 1 && taken < CapG; --v) {
                 const uint32_t take = level[v] < CapG - taken ? level[v] : CapG - taken;
@@ -600,7 +600,7 @@ struct BlockPlan {
                 taken += take;
                 covered += take * v;  // the top level undercounts its hotter blocks: coverage errs low
                 const uint32_t cov = (covered * pct_scale) >> 16;
-                const uint32_t miss = cov < tuning::KNEE_PCT ? tuning::KNEE_PCT - cov : 0;
+                const uint32_t miss = cov < KneePct ? KneePct - cov : 0;
                 const uint32_t cost =
                     tuning::COPY_COST_PER_1K * Owners * taken * kv_stage::BLOCK / 1024 + tuning::MISS_COST * miss;
                 if (cost < best_cost) {

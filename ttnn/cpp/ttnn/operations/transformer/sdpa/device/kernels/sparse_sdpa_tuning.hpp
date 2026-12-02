@@ -26,6 +26,9 @@ constexpr uint32_t BLOCK_SHIFT = 8;
 constexpr uint32_t COPY_COST_PER_1K = 15;
 constexpr uint32_t MISS_COST = 30;
 constexpr uint32_t KNEE_PCT = 65;
+// Wider grids (> WIDE_CORES): more staging L1 per block of attention work, so staging more pays.
+constexpr uint32_t WIDE_CORES = 96;
+constexpr uint32_t KNEE_PCT_WIDE = 75;
 constexpr uint32_t PLAN_LEVELS = 64;  // sample counts the plan tells apart (hotter blocks rank with the top one)
 constexpr uint32_t PLAN_OWNERS = 16;  // cores that count and plan a share of the blocks (see PlanLayout)
 // Copy: rows of one DRAM bank per read (fewer when a block-cyclic chunk is small), and reads in flight per RISC.
