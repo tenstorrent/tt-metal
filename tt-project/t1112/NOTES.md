@@ -59,8 +59,8 @@ attention mode of every forward (`renders.jsonl`: `attention_log`).
    Note: fuse_det.py also fuses that file's two audio layers (task #1111's ANSWER.txt).
 6. If task #1110's fp32 torch reference has an answer: say first what it means for this test.
 7. TABLE.txt (the `export:` and `like-for-like:` lines, attention mode per row, ends labelled with source and box),
-   README.txt (what was not done; the look is by an AI on stills), `ttp obligation receipt o379`, remove the scratch
-   folder named in `.scratch`, `tp-commit --check`.
+   README.txt (what was not done; the look is by an AI on stills), `ttp obligation receipt o379`, `tp-commit --check`. Scratch: a new
+   `mktemp -d` per run, removed at its hand-off (run 4045 removed its own).
 
 ## Run 4043 (attempt 1, died on an API connection loss) and the served files
 
