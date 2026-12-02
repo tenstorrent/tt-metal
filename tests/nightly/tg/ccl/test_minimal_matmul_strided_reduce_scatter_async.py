@@ -947,6 +947,7 @@ def test_minimal_matmul_strided_reduce_scatter_counters_move_on_cache_hit(
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
 @pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
 @pytest.mark.parametrize("mm_window_blocks", [None, 2], ids=["progress", "progress_credit"])
+@pytest.mark.parametrize("rows", [(512,), (512, 640)], ids=["fixed_rows", "rows_free"])
 @pytest.mark.parametrize(
     "device_params, topology",
     [
@@ -956,16 +957,19 @@ def test_minimal_matmul_strided_reduce_scatter_counters_move_on_cache_hit(
     ids=["fabric_ring"],
 )
 def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
-    mesh_device, cluster_axis, mm_window_blocks, topology
+    mesh_device, cluster_axis, mm_window_blocks, rows, topology
 ):
     """Program-cache hits of the fused op (with the addcmul and a caller-owned RS output) whose tensors and counter
     arrays sit at new addresses with new contents. A hit rewrites only the bindings and counter slots that changed since
     the last call, so the calls move everything (A -> B), move it back (B -> A, where a stale record would skip the
     rewrite), move one tensor at a time, and finally run on reallocated tensors. Each output must match torch and, byte
-    for byte, a fresh-cache run of the same inputs. Every call runs one program merged over the ring's devices."""
+    for byte, a fresh-cache run of the same inputs. Every call runs one program merged over the ring's devices.
+    rows_free: an explicit worker count keeps the rows out of the key, so sets D and E (640 rows) hit the entry built
+    at 512 rows, alternating with A (D -> A -> E -> D), and the reallocated set has 640 rows."""
     import torch
 
-    M, K, N = 512, 256, 512
+    K, N = 256, 512
+    num_workers_per_link = 1 if len(rows) > 1 else None
     ring = mesh_device.shape[cluster_axis]
     slice_n = N // ring
     mm_core_grid = ttnn.CoreCoord(8, 2)
@@ -996,7 +1000,7 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
             ttnn.Shape([counter_slots, counter_slots]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh_device, counter_mem
         )
 
-    def tensor_set():
+    def tensor_set(M):
         host = {
             "x": torch.randn([1, 1, M, K]),
             "weight": torch.randn([ring, 1, K, N]),  # one [K, N] slice per ring position
@@ -1013,10 +1017,12 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
         return host, dev
 
     torch.manual_seed(0)
-    sets = {"A": tensor_set(), "B": tensor_set()}
+    sets = {"A": tensor_set(rows[0]), "B": tensor_set(rows[0])}
+    if len(rows) > 1:
+        sets.update(D=tensor_set(rows[1]), E=tensor_set(rows[1]))
     slots = list(sets["A"][1])
-    shared = [n for n in slots if sets["A"][1][n].buffer_address() == sets["B"][1][n].buffer_address()]
-    assert not shared, f"sets A and B share addresses for {shared}"
+    shared = [n for n in slots if len({s[1][n].buffer_address() for s in sets.values()}) < len(sets)]
+    assert not shared, f"sets {list(sets)} share addresses for {shared}"
     semaphores = [create_global_semaphores(mesh_device, all_cores, 0) for _ in range(2)]
     barriers = [ttnn.create_global_semaphore(mesh_device, all_cores, 0) for _ in range(2)]
     compute_config = ttnn.init_device_compute_kernel_config(
@@ -1057,6 +1063,7 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
             config=matmul_config,
             compute_kernel_config=compute_config,
             barrier_semaphore=barriers[s],
+            num_workers_per_link=num_workers_per_link,
             chunk_width_in_mm_blocks=1,
             optional_rs_output_tensor=dev["rs_output"],
             fused_ternary_scalar=1.0,
@@ -1106,8 +1113,13 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
         ]
         assert not differ, f"{label}: (output, device) pairs differ from a fresh-cache run: {differ[:8]}"
 
-    all_a = {name: "A" for name in slots}
-    picks = [all_a, {name: "B" for name in slots}, all_a] + [{**all_a, name: "B"} for name in slots]
+    def all_of(k):
+        return {name: k for name in slots}
+
+    all_a = all_of("A")
+    picks = [all_a, all_of("B"), all_a] + [{**all_a, name: "B"} for name in slots]
+    if len(rows) > 1:
+        picks += [all_of("D"), all_a, all_of("E"), all_of("D")]
     fresh = [fresh_run(pick, f"call {i} {pick}") for i, pick in enumerate(picks)]
 
     def hit(pick):
@@ -1122,13 +1134,13 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
     for i, (pick, (_, _, outs)) in enumerate(zip(picks, hits)):
         assert_matches_fresh(outs, fresh[i], f"call {i} {pick}")
 
-    sets["C"] = tensor_set()  # allocated before A is freed, so no slot can land on an address it held
-    old = {sets[k][1][n].buffer_address() for k in "AB" for n in slots}
+    sets["C"] = tensor_set(rows[-1])  # allocated before A is freed, so no slot can land on an address it held
+    old = {s[1][n].buffer_address() for k, s in sets.items() if k != "C" for n in slots}
     reused = [n for n in slots if sets["C"][1][n].buffer_address() in old]
     assert not reused, f"the reallocated set reuses earlier addresses for {reused}"
     for t in sets.pop("A")[1].values():
         ttnn.deallocate(t)
-    all_c = {name: "C" for name in slots}
+    all_c = all_of("C")
     _, _, realloc_hit = hit(all_c)
     assert_matches_fresh(realloc_hit, fresh_run(all_c, "reallocated"), "reallocated")
 
