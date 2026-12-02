@@ -20,8 +20,25 @@ COMPUTE_CONFIG = dict(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=Tr
 TILE = 32
 
 
-def _run(device, x: torch.Tensor, weight, bias, *, out_channels, kernel, stride, dilation, padding, slice_hw, shard):
+def _run(
+    device,
+    x: torch.Tensor,
+    weight,
+    bias,
+    *,
+    out_channels,
+    kernel,
+    stride,
+    dilation,
+    padding,
+    slice_hw,
+    shard,
+    slice_type=None,
+):
     n, c, h, w = x.shape
+    slice_config = ttnn.Conv2dSliceConfig(slice_height=slice_hw[0], slice_width=slice_hw[1])
+    if slice_type is not None:
+        slice_config.slice_type = slice_type
     tt_x = ttnn.from_torch(
         x.permute(0, 2, 3, 1).contiguous(),
         dtype=ttnn.bfloat16,
@@ -50,7 +67,7 @@ def _run(device, x: torch.Tensor, weight, bias, *, out_channels, kernel, stride,
             config_tensors_in_dram=True,
         ),
         compute_config=ttnn.init_device_compute_kernel_config(device.arch(), **COMPUTE_CONFIG),
-        slice_config=ttnn.Conv2dSliceConfig(slice_height=slice_hw[0], slice_width=slice_hw[1]),
+        slice_config=slice_config,
         return_output_dim=True,
         return_weights_and_bias=True,
     )
@@ -159,3 +176,105 @@ def test_conv2d_fixed_slices(device, case):
     # RUNTIME_SHAPES mode serves every shape, also with fewer output tiles than
     # cores.
     assert entries[1:] == [0] * (len(entries) - 1), entries
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fixed_slices_override_l1_full(device):
+    """Fixed slices take the DRAM path also with slice_type=L1_FULL, which
+    they ignore, so a second size adds no program-cache entries."""
+    torch.manual_seed(0)
+    weight = (torch.randn(64, 64, 3, 3) / (9 * 64) ** 0.5).bfloat16()
+    tt_weight, tt_bias = ttnn.from_torch(weight, dtype=ttnn.bfloat16), None
+    entries = []
+    for h, w in [(70, 138), (40, 74)]:
+        x = torch.randn(1, 64, h, w).bfloat16()
+        before = device.num_program_cache_entries()
+        result, tt_weight, tt_bias = _run(
+            device,
+            x,
+            tt_weight,
+            tt_bias,
+            out_channels=64,
+            kernel=(3, 3),
+            stride=(1, 1),
+            dilation=(1, 1),
+            padding=(1, 1, 1, 1),
+            slice_hw=(32, 64),
+            shard=BS,
+            slice_type=ttnn.Conv2dL1Full,
+        )
+        entries.append(device.num_program_cache_entries() - before)
+        expected = torch.nn.functional.conv2d(x.float(), weight.float(), padding=1)
+        assert_with_pcc(expected, result.float(), 0.999)
+    assert entries[1] == 0, entries
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("slice_type", [None, ttnn.Conv2dL1Full], ids=["auto", "l1_full"])
+@pytest.mark.parametrize(
+    "pool, extra", [(ttnn.max_pool2d, {"dilation": [1, 1]}), (ttnn.avg_pool2d, {})], ids=["max", "avg"]
+)
+def test_pool2d_rejects_fixed_slices(device, pool, extra, slice_type, expect_error):
+    """Pool2D has no fixed slices, so it rejects a fixed config instead of
+    slicing by the auto config."""
+    n, c, h, w = 1, 64, 64, 128
+    tt_x = ttnn.from_torch(
+        torch.randn(1, 1, n * h * w, c, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    config = ttnn.Op2DSliceConfig(slice_height=32, slice_width=64)
+    if slice_type is not None:
+        config.slice_type = slice_type
+    with expect_error(RuntimeError, "does not support fixed 2D DRAM slices"):
+        pool(
+            input_tensor=tt_x,
+            batch_size=n,
+            input_h=h,
+            input_w=w,
+            channels=c,
+            kernel_size=[3, 3],
+            stride=[1, 1],
+            padding=[1, 1],
+            dram_slice_config=config,
+            **extra,
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("slice_type", [None, ttnn.Conv2dL1Full], ids=["auto", "l1_full"])
+def test_conv_transpose2d_rejects_fixed_slices(device, slice_type, expect_error):
+    """ConvTranspose2D has no fixed slices, so it rejects a fixed config
+    instead of slicing by the auto config."""
+    n, c, h, w = 1, 64, 32, 64
+    tt_x = ttnn.from_torch(
+        torch.randn(n, h, w, c, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_weight = ttnn.from_torch(torch.randn(c, c, 3, 3, dtype=torch.bfloat16), dtype=ttnn.bfloat16)
+    config = ttnn.Conv2dSliceConfig(slice_height=32, slice_width=64)
+    if slice_type is not None:
+        config.slice_type = slice_type
+    with expect_error(RuntimeError, "does not support fixed 2D DRAM slices"):
+        ttnn.conv_transpose2d(
+            input_tensor=tt_x,
+            weight_tensor=tt_weight,
+            in_channels=c,
+            out_channels=c,
+            device=device,
+            kernel_size=(3, 3),
+            stride=(1, 1),
+            padding=(1, 1),
+            output_padding=(0, 0),
+            dilation=(1, 1),
+            batch_size=n,
+            input_height=h,
+            input_width=w,
+            groups=1,
+            dram_slice_config=config,
+        )
