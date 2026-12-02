@@ -9,8 +9,9 @@ back to the variants (state/user-restart-variants).
   still queued. It never ran: this task rendered no Turbo or Mystic clip.
 - ComfyUI reference R2 (order 2329): never launched. Device twins: never queued. Reference sheet: not started.
 - `ref1125.py` is written and NOT run, not even its `--noise-only` mode: untested.
-- The download of ComfyUI's H3 text encoder (started 23:09 PST for R2) was left to end by itself a few minutes later:
-  the process guard refused my kill of its curl. It reads and renders no clip.
+- The download of ComfyUI's H3 text encoder (started 23:09 PST for R2) ended by itself at 23:28 PST: the process guard
+  refused my kill of its curl. All three files match their lfs sha256 (comfy-models/SHA256SUMS). Nothing of this task
+  runs any more.
 
 ## Ruled out (by reading, no render)
 - "FastVideo's PDD student re-noises between steps": it does not. One Euler step a block:
@@ -51,7 +52,7 @@ back to the variants (state/user-restart-variants).
 - Worktree tt-project/worktrees/t1125 at 3159993419c8 (the ltx-rt tip of 22:26 PST): no code change.
 
 ## What was next (when the user goes back to the variants)
-1. R2: check comfy-models/SHA256SUMS against the lfs oids; run `ref1125.py --noise-only` (ComfyUI's start noise and
+1. R2: run `ref1125.py --noise-only` (ComfyUI's start noise and
    LCM's per-step noise for seed 42), then the full run detached on cores 28-31,60-63 (4 threads), c4 prompt
    (/home/smarton/fasth3/data/t1124/c4-prompt.txt), 448x256, 107 frames; expect 2 to 2.5 h.
 2. Twins on blx04 with that noise: as served at 6 and 8 forwards; full attention with every speed default back, Euler
