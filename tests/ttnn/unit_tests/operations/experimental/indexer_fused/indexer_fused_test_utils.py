@@ -51,6 +51,15 @@ PARTIAL_TAIL = 48
 
 FABRIC_CONFIG = ttnn.FabricConfig.FABRIC_2D_TORUS_XY
 
+# Mesh axes each 2D fabric wraps (0 = rows / Y, 1 = cols / X): a Ring along any other axis is not what the
+# fabric was opened for (models/demos/deepseek_v3_d_p/tt/tt_ccl.py per_axis_topology).
+FABRIC_WRAP_AXES = {
+    ttnn.FabricConfig.FABRIC_2D: (),
+    ttnn.FabricConfig.FABRIC_2D_TORUS_X: (1,),
+    ttnn.FabricConfig.FABRIC_2D_TORUS_Y: (0,),
+    ttnn.FabricConfig.FABRIC_2D_TORUS_XY: (0, 1),
+}
+
 
 def tp_axis_of(sp_axis):
     return 1 - sp_axis
@@ -89,12 +98,12 @@ def wrap_axes():
     return _KNOWN_WRAP_AXES.get(system_mesh_shape(), ())
 
 
-def topology_feasible(topology, tp_axis, mesh_shape=None):
+def topology_feasible(topology, tp_axis, mesh_shape=None, fabric_config=FABRIC_CONFIG):
     """None if this cluster can run the TP collectives as `topology` along `tp_axis`, else why not.
 
     A cell is emitted only if it exercises a DISTINCT topology on this cluster: a 2-device ring
     is the same link pair as a 2-device line. A ring needs a wrap along tp_axis: a physical wrap
-    link, or the box's snake ring opened as one of ring_mock_meshes().
+    link, or the box's snake ring opened as one of ring_mock_meshes(), and a fabric that wraps tp_axis.
     """
     shape = mesh_shape or system_mesh_shape()
     size = shape[tp_axis]
@@ -105,6 +114,8 @@ def topology_feasible(topology, tp_axis, mesh_shape=None):
             return f"tp_axis={tp_axis} has size {size}; a 2-device ring is the line"
         if tp_axis not in wrap_axes() and (tuple(shape), tp_axis) not in ring_mock_meshes():
             return f"tp_axis={tp_axis} has no wrap link on this cluster"
+        if tp_axis not in FABRIC_WRAP_AXES[fabric_config]:
+            return f"{fabric_config} does not wrap tp_axis={tp_axis}"
     return None
 
 
@@ -154,11 +165,11 @@ def derived_shapes(inputs, G):
     }
 
 
-def cell_feasible(inputs, axes, mesh_shape=None):
-    """None if this cluster can run the cell, else why not: the TP collectives' topology along tp_axis, and the
-    sequence splitting into whole tiles per TP rank."""
+def cell_feasible(inputs, axes, mesh_shape=None, fabric_config=FABRIC_CONFIG):
+    """None if this cluster can run the cell, else why not: the TP collectives' topology along tp_axis under
+    fabric_config, and the sequence splitting into whole tiles per TP rank."""
     mesh_shape = tuple(mesh_shape or system_mesh_shape())
-    why = topology_feasible(axes["topology"], tp_axis_of(axes["sp_axis"]), mesh_shape)
+    why = topology_feasible(axes["topology"], tp_axis_of(axes["sp_axis"]), mesh_shape, fabric_config)
     if why is not None:
         return why
     _, G = group_sizes(mesh_shape, axes["sp_axis"])
