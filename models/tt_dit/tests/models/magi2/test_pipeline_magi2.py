@@ -280,14 +280,20 @@ def test_preview_pass_time(mesh_device):
         switches = {
             "router": (_set_router, lambda: _moes(model)[0].router_kernel),
             "sumsq": (lambda on: layers_magi2.SUMSQ.update(on=on), lambda: layers_magi2.SUMSQ["on"]),
+            "eltwise": (lambda on: layers_magi2.ELTWISE.update(on=on), lambda: layers_magi2.ELTWISE["on"]),
         }
         for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
+            outs = {}
             for on in (False, True):
                 setter(on)
                 batched_pass()
                 res["on" if on else "off"] = [batched_pass()[0] for _ in range(3)]
+                outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+            # outputs with the kernel on vs off, same input (cond v, a, uncond v, a): bit-identical means 0
+            res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
+                                         for a, b in zip(o1, o2)]  # fmt: skip
             res["engaged_after"] = engaged()
             router_ab = {**(router_ab or {}), name: res}
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")

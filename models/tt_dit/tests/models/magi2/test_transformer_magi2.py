@@ -408,6 +408,80 @@ def test_row_sumsq(mesh_device):
         assert r["max_rel"] <= 1e-6, (shape, r)
 
 
+@GALAXY
+@pytest.mark.timeout(900)
+def test_eltwise_kernels(mesh_device):
+    """The elementwise kernels (eltwise_kernel.py) against the ttnn ops they replace, same inputs, bitwise: the RMSNorm
+    apply of MultiModalityRMSNorm.exact (3 modalities and 1, bf16 and fp32 out, hidden width and per head
+    [1, H, R, 128]) and MagiLinear's masked K-concatenation (the linear's output and the concatenated input) on the
+    preview test geometry (rows of mixed modality and padding rows on the last devices). Logs each one's time."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(34)
+    tok = PreviewTokens(layout)
+    sp_axes = [None, None, SP_AXIS, None]
+
+    def host(t):
+        return tensor.to_torch(t, mesh_axes=sp_axes).float()
+
+    def compare(name, fn):
+        lm.ELTWISE["on"] = False
+        ref = host(fn())
+        lm.ELTWISE["on"] = True
+        got = host(fn())
+        assert lm.ELTWISE["on"], f"{name}: the kernel fell back to the ttnn ops"
+        times = {}
+        for on in (True, False):
+            lm.ELTWISE["on"] = on
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(10):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            times["kernel" if on else "ttnn"] = round((time.time() - t0) * 100, 3)
+        lm.ELTWISE["on"] = True
+        bits_differ = (got.view(torch.int32) != ref.view(torch.int32)).sum().item()
+        res = dict(equal=bits_differ == 0, bits_differ=bits_differ, value_equal=bool((got == ref).all()),
+                   max_diff=float((got - ref).abs().max()), ms=times)  # fmt: skip
+        logger.info(f"ELTWISE {name}: {res}")
+        return res
+
+    results = {}
+    for nm in (3, 1):
+        dim = tm.HIDDEN
+        norm = lm.MultiModalityRMSNorm(dim, num_modality=nm, mesh_device=mesh_device)
+        norm.load_torch_state_dict({"weight": torch.randn(nm * dim, generator=gen) * 0.3})
+        x = tok.to_device((torch.randn(tok.n, dim, generator=gen) * 2).bfloat16())
+        m = tok.masks if nm > 1 else None
+        for dt in (ttnn.bfloat16, ttnn.float32):
+            results[f"norm[{nm}mod,{dim},{dt}]"] = compare(f"norm[{nm}mod,{dim},{dt}]",
+                                                           lambda: norm.exact(x, m, dtype=dt))  # fmt: skip
+        qn = lm.MultiModalityRMSNorm(tm.HEAD_DIM, num_modality=nm, mesh_device=mesh_device)
+        qn.load_torch_state_dict({"weight": torch.randn(nm * tm.HEAD_DIM, generator=gen) * 0.3})
+        xh = torch.randn(1, 6, tok.padded, tm.HEAD_DIM, generator=gen).bfloat16()
+        xh_dev = tensor.from_torch(xh, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=sp_axes)
+        results[f"norm[{nm}mod,heads]"] = compare(f"norm[{nm}mod,heads]", lambda: qn.exact(xh_dev, m))
+    for width, out in ((tm.HIDDEN, 2 * 1280), (768, tm.HIDDEN), (320, tm.HIDDEN)):
+        lin = lm.MagiLinear(width, out, layout=layout, mode="replicated", num_modality=3)
+        lin.load_torch_state_dict({"weight": torch.randn(3 * out, width, generator=gen) / math.sqrt(width)})
+        x = tok.to_device(torch.randn(tok.n, width, generator=gen).bfloat16())
+        assert lin.uses_kcat(tok.masks)
+        results[f"kcat_linear[{width}]"] = compare(f"kcat_linear[{width}]", lambda: lin(x, tok.masks))
+        from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat
+
+        got = host(mask_kcat(x, list(tok.masks)))
+        ref = host(ttnn.concat([ttnn.multiply(x, mb) for mb in tok.masks.bf16], dim=-1))
+        results[f"kcat_input[{width}]"] = dict(value_equal=bool((got == ref).all()))
+        logger.info(f"ELTWISE kcat_input[{width}]: {results[f'kcat_input[{width}]']}")
+    logger.info(f"ELTWISE RESULTS {results}")
+    for name, r in results.items():
+        assert r["value_equal"], (name, r)  # bitwise too except possibly the sign of zeros on padding rows
+
+
 def _round_mantissa(t: torch.Tensor, bits: int) -> torch.Tensor:
     """t rounded to `bits` significant bits (implicit bit included)."""
     m, e = torch.frexp(t.double())

@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Elementwise chains of the MAGI-2 preview layer as one `ttnn.generic_op` each (kernels in `mhc_kernels/`), same
+arithmetic as the ttnn ops they replace:
+
+- `norm_apply`: MultiModalityRMSNorm.exact after the row statistics, round((x * rs) * w_row) with w_row the row's
+  modality weight. Replaces typecast(x), multiply(x, rs), the per-row weight select (3 multiplies + 2 adds with the
+  0/1 masks) and the final multiply (7 ops, fp32 [R, C] in DRAM between them). fp32 SFPU multiplies as
+  ttnn.multiply; bit-identical.
+- `mask_kcat`: MagiLinear's K-concatenated input concat([x * m_k for k], -1) with 0/1 row masks: x where the row is
+  of modality k, zeros elsewhere (data movement only; 3 multiplies + concat).
+
+Work unit: one (row-tile, column-tile) position, dealt over the compute grid as mhc_mix (`_plan`).
+"""
+
+from __future__ import annotations
+
+import os
+import zlib
+
+import ttnn
+
+from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
+
+F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
+NA_X, NA_RB, NA_W, NA_RAW, NA_OUT = 0, 1, 2, 3, 16
+KC_OUT, KC_RAW = 16, 0
+
+_PROGRAMS: dict[tuple, tuple] = {}
+
+
+def _cb(cores, index, tiles, dtype, page):
+    return ttnn.CBDescriptor(
+        total_size=tiles * page,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+    )
+
+
+def _interleaved(name: str, t: ttnn.Tensor, dtype) -> None:
+    assert t.dtype == dtype, f"eltwise_kernel: {name} must be {dtype} (got {t.dtype})"
+    assert t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), f"{name}: TILE, interleaved"
+
+
+def _rows(t: ttnn.Tensor) -> int:
+    rows = 1
+    for s in list(t.padded_shape)[:-1]:
+        rows *= s
+    return rows
+
+
+def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttnn.Tensor] | None,
+               dtype=ttnn.bfloat16) -> ttnn.Tensor:  # fmt: skip
+    """x [..., R, C] bf16, rs [..., R, 1] fp32 (rsqrt(mean(x^2) + eps), column 0), wb [1, 1, 32 * M, C] fp32 (tile
+    row k: modality k's weight (1 + w) in all 32 rows), masks: M fp32 [1, 1, Rm, 1] 0/1 row masks (row t of x uses
+    mask row t mod Rm), None with M = 1 -> round((x * rs) * w_row) [..., R, C] in `dtype` (bf16 or fp32), x's memory
+    config."""
+    _interleaved("x", x, ttnn.bfloat16)
+    _interleaved("rs", rs, ttnn.float32)
+    _interleaved("wb", wb, ttnn.float32)
+    assert dtype in (ttnn.bfloat16, ttnn.float32)
+    C = x.padded_shape[-1]
+    assert C == x.shape[-1] and C % TILE == 0, x.shape
+    M = wb.padded_shape[-2] // TILE
+    assert list(wb.padded_shape)[-2:] == [TILE * M, C], (wb.padded_shape, C)
+    assert (masks is None) == (M == 1) or (masks is not None and len(masks) == M), (M, masks is None)
+    has_masks = masks is not None
+    rows = _rows(x)
+    assert rows % TILE == 0 and _rows(rs) == rows and rs.padded_shape[-1] == TILE, (x.padded_shape, rs.padded_shape)
+    mlist = list(masks) if has_masks else [rs]
+    for i, m in enumerate(mlist if has_masks else []):
+        _interleaved(f"mask{i}", m, ttnn.float32)
+    rtm = _rows(mlist[0]) // TILE if has_masks else 1
+    assert not has_masks or (rows // TILE) % rtm == 0, (rows, rtm)
+    mlist = (mlist * 3)[:3]
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(x.shape, dtype, ttnn.TILE_LAYOUT, device, x.memory_config())
+    io = [x, rs, wb, *mlist[:M if has_masks else 0], out]
+    key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16) + tuple(
+        t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        ct = C // TILE
+        total = (rows // TILE) * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        out_page = BF16_TILE if dtype == ttnn.bfloat16 else F32_TILE
+        cbs = [
+            _cb(cores, NA_X, 2, ttnn.bfloat16, BF16_TILE),
+            _cb(cores, NA_RB, 2, ttnn.float32, F32_TILE),
+            _cb(cores, NA_W, 2, ttnn.float32, F32_TILE),
+            _cb(cores, NA_RAW, 8, ttnn.float32, F32_TILE),
+            _cb(cores, NA_OUT, 2, dtype, out_page),
+        ]
+        reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, rtm, int(has_masks)]
+        for t in [x, rs, wb, *mlist]:
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16)]
+        compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for index in (NA_RB, NA_W):
+            modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute_cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_norm_apply.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_norm_apply.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686304 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [x.buffer_address(), rs.buffer_address(), wb.buffer_address()] + [
+        m.buffer_address() for m in mlist]
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
+def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+    """x [1, 1, R, C] bf16, masks: M fp32 [1, 1, R, 1] 0/1 row masks -> [1, 1, R, M * C] bf16 (block k = x on the
+    rows of modality k, zeros elsewhere), x's memory config."""
+    _interleaved("x", x, ttnn.bfloat16)
+    M = len(masks)
+    assert 1 <= M <= 3
+    for i, m in enumerate(masks):
+        _interleaved(f"mask{i}", m, ttnn.float32)
+    C = x.padded_shape[-1]
+    assert C == x.shape[-1] and C % TILE == 0, x.shape
+    rows = _rows(x)
+    rtm = _rows(masks[0]) // TILE
+    assert rows % TILE == 0 and (rows // TILE) % rtm == 0, (x.padded_shape, masks[0].padded_shape)
+    mlist = (list(masks) * 3)[:3]
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [M * C]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                         device, x.memory_config())  # fmt: skip
+    io = [x, *masks, out]
+    key = ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm) + tuple(
+        t.memory_config().buffer_type for t in [x, masks[0], out])
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        ct = C // TILE
+        total = (rows // TILE) * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        cbs = [_cb(cores, KC_OUT, 2 * M, ttnn.bfloat16, BF16_TILE), _cb(cores, KC_RAW, 5, ttnn.float32, F32_TILE)]
+        reader_ct = [KC_OUT, KC_RAW, M, ct, rtm]
+        for t in [x, *mlist]:
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [KC_OUT, M, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mask_kcat.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686305 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [x.buffer_address()] + [m.buffer_address() for m in mlist]
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
