@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -105,7 +106,48 @@ struct StateLayout {
     uint32_t grants_per_source = 0;
     bool operator==(const StateLayout&) const = default;
 };
-StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source = 0);
+// relay1d: each staging slot is followed by a relay descriptor (combine_formats.hpp: +32 B a rotation)
+StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source = 0, bool relay1d = false);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The 1D relay (relay1d: relpf/P1D_COMBINE_DESIGN.md), derived from the first-hop table alone: a packet from chip s
+// to chip t leaves by s's port first_hop(s, t); if t is on that port's line (same row for X, same column for Y) it goes
+// straight there, else to the turn chip T (t's projection onto that line), whose port first_hop(T, t) - on the same
+// link - forwards it from a relay sub-ring (one per source on T's input line). T's port first_hop(T, s) returns s's hop
+// credits. Every leg runs along one line, so it is one 1D unicast (hops) or, on a 2D fabric, a straight 2D route.
+struct RelayRing {
+    ChipCoord turn;   // the turn chip
+    Dir dir;          // its second-leg port (same link as the sender)
+    uint32_t input;   // the sender's sub-ring index there
+    bool operator==(const RelayRing&) const = default;
+};
+struct RelayPortPlan {
+    // per destination chip: leg target | hops << 8 | relay ring << 16 (0xFF: straight there); kRelayNone: no packet
+    // of this port goes there first
+    std::vector<uint32_t> route;
+    std::vector<RelayRing> rings;      // K: the relay rings this port feeds
+    std::vector<uint32_t> inputs;      // J: as a relay port, the source chip of each sub-ring
+    std::vector<Dir> input_returner;   // J: the port on my chip returning that source's hop credits
+    std::vector<uint32_t> input_entry; // J: its entry index there
+    std::vector<uint32_t> returns;     // M: as a returning port, the source chip of each entry
+    std::vector<Dir> return_dir;       // M: the relay port (second-leg dir) the entry counts
+    std::vector<uint32_t> return_ring; // M: the ring index at the source's port
+    std::vector<uint32_t> barrier;     // the chips on my row / column this port's link-0 increments (first hop = dir)
+    bool operator==(const RelayPortPlan&) const = default;
+};
+inline constexpr uint32_t kRelayNone = 0xFFFFFFFFu;
+// keyed by (chip index, dir); the same for every link (a link only picks the port cores)
+using RelayPlan = std::map<std::pair<uint32_t, Dir>, RelayPortPlan>;
+// hops from s to t moving along d (t on s's line that way; a ring wraps). TT_FATAL otherwise.
+uint32_t hops_along(const MeshTopology& topo, ChipCoord s, ChipCoord t, Dir d);
+// ports: the directions with a neighbour per chip (MeshPlan.chips). TT_FATAL on a first-hop table the relay cannot
+// serve (a turn chip whose first hop is not the sender's, a second leg off its line) or past the kernel's limits.
+RelayPlan relay_plan(
+    const MeshTopology& topo,
+    const FirstHops& hops,
+    const std::map<ChipCoord, std::array<std::optional<MeshPort>, 4>>& ports);
+// The chips on a chip's row and column (the barrier's increments a port core waits for, relay1d)
+inline uint32_t relay_line_mates(const MeshTopology& topo) { return (topo.R - 1) + (topo.C - 1); }
 
 // _acc_cbs: an accumulator's CB bytes (CB_TAB, CB_ROW, CB_META, CB_ACC, CB_OUT, CB_W; each 64 B aligned).
 uint32_t acc_cb_bytes(

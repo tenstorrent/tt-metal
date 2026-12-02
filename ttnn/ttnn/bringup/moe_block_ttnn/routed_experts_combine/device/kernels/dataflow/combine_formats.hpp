@@ -149,6 +149,51 @@ constexpr uint32_t acc_handoff_base_word(bool on_port) {
 }
 constexpr uint32_t acc_landed_word(bool on_port) { return on_port ? kMiscAccLandedOnPort : kMiscPortLanded; }
 
+// =====================================================================================================================
+// The 1D relay (combine option relay1d: relpf/P1D_COMBINE_DESIGN.md)
+// =====================================================================================================================
+//
+// On a 1D fabric a packet travels one axis. A packet whose destination is off the sender port's line goes first into a
+// relay slot on the turn chip's port core for the second leg (same link), which forwards it. A relay slot is a landing
+// slot: [payload | descriptor], the payload right before the descriptor at kRelayDescOffset(row_bytes) = row_bytes +
+// 32 (a row's payload - row + trailer - then starts at 0; a smaller payload ends at the descriptor). The descriptor:
+//
+//   word | contents
+//   -----+---------------------------------------------------------------------------------------------
+//     0  | payload bytes (bits 15..0) | kind << 24 (kRelayWrite, kRelayFin: the source's last relay slot this call)
+//     1  | the final NoC address, low 32 bits (the relay port writes it on the same NoC: RISCV_0 / NoC 1)
+//     2  | the final NoC address, high 32 bits
+//     3  | arrival flag: 1 once this half of the descriptor has landed
+//     4  | the final chip (linear index): the relay's header for it is routed to it
+//    5-6 | 0
+//     7  | arrival flag: 1 once this half has landed
+//
+// A relay port takes a sub-ring's head slot when both flags read 1, forwards the payload, clears both flags and, once
+// the payload has left its L1 (flushed), counts the slot consumed on the port that returns that source's hop credits.
+inline constexpr uint32_t kRelayDescBytes = 32;
+inline constexpr uint32_t kRelayWrite = 0;
+inline constexpr uint32_t kRelayFin = 1;
+constexpr uint32_t relay_desc_offset(uint32_t row_bytes) { return row_bytes + kTrailerBytes; }
+constexpr uint32_t relay_desc_word0(uint32_t bytes, uint32_t kind) { return bytes | kind << 24; }
+constexpr uint32_t relay_desc_bytes(uint32_t word0) { return word0 & 0xFFFFu; }
+constexpr uint32_t relay_desc_kind(uint32_t word0) { return word0 >> 24; }
+
+// The relay's MISC words (zeroed every call with the state block):
+//   352..383  source port: hop credits received per relay ring k, 4 words a ring (16 B aligned NoC writes) [k x 4]
+//   400..415  returning port: relay slots consumed per (source, second-leg dir) entry m (this chip's relay ports
+//             increment)
+//   416       returning port: FINs consumed by this chip's relay ports, of the entries it returns
+inline constexpr uint32_t kMiscRelayCredit = 352;
+inline constexpr uint32_t kMiscRelayConsumed = 400;
+inline constexpr uint32_t kMiscRelayFins = 416;
+inline constexpr uint32_t kMaxRelayRings = 8;    // relay rings a source port feeds at most (K)
+inline constexpr uint32_t kMaxRelayInputs = 8;   // sub-rings a relay port holds at most (J)
+inline constexpr uint32_t kMaxRelayReturns = 16; // (source, dir) entries a port returns hop credits for at most (M)
+static_assert(kMiscTaken + kMaxChips <= kMiscRelayCredit, "relay credits overlap");
+static_assert(kMiscRelayCredit + 4 * kMaxRelayRings <= kMiscRelayConsumed, "relay arrays overlap");
+static_assert(kMiscRelayConsumed + kMaxRelayReturns <= kMiscRelayFins, "relay arrays overlap");
+static_assert(kMiscRelayFins < kMiscWords, "relay words past the block");
+
 static_assert(kMiscPortLanded + kMaxWriters <= kMiscAccLandedOnPort, "landed arrays overlap");
 static_assert(kMiscAccLandedOnPort + kMaxWriters <= kMiscPlanScratch, "landed array overlaps the plan scratch");
 static_assert(kMiscPlanScratch % 16 == 0 && kMiscPlanScratch + 16 <= kMiscHeaderCacheKey, "plan scratch: 64 B");
@@ -156,5 +201,6 @@ static_assert(kMiscHeaderCacheKey % 16 == 0 && kMiscHeaderCacheKey + 16 <= kMisc
 static_assert(kMiscRowsConsumed + kMaxChips <= kMiscRowsReturned, "per-source arrays overlap");
 static_assert(kMiscRowsReturned + kMaxChips <= kMiscTaken, "per-source arrays overlap");
 static_assert(kMiscTaken + kMaxChips <= kMiscWords, "per-ring array past the block");
+static_assert(kMiscRelayCredit % 4 == 0, "relay credit words: 16 B aligned");
 
 }  // namespace combine_formats
