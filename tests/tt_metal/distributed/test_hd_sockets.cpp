@@ -771,15 +771,21 @@ TEST_F(HDSocketFixture, H2DSocketExternalL1) {
     }
 }
 
+namespace {
+
+// At namespace scope: GCC 12 rejects a function-local constant in a lambda's default argument.
+constexpr uint32_t kExternalL1FifoSize = 4096;
+
+}  // namespace
+
 TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsInvalidRegions) {
     const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
     const auto& hal = MetalContext::instance().hal();
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
     const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
-    constexpr uint32_t kFifoSize = 4096;
-    const auto reserved = reserve_h2d_l1(mesh_device_, recv_core, kFifoSize);
+    const auto reserved = reserve_h2d_l1(mesh_device_, recv_core, kExternalL1FifoSize);
     const H2DSocket::ExternalL1Buffers good = reserved.l1;
-    auto make = [&](const H2DSocket::ExternalL1Buffers& l1, uint32_t fifo_size = kFifoSize) {
+    auto make = [&](const H2DSocket::ExternalL1Buffers& l1, uint32_t fifo_size = kExternalL1FifoSize) {
         return H2DSocket(mesh_device_, recv_core, fifo_size, l1, H2DMode::HOST_PUSH);
     };
 
@@ -790,13 +796,13 @@ TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsInvalidRegions) {
     };
     // A zero or unaligned FIFO breaks the ring arithmetic.
     EXPECT_ANY_THROW(make(good, /*fifo_size=*/0));
-    EXPECT_ANY_THROW(make(good, kFifoSize + 1));
+    EXPECT_ANY_THROW(make(good, kExternalL1FifoSize + 1));
     // Unaligned regions would corrupt the wire struct or the PCIe writes.
     EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_address += l1_alignment / 2; })));
     EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.data_fifo_address += pcie_alignment / 2; })));
     // Regions too small for the metadata or the FIFO.
     EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_size -= 1; })));
-    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.data_fifo_size = kFifoSize - pcie_alignment; })));
+    EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.data_fifo_size = kExternalL1FifoSize - pcie_alignment; })));
     // Overlapping regions: FIFO writes would overwrite the socket's counters.
     EXPECT_ANY_THROW(make(with([&](auto& l1) { l1.config_buffer_address = l1.data_fifo_address; })));
     // Outside allocatable L1.
