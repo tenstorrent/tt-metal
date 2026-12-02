@@ -2,88 +2,23 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import re
-
 import pytest
 import torch
 import ttnn
 
 from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
-    UnreadableDocstring,
     check_readable,
+    docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
-
-
-def _docstring_sharded_input_params(op):
-    """One ``pytest.param(memory_layout, buffer_type)`` per shard layout and buffer type on the ``- Input:`` item of
-    the op's Memory Support list, which reads like ``HEIGHT_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED in DRAM``.
-
-    Every word before ``in`` other than ``and`` must name a ``ttnn.TensorMemoryLayout``, and the word after it a
-    ``ttnn.BufferType``. If the item can't be read, a single case fails with the reason.
-    """
-    try:
-        lines = op.__doc__.split("Memory Support:", 1)[1].splitlines()
-        start = next((i for i, line in enumerate(lines) if line.strip().startswith("- Input:")), None)
-        assert start is not None, "no '- Input:' Memory Support item"
-        indent = len(lines[start]) - len(lines[start].lstrip())
-        item = lines[start].strip()[len("- Input:") :]
-        for line in lines[start + 1 :]:  # join the item's wrapped lines
-            if not line.strip() or line.strip().startswith("- ") or len(line) - len(line.lstrip()) <= indent:
-                break
-            item += " " + line.strip()
-        params = []
-        for clause in item.split(";"):
-            match = re.fullmatch(r"\s*(.+?)\s+in\s+(\w+)\s*", clause)
-            assert match, f"no '<shard layouts> in <buffer type>' in {clause!r}"
-            buffer_type = getattr(ttnn.BufferType, match[2], None)
-            assert isinstance(buffer_type, ttnn.BufferType), f"not a ttnn.BufferType: {match[2]}"
-            names = [name for name in re.findall(r"[^\s,]+", match[1]) if name != "and"]
-            assert names, f"no shard layouts in {clause!r}"
-            for name in names:
-                memory_layout = getattr(ttnn.TensorMemoryLayout, name, None)
-                assert isinstance(memory_layout, ttnn.TensorMemoryLayout), f"not a ttnn.TensorMemoryLayout: {name}"
-                params.append(pytest.param(memory_layout, buffer_type, id=f"{name}-{match[2]}"))
-        return params
-    except Exception as error:
-        reason = UnreadableDocstring(f"could not read the Input Memory Support item from the {op} docstring: {error}")
-        return [pytest.param(reason, reason, id="docstring-unreadable")]
-
-
-def _docstring_cache_dtype_pairs(op):
-    """One ``pytest.param(input_dtype, cache_dtype)`` per ordered pair of the dtypes that the op's ``cache_tensor``
-    line lists in "input of <dtypes> can be converted". Each name must be a ``ttnn.DataType``."""
-    try:
-        line = next((line.strip() for line in op.__doc__.splitlines() if line.strip().startswith("cache_tensor (")), "")
-        match = re.search(r"input of (.+?) can be converted", line)
-        assert match, f"no 'input of <dtypes> can be converted' on: {line!r}"
-        names = re.split(r",\s*|\s+or\s+", match[1])
-        unknown = [name for name in names if not isinstance(getattr(ttnn.DataType, name, None), ttnn.DataType)]
-        assert not unknown, f"not a ttnn.DataType: {unknown} on: {line!r}"
-        assert len(names) > 1, f"fewer than two dtypes on: {line!r}"
-        return [
-            pytest.param(getattr(ttnn.DataType, a), getattr(ttnn.DataType, b), id=f"{a}-to-{b}")
-            for a in names
-            for b in names
-            if a != b
-        ]
-    except Exception as error:
-        reason = UnreadableDocstring(f"could not read the cache_tensor line from the {op} docstring: {error}")
-        return [pytest.param(reason, reason, id="docstring-unreadable")]
-
-
-def _convertible_input(shape, input_dtype, cache_dtype):
-    """Values that both dtypes hold exactly, and no NaN, as the cache_tensor line asks. With BFLOAT8_B, the values are
-    +-(1 + k / 64): they share one exponent and fit the 6 fraction bits a BFLOAT8_B value with its block's exponent
-    has."""
-    if ttnn.bfloat8_b not in (input_dtype, cache_dtype):
-        return full_range_input(shape, ttnn.bfloat16, nan=False, negative_zero=False).float()
-    torch.manual_seed(0)
-    magnitude = 1 + torch.randint(0, 64, shape) / 64
-    return torch.where(torch.randint(0, 2, shape, dtype=torch.bool), -magnitude, magnitude)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
 
 
 # The cache tensor has 2 * 3 * 64 = 384 rows of width 128, written in 3 slices of 128 rows that cross the batch and
@@ -112,7 +47,8 @@ def _write_every_slice(
 ):
     """Shards each slice of ``values`` (``_CACHE_SHAPE``) in ``dtype`` and writes it with
     ttnn.sharded_to_interleaved_partial into a cache tensor of ``cache_dtype`` whose values all differ from the slices'.
-    After each write, the slice's rows must hold the slice and every other row must be unchanged."""
+    After each write, the slice's rows must hold the slice and every other row must be unchanged. When the dtypes
+    differ, zeros are compared by value."""
     width = _CACHE_SHAPE[-1]
     slice_height = values.numel() // width // _NUM_SLICES
     shard_shape, grids = _SLICE_SHARDS[memory_layout]
@@ -150,7 +86,7 @@ def _write_every_slice(
         assert output.memory_config() == cache_memory_config
         rows = slice(slice_index * slice_height, (slice_index + 1) * slice_height)
         expected[rows] = slice_rows[rows].to(torch.float64)
-        assert_exact(expected.reshape(_CACHE_SHAPE), ttnn.to_torch(cache_tensor))
+        assert_exact(expected.reshape(_CACHE_SHAPE), ttnn.to_torch(cache_tensor), signed_zeros=cache_dtype == dtype)
 
 
 @pytest.mark.parametrize(
@@ -158,7 +94,7 @@ def _write_every_slice(
     docstring_interleaved_buffer_type_params(ttnn.sharded_to_interleaved_partial, label="Output"),
 )
 @pytest.mark.parametrize(
-    "memory_layout, buffer_type", _docstring_sharded_input_params(ttnn.sharded_to_interleaved_partial)
+    "memory_layout, buffer_type", docstring_sharded_params(ttnn.sharded_to_interleaved_partial, "Input")
 )
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.sharded_to_interleaved_partial))
 @pytest.mark.parametrize("orientation", _SHARD_ORIENTATIONS, ids=lambda o: o.name)
@@ -186,15 +122,18 @@ def test_sharded_to_interleaved_partial_docstring_supported_inputs(
     "cache_buffer_type",
     docstring_interleaved_buffer_type_params(ttnn.sharded_to_interleaved_partial, label="Output"),
 )
-@pytest.mark.parametrize("input_dtype, cache_dtype", _docstring_cache_dtype_pairs(ttnn.sharded_to_interleaved_partial))
+@pytest.mark.parametrize(
+    "input_dtype, cache_dtype",
+    docstring_dtype_conversion_params(ttnn.sharded_to_interleaved_partial, "`input_tensor`", "`cache_tensor`"),
+)
 def test_sharded_to_interleaved_partial_docstring_cache_dtype(input_dtype, cache_dtype, cache_buffer_type, device):
-    """Writes every slice of a HEIGHT_SHARDED TILE input into a cache tensor of every other dtype the
-    ttnn.sharded_to_interleaved_partial cache_tensor line names. The input values are exact in both dtypes, so the
-    cache tensor holds them."""
+    """Writes every slice of a HEIGHT_SHARDED TILE input into a cache tensor of each dtype the
+    ttnn.sharded_to_interleaved_partial docstring lists for an input of another dtype. The input values are exact in
+    both dtypes and hold no NaN, so the cache tensor holds them."""
     check_readable(input_dtype, cache_dtype, cache_buffer_type)
     _write_every_slice(
         device,
-        _convertible_input(_CACHE_SHAPE, input_dtype, cache_dtype),
+        convertible_input(_CACHE_SHAPE, input_dtype, cache_dtype),
         input_dtype,
         ttnn.TILE_LAYOUT,
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -205,7 +144,7 @@ def test_sharded_to_interleaved_partial_docstring_cache_dtype(input_dtype, cache
 
 
 @pytest.mark.parametrize(
-    "memory_layout, buffer_type", _docstring_sharded_input_params(ttnn.sharded_to_interleaved_partial)
+    "memory_layout, buffer_type", docstring_sharded_params(ttnn.sharded_to_interleaved_partial, "Input")
 )
 def test_sharded_to_interleaved_partial_docstring_round_trip(memory_layout, buffer_type, device):
     """Copies every slice of a tensor with ttnn.interleaved_to_sharded_partial into each shard layout the
