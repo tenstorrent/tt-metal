@@ -102,15 +102,14 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
         ring = gn_input_ring_pages(f.T, f.K_alloc, f.stream, f.is_rm, f.in_depth);
     }
     const int64_t in_pages = ((f.is_rm && !f.sharded) ? D_RM * f.T : 0) + ring + f.stage_pages;
-    const int64_t bf16_pages = 1 + f.W;  // -1, group map
-    const int64_t pilot_bytes = f.W * pilot_tile_bytes(fmt);
+    const int64_t bf16_pages = 1 + (2 * f.W);
     const int64_t amap_pages = f.W * (hg + hb);
     const int64_t out_ring = f.sharded ? 0 : (D_OUT * f.T * fmt.in_tile) + OUT_SEQ_BYTES;
     const int64_t f32_bytes =
         out_ring + (F32_TILE_BYTES * ((2 * f.W) + (2 * f.R * f.NU) + (2 * f.NSEG) + (4 * f.NU) + 2));
     const int64_t staging = gn_staging_bytes(f.W, map_period, f.is_rm, hg + hb, fmt, f.sharded, f.pilot_cols);
-    return (fmt.in_tile * in_pages) + (BF16_TILE_BYTES * bf16_pages) + pilot_bytes + (fmt.amap_tile * amap_pages) +
-           f32_bytes + staging;
+    return (fmt.in_tile * in_pages) + (BF16_TILE_BYTES * bf16_pages) + (fmt.amap_tile * amap_pages) + f32_bytes +
+           staging;
 }
 
 [[noreturn]] void gn_not_implemented(const std::string& msg) { throw PlanNotImplemented(msg); }
