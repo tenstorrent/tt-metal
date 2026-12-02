@@ -227,6 +227,8 @@ def _render(pipeline, c, req):
 def _run(mesh_device):
     clips = plan()
     todo = [(c, r) for c, r in clips if not (ROOT / f"{c['name']}.json").exists()]
+    # the hedgehog on seed 44 goes first wherever the plan names it: the cut check (spec update s3-cut-seeds) waits for it
+    todo.sort(key=lambda cr: cr[0]["token"] != "ex4s-10-f49-e-s44")
     if not todo:
         return
     common = dict(mesh_device=mesh_device, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"), task="t2va",
