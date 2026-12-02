@@ -121,6 +121,15 @@ No push: a measure and a look. Serves o379 (progress lines only; no receipt: coo
   Left on disk for a later task: the reference's rows after every forward (`ref-10s-448x256-s44/fwd1..8.pt`, `final.pt`,
   `x0_f1.pt`, `start.pt`) and the device's final rows (`dev/10s-448x256-s44.rows.pt`). Not found by this task: which
   forward opens the 0.909 gap between device and reference (it needs a device job that saves the rows of every forward).
+- **Task #1128, run 4105 (22:55-23:05 PST 12-01), the `length-chart` cell.** The chart existed since 17:05 PST (run 4046,
+  sent by notify at 17:08 PST) but the final hand-off of run 4104 did not list the cell. No clip was rendered, no device
+  job, no scoring. Checked: all 27 clips and strips of `ROWS.tsv` are on disk; `chart1110.py` and `pairs1110.py` give the
+  chart's 26 older rows and its pairs table again, identical; an independent look at 4 strips (8 s 1344x768 seeds 42 and 44,
+  6 s 1344x768 seed 44, the sheet) agrees with the recorded reads. `CHART.txt` rewritten at 22:57 PST (temp file renamed
+  over it): a length-by-seed grid at 1344x768 on top (4, 6, 8 s from job 008; 10 s from task #1109's job 035, rows in
+  `../repaint-ltx-rt/TABLE.txt`), the reference's final row (row 27), the 'queued' lines replaced by what was cut, the
+  wrong count 'most seed-42 cells' made 'all 5 Mystic seed-42 cells under 896x512 read unclear', limits named (all dense,
+  no as-served row). `RULE.txt`, `ROWS.tsv`, `bgkept.jsonl`, `TABLE.txt` untouched. o379 progress, no receipt.
 
 ## Next steps
 None: the task is done. The list below is the plan as it stood; B ran in run 4104 without its torch-VAE row, P and C were
