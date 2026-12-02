@@ -113,7 +113,7 @@
   cmd: pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -v --timeout=600
   skus:
     bh_quietbox_2:
-      timeout: 20
+      timeout: 10
   owner_id: U0BCCPS862F # Milan Alimpic
   team: ttnn
   budget_type: e2e
