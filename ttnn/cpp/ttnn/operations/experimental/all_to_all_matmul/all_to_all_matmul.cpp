@@ -36,10 +36,10 @@ using ttnn::operations::experimental::all_to_all_matmul::AllToAllMatmulParams;
 
 std::string coord_str(const MeshCoordinate& c) { return fmt::format("({}, {})", c[0], c[1]); }
 
-// The live-cluster link check: every hop of every group (both directions) has num_links usable links, and a Ring
-// has its wrap. It reads only the mesh and the fabric, so it runs on the mesh's
-// first call per (mesh id, shape, cluster_axis, topology, num_links) and later calls read the verdict (empty: ok),
-// with the fabric's max payload read on that same first call.
+// The live-cluster link check: every hop of every group (both directions) has num_links usable links, a Ring has its
+// wrap, and a Linear group is not wrapped by the fabric. It reads only the mesh and the fabric, so it runs on the
+// mesh's first call per (mesh id, shape, cluster_axis, topology, num_links) and later calls read the verdict (empty:
+// ok), with the fabric's max payload read on that same first call.
 struct LinkCheck {
     std::string verdict;
     uint32_t payload_bytes = 0;
@@ -75,12 +75,36 @@ std::string check_links(MeshDevice* mesh, uint32_t cluster_axis, tt::tt_fabric::
         if (ring && G > 2) {
             hops.emplace_back(grp.back(), grp.front());
         }
+        // Linear: every route must stay on the line, i.e. the fabric must not take the wrap link from either end.
+        if (!ring && G > 2) {
+            for (const auto& [s, d, inner] :
+                 {std::tuple{grp.front(), grp.back(), grp[1]}, std::tuple{grp.back(), grp.front(), grp[G - 2]}}) {
+                const auto src = mesh->get_fabric_node_id(s);
+                if (tt::tt_fabric::get_eth_forwarding_direction(*mesh, src, mesh->get_fabric_node_id(d)) !=
+                    tt::tt_fabric::get_eth_forwarding_direction(*mesh, src, mesh->get_fabric_node_id(inner))) {
+                    return fmt::format(
+                        "all_to_all_matmul: Linear along cluster_axis={}: the fabric routes {} -> {} over the wrap "
+                        "link; Linear needs a fabric that does not wrap cluster_axis (use Ring)",
+                        cluster_axis,
+                        coord_str(s),
+                        coord_str(d));
+                }
+            }
+        }
         for (const auto& [a, b] : hops) {
             for (const auto& [s, d] : {std::pair{a, b}, std::pair{b, a}}) {
                 const auto links = tt::tt_fabric::get_forwarding_link_indices(
                     *mesh, mesh->get_fabric_node_id(s), mesh->get_fabric_node_id(d));
                 const bool wrap = (s == grp.back() && d == grp.front()) || (s == grp.front() && d == grp.back());
-                if (links.empty() && ring && wrap) {
+                // A wrap hop the fabric routes through the other neighbour (a line fabric) is not a wrap link.
+                const MeshCoordinate& inner = s == grp.back() ? grp[G - 2] : grp[1];
+                const bool wrap_routed_inward =
+                    ring && wrap && G > 2 &&
+                    tt::tt_fabric::get_eth_forwarding_direction(
+                        *mesh, mesh->get_fabric_node_id(s), mesh->get_fabric_node_id(d)) ==
+                        tt::tt_fabric::get_eth_forwarding_direction(
+                            *mesh, mesh->get_fabric_node_id(s), mesh->get_fabric_node_id(inner));
+                if ((links.empty() || wrap_routed_inward) && ring && wrap) {
                     return fmt::format(
                         "all_to_all_matmul: Ring along cluster_axis={} has no wrap link {} -> {}",
                         cluster_axis,
@@ -323,7 +347,8 @@ std::vector<Tensor> launch(
     AllToAllMatmulParams params,
     const ttnn::experimental::AllToAllMatmulResources& resources) {
     MeshDevice* mesh = input_tensor.device();
-    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
+    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
+        mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
     const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
     check_direction(resources, 1, 2);
@@ -367,7 +392,8 @@ ttnn::experimental::AllToAllMatmulResources make_forward_resources(
     const Tensor& input_tensor, const Tensor& weight, const AllToAllMatmulParams& params) {
     MeshDevice* mesh = input_tensor.device();
     check_not_capturing(mesh);
-    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(mesh, params.cluster_axis, params.num_links);
+    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
+        mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
     const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
     const CoreRangeSet ports = a2a::port_cores(mesh_topo);
@@ -424,9 +450,9 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config) {
     TT_FATAL(is_device_tensor(input_tensor), "all_to_all_matmul: input_tensor must be a device tensor");
-    if (topology != tt::tt_fabric::Topology::Ring) {
+    if (topology != tt::tt_fabric::Topology::Ring && topology != tt::tt_fabric::Topology::Linear) {
         throw a2a::UnsupportedConfiguration(fmt::format(
-            "all_to_all_matmul: topology={} not supported; supported: [Ring] (in_dim=2, out_dim=1)",
+            "all_to_all_matmul: topology={} not supported; supported: [Ring, Linear] (in_dim=2, out_dim=1)",
             a2a::topology_name(topology)));
     }
     if (memory_config.has_value() && (memory_config->buffer_type() != BufferType::L1 ||
@@ -454,9 +480,16 @@ std::pair<AllToAllMatmulParams, a2a::ConverseMeshPlan> resolve_converse(
     a2a::check_converse_support(input_tensor, weight, cluster_axis, num_links, params.fp32_dest_acc_en);
     check_fabric(input_tensor, cluster_axis, topology, num_links);
     params.cluster_axis = static_cast<uint32_t>(cluster_axis);
+    params.topology = topology;
     params.num_links = static_cast<uint32_t>(num_links);
     MeshDevice* mesh = input_tensor.device();
-    a2a::ConverseMeshPlan plan = a2a::plan_converse(*mesh, params.cluster_axis, params.num_links, input_tensor, weight);
+    a2a::ConverseMeshPlan plan = a2a::plan_converse(
+        *mesh,
+        params.cluster_axis,
+        params.num_links,
+        input_tensor,
+        weight,
+        topology == tt::tt_fabric::Topology::Linear);
     check_converse_l1(plan, mesh, input_tensor);
     return {params, std::move(plan)};
 }

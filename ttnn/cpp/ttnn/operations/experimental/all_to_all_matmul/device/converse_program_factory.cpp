@@ -4,6 +4,7 @@
 #include "converse_program_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 #include <tuple>
@@ -121,7 +122,6 @@ ProgramDescriptor build_converse_chip_program(
     const converse::RingPlan& ring_plan = mesh_plan.ring_plan;
     const converse::CorePlan& core_plan = mesh_plan.core_plan;
     const uint32_t n = geom.n;
-    const auto& streams = ring_plan.streams;
     const CoreCoord grid = core_plan.grid;
     const uint32_t heads_per_core = core_plan.heads_per_core;
     const std::vector<uint32_t> counter_addrs(sems.counter_addrs.begin(), sems.counter_addrs.begin() + heads_per_core);
@@ -307,6 +307,7 @@ ProgramDescriptor build_converse_chip_program(
     tx_writer.compile_time_args[cv::tx_writer_ct::TX_BATCH] = converse::kTxBatch;
     tx_writer.compile_time_args[cv::tx_writer_ct::CB_TX_ADDRS] = cv::cb::TX_ADDRS;
     tx_writer.compile_time_args[cv::tx_writer_ct::CB_TX_META] = cv::cb::TX_META;
+    tx_writer.compile_time_args[cv::tx_writer_ct::MAX_DESTS] = ring_plan.max_dests_per_tx;
     TensorAccessorArgs(*output.buffer()).append_to(tx_writer.compile_time_args);
     {
         static_assert(
@@ -331,51 +332,70 @@ ProgramDescriptor build_converse_chip_program(
         desc.kernels.size() == cv::kernel_index::COUNT,
         "all_to_all_matmul (converse): kernel order out of sync with the args header");
 
-    // Per stream: tx reader and tx writer per-core args (the writer's fabric connection block first).
+    // Per tx core: tx reader and tx writer per-core args (the writer's fabric connection block first). The peer of a
+    // destination is the tx core there that sends back to this chip; it exchanges one ready and one done with this
+    // core.
     TT_FATAL(
-        chip.connections.size() == streams.size(), "all_to_all_matmul (converse): one fabric connection per stream");
-    for (size_t i = 0; i < streams.size(); ++i) {
-        const converse::Stream& s = streams[i];
+        chip.tx.size() == core_plan.tx_cores.size() && chip.connections.size() == chip.tx.size(),
+        "all_to_all_matmul (converse): one fabric connection per tx core");
+    std::map<uint32_t, std::vector<converse::TxStream>> dst_tx;  // destination position -> its tx streams
+    for (size_t i = 0; i < chip.tx.size(); ++i) {
+        const converse::TxStream& s = chip.tx[i];
         const CoreCoord& tx_core = core_plan.tx_cores[i];
-        const uint32_t d = converse::ring_dst(r, s.offset, n, chip.ring);
-        const auto dst_node = mesh_device->get_fabric_node_id(converse::coord_with(coord, axis, d));
-        const auto peer = converse::peer_key(s, ring_plan, n);
-        const auto peer_it = std::find_if(streams.begin(), streams.end(), [&](const converse::Stream& t) {
-            return std::make_tuple(t.dir, t.link, t.slot) == peer;
-        });
-        TT_FATAL(peer_it != streams.end(), "all_to_all_matmul (converse): stream has no peer on its destination");
-        const CoreCoord peer_virt =
-            mesh_device->worker_core_from_logical_core(core_plan.tx_cores[peer_it - streams.begin()]);
-        const auto num_heads = static_cast<uint32_t>(s.heads.size());
+        const uint32_t num_heads = s.num_heads();
 
         std::vector<uint32_t> reader_args(cv::tx_reader_rt::HEADS + (num_heads * cv::tx_reader_head::COUNT), 0u);
         reader_args[cv::tx_reader_rt::NUM_HEADS] = num_heads;
-        for (uint32_t j = 0; j < num_heads; ++j) {
-            const auto& [wcore, hi] = chip.head_owner.at((d * geom.hpc) + s.heads[j]);
-            const CoreCoord wv = mesh_device->worker_core_from_logical_core(wcore);
-            const uint32_t base = cv::tx_reader_rt::HEADS + (j * cv::tx_reader_head::COUNT);
-            reader_args[base + cv::tx_reader_head::WORKER_NOC_X] = static_cast<uint32_t>(wv.x);
-            reader_args[base + cv::tx_reader_head::WORKER_NOC_Y] = static_cast<uint32_t>(wv.y);
-            reader_args[base + cv::tx_reader_head::HEAD_IDX] = hi;
-            reader_args[base + cv::tx_reader_head::COUNTER_ADDR] = counter_addrs.at(hi);
+        std::vector<uint32_t> dest_words;
+        std::vector<uint32_t> head_words;
+        uint32_t j = 0;
+        for (uint32_t di = 0; di < s.subs.size(); ++di) {
+            const converse::TxSub& sub = s.subs[di];
+            const auto dst_node = mesh_device->get_fabric_node_id(converse::coord_with(coord, axis, sub.dst));
+            auto dit = dst_tx.find(sub.dst);
+            if (dit == dst_tx.end()) {
+                dit = dst_tx.emplace(sub.dst, converse::chip_tx_streams(ring_plan, sub.dst, n, geom.hpc, chip.ring))
+                          .first;
+            }
+            const CoreCoord peer_virt = mesh_device->worker_core_from_logical_core(
+                core_plan.tx_cores.at(converse::peer_tx_index(dit->second, r, s.link)));
+            std::array<uint32_t, cv::tx_writer_dest::COUNT> dw{};
+            dw[cv::tx_writer_dest::DST_MESH_ID] = static_cast<uint32_t>(*dst_node.mesh_id);
+            dw[cv::tx_writer_dest::DST_CHIP_ID] = static_cast<uint32_t>(dst_node.chip_id);
+            dw[cv::tx_writer_dest::PEER_NOC_X] = static_cast<uint32_t>(peer_virt.x);
+            dw[cv::tx_writer_dest::PEER_NOC_Y] = static_cast<uint32_t>(peer_virt.y);
+            dest_words.insert(dest_words.end(), dw.begin(), dw.end());
+            for (uint32_t h : sub.heads) {
+                const auto& [wcore, hi] = chip.head_owner.at((sub.dst * geom.hpc) + h);
+                const CoreCoord wv = mesh_device->worker_core_from_logical_core(wcore);
+                const uint32_t base = cv::tx_reader_rt::HEADS + (j * cv::tx_reader_head::COUNT);
+                reader_args[base + cv::tx_reader_head::WORKER_NOC_X] = static_cast<uint32_t>(wv.x);
+                reader_args[base + cv::tx_reader_head::WORKER_NOC_Y] = static_cast<uint32_t>(wv.y);
+                reader_args[base + cv::tx_reader_head::HEAD_IDX] = hi;
+                reader_args[base + cv::tx_reader_head::COUNTER_ADDR] = counter_addrs.at(hi);
+                TT_FATAL(h <= cv::head_word::H_LOCAL_MASK, "all_to_all_matmul (converse): head index does not fit");
+                head_words.push_back(h | (di << cv::head_word::DEST_SHIFT));
+                ++j;
+            }
         }
         desc.kernels[cv::kernel_index::TX_READER].runtime_args.emplace_back(tx_core, std::move(reader_args));
 
-        // [has_forward = 1][connection][has_backward = 0]: the kernel's FabricConnectionManager cursor eats it.
-        const auto& [nbr_node, phys_link] = chip.connections[i];
-        std::vector<uint32_t> writer_args{1u};
-        tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-            *mesh_device, my_node, nbr_node, phys_link, desc, tx_core, writer_args, tt::CoreType::WORKER);
+        // [has_forward][connection][has_backward = 0] (an idle core: [0][0]): the kernel's FabricConnectionManager
+        // cursor eats it.
+        std::vector<uint32_t> writer_args;
+        if (chip.connections[i].has_value()) {
+            const auto& [nbr_node, phys_link] = *chip.connections[i];
+            writer_args.push_back(1u);
+            tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
+                *mesh_device, my_node, nbr_node, phys_link, desc, tx_core, writer_args, tt::CoreType::WORKER);
+        } else {
+            writer_args.push_back(0u);
+        }
         writer_args.push_back(0u);
-
-        std::vector<uint32_t> fixed(cv::tx_writer_rt::COUNT, 0u);
-        fixed[cv::tx_writer_rt::DST_MESH_ID] = static_cast<uint32_t>(*dst_node.mesh_id);
-        fixed[cv::tx_writer_rt::DST_CHIP_ID] = static_cast<uint32_t>(dst_node.chip_id);
-        fixed[cv::tx_writer_rt::PEER_NOC_X] = static_cast<uint32_t>(peer_virt.x);
-        fixed[cv::tx_writer_rt::PEER_NOC_Y] = static_cast<uint32_t>(peer_virt.y);
-        fixed[cv::tx_writer_rt::NUM_HEADS] = num_heads;
-        writer_args.insert(writer_args.end(), fixed.begin(), fixed.end());
-        writer_args.insert(writer_args.end(), s.heads.begin(), s.heads.end());
+        writer_args.push_back(static_cast<uint32_t>(s.subs.size()));  // cv::tx_writer_rt::NUM_DESTS
+        writer_args.push_back(num_heads);                             // cv::tx_writer_rt::NUM_HEADS
+        writer_args.insert(writer_args.end(), dest_words.begin(), dest_words.end());
+        writer_args.insert(writer_args.end(), head_words.begin(), head_words.end());
         desc.kernels[cv::kernel_index::TX_WRITER].runtime_args.emplace_back(tx_core, std::move(writer_args));
     }
 
@@ -408,14 +428,13 @@ ConverseMeshPlan plan_converse(
     uint32_t cluster_axis,
     uint32_t num_links,
     const Tensor& input,
-    const Tensor& weight) {
+    const Tensor& weight,
+    bool line) {
     ConverseMeshPlan plan;
     plan.geom = converse::make_geometry(input, weight, mesh_device.shape()[cluster_axis]);
-    plan.ring_plan = converse::solve_ring_plan(plan.geom, num_links);
-    plan.core_plan = converse::plan_cores(
-        mesh_device.compute_with_storage_grid_size(),
-        plan.geom.H,
-        static_cast<uint32_t>(plan.ring_plan.streams.size()));
+    plan.ring_plan = converse::solve_ring_plan(plan.geom, num_links, line);
+    plan.core_plan =
+        converse::plan_cores(mesh_device.compute_with_storage_grid_size(), plan.geom.H, plan.ring_plan.num_tx);
     return plan;
 }
 
@@ -440,8 +459,13 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
     TT_FATAL(outputs.size() == 1, "all_to_all_matmul (converse): one output, got {}", outputs.size());
     const Tensor& input = tensor_args.input;
     auto* mesh_device = input.device();
-    const ConverseMeshPlan mesh_plan =
-        plan_converse(*mesh_device, attrs.cluster_axis, attrs.num_links, input, tensor_args.weight);
+    const ConverseMeshPlan mesh_plan = plan_converse(
+        *mesh_device,
+        attrs.cluster_axis,
+        attrs.num_links,
+        input,
+        tensor_args.weight,
+        attrs.topology == tt::tt_fabric::Topology::Linear);
     const ConverseSemaphoreAddrs sems =
         converse_semaphore_addrs(attrs.semaphore_addresses, mesh_plan.core_plan.heads_per_core);
 

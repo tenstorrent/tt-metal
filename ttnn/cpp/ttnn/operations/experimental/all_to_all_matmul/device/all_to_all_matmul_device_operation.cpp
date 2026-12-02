@@ -229,10 +229,15 @@ void check_support(const AllToAllMatmulParams& attrs, const Tensor& input, const
         input.memory_config().memory_layout(),
         "INTERLEAVED");
     refuse_unless(attrs.cluster_axis == 1, "cluster_axis", attrs.cluster_axis, "1");
-    // The planner and kernels are built for a ring of 4 (one 1-hop neighbour each way, one 2-hop antipode).
+    // The planner and kernels are built for 4 chips along cluster_axis: a ring (one 1-hop neighbour each way, one
+    // 2-hop antipode) or a line (routes of 1 to 3 hops through position neighbours).
     const uint32_t ring_size = input.device()->shape()[attrs.cluster_axis];
     refuse_unless(ring_size == kForwardRingSize, "ring size along cluster_axis", ring_size, "4");
-    refuse_unless(attrs.topology == tt::tt_fabric::Topology::Ring, "topology", topology_name(attrs.topology), "Ring");
+    refuse_unless(
+        attrs.topology == tt::tt_fabric::Topology::Ring || attrs.topology == tt::tt_fabric::Topology::Linear,
+        "topology",
+        topology_name(attrs.topology),
+        "Ring, Linear");
     refuse_unless(attrs.num_links == 2, "num_links", attrs.num_links, "2");
     if (attrs.qk_rope_head_dim > 0) {
         refuse_unless(
@@ -290,7 +295,8 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     check_support(attrs, t.input, t.weight);
     validate_scratch_placement(t);
     auto* mesh_device = t.input.device();
-    const MeshTopology& topology = mesh_topology(mesh_device, attrs.cluster_axis, attrs.num_links);
+    const MeshTopology& topology = mesh_topology(
+        mesh_device, attrs.cluster_axis, attrs.num_links, attrs.topology == tt::tt_fabric::Topology::Ring);
     const Plan& plan = solve_plan(topology, plan_inputs_of(attrs, topology, t.input, t.weight));
     const TensorSpec expected = scratch_spec(topology, plan, t.input.dtype());
     TT_FATAL(

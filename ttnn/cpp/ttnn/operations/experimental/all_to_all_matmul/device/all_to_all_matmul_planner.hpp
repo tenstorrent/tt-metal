@@ -16,9 +16,9 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
-// The host plan of all_to_all_matmul: ring topology, geometry, send schedule, tail split and per-mesh resources.
-// Three memoized layers, each returned by const&:
-//   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links): routes, links, port cores
+// The host plan of all_to_all_matmul: ring or line topology, geometry, send schedule, tail split and per-mesh
+// resources. Three memoized layers, each returned by const&:
+//   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links, ring): routes, links, port cores
 //   solve_plan      per (topology, PlanInputs): geometry, send lists, slot work of every core of every chip
 //   mesh_resources  per mesh_topology entry: global semaphores, grow-only
 namespace ttnn::operations::experimental::all_to_all_matmul {
@@ -47,7 +47,7 @@ constexpr uint32_t kRopeScatterChunks = 4;  // q-stem: tiles per rope packet (fa
 // Each port sends to its destinations nearest first, and a packet packs tiles across entries when
 // packet_tiles <= slot_tiles (Plan::pack).
 
-// Ring directions of a port.
+// Directions of a port along the group (towards position p + 1 / p - 1; on a ring, modulo G).
 constexpr uint32_t kFwd = 0;
 constexpr uint32_t kBwd = 1;
 // Port (d, l) index in ChipRoute::ports / ChipPlan::ports: l outer, d inner.
@@ -56,16 +56,19 @@ inline uint32_t port_index(uint32_t d, uint32_t l) { return (l * 2) + d; }
 struct ChipRoute {
     uint32_t p = 0;                                              // position in the group
     std::vector<tt::tt_metal::distributed::MeshCoordinate> grp;  // the group, by position
-    tt::tt_metal::distributed::MeshCoordinate next{0, 0};
+    tt::tt_metal::distributed::MeshCoordinate next{0, 0};        // this chip itself at the end of a line (no neighbour)
     tt::tt_metal::distributed::MeshCoordinate prev{0, 0};
+    std::array<bool, 2> has_peer{true, true};    // per direction: a neighbour exists (false only at the ends of a line)
     std::vector<int32_t> route;                  // per position t: kFwd / kBwd first-hop port, -1 at t == p
     std::array<std::vector<uint32_t>, 2> links;  // per direction: the first num_links forwarding link indices
-    std::vector<tt::tt_metal::CoreCoord> ports;  // logical port core, by port_index(d, l)
+    std::vector<tt::tt_metal::CoreCoord> ports;  // logical port core, by port_index(d, l); a direction without a
+                                                 // neighbour keeps idle port cores so every chip has 2 * num_links
 };
 
 struct MeshTopology {
     uint32_t G = 0;
     uint32_t num_links = 0;
+    bool ring = true;  // false: a line, routed only through position neighbours (no wrap)
     std::map<tt::tt_metal::distributed::MeshCoordinate, ChipRoute> chips;
     std::vector<tt::tt_metal::CoreCoord> port_cells;     // every chip's port cores, sorted (x, y), unique
     std::vector<tt::tt_metal::CoreCoord> compute_cells;  // grid minus port_cells, row-major (y outer, x inner)
@@ -77,9 +80,9 @@ struct MeshTopology {
 // worker with the fewest NoC1 hops to get_forwarding_eth_core(src, peer, link), measured as
 // closest.distance_in_noc_hops + get_worker_noc_hop_distance(...), ties by logical (y, x), skipping taken cores;
 // on any failure the fallback (2 * num_links centred cores of logical row 0). Throws RuntimeError
-// (TT_THROW) when a route leaves through neither ring neighbour.
+// (TT_THROW) when a route leaves through neither neighbour (on a line: when the fabric wraps the axis).
 const MeshTopology& mesh_topology(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t cluster_axis, uint32_t num_links);
+    tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t cluster_axis, uint32_t num_links, bool ring);
 
 // Everything solve_plan reads besides the topology.
 struct PlanInputs {

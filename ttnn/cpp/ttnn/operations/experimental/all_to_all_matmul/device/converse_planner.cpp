@@ -53,17 +53,19 @@ CoreRangeSet merged_set(const std::vector<CoreCoord>& cores) {
     return CoreRangeSet(ranges).merge_ranges();
 }
 
-std::vector<uint32_t> head_order(
-    uint32_t r, uint32_t n, uint32_t hpc, const RingPlan& plan, const std::vector<uint32_t>& ring) {
+// Local heads first, then every tx core's heads interleaved by their position in that core's send order.
+std::vector<uint32_t> head_order(uint32_t r, uint32_t hpc, const std::vector<TxStream>& tx) {
     std::vector<uint32_t> order(hpc);
     std::iota(order.begin(), order.end(), r * hpc);
     std::vector<std::tuple<double, uint32_t, uint32_t>> items;
-    for (uint32_t si = 0; si < plan.streams.size(); ++si) {
-        const auto& st = plan.streams[si];
-        const uint32_t d = ring_dst(r, st.offset, n, ring);
-        const auto cnt = static_cast<double>(st.heads.size());
-        for (uint32_t i = 0; i < st.heads.size(); ++i) {
-            items.emplace_back((static_cast<double>(i) + 0.5) / cnt, si, (d * hpc) + st.heads[i]);
+    for (uint32_t si = 0; si < tx.size(); ++si) {
+        const auto cnt = static_cast<double>(tx[si].num_heads());
+        uint32_t i = 0;
+        for (const TxSub& sub : tx[si].subs) {
+            for (uint32_t h : sub.heads) {
+                items.emplace_back((static_cast<double>(i) + 0.5) / cnt, si, (sub.dst * hpc) + h);
+                ++i;
+            }
         }
     }
     std::sort(items.begin(), items.end());
@@ -162,10 +164,107 @@ std::vector<Stream> folded_streams(uint32_t n, uint32_t hpc) {
     return streams;
 }
 
-RingPlan solve_ring_plan(const Geometry& geom, uint32_t num_links) {
+uint32_t TxStream::num_heads() const {
+    uint32_t n = 0;
+    for (const TxSub& sub : subs) {
+        n += static_cast<uint32_t>(sub.heads.size());
+    }
+    return n;
+}
+
+std::vector<TxStream> line_tx_streams(uint32_t r, uint32_t n, uint32_t num_links, uint32_t hpc) {
+    TT_FATAL(r < n && num_links >= 1, "all_to_all_matmul (converse): position {} of {} or links {}", r, n, num_links);
+    std::vector<TxStream> out;
+    for (const int dir : {1, -1}) {
+        std::vector<uint32_t> dests;  // nearest first
+        if (dir > 0) {
+            for (uint32_t d = r + 1; d < n; ++d) {
+                dests.push_back(d);
+            }
+        } else {
+            for (uint32_t d = r; d-- > 0;) {
+                dests.push_back(d);
+            }
+        }
+        if (dests.empty()) {
+            continue;
+        }
+        // Packets stay on their link (routing plane) end to end, so every destination's heads are split over the links
+        // (head h on link h % num_links): each plane of each edge then carries the same share of that edge's traffic.
+        for (uint32_t l = 0; l < num_links; ++l) {
+            TxStream s{.dir = dir, .link = l};
+            for (uint32_t d : dests) {
+                std::vector<uint32_t> heads;
+                for (uint32_t h = l; h < hpc; h += num_links) {
+                    heads.push_back(h);
+                }
+                if (!heads.empty()) {
+                    s.subs.push_back(TxSub{.dst = d, .hops = d > r ? d - r : r - d, .heads = std::move(heads)});
+                }
+            }
+            if (!s.subs.empty()) {
+                out.push_back(std::move(s));
+            }
+        }
+    }
+    TT_FATAL(
+        out.size() <= 2 * num_links, "all_to_all_matmul (converse): {} tx streams for {} links", out.size(), num_links);
+    out.resize(2 * static_cast<size_t>(num_links));
+    return out;
+}
+
+std::vector<TxStream> chip_tx_streams(
+    const RingPlan& plan, uint32_t r, uint32_t n, uint32_t hpc, const std::vector<uint32_t>& ring) {
+    if (plan.line) {
+        return line_tx_streams(r, n, plan.num_links, hpc);
+    }
+    std::vector<TxStream> tx;
+    tx.reserve(plan.streams.size());
+    for (const Stream& s : plan.streams) {
+        tx.push_back(TxStream{
+            .dir = s.dir,
+            .link = s.link,
+            .subs = {TxSub{.dst = ring_dst(r, s.offset, n, ring), .hops = s.hops, .heads = s.heads}}});
+    }
+    return tx;
+}
+
+uint32_t peer_tx_index(const std::vector<TxStream>& dst_tx, uint32_t r, uint32_t link) {
+    std::optional<uint32_t> any;
+    for (uint32_t i = 0; i < dst_tx.size(); ++i) {
+        for (const TxSub& sub : dst_tx[i].subs) {
+            if (sub.dst == r) {
+                if (dst_tx[i].link == link) {
+                    return i;
+                }
+                any = any.value_or(i);
+            }
+        }
+    }
+    if (any.has_value()) {
+        return *any;
+    }
+    TT_THROW("all_to_all_matmul (converse): no tx stream of the destination sends to position {}", r);
+}
+
+RingPlan solve_ring_plan(const Geometry& geom, uint32_t num_links, bool line) {
     const uint32_t n = geom.n;
     RingPlan plan;
+    plan.num_links = num_links;
+    if (line) {
+        plan.line = true;
+        plan.num_tx = 2 * num_links;
+        for (uint32_t r = 0; r < n; ++r) {
+            for (const TxStream& s : line_tx_streams(r, n, num_links, geom.hpc)) {
+                plan.max_stream_heads = std::max(plan.max_stream_heads, s.num_heads());
+                plan.max_dests_per_tx = std::max(plan.max_dests_per_tx, static_cast<uint32_t>(s.subs.size()));
+            }
+        }
+        plan.max_stream_packets = plan.max_stream_heads * geom.packets_per_head;
+        return plan;
+    }
     plan.streams = folded_streams(n, geom.hpc);
+    plan.num_tx = static_cast<uint32_t>(plan.streams.size());
     uint32_t per_dir = 0;
     for (const int d : {1, -1}) {
         std::set<uint32_t> links;
@@ -243,13 +342,39 @@ ChipPlan plan_chip(
     const uint32_t n = geom.n;
     ChipPlan chip{.coord = coord};
     chip.r = coord[cluster_axis];
-    chip.ring = physical_ring(mesh_device, coord, cluster_axis, n);
-    place_heads(core_plan, head_order(chip.r, n, geom.hpc, ring_plan, chip.ring), chip);
+    chip.ring = physical_ring(mesh_device, coord, cluster_axis, n, ring_plan.line);
+    chip.tx = chip_tx_streams(ring_plan, chip.r, n, geom.hpc, chip.ring);
+    place_heads(core_plan, head_order(chip.r, geom.hpc, chip.tx), chip);
 
-    // Each stream connects to the neighbour the fabric routes its destination through (the antipode's port is the
-    // fabric's choice), on the next link of that port by hop count.
-    const auto& streams = ring_plan.streams;
     const auto me = node_at(mesh_device, coord, cluster_axis, chip.r);
+    if (ring_plan.line) {
+        // Each stream connects to its direction's neighbour on its link; every destination it carries must be routed
+        // through that neighbour (a fabric that wraps cluster_axis would route the far end the other way).
+        for (const TxStream& s : chip.tx) {
+            if (s.subs.empty()) {
+                chip.connections.emplace_back(std::nullopt);
+                continue;
+            }
+            const auto nbr = node_at(mesh_device, coord, cluster_axis, s.dir > 0 ? chip.r + 1 : chip.r - 1);
+            const auto nbr_dir = tt::tt_fabric::get_eth_forwarding_direction(mesh_device, me, nbr);
+            for (const TxSub& sub : s.subs) {
+                TT_FATAL(
+                    tt::tt_fabric::get_eth_forwarding_direction(
+                        mesh_device, me, node_at(mesh_device, coord, cluster_axis, sub.dst)) == nbr_dir,
+                    "all_to_all_matmul (converse): the fabric does not route position {} -> {} through position {} "
+                    "(Linear needs a fabric that does not wrap cluster_axis)",
+                    chip.r,
+                    sub.dst,
+                    s.dir > 0 ? chip.r + 1 : chip.r - 1);
+            }
+            chip.connections.emplace_back(std::make_pair(nbr, s.link));
+        }
+        return chip;
+    }
+
+    // Ring: each stream connects to the neighbour the fabric routes its destination through (the antipode's port is
+    // the fabric's choice), on the next link of that port by hop count.
+    const auto& streams = ring_plan.streams;
     using Direction = decltype(tt::tt_fabric::get_eth_forwarding_direction(mesh_device, me, me));
     std::map<Direction, FabricNodeId> nbrs;
     for (const int d : {1, -1}) {
@@ -277,13 +402,16 @@ ChipPlan plan_chip(
         std::sort(same.begin(), same.end());
         const auto link = static_cast<uint32_t>(
             std::find(same.begin(), same.end(), std::make_pair(streams[i].hops, i)) - same.begin());
-        chip.connections.emplace_back(it->second, link);
+        chip.connections.emplace_back(std::make_pair(it->second, link));
     }
     return chip;
 }
 
 std::vector<uint32_t> physical_ring(
-    const MeshDevice& mesh_device, const ttnn::MeshCoordinate& coord, uint32_t cluster_axis, uint32_t n) {
+    const MeshDevice& mesh_device, const ttnn::MeshCoordinate& coord, uint32_t cluster_axis, uint32_t n, bool line) {
+    if (line) {
+        return iota_heads(0, n);
+    }
     const auto shapes = tt::tt_fabric::get_physical_mesh_shapes();
     std::vector<FabricNodeId> nodes;
     nodes.reserve(n);

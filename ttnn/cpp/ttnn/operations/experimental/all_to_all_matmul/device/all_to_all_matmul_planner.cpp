@@ -55,26 +55,22 @@ std::vector<uint32_t> planner_mesh_dims(const MeshDevice* mesh_device) {
     return dims;
 }
 
-// kFwd / kBwd: the ring port whose connection carries the first hop of the fabric's route src -> dst.
+// kFwd / kBwd: the port whose connection carries the first hop of the fabric's route src -> dst (only directions
+// with a neighbour).
 std::optional<uint32_t> planner_first_hop_dir(
-    MeshDevice* mesh_device,
-    const MeshCoordinate& src,
-    const MeshCoordinate& dst,
-    const MeshCoordinate& nxt,
-    const MeshCoordinate& prv) {
+    MeshDevice* mesh_device, const MeshCoordinate& src, const MeshCoordinate& dst, const ChipRoute& ch) {
     const auto src_node = mesh_device->get_fabric_node_id(src);
     const auto dir =
         tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(dst));
     if (!dir.has_value()) {
         return std::nullopt;
     }
-    if (dir ==
-        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(nxt))) {
-        return kFwd;
-    }
-    if (dir ==
-        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, mesh_device->get_fabric_node_id(prv))) {
-        return kBwd;
+    for (uint32_t d : {kFwd, kBwd}) {
+        const MeshCoordinate& nbr = d == kFwd ? ch.next : ch.prev;
+        if (ch.has_peer[d] && dir == tt::tt_fabric::get_eth_forwarding_direction(
+                                         *mesh_device, src_node, mesh_device->get_fabric_node_id(nbr))) {
+            return d;
+        }
     }
     return std::nullopt;
 }
@@ -92,12 +88,14 @@ std::vector<CoreCoord> planner_place_ports(
     std::vector<CoreCoord> ports(2 * num_links);
     for (uint32_t l = 0; l < num_links; ++l) {
         for (uint32_t d : {kFwd, kBwd}) {
-            const MeshCoordinate& peer = d == kFwd ? ch.next : ch.prev;
-            if (l >= ch.links[d].size()) {
+            // A direction without a neighbour (end of a line) gets an idle port next to the other direction's link.
+            const uint32_t dl = ch.has_peer[d] ? d : 1 - d;
+            const MeshCoordinate& peer = dl == kFwd ? ch.next : ch.prev;
+            if (l >= ch.links[dl].size()) {
                 throw std::out_of_range("all_to_all_matmul: missing link");
             }
             const CoreCoord eth = tt::tt_fabric::get_forwarding_eth_core(
-                *mesh_device, src, mesh_device->get_fabric_node_id(peer), ch.links[d][l]);
+                *mesh_device, src, mesh_device->get_fabric_node_id(peer), ch.links[dl][l]);
             const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
                 *device, eth, tt::tt_metal::NOC::NOC_1);
             std::optional<std::tuple<uint32_t, size_t, size_t>> best;
@@ -218,7 +216,7 @@ void plan_sends(
                 }
             }
             auto dest_key = [&](uint32_t t) {
-                const uint32_t hops = std::min((t + G - p) % G, (p + G - t) % G);
+                const uint32_t hops = topo.ring ? std::min((t + G - p) % G, (p + G - t) % G) : (t > p ? t - p : p - t);
                 return std::make_pair(hops, t);
             };
             std::sort(dests.begin(), dests.end(), [&](uint32_t a, uint32_t b) { return dest_key(a) < dest_key(b); });
@@ -831,10 +829,10 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
 
 }  // namespace
 
-const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis, uint32_t num_links) {
+const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis, uint32_t num_links, bool ring) {
     // Keyed by the mesh's id and shape (a reshape keeps the id), not by its fabric node ids: reading those walks
     // every mesh coordinate, and this lookup runs on every call.
-    using Key = std::tuple<int64_t, std::vector<uint32_t>, uint32_t, uint32_t>;
+    using Key = std::tuple<int64_t, std::vector<uint32_t>, uint32_t, uint32_t, bool>;
     static ttsl::Indestructible<std::map<Key, MeshTopology>> cache;
     static ttsl::Indestructible<std::mutex> mutex;
     const std::lock_guard lock(mutex.get());  // entries are never erased: the returned reference stays valid
@@ -843,7 +841,7 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
     TT_FATAL(dims.size() == 2, "all_to_all_matmul: expected a 2D mesh, got {} dims", dims.size());
     const uint32_t rows = dims[0];
     const uint32_t cols = dims[1];
-    Key key{static_cast<int64_t>(mesh_device->id()), dims, cluster_axis, num_links};
+    Key key{static_cast<int64_t>(mesh_device->id()), dims, cluster_axis, num_links, ring};
     auto& map = cache.get();
     if (const auto it = map.find(key); it != map.end()) {
         return it->second;
@@ -868,6 +866,7 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
 
     MeshTopology topo;
     topo.num_links = num_links;
+    topo.ring = ring;
     topo.payload_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     for (const auto& grp : groups) {
         const auto G = static_cast<uint32_t>(grp.size());
@@ -877,19 +876,22 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
             ChipRoute ch;
             ch.p = p;
             ch.grp = grp;
-            ch.next = grp[(p + 1) % G];
-            ch.prev = grp[(p + G - 1) % G];
+            ch.has_peer = {ring || p + 1 < G, ring || p > 0};
+            ch.next = ch.has_peer[kFwd] ? grp[(p + 1) % G] : coord;
+            ch.prev = ch.has_peer[kBwd] ? grp[(p + G - 1) % G] : coord;
             ch.route.assign(G, -1);
             for (uint32_t t = 0; t < G; ++t) {
                 if (t == p) {
                     continue;
                 }
-                const auto d = planner_first_hop_dir(mesh_device, coord, grp[t], ch.next, ch.prev);
-                if (!d.has_value()) {
+                const auto d = planner_first_hop_dir(mesh_device, coord, grp[t], ch);
+                if (!d.has_value() || (!ring && *d != (t > p ? kFwd : kBwd))) {
                     TT_THROW(
-                        "all_to_all_matmul: the fabric route {} -> {} leaves through neither ring neighbour",
+                        "all_to_all_matmul: the fabric route {} -> {} leaves through neither {} neighbour{}",
                         coord,
-                        grp[t]);
+                        grp[t],
+                        ring ? "ring" : "line",
+                        ring ? "" : " (Linear needs a fabric that does not wrap cluster_axis)");
                 }
                 ch.route[t] = static_cast<int32_t>(*d);
             }
@@ -902,6 +904,9 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
     for (auto& [coord, ch] : topo.chips) {
         const auto src = mesh_device->get_fabric_node_id(coord);
         for (uint32_t d : {kFwd, kBwd}) {
+            if (!ch.has_peer[d]) {
+                continue;
+            }
             const MeshCoordinate& peer = d == kFwd ? ch.next : ch.prev;
             auto li =
                 tt::tt_fabric::get_forwarding_link_indices(*mesh_device, src, mesh_device->get_fabric_node_id(peer));
