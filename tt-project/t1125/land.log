@@ -1,0 +1,4 @@
+T1125 check ok: v1t.L on 992f158300b658d5b7fb66c2b08126f4912b6a0d, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4i-10-f8-t-s44, optional ex4i-10-f6-t-s44, adapter none, file /home/sulphur/models/v1/v1t.safetensors
+[chain] 2026-12-02 14:08:54 land.1: submit refused (try 1): blx04: broker up, device not held 3 t1125 jobs are already running or queued on blx04 (at most 3 of one task) 
+[chain] 2026-12-02 14:10:37 land.1: submit refused (try 2): blx04: broker up, device not held 3 t1125 jobs are already running or queued on blx04 (at most 3 of one task) 
+[chain] 2026-12-02 14:12:09 land.1: submit refused (try 3): blx04: broker up, device not held 3 t1125 jobs are already running or queued on blx04 (at most 3 of one task) 

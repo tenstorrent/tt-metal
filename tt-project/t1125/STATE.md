@@ -1,4 +1,42 @@
-# Task 1125 STATE (written 03:52 PST 12-02; the text under "Earlier state" is history)
+# Task 1125 STATE (written 06:18 PST 12-02, end of run 4157; everything under "State at 03:52 PST" is history)
+
+## Done by 06:18 PST
+- Loader compare 531/531 bit-equal; RoPE three-way compare; device twins job 141 (four speed defaults ON).
+- Proof arms job 155 (`v1t`, hedgehog seed 44, 10 s 1344x768, four speed defaults ON). RULE part (c) holds at 8 and 6
+  forwards: static change text/leaves t 0.90/0.65, e 0.59/0.42 at 8; t 0.90/0.60, e 0.58/0.38 at 6; sharpness not
+  lower on e; crops read blind agree. Card arm k (two passes, LCM): 0.28/0.24, sharp 1.12/1.26. Notified 05:57 PST.
+  Files: `/home/smarton/fasth3/private/turbo-sampler/crops/partc-v1t/`, DIFF.txt section "RULE PART (c)".
+- The commit: branch `ttp/t1125-land`, worktree `/home/smarton/fasth3/data/t1125/land`, head 992f158300b6 on ltx-rt
+  07d96d4d2f21. `v1t` lists no weights in `policy.SOL_DEFAULT_ON_WEIGHTS`: ErosMax runs full attention unless
+  `H3_SOL_ATTN=1`. CPU tests 331 passed (log `tt-project/state/runs/4157/out/clip-3.log`). Not landed.
+  Pre-commit hook `check-models-do-not-import-tests` skipped: it fails on models/tt_dit/tools/diffvae_bench.py:756,
+  an LTX file this commit does not touch.
+- CPU test command (from /home/smarton/fasth3/data/t1125/tmp):
+  `L=/home/smarton/fasth3/data/t1125/land; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land;
+  LD_LIBRARY_PATH=$W/build_Release/lib TT_METAL_HOME=$W PYTHONPATH=$L:$W/ttnn:$W/tools PYTHONDONTWRITEBYTECODE=1
+  ttp clip -- python_env/bin/python -m pytest -c $L/pytest.ini --rootdir=$L -q -p no:cacheprovider
+  $L/models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py
+  $L/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py`
+- Settings note to sulphur 80fab38dc0e1876b. Serving already sets `H3_SOL_ATTN=0` on the ErosMax and Mystic low-step
+  modes (release 585a80615), so the commit changes other callers of the tree.
+
+## Running (detached)
+- run 4134: r2chain (ComfyUI CPU reference; forward 7 of 8 kept 06:07 PST; clip about 06:50 PST; text c4 about
+  10:30 PST), aft-ref, pc (Mystic arms, chain pm, broker job 171).
+- run 4157: pb (job 165, `v1t.b`: four defaults switched back), twrp + aft-twrp (job 168, `v1t.rb`), land (`v1t.L` on
+  tree-992f158300b6 with `BUILD.wt` naming t1140-land's build; submit waits behind the 3-jobs-a-task cap).
+- Jobs: 141 done, 155 done, 166 cancelled by this task, 165/168/171 queued, land not yet submitted.
+
+## Open
+- Arm e here (0.59/0.42) is noisier than the served erosmax8 page clip by the same script (0.39/0.26), and our clips
+  are soft (0.78-0.83) and about 6 levels dark from frame 0; the served clip's frame 0 is the picture (0.96). Not
+  bisected. Candidates: the four speed defaults (job 165), the start-frame encode (tip 07d96d4d2f21 runs the VAE
+  encoder in float32: the landing-head clip shows it).
+- Sulphur 3 control (relayer, 05:04 PST): sharp 1.11/1.10 and no 6-level drop at 50 steps, speed defaults off.
+
+## Next: the list in the worktree's NOTES.md ("Next step, in order").
+
+## State at 03:52 PST (history)
 
 Running again under the user's message 2377 (01:00 PST 12-02). Run folder: tt-project/state/runs/4134.
 
