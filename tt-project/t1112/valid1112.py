@@ -11,7 +11,10 @@ import json
 import sys
 from pathlib import Path
 
+# The data folder was removed at the task's end (19:45 PST 12-01); the jobs' records are kept under jobs/ of the results.
 R = Path("/home/smarton/fasth3/data/t1112")
+if not R.exists():
+    R = Path("/home/smarton/fasth3/private/fine-noise/repaint-layers/jobs")
 KEYSET = Path("/home/smarton/fasth3/private/fine-noise/repaint-layers/keyset.json")
 
 

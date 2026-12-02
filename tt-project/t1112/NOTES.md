@@ -2,7 +2,31 @@
 
 Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/private/fine-noise/repaint-layers/`
 (RULE.txt written 16:13 PST 12-01 before any clip; never rewrite it, only dated lines at the end). Data folder:
-`/home/smarton/fasth3/data/t1112/` (8 G at 16:47 PST 12-01; ledger #6886).
+`/home/smarton/fasth3/data/t1112/` (REMOVED at 19:45 PST 12-01, ledger #6886 closed; the jobs' small records are under `jobs/` and `cand/` of the results folder).
+
+## State at the hand-off of run 4075 (19:50 PST 12-01): FINAL, the task is done, no next step
+
+- Ladder 1.0 (`c100`) = blx04 job 052: ended 19:39 PST, exit 0, export done (`post-c100.done` 0).
+  `valid1112.py attn mlp cand c050 c100` exit 0 (fused 82, proof match, dense, 0 Sol lines; frames crc32 3b3549c2 /
+  a5f1a713, all five labels differ on both seeds). Stills read first (reads.txt, 19:41 PST), measure after (19:42 PST).
+  Seed 42: REPAINTED (the big sign gone by the 75% still, shelves of potted plants), 0.222 / 0.256 / 0.221; look
+  'cannot tell', leaning Mystic-like. Seed 44: REPAINTED (sign gone from the 25% still on), 0.363 / 0.276 / 0.276;
+  look Mystic-like (weak). **1.0 REPAINTS 2 of 2 seeds**, stills and measure agree.
+- **Ladder answer: no strength (0.25, 0.5, 1.0) of the author's MLP-only file shows the Mystic look with the background
+  kept on both seeds.** The repaint comes before the look. Not a fix candidate on this case; nothing proposed for serving.
+- **Layer verdict (RULE point 6): the attention half of the served fuse repaints (arm A 2 of 2), the MLP half holds
+  (arm B 2 of 2) but reads Turbo-like.**
+- Pairs for 1.0 built for the user's own look, not as a proposal: `pairs/pair-mystic025-left-cand-mlpfile100-right-ex4-s42.mp4`,
+  `-s44.mp4` (beside the 0.25 pairs). `ttp notify` (normal) for 1.0 queued 19:43 PST (sent when the run ends).
+- Task #1110 (fp32 torch reference): no answer at 19:42 PST (queued, asleep; no TABLE.txt in `repaint-reference/`).
+- TABLE.txt, README.txt final (19:45 PST). `ttp obligation receipt o379` recorded.
+- Clean-up: the data folder removed (11 G; lossless frames, tree copy, kernel cache copy), ledger #6886 closed. Kept in
+  the results folder: `jobs/out/<label>/` (pick.json, renders.jsonl, setup.jsonl, run.log, the .ok marks), `jobs/in/`,
+  `cand/fuse-proof-025|050|100.json`, `cand/dryload-025.json`. `valid1112.py` falls back to `jobs/` when the data folder
+  is gone (checked: the same output, exit 0). `post1112.py`, `run1112.sh` and the chain need the data folder again
+  (`prep1112.sh`) for any new render. All detached jobs of run 4065 ended (chain rc 0, heartbeat rc 0).
+- Not done: see README.txt 'What was not done' (no clip in motion, no VBench/PSNR/audio, one case and two seeds, the
+  optional double-strength clip of arm B's pick, no split of the attention half, no 0.75 or under 0.25).
 
 ## State at the hand-off of run 4072 (19:30 PST 12-01)
 
