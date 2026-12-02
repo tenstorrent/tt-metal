@@ -224,8 +224,8 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
     auto shard_grid = mesh_device->worker_cores(HalProgrammableCoreType::TENSIX, SubDeviceId{0});
 
     // HYBRID mode: the FIFO is only used on the receiver core, so allocate it
-    // there per-core instead of reserving fifo_size on every worker core.
-    // Read the mode through the mesh's own context rather than the default one: MeshBuffer::create
+    // there per-core, on the receiver device only, instead of reserving fifo_size on every worker core.
+    // Read the mode through the mesh's own context rather than the default one: the allocation
     // below resolves it the same way, and the two must agree or we hand per-core sharding args to a
     // lockstep allocator.
     const bool per_core =
@@ -254,17 +254,19 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
     MeshBufferConfig data_mesh_buffer_specs = ReplicatedBufferConfig{
         .size = total_data_buffer_size,
     };
-    data_buffer_ = MeshBuffer::create(data_mesh_buffer_specs, data_buffer_specs, mesh_device.get());
-    if (!mesh_device->is_local(recv_core_.device_coord)) {
+    const bool recv_is_local = mesh_device->is_local(recv_core_.device_coord);
+    if (!per_core) {
+        data_buffer_ = MeshBuffer::create(data_mesh_buffer_specs, data_buffer_specs, mesh_device.get());
+    } else if (recv_is_local) {
+        data_buffer_ = create_per_core_socket_buffer(
+            data_mesh_buffer_specs, data_buffer_specs, *mesh_device, recv_core_.device_coord);
+    }
+    // A rank that does not drive the receiver device never uses the FIFO, and allocates no per-core one.
+    if (!recv_is_local) {
         return;
     }
-    // Per-core buffers have a real address only via the per-core API;
-    // address() is not valid for them (host would push to a bogus L1 spot).
-    const DeviceAddr data_buf_base = per_core
-                                         ? experimental::per_core_allocation::get_per_core_address(
-                                               *data_buffer_, recv_core_.device_coord, recv_core_.core_coord)
-                                         : data_buffer_->address();
-    aligned_data_buf_start_ = tt::align(data_buf_base, pcie_alignment);
+    // A per-core FIFO sits on one core of one device, so address() is that core's address.
+    aligned_data_buf_start_ = tt::align(data_buffer_->address(), pcie_alignment);
     write_ptr_ = 0;
 }
 
@@ -991,6 +993,11 @@ std::string H2DSocketImpl::export_descriptor(const std::string& socket_id) {
     return descriptor_path_;
 }
 
+bool H2DSocketImpl::writes_through_window() const {
+    return receiver_core_window_ != nullptr || (core_writer_ != nullptr && core_writer_->windowed()) ||
+           (pcie_writer_instance_ != nullptr && pcie_writer_instance_->writes_through_window());
+}
+
 std::unique_ptr<H2DSocketImpl> H2DSocketImpl::connect_from_descriptor(const HDSocketDescriptor& desc) {
     auto socket = std::unique_ptr<H2DSocketImpl>(new H2DSocketImpl());
     socket->is_owner_ = false;
@@ -1018,7 +1025,15 @@ std::unique_ptr<H2DSocketImpl> H2DSocketImpl::connect_from_descriptor(const HDSo
 
     socket->pcie_writer_instance_ =
         std::make_unique<PCIeCoreWriter>(desc.device_id, desc.virtual_core_x, desc.virtual_core_y);
-    socket->pcie_writer = socket->pcie_writer_instance_->get_pcie_writer();
+    // A HOST_PUSH page and its bytes_sent update go to the receiver's L1 through one posted window, as the owner's
+    // do (CoreWriter); DEVICE_PULL writes only bytes_sent, through the driver as before.
+    if (socket->h2d_mode_ == H2DMode::HOST_PUSH) {
+        const uint64_t fifo_end = static_cast<uint64_t>(desc.aligned_data_buf_start) + desc.fifo_size;
+        const uint64_t config_end = static_cast<uint64_t>(desc.config_buffer_address) + sizeof(receiver_socket_md);
+        socket->pcie_writer = socket->pcie_writer_instance_->get_posted_pcie_writer(std::max(fifo_end, config_end));
+    } else {
+        socket->pcie_writer = socket->pcie_writer_instance_->get_pcie_writer();
+    }
 
     // Restore connector-mutable state left behind by any prior driver process.
     // First connector after owner-init sees an all-zero struct (version stamped
