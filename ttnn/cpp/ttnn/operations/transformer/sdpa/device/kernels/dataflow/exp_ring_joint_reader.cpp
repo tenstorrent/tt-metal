@@ -11,7 +11,7 @@
 #include "api/core_local_mem.h"
 #include "dataflow_common.hpp"
 #include "exp_fused_op_indexer.hpp"
-#include "metadata_scalar_read.hpp"
+#include "metadata_scalar_read_metal2.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_derived_slots.hpp"
 
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
@@ -82,7 +82,11 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(argidx++));
     }
 
-    RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(argidx);
+    // Fused-op synchronization: ring size, this device's ring index, and its direction.
+    const uint32_t ring_size_rt = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
+    const uint32_t direction = get_arg_val<uint32_t>(argidx++);
+    RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(ring_size_rt, ring_index, direction);
 
     // Split-head forwarding dedup descriptor (meaningful on injector cores only):
     // 0 = none, 1 = leader (gate on fabric, relay each gate pass to the buddy injector),
@@ -115,11 +119,23 @@ void kernel_main() {
     const uint32_t buddy_gate_semaphore_id = get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 7);
 
     // When set, logical_n_ct/logical_nt_ct are worst-case placeholders; the live value is read below.
-    constexpr bool has_logical_n_tensor =
+    // The host also defines HAS_LOGICAL_N_TENSOR then.
+    [[maybe_unused]] constexpr bool has_logical_n_tensor =
         get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 8) == 1;
-    constexpr auto logical_n_args = TensorAccessorArgs<joint_v_args.next_compile_time_args_offset() + 9>();
+    [[maybe_unused]] constexpr auto logical_n_args =
+        TensorAccessorArgs<joint_v_args.next_compile_time_args_offset() + 9>();
 
-    constexpr uint32_t cb_derived = tt::CBIndex::c_13;
+    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
+    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
+    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
+    constexpr uint32_t cb_k_writer_in = tt::CBIndex::c_14;
+    constexpr uint32_t cb_v_writer_in = tt::CBIndex::c_15;
+
+    CircularBuffer cb_q(cb_q_in);
+    CircularBuffer cb_k(cb_k_in);
+    CircularBuffer cb_v(cb_v_in);
+    CircularBuffer cb_k_writer(cb_k_writer_in);
+    CircularBuffer cb_v_writer(cb_v_writer_in);
 
     // Read the live length ONCE, before the ring loop, into locals. Every logical_n-dependent quantity
     // below derives from these — including the chunk-skip predicate that sets this kernel's credit caps
@@ -128,22 +144,24 @@ void kernel_main() {
     uint32_t logical_n = logical_n_ct;
     uint32_t logical_nt = logical_nt_ct;
     [[maybe_unused]] uint32_t global_n_partial_col_live = 0;
-    if constexpr (has_logical_n_tensor) {
+#ifdef HAS_LOGICAL_N_TENSOR
+    {
         // Borrow cb_q_in's L1 as read scratch: this runs before any Q is fetched into it.
-        logical_n = trace_metadata::read_metadata_scalar_u32(
-            noc, logical_n_args, get_common_arg_val<uint32_t>(0), CircularBuffer(tt::CBIndex::c_0).get_write_ptr());
+        const auto logical_n_reader = TensorAccessor(logical_n_args, get_common_arg_val<uint32_t>(0));
+        logical_n = trace_metadata::read_metadata_scalar_u32(noc, logical_n_reader, cb_q.get_write_ptr());
         ASSERT(logical_n >= 1);
         logical_nt = ring_joint::tiles_for(logical_n);
         global_n_partial_col_live = ring_joint::tile_partial_col(logical_n);
 
         // Hand compute the values it cannot read itself (compute RISCs cannot NoC-read DRAM).
-        CircularBuffer cb_derived_obj(cb_derived);
-        cb_derived_obj.reserve_back(1);
-        CoreLocalMem<volatile uint32_t> d(cb_derived_obj.get_write_ptr());
+        CircularBuffer cb_derived(tt::CBIndex::c_13);
+        cb_derived.reserve_back(1);
+        CoreLocalMem<volatile uint32_t> d(cb_derived.get_write_ptr());
         d[ring_joint::kDerivedLogicalNt] = logical_nt;
         d[ring_joint::kDerivedGlobalNPartialCol] = global_n_partial_col_live;
-        cb_derived_obj.push_back(1);
+        cb_derived.push_back(1);
     }
+#endif
 
     // Receiver flips this to INVALID before each wait; initialize so the first iteration sees it as VALID.
     Semaphore<>(valid_semaphore_id).set(VALID);
@@ -161,12 +179,6 @@ void kernel_main() {
             sender_wait_count = mcast_sender_wait;
         }
     }
-
-    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
-    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
-    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
-    constexpr uint32_t cb_k_writer_in = tt::CBIndex::c_14;
-    constexpr uint32_t cb_v_writer_in = tt::CBIndex::c_15;
 
     constexpr uint32_t q_tile_bytes = get_tile_size(cb_q_in);
     constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
@@ -285,9 +297,9 @@ void kernel_main() {
             uint32_t v_credits = 0;
             auto post_k_credit = [&]() {
                 if (k_credits < chunks_this_iter) {
-                    CircularBuffer(cb_k_in).reserve_back(k_chunk_tiles);
+                    cb_k.reserve_back(k_chunk_tiles);
                     if (is_mux_writer) {
-                        CircularBuffer(cb_k_writer_in).reserve_back(k_chunk_tiles);
+                        cb_k_writer.reserve_back(k_chunk_tiles);
                     }
                     Semaphore<>(receiver_semaphore_id).set(INVALID);
                     Semaphore<>(sender_semaphore_id).up(noc, prev_physical_x, prev_physical_y, 1);
@@ -296,9 +308,9 @@ void kernel_main() {
             };
             auto post_v_credit = [&]() {
                 if (v_credits < chunks_this_iter) {
-                    CircularBuffer(cb_v_in).reserve_back(v_chunk_tiles);
+                    cb_v.reserve_back(v_chunk_tiles);
                     if (is_mux_writer) {
-                        CircularBuffer(cb_v_writer_in).reserve_back(v_chunk_tiles);
+                        cb_v_writer.reserve_back(v_chunk_tiles);
                     }
                     Semaphore<>(receiver_semaphore_b_id).set(INVALID);
                     Semaphore<>(sender_semaphore_v_id).up(noc, prev_physical_x, prev_physical_y, 1);
@@ -381,8 +393,6 @@ void kernel_main() {
                 // K: get data into CB buffer. On the mcast path a receiver's slot was already
                 // reserved when its credit was posted (see post_k_credit), so it only waits for
                 // the valid flag here; the injector reserves/fetches as before.
-                CircularBuffer cb_k(cb_k_in);
-                CircularBuffer cb_k_writer(cb_k_writer_in);
                 uint32_t cb_k_start_address = 0;
                 bool k_mcast_receive = false;
                 if constexpr (mcast_enabled) {
@@ -513,8 +523,6 @@ void kernel_main() {
 
                 // V: get data into CB buffer — same ping-pong structure as K, on the second
                 // valid flag (receiver_semaphore_b_id).
-                CircularBuffer cb_v(cb_v_in);
-                CircularBuffer cb_v_writer(cb_v_writer_in);
                 uint32_t cb_v_start_address = 0;
                 bool v_mcast_receive = false;
                 if constexpr (mcast_enabled) {
@@ -615,15 +623,11 @@ void kernel_main() {
             // at the same granularity or the K/V CB phases diverge. The exchange is core-local:
             // reserve/push on our own CBs, no fetch and no mcast.
             if (KV_chunks_processed_in_iter % 2 == 0) {
-                CircularBuffer cb_k(cb_k_in);
-                CircularBuffer cb_v(cb_v_in);
                 cb_k.reserve_back(k_chunk_tiles);
                 cb_v.reserve_back(k_chunk_tiles);
                 cb_k.push_back(k_chunk_tiles);
                 cb_v.push_back(k_chunk_tiles);
                 if (is_mux_writer) {
-                    CircularBuffer cb_k_writer(cb_k_writer_in);
-                    CircularBuffer cb_v_writer(cb_v_writer_in);
                     cb_k_writer.reserve_back(k_chunk_tiles);
                     cb_v_writer.reserve_back(v_chunk_tiles);
                     cb_k_writer.push_back(k_chunk_tiles);

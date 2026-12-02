@@ -13,12 +13,7 @@ struct RingSDPAOpIndexer {
 
     RingSDPAOpIndexer() {}
 
-    // RT arg layout: ring_size, ring_index, direction (3 values)
-    RingSDPAOpIndexer(uint32_t& rt_args_idx) {
-        uint32_t ring_size = get_arg_val<uint32_t>(rt_args_idx++);
-        uint32_t ring_index = get_arg_val<uint32_t>(rt_args_idx++);
-        uint32_t direction = get_arg_val<uint32_t>(rt_args_idx++);
-
+    RingSDPAOpIndexer(uint32_t ring_size, uint32_t ring_index, uint32_t direction) {
         seq = RingIdSequencer(ring_index, ring_size, direction);
         initialized = true;
     }

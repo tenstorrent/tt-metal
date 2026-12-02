@@ -7,10 +7,12 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_derived_slots.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <optional>
 #include <cmath>
+#include <set>
 #include <string>
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -711,6 +713,13 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
+    }
+    // The kernels gate their uses of the logical_n tensor and of the lightweight mask CB on these defines.
+    if (has_logical_n_tensor) {
+        defines["HAS_LOGICAL_N_TENSOR"] = "1";
+    }
+    if (needs_lightweight_mask) {
+        defines["NEEDS_LIGHTWEIGHT_MASK"] = "1";
     }
 
     // NOTE: KernelDescriptor construction is deferred until after chain construction
@@ -1563,10 +1572,35 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     writer_fabric_kernel.kernel_source =
         "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/exp_ring_joint_writer.cpp";
     writer_fabric_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_fabric_kernel.core_ranges = CoreRangeSet(mux_writer_range);
     writer_fabric_kernel.compile_time_args = writer_fabric_compile_time_args;
     writer_fabric_kernel.defines = writer_fabric_kernel_defines;
     writer_fabric_kernel.config = WriterConfigDescriptor{};
+
+    // The fabric writer is one kernel per fabric MUX, on the forwarding rows of the MUX's link column and direction
+    // half, plus one follower kernel on the split-head dedup follower rows of both columns (they forward nothing).
+    // The kernel order is exp_ring_joint_sdpa_dynamic's.
+    constexpr uint32_t kNumFabricMuxWriters = 4;
+    constexpr uint32_t kFollowerWriter = kNumFabricMuxWriters;
+    const auto fabric_writer_of = [&](const CoreCoord& core) -> uint32_t {
+        if (row_dedup_role.at(core.y) == 2) {
+            return kFollowerWriter;
+        }
+        const uint32_t direction = (core.y < num_workers_per_link) ? 0 : 1;
+        const uint32_t link = (core.x == sdpa_grid.x - 1) ? 1 : 0;
+        return (2 * direction) + link;
+    };
+    std::array<KernelDescriptor, kNumFabricMuxWriters + 1> writer_fabric_kernels;
+    writer_fabric_kernels.fill(writer_fabric_kernel);
+    std::array<std::set<CoreRange>, kNumFabricMuxWriters + 1> writer_fabric_cores;
+    for (uint32_t y = 0; y < sdpa_grid.y; ++y) {
+        for (uint32_t x = mux_writer_range.start_coord.x; x <= mux_writer_range.end_coord.x; ++x) {
+            const CoreCoord core = {x, y};
+            writer_fabric_cores.at(fabric_writer_of(core)).insert(CoreRange(core));
+        }
+    }
+    for (uint32_t i = 0; i < writer_fabric_kernels.size(); ++i) {
+        writer_fabric_kernels[i].core_ranges = CoreRangeSet(writer_fabric_cores[i]);
+    }
 
     KernelDescriptor compute_kernel{};
     compute_kernel.kernel_source =
@@ -1593,7 +1627,9 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         };
         reader_kernel.emplace_common_runtime_args(logical_n_common_args());
         writer_kernel.emplace_common_runtime_args(logical_n_common_args());
-        writer_fabric_kernel.emplace_common_runtime_args(logical_n_common_args());
+        for (auto& kernel : writer_fabric_kernels) {
+            kernel.emplace_common_runtime_args(logical_n_common_args());
+        }
     }
 
     // Build backward and forward termination master core sets (1 per link per direction)
@@ -1837,7 +1873,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
                 // (the leader row of the pair sends byte-identical packets).
                 writer_args.push_back(row_dedup_role.at(core.y) == 2 ? 1u : 0u);
             }
-            writer_fabric_kernel.emplace_runtime_args(core, writer_args);
+            writer_fabric_kernels.at(fabric_writer_of(core)).emplace_runtime_args(core, writer_args);
         } else {
             writer_kernel.emplace_runtime_args(core, writer_args);
         }
@@ -1854,11 +1890,14 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     }
 
     // Push the SDPA kernels into desc before building the fabric MUX kernel so its
-    // index is deterministic (kernels 0/1/2/3 = reader/writer/writer_fabric/compute).
+    // index is deterministic (kernels 0/1/2 = reader/writer/compute, 3..6 = the fabric-MUX writers).
     desc.kernels.push_back(std::move(reader_kernel));
     desc.kernels.push_back(std::move(writer_kernel));
-    desc.kernels.push_back(std::move(writer_fabric_kernel));
     desc.kernels.push_back(std::move(compute_kernel));
+    for (uint32_t i = 0; i < kNumFabricMuxWriters; ++i) {
+        TT_FATAL(!writer_fabric_cores[i].empty(), "Fabric MUX writer {} has no core.", i);
+        desc.kernels.push_back(std::move(writer_fabric_kernels[i]));
+    }
 
     // ---- Fabric MUX kernel ----
     if (!mux_core_ranges.empty()) {
@@ -1894,6 +1933,15 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         }
 
         desc.kernels.push_back(std::move(mux_kernel));
+    }
+
+    if (!writer_fabric_cores[kFollowerWriter].empty()) {
+        TT_FATAL(
+            desc.kernels.size() == exp_ring_joint_sdpa_dynamic::kWriterFollowerKernelIdx,
+            "The split-head dedup follower writer must be kernel {}, but {} kernels precede it.",
+            exp_ring_joint_sdpa_dynamic::kWriterFollowerKernelIdx,
+            desc.kernels.size());
+        desc.kernels.push_back(std::move(writer_fabric_kernels[kFollowerWriter]));
     }
 
     return desc;
@@ -1953,7 +2001,14 @@ void ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
         // Hoisted out of the per-core loop, and by reference: a copy would clone the whole arg grid.
         auto& reader_grid = GetRuntimeArgs(program, dyn::kReaderKernelIdx);
-        auto& writer_fabric_grid = GetRuntimeArgs(program, dyn::kWriterFabricKernelIdx);
+        // The runtime args of kernel `kernel_idx` on `core`, or nullptr when the kernel does not run on `core`.
+        const auto runtime_args_on = [&program](uint32_t kernel_idx, const CoreCoord& core) -> RuntimeArgsData* {
+            auto& grid = GetRuntimeArgs(program, kernel_idx);
+            if (core.x >= grid.size() || core.y >= grid[core.x].size() || grid[core.x][core.y].size() == 0) {
+                return nullptr;
+            }
+            return &grid[core.x][core.y];
+        };
 
         for (uint32_t i = 0; i < num_sdpa_cores; ++i) {
             const CoreCoord core = {i % sdpa_grid.x, i / sdpa_grid.x};
@@ -1974,15 +2029,23 @@ void ExpRingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
             // to 2, so link_in_range always holds in the factory and the slot is always present.
             if (core.x >= sdpa_grid.x - 2) {
                 const uint32_t link = (core.x == sdpa_grid.x - 1) ? 1u : 0u;
-                auto& writer_args = writer_fabric_grid[core.x][core.y];
+                const uint32_t direction = (core.y < sdpa_grid.y / 2) ? 0u : 1u;
+                // A core that the fabric-MUX writer of its (direction, link) does not run on is a split-head
+                // dedup follower row, which the follower writer runs on.
+                RuntimeArgsData* writer_args =
+                    runtime_args_on(dyn::kFirstWriterFabricKernelIdx + (2 * direction) + link, core);
+                if (writer_args == nullptr) {
+                    writer_args = runtime_args_on(dyn::kWriterFollowerKernelIdx, core);
+                }
                 TT_FATAL(
-                    writer_args.size() == dyn::kWriterFabricArgCount,
+                    writer_args != nullptr && writer_args->size() == dyn::kWriterFabricArgCount,
                     "Exp ring joint SDPA fabric writer expected {} runtime args on core ({},{}), cached program has {}",
                     dyn::kWriterFabricArgCount,
                     core.x,
                     core.y,
-                    writer_args.size());
-                writer_args[dyn::kWriterFabricOutReadySemArg] = static_cast<uint32_t>(args.semaphore[link].address());
+                    writer_args == nullptr ? 0 : writer_args->size());
+                (*writer_args)[dyn::kWriterFabricOutReadySemArg] =
+                    static_cast<uint32_t>(args.semaphore[link].address());
             }
         }
     }

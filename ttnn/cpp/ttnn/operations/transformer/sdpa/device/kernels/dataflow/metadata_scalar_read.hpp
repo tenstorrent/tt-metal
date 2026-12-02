@@ -31,6 +31,8 @@ namespace trace_metadata {
 // `dst_l1_addr` is deliberately the caller's choice: which CB's L1 may be borrowed as scratch, and at
 // which offset, is kernel-specific -- these small reads only land correctly at a CB page base on some
 // platforms -- so the caller passes an address it has reasoned about rather than this helper guessing.
+//
+// A form that takes the tensor's accessor is in metadata_scalar_read_metal2.hpp.
 template <typename NocT, typename AccessorArgsT>
 inline uint32_t read_metadata_scalar_u32(
     NocT& noc, const AccessorArgsT& accessor_args, uint32_t tensor_addr, uint32_t dst_l1_addr) {

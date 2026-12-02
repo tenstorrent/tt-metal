@@ -62,9 +62,13 @@ inline bool exp_sdpa_mux_top_cluster() {
 // cache-hit patch. The patch asserts arg COUNTS, so adding or removing an arg fails loudly; a
 // reorder that keeps the count is not detected, so update these slots in lockstep with the bake.
 namespace exp_ring_joint_sdpa_dynamic {
-// Kernel indices — must match the desc.kernels push order (reader, writer, writer_fabric, compute[, mux]).
+// Kernel indices — must match the desc.kernels push order: reader, writer, compute, the four fabric-MUX writers,
+// the MUX kernel, then the split-head dedup follower writer (present only when a row is a follower).
 inline constexpr uint32_t kReaderKernelIdx = 0;
-inline constexpr uint32_t kWriterFabricKernelIdx = 2;
+// The fabric-MUX writer of (direction, link) is kernel kFirstWriterFabricKernelIdx + 2 * direction + link,
+// where direction 0 is backward (top row half) and 1 is forward (bottom row half).
+inline constexpr uint32_t kFirstWriterFabricKernelIdx = 3;
+inline constexpr uint32_t kWriterFollowerKernelIdx = 8;
 // Per-core reader runtime-arg slot of the first per-link semaphore address; slots
 // kReaderSemaphoreArgBase .. +num_links-1 hold args.semaphore[lnk].address().
 // Preceded by 8 tensor addresses, 3 Q-work args, 10 chain/forwarding args, and num_links.

@@ -9,7 +9,7 @@
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "dataflow_common.hpp"
-#include "metadata_scalar_read.hpp"
+#include "metadata_scalar_read_metal2.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_derived_slots.hpp"
 #include "exp_fused_op_indexer.hpp"
 
@@ -91,11 +91,12 @@ void kernel_main() {
     constexpr uint32_t joint_l_partial_col = get_compile_time_arg_val(18);
     constexpr uint32_t out_subblock_h = get_compile_time_arg_val(19);
     // Trace-safe logical_n: when set, logical_n_ct above is only the worst-case placeholder.
+    // The host also defines HAS_LOGICAL_N_TENSOR then.
     constexpr bool has_logical_n_tensor = get_compile_time_arg_val(20) == 1;
 
     // Sits ahead of the output accessors so the offsets below (and the MUX/AG block chaining off
     // joint_out_args) keep deriving normally in both modes.
-    constexpr auto logical_n_args = TensorAccessorArgs<21>();
+    [[maybe_unused]] constexpr auto logical_n_args = TensorAccessorArgs<21>();
     constexpr auto out_args = TensorAccessorArgs<logical_n_args.next_compile_time_args_offset()>();
     constexpr auto joint_out_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
@@ -127,7 +128,11 @@ void kernel_main() {
     // One Q chunk per pass, and at most kMaxPasses passes (see the program factory).
     ASSERT(q_count <= 3);
 
-    RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(argidx);
+    // Fused-op synchronization: ring size, this device's ring index, and its direction.
+    const uint32_t ring_size_rt = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
+    const uint32_t direction = get_arg_val<uint32_t>(argidx++);
+    RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(ring_size_rt, ring_index, direction);
 
 #ifdef USE_MUX
 
@@ -271,7 +276,9 @@ void kernel_main() {
 #endif
 
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
+#ifdef NEEDS_LIGHTWEIGHT_MASK
     constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
+#endif
     constexpr uint32_t cb_k_writer_in = tt::CBIndex::c_14;
     constexpr uint32_t cb_v_writer_in = tt::CBIndex::c_15;
     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
@@ -291,8 +298,10 @@ void kernel_main() {
     constexpr uint32_t cb_col_identity = tt::CBIndex::c_8;
     constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
 
-    generate_bcast_unary_scalar(CircularBuffer(cb_scale_in), scale_val);
-    generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
+    CircularBuffer cb_scale(cb_scale_in);
+    CircularBuffer cb_col_identity_obj(cb_col_identity);
+    generate_bcast_unary_scalar(cb_scale, scale_val);
+    generate_bcast_col_scalar(cb_col_identity_obj, identity_scalar_packed);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
         ckernel::PoolType::MAX,
@@ -306,14 +315,18 @@ void kernel_main() {
     uint32_t logical_n = logical_n_ct;
     uint32_t logical_nt = logical_nt_ct;
     [[maybe_unused]] uint32_t global_n_partial_col_live = global_n_partial_col;
-    if constexpr (has_logical_n_tensor) {
+#ifdef HAS_LOGICAL_N_TENSOR
+    {
         // Borrow cb_mask_in's L1 as read scratch: this runs before the mask tiles are generated into it.
-        logical_n = trace_metadata::read_metadata_scalar_u32(
-            noc, logical_n_args, get_common_arg_val<uint32_t>(0), CircularBuffer(cb_mask_in).get_write_ptr());
+        // (A logical_n tensor always makes the host allocate the mask.)
+        const auto logical_n_reader = TensorAccessor(logical_n_args, get_common_arg_val<uint32_t>(0));
+        logical_n =
+            trace_metadata::read_metadata_scalar_u32(noc, logical_n_reader, CircularBuffer(cb_mask_in).get_write_ptr());
         ASSERT(logical_n >= 1);
         logical_nt = ring_joint::tiles_for(logical_n);
         global_n_partial_col_live = ring_joint::tile_partial_col(logical_n);
     }
+#endif
 
     // Lightweight mask: generate all mask tiles once into single CB before the ring loop.
     // Only needed when any K/joint dimension has padding that doesn't fill a chunk.
@@ -330,10 +343,13 @@ void kernel_main() {
         ring_joint::partial_tile_present(global_n_partial_col, has_logical_n_tensor)
             ? (global_n_partial_col > 0 ? global_n_partial_col : 1u)
             : 0u;
-    if constexpr (needs_lightweight_mask) {
-        generate_lightweight_mask_tiles<global_n_partial_col_layout, joint_l_partial_col, cb_mask_in>(
-            noc, global_n_partial_col_live, joint_l_partial_col);
-    }
+#ifdef NEEDS_LIGHTWEIGHT_MASK
+    static_assert(needs_lightweight_mask, "the host and the kernel disagree on the lightweight mask");
+    generate_lightweight_mask_tiles<global_n_partial_col_layout, joint_l_partial_col, cb_mask_in>(
+        noc, global_n_partial_col_live, joint_l_partial_col);
+#else
+    static_assert(!needs_lightweight_mask, "the host and the kernel disagree on the lightweight mask");
+#endif
 
     const uint32_t last_active_ring_iter =
         find_last_active_ring_iter(fused_op_indexer.seq, local_padded_Nt, logical_nt, L);

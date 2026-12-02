@@ -47,9 +47,8 @@ void kernel_main() {
     // use the original persist-in-scratch path (no FIFO entry/exit cost per ring iteration).
     constexpr bool use_state_fifo = get_compile_time_arg_val(21) == 1;
     // When set, logical_n_ct/logical_nt_ct are worst-case placeholders; live values arrive via the
-    // reader's derived CB.
+    // reader's derived CB. The host also defines HAS_LOGICAL_N_TENSOR then.
     constexpr bool has_logical_n_tensor = get_compile_time_arg_val(22) == 1;
-    constexpr uint32_t cb_derived = tt::CBIndex::c_13;
 
     // Lightweight mask: all mask tiles live in cb_mask_in (c_3).
     // Layout: [neginf(0)] [global_n_partial?(1)] [joint_l_partial?(1 or 2)]
@@ -77,7 +76,11 @@ void kernel_main() {
     const uint32_t q_stride = get_arg_val<uint32_t>(argidx++);
     const uint32_t q_count = get_arg_val<uint32_t>(argidx++);
 
-    RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(argidx);
+    // Fused-op synchronization: ring size, this device's ring index, and its direction.
+    const uint32_t ring_size_rt = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ring_index = get_arg_val<uint32_t>(argidx++);
+    const uint32_t direction = get_arg_val<uint32_t>(argidx++);
+    RingSDPAOpIndexer fused_op_indexer = RingSDPAOpIndexer(ring_size_rt, ring_index, direction);
 
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
 
@@ -123,7 +126,9 @@ void kernel_main() {
     uint32_t logical_n = logical_n_ct;
     uint32_t logical_nt = logical_nt_ct;
     uint32_t global_n_partial_col_live = global_n_partial_col;
-    if constexpr (has_logical_n_tensor) {
+#ifdef HAS_LOGICAL_N_TENSOR
+    {
+        constexpr uint32_t cb_derived = tt::CBIndex::c_13;
         CircularBuffer cb_derived_obj(cb_derived);
         cb_derived_obj.wait_front(1);
         constexpr uint32_t kDerivedTile = 0;
@@ -137,21 +142,25 @@ void kernel_main() {
                         : ((logical_nt - 1) * ring_joint::kTileHeight +
                            (global_n_partial_col_live == 0 ? ring_joint::kTileHeight : global_n_partial_col_live));
     }
+#endif
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q_in, cb_k_in, cb_qk_im);
     matmul_init(cb_q_in, cb_k_in);
 
     CircularBuffer cb_identity_scale_in_obj(cb_identity_scale_in);
-    CircularBuffer cb_mask_in_obj(cb_mask_in);
 
     // Wait once for identity scale; streaming v2 removes per-call waits inside reduce_c_row_group.
     cb_identity_scale_in_obj.wait_front(1);
 
     // Wait for all lightweight mask tiles once before the ring loop.
     // Writer generates them once and they stay permanently fronted.
-    if constexpr (needs_lightweight_mask) {
-        cb_mask_in_obj.wait_front(total_mask_tiles);
-    }
+#ifdef NEEDS_LIGHTWEIGHT_MASK
+    static_assert(needs_lightweight_mask, "the host and the kernel disagree on the lightweight mask");
+    CircularBuffer cb_mask_in_obj(cb_mask_in);
+    cb_mask_in_obj.wait_front(total_mask_tiles);
+#else
+    static_assert(!needs_lightweight_mask, "the host and the kernel disagree on the lightweight mask");
+#endif
 
     // Precompute padded tile counts that are constant across ring iterations
     constexpr uint32_t local_n_padded_tiles =
