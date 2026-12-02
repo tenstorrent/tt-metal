@@ -65,10 +65,15 @@ void kernel_main() {
     constexpr bool kBankSplit = get_compile_time_arg_val(19) != 0;
     constexpr uint32_t kMoverIdx = get_compile_time_arg_val(20);
     constexpr uint32_t kMovers = get_compile_time_arg_val(21);
-    constexpr auto in_args = TensorAccessorArgs<22>();
+    // Refinement 6: L1 interleaved tensors (kAlign is then the L1 alignment): the bank groups are L1 banks.
+    constexpr bool kL1Banks = get_compile_time_arg_val(22) != 0;
+    constexpr auto in_args = TensorAccessorArgs<23>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t kNumBanks = NUM_DRAM_BANKS;
+    constexpr uint32_t kNumBanks = kL1Banks ? NUM_L1_BANKS : NUM_DRAM_BANKS;
+    // Group write addresses precomputed in the read shadow (DRAM: NB entries); L1 banks are many, so their
+    // addresses are computed at the write instead of in a bank-sized stack array.
+    constexpr uint32_t kGroupSlots = kL1Banks ? 1 : kNumBanks;
     constexpr uint32_t kAtomElems = kAlign / kElem;
     constexpr uint32_t kInPageBytes = kWIn * kElem;
     constexpr uint32_t kOutPageBytes = kWOut * kElem;
@@ -77,7 +82,7 @@ void kernel_main() {
     static_assert(kElem == 2 || kElem == 4, "rm_row_gather moves 2- or 4-byte elements");
     static_assert(!kSharedRead || (kLinearFold && kStageDepth == 1), "the shared read stages one linear-fold block");
     static_assert(
-        !kBankSplit || (kSharedRead && kAtomsPerPage == 1 && NUM_DRAM_BANKS % kMovers == 0),
+        !kBankSplit || (kSharedRead && kAtomsPerPage == 1 && kNumBanks % kMovers == 0),
         "the bank split needs the shared read, whole-page atoms and NB a multiple of the mover count");
     // Shared-read roles (RT arg 4).
     constexpr uint32_t kWaiter = 0;      // waits for the partner's reads
@@ -231,9 +236,14 @@ void kernel_main() {
             // In the read latency's shadow: every group's output NoC address (group g starts at page span_page + g,
             // chunk blk_chunk for group 0), so the store below only issues.
             const uint32_t num_groups = min_u32(kNumBanks, num_pages);
-            uint64_t group_dst[kNumBanks];
-            for (uint32_t g = kGroup0; g < num_groups; g += kGroupStep) {
-                group_dst[g] = out.get_noc_addr(span_page + g, (g == 0 ? blk_chunk : 0) * kAlign, noc);
+            uint64_t group_dst[kGroupSlots];
+            auto group_addr = [&](uint32_t g) -> uint64_t {
+                return out.get_noc_addr(span_page + g, (g == 0 ? blk_chunk : 0) * kAlign, noc);
+            };
+            if constexpr (!kL1Banks) {
+                for (uint32_t g = kGroup0; g < num_groups; g += kGroupStep) {
+                    group_dst[g] = group_addr(g);
+                }
             }
 
             {
@@ -313,7 +323,13 @@ void kernel_main() {
                         }
                     }
                     g6_reshape::fence_image(last_byte);
-                    noc_async_write(group_img, group_dst[g], img - group_img, noc);
+                    uint64_t dst;
+                    if constexpr (kL1Banks) {
+                        dst = group_addr(g);
+                    } else {
+                        dst = group_dst[g];
+                    }
+                    noc_async_write(group_img, dst, img - group_img, noc);
                 }
                 ASSERT(img - image_base == n_atoms * kAlign);
                 ASSERT(img - image_base <= kImageSlotBytes);
