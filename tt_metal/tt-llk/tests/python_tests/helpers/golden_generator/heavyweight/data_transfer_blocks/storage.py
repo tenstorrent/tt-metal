@@ -12,14 +12,16 @@ See `README.md`, "Register storage", for what each one models.
 from typing import Optional, Union
 
 import torch
+from helpers.bfp_format_utils import (
+    bfp2b_to_float16b,
+    bfp4b_to_float16b,
+    bfp8b_to_float16b,
+)
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation, format_dict
 
 #: Explicit mantissa bits in an IEEE float32, the width every mask is cut from.
 FP32_MANTISSA_BITS = 23
-
-#: What an IEEE float32 adds to an exponent before storing it.
-FP32_EXPONENT_BIAS = 127
 
 #: Explicit mantissa bits a src-register datum holds (the datum is 19 bits:
 #: 1 sign + 8 exponent + 10 mantissa).
@@ -323,49 +325,43 @@ def to_src_storage(
     return values.to(format_dict[src_format])
 
 
+#: The shared block-float codec, by magnitude width. Delegating instead of
+#: reimplementing keeps one quantizer in the tree: this golden and the stimuli
+#: the harness writes to the device come out of the same function, so they
+#: agree by construction rather than by review.
+_BLOCK_LATTICE_CODECS = {
+    7: bfp8b_to_float16b,
+    3: bfp4b_to_float16b,
+    1: bfp2b_to_float16b,
+}
+
+
 def round_to_block_lattice(values: torch.Tensor, magnitude_bits: int) -> torch.Tensor:
-    """Quantize onto a block-float lattice the way the packer stages it.
+    """Quantize onto a block-float lattice, through the shared codec.
 
-    Every block-float output is made by converting to Bfp8 first: one shared
-    exponent per 16 datums, each magnitude rounded to 7 bits with ties away
-    from zero, and a magnitude that rounds up to 128 clamped back to 127
-    rather than renormalised.
+    One shared exponent per 16 datums, each magnitude rounded to 7 bits, then
+    truncated to `magnitude_bits` for the narrower formats. Bfp4 and Bfp2 go
+    through Bfp8 rather than rounding straight to 3 or 1 bits, which is not the
+    same thing: a datum that rounds up at 7 bits can cross into the next value
+    at 3, where rounding directly would not have taken it there.
 
-    Bfp4 and Bfp2 then drop the low bits of that Bfp8 result. That is not the
-    same as rounding straight to 3 or 1 bits: a datum that rounds up at 7 bits
-    can cross into the next value at 3, where rounding directly would not have
-    taken it there.
-
-    A magnitude that comes out zero loses its sign, because a sign bit over a
-    zero magnitude reads back as minus infinity.
+    The maths lives in :mod:`helpers.bfp_format_utils`. This golden used to
+    carry its own copy; the two disagreed on a 16-bit Dest, so there is now one.
     """
+    codec = _BLOCK_LATTICE_CODECS.get(magnitude_bits)
+    if codec is None:
+        raise ValueError(
+            f"no block-float codec for a {magnitude_bits}-bit magnitude; "
+            f"the shared codec covers {sorted(_BLOCK_LATTICE_CODECS)}."
+        )
     wide = values.to(torch.float32)
     if wide.numel() % BFP_BLOCK_SIZE:
+        # Caught here for the message: the codec would fail on a reshape.
         raise ValueError(
             f"a block float shares one exponent across {BFP_BLOCK_SIZE} datums, "
             f"so {wide.numel()} datums is not a whole number of blocks."
         )
-    blocks = wide.reshape(-1, BFP_BLOCK_SIZE)
-    raw = blocks.contiguous().view(torch.int32).to(torch.int64)
-    exponent = (raw >> FP32_MANTISSA_BITS) & 0xFF
-    shared = exponent.amax(dim=1, keepdim=True)
-    # The datum as the packer sees it: a Bfp16 mantissa with its leading bit
-    # written out, which is what the shift below expects.
-    mantissa = (raw >> (FP32_MANTISSA_BITS - BF16_MANT_BITS)) & 0x7F
-    mantissa |= torch.where(exponent != 0, 0x80, 0)
-    # How far this datum sits below the block's largest. Past 8 it has shifted
-    # out entirely; clamping keeps the shift below from running away.
-    shift = (shared - exponent).clamp(min=0, max=8)
-    magnitude = (mantissa + (1 << shift)) >> (shift + 1)
-    magnitude = torch.where(shift >= 8, torch.zeros_like(magnitude), magnitude)
-    magnitude = torch.where(magnitude == 128, 127, magnitude)
-    # Bfp4 and Bfp2 keep only the top bits of that.
-    magnitude = magnitude >> (BF16_MANT_BITS - magnitude_bits)
-
-    step = torch.pow(2.0, (shared - FP32_EXPONENT_BIAS - (magnitude_bits - 1)).double())
-    quantized = torch.sign(blocks.double()) * magnitude.double() * step
-    quantized = torch.where(magnitude == 0, torch.zeros_like(quantized), quantized)
-    return quantized.to(torch.float32).reshape(values.shape)
+    return codec(wide).to(torch.float32).reshape(values.shape)
 
 
 def truncate_to_l1_lattice(
