@@ -22,6 +22,9 @@ from helpers.llk_params import DestAccumulation, format_dict
 
 FP32_MANTISSA_BITS = 23
 
+#: int32's most negative value, which is the float32 sign bit on its own.
+INT32_SIGN_BIT = -(2**31)
+
 #: Explicit mantissa bits a src-register datum holds (the datum is 19 bits:
 #: 1 sign + 8 exponent + 10 mantissa).
 SRC_MANT_BITS = 10
@@ -66,9 +69,19 @@ def truncate_mantissa(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
 
     Truncation, not rounding. Every narrowing on the register paths drops the
     low bits, so this one primitive is behind all of them.
+
+    Non-finite values pass through untouched. Slicing a NaN's mantissa can
+    clear every bit that survives and leave the infinity pattern behind --
+    ``0x7F800001`` does, at every width this package uses -- and that is an
+    artefact of modelling the narrowing as a mask, not behaviour anything here
+    has measured. :func:`round_mantissa_away` guards the same way; only
+    :func:`pack_early_round` lets a NaN become an infinity, and there it is
+    the hardware's own carry into the exponent field.
     """
-    raw = values.to(torch.float32).contiguous().view(torch.int32)
-    return (raw & ~((1 << (FP32_MANTISSA_BITS - keep_bits)) - 1)).view(torch.float32)
+    wide = values.to(torch.float32)
+    raw = wide.contiguous().view(torch.int32)
+    sliced = (raw & ~((1 << (FP32_MANTISSA_BITS - keep_bits)) - 1)).view(torch.float32)
+    return torch.where(torch.isfinite(wide), sliced, wide)
 
 
 def round_mantissa_away(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
@@ -106,19 +119,28 @@ def pack_early_round(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     drop = FP32_MANTISSA_BITS - keep_bits
     if drop <= 0:
         return wide
-    # int64 throughout: adding the rounding bit to a large mantissa carries into
-    # the exponent, and in int32 that would overflow instead.
-    raw = wide.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    sign = raw & 0x80000000
-    mag = (raw & 0x7FFFFFFF) + (1 << (drop - 1))
-    mag &= ~((1 << drop) - 1)
-    out = torch.where(
-        mag >= 0x7F800000,
-        sign | 0x7F800000,  # infinity, and that is where NaN lands too
-        torch.where(mag < 0x00800000, torch.zeros_like(mag), sign | mag),
+    raw = wide.contiguous().view(torch.int32)
+    negative = raw < 0
+    mag = raw & 0x7FFFFFFF
+    # int32 throughout. The add can only overflow on a mantissa already at the
+    # top of the range, which is an Inf or a NaN, and those are separated out
+    # here rather than after the add: a finite magnitude is at most 0x7F7FFFFF
+    # and the rounding bit at most 1 << 22, so the sum stays in range.
+    non_finite = mag >= 0x7F800000
+    rounded = torch.where(non_finite, torch.zeros_like(mag), mag) + (1 << (drop - 1))
+    rounded &= ~((1 << drop) - 1)
+    magnitude = torch.where(
+        non_finite | (rounded >= 0x7F800000),
+        torch.full_like(mag, 0x7F800000),  # infinity, and where NaN lands too
+        torch.where(rounded < 0x00800000, torch.zeros_like(mag), rounded),
     )
-    out = torch.where(out >= 0x80000000, out - 0x100000000, out)
-    return out.to(torch.int32).view(torch.float32)
+    # The sign rides along except on a flush, which loses it: minus zero comes
+    # out as plus zero. ``+ INT32_SIGN_BIT`` sets the bit, since int32 cannot
+    # hold 0x80000000 as a positive literal.
+    out = torch.where(
+        negative & (magnitude != 0), magnitude + INT32_SIGN_BIT, magnitude
+    )
+    return out.view(torch.float32)
 
 
 def mantissa_ties(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
@@ -388,9 +410,15 @@ def truncate_to_l1_lattice(
     min_exp = L1_MIN_NORMAL_EXP.get(l1_format)
     if min_exp is None:
         return out
+    subnormal = wide.abs() < 2.0**min_exp
+    # torch.where evaluates both branches, so the divide, floor, sign and two
+    # multiplies below would run over the whole tensor on every pack for
+    # datums that are almost never present.
+    if not bool(subnormal.any()):
+        return out
     step = 2.0 ** (min_exp - keep)
     floored = torch.sign(wide) * torch.floor(wide.abs() / step) * step
-    return torch.where(wide.abs() < 2.0**min_exp, floored, out)
+    return torch.where(subnormal, floored, out)
 
 
 def to_dest_storage(
