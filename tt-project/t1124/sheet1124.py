@@ -121,24 +121,59 @@ def label(kind, src, rec):
 
 
 def latents(ref, base):
-    """State after each forward: ours against the reference's (the input its next forward saved)."""
-    import torch
+    """State and update of each forward: ours against the reference's (the input its next forward saved).
 
+    Ours is the device's state buffer after each forward: its first rows are the video rows, the rest is padding, and
+    it holds no condition rows. The reference's input holds the condition rows first (they do not change between
+    forwards), then the video rows. `bf16_alone` is what the update would differ by if only the state's precision
+    differed: the reference's own fp32 updates added to a state held in bf16, as the device holds it.
+    """
+    import torch
     if not ref or not Path(f"{base}.fwd.pt").exists():
         return None
-    rows = []
-    for i, ours in enumerate(torch.load(f"{base}.fwd.pt", map_location="cpu")):
-        saved = ref / f"forward{i + 1:02d}.pt"
+    theirs = {}
+    for i in range(33):
+        saved = ref / f"forward{i:02d}.pt"
         if not saved.exists():
-            continue  # the state after the last forward is not saved on the reference's side: the frames show it
-        theirs = torch.load(saved, map_location="cpu")["x"].float().reshape(-1, 96)
-        ours = ours.float().reshape(-1, 96)
-        if ours.shape != theirs.shape:
-            rows.append({"after_forward": i + 1, "shapes": [list(ours.shape), list(theirs.shape)]})
-            continue
-        pcc = float(torch.corrcoef(torch.stack([ours.flatten(), theirs.flatten()]))[0, 1])
-        rows.append({"after_forward": i + 1, "pcc": round(pcc, 5),
-                     "rel_rms": round(float((ours - theirs).norm() / theirs.norm()), 4)})
+            break
+        theirs[i] = torch.load(saved, map_location="cpu")["x"].float().reshape(-1, 96)
+    rec = json.loads(Path(f"{base}.json").read_text()) if Path(f"{base}.json").exists() else {}
+    ours = [x.float().reshape(-1, 96) for x in torch.load(f"{base}.fwd.pt", map_location="cpu")]
+    if 1 not in theirs:
+        return None
+    # the reference's rows that never change are its condition rows: they must be the first ones
+    still = (theirs[0] == theirs[1]).all(-1).nonzero().flatten().tolist()
+    cond = len(still)
+    if still != list(range(cond)):
+        return [{"layout": "the reference's unchanged rows are not its first rows", "rows": still[:8]}]
+    video = theirs[0].shape[0] - cond
+    if ours[0].shape[0] < video:
+        return [{"layout": "our state has fewer rows than the reference", "shapes": [list(ours[0].shape), list(theirs[0].shape)]}]
+
+    def both(a, b):
+        a, b = a.flatten().double(), b.flatten().double()
+        return round(float(torch.corrcoef(torch.stack([a, b]))[0, 1]), 5), round(float((a - b).norm() / b.norm()), 4)
+
+    rows = [{"layout": f"{video} video rows compared; the reference's first {cond} rows are condition rows; "
+                       f"our buffer's other {ours[0].shape[0] - video} rows are padding",
+             "forwards_ours": len(ours), "forwards_reference_saved": len(theirs), "sigmas_ours": rec.get("sigmas")}]
+    held = theirs[0][cond:].to(torch.bfloat16)
+    for i, state in enumerate(ours):
+        if i + 1 not in theirs:
+            break
+        before_t, after_t = theirs[i][cond:], theirs[i + 1][cond:]
+        before_o = ours[i - 1][:video] if i else before_t
+        step_t = after_t - before_t
+        held_next = (held.float() + step_t.to(torch.bfloat16).float()).to(torch.bfloat16)
+        pcc, rel = both(state[:video], after_t)
+        step_pcc, step_rel = both(state[:video] - before_o, step_t)
+        alone_pcc, alone_rel = both(held_next.float() - (held.float() if i else before_t), step_t)
+        rows.append({"after_forward": i + 1, "state_pcc": pcc, "state_rel_rms": rel, "update_pcc": step_pcc,
+                     "update_rel_rms": step_rel, "bf16_alone_update_pcc": alone_pcc, "bf16_alone_update_rel_rms": alone_rel,
+                     "bf16_alone_state_rel_rms": both(held_next.float(), after_t)[1],
+                     # below zero: our values are smaller in size than theirs (a truncating update would show here)
+                     "size_bias": round(float((after_t.sign() * (state[:video] - after_t)).mean()), 5)})
+        held = held_next
     return rows
 
 
