@@ -2423,7 +2423,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
     // apply_exp_inplace_and_find_exp_sum and update_exp_max_diffs set the scaled exp's state once per call
-    // (Blackhole: ADDR_MOD_6, and the scale in LREG12/13) and reuse it for every exp of a DST pass, across
+    // (Blackhole: the scale in LREG12/13) and reuse it for every exp of a DST pass, across
     // the subtracts and packs that run between the tiles. A pass holds several exps once the item has several
     // rows (alpha: one per row, up to four per pass) or the score block has more than one tile (P: four per
     // pass, spanning rows). If that state did not survive, every exp after the first of a pass would be
