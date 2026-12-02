@@ -181,7 +181,7 @@ def test_dp_replica_process(mesh_device):
     n = int(os.environ.get("H3_DP_REQUESTS", 6))
     rank = int(os.environ.get("H3_DP_RANK", 0))
     sync = os.environ.get("H3_DP_SYNC")
-    topology = fabric_topology()
+    topology = fabric_topology(mesh_device)
     shape = tuple(mesh_device.shape)
     pipe = MiniMaxH3ImagePipeline(
         mesh_device=mesh_device, weights_dir=weights, tp_axis=0, sp_axis=1, num_links=2, topology=topology

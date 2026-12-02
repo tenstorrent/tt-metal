@@ -101,6 +101,9 @@ class MiniMaxH3VaeConfig:
         self.frame_overlap = max(self.token_overlap * self.temporal_compression_ratio - self.frame_pre_padding, 0)
 
     @classmethod
+    def from_pretrained(cls, path: str | os.PathLike) -> "MiniMaxH3VaeConfig":
+        cfg = json.loads((Path(path) / "config.json").read_text())
+        return cls(**{k: v for k, v in cfg.items() if not k.startswith("_")})
 
     def vit_decoder(self):
         """The ViT decoder's architecture (`decoder_minimax_h3.ViTDecoderConfig`)."""
@@ -121,10 +124,6 @@ class MiniMaxH3VaeConfig:
             rope_num_axes=self.decoder_rope_num_axes,
             eps=self.decoder_norm_eps,
         )
-
-    def from_pretrained(cls, path: str | os.PathLike) -> "MiniMaxH3VaeConfig":
-        cfg = json.loads((Path(path) / "config.json").read_text())
-        return cls(**{k: v for k, v in cfg.items() if not k.startswith("_")})
 
 
 # Decode does substantial host work (stitching, unpatchify, readback), so it raises torch's thread
@@ -233,6 +232,7 @@ def assemble_clip_parts(parts: list[tuple], frame_overlap: int):
         shape = list(first.shape)
         shape[2] = total
         out = torch.empty(shape, dtype=first.dtype)
+
 
     def write(start: int, segment, previous) -> None:
         frames = clip_num_frames(segment)
