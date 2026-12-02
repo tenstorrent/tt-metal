@@ -317,6 +317,21 @@ def test_preview_pass_time(mesh_device):
         switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
         switches["rope"] = (lambda on: ek_mod.ROPE.update(on=on), lambda: ek_mod.ROPE["on"])
         switches["postexact"] = (lambda on: tm_mod.POST_EXACT.update(on=on), lambda: tm_mod.POST_EXACT["on"])
+        # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
+        from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+
+        attns = [layer.attention for layer in model.block.layers]
+        sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
+        for n in ab_names.replace("+", ",").split(","):
+            if n.startswith("sdpa_q") and "k" in n[6:]:
+                qc, kc = (int(v) for v in n[6:].split("k"))
+                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve="row")
+
+                def _set_sdpa(on, alt=alt):
+                    for a in attns:
+                        a.program_config, a.sdpa_compute, a.ccl_offset = alt if on else sdpa_default
+
+                switches[n] = (_set_sdpa, lambda: str(attns[0].program_config))
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -347,6 +362,8 @@ def test_preview_pass_time(mesh_device):
             res["fused_experts"] = ab_fused
             router_ab = {**(router_ab or {}), name: res}
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
+        for a in attns:  # the SDPA sweep ends on the default config
+            a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False
