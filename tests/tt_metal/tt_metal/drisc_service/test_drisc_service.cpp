@@ -535,9 +535,14 @@ std::string child_env(const char* name) {
 std::string describe_attachments(Client& client) {
     std::string seats;
     for (const uint32_t bank : client.banks()) {
-        for (uint32_t noc = 0; noc < 2; noc++) {
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
             const SeatClient& seat = client.seat(bank, noc);
-            seats += fmt::format("seat {} {} {} {}\n", bank, noc, seat.slot(), seat.gen());
+            seats += fmt::format(
+                "seat {} {} {} {}\n",
+                bank,
+                noc,
+                SeatClientAccess::impl(seat).slot(),
+                SeatClientAccess::impl(seat).gen());
         }
     }
     return seats;
@@ -1275,7 +1280,7 @@ TEST_F(DriscService, MetalElsewhereLeavesClientsRunning) {
     EXPECT_TRUE(forced.starts_with("error:") && forced.find("holds the seat of") != std::string::npos)
         << "metal opened with its DRAM programmable cores forced on while a client held a seat: " << forced;
     Exerciser exerciser(device(), *client, 0, 5);
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         EXPECT_TRUE(client->seat(0, noc).running()) << "NoC" << noc;
         EXPECT_TRUE(heartbeat_moves(client->seat(0, noc))) << "NoC" << noc;
         const std::string mismatch = exerciser.round(0, noc, Op::h2d, 4, true);
@@ -1329,7 +1334,7 @@ TEST_P(DriscServiceDeadClient, IsDetached) {
         }
         if (shared) {
             Exerciser exerciser(device(), *mine, 0, 6);
-            for (uint32_t noc = 0; noc < 2; noc++) {
+            for (uint32_t noc = 0; noc < num_nocs; noc++) {
                 EXPECT_TRUE(mine->seat(0, noc).running()) << "NoC" << noc;
                 const std::string mismatch = exerciser.round(0, noc, Op::d2d, 4, true);
                 EXPECT_TRUE(mismatch.empty()) << mismatch;
@@ -1651,7 +1656,7 @@ TEST_F(DriscService, QueueFullAndOddSizes) {
                 << "byte " << (diff.first - landed.begin()) << " of the span (payload at " << guard << "): got "
                 << static_cast<uint32_t>(*diff.first) << ", expected " << static_cast<uint32_t>(*diff.second);
         };
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         SeatClient& on = client->seat(0, noc);
         for (const uint32_t size : odd_sizes) {
             for (const bool to_host : {false, true}) {
@@ -1684,7 +1689,7 @@ TEST_F(DriscService, QueueFullAndOddSizes) {
     // CMD_LOCAL sizes on the 16 B grid but off the 64 B one.
     constexpr std::array<uint32_t, 6> local_sizes = {16, 48, 80, chunk - 16, chunk + 16, 3 * chunk + 16};
     const uint64_t local_dst = dram + slot_size;
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         for (const uint32_t size : local_sizes) {
             SCOPED_TRACE(fmt::format("NoC{} {} B DRAM->DRAM local", noc, size));
             const uint32_t span = 2 * guard + round_up(size);
