@@ -80,7 +80,8 @@ enum class ShardedFallback {
 
 struct ResolvedCall {
     GroupNormParams params;  // support-checked, l1_budget measured; with sharded_fallback, the interleaved run's
-    // Set when native's default L1 interleaved output has no L1 plan: the op writes DRAM and the result moves here.
+    // Set when an L1 interleaved output has no plan that fits beside it (native's default; a requested one only when
+    // a DRAM output plans): the op writes DRAM and the result moves here.
     std::optional<MemoryConfig> move_output_to;
     std::optional<ShardedFallback> sharded_fallback;
 };

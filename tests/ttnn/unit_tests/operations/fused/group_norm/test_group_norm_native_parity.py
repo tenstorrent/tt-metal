@@ -16,6 +16,8 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * sharded inputs the sharded kernels cannot run, through the interleaved op on a DRAM copy: ROW_MAJOR shard sticks
     padded to the L1 alignment (C = 4: 8 B sticks; a 12-channel block-shard column) and more than 32 groups in one
     shard.
+  * a requested L1 interleaved output with no plan that fits beside it (Wormhole fp32 1x1x16384x1152 G=32): computed
+    to DRAM and moved to L1.
 """
 
 import pytest
@@ -671,4 +673,49 @@ def test_sharded_fallback_native_call(device):
         dtype=BF16,
         expected_layout=RM,
         tolerance=TOLERANCES[BF16],
+    )
+
+
+# --- requested L1 interleaved output with no plan beside it -------------------------------------------------------
+#
+# The planner takes the L1 output's bytes per bank off the CB budget. When no plan fits what is left, a requested L1
+# output is computed to DRAM and moved to L1. On Wormhole (64 banks) the fp32 1x1x16384x1152 output is 1.18 MB per
+# bank, leaving ~210 KB for the CBs; Blackhole (more banks, more L1) plans it in L1. The 3072x1760 G=2 slice (55
+# tiles wide, ~1.3 MB of CBs) misses Wormhole's budget beside its 140 KB-per-bank output.
+
+L1_OUTPUT_VIA_DRAM = [
+    pytest.param((1, 1, 16384, 1152), 32, F32, False, id="fp32_16384x1152_g32_gamma"),
+    pytest.param((1, 1, 16384, 1152), 32, F32, True, id="fp32_16384x1152_g32_gamma_beta"),
+    pytest.param((1, 1, 3072, 1760), 2, BF16, True, id="bf16_3072x1760_g2_gamma_beta"),
+]
+
+
+@pytest.mark.parametrize("shape, G, dtype, with_beta", L1_OUTPUT_VIA_DRAM)
+def test_l1_output_without_l1_plan(device, shape, G, dtype, with_beta):
+    torch.manual_seed(0)
+    C = shape[-1]
+    torch_dtype = torch.float32 if dtype == F32 else torch.bfloat16
+    x = torch.randn(shape).to(torch_dtype)
+    w = torch.randn(C).to(torch.bfloat16)
+    b = torch.randn(C).to(torch.bfloat16) if with_beta else None
+    tt_x = create_ttnn_input_tensor(x, device, dtype=dtype, layout=TILE)
+    weight = _rm_affine(w, device)
+    bias = _rm_affine(b, device) if with_beta else None
+
+    plan = group_norm_plan(tt_x, G, epsilon=EPS, weight=weight, bias=bias, memory_config=L1)
+    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
+        assert not plan["out_l1"], plan
+
+    out = ttnn.group_norm(
+        tt_x, G, weight=weight, bias=bias, epsilon=EPS, inplace=False, memory_config=L1, output_layout=TILE
+    )
+
+    assert out.memory_config() == L1
+    check_output(
+        out,
+        torch_group_norm(x, G, gamma=w, beta=b, eps=EPS),
+        shape=list(shape),
+        dtype=dtype,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[dtype],
     )

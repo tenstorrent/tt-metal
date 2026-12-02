@@ -796,6 +796,14 @@ const Plan& solve_plan(const PlanInputs& inputs) {
     return memo.front().second;
 }
 
+const Plan* try_solve_plan(const PlanInputs& inputs) {
+    try {
+        return &solve_plan(inputs);
+    } catch (const PlanNotImplemented&) {
+        return nullptr;
+    }
+}
+
 bool sharded_lanes_exceed(const PlanInputs& inputs) {
     return inputs.sharded && shard_geom(inputs, /*stop_at_lanes=*/true).lanes_max > MAX_GROUP_LANES;
 }

@@ -358,15 +358,21 @@ ResolvedCall resolve_call(
         call.params.l1_budget = l1_budget_before_output(input, std::nullopt);
         return call;
     }
-    if (native_default && call.params.out_l1) {
-        // The L1 interleaved output is only the native default, not a request: when no plan fits it in L1, the op
-        // writes DRAM and the result is moved, rather than refusing a call native ran.
-        try {
-            planner::solve_plan(plan_inputs(call.params, tensors));
-        } catch (const PlanNotImplemented&) {
-            call.params = check_support(input, num_groups, weight, bias, epsilon, in_place, std::nullopt);
-            call.params.l1_budget = l1_budget_before_output(input, output_tensor);
-            call.move_output_to = input.memory_config();
+    if (call.params.out_l1 && !output_tensor.has_value() &&
+        planner::try_solve_plan(plan_inputs(call.params, tensors)) == nullptr) {
+        // No plan fits the CBs beside the L1 interleaved output. Native's default L1 output is only a default, so it
+        // always moves; a requested one moves only when a DRAM output plans, else the L1 refusal stands.
+        GroupNormParams dram = check_support(input, num_groups, weight, bias, epsilon, in_place, std::nullopt);
+        dram.l1_budget = call.params.l1_budget;
+        if (native_default || planner::try_solve_plan(plan_inputs(dram, tensors)) != nullptr) {
+            if (!native_default && first_warning("L1 output via DRAM")) {
+                log_warning(
+                    tt::LogOp,
+                    "ttnn.group_norm: no plan fits the requested L1 interleaved output beside the op's circular "
+                    "buffers, so the result is computed to DRAM and moved to L1 (one extra copy per call).");
+            }
+            call.params = dram;
+            call.move_output_to = native_default ? input.memory_config() : *memory_config;
         }
     }
     return call;
