@@ -302,11 +302,12 @@ can't vanish from the console summary.
   32-chip Galaxy they were verified against, `host_side.sh` returned DEGRADED on five
   correctable-AER findings on a unit `device_side.sh` and the rest of the suite called
   healthy. Gating on that from day one would ticket the fleet.
-- Two are held the other way: **`hostside_pcie_aer` and `hostside_kernel_log` record
-  their WARN as PASS** (`TRIAGE_ADVISORY_WARN` in `diag/triage.py`). Both count host
-  state accumulated over a boot, so they WARN on units everything else calls healthy,
-  and one phase WARN is a run WARN. FAIL continues to follow `--triage-gating`; the
-  finding still reaches `details` and `data`, annotated `[advisory: WARN recorded as PASS]`.
+- Three are held the other way: **`hostside_pcie_aer`, `hostside_bridge_aer` and
+  `hostside_kernel_log` record their WARN as PASS** (`TRIAGE_ADVISORY_WARN` in
+  `diag/triage.py`). All three count host state accumulated over a boot, so they WARN
+  on units everything else calls healthy, and one phase WARN is a run WARN. FAIL
+  continues to follow `--triage-gating`; the finding still reaches `details` and
+  `data`, annotated `[advisory: WARN recorded as PASS]`.
 
 The text reports land in `<output_dir>/logs/triage_<tool>.txt`, so
 `collect_run_artifacts()` attaches them to the JIRA ticket with no extra wiring.
@@ -909,6 +910,17 @@ on `bh-glx6u-37`, 320 of 384 ports were in that state, and before the
 collector's own query grew this guard it called all 208 internal links
 miscabled.
 
+## Manual runs in Snowflake
+
+The scheduled health check uploads its CSVs itself. A manual `tt-diagnose` run can't: it runs on a
+shared host that can't hold the Data team's SFTP key. `test_infrastructure/ship_manual_runs.py`
+sends those instead, from wherever the key can be kept. Every few minutes it picks up finished runs
+from the directory `tt-diagnose` writes to, writes their CSVs with `analyze()`, dated with the run's
+own time and marked `discard=1, discard_reason=manual-run` so they stay out of the fleet dashboards,
+and uploads them. Each run is sent once; a failed upload is retried. Dry runs are skipped. Its
+settings (where the runs are, the SFTP server and key, where to keep its state) come from the
+environment; the script's docstring lists them.
+
 ## Known issues
 
 - **PCIe Gen1 fallback**: host-PCIe chips occasionally train down to Gen1 instead
@@ -1010,6 +1022,7 @@ tools/scaleout/exabox/health_check_test_suite/
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
     ├── run_health_check.py              # entrypoint: run diag as a subprocess, then JIRA + CSV + SFTP
     ├── analyze_health_check_results.py  # diag_report.json -> runs/checks CSVs (Superset)
+    ├── ship_manual_runs.py              # sends manual tt-diagnose runs to Snowflake, discarded (see below)
     ├── requirements.txt                 # runtime deps (requests, paramiko, prometheus_client)
     └── utils/                           # supporting modules
         ├── diag_execution.py            # invoke diag_runner.py as a subprocess (timeout/kill aware)

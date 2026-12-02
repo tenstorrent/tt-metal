@@ -466,10 +466,16 @@ def parametrize(**kwargs: any):
 
     ids = [build_param_id(parameters, values) for values in parameter_values]
 
+    runtime_axes = tuple(sorted(_rt_names)) + tuple(
+        f"{name}[{index}]"
+        for name, indices in sorted(_combo_rt_indices.items())
+        for index in sorted(indices)
+    )
+
     def decorator(test_function):
         if compile_key_fn is not None:
             test_function = getattr(pytest.mark, RUNTIME_AXES_MARK)(
-                compile_key_fn=compile_key_fn
+                compile_key_fn=compile_key_fn, runtime_axes=runtime_axes
             )(test_function)
         return pytest.mark.parametrize(parameters_string, parameter_values, ids=ids)(
             test_function
@@ -663,7 +669,14 @@ def _resolve_quasar_typecast_variant(
     ):
         return None
 
-    if output_format.is_integer():
+    if (
+        output_format in (DataFormat.Int8, DataFormat.UInt8)
+        and dest_acc == DestAccumulation.Yes
+    ):
+        # The SFPU leaves an 8-bit result as a whole word in a 32-bit Dest, and the packer narrows it.
+        # Same rule as tt-metal's get_single_pack_src_format (#67232, #67811).
+        pack_src = DataFormat.Int32
+    elif output_format.is_integer():
         pack_src = _quasar_sfpu_hardware_format(output_format)
     elif dest_acc == DestAccumulation.Yes:
         pack_src = DataFormat.Float32
