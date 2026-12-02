@@ -679,6 +679,7 @@ from ttnn.operations.transformer import (
     PagedCacheGeometryOverride,
     SDPAPrecision,
     SparseKVFormat,
+    SparsePagedKV,
     ChunkGdnMonoProgramConfig,
     ChunkGdnPhasedProgramConfig,
     ChunkGdnFusedProgramConfig,
@@ -689,6 +690,7 @@ from ttnn.operations.transformer import (
 )
 
 transformer.SparseKVFormat = SparseKVFormat
+transformer.SparsePagedKV = SparsePagedKV
 transformer.FusedRecurrentGdnProgramConfig = FusedRecurrentGdnProgramConfig
 transformer.FusedRecurrentGdnGeometry = FusedRecurrentGdnGeometry
 transformer.fused_recurrent_gated_delta_rule_geometry = fused_recurrent_gated_delta_rule_geometry

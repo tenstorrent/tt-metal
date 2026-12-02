@@ -66,6 +66,9 @@ constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
 constexpr bool q_via_k_rm = get_named_compile_time_arg_val("q_via_k_rm") != 0;
 // Unscaled KV gathered a step at a time: the reader pushes a short last step whole, zero rows past its chunks.
 constexpr bool k_step_staged = get_named_compile_time_arg_val("k_step_staged") != 0;
+// Paged TILE cache (SparsePagedKV): the reader gathers K's tiles straight into the K CB (no K rows to tilize).
+constexpr bool k_paged = get_named_compile_time_arg_val("k_paged") != 0;
+static_assert(!k_paged || (v_in_k && !scaled_kv && k_tiles == gather_tiles), "paged K: one chunk per step, V in K");
 static_assert(recipe::ring && recipe::ring_mask == 0 && !recipe::ring_stream_state, "the host's sparse recipe");
 static_assert(!split_k || passes == 1, "split-K merges one pass per token");
 static_assert(!fused_dequant || (scaled_kv && !recipe::sink), "the fused dequant scales V (undone on the output)");
@@ -693,7 +696,9 @@ void kernel_main() {
             for (uint32_t chunk = 0; chunk < active_chunks; chunk += group) {
                 // This step's gathered chunks; the token's last one ends at its valid keys.
                 const uint32_t n = active_chunks - chunk < group ? active_chunks - chunk : group;
-                produce_k_chunk(n * gather_tiles);
+                if constexpr (!k_paged) {
+                    produce_k_chunk(n * gather_tiles);
+                }
                 const bool token_end = chunk_base + chunk + n == token_chunks;
                 const uint32_t valid = (n - 1) * k_chunk_keys + (token_end ? valid_last : k_chunk_keys);
                 recipe_ring_mask.valid_rows = valid;
