@@ -414,6 +414,21 @@ class TtDFlash2Drafter:
         y.deallocate(True)
         return out
 
+    @staticmethod
+    def window_left_gap(pos, rows, window):
+        """Context keys the block's SDPA hides from each query row, relative to reference/dflash2.py.
+
+        The reference lets query q see keys k with |q - k| < window. The decode SDPA takes one `cur_pos` per row and
+        derives the window [cur_pos + 1 - window, cur_pos] from it. Every block row needs `cur_pos = pos + rows - 1` so
+        the whole draft block stays visible (a smaller cur_pos would hide the later block tokens), which gives row i
+        the left boundary of the last query: it loses `rows - 1 - i` keys at the window edge. The op has no per-row
+        window, so this is not fixable below the kernel; the gap is at most rows - 1 keys of `window` (15 of 2048),
+        and only once pos + rows > window. A lossless verify makes it affect acceptance only, never the output.
+        Returns the lost key count per row."""
+        if pos + rows <= window:  # the window starts at key 0 for every row
+            return [0] * rows
+        return [rows - 1 - i for i in range(rows)]
+
     def block_forward(self, x, rope_idx_tt, write_idxs, sdpa_pos_tt):
         """x [1,1,32,H] bf16 replicated (the row groups of self.layout = block inputs; not freed). Returns norm(hidden) [1,1,32,H] DRAM."""
         H = self.hidden
