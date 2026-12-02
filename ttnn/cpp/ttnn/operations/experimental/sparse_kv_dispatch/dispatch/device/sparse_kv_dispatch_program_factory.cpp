@@ -6,6 +6,7 @@
 #include "sparse_kv_dispatch_program_factory.hpp"
 #include "sparse_kv_dispatch_device_operation.hpp"
 #include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
+#include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 #include "kernels/dispatch_common.hpp"
 #include "kernels/worker_origin.hpp"
 
@@ -16,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -241,6 +243,42 @@ struct MeshPlacement {
     std::vector<uint32_t> destinations;
 };
 
+// A chip's NoC hop table (build_placement's port_hops: one row per port slot, direction * num_links + link, with a
+// hop count per grid core; empty for an absent port) as the record the ranks exchange: row after row, `num_cores`
+// words each, zeros for an absent port.
+std::vector<uint32_t> encode_hop_table(const std::vector<std::vector<int64_t>>& hop_table, size_t num_cores) {
+    std::vector<uint32_t> record(hop_table.size() * num_cores, 0);
+    for (size_t port_slot = 0; port_slot < hop_table.size(); ++port_slot) {
+        const auto& row = hop_table[port_slot];
+        TT_FATAL(row.empty() || row.size() == num_cores, "sparse_kv_dispatch: hop row of {} cores", row.size());
+        for (size_t core = 0; core < row.size(); ++core) {
+            TT_FATAL(
+                row[core] >= 0 && row[core] <= int64_t{std::numeric_limits<uint32_t>::max()},
+                "sparse_kv_dispatch: NoC hop count {} out of range",
+                row[core]);
+            record[port_slot * num_cores + core] = static_cast<uint32_t>(row[core]);
+        }
+    }
+    return record;
+}
+
+// The inverse of encode_hop_table for `chip`: a row for each port it has, empty for each it lacks.
+std::vector<std::vector<int64_t>> decode_hop_table(
+    std::span<const uint32_t> record, const ChipPlacement& chip, uint32_t num_links, size_t num_cores) {
+    std::vector<std::vector<int64_t>> hop_table(kMeshDirections * num_links);
+    for (uint32_t direction = 0; direction < kMeshDirections; ++direction) {
+        if (chip.dir[direction] == nullptr) {
+            continue;
+        }
+        for (uint32_t link = 0; link < num_links; ++link) {
+            const size_t port_slot = direction * num_links + link;
+            const auto row = record.subspan(port_slot * num_cores, num_cores);
+            hop_table[port_slot].assign(row.begin(), row.end());
+        }
+    }
+    return hop_table;
+}
+
 MeshPlacement build_placement(
     ttnn::MeshDevice* mesh_device, const FabricRoutes& routes, const SparseKvDispatchParams& p, bool request_shared) {
     const auto& view = mesh_device->get_view();
@@ -346,16 +384,34 @@ MeshPlacement build_placement(
             apply(roles[i].first, roles[i].second, columns[i]);
         }
     };
-    std::vector<std::vector<std::vector<int64_t>>> hops;
-    for (const auto& at : ttnn::MeshCoordinateRange(view.shape())) {
-        const size_t i = hops.size();
-        for (const auto& route : routes.chips[i]) {
-            chips[i].dir[route.port] = &route;
+    // A chip's ports come from the fabric routes, which cover the whole mesh; its NoC hops to them need the chip
+    // itself, which only its owning host can query. So each rank computes the hop tables of its own chips and the ranks
+    // exchange them (as the MoE block places its ports): every rank places every chip from the same numbers and builds
+    // the same programs.
+    for (const auto& coord : ttnn::MeshCoordinateRange(view.shape())) {
+        const size_t chip_index = coord.to_linear_index(view.shape());
+        for (const auto& route : routes.chips[chip_index]) {
+            chips[chip_index].dir[route.port] = &route;
         }
-        hops.push_back(port_hops(at, chips[i]));
-        const auto node = mesh_device->get_fabric_node_id(at);
+        const auto node = mesh_device->get_fabric_node_id(coord);
         placement.destinations.push_back(static_cast<uint32_t>(node.chip_id));
         placement.destinations.push_back(static_cast<uint32_t>(*node.mesh_id));
+    }
+    const uint32_t words_per_chip = kMeshDirections * L * static_cast<uint32_t>(cores.size());
+    const auto records = ttnn::operations::ccl::common::exchange_chip_records(
+        *mesh_device,
+        ttnn::operations::ccl::common::mesh_distributed_context(*mesh_device),
+        words_per_chip,
+        [&](const ttnn::MeshCoordinate& coord) {
+            return encode_hop_table(port_hops(coord, chips[coord.to_linear_index(view.shape())]), cores.size());
+        },
+        // the records depend on the routes (fixed per mesh, fabric config and link count), the grid and the link count
+        "sparse_kv_dispatch:" + p.core_grid.str() + ":links" + std::to_string(L) + ":fabric" +
+            std::to_string(static_cast<int>(p.fabric_config)));
+    std::vector<std::vector<std::vector<int64_t>>> hops;
+    hops.reserve(chips.size());
+    for (size_t chip_index = 0; chip_index < chips.size(); ++chip_index) {
+        hops.push_back(decode_hop_table(records[chip_index], chips[chip_index], L, cores.size()));
     }
     // one program for the mesh: a role label per core (TX, worker or none), the same on every chip; each chip assigns
     // its roles of a type to that type's cores (min-cost). The labels start from the first chip's own
@@ -1006,20 +1062,23 @@ SparseKvDispatchMeshWorkloadFactory::cached_mesh_workload_t SparseKvDispatchMesh
     const uint32_t hop_classes = hop_class_count(mesh, spans);
     std::vector<uint32_t> routing_args(spans.xring.begin(), spans.xring.end());
     routing_args.insert(routing_args.end(), spans.yring.begin(), spans.yring.end());
+    // One placement for every range: a chip's programs address its neighbours' cores, and on a mesh shared by several
+    // hosts each host launches only on its own chips, so a placement chosen per range could differ between hosts (and
+    // every rank must reach the collective in build_placement, even one with no range here).
+    const auto& placement = cached_placement(mesh_device, routes, p, p.single_program);
     for (const auto& range : tensor_coords.ranges()) {
-        const auto& placement =
-            cached_placement(mesh_device, routes, p, p.single_program && range.shape().mesh_size() >= 2);
+        const bool merge_range = placement.shared && range.shape().mesh_size() >= 2;
         std::vector<tt::tt_metal::ProgramDescriptor> descriptors;
         for (const auto& coord : range) {
             auto descriptor = create_descriptor(p, t, coord, mesh, placement, hop_classes, routing_args);
-            if (placement.shared) {
+            if (merge_range) {
                 descriptors.push_back(std::move(descriptor));
             } else {
                 workload.add_program(ttnn::MeshCoordinateRange(coord), tt::tt_metal::Program{*mesh_device, descriptor});
                 shared_variables[ttnn::MeshCoordinateRange(coord)] = {};
             }
         }
-        if (!placement.shared) {
+        if (!merge_range) {
             continue;
         }
         TT_FATAL(
