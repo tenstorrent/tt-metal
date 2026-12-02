@@ -4650,6 +4650,9 @@ ring).**
   mesh: fused MLP 4, L1-sharded route 3, in-place DRAM-sharded weight 3. The store-and-forward default was the run
   before (a36ad67 + tests): every AG case passed there too (24 + 8 + 8 + 8 + 4 + 16); its 5 failures were 4 test-helper
   shapes and the FusedRS1 odd half block, both fixed for the final run. The multicast variant alone: 24 / 24.
+- **Final run on the branch HEAD (c8a87e47b33: store-and-forward default, the CCL_MC=1 cases added), 2026-12-02, TTOP
+  d01u08 (hold hold-gcl2, ttop-ipmi-reset first): 142 / 142 passed** (the 130 above + 12 multicast cases: fused AG with
+  CCL_MC=1, gdn_out 128 / 4096 and Llama FF2 512, both fabrics and axes) (`gcl/res/final/`).
 - CCL parity (cpp-op's harness on the branch's sources, `gcl/run_ccl_parity_gcl.sh`): 22 / 22 signatures, 384 / 384
   per-die programs equal: QB2's (1, 4) programs and prices are unchanged.
 - The QB2 suite (test_automatmul_ccl.py on 27250736, 49 cases): see §4 GCL-2.
