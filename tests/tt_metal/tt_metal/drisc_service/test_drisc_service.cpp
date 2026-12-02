@@ -65,7 +65,8 @@ constexpr uint32_t dram_slots = 32;  // per bank, per region
 constexpr uint64_t region_size = uint64_t{dram_slots} * slot_size;
 constexpr uint32_t host_slots = 16;
 constexpr uint32_t max_round_commands = 8;
-constexpr std::array<uint32_t, 5> edge_sizes = {64, 4096, 28 * 1024, 28 * 1024 + 64, slot_size};
+constexpr std::array<uint32_t, 5> edge_sizes = {
+    abi::NOC_ALIGNMENT, 4096, abi::CHUNK_SIZE, abi::CHUNK_SIZE + abi::NOC_ALIGNMENT, slot_size};
 constexpr uint32_t niu_cfg_noc2axi = 1u << NIU_CFG_0_AXI_SUBORDINATE_ENABLE;
 
 constexpr std::chrono::milliseconds drain_timeout{10000};
@@ -252,7 +253,7 @@ private:
         if (below(2) == 0) {
             return edge_sizes[below(edge_sizes.size())];
         }
-        return static_cast<uint32_t>(64 * (1 + below(slot_size / 64)));
+        return static_cast<uint32_t>(abi::NOC_ALIGNMENT * (1 + below(slot_size / abi::NOC_ALIGNMENT)));
     }
 
     uint64_t next_dram(uint32_t bank) { return base_ + (next_dram_[bank]++ % dram_slots) * uint64_t{slot_size}; }
@@ -1195,7 +1196,8 @@ TEST_F(DriscService, DetachMidBatch) {
     constexpr uint32_t victims = abi::MAX_CLIENTS - 1;
     // The 512 KiB entries keep every victim busy for milliseconds, so none finishes before its detach.
     constexpr uint32_t host_span = 1024 * 1024;
-    constexpr std::array<uint32_t, 4> entry_sizes = {64, 4096, 28 * 1024 + 64, 512 * 1024};
+    constexpr std::array<uint32_t, 4> entry_sizes = {
+        abi::NOC_ALIGNMENT, 4096, abi::CHUNK_SIZE + abi::NOC_ALIGNMENT, slot_size};
     std::optional<Client> survivor;
     attach(survivor, {0});
     Exerciser exerciser(device(), *survivor, 1, 30);
