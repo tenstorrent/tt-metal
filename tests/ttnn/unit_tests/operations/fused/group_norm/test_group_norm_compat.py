@@ -25,6 +25,7 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     EPS,
     block_shard_memory_config,
     create_ttnn_input_tensor,
+    group_norm_plan,
 )
 
 pytestmark = pytest.mark.use_module_device
@@ -173,7 +174,7 @@ def test_dtype_must_match_input(device, expect_error):
 
 
 def test_output_layout_applied(device):
-    """The native op honoured output_layout; the result is the TILE output converted with ttnn.to_layout."""
+    """The native op honoured output_layout; the result is the op's TILE output converted with ttnn.to_layout."""
     torch.manual_seed(0)
     tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, 128)), device, dtype=BF16, layout=TILE)
     tile_out = ttnn.group_norm(tt_x, 4, epsilon=EPS)
@@ -190,13 +191,173 @@ def test_output_layout_refused_in_place(device, expect_error):
         ttnn.group_norm(tt_x, 32, epsilon=EPS, inplace=True, output_layout=RM)
 
 
-def test_packed_weight_refused(device, expect_error):
-    C = 128
-    packed = ttnn.create_group_norm_weight_bias_rm(torch.randn(C).to(torch.bfloat16), C, 2)
+def _skip_below_8x8(device):
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        pytest.skip("needs an 8x8 compute grid")
+
+
+def _sdxl_block_sharded_input(device, x, grid_size):
+    """SDXL's block-sharded group_norm input as main built it (run_sdxl_base_group_norm_negative_mask)."""
+    N, C, H, W = x.shape
+    tt = ttnn.from_torch(x.permute(0, 2, 3, 1).reshape(N, 1, H * W, C), dtype=BF16, layout=RM)
+    shard_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size.x - 1, grid_size.y - 1))}
+    )
+    shard_spec = ttnn.ShardSpec(
+        shard_grid, (N * H * W // grid_size.y, C // grid_size.x), ttnn.ShardOrientation.ROW_MAJOR
+    )
+    mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, shard_spec)
+    return ttnn.to_device(tt, device, memory_config=mem), mem
+
+
+def test_packed_affine_sdxl_block_sharded(device):
+    """main's SDXL block-sharded call: weight / bias packed per channel shard (80 channels padded to 96), masks,
+    core_grid and the native default inplace. The result matches the plain-weight call bit for bit."""
+    _skip_below_8x8(device)
+    torch.manual_seed(0)
+    num_groups, grid_size = 32, ttnn.CoreGrid(y=8, x=8)
+    N, C, H, W = 1, 640, 128, 128
+    x = torch.rand((N, C, H, W), dtype=torch.bfloat16)
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16)
+
+    input_mask = ttnn.to_device(
+        ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B), device
+    )
+    negative_mask = ttnn.to_device(
+        ttnn.create_group_norm_input_negative_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B), device
+    )
+    gamma_t = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.x),
+        dtype=BF16,
+        layout=RM,
+        device=device,
+        memory_config=DRAM,
+    )
+    beta_t = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(torch_bias, C, grid_size.x),
+        dtype=BF16,
+        layout=RM,
+        device=device,
+        memory_config=DRAM,
+    )
+    assert tuple(gamma_t.shape) == (1, 1, 24, 32)
+    tt_input, mem = _sdxl_block_sharded_input(device, x, grid_size)
+    native_style = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        negative_mask=negative_mask,
+        memory_config=mem,
+        core_grid=grid_size,
+        weight=gamma_t,
+        bias=beta_t,
+    )
+
+    plain_input, _ = _sdxl_block_sharded_input(device, x, grid_size)
+    gamma, beta = (
+        ttnn.from_torch(t.reshape(1, 1, 1, C), dtype=BF16, layout=RM, device=device, memory_config=DRAM)
+        for t in (torch_weight, torch_bias)
+    )
+    plain = ttnn.group_norm(plain_input, num_groups, weight=gamma, bias=beta, epsilon=1e-12, memory_config=mem)
+    assert torch.equal(ttnn.to_torch(native_style), ttnn.to_torch(plain))
+
+
+def test_packed_affine_dram_params_from_torch(device):
+    """main's SDXL DRAM call: weight / bias / mask from dram_group_norm_params_from_torch with the config's core
+    grid. The result matches the plain-weight call bit for bit."""
+    torch.manual_seed(0)
+    num_groups, core_grid = 32, ttnn.CoreGrid(y=4, x=8)
+    shape = (1, 1, 4096, 512)
+    C = shape[-1]
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(torch.randn(shape).to(torch.bfloat16), device, dtype=BF16, layout=TILE)
+
+    [gamma_t, beta_t], mask = ttnn.dram_group_norm_params_from_torch(
+        [torch_weight, torch_bias], C, num_groups, device, core_grid=core_grid, return_mask=True
+    )
+    native_style = ttnn.group_norm(
+        tt_x,
+        num_groups=num_groups,
+        input_mask=mask,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=DRAM,
+        core_grid=core_grid,
+        num_out_blocks=4,
+        inplace=False,
+    )
+    gamma, beta = (
+        ttnn.from_torch(t.reshape(1, 1, 1, C), dtype=BF16, layout=RM, device=device, memory_config=DRAM)
+        for t in (torch_weight, torch_bias)
+    )
+    plain = ttnn.group_norm(tt_x, num_groups, weight=gamma, bias=beta, epsilon=1e-12, memory_config=DRAM)
+    assert torch.equal(ttnn.to_torch(native_style), ttnn.to_torch(plain))
+
+
+def test_packed_affine_too_short_refused(device, expect_error):
+    """Packed for one core while the input's 8 channel shards each read a padded 96-wide row block: native read past
+    the tensor (wrapping); that is refused."""
+    _skip_below_8x8(device)
+    C = 640
+    packed = ttnn.create_group_norm_weight_bias_rm(torch.randn(C).to(torch.bfloat16), C, 1)
     tt_w = ttnn.from_torch(packed, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
-    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, C)), device, dtype=BF16, layout=TILE)
-    with expect_error(ValueError, "create_group_norm_weight_bias_rm"):
-        ttnn.group_norm(tt_x, 4, epsilon=EPS, weight=tt_w)
+    tt_x, _ = _sdxl_block_sharded_input(
+        device, torch.rand((1, C, 32, 32), dtype=torch.bfloat16), ttnn.CoreGrid(y=8, x=8)
+    )
+    with expect_error(ValueError, "native packed shape"):
+        ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=tt_w)
+
+
+def test_rank1_affine_unsqueezed(device):
+    """Native unsqueezed weight / bias to 4D; a (C,) TILE weight gives the (1, 1, 1, C) result."""
+    torch.manual_seed(0)
+    C = 640
+    w = torch.randn(C).to(torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 256, C)), device, dtype=BF16, layout=TILE)
+    w1 = ttnn.from_torch(w, dtype=BF16, layout=TILE, device=device, memory_config=DRAM)
+    w4 = ttnn.from_torch(w.reshape(1, 1, 1, C), dtype=BF16, layout=TILE, device=device, memory_config=DRAM)
+    out1 = ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=w1)
+    out4 = ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=w4)
+    assert torch.equal(ttnn.to_torch(out1), ttnn.to_torch(out4))
+
+
+# --- native defaults: output memory config and layout -------------------------------------------------------------
+
+
+def test_default_output_keeps_l1_interleaved(device):
+    torch.manual_seed(0)
+    tt_x = create_ttnn_input_tensor(
+        torch.randn((1, 1, 256, 640)), device, dtype=BF16, layout=TILE, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    out = ttnn.group_norm(tt_x, 32, epsilon=EPS)
+    assert out.memory_config() == ttnn.L1_MEMORY_CONFIG
+    explicit = ttnn.group_norm(tt_x, 32, epsilon=EPS, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(explicit))
+
+
+def test_default_output_keeps_row_major_interleaved(device):
+    torch.manual_seed(0)
+    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 256, 640)), device, dtype=BF16, layout=RM)
+    out = ttnn.group_norm(tt_x, 32, epsilon=EPS)
+    assert out.layout == RM
+    assert out.memory_config() == DRAM
+    tile_out = ttnn.group_norm(tt_x, 32, epsilon=EPS, output_layout=TILE)
+    assert tile_out.layout == TILE
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(ttnn.to_layout(tile_out, RM)))
+
+
+def test_plan_follows_call_defaults(device):
+    shape = (1, 1, 256, 640)
+    sharded_mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device)
+    for mem, key in ((sharded_mem, "in_place"), (ttnn.L1_MEMORY_CONFIG, "out_l1")):
+        x = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), BF16, TILE, device, mem)
+        try:
+            assert group_norm_plan(x, 32, epsilon=EPS)[key], key
+        finally:
+            x.deallocate()
 
 
 # --- inplace default ----------------------------------------------------------------------------------------------
