@@ -15,7 +15,7 @@ from models.experimental.alpamayo2_edge.validation.manifest import check_file, r
 DEFAULT_CAPTURE = Path("/mnt/MLPerf/tt_dnn-models/nvidia/Alpamayo2-Edge/official-capture-20261201")
 # SHA256 of the capture's manifest.json, which holds every file's SHA256; a new capture changes it here on purpose.
 MANIFEST_SHA256 = "678dd908fd544fc2bd1c95b0c15e9c0db4c364e589d13b3457ccf51af16623fa"
-# Set in CI: a missing capture fails the device tests instead of skipping them.
+# Set to 1, a missing capture fails the tests that need it instead of skipping them.
 REQUIRE_ENV = "ALPAMAYO_REQUIRE_DEVICE_TESTS"
 
 # Weight sets and depths captured: the checkpoint and seeded random weights of its shapes, at full depth and at the

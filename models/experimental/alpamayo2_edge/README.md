@@ -28,16 +28,15 @@ On the host: input preparation, token sampling, the Fourier features and the Eul
   python -c 'from huggingface_hub import snapshot_download; snapshot_download("nvidia/Alpamayo2-Edge", revision="b92b6aa326bd3e2235db28f248ad5a30b5890e64")'
   ```
 
-  Every entry point resolves the checkpoint at that revision (`common/config.py` `MODEL_REVISION`),
-  the snapshot every number in this README was measured on. `ALPAMAYO_REVISION=<commit or branch>`
-  selects another one; with `HF_HUB_OFFLINE=1` it must already be in the cache. After the download, set
-  `HF_HUB_OFFLINE=1` to skip the network check.
+  Every entry point loads this revision (`common/config.py` `MODEL_REVISION`); all numbers in this README were
+  measured on it. After the download, set `HF_HUB_OFFLINE=1`. To try another revision, set
+  `ALPAMAYO_REVISION=<commit or branch>`.
 
 ## Demo
 
-A smoke run needs no images: `--synthetic` feeds the tests' input from the official capture (see
-[The official capture](#the-official-capture)), 22 seeded uniform-noise frames, a straight 10 m/s history and
-"Continue straight.".
+A smoke run needs no images: `--synthetic` runs the tests' input, 22 seeded uniform-noise frames, a straight 10 m/s
+history and "Continue straight.", which it reads from the official capture (`ALPAMAYO_CAPTURE`, see
+[Testing](#testing)).
 
 ```bash
 cd $TT_METAL_HOME
@@ -45,12 +44,15 @@ ALPAMAYO_CAPTURE=/path/to/official-capture-20261201 HF_HOME=/path/to/hf_data HF_
     python models/experimental/alpamayo2_edge/demo/demo.py --synthetic --seed 0
 ```
 
-Your own input runs in two steps. The official package prepares it (prompt, image patches, history tokens, M-RoPE
-positions) in the capture's Python 3.12 environment, which tt-metal's does not take; the demo then runs the prepared
-file on the device. Put 22 RGB frames of one size in a directory, named `cam{id}_{t_ms}.png`. `t_ms` is the capture
-time in milliseconds; only the times relative to the latest frame enter the prompt. The preparation checks the
-per-camera counts before it loads any image and warns about files it skips. Use images you are allowed to use. No
-images ship with this package.
+Your own input runs in two steps:
+
+1. **Prepare** the input with the official package, in a Python 3.12 environment with `requirements-capture.txt`
+   installed. It writes the prompt, image patches, history tokens and M-RoPE positions to one file.
+2. **Run** that file on the device with the demo.
+
+Put 22 RGB frames of one size in a directory, named `cam{id}_{t_ms}.png`, where `t_ms` is the capture time in
+milliseconds (only times relative to the latest frame matter). Use images you are allowed to use; none ship with
+this package.
 
 | Camera id | Position (official `chat_template.CAMERA_DISPLAY_NAMES`) | Frames |
 |---|---|---|
@@ -70,9 +72,9 @@ HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 python models/experimental/alpamayo2_e
     --inputs inputs.pt --seed 0
 ```
 
-The ego history defaults to driving straight at `--speed` (10 m/s); for a real history, pass
-`--ego-history history.npz` with `xyz` [20, 3] and `rot` [20, 3, 3] to the preparation. The demo prints the CoT and
-the 64 xyz waypoints. They are in meters, in the ego frame at the latest frame, 0.1 s apart.
+The ego history defaults to driving straight at 10 m/s (`--speed`). For a real history, pass
+`--ego-history history.npz` with `xyz` [20, 3] and `rot` [20, 3, 3]. The demo prints the CoT and the 64 xyz
+waypoints: meters, in the ego frame at the latest frame, 0.1 s apart.
 
 On 22 uniform-noise frames, with `--seed 0` and "Continue straight.", the demo prints the CoT
 `<NOMINAL>\n<|traj_future_start|>`. That is the same CoT the official model samples on the same input. The
@@ -90,85 +92,83 @@ per step including the logits readback and host sampling.
 
 ## Testing
 
-- Use the following commands to run the device tests, one end-to-end test per invocation, which keeps each
-  run at 2-5 minutes at full depth:
+### What you need
+
+| | Where | Set with |
+|---|---|---|
+| Checkpoint | the Hugging Face cache, see [Prerequisites](#prerequisites) | `HF_HOME` |
+| Official capture (the golden outputs, 1.7 GB) | `/mnt/MLPerf/tt_dnn-models/nvidia/Alpamayo2-Edge/official-capture-20261201` | `ALPAMAYO_CAPTURE` |
+
+Without the capture, the tests that need it skip; set `ALPAMAYO_REQUIRE_DEVICE_TESTS=1` to make them fail instead.
+A capture other than the pinned one always fails. If it is not provisioned on your machine,
+[generate it](#the-official-capture).
+
+### Running
+
+Run the block tests together and the end-to-end tests one at a time; each run takes 2 to 5 minutes at full depth.
 
 ```sh
-export ALPAMAYO_CAPTURE=/path/to/official-capture-20261201
-HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s models/experimental/alpamayo2_edge/tests/pcc/
-HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 pytest -s \
-    "models/experimental/alpamayo2_edge/tests/e2e/test_e2e.py::test_e2e_teacher_forced"
+export HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 ALPAMAYO_CAPTURE=/path/to/official-capture-20261201
+pytest models/experimental/alpamayo2_edge/tests --ignore=models/experimental/alpamayo2_edge/tests/e2e
+pytest "models/experimental/alpamayo2_edge/tests/e2e/test_e2e.py::test_e2e_teacher_forced"
 ```
-- Every block and end-to-end test compares against a capture of the official NVlabs model (fp32, SDPA, on the
-  host) with a PCC floor of 0.99; the action-path gates also require a concordance correlation (CCC) of 0.99, and
-  the trajectory gate is a position error (see [Measured accuracy](#measured-accuracy)).
-- `pcc/test_vision.py`: vision block 0, the projector, and the tower at 16:9 and 4:3.
-- `pcc/test_text.py`: the LM's ReLU² FFN, layer 0, prefill logits and K/V, and the cache's host load, repeat and
-  size checks.
-- `pcc/test_decode.py`: a 128-step teacher-forced decode.
-- `pcc/test_expert.py`: the attention mask, expert layer 0 and the 28-layer stack over the official prefix cache.
-- `pcc/test_action.py`: the in-proj, the velocity at each of the 10 official steps' inputs, and the 10-step flow.
-- `e2e/test_e2e.py`: the full pipeline: teacher-forced, free-running and two samples.
-- Host only: `test_official_ports.py` (the host code ported from the official package, against the capture: CoT
-  sampling, the in-proj's Fourier features, the Euler integrator, the expert's positions, the action decoder);
-  `test_config.py`, `test_inputs.py`, `test_samples.py` and `test_forced_cot.py` (config, the prepared inputs and
-  their file, the input preparation's frame reader, forced CoT); `test_generate_host.py` (CoT loop stop logic, cache
-  sizing and host sampling); `test_random_checkpoint.py` (the random-weight checkpoint).
 
-The teacher-forced tests force the same 128-token CoT (`validation/forced_cot.py`: 127 tokens of driving text and
-the anchor) and the same flow noise through the TT path and the official model. The input is
-the 16:9 synthetic sample (`validation/samples.py` `synthetic_sample`, seed `cases.SAMPLE_SEED`): 22 uniform-noise
-frames and a straight 10 m/s history, with S = 3256 prompt tokens and a
-3384-row prefix for the expert.
+### What is tested
 
-#### The official capture
+Every device test compares the TT output with the official model's output on the same input. The gates are a PCC of
+at least 0.99; the action path also needs a concordance correlation (CCC) of 0.99, and the trajectory a position
+error below 0.12 m (see [Measured accuracy](#measured-accuracy)).
 
-The goldens are the official model's outputs, captured once in a separate Python 3.12 environment: the official
-package declares Python 3.12, numpy 2 and torch 2.8, which tt-metal's environment does not take, so it never
-enters it. `validation/capture_official.py` runs the official `inference.predict` with the CoT teacher-forced on
-two samples, and the official modules on seeded inputs for the single-block tests, for the checkpoint and the
-random weights, at full depth and at one layer; on the checkpoint at full depth it also runs one free-running
-sample, and on every variant it checks the flow-sensitivity claim. It writes `.pt` files and a `manifest.json` with
-every file's
-SHA256; `validation/cases.py` pins the manifest's SHA256, and each file is checked before the tests or the demo's
-`--synthetic` run read it. The capture takes about 35 minutes of CPU time.
+| File | Checks |
+|---|---|
+| `pcc/test_vision.py` | vision block 0, the projector, the tower at 16:9 and 4:3 |
+| `pcc/test_text.py` | LM ReLU² FFN, layer 0, prefill logits and K/V; the KV cache's host load, repeat and size checks |
+| `pcc/test_decode.py` | 128-step teacher-forced decode |
+| `pcc/test_expert.py` | expert attention mask, layer 0, the 28-layer stack |
+| `pcc/test_action.py` | action in-proj, the velocity at each of the 10 flow steps, the 10-step flow |
+| `e2e/test_e2e.py` | the full pipeline: teacher-forced, free-running, two samples |
+| `test_official_ports.py` | host code ported from the official package: CoT sampling, Fourier features, Euler steps, expert positions, the action decoder |
+| `test_generate_host.py` | the CoT loop's stop logic, cache sizing and sampling, with a scripted LM |
+| `test_config.py`, `test_inputs.py`, `test_samples.py`, `test_forced_cot.py`, `test_random_checkpoint.py` | config, the inputs file, the frame reader, the forced CoT, the random-weight checkpoint |
+
+The teacher-forced tests force the same 128-token CoT (127 tokens of driving text, then the trajectory anchor) and
+the same flow noise through both models, so the outputs differ only by the TT numerics. The input is a synthetic
+16:9 sample: 22 uniform-noise frames and a straight 10 m/s history (3256 prompt tokens).
+
+**Random weights.** Every weight-dependent test in `tests/pcc/` runs twice: on the checkpoint and on seeded random
+weights of the same shapes (`-k checkpoint` or `-k random` picks one). A numerics problem the trained weights hide
+shows up on the random ones. Two exceptions run on the checkpoint only: the 10-step flow, because the random flow is
+chaotic (0.4 % noise per step already drops the official model's own actions below 0.99), and the end-to-end tests,
+because random weights almost never sample the trajectory anchor.
+
+### The official capture
+
+The golden outputs come from the official NVlabs model, run once on the CPU in its own Python 3.12 environment
+(`requirements-capture.txt`). `validation/capture_official.py` runs it on the test inputs, for the checkpoint and the random weights, at full
+depth and at one layer, and writes the outputs with a `manifest.json` of their SHA256. `validation/cases.py` pins
+that manifest, so the tests and the demo's `--synthetic` run only accept this exact capture.
+
+Generating it takes about 35 minutes of CPU time:
 
 ```sh
 uv venv --python 3.12 $VENV_DIR/alpamayo-official
-uv pip install --python $VENV_DIR/alpamayo-official/bin/python \
+# The torch CPU index lacks some dependencies' current versions, so uv has to look on every index.
+uv pip install --python $VENV_DIR/alpamayo-official/bin/python --index-strategy unsafe-best-match \
     -r models/experimental/alpamayo2_edge/requirements-capture.txt
 HF_HOME=/path/to/hf_data HF_HUB_OFFLINE=1 $VENV_DIR/alpamayo-official/bin/python \
     -m models.experimental.alpamayo2_edge.validation.capture_official --out /path/to/official-capture-20261201
 ```
 
-The capture is a maintainer-provisioned asset, by default at
-`/mnt/MLPerf/tt_dnn-models/nvidia/Alpamayo2-Edge/official-capture-20261201` (`validation/cases.py`);
-`ALPAMAYO_CAPTURE` points elsewhere. Without it the tests that need it skip; with
-`ALPAMAYO_REQUIRE_DEVICE_TESTS=1`, as in CI, they fail. A capture other than the pinned one always fails.
-
-Every weight-dependent test under `tests/pcc/` runs twice: on the checkpoint and on seeded random weights of the
-same names and shapes (`common/weights.py` `make_random_checkpoint`); `-k checkpoint` or `-k random` selects
-one. Random weights put the activations in a different distribution than the trained ones, so a numerics problem
-the trained weights happen to hide shows up in one of the two. The random checkpoint holds only an index;
-`load_weights` draws each tensor from a generator seeded by the seed and the tensor name, so nothing large is
-written. The 10-step flow test skips on random weights: their flow is chaotic. The capture checks it on the
-official model alone: 0.4 % of seeded noise on each step's velocity moves the 10-step actions to PCC 0.989 on
-random weights and 0.99997 on the checkpoint. The per-step velocity test covers the flow on random weights
-instead. The end-to-end tests use the checkpoint only: their trajectory gate needs the trained flow, and sampling
-from random weights picks the CoT anchor with a chance of about one in the vocabulary size per step.
-
 ### Reduced layer count
 
-`ALPAMAYO_NUM_LAYERS=N` builds the vision tower, the LM and the expert with N layers each. The LM and
-the expert always have the same depth. Use it for fast iteration. Results are only claimed at full
-depth (27/28/28). The CoT at reduced depth is meaningless text, so the tests that pin a full-depth
-result skip themselves. The capture holds N = 1; other depths skip the tests that need it.
+`ALPAMAYO_NUM_LAYERS=N` builds the vision tower, the LM and the expert with N layers each, for fast iteration. The
+capture has golden outputs for N = 1. Results are only claimed at full depth (27/28/28); at reduced depth the tests
+that pin a full-depth result skip.
 
 ### Measured accuracy
 
-Full depth, PCC against the official model's fp32 capture. Besides PCC ≥ 0.99 on every block and end-to-end stage, the
-action-path gates require a concordance correlation (CCC) ≥ 0.99, which catches the offset and scale errors PCC
-cannot see; the trajectory gate is the position error below.
+Full depth, PCC against the official model's fp32 outputs. CCC, the extra gate on the action path, also catches
+offset and scale errors that PCC cannot see.
 
 | Block | Test | PCC |
 |---|---|---|
@@ -191,11 +191,8 @@ cannot see; the trajectory gate is the position error below.
 | **End to end, xyz** | | 99.999977 % |
 | Two samples (B = 2), xyz per sample | own noise per sample | 99.999976 % / 99.999998 % |
 
-Forward motion dominates the xyz PCC, so it barely separates trajectories; the position error
-below is the meaningful trajectory metric.
-
-**Vision:** the tower stays at or above 0.99 at both camera aspect ratios: 99.915 % at 16:9 and
-99.881 % at 4:3.
+Forward motion dominates the xyz PCC, so it barely separates trajectories; the position error below is the
+meaningful trajectory metric.
 
 **Random weights** (seed 0, same inputs and thresholds):
 
@@ -400,10 +397,8 @@ revision:
 - **Decode is untraced.** No performance work has been done yet.
 - **Inputs are synthetic only:** uniform-noise frames and a straight history. Driving quality (minADE)
   is not measured. Which permissively licensed driving dataset to use for it is still open.
-- **Weights:** the vision tower linears are bf16 (the tt_dit `Linear` default), the projector's too
-  (`PROJECTOR_WEIGHT_DTYPE`). The LM
-  linears are bf8 (the tt_dit encoder default). The expert and the action projections are bf16.
-  `tt/model_config.py` holds the choices the port can change.
+- **Weights:** bf16 in the vision tower, the projector, the expert and the action projections; bf8 in the LM
+  (the tt_dit encoder default). `tt/model_config.py` holds the choices the port can change.
 
 ### tt_dit internals this package relies on
 
