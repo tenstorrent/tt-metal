@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <set>
@@ -367,7 +368,16 @@ uint32_t engine_width(const HeadShape& shape) {
 }
 
 // (engine_rows, row_tiles_per_core, row_chunks)
-std::vector<std::array<uint32_t, 3>> head_layouts(const HeadShape& shape, uint32_t max_row_tiles_per_core = 2) {
+// the most row tiles a matmul core takes per row chunk: 2 (default), or DS41_HEAD_MAX_ROW_TILES (P1D 4x8 gap: at TP 8 a
+// 5120-token chunk's 40 row tiles do not fit 10 core rows x 2 in one pass, so the head ran 5 row chunks on 8 core rows;
+// 4 allows one pass on all 10)
+uint32_t max_row_tiles_default() {
+    const char* e = std::getenv("DS41_HEAD_MAX_ROW_TILES");
+    return (e != nullptr && *e != '\0') ? std::max<uint32_t>(1, uint32_t(std::atoi(e))) : 2u;
+}
+
+std::vector<std::array<uint32_t, 3>> head_layouts(
+    const HeadShape& shape, uint32_t max_row_tiles_per_core = max_row_tiles_default()) {
     const uint32_t tp_size = shape.tp_size, grid_rows = shape.grid[1];
     const uint32_t engine_columns = engine_width(shape);
     const uint32_t row_tiles = shape.rows / 32;
