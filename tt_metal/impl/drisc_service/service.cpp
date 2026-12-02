@@ -258,7 +258,7 @@ SeatClientImpl::SeatClientImpl(
     batch_slots_ = static_cast<abi::KernelCommand*>(batch_memory_.get());
     pcie_noc_xy_addr_ = pcie_noc_xy(cluster, seat.chip);
 
-    SeatGate gate(seat.id, gate_timeout);
+    gate_.emplace(seat.id, gate_timeout);
     lock_ = SeatLock::try_acquire_client(seat.id);
     TT_FATAL(
         lock_.has_value(),
@@ -268,39 +268,32 @@ SeatClientImpl::SeatClientImpl(
         seat.bank,
         seat.noc,
         seat.translated.str());
-    gen_ = gate.next_gen(abi::SLOT_GEN_MASK);
+    gen_ = gate_->next_gen(abi::SLOT_GEN_MASK);
 
-    try {
-        switch (classify()) {
-            case Kernel::Stopped: launch(image, 0); break;
-            case Kernel::Running: join(image); break;
-            case Kernel::Hung:
-                TT_FATAL(
-                    lock_->sole(),
-                    "drisc_service: the kernel on chip {} DRISC {} is hung or another build, and serves other clients: "
-                    "{}",
+    switch (classify()) {
+        case Kernel::Stopped: launch(image, 0); break;
+        case Kernel::Running: join(image); break;
+        case Kernel::Hung:
+            TT_FATAL(
+                lock_->sole(),
+                "drisc_service: the kernel on chip {} DRISC {} is hung or another build, and serves other clients: {}",
+                seat.chip,
+                seat.translated.str(),
+                describe_state());
+            // A core that never ran the service (fresh boot, or metal used it last) is not worth a warning.
+            if (abi::is_service_state(state())) {
+                log_warning(
+                    tt::LogMetal,
+                    "drisc_service: chip {} DRISC {} has no client and a hung kernel; relaunching: {}",
                     seat.chip,
                     seat.translated.str(),
                     describe_state());
-                // A core that never ran the service (fresh boot, or metal used it last) is not worth a warning.
-                if (abi::is_service_state(state())) {
-                    log_warning(
-                        tt::LogMetal,
-                        "drisc_service: chip {} DRISC {} has no client and a hung kernel; relaunching: {}",
-                        seat.chip,
-                        seat.translated.str(),
-                        describe_state());
-                }
-                launch(image, 0);
-                break;
-        }
-    } catch (...) {
-        // As in ~SeatClientImpl(): the cleanup write, then the seat lock, both before the gate frees.
-        exit_write_.reset();
-        lock_.reset();
-        throw;
+            }
+            launch(image, 0);
+            break;
     }
     lock_->share();
+    gate_.reset();
 }
 
 // Running means the kernel serves slots now, with a build of this ABI. Anything else that is not STOPPED, such as a
@@ -442,9 +435,8 @@ SeatClientImpl::~SeatClientImpl() {
     }
     bool freed = false;
     // Held until the KMD's own DETACH is sent, so no client takes the freed slot and has its DETACH overwritten.
-    std::optional<SeatGate> gate;
     try {
-        gate.emplace(seat_.id, gate_timeout);
+        gate_.emplace(seat_.id, gate_timeout);
         // Not through exit_write_: closing its fd unpins the control page and batch, which must wait for FREED.
         core_.write_l1_u32(abi::L1CommandBlockLayout::exit_mailbox_addr(slot_), abi::slot_word(abi::SLOT_DETACH, gen_));
         freed = wait_until(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS), [&] { return !acked(); });
@@ -464,7 +456,7 @@ SeatClientImpl::~SeatClientImpl() {
     exit_write_.reset();
     // Before the gate frees, so the next gate holder's sole() does not count a client that is leaving.
     lock_.reset();
-    gate.reset();
+    gate_.reset();
     if (!freed) {
         // The kernel may still write into them.
         (void)control_page_memory_.release();

@@ -167,6 +167,9 @@ private:
 
     Seat seat_;
     DriscCore core_;
+    // Held while attaching and detaching. Declared before lock_ and exit_write_ so that, when the constructor
+    // throws, they are released before the gate.
+    std::optional<SeatGate> gate_;
     std::optional<SeatLock> lock_;
     // Pinned on exit_write_'s fd, so the KMD sends the detach before unpinning them.
     std::unique_ptr<void, UnmapPages> control_page_memory_;
