@@ -1935,7 +1935,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return self._replicated_indices(indices)
 
     def _vsa_geometry(self, layout: MiniMaxH3PackedSequence, grid: tuple[int, int, int]) -> MiniMaxH3VSAGeometry:
-        """Select the request's rung and lay its VSA tiles out in it. Host only.
+        """Select the request's rung (on the dynamic-length path its own padded length) and lay its VSA tiles out in
+        it. Host only.
 
         Everything before the generated video is dense prefix: `[text | condition keyframes | audio]` for t2va /
         fl2va, `[text | reference blocks | target audio]` for ref2va. Each run of one modality is its own 1D segment,
@@ -3336,9 +3337,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self.release_traces()
 
         if vsa_geometry is not None:
-            if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
+            # The dynamic-length path keeps one pre-pass, built at the longest served length; a request's rows are
+            # taken at run time.
+            prepass_rung = self.max_sequence_length if self.dynamic_length else rung
+            if state.vsa_prepass is None or state.vsa_prepass.rung != prepass_rung:
                 state.vsa_prepass = VSAPrepass(
-                    rung=rung,
+                    rung=prepass_rung,
                     sp_factor=self.sp_factor,
                     sparsity=self.vsa_config.sparsity,
                     num_heads=self.transformer_config["num_attention_heads"] // self.tp_factor,

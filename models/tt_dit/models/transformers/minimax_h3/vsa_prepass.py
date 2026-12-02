@@ -4,10 +4,12 @@
 
 """VSA routing pre-pass for ``ttnn.transformer.sparse_ring_sdpa``.
 
-One instance per ladder rung. Every buffer has a shape fixed by the rung, the SP factor and the local heads, and
-``update`` writes a request's geometry into them in place, so the rung's trace replays for every request it serves.
-The request's top-k ``k`` is data too: the selection is sized for the rung's widest ``k`` and reads the request's
-``k`` from a device buffer.
+One instance per ladder rung, or one at the longest served length on the dynamic-length path, where a call's Q/K/V may
+hold fewer rows (``BlockTopKRouting`` takes them at run time). Every buffer has a shape fixed by the rung, the SP factor
+and the local heads, and ``update`` writes a request's geometry into them in place, so the rung's trace replays for
+every request it serves.
+The request's top-k ``k`` is data too: the selection is sized for the widest ``k`` at the call's rows (the rung's at
+the rung's rows) and reads the request's ``k`` from a device buffer.
 
 Per device, from the local Q/K/V shards [1, H, rows, D] laid out by ``vsa_geometry`` (one 64-row block per tile,
 ``rows = rung / S``), the fused ``BlockTopKRouting`` op (``models/tt_dit/layers/block_topk_routing.py``) produces the
@@ -75,7 +77,8 @@ def vsa_routing_request(geometry: MiniMaxH3VSAGeometry, nb_pad: int, k: int) -> 
 
 
 class VSAPrepass:
-    """Device-side VSA selection and coarse branch for one rung; shared by every attention layer."""
+    """Device-side VSA selection and coarse branch for one rung (a capacity: requests up to it); shared by every
+    attention layer."""
 
     def __init__(
         self,
@@ -119,7 +122,7 @@ class VSAPrepass:
     def update(self, geometry: MiniMaxH3VSAGeometry, *, traced: bool) -> None:
         """Write one request's geometry into the rung's buffers; in place when `traced`, so a captured trace replays."""
         sp = self.sp_factor
-        assert geometry.padded_len == self.rung and geometry.sp_factor == sp, "the geometry must fill this rung"
+        assert geometry.padded_len <= self.rung and geometry.sp_factor == sp, "the geometry must fit this rung"
 
         k = compute_topk(self.sparsity, int(geometry.is_candidate.sum()))
         self.routing.update(vsa_routing_request(geometry, self.nb_pad, k), traced=traced)
@@ -132,5 +135,8 @@ class VSAPrepass:
         *,
         coarse: bool = True,
     ) -> dict:
-        assert q.shape[2] == self.rows and q.shape[1] == self.num_heads, (q.shape, self.rows, self.num_heads)
-        return self.routing(q, k, v, coarse=coarse)
+        rows = q.shape[2]
+        assert rows <= self.rows and q.shape[1] == self.num_heads, (q.shape, self.rows, self.num_heads)
+        # The widest top-k a geometry of these rows can need, so the sort follows the call's rows.
+        k_max = compute_topk(self.sparsity, self.sp_factor * -(-rows // VSA_TILE_TOKENS))
+        return self.routing(q, k, v, coarse=coarse, k_max=k_max)

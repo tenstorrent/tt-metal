@@ -24,6 +24,12 @@ reports three numbers:
   keeps the same block as the oracle's fp32 top-k. Exempt and pad blocks are forced on both sides, so excluded.
   Near-ties at the k-th score flip between bf16 device scores and fp32 oracle scores; this bounds how many.
 - `pcc_independent` (logged only): module output vs the reference with the oracle's own selection, i.e. both effects.
+
+`test_vsa_attention_dynamic_length`: the same checks with `dynamic_length` for two requests, each padded to its own
+VSA length, through one module and one pre-pass built at a capacity; the second request compiles nothing.
+
+`test_vsa_attention_k_chunk_split`: dynamic_length VSA for two production-size requests on either side of the rows
+the smallest K chunk covers, checked against the ladder module on device; each compiles nothing on its second call.
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ from tracy import signpost
 import ttnn
 
 from ....models.transformers.minimax_h3.attention_minimax_h3 import (
+    VSA_K_CHUNK,
+    VSA_K_CHUNK_MAX_ROWS,
     MiniMaxH3Attention,
     prepare_rope_tables,
     vsa_k_chunk_size,
@@ -120,7 +128,7 @@ def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
     rows = mask[:, real_slot] != 0
     dense = geometry.is_exempt
     pad = geometry.valid_counts == 0
-    assert bool(rows[:, dense].all()), "a prefix query row is not dense"
+    assert bool(rows[:, dense][:, :, real_slot].all()), "a prefix query row is not dense"
     assert not bool(rows[:, ~dense][:, :, ~real_slot].any()), "a sparse row selects a padding column"
     kept = rows[:, :, real_slot]
     assert not bool(kept[:, ~dense][:, :, pad].any()), "a sparse row selects a pad block"
@@ -785,9 +793,9 @@ def _time_attention(
             sparse_attention = tt_model._sparse_attention
 
             # The forward deallocates the mask after the fine op, so copy it to host on the way in.
-            def capture_mask(q, k, v, routing):
+            def capture_mask(q, k, v, routing, logical_n):
                 device_masks.append(ttnn.to_torch(routing["block_mask"], mesh_composer=mask_composer))
-                return sparse_attention(q, k, v, routing)
+                return sparse_attention(q, k, v, routing, logical_n)
 
             monkeypatch.setattr(tt_model, "_sparse_attention", capture_mask)
 
@@ -877,10 +885,10 @@ def _time_attention(
 
         routing = tt_model.vsa_prepass(*qkv)
         ttnn.deallocate(prepass_only())
-        ttnn.deallocate(tt_model._sparse_attention(*qkv, routing))
+        ttnn.deallocate(tt_model._sparse_attention(*qkv, routing, tt_logical_n))
         breakdown = (
             f" prepass_ms={timed(prepass_only):.3f}"
-            f" sparse_op_ms={timed(lambda: tt_model._sparse_attention(*qkv, routing)):.3f}"
+            f" sparse_op_ms={timed(lambda: tt_model._sparse_attention(*qkv, routing, tt_logical_n)):.3f}"
         )
         for tensor in (*qkv, routing["block_mask"], routing["coarse_out"]):
             ttnn.deallocate(tensor)
@@ -943,3 +951,253 @@ def test_campaign_layout_from_inputs(case, seconds) -> None:
     assert (
         segments == want_segments
     ), f"{len(segments)} segments summing to {sum(segments)}, logged {len(want_segments)} / {sum(want_segments)}"
+
+
+# Two requests of the short length class, each padded to its own VSA length, served at a 5 s capacity.
+DYNAMIC_REQUESTS = [((512, 0, 0), (8, 16, 16)), ((70, 5, 130), (9, 10, 13))]
+DYNAMIC_CAPACITY = 45312
+
+
+@GALAXY_RING
+def test_vsa_attention_dynamic_length(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, reset_seeds, monkeypatch
+) -> None:
+    """dynamic_length VSA: one MiniMaxH3Attention and one VSAPrepass built at DYNAMIC_CAPACITY serve two requests
+    of different padded lengths. Each is checked as test_vsa_attention's check case (the module against the oracle
+    driven by the device's own selection, and the selection against the oracle's); the second request's calls
+    compile no program."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    tp = tuple(mesh_device.shape)[tp_axis]
+    lengths = [vsa_min_padded_len(segments, grid, sp) for segments, grid in DYNAMIC_REQUESTS]
+    assert len(set(lengths)) == len(lengths) and max(lengths) <= DYNAMIC_CAPACITY, lengths
+
+    torch.manual_seed(0)
+    torch_model = TorchMiniMaxH3Attention(
+        hidden_size=HIDDEN_SIZE, heads=NUM_HEADS, dim_head=HEAD_DIM, qk_norm_eps=QK_NORM_EPS
+    ).to(torch.float32)
+    randomize_norm_weights(torch_model)
+    torch_model.eval()
+    gate_weight = 0.02 * torch.randn(NUM_HEADS * HEAD_DIM, HIDDEN_SIZE)
+    state = dict(torch_model.state_dict())
+    state["to_gate_compress.weight"] = gate_weight
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    parallel_config = DiTParallelConfig(
+        tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=tp),
+        sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=sp),
+        cfg_parallel=None,
+    )
+    rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
+    rotary_dim = rope(grid_position_ids(1))[0].shape[-1]
+    tt_model = MiniMaxH3Attention(
+        hidden_size=HIDDEN_SIZE,
+        num_heads=NUM_HEADS,
+        head_dim=HEAD_DIM,
+        rotary_dim=rotary_dim,
+        qk_norm_eps=QK_NORM_EPS,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        parallel_config=parallel_config,
+        is_fsdp=is_fsdp,
+        kv_gather_capacity=DYNAMIC_CAPACITY,
+        dynamic_length=True,
+        norm_row_capacity=DYNAMIC_CAPACITY // sp,
+        vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY),
+    )
+    tt_model.load_torch_state_dict(state)
+    prepass = VSAPrepass(
+        rung=DYNAMIC_CAPACITY,
+        sp_factor=sp,
+        sparsity=SPARSITY,
+        num_heads=NUM_HEADS // tp,
+        head_dim=HEAD_DIM,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+    )
+    tt_model.set_vsa_prepass(prepass)
+
+    mask_dims = [None, None]
+    mask_dims[sp_axis] = 2
+    mask_dims[tp_axis] = 1
+    mask_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=mask_dims, mesh_shape=tuple(mesh_device.shape))
+    device_masks = []
+    sparse_attention = tt_model._sparse_attention
+
+    def capture_mask(q, k, v, routing, logical_n):
+        device_masks.append(ttnn.to_torch(routing["block_mask"], mesh_composer=mask_composer))
+        return sparse_attention(q, k, v, routing, logical_n)
+
+    monkeypatch.setattr(tt_model, "_sparse_attention", capture_mask)
+    out_dims = [None, None]
+    out_dims[sp_axis] = 2
+    out_dims[tp_axis] = 3
+    out_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=out_dims, mesh_shape=tuple(mesh_device.shape))
+
+    for i, ((segments, grid), padded_len) in enumerate(zip(DYNAMIC_REQUESTS, lengths)):
+        seq_len = sum(segments) + math.prod(grid)
+        geometry = build_vsa_geometry(segments, grid, sp_factor=sp, padded_len=padded_len)
+        prepass.update(geometry, traced=False)
+        rope_cos, rope_sin = rope(grid_position_ids(seq_len))
+        x = torch.randn(1, seq_len, HIDDEN_SIZE)
+        oracle_kept, reference = _torch_reference(torch_model, x, rope_cos, rope_sin, geometry, gate_weight)
+
+        to_rows = geometry.permute_metadata
+        cos_t, sin_t = prepare_rope_tables(to_rows(rope_cos), to_rows(rope_sin), HEAD_DIM)
+        tt_cos, tt_sin = upload_rope(cos_t, sin_t, mesh_device=mesh_device, sp_axis=sp_axis)
+        tt_x = bf16_tensor_2dshard(
+            to_rows(x[0]).reshape(1, 1, padded_len, HIDDEN_SIZE),
+            device=mesh_device,
+            shard_mapping={sp_axis: 2, tp_axis: 3},
+        )
+        tt_logical_n = logical_length_tensor(mesh_device, geometry.logical_n)
+        ttnn.synchronize_device(mesh_device)
+        before = mesh_device.num_program_cache_entries()
+        tt_out = tt_model(tt_x, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+        ttnn.synchronize_device(mesh_device)
+        compiled = mesh_device.num_program_cache_entries() - before
+        label = f"request {i} at padded length {padded_len} ({padded_len // sp} rows/device)"
+        logger.info(f"{label}: {compiled} programs compiled")
+
+        out = ttnn.to_torch(tt_out, mesh_composer=out_composer)
+        out = geometry.unpack_rows(out.reshape(padded_len, HIDDEN_SIZE).float())
+        device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad)
+        scored_rows = (geometry.valid_counts > 0) & ~geometry.is_exempt
+        given_kept = oracle_kept.clone()
+        given_kept[:, scored_rows] = device_kept[:, scored_rows]
+        pcc_given_mask = _pcc(out, reference(given_kept))
+        flips = (
+            device_kept[:, scored_rows][:, :, geometry.is_candidate]
+            != oracle_kept[:, scored_rows][:, :, geometry.is_candidate]
+        )
+        selection_agreement = 1.0 - flips.float().mean().item()
+        logger.info(
+            f"{label}: pcc_given_mask {pcc_given_mask:.6f}, selection_agreement {selection_agreement:.6f}, "
+            f"pcc_independent {_pcc(out, reference(oracle_kept)):.6f}"
+        )
+        assert pcc_given_mask >= MIN_PCC_GIVEN_MASK, pcc_given_mask
+        assert selection_agreement >= MIN_SELECTION_AGREEMENT, selection_agreement
+        assert i == 0 or compiled == 0, f"{label}: compiled {compiled} programs on the dynamic-length path"
+
+
+# A t2va 15 s request (14464 rows/device) and a ref2va 10 s one (17088) on either side of VSA_K_CHUNK_MAX_ROWS, at a
+# capacity (18464 rows/device) whose VSA K chunk is larger than VSA_K_CHUNK.
+K_SPLIT_REQUESTS = [((39, 0, 1206), (107, 24, 42)), (REF2VA_M_10S_SEGMENTS, (72, 24, 42))]
+K_SPLIT_CAPACITY = 147712
+MIN_PCC_LADDER = 0.999
+
+
+@GALAXY_RING
+def test_vsa_attention_k_chunk_split(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, reset_seeds) -> None:
+    """dynamic_length VSA across VSA_K_CHUNK_MAX_ROWS, device only (the torch oracle is too slow at these lengths): one
+    module built at K_SPLIT_CAPACITY serves a request on each side, the first on VSA_K_CHUNK and the second on the
+    capacity's K chunk. Each request's second call compiles nothing, and its output matches the ladder module (no
+    dynamic_length, its own program per padded length) at MIN_PCC_LADDER."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    tp = tuple(mesh_device.shape)[tp_axis]
+    lengths = [vsa_min_padded_len(segments, grid, sp) for segments, grid in K_SPLIT_REQUESTS]
+    assert lengths[0] // sp <= VSA_K_CHUNK_MAX_ROWS < lengths[1] // sp and lengths[1] <= K_SPLIT_CAPACITY, lengths
+    expected_k_chunks = [VSA_K_CHUNK, vsa_k_chunk_size(K_SPLIT_CAPACITY // sp)]
+    assert expected_k_chunks[1] > VSA_K_CHUNK
+
+    torch.manual_seed(0)
+    torch_model = TorchMiniMaxH3Attention(
+        hidden_size=HIDDEN_SIZE, heads=NUM_HEADS, dim_head=HEAD_DIM, qk_norm_eps=QK_NORM_EPS
+    ).to(torch.float32)
+    randomize_norm_weights(torch_model)
+    state = dict(torch_model.state_dict())
+    state["to_gate_compress.weight"] = 0.02 * torch.randn(NUM_HEADS * HEAD_DIM, HIDDEN_SIZE)
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    parallel_config = DiTParallelConfig(
+        tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=tp),
+        sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=sp),
+        cfg_parallel=None,
+    )
+    rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
+    dynamic_kwargs = dict(
+        kv_gather_capacity=K_SPLIT_CAPACITY, dynamic_length=True, norm_row_capacity=K_SPLIT_CAPACITY // sp
+    )
+
+    def attention(dynamic: bool) -> MiniMaxH3Attention:
+        model = MiniMaxH3Attention(
+            hidden_size=HIDDEN_SIZE,
+            num_heads=NUM_HEADS,
+            head_dim=HEAD_DIM,
+            rotary_dim=rope(grid_position_ids(1))[0].shape[-1],
+            qk_norm_eps=QK_NORM_EPS,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            is_fsdp=is_fsdp,
+            vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY),
+            **(dynamic_kwargs if dynamic else {}),
+        )
+        model.load_torch_state_dict(state)
+        return model
+
+    def prepass_at(rung: int) -> VSAPrepass:
+        return VSAPrepass(
+            rung=rung,
+            sp_factor=sp,
+            sparsity=SPARSITY,
+            num_heads=NUM_HEADS // tp,
+            head_dim=HEAD_DIM,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            sp_axis=sp_axis,
+        )
+
+    dynamic, ladder = attention(True), attention(False)
+    dynamic_prepass = prepass_at(K_SPLIT_CAPACITY)
+    dynamic.set_vsa_prepass(dynamic_prepass)
+    out_dims = [None, None]
+    out_dims[sp_axis] = 2
+    out_dims[tp_axis] = 3
+    out_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=out_dims, mesh_shape=tuple(mesh_device.shape))
+
+    for (segments, grid), padded_len, k_chunk in zip(K_SPLIT_REQUESTS, lengths, expected_k_chunks):
+        rows = padded_len // sp
+        assert dynamic._vsa_program_config(rows).k_chunk_size == k_chunk
+        seq_len = sum(segments) + math.prod(grid)
+        geometry = build_vsa_geometry(segments, grid, sp_factor=sp, padded_len=padded_len)
+        rope_cos, rope_sin = rope(grid_position_ids(seq_len))
+        to_rows = geometry.permute_metadata
+        cos_t, sin_t = prepare_rope_tables(to_rows(rope_cos), to_rows(rope_sin), HEAD_DIM)
+        tt_cos, tt_sin = upload_rope(cos_t, sin_t, mesh_device=mesh_device, sp_axis=sp_axis)
+        tt_x = bf16_tensor_2dshard(
+            to_rows(torch.randn(seq_len, HIDDEN_SIZE)).reshape(1, 1, padded_len, HIDDEN_SIZE),
+            device=mesh_device,
+            shard_mapping={sp_axis: 2, tp_axis: 3},
+        )
+        tt_logical_n = logical_length_tensor(mesh_device, geometry.logical_n)
+
+        dynamic_prepass.update(geometry, traced=False)
+        compiled = []
+        for call in range(2):
+            ttnn.synchronize_device(mesh_device)
+            before = mesh_device.num_program_cache_entries()
+            tt_out = dynamic(tt_x, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+            ttnn.synchronize_device(mesh_device)
+            compiled.append(mesh_device.num_program_cache_entries() - before)
+            if call == 0:
+                ttnn.deallocate(tt_out)
+        out = ttnn.to_torch(tt_out, mesh_composer=out_composer).float()
+        ttnn.deallocate(tt_out)
+
+        ladder_prepass = prepass_at(padded_len)
+        ladder_prepass.update(geometry, traced=False)
+        ladder.set_vsa_prepass(ladder_prepass)
+        tt_ladder = ladder(tt_x, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+        ladder_out = ttnn.to_torch(tt_ladder, mesh_composer=out_composer).float()
+        ttnn.deallocate(tt_ladder)
+
+        real = geometry.unpack_rows(out.reshape(padded_len, HIDDEN_SIZE))
+        pcc = _pcc(real, geometry.unpack_rows(ladder_out.reshape(padded_len, HIDDEN_SIZE)))
+        label = f"request at padded length {padded_len} ({rows} rows/device, k_chunk {k_chunk})"
+        logger.info(
+            f"{label}: {compiled} programs compiled per call, pcc vs ladder {pcc:.6f}, output std {real.std():.4f}"
+        )
+        assert torch.isfinite(real).all() and real.std() > 0, label
+        assert compiled[1] == 0, f"{label}: compiled {compiled} programs on the dynamic-length path"
+        assert pcc >= MIN_PCC_LADDER, f"{label}: pcc vs ladder {pcc}"

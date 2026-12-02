@@ -35,8 +35,10 @@ DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
 }
 
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
-# op tracks.
+# op tracks. The dynamic-length path pins two: the smallest up to the rows it covers, the capacity's above them.
 VSA_K_CHUNK = 256
+# Rows per device the smallest piece covers within the op's 64 K pieces per call.
+VSA_K_CHUNK_MAX_ROWS = 64 * VSA_K_CHUNK
 
 
 def vsa_k_chunk_size(rows_per_device: int) -> int:
@@ -225,6 +227,10 @@ class MiniMaxH3Attention(Module):
                 fsdp_mesh_axis=fsdp_mesh_axis,
                 ccl_manager=ccl_manager,
             )
+        self._vsa_capacity_k_chunk = None
+        if vsa_config is not None and dynamic_length:
+            assert norm_row_capacity is not None, "dynamic_length VSA needs norm_row_capacity (the row capacity)"
+            self._vsa_capacity_k_chunk = vsa_k_chunk_size(norm_row_capacity)
 
         # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. Ring only: on a
         # line topology WanAttention measured the unfused path faster, so match that condition.
@@ -246,7 +252,7 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
+        self._qkv_pins = self._out_pins = self._gate_pins = self._ring_sdpa_configs = None
         if dynamic_length and self.use_fused_agmm:
             pin_kwargs = dict(
                 full_grid=full_grid,
@@ -256,6 +262,8 @@ class MiniMaxH3Attention(Module):
             )
             self._qkv_pins = agmm_pins(hidden_size, 3 * self.inner_dim // tp_factor, **pin_kwargs)
             self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
+            if vsa_config is not None:
+                self._gate_pins = agmm_pins(hidden_size, self.inner_dim // tp_factor, **pin_kwargs)
         if dynamic_length and self.use_ring:
             grid = compute_grid_key(full_grid)
             if grid not in DYNAMIC_RING_SDPA_CHUNKS:
@@ -545,21 +553,30 @@ class MiniMaxH3Attention(Module):
     def _vsa_program_config(self, rows_per_device: int) -> ttnn.SDPAProgramConfig:
         # q_chunk is the op's 64-row block. k_chunk 256 measured fastest at both production rungs: fine attention
         # 5.21 / 24.59 ms at 5 s / 15 s, against 8.02 / 25.59 ms at 384 and 8.30 / 38.47 ms at 512.
+        if self._vsa_capacity_k_chunk is None:
+            k_chunk = vsa_k_chunk_size(rows_per_device)
+        elif rows_per_device <= VSA_K_CHUNK_MAX_ROWS:
+            k_chunk = VSA_K_CHUNK
+        else:
+            k_chunk = self._vsa_capacity_k_chunk
         return ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
             q_chunk_size=VSA_TILE_TOKENS,
-            k_chunk_size=vsa_k_chunk_size(rows_per_device),
+            k_chunk_size=k_chunk,
             exp_approx_mode=False,
             min_blocked_pack_tiles=2,
         )
 
-    def _sparse_attention(self, q_BHNE, k_BHNE, v_BHNE, routing: dict) -> ttnn.Tensor:
-        """Block-sparse ring attention over `routing["block_mask"]`, kept blocks only.
+    def _sparse_attention(self, q_BHNE, k_BHNE, v_BHNE, routing: dict, logical_n: ttnn.Tensor | None) -> ttnn.Tensor:
+        """Block-sparse ring attention over `routing["block_mask"]`, kept blocks only; `block_counts` masks the real
+        tail and the pad rows of partial blocks.
 
-        `logical_n` is the rung (it is compiled into the program, so a per-request value would recompile and break
-        the rung's trace); `block_counts` masks the real tail and the pad rows of partial blocks.
+        On the bucketed path `logical_n` is the rung, compiled into the rung's program. With `dynamic_length` the op
+        reads the length from the `logical_n` state tensor and, with it, the per-device rows at run time, so one
+        program per K chunk serves every request; the host `logical_n` is then a placeholder.
         """
         rows = q_BHNE.shape[2]
+        dynamic = dict(logical_n_tensor=logical_n) if self.dynamic_length else {}
         return ttnn.transformer.sparse_ring_sdpa(
             q_BHNE,
             k_BHNE,
@@ -584,6 +601,7 @@ class MiniMaxH3Attention(Module):
             ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,
             block_counts=routing["block_counts"],
+            **dynamic,
         )
 
     # ------------------------------------------------------------------ forward
@@ -688,7 +706,7 @@ class MiniMaxH3Attention(Module):
         exp_program_config = self._exp_sdpa_program_config(q_BHNE.shape[2])
         if self.vsa_prepass is not None:
             routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE)
-            spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
+            spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing, logical_n)
             coarse_1BND = routing["coarse_out"]
             ttnn.deallocate(routing["block_mask"])
         elif exp_program_config is not None:
@@ -773,7 +791,7 @@ class MiniMaxH3Attention(Module):
                 force_transpose=False,
                 use_persistent_buffer=self.use_persistent_ccl_buffers,
                 persistent_buffer_rows=self.ag_row_capacity,
-                **self._agmm_kwargs(None, self.hidden_size, self.inner_dim // tp_factor, block_input_1BND),
+                **self._agmm_kwargs(self._gate_pins, self.hidden_size, self.inner_dim // tp_factor, block_input_1BND),
             )
             gated_1BND = ttnn.addcmul(spatial_1BND, gate_1BND, coarse_1BND)
             ttnn.deallocate(spatial_1BND)
