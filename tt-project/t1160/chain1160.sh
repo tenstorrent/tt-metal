@@ -3,7 +3,9 @@
 # One named job of task #1160 on blx04's broker: run1160.sh <ltx-rt commit> <label> 570 <plan> <optional plan> (600 s,
 # preemptable). A job that kept only part of its plan (exit 7), or that a preempt or a kill ended, is followed by
 # one more that renders the rest (the driver skips kept clips), while the task's cap of 6 jobs allows. A job cancelled
-# or expired in the queue never started and is no try. No measure runs here: the fits are made on the CPU afterwards.
+# or expired in the queue never started and is no try; nor is one the broker ended or lost before our script printed a
+# line (a broker restart dropping its line: coordinator update of 12:10 PST 2026-12-02), up to 3 times a chain.
+# No measure runs here: the fits are made on the CPU afterwards.
 # Launch: ttp detach --idle-ok "waits on the blx04 broker" <name> -- bash chain1160.sh <name> <label> <plan> ...
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1160; P=/home/smarton/fasth3/tt-metal/tt-project
@@ -13,7 +15,7 @@ export FH_URGENT_TASK=t1160
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
-FAIL=0
+FAIL=0; nostart=0; FAULTS='fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl'
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
@@ -62,6 +64,12 @@ while :; do
       continue
     fi
     if [ "$CHAIN_JOB_STATUS" = expired ]; then say "$N.$k job=$CHAIN_JOB_ID expired in the queue with a host reboot (no try)"; continue; fi
+    # ended with no line of our run script in its log and no device fault: it never started (dropped from the line)
+    if [ "$CHAIN_JOB_EXIT" != 0 ] && [ -n "$CHAIN_JOB_ID" ] && [ $nostart -lt 3 ] && ! { [ -n "$L" ] && grep -aqE "^(LABEL=|T1160)|$FAULTS" "$L"; }; then
+      nostart=$((nostart + 1))
+      say "$N.$k job=$CHAIN_JOB_ID ended ${CHAIN_JOB_STATUS:-unknown} before our script ran (dropped from the line; no try, $nostart of 3)"
+      sleep 120; continue
+    fi
     started=1; break
   done
   [ $started = 1 ] || { say "$N: no job started in $t submits"; FAIL=12; break; }

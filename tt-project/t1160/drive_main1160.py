@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """drive_main1160.py: task #1160, step 4: tt-metal main renders the start-frame clip the ltx-rt jobs render.
 
-Adapted from tt-project/T1160 main/drive_T1160 main.py (the finished main task; only its two base-model arms are kept). Main's
+Adapted from tt-project/t1151/drive_main1151.py (only its two base-model arms; the frame count is an input). Main's
 own pipeline at main's own 4x8 defaults (task t2va with image=, dynamic length, eager, every forward dense),
 dit_fsdp=False, yuv420, warmup=False; HyperFlow (8 forwards, the adapter's own grid) or LightX2V (4 forwards,
 num_inference_steps 5, video shift 6) through main's MiniMaxH3TurboPipeline. One clip a job: case ex4's video prompt
 (cases.json), the start picture T1160_FRAME (serving's ex4 start frame, cover-cropped to 1344x768: the picture the
-ltx-rt clips start from), seed 44, 10 s (243 frames), 1344x768, sound. The record says whether the start noise's
-sha256 is the ltx-rt clips'. A transformer with no converted leaf is converted in memory (no large leaf written).
+ltx-rt clips start from), seed 44, T1160_FRAMES frames (243 = 10 s, or 124), 1344x768, sound. The record says whether
+the start noise's sha256 is T1160_NOISE, the ltx-rt clip's of the same frame count (read from its record by runm1160.sh). A transformer with no converted leaf is converted in memory (no large leaf written).
 Kept per clip: frames/<clip>.yuv (lossless yuv420p), frames/<clip>.audio.npy, <clip>.mp4 by main's exporter and
 <clip>.json (written last). runm1160.sh copies it into the main worktree for one broker job and removes it; never on
 a code branch.
@@ -49,8 +49,9 @@ ARMS = {
 M = ARMS[MODEL]
 FRAME = os.environ["T1160_FRAME"]
 PROMPT = json.loads(Path(os.environ["T1160_CASES"]).read_text())["ex4"]["video_prompt"]
-NOISE = "3cf73970d8b8d41b"  # the video start noise of the ltx-rt clips of this shape and seed (sha256, 16 hex)
-REQUEST = dict(num_frames=243, height=768, width=1344)
+FRAMES = int(os.environ.get("T1160_FRAMES", "243"))
+NOISE = os.environ.get("T1160_NOISE", "")  # the video start noise of the ltx-rt clip of this frame count and seed (sha256, 16 hex)
+REQUEST = dict(num_frames=FRAMES, height=768, width=1344)
 SEEDS = (44,)
 TIMES = ROOT / "times.json"
 ATTRS = (
@@ -75,7 +76,7 @@ ATTRS = (
 
 
 def clip_name(seed):
-    return f"main-{MODEL}-ex4s-10-f{M['forwards']}-a-s{seed}"
+    return f"main-{MODEL}-ex4s-n{FRAMES}-f{M['forwards']}-a-s{seed}"
 
 
 class OutOfTime(Exception):
@@ -226,7 +227,9 @@ def _render(pipeline, seed, name, req, image, first):
         "marks": marks,
         "noise_sha256": req.get("noise_sha256") or {},
         "noise_error": req.get("noise_error"),
-        "noise_same_as_ltx_rt": (req.get("noise_sha256") or {}).get("video", "")[:16] == NOISE,
+        "noise_same_as_ltx_rt": ((req.get("noise_sha256") or {}).get("video", "")[:16] == NOISE) if NOISE else None,
+        "noise_ltx_rt": NOISE,
+        "request": dict(REQUEST),
         "start_picture": FRAME,
         "first_clip_of_process": first,
         "call_s": round(call_s, 3),
