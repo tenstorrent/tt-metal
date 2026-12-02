@@ -186,3 +186,38 @@ Alley windows (fixed positions, the camera pushes in so nothing is static): plan
    If v1n is soft with defaults disabled, the next check is its card's ComfyUI workflow (sampler, shift, CFG) against
    what run1143 used (shift 12.0/3.0). CPU reference at 448x256 is about 16 h: not started; name the smallest scene.
 5. Still open: 6 s step-cache pairs (after the 10 s chains), whether tt-metal main loads v1n, conclusion, final receipt.
+
+## State 06:40 PST 12-02 (run 4166) — replaces "Next step on wake" above
+- Fix commit dc9000fec71066435b7aa5c35471b73a4ec5323e on branch `ttp/t1143-full-steps-as-the-quality-baseline-mysti-land`
+  (worktree tt-project/worktrees/t1143, base origin/ltx-rt d9c1e2311e22), NOT pushed. 102 added lines.
+  `policy.PRUNED_SPEED_DEFAULTS_OFF` (digests of v1n, v1nm, v1nm025) -> `speed_defaults=False` pipeline -> transformer ->
+  block: AGMM accurate, to_qkv / FF-up / ring attention matmuls HiFi2 unless an env switch asks. Low-step files, adapter
+  pipelines and full checkpoints unchanged. Test `models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py`: head 23
+  passed (state/runs/4166/out/clip-7.log, clip-9.log), parent with the head's test file 8 failed 15 passed
+  (out/clip-8.log). `ttp checks --target origin/ltx-rt` rc 0 (state/runs/4166/checks1143b.rc). Review pass after one
+  fix round. Committed with SKIP=check-models-do-not-import-tests (hook fails on untouched LTX file
+  models/tt_dit/tools/diffvae_bench.py:756; LTX is stopped, do not touch).
+- Sequencer `t1143-seq` (detached from run 4166; log state/runs/4166/t1143-seq.log, rc t1143-seq.rc) runs
+  tt-project/t1143/order-land.txt: `land` (v1nm025.t, default path on dc9000fec710), `e2` (h3.d = arm E), then the split
+  dx, dg, df, dq (all off, one put back). FastH3 has a cap of 8 jobs waiting on blx04, ranked across tasks: `land` is
+  refused until a place frees ("lint: WARNING cold JIT ... jit-tip missing" in that line is only a warning).
+  seq1143.sh `jobs_of` prints nothing while <name>.state is missing: cosmetic.
+- Arm D (v1n.d, job 159, ended 06:12 PST): alley 127.9 s (2.23 s a forward), hedgehog 123.1 s.
+  Arm C (v1n, job 161, ended 06:22 PST; applied: pins on, all four LoFi): alley 103.8 s (1.78 s a forward), hedgehog 97.3 s.
+- CORRECTED reading (seen.json fixed, TABLE.txt and page rebuilt): the served ErosMax full alley clip is the same picture
+  as arm C (served has 245 frames, mine 243: served frame 218 = my 216). Its face has glasses, nose, mouth. What I read
+  as a smear is a scooter that covers her around frame 120 in every arm. So the defaults do NOT cause an alley smear.
+  My 06:22 PST notify and note and the 06:25 PST progress said they did; the 06:33 PST notify, note and progress
+  correct it.
+- What the four defaults cost (same noise): hedgehog sharpness share C 0.80/0.74/0.74/0.69/0.78 (f0,f2,f8,f24,f120)
+  against D 0.86/0.82/0.83/0.79/0.84; a slightly cleaner face (eyes) on the alley in D. Pair C vs D: alley 18.3 dB
+  (another picture from frame 0), hedgehog 30.1 dB. About +24 s a clip.
+- What they do not explain: v1n is soft from a start frame with the defaults off (0.79-0.86; base H3 full served
+  1.06-1.71; Sulphur 3 tree defaults 0.94-1.21, S3-d of #1140 1.04-1.45 with SDPA hifi4, one notch above my d arm).
+  B (v1nm025.d) 0.84/0.77/0.78/0.74/0.80: the 0.25 Mystic fuse adds a little softness, it is not the cause.
+  By RULE.txt line 5 neither B nor D is a baseline on the hedgehog; "the Mystic fuse is the cause" does not hold.
+- Card (data/t1143/tmp/card2/, untrusted): v1n = 10Eros_Max_h3_hybrid_beta5 is the non-turbo build (the TURBO file is
+  10Eros_Max_h3_TURBO-hybrid_beta5); "raw version is non-turbo for use with pika or other turbos"; no full-steps
+  recipe (sampler, steps, shift, guidance) on the card. Other non-turbo files: 10Eros_Max_raw_v1.0_ref2va.safetensors
+  (40222933832 bytes, reference-picture layout, needs a bring-up), 10Eros_Max_h3_raw_beta7_int8 (int8 only).
+- Sulphur note d28cef9286022991 sent (asks which file "ErosMax full" should serve).
