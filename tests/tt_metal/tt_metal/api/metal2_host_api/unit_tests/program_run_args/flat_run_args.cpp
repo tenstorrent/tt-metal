@@ -319,14 +319,5 @@ TEST(ArgSchemaTest, CPU_AllUint32SchemaHasNoTypes) {
     EXPECT_FALSE(schema.layout()->common().covered);  // common args stay name-keyed
 }
 
-TEST(ArgSchemaTest, CPU_SetNodeWritesInSchemaOrder) {
-    constexpr ArgSchema<Rta<"num_pages", uint32_t>, Rta<"start_id", uint32_t>> schema{};
-    KernelArgs args(schema.layout(), kNodes);
-    schema.set_node(args, kNodeB, 8, std::size_t{16});
-    EXPECT_THAT(args.rta_words(args.index_of(kNodeB)), ElementsAre(8u, 16u));
-    EXPECT_FALSE(args.first_unwritten_rta_word(args.index_of(kNodeB)).has_value());
-    EXPECT_TRUE(args.first_unwritten_rta_word(args.index_of(kNodeA)).has_value());
-}
-
 }  // namespace flat_run_args_test
 }  // namespace tt::tt_metal::experimental

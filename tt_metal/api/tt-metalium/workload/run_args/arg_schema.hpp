@@ -37,7 +37,6 @@ namespace tt::tt_metal {
 //
 //   KernelArgs args(kReaderArgs.layout(), nodes);
 //   args.set(core, kReaderArgs.rta<"num_pages">(), n);        // the offset is a compile-time constant
-//   kReaderArgs.set_node(args, core, n, start);                // every per-node arg of one node, in order
 //   args.set(kReaderArgs.crta<"eps">(), 1e-5f);
 //
 // An ArgSchema with no Crta entries leaves the kernel's common args to the name-keyed path (and vice
@@ -170,26 +169,6 @@ public:
         constexpr std::size_t i = detail::section_index_of<crta_entries, Name>();
         static_assert(i < num_crtas, "No common runtime arg with this name in the ArgSchema");
         return CrtaId<typename std::tuple_element_t<i, crta_entries>::type>{crta_offsets[i]};
-    }
-
-    // ---- Positional builder (extension) ----
-    // Sets every per-node arg of one node, in schema order; the count is checked at compile time and
-    // each value is converted to its arg's type.
-    template <typename... Values>
-        requires(sizeof...(Values) == num_rtas)
-    static void set_node(KernelArgs& args, NodeIndex node, const Values&... values) {
-        [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (args.set(
-                 node,
-                 RtaId<typename std::tuple_element_t<I, rta_entries>::type>{rta_offsets[I]},
-                 static_cast<typename std::tuple_element_t<I, rta_entries>::type>(values)),
-             ...);
-        }(std::index_sequence_for<Values...>{});
-    }
-    template <typename... Values>
-        requires(sizeof...(Values) == num_rtas)
-    static void set_node(KernelArgs& args, const NodeCoord& node, const Values&... values) {
-        set_node(args, args.index_of(node), values...);
     }
 };
 
