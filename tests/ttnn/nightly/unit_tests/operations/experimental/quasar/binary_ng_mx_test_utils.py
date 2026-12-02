@@ -22,7 +22,8 @@ matches an Inf of its own sign. The sign of a zero does not count.
 
 A tensor here has any rank. Its last two dims are whole tiles, and its tiles lie in row-major tile order over the
 rows of all the outer dims, as in a 2D tensor of (all rows, columns). decode and encode take a padded shape, so a
-tensor of another logical shape goes through them by its padded shape; the tensor-level helpers need whole tiles.
+tensor of another logical shape goes through them by its padded shape. mx_operand takes any logical shape; the other
+tensor-level helpers need whole tiles.
 """
 
 import torch
@@ -139,11 +140,12 @@ def as_bf16(values):
 
 
 def mx_operand(device, host, memory_config):
-    """(device tensor, bfloat16 values) of an MX host tensor: the device gets its bytes, and the values are the
-    reference decoding of the same bytes, as the unpacker gives them."""
+    """(device tensor, bfloat16 values of its logical shape) of an MX host tensor: the device gets its bytes, and the
+    values are the reference decoding of the same bytes, as the unpacker gives them. The bytes hold whole tiles, so
+    the reference decoder reads them over the padded shape: a (1, 64) operand is row 0 of a (32, 64) pair of tiles."""
     raw = host_bytes(host)
-    values = as_bf16(decode(raw, host.dtype, tuple(host.shape)))
-    return ttnn.to_device(host, device, memory_config=memory_config), values
+    values = as_bf16(decode(raw, host.dtype, tuple(host.padded_shape)))
+    return ttnn.to_device(host, device, memory_config=memory_config), values[tuple(slice(0, n) for n in host.shape)]
 
 
 def expected_mx(golden, dtype):

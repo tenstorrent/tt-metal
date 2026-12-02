@@ -36,7 +36,25 @@ MassagedTilizeVal build_ndiml_tilize_val(
         },
         .post_transform = [=](const ttnn::Tensor& output) -> ttnn::Tensor {
             // The requested padded shape is passed on, or reshape would rebuild the tiles on the default padding.
-            auto unsqueezed_tensor = ttnn::reshape(
+            // That view is only right when dims 1..rank-4 are unpadded: squeeze folds dims 0..rank-4 into one, so
+            // the 4D output holds every logical batch first and the padding batches after them, while a padded
+            // middle dim would expect padding batches between logical ones. In that case the default-padding
+            // reshape reads the logical batches in order instead.
+            const auto rank = original_shape->rank();
+            bool middle_dims_unpadded = true;
+            for (size_t i = 1; i + 4 <= rank; ++i) {
+                middle_dims_unpadded = middle_dims_unpadded && output_padded_shape[i] == (*original_shape)[i];
+            }
+            if (!middle_dims_unpadded) {
+                return ttnn::reshape(
+                    output,
+                    *original_shape,
+                    std::nullopt /*Memory Config*/,
+                    std::nullopt /*pad value*/,
+                    TileReshapeMapMode::CACHE,
+                    sub_core_grids);
+            }
+            return ttnn::reshape(
                 output,
                 *original_shape,
                 output_padded_shape,
@@ -44,7 +62,6 @@ MassagedTilizeVal build_ndiml_tilize_val(
                 std::nullopt /*pad value*/,
                 TileReshapeMapMode::CACHE,
                 sub_core_grids);
-            return unsqueezed_tensor;
         },
         .operation = std::move(base_tilize)});
 }

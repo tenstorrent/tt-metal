@@ -76,6 +76,45 @@ def test_copy_rejects_output_with_other_padded_shape(device, expect_error):
         ttnn.copy(padded, plain)
 
 
+def test_typecast_rejects_output_with_other_padded_shape(device, expect_error):
+    """Interleaved typecast copies pages in order, so a preallocated output needs the input's padded shape."""
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), _PAD_VALUE)
+    plain = ttnn.from_torch(torch_input.float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "an interleaved preallocated output needs the input's padded shape"):
+        ttnn.typecast(padded, ttnn.float32, output_tensor=plain)
+
+
+def test_typecast_into_output_with_same_padded_shape(device):
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), _PAD_VALUE)
+    # A first typecast gives a float32 tensor with the input's padded shape; write into it again.
+    output = ttnn.typecast(ttnn.neg(padded), ttnn.float32)
+    assert list(output.padded_shape) == [1, 1, 64, 128]
+    result = ttnn.typecast(padded, ttnn.float32, output_tensor=output)
+    assert_equal(torch_input.float(), ttnn.to_torch(result))
+
+
+@pytest.mark.parametrize(
+    "logical_shape, padded_shape",
+    [
+        ([2, 2, 1, 64, 96], [2, 3, 1, 64, 96]),
+        ([2, 2, 3, 64, 96], [2, 3, 4, 64, 96]),
+    ],
+)
+def test_tilize_with_val_padding_padded_middle_dim(device, logical_shape, padded_shape):
+    """A padded dim between 0 and rank-4 is folded with dim 0 into the 4D tilize, so the result is read back in
+    logical order instead of as a view with the requested padded shape."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(logical_shape).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    result = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE)
+    assert list(result.shape) == logical_shape
+    assert_equal(torch_input, ttnn.to_torch(result))
+
+
 def _whole_padding_tiles(device, torch_input, padded_shape, dtype=ttnn.bfloat16):
     row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE, dtype=dtype)
