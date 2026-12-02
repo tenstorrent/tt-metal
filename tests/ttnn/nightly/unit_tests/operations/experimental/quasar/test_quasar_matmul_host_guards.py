@@ -148,9 +148,5 @@ def test_batched_dram_sharded_rejects_split_k_with_multi_row_m(device, expect_er
     params.output_mem_config = sharded(worker_grid, ttnn.BufferType.L1, (m, n))
     params.output_dtype = ttnn.bfloat16
     attributes = qsr.create_matmul_attributes(in0_t, in1_t, params, [])
-    tensor_args = qsr.MatmulInputs()
-    tensor_args.input_tensors = [in0_t, in1_t]
-    tensor_args.optional_input_tensors = [None]
-    output = qsr.MatmulDeviceOperation.create_output_tensors(attributes, tensor_args)
     with expect_error(RuntimeError, "in0_block_w \\(1\\) must equal K \\(2\\)"):
-        qsr.MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory.create_descriptor(attributes, tensor_args, output)
+        qsr.MatmulDeviceOperation.invoke(in0_t, in1_t, None, attributes)
