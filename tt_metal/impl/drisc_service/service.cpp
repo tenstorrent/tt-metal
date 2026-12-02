@@ -344,6 +344,12 @@ void SeatClientImpl::join(const ll_api::ElfFile& image) {
         return;
     }
     if (!answered) {
+        const std::string state_text = describe_state();
+        if (!withdraw_attach()) {
+            // The kernel may still attach the request and write into them.
+            (void)control_page_memory_.release();
+            (void)batch_memory_.release();
+        }
         exit_write_.reset();
         TT_THROW(
             "drisc_service: chip {} DRISC {} did not ack slot {} gen {}: {}",
@@ -351,8 +357,24 @@ void SeatClientImpl::join(const ll_api::ElfFile& image) {
             seat_.translated.str(),
             *slot,
             gen_,
-            describe_state());
+            state_text);
     }
+}
+
+bool SeatClientImpl::withdraw_attach() {
+    const uint32_t request_addr = abi::L1CommandBlockLayout::request_addr(slot_);
+    core_.write_l1_u32(request_addr, abi::slot_word(abi::SLOT_FREE, 0));
+    tt_driver_atomics::sfence();
+    (void)core_.read_l1_u32(request_addr);  // returns once the clear has landed
+    const uint32_t heartbeat_before = l1_heartbeat();
+    core_.write_l1_u32(abi::L1CommandBlockLayout::exit_mailbox_addr(slot_), abi::slot_word(abi::SLOT_DETACH, gen_));
+    const auto timeout = std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS);
+    // The kernel bumps the heartbeat as it starts a scan, so a new value means the scan running at the read is over
+    // and the next one sees the clear. A kernel that stopped had no client.
+    if (!wait_until(timeout, [&] { return l1_heartbeat() != heartbeat_before || state() == abi::SERVICE_STOPPED; })) {
+        return false;
+    }
+    return !acked() || wait_until(timeout, [&] { return !acked(); });
 }
 
 void SeatClientImpl::launch(const ll_api::ElfFile& image, uint32_t slot) {
