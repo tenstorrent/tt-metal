@@ -54,7 +54,7 @@ Put 22 RGB frames of one size in a directory, named `cam{id}_{t_ms}.png`, where 
 milliseconds (only times relative to the latest frame matter). Use images you are allowed to use; none ship with
 this package.
 
-| Camera id | Position (official `chat_template.CAMERA_DISPLAY_NAMES`) | Frames |
+| Camera id | Position | Frames |
 |---|---|---|
 | 0 | front left | 3 |
 | 1 | front | 5 |
@@ -97,11 +97,9 @@ per step including the logits readback and host sampling.
 | | Where | Set with |
 |---|---|---|
 | Checkpoint | the Hugging Face cache, see [Prerequisites](#prerequisites) | `HF_HOME` |
-| Official capture (the golden outputs, 1.7 GB) | `/mnt/MLPerf/tt_dnn-models/nvidia/Alpamayo2-Edge/official-capture-20261201` | `ALPAMAYO_CAPTURE` |
+| Official capture (the golden outputs, 1.7 GB) | generated once, see [The official capture](#the-official-capture) | `ALPAMAYO_CAPTURE` |
 
-Without the capture, the tests that need it skip; set `ALPAMAYO_REQUIRE_DEVICE_TESTS=1` to make them fail instead.
-A capture other than the pinned one always fails. If it is not provisioned on your machine,
-[generate it](#the-official-capture).
+Without the capture, the tests that need it skip.
 
 ### Running
 
@@ -135,20 +133,15 @@ The teacher-forced tests force the same 128-token CoT (127 tokens of driving tex
 the same flow noise through both models, so the outputs differ only by the TT numerics. The input is a synthetic
 16:9 sample: 22 uniform-noise frames and a straight 10 m/s history (3256 prompt tokens).
 
-**Random weights.** Every weight-dependent test in `tests/pcc/` runs twice: on the checkpoint and on seeded random
-weights of the same shapes (`-k checkpoint` or `-k random` picks one). A numerics problem the trained weights hide
-shows up on the random ones. Two exceptions run on the checkpoint only: the 10-step flow, because the random flow is
-chaotic (0.4 % noise per step already drops the official model's own actions below 0.99), and the end-to-end tests,
-because random weights almost never sample the trajectory anchor.
+The block tests in `tests/pcc/` also run on seeded random weights of the checkpoint's shapes, which exposes numerics
+problems the trained weights can hide; `-k checkpoint` or `-k random` selects one set.
 
 ### The official capture
 
 The golden outputs come from the official NVlabs model, run once on the CPU in its own Python 3.12 environment
-(`requirements-capture.txt`). `validation/capture_official.py` runs it on the test inputs, for the checkpoint and the random weights, at full
-depth and at one layer, and writes the outputs with a `manifest.json` of their SHA256. `validation/cases.py` pins
-that manifest, so the tests and the demo's `--synthetic` run only accept this exact capture.
-
-Generating it takes about 35 minutes of CPU time:
+(`requirements-capture.txt`). `validation/capture_official.py` runs it on the test inputs and writes the outputs
+with their checksums; the tests and the demo accept only this exact capture. Generating it takes about 35 minutes
+of CPU time:
 
 ```sh
 uv venv --python 3.12 $VENV_DIR/alpamayo-official
@@ -167,8 +160,7 @@ that pin a full-depth result skip.
 
 ### Measured accuracy
 
-Full depth, PCC against the official model's fp32 outputs. CCC, the extra gate on the action path, also catches
-offset and scale errors that PCC cannot see.
+Full depth, PCC against the official model's fp32 outputs.
 
 | Block | Test | PCC |
 |---|---|---|
@@ -194,21 +186,6 @@ offset and scale errors that PCC cannot see.
 Forward motion dominates the xyz PCC, so it barely separates trajectories; the position error below is the
 meaningful trajectory metric.
 
-**Random weights** (seed 0, same inputs and thresholds):
-
-| Block | PCC |
-|---|---|
-| Vision block 0 / projector | 99.9985 % / 99.9983 % |
-| Vision tower + projector, 16:9 / 4:3 | 99.9864 % / 99.9864 % |
-| LM ReLU² FFN / layer 0 | 99.9919 % / 99.9933 % |
-| LM prefill, last-token logits / K/V, layers 0 and 27 | 99.9429 % / ≥ 99.9427 % |
-| Teacher-forced decode logits, 128 steps | min 99.9368 %, mean 99.9420 % |
-| Expert layer 0 / 28 layers | 99.9958 % / 99.9770 % |
-| Action in-proj / velocity at each of the 10 steps | 99.9985 % / ≥ 99.9305 % |
-
-On random weights the vision tower, the decode's worst step and the expert stack track the official model
-more closely than on the trained ones; the prefill logits, LM layer 0 and the velocity less closely.
-
 **Trajectory position error.** The max Euclidean error over the 64 waypoints, against the official model
 with the same CoT and noise, always occurs at the last waypoint:
 
@@ -221,45 +198,31 @@ with the same CoT and noise, always occurs at the last waypoint:
 The end-to-end tests assert a max error below **0.12 m**: about twice the 5.77 cm worst error in the table, rounded
 up.
 
-**Decode quality.** On the 128-step teacher-forced run, end to end (`test_e2e_teacher_forced` logs these). KL is
-KL(softmax(official / 0.6) ‖ softmax(tt / 0.6)), averaged over the steps. CoT time is warm and untraced: prefill plus
-128 decode steps, measured on an idle host (the decode loop is host-bound).
+**Decode quality** on the 128-step teacher-forced run, end to end. KL is KL(softmax(official / 0.6) ‖
+softmax(tt / 0.6)), averaged over the steps.
 
-| argmax agreement | decode logits PCC min / mean | KL mean / max (nats) | CoT time |
-|---|---|---|---|
-| 95.3 % (6 of 128 steps differ) | 99.7599 % / 99.9485 % | 3.07e-3 / 3.26e-2 | 7.16 s |
+| argmax agreement | decode logits PCC min / mean | KL mean / max (nats) |
+|---|---|---|
+| 95.3 % (6 of 128 steps differ) | 99.7599 % / 99.9485 % | 3.07e-3 / 3.26e-2 |
 
-The logits come back from the device in bf16, and at these logit magnitudes a bf16 step is 0.03 to 0.06. Two of the
-differences are exact ties and four are real wrong picks, the TT logit of the official token 0.03 to 0.13 below the
-TT argmax. One of them, step 115, is not a near-tie: the official top-1 and top-2 are 0.27 apart. Free-running CoTs
-can drift from the official ones at near-tie steps, and sampling at temperature 0.6 makes the CoT stochastic anyway.
+Most differing steps are near-ties in the official model. Free-running CoTs can therefore drift from the official
+ones; sampling at temperature 0.6 makes the CoT stochastic anyway.
 
 ## Project Structure
 
 ```
 models/experimental/alpamayo2_edge/
-├── common/                     # Checkpoint config and weights, the prepared-inputs file format; host code ported
-│                               # from the official package: the vision sequence layout, CoT sampling and the action
-│                               # path's host math
-├── demo/                       # demo.py: camera frames or a synthetic smoke input -> CoT and 64 waypoints
-├── tests/                      # Host tests, and the replay of the official capture
-│   ├── e2e/                    # The full pipeline against the official capture
-│   └── pcc/                    # Per block: vision, LM prefill and decode, expert, action
-├── tt/                         # TTNN implementation; model_config.py holds the weight dtypes and fidelities. Each
-│                               # block's from_checkpoint reads its checkpoint prefixes at the config's depth and
-│                               # maps them to its keys with a static convert_state
-├── validation/                 # The official capture and the demo's input preparation, which run in the capture
-│                               # environment; the official model's loading and input preparation (official.py),
-│                               # the synthetic sample and frame reader (samples.py), the forced CoT (forced_cot.py),
-│                               # and what the capture holds (cases.py, manifest.py), shared with the tests
-└── requirements-capture.txt    # The capture's Python 3.12 environment: the official package and its stack
+├── common/                     # Config, weight loading, the inputs file format, host-side math of the model
+├── demo/                       # demo.py
+├── tests/                      # Host tests; e2e/ and pcc/ compare against the official capture
+├── tt/                         # TTNN implementation; model_config.py holds the weight dtypes and fidelities
+├── validation/                 # Official-model scripts (capture, input preparation) and the shared test inputs
+└── requirements-capture.txt    # The Python 3.12 environment for validation/
 ```
 
 ## Model Structure
 
-The official model (`validation/official.py` `load_official`, full depth), as `print(model)` shows it through
-[tt-shield's torch-inspect](https://github.com/tenstorrent/tt-shield/tree/main/torch-inspect), the repeated layers
-folded.
+The official model at full depth, as `print(model)` shows it, with the repeated layers folded.
 
 ```
 Alpamayo2Edge(
@@ -396,20 +359,6 @@ revision:
   Fourier features and the velocity.
 - **Decode is untraced.** No performance work has been done yet.
 - **Inputs are synthetic only:** uniform-noise frames and a straight history. Driving quality (minADE)
-  is not measured. Which permissively licensed driving dataset to use for it is still open.
+  is not measured.
 - **Weights:** bf16 in the vision tower, the projector, the expert and the action projections; bf8 in the LM
   (the tt_dit encoder default). `tt/model_config.py` holds the choices the port can change.
-
-### tt_dit internals this package relies on
-
-The package reuses tt_dit by import and subclassing. These private members and replaced submodules are the coupling
-points to re-check when tt_dit changes:
-
-- `Cache._k_cache`, `_v_cache`, `_device` and `_position` (`tt/text.py` `AlpamayoCache`: per-layer
-  access, `repeat_to`, `from_kv`, `deallocate`).
-- `TransformerEncoder._get_pos_embeds`, `_decode_step`, `_last_token_logits` and `_device`
-  (`tt/text.py` `TtLanguageModel.prefill` and `decode_step`).
-- `TransformerEncoder.layers[i].ff`, which `TtLanguageModel` replaces with the ReLU² feed-forward, and
-  `Qwen3VlVisionPatchMerger.merged_size`, `linear_fc1` and `linear_fc2`, which `TtProjector` reads and replaces to
-  widen fc1; both rely on the parent's `forward` calling those attributes and on parameters being allocated when
-  loaded.

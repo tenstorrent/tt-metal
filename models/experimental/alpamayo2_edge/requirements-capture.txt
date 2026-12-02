@@ -1,4 +1,4 @@
-# Capture environment only: Python 3.12, CPU. Not installed in tt-metal's environment or in CI; it runs
+# Capture environment only: Python 3.12, CPU. Not installed in tt-metal's environment; it runs
 # validation/capture_official.py, which writes the official outputs the TT tests replay, and
 # validation/prepare_inputs.py, which prepares the demo's inputs.
 --extra-index-url https://download.pytorch.org/whl/cpu
