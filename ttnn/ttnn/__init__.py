@@ -634,11 +634,10 @@ experimental.rgb_to_yuv = rgb_to_yuv
 experimental.yuv_bt601_coefficients = yuv_bt601_coefficients
 experimental.yuv_bt709_coefficients = yuv_bt709_coefficients
 
-# Sparse KV push: which of a requester's needed rows a push sends, and the cores it needs per link
-from ttnn._ttnn.operations.experimental import SparseKvPushPart, SPARSE_KV_PUSH_CORES_PER_LINK
+# Sparse KV dispatch: which of a requester's needed rows a dispatch sends
+from ttnn._ttnn.operations.experimental import SparseKvDispatchPart
 
-experimental.SparseKvPushPart = SparseKvPushPart
-experimental.SPARSE_KV_PUSH_CORES_PER_LINK = SPARSE_KV_PUSH_CORES_PER_LINK
+experimental.SparseKvDispatchPart = SparseKvDispatchPart
 
 # A generic op compiled outside the program cache (compile_generic_op), and the kernel config buffer it can run from
 from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer
@@ -678,9 +677,11 @@ from ttnn.operations.transformer import (
     ChunkGdnPhasedProgramConfig,
     ChunkGdnFusedProgramConfig,
     ChunkGdnWyInverse,
+    FusedRecurrentGdnProgramConfig,
 )
 
 transformer.SparseKVFormat = SparseKVFormat
+transformer.FusedRecurrentGdnProgramConfig = FusedRecurrentGdnProgramConfig
 
 QkvCausalConv1dSiluProgramConfig = ttnn._ttnn.operations.experimental.kda.QkvCausalConv1dSiluProgramConfig
 

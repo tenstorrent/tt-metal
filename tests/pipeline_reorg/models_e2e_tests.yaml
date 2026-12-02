@@ -1086,7 +1086,7 @@
   model_family: Flux
   skus:
     bh_quietbox_2:
-      timeout: 20
+      timeout: 30
       tier: 1
       release_ready: true
   owner_id: U0ATR08RCQ0 # James Lee
