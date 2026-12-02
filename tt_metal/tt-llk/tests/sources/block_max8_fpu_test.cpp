@@ -167,6 +167,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t INJECT_DENORMAL      = params.INJECT_DENORMAL;
     const std::uint32_t OUT_OF_PLACE         = params.OUT_OF_PLACE;
 #endif
+    // encode_exponent_zero probes the in-place output rows, so the inject patterns cover only the in-place path.
+    LLK_ASSERT(!(OUT_OF_PLACE && (INJECT_NEGATIVE_ZERO || INJECT_DENORMAL)), "Out-of-place FPU block max8 does not support the inject patterns");
     {
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);

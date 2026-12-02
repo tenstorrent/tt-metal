@@ -80,10 +80,12 @@ inline void load_logical_row()
  * first seeded with negative infinity from SrcA row 8. ZEROACC is avoided: on
  * Blackhole its one-row mode clears from the target's 4-row group to the end
  * of its 8-row block (measured), which would also clear input rows that later
- * output rows still read. GMPOOL zeroes the three rows below its target; those
- * rows were already consumed by load_logical_row.
+ * output rows still read. GMPOOL zeroes the three rows below its target. In
+ * the in-place path, load_logical_row already read those rows. In the
+ * out-of-place path, they are scratch rows of tile dst_index + 1.
  *
- * @tparam HALF: 0 pools the first block of each copy (SrcB rows 16..23), 1 the second (rows 24..31).
+ * @tparam HALF: 0 pools SrcB rows 16..23, 1 pools rows 24..31. Each SrcB lane holds two blocks: one face-row
+ *         copy in the in-place path, one face row in the out-of-place path. HALF selects the first or second block.
  * @tparam DST_ROW: DST row that receives the maxima.
  */
 template <std::uint32_t HALF, std::uint32_t DST_ROW>
@@ -108,17 +110,19 @@ inline void pool_half()
 template <std::uint32_t G>
 inline void pool_face_out_of_place()
 {
-    constexpr std::uint32_t face = G * FACE_R_DIM;
-    constexpr std::uint32_t out  = TILE_NUM_FACES * FACE_R_DIM + face; // Same face of the next BF16 DST tile.
-    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 0, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 0);
-    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 4, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 4);
-    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 8, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 8);
-    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 12, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 12);
+    // Rows per MOV_4_ROWS move, and the row gap between the first-block and second-block maxima of a face.
+    constexpr std::uint32_t ROW_STRIDE = 4;
+    constexpr std::uint32_t face       = G * FACE_R_DIM;
+    constexpr std::uint32_t out        = TILE_NUM_FACES * FACE_R_DIM + face; // Same face of the next BF16 DST tile.
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 0 * ROW_STRIDE, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 0 * ROW_STRIDE);
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 1 * ROW_STRIDE, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 1 * ROW_STRIDE);
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 2 * ROW_STRIDE, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 2 * ROW_STRIDE);
+    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET + 3 * ROW_STRIDE, ADDR_MOD, p_movd2b::MOV_4_ROWS, face + 3 * ROW_STRIDE);
     TTI_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
     TTI_TRNSPSRCB;
     TTI_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
     pool_half<0 /*HALF*/, out>();
-    pool_half<1 /*HALF*/, out + 4>();
+    pool_half<1 /*HALF*/, out + ROW_STRIDE>();
 }
 
 /**
@@ -176,6 +180,9 @@ inline std::uint32_t start_moves()
 
 /**
  * @brief Release SrcA/SrcB and restore the Src zero flag that @ref start_moves returned.
+ *
+ * @param saved_zero_flag: Value of math::src_zero_flag_hw that @ref start_moves saved. 0xff means that
+ *        the flag state is unknown, so it is invalidated instead of restored.
  */
 inline void finish_moves(std::uint32_t saved_zero_flag)
 {
@@ -267,13 +274,19 @@ inline void _llk_math_block_max8_fpu_out_of_place_(std::uint32_t dst_index)
 {
     using namespace block_max8_gmpool;
 
+    // The output rows are immediates relative to tile dst_index, so an output past the half would overwrite the packer's half.
+    LLK_ASSERT(
+        (get_dest_max_tiles_rt<DstSync::SyncHalf, DstTileShape::Tile32x32>() == DEST_NUM_TILES_FP16_HALF),
+        "FPU block max8 out of place requires BF16 DST accumulation");
+    LLK_ASSERT(dst_index + 1 < DEST_NUM_TILES_FP16_HALF, "Output tile dst_index + 1 exceeds the acquired BF16 DST half");
+
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
     math::reset_counters(p_setrwc::SET_ABD_F);
     const std::uint32_t saved_zero_flag = start_moves();
-    pool_face_out_of_place<0>();
-    pool_face_out_of_place<1>();
-    pool_face_out_of_place<2>();
-    pool_face_out_of_place<3>();
+    pool_face_out_of_place<0 /*G*/>();
+    pool_face_out_of_place<1 /*G*/>();
+    pool_face_out_of_place<2 /*G*/>();
+    pool_face_out_of_place<3 /*G*/>();
     finish_moves(saved_zero_flag);
 }
 

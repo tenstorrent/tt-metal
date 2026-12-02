@@ -17,6 +17,8 @@ from tt_llk_harness import (
 )
 
 DST_INDICES = [0, 3, 7]
+# The out-of-place variant writes slot s + 1, so the source slot stops at 6.
+OUT_OF_PLACE_DST_INDICES = [0, 3, 6]
 VALID_COUNTS = [0, 1, 7, 8, 9, 15, 16, 17, 511, 512, 513, 1023, 1024]
 # Empty, full, and representative partial-mask paths; functional keeps every boundary.
 PERF_VALID_COUNTS = [0, 8, 513, 1024]
@@ -205,7 +207,7 @@ def test_block_max8_fpu(dst_index, valid, pattern, fpu_calls):
 
 
 @blackhole_only
-@pytest.mark.parametrize("dst_index", [0, 3, 6])
+@pytest.mark.parametrize("dst_index", OUT_OF_PLACE_DST_INDICES)
 @pytest.mark.parametrize("pattern", ["random", "winners", "fractional"])
 @pytest.mark.parametrize("fpu_calls", [1, 3])
 def test_block_max8_fpu_out_of_place(dst_index, pattern, fpu_calls):
