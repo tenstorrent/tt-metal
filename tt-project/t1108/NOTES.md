@@ -121,7 +121,7 @@ this background'. At the chain's end: final TABLE.txt, check it, then `ttp oblig
 four arms' words>"` (task rules: this task is a required owner of o379; the receipt is owed once the deliverable exists
 and is checked). Remove /tmp/t1108.dNOvO5 and /tmp/t1108_*.py, tp-commit, result.json `done`.
 
-## State at 19:35 PST 12-01 (run 4069): rows void, HyperFlow seed 42 kept, last job to LightX2V
+## State at 19:28 PST 12-01 (run 4069): rows void, HyperFlow seed 42 kept, last job to LightX2V
 
 - 19:00 PST update done: `table1108.py` marks main's Mystic and Turbo rows VOID (set `VOID`), prints the reason, and lists
   task #1109's ltx-rt adapter rows (labels hf, lx; read from its index.jsonl and bgkept.jsonl) once on record.
