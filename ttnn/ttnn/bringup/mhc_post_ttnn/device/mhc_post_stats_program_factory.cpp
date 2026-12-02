@@ -266,9 +266,13 @@ FeedTable feed_table(
                 // P1D: a 1D fabric connects a worker to a NEIGHBOUR only (append_fabric_connection_rt_args finds no
                 // forwarding direction to a chip 2+ hops away): the side's 1-hop group neighbour (me - 1 or me + 1,
                 // round the ring where it has one), the line the kernel's hop-count packets then follow
+                // (the in-line neighbours first: on a line (FABRIC_1D) the wrap position shares the side's direction
+                // but is G - 1 hops away [M .32 10:33Z: TT_FATAL no forwarding direction D3 -> D0]; a ring's wrap
+                // neighbour only when no in-line one is on that side)
                 uint32_t nb = G;
-                for (const uint32_t t : {(me + 1) % G, (me + G - 1) % G}) {
-                    if (nb == G && t != me && side[me * G + t] == static_cast<int32_t>(d)) {
+                const uint32_t cand[4] = {me + 1 < G ? me + 1 : G, me > 0 ? me - 1 : G, (me + 1) % G, (me + G - 1) % G};
+                for (const uint32_t t : cand) {
+                    if (nb == G && t < G && t != me && side[me * G + t] == static_cast<int32_t>(d)) {
                         nb = t;
                     }
                 }
