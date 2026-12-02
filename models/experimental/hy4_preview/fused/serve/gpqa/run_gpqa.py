@@ -103,6 +103,8 @@ def build_sample(record: dict, template: str) -> tuple:
         record["Incorrect Answer 3"],
     ]
     seed = int.from_bytes(hashlib.sha256(record["Question"].encode("utf-8")).digest()[:8], "big")
+    # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+    # bearer:disable python_lang_weak_random
     random.Random(seed).shuffle(options)
     prompt = template.format(
         prompt=record["Question"], option_a=options[0], option_b=options[1], option_c=options[2], option_d=options[3]
@@ -218,6 +220,7 @@ def ask(client, url: str, body: dict, timeout: float, retries: int) -> dict:
             if isinstance(e, httpx.ReadTimeout):
                 break  # the server is still generating: asking again would only queue behind it
         if attempt <= retries:
+            # bearer:disable python_lang_weak_random
             time.sleep(min(60.0, 2.0**attempt) * random.random())
     return {"content": "", "reasoning": "", "finish_reason": None, "usage": {}, "latency_s": round(time.time() - t0, 3),
             "attempts": attempt, "error": last, "sampling": None}  # fmt: skip

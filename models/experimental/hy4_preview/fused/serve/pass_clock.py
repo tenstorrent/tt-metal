@@ -65,6 +65,8 @@ class PassClock:
             return
         had = name in getattr(owner, "__dict__", {})
         self._undo.append((owner, name, inner, had))
+        # (SAST: the name comes from a fixed list in this file; no outside input reaches it)
+        # bearer:disable python_lang_code_injection
         setattr(owner, name, self.timed(key, inner, outside))
 
     def install(self, model) -> "PassClock":

@@ -34,7 +34,10 @@ def test_the_old_name_is_the_plugins_module(name):
         and not Path("generated/hy4_preview/agentx_model/sim.py").is_file()
     ):
         pytest.skip("the simulators' base model is not on this host")
+    # (SAST: the name comes from a fixed list in this file; no outside input reaches it)
+    # bearer:disable python_lang_code_injection
     old = importlib.import_module(f"models.experimental.hy4_preview.fused.serve.{name}")
+    # bearer:disable python_lang_code_injection
     new = importlib.import_module(f"vllm_tt_plugin.hy4.{name}")
     assert old is new and Path(new.__file__).is_relative_to(_plugin.SRC)
     shim = (SERVE / f"{name}.py").read_text()

@@ -37,11 +37,16 @@ def document(records: int, seed: int):
     rng = random.Random(seed)
     codes, lines = {}, []
     for k in range(1, records + 1):
+        # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+        # bearer:disable python_lang_weak_random
         code = f"{rng.choice(WORDS)}-{rng.choice(WORDS)}-{rng.randrange(1000, 9999)}"
         codes[k] = code
         lines.append(
+            # bearer:disable python_lang_weak_random
             f"Record {k}: the depot at grid {rng.randrange(10, 99)}-{rng.randrange(10, 99)} holds "
+            # bearer:disable python_lang_weak_random
             f"{rng.randrange(2, 900)} crates of {rng.choice(WORDS)} parts; its access code is {code}; inspected by "
+            # bearer:disable python_lang_weak_random
             f"team {rng.choice(WORDS)} in week {rng.randrange(1, 53)}."
         )
     return "\n".join(lines), codes

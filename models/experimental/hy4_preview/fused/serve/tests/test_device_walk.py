@@ -252,7 +252,10 @@ def test_device_walk_counts():
     """A longer run in r17's shape (8 users, blocks of up to 4, outputs of 30 to 3,000 tokens, one request in three
     ending on a stop token): how often the device's state is the host's block, and what the other passes are."""
     rng = random.Random(5)
+    # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+    # bearer:disable python_lang_weak_random
     wants = [rng.choice((30, 60, 120, 250, 500, 900, 1500, 3000)) for _ in range(40)]
+    # bearer:disable python_lang_weak_random
     stops = {i: rng.randrange(2, wants[i]) for i in range(40) if i % 3 == 0}
     eng, sched, reqs, reasons, client = run(40, wants, stops, policy="ratio", policy_k=4)
     total = sum(eng.kinds.values())
@@ -607,7 +610,9 @@ def test_walk_loop_counts():
     """r17's shape (8 users, blocks of up to 4, outputs of 30 to 3,000 tokens, one request in three ending on a stop
     token, prefill : decode 1 : 4): the passes by who writes them and why."""
     rng = random.Random(5)
+    # bearer:disable python_lang_weak_random
     wants = [rng.choice((30, 60, 120, 250, 500, 900, 1500, 3000)) for _ in range(40)]
+    # bearer:disable python_lang_weak_random
     stops = {i: rng.randrange(2, wants[i]) for i in range(40) if i % 3 == 0}
     eng, sched, reqs, reasons, client = run_walk(wants, stops, policy="ratio", policy_k=4, timeout=300)
     assert sched.fatal is None, sched.fatal

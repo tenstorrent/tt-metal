@@ -55,7 +55,8 @@ async def main():
     ap.add_argument("--seed", type=int, default=7)
     args = ap.parse_args()
     rng = random.Random(args.seed)
-    rand = lambda n: [LOW + rng.randrange(SPAN) for _ in range(n)]
+    # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+    rand = lambda n: [LOW + rng.randrange(SPAN) for _ in range(n)]  # nosec B311
     bad, lines = 0, []
 
     def check(name, prompt, got, n):
