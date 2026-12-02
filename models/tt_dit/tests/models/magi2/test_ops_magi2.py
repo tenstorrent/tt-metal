@@ -577,7 +577,6 @@ def test_fused_experts_op_zones(mesh_device):
     chunks, and the zone timeline of one weight-sender core and one receiver core in its column."""
     if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
         pytest.skip("needs TT_METAL_DEVICE_PROFILER=1")
-    import glob
 
     from models.tt_dit.models.transformers.magi2.layers_magi2 import hifi4
 
@@ -614,8 +613,10 @@ def test_fused_experts_op_zones(mesh_device):
         finally:
             for k in env:
                 os.environ.pop(k, None)
-        paths = sorted({p for r in roots for p in glob.glob(f"{r}/generated/profiler/**/profile_log_device.csv",
-                                                             recursive=True)}, key=os.path.getmtime)  # fmt: skip
+        # os.walk, not glob: the log sits in the hidden generated/profiler/.logs, which ** skips
+        dirs = [os.path.join(r, "generated", "profiler") for r in roots] + [os.environ.get("TT_METAL_PROFILER_DIR", "")]
+        paths = sorted({os.path.join(w, f) for dd in dirs if dd and os.path.isdir(dd) for w, _, fs in os.walk(dd)
+                        for f in fs if f == "profile_log_device.csv"}, key=os.path.getmtime)  # fmt: skip
         assert paths, "no profile_log_device.csv"
         mhz, zones = _profiler_zones(paths[-1])
         us = lambda c: round(c / mhz, 2)  # noqa: E731
