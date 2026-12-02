@@ -74,8 +74,10 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
             input_tensor, sender_device_coord, -1, axis_topology, axis);
 
         // A load-balancing technique (alternating between two imbalanced routes) is used
-        // in even-sized rings.
-        const bool axis_load_balance = tt::tt_fabric::is_ring_or_torus(axis_topology) && (axis_size % 2 == 0);
+        // in even-sized rings of 4 or more devices. A 2-device ring has a 0-hop alternate route
+        // (it reaches no device), so it keeps the single route.
+        const bool axis_load_balance =
+            tt::tt_fabric::is_ring_or_torus(axis_topology) && (axis_size % 2 == 0) && (axis_size > 2);
         if (axis == 1) {
             e_hops = fwd_hops;
             w_hops = bwd_hops;
