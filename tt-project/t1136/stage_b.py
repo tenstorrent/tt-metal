@@ -95,7 +95,10 @@ ARMS = (("b1m video, posterior mean", "b1m", lambda: L["video_mean"]),
         ("b2m latent 0 = single-frame mean", "b2m", lambda: swap(L["single_mean"])),
         ("c   latent 0 = authors' recipe", "c", lambda: swap(L["single_recipe"])))
 rows = []
+ONLY = [t for t in os.environ.get("T1136_ARMS", "").split(",") if t]  # e.g. T1136_ARMS=b1m: the video round trip alone
 for label, name, z in ARMS:
+    if ONLY and name not in ONLY:
+        continue
     path = os.path.join(OUT, name + ".npz")
     if not os.path.exists(path):
         dec = model().decode(z()).sample  # (1, 3, 22, H, W), ImageNet-normalized
