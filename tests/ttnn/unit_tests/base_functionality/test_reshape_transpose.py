@@ -132,3 +132,33 @@ def test_transpose_wh_sharded_rm_factory_l1_budget_counts_untilize_cbs(device):
         pytest.skip(f"No shape separates the estimates on this device (cb_limit={cb_limit})")
 
     _run_height_sharded_rm_transpose(device, (N, C, *shape), num_cores)
+
+
+def test_transpose_wh_sharded_rm_factory_l1_budget_counts_short_staged_blocks(device):
+    """Blocks of 2 to 8 tile rows with H % 32 != 0 also pack into the 2*Ht-tile staging buffer, so the budget must
+    count it for them, not only for Ht > 8."""
+    N, C, num_cores = 1, 2, 2
+    cb_limit = ttnn._ttnn.reports.get_device_info(device).cb_limit
+
+    def required(H, W, ht_tiles):
+        Ht, Wt = -(-H // TILE_DIM), -(-W // TILE_DIM)
+        # Input and output shards are both H*W per core; only the output is unallocated at check time.
+        return (2 * Wt + Ht * Wt + ht_tiles) * TILE_BYTES + H * W * ELEM_BYTES
+
+    def in_band(H, W):
+        Ht = -(-H // TILE_DIM)
+        # The native sharded RM path needs whole-tile shards.
+        native = (H * W) % (TILE_DIM * TILE_DIM) == 0
+        free_l1 = cb_limit - H * W * ELEM_BYTES
+        # Fits without the staging buffer, but not with the 2*Ht tiles the factory allocates for it.
+        return native and required(H, W, 0) <= free_l1 < required(H, W, 2 * Ht)
+
+    # H % 32 == 16 with more than one tile row takes the staging path; Ht stays at most 8.
+    shape = next(
+        ((H, W) for H in (48, 80, 112, 144, 176, 208, 240) for W in range(64, 8192, 64) if in_band(H, W)),
+        None,
+    )
+    if shape is None:
+        pytest.skip(f"No shape separates the estimates on this device (cb_limit={cb_limit})")
+
+    _run_height_sharded_rm_transpose(device, (N, C, *shape), num_cores)

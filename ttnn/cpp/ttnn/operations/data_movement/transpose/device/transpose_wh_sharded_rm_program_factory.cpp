@@ -39,6 +39,26 @@ const KernelSpecName COMPUTE{"compute"};
 
 }  // namespace
 
+// The narrow-row pack_untilize packs H % 32 datums per output row straight into the output shard. It reads one
+// face per row, so it is used only for a single tile column at most one face wide, with rows that fill the
+// output shard's row pitch and whole 32-row tile columns. Every other shape that isn't tile-aligned, and every
+// block taller than 8 tiles, packs full tile rows into a staging buffer, and the writer copies the H datums of
+// each row into the shard at its row pitch. Quasar has no narrow-row pack, so it always stages and the writer
+// drops each row's padding.
+TransposeWHShardedRMProgramFactory::OutputPath TransposeWHShardedRMProgramFactory::select_output_path(
+    const Tensor& input_tensor, uint32_t output_element_size) {
+    const uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
+    const uint32_t ht = (H + TILE_HEIGHT - 1) / TILE_HEIGHT;
+    const bool is_quasar = input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    const uint32_t output_row_bytes = H * output_element_size;
+    const uint32_t h_remainder = H % TILE_HEIGHT;
+    const bool use_narrow_row = !is_quasar && h_remainder != 0 && ht == 1 && h_remainder <= FACE_WIDTH &&
+                                output_row_bytes == tt::align(output_row_bytes, hal::get_l1_alignment()) &&
+                                W % TILE_WIDTH == 0;
+    const bool use_out_staging = is_quasar || ht > 8 || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
+    return {.use_narrow_row = use_narrow_row, .use_out_staging = use_out_staging};
+}
+
 ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::create_program_artifacts(
     const TransposeParams& /*operation_attributes*/, const TransposeInputs& tensor_args, Tensor& output_tensor) {
     using namespace wh_sharded_rm;
@@ -112,20 +132,13 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     log_debug(tt::LogOp, "all_cores: {}", all_cores);
     log_debug(tt::LogOp, "num_cores: {}", num_cores);
 
-    // The narrow-row pack_untilize packs H % 32 datums per output row straight into the output shard. It
-    // reads one face per row, so it is used only for a single tile column at most one face wide, with rows
-    // that fill the output shard's row pitch and whole 32-row tile columns. Every other shape packs full
-    // tile rows into a staging buffer, and the writer copies the H datums of each row into the shard at
-    // its row pitch. Quasar has no narrow-row pack, so it always stages and the writer drops each row's
-    // padding. The compute and writer kernels select that path on the OUT_STAGING define, which is
-    // emitted exactly when the staging buffer is bound.
-    const bool is_quasar = input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    // See select_output_path. The compute and writer kernels select the staging path on the OUT_STAGING define,
+    // which is emitted exactly when the staging buffer is bound.
+    const OutputPath output_path = select_output_path(input_tensor, output_tensor.element_size());
+    const bool use_narrow_row = output_path.use_narrow_row;
+    const bool use_out_staging = output_path.use_out_staging;
     const uint32_t output_row_bytes = H * output_tensor.element_size();
     const uint32_t output_row_pitch = tt::align(output_row_bytes, hal::get_l1_alignment());
-    const uint32_t h_remainder = H % TILE_HEIGHT;
-    const bool use_narrow_row = !is_quasar && h_remainder != 0 && ht == 1 && h_remainder <= FACE_WIDTH &&
-                                output_row_bytes == output_row_pitch && W % TILE_WIDTH == 0;
-    const bool use_out_staging = is_quasar || ht > 8 || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
 
     ProgramSpec spec{.name = "transpose_wh_sharded_rm"};
 
