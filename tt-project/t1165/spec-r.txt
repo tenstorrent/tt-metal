@@ -1,0 +1,7 @@
+ID=t1165-ref
+TASK=t1165
+CONFIG=t1165-v1t-ref
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1165
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1165/run1165.sh 570 ex2-f8-s42 ex2-f4-s42
