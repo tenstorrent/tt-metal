@@ -574,6 +574,57 @@ def test_fold_docstring_sharded_override(memory_layout, device):
         assert_exact(_fold_reference(x, 2, 2), ttnn.to_torch(output))
 
 
+def _sharded_input_overrides():
+    """override_memory_config values for a HEIGHT_SHARDED input: interleaved in DRAM and in L1, as the ttnn.fold
+    docstring lists, and each shard layout it lists, in L1 without a shard spec."""
+    params = [
+        pytest.param(ttnn.DRAM_MEMORY_CONFIG, id="interleaved-DRAM"),
+        pytest.param(ttnn.L1_MEMORY_CONFIG, id="interleaved-L1"),
+    ]
+    for param in _docstring_override_shard_layouts():
+        (memory_layout,) = param.values
+        if isinstance(memory_layout, UnreadableDocstring):
+            params.append(param)
+        else:
+            params.append(pytest.param(ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1), id=f"{param.id}-L1"))
+    return params
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("override", _sharded_input_overrides())
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.fold))
+def test_fold_docstring_sharded_input_override(dtype, layout, override, device):
+    """Folds the HEIGHT_SHARDED L1 inputs of test_fold_docstring_sharded_inputs with override_memory_config set to
+    each output memory configuration the ttnn.fold docstring lists: interleaved in DRAM or L1, or a shard layout in L1
+    without a shard spec, for which the operation chooses one."""
+    check_readable(dtype, layout, override)
+    bfloat16_tile = dtype == ttnn.bfloat16 and layout == ttnn.TILE_LAYOUT
+    if layout == ttnn.TILE_LAYOUT:
+        (n, h, w, c), num_cores, paddings = (1, 4, 32, 32), 2, [[0, 0]]
+    else:
+        (n, h, w, c), num_cores, paddings = (2, 8, 8, 8), 4, [[0, 0], [1, 1], [0, 0, 0, 0, 2, 6]]
+    input_tensor = ttnn.from_torch(
+        full_range_input((n, h, w, c), dtype, nan=not bfloat16_tile, negative_zero=not bfloat16_tile),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=_height_sharded_l1(n * h * w, c, num_cores, device),
+    )
+    for padding in paddings:
+        output = ttnn.fold(input_tensor, 2, 2, padding=padding, override_memory_config=override)
+
+        assert output.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert output.dtype == _fold_output_dtype(dtype)
+        if override.is_sharded():
+            assert output.memory_config().memory_layout == override.memory_layout
+            assert output.memory_config().buffer_type == ttnn.BufferType.L1
+            assert output.memory_config().shard_spec is not None
+        else:
+            assert output.memory_config() == override
+        expected = _fold_reference(ttnn.to_torch(input_tensor), 2, 2, padding)
+        assert_exact(expected, ttnn.to_torch(output))
+
+
 @pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.uint32, ttnn.uint8])
 def test_fold_rejects_unsupported_row_major_dtype(device, dtype, expect_error):
     tt_input = ttnn.from_torch(
