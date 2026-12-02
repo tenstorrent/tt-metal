@@ -51,6 +51,9 @@ constexpr bool ring_stream_state_requested = get_named_compile_time_arg_val("rec
 // The attn_mask applies to the K chunks the wrapper flags (recipe_edge_chunk), not to every chunk: the sparse ring's
 // pooled entries carry a column bias, its exact pieces none, so those stay fused.
 constexpr bool mask_flagged = get_named_compile_time_arg_val("recipe_mask_flagged") != 0;
+// The attn_mask is one row of K-chunk tiles for the whole Q chunk, of which only row 0 counts (a per-key column bias,
+// added to every score row by row broadcast: the sparse ring's pooled entries). The wrapper pops it after the step.
+constexpr bool mask_row_bcast = get_named_compile_time_arg_val("recipe_mask_row_bcast") != 0;
 // K and V stay in their CBs after a step (the wrapper pops them): the sparse ring runs several Q blocks over one piece.
 constexpr bool kv_hold = get_named_compile_time_arg_val("recipe_kv_hold") != 0;
 // Joint dense recipes with unaligned key lengths: valid primary and joint key rows (0: no key tail masking).

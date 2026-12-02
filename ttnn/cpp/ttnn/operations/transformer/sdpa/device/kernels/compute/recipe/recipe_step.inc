@@ -747,32 +747,63 @@ constexpr uint32_t kRecipeMaskCb = 15;
 // zero padding row), so waits/pops stay group-aligned in a one- or two-group CB.
 template <uint32_t cb_qkt_im, uint32_t k_tiles, uint32_t group_rows>
 ALWI void recipe_add_attn_mask_body(uint32_t row_start, uint32_t rows) {
-    constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
-    const uint32_t tiles = rows * k_tiles;
-    CircularBuffer(kRecipeMaskCb).wait_front(group_rows * k_tiles);
-    configure_single_tile_pack(cb_qkt_im);
-    sdpa_stream_reconfig_srca(kRecipeMaskCb);
-    copy_init(kRecipeMaskCb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
-    const uint32_t out_base = row_start * k_tiles;
-    for (uint32_t i = 0; i < tiles; i += batch) {
-        const uint32_t n = tiles - i < batch ? tiles - i : batch;
-        tile_regs_acquire();
-        for (uint32_t j = 0; j < n; ++j) {
-            copy_tile(kRecipeMaskCb, i + j, j);
+    if constexpr (!recipe::mask_row_bcast) {
+        constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+        const uint32_t tiles = rows * k_tiles;
+        CircularBuffer(kRecipeMaskCb).wait_front(group_rows * k_tiles);
+        configure_single_tile_pack(cb_qkt_im);
+        sdpa_stream_reconfig_srca(kRecipeMaskCb);
+        copy_init(kRecipeMaskCb);
+        PACK((llk_pack_reconfig_l1_acc(1)));
+        const uint32_t out_base = row_start * k_tiles;
+        for (uint32_t i = 0; i < tiles; i += batch) {
+            const uint32_t n = tiles - i < batch ? tiles - i : batch;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) {
+                copy_tile(kRecipeMaskCb, i + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            scale_recipe_mask_tiles(n);
+            for (uint32_t j = 0; j < n; ++j) {
+                pack_tile<true>(j, cb_qkt_im, out_base + i + j);
+            }
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        scale_recipe_mask_tiles(n);
-        for (uint32_t j = 0; j < n; ++j) {
-            pack_tile<true>(j, cb_qkt_im, out_base + i + j);
+        PACK((llk_pack_reconfig_l1_acc(0)));
+        CircularBuffer(kRecipeMaskCb).pop_front(group_rows * k_tiles);
+        // Callers expect srcA configured for the score CB (max reduce / next row group).
+        sdpa_stream_reconfig_srca(cb_qkt_im);
+    } else {
+        // One row of k_tiles mask tiles for the whole Q chunk (recipe::mask_row_bcast): row 0 of tile c is added to
+        // every score row of K tile c (row broadcast through srcB). The wrapper pops the row after the step.
+        static_assert(!recipe::fp32, "row-broadcast masks: the BF16-state recipes (srcB holds the scores' format)");
+        constexpr uint32_t batch = compute_kernel_lib::DEST_AUTO_LIMIT;
+        const uint32_t tiles = rows * k_tiles;
+        CircularBuffer(kRecipeMaskCb).wait_front(k_tiles);
+        configure_single_tile_pack(cb_qkt_im);
+        reconfig_data_format_srcb(cb_qkt_im, kRecipeMaskCb);
+        unary_bcast_init<BroadcastType::ROW>(kRecipeMaskCb);
+        PACK((llk_pack_reconfig_l1_acc(1)));
+        const uint32_t out_base = row_start * k_tiles;
+        for (uint32_t i = 0; i < tiles; i += batch) {
+            const uint32_t n = tiles - i < batch ? tiles - i : batch;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) {
+                unary_bcast<BroadcastType::ROW>(kRecipeMaskCb, (i + j) % k_tiles, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            scale_recipe_mask_tiles(n);
+            for (uint32_t j = 0; j < n; ++j) {
+                pack_tile<true>(j, cb_qkt_im, out_base + i + j);
+            }
+            tile_regs_release();
         }
-        tile_regs_release();
+        PACK((llk_pack_reconfig_l1_acc(0)));
+        unary_bcast_uninit<BroadcastType::ROW>(kRecipeMaskCb);
+        reconfig_data_format_srcb(kRecipeMaskCb, cb_qkt_im);
     }
-    PACK((llk_pack_reconfig_l1_acc(0)));
-    CircularBuffer(kRecipeMaskCb).pop_front(group_rows * k_tiles);
-    // Callers expect srcA configured for the score CB (max reduce / next row group).
-    sdpa_stream_reconfig_srca(cb_qkt_im);
 }
 // Out of line; size-optimized in key-range builds, whose image is the one nearest the kernel config buffer limit
 // (the mask add there runs only on edge chunks); an attn_mask build adds every chunk's mask at the kernel's level.
