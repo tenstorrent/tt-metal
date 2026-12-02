@@ -5,17 +5,12 @@
 50k or 500k cache, the scaled-FP8 KVPE cache, each model's fabric packet size, for K3.1 (last DSA layer's
 slot of 24), GLM-5.3 (last full indexer layer) and a GLM-5.3 shared layer.
 
-The check stays on device, as in tests/nightly/blackhole/sdpa/test_ring_joint_sdpa.py (tests/measure/determinism.py):
-run 0's output is the reference, every later output folds max(ne(reference, output)) into one marker, and the markers
-are read back once at the end. Nothing syncs inside the loops, so a fast chip can get ahead of a slow one, which is
-what exposes a race. Only a failure reads outputs back, to say which chips differ.
-ttnn.ne compares values, not bits: a NaN never equals itself (so a NaN fails the check) and -0 equals +0.
-
-  * eager: RUNS forwards back to back; run 0's and the latest output are kept, each one in between is freed once the
-    next run's compare is enqueued.
-  * traced: RUNS replays of one captured trace, each copied on device into a buffer allocated before the capture (a
-    buffer allocated while the trace is live can be overwritten by the next replay), folded after the last replay.
-  * traced vs eager: the first replay must equal the eager reference.
+The check stays on device (tests/measure/determinism.py): eager forwards back to back against the first, trace
+replays against the first replay, and the first replay against the first eager forward. It compares the output and the
+caches the forward writes in place (KVPE, and the indexer's K cache when the layer has one). Nothing syncs inside the
+loops, so a fast chip can get ahead of a slow one, which is what exposes a race. Only a failure reads tensors back, to
+say which chips differ. ttnn.ne compares values: a NaN never equals itself and -0 equals +0; the scaled-FP8 KVPE cache
+is therefore compared as bits (_bits).
 
 Prefixes, checked in this order on one built case per scenario:
   * zero: zero-initialised caches. The indexer then scores the whole prefix equally, so top-k breaks
@@ -35,7 +30,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import measure_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, drain
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
@@ -104,14 +99,36 @@ def _fill_prefix(mesh_device, case, cache: int, chunk: int, hidden_size: int):
                 ttnn.deallocate(t)
 
 
-def _check(mesh_device, case, start):
-    """RUNS eager runs, RUNS replays and traced vs eager, compared on device. Returns failure text, or None."""
-    return check_determinism(
+def _bits(storage):
+    """A scaled-FP8 cache as uint16 that ttnn.ne can compare: ne rejects FP8, and the rows pack FP32 scales and BF16 RoPE
+    into FP8 bytes, which read as FP8 values include NaNs. Through BF16, -0 and FP8 subnormals read as 0 (measured on
+    Blackhole), so a race that only flips those is not seen."""
+    interleaved = ttnn.to_memory_config(storage, ttnn.DRAM_MEMORY_CONFIG)  # typecast rejects the sharded RM cache
+    as_bf16 = ttnn.typecast(interleaved, ttnn.bfloat16)
+    ttnn.deallocate(interleaved)
+    bits = ttnn.bitcast(as_bf16, ttnn.uint16)
+    ttnn.deallocate(as_bf16)
+    return bits
+
+
+def _check(mesh_device, case, start, label):
+    """Eager runs, trace replays and traced vs eager of one chunk forward, compared on device: the output and the
+    caches the forward writes in place. The case owns the caches; the helper compares them and never frees them."""
+    kvpe = case.kvpe_cache.storage
+    fp8 = kvpe.dtype == ttnn.fp8_e4m3
+    index = [case.index_kv_cache] if case.index_kv_cache is not None else []
+
+    def step():
+        return [case.forward(start), _bits(kvpe) if fp8 else kvpe, *index]
+
+    return measure_determinism(
         mesh_device,
-        lambda: case.forward(start),
-        lambda: TracedStep(
+        step,
+        name=label,
+        outputs=["output", "KVPE cache bits" if fp8 else "KVPE cache", "index K cache"][: 2 + len(index)],
+        traced=lambda: TracedStep(
             mesh_device,
-            lambda: case.forward(start),
+            step,
             attach=case.mla.set_trace_controller,
             detach=lambda: case.mla.set_trace_controller(None),
         ),
@@ -162,9 +179,8 @@ def _run_prefixes(mesh_device, case, case_name, scenario, prefixes, cache, chunk
         label = f"{case_name} sparse MLA {BOX.name} {scenario} {prefix} prefix"
         if prefix == "filled":
             _fill_prefix(mesh_device, case, cache, chunk, hidden_size)
-        failure = _check(mesh_device, case, cache)
-        if failure:
-            failures.append(f"{label}: {failure}")
-        else:
-            logger.info(f"{label}: {RUNS} eager runs, {RUNS} replays and traced vs eager are identical")
+        result = _check(mesh_device, case, cache, label)
+        failures.extend(result.failures)  # each line starts with the label
+        if result.ok:
+            logger.info(f"{label}: eager runs, trace replays and traced vs eager are identical")
     return failures

@@ -1,0 +1,178 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""measure_determinism / assert_deterministic on one chip, with steps whose behaviour is known: a pure op, an op that
+increments a caller's buffer in place (negative control), two outputs of which only the second varies, a returned
+caller buffer, and an output whose memory config changes after the first run."""
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tests.measure import determinism
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
+    Determinism,
+    Mismatch,
+    assert_deterministic,
+    measure_determinism,
+)
+
+pytestmark = pytest.mark.use_module_device({"l1_small_size": 24576})
+
+_COMPARISONS = ("eager runs", "trace replays", "trace vs eager")
+
+
+def _tile(device, value):
+    return ttnn.from_torch(value, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+
+def _dram_allocated(device):
+    return ttnn.get_memory_view(device, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
+
+
+def test_result_lines():
+    result = Determinism("op", (Mismatch("eager runs", "out", (0, 3), "chip 0: 1/4 elements differ"),))
+    assert not result.ok
+    assert result.failures == ("op: out differs in eager runs on chips [0, 3]: chip 0: 1/4 elements differ",)
+    metadata = Determinism("op", (Mismatch("eager runs", "out", (), "run 1 has dtype X, run 0 Y"),))
+    assert metadata.failures == ("op: out differs in eager runs: run 1 has dtype X, run 0 Y",)
+    assert Determinism("op", ()).ok and Determinism("op", ()).failures == ()
+
+
+def test_deterministic_op_passes_and_frees(device):
+    x = _tile(device, torch.randn(64, 64))
+    assert measure_determinism(device, lambda: ttnn.add(x, x), name="add") == Determinism("add", ())
+    # The first call also compiles programs, whose binaries stay in DRAM; a second call must leave nothing allocated
+    # (no output, snapshot or marker kept alive past the call).
+    before = _dram_allocated(device)
+    assert measure_determinism(device, lambda: ttnn.add(x, x), name="add").ok
+    assert _dram_allocated(device) == before, "measure_determinism kept device memory after returning"
+    assert_deterministic(device, lambda: [ttnn.add(x, x), ttnn.multiply(x, x)], name="add and multiply")
+
+
+def test_l1_output_is_snapshotted_in_dram(device):
+    x = _tile(device, torch.randn(64, 64))
+    step = lambda: ttnn.add(x, x, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert measure_determinism(device, step, name="add in L1").ok
+    l1 = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    dram = _dram_allocated(device)
+    assert measure_determinism(device, step, name="add in L1").ok
+    assert ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank == l1
+    assert _dram_allocated(device) == dram
+
+
+def test_in_place_increment_fails_every_comparison(device):
+    acc, one = _tile(device, torch.zeros(32, 32)), _tile(device, torch.ones(32, 32))
+
+    def step():  # a fresh copy of a buffer that grows every call
+        ttnn.add(acc, one, output_tensor=acc)
+        return ttnn.clone(acc)
+
+    result = measure_determinism(device, step, name="increment", outputs=["out"])
+    assert [(m.comparison, m.output, m.chips) for m in result.mismatches] == [(c, "out", (0,)) for c in _COMPARISONS]
+    eager, replays, traced = result.failures  # the last eager run and the last replay are 9 increments ahead
+    assert (
+        eager
+        == "increment: out differs in eager runs on chips [0]: chip 0: 1024/1024 elements differ in run 9, max |diff| 9.0e+00"
+    )
+    assert replays.endswith("1024/1024 elements differ in replay 9, max |diff| 9.0e+00")
+    assert "1024/1024 elements differ, max |diff|" in traced
+
+
+def test_only_the_second_output_varies(device):
+    x = _tile(device, torch.randn(32, 32))
+    acc, one = _tile(device, torch.zeros(32, 32)), _tile(device, torch.ones(32, 32))
+
+    def step():
+        ttnn.add(acc, one, output_tensor=acc)
+        return [ttnn.add(x, x), ttnn.clone(acc)]
+
+    result = measure_determinism(device, step, name="pair", outputs=["a", "b"])
+    assert {m.output for m in result.mismatches} == {"b"}
+    assert len(result.mismatches) == 3
+    assert all("elements differ" in m.detail for m in result.mismatches)
+
+
+def test_returned_caller_buffer_is_compared_and_kept(device):
+    x = _tile(device, torch.randn(32, 32))
+    cache, one = _tile(device, torch.zeros(32, 32)), _tile(device, torch.ones(32, 32))
+
+    def same():  # writes the caller's buffer with the same value every call, returns that very object
+        ttnn.add(x, x, output_tensor=cache)
+        return [ttnn.multiply(x, x), cache]
+
+    assert_deterministic(device, same, name="same", outputs=["out", "cache"])
+    assert cache.is_allocated()
+
+    def growing():  # the caller's buffer drifts: a fresh-output-only check would miss it
+        ttnn.add(cache, one, output_tensor=cache)
+        return [ttnn.multiply(x, x), cache]
+
+    result = measure_determinism(device, growing, name="growing", outputs=["out", "cache"])
+    assert {m.output for m in result.mismatches} == {"cache"}
+    assert {m.comparison for m in result.mismatches} == set(_COMPARISONS)
+    assert cache.is_allocated()
+    assert ttnn.to_torch(cache).float().abs().max() > 0
+
+
+def _moving_step(device, eager_calls):
+    """A step whose output moves from DRAM to L1 after `eager_calls` calls."""
+    x = _tile(device, torch.randn(32, 32))
+    calls = []
+
+    def step():
+        calls.append(None)
+        memory = ttnn.DRAM_MEMORY_CONFIG if len(calls) <= eager_calls else ttnn.L1_MEMORY_CONFIG
+        return ttnn.add(x, x, memory_config=memory)
+
+    return step
+
+
+def test_metadata_change_is_a_mismatch(device):
+    result = measure_determinism(device, _moving_step(device, 1), name="moves", outputs=["sum"])
+    # reported once, at the first run that changed; the output is not compared again
+    assert [(m.comparison, m.output, m.chips) for m in result.mismatches] == [("eager runs", "sum", ())]
+    assert result.failures[0].startswith("moves: sum differs in eager runs: run 1 has memory config ")
+
+
+def test_metadata_change_under_trace_is_a_mismatch(device):
+    result = measure_determinism(device, _moving_step(device, determinism._RUNS), name="moves", outputs=["sum"])
+    assert [(m.comparison, m.output, m.chips) for m in result.mismatches] == [("trace vs eager", "sum", ())]
+    assert result.mismatches[0].detail.startswith("the trace has memory config ")
+
+
+def test_assert_deterministic_raises_with_every_failure(device, expect_error):
+    acc, one = _tile(device, torch.zeros(32, 32)), _tile(device, torch.ones(32, 32))
+
+    def step():
+        ttnn.add(acc, one, output_tensor=acc)
+        return ttnn.clone(acc)
+
+    with expect_error(AssertionError, "increment is not deterministic") as error:
+        assert_deterministic(device, step, name="increment", outputs=["out"])
+    lines = str(error.value).splitlines()
+    assert lines[0] == "increment is not deterministic (10 eager runs, 10 trace replays):"
+    assert [line.split(" on chips")[0] for line in lines[1:]] == [
+        f"increment: out differs in {c}" for c in _COMPARISONS
+    ]
+
+
+def test_misuse_raises_value_error(device, expect_error):
+    x = _tile(device, torch.randn(32, 32))
+    with expect_error(ValueError, "outputs names 2 tensors, the step returned 1"):
+        measure_determinism(device, lambda: ttnn.add(x, x), name="add", outputs=["a", "b"])
+    with expect_error(ValueError, "step returned no tensors"):
+        measure_determinism(device, lambda: [], name="nothing")
+
+
+def test_run_count_is_read_at_call_time(device, monkeypatch):
+    x = _tile(device, torch.randn(32, 32))
+    calls = []
+
+    def step():
+        calls.append(None)
+        return ttnn.add(x, x)
+
+    monkeypatch.setattr(determinism, "_RUNS", 3)
+    assert measure_determinism(device, step, name="add").ok
+    assert len(calls) == 3 + 2  # 3 eager runs, then TracedStep's compile run and its captured call
