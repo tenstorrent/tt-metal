@@ -5,6 +5,7 @@
 
 #include <optional>
 
+#include "device/groupnorm_device_operation_types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -17,9 +18,11 @@ namespace ttnn {
 //                          height sharded
 //   num_groups             >= 1, divides C
 //   epsilon                > 0
-//   weight, bias           optional (1, 1, 1, C), sharing dtype and layout
-//   memory_config          interleaved input: None / DRAM interleaved (DRAM output) or L1 interleaved; sharded input:
-//                          None or the input's own config
+//   weight, bias           optional (1, 1, 1, C), sharing dtype and layout. Native's packed ROW_MAJOR (1, 1, K, 32)
+//                          (create_group_norm_weight_bias_rm) is unpacked the way native read it; deprecated, warns
+//                          once
+//   memory_config          interleaved input: DRAM or L1 interleaved, nullopt = the input's own (as native); sharded
+//                          input: nullopt or the input's own config
 //   inplace                true: sharded input only, the result overwrites the input's shard and the input is
 //                          returned. nullopt: in place for a sharded input when no output_tensor is given and
 //                          output_layout (if set) keeps the input's layout, out of place otherwise
@@ -31,7 +34,8 @@ namespace ttnn {
 // Deprecated (warn once per process each, removal tracked by TODO(#<removal issue>)):
 //   input_mask, negative_mask, core_grid, num_out_blocks, use_welford  ignored
 //   dtype                  must equal the input's dtype, as on the native op (the output always has it)
-//   output_layout          applied to the result with ttnn::to_layout when it differs from the op's own layout
+//   output_layout          the result's layout, via ttnn::to_layout when it differs from the op's own; nullopt =
+//                          the input's (as native)
 //
 // Refusals: std::invalid_argument (ValueError) for structural errors; UnsupportedAxisValue / ExcludedCell /
 // PlanNotImplemented (NotImplementedError) for inputs outside the support contract or with no plan that fits.
@@ -54,3 +58,28 @@ Tensor group_norm(
     const std::optional<Tensor>& output_tensor = std::nullopt);
 
 }  // namespace ttnn
+
+namespace ttnn::operations::normalization::group_norm {
+
+// inplace=None: in place exactly where the native default (true) ran, a sharded input with no preallocated output
+// and no layout change.
+bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional<Layout> output_layout);
+
+// What ttnn::group_norm launches for plain weight / bias, with native's output memory default (the input's own)
+// applied. group_norm_plan resolves through it too, so a plan describes the call that runs.
+struct ResolvedCall {
+    GroupNormParams params;  // support-checked, l1_budget measured
+    // Set when native's default L1 interleaved output has no L1 plan: the op writes DRAM and the result moves here.
+    std::optional<MemoryConfig> move_output_to;
+};
+ResolvedCall resolve_call(
+    const Tensor& input,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    bool in_place,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor);
+
+}  // namespace ttnn::operations::normalization::group_norm

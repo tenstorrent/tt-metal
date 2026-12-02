@@ -364,14 +364,16 @@ def run_group_norm(
         ttnn_input, num_groups, weight=ttnn_gamma, bias=ttnn_beta, epsilon=eps, inplace=inplace, **out_kw
     )
 
-    out_buffer = ttnn.BufferType.L1 if out_mem == "L1_INTERLEAVED" else ttnn.BufferType.DRAM
+    # memory_config=None keeps the input's buffer, as the native op did.
+    out_buffer = (
+        ttnn.BufferType.L1 if out_mem == "L1_INTERLEAVED" or in_buffer_of(inputs) == "L1" else ttnn.BufferType.DRAM
+    )
     check_placement(input_cfg, input_address, ttnn_output, sharded=sharded, inplace=inplace, out_buffer=out_buffer)
-    # The output layout is the input's when sharded, TILE when interleaved.
     check_output(
         ttnn_output,
         expected,
         shape=shape,
         dtype=dtype,
-        expected_layout=layout if sharded else ttnn.TILE_LAYOUT,
+        expected_layout=layout,
         tolerance=tolerance,
     )

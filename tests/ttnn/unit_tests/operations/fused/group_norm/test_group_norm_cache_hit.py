@@ -57,7 +57,7 @@ def test_cache_hit_rewrites_eps_and_buffers(device, shape, num_groups, grid, lay
             expected,
             shape=list(shape),
             dtype=ttnn.bfloat16,
-            expected_layout=layout if grid is not None else ttnn.TILE_LAYOUT,
+            expected_layout=layout,
             tolerance=TOLERANCES[ttnn.bfloat16],
         )
         # Freed before the next call, so the next input can land at the same address.

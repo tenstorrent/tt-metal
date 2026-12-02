@@ -7,7 +7,7 @@ What ttnn.group_norm derives on its own instead of taking it as an argument.
   * group membership: derived from num_groups alone; with HW % 32 != 0, whatever the TILE pad rows hold must not
     change the output.
   * output dtype: always the input dtype.
-  * output layout: TILE for a TILE interleaved input; the input's layout for a block-sharded input.
+  * output layout: the input's, interleaved or block sharded.
 """
 
 import pytest

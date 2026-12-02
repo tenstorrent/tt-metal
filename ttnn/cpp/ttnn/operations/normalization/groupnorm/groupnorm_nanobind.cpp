@@ -56,14 +56,14 @@ nb::dict plan_group_norm(
     float epsilon,
     const std::optional<Tensor>& weight,
     const std::optional<Tensor>& bias,
-    bool inplace,
+    std::optional<bool> inplace,
     const std::optional<MemoryConfig>& memory_config) {
-    gn::GroupNormParams params =
-        gn::check_support(input_tensor, num_groups, weight, bias, epsilon, inplace, memory_config);
     const std::optional<Tensor> no_output;
-    params.l1_budget = gn::l1_budget_before_output(input_tensor, no_output);
+    const bool in_place = inplace.value_or(gn::default_in_place(input_tensor, false, std::nullopt));
+    const gn::ResolvedCall call =
+        gn::resolve_call(input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output);
     const gn::GroupNormInputs tensors{.input = input_tensor, .gamma = weight, .beta = bias, .output = no_output};
-    const gn::planner::Plan& plan = gn::planner::solve_plan(gn::plan_inputs(params, tensors));
+    const gn::planner::Plan& plan = gn::planner::solve_plan(gn::plan_inputs(call.params, tensors));
 
     nb::dict out;
     out["N"] = plan.N;
@@ -135,10 +135,12 @@ void bind_group_norm(nb::module_& mod) {
 
         Keyword Args:
             epsilon (float): > 0. Defaults to 1e-12.
-            weight (ttnn.Tensor, optional): (1, 1, 1, C) scale.
+            weight (ttnn.Tensor, optional): (1, 1, 1, C) scale. The previous group_norm's packed ROW_MAJOR
+                (1, 1, K, 32) layout (ttnn.create_group_norm_weight_bias_rm) is still read as before, at the cost of
+                extra device ops per call; deprecated.
             bias (ttnn.Tensor, optional): (1, 1, 1, C) shift; same dtype and layout as weight.
-            memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM (default) or L1 interleaved
-                output; sharded input: None or the input's own config.
+            memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM or L1 interleaved output,
+                defaults to the input's own; sharded input: None or the input's own config.
             inplace (bool, optional): True: sharded input only; write the result over the input shard and return
                 the input. False: always allocate a new output. Defaults to None: in place for a sharded input
                 when no output_tensor is given and output_layout (if set) keeps the input's layout, so the
@@ -157,15 +159,14 @@ void bind_group_norm(nb::module_& mod) {
             num_out_blocks (int, optional): ignored; the op sizes its own L1 blocking.
             use_welford (bool): ignored; the op always computes two-pass statistics with fp32 accumulation.
             dtype (ttnn.DataType, optional): must equal the input's dtype, which the output always has.
-            output_layout (ttnn.Layout, optional): when it differs from the op's own output layout the result
-                is converted with ttnn.to_layout; not allowed with inplace=True or a differently laid out
-                output_tensor.
-
-            Weight and bias packed by ttnn.create_group_norm_weight_bias_rm are refused; pass (1, 1, 1, C).
+            output_layout (ttnn.Layout, optional): the result's layout, converted with ttnn.to_layout when it
+                differs from the op's own; defaults to the input's layout. Not allowed with inplace=True or a
+                differently laid out output_tensor.
 
         Returns:
-            ttnn.Tensor: the normalized tensor, the input's dtype; TILE interleaved for an interleaved input,
-            the input's layout and shard spec for a sharded one.
+            ttnn.Tensor: the normalized tensor, with the input's dtype, the input's layout unless output_layout
+            is given, and the input's memory config unless memory_config is given. With inplace=None a sharded
+            input's result is the input itself.
 
         Raises:
             ValueError: structural errors (rank, shape[1], num_groups, weight / bias shape, epsilon, inplace,
@@ -194,15 +195,15 @@ void bind_group_norm(nb::module_& mod) {
     mod.def(
         "group_norm_plan",
         &plan_group_norm,
-        "The plan group_norm would run for these inputs, without a launch. Raises the op's refusals; returns the "
-        "plan's scalars as a dict.",
+        "The plan group_norm would run for these inputs, without a launch, with group_norm's defaults (inplace=None, "
+        "memory_config=None). Raises the op's refusals; returns the plan's scalars as a dict.",
         nb::arg("input_tensor"),
         nb::arg("num_groups"),
         nb::kw_only(),
         nb::arg("epsilon") = 1e-12,
         nb::arg("weight") = nb::none(),
         nb::arg("bias") = nb::none(),
-        nb::arg("inplace") = false,
+        nb::arg("inplace") = nb::none(),
         nb::arg("memory_config") = nb::none());
 }
 

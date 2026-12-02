@@ -65,7 +65,8 @@ def _run_and_check(device, shape, num_groups, *, layout, affine="gamma_beta", ep
 
     tt_output = ttnn.group_norm(tt_input, num_groups, weight=tt_gamma, bias=tt_beta, epsilon=eps)
 
-    # Output contract for an interleaved input: TILE, DRAM interleaved, same dtype and shape.
+    # Output contract for an interleaved input (as the native op): the input's layout, DRAM interleaved like the input,
+    # same dtype and shape.
     out_cfg = tt_output.memory_config()
     assert out_cfg.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
     assert out_cfg.buffer_type == ttnn.BufferType.DRAM
@@ -74,7 +75,7 @@ def _run_and_check(device, shape, num_groups, *, layout, affine="gamma_beta", ep
         expected,
         shape=list(shape),
         dtype=ttnn.bfloat16,
-        expected_layout=ttnn.TILE_LAYOUT,
+        expected_layout=layout,
         tolerance=TOLERANCES[ttnn.bfloat16],
     )
 
