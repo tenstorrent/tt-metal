@@ -46,8 +46,9 @@ from .settings import settings
 NS = 6  # entry slots a piece (tt/owned_gather.NS)
 NW = 8  # destination-map words (8 chips a word: 64 chips)
 TW = 64  # words a piece (a table page: 256 B)
-NSLOT = 8  # deadline slots (arrival counters on the home core)
-MAXP = 16  # pieces a table (a chunk: <= 3 a deadline source, NSLOT / 2 sources)
+NSLOT = 12  # deadline slots (arrival counters on the home core; GZ.1: 3 a source, its keys / history / tails)
+MAXP = 16  # pieces a table (a chunk: <= 3 a deadline source; the kernel's walk holds <= 32)
+PROGP = 16  # GZ.1: progress pages after the pieces, one an engine core (home 0, port i 1 + i), zeroed a chunk
 BATCH = 4  # packets a half batch (tt/owned_gather.BATCH)
 SPIN = 1 << 28  # polls of a bounded wait
 MODE_REGION, MODE_DRAIN = 0, 1
@@ -153,8 +154,9 @@ class Engine:
         self.sems = [ttnn.create_global_semaphore(mesh, crs, 0, ttnn.BufferType.L1_SMALL) for _ in range(2)]
         self.sems += [ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL) for _ in range(NSLOT)]
         self.sem_addr = [int(ttnn.get_global_semaphore_address(s)) for s in self.sems]
+        assert len(self.cores) <= PROGP, len(self.cores)
         self.table = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, MAXP, TW]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+            ttnn.Shape([1, 1, MAXP + PROGP, TW]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
         groups = []
         for r in range(self.R_mesh):
@@ -180,6 +182,8 @@ class Engine:
         for c in self.cores:
             sc += [int(c.x), int(c.y)]
         self.splan = ttnn.bringup.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[0]])
+        # GZ.1: the device ready word (GE.1's cursor semaphore): the same signal program on its address
+        self.rplan = ttnn.bringup.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[1]])
         self.gen, self.tag, self.np = 0, 0, 0
         self.launches = 0  # (diagnostic, tests)
 
@@ -240,12 +244,13 @@ class Engine:
         return axis == 0 and all(self.torus) and len(set(dest)) == 1 and dest[0] is not None
 
     def write_table(self, pieces: list) -> None:
-        """A chunk's table (every chip the same) and a new tag (every core's cursor from the start)."""
+        """A chunk's table (every chip the same) with every core's progress page zeroed (GZ.1: each core's quanta sent
+        a piece; every walk from the start) and a new tag."""
         import torch
 
         t0 = time.perf_counter()
         assert len(pieces) <= min(MAXP, 255), len(pieces)
-        t = torch.zeros(1, 1, MAXP, TW, dtype=torch.int64)
+        t = torch.zeros(1, 1, MAXP + PROGP, TW, dtype=torch.int64)
         for i, w in enumerate(pieces):
             t[0, 0, i] = torch.tensor(w, dtype=torch.int64)
         host = ttnn.from_torch(
@@ -257,13 +262,15 @@ class Engine:
         _host("table", t0)
 
     # ------------------------------------------------------------------ launches
-    def region(self, ready: int, oob: int | None = None) -> int:
+    def region(self, ready: int, oob: int | None = None, look: bool = False, dyn: bool = False) -> int:
         """Launch the walk beside a region's compute (its cores' sub-device); returns the launch's generation (the
-        control words ``signal`` writes for it)."""
+        control words ``signal`` writes for it). ``look`` (GZ.1, OV-108): a not-ready piece is passed over for the next
+        ready one in table order (off: the walk stops there, GE.1). ``dyn`` (GZ.1): the ready word's bits (``ready_bits``,
+        written in queue order during the region) count too, and a walk with nothing ready waits for them or STOP."""
         t0 = time.perf_counter()
         self.gen = (self.gen + 1) & 0x3FFFFFFF
         vals = [MODE_REGION, self.gen, int(ready) & 0xFFFFFFFF, 0, 0, self.tag, self.np]
-        vals.append(NO_PIECE if oob is None else int(oob))
+        vals += [NO_PIECE if oob is None else int(oob), int(bool(look)) | (2 if dyn else 0), MAXP]
         ttnn.bringup.gather_engine([self.table], self.plan, vals)
         self.launches += 1
         _host("region", t0)
@@ -277,13 +284,22 @@ class Engine:
         ttnn.bringup.gather_engine([self.table], self.splan, [((g << 2) | int(state)) & 0xFFFFFFFF])
         _host("signal", t0)
 
+    def ready_bits(self, bits: int, gen: int | None = None) -> None:
+        """GZ.1: ready bits 0-7 for launch ``gen`` (default: the last) from the compute side, in queue order after the
+        step before it (the launch must be ``dyn``)."""
+        t0 = time.perf_counter()
+        g = self.gen if gen is None else gen
+        assert 0 <= int(bits) < 256, bits
+        ttnn.bringup.gather_engine([self.table], self.rplan, [(((g & 0xFFFFFF) << 8) | int(bits)) & 0xFFFFFFFF])
+        _host("ready", t0)
+
     def drain(self, upto: int, slots: int, oob: int | None = None) -> None:
         """Every piece before ``upto`` sent (the out-of-band piece ``oob`` whole first), then the arrivals of the
         deadline slots in the bit mask ``slots`` awaited on every chip and taken back."""
         assert 0 <= int(slots) < (1 << NSLOT), slots
         t0 = time.perf_counter()
         vals = [MODE_DRAIN, self.gen, 0, int(upto), int(slots), self.tag, self.np]
-        vals.append(NO_PIECE if oob is None else int(oob))
+        vals += [NO_PIECE if oob is None else int(oob), 0, MAXP]
         ttnn.bringup.gather_engine([self.table], self.plan, vals)
         self.launches += 1
         _host("drain", t0)

@@ -319,6 +319,18 @@ class PackedChunk:
         each into its own lane's buffers."""
         m = self.model
         hide = self.oc.hide if self.oc is not None else None
+        if hide is not None and hide.dec_layer is not None and hide.keys_early():
+            # GZ.1 (GATHER_ENGINE_KEYS_EARLY): source by source, each source's key piece ready once its decodes run
+            srcs = sorted(m.index_sources())
+
+            def step_src(_, r, i):
+                self.enter(r)
+                if m._kpf_start is not None:
+                    m.prefetch_index_keys(only=i, keep=i != srcs[-1])
+                self.leave(r)
+
+            hide.decodes_src([(i, [lambda prev, r=r, i=i: step_src(prev, r, i) for r in self.segs]) for i in srcs])
+            return
         if hide is not None and hide.dec_layer is not None:  # PB.3H: the decodes beside prefetch gathers
 
             def step(_, r):

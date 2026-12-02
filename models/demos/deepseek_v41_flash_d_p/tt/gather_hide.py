@@ -90,6 +90,7 @@ LOG: list = []  # (diagnostic, with history_gather.TRACE on) per region: (lanes 
 DRAIN_LOG: list = (
     []
 )  # (diagnostic, GE.1, with history_gather.TRACE on) per deadline drain: (source, slot before, after)
+DRAIN_KINDS: list = []  # (diagnostic, GZ.1) DRAIN_LOG's deadline kinds ("k" / "h" / "all"), the packed drains'
 
 K_STAMP = 7  # P1.8: ttnn.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
 _STAMP_KERNEL = r"""
@@ -361,6 +362,9 @@ REGION_GATHERS_JOINT = {"attn": 3, "dec": 4, "topk": 2, "tails": 1}
 # ~0.64, tails 0.20-0.22; the decodes their estimate): an underestimate only launches a region more (host ~0.25 ms)
 ENGINE_BYTES_MS = 29e6
 ENGINE_COVER_ATTN_MS, ENGINE_COVER_TOPK_MS, ENGINE_COVER_TAILS_MS, ENGINE_COVER_DEC = 1.0, 0.4, 0.15, 0.8
+# GZ.1 (GATHER_ENGINE_SCORE=on): the packed indexer score's cover a 1M-token longest history (GE.1 profile: the
+# indexer section 23 ms at 4x2k 1M, 18 at 786k over the source layers' scores and top-ks; set below it)
+ENGINE_COVER_SCORE_MS_M = 4.0
 
 
 def plan_flags() -> str:
@@ -561,6 +565,24 @@ class Hide:
                 keys.make_plan(self.order, self.dec_layer, self.oc.model.index_sources(), spread="b" in self.flags)
                 if "c" in self.flags and self.long:
                     self._trim_keys(keys)
+
+    def keys_early(self) -> bool:
+        """GZ.1 (GATHER_ENGINE_KEYS_EARLY=on, the engine's chunk): the decodes source by source (``decodes_src``)."""
+        return self.eng is not None and getattr(self, "e_kearly", False) and self._e_live()
+
+    def decodes_src(self, groups: list) -> None:
+        """GZ.1: the index-key decodes as ``groups`` [(source, its steps: one a segment)] in index-source order, one
+        engine region (the walk reads the device ready word): after each source's decodes are enqueued, its key piece's
+        ready bit (queue order: the engine sends rows the decodes have written)."""
+        self.dec_done = True
+        eng, bits, steps = self.eng, 0, []
+        for s, ss in groups:
+            steps += ss
+            if s in self.e_kbit:
+                bits |= 1 << self.e_kbit[s]
+                steps.append(lambda prev, b=bits: (_as_sends(lambda: eng.ready_bits(b)), prev)[1])
+        self._e_region(("dec",), steps, "attention", dyn=True)
+        self._e_keys_ready()
 
     def _trim_keys(self, keys) -> None:
         """GH.1 (c) without (b): each region's key pieces cut to the cover the history plan left there; the rest sent
@@ -1033,7 +1055,12 @@ class Hide:
                 if max(tops) > 0:
                     kdem[s] = (ents, tops)
         srcs = sorted(set(self.groups) | set(kdem))
-        if 2 * len(srcs) > gather_engine.NSLOT:
+        # GZ.1 (GATHER_ENGINE_ORDER): consumer = K(s), H(s), T(s) a source, each its own deadline slot (the keys
+        # drained before the score, the history and tails before sparse_sdpa); source = GE.1's H(s), K(s), T(s), H and
+        # K in one slot drained before the score
+        cons = str(settings.get("GATHER_ENGINE_ORDER")) == "consumer"
+        per = 3 if cons else 2
+        if per * len(srcs) > gather_engine.NSLOT:
             return
         pieces = []
         est = 0.0  # (the walk's estimated ms a chip at the engine's rate: when a region is worth a launch)
@@ -1041,9 +1068,35 @@ class Hide:
         self.packs = {}  # (``_pack``'s: item -> its prefetch plan, once a chunk)
         self.e_slot, self.e_end, self.e_tail, self.e_hbit, self.e_hj = {}, {}, {}, {}, {}
         self.e_kpred, self.e_tents = {}, {}
-        bit = 2
+        self.e_dl = []  # GZ.1: the deadlines in table order [(kind "k" / "h" / "all", source, upto, slot mask)]
+        self.e_tslot, self.e_hslot = {}, {}
+        pinfo = []  # (diagnostic) the walked pieces in table order: (kind, source, est ms, ready bit)
+        # ready bits: 0 always; GZ.1: 1 + j the j-th index source's keys (each its own: GATHER_ENGINE_KEYS_EARLY marks
+        # them ready one by one on the device; < 8, the device ready word's bits); then the history packs
+        self.e_kbit = {s_: 1 + j for j, s_ in enumerate(sorted(kdem))}
+        assert len(self.e_kbit) < 8, self.e_kbit
+        bit = 1 + len(self.e_kbit) if self.e_kbit else 2
         for k, s in enumerate(srcs):
-            self.e_slot[s] = 2 * k
+            kslot, hslot, tslot = (per * k, per * k + 1, per * k + 2) if cons else (per * k, per * k, per * k + 1)
+            self.e_slot[s], self.e_hslot[s], self.e_tslot[s] = kslot, hslot, tslot
+
+            def add_keys():
+                ents, tops = kdem[s]
+                ik0 = ents[0][0]
+                tb, band = owned_keys._page(int(ik0.width))
+                kents = [(b_.tensor, 0, t // 32 * band) for (_, b_), t in zip(ents, tops)]
+                out = keys._out(ents)
+                kb = self.e_kbit[s]
+                pieces.append(eng.piece(out, int(ik0.crows) // 32 * band, 1, tb, kents, keys.dest, kb, kslot, q_us))
+                self.e_kpred[s] = tops
+                ms_ = (eng.R_mesh - 1) * (max(tops) // 32 * band) * tb / ENGINE_BYTES_MS
+                self.e_sim.append([ms_, kb])
+                pinfo.append(("K", s, round(ms_, 3), kb))
+                return ms_
+
+            if cons and s in kdem:
+                est += add_keys()
+                self.e_dl.append(("k", s, len(pieces), 1 << kslot))
             g = self.groups.get(s)
             if g is not None:
                 j = next(t for t, it in enumerate(self.items) if it[0] == s)
@@ -1052,36 +1105,35 @@ class Hide:
                 hs = [(int(st) // chunk) * (ckv.stripe // ckv.ratio) for ckv, st in zip(g.ckvs, g.starts)]
                 if max(hs) > 0:
                     ents = [(loc.tensor, 0, h) for loc, h in zip(self._locs(g, ("item", j)), hs)]
-                    pieces.append(eng.piece(buf.tensor, R, axis, page, ents, g.dest, bit, 2 * k, q_us))
+                    pieces.append(eng.piece(buf.tensor, R, axis, page, ents, g.dest, bit, hslot, q_us))
                     self.e_hbit[s], self.e_hj[s] = bit, j
                     G = eng.n if axis == 0 else eng.R_mesh
                     est += (G - 1) * max(hs) * page / ENGINE_BYTES_MS
                     self.e_sim.append([(G - 1) * max(hs) * page / ENGINE_BYTES_MS, bit])
+                    pinfo.append(("H", s, round((G - 1) * max(hs) * page / ENGINE_BYTES_MS, 3), bit))
                     bit += 1
-            if s in kdem:
-                ents, tops = kdem[s]
-                ik0 = ents[0][0]
-                tb, band = owned_keys._page(int(ik0.width))
-                kents = [(b_.tensor, 0, t // 32 * band) for (_, b_), t in zip(ents, tops)]
-                out = keys._out(ents)
-                pieces.append(eng.piece(out, int(ik0.crows) // 32 * band, 1, tb, kents, keys.dest, 1, 2 * k, q_us))
-                self.e_kpred[s] = tops
-                est += (eng.R_mesh - 1) * (max(tops) // 32 * band) * tb / ENGINE_BYTES_MS
-                self.e_sim.append([(eng.R_mesh - 1) * (max(tops) // 32 * band) * tb / ENGINE_BYTES_MS, 1])
+            if not cons and s in kdem:
+                est += add_keys()
             if g is not None:
                 tents = []
                 for ckv, st, loc, h in zip(g.ckvs, g.starts, self._locs(g, ("tail",)), hs):
                     nb = -(-(int(st) + chunk) // chunk)
                     tents.append((loc.tensor, h, nb * ckv.stripe // ckv.ratio))
                 self.e_tail[s], self.e_tents[s] = len(pieces), [(h, lr) for _, h, lr in tents]
-                pieces.append(eng.piece(buf.tensor, R, axis, page, tents, g.dest, 0, 2 * k + 1, q_us, oob=True))
+                pieces.append(eng.piece(buf.tensor, R, axis, page, tents, g.dest, 0, tslot, q_us, oob=True))
             self.e_end[s] = len(pieces)
+            if g is not None or not cons:
+                self.e_dl.append(("h" if cons else "all", s, len(pieces), 1 << hslot))
         assert bit <= 32, bit
         eng.write_table(pieces)
         self.eng = eng
-        self.e_ready = 1  # (bit 0: always; 1: the keys; 2..: the history packs)
+        self.e_ready = 1  # (bit 0: always; e_kbit: the keys; then the history packs)
+        self.e_kmask = sum(1 << b_ for b_ in self.e_kbit.values())
         self.e_packs = [s for s in srcs if s in self.e_hbit]  # (in reader order: the first packed before region 1)
-        self.e_drained, self.e_tsent = set(), set()
+        self.e_drained, self.e_tsent = set(), set()  # (drained: GZ.1 deadline indices into e_dl)
+        self.e_look = str(settings.get("GATHER_ENGINE_LOOKAHEAD")) == "on"  # GZ.1 (OV-108)
+        self.e_score = str(settings.get("GATHER_ENGINE_SCORE")) == "on"  # GZ.1
+        self.e_kearly = str(settings.get("GATHER_ENGINE_KEYS_EARLY")) == "on" and bool(self.e_kbit)  # GZ.1
         self.e_backoff = {
             "none": (),
             "dec": ("dec",),
@@ -1094,6 +1146,8 @@ class Hide:
         # drained at the deadline
         self.e_skip = str(settings.get("GATHER_ENGINE_SKIP")) == "est"
         self.e_cover = {"attn": ENGINE_COVER_ATTN_MS, "topk": ENGINE_COVER_TOPK_MS, "tails": ENGINE_COVER_TAILS_MS}
+        hmax = max(int(st) for g in self.groups.values() for st in g.starts)
+        self.e_cover["score"] = ENGINE_COVER_SCORE_MS_M * hmax / 1e6
         us = 0.0
         if self.dec_layer is not None:  # (the decodes' cover, gather_hide._long_plan's estimate)
             for r in self.oc.pk.segs:
@@ -1107,6 +1161,9 @@ class Hide:
         LAST_PLAN.clear()
         LAST_PLAN.update(
             engine=[(str(s), self.e_slot[s], self.e_end[s]) for s in srcs],
+            deadlines=[(kd, s_, up) for kd, s_, up, _ in self.e_dl],
+            order="consumer" if cons else "source",
+            piece_est=pinfo,
             pieces=len(pieces),
             quantum_us=q_us,
             est_ms=round(est, 3),
@@ -1126,7 +1183,7 @@ class Hide:
     def _e_keys_ready(self) -> None:
         """After the decodes' region: the key pieces' bit on; Keys sends at its finish only the rows past what the
         table sends (the rows each segment's decodes held, to the table's predicted rows)."""
-        self.e_ready |= 2
+        self.e_ready |= self.e_kmask
         keys = getattr(self.oc, "keys", None)
         if keys is None:
             return
@@ -1147,6 +1204,8 @@ class Hide:
             if left <= 0.0:
                 continue
             if not (self.e_ready >> bit) & 1:
+                if self.e_look:  # GZ.1 (OV-108): the walk passes over it
+                    continue
                 break
             tot += left
         return tot
@@ -1159,15 +1218,17 @@ class Hide:
             if p[0] <= 0.0:
                 continue
             if not (self.e_ready >> p[1]) & 1:
+                if self.e_look:
+                    continue
                 return
             t = min(p[0], cover)
             p[0] -= t
             cover -= t
 
     def _e_live(self) -> bool:
-        return len(self.e_drained) < len(self.e_slot)
+        return len(self.e_drained) < len(self.e_dl)
 
-    def _e_region(self, key, steps: list, section: str, oob: int | None = None):
+    def _e_region(self, key, steps: list, section: str, oob: int | None = None, dyn: bool = False):
         """One region: the engine launched beside ``steps`` (sub-device 1), the next history pack after them (the
         engine runs beside it too; its bit from the next launch), then the STOP word; the clear joins both."""
         if self.e_packs and not (self.e_ready >> self.e_hbit[self.e_packs[0]]) & 1:  # (the first source: before)
@@ -1198,7 +1259,7 @@ class Hide:
                 log.append(("key", str(key), None))  # (diagnostic: the region's key, tests)
                 log.append(("start", None, st("compute")))
             profiler.signpost("history_gather")
-            gen = eng.region(self.e_ready, oob)
+            gen = eng.region(self.e_ready, oob, look=self.e_look, dyn=dyn)
             back = key[0] in self.e_backoff
             out = None
             with nonmm_on_mm_grid():
@@ -1230,7 +1291,7 @@ class Hide:
         """At source s's layer (after its compressor's writes): every segment's tails packed, then sent whole by the
         region's launch (out of band) beside ``steps``, then the rest of the walk."""
         g = self.groups.get(s)
-        if g is None or s != i or s in self.e_tsent or s in self.e_drained:
+        if g is None or s != i or s in self.e_tsent or self._e_hdone(s):
             return self._e_region(("tails", i), steps, "indexer")
         self._e_pack(s)  # (its markers: the tails start where the history ends)
         plan = history_gather.owned_tails_prepare(g, self.chunk, self._locs(g, ("tail",)))
@@ -1248,41 +1309,62 @@ class Hide:
         buf.owner = None
         self.e_tsent.add(s)
 
-    def drain_for(self, s: int) -> None:
-        """Source s's deadline (its first reader): every slot up to s's drained, in order (each: its history pack
-        if no region ran it, its tails if no tails region sent them and they are ready, then one drain launch)."""
-        if self.eng is None or s not in self.e_slot or s in self.e_drained:
+    def _e_hdone(self, s: int) -> bool:
+        """Source s's history deadline (GZ.1: "h", or GE.1's "all") is drained."""
+        return any(t in self.e_drained for t, d in enumerate(self.e_dl) if d[1] == s and d[0] != "k")
+
+    def drain_for(self, s: int, kind: str = "h") -> None:
+        """Source s's deadline ``kind`` (GZ.1, GATHER_ENGINE_ORDER=consumer: "k" before its indexer score, "h" before
+        its sparse_sdpa; source: one deadline a source, at the first of them): every deadline up to it drained, in
+        table order (each history deadline: its pack if no region ran it, its tails' slot if a tails region sent
+        them, then one drain launch; a keys deadline: one drain launch)."""
+        if self.eng is None or s not in self.e_slot:
+            return
+        want = None
+        for t, (kd, s2, _, _) in enumerate(self.e_dl):
+            if s2 == s and (kd == kind or kd == "all" or (kind == "h" and kd == "k" and want is None)):
+                want = t
+        if want is None:
             return
         st = stamps(self.mesh) if history_gather.TRACE is not None else None
-        for s2 in sorted(self.e_slot):
-            if s2 > s:
-                break
-            if s2 in self.e_drained:
+        for t in range(want + 1):
+            if t in self.e_drained:
                 continue
-            self._e_pack(s2)
-            oob, mask = None, 1 << self.e_slot[s2]
-            if s2 in self.e_tail:
+            kd, s2, upto, mask = self.e_dl[t]
+            if kd != "k":
+                self._e_pack(s2)
                 if s2 in self.e_tsent:
-                    mask |= 1 << (self.e_slot[s2] + 1)
+                    mask |= 1 << self.e_tslot[s2]
                 # (else: no tails region ran; the reader's gather sends the tails itself, _owned_complete)
             a = st("compute") if st is not None else None
-            _as_sends(lambda: self.eng.drain(self.e_end[s2], mask, oob))
+            _as_sends(lambda: self.eng.drain(upto, mask, None))
             if st is not None:
                 DRAIN_LOG.append((s2, a, st("compute")))
-            self.e_drained.add(s2)
+                DRAIN_KINDS.append(kd)
+            self.e_drained.add(t)
             STATS["flushed"] += 1
 
     def before_keys(self, s: int) -> None:
         """Before source s's owned key finish (tt/owned_keys.Keys.finish, its first reader of the keys): GE.1's drain
-        of the deadline (the engine's key pieces of s are in its table); a no-op off the engine (GH.1's plan sends the
-        rest at finish)."""
+        of the deadline (the engine's key pieces of s are in its table; GZ.1 consumer order: the keys' deadline only,
+        the history's at sparse_sdpa); a no-op off the engine (GH.1's plan sends the rest at finish)."""
         if self.eng is not None:
-            self.drain_for(s)
+            self.drain_for(s, "k")
+
+    def score(self, i: int, steps: list):
+        """GZ.1 (GATHER_ENGINE_SCORE=on): layer i's packed indexer score (the ring scorer on keys already gathered,
+        11 x 10, no fabric) as an engine region, after its keys' drain; else the steps alone."""
+        if self.eng is not None and self.e_score:
+            return self._e_region(("score", i), steps, "indexer")
+        out = None
+        for step in steps:
+            out = step(out)
+        return out
 
     def close(self) -> None:
         if self.eng is not None:  # (every slot drained: the arrival counters back at 0 for the next chunk)
             for s in sorted(self.e_slot):
-                self.drain_for(s)
+                self.drain_for(s, "h")
         self.items = []
         if self.long:
             self.lplan, self.unplaced, self.pack_at = defaultdict(list), [], defaultdict(list)

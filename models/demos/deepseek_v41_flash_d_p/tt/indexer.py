@@ -122,17 +122,19 @@ BSEL_CHECK = [None]  # tests: a callable (indexer, scores, block top-k, keys' va
 _WIDE_CFG = {}  # id(config) -> (config, its ccl_beyond_grid copy)
 
 
-def score_config(cfg):
+def score_config(cfg, gathered: bool = False):
     """P1.6d (CORE_CAPS=matmul, agent rule 18 as of owner 2026-12-01: only the matmul cores of a fused op are capped):
     the ring score's program config with the fork option ccl_beyond_grid, so the fused all-gather's worker column
     sits past max_grid (the 12th column of the Galaxy's 12 x 10) and the score's matmul cores keep the whole max_grid
     (11 x 10 = 110 instead of 10 x 10 = 100). ``cfg`` itself where no cap applies (max_grid 0), with CORE_CAPS=op
     (the workers inside max_grid, as before), inside a gather-hide region (column 11 is the gather sub-device's) or
-    on a build without the option. The same scores: each is one core's dot products and head sum on any grid."""
+    on a build without the option. The same scores: each is one core's dot products and head sum on any grid.
+    ``gathered`` (PB.KR keys_gathered: no all-gather, no worker column; the option changes no core): the wide config
+    inside a gather-hide region too (GZ.1's score region: one program in and out of it)."""
     if (
         not cfg.max_grid_x
         or settings.get("CORE_CAPS") != "matmul"
-        or in_region()
+        or (in_region() and not gathered)
         or not hasattr(cfg, "ccl_beyond_grid")
     ):
         return cfg

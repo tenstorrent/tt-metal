@@ -35,6 +35,18 @@ launched by the host.
 - Multicast (GS.1): per piece, `Engine.piece(..., mcast=True)` (flag F_MCAST): a whole-mesh piece whose every chip
   receives the same entry is sent by each port as its direction's branch of a 2D multicast (N / S half rings with
   E / W teeth, E / W half rows) instead of a unicast a destination. Needs a 2D torus (`Engine.mcast_ok`). Default off.
+- Lookahead (GZ.1, OV-108): per region launch (launch value 8; `Engine.region(..., look=True)`): a piece whose ready
+  bit is not in the mask is passed over and the next ready one in table order walked (table order stays the
+  priority; a started quantum completes). Off: the walk stops at the first not-ready piece (GE.1). Each core keeps its
+  quanta sent a piece in its progress page of the table buffer (pages `pbase + ci`, launch value 9; zeroed by the
+  host's table write a chunk; read at a launch's start, written back at its end), so any piece may be partly sent and
+  resumed later. Drains are unchanged (every piece before `upto`, whatever its ready bit).
+- Device ready word (GZ.1): launch value 8 bit 1 (`Engine.region(..., dyn=True)`): before each quantum the walk ORs
+  in the ready bits a device program wrote into the plan's second semaphore (sems[1], GE.1's unused cursor word) as
+  `((gen & 0xFFFFFF) << 8) | bits` (a stale generation is ignored); written by a one-core signal plan on that
+  semaphore (`Engine.ready_bits(bits)`, the model's `rplan`), so a piece becomes ready inside the region it is
+  produced in (the model: a source's index keys after that source's decodes). When nothing is selectable the walk
+  ends (it does not wait for the word).
 
 ## Measured
 - 8x4 Galaxy (blackhole), a 1M slot's history (4 segments x 8 chips, 8192 rows of 320 B an owner, 81 MB a chip
@@ -45,12 +57,15 @@ launched by the host.
   drain alone: unicast 5.05 ms (31 MB/ms a chip), F_MCAST 2.62 ms (60 MB/ms), the serial high_bw_all_gather it
   replaces 1.13 ms (140 MB/ms); outputs bit-identical on every chip (tests/test_single_gather_op.py).
 - In the model: results/GE.1_report.md and results/GS.1_report.md of deepseek_v41_flash_d_p (galaxy_8x4-full ledger).
+- GZ.1 (packed, lookahead + ready word + per-consumer deadlines): every deadline drain 0.014 ms at 524k-1M, exposure
+  a chunk 2.6 -> 0.7 ms at 1M, walls -1.9 to -2.7 ms at 786k-1M (results/GZ.1_report.md).
 
 ## Limits
 - Every buffer a table names DRAM interleaved (one accessor config, page sizes at run time); pages multiples of 64 B,
   <= the fabric payload (6208 B at most).
-- <= 64 chips, <= 6 entries a piece, <= 255 pieces a table (the cursor's 8-bit piece index; the model allocates 16), <= 65535 quanta a piece, <= 8 deadline
-  slots, <= 32 ready bits.
+- <= 64 chips, <= 6 entries a piece, <= 32 pieces a table (the walk's L1 scratch; the model allocates 16), the table
+  buffer: pieces then one progress page an engine core (the model: MAXP + PROGP pages), <= 65535 quanta a piece,
+  deadline slots: the plan's NSLOT (the model 12 since GZ.1), <= 32 ready bits.
 - 2D fabric only (`#error` otherwise, agent rule 4).
 - F_MCAST: the whole mesh (axis 0), one entry for every chip, a 2D torus on both axes; still X-link bound (24 of 31
   link crossings a byte on the E / W links of an 8x4): about half the ring all-gather's rate alone.
@@ -66,14 +81,17 @@ the table words, the launches). Raw calls:
 # groups: per chip [peer r, peer c, link, link index] a direction and link; sem_addr: control, cursor, NSLOT slots)
 plan = ttnn.bringup.gather_engine_plan(0, mesh_rows, mesh_cols, consts, groups, sem_addr)  # engine
 splan = ttnn.bringup.gather_engine_plan(1, mesh_rows, mesh_cols, [sx, sy, ncores, x0, y0, ...], [], [sem_addr[0]])
-# a chunk: the table (uint32 [1, 1, P, 64], one 64-word page a piece) written once
+# a chunk: the table (uint32 [1, 1, P + cores, 64], one 64-word page a piece, then the cores' progress pages, zero)
 ttnn.copy_host_to_device_tensor(host_table, table)
 # a region (inside the gather sub-device split): launch, compute ops, then STOP
-ttnn.bringup.gather_engine([table], plan, [0, gen, ready_mask, 0, 0, tag, n_pieces, 0xFFFFFFFF])  # MODE_REGION
+# (GZ.1: 10 values: ..., oob piece, lookahead 0 / 1, the first progress page = the table's piece pages)
+ttnn.bringup.gather_engine([table], plan, [0, gen, ready_mask, 0, 0, tag, n_pieces, 0xFFFFFFFF, look | 2 * dyn, P])  # REGION
+rplan = ttnn.bringup.gather_engine_plan(1, mesh_rows, mesh_cols, [sx, sy, ...], [], [sem_addr[1]])
+ttnn.bringup.gather_engine([table], rplan, [((gen & 0xFFFFFF) << 8) | bits])  # ready word (dyn regions)
 ...  # the region's compute
 ttnn.bringup.gather_engine([table], splan, [(gen << 2) | 2])  # signal: ST_STOP (0 run, 1 back-off)
 # a deadline: every piece before upto sent, then the slots' arrivals (bit mask) awaited
-ttnn.bringup.gather_engine([table], plan, [1, gen, 0, upto, slot_mask, tag, n_pieces, 0xFFFFFFFF])  # MODE_DRAIN
+ttnn.bringup.gather_engine([table], plan, [1, gen, 0, upto, slot_mask, tag, n_pieces, 0xFFFFFFFF, 0, P])  # DRAIN
 ```
 Tests: `tests/unit/test_gather_engine.py`; the model's op tests
 `models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py` (batching branch: bit-identity with the

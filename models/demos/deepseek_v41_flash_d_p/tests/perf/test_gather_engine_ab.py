@@ -217,6 +217,7 @@ class Tag:
         orig_e, orig_s = gather_hide.Hide._e_region, gather_hide.Split.region
         cur = {"k": None}
         o_att, o_tails, o_topk = gather_hide.Hide.attention, gather_hide.Hide.tails, gather_hide.Hide.topk
+        o_score = gather_hide.Hide.score  # (GZ.1)
 
         def attention(self_, i, steps, key=None):
             cur["k"] = ("attn", i) if key is None else key
@@ -230,10 +231,14 @@ class Tag:
             cur["k"] = ("topk", i)
             return o_topk(self_, i, steps)
 
-        def e_region(self_, key, steps, section, oob=None):
+        def score(self_, i, steps):
+            cur["k"] = ("score", i)
+            return o_score(self_, i, steps)
+
+        def e_region(self_, key, steps, section, oob=None, **kw):
             if me.on and self_._e_live():
                 me.keys.append(str(key))
-            return orig_e(self_, key, steps, section, oob=oob)
+            return orig_e(self_, key, steps, section, oob=oob, **kw)
 
         def s_region(self_, gathers, steps, section, after_last=False, cover=None, own=None):
             if me.on:
@@ -243,11 +248,14 @@ class Tag:
         monkeypatch.setattr(gather_hide.Hide, "attention", attention)
         monkeypatch.setattr(gather_hide.Hide, "tails", tails)
         monkeypatch.setattr(gather_hide.Hide, "topk", topk)
+        monkeypatch.setattr(gather_hide.Hide, "score", score)
         monkeypatch.setattr(gather_hide.Hide, "_e_region", e_region)
         monkeypatch.setattr(gather_hide.Split, "region", s_region)
 
 
 def _rtype(key: str) -> str:
+    if "'score'" in key:  # (GZ.1)
+        return "score"
     return "attn" if "'attn'" in key else ("dec" if "'dec'" in key else ("topk" if "'topk'" in key else "tails"))
 
 
@@ -283,6 +291,8 @@ def _run(cell, prev: bool, mode: str = "wall", it: int | None = None, serial=Non
             gather_hide.warm_stamps(cell.mesh)
             cell.ghz = _ghz(cell.mesh, st)
         gather_hide.LOG.clear()
+        gather_hide.DRAIN_LOG.clear()
+        gather_hide.DRAIN_KINDS.clear()
         history_gather.TRACE = []
         serial.log.clear()
         serial.on = True
@@ -309,6 +319,7 @@ def _run(cell, prev: bool, mode: str = "wall", it: int | None = None, serial=Non
         PD.run_chunk(
             model, desc, nat, sts, cell.layers, last=False, on_layer=on_layer if mode == "digest" else None, inp=inp
         )
+        out["host"] = (time.time() - t0) * 1e3  # (OV-110: the host's enqueue time a chunk, before the sync)
         model.sync()
         out["wall"] = (time.time() - t0) * 1e3
         if mode == "stamps":
@@ -339,7 +350,16 @@ def _run(cell, prev: bool, mode: str = "wall", it: int | None = None, serial=Non
                 serial_kinds=dict(ser_kinds),
                 per_region=[(k, round(r[0][w], 3), round(r[1][w], 3)) for k, r in zip(keys, regs)],
                 spans=[(k, [round(x, 4) for x in r[1]]) for k, r in zip(keys, regs)],
-                plan={k: v for k, v in gather_hide.LAST_PLAN.items() if k in ("est_ms", "cover_dec", "pieces")},
+                plan={
+                    k: v
+                    for k, v in gather_hide.LAST_PLAN.items()
+                    if k in ("est_ms", "cover_dec", "pieces", "deadlines", "order", "piece_est", "piece_ready")
+                },
+                # GZ.1: every deadline drain (source, kind, worst-chip ms) in launch order
+                drains=[
+                    (int(s_), kd, round(max(ms(t, a, b) for t in clocks), 3))
+                    for (s_, a, b), kd in zip(gather_hide.DRAIN_LOG, gather_hide.DRAIN_KINDS)
+                ],
             )
         if mode == "prof":
             profiler.signpost("end")
@@ -372,7 +392,7 @@ def _run(cell, prev: bool, mode: str = "wall", it: int | None = None, serial=Non
 
 def _cell(cell, mesh, name: str, n: int, n_st: int, n_prof: int, serial, tag) -> dict:
     sides = _sides()
-    res = {s: {"walls": [], "stamped": [], "device": [], "digests": None} for s, _ in sides}
+    res = {s: {"walls": [], "host": [], "stamped": [], "device": [], "digests": None} for s, _ in sides}
     for sname, val in sides:  # (every side warm: its programs built before any timed round)
         with _Side(val):
 
@@ -395,9 +415,11 @@ def _cell(cell, mesh, name: str, n: int, n_st: int, n_prof: int, serial, tag) ->
             with _Side(val):
                 _run(cell, True)
                 gather_engine.HOST_S.clear()
-                res[sname]["walls"].append(round(_run(cell, False)["wall"], 2))
-                if sname == "on":  # (diagnostic: the engine's host ms a chunk by kind, the last round's)
-                    res["host_on"] = {k: (round(v[0] * 1e3, 3), v[1]) for k, v in gather_engine.HOST_S.items()}
+                r_ = _run(cell, False)
+                res[sname]["walls"].append(round(r_["wall"], 2))
+                res[sname]["host"].append(round(r_["host"], 2))
+                # (diagnostic: the engine's host ms a chunk by kind, the last round's)
+                res[f"host_{sname}"] = {k: (round(v[0] * 1e3, 3), v[1]) for k, v in gather_engine.HOST_S.items()}
     for k in range(n_st):
         for sname, val in order(k):
             with _Side(val):
@@ -449,6 +471,15 @@ def _stamp_compute(res: dict) -> tuple:
     return out, common
 
 
+def _drains(stp: list) -> dict:
+    """GZ.1: per deadline (kind + source) the drain's worst-chip ms, median over the stamped runs."""
+    per = defaultdict(list)
+    for x in stp:
+        for s_, kd, v in x.get("drains") or []:
+            per[f"{kd}{s_}"].append(v)
+    return {k: round(_med(v), 3) for k, v in per.items()}
+
+
 def _summary(name: str, res: dict) -> dict:
     out = {}
     sc, common = _stamp_compute(res)
@@ -459,11 +490,15 @@ def _summary(name: str, res: dict) -> dict:
             wall=_med(d["walls"]),
             wall_p10=_q(d["walls"], 0.1),
             wall_p90=_q(d["walls"], 0.9),
+            host=_med(d.get("host") or [0.0]),
             exposed=_med([x["exposed"] for x in stp]),
             regions=_med([x["regions"] for x in stp]),
             serial=_med([x["serial"] for x in stp]),
             compute=_med([x["compute"] for x in stp]),
-            by_type={t: _med([x["by_type"].get(t, 0.0) for x in stp]) for t in ("attn", "dec", "topk", "tails")},
+            by_type={
+                t: _med([x["by_type"].get(t, 0.0) for x in stp]) for t in ("attn", "dec", "topk", "tails", "score")
+            },
+            drains=_drains(stp),
             n_regions=_med([x["n_regions"] for x in stp]),
             device=_med(d["device"]),
             device_p90=_q(d["device"], 0.9),
@@ -477,6 +512,7 @@ def _summary(name: str, res: dict) -> dict:
     out["layers"] = len(a)
     out["builds"] = res["builds"]
     out["host_on"] = res.get("host_on")
+    out["host_off"] = res.get("host_off")
     out["serial_kinds"] = {s_: res[s_]["stamped"][-1].get("serial_kinds") for s_, _ in SIDES if res[s_]["stamped"]}
     out["per_region"] = {s_: res[s_]["stamped"][-1].get("per_region") for s_, _ in SIDES if res[s_]["stamped"]}
     out["plan_on"] = res["on"]["stamped"][-1].get("plan") if res["on"]["stamped"] else None
@@ -506,16 +542,17 @@ def _report(name: str, sm: dict) -> str:
         lines.append(
             f"| {sname} | {d['wall']:.2f} ({d['wall_p10']:.1f}-{d['wall_p90']:.1f}) | {d['exposed']:.2f} "
             f"({d['regions']:.2f} + {d['serial']:.2f}) | {bt['attn']:.2f} / {bt['dec']:.2f} / {bt['topk']:.2f} / "
-            f"{bt['tails']:.2f} | {d['compute']:.2f} ({d['n_regions']:.0f} regions) | {d['scomp']:.3f} "
+            f"{bt['tails']:.2f} (score {bt.get('score', 0.0):.2f}; drains {d.get('drains')}) | {d['compute']:.2f} ({d['n_regions']:.0f} regions) | {d['scomp']:.3f} "
             f"({d['scomp_p90']:.3f}) | {d['device']:.2f} ({d['device_p90']:.2f}) |"
         )
     lines.append(
         f"\nexposed gain {off['exposed'] - on['exposed']:+.2f} ms, wall gain {off['wall'] - on['wall']:+.2f} ms, "
         f"stamped compute {on['scomp'] - off['scomp']:+.3f} ms over {sm['common_regions']} common regions (on - off; "
         f"runs off {off['scomp_runs']}, on {on['scomp_runs']}), rt-profiled device {on['device'] - off['device']:+.2f} "
-        f"ms (on - off, diagnostic: K-83); layers differing off vs on {sm['mismatch']} of "
+        f"ms (on - off, diagnostic: K-83); host enqueue ms a chunk (OV-110, median) off {off['host']:.2f} on "
+        f"{on['host']:.2f}; layers differing off vs on {sm['mismatch']} of "
         f"{sm['layers']}; program builds during the timed rounds {sm['builds']}; the engine's host ms (calls) a "
-        f"chunk: {sm.get('host_on')}; serial sends by kind (worst chip, ms, the last stamped run): "
+        f"chunk: on {sm.get('host_on')}, off {sm.get('host_off')}; serial sends by kind (worst chip, ms, the last stamped run): "
         f"{sm.get('serial_kinds')}; per region (key, exposed, compute; worst chip, the last stamped run): "
         f"{sm.get('per_region')}; the engine's plan {sm.get('plan_on')}; profiled sections (off, on) "
         f"{sm.get('sections')}"

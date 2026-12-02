@@ -1843,15 +1843,18 @@ TABLE = {
         "none = every region open (measured: results/GE.1_report.md)",
     ),
     "GATHER_ENGINE_MIN_HIST": Setting(
-        655360,
+        393216,
         None,
         "GE.1 (overseer 2026-12-01: no rung may get worse), read per packed chunk from runtime data: with "
         "PACKED_GATHER_ENGINE=on the engine runs a chunk only when its longest segment history (the largest segment "
         "start, tokens; the chunk header's) is at least this; shorter chunks keep GH.1's plan (GATHER_PLAN). Both "
         "paths are warmed at startup (runners/adapter.compile: the far glued kinds again with the engine forced off), "
         "so the choice builds no program. 0 = the engine at every history. Measured (4x2k, engine at every history vs "
-        "off, wall gain): 131k -1.49, 262k -0.83, 524k +0.30 (noise), 786k +0.86, 1M +1.61 ms: 655360 (640k) keeps "
-        "GH.1's plan up to 524k (results/GE.1_report.md)",
+        "off, wall gain): 131k -1.49, 262k -0.83, 524k +0.30 (noise), 786k +0.86, 1M +1.61 ms: 655360 (640k) kept "
+        "GH.1's plan up to 524k (results/GE.1_report.md). GZ.1 (with GATHER_ENGINE_ORDER / LOOKAHEAD / SCORE / "
+        "KEYS_EARLY on; engine vs GH.1's plan, wall gain, exposure gain): 262k -0.29 / -0.38 ms walls (4x2k / "
+        "4x1792s), 393k +0.45 / +1.61, 524k +0.22..+1.14 / +0.74..+1.80 (walls) / +0.8..+1.6 (exposure), host flat: "
+        "393216 (384k) (results/GZ.1_report.md)",
     ),
     "GATHER_ENGINE_STALL": Setting(
         "compute",
@@ -1868,6 +1871,39 @@ TABLE = {
         "(its pieces at the engine's rate) is not used up by the estimated covers of the regions launched so far "
         "(tt/gather_hide.ENGINE_*; a tails region with its tails always); what the estimate misses is sent by the "
         "deadline's drain (the same bytes). off = every region launches it until the last deadline is drained",
+    ),
+    "GATHER_ENGINE_ORDER": Setting(
+        "consumer",
+        ("consumer", "source"),
+        "GZ.1 (OWNER 2026-12-01), read per packed chunk the engine takes: the table's deadlines. consumer = each source "
+        "s has three deadline slots in its readers' order: K(s) the decoded index keys (drained before s's indexer "
+        "score), H(s) the compressed history and T(s) its tails (drained before s's sparse_sdpa, after the score and "
+        "the top-k); the table K(s), H(s), T(s) a source. source = GE.1's table H(s), K(s), T(s) with H and K in one "
+        "slot, drained together before the score. Data movement only: the same bytes at the same rows either way",
+    ),
+    "GATHER_ENGINE_LOOKAHEAD": Setting(
+        "on",
+        ("on", "off"),
+        "GZ.1 (OV-108, OWNER 2026-12-01): on = a region's walk passes over a piece whose ready bit is not set (its pack "
+        "or the key decodes have not run) and sends the next ready one in table order (each core's progress a piece "
+        "kept in the table's progress pages; table order stays the priority, a started quantum completes); off = the "
+        "walk stops at the first piece not ready (GE.1's strict order)",
+    ),
+    "GATHER_ENGINE_SCORE": Setting(
+        "on",
+        ("on", "off"),
+        "GZ.1 (OWNER 2026-12-01): on = the packed indexer score of a KV-source layer (the ring scorer on keys already "
+        "gathered, 11 x 10, no fabric) is a gather-hide region of the engine (after the keys' drain: the history and "
+        "the later sources' pieces walk beside it); off = the score runs with the engine stopped (GE.1)",
+    ),
+    "GATHER_ENGINE_KEYS_EARLY": Setting(
+        "on",
+        ("on", "off"),
+        "GZ.1 (OWNER 2026-12-01): on = the packed chunk's index-key decodes (the first engram wait's region) run source "
+        "by source (every segment's keys of the first index source first), and each source's key piece is ready for "
+        "the gather engine as soon as its decodes are enqueued (a device ready word written in queue order inside the "
+        "region; the walk takes it from there) instead of after the whole region; off = segment by segment, every key "
+        "piece ready from the next region (GE.1). The same decodes into the same buffers either way",
     ),
     "SINGLE_GATHER_ENGINE": Setting(
         "on",

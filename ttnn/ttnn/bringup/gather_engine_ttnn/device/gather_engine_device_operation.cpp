@@ -15,8 +15,9 @@ void check_counts(const EnginePlan& p, size_t n_io, size_t n_values) {
     switch (p.kind) {
         case EngineKind::ENGINE:
             TT_FATAL(
-                n_io == 1 && n_values == 8,
-                "gather_engine: io [table], values [mode, gen, ready, upto, slot, tag, pieces, oob]");
+                n_io == 1 && n_values == 10,
+                "gather_engine: io [table], values [mode, gen, ready, upto, slot, tag, pieces, oob, lookahead, "
+                "progress page base] (GZ.1)");
             break;
         case EngineKind::SIGNAL:
             TT_FATAL(n_io == 1 && n_values == 1, "gather_engine signal: io [any tensor on the mesh], values [value]");

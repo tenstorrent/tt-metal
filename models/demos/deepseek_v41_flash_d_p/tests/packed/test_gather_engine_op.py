@@ -9,8 +9,8 @@ model), smallest shape first. Every chip holds its own random records of every s
 
 Scenarios (each checked on every chip against the host: the destination rows equal the owners' rows, every other row
 keeps its fill): drains only; regions (sub-device split, the engine beside a compute chain) stopped at once / after
-the chain, a back-off then run, a ready mask holding K back, then the drains; a second chunk (a new tag: every cursor
-from the start). No program after the first launches (every value a runtime arg). Then host-timed (median of 5,
+the chain, a back-off then run, a ready mask holding K back, then the drains; GZ.1's lookahead (H not ready: K walked
+ahead of it across two regions, then H); a second chunk (the table write zeroes every core's progress page). No program after the first launches (every value a runtime arg). Then host-timed (median of 5,
 synchronized around) at GE_TIME_ROWS (8192: a 1M slot's records) the drain of H alone vs the owned send it replaces,
 on each placement (GE_PLACES, default col11,row0).
 
@@ -125,8 +125,15 @@ def test_gather_engine_op(mesh_device):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
+    from models.demos.deepseek_v41_flash_d_p.tt import gather_engine as GE
+
+    spin = os.environ.get("GE_SPIN", "").strip()  # (diagnostic: a short bound, a missed signal then ends fast)
+    old_spin = GE.SPIN
+    if spin:
+        GE.SPIN = int(spin)
     for place in PLACES:
         eng = Engine(mesh, links(), place)
+        GE.SPIN = old_spin
         mgr, comp = place_split(mesh, eng)
         print(
             f"\n[GE.1] {place}: mesh {sp}x{tp}, engine cores {[(c.x, c.y) for c in eng.cores]}, signal core "
@@ -144,18 +151,28 @@ def test_gather_engine_op(mesh_device):
             if y is not xa:
                 ttnn.deallocate(y)
 
-        def region(ready: int, steps: list, oob=None):
-            """steps: ('c', k) a compute chain of k ops, ('s', state) a signal."""
+        def region(ready: int, steps: list, oob=None, look=False, dyn=False):
+            """steps: ('c', k) a compute chain of k ops, ('s', state) a signal, ('r', bits) GZ.1's device ready word.
+            ``look`` / ``dyn``: GZ.1's lookahead / device readiness."""
             mesh.load_sub_device_manager(mgr)
             try:
-                eng.region(ready, oob)
+                eng.region(ready, oob, look=look, dyn=dyn)
                 for kind, v in steps:
                     if kind == "c":
                         compute(v)
+                    elif kind == "r":
+                        eng.ready_bits(v)
                     else:
                         eng.signal(v)
             finally:
                 mesh.clear_loaded_sub_device_manager()
+                if os.environ.get("GE_PROGRESS") == "1":  # (diagnostic: each region's host-synced time)
+                    t0 = time.perf_counter()
+                    ttnn.synchronize_device(mesh)
+                    print(
+                        f"[GZ.1] region {ready:#05b} look {look} dyn {dyn}: synced +{(time.perf_counter() - t0) * 1e3:.1f} ms",
+                        flush=True,
+                    )
 
         n0 = None
         for R in ROWS:
@@ -197,17 +214,46 @@ def test_gather_engine_op(mesh_device):
                     region(0b111, [("s", ST_BACKOFF), ("c", 3), ("s", ST_RUN), ("c", 2), ("s", ST_STOP)]),
                 ),
                 "masked": lambda: region(0b000, [("c", 2), ("s", ST_STOP)]),
+                # GZ.1 (OV-108): H not ready, K walked ahead of it (partly, then whole), then H; then the drains
+                "lookahead": lambda: (
+                    region(0b010, [("c", 1), ("s", ST_STOP)], look=True),
+                    region(0b010, [("c", 3), ("s", ST_STOP)], look=True),
+                    region(0b111, [("c", 3), ("s", ST_STOP)], oob=1, look=True),
+                ),
+                "lookahead_masked": lambda: region(0b000, [("c", 2), ("s", ST_STOP)], look=True),
+                # GZ.1: H ready at the launch, K made ready mid-region by the device ready word (taken at the walk's
+                # next choice, before the rest of H: table order); a later region with the launch mask, then the drains
+                "ready_word": lambda: (
+                    region(0b001, [("c", 1), ("r", 0b010), ("c", 3), ("s", ST_STOP)], 1, True, True),
+                    region(0b111, [("c", 2), ("s", ST_STOP)], look=True, dyn=True),
+                ),
             }
+            only = [x for x in os.environ.get("GE_SCEN", "").split(",") if x]  # (diagnostic: these scenarios only)
+            if only:
+                scenarios = {k: v for k, v in scenarios.items() if k in only}
             n0 = mesh.num_program_cache_entries()  # (after the uploads: the engine's own programs only)
             for name, pre in scenarios.items():
+                t_sc = time.perf_counter()
                 ttnn.copy_host_to_device_tensor(hh, hout)
                 ttnn.copy_host_to_device_tensor(kh, kout)
                 eng.write_table(table)
                 pre()
-                tails_sent = name == "regions"
+                if os.environ.get("GE_PROGRESS") == "1":  # (diagnostic: every core's progress page after the regions)
+                    ttnn.synchronize_device(mesh)
+                    pt = ttnn.to_torch(ttnn.get_device_tensors(eng.table)[0]).reshape(-1, 64)
+                    print(f"[GZ.1] {name} chip 0 progress (core: quanta a piece) {pt[16:26, :4].tolist()}", flush=True)
+                tails_sent = name in ("regions", "lookahead", "ready_word")
+                t0 = time.perf_counter()
                 eng.drain(2, 0b01, oob=None if tails_sent else 1)
+                if os.environ.get("GE_PROGRESS") == "1":
+                    ttnn.synchronize_device(mesh)
+                    print(f"[GZ.1] drain 1: {(time.perf_counter() - t0) * 1e3:.1f} ms", flush=True)
+                t0 = time.perf_counter()
                 eng.drain(3, 0b10)
                 ttnn.synchronize_device(mesh)
+                if os.environ.get("GE_PROGRESS") == "1":
+                    print(f"[GZ.1] drain 2: {(time.perf_counter() - t0) * 1e3:.1f} ms", flush=True)
+                print(f"[GZ.1] {place} R {R} {name}: {(time.perf_counter() - t_sc) * 1e3:.1f} ms", flush=True)
                 fails += verify(f"{place} R {R} {name}")
             builds = mesh.num_program_cache_entries() - n0
             print(f"[GE.1] {place} R {R}: program-cache entries during the chunks +{builds}", flush=True)

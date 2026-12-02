@@ -35,3 +35,37 @@
 - What: tests/unit/test_gather_engine.py resolved the repo root one level short (`parents[5]`: <repo>/ttnn); now
   `parents[6]`. GE.1's unit test could not have been collected from this folder before.
 - Files: tests/unit/test_gather_engine.py.
+
+## 2026-12-02: lookahead past a not-ready piece; per-piece progress pages (deepseek_v41_flash_d_p GZ.1)
+- What: the walk keeps each core's quanta sent a piece (replacing GE.1's one cursor word a core) in a progress page of
+  the table buffer (page `pbase + ci`; ci: home 0, port i 1 + i, a new runtime arg of each kernel; read at the launch's
+  start, written back at its end; the host's table write zeroes them a chunk). Every quantum goes to the first piece
+  in table order that is not done and (region) ready. New launch value 8 `lookahead`: 1 = a piece whose ready bit is
+  not in the mask is passed over (the next ready one walked); 0 = the walk stops there (GE.1's behaviour). Launch
+  value 9: the first progress page. The op now takes 10 launch values (was 8). The walk's per-piece arrays sit in
+  512 B more of the CB (L1), not on the RISC stack.
+- Why: OV-108 (owner 2026-12-01): deadline order is the priority, not an exclusion; with the keys of a source first in
+  the table (GZ.1's per-consumer deadlines) the engine would otherwise idle until the keys are decoded.
+- Model and task: deepseek_v41_flash_d_p, GZ.1 (perf; GATHER_ENGINE_LOOKAHEAD, GATHER_ENGINE_ORDER).
+- Files: device/kernels/engine_common.hpp (walk), engine_home.cpp / engine_port.cpp (ci, scratch), device/
+  gather_engine_program_factory.cpp (ci args, CB +512 B), device/gather_engine_device_operation.cpp (10 values); the
+  model's tt/gather_engine.py (PROGP, NSLOT 12, `region(look=)`).
+- Tests: models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py with two new scenarios
+  (lookahead: K walked ahead of a not-ready H over two regions, then H; lookahead with nothing ready): every chip
+  byte-exact at 64 / 2176 rows, no program after the first row count; regression with lookahead off (the old
+  scenarios): all pass, the 1M drain 2.734 ms (recorded 2.75). tests/test_single_gather_op.py (GS.1, unicast and
+  F_MCAST): all pass, 5.067 / 2.594 ms (recorded 5.05 / 2.62).
+
+## 2026-12-02: device ready word (deepseek_v41_flash_d_p GZ.1)
+- What: launch value 8 bit 1 (`dyn`): the walk reads the plan's second semaphore (sems[1], GE.1's unused cursor word)
+  before each quantum and ORs its low 8 bits into the launch's ready mask when its top 24 bits equal the launch's
+  generation. A second signal plan on that semaphore (the model's `Engine.rplan`, `Engine.ready_bits`) writes it as
+  a step of the region's compute. A first version waited on the word when nothing was ready: it hung once in the op
+  test (SPIN 2^28; not reproduced in ~40 diagnostic runs, data correct); removed: the walk ends when nothing is
+  selectable.
+- Why: GZ.1 step 2: the first source's index keys become ready inside the decodes' region, source by source
+  (GATHER_ENGINE_KEYS_EARLY), not only at the next region.
+- Files: device/kernels/engine_common.hpp (ready_now), engine_home.cpp / engine_port.cpp (rdy arg); the model's
+  tt/gather_engine.py (rplan, region(dyn=), ready_bits), tt/gather_hide.py (decodes_src).
+- Tests: test_gather_engine_op.py scenario `ready_word` (a piece made ready mid-region by the word): byte-exact;
+  the whole file passes (drain 2.745 ms at 1M); test_single_gather_op.py passes.

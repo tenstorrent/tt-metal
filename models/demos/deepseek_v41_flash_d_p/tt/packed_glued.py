@@ -1582,28 +1582,38 @@ class GluedCall(OneCall):
         elif bsel:
             ep = ix.bsel_epilogue(t)  # (PB.FBM: INDEXER_BMAX_COMPUTE picks the compute kernel's or the writer's maxes)
         profiler.signpost("indexer")
-        logits = ttnn.bringup.ring_indexer_score_dsa(
-            q,
-            k_ring,
-            w,
-            kl0,
-            ix.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS),
-            cluster_axis=SP_AXIS,
-            topology=ix.topology,
-            num_links=ix.num_links,
-            chunk_start_idx=0,
-            key_compression_ratio=ix.ratio,
-            program_config=score_config(self._cfg32(ix)),  # (P1.6d)
-            compute_kernel_config=ix.score_ckc,
-            kv_len=max(lens),
-            seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,
-            block_cyclic_sp_axis=SP_AXIS,
-            block_cyclic_chunk_local=ix.key_rows,
-            natural_query_blocks=True,
-            natural_query_rows=0 if ix.key_rows == ix.w_rows else ix.w_rows,
-            **kargs,
-            **ep,
-        )
+        gathered = bool(kargs.get("keys_gathered"))
+        sems = ix.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS)
+
+        def score_step(_):
+            return ttnn.bringup.ring_indexer_score_dsa(
+                q,
+                k_ring,
+                w,
+                kl0,
+                sems,
+                cluster_axis=SP_AXIS,
+                topology=ix.topology,
+                num_links=ix.num_links,
+                chunk_start_idx=0,
+                key_compression_ratio=ix.ratio,
+                # (P1.6d; GZ.1: keys gathered = no all-gather, no worker column: the same program in a region too)
+                program_config=score_config(self._cfg32(ix), gathered=gathered),
+                compute_kernel_config=ix.score_ckc,
+                kv_len=max(lens),
+                seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,
+                block_cyclic_sp_axis=SP_AXIS,
+                block_cyclic_chunk_local=ix.key_rows,
+                natural_query_blocks=True,
+                natural_query_rows=0 if ix.key_rows == ix.w_rows else ix.w_rows,
+                **kargs,
+                **ep,
+            )
+
+        if self.hide is not None and gathered:  # GZ.1 (GATHER_ENGINE_SCORE): the score as an engine region
+            logits = self.hide.score(i, [score_step])
+        else:
+            logits = score_step(None)
         STATS["max_calls"] = max(STATS.get("max_calls", 0), 1)  # (PB.7C: ring calls this layer)
         if bias_full is not None:
             dealloc(bias_full)

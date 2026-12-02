@@ -19,12 +19,12 @@ FORCE_INLINE uint8_t root_bits(volatile tt_l1_ptr PACKET_HEADER_TYPE* h) {
 }
 
 void kernel_main() {
-    // [table, me, ctl, cur, slot addr x NSLOT, peer chip, mesh id, link, hx, hy, chip id x N, conn..]
+    // [table, me, ctl, cur, slot addr x NSLOT, peer chip, mesh id, link, hx, hy, ci, chip id x N, conn..]
     size_t a = 0;
     const uint32_t table = get_arg_val<uint32_t>(a++);
     const uint32_t me = get_arg_val<uint32_t>(a++);
     const uint32_t ctl = get_arg_val<uint32_t>(a++);
-    const uint32_t cur = get_arg_val<uint32_t>(a++);
+    const uint32_t rdy = get_arg_val<uint32_t>(a++);  // (GE.1's cursor word: GZ.1's device ready word)
     const uint32_t slots = a;
     a += NSLOT;
     const uint16_t peer = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
@@ -32,6 +32,7 @@ void kernel_main() {
     const uint32_t link = get_arg_val<uint32_t>(a++);
     const uint32_t hx = get_arg_val<uint32_t>(a++);
     const uint32_t hy = get_arg_val<uint32_t>(a++);
+    const uint32_t ci = get_arg_val<uint32_t>(a++);  // (this core's progress page: 1 + port index)
     const uint32_t chips = a;
     a += N;
     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
@@ -91,9 +92,10 @@ void kernel_main() {
     const uint32_t base_l1 = (get_write_ptr(0) + 63) & ~63u;
     const uint32_t desc = base_l1;
     const uint32_t buf = base_l1 + TW * 4;
+    const uint32_t scratch = buf + 2 * B * PAYLOAD;
     uint32_t nb_out = 0, nb_page = 0, nb = 1;
     conn.open();
-    walk(table, ctl, cur, desc, [&](volatile tt_l1_ptr uint32_t* w, uint32_t qa, uint32_t qb) {
+    walk(table, ctl, rdy, ci, desc, scratch, [&](volatile tt_l1_ptr uint32_t* w, uint32_t qa, uint32_t qb) {
         const uint32_t axis = w[W_AXIS], page = w[W_PAGE], K = w[W_K];
         const auto O = TensorAccessor(t_args, w[W_OUT], page);
         if (nb_out != w[W_OUT] || nb_page != page) {

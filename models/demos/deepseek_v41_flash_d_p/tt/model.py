@@ -2124,16 +2124,20 @@ class TtDS41Model:
         skipped = self._decoder_set if (self.skip_mode == "decode" or self._skip) else frozenset()
         return {b.kv_src for i, b in self.blocks.items() if b.indexer is not None and i not in skipped}
 
-    def prefetch_index_keys(self) -> None:
+    def prefetch_index_keys(self, only: int | None = None, keep: bool = False) -> None:
         """INDEX_K_SOURCE=served (P.76): every scored source's served index rows [0, c wr) of the active state
         (complete before the chunk) decoded into the source's buffer (tt/index_keys.prefetch), enqueued at the
         chunk's first engram wait (the device idles for the host's rows, P.73 / P.75). Once a chunk; the indexer then
         decodes only the chunk's own W blocks."""
-        start, self._kpf_start = self._kpf_start, None
+        start = self._kpf_start
+        if not keep:  # (GZ.1 GATHER_ENGINE_KEYS_EARLY: one source a call, the start kept for the next ones)
+            self._kpf_start = None
         st = self.state
         if start is None or st is None or self.tail_of is not None:
             return
         for i in sorted(self.index_sources()):
+            if only is not None and i != only:
+                continue
             c = st.compress.get(i)
             if c is not None and getattr(c.index_k, "k_served", False):
                 index_keys.prefetch(c.index_k, start)

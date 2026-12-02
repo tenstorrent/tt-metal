@@ -1631,3 +1631,36 @@
 - Re-run: report section 4; gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IX.1 --spec $BRINGUP_SPEC
   --check`.
 - Gate (`gate IX.1 --check`, after the hooks): PASS (cross_branch_mismatch_8192 0, no_rebuild all 1 / 0 builds, determinism 0). `orchestrator measure --task IX.1` not run: ab_mode none and no switch (nothing built).
+
+## GZ.1 (perf, attempt 1, 2026-12-01): packed exposed gathers toward zero (per-consumer deadlines, score window, lookahead)
+- Expected saving per chunk (written before any code, from GE.1's raw A/B /tmp/ge1_engine_ab.json, 4x2k 1M on side):
+  exposed 2.53 ms = regions 0.58 + drains at the key readers L2 1.07 / L8 0.29 / L14 0.50 (+ key finishes ~0.1-0.3).
+  The drains are H(s) + K(s) sent in one slot before the indexer score although H(s) is read only by sparse_sdpa
+  after the score + top-k. Per-consumer slots (K(s) drained before the score, H(s) / T(s) before sparse_sdpa), the
+  score as an engine region (ms-scale at 1M a source layer) and OV-108's lookahead (the next READY piece when the
+  head is not ready) should take the L2 drain to the K(2) remainder only (~0.3-0.7 ms) and the L8 / L14 drains to
+  ~0: exposed 2.5 -> ~1.0-1.5 ms at 1M, ~1.3 -> ~0.6-0.9 at 786k; walls -0.5 to -1.2 ms at 786k-1M. Host: +1 region
+  a source layer (the score: ~0.3 ms) and +1 drain a source (~0.1 ms) minus regions the est-skip then skips:
+  ~+0.5 to +1 ms host a chunk at 1M (OV-110: measured next to the walls). Below 640k nothing changes (GH.1's path).
+- Needs the full 21-layer load for the A/B (deadlines at layers 2 / 8 / 14 of real 786k-1M slot histories); the
+  kernel change (per-piece progress, lookahead) is checked first at op level on the runner's mesh
+  (tests/packed/test_gather_engine_op.py, no model).
+- Result (stamped medians, ABBA, one load; results/GZ.1_report.md): 786k-1M exposure 1.33-2.70 -> 0.63-0.71 ms,
+  walls -1.9..-2.7 ms, every drain 0.014 ms, 0 of 21 layers differ, 0 builds, host enqueue flat (OV-110). Each switch
+  pays alone at 1M (exposure): ORDER 0.80, LOOKAHEAD 0.98, SCORE 1.63, KEYS_EARLY 1.06 ms. GATHER_ENGINE_MIN_HIST
+  655360 -> 393216 (engine + GZ.1 beats GH.1's plan at 393k / 524k: walls +0.2..+1.8; 262k -0.3 / -0.4: stays GH.1).
+  Rejected: GATHER_ENGINE_QUANTUM_US 30 (rate halves: h14 drains 5-6.5 ms).
+- Decisions: (c) the first source's sends from the chunk's first op not done: h2 slack +6 ms after (a)/(b)/(d), k2 is
+  readiness-bound, and host work before layer 0 lands on the wall (DS41-442). K(2)'s readiness fixed instead by
+  KEYS_EARLY (decodes source by source + a device ready word, Engine.ready_bits).
+- Gotchas: DS41-445 (a walk that spins on the ready word hung once: the walk now ends when nothing is selectable).
+  The A/B test's monkeypatched `_e_region` must pass new kwargs through (`dyn`), or the first dyn region raises.
+  stock ttnn ops: none added (ring_indexer_score_dsa unchanged, only wrapped in a region).
+- Rule 20, per-chunk values this change touches and how they reach the device: piece table (row ranges, slots, ready
+  bits, deadline order; from the chunk header's segment layout) -> one host write of the DRAM table a chunk (as
+  GE.1); launch values (gen, ready mask, upto, slot mask, look / dyn, progress page base) -> runtime args of the
+  native gather_engine op; ready word ((gen << 8) | bits) -> runtime arg of the one-core signal program (rplan);
+  progress pages -> zeroed by the same table write. No op attribute depends on the chunk; the score's program is the
+  same in and out of a region (score_config(gathered=True) skips the in-region grid change). 0 builds measured.
+- Re-run: see results/GZ.1_report.md "Re-run" (test_gather_engine_ab.py with GE_SIDES off/on) and
+  `python -m models.demos.deepseek_v41_flash_d_p.tests.perf.gz1_feasibility <GE_RAW json> --md out.md`.

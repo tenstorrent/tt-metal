@@ -135,7 +135,8 @@ ProgramDescriptor engine(
     allc.insert(allc.end(), pcs.begin(), pcs.end());
     const CoreRangeSet all_crs = cells(allc);
     ProgramDescriptor prog;
-    prog.cbs.push_back(byte_cb((2 * B * payload) + (TW * 4) + 64, all_crs));
+    // (desc page, 2 B payload slots, GZ.1's walk scratch: 3 x 32 words, alignment)
+    prog.cbs.push_back(byte_cb((2 * B * payload) + (TW * 4) + 512 + 64, all_crs));
     std::vector<uint32_t> ct(k.begin(), k.begin() + 10);
     TensorAccessorArgs(*io.at(0).buffer()).append_to(ct);
     const CoreCoord hv = mesh.worker_core_from_logical_core(hc);
@@ -145,19 +146,20 @@ ProgramDescriptor engine(
             mesh.get_fabric_node_id(tt::tt_metal::distributed::MeshCoordinate(d / p.cols, d % p.cols)).chip_id);
     }
     std::vector<uint32_t> slot_addrs(p.sems.begin() + 2, p.sems.end());
-    // home: [table, me, ctl, cur, slot addr x NSLOT]
+    // home: [table, me, ctl, cur, slot addr x NSLOT, ci = 0 (GZ.1: its progress page)]
     KernelDescriptor kh = dm_kernel("engine_home.cpp", cells({hc}), ct);
     {
         Args a{.kernel = 0, .core = hc, .io = io, .values = values, .slots = slots, .a = {}};
         a.io_addr(0);
         a.us({q, p.sems.at(0), p.sems.at(1)});
         a.us(slot_addrs);
+        a.u(0);
         a.emit(kh);
     }
     common_values(kh, 0, values, slots);
     prog.kernels.push_back(std::move(kh));
     if (nports > 0) {
-        // ports: [table, me, ctl, cur, slot addr x NSLOT, peer chip, mesh id, link, hx, hy, chip id x N, conn..]
+        // ports: [table, me, ctl, cur, slot addr x NSLOT, peer chip, mesh id, link, hx, hy, ci, chip id x N, conn..]
         KernelDescriptor kp = dm_kernel("engine_port.cpp", cells(pcs), ct);
         for (uint32_t i = 0; i < nports; ++i) {
             const uint32_t pr = g[4 * i], pc = g[(4 * i) + 1], link_id = g[(4 * i) + 2], li = g[(4 * i) + 3];
@@ -168,6 +170,7 @@ ProgramDescriptor engine(
             a.us(slot_addrs);
             a.us({static_cast<uint32_t>(pn.chip_id), static_cast<uint32_t>(*pn.mesh_id), li});
             a.us({static_cast<uint32_t>(hv.x), static_cast<uint32_t>(hv.y)});
+            a.u(1 + i);  // (GZ.1: its progress page)
             a.us(ids);
             a.fabric(
                 mesh,

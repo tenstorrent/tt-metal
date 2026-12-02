@@ -139,19 +139,41 @@ FORCE_INLINE void load_piece(uint32_t table, uint32_t p, uint32_t desc) {
     noc_async_read_barrier();
 }
 
-// The walk of one launch (both kernels): the out-of-band piece whole first, then from this core's cursor (its own L1
-// word: tag 8 bits | piece 8 bits | quantum 16 bits; another tag = a new chunk: from the start) in table order, a
-// quantum at a time. Region: up to the first piece whose ready bit is not in the mask, or the control word's STOP
-// (checked before every quantum: a started quantum completes). Drain: every piece before ``upto``.
+// The walk of one launch (both kernels): the out-of-band piece whole first, then the table's pieces a quantum at a
+// time, each piece's progress (quanta sent) per core in the table's progress page of this core (page ``pbase + ci``,
+// zeroed by the host's table write at the chunk's start; read at the launch's start, written back at its end: the MoE
+// between the regions owns the gather column's L1). Every quantum goes to the FIRST piece in table order that is not
+// done and (region) whose ready bit is in the mask. Region, lookahead off (GE.1): the walk stops at the first not-done
+// piece that is not ready (strict table order). Region, lookahead on (GZ.1, OV-108): such a piece is passed over and
+// the next ready one walked (table order stays the priority: a ready piece always goes before a later one; a started
+// quantum completes). The control word's STOP is checked before every quantum. Drain: every piece before ``upto``.
+// Device readiness (GZ.1, lookahead bit 1): the ready word (GE.1's cursor semaphore, written by a signal launch in
+// queue order on the compute side: (gen & 0xFFFFFF) << 8 | bits) adds its bits 0-7 to the launch's mask while it
+// carries this launch's generation (read before every quantum's choice). No new wait: a walk with nothing ready ends,
+// as GE.1's.
+constexpr uint32_t MAXPIECE = 32;  // (table pieces at most: tt/gather_engine.MAXP <= 32; a progress page holds them)
 template <typename Q>
-FORCE_INLINE void walk(uint32_t table, uint32_t ctl_addr, uint32_t cur_addr, uint32_t desc, Q&& quantum) {
+FORCE_INLINE void walk(
+    uint32_t table, uint32_t ctl_addr, uint32_t rdy_addr, uint32_t ci, uint32_t desc, uint32_t scratch, Q&& quantum) {
     const uint32_t mode = get_common_arg_val<uint32_t>(0);
     const uint32_t gen = get_common_arg_val<uint32_t>(1);
     const uint32_t ready = get_common_arg_val<uint32_t>(2);
     const uint32_t upto = get_common_arg_val<uint32_t>(3);
-    const uint32_t tag = get_common_arg_val<uint32_t>(5) & 0xFFu;
-    const uint32_t np = get_common_arg_val<uint32_t>(6);
+    const uint32_t np0 = get_common_arg_val<uint32_t>(6);
     const uint32_t oob = get_common_arg_val<uint32_t>(7);
+    const uint32_t look = get_common_arg_val<uint32_t>(8) & 1u;
+    const bool dyn = (get_common_arg_val<uint32_t>(8) & 2u) != 0 && mode == MODE_REGION;
+    volatile tt_l1_ptr uint32_t* rdyp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rdy_addr);
+    auto ready_now = [&]() -> uint32_t {
+        if (!dyn) {
+            return ready;
+        }
+        invalidate_l1_cache();
+        const uint32_t rw = *rdyp;
+        return (rw >> 8) == (gen & 0xFFFFFFu) ? (ready | (rw & 0xFFu)) : ready;
+    };
+    const uint32_t pbase = get_common_arg_val<uint32_t>(9);
+    const uint32_t np = np0 < MAXPIECE ? np0 : MAXPIECE;
     volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(desc);
     if (oob < np) {
         load_piece(table, oob, desc);
@@ -160,44 +182,56 @@ FORCE_INLINE void walk(uint32_t table, uint32_t ctl_addr, uint32_t cur_addr, uin
             quantum(w, qa, qa + Qn < b ? qa + Qn : b);
         }
     }
-    volatile tt_l1_ptr uint32_t* cur = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cur_addr);
-    invalidate_l1_cache();
-    const uint32_t st = *cur;
-    uint32_t p = 0, q = 0;
-    if ((st >> 24) == tag) {
-        p = (st >> 16) & 0xFFu;
-        q = st & 0xFFFFu;
+    // the pieces' ready bits and quantum counts (0: out of band / empty), and this core's progress
+    // (L1 scratch, 3 x MAXPIECE words: progress (the page image), ready bits, quantum counts)
+    volatile tt_l1_ptr uint32_t* prog = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    volatile tt_l1_ptr uint32_t* rbit = prog + MAXPIECE;
+    volatile tt_l1_ptr uint32_t* nq = rbit + MAXPIECE;
+    for (uint32_t p = 0; p < np; ++p) {
+        load_piece(table, p, desc);
+        const uint32_t a = w[W_A], b = w[W_B], Qn = w[W_Q] ? w[W_Q] : 1;
+        rbit[p] = w[W_READY];
+        nq[p] = ((w[W_FLAGS] & F_OOB) != 0 || b <= a) ? 0 : (b - a + Qn - 1) / Qn;
     }
+    const auto T = TensorAccessor(t_args, table, TW * 4);
+    noc_async_read(T.get_noc_addr(pbase + ci), scratch, MAXPIECE * 4);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
     uint32_t loaded = 0xFFFFFFFFu;
-    while (p < np && (mode == MODE_REGION || p < upto)) {
-        if (loaded != p) {
-            load_piece(table, p, desc);
-            loaded = p;
-        }
-        if (w[W_FLAGS] & F_OOB) {
-            ++p;
-            q = 0;
-            continue;
-        }
-        if (mode == MODE_REGION) {
-            if (((ready >> w[W_READY]) & 1u) == 0) {
+    while (true) {
+        uint32_t sel = np;
+        const uint32_t rd = ready_now();
+        for (uint32_t p = 0; p < np; ++p) {
+            if (mode != MODE_REGION && p >= upto) {
                 break;
             }
-            if (stop_now(ctl_addr, gen)) {
+            if (prog[p] >= nq[p]) {
+                continue;
+            }
+            if (mode == MODE_REGION && ((rd >> rbit[p]) & 1u) == 0) {
+                if (look) {
+                    continue;
+                }
                 break;
             }
+            sel = p;
+            break;
+        }
+        if (sel >= np) {
+            break;
+        }
+        if (mode == MODE_REGION && stop_now(ctl_addr, gen)) {
+            break;
+        }
+        if (loaded != sel) {
+            load_piece(table, sel, desc);
+            loaded = sel;
         }
         const uint32_t a = w[W_A], b = w[W_B], Qn = w[W_Q] ? w[W_Q] : 1;
-        const uint32_t nq = b > a ? (b - a + Qn - 1) / Qn : 0;
-        if (q >= nq) {
-            ++p;
-            q = 0;
-            continue;
-        }
-        const uint32_t qa = a + q * Qn;
+        const uint32_t qa = a + prog[sel] * Qn;
         quantum(w, qa, qa + Qn < b ? qa + Qn : b);
-        ++q;
-        *cur = (tag << 24) | (p << 16) | q;
+        prog[sel] = prog[sel] + 1;
     }
-    *cur = (tag << 24) | (p << 16) | q;
+    noc_async_write(scratch, T.get_noc_addr(pbase + ci), MAXPIECE * 4);
+    noc_async_write_barrier();
 }

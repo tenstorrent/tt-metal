@@ -7,16 +7,18 @@
 #include "engine_common.hpp"
 
 void kernel_main() {
-    // [table, me, ctl, cur, slot addr x NSLOT]
+    // [table, me, ctl, cur, slot addr x NSLOT, ci (this core's progress page: 0)]
     const uint32_t table = get_arg_val<uint32_t>(0);
     const uint32_t me = get_arg_val<uint32_t>(1);
     const uint32_t ctl = get_arg_val<uint32_t>(2);
-    const uint32_t cur = get_arg_val<uint32_t>(3);
+    const uint32_t rdy = get_arg_val<uint32_t>(3);  // (GE.1's cursor word: GZ.1's device ready word)
+    const uint32_t ci = get_arg_val<uint32_t>(4 + NSLOT);
     const uint32_t base_l1 = (get_write_ptr(0) + 63) & ~63u;
     const uint32_t desc = base_l1;
     const uint32_t buf = base_l1 + TW * 4;
+    const uint32_t scratch = buf + 2 * B * PAYLOAD;
     uint32_t nb_out = 0, nb_page = 0, nb = 1;
-    walk(table, ctl, cur, desc, [&](volatile tt_l1_ptr uint32_t* w, uint32_t qa, uint32_t qb) {
+    walk(table, ctl, rdy, ci, desc, scratch, [&](volatile tt_l1_ptr uint32_t* w, uint32_t qa, uint32_t qb) {
         const uint32_t k = seg_of(w, me);
         if (k == 0xFu) {
             return;

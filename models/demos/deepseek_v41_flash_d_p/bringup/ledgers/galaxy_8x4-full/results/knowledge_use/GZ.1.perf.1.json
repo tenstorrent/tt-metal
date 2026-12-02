@@ -1,0 +1,113 @@
+{
+ "used": [
+  {
+   "id": "DS41-439",
+   "how": "lookahead (OV-108) replaces the strict walk idling behind not-ready keys; the est-skip simulation was extended to skip not-ready pieces under lookahead",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-437",
+   "how": "kept the 60 us quantum; measured 30 us: rate halves, h14 drains 5-6.5 ms (rejected)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-440",
+   "how": "the ready word is written by a device program (rplan), never a host write inside the region",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-384",
+   "how": "the score region uses keys_gathered (11x10, no all-gather workers) so the score can be an engine window without the worker column",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "score_config(gathered=True): the score's grid stays explicit so it runs inside a gather-hide region with the same program",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-442",
+   "how": "(c) not done: moving the first sends before layer 0 would put the engine's host work on the wall",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-331",
+   "how": "judged exposure by device-clock stamps, not the rt profiler, with two sub-devices active",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a walk that waits on a device-written word inside a region can hang (DS41-445 added); no entry said to avoid in-kernel waits on another program's semaphore",
+  "GE.1's single deadline a source (keys + history before the score) was the cause of the L2 drain, not the rate (DS41-444 added)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "pieces are GE.1's rows reordered and split by consumer, no padding; 0 of 21 layers differ in every cell (results/GZ.1_report.md)"
+  },
+  {
+   "id": "OV-107",
+   "answer": "done",
+   "evidence": "report section Overseer notes: phases with windows per layer per rung; the engine sent in 61-65 % of the region compute (8.7-22.7 ms of sends in 13.9-35.0 ms); phases after the last piece are skipped by the estimate"
+  },
+  {
+   "id": "OV-108",
+   "answer": "done",
+   "evidence": "GATHER_ENGINE_LOOKAHEAD call-time switch, table order stays priority (engine_common.hpp walk); alone at 1M: exposure -0.98, wall -0.85 ms"
+  },
+  {
+   "id": "OV-110",
+   "answer": "done",
+   "evidence": "host enqueue ms a chunk measured next to the walls: 82.25->79.48, 81.74->82.69, 82.34->81.56, 85.12->84.88 (786k/1M); 393k/524k with the new MIN_HIST 76.97->76.59, 81.96->81.98, 84.23->83.55"
+  }
+ ],
+ "cited_only": [
+  "DS41-444",
+  "DS41-445"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GZ.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T01:21:23",
+  "head": "4be9f3bfa29",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GZ.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GZ.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GZ.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/gz1_feasibility.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/README.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_program_factory.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_common.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_home.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/engine_port.cpp"
+  ]
+ }
+}
