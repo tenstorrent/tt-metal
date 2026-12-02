@@ -171,10 +171,29 @@ extern "C" __attribute__((noinline, used)) void reference_srca_experimental_runt
 extern "C" __attribute__((noinline, used)) void srca_one_row_even_modifier_valid()
 {
     fpu::MatrixUnit.transfer(
-        mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 63, .to_row = 1023, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod6});
+        mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 47, .to_row = 1023, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod6});
 }
 
 // ASSERT-LABEL: <srca_one_row_even_modifier_valid>:
+// ASSERT-NOT: ebreak
+// ASSERT: ret
+
+// A one-row MOVA2D moves SrcA rows 16-31 and 48-63 as zeros.
+extern "C" __attribute__((noinline, used)) void srca_one_row_zeroed_row_invalid()
+{
+    fpu::MatrixUnit.transfer(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 16, .to_row = 0, .number_of_rows = mv::rows::One});
+}
+
+// ASSERT-LABEL: <srca_one_row_zeroed_row_invalid>:
+// ASSERT: ebreak
+
+// A stepped Dst row wraps to ten bits, so a span may cross a counter-relative row 0.
+extern "C" __attribute__((noinline, used)) void srca_span_crossing_counter_valid()
+{
+    fpu::MatrixUnit.transfer(mv::Span<mv::SrcA, mv::Dst> {.from_row = 0, .to_row = mv::relative_row(-8), .rows = mv::rows::Face});
+}
+
+// ASSERT-LABEL: <srca_span_crossing_counter_valid>:
 // ASSERT-NOT: ebreak
 // ASSERT: ret
 

@@ -15,6 +15,7 @@
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/experimental-rows.cpp 2>&1 | FileCheck %s --check-prefix=EXPERIMENTAL_ROWS
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/experimental-runtime-constant.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-source-row.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-zeroed-row.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-eight-rows.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-row-broadcast-one.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-broadcast-value.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
@@ -124,6 +125,14 @@ constexpr hal::Operation operation = fpu::experimental::transfer_operation(mv::T
 void probe()
 {
     fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 64, .number_of_rows = mv::rows::Eight}>();
+}
+
+//--- srca-zeroed-row.cpp
+#include "common.h"
+
+void probe()
+{
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 16, .number_of_rows = mv::rows::One}>();
 }
 
 //--- srcb-eight-rows.cpp

@@ -32,6 +32,12 @@ static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv
 static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::Eight, .address_modifier = AddressModifier::AddrMod1}));
 static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod1}));
 static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::Four}));
+// One-row MOVA2D reads SrcA rows 16-31 and 48-63 as zeros (erratum); the eight-row form is unaffected.
+static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 15, .number_of_rows = mv::rows::One}));
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 16, .number_of_rows = mv::rows::One}));
+static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 47, .number_of_rows = mv::rows::One}));
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 63, .number_of_rows = mv::rows::One}));
+static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 16, .number_of_rows = mv::rows::Eight}));
 static_assert(mv::is_valid(mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Four, .broadcast = mv::Broadcast::Column0}));
 static_assert(mv::is_valid(mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Eight, .broadcast = mv::Broadcast::Scalar}));
 static_assert(!mv::is_valid(mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Four, .broadcast = mv::Broadcast::Row}));
@@ -44,6 +50,11 @@ static_assert(!mv::is_valid(mv::Transfer<mv::SrcB, mv::SrcA> {.to_row = 1, .numb
 
 // Span validity: rows split into whole blocks, at most 16 instructions, every issued instruction valid.
 static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = mv::rows::faces(4)}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.from_row = 12, .rows = {5}}));
+// A stepped Dst row wraps to ten bits, so a span may cross a counter-relative row 0.
+static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.to_row = mv::relative_row<-8>(), .rows = mv::rows::Face}));
+static_assert(mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.from_row = mv::relative_row<-4>(), .rows = mv::rows::Eight}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.to_row = 1024, .rows = mv::rows::Face}));
 static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = mv::rows::faces(5)}));
 static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {136}}));
 static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {5}}));
