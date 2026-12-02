@@ -1,0 +1,39 @@
+figure-before 2026-12-02 02:23 PST: 1065G (du -sxBG /home/smarton/fasth3/data, warm; the check's own 120 s scan timed out twice and passed as unknown), /home 708G free
+2026-12-02 02:30:24 PST deleted /home/smarton/fasth3/data/t1003/jit size 22G rm-rc 0
+2026-12-02 02:30:26 PST kept /home/smarton/fasth3/data/t974/jit: SKIP /home/smarton/fasth3/data/t974/jit written in the last 24 h
+2026-12-02 02:30:35 PST deleted /home/smarton/fasth3/data/t1006/jit size 13G rm-rc 0
+2026-12-02 02:30:36 PST kept /home/smarton/fasth3/data/t1001/jit: SKIP /home/smarton/fasth3/data/t1001/jit written in the last 24 h
+2026-12-02 02:30:37 PST kept /home/smarton/fasth3/data/t962/jit: SKIP /home/smarton/fasth3/data/t962/jit written in the last 24 h
+2026-12-02 02:30:44 PST deleted /home/smarton/fasth3/data/t1065/jit size 9G rm-rc 0
+2026-12-02 02:30:50 PST deleted /home/smarton/fasth3/data/t1007/jit size 8G rm-rc 0
+2026-12-02 02:31:00 PST deleted /home/smarton/fasth3/data/t1013/jit size 8G rm-rc 0
+2026-12-02 02:31:01 PST deleted /home/smarton/fasth3/data/t1059/dit_cache size 6G rm-rc 0
+2026-12-02 02:31:02 PST deleted /home/smarton/fasth3/data/t1045/dit_cache size 6G rm-rc 0
+2026-12-02 02:31:04 PST deleted /home/smarton/fasth3/data/t1039/dit_cache size 6G rm-rc 0
+2026-12-02 02:31:05 PST deleted /home/smarton/fasth3/data/t1037/dit_cache size 6G rm-rc 0
+2026-12-02 02:31:06 PST deleted /home/smarton/fasth3/data/t1036/dit_cache size 6G rm-rc 0
+2026-12-02 02:31:07 PST deleted /home/smarton/fasth3/data/t1030/dit_cache size 6G rm-rc 0
+2026-12-02 02:31:17 PST deleted /home/smarton/fasth3/data/t927/jit size 5G rm-rc 0
+2026-12-02 02:31:23 PST deleted /home/smarton/fasth3/data/t900/jit_base size 3G rm-rc 0
+2026-12-02 02:31:27 PST deleted /home/smarton/fasth3/data/t857/jit size 3G rm-rc 0
+2026-12-02 02:31:28 PST deleted /home/smarton/fasth3/data/t962/dit_cache size 2G rm-rc 0
+figure-after 2026-12-02 02:31:28 PST: 1008G df-free  717G
+2026-12-02 02:36:18 PST deleted /home/smarton/fasth3/data/t974/jit size 20G rm-rc 0
+2026-12-02 02:36:35 PST deleted /home/smarton/fasth3/data/t916/jit size 21G rm-rc 0
+2026-12-02 02:36:46 PST deleted /home/smarton/fasth3/data/t1001/jit size 13G rm-rc 0
+2026-12-02 02:37:02 PST deleted /home/smarton/fasth3/data/t985/jit size 13G rm-rc 0
+2026-12-02 02:37:14 PST deleted /home/smarton/fasth3/data/t977/jit size 12G rm-rc 0
+2026-12-02 02:37:22 PST deleted /home/smarton/fasth3/data/t962/jit size 11G rm-rc 0
+2026-12-02 02:37:27 PST deleted /home/smarton/fasth3/data/t960/jit size 8G rm-rc 0
+2026-12-02 02:37:32 PST deleted /home/smarton/fasth3/data/t990/jit size 8G rm-rc 0
+2026-12-02 02:37:37 PST deleted /home/smarton/fasth3/data/t932/jit size 8G rm-rc 0
+2026-12-02 02:37:42 PST deleted /home/smarton/fasth3/data/t979/jit size 8G rm-rc 0
+2026-12-02 02:37:46 PST deleted /home/smarton/fasth3/data/t946/jit size 5G rm-rc 0
+2026-12-02 02:37:50 PST deleted /home/smarton/fasth3/data/t959/jit size 4G rm-rc 0
+2026-12-02 02:37:52 PST deleted /home/smarton/fasth3/data/t889/jit size 3G rm-rc 0
+2026-12-02 02:37:53 PST deleted /home/smarton/fasth3/data/t791/jit size 1G rm-rc 0
+2026-12-02 02:37:54 PST deleted /home/smarton/fasth3/data/t871/jit_c1 size 1G rm-rc 0
+2026-12-02 02:37:55 PST deleted /home/smarton/fasth3/data/t871/jit_c2 size 1G rm-rc 0
+2026-12-02 02:37:56 PST deleted /home/smarton/fasth3/data/t871/jit_rt size 1G rm-rc 0
+2026-12-02 02:37:57 PST deleted /home/smarton/fasth3/data/t900/jit_c1 size 1G rm-rc 0
+figure-after-2 (scan started 2026-12-02 02:37:57 PST): 964G df-free  742G (scan ended 02:38:26 PST)

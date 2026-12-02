@@ -1,0 +1,286 @@
+== /home/smarton/fasth3/data/t1003/jit
+total 0
+drwxrwxr-x 1 smarton smarton  96 Nov 29 03:20 .
+drwxrwxr-x 1 smarton smarton 810 Nov 29 10:42 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 29 03:20 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 11:04 tt-metal-cache13535927564808533182
+size 22G, newest change 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t1003/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2)
+OK /home/smarton/fasth3/data/t1003/jit 22G
+== /home/smarton/fasth3/data/t974/jit
+total 0
+drwxrwxr-x 1 smarton smarton  96 Nov 28 15:25 .
+drwxrwxr-x 1 smarton smarton 332 Nov 28 18:18 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 15:25 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 11:04 tt-metal-cache13535927564808533182
+size 20G, newest change 2026-12-02 02:30 PST (/home/smarton/fasth3/data/t974/jit/tt-metal-cache13535927564808533182/kernels/fill_pad_reader/3952509638807606338/ncrisc/ncrisck.o)
+SKIP /home/smarton/fasth3/data/t974/jit written in the last 24 h
+== /home/smarton/fasth3/data/t1006/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 368 Nov 29 03:54 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 13G, newest change 2026-11-28 21:45 PST (/home/smarton/fasth3/data/t1006/jit/tt-metal-cache13535927564808533182/kernels/compute_untilize/1420595805908259521/trisc2/trisc2.elf.xip.elf)
+OK /home/smarton/fasth3/data/t1006/jit 13G
+== /home/smarton/fasth3/data/t1001/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 100 Nov 29 02:39 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 13G, newest change 2026-12-02 02:30 PST (/home/smarton/fasth3/data/t1001/jit/tt-metal-cache13535927564808533182/kernels/fill_pad_reader/3952509638807606338/ncrisc/ncrisc.elf)
+SKIP /home/smarton/fasth3/data/t1001/jit written in the last 24 h
+== /home/smarton/fasth3/data/t962/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 290 Nov 28 17:13 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 11G, newest change 2026-12-02 02:30 PST (/home/smarton/fasth3/data/t962/jit/tt-metal-cache13535927564808533182/kernels/fill_pad_reader/3952509638807606338/ncrisc/ncrisc.elf)
+SKIP /home/smarton/fasth3/data/t962/jit written in the last 24 h
+== /home/smarton/fasth3/data/t1065/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 106 Dec  1 03:42 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 9G, newest change 2026-11-30 19:46 PST (/home/smarton/fasth3/data/t1065/jit/tt-metal-cache13535927564808533182/kernels/sparse_ring_sdpa/100595884809845565/trisc2)
+OK /home/smarton/fasth3/data/t1065/jit 9G
+== /home/smarton/fasth3/data/t1007/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 700 Nov 30 01:05 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 8G, newest change 2026-11-29 19:27 PST (/home/smarton/fasth3/data/t1007/jit/tt-metal-cache13535927564808533182/kernels/ring_reduce_scatter_minimal_async_reader/13877151805585101318/ncrisc/ncrisc.elf.xip.elf)
+OK /home/smarton/fasth3/data/t1007/jit 8G
+== /home/smarton/fasth3/data/t1013/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 134 Nov 30 02:04 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 8G, newest change 2026-11-29 18:12 PST (/home/smarton/fasth3/data/t1013/jit/tt-metal-cache13535927564808533182/kernels/concat_untilize_retilize/16153016274958085989/trisc2/trisc2.elf.xip.elf)
+OK /home/smarton/fasth3/data/t1013/jit 8G
+== /home/smarton/fasth3/data/t1059/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 30 21:18 .
+drwxrwxr-x 1 smarton smarton  96 Dec  2 01:24 ..
+drwxrwxr-x 1 smarton smarton 518 Nov 30 21:18 minimax-h3
+size 6G, newest change 2026-11-30 13:18 PST (/home/smarton/fasth3/data/t1059/dit_cache/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0)
+OK /home/smarton/fasth3/data/t1059/dit_cache 6G
+== /home/smarton/fasth3/data/t1045/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 30 07:27 .
+drwxrwxr-x 1 smarton smarton 178 Nov 30 13:21 ..
+drwxrwxr-x 1 smarton smarton 278 Nov 30 07:27 minimax-h3
+size 6G, newest change 2026-11-30 04:13 PST (/home/smarton/fasth3/data/t1045/dit_cache)
+OK /home/smarton/fasth3/data/t1045/dit_cache 6G
+== /home/smarton/fasth3/data/t1039/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 30 05:12 .
+drwxrwxr-x 1 smarton smarton 172 Nov 30 12:14 ..
+drwxrwxr-x 1 smarton smarton 372 Nov 30 10:12 minimax-h3
+size 6G, newest change 2026-11-30 02:12 PST (/home/smarton/fasth3/data/t1039/dit_cache/minimax-h3/comfy_pruned_v1tm025_40222982784_resident_adaln)
+OK /home/smarton/fasth3/data/t1039/dit_cache 6G
+== /home/smarton/fasth3/data/t1037/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 30 07:27 .
+drwxrwxr-x 1 smarton smarton 146 Nov 30 10:53 ..
+drwxrwxr-x 1 smarton smarton 278 Nov 30 07:27 minimax-h3
+size 6G, newest change 2026-11-29 23:27 PST (/home/smarton/fasth3/data/t1037/dit_cache/minimax-h3/text_encoder)
+OK /home/smarton/fasth3/data/t1037/dit_cache 6G
+== /home/smarton/fasth3/data/t1036/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 30 05:12 .
+drwxrwxr-x 1 smarton smarton  72 Nov 30 09:22 ..
+drwxrwxr-x 1 smarton smarton 278 Nov 30 05:12 minimax-h3
+size 6G, newest change 2026-11-29 23:08 PST (/home/smarton/fasth3/data/t1036/dit_cache)
+OK /home/smarton/fasth3/data/t1036/dit_cache 6G
+== /home/smarton/fasth3/data/t1030/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 30 05:12 .
+drwxrwxr-x 1 smarton smarton  80 Dec  2 01:23 ..
+drwxrwxr-x 1 smarton smarton 278 Nov 30 05:12 minimax-h3
+size 6G, newest change 2026-11-29 21:28 PST (/home/smarton/fasth3/data/t1030/dit_cache/minimax-h3/text_encoder)
+OK /home/smarton/fasth3/data/t1030/dit_cache 6G
+== /home/smarton/fasth3/data/t927/jit
+total 0
+drwxr-xr-x 1 smarton smarton   96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 1138 Nov 30 16:59 ..
+drwxrwxrwx 1 smarton smarton    6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton   14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 5G, newest change 2026-11-30 06:46 PST (/home/smarton/fasth3/data/t927/jit/tt-metal-cache13535927564808533182/kernels/reader_concat_stick_layout_interleaved_start_id/16596262718394501220/ncrisc/ncrisc.elf.xip.elf)
+OK /home/smarton/fasth3/data/t927/jit 5G
+== /home/smarton/fasth3/data/t900/jit_base
+total 0
+drwxrwxrwx 1 smarton ttdev   104 Nov 28 03:41 .
+drwxrwxr-x 1 smarton smarton 316 Nov 28 08:07 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 03:17 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev    14 Nov 28 03:17 tt-metal-cache13535927564808533182
+-rw-r--r-- 1 smarton ttdev     0 Nov 28 03:41 warm
+size 3G, newest change 2026-11-27 20:06 PST (/home/smarton/fasth3/data/t900/jit_base/tt-metal-cache13535927564808533182/kernels/sparse_ring_sdpa/16774889697610798686/trisc2/trisc2.elf.xip.elf)
+OK /home/smarton/fasth3/data/t900/jit_base 3G
+== /home/smarton/fasth3/data/t857/jit
+total 0
+drwxr-xr-x 1 smarton ttdev   96 Nov 28 01:09 .
+drwxrwxr-x 1 smarton smarton 88 Nov 28 03:02 ..
+drwxrwxrwx 1 smarton ttdev    6 Nov 28 01:09 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev   14 Nov 28 01:09 tt-metal-cache13535927564808533182
+size 3G, newest change 2026-11-27 18:57 PST (/home/smarton/fasth3/data/t857/jit/tt-metal-cache13535927564808533182/kernels/compute/3042364061798528726/trisc2/trisc2.elf.xip.elf)
+OK /home/smarton/fasth3/data/t857/jit 3G
+== /home/smarton/fasth3/data/t962/dit_cache
+total 0
+drwxrwxr-x 1 smarton smarton  20 Nov 28 12:10 .
+drwxrwxr-x 1 smarton smarton 290 Nov 28 17:13 ..
+drwxrwxr-x 1 smarton smarton 686 Nov 28 17:03 minimax-h3
+size 2G, newest change 2026-11-28 21:30 PST (/home/smarton/fasth3/data/t962/dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7)
+OK /home/smarton/fasth3/data/t962/dit_cache 2G
+== /home/smarton/fasth3/data/t974/jit
+total 0
+drwxrwxr-x 1 smarton smarton  96 Nov 28 15:25 .
+drwxrwxr-x 1 smarton smarton 332 Nov 28 18:18 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 15:25 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 11:04 tt-metal-cache13535927564808533182
+size 20G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t974/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/7459192554575110482/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t974/jit 20G
+== /home/smarton/fasth3/data/t916/jit
+total 0
+drwxrwxr-x 1 smarton smarton  96 Nov 28 16:47 .
+drwxrwxr-x 1 smarton smarton 192 Nov 29 01:05 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 16:47 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 11:04 tt-metal-cache13535927564808533182
+size 21G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t916/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t916/jit 21G
+== /home/smarton/fasth3/data/t1001/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 100 Nov 29 02:39 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 13G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t1001/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t1001/jit 13G
+== /home/smarton/fasth3/data/t985/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 116 Nov 28 18:37 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 13G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t985/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t985/jit 13G
+== /home/smarton/fasth3/data/t977/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 128 Nov 28 18:18 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 12G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t977/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t977/jit 12G
+== /home/smarton/fasth3/data/t962/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 272 Dec  2 10:31 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 11G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t962/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t962/jit 11G
+== /home/smarton/fasth3/data/t960/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 156 Nov 28 14:09 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 8G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t960/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t960/jit 8G
+== /home/smarton/fasth3/data/t990/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 286 Nov 28 23:36 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 8G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t990/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t990/jit 8G
+== /home/smarton/fasth3/data/t932/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 142 Nov 29 04:25 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 8G, newest write 2026-11-29 18:12 PST (/home/smarton/fasth3/data/t932/jit/tt-metal-cache13535927564808533182/kernels/concat_untilize_retilize/16153016274958085989/trisc2/trisc2.elf.xip.elf), newest other change before our deletes 2026-11-29 07:56 PST
+OK /home/smarton/fasth3/data/t932/jit 8G
+== /home/smarton/fasth3/data/t979/jit
+total 0
+drwxr-xr-x 1 smarton smarton   96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 1140 Nov 30 03:06 ..
+drwxrwxrwx 1 smarton smarton    6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton   14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 8G, newest write 2026-11-29 19:27 PST (/home/smarton/fasth3/data/t979/jit/tt-metal-cache13535927564808533182/kernels/ring_reduce_scatter_minimal_async_writer/3393838963601936962/brisc/brisc.elf.xip.elf), newest other change before our deletes 2026-11-29 19:27 PST
+OK /home/smarton/fasth3/data/t979/jit 8G
+== /home/smarton/fasth3/data/t946/jit
+total 0
+drwxrwxrwx 1 smarton ttdev    96 Nov 28 11:04 .
+drwxrwxr-x 1 smarton smarton 224 Nov 28 17:58 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 11:04 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev    14 Nov 28 11:04 tt-metal-cache13535927564808533182
+size 5G, newest write 2026-11-28 21:32 PST (/home/smarton/fasth3/data/t946/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/7459192554575110482/trisc2), newest other change before our deletes 2026-11-28 21:32 PST
+OK /home/smarton/fasth3/data/t946/jit 5G
+== /home/smarton/fasth3/data/t959/jit
+total 0
+drwxr-xr-x 1 smarton smarton  96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 162 Nov 28 12:25 ..
+drwxrwxrwx 1 smarton smarton   6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton smarton  14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 4G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t959/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t959/jit 4G
+== /home/smarton/fasth3/data/t889/jit
+total 0
+drwxr-xr-x 1 smarton ttdev   96 Nov 28 09:17 .
+drwxrwxr-x 1 smarton smarton 42 Nov 28 09:17 ..
+drwxrwxrwx 1 smarton ttdev    6 Nov 28 09:17 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev   14 Nov 28 09:17 tt-metal-cache13535927564808533182
+size 3G, newest write 2026-11-28 22:46 PST (/home/smarton/fasth3/data/t889/jit/tt-metal-cache13535927564808533182/kernels/cq_dispatch_subordinate_compute/11246645388616494967/trisc2), newest other change before our deletes 2026-11-28 22:46 PST
+OK /home/smarton/fasth3/data/t889/jit 3G
+== /home/smarton/fasth3/data/t791/jit
+total 0
+drwxr-xr-x 1 smarton ttdev   94 Nov 27 08:06 .
+drwxrwxr-x 1 smarton smarton 54 Nov 27 09:22 ..
+drwxrwxrwx 1 smarton ttdev    6 Nov 27 08:06 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev   30 Nov 27 08:07 tt-metal-cache8944485231634214084
+size 1G, newest write 2026-11-28 21:30 PST (/home/smarton/fasth3/data/t791/jit/tt-metal-cache8944485231634214084/firmware/trisc2), newest other change before our deletes 2026-11-28 21:30 PST
+OK /home/smarton/fasth3/data/t791/jit 1G
+== /home/smarton/fasth3/data/t871/jit_c1
+total 0
+drwxr-xr-x 1 smarton ttdev   104 Nov 28 03:17 .
+drwxrwxr-x 1 smarton smarton 156 Nov 28 04:39 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 03:11 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev    14 Nov 28 03:11 tt-metal-cache13535927564808533182
+-rw-r--r-- 1 smarton ttdev     0 Nov 28 03:17 warm
+size 1G, newest write 2026-11-27 23:40 PST (/home/smarton/fasth3/data/t871/jit_c1/tt-metal-cache13535927564808533182/kernels/sparse_ring_sdpa/10601224606155479419/trisc2/trisc2.elf.xip.elf), newest other change before our deletes 2026-11-27 23:40 PST
+OK /home/smarton/fasth3/data/t871/jit_c1 1G
+== /home/smarton/fasth3/data/t871/jit_c2
+total 0
+drwxr-xr-x 1 smarton ttdev   104 Nov 28 03:28 .
+drwxrwxr-x 1 smarton smarton 144 Dec  2 10:37 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 03:10 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev    14 Nov 28 03:10 tt-metal-cache13535927564808533182
+-rw-r--r-- 1 smarton ttdev     0 Nov 28 03:28 warm
+size 1G, newest write 2026-11-27 23:43 PST (/home/smarton/fasth3/data/t871/jit_c2/tt-metal-cache13535927564808533182/kernels/sparse_ring_sdpa/2516505205454470137/trisc2/trisc2.elf.xip.elf), newest other change before our deletes 2026-11-27 23:43 PST
+OK /home/smarton/fasth3/data/t871/jit_c2 1G
+== /home/smarton/fasth3/data/t871/jit_rt
+total 0
+drwxr-xr-x 1 smarton ttdev   104 Nov 28 03:15 .
+drwxrwxr-x 1 smarton smarton 132 Dec  2 10:37 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 03:13 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev    14 Nov 28 03:13 tt-metal-cache13535927564808533182
+-rw-r--r-- 1 smarton ttdev     0 Nov 28 03:15 warm
+size 1G, newest write 2026-11-27 19:15 PST (/home/smarton/fasth3/data/t871/jit_rt), newest other change before our deletes 2026-11-27 19:15 PST
+OK /home/smarton/fasth3/data/t871/jit_rt 1G
+== /home/smarton/fasth3/data/t900/jit_c1
+total 0
+drwxrwxrwx 1 smarton ttdev   104 Nov 28 03:43 .
+drwxrwxr-x 1 smarton smarton 300 Dec  2 10:31 ..
+drwxrwxrwx 1 smarton ttdev     6 Nov 28 03:41 tt-metal-cache
+drwxrwxrwx 1 smarton ttdev    14 Nov 28 03:41 tt-metal-cache13535927564808533182
+-rw-r--r-- 1 smarton ttdev     0 Nov 28 03:44 warm
+size 1G, newest write 2026-11-27 19:44 PST (/home/smarton/fasth3/data/t900/jit_c1/warm), newest other change before our deletes 2026-11-27 19:44 PST
+OK /home/smarton/fasth3/data/t900/jit_c1 1G
