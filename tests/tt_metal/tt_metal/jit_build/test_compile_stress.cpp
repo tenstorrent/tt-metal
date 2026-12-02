@@ -20,8 +20,9 @@
 // compiles against the attached device instead.
 //
 // Wormhole/Blackhole keep using the legacy host API because that path feeds the
-// compile_stress_ci.py per-arch timing goldens. Quasar rejects the legacy kernel
-// API, so it builds each program from a Metal 2.0 ProgramSpec instead.
+// per-arch timing goldens (jit_build suite in tests/perf/suites.yaml,
+// goldens/jit_build.json). Quasar rejects the legacy kernel API, so it builds
+// each program from a Metal 2.0 ProgramSpec instead.
 //
 // Configuration (env vars):
 //   TT_METAL_COMPILE_STRESS_NUM_KERNELS     total kernels                 (default 1000)
