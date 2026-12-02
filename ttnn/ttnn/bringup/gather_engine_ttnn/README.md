@@ -20,6 +20,17 @@ fork: a new native C++ op). Two programs, one plan each (`ttnn.bringup.gather_en
 - **signal** (kind 1): one core writes the control word (`gen << 2 | state`, state 0 run / 1 back-off / 2 stop) into
   every engine core of its chip, in queue order on its sub-device (after the compute step before it).
 
+- **select** (kind 2, IX.2): the selective history fetch, one launch after a KV source's indexer top-k. W worker
+  cores (32) turn the chip's top-k rows (uint32 `[1, 1, QR, KW]`, history-buffer rows `q R + l`, 0xFFFFFFFF none) into
+  one request bitmap an owner (R bits) and the rank bases; the port cores (the engine's) exchange the requests (one
+  packet an owner, fused +1 on its request counter); each owner reads the rows each requester named from the
+  requester's segment entry (record buffers A / B, rows < h from A) and sends them ascending, 19 records a packet (one
+  destination DRAM bank class a packet), into the requester's history buffer at `[me R, me R + count)`, the last
+  packet with a fused count increment; the workers remap the top-k rows in place to those compact rows. The home core
+  leads the phases (a go word in every core), copies the chip's own rows locally, waits for every arrival and takes
+  every counter back. Outputs: the same records in the same order as a gather of the whole history (sparse attention
+  reads bit-identical inputs).
+
 Every per-call value (mode, generation, ready mask, upto, drained slots, tag, piece count, out-of-band piece; the
 signal's word) is a runtime-arg slot: one program a plan, none a layout.
 
@@ -48,7 +59,16 @@ launched by the host.
   produced in (the model: a source's index keys after that source's decodes). When nothing is selectable the walk
   ends (it does not wait for the word).
 
+- SELECT (IX.2): `gather_engine_plan(2, ...)` with its own consts (below); diagnostic phase skips in the high byte of
+  the R value (select_common.hpp `diag_bits`; tests only, outputs then wrong; the model sends 0).
+
 ## Measured
+- SELECT (IX.2), 8x4 Galaxy, 4 segments x 8 chips, 320 B records, 256 x 512 top-k a chip, ~7.5 % of the rows
+  selected: R 8192 (a 1M slot's layer-2 history): 18.8k rows a chip fetched, 0.75 ms a launch back to back (0.92 ms
+  host-synced) vs 2.55 ms for the engine's drain of the whole history it replaces; R 16384: 35k rows, 1.37 / 1.53 ms
+  vs 4.95. Split at R 8192 (diag skips): skeleton (launch, exchange, barriers) 0.13 ms, request merge 0.14, remap
+  0.02, the owners' record reads 0.26 (one 320 B read a row: issue-bound on the busiest direction's ports), the sends
+  0.14. Byte-exact on every chip (tests/packed/test_selective_fetch_op.py).
 - 8x4 Galaxy (blackhole), a 1M slot's history (4 segments x 8 chips, 8192 rows of 320 B an owner, 81 MB a chip
   received), drain alone: column 11 2.75 ms (29.5 GB/s a chip), row 0 2.71 ms (29.9 GB/s); the owned send it
   replaces 3.20 / 3.17 ms. Outputs bit-identical to the owned send on every chip
@@ -72,6 +92,12 @@ launched by the host.
 - No cross-chip handshake a launch: a destination buffer's previous readers must be done before any chip starts the
   next table (the model: every reader of a history / key buffer runs before its layer's MoE all-to-all).
 - Every wait is bounded (SPIN polls): a hang guard, not a result.
+- SELECT: R < 2^24, a request page (R bits, 64 B multiple) <= the payload (R <= 49k rows an owner at 6208 B), <= 64
+  chips, the top-k rows in DRAM interleaved pages of KW x 4 B; a port's destinations are those whose route starts in
+  its direction (d % L its link): on an 8x4 the busiest direction carries most destinations, so the record reads are
+  issue-bound there (the next step: reads on the port core's second RISC, or worker cores reading for the ports).
+  The fabric packet header pool holds 8 headers a RISC: the port uses at most 8 (one a DRAM bank class); more hang in
+  `PacketHeaderPool::allocate_header` (DS41-453).
 
 ## How to call
 The model's wrapper is `models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py` (`Engine`: builds the plans once,
@@ -93,11 +119,20 @@ ttnn.bringup.gather_engine([table], splan, [(gen << 2) | 2])  # signal: ST_STOP 
 # a deadline: every piece before upto sent, then the slots' arrivals (bit mask) awaited
 ttnn.bringup.gather_engine([table], plan, [1, gen, 0, upto, slot_mask, tag, n_pieces, 0xFFFFFFFF, 0, P])  # DRAIN
 ```
-Tests: `tests/unit/test_gather_engine.py`; the model's op tests
+SELECT (IX.2; the model's wrapper `tt/selective_fetch.Select`):
+```python
+# consts: [N, C, L, SPIN, PAYLOAD, NS, W, RB, QR, KW, SLOTS, home x, y, ports, (x, y) x ports, (x, y) x W workers]
+# sems: [requests, data, barrier, expected (home core), go (every port and worker core)]
+plan = ttnn.bringup.gather_engine_plan(2, mesh_rows, mesh_cols, consts, groups, sem_addr)
+# values: [gen, R | diag << 24, 2^32 // R + 1, chip -> entry map (8 words, 4 bits a chip), (A addr, B addr, h) x NS]
+ttnn.bringup.gather_engine([topk_rows, history_buffer, scratch_3N_x_RB], plan, values)
+```
+Tests: `tests/unit/test_gather_engine.py`, `tests/unit/test_select.py`; the model's op tests
 `models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py` (batching branch: bit-identity with the
 owned send) and `models/demos/deepseek_v41_flash_d_p/tests/test_single_gather_op.py` (single-request pieces, unicast
 and F_MCAST; model_bringup's unit test runs this one).
 
 ## Used by
 deepseek_v41_flash_d_p (tt/gather_engine.py, tt/gather_hide.Hide under PACKED_GATHER_ENGINE=on (batching branch only);
-tt/single_gather.py under SINGLE_GATHER_ENGINE=on, F_MCAST under SINGLE_GATHER_MCAST=on (both branches)).
+tt/single_gather.py under SINGLE_GATHER_ENGINE=on, F_MCAST under SINGLE_GATHER_MCAST=on (both branches)); SELECT: tt/selective_fetch.py under PACKED_SELECTIVE_FETCH
+(tt/gather_hide.Hide.fetch, tt/packed_glued.GluedCall._sel_rows; batching branch).

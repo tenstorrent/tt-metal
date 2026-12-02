@@ -438,6 +438,8 @@ class Hide:
         # (``_e_init``); the plans below are not made then. Only when its longest segment history (the largest start,
         # runtime data) reaches GATHER_ENGINE_MIN_HIST (gather_engine.use); shorter chunks keep GH.1's plan
         self.eng = None
+        self.sel = frozenset()  # IX.2 (PACKED_SELECTIVE_FETCH): the sources fetched selectively this chunk (_e_init)
+        self.sel_plan = {}  # IX.2: source -> its tails' plan (owned_tails_prepare into the item record buffers)
         if (
             self.groups
             and all(isinstance(it[2], history_gather.OwnedGroup) for it in self.items)
@@ -1055,6 +1057,7 @@ class Hide:
                 if max(tops) > 0:
                     kdem[s] = (ents, tops)
         srcs = sorted(set(self.groups) | set(kdem))
+        self.sel = self._selective(str(settings.get("GATHER_ENGINE_ORDER")) == "consumer")
         # GZ.1 (GATHER_ENGINE_ORDER): consumer = K(s), H(s), T(s) a source, each its own deadline slot (the keys
         # drained before the score, the history and tails before sparse_sdpa); source = GE.1's H(s), K(s), T(s), H and
         # K in one slot drained before the score
@@ -1103,7 +1106,13 @@ class Hide:
                 buf = history_gather._buffer(g.mesh, g.history_key)
                 R, axis, page = int(g.slab.rows), history_gather._owned_axis(g.ckvs[0]), int(buf.tensor.shape[-1])
                 hs = [(int(st) // chunk) * (ckv.stripe // ckv.ratio) for ckv, st in zip(g.ckvs, g.starts)]
-                if max(hs) > 0:
+                if s in self.sel:  # IX.2: packed (its bit: the pack's marker), never sent ahead
+                    self.e_hj[s] = j
+                    if max(hs) > 0:
+                        self.e_hbit[s] = bit
+                        pinfo.append(("H-sel", s, 0.0, bit))
+                        bit += 1
+                elif max(hs) > 0:
                     ents = [(loc.tensor, 0, h) for loc, h in zip(self._locs(g, ("item", j)), hs)]
                     pieces.append(eng.piece(buf.tensor, R, axis, page, ents, g.dest, bit, hslot, q_us))
                     self.e_hbit[s], self.e_hj[s] = bit, j
@@ -1114,6 +1123,9 @@ class Hide:
                     bit += 1
             if not cons and s in kdem:
                 est += add_keys()
+            if g is not None and s in self.sel:  # IX.2: no tails piece, no history deadline (the fetch at the reader)
+                self.e_end[s] = len(pieces)
+                continue
             if g is not None:
                 tents = []
                 for ckv, st, loc, h in zip(g.ckvs, g.starts, self._locs(g, ("tail",)), hs):
@@ -1160,6 +1172,7 @@ class Hide:
         self.e_cover["dec"] = ENGINE_COVER_DEC * us / 1e3
         LAST_PLAN.clear()
         LAST_PLAN.update(
+            selective=sorted(self.sel),
             engine=[(str(s), self.e_slot[s], self.e_end[s]) for s in srcs],
             deadlines=[(kd, s_, up) for kd, s_, up, _ in self.e_dl],
             order="consumer" if cons else "source",
@@ -1291,6 +1304,12 @@ class Hide:
         """At source s's layer (after its compressor's writes): every segment's tails packed, then sent whole by the
         region's launch (out of band) beside ``steps``, then the rest of the walk."""
         g = self.groups.get(s)
+        if g is not None and s == i and s in self.sel and s not in self.sel_plan:
+            # IX.2: the history packed (its markers), the tails packed into the SAME item record buffers (rows past
+            # the history), nothing sent: the selective fetch reads every row from them after the top-k
+            self._e_pack(s)
+            self.sel_plan[s] = history_gather.owned_tails_prepare(g, self.chunk, self._sel_locs(s))
+            return self._e_region(("tails", i), steps, "indexer")
         if g is None or s != i or s in self.e_tsent or self._e_hdone(s):
             return self._e_region(("tails", i), steps, "indexer")
         self._e_pack(s)  # (its markers: the tails start where the history ends)
@@ -1360,6 +1379,58 @@ class Hide:
         for step in steps:
             out = step(out)
         return out
+
+    # ------------------------------------------------------------------ IX.2: the selective fetch
+    def _selective(self, cons: bool) -> frozenset:
+        """The sources whose history this chunk fetches selectively (PACKED_SELECTIVE_FETCH): an owned group of
+        record buffers of one slab size, every layer that reads its KV reading its top-k too (else a reader would
+        need rows no query of the source selected), GATHER_ENGINE_ORDER=consumer (a history deadline of its own), the
+        chunk's longest history >= SELECTIVE_FETCH_MIN_HIST."""
+        from . import selective_fetch
+
+        want = selective_fetch.sources()
+        if not want or not cons or not history_gather.bfp4_on():
+            return frozenset()
+        hmax = max(int(st) for g in self.groups.values() for st in g.starts)
+        if hmax < selective_fetch.min_hist():
+            return frozenset()
+        m = self.oc.model
+        out = set()
+        for s in want:
+            g = self.groups.get(s)
+            if g is None or len({int(c.slab.rows) for c in g.ckvs}) != 1:
+                continue
+            if any(b.kv_src == s and b.idx_src != s for b in m.blocks.values() if b.cfg.ratio(b.layer)):
+                continue
+            out.add(s)
+        return frozenset(out)
+
+    def _sel_locs(self, s: int) -> list:
+        return self._locs(self.groups[s], ("item", self.e_hj[s]))
+
+    def selective(self, s: int) -> bool:
+        """IX.2: source s's history is fetched selectively this chunk (``fetch`` after its top-k)."""
+        return s in self.sel
+
+    def fetch(self, s: int, pos: ttnn.Tensor) -> None:
+        """IX.2: source s's selected rows into its history buffer (compact: owner q's at [q R, q R + count)) and
+        ``pos`` (the chips' top-k rows of the history buffer [1, 1, q_rows, K] uint32) remapped in place: ONE launch
+        (tt/selective_fetch.Select)."""
+        from . import selective_fetch
+
+        g = self.groups[s]
+        if s not in self.sel_plan:  # (no tails region ran: pack it all now)
+            self._e_pack(s)
+            self.sel_plan[s] = history_gather.owned_tails_prepare(g, self.chunk, self._sel_locs(s))
+        _, buf, ents = self.sel_plan[s]
+        R = int(g.slab.rows)
+        sel = selective_fetch.select(self.mesh, int(pos.shape[-2]), int(pos.shape[-1]), R, gather_engine.NS)
+        entries = [(loc.tensor, loc.tensor, int(lr)) for ckv, loc, h, lr, st in ents]
+        _as_sends(lambda: sel(pos, buf.tensor, entries, g.dest, R))
+        for ckv in g.ckvs:  # (the buffer holds a compact table now, not the history: no marker may claim it)
+            buf.own.pop(id(ckv), None)
+        buf.owner = None
+        STATS["selective"] = STATS.get("selective", 0) + 1
 
     def close(self) -> None:
         if self.eng is not None:  # (every slot drained: the arrival counters back at 0 for the next chunk)

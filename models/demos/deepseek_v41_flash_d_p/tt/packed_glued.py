@@ -1925,6 +1925,11 @@ class GluedCall(OneCall):
             self.hide.flush(block.kv_src)
         att = block.attention
         bufs, strides = [], []
+        if self._selective(block):  # IX.2: nothing gathered here; the fetch fills the buffer after the top-k
+            g = self.hide.groups[block.kv_src]
+            buf = history_gather._buffer(g.mesh, g.history_key)
+            hit = self.memo[key] = ("glued", [buf.tensor] * len(self.geo.segs), [int(g.slab.rows)] * len(self.geo.segs))
+            return hit
         for r in self.geo.segs:
             ckv = r.state.compress[block.kv_src].ckv
             comp, nb, stride = att._compressed(ckv, r.start)
@@ -1933,6 +1938,26 @@ class GluedCall(OneCall):
             strides.append(int(stride))
         hit = self.memo[key] = ("glued", bufs, strides)
         return hit
+
+    def _selective(self, block) -> bool:
+        """IX.2 (PACKED_SELECTIVE_FETCH): this layer's KV source is fetched selectively this chunk."""
+        return self.hide is not None and self.hide.selective(block.kv_src)
+
+    def _sel_rows(self, block, att, comb, ckv, R: int) -> ttnn.Tensor:
+        """IX.2: the chips' top-k rows of the selective source's compact table (made once a chunk: the first reader
+        fetches the selected rows, its successors reuse them)."""
+        key = ("index", "sel", block.idx_src, block.kv_src)
+        rows = self.memo.get(key)
+        if rows is None:
+            mine = att._mine(comb)
+            rows = att._topk_rows(mine, ckv, R, 0)
+            if mine is not comb:
+                dealloc(mine)
+            profiler.signpost("history_gather")
+            self.hide.fetch(block.kv_src, rows)
+            profiler.signpost("attn_index")
+            self.memo[key] = rows
+        return rows
 
     def _sent(self, like: ttnn.Tensor, topk: int) -> ttnn.Tensor:
         """[1, 1, R, topk] uint32 RM, every value the sentinel (a constant of the mesh)."""
@@ -1959,25 +1984,30 @@ class GluedCall(OneCall):
             profiler.signpost("attn_index")
             comb = self.memo.get(("top", block.idx_src))
             assert comb is not None, f"layer {i}: the index source {block.idx_src} did not run this chunk"
-            mine = att._mine(comb)
             ckv = g.segs[0].state.compress[block.kv_src].ckv
-            if len(set(strides)) > 1:  # (slot slabs of different sizes: each row its segment's stride)
-
-                def make():
-                    t = torch.zeros(g.n, g.R, 1)
-                    for q in range(g.n):
-                        for j, a, b in g.chip[q]:
-                            t[q, a:b, 0] = float(strides[j])
-                    return _upload(g.mesh, t.view(g.sp, g.tp, g.R, 1), ttnn.float32, ttnn.TILE_LAYOUT, (0, 1))
-
-                rows = topk_rows_lanes(att, mine, ckv, self._const("stride", tuple(strides), make))
+            if self._selective(block):  # IX.2: the compact table's rows (fetched by the first reader)
+                rows = self._sel_rows(block, att, comb, ckv, strides[0])
+                win = self._region_index(classes)
+                index = ttnn.concat([win, rows], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
             else:
-                rows = att._topk_rows(mine, ckv, strides[0], 0)
-            if mine is not comb:
-                dealloc(mine)
-            win = self._region_index(classes)
-            index = ttnn.concat([win, rows], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-            dealloc(rows)
+                mine = att._mine(comb)
+                if len(set(strides)) > 1:  # (slot slabs of different sizes: each row its segment's stride)
+
+                    def make():
+                        t = torch.zeros(g.n, g.R, 1)
+                        for q in range(g.n):
+                            for j, a, b in g.chip[q]:
+                                t[q, a:b, 0] = float(strides[j])
+                        return _upload(g.mesh, t.view(g.sp, g.tp, g.R, 1), ttnn.float32, ttnn.TILE_LAYOUT, (0, 1))
+
+                    rows = topk_rows_lanes(att, mine, ckv, self._const("stride", tuple(strides), make))
+                else:
+                    rows = att._topk_rows(mine, ckv, strides[0], 0)
+                if mine is not comb:
+                    dealloc(mine)
+                win = self._region_index(classes)
+                index = ttnn.concat([win, rows], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
+                dealloc(rows)
             self.memo[ikey] = index
         if g.align and _has_map_runtime():  # PB.9G (chip-aligned lanes): one segment a chip: kv_lanes, the lane map
             # a runtime value (sdpa fork kv_lane_map_runtime): ONE call, no per-row ranges, no program a layout

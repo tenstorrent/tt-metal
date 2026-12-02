@@ -1834,3 +1834,54 @@
 - Gotcha: bringup/hooks.py (batch_call_settings / batch_call_apply) is outside this task's paths, so GLUED_CARRY_CHIPS
   is not listed there: tests switch it with packed_common.switch (snapshot too); an A/B by environment needs the
   orchestrator to treat it as load-time or the hook list extended.
+
+## IX.2 (perf, attempt 1, 2026-12-02): index first, then a bulk fetch of only the selected history rows (PACKED_SELECTIVE_FETCH)
+- Expected saving per chunk (written before any code, from IX.1 / GZ.1's reports): after GZ.1 a packed chunk at
+  786k-1M exposes only 0.6-0.7 ms of gathers (drains at their 0.014 ms floor), so IX.1's "+1.3-1.6 ms at 1M" (sized
+  against GE.1's 2.0 ms drains) no longer applies. What the change removes: source 2's history H(2) and tails T(2)
+  from the engine (4.2-5.5 ms of sends a chip at 786k-1M, 81 MB a chip at 1M, hidden today; the tails part of the
+  ~0.3 ms serial exposure), which frees the engine for H(8) / H(14) and the DRAM / NoC the sends share with the
+  compute. What it adds, serially between layer 2's top-k and its sparse_sdpa: one launch (request bitmaps from the
+  top-k on ~32 cores, exchange, each owner's selected records packed 19 a packet per destination, id remap; ~35k of
+  512k rows a chip at 1M): ~0.25-0.45 ms device at 1M, ~0.1-0.2 at 262k; host +1 launch (~0.05-0.1 ms). Expected:
+  device -0.3 to +0.4 ms (gain) at 786k-1M, a small loss (-0.1 to -0.3 ms) at 262k-524k (nothing exposed to remove
+  there); host ~+0.1 ms a chunk. So the default is expected per case (runtime choice by the chunk's longest history).
+- Iteration (before any full load): the op was developed and checked at op level on the runner's mesh only
+  (tests/packed/test_selective_fetch_op.py, no model; 4 slab sizes x 3 chunks, every chip, 0 wrong). Needs the full
+  21-layer load for the model A/B because the switch changes layers 2-7's history at real 262k-1M slot histories and
+  the bit-identity check covers every layer's output: one load (test_gather_engine_ab with GE_SIDES / GE_KINDS) for
+  the smoke + the decision run.
+- Built: `ttnn.bringup.gather_engine` kind SELECT (native C++; gather_engine_ttnn/device/kernels/select_*.cpp; the
+  engine / signal kinds unchanged), tt/selective_fetch.py (`Select`, one plan a geometry), gather_hide.Hide (a
+  selective source has no H / T piece: its tails are packed into the same record locs; `fetch`), packed_glued
+  (`_sel_rows`: one fetch a source after `_topk_rows`, memoized for the enc_reuse layers 3-7). Switches (tt/settings.py,
+  call time): PACKED_SELECTIVE_FETCH (default on = source 2; off = the old gather-all path; "2,8" / all),
+  SELECTIVE_FETCH_MIN_HIST (0). Applies on the gather engine's path only (longest history >= 393216).
+- Deviation: the source's records are still packed whole (the packs hidden in the engine regions, as before); only
+  the sends are selective. An owner-side pack of only the selected rows would run serially after the top-k.
+- Measured (one load, ABBA, steady + resumed, 4x2k / 4x1792s / 8x1k at 262k-1M; results/IX.2_report.md): 0 of 21
+  layers differ in 24 / 24 cell-kinds, 0 builds; walls neutral (case means 524k-1M +0.36 / -0.08 / -0.26 ms, none
+  beyond its p10-p90); exposure -0.1..-0.25 ms, stamped region compute +0.2..+0.7 ms (the serial launch); host flat.
+  Sources 8 / 14 too ("all"): -2.6 ms walls (serial launches for sends already hidden): not shipped.
+- Op (R 8192, 18.8k rows a chip): 0.75 ms back to back vs 2.56 ms whole-history drain; phase split (IX2_DIAG):
+  skeleton 0.13, merge 0.14, remap 0.02, record reads 0.26 (issue-bound on the busiest direction's ports), sends 0.14.
+  DS41-453 (header pool 8 a RISC: the first launch hung), DS41-454 (ctz / popcount / runtime div are library calls:
+  0.80 -> 0.75 ms).
+- Decision: shipped on (source 2): bit-identical, no case loses beyond noise, the knob SELECTIVE_FETCH_MIN_HIST is
+  the runtime per-case choice. Next lever (report section 4): the port reads on the second RISC / idle cores reading
+  for the busy ports; then sources 8 / 14.
+- Per-chunk values this change touches (rule 20): the generation, R and its reciprocal, the chip -> segment map and
+  every segment's record-buffer addresses and A / B split h: runtime common args of the one cached SELECT program a
+  (mesh, top-k shape, request page) plan; the top-k ids, history buffer and scratch: io tensors (addresses patched).
+  The requests, ranks and remapped ids are computed on the device. No host table, no host transfer, no program key
+  holds a per-chunk value (test_no_rebuild; the A/B counted 0 builds over every cell).
+- Core map (SELECT, per chip): home core + 8 port cores = the engine's column 11 cores (data movement, fabric
+  senders on the ports); 32 worker cores at rows 0-2, columns 0-10 (data movement only). No matmul core (rule 18).
+- Gotchas: kernels are read from build_Release/libexec: `cmake --build build --target install` after a kernel edit
+  (the resident runner restarts on kernel / .so changes). test_gather_engine_ab's GE_KINDS=steady,resumed is new
+  (OV-115); `_summary` keys the sides by SIDES (off / on names).
+- Re-run: gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IX.2 --spec $BRINGUP_SPEC --check`; op and
+  A/B: results/IX.2_report.md section 5.
+- Gate (`gate IX.2 --check`, after the hooks): PASS (cross_branch_mismatch_8192 0 of 91 compared, repeat 0;
+  determinism 0; no_rebuild every case 1 / 0 builds after warm-up; ladder tok/s > 0 at every rung, e.g. 4x2k 1M
+  67,647, 8x1k 1M 63,113). `orchestrator measure --task IX.2`: test_no_rebuild rc 0 (reused), test_packed_walls rc 0.

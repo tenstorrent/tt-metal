@@ -1,0 +1,91 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "judged the A/B by unprofiled walls and the stamped region compute; the rt-profiled device ms reported as a diagnostic only (sub-device mis-booking)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-314",
+   "how": "switched PACKED_SELECTIVE_FETCH per side with packed_common.switch (snapshot + environment) on the resident runner's frozen model instead of settings.refresh",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-442",
+   "how": "no selective host work before layer 0: the fetch runs at layer 2's top-k, the table write unchanged",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the fabric PacketHeaderPool holds only 8 headers a RISC; allocating more hangs in allocate_header (added as DS41-453)",
+  "__builtin_ctz / __builtin_popcount and a runtime / or % are library calls on the data movement RISCs (added as DS41-454)",
+  "which ops / perf tests take the steady vs resumed (write_start) kinds: test_gather_engine_ab had steady only (added GE_KINDS)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the request page is R bits rounded to 64 B (the DRAM page alignment the op needs), the sends carry only the selected records (19 a packet, the last packet partial), the fallback for > 8 DRAM bank classes is one record a packet, not padding (select_port.cpp)"
+  },
+  {
+   "id": "OV-110",
+   "answer": "done",
+   "evidence": "host enqueue ms a chunk off / on per cell in results/IX.2_report.md section 3 (flat: one launch ~0.1 ms)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "4x2k, 4x1792s and 8x1k at 262k / 524k / 786k / 1M, results/IX.2_report.md section 3 and IX.2.json"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every A/B row steady AND resumed (write_start = start + 128): test_gather_engine_ab GE_KINDS=steady,resumed; 24 rows in results/IX.2_report.md; stateless not touched"
+  }
+ ],
+ "cited_only": [
+  "DS41-453",
+  "DS41-454"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T10:54:51",
+  "head": "a5b6d73229b",
+  "touched": [
+   "models/demos/common/bringup/knowledge/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_selective_fetch_op.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/selective_fetch.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/README.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_program_factory.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_common.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_home.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_port.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_worker.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/gather_engine.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/tests/unit/test_select.py"
+  ]
+ }
+}

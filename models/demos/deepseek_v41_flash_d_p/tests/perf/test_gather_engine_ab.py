@@ -71,6 +71,7 @@ BATCH_ITEM_VARS = (
     "GE_PLACE_RAW",
     "GE_SKIP_MODEL",
     "GE_SKIP_PLACE",
+    "GE_KINDS",
 )
 BATCH_LAYERS = "executed"
 BATCH_MAX_SEQ = 1032192
@@ -118,6 +119,10 @@ class _Side:
 
 
 SEND_SECTIONS = ("history_gather", "indexer_keys")
+# IX.2 (OV-115): GE_KINDS "steady,resumed": each cell's chunk as a steady chunk (write_start = start) and as a resumed
+# one (every segment's write_start = start + 128: the encoder's bounded replay, ladder_common.REPLAY); default steady
+KIND = {"ws": False}
+REPLAY = 128
 
 
 def _knob(name: str, default):
@@ -276,7 +281,7 @@ def _run(cell, prev: bool, mode: str = "wall", it: int | None = None, serial=Non
     segs, ids, sts = [], [], []
     for k in order:
         s = cell.h - (lens[k] if prev else 0)
-        segs.append(Segment(k, s, s + lens[k], None))
+        segs.append(Segment(k, s, s + lens[k], s + REPLAY if (KIND["ws"] and not prev) else None))
         ids.append(cell.text[k * SHIFT + s : k * SHIFT + s + lens[k]].long())
         sts.append(cell.states[k])
     desc = cell.make(segs)
@@ -597,18 +602,24 @@ def test_gather_engine_ab(mesh_device, monkeypatch):
     raw, out, sums = {}, [], {}
     kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=params)
     t0 = time.time()
+    kinds = [k for k in os.environ.get("GE_KINDS", "steady").split(",") if k.strip()]
+    assert set(kinds) <= {"steady", "resumed"}, kinds
     try:
-        for c in cells:
-            case, h = c.rsplit("_p", 1)
-            cell = SJ.PackedCell(runtime, kv, mesh_device, layers, case, int(h), text)
-            with packed("on"), _pc.switch("PACKED_GLUED", "on"):
-                res = _cell(cell, mesh_device, c, n, n_st, n_prof, serial, tag)
-            raw[c] = res
-            sm = sums[c] = _summary(c, res)
-            rep = _report(c, sm)
-            out.append(rep)
-            print(rep, flush=True)
+        for c0 in cells:
+            for kind in kinds:
+                KIND["ws"] = kind == "resumed"
+                c = c0 if kind == "steady" else f"{c0}_resumed"
+                case, h = c0.rsplit("_p", 1)
+                cell = SJ.PackedCell(runtime, kv, mesh_device, layers, case, int(h), text)
+                with packed("on"), _pc.switch("PACKED_GLUED", "on"):
+                    res = _cell(cell, mesh_device, c, n, n_st, n_prof, serial, tag)
+                raw[c] = res
+                sm = sums[c] = _summary(c, res)
+                rep = _report(c, sm)
+                out.append(rep)
+                print(rep, flush=True)
     finally:
+        KIND["ws"] = False
         SJ._free_kv(runtime, kv)
         if loaded != "decode":
             model.use_decoder_skip(loaded)
@@ -621,8 +632,10 @@ def test_gather_engine_ab(mesh_device, monkeypatch):
             print(f"GE1 raw not written ({path}): {e}", flush=True)
     worse, wworse, mism, builds = 0, 0, 0, 0
     for c, sm in sums.items():
-        case, p = c.rsplit("_p", 1)
+        resumed = c.endswith("_resumed")
+        case, p = c.removesuffix("_resumed").rsplit("_p", 1)
         tag_ = {"lanes4x2k": f"p{p}", "lanes8x1k": f"8x1k_p{p}"}.get(case, f"s1792_p{p}")  # (PK8.1: 8 x 1024)
+        tag_ += "_resumed" if resumed else ""
         off, on = sm["off"], sm["on"]
         _record(f"ge_exposed_ms_off_{tag_}", round(off["exposed"], 3))
         _record(f"ge_exposed_ms_on_{tag_}", round(on["exposed"], 3))

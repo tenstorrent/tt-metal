@@ -69,3 +69,26 @@
   tt/gather_engine.py (rplan, region(dyn=), ready_bits), tt/gather_hide.py (decodes_src).
 - Tests: test_gather_engine_op.py scenario `ready_word` (a piece made ready mid-region by the word): byte-exact;
   the whole file passes (drain 2.745 ms at 1M); test_single_gather_op.py passes.
+
+## 2026-12-02: SELECT, the selective history fetch (deepseek_v41_flash_d_p IX.2)
+- What: a third program kind `SELECT = 2` (`gather_engine_plan(2, ...)`, `gather_engine([pos, out, scratch], plan,
+  values)`; device/kernels/select_common.hpp, select_home.cpp, select_worker.cpp, select_port.cpp). One launch after a
+  KV source's indexer top-k: W worker cores turn the chip's top-k rows (history-buffer rows q R + l) into one request
+  bitmap an owner and the rank bases; the port cores exchange the requests (one packet an owner, fused +1 on the
+  owner's request counter); each owner reads the rows each requester named from that requester's segment entry
+  (record buffers A / B split at h) and sends them, ascending, 19 records a packet (one destination DRAM bank class a
+  packet, <= 6208 B) into the requester's buffer at [me R, me R + count), the last packet carrying the count as a fused
+  increment; the workers remap the top-k rows in place to the compact rows (q R + selected rows of q below l). The home
+  core leads the phases (a go word gen << 2 | phase in every core), copies the chip's own rows locally and waits for
+  every arrival; every counter is taken back. Engine and signal kinds unchanged.
+- Why: OWNER 2026-12-02: index first, then a bulk fetch of only the selected history rows (the MoE dispatch's logic)
+  instead of gathering every segment's whole history ahead (IX.1: ~6-7.5 % of layer 2's history is selected a chip).
+- Model and task: deepseek_v41_flash_d_p, IX.2 (perf; PACKED_SELECTIVE_FETCH).
+- Files: device/gather_engine_device_operation_types.hpp (EngineKind::SELECT, the args' layout),
+  gather_engine_device_operation.cpp (SELECT's checks), gather_engine_program_factory.cpp (`select`: cores, CBs,
+  runtime args, fabric connections of the ports), gather_engine.cpp (kind check), the four kernels; the model's
+  tt/selective_fetch.py.
+- Tests: models/demos/deepseek_v41_flash_d_p/tests/packed/test_selective_fetch_op.py (every chip byte-exact: the
+  remapped ids and the compact buffer, R 64 / 2176 / 8192 / 16384, 3 launches in a row each, no program after the
+  first launch of a shape); tests/unit/test_select.py here (the same test). The engine's own tests unchanged (no
+  engine / signal source changed).
