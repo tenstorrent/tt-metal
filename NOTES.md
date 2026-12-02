@@ -166,3 +166,12 @@ Read this section first; the ones above are history.
   note, a line to sulphur that it changes no output, final receipts on o408 and o413. The variants' path on the cleanup
   head is not device-tested by this task (the park of message id 2334); attention_minimax_h3.py is byte-identical to its
   contents before the LoFi plumbing.
+- 02:25 PST: the cleanup is rebased onto the shift as 8b988449e157 on branch `...-hedgehog-clean-land` (c40ae99126ee stays
+  on `...-hedgehog-clean`, the head job 129 renders). The rebase was clean: the shift touches three files the cleanup does
+  not, and the driver passes its video shift, so job 129's render stands for 8b988449e157. Its six test files
+  `388 passed, 15 subtests passed`; `ttp checks --target origin/ltx-rt` passed on 8b988449e157
+  (runs/4116/checks-8b988449e157.json). 45 added lines against ltx-rt.
+- The wake's one command (from a worker run, it needs `$TTP_RUN_DIR`): `bash tt-project/t1131/land-clean.sh` (root commit
+  04cfe556fd2b). It checks that lx.clean's two records are the cleanup head at its defaults, dense at HiFi2 and the same
+  bytes as lx.fix's, rebases if ltx-rt moved outside the cleanup's files, runs `ttp checks` and starts `ttp push --detach`.
+  Exit 4 means the records do not match: judge, do not push. Then: `landed:` note, a line to sulphur, final receipts.
