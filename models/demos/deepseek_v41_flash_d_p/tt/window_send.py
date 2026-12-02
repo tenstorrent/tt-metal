@@ -16,7 +16,7 @@ positions before them, which (q_rows >= 128) are the last 128 rows of the previo
                      write landed) and takes it back (an atomic add of -1: a sender one call ahead keeps its increment)
 
 One core per chip (logical (0, 0)), one fabric connection to the route's first hop (tt-metal's dimension-order routes,
-torus wraps where the open fabric has them: ttnn.bringup.combine_rf.sparse_combine_l1.route), packets of whole 64 B
+torus wraps where the open fabric has them: tt/mesh_plan.route), packets of whole 64 B
 lines of a page (the fabric's payload size), one in flight. No ready fence: a sender writes a receiver's region of
 the same layer only, and a whole chunk later at the earliest: in the model every layer's MoE exchange orders a chip's
 next write after the receiver's attention read of the last one (the region is per layer). Built once per (mesh, page
@@ -276,8 +276,7 @@ class WindowSend:
     CORE = (0, 0)
 
     def __init__(self, mesh, pages: int, page_bytes: int, carry_pages: int = PAGES, copy_cores: int = COPY_CORES):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
-        from ttnn.bringup.combine_rf.sparse_combine_l1 import route
+        from .mesh_plan import mesh_plan, route
 
         self.mesh, self.pages, self.page_bytes = mesh, pages, page_bytes
         R, C = tuple(mesh.shape)

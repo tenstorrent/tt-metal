@@ -35,35 +35,29 @@ class _WeightedPayloadSpec:
 
 
 def device_params(spec):
-    """The mesh's device params: the spec's (2D fabric, l1_small), read by the harness, with the fabric packet payload
-    at 10880 B (P.8): combine_rf's L1 hand-off in the routed experts' weighted combine sends each expert row (5120
-    bf16 = 10240 B) with its 32 B trailer as one packet (the router default is 4352 B; Blackhole max 15232 B; Marko
-    Staletovic's V4.1 setting, FLAT_COMBINE_OVERLAP_WORKLOG.md). (tt-metal's pinned-memory limit is no longer set
-    here: the routed experts' upload raises it only while it runs, tt/experts.py pinned_upload.)"""
+    """The mesh's device params: the spec's (2D fabric, l1_small), read by the harness, with the MoE block's fabric
+    packet payload (tt/moe_block_v2_adapter.fabric_payload: 6208 B with MOE_BLOCK_SPLIT_ROWS=on, a token row as two
+    packets; else 10880 B, a 10240 B row + its 32 B trailer a packet; the router default is 4352 B; Blackhole max
+    15232 B). (tt-metal's pinned-memory limit is no longer set here: the routed experts' upload raises it only while it
+    runs, tt/experts.py pinned_upload.)"""
     from models.demos.common.bringup.testing import harness
-    from models.demos.deepseek_v41_flash_d_p.tt.weighted_combine import fabric_payload
+    from models.demos.deepseek_v41_flash_d_p.tt.moe_block_v2_adapter import fabric_payload
 
-    # (MOE_BLOCK_SRC=block, MOE_BLOCK_SPLIT_ROWS=on: 6208 B, the block's rows in two packets - weighted_combine.fabric_payload)
+    # (MOE_BLOCK_SPLIT_ROWS=on: 6208 B, the block's rows in two packets - tt/moe_block_v2_adapter.fabric_payload)
     return harness.device_params(_WeightedPayloadSpec(spec, fabric_payload()))
 
 
 def weight_cache_patterns(spec):
     """F261 (core/weight_cache.py): the files of the run's tt_cache its shared master (paths.tt_cache_shared) holds,
-    pulled at run start and pushed after a build: the routed experts' bank-major files and completion markers of the
-    run's EXPERTS_IMPL (tt/experts.py expert_cache_prefix: <rows>x<cols>/L<layer>.<impl>.<hash>...). Never the old
-    .tensorbin layout (convert it: tools/convert_expert_cache.py), nor another impl's (an A/B's) cache.
-    MOE_BLOCK_SRC=main (the default since P.37) also reads its routed weights laid out for its flat plan,
-    <prefix>.moe_main.<plan>.{w_gu,w_d}.tensorbin (tt/moe_block_main_adapter.py), ~285 GB on the 8x4: shared too
-    (owner 2026-11-07), so another box pulls them instead of rebuilding them from the checkpoint."""
+    pulled at run start and pushed after a build: the MoE block's routed weights of the run's EXPERTS_IMPL laid out
+    for its flat plan (tt/moe_block_v2_adapter.py: <rows>x<cols>/L<layer>.<impl>.<hash>.moe_blk.<plan>.{w_gu,w_d}
+    .tensorbin), and the main block's files of the same layout it reads under their own name (CL.1 alias, _MAIN_ALIAS:
+    .moe_main.<plan>), ~285 GB on the 8x4: shared (owner 2026-11-07), so another box pulls them instead of rebuilding
+    them from the checkpoint. Never another impl's (an A/B's) cache."""
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     impl = settings.get("EXPERTS_IMPL")
-    pats = [f"L??.{impl}.*.bm.bin", f"L??.{impl}.*.done.json"]
-    if settings.get("MOE_BLOCK_SRC") in ("main", "block"):  # (block: reads main's files when laid out the same)
-        pats.append(f"L??.{impl}.*.moe_main.*.tensorbin")
-    if settings.get("MOE_BLOCK_SRC") == "block":  # (tt/moe_block_v2_adapter.py: its own layout's files)
-        pats.append(f"L??.{impl}.*.moe_blk.*.tensorbin")
-    return pats
+    return [f"L??.{impl}.*.moe_main.*.tensorbin", f"L??.{impl}.*.moe_blk.*.tensorbin"]
 
 
 def _config(spec):
@@ -156,10 +150,6 @@ DEVICE_STEPS = {
         "ffn_hc",
         "ffn_collapse",
         "ffn_norm",
-        "router",
-        "experts",
-        "shared_expert",
-        "moe_add",
         "ffn_residual",
     },
     # the attention side reuses the swa modules (component gates C.swa_engram.attn_hc .. attention passed on them)
@@ -755,90 +745,6 @@ def _keep_candidates(mesh, ctx, st, layer, start, s, cands):
     store[layer] = (start, cands)
 
 
-def _ffn_norm_dtype():
-    """The dtype ffn_norm writes (setting FFN_NORM_DTYPE, P.8): the harness boundary hands its readers (router,
-    experts, shared expert) their input in it, as the assembled model does."""
-    import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
-
-    return ttnn.bfloat16 if settings.get("FFN_NORM_DTYPE") == "bf16" else ttnn.float32
-
-
-def _router_host_fn(mesh, module):
-    """fn(ctx, x_host [S, H]) -> dense routing host [S, E] fp32 (harness boundary: ffn_norm's gathered rows split over
-    axis 0, replicated over axis 1, in; the dense [S/SP, E] fp32 ROW_MAJOR routing back from mesh column 0)."""
-    import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt.layout import row_split_to_device, row_split_to_host
-
-    def fn(ctx, x):
-        xd = row_split_to_device(mesh, x, dtype=_ffn_norm_dtype())
-        dense, idx, wts = module(xd)
-        out = row_split_to_host(mesh, dense).float()
-        for t in (xd, dense, idx, wts):
-            ttnn.deallocate(t)
-        return out
-
-    fn.module = module
-    return fn
-
-
-def _experts_host_fn(mesh, module):
-    """fn(ctx, x_host [S, H], routing_host [S, E]) -> experts_out host [S, H] fp32 (harness boundary: ffn_norm's
-    gathered rows and the dense routing split over axis 0, replicated over axis 1, in; the rows over axis 0 and hidden
-    columns over axis 1 back)."""
-    import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt.layout import hidden_split_to_host, row_split_to_device
-
-    def fn(ctx, x, routing):
-        xd = row_split_to_device(mesh, x, dtype=_ffn_norm_dtype())
-        rd = row_split_to_device(mesh, routing)
-        od = module(xd, rd)
-        out = hidden_split_to_host(mesh, od).float()
-        for t in (xd, rd, od):
-            ttnn.deallocate(t)
-        return out
-
-    fn.module = module
-    return fn
-
-
-def _rows_to_hidden_host_fn(mesh, module):
-    """fn(ctx, x_host [S, H]) -> host [S, H] fp32 (harness boundary: ffn_norm's gathered rows split over axis 0,
-    replicated over axis 1, in; the rows over axis 0 and hidden columns over axis 1 back)."""
-    import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt.layout import hidden_split_to_host, row_split_to_device
-
-    def fn(ctx, x):
-        xd = row_split_to_device(mesh, x, dtype=_ffn_norm_dtype())  # (the shared expert: ffn_norm's output)
-        od = module(xd)
-        out = hidden_split_to_host(mesh, od).float()
-        ttnn.deallocate(xd)
-        ttnn.deallocate(od)
-        return out
-
-    fn.module = module
-    return fn
-
-
-def _two_hidden_host_fn(mesh, module):
-    """fn(ctx, a_host [S, H], b_host [S, H]) -> host [S, H] fp32 (harness boundary: both inputs rows over axis 0 and
-    hidden columns over axis 1, fp32, in and out)."""
-    import ttnn
-    from models.demos.deepseek_v41_flash_d_p.tt.layout import hidden_split_to_device, hidden_split_to_host
-
-    def fn(ctx, a, b):
-        ad = hidden_split_to_device(mesh, a)
-        bd = hidden_split_to_device(mesh, b)
-        od = module(ad, bd)
-        out = hidden_split_to_host(mesh, od).float()
-        for t in (ad, bd, od):
-            ttnn.deallocate(t)
-        return out
-
-    fn.module = module
-    return fn
-
-
 def _engram_rows_host_fn(mesh, module):
     """fn(ctx) -> engram rows host [S, 24 x 256] fp32 (the host hash + lookup, the one transfer to the device, then
     the harness boundary read-back from mesh column 0). The tail (3 compressed ids before ctx.start) is the reference
@@ -994,24 +900,6 @@ def _device_step_fn(mesh, spec, layer, step, ck, cfg, shared=None):
         from models.demos.deepseek_v41_flash_d_p.tt.kv import build_kv
 
         return _kv_host_fn(mesh, build_kv(mesh, ck, cfg, layer, _max_seq(spec)))
-    if step == "experts":
-        from models.demos.deepseek_v41_flash_d_p.tt.experts import build_experts, expert_cache_dir
-
-        return _experts_host_fn(
-            mesh, build_experts(mesh, ck, cfg, layer, _chunk(spec), cache_dir=expert_cache_dir(spec))
-        )
-    if step == "shared_expert":
-        from models.demos.deepseek_v41_flash_d_p.tt.shared_expert import build_shared_expert
-
-        return _rows_to_hidden_host_fn(mesh, build_shared_expert(mesh, ck, cfg, layer, chunk=_chunk(spec)))
-    if step == "moe_add":
-        from models.demos.deepseek_v41_flash_d_p.tt.moe_add import build_moe_add
-
-        return _two_hidden_host_fn(mesh, build_moe_add(cfg))
-    if step == "router":
-        from models.demos.deepseek_v41_flash_d_p.tt.router import build_router
-
-        return _router_host_fn(mesh, build_router(mesh, ck, cfg, layer, _chunk(spec)))
     if step == "q_a":
         from models.demos.deepseek_v41_flash_d_p.tt.q_a import build_q_a
 
@@ -1077,7 +965,7 @@ def devfmt_component(spec, layer, step):
     formats. experts (tt/experts.py, shipped settings): every expert's w1 / w3 / w2 through EXPERTS_IMPL's block format
     on the stored [N, K] matrices (bfp4: `_bfp4_round`, ttnn's host packing; bfp8: exact, DS41-10), x / h / y as bfp8
     tiles (EXPERTS_PRECISION=glm) or bf16 (full), the routing weight bf16 applied in the combine after w2, the sum
-    rounded to bf16 (COMBINE_ACC=bf16). LoFi itself is not modelled. Other steps: bf16 activations (the framework's
+    in fp32 (the block's int32-snapped combine; the bf16 COMBINE_ACC of the deleted flat combine went in CL.1). LoFi itself is not modelled. Other steps: bf16 activations (the framework's
     default model)."""
     from models.demos.deepseek_v41_flash_d_p.reference.weights import ExpertPrefetcher
     from models.demos.deepseek_v41_flash_d_p.tt.experts import _bfp4_round
@@ -1096,7 +984,7 @@ def devfmt_component(spec, layer, step):
 
     wround = _bfp4_round if settings.get("EXPERTS_IMPL") == "bfp4" else (lambda w: w.float())
     act = (lambda t: _bfp_round(t, 7, ties_away=True)) if settings.get("EXPERTS_PRECISION") == "glm" else bf16
-    acc = bf16 if settings.get("COMBINE_ACC") == "bf16" else (lambda t: t)
+    acc = lambda t: t  # noqa: E731
     lim = ref.cfg.swiglu_limit
 
     def fn(ctx, x, routing):

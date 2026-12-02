@@ -23,8 +23,8 @@ Lookup (``EngramLookup``, one prepared program for the mesh, both engram layers,
     the RISC-V cores have no 64-bit divide) only for the (n, head) sub-tables whose rows overlap this chip's range;
     every row in range becomes a work item (layer, local row, destination chip, staging row, sender). Each writes
     its slice's ids into the slot's id history.
-  * senders: one core a first fabric hop (tt-metal's dimension-order routes, ttnn.bringup.combine_rf
-    .sparse_combine_l1.route) and one for the chip's own tokens: the Y senders first send the chip's ids to its
+  * senders: one core a first fabric hop (tt-metal's dimension-order routes, tt/mesh_plan.route)
+    and one for the chip's own tokens: the Y senders first send the chip's ids to its
     column peers; then every sender reads its items, reads each row from the chip's table shard (DRAM) and writes it
     to the owner chip's staging buffer (fabric: one packet a row with a fused increment of the owner's hub counter;
     own chip: a NoC write).
@@ -1014,8 +1014,7 @@ class EngramLookup:
     embedding."""
 
     def __init__(self, mesh, hasher, tables: dict, chunk: int, links: int | None = None):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
-
+        from .mesh_plan import mesh_plan
         from .window_send import _torus, segments
 
         self.mesh, self.hasher, self.chunk = mesh, hasher, int(chunk)
@@ -1088,7 +1087,7 @@ class EngramLookup:
         return [ids_in, hist, tail] + [self.out[i] for i in self.layers] + [self.emb_ids, self.status]
 
     def _build(self, io, start: int = 0, valid: int = 0):
-        from ttnn.bringup.combine_rf.sparse_combine_l1 import route
+        from .mesh_plan import route
 
         ids_in, hist, tail, emb, status = io[0], io[1], io[2], io[-2], io[-1]
         out0, out1 = io[3], io[-3]

@@ -376,7 +376,7 @@ FORMAT_SITES = {
     "bf16 rows (exact), fp8 act quant (the identity on them)",
 }
 DEVICE_TP = 4  # galaxy_8x4: the TP axis the shared expert's partial sums run over (moe_sums)
-COMBINE_SNAP = 2.0**-19  # tt/moe_block_adapter.py COMBINE_SNAP
+COMBINE_SNAP = 2.0**-19  # the fused head's fp32 snap of the deleted carried block (CL.1)
 BFP_GROUP = 16
 
 

@@ -98,8 +98,7 @@ TABLE = {
         ("bf16", "bfp8"),
         "the device format of every dense weight the checkpoint stores in fp8 (e4m3 x ue8m0 per 32 x 32; tt/common.py:"
         "dense_dtype): attention wq_a | wkv (tt/q_a.py), wq_b / wo_a / wo_b (tt/attention.py), the indexer's wq_b "
-        "(tt/indexer.py), the engram wkv (tt/engram_kv.py); the shared expert (tt/shared_expert.py) is bfp8 in the flat "
-        "op's layout since P.12. The compressor's wkv / wgate / wk and the indexer's weights_proj are bf16 in "
+        "(tt/indexer.py), the engram wkv (tt/engram_kv.py); the shared expert is the MoE block's (MOE_BLOCK_SRC). The compressor's wkv / wgate / wk and the indexer's weights_proj are bf16 in "
         "the checkpoint and stay bf16 (rule 7). bf16 = the dequantized values exactly; bfp8 (P.13, "
         "owner rule F123: the checkpoint's own 8-bit width; DeepSeek multiplies them with fp8 kernels) = bfloat8_b, "
         "which keeps 7 magnitude bits under one exponent per 16 values, so an fp8 value more than 3 binades under its "
@@ -120,12 +119,8 @@ TABLE = {
         "rounding the device does not compute in). bfp8 (default) = the attention input projection [wq_a | wkv] "
         "(tt/q_a.py, tt/kv.py), wq_b (the softmax scale's multiply writes bfp8), wo_a (its input heads, one typecast "
         "after the head concat), wo_b (wo_a writes bfp8), the indexer's wq_b (tt/indexer.py) and the engram wkv "
-        "(tt/engram_kv.py) read bfloat8_b; the routed experts' x / h were bfp8 already (EXPERTS_PRECISION=glm). The "
-        "shared expert's x / h on MOE_IMPL=block (FIX.9, DS41-132): MoEDtypes.shared_activations (tt/"
-        "moe_block_adapter.py:block_dtypes) - MOE_HEAD=fused: the engine's x / h tiles bfloat8_b "
-        "(models/demos/moe_block/tt/se_engine3.py x_dtype / h_dtype; one typecast of x a layer for the engine and "
-        "the x gather, the router keeps bf16 x); MOE_HEAD=ops: x cast for gate / up, h cast for down. Weights, "
-        "fidelities (ATTN_FIDELITY HiFi2) and fp32 accumulation unchanged. bf16 = the path before FIX.7 (bf16 matmul "
+        "(tt/engram_kv.py) read bfloat8_b; the routed experts' x / h were bfp8 already (EXPERTS_PRECISION=glm); the shipped block's shared "
+        "expert keeps x / h in bf16 (MOE_BLOCK_SRC). Weights, fidelities (ATTN_FIDELITY HiFi2) and fp32 accumulation unchanged. bf16 = the path before FIX.7 (bf16 matmul "
         "inputs; the shared expert's as before FIX.9)",
     ),
     "ATTN_FIDELITY": Setting(
@@ -214,8 +209,8 @@ TABLE = {
         "(P1.8: fabric_reduce_scatter is the native C++ op since NC.2; this flag only keeps its refusal checks, no "
         "prepared program runs.) P.1 (galaxy 8x4, owner focus: host time per chunk): on = every fabric_reduce_scatter (tt/ccl.py: the attention "
         "out sum_cols, the q_a tp_sum, compressor / indexer sums; 92 a chunk on the block MoE path) dispatches its "
-        "cached descriptor as a prepared program (fork option prepared=True: ttnn.bringup.prepare_program once per "
-        "descriptor, ttnn.bringup.run_prepared each call, no runtime argument re-applied); needs GLUE_FOLD=on "
+        "cached descriptor as a prepared program (fork option prepared=True: prepared once per descriptor, run each "
+        "call, no runtime argument re-applied; the mechanism was removed in P1.8 / CL.1); needs GLUE_FOLD=on "
         "(program_hash). off = ttnn.generic_op on the cached descriptor (the path before P.1). Same programs, same "
         "runtime arguments: device time and results unchanged",
     ),
@@ -381,22 +376,6 @@ TABLE = {
         "SFPU math on the exact bf16 values), the router; every matmul keeps its fp32 accumulation (FP32_ACC). off = "
         "the P.21 path (fp32 streams, collapses, attn_norm, q_resid, latent; casts to bf16 at each consumer)",
     ),
-    # ---- router (tt/router.py)
-    "ROUTER_IMPL": Setting(
-        "fused",
-        ("fused", "ops"),
-        "P.22 (owner comparison 2026-10-22: Marko Staletovic's fused MoE routing, fewer host calls): everything after "
-        "the gate matmul (sqrt(softplus), the recentred bias added for the selection only, top 6, the gather of the "
-        "unbiased scores, (sum + 1e-20) normalization, route scale 1.5). fused = ONE stock "
-        "ttnn.experimental.deepseek_prefill.moe_grouped_topk (Marko's fused gate; tt/router.py:fused_gate: "
-        "n_groups=1, score_func='sqrtsoftplus', stable_sort=False, fp32_selection=True; the bring-up fork with "
-        "fp32_activation retired 2026-11-06, upstream #60550 selects in fp32 with its own fp32-accurate "
-        "sqrt(softplus)): the selection keys (full fp32 compare) and the normalization in fp32 on the SFPU (K-23), "
-        "weights written bf16 (the reference's own dtype: model.py Gate returns weights.type_as(x); the experts read bf16 weights "
-        "either way), ids uint16; the bias as a load-time [max_rows, E] fp32 tensor (the op takes a full-shape bias). "
-        "ops = the P.21 chain (softplus, sqrt, add, topk, gather, sum, add, multiply, div: 9 calls after the matmul). "
-        "The gate matmul is the same in both. Not a precision switch beyond the weights' bf16 output",
-    ),
     # ---- routed experts (tt/experts.py)
     "INDEXER_GLUE": Setting(
         "on",
@@ -449,35 +428,6 @@ TABLE = {
         "bfp4-rounded weights 0.0202 (the device path as exact as bfp8's; the rest is bfloat4_b's rounding of the "
         "weights, DS41-74). FIX.9 deleted the per-chunk fp4_decode value and the loop / unified kernels (EXPERTS_KERNEL)",
     ),
-    "EXPERTS_XG_PINNED": Setting(
-        "off",
-        ("off", "on"),
-        "Overseer measurement hack (owner 2026-10-27, until the new flat expert op lands): on = the column gather of "
-        "the routed experts' x (weighted_combine.gather_x) writes one persistent DRAM buffer, so "
-        "flat_routed_expert_with_program (whose program key bakes xg's address) hits its program cache on every "
-        "warm run; off (shipped) = a new gather buffer a call (56 addresses over 5 runs: never warm, F196 census). "
-        "Moot since FIX.5 with EXPERTS_PROGRAM_KEY=patch (the shipped default: the op's key holds no address); it "
-        "matters only with EXPERTS_PROGRAM_KEY=addresses",
-    ),
-    "EXPERTS_PROGRAM_KEY": Setting(
-        "patch",
-        ("patch", "addresses"),
-        "FIX.5 (owner order 2026-10-27): how flat_routed_expert_with_program keys its program cache. patch (shipped) = "
-        "the op's patch_addresses: no buffer address in the key, every one (x, y, arena, counts, words, weights, the "
-        "combine's arena CBs; the combine's runtime args when its extra_addrs change) patched on a hit, so the 40 "
-        "layers share one program per pass and a new gather buffer (xg) never rebuilds it; addresses (the op before) "
-        "= every baked address in the key: a new xg address a call is a miss (+20..40 programs a 40-layer chunk, ~0.5 "
-        "s of host each, never warm under F196). Bit-identical outputs (tt/perf_flat_program_key.py). MOE_IMPL=flat "
-        "only: the block's exchange calls the op address-keyed (it pins its buffers instead)",
-    ),
-    "EXPERTS_LAYOUT": Setting(
-        "marko",
-        ("legacy", "marko"),
-        "the flat expert op's work layout (owner 2026-10-27: Marko's by default after the 2x2 A/B, device 65.74 vs 68.10 ms / chunk on our layout, experts 15.88 vs 17.85, L.last within limits): legacy = the plan before "
-        "his DRISC-only / even-split defaults (the cached weights and numbers so far); marko = his defaults plus what his "
-        "MoE block passes per model (rows_hint = expected rows an expert, one x helper; moe_block.layout_of). marko "
-        "re-lays out the cached weights (new cache files)",
-    ),
     "EXPERTS_WEIGHT_CACHE": Setting(
         "on",
         ("on", "off"),
@@ -493,52 +443,17 @@ TABLE = {
         "after a build). off = build from the checkpoint every time (the miss path, no files). 8x4 layer 0, bfp4: see "
         "BREADCRUMBS FIX.4 for miss / hit times; 7.6 GB of disk per layer (bfp4), 13.6 GB (bfp8)",
     ),
-    "EXPERTS_PREFETCH": Setting(
-        "on",
-        ("on", "off"),
-        "Load time only (upload/README.md): after a layer's routed experts are uploaded, the next layer's weight cache "
-        "(set_load_order) is read into the fork's pinned host staging in the background (flat_expert.prefetch_cached: "
-        "its bank-major files), so the read overlaps that layer's dense weight load. No effect on a miss. off = each "
-        "layer reads its own files when it loads them. Device bytes identical either way. The staging (2 slots x a "
-        "layer) stays pinned only when tt-metal's pinned-memory limit covers it: the upload raises it to "
-        "pinned_limit_bytes() while it runs (bank_major.pinned_upload) and restores it after",
-    ),
     "EXPERTS_PRECISION": Setting(
         "glm",
-        ("full", "glm"),
-        "the routed experts' and the shared expert's own precision on the flat op (tt/experts.py, tt/shared_expert.py; "
-        "MATMUL_FIDELITY stays the rest of the model's): full = the expert matmuls at MATMUL_FIDELITY with fp32 DEST, "
-        "the flat op's x / h / y as bf16 tiles; glm (P.4, owner comparison 2026-10-18) = Marko Staletovic's flat "
+        ("glm",),
+        "the routed experts' own precision (the MoE block runs glm only, owner decision D8 2026-10-27; full, the flat "
+        "op's MATMUL_FIDELITY variant, went with the flat path in CL.1): glm (P.4, owner comparison 2026-10-18) = Marko Staletovic's flat "
         "expert as GLM-5.3 runs it (glm53_flash_d_p/tt/experts_ag.py): the expert matmuls at LoFi, x and h tiles bfp8 "
         "(x_bf16 = h_bf16 = False), y bfp8 TILE (y_bf16 = False; combine reads bfp8 TILE), fp32 DEST in gate/up and "
         "down (down_fp32 = True, GLM_AG_DOWN_FP32's default). Combined with EXPERTS_IMPL=bfp4 for GLM's weight format. "
         "P.4, 2x2, chunk 53248-55296, plain profile, flat: experts 128.9 (glm + bfp4) vs 149.2 ms (full + bfp8) per "
         "chunk (the deleted separate-combine chain); ladder last (glm + bfp4) worst layer L03 0.99524, state min 0.99710; "
         "layer-0 experts vs CPU rel 0.131, bias +3.4 % (DS41-64)",
-    ),
-    "COMBINE_ACC": Setting(
-        "bf16",
-        ("fp32", "bf16"),
-        "P.9 (owner comparison 2026-10-20, option B): the routed experts' weighted combine's running sum of each "
-        "home token in its accumulator core's L1 (combine_rf sparse_combine_rf acc_dtype): fp32 = 20 KB a token, so the "
-        "free cells' 9 accumulators hold <= 558 tokens and a 2x2 chip's 1024 home tokens run in 2 passes (the flat expert "
-        "streams every expert's weights twice a layer, DS41-69); bf16 = 10 KB a token (the packer's L1 accumulation adds "
-        "each weighted row from fp32 DEST onto a bf16 sum: one bf16 rounding per added row; the weight multiply "
-        "unchanged, at fp32 DEST), so the chunk runs in ONE pass (asserted, tt/experts.py). Same fixed summation "
-        "order (det): calls stay bit-identical. bf16 is the default since the owner accepted P.9. P.9, 2x2, chunk 2048, synced experts call, shipped glm precision: 5.74 ms (2 passes) -> 4.29 "
-        "ms (1 pass) at layers 0 and 24; full precision vs float64 (128 tokens) fp32 rel 0.0029, bf16 0.0041, bf16 vs "
-        "fp32 0.0029 (bias -2.3e-4)",
-    ),
-    "COMBINE_PLANNER": Setting(
-        "multi",
-        ("one", "multi"),
-        "P.11 (owner comparison 2026-10-20): the routed experts' weighted combine's per-call planner "
-        "(combine_rf combine_planner_prepare, column mode: the column's experts, id offset, passes, the det order table) "
-        "on one = ONE core per pass (today's program; ~1.57 ms a layer at 1024 home tokens per chip, DS41-73); multi = "
-        "the column multi-core planner (Marko Staletovic's V2 multi-core structure ported to the column options: up to "
-        "32 cores per pass, chunks of a home's tokens, count exchange, row slices, det order lists per chunk), its "
-        "outputs bit-identical to the one-core planner's (fork tests/unit/test_column_planner_mc.py), so the model's "
-        "numbers do not change. Not a precision switch",
     ),
     "FFN_NORM_DTYPE": Setting(
         "bf16",
@@ -547,122 +462,54 @@ TABLE = {
         "the normalized row rounded once to bf16 by the last multiply's packer, so the row all-gather moves half the "
         "bytes; the router (bf16 x @ bf16 gate) and the experts / shared expert read it as is (no conversion op)",
     ),
-    "EXPERTS_SUM": Setting(
-        "gather_add",
-        ("gather_add", "reduce_scatter"),
-        "the dispatch groups' expert partials (and the shared expert's TP partials, tt/shared_expert.py) [S/SP, H] fp32 "
-        "summed over axis 1: gather_add = all_gather + SFPU "
-        "ttnn.add, then the chip's hidden slice (exact fp32, K-30); reduce_scatter = one CCL whose FPU add reads fp32 "
-        "at about TF32",
-    ),
     "MOE_IMPL": Setting(
         "block",
-        ("flat", "block"),
-        "the MoE layer (tt/MOE_BLOCK.md; owner decisions 2026-10-27, reports/moe_block_decisions_2026-10-27.md, an A/B "
-        "on the 2x2). Default block: OWNER DECISION 2026-10-28 (FIX.6), the one configuration is the block MoE with its "
-        "fused head (MOE_HEAD / MOE_TAIL fused) on the torus. Evidence (supervision.md 06:20): 8x4 FABRIC_2D_TORUS_XY, "
-        "one 5120-token chunk, 40 layers, device 219.5 / 233.9 / 237.5 / 249.1 / 284.4 ms at context 0 / 50k / 100k / "
-        "200k / 500k vs flat on FABRIC_2D 308.1 / 314.6 / 323.3 / 338.0 / 375.7; warm host wall 615-646 ms vs 672-1005; "
-        "L.s10240 PASS (top5 1.0, final hidden rel 0.192) and L.smoke Paris with block on the torus. The galaxy boxes "
-        "open FABRIC_2D_TORUS_XY; flat on the torus hangs at the first MoE call (DS41-130) and block's fused head does "
-        "not build on 8x4 FABRIC_2D lines (DS41-129), so FABRIC_2D is no longer a target on the Galaxy (owner: 'I don't "
-        "care about fabric2d if torus works'); flat stays selectable (the FABRIC_2D boxes, comparisons). "
-        "flat = today's steps: router (ROUTER_IMPL), routed experts "
-        "(flat op + weighted combine), shared expert (flat op), moe_add. block = Marko Staletovic's MoE block "
-        "(models/demos/moe_block, tt/moe_block_adapter.py) for all four, in the experts step: x as ffn_norm gathers it "
-        "(D2: the block's x_gathered input, ffn_norm unchanged); the block's ops router (D3: partial logits over H/TP, "
-        "reduce-scatter, softplus + sqrt, router_topk) with this model's gate weight, recentred selection bias, route "
-        "scale 1.5, top 6; the ops head (D4); the shared expert as ttnn matmuls at LoFi with bfp8 weights (D5); the "
-        "routed experts as our FlatRoutedExpert (bfp4, weights_nk, our weight cache, EXPERTS_LAYOUT: D6, marko = the "
-        "block's own layout_of) in the block's "
-        "token exchange (owner dispatch, flat experts + combine in one program) with the fixed combine order (D7: the "
-        "exchange's deterministic planner); EXPERTS_PRECISION=glm only (D8); lines or a torus (D10 lines on the 2x2; D14 torus, the Galaxy's fabric since FIX.6). MOE_HEAD picks the "
-        "head",
+        ("block",),
+        "the MoE layer (tt/MOE_BLOCK.md). block = Marko Staletovic's MoE block with its fused head on the torus (OWNER "
+        "DECISION 2026-10-28, FIX.6: 8x4 FABRIC_2D_TORUS_XY, one 5120-token chunk, 40 layers, device 219.5 / 233.9 / "
+        "237.5 / 249.1 / 284.4 ms at context 0 / 50k / 100k / 200k / 500k vs the flat steps' 308.1 / 314.6 / 323.3 / "
+        "338.0 / 375.7). The only value since CL.1 (OWNER 2026-12-01): the flat steps (router, flat routed experts + "
+        "weighted combine, shared expert, moe_add) and their code are deleted",
     ),
     "MOE_HEAD": Setting(
         "fused",
-        ("ops", "fused"),
-        "MOE_IMPL=block only (tt/MOE_BLOCK.md): the MoE block's head. ops = a program a stage (D4): ffn_norm gathers x, "
-        "the block's ops router and ttnn shared expert, the exchange's fixed combine order (D7). fused (default: owner "
-        "decision 2026-10-27, after the 2x2 A/B - device 61.97 vs 66.9 ms a chunk, MoE section 17.45 vs 22.03, clean "
-        "wall 102.2 vs 160.6; flat 65.74 / 138.0; the ladder at the ops head's metrics) = Marko Staletovic's fused head "
-        '(owner decision 2026-10-27 "go with fused head"): one program a chip - x gathered over TP on its ports (ffn_norm then does not gather), the '
-        "shared expert engine (bfp8, LoFi as D5, clamped SiLU 10) with its row reduce-scatter, the router (logits HiFi3, "
-        "fp32 sums, sqrt(softplus) with the fp32 softplus, + bias, top 6, weights / sum x 1.5), the routing exchange, "
-        "the combine planner and dispatch prep; its planner has no fixed combine order, so the combine snaps each term to "
-        "2^-19 (owner decision 2026-10-27: keep the snap - it supersedes D7 for the fused head; order-independent fp32 "
-        "sums: bit-identical runs; DS41's routed sums peak at 5.4, under 2^24 x 2^-19 = 32 - wrong on real prompts: "
-        "FIX.23 measured up to 21376 in layers 15-39, see COMBINE_SPLIT)",
+        ("fused",),
+        "the MoE block's head: Marko Staletovic's fused head (owner decision 2026-10-27, after the 2x2 A/B - device "
+        "61.97 vs 66.9 ms a chunk for the ops head): one program a chip - x gathered over TP on its ports (ffn_norm then "
+        "does not gather), the shared expert, the router (logits HiFi3, fp32 sums, sqrt(softplus), + bias, top 6, "
+        "weights / sum x 1.5), the routing exchange, the combine planner and dispatch prep. The only value since CL.1 "
+        "(OWNER 2026-12-01: the ops head went with the carried block)",
     ),
     "COMBINE_SPLIT": Setting(
         "on",
         ("on", "off"),
-        "MOE_BLOCK_SRC=main (FIX.23, DS41-235; ported by P.50): the combine's order-free sum. The combine adds each "
-        "token's routed terms in fp32 in packet-arrival order; the snap (2^-19) makes those adds exact - so the sum the "
-        "same in any order - only while a sum stays below 2^24 x 2^-19 = 32. The code prompt's routed sums reach 21376 "
-        "(layers 15-39; the novel prompt's first tokens too), so off (the single sum) gives different outputs for "
-        "identical inputs (DS41-233 / DS41-234). on = MoEBlockConfig.combine_snap_split: each term split into hi (a "
-        "multiple of 2^-1) and lo (the rest, a multiple of 2^-19), two exact fp32 sums, hi + lo rounded once: "
-        "order-free up to 2^23 (the routed_experts_combine fork; a second fp32 sum a token in the accumulators' L1). "
-        "Values: the exact sum of the snapped terms, bit-identical to off wherever off was exact. Default off until "
-        "the owner decides from P.50's A/B (owner 2026-11-12)",
-    ),
-    "SE_PACK_PRECISE": Setting(
-        "on",
-        ("on", "off"),
-        "MOE_HEAD=fused, GEMM_INPUTS=bfp8 (FIX.9, DS41-132): the fused head's shared expert packs its bfp8 h with "
-        "bfp8_pack_precise - one rounding from fp32 DEST at the 16-value group's shared exponent, as ttnn.typecast "
-        "packs its bfp8 x and as the reference casts h to fp8 once (models/demos/moe_block/tt/se_engine3.py "
-        "pack_precise; MoEDtypes.shared_pack_precise). off = the packer's default: first to 7 bits at each value's own "
-        "exponent, then at the shared one (ties away twice, tests/test_bfp_packer_rounding.py). Same format and "
-        "speed. 8x4, layer 0, fused head's shared expert vs float64 native (tt/perf_se_activations.py): off rel 0.01704 "
-        "bias +0.0074, on 0.01647 / +0.0063 (bf16 x / h: 0.01158 / -0.0085); head 462.2 vs 463.9 us a call",
-    ),
-    "MOE_TAIL": Setting(
-        "fused",
-        ("ops", "fused"),
-        "MOE_IMPL=block only (tt/MOE_BLOCK.md): the MoE block's tail, the combine's owner rows back to [S/SP, H/TP]. ops "
-        "= a program a stage: tilize, + the shared expert's owner rows, all_to_all_async_generic over TP. fused = Marko "
-        "Staletovic's TailA2A (models/demos/moe_block/tt/tail_a2a.py; the default, owner decision 2026-10-27 after the 2x2 "
-        "A/B: device 61.2 vs 61.97 ms / chunk, alternating clean walls 110.8 / 110.8 vs 120.0 / 125.2, ladder "
-        "metrics identical): the same three in one program a chip, the tilize and add under the "
-        "sends; the same output (bf16 TILE, then GLUE_FOLD's typecast as for ops)",
+        "FIX.23 (DS41-235, P.50): the combine's order-free sum, named in the determinism gate's metric "
+        "(tests/test_determinism.py). The shipped block (MOE_BLOCK_SRC=block) does not read it: its combine's int32 "
+        "snap (q 2^-15, order-free to 65536) replaced it; the main block that read it was deleted in CL.1 (OWNER "
+        "2026-12-01)",
     ),
     "MOE_BLOCK_SRC": Setting(
         "block",
-        ("carried", "main", "block"),
-        "MOE_IMPL=block, MOE_HEAD=fused only: which MoE block runs the layer (owner 2026-11-06). carried = the block "
-        "this branch runs since P.17 (models/demos/moe_block: Python ProgramDescriptor ops, the routed experts' gate / "
-        "up weights pushed by the DRAM cores' RISCs, DRISC; tt/moe_block_adapter.py). main = Marko Staletovic's "
-        "reworked block from mstaletovic/moe-block-main @ 0c0bbe59d98 as a separate copy (models/demos/moe_block_main "
-        "on the C++ ops ttnn.bringup.moe_block_main: the gate/up cores read their own weights, no DRISC, which the "
-        "serving framework's prefill runner also uses; tt/moe_block_main_adapter.py): [N, K] expert tiles "
-        "(weights_nk), the core cap (MAX_WORKER_CORES), COMBINE_SNAP, the shared expert at LoFi with GEMM_INPUTS' "
-        "bfloat8_b x / h inside the fused head (P.37: MoEDtypes.shared_activations, the head's xq), SE_PACK_PRECISE "
-        "(P.37: shared_pack_precise), NORM_INTO_MOE (P.37: ffn_norm writes the block's x and the head's bfp8 xq), "
-        "DECODER_SKIP=replay128 (P.37: at_chunk, the tail chunk's own block, routed weights shared), OWN_ROWS through a "
-        "TP all-to-all into its head and a local tail; not (owner, P.37 out of scope) the carried block's prepared / "
-        "HOST_ALLOC hooks, EXPERTS_IMPL=bfp8_down4; not MOE_HEAD=ops (no ops head on the main ops). "
-        "Its routed weights are laid out from the checkpoint (cached beside the carried block's: "
-        "<expert cache>.moe_main.<plan>.{w_gu,w_d}.tensorbin). "
-        "block (owner 2026-11-18, the default) = Marko's block as merged in his stack (mstaletovic/moe-block-65124-"
-        "split-rows + moe-block-int32-snap: models/demos/moe_block/tt/moe_block.py MoEBlock - moe_head, sparse "
-        "dispatch, routed experts + combine, moe_tail) on this branch's fork of its ops ttnn.bringup.moe_block "
-        "(ttnn/ttnn/bringup/moe_block_ttnn; tt/moe_block_v2_adapter.py): weights_nk, the core cap, EXPERT_X_PIECES and "
-        "OWN_ROWS / FFN_FEED / LEAN_PY / replay128 as main; its combine's int32 snap (q 2^-15, order-free to 65536) "
-        "instead of COMBINE_SPLIT; its args table instead of MESH_PROGRAMS' cached_slots; the shared expert's x / h in "
-        "bf16 (no shared_activations / SE_PACK_PRECISE, no xq twin for NORM_INTO_MOE); the fabric payload by "
-        "MOE_BLOCK_SPLIT_ROWS. Its routed weights: the main block's cache files where its flat plan lays them out the "
-        "same, else <expert cache>.moe_blk.<plan>.{w_gu,w_d}.tensorbin",
+        ("block",),
+        "which MoE block runs the layer (owner 2026-11-18): block = Marko's block as merged in his stack "
+        "(mstaletovic/moe-block-65124-split-rows + moe-block-int32-snap: models/demos/moe_block/tt/moe_block.py MoEBlock "
+        "- moe_head, sparse dispatch, routed experts + combine, moe_tail) on this branch's fork of its ops "
+        "ttnn.bringup.moe_block (ttnn/ttnn/bringup/moe_block_ttnn; tt/moe_block_v2_adapter.py): weights_nk, the core "
+        "cap, EXPERT_X_PIECES and OWN_ROWS / FFN_FEED / LEAN_PY / replay128; its combine's int32 snap (q 2^-15, "
+        "order-free to 65536); the shared expert's x / h in bf16; the fabric payload by MOE_BLOCK_SPLIT_ROWS. Its routed "
+        "weights: <expert cache>.moe_blk.<plan>.{w_gu,w_d}.tensorbin, else the deleted main block's "
+        ".moe_main.<plan> files where its flat plan laid them out the same (a read-only alias, "
+        "tt/moe_block_v2_adapter._MAIN_ALIAS). The only value since CL.1 (OWNER 2026-12-01: the carried and main "
+        "blocks are deleted)",
     ),
     "MOE_BLOCK_SPLIT_ROWS": Setting(
         "on",
         ("off", "on"),
         "MOE_BLOCK_SRC=block only (owner 2026-11-18: a smaller fabric packet against the intermittent device hangs; "
         "Marko's MOE_BLOCK_SPLIT_ROWS=1, tt-metal#64573). on = the mesh opens with a fabric payload of 6208 B "
-        "(tt/weighted_combine.fabric_payload): below a 10240 B token row + its 32 B trailer, so the block's dispatch "
+        "(tt/moe_block_v2_adapter.fabric_payload): below a 10240 B token row + its 32 B trailer, so the block's dispatch "
         "and combine send each row as two packets (the ops read the payload the mesh opened with). off = 10880 B, a "
-        "row a packet, as MOE_BLOCK_SRC=main / carried",
+        "row a packet",
     ),
     "MOE_DOWN_BANKS": Setting(
         "rotate",
@@ -672,18 +519,6 @@ TABLE = {
         "the layout before main #67450 (every cached .moe_blk file is laid out so). nearest = main #67450's: each "
         "down core's blocks on its nearest bank(s) (fewer NOC0 hops a block; values identical) - a new weight layout, "
         "so every layer's cache is rebuilt (~2.7 min and ~7.6 GB a layer): owner decision",
-    ),
-    "MESH_PROGRAMS": Setting(
-        "on",
-        ("legacy", "on"),
-        "P.63 (owner 2026-11-14: fewer host us a MoE call): how a program-cache hit of the fused head and of "
-        "routed_experts_combine re-patches its 32 per-chip programs (OWN_ROWS path). legacy = a GetRuntimeArgs lookup "
-        "(the kernel found in the program's maps, a shared_ptr copy) for every moved address arg of every chip: "
-        "measured ~245 us of a ~470 us combine call (the flat expert's 766 args a chip) and ~117 us of a ~350 us head "
-        "call (P.63 probe, 8x4). on = each program keeps a pointer to each patched arg's runtime-args record, filled "
-        "on its first hit (fork option cached_slots): the same values written, no lookups. Not a single mesh program: "
-        "the probe found the per-program patch loop, not the per-device dispatch, to be what a mesh program would "
-        "remove (DS41-263). Host only: outputs bit-identical",
     ),
     "ATTN_FUSE": Setting(
         "on",
@@ -724,22 +559,12 @@ TABLE = {
         ("legacy", "min8k"),
         "P.59 (owner 2026-11-14; re-measured on the rebased block by P1.7: -15 / -11 / -10 % of the flat op at "
         "256 / 512 / 1024 tokens an expert, bit-identical): the flat routed expert's x snake "
-        "cut-through pieces (ttnn.bringup.moe_block / moe_block_main FlatLayoutOptions.x_min_piece_bytes, "
+        "cut-through pieces (ttnn.bringup.moe_block FlatLayoutOptions.x_min_piece_bytes, "
         "flat_routed_expert_program_factory.cpp). legacy = the source's choice (4 pieces whenever the x block splits "
         "into 4 16-byte-aligned pieces; 64-row sub-blocks: 4 x 4352 B). min8k = Marko Staletovic's 1e2ab798da1 "
         "(x-pieces hunk only): the most of 4 / 2 / 1 pieces of at least 8 KB each (64-row sub-blocks: 2 x 8704 B; "
         "128-row: still 4). Same math, only the forwarding granularity: outputs bit-identical. His one-chip "
         "benchmark (12 experts x M tokens): M 256 946 -> 744 us, 2048 6034 -> 5026; M 64 unchanged",
-    ),
-    "TAIL_A2A_PREPARED": Setting(
-        "off",
-        ("off",),
-        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism is removed; only off remains). P.2 (galaxy 8x4, owner focus: host time per chunk): MOE_IMPL=block, MOE_TAIL=fused only. on = the fused tail's "
-        "(TailA2A, models/demos/moe_block/tt/tail_a2a.py) cached descriptors, one per (y, se, out) addresses, are each "
-        "prepared once (ttnn.bringup.prepare_program, MoEOptions.tail_prepared) and dispatched with "
-        "ttnn.bringup.run_prepared: no per-call hashing of the inline kernel sources, no runtime argument re-applied "
-        "over 32 chips' programs (was ~1.05 ms host a call, 40 a chunk). off = ttnn.generic_op on the cached descriptor "
-        "(the path before P.2). Same programs, same runtime arguments: device time and results unchanged",
     ),
     # ---- mHC (tt/mhc.py, tt/residual.py)
     "RESIDUAL_MIX": Setting(
@@ -855,7 +680,7 @@ TABLE = {
         (True, False),
         "WA.3 (OV-78), WOA_BANK=on: one kernel group for every core width (grouped_matmul one_group: the core's column "
         "tiles a runtime arg) instead of one a width. The 3- and 4-column cores of the 8 bands as two kernel groups "
-        "were 24 core ranges against today's 2: run_prepared +23-45 us host a call; one group: 4 ranges, host a call "
+        "were 24 core ranges against today's 2: the prepared run +23-45 us host a call; one group: 4 ranges, host a call "
         "= today's within noise (84.3 vs 80.2 us at 256 rows, 53.9 vs 51.2 at 160; two groups 113.1 / 73.7), device "
         "130.3 / 114.2 us (two groups 130.0 / 113.6)",
     ),
@@ -903,15 +728,14 @@ TABLE = {
     "FFN_FEED": Setting(
         "on",
         ("on", "off"),
-        "P.36 (owner 2026-11-06, mHC study opportunity #2; needs NORM_IN_MHC's conditions, OWN_ROWS, MOE_IMPL=block "
-        "with MOE_BLOCK_SRC=main and a mesh with >= 2 chips over TP). on = the attn_residual pass that writes ffn_norm's "
+        "P.36 (owner 2026-11-06, mHC study opportunity #2; needs NORM_IN_MHC's conditions, OWN_ROWS "
+        "and a mesh with >= 2 chips over TP). on = the attn_residual pass that writes ffn_norm's "
         "output (mhc_post collapse_pre + norm_weight) also writes the MoE head's input (the column split [S/SP, H/TP]) "
         "on every chip of the TP group: the own column block locally, the others over the fabric from port cores "
         "(fork option mhc_post feed_output: one port per direction and link in the grid cap's last cores, a ready "
         "fence and an arrival count on two global semaphores made at load, tt/ffn_feed.py); the MoE layer then runs no "
-        "all_to_all_async_generic (40 a chunk fewer). Bit-identical to off (the same bf16 values, moved). The carried "
-        "block (MOE_BLOCK_SRC=carried) and the main block's token-loop / padded path fall back to off. off = the P.35 "
-        "path (the TP all-to-all in tt/moe_block_main_adapter.py)",
+        "all_to_all_async_generic (40 a chunk fewer). Bit-identical to off (the same bf16 values, moved). off = the P.35 "
+        "path (a TP all-to-all in the MoE layer)",
     ),
     "FFN_FEED_LINKS": Setting(
         2,
@@ -1262,8 +1086,8 @@ TABLE = {
         "tt/compressor.AttnTable.append_tiles; WINDOW_KV_FORMAT=bfp8_blocks, tt/attention._put_blocks) and "
         "ttnn.bringup.bfp_round (INDEX_K_FORMAT / INDEX_Q_FORMAT=bfp4, tt/indexer.py) build their program once per "
         "(mesh, n, rounded) and dispatch it as a "
-        "prepared program (fork option prepared=True: ttnn.bringup.prepare_program with row0 as a value slot, "
-        "run_prepared each call). off = a fresh ProgramDescriptor through ttnn.generic_op every call (the path before "
+        "prepared program (fork option prepared=True: prepared with row0 as a value slot, run each call; the "
+        "mechanism was removed in P1.8 / CL.1). off = a fresh ProgramDescriptor through ttnn.generic_op every call (the path before "
         "P.7). Same program, same runtime arguments, same bytes",
     ),
     "LOWBIT_HOST": Setting(
@@ -1354,18 +1178,6 @@ TABLE = {
         "rounded to nearest even (no split, no bfp_round). Same arithmetic, same bytes (fork tests "
         "tests/unit/test_chain.py, bit-identical on 8x4). off = split -> rope -> untilize, to_layout -> rope -> "
         "nlp_concat_heads -> typecast, split -> rope -> bfp_round (the path before P.22)",
-    ),
-    "PREPARED_ALL": Setting(
-        "off",
-        ("off",),
-        "RETIRED (P1.8, OWNER 2026-12-01: the prepared-program mechanism and tt/prepared_tail.py are removed; only off remains: MOE_BLOCK_SRC=carried runs TailA2A's own address-keyed path). P.14 (galaxy 8x4, owner 2026-10-29 / OV-23: no Python-built op stays non-prepared). Census (warm chunks, 8x4): "
-        "every Python-built program the model dispatches a chunk already goes through ttnn.bringup.run_prepared (fused "
-        "head, fused tail, sparse_all_gather_2d, ckv_bfp4, bfp_round; no ttnn.generic_op call), the rest are C++ device "
-        "ops (TTNN's program cache). on = the block MoE's fused tail (TailA2A, 40 calls a chunk) keyed on the tensors' "
-        "shapes and memory configs, the y / se / out addresses patched per call (tt/prepared_tail.py "
-        "ShapeKeyedTailA2A): one prepared program for all 40 layers whatever the allocator does (DS41-146: its "
-        "address-keyed 16-entry cache rebuilt programs when a buffer moved, 22 -> 188 ms a chunk). off = TailA2A's "
-        "address-keyed cache (the path before P.14). Same program, same runtime arguments, same bytes",
     ),
     "CKV_PACK_BEFORE_GATHER": Setting(
         "on",

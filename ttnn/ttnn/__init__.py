@@ -330,8 +330,6 @@ from ttnn.types import (
     UnpackToDestMode,
     FaceGeometry,
     compute_program_descriptor_hash,
-    freeze_program_hashes,
-    compute_program_spec_hash,
     TensorAccessorArgs,
     attach_absent_mcast,
     TransferMode,
@@ -464,7 +462,7 @@ _bringup = create_module_if_not_exists("ttnn.bringup")
 for _name in dir(ttnn._ttnn.operations.bringup):
     if not _name.startswith("_") and not _name.endswith("_t") and not hasattr(_bringup, _name):
         setattr(_bringup, _name, getattr(ttnn._ttnn.operations.bringup, _name))
-# A fork bound as a nanobind submodule (ttnn.bringup.moe_block_main): its ops were registered into a module of that name
+# A fork bound as a nanobind submodule (ttnn.bringup.<name>): its ops were registered into a module of that name
 # above; add the submodule's classes and functions beside them (the registered ops win).
 for _name in dir(ttnn._ttnn.operations.bringup):
     _sub = getattr(ttnn._ttnn.operations.bringup, _name)

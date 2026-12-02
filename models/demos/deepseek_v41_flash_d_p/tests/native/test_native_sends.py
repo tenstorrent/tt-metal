@@ -309,7 +309,7 @@ def _report(res: dict, family: dict) -> str:
     lines += [
         "",
         f"Host us: a warm call, perf_counter over {HOST_ITERS} calls, the median of {HOST_ROUNDS} rounds alternating the "
-        "routes (python = the class's prepared route: ttnn.bringup.prepare_program / run_prepared; native = "
+        "routes (python = the class's Python program, its prepared route until P1.8; native = "
         f"ttnn.layer_send). Device us: real-time profiler, slowest chip, {ITERS} calls a section. Calls a chunk: one a "
         "layer for layers 0-20 of the shipped forms (ATTN_FUSE=on: the fused window write; POS_DYNAMIC=on: the dynamic "
         "snapshot send); the other forms 0.",

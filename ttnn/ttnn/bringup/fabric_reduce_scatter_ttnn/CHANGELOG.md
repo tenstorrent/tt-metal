@@ -164,3 +164,10 @@
 - Why: one fork state on both branches (op maintenance only; the single-request path runs the same op code at 8192).
 - Needed by: deepseek_v41_flash_d_p MB.P9 (model_bringup)
 - Checked: the MB.P9 gate.
+
+### CL.1: a test's one-tensor generic_op call (2026-12-02)
+- What: tests/unit/test_fabric_all_gather_py.py's delay program passes its tensor twice to `ttnn.generic_op`
+  (`[tensor, tensor]`). The op is unchanged.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p CL.1: this branch's one-element io_tensors relaxation of the stock
+  generic_op was reverted to main's check (at least one input and the output).
+- Files: tests/unit/test_fabric_all_gather_py.py

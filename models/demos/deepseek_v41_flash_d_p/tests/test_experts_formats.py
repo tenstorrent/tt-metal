@@ -35,11 +35,10 @@ _OUT: dict = {}
 @pytest.mark.parametrize("device_params", [harness.device_params(S)], indirect=True, ids=["box"])
 @pytest.mark.parametrize("mesh_device", [tuple(S.mesh)], indirect=True, ids=["x".join(map(str, S.mesh))])
 def test_layer0(mesh_device, impl, monkeypatch):
-    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_adapter
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter
 
     monkeypatch.setenv("DS41_EXPERTS_IMPL", impl)
-    moe_block_adapter._BLOCKS.clear()  # (a fresh mesh: the block is rebuilt with this value's op)
-    moe_block_adapter._DONE.clear()
+    moe_block_v2_adapter._BLOCKS.clear()  # (a fresh mesh: the block is rebuilt with this value's op)
     g = Golden.for_rung(S, "s10240")
     chunk = g.chunk
     t0 = time.time()

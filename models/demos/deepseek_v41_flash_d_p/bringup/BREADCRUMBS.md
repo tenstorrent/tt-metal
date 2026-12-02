@@ -2039,3 +2039,16 @@ chunk_program PAGE_MULTI, the embedding fork) is byte-identical to the batching 
 - Re-run: `BRINGUP_CHUNK=5120 CROSS_LABEL=<label> CROSS_REF_LABEL=mb_p9_5120 scripts/run_safe_pytest.sh --run-all
   --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py`; op test
   `tests/test_single_gather_op.py`.
+
+## CL.1 (OWNER 2026-12-01: cleanup on model_bringup; done from model_bringup_batching's CL.1 in a worktree)
+- The same cleanup as batching's CL.1 (that branch's BREADCRUMBS has the full list): the flat / carried / main MoE
+  paths, combine_rf, moe_block_main(_ttnn), tt_k3_token_split_moe and their settings, tests, tools and docs deleted;
+  mesh_plan / route -> tt/mesh_plan.py, persist_l1 -> flat_routed_expert_ttnn, the eth / NoC maps ->
+  ttnn/ttnn/operations/matmul_reduce_scatter/eth_maps.py; generic_op back to main d8954a394ca (no ProgramSpec form,
+  no freeze_program_hashes, >= 2 io tensors), toy ops on ttnn.experimental.generic_op. Here also:
+  ttnn/ttnn/bringup/prepared_program deleted with the prepare_program / run_prepared tombstones and every reference.
+- Kept (other models import them): moe_ag, unified_routed_expert_ffn, deepseek_v3_d_p flat_gather.py, the stock
+  moe_grouped_topk fp32_selection edit (glm53 tt/router.py).
+- Checks: tests/test_tree_imports.py, tests/test_cl1_layer_identity.py (single 5120: before at 9bc9342fefc), the
+  cross-branch record mb_cl1_5120 vs mb_p9_5120, tests/test_no_rebuild.py (numbers in the batching ledger's
+  results/CL.1_report.md). Per-chunk values touched: none.

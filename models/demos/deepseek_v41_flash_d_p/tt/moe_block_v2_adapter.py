@@ -4,8 +4,8 @@
 """DeepSeek-V4.1's MoE layer on Marko Staletovic's MoE block as merged in his stack (mstaletovic/moe-block-65124-
 split-rows: models/demos/moe_block/tt/moe_block.py MoEBlock on the C++ ops of ttnn/cpp/.../experimental/moe_block),
 run on this branch's fork of those ops, ttnn.bringup.moe_block (ttnn/ttnn/bringup/moe_block_ttnn): setting
-MOE_BLOCK_SRC=block (MOE_IMPL=block, MOE_HEAD=fused). The same layer interface as tt/moe_block_main_adapter.py's
-(MOE_BLOCK_SRC=main, his older block, kept as the fallback):
+MOE_BLOCK_SRC=block (MOE_IMPL=block, MOE_HEAD=fused), the model's only MoE path since CL.1 (OWNER 2026-12-01: the
+flat steps and the carried and main blocks are deleted). The layer:
 
     x  ffn_norm [1, 1, S/SP, H/TP] bf16 TILE (OWN_ROWS: the chip's own rows [1, 1, S/(SP TP), H])
     -> moe_head (x gather, shared expert, router, routing exchange + planner, dispatch prep) -> sparse 2D dispatch ->
@@ -15,12 +15,12 @@ MOE_BLOCK_SRC=block (MOE_IMPL=block, MOE_HEAD=fused). The same layer interface a
 Split rows (MOE_BLOCK_SPLIT_ROWS, Marko's tip): the ops send a token row in two fabric packets when the mesh's fabric
 payload holds less than a row + its 32 B trailer (the combine) / a row (the dispatch) - they read the payload the mesh
 opened with. MOE_BLOCK_SPLIT_ROWS=on opens the mesh at FABRIC_PAYLOAD_SPLIT (6208 B: half a 10240 B DeepSeek-V4.1 row
-+ its trailer fits, the whole row does not) instead of 10880 B (tt/weighted_combine.fabric_payload).
++ its trailer fits, the whole row does not) instead of 10880 B (fabric_payload below).
 
 What is this model's, on the new ops (ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG.md for the fork's side):
-- expert numbering, routed weights in EXPERTS_IMPL's format laid out [N, K] (FlatLayoutOptions.weights_nk) - as the
-  main adapter; the main block's weight cache files are read when the new flat plan lays the weights out the same
-  (_reuse_main_cache), else the new layout is cached as <prefix>.moe_blk.<plan>.{w_gu,w_d}.tensorbin;
+- expert numbering, routed weights in EXPERTS_IMPL's format laid out [N, K] (FlatLayoutOptions.weights_nk), cached as
+  <prefix>.moe_blk.<plan>.{w_gu,w_d}.tensorbin; where only the deleted main block's files exist for a plan they lay
+  out the same, those are read under their old name (_MAIN_ALIAS, read-only: CL.1);
 - no core cap of its own (P1.7, owner rule 18 of 2026-12-01: at most 110 cores of a chip run matmul at the same time):
   main's plans keep the matmul cores within it on the 12 x 10 grid (routed experts 48 gate/up + 32 down, the head's
   shared expert at most 11 engine columns x 10 rows), every other role (dispatch / combine ports, relays, movers) may
@@ -30,13 +30,10 @@ What is this model's, on the new ops (ttnn/ttnn/bringup/moe_block_ttnn/CHANGELOG
   (_LEGACY_KEYS);
 - EXPERT_X_PIECES (P.59): FlatLayoutOptions.x_min_piece_bytes;
 - the combine: Marko's int32 snap (mstaletovic/moe-block-int32-snap a7c1a9d78c0) at COMBINE_SNAP - exact, so
-  order-free, up to (2^31 - 1) q = 65536 (the routed sums reach ~2^14.4 here: FIX.23); it replaces COMBINE_SPLIT's
-  hi / lo fp32 sums (not ported);
-- MESH_PROGRAMS (P.63, cached_slots): not ported - the new ops keep their per-core values in a DRAM args table and a
-  cache hit rewrites only common args (common/args_table.hpp), which is what cached_slots bought;
-- the shared expert at LoFi; NOT its bfloat8_b x / h (MoEDtypes.shared_activations) nor SE_PACK_PRECISE: the new
-  moe_head has neither (its x and h stay bf16); NORM_INTO_MOE then gives x only (no xq twin);
-- OWN_ROWS / FFN_FEED, LEAN_PY's MoE output, DECODER_SKIP=replay128's at_chunk: as the main adapter.
+  order-free, up to (2^31 - 1) q = 65536 (the routed sums reach ~2^14.4 here: FIX.23);
+- per-core values in the ops' DRAM args table; a cache hit rewrites only common args (common/args_table.hpp);
+- the shared expert at LoFi, its x and h bf16; NORM_INTO_MOE gives x only (no xq twin);
+- OWN_ROWS / FFN_FEED, LEAN_PY's MoE output, DECODER_SKIP=replay128's at_chunk.
 """
 
 from __future__ import annotations
@@ -47,6 +44,7 @@ import hashlib
 import importlib.util
 import os
 import time
+import types
 from pathlib import Path
 
 import torch
@@ -57,8 +55,7 @@ import ttnn
 from . import ccl
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, cast
-from .cores import max_grid, sub_cores
-from .moe_block_main_adapter import _host_routed, _lean_out, x_min_piece_bytes
+from .cores import sub_cores
 from .settings import settings
 
 LINKS = 2  # links per direction
@@ -66,11 +63,13 @@ LINKS = 2  # links per direction
 # FIX.23 / DS41-235). The main block's fp32 snap used 2^-19 with hi / lo sums (COMBINE_SPLIT).
 COMBINE_SNAP = 2.0**-15
 FABRIC_PAYLOAD_SPLIT = 6208  # B: MOE_BLOCK_SPLIT_ROWS=on (half a 10240 B row + 32 B trailer fits; owner 2026-11-18)
+FABRIC_PAYLOAD = (
+    10880  # B: MOE_BLOCK_SPLIT_ROWS=off: one 10240 B row + its 32 B trailer per packet (Marko's V4.1 setting)
+)
 WDTYPES = {"bfp4": "bf4", "bfp4_mse": "bf4", "bfp8": "bf8"}  # EXPERTS_IMPL -> the flat op's one weight format
 _BLOCKS: dict = {}  # (id(mesh), chunk, x pieces) -> (mesh, MoEBlockResources, MoEBlock)
 _INPUTS: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): NORM_INTO_MOE's input buffer
 _FEED: dict = {}  # (id(mesh), chunk) -> (mesh, x bf16): FFN_FEED's head input (P.36)
-_REUSE: dict = {}  # (new plan facts, old plan facts) -> bool
 _FW = None
 # main #67450's down-weight layout facts (MOE_DOWN_BANKS=nearest; with rotate they follow from _ROUTED_PACKING)
 _DOWN_BANK_FACTS = ("down_bank_patterns", "down_weight_region_bases", "down_weight_regions_per_bank")
@@ -78,8 +77,14 @@ _DOWN_BANK_FACTS = ("down_bank_patterns", "down_weight_region_bases", "down_weig
 # same packing): packing key -> the old file key. 8x4 bfp4 (EXPERTS_IMPL=bfp4_mse), chunks 5120 / 8192: d6c46dc980bc
 # (tests/test_p17_moe_plan.py prints both keys).
 _LEGACY_KEYS = {"pe43c82f09b5": "d6c46dc980bc"}
+# CL.1 (OWNER 2026-12-01: the main block, MOE_BLOCK_SRC=main, is deleted): the main block's routed-weight files laid out
+# as this block's packing, read under their own name when this block's are absent (no rebuild; the shared master
+# cache is read-only): packing key -> the main block's file key. 8x4 bfp4 (EXPERTS_IMPL=bfp4 / bfp4_mse), chunks 5120 /
+# 8192: 79cf38c77b96 (byte-identical to moe_blk.d6c46dc980bc: cmp of L00 w_d, 2026-12-02).
+_MAIN_ALIAS = {"pe43c82f09b5": "79cf38c77b96"}
+ROUTED_CACHE_STATS = {"hit": 0, "miss": 0}  # routed-weight cache reads / rebuilds in this process (CL.1 check)
 # the new flat plan's facts the routed weights' layout depends on (flat_routed_expert_weights.flat_weight_regions /
-# bank_sharded; Marko's TtK3MoEBlockFfn._ROUTED_PACKING), and the main block's (moe_block_main) name for each
+# bank_sharded; Marko's TtK3MoEBlockFfn._ROUTED_PACKING), and the main block's name for each (history)
 _ROUTED_PACKING = {
     "dram_banks": "banks",
     "gate_up_weight_slots": "n_rd",
@@ -108,6 +113,72 @@ def _flat_weights_module():
         _FW = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_FW)
     return _FW
+
+
+def fabric_payload() -> int:
+    """The fabric packet payload the model's meshes open with: with MOE_BLOCK_SPLIT_ROWS=on the block's split-rows
+    payload (FABRIC_PAYLOAD_SPLIT, 6208 B: a row as two packets), else FABRIC_PAYLOAD (a row a packet). CL.1: moved
+    here unchanged from tt/weighted_combine.py (deleted with the flat MoE path)."""
+    if settings.get("MOE_BLOCK_SPLIT_ROWS") == "on":
+        return FABRIC_PAYLOAD_SPLIT
+    return FABRIC_PAYLOAD
+
+
+def x_min_piece_bytes() -> int:
+    """EXPERT_X_PIECES (P.59): the flat expert's FlatLayoutOptions.x_min_piece_bytes (0: the source's x pieces)."""
+    return {"legacy": 0, "min8k": 8192}[settings.get("EXPERT_X_PIECES")]
+
+
+def expert_permutation(rows: int, cols: int, epc: int) -> torch.Tensor:
+    """perm[b] = the checkpoint expert our weights hold where the block puts expert b: chip (r, c)'s slot le holds
+    checkpoint expert gtab[c, r, le] (DeepSeek 2D expert parallelism's table), the block's expert (r C + c) epc + le."""
+    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
+
+    gtab = ExpertMapping.create_global_expert_idx_table(
+        experts_per_chip=epc, dispatch_group_size=rows, num_dispatch_groups=cols
+    )
+    return torch.tensor(
+        [int(gtab[c, r, le]) for r in range(rows) for c in range(cols) for le in range(epc)], dtype=torch.long
+    )
+
+
+def _host_routed(ck, layer: int, mesh, cfg):
+    """[device r C + c][le] = (W1 [I, H], W3 [I, H], W2 [H, I]) bf16 as stored ([N, K]), in EXPERTS_IMPL's format
+    (tt/experts.host_weights: the dequantization, checks and bfp4_mse rounding) - chip (r, c)'s slot le holds
+    checkpoint expert gtab[c, r, le], the block's expert (r C + c) epc + le."""
+    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
+
+    from .experts import IMPLS, host_weights
+
+    rows, cols = tuple(mesh.shape)
+    n = rows * cols
+    impl = settings.get("EXPERTS_IMPL")
+    me = types.SimpleNamespace(
+        dgs=rows,
+        ngroups=cols,
+        layer=int(layer),
+        H=int(cfg.dim),
+        I=int(cfg.inter),
+        epc=int(cfg.n_experts) // n,
+        impl=impl,
+        formats=IMPLS[impl][1],
+        bfp4_stats=None,
+    )
+    gtab = ExpertMapping.create_global_expert_idx_table(
+        experts_per_chip=me.epc, dispatch_group_size=rows, num_dispatch_groups=cols
+    )
+    flat_w = host_weights(me, ck, gtab)
+    return flat_w, me.bfp4_stats
+
+
+def _lean_out(mesh, yt, se):
+    """LEAN_PY=on (P.66): the load-time MoE output for yt's spec (tt/host_alloc.reserve_sites' "moe.out"), or None
+    (legacy, no such buffer, or an add whose output dtype is not yt's)."""
+    from . import host_alloc, lean
+
+    if not lean.ON[0] or se.dtype != yt.dtype:
+        return None
+    return host_alloc.out(mesh, "moe.out", yt.shape, yt.dtype)
 
 
 @contextlib.contextmanager
@@ -210,13 +281,9 @@ class TtMoEBlockV2Layer:
     """One layer's MoE on the shared MoE block: __call__(ffn_norm x) -> the MoE output."""
 
     def __init__(self, mesh, ck, cfg, layer: int, chunk: int, cache_dir=None, own_rows: bool = False):
-        from .moe_block_adapter import expert_permutation
-
-        assert settings.get("MOE_HEAD") == "fused", "MOE_BLOCK_SRC=block: the block's head is fused (MOE_HEAD=fused)"
-        assert settings.get("EXPERTS_PRECISION") == "glm", (
-            "MOE_IMPL=block runs EXPERTS_PRECISION=glm only (owner decision D8, 2026-10-27): set "
-            "DS41_EXPERTS_PRECISION=glm or DS41_MOE_IMPL=flat"
-        )
+        assert (
+            settings.get("EXPERTS_PRECISION") == "glm"
+        ), "the MoE block runs EXPERTS_PRECISION=glm only (owner decision D8, 2026-10-27): set DS41_EXPERTS_PRECISION=glm"
         self.mesh, self.ck, self.cfg = mesh, ck, cfg
         self.layer, self.chunk = int(layer), int(chunk)
         self.own_rows = bool(own_rows)
@@ -296,53 +363,22 @@ class TtMoEBlockV2Layer:
         )
 
     def _cache_paths(self, lay):
-        """The layer's cached routed weights: <prefix>.moe_blk.<packing_key>.{w_gu,w_d}.tensorbin (written), and for a
-        packing written before P1.7 its old name (_LEGACY_KEYS) - a list of candidates, the written one first."""
+        """The layer's cached routed weights, a list of candidates (the first that exists is read; a miss writes the
+        first): <prefix>.moe_blk.<packing_key>.{w_gu,w_d}.tensorbin, then for a packing written before P1.7 its old
+        name (_LEGACY_KEYS), then CL.1's alias of the main block's files of the same layout (_MAIN_ALIAS:
+        <prefix>.moe_main.<key>.{w_gu,w_d}.tensorbin, read as they are: the shared cache is read-only)."""
         prefix = self._prefix()
         if prefix is None:
             return None
         key = packing_key(lay, self.dtypes.routed_weights)
-        keys = [key] + ([_LEGACY_KEYS[key]] if key in _LEGACY_KEYS else [])
-        return [{n: Path(f"{prefix}.moe_blk.{k}.{n}.tensorbin") for n in ("w_gu", "w_d")} for k in keys]
+        names = [("moe_blk", key)] + ([("moe_blk", _LEGACY_KEYS[key])] if key in _LEGACY_KEYS else [])
+        if key in _MAIN_ALIAS and _rotation_layout(lay):
+            names.append(("moe_main", _MAIN_ALIAS[key]))
+        return [{n: Path(f"{prefix}.{kind}.{k}.{n}.tensorbin") for n in ("w_gu", "w_d")} for kind, k in names]
 
-    def _main_cache_paths(self, blk, lay):
-        """The main block's (MOE_BLOCK_SRC=main) cache files of this layer when its flat plan lays the routed weights
-        out as this block's does (the same facts, renamed - flat_weight_regions / bank_sharded are the same code but
-        for the names and the main plan's slot sub-groups), else None. The main plan is the one
-        moe_block_main_adapter._plan makes: the same cap, capacity, weights_nk and x pieces."""
-        prefix = self._prefix()
-        if prefix is None or not _rotation_layout(lay):  # (the main block has only the rotating down layout)
-            return None
-        main = ttnn.bringup.moe_block_main
-        g = max_grid(self.mesh)
-        main.set_max_grid(*((int(g.x), int(g.y)) if g is not None else (0, 0)))
-        old = main.flat_routed_expert_plan(
-            self.mesh,
-            int(self.cfg.dim),
-            int(self.cfg.inter),
-            self.epc,
-            int(self.cfg.n_experts),
-            blk.expert_kw["max_tokens_per_expert"],
-            weights_bf8=self.dtypes.routed_weights == ttnn.bfloat8_b,
-            pin=1,
-            layout=main.FlatLayoutOptions(weights_nk=True, x_min_piece_bytes=x_min_piece_bytes()),
-        ).as_dict()
-        rk = (_packing(lay), tuple(sorted((k, repr(v)) for k, v in old.items())))
-        same = _REUSE.get(rk)
-        if same is None:
-            same = all(repr(lay.get(n)) == repr(old.get(o)) for n, o in _ROUTED_PACKING.items()) and int(
-                old.get("n_rd_sg", 0)
-            ) >= int(old.get("n_rd", 1))
-            _REUSE[rk] = same
-            logger.info(
-                f"MOE_BLOCK_V2: the main block's routed weight layout is {'the same' if same else 'another'} "
-                f"({ {n: lay.get(n) for n in _ROUTED_PACKING} } vs { {o: old.get(o) for o in _ROUTED_PACKING.values()} }, "
-                f"n_rd_sg {old.get('n_rd_sg')})"
-            )
-        if not same:
-            return None
-        key = hashlib.sha1(repr((sorted(old.items()), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
-        return {n: Path(f"{prefix}.moe_main.{key}.{n}.tensorbin") for n in ("w_gu", "w_d")}
+    def cache_candidates(self) -> list:
+        """The candidate files of this layer's routed weights, in the order _routed tries them ([] without a cache)."""
+        return self._cache_paths(self.lay) or []
 
     def _routed(self, blk):
         """(gidx, w_gu, w_d): the routed experts in the flat plan's bank layout ([N, K] tiles), from the weight cache
@@ -363,9 +399,13 @@ class TtMoEBlockV2Layer:
         cands = self._cache_paths(lay)
         paths = cands[0] if cands else None
         if cands is not None:
-            labels = [""] + [" (the pre-P1.7 name)"] * (len(cands) - 1)
-            for label, cand in [*zip(labels, cands), (" (the main block's files)", self._main_cache_paths(blk, lay))]:
-                if cand is not None and all(p.exists() for p in cand.values()):
+            labels = [""] + [
+                " (the main block's files, CL.1 alias)" if ".moe_main." in c["w_d"].name else " (the pre-P1.7 name)"
+                for c in cands[1:]
+            ]
+            for label, cand in zip(labels, cands):
+                if all(p.exists() for p in cand.values()):
+                    ROUTED_CACHE_STATS["hit"] += 1
                     t0 = time.time()
                     from models.demos.common.bringup.testing import weights as device_weights
 
@@ -376,6 +416,7 @@ class TtMoEBlockV2Layer:
                         f"MOE_BLOCK_V2 layer={self.layer} routed weights cache hit{label} {time.time() - t0:.1f} s"
                     )
                     return gidx, w["w_gu"], w["w_d"]
+        ROUTED_CACHE_STATS["miss"] += int(cands is not None)
         t0 = time.time()
         flat_w, stats = _host_routed(self.ck, self.layer, self.mesh, self.cfg)
         t1 = time.time()

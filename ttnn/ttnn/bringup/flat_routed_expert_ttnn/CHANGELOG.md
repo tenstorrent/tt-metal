@@ -617,3 +617,19 @@ shapes, mesh, row-major y).
   mock cluster).
 - Files: device/flat_pinned.cpp, device/flat_pinned.hpp, flat_routed_expert_nanobind.cpp, CMakeLists.txt,
   bank_major.py, tests/unit/test_bank_major_cache.py
+
+### CL.1: combine_rf deleted; persist_l1 moved in; the combine cases and tests removed (2026-12-02)
+- What: `persist_l1.py` moved here unchanged from `../combine_rf/` (flat_expert.py imports it; L1_SMALL persistent
+  words, PERSIST_L1). Removed with combine_rf: the two flat_routed_expert_with_program model cases (tests/cases.py:
+  the weighted combine and the MoE block exchange) and `test_flat_routed_expert_with_program` /
+  `test_flat_routed_expert_exchange`, tests/weighted_case.py, tests/unit/test_hot_experts.py,
+  test_with_program_patch.py and test_closeout_plans.py (each built the weighted combine of combine_rf or sized it);
+  tests/unit/test_max_y_writers.py keeps the model's cap as a constant (32, the old L1 hand-off's landed counters).
+  The op itself (C++ and FlatRoutedExpert) is unchanged.
+- Why: owner 2026-12-01, deepseek_v41_flash_d_p CL.1: the flat and carried MoE paths and combine_rf are deleted (their
+  only users); the fork is kept (owner: keep flat_routed_expert_ttnn).
+- Needed by: none of the shipped paths (deepseek_v41_flash_d_p runs the MoE block, moe_block_ttnn); glm53_flash_d_p
+  tt/experts_ag.py and glm53_flash_d_p_lb tests still call the op.
+- Files: persist_l1.py (moved), flat_expert.py (import), tests/cases.py, tests/test_flat_routed_expert_ttnn.py,
+  tests/unit/test_max_y_writers.py, tests/weighted_case.py, tests/unit/test_hot_experts.py,
+  tests/unit/test_with_program_patch.py, tests/unit/test_closeout_plans.py (deleted)

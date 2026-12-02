@@ -8,8 +8,8 @@
 - `toy_spec_square_`: true in-place. One TensorParameter is bound by the reader (read) and by the
   writer (write), so the same tensor is the input and the output.
 
-`ttnn.generic_op` requires only that io_tensors' LAST element is the output tensor, which both
-satisfy with a single element.
+main's `ttnn.experimental.generic_op` (the ProgramSpec form) requires only that io_tensors' LAST element is the
+output tensor, which both satisfy with a single element (CL.1: moved off the branch's spec overload of ttnn.generic_op).
 """
 
 from __future__ import annotations
@@ -195,7 +195,8 @@ def toy_spec_fill(out: ttnn.Tensor, value: float) -> ttnn.Tensor:
     _check(out)
     io_tensors = [out]
     spec, run_args, tensor_indices = create_fill_artifacts(out, value)
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: io_tensors[i] for name, i in tensor_indices.items()}
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)
 
 
 def toy_spec_square_(t: ttnn.Tensor) -> ttnn.Tensor:
@@ -203,4 +204,5 @@ def toy_spec_square_(t: ttnn.Tensor) -> ttnn.Tensor:
     _check(t)
     io_tensors = [t]
     spec, run_args, tensor_indices = create_square_artifacts(t)
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: io_tensors[i] for name, i in tensor_indices.items()}
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)

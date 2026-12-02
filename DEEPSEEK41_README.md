@@ -43,8 +43,8 @@ flipping one. Environment variable = `DS41_<NAME>`. Call-time switches (read per
 
 | Switch | Default | Other values | What it does |
 |---|---|---|---|
-| `MOE_BLOCK_SRC` | `block` | `main`, `carried` | Marko's MoE block as merged in his stack, on the fork `ttnn.bringup.moe_block` (`tt/moe_block_v2_adapter.py`) |
-| `MOE_IMPL` / `MOE_HEAD` / `MOE_TAIL` | `block` / `fused` / `fused` | `flat` / `ops` | Block MoE with fused head and tail. `flat` hangs on the torus (DS41-130) |
+| `MOE_BLOCK_SRC` | `block` | none (CL.1 deleted `main` and `carried`) | Marko's MoE block as merged in his stack, on the fork `ttnn.bringup.moe_block` (`tt/moe_block_v2_adapter.py`) |
+| `MOE_IMPL` / `MOE_HEAD` | `block` / `fused` | none (CL.1 deleted `flat` and the `ops` head; `MOE_TAIL` is gone) | Block MoE with fused head and tail |
 | `EXPERTS_IMPL` | `bfp4_mse` | `bfp4`, `bfp8`, `bfp8_down4` | Routed experts bfp4 with an MSE-chosen exponent |
 | `ATTN_SP32_PROJ`, `ATTN_SP32`, `OWN_ROWS` | `on` | `off` | Attention and the residual / mHC streams on each chip's own S/(SP TP) rows |
 | `HISTORY_FORMAT` | `bfp4` | `bf16` | Prefill's own attention history: served bf16 rows packed to 4-bit records every chunk before the gather |
@@ -128,7 +128,7 @@ name (`core/spec.py:art`):
 | HF checkpoint, rev `5254448103b6254fc646dacbca1cbbf20e9216c1`, all 48 shards (476 GiB) | `/scratch/$USER/bringup/deepseek_v41_flash_d_p/hf_full` | Download once (below). Dense weights and the engram tables are read from it |
 | Goldens (master, 85 GB) | `/data/dnijemcevic/bringup/deepseek_v41_flash_d_p/golden_full/galaxy_8x4` | Fixed |
 | Goldens (node-local mirror) | `/scratch/$USER/bringup/deepseek_v41_flash_d_p/golden_full/galaxy_8x4` | `reference.golden sync`; the orchestrator syncs at run/resume start |
-| Routed-expert weight cache (master) | `/data/dnijemcevic/bringup/deepseek_v41_flash_d_p/tt_cache/8x4/v1` | Fixed. The default `block` reads the main block's `.moe_main.*` files where its plan lays them out the same, else `.moe_blk.*` (sizes now: unverified; 612 GB for carried + main as of 2026-11-08) |
+| Routed-expert weight cache (master) | `/data/dnijemcevic/bringup/deepseek_v41_flash_d_p/tt_cache/8x4/v1` | Fixed, read-only. The block reads `.moe_blk.<key>` (or its pre-P1.7 name), else the deleted main block's `.moe_main.*` files where its plan lays them out the same (CL.1's read-only alias, `_MAIN_ALIAS`); on 8x4 bfp4_mse the `.moe_blk` files exist (sizes now: unverified; 612 GB for carried + main as of 2026-11-08) |
 | Weight cache (node-local mirror) | `/scratch/$USER/bringup/deepseek_v41_flash_d_p/tt_cache/8x4/v1` | `core.weight_cache pull`; the orchestrator pulls at run/resume start. A miss rebuilds that layer from the checkpoint |
 
 ```bash

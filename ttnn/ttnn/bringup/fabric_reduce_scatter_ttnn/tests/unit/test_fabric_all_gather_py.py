@@ -316,7 +316,7 @@ def _delay_chip(mesh_device, tensor, coord, chunks):
                 )
             ]
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))] = program
-    ttnn.generic_op([tensor], mesh_desc)
+    ttnn.generic_op([tensor, tensor], mesh_desc)  # (main generic_op: >= 2 io tensors, CL.1)
 
 
 def _sharded_inputs(mesh_device, n, H, W):

@@ -1,11 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""ttnn.generic_op with a ONE-element io_tensors: a write-only program and an in-place program.
-
-Both were rejected by the old arity check (`io_tensors.size() >= 2`), which stated a semantic rule
-("at least one input and one output") that the op never actually needed -- only that io_tensors.back()
-names the output tensor.
+"""ttnn.experimental.generic_op (main's ProgramSpec form) with a ONE-element io_tensors: a write-only program and an
+in-place program. Main's form needs only that io_tensors.back() names the output tensor.
 """
 
 import pytest
@@ -92,5 +89,6 @@ def test_empty_io_tensors_is_rejected(device, expect_error):
     out = _on_device(device, torch.zeros((1, 1, 32, 32), dtype=torch.bfloat16))
     spec, run_args, tensor_indices = create_fill_artifacts(out, 1.0)
 
-    with expect_error(RuntimeError, "must contain at least the output tensor"):
-        ttnn.generic_op([], spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: out for name in tensor_indices}
+    with expect_error(RuntimeError, "io_tensors must hold at least the output tensor"):
+        ttnn.experimental.generic_op([], spec, run_args)

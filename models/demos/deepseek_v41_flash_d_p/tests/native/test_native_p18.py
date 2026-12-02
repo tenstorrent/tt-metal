@@ -9,8 +9,8 @@ have no counterpart here: no gather-hide regions on model_bringup.)
     zero_<geo>           tt/served.zero_fill (alloc_served's ND-sharded served slabs, uint8 fp8 index rows, bf16 rows):
                          native side = main's DRAMZeroFill.op (the whole grid, the Galaxy default since P1.4), the
                          Python program = the capped-form descriptor of the route before (served._zero_fill_capped on
-                         the whole grid) through ttnn.generic_op / ttnn.bringup.prepared_program.generic_op (the route
-                         before) while that exists. Every page of every chip zero, both routes, from random bytes.
+                         the whole grid) through main's ttnn.generic_op. Every page of every chip zero, both routes,
+                         from random bytes.
 
 Per case: p18_mismatch_<case> (0 = the checks above hold / the bytes equal), p18_repeat_<case> (0: the native route
 again on fresh buffers gives the same result), p18_cache_growth_<case> (program-cache entries added by native calls
@@ -60,14 +60,6 @@ def _rounds(mesh, routes: dict) -> dict:
 
 def _chips(t) -> list:
     return [ttnn.to_torch(d).contiguous().view(torch.uint8).reshape(-1) for d in ttnn.get_device_tensors(t)]
-
-
-def _has_prepared() -> bool:
-    try:
-        ttnn.bringup.prepare_program  # noqa: B018
-    except AttributeError:
-        return False
-    return "removed" not in (getattr(ttnn.bringup.prepare_program, "__doc__", "") or "")
 
 
 # ------------------------------------------------------------------------------------------------------- zero fill
@@ -158,10 +150,6 @@ def _zero_case(mesh, width, rows, shard_rows, dtype) -> dict:
     growth = mesh.num_program_cache_entries() - e0
     md = capped_md(t)
     routes = {"native": lambda: native(t), "python_generic": lambda: ttnn.generic_op([t, t], md)}
-    if _has_prepared():
-        from ttnn.bringup.prepared_program import generic_op as prepared_generic_op
-
-        routes["python_prepared"] = lambda: prepared_generic_op([t, t], md)
     host = _rounds(mesh, routes)
     for x in keep + [t]:
         ttnn.deallocate(x)

@@ -59,7 +59,7 @@ def test_core_audit(mesh_device):
         for r in batch.records:
             recs.append((int(r.runtime_id), int(r.chip_id), int(r.core_count)))
 
-    # CORES_SYNC=1 (default): the programs Python dispatches itself (ttnn.bringup.run_prepared, ttnn.generic_op) share
+    # CORES_SYNC=1 (default): the programs Python dispatches itself (ttnn.generic_op) share
     # runtime ids with the ops around them, so each such call is fenced (sync + settle before and after) and owns the
     # records that arrive inside its fence, named by its caller's file:line
     fenced, depth = [], [0]
@@ -73,7 +73,7 @@ def test_core_audit(mesh_device):
 
     def where() -> str:
         here = pathlib.Path(__file__).name
-        skip = (here, "prepared_program", "testing/profiler.py", "ttnn/ttnn/decorators.py")
+        skip = (here, "testing/profiler.py", "ttnn/ttnn/decorators.py")
         fr = [f for f in inspect.stack()[2:] if not any(k in f.filename for k in skip)]
         rel = [f for f in fr if "models/demos" in f.filename or "ttnn/ttnn/bringup" in f.filename]
         f = (rel or fr)[0]
@@ -104,10 +104,10 @@ def test_core_audit(mesh_device):
             return
         # (and every public ttnn.bringup callable: a fork's C++ op the profiler's call bookkeeping does not wrap -
         # flat_routed_expert_with_program, the exchange's programs - is then named by its caller's file:line too)
-        names = [(ttnn.bringup, "run_prepared"), (ttnn, "generic_op")]
+        names = [(ttnn, "generic_op")]
         for n in dir(ttnn.bringup):
             f = getattr(ttnn.bringup, n, None)
-            if n.startswith("_") or n in ("run_prepared", "prepare_program") or inspect.ismodule(f):
+            if n.startswith("_") or inspect.ismodule(f):
                 continue
             if inspect.isclass(f) or not callable(f):
                 continue

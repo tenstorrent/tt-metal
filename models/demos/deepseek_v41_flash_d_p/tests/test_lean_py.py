@@ -54,7 +54,8 @@ CLEAN = int(os.environ.get("P66_CLEAN", "4"))
 CENSUS = os.environ.get("P66_CENSUS", "1") == "1"
 PROFILE = os.environ.get("P66_CPROFILE", "1") == "1"
 OPS = os.environ.get("P66_OPS", "1") == "1"
-OPS_WATCH = ("attention.py", "moe_block_main_adapter.py", "residual.py")  # (the files whose op calls P.66 changed)
+# the files whose op calls P.66 changed (moe_block_main_adapter.py was one: deleted in CL.1)
+OPS_WATCH = ("attention.py", "residual.py")
 KEEP_CHUNKS = (1, CHUNKS - 1)
 _WAIT = [0.0]
 

@@ -24,7 +24,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from ttnn.bringup.combine_rf import persist_l1
+from ttnn.bringup.flat_routed_expert_ttnn import persist_l1
 from ttnn.bringup.flat_routed_expert_ttnn import bank_major
 from ttnn.bringup.flat_routed_expert_ttnn._helpers import BF8_TILE, noc_hops
 from ttnn.bringup.flat_routed_expert_ttnn._helpers import crs_single as _crs_single
@@ -2000,7 +2000,7 @@ class FlatRoutedExpert:
         shares its exponents along K. ``check_exact``: assert the block-float dtype holds every weight value exactly
         (each 16-value group of a tile row: integer multiples of 2^(E - 6) for bfp8, E the group's largest exponent).
         ``max_y_writers`` (0: off, the plan unchanged): at most this many y writers (down cores + reader tails;
-        DeepSeek-V4.1: the appended combine's L1 hand-off limit, combine_rf sparse_combine_rf.L1_MAX_WRITERS); every
+        DeepSeek-V4.1: the appended combine's L1 hand-off limit, 32 writers); every
         call, replanned() and flat_routed_expert_with_program must pass ``self.max_y_writers``."""
         E, n_dev = len(gids[0]), len(gids)
         self.device, self.H, self.I, self.m, self.act, self.pin = device, H, I, m, ACTS[act], pin

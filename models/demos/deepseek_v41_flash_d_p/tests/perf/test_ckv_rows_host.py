@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """MB.4: host cost of one ttnn.bringup.ckv_bfp4_rows call on the mesh (a measurement): the whole call, its geometry
-key, and run_prepared alone, on a served-slab-like ND-sharded source [4, 1, 8160, 512] and a record buffer
+key (the prepared-program run alone went with that mechanism, P1.8 / CL.1), on a served-slab-like ND-sharded source [4, 1, 8160, 512] and a record buffer
 [1, 1, 8160, 320]; plus the old path's slice + to_layout + ckv_bfp4 for the same rows. Mesh only (0 model loads).
 
     python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
@@ -55,8 +55,6 @@ def test_ckv_rows_host(mesh_device):
         out[f"call_{rows}"] = _t(lambda: ttnn.bringup.ckv_bfp4_rows(slab, loc, 2 * R, rows, 0, max_grid=mg), mesh)
         out[f"direct_{rows}"] = _t(lambda: mod.ckv_bfp4_rows(slab, loc, 2 * R, rows, 0, max_grid=mg), mesh)
     out["geo_pair"] = _t(lambda: (mod._tensor_geo(slab), mod._tensor_geo(loc)), mesh)
-    pp = next(iter(mod._ROWS_PREPARED.values()))[1]
-    out["run_prepared"] = _t(lambda: ttnn.bringup.run_prepared(pp, [slab, loc], [2 * R, 32, 32, 0, 32]), mesh)
     # the old path for the same rows (a 2 R batch's rows: slice of a flat interleaved copy stands in for slice_rows)
     flat = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, R, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
