@@ -459,21 +459,23 @@ class TestBricks(unittest.TestCase):
 
     def test_a_timed_out_read_is_not_tried_again_and_is_named_with_its_rc(self):
         f = Fake(self)
-        f.ipmi.write_text(
-            FAKE.replace(
-                "a = sys.argv[1:]",
-                'a = sys.argv[1:]\nif a[-2:] == ["0x02", "0x88"] and a[4] == "0xc0":\n    open(sys.argv[0] + ".n", "a").write("x"); import time; time.sleep(2)',
-            )
-        )
         bmc = captures.Bmc(str(f.ipmi), str(f.d / "lock"))
-        with mock.patch.object(captures, "READ_TIMEOUT_S", 0.5):
+        real, tries = subprocess.run, []
+
+        def run(cmd, *a, **kw):  # the 0xc0 code-0x88 read never answers: a timeout, whatever the clock says
+            if cmd[-3:] == ["0xc0", "0x02", "0x88"]:
+                tries.append(cmd)
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return real(cmd, *a, **kw)
+
+        with mock.patch.object(captures.subprocess, "run", side_effect=run):
             rows, _, fails = captures.brick_pass(bmc, {}, load=True)
         self.assertEqual(
             fails,
             [f"brick read failed: U{n} bus 0x09 addr 0xc0 code 0x88 (ipmitool rc 124)" for n in (1, 3, 5, 7)],
         )
         self.assertIsNone({r[0]: r[5] for r in rows}["U1"])
-        self.assertEqual(Path(f"{f.ipmi}.n").read_text(), "xxxx")  # one try per brick: a timeout holds the lock
+        self.assertEqual(len(tries), 4)  # one try per brick: a timeout holds the lock
         with mock.patch.object(captures.subprocess, "run", side_effect=PermissionError):
             self.assertIsNone(bmc.raw(0x06, 0x52, 0x09, 0xEC, 0x00, 0x05))
         self.assertEqual(bmc.failed, "PermissionError")  # the error class, not 'no route'
