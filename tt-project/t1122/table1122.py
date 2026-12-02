@@ -10,7 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script
 import facts1122  # noqa: E402
 
 OUT = Path("/home/smarton/fasth3/private/served-vs-dense")
-MODEL = {"hf": "HyperFlow", "lx": "LightX2V"}
+MODEL = {"hf": "HyperFlow", "lx": "LightX2V", "v1t": "ErosMax low-step file (v1t.safetensors)",
+         "v1tm025": "ErosMax low-step file with Mystic 0.25 fused (v1tm025.safetensors)"}
+# arm a of a variant file (order of 01:35 PST 12-02: variants come off the park): serving's per-request switches of its release
+# 6c2e4e1e are part of the arm (drive_t1122.py served_env); the request column shows them
+ARM_A_VARIANT = "a (as served at the user's renders: tree defaults of 9cf21b09f31b and serving's per-request switches)"
 first = {}
 f = OUT / "measures" / "first.txt"
 if f.exists():
@@ -51,7 +55,7 @@ for r in rows:
     n = (r.get("noise_sha256") or [{}])[0]
     out.append(" | ".join(str(x) for x in (
         MODEL.get(r["label"].partition(".")[0], r["label"]), r["case"], r["kind"],
-        f"{(r.get('prompt_format') or 'plain').partition(':')[0]}, {r.get('prompt_chars') or 'not recorded'}", r["seconds"], r["seed"], ARM.get(r["mode"], r["mode"]), facts1122.kv(f["arm_env"]),
+        f"{(r.get('prompt_format') or 'plain').partition(':')[0]}, {r.get('prompt_chars') or 'not recorded'}", r["seconds"], r["seed"], (ARM_A_VARIANT if r["mode"] == "a" and r["label"].startswith("v1t") else ARM.get(r["mode"], r["mode"])), facts1122.kv(f["arm_env"]),
         facts1122.kv(f["load_switched_back"]), facts1122.kv(f["load_switches_other"]), p, facts1122.shift_text(f), grid,
         "; ".join(f["speed_defaults"]) or "none", f"{r['render_s']}{star}", round(sum(r["step_s"]), 2), f"{n.get('video')}/{n.get('audio')}",
         f["tree"] or "not recorded", r["job"], first.get(r["name"], "not run | not run | not run"), f"clips/{r['name']}.mp4")))

@@ -81,3 +81,54 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
 2. Shift pair: check the d12 record's video_sigmas is the shift-12 grid and its noise sha256 equals the other LightX2V seed-42 ex4
    clips'; read the pair's temporal crops (same 256 px region in both); report the pair with my own line, no shimmer number as verdict.
 3. Then as before: start-frame cell tcrop windows, README.reading, tp-commit, obligations, final result.json `message`.
+## State at 01:50 PST 12-02 (run 4121; updates of 00:10, 00:25, 00:50 and 01:42 PST 12-02)
+- Commits of this run: bb49fe3f0303, a56df1e50c77 (arms cp/dp, pairs -cp-vs-c and -dp-vs-d, table columns, arm a named 'tree
+  defaults of served commit 9cf21b09f31b, before sulphur's switch', d12 labelled not the vendor's setting), fd54b0fd31d2 (watchers).
+- Prompt-format arm (order of 00:25 PST): arms cp (= c + official format) and dp (= d + official format) in drive_t1122.py; the
+  official text = guide line 19's start-frame instruction, a blank line, 'integrated_multimodal_description: [Shot 1] ' + the plain
+  text (1370 chars for ex4). On HyperFlow in jobs 121 (cp beside c) and 122 (dp beside d); on LightX2V only dp beside d in job 120
+  (LightX2V's one job left, so SDPA runs HiFi4 there).
+- Plans: j7 (lx.d, job 120) ex4-10-d-s42, ex1-10-d-s42, ex4s-10-d-s44, ex4s-10-dp-s44, ex4-10-d12-s42 + optional 6 s and seed 43;
+  j8 (hf, job 121) ex4s-10-a-s44, ex4s-10-c-s44, ex4s-10-cp-s44, ex4-6-a-s42, ex1-6-a-s42 + optional; j9 (hf.d, job 122)
+  ex4s-10-d-s44, ex4s-10-dp-s44 + optional; j6 (hf.e, main) second job j6.2: ex1-10-e-s42 first (job 106 ran out of time: load
+  427.5 s, one clip 61.9 s; one clip a main job fits, the start-frame clip on main does not and is named as left).
+- Notifies: look-ex4.notify.txt (my look at the ex4 seed-42 sets) sent 01:38 PST. From now one notify a job as it ends:
+  `arm1122.sh <chain> <label> <clips>` (text by arm1122.py from the chain's state file and index.jsonl), detached in run 4121 as
+  arm-j7, arm-j8, arm-j9, arm-j6; `sub1122.sh j6 j6.2 "<what>"` (detached sub-j6) sends the main job's id and place once the chain
+  has submitted it. A watcher started after its chain's export waits for the chain's NEXT job: then run arm1122.py by hand.
+- The earlier per-clip watchers are retired: `early.retired` lists their argument lines and early1122.py exits before any notify
+  for them (they are children of detached job seq1 of run 4098 and a hook refuses a kill by pid; `ttp detach --stop early-d12`
+  stopped the shift-pair watcher of run 4113). seq1 (run 4098) still drives chains j6-j9: never stop it while they run.
+- Orders o423 (msg 2377, 01:42 PST) and o425 (msg 2382, 02:02 PST); both texts reached this run cut at '[...]'. CHARTER.md line 78
+  now holds the msg 2377 exception to the msg 2334 hold: variant clips may be rendered, read and measured for three things, the
+  first being the check of the ErosMax file against its reference with 'the as-served and full-attention arms'. So the parked
+  variant cells run now, behind the base models' jobs. Names by msg 2382: 'ErosMax', not 'Turbo' (table1122.py, arm1122.py; the
+  clip label stays v1t / v1tm025, the file names). Base Sulphur 3 from Hugging Face is task #1140's, not mine.
+- Variant chains (run 4121, detached `seqv` = seqv1122.sh; one variant job in the broker at a time, 600 s, preemptable):
+  j10 (label v1t, /home/sulphur/models/v1/v1t.safetensors) = blx04 job 130, submitted 02:13 PST: ex4 seed 42, a and c, 6 and 8
+  forwards, 10 s and 6 s; optional ex1, ex4s seed 44 and one b. Then j11 (label v1tm025, the file with Mystic 0.25 fused, 8
+  forwards), started by seqv when j10's chain ends. Arm a for a variant = tree defaults + serving's per-request switches
+  (drive_t1122.py served_env); arm c = full attention, no low-res first forwards. Arm e (main) does not exist: the pruned files do
+  not load on main. Each chain has an arm watcher (one notify at its first export) and a sub watcher (job id and place).
+  Sulphur's own commits (data, not re-checked): 67bad3cb6 (LightX2V and HyperFlow: no Sol-Attn, no low-res first steps), 7e38e3a3e
+  (01:11 PST 12-02: ErosMax and Mystic render every forward with full attention), both in /home/smarton/sulphur/ltx-server.
+- Read in run 4121 (README's START-FRAME CLIPS, 6 S TEXT CLIPS, LIGHTX2V ARM D AND D12, PROMPT FORMAT, RULED OUT, NOT CHECKED):
+  hf start frame a = c bit-identical (latent dc81801d662e32f9; the tree runs start-frame requests over 158 frames all dense);
+  c, cp, d, dp and task #1108's main clip of the same start noise look alike in the sign window at frames 0-7 and 121-128, and
+  first.py's first-frames sharpness and luma rows are the same on main (measures/first-main-1108.txt): the user's three open
+  points are on main too. LightX2V d, dp and main: frame 0 at 0.67-0.69 of frame 24's sharpness in all three.
+  Notifies sent: look-hf-s44.notify.txt, look-lx-s44.notify.txt (02:19 PST; the harness counts linked task names, both ran a few
+  characters over 2000 and are cut after a whole sentence: keep a notify under 1900 bytes).
+- Detached `cpu1` (cpu1122.sh, run 4121): measure1122.sh (done), first.py on task #1108's main clips (done), tcrop sheets with
+  main beside mine: crops/tcrop-hf-ex4s-10-f8-s44-with-main-*.jpg (two read) and crops/tcrop-lx-ex4s-10-f4-s44-with-main-*.jpg.
+## Next wake (replaces the lists above where they differ)
+1. `ttp detach --list`; `cat j6.state j10.state j11.state`; each `arm.<chain>.notify.txt` here is the text a watcher sent. For a
+   chain whose job ended with no notify: `python -I arm1122.py <chain> <label> <clips>` and send it (under 1900 bytes).
+2. Job 128 (j6.2, HyperFlow on main): read crops/look/hf-ex1-10-f8-s42-*.png with arm e beside a-d; one notify with what I see.
+3. Job 130 (j10, ErosMax file) and the j11 job (Mystic): check the records (noise sha equal inside a set; arm a's request switches
+   and pattern_ran; arm c dddddd / dddddddd), read crops/look/v1t-*-still-*.png and v1tm025-*, `bash measure1122.sh`, one notify a
+   job with what I see (a against c; no measure as verdict; nobody watched motion; say what is not checked). A chain that ended
+   exit 7 submits one more job by itself (max 2 a chain).
+4. Read crops/tcrop-lx-ex4s-10-f4-s44-with-main-*.jpg (main beside d and dp, first frames) and hf-ex1-10-f8-s43's sheets (job 121).
+5. Check out/*/*.yuv is gone after each export; README.reading.new -> README.reading -> README (cat README.head README.reading);
+   tp-commit; obligations o408, o379, o413 (progress every 2 h, receipt when the folder is complete); result.json `message`.

@@ -14,6 +14,10 @@ ARM = {"a": "tree defaults of served commit 9cf21b09f31b, before sulphur's switc
        "cp": "c, same text in MiniMax's official prompt format", "d": "c with every other optimization of ours switched back",
        "dp": "d, same text in MiniMax's official prompt format", "d12": "d at video shift 12: not the vendor's setting", "e": "tt-metal main"}
 chain, label, names = sys.argv[1], sys.argv[2], sys.argv[3:]
+variant = label.startswith("v1t")
+if variant:  # serving's per-request switches of its release 6c2e4e1e are part of arm a (drive_t1122.py served_env)
+    ARM["a"] = "as served at the user's renders: tree defaults of 9cf21b09f31b and serving's per-request switches"
+    ARM["c"] = "full attention, no low-res first forwards"
 ends = [f.split("\t") for f in (D / f"{chain}.state").read_text().splitlines()]
 ends = [f for f in ends if len(f) >= 5 and f[1] == "end"]
 job, status, code = (ends[-1][2], ends[-1][3], ends[-1][4]) if ends else ("none", "no job ended", "-")
@@ -41,13 +45,14 @@ for name in names:
     noise = "the set's only clip so far" if not others else ("start noise as the set's other clips" if others == {json.dumps(r["noise_sha256"])} else "START NOISE DIFFERS from the set's other clips")
     fmt = r.get("prompt_format")
     out.append(f"- clips/{name}.mp4: arm {r['mode']} ({ARM.get(r['mode'], r['mode'])}); {r['case']} ({r.get('kind', 'text')}), {r['seconds']} s, seed {r['seed']}; "
-               f"forwards {r['pattern_ran']}; video/audio shift {facts1122.shift_text(f)}; prompt {fmt or 'plain'}"
+               f"forwards {r['pattern_ran']}{'; request switches ' + facts1122.kv(f['arm_env']) if variant else ''}; video/audio shift {facts1122.shift_text(f)}; prompt {fmt or 'plain'}"
                f"{', %s chars' % r['prompt_chars'] if r.get('prompt_chars') else ''}; {noise}")
     arm = r["mode"]
     pairs += sorted(p.name for p in (OUT / "pairs").glob(f"{set_of(name)}-*.mp4") if arm in p.stem[len(set_of(name)) + 1:].split("-vs-"))
-model = {"hf": "HyperFlow 8 forwards", "lx": "LightX2V 4 forwards"}.get(label.partition(".")[0], label)
+model = {"hf": "HyperFlow 8 forwards", "lx": "LightX2V 4 forwards", "v1t": "ErosMax low-step file (v1t.safetensors)",
+         "v1tm025": "ErosMax low-step file with Mystic 0.25 fused (v1tm025.safetensors)"}.get(label.partition(".")[0], label)
 tree = "tt-metal main ef845e9eb28a" if label.endswith(".e") else "ltx-rt 9cf21b09f31b"
-text = [f"task #1122, blx04 job {job} ended (exit {code}, {status}): {model} on {tree}, base H3, 1344x768. New in /home/smarton/fasth3/private/served-vs-dense/ "
+text = [f"task #1122, blx04 job {job} ended (exit {code}, {status}): {model} on {tree}, {'the served file as it is' if variant else 'base H3'}, 1344x768. New in /home/smarton/fasth3/private/served-vs-dense/ "
         f"(facts from the job's records; nobody watched the clips; crops and my reading follow):"]
 text += out or ["- no clip of this job's plan was kept"]
 if left:
