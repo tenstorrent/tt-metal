@@ -93,6 +93,7 @@ enum class EnvVarID {
     TT_METAL_HOST_TRANSFER_STATS,       // Report host <-> device transfer time and volume at teardown
     TT_METAL_GTEST_ETH_DISPATCH,        // Use Ethernet cores for dispatch in tests
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
+    TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
     TT_METAL_NOC_ATT,                   // Quasar: NoC address-translation-table map for device traffic
     TT_METAL_SKIP_LOADING_FW,           // Skip firmware loading
     // ========================================
@@ -747,6 +748,20 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             log_info(
                 tt::LogDevice,
                 "TT_METAL_TENSIX_DISPATCH_CORES=1: using interim Tensix dispatch cores from core descriptor YAML");
+            break;
+
+        // TT_METAL_DISABLE_FDS
+        // Quasar: dispatch engines send workers their go signals, and take their completions, over the NOC rather than
+        // through FDS signalling, even where each dispatch engine serves one command queue. For simulators without the
+        // PLIC FDS needs, such as ttsim.
+        // Temporary: remove this option once ttsim supports FDS, expected soon.
+        // Default: false (FDS whenever each dispatch engine serves one command queue)
+        // Usage: export TT_METAL_DISABLE_FDS=1
+        case EnvVarID::TT_METAL_DISABLE_FDS:
+            this->disable_fds = is_env_enabled(value);
+            if (this->disable_fds) {
+                log_info(tt::LogDevice, "TT_METAL_DISABLE_FDS=1: dispatch engines signal workers over the NOC");
+            }
             break;
 
         // TT_METAL_NOC_ATT

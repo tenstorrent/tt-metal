@@ -311,6 +311,9 @@ class RunTimeOptions {
 
     // Quasar interim path: dispatch cores from core descriptor YAML (Tensix grid) instead of soc dispatch-engine tiles.
     bool use_quasar_tensix_dispatch_cores = false;
+    // Quasar: dispatch engines signal workers over the NOC rather than through FDS (TT_METAL_DISABLE_FDS).
+    // Temporary, for ttsim: remove once ttsim supports FDS.
+    bool disable_fds = false;
 
     std::string noc_att_map_;
     bool noc_att_specified_ = false;
@@ -903,6 +906,8 @@ public:
     // If this fallback is removed, should also remove dispatch_cores entry from core descriptor YAML files.
     bool get_use_quasar_tensix_dispatch_cores() const { return use_quasar_tensix_dispatch_cores; }
 
+    // Quasar: whether dispatch engines must signal workers over the NOC rather than through FDS (TT_METAL_DISABLE_FDS).
+    bool get_disable_fds() const { return disable_fds; }
     // Quasar ATT map selected for device NoC traffic (TT_METAL_NOC_ATT); nullopt = plain XY addressing.
     std::optional<std::string_view> get_noc_att_map() const {
         if (noc_att_map_.empty()) {

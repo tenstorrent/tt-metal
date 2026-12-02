@@ -3514,6 +3514,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     const DFBSpecName IN0_DFB{"in0"};
     const DFBSpecName IN0_RELAY_DFB{"in0_relay"};
     const DFBSpecName IN1_DFB{"in1"};
+    const DFBSpecName BATCH_VALID_DFB{"batch_valid"};
     const DFBSpecName IN0_SHARDED_DFB{"in0_sharded"};
     const DFBSpecName OUT_DFB{"out"};
     const DFBSpecName INTERM0_DFB{"intermed0"};
@@ -3562,6 +3563,16 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     if (use_sparsity) {
         mm_kernel_in0_sender_writer_defines["SPARSITY"] = "1";
         mm_kernel_in1_sender_writer_defines["SPARSITY"] = "1";
+    }
+    // With get_batch_from_reader, the in0 kernel on each node tells the compute kernel on that node, batch by
+    // batch, whether to skip the batch. WH/BH do that through the BRISC mailbox; Quasar has none from data
+    // movement cores to compute, so the flags go through the batch_valid dataflow buffer. An unbound buffer has
+    // no dfb:: token, so a define hides the references to it in the kernels.
+    const bool use_batch_valid_dfb =
+        device.arch() == tt::ARCH::QUASAR && use_sparsity && sparsity->get_batch_from_reader && !in0_is_sharded;
+    if (use_batch_valid_dfb) {
+        mm_kernel_in0_sender_writer_defines["BATCH_VALID_DFB"] = "1";
+        mm_kernel_defines["BATCH_VALID_DFB"] = "1";
     }
     if (bias_tensor.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
@@ -3724,6 +3735,19 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         has_in0_relay_dfb ? " and its multicast relay" : "",
         dataflow_buffers.size(),
         dataflow_buffers.front().unique_id.get());
+
+    if (use_batch_valid_dfb) {
+        // Each entry holds one 16-bit flag, nonzero when the batch is valid. Compute reads it with read_tile_value
+        // and never unpacks it, so the format only labels the bytes; Quasar supports RawUInt16 but not UInt16.
+        // Compute pops each flag before it works on that batch, so two entries let an in0 kernel run up to two
+        // batches ahead of compute, for example past a skipped batch.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BATCH_VALID_DFB,
+            .entry_size = tt::tt_metal::hal::get_l1_alignment(),
+            .num_entries = 2,
+            .data_format_metadata = tt::DataFormat::RawUInt16,
+        });
+    }
 
     // in1. Under PrefetcherPipe delivery it is a relay over the pipes' rings (see In1PrefetcherPipeRelay).
     In1PrefetcherPipeRelay in1_pipe_relay;
@@ -3997,6 +4021,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // The block-sharded source reads shard_width/height and the mcast lists; the interleaved one
     // reads the in0 tensor. Only the interleaved source binds a tensor accessor.
+    const auto batch_valid_binding = [&](DFBEndpointType endpoint_type) {
+        return DFBBinding{
+            .dfb_spec_name = BATCH_VALID_DFB,
+            .accessor_name = "batch_valid",
+            .endpoint_type = endpoint_type,
+        };
+    };
     auto make_in0_sender_spec =
         [&](const KernelSpecName& unique_id, bool core_has_output_block_work, const DFBSpecName& in0_dfb) {
             KernelSpec k{
@@ -4018,6 +4049,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 };
                 add_sparsity_bindings(k, SPARSITY_IN0_SCRATCH);
                 k.runtime_arg_schema = {.runtime_arg_names = {"in0_tensor_start_tile_id", "last_block_h"}};
+            }
+            if (use_batch_valid_dfb) {
+                k.dfb_bindings.push_back(batch_valid_binding(DFBEndpointType::PRODUCER));
             }
             if (batch_broadcast.has_value()) {
                 operations::matmul::utilities::add_batch_broadcast_args(k, *batch_broadcast, M * K, std::nullopt);
@@ -4062,6 +4096,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 },
             .hw_config = in0_sender_hw_config,
         });
+        if (use_batch_valid_dfb) {
+            kernels.back().compiler_options.defines["BATCH_VALID_DFB"] = "1";
+            kernels.back().dfb_bindings.push_back(batch_valid_binding(DFBEndpointType::PRODUCER));
+        }
     }
 
     // ---- in1 sender / output writer --------------------------------------
@@ -4267,6 +4305,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 .accessor_name = "bias",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
+        }
+        if (use_batch_valid_dfb) {
+            compute_dfb_bindings.push_back(batch_valid_binding(DFBEndpointType::CONSUMER));
         }
         if (in0_transpose_tile) {
             // in0 is read from the in0 buffer, transposed, and written into the transposed buffer,
