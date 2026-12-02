@@ -453,3 +453,16 @@ Order message id 2483 (06:13 PST) came first in this run.
    switches it may drop for v1n, v1nm, v1nm025, device seconds before and after, the to_qkv result).
    If ssh is still down: hand off `waiting` on `git -C /home/smarton/fasth3/tt-metal ls-remote origin ltx-rt` with the readings delivered.
 4. `ttp obligation receipt o426` and o439 with the evidence; follow-up `continue:` for the 6 s step-cache pairs.
+
+## Run 4232 (11:00-11:30 PST 12-02): landed, judged, told
+- Landed: 4e1ea29b1714 on origin/ltx-rt at 11:10 PST (`ttp push --detach`, marker state/pushes/t1143-20261202-190028-2666979.json).
+  `landed:` note posted; sulphur note 4635783c0fa49fde (commit, the four switches it may drop, seconds before and after).
+- Arm E read (frames 24/120/216, crops) and the fix's default path (job 230) read; four entries added to seen.json;
+  TABLE.txt and pages/index.html rebuilt.
+- /home/smarton/fasth3/private/full-steps/VERDICT.txt: A-D and the default path judged line by line against E by
+  RULE.txt (rule not rewritten). Result: the speed defaults (ring attention matmul) smudge the face and add change
+  per frame; the softness on the start frame is in the v1n file at base H3's recipe (B and D miss line 5 with every
+  default off). No ErosMax arm passes every line, so by the rule neither is a full-steps baseline; base H3 full is.
+- Receipts: o426 (and its three milestones), progress on o439. User notified (queued to the end of the run).
+- Nothing left for this task. Follow-ups named in result.json of run 4232: the 6 s step-cache pairs (never started);
+  why v1n is soft at 50 steps on a start frame (a short CPU reference with ComfyUI, SIZING.txt).
