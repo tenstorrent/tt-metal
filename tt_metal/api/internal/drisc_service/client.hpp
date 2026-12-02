@@ -35,6 +35,8 @@ inline constexpr uint32_t max_clients_per_seat = 8;
 inline constexpr uint32_t queue_capacity = 8;
 // Most copies one issue_batch() carries.
 inline constexpr uint32_t max_batch_copies = 64;
+// NoCs of a chip; each bank has one seat on each.
+inline constexpr uint32_t num_nocs = 2;
 
 // tt-metal's runtime root, ending in '/', found the way metal finds its own firmware: the package install,
 // TT_METAL_RUNTIME_ROOT, RunTimeOptions::set_root_dir(), or a working directory holding tt_metal/. Throws when none
@@ -57,10 +59,10 @@ public:
 private:
     friend class Client;
     friend class SeatClientImpl;
-    Endpoint(uint64_t addr, std::array<uint16_t, 2> noc_xy) : addr_(addr), noc_xy_(noc_xy) {}
+    Endpoint(uint64_t addr, std::array<uint16_t, num_nocs> noc_xy) : addr_(addr), noc_xy_(noc_xy) {}
 
     uint64_t addr_;
-    std::array<uint16_t, 2> noc_xy_;  // the tile, as a seat on each NoC reaches it
+    std::array<uint16_t, num_nocs> noc_xy_;  // the tile, as a seat on each NoC reaches it
 };
 
 // Copies `size` bytes from `src` to `dst`. Both addresses must be 64 B aligned, and on one tile the ranges must not
@@ -98,9 +100,6 @@ public:
     SeatClient& operator=(const SeatClient&) = delete;
     SeatClient(SeatClient&&) = delete;
     SeatClient& operator=(SeatClient&&) = delete;
-
-    // True once this seat issues through a window of its own (see IssuePath); false before its first issue.
-    bool has_window() const;
 
     // Issues `copy` as one command, and returns its ticket for done(). Returns nothing and does nothing when
     // queue_capacity commands are in flight. A copy whose source and destination both lie in this seat's bank, in 16 B
@@ -182,7 +181,7 @@ public:
     Client& operator=(Client&&) = delete;
 
     // The attachment that runs commands on `noc` for `bank`. Throws when `bank` is not one of this client's banks or
-    // `noc` is not 0 or 1.
+    // `noc` is not below num_nocs.
     SeatClient& seat(uint32_t bank, uint32_t noc);
 
     // Waits until every seat's in_flight() is 0, within `timeout` for all of them together. Throws on timeout as
@@ -207,7 +206,7 @@ private:
     std::vector<uint32_t> banks_;       // ascending, unique
     std::vector<Endpoint> bank_bases_;  // byte 0 of each of the chip's banks
     uint16_t pcie_noc_xy_ = 0;
-    std::vector<std::unique_ptr<SeatClient>> seats_;  // [2 * i + noc] serves banks_[i]
+    std::vector<std::unique_ptr<SeatClient>> seats_;  // [num_nocs * i + noc] serves banks_[i]
 };
 
 }  // namespace tt::tt_metal::internal::drisc_service
