@@ -6,7 +6,7 @@ import pytest
 import torch
 from helpers.llk_params import PerfRunType
 from helpers.perf.core import PerfConfig
-from tt_llk_harness import (
+from tt_llk_test_harness import (
     ELEMENTS_PER_TILE,
     DataFormat,
     StimuliConfig,

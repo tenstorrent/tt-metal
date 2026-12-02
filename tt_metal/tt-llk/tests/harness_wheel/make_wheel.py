@@ -6,7 +6,7 @@
     tests/harness_wheel/make_wheel.py [--out-dir DIR] [--release [--after VERSION]]
 
 The wheel lets an out-of-tree suite install the harness it attaches to through
-``tt_llk_harness`` instead of putting a tt-llk checkout on ``sys.path``
+``tt_llk_test_harness`` instead of putting a tt-llk checkout on ``sys.path``
 (docs/tests/getting_started.md, "Installing the harness as a wheel"). It holds
 the Python (``PACKAGES``, ``MODULES``), the tt-llk files that Python needs
 (``LLK_HOME_FILES``) and ``tests/requirements.txt``; no LLK, kernel, test driver
@@ -39,12 +39,12 @@ from typing import NamedTuple
 
 LLK_ROOT = Path(__file__).resolve().parents[2]
 
-DISTRIBUTION = "tt_llk_harness"
+DISTRIBUTION = "tt_llk_test_harness"
 
 # Python packages: directory in tt-llk -> package in the wheel.
 PACKAGES = {
     "tests/python_tests/helpers": PurePosixPath("helpers"),
-    "tests/python_tests/tt_llk_harness": PurePosixPath("tt_llk_harness"),
+    "tests/python_tests/tt_llk_test_harness": PurePosixPath("tt_llk_test_harness"),
 }
 # Top-level modules: file in tt-llk -> module in the wheel.
 MODULES = {
@@ -60,11 +60,11 @@ LLK_HOME_FILES = (
     # not a top-level package of this wheel: the ttnn wheel installs one of that name
     "tools/python/tt_llk_perf",
 )
-LLK_HOME_PREFIX = PurePosixPath("tt_llk_harness/llk_home")
+LLK_HOME_PREFIX = PurePosixPath("tt_llk_test_harness/llk_home")
 REQUIREMENTS = "tests/requirements.txt"
 # MAJOR.MINOR.PATCH; a change of it on main publishes a release.
-VERSION_FILE = "tests/python_tests/tt_llk_harness/VERSION"
-REQUIREMENTS_IN_WHEEL = PurePosixPath("tt_llk_harness/requirements.txt")
+VERSION_FILE = "tests/python_tests/tt_llk_test_harness/VERSION"
+REQUIREMENTS_IN_WHEEL = PurePosixPath("tt_llk_test_harness/requirements.txt")
 # Distribution -> the top-level modules the harness imports from it; test_harness_wheel.py holds it to the code.
 RUNTIME_REQUIREMENTS = {
     "filelock": ("filelock",),
@@ -145,7 +145,7 @@ def harness_version_number(llk_root: Path = LLK_ROOT) -> tuple[int, int, int]:
 class Version(NamedTuple):
     """The wheel's version: ``X.Y.Z`` for a release, ``X.Y.Z+<commit time>.g<commit>`` for any other build."""
 
-    number: tuple[int, int, int]  # tt_llk_harness/VERSION
+    number: tuple[int, int, int]  # tt_llk_test_harness/VERSION
     committed: int  # commit time, seconds since the epoch
     commit: int  # the commit's SHA-1
     dirty: bool = False  # built with uncommitted changes to tracked tt-llk files
@@ -200,7 +200,7 @@ def _metadata(version: Version) -> bytes:
     return _headers(
         [
             ("Metadata-Version", "2.1"),
-            ("Name", "tt-llk-harness"),
+            ("Name", "tt-llk-test-harness"),
             ("Version", str(version)),
             ("Summary", "tt-llk Python test harness"),
             ("Home-page", "https://github.com/tenstorrent/tt-metal"),

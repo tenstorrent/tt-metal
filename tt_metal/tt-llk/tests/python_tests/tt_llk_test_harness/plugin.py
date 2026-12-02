@@ -4,7 +4,7 @@
 
 Put this in your suite's rootdir ``conftest.py``::
 
-    pytest_plugins = ["tt_llk_harness.plugin"]
+    pytest_plugins = ["tt_llk_test_harness.plugin"]
 
 It forwards to the implementation rather than re-exporting its hooks. That
 distinction matters: copying hook functions into a second module would let

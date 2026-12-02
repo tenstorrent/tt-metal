@@ -11,7 +11,7 @@ touches -- this module is part of the representative consumer, so it has to obey
 the same rule as the tests.
 """
 
-from tt_llk_harness import register_golden
+from tt_llk_test_harness import register_golden
 
 
 @register_golden

@@ -39,7 +39,7 @@ from fixture_paths import (
     shadowed_include_dirs,
 )
 from goldens.oot_golden import OutOfTreeGolden
-from tt_llk_harness import (
+from tt_llk_test_harness import (
     DataFormat,
     DestAccumulation,
     StimuliConfig,
@@ -122,9 +122,9 @@ CONTRACT_SURFACES[(1, 1)] = CONTRACT_SURFACES[(1, 0)] | {
 
 def test_exported_surface_matches_the_pinned_contract():
     """Changing the contract must be deliberate, and must move the version."""
-    import tt_llk_harness
+    import tt_llk_test_harness
 
-    version = tt_llk_harness.HARNESS_API_VERSION
+    version = tt_llk_test_harness.HARNESS_API_VERSION
     assert version in CONTRACT_SURFACES, (
         f"HARNESS_API_VERSION is {version}, which has no pinned surface. Add a "
         "CONTRACT_SURFACES entry for it recording exactly what that version "
@@ -132,7 +132,7 @@ def test_exported_surface_matches_the_pinned_contract():
     )
 
     expected = CONTRACT_SURFACES[version]
-    exported = set(tt_llk_harness.__all__)
+    exported = set(tt_llk_test_harness.__all__)
     added = sorted(exported - expected)
     removed = sorted(expected - exported)
     major, minor = version
@@ -159,17 +159,17 @@ def test_exported_surface_matches_the_pinned_contract():
 def test_catalogue_aliases_import_both_ways():
     """In-tree spelling has to keep working when a test is lifted out of tree.
 
-    ``params.DEST_INDEX(0)`` and ``from tt_llk_harness.params import
+    ``params.DEST_INDEX(0)`` and ``from tt_llk_test_harness.params import
     DEST_INDEX`` must both resolve, and to the same object — otherwise copying
     an in-tree test into an external suite means rewriting every parameter
     reference, and people reach for ``helpers`` instead.
     """
-    import tt_llk_harness
-    from tt_llk_harness.goldens import DataCopyGolden
-    from tt_llk_harness.params import DEST_INDEX
+    import tt_llk_test_harness
+    from tt_llk_test_harness.goldens import DataCopyGolden
+    from tt_llk_test_harness.params import DEST_INDEX
 
-    assert DEST_INDEX is tt_llk_harness.params.DEST_INDEX
-    assert DataCopyGolden is tt_llk_harness.goldens.DataCopyGolden
+    assert DEST_INDEX is tt_llk_test_harness.params.DEST_INDEX
+    assert DataCopyGolden is tt_llk_test_harness.goldens.DataCopyGolden
 
 
 def test_names_the_harness_rebinds_are_resolved_at_call_time():
@@ -188,7 +188,7 @@ def test_names_the_harness_rebinds_are_resolved_at_call_time():
     ``--compile-producer`` instead of the stand-in.
     """
     import helpers.golden_generators as implementation
-    import tt_llk_harness
+    import tt_llk_test_harness
 
     original = implementation.get_golden_generator
 
@@ -196,22 +196,22 @@ def test_names_the_harness_rebinds_are_resolved_at_call_time():
         return "stand-in"
 
     # The spelling that matters is the one ``__all__`` advertises and that this
-    # module itself uses at the top: ``from tt_llk_harness import
+    # module itself uses at the top: ``from tt_llk_test_harness import
     # get_golden_generator``. It resolves once, at import, and binds for good —
     # so a module ``__getattr__`` would not save it, and a conftest importing
     # this name would freeze the pre-swap generator. Hence the call-through
     # assertion below rather than an identity check on the attribute.
-    from tt_llk_harness import get_golden_generator as imported_by_value
+    from tt_llk_test_harness import get_golden_generator as imported_by_value
 
     implementation.get_golden_generator = stand_in
     try:
         assert imported_by_value(OutOfTreeGolden) == "stand-in", (
-            "a name bound by `from tt_llk_harness import ...` did not follow "
+            "a name bound by `from tt_llk_test_harness import ...` did not follow "
             "the swap; the export must forward on every call, not re-export a "
             "reference captured at import time"
         )
-        assert tt_llk_harness.get_golden_generator(OutOfTreeGolden) == "stand-in"
-        assert tt_llk_harness.goldens.get_golden_generator is stand_in
+        assert tt_llk_test_harness.get_golden_generator(OutOfTreeGolden) == "stand-in"
+        assert tt_llk_test_harness.goldens.get_golden_generator is stand_in
     finally:
         implementation.get_golden_generator = original
 
@@ -222,9 +222,11 @@ def test_every_exported_name_resolves():
     A rename under ``helpers`` that forgets this module would otherwise only
     surface in whichever consumer happened to use that one name.
     """
-    import tt_llk_harness
+    import tt_llk_test_harness
 
-    missing = [n for n in tt_llk_harness.__all__ if not hasattr(tt_llk_harness, n)]
+    missing = [
+        n for n in tt_llk_test_harness.__all__ if not hasattr(tt_llk_test_harness, n)
+    ]
     assert not missing, f"exported but not importable: {missing}"
 
 
@@ -233,10 +235,10 @@ def test_plugin_name_constant_matches_the_module_that_exists():
     name a real module, and the same one this fixture's conftest loaded."""
     import importlib
 
-    import tt_llk_harness
+    import tt_llk_test_harness
 
-    assert tt_llk_harness.PYTEST_PLUGIN == "tt_llk_harness.plugin"
-    assert importlib.import_module(tt_llk_harness.PYTEST_PLUGIN) is not None
+    assert tt_llk_test_harness.PYTEST_PLUGIN == "tt_llk_test_harness.plugin"
+    assert importlib.import_module(tt_llk_test_harness.PYTEST_PLUGIN) is not None
 
 
 def test_version_gate_accepts_compatible_and_rejects_the_rest(monkeypatch):
@@ -247,30 +249,30 @@ def test_version_gate_accepts_compatible_and_rejects_the_rest(monkeypatch):
     against 2.x — which only exists because something breaking changed — and
     fail later somewhere less obvious.
     """
-    import tt_llk_harness
+    import tt_llk_test_harness
 
-    major, minor = tt_llk_harness.HARNESS_API_VERSION
+    major, minor = tt_llk_test_harness.HARNESS_API_VERSION
 
-    tt_llk_harness.require_version(major, minor)  # exact
-    tt_llk_harness.require_version(major)  # minor defaults to 0
+    tt_llk_test_harness.require_version(major, minor)  # exact
+    tt_llk_test_harness.require_version(major)  # minor defaults to 0
     if minor > 0:
-        tt_llk_harness.require_version(major, minor - 1)  # older minor is fine
+        tt_llk_test_harness.require_version(major, minor - 1)  # older minor is fine
 
     with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
         RuntimeError, match="harness API"
     ):
-        tt_llk_harness.require_version(major, minor + 1)  # needs a newer minor
+        tt_llk_test_harness.require_version(major, minor + 1)  # needs a newer minor
     with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
         RuntimeError, match="harness API"
     ):
-        tt_llk_harness.require_version(major + 1)  # needs a newer major
+        tt_llk_test_harness.require_version(major + 1)  # needs a newer major
 
     # And a harness that has moved on past this suite's major must be rejected.
-    monkeypatch.setattr(tt_llk_harness, "HARNESS_API_VERSION", (major + 1, 0))
+    monkeypatch.setattr(tt_llk_test_harness, "HARNESS_API_VERSION", (major + 1, 0))
     with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
         RuntimeError, match="breaking change"
     ):
-        tt_llk_harness.require_version(major, minor)
+        tt_llk_test_harness.require_version(major, minor)
 
 
 # The only places in this fixture allowed to name the implementation, and why.
@@ -317,7 +319,7 @@ def test_no_consumer_module_reaches_past_the_facade():
     assert not offenders, (
         "these consumer modules import the private `helpers` namespace:\n"
         + "\n".join(f"  {rel}: {lines}" for rel, lines in offenders.items())
-        + "\nEither reach it through tt_llk_harness (adding the name to "
+        + "\nEither reach it through tt_llk_test_harness (adding the name to "
         "__all__ if missing), or add a justified entry to "
         "SANCTIONED_IMPLEMENTATION_IMPORTS."
     )
@@ -342,7 +344,7 @@ def test_no_consumer_module_reaches_past_the_facade():
 
 
 def test_facade_plugin_registers_the_harness_hooks_exactly_once(pytestconfig):
-    """``tt_llk_harness.plugin`` must forward, and forward once.
+    """``tt_llk_test_harness.plugin`` must forward, and forward once.
 
     This suite names only the facade in ``pytest_plugins``; the implementation
     module has to end up registered anyway, because it owns the hooks. Two
@@ -363,7 +365,7 @@ def test_facade_plugin_registers_the_harness_hooks_exactly_once(pytestconfig):
 
     implementation = manager.get_plugin("helpers.llk_pytest_plugin")
     assert implementation is not None, (
-        "tt_llk_harness.plugin did not forward to the harness hooks; a consumer "
+        "tt_llk_test_harness.plugin did not forward to the harness hooks; a consumer "
         "naming only the facade would run without them"
     )
 

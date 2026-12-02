@@ -4,13 +4,13 @@
 
 import pytest
 import torch
-from tt_llk_harness import (
+from tt_llk_test_harness import (
     DataFormat,
     DestAccumulation,
     StimuliConfig,
 )
-from tt_llk_harness import TestConfig as LLKTestConfig
-from tt_llk_harness import (
+from tt_llk_test_harness import TestConfig as LLKTestConfig
+from tt_llk_test_harness import (
     blackhole_only,
     input_output_formats,
     params,

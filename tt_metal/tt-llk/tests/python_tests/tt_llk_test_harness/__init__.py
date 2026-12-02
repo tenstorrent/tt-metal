@@ -13,10 +13,10 @@ Usage::
     import sys
     sys.path.insert(0, "<tt-llk>/tests/python_tests")  # not needed with the installed wheel
 
-    import tt_llk_harness
-    pytest_plugins = ["tt_llk_harness.plugin"]
+    import tt_llk_test_harness
+    pytest_plugins = ["tt_llk_test_harness.plugin"]
 
-    from tt_llk_harness import TestConfig
+    from tt_llk_test_harness import TestConfig
     TestConfig.add_include_dirs(my_headers)
 
 Two kinds of thing live here, and they carry different promises.
@@ -62,8 +62,8 @@ from helpers import test_variant_parameters as params
 
 # Register the aliases as real submodules so both spellings work:
 #
-#     from tt_llk_harness import params;  params.DEST_INDEX(0)
-#     from tt_llk_harness.params import DEST_INDEX;  DEST_INDEX(0)
+#     from tt_llk_test_harness import params;  params.DEST_INDEX(0)
+#     from tt_llk_test_harness.params import DEST_INDEX;  DEST_INDEX(0)
 #
 # The second matters more than it looks: in-tree tests spell it that way, and
 # lifting one into an out-of-tree suite is a normal thing to do. Forcing a
@@ -118,9 +118,9 @@ from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test
 
 #: Name to put in your suite's ``pytest_plugins``. Prefer the literal
-#: ``"tt_llk_harness.plugin"``; this constant exists so tooling that builds the
+#: ``"tt_llk_test_harness.plugin"``; this constant exists so tooling that builds the
 #: list programmatically does not hardcode an implementation module path.
-PYTEST_PLUGIN = "tt_llk_harness.plugin"
+PYTEST_PLUGIN = "tt_llk_test_harness.plugin"
 
 #: Version of the wheel, ``MAJOR.MINOR.PATCH``, read from the ``VERSION`` file
 #: beside this module. A change of that file on main publishes a release. It
@@ -141,7 +141,7 @@ def require_version(major: int, minor: int = 0) -> None:
     as an ``AttributeError`` or a missing keyword argument somewhere deep in a
     test run. Call it from your ``conftest.py`` right after importing::
 
-        tt_llk_harness.require_version(1, 0)
+        tt_llk_test_harness.require_version(1, 0)
 
     Compatible means *same major, minor at least as new as requested*. A newer
     major is a rejection, not an upgrade: a major bump only happens for a
@@ -226,10 +226,10 @@ __all__ = [
 # during ``pytest_configure``: a stand-in generator under ``--compile-producer``,
 # a caching proxy under ``--stimuli-only`` / ``--use-stimuli``. This package is
 # imported *earlier* than that — a consumer's rootdir ``conftest.py`` declares
-# ``pytest_plugins = ["tt_llk_harness.plugin"]``, which imports it.
+# ``pytest_plugins = ["tt_llk_test_harness.plugin"]``, which imports it.
 #
-# A module ``__getattr__`` is not enough here. It defers ``tt_llk_harness.name``
-# but not ``from tt_llk_harness import name``, which resolves once at import and
+# A module ``__getattr__`` is not enough here. It defers ``tt_llk_test_harness.name``
+# but not ``from tt_llk_test_harness import name``, which resolves once at import and
 # binds the result for good — and that is the spelling ``__all__`` advertises.
 # A conftest, or anything a conftest imports, would freeze the pre-swap
 # generator and then quietly compute real goldens under ``--compile-producer``.

@@ -26,7 +26,10 @@ build_wheel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(build_wheel)
 
 VERSION = build_wheel.Version(number=(1, 2, 3), committed=0, commit=0xABC << 148)
-DIST_INFO = f"tt_llk_harness-{VERSION}.dist-info"
+# The name the wheel is published under on the package index. Spelled out here rather than taken
+# from the builder: this is the published name, so a change to it has to be made twice.
+DISTRIBUTION = "tt-llk-test-harness"
+DIST_INFO = f"tt_llk_test_harness-{VERSION}.dist-info"
 
 
 @pytest.fixture(scope="module")
@@ -41,13 +44,13 @@ def files(wheel) -> dict[str, bytes]:
 
 
 def test_wheel_holds_what_an_installed_harness_needs(wheel, files):
-    assert wheel.name == f"tt_llk_harness-{VERSION}-py3-none-any.whl"
+    assert wheel.name == f"tt_llk_test_harness-{VERSION}-py3-none-any.whl"
     prefix = build_wheel.LLK_HOME_PREFIX
     for expected in (
-        "tt_llk_harness/__init__.py",
-        "tt_llk_harness/plugin.py",
-        "tt_llk_harness/VERSION",
-        "tt_llk_harness/requirements.txt",
+        "tt_llk_test_harness/__init__.py",
+        "tt_llk_test_harness/plugin.py",
+        "tt_llk_test_harness/VERSION",
+        "tt_llk_test_harness/requirements.txt",
         "helpers/test_config.py",
         "helpers/stimuli_generator/__init__.py",
         "helpers/llk_pytest_plugin.py",
@@ -69,7 +72,7 @@ def test_wheel_holds_nothing_it_must_not(files):
     """
     assert {PurePosixPath(name).parts[0] for name in files} == {
         "helpers",
-        "tt_llk_harness",
+        "tt_llk_test_harness",
         "ttsim_error.py",
         DIST_INFO,
     }
@@ -90,6 +93,11 @@ def test_wheel_holds_nothing_it_must_not(files):
 
 def test_metadata_and_record_describe_the_wheel(files):
     metadata = BytesParser().parsebytes(files[f"{DIST_INFO}/METADATA"])
+    # The published name, and the one a suite pip-installs. An index matches the wheel's filename
+    # (which is what DIST_INFO spells) against this one, treating `-` and `_` as the same
+    # character, and rejects the upload if they disagree: a rename has to move both.
+    assert metadata["Name"] == DISTRIBUTION
+    assert DIST_INFO.startswith(DISTRIBUTION.replace("-", "_") + "-")
     assert metadata["Version"] == str(VERSION)
     assert metadata.get_all("Requires-Dist") == list(build_wheel.RUNTIME_REQUIREMENTS)
 
@@ -119,10 +127,10 @@ def test_a_version_that_is_not_three_plain_numbers_is_refused(text):
 
 def test_the_builder_and_the_harness_report_one_version():
     """The builder reads the VERSION file without importing the harness; both must say the same."""
-    import tt_llk_harness
+    import tt_llk_test_harness
 
     number = build_wheel.default_version().number
-    assert ".".join(map(str, number)) == tt_llk_harness.__version__
+    assert ".".join(map(str, number)) == tt_llk_test_harness.__version__
 
 
 def test_a_release_is_not_built_from_a_tree_with_changes(monkeypatch):

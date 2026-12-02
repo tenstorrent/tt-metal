@@ -28,7 +28,7 @@ def llk_python_tests() -> Path:
 
 
 def harness_python_root() -> Path:
-    """Directory that holds the harness packages (``tt_llk_harness``, ``helpers``).
+    """Directory that holds the harness packages (``tt_llk_test_harness``, ``helpers``).
 
     ``tests/python_tests`` of the checkout, or, when ``LLK_HARNESS_SITE`` names
     one, the directory the harness wheel was installed into. The second

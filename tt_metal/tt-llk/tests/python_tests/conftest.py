@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """In-tree pytest entry. Hooks live in ``helpers.llk_pytest_plugin`` so the
 same harness can be driven from outside this repo — though an out-of-tree suite
-should load it as ``tt_llk_harness.plugin``, the supported spelling, rather than
+should load it as ``tt_llk_test_harness.plugin``, the supported spelling, rather than
 naming the implementation module. See ``docs/tests/getting_started.md`` §9.
 
 ``from conftest import skip_for_wormhole`` (and the other arch markers) keeps

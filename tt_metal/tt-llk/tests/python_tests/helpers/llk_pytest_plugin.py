@@ -6,12 +6,12 @@
 In-tree tests load this via ``tests/python_tests/conftest.py``.
 
 Out-of-tree suites should **not** name this module. It is implementation, with
-no stability promise; the supported entry point is the ``tt_llk_harness``
+no stability promise; the supported entry point is the ``tt_llk_test_harness``
 facade, which forwards here and is what
 ``docs/tests/getting_started.md`` §9 documents:
 
     sys.path.insert(0, str(llk_python_tests))
-    pytest_plugins = ["tt_llk_harness.plugin"]
+    pytest_plugins = ["tt_llk_test_harness.plugin"]
 
 Test modules do not mutate ``sys.path``. ``pytest_configure`` prepends
 ``<rootdir>/python_tests`` when that directory exists so suite-local
@@ -22,7 +22,7 @@ Set ``LLK_HOME`` to the tt-llk root if it cannot be inferred. Register extra
 header ``-I`` dirs with ``TestConfig.add_include_dirs(...)`` and extra
 ``#include <foo.cpp>`` search dirs with ``add_src_include_dirs(...)`` (or a
 ``tests/helpers``-layout tree with ``add_helpers_tree``) — importing
-``TestConfig`` from ``tt_llk_harness``, not from ``helpers.test_config``. They
+``TestConfig`` from ``tt_llk_test_harness``, not from ``helpers.test_config``. They
 are prepended so they win over in-tree metal/llk_api and ``helpers/src``
 copies. ``TestConfig`` also accepts an absolute path as ``test_name`` for a C++
 driver that lives outside ``tests/sources/``.

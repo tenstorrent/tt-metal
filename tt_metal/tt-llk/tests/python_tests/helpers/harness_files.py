@@ -4,7 +4,7 @@
 
 In a checkout they sit at fixed places relative to this package. An installed
 harness (the wheel of ``tests/harness_wheel/make_wheel.py``) has no tt-llk tree
-around it and carries them, in tt-llk layout, under ``tt_llk_harness/llk_home``.
+around it and carries them, in tt-llk layout, under ``tt_llk_test_harness/llk_home``.
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ _MARKER = Path("tests") / "helpers" / "include" / "counters.h"
 _PYTHON_ROOT = Path(__file__).resolve().parents[1]
 # helpers -> python_tests -> tests -> <tt-llk root>
 _CHECKOUT_ROOT = Path(__file__).resolve().parents[3]
-# tt_llk_harness is installed beside helpers.
-_INSTALLED_ROOT = _PYTHON_ROOT / "tt_llk_harness" / "llk_home"
+# tt_llk_test_harness is installed beside helpers.
+_INSTALLED_ROOT = _PYTHON_ROOT / "tt_llk_test_harness" / "llk_home"
 
 
 def harness_files_root() -> Path:
