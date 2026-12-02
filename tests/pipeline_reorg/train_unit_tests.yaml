@@ -68,7 +68,8 @@
     export TT_METAL_WATCHER_NOINLINE=1 TT_METAL_WATCHER_DISABLE_ETH=1
     filter="GumbelSample*"
     filter="$filter:*RMSNormBwSkipTest.*/InputOnly_FitsInL1:*RMSNormBwSkipTest.*/GammaOnly_FitsInL1"
-    filter="$filter:*RMSNormBwSkipTest.*/InputOnly_DoesNotFitInL1:*RMSNormBwSkipTest.*/GammaOnly_DoesNotFitInL1"
+    filter="$filter:*RMSNormBwSkipTest.*/InputOnly_DoesNotFitInL1_WholeRows"
+    filter="$filter:*RMSNormBwSkipTest.*/GammaOnly_DoesNotFitInL1_WholeRows"
     filter="$filter:*RMSNormOpSkipDxTest.*/Gated_1x64x3x128_bf16"
     filter="$filter:*LayerNormBwSkipTest.*/InputOnly_FitsInL1:*LayerNormBwSkipTest.*/NoInput_FitsInL1"
     filter="$filter:*LayerNormBwSkipTest.*/InputOnly_DoesNotFitInL1:*LayerNormBwSkipTest.*/GammaOnly_DoesNotFitInL1"
