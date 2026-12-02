@@ -405,8 +405,9 @@ MeshPlacement build_placement(
         [&](const ttnn::MeshCoordinate& coord) {
             return encode_hop_table(port_hops(coord, chips[coord.to_linear_index(view.shape())]), cores.size());
         },
-        // the records depend on the routes (fixed per mesh and link count), the grid and the link count
-        "sparse_kv_dispatch:" + p.core_grid.str() + ":links" + std::to_string(L));
+        // the records depend on the routes (fixed per mesh, fabric config and link count), the grid and the link count
+        "sparse_kv_dispatch:" + p.core_grid.str() + ":links" + std::to_string(L) + ":fabric" +
+            std::to_string(static_cast<int>(p.fabric_config)));
     std::vector<std::vector<std::vector<int64_t>>> hops;
     hops.reserve(chips.size());
     for (size_t chip_index = 0; chip_index < chips.size(); ++chip_index) {
