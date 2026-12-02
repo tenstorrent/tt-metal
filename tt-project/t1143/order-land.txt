@@ -1,0 +1,8 @@
+# seq1143.sh order of 06:30 PST 12-02: the landing-head run of the fix (dc9000fec710 on task #1140's tip build) first,
+# base H3 full (arm E), then the split of the four defaults (all off, one put back; the hedgehog clip if the job has time)
+land v1nm025.t alley-10-f49-t-s6 ex4s-10-f49-t-s44 3 dc9000fec71066435b7aa5c35471b73a4ec5323e
+e2 h3.d alley-10-f49-d-s6 ex4s-10-f49-d-s44 2
+dx v1nm025.dx alley-10-f49-dx-s6 ex4s-10-f49-dx-s44 2
+dg v1nm025.dg alley-10-f49-dg-s6 ex4s-10-f49-dg-s44 2
+df v1nm025.df alley-10-f49-df-s6 ex4s-10-f49-df-s44 2
+dq v1nm025.dq alley-10-f49-dq-s6 ex4s-10-f49-dq-s44 2
