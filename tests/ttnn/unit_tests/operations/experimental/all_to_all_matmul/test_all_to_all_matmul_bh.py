@@ -19,6 +19,8 @@ per device, plus small, re-tiled (S/G not a multiple of 32) and batched cases. H
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 import torch
 
@@ -33,6 +35,7 @@ MESH = (1, 4)
 # (H, K, R, N, S)
 KIMI = (96, 128, 64, 512, 640)
 GLM = (64, 192, 64, 512, 640)
+QSTEM_SMALL = (16, 64, 32, 128, 256)  # plumbing tests (cache, resources, placement, topology): no model numerics
 
 PCC = {ttnn.bfloat16: 0.999, ttnn.bfloat8_b: 0.998}
 
@@ -63,9 +66,13 @@ def compute_config(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=False
     return cfg
 
 
-RING = pytest.mark.parametrize(
-    "mesh_device, device_params", [pytest.param(MESH, ring_device_params(), id="ring4")], indirect=True
-)
+# Every test in this module runs on one shared 1x4 ring (conftest.a2amm_ring_mesh, opened once per module).
+RING = pytest.mark.usefixtures("mesh_device")
+
+
+@pytest.fixture(scope="module")
+def mesh_device(a2amm_ring_mesh):
+    return a2amm_ring_mesh
 
 
 def quantize_like_device(w, w_dtype):
@@ -93,6 +100,7 @@ def per_device(t):
 # --------------------------------------------------------------------------- forward (plain)
 
 
+@functools.lru_cache(maxsize=None)  # shared across tests: callers must not modify the returned tensors
 def forward_inputs(B, Hl, S, K, N, seed):
     torch.manual_seed(seed)
     x = torch.randn(B, G * Hl, S, K, dtype=torch.float32).to(torch.bfloat16)  # device p: heads [p*Hl, (p+1)*Hl)
@@ -184,7 +192,7 @@ def check_forward(out, ref, w_dtype, tag):
 FORWARD_SHAPES = [
     pytest.param((1, 24, 640, 128, 512), id="kimi_k31"),
     pytest.param((1, 16, 640, 192, 512), id="glm_53"),
-    pytest.param((1, 4, 256, 64, 128), id="small"),
+    pytest.param((1, 4, 256, 64, 128), id="small", marks=pytest.mark.post_commit),
     pytest.param((1, 8, 192, 64, 128), id="retile_rows48"),  # S/G = 48: each quarter starts mid-tile
     pytest.param((2, 4, 256, 64, 128), id="batch2"),
 ]
@@ -206,7 +214,8 @@ def test_forward_vs_reference(mesh_device, device_params, shape, w_dtype):
 @RING
 def test_forward_l1_output_and_cache_hits_with_resources(mesh_device, device_params):
     """One resources object and an L1 output, three calls on one cached program with new data each time."""
-    B, Hl, S, K, N = 1, 24, 640, 128, 512
+    mesh_device.clear_program_cache()
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
     _, w = forward_inputs(B, Hl, S, K, N, seed=0)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     x0, _ = forward_inputs(B, Hl, S, K, N, seed=1)
@@ -226,6 +235,7 @@ def test_forward_l1_output_and_cache_hits_with_resources(mesh_device, device_par
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
+@pytest.mark.post_commit
 def test_forward_caller_errors(mesh_device, device_params, expect_error):
     B, Hl, S, K, N = 1, 4, 256, 64, 128
     x, w = forward_inputs(B, Hl, S, K, N, seed=0)
@@ -256,7 +266,7 @@ def test_forward_default_compute_config(mesh_device, device_params, shape):
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 def test_forward_l1_input(mesh_device, device_params):
-    B, Hl, S, K, N = 1, 24, 640, 128, 512
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
     x, w = forward_inputs(B, Hl, S, K, N, seed=3)
     out = forward(
         forward_to_mesh(x, mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG),
@@ -266,14 +276,10 @@ def test_forward_l1_input(mesh_device, device_params):
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [pytest.param(MESH, ring_device_params(trace_region_size=1 << 20), id="ring4")],
-    indirect=True,
-)
+@RING
 def test_forward_traced(mesh_device, device_params):
     """A captured call replays with new input data written into the same tensors (the caller's resources)."""
-    B, Hl, S, K, N = 1, 24, 640, 128, 512
+    B, Hl, S, K, N = 1, 4, 256, 64, 128
     x0, w = forward_inputs(B, Hl, S, K, N, seed=4)
     x_tt = forward_to_mesh(x0, mesh_device)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
@@ -304,6 +310,7 @@ def test_forward_traced(mesh_device, device_params):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
+@pytest.mark.post_commit
 def test_forward_refused(mesh_device, device_params, expect_error):
     """Valid calls outside the supported configuration raise NotImplementedError; malformed ones ValueError."""
     B, Hl, S, K, N = 1, 4, 256, 64, 128
@@ -324,6 +331,7 @@ def test_forward_refused(mesh_device, device_params, expect_error):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
+@pytest.mark.post_commit
 def test_forward_resources_for_other_arguments(mesh_device, device_params, expect_error):
     """Resources made for other arguments (a plan with more head slots per core) are refused, not silently used. The
     other direction's resources: test_converse_direction_and_mode_errors."""
@@ -349,6 +357,7 @@ def test_forward_two_resources_same_arguments(mesh_device, device_params):
     kw = dict(cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config())
     first = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
     second = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
+    mesh_device.clear_program_cache()
     n0 = mesh_device.num_program_cache_entries()
     ref = forward_reference(x, w, Hl, S)
     for i, resources in enumerate((first, second, first, second)):
@@ -359,11 +368,8 @@ def test_forward_two_resources_same_arguments(mesh_device, device_params):
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [pytest.param(MESH, ring_device_params(trace_region_size=1 << 20), id="ring4")],
-    indirect=True,
-)
+@RING
+@pytest.mark.post_commit
 def test_resources_refused_during_trace_capture(mesh_device, device_params, expect_error):
     """Making resources writes to the device and synchronizes it: refused with a clear error while a trace is being
     captured (they must be made before begin_trace_capture)."""
@@ -428,6 +434,7 @@ def test_forward_output_topology(mesh_device, device_params):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
+@pytest.mark.post_commit
 def test_forward_non_default_tiles_refused(mesh_device, device_params, expect_error):
     """The planner and kernels count 32x32 tiles: a 16x32 tile on either operand is refused, not misread."""
     B, Hl, S, K, N = 1, 4, 256, 64, 128
@@ -460,6 +467,7 @@ def test_forward_non_default_tiles_refused(mesh_device, device_params, expect_er
 # --------------------------------------------------------------------------- q-stem mode
 
 
+@functools.lru_cache(maxsize=None)  # shared across tests: callers must not modify the returned tensors
 def qstem_inputs(shape, seed):
     H, K, R, N, S = shape
     torch.manual_seed(seed)
@@ -518,7 +526,14 @@ def check_qstem(prefix, rope_seq, ref, w_dtype, tag):
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.parametrize("w_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["w_bf16", "w_bfp8"])
-@pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param(KIMI, id="kimi_k31"),
+        pytest.param(GLM, id="glm_53"),
+        pytest.param(QSTEM_SMALL, id="small", marks=pytest.mark.post_commit),
+    ],
+)
 def test_qstem_vs_reference_and_plain(mesh_device, device_params, shape, w_dtype):
     """Torch reference (rope_seq bit-exact), and prefix bit-identical to the plain op on the pre-split nope."""
     H, K, R, N, S = shape
@@ -536,9 +551,10 @@ def test_qstem_vs_reference_and_plain(mesh_device, device_params, shape, w_dtype
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-@pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
-def test_qstem_cache_hits_with_resources(mesh_device, device_params, shape):
+def test_qstem_cache_hits_with_resources(mesh_device, device_params):
     """MLA's call: one resources object, three calls on the cached program with new data each time."""
+    shape = QSTEM_SMALL
+    mesh_device.clear_program_cache()
     _, w = qstem_inputs(shape, seed=0)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     q0, _ = qstem_inputs(shape, seed=1)
@@ -563,9 +579,9 @@ def test_qstem_cache_hits_with_resources(mesh_device, device_params, shape):
 @RING
 def test_qstem_output_topology(mesh_device, device_params):
     """prefix and rope_seq both carry the exchange's label (sequence-sharded along the ring), as the plain call."""
-    q, w = qstem_inputs(KIMI, seed=31)
+    q, w = qstem_inputs(QSTEM_SMALL, seed=31)
     q_tt = qstem_to_mesh(q, mesh_device)
-    prefix, rope_seq = qstem(q_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16), KIMI)
+    prefix, rope_seq = qstem(q_tt, weight_to_mesh(w, mesh_device, ttnn.bfloat16), QSTEM_SMALL)
     want = placements(a2a_chain(q_tt, 1, 2))
     assert placements(prefix) == want, f"prefix {placements(prefix)}, the exchange gives {want}"
     assert placements(rope_seq) == want, f"rope_seq {placements(rope_seq)}, the exchange gives {want}"
@@ -575,21 +591,22 @@ def test_qstem_output_topology(mesh_device, device_params):
 @RING
 def test_qstem_l1_placements(mesh_device, device_params):
     """The q_b_proj output in L1, prefix and rope_seq in L1."""
-    q, w = qstem_inputs(KIMI, seed=5)
+    q, w = qstem_inputs(QSTEM_SMALL, seed=5)
     prefix, rope_seq = qstem(
         qstem_to_mesh(q, mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG),
         weight_to_mesh(w, mesh_device, ttnn.bfloat16),
-        KIMI,
+        QSTEM_SMALL,
         memory_config=ttnn.L1_MEMORY_CONFIG,
         rope_memory_config=ttnn.L1_MEMORY_CONFIG,
     )
     assert prefix.memory_config().buffer_type == ttnn.BufferType.L1
     assert rope_seq.memory_config().buffer_type == ttnn.BufferType.L1
-    check_qstem(prefix, rope_seq, qstem_reference(q, w, KIMI), ttnn.bfloat16, "L1")
+    check_qstem(prefix, rope_seq, qstem_reference(q, w, QSTEM_SMALL), ttnn.bfloat16, "L1")
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
+@pytest.mark.post_commit
 def test_qstem_caller_errors(mesh_device, device_params, expect_error):
     H, K, R, N, S = KIMI
     q, w = qstem_inputs(KIMI, seed=0)

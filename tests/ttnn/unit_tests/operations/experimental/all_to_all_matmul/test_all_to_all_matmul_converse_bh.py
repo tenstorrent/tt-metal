@@ -16,6 +16,7 @@ FABRIC_2D_TORUS_XY.
 
 from __future__ import annotations
 
+import functools
 
 import pytest
 import torch
@@ -25,7 +26,6 @@ from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to
     a2amm,
     forward_inputs,
     forward_to_mesh,
-    ring_device_params,
 )
 from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
     weight_to_mesh as forward_weight_to_mesh,
@@ -42,12 +42,19 @@ PCC = 0.9995
 SCALE_BOUND = 0.03
 WEIGHT_SCALE = 0.05  # keeps |out| ~ 1 for unit-variance attn over L = 512
 
-MESH_PARAMS = [pytest.param(MESH, ring_device_params(), id="ring4")]
-TRACE_MESH_PARAMS = [pytest.param(MESH, ring_device_params(trace_region_size=1 << 20), id="ring4-trace")]
+# Plumbing tests (cache, trace, topology, refusals): a small converse that still meets the contract.
+SMALL = dict(attn_shape=(1, 16, 64, 512), w_shape=(1, 16, 512, 128))
 
 _blackhole = skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
-_mesh = pytest.mark.parametrize("mesh_device, device_params", MESH_PARAMS, indirect=True)
-_trace_mesh = pytest.mark.parametrize("mesh_device, device_params", TRACE_MESH_PARAMS, indirect=True)
+# Every test in this module runs on one shared 1x4 ring (conftest.a2amm_ring_mesh, opened once per module, with a
+# trace region).
+_mesh = pytest.mark.usefixtures("mesh_device")
+_trace_mesh = _mesh
+
+
+@pytest.fixture(scope="module")
+def mesh_device(a2amm_ring_mesh):
+    return a2amm_ring_mesh
 
 
 def compute_config(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=False):
@@ -66,12 +73,14 @@ def converse(attn, w, **kwargs):
 # --------------------------------------------------------------------------- inputs and reference
 
 
+@functools.lru_cache(maxsize=None)  # shared across tests: callers must not modify the returned tensors
 def host_attn(seed, *, shape=ATTN_SHAPE, scale=1.0):
     """One distinct bf16 attn per chip, ring order (a misrouted block cannot pass)."""
     g = torch.Generator().manual_seed(1000 + seed)
-    return [(torch.randn(shape, generator=g, dtype=torch.float32) * scale).to(torch.bfloat16) for _ in range(N)]
+    return tuple((torch.randn(shape, generator=g, dtype=torch.float32) * scale).to(torch.bfloat16) for _ in range(N))
 
 
+@functools.lru_cache(maxsize=None)
 def host_weight(seed, *, shape=W_SHAPE):
     g = torch.Generator().manual_seed(2000 + seed)
     return (torch.randn(shape, generator=g, dtype=torch.float32) * WEIGHT_SCALE).to(torch.bfloat16)
@@ -193,7 +202,7 @@ CONVERSE_SHAPES = [
     pytest.param((1, 128, 160, 512), (1, 128, 512, 128), id="h128"),
     pytest.param((1, 96, 128, 512), (1, 96, 512, 64), id="t128_v64"),
     pytest.param((1, 32, 64, 256), (1, 32, 256, 192), id="small_h32_v192"),
-    pytest.param((1, 8, 32, 512), (1, 8, 512, 128), id="tiny_h8_t32"),
+    pytest.param((1, 8, 32, 512), (1, 8, 512, 128), id="tiny_h8_t32", marks=pytest.mark.post_commit),
     pytest.param((1, 64, 320, 512), (1, 64, 512, 256), id="glm_t320"),
 ]
 
@@ -251,7 +260,7 @@ def test_converse_keywords_and_values(mesh_device, device_params, scale, kwargs)
 def test_converse_back_to_back_bit_identical(mesh_device, device_params):
     """Two input sets alternately: each call matches its reference and is bit-identical to the first call on the same
     inputs (the per-mesh semaphores and block counters reset, nothing leaks between calls)."""
-    sets = [Case(mesh_device, s) for s in (60, 61)]
+    sets = [Case(mesh_device, s, **SMALL) for s in (60, 61)]
     first = []
     for case in sets:
         out = converse(case.attn_tt, case.w_tt)
@@ -284,6 +293,7 @@ def test_converse_and_forward_share_the_mesh(mesh_device, device_params):
     )
     wf_tt = weight_to_mesh(wf, mesh_device, dtype=ttnn.bfloat16)
     mesh_device.enable_program_cache()
+    mesh_device.clear_program_cache()  # the shared mesh may already hold these programs
     n0 = mesh_device.num_program_cache_entries()
     fwd_first = None
     for i in range(3):
@@ -317,7 +327,7 @@ def test_converse_cache_miss_then_hits_on_fresh_buffers(mesh_device, device_para
     mesh_device.clear_program_cache()
     cases, outs = [], []
     for i, seed in enumerate((10, 11, 12)):
-        case = Case(mesh_device, seed)
+        case = Case(mesh_device, seed, **SMALL)
         case.expected()
         before = mesh_device.num_program_cache_entries()
         out = converse(case.attn_tt, case.w_tt)
@@ -336,11 +346,11 @@ def test_converse_cache_miss_then_hits_on_fresh_buffers(mesh_device, device_para
 @_mesh
 def test_converse_cache_hit_same_buffers_new_data(mesh_device, device_params):
     mesh_device.enable_program_cache()
-    case = Case(mesh_device, 20)
+    case = Case(mesh_device, 20, **SMALL)
     out1 = converse(case.attn_tt, case.w_tt)
     check_output(out1, case)
     n1 = mesh_device.num_program_cache_entries()
-    case.chips = host_attn(21)
+    case.chips = host_attn(21, shape=SMALL["attn_shape"])
     case._expected = None
     before = addresses(case.attn_tt)
     ttnn.copy_host_to_device_tensor(_attn_host(case.chips, mesh_device), case.attn_tt)
@@ -369,12 +379,12 @@ def test_converse_cache_configs(mesh_device, device_params):
     seq = [(None, 1), (compute_config(), 0), (None, 0), (compute_config(ttnn.MathFidelity.HiFi4), 1)]
     seq.append((compute_config(), 0))
     # One resources object for every call: the semaphores do not depend on the compute config, so only it decides.
-    first = Case(mesh_device, 29)
+    first = Case(mesh_device, 29, **SMALL)
     resources = ttnn.experimental.all_to_all_matmul_resources(
         first.attn_tt, first.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1
     )
     for i, (cfg, want) in enumerate(seq):
-        case = Case(mesh_device, 30 + i)
+        case = Case(mesh_device, 30 + i, **SMALL)
         before = mesh_device.num_program_cache_entries()
         kwargs = {} if cfg is None else {"compute_kernel_config": cfg}
         out = converse(case.attn_tt, case.w_tt, resources=resources, **kwargs)
@@ -391,7 +401,7 @@ def test_converse_cache_configs(mesh_device, device_params):
 def test_converse_trace_replay_follows_input_buffer(mesh_device, device_params):
     """Captured in a trace: replays match eager bit for bit, and after the input buffer is rewritten in place a replay
     computes from the new data (the cross-call semaphores reset inside the replayed program)."""
-    case = Case(mesh_device, 70)
+    case = Case(mesh_device, 70, **SMALL)
     eager = converse(case.attn_tt, case.w_tt)
     eager_host = check_output(eager, case)
     ttnn.deallocate(eager)
@@ -404,7 +414,7 @@ def test_converse_trace_replay_follows_input_buffer(mesh_device, device_params):
             ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
             for chip, (a, b) in enumerate(zip(read_back(traced), eager_host)):
                 assert torch.equal(a, b), f"replay {replay}: chip {chip} differs from eager"
-        case.chips = host_attn(71)
+        case.chips = host_attn(71, shape=SMALL["attn_shape"])
         case._expected = None
         ttnn.copy_host_to_device_tensor(_attn_host(case.chips, mesh_device), case.attn_tt)
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
@@ -446,6 +456,7 @@ _BAD_INPUTS = [
 @_blackhole
 @_mesh
 @pytest.mark.parametrize("overrides, kwargs, exc, message", [pytest.param(*c[1:], id=c[0]) for c in _BAD_INPUTS])
+@pytest.mark.post_commit
 def test_converse_refused(mesh_device, device_params, expect_error, overrides, kwargs, exc, message):
     """Every refusal, one fault at a time, raised before anything is compiled."""
     mesh_device.enable_program_cache()
@@ -458,8 +469,9 @@ def test_converse_refused(mesh_device, device_params, expect_error, overrides, k
 
 @_blackhole
 @_mesh
+@pytest.mark.post_commit
 def test_converse_direction_and_mode_errors(mesh_device, device_params, expect_error):
-    case = Case(mesh_device, 81)
+    case = Case(mesh_device, 81, **SMALL)
     with expect_error(ValueError, "in_dim, out_dim"):
         a2amm(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=2)
     with expect_error(ValueError, "in_dim, out_dim"):
@@ -501,7 +513,7 @@ def test_converse_too_large_for_l1_refused(mesh_device, device_params, expect_er
 def test_converse_output_topology(mesh_device, device_params):
     """The output is labelled head-sharded along the ring, as all_to_all_async_generic labels the same exchange
     (not the input's sequence sharding)."""
-    case = Case(mesh_device, 91)
+    case = Case(mesh_device, 91, **SMALL)
     out = converse(case.attn_tt, case.w_tt)
     chain = ttnn.experimental.all_to_all_async_generic(
         case.attn_tt, 2, 1, num_links=NUM_LINKS, memory_config=ttnn.DRAM_MEMORY_CONFIG, cluster_axis=CLUSTER_AXIS
@@ -513,9 +525,10 @@ def test_converse_output_topology(mesh_device, device_params):
 
 @_blackhole
 @_mesh
+@pytest.mark.post_commit
 def test_converse_non_default_weight_tile_refused(mesh_device, device_params, expect_error):
     """The converse counts 32x32 bfloat8_b weight tiles: a 16x32-tile weight is refused, not misread."""
-    case = Case(mesh_device, 92)
+    case = Case(mesh_device, 92, **SMALL)
     w_small = ttnn.from_torch(
         case.w,
         dtype=ttnn.bfloat8_b,
