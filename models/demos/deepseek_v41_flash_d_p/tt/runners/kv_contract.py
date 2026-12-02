@@ -57,7 +57,17 @@ import torch
 import ttnn
 
 from ..attention import SNAP, WindowGeometry, snapshot_cap, window_keep
-from ..compressor import FP8_ROW_BYTES, fp8_rows_decode, index_k_fp8, reindex_alias, reindex_layers
+from ..compressor import (
+    BFP4_ROW_BYTES,
+    FP8_ROW_BYTES,
+    bfp4_rows_decode,
+    compress_kv_alias,
+    compress_kv_served_bfp4,
+    fp8_rows_decode,
+    index_k_fp8,
+    reindex_alias,
+    reindex_layers,
+)
 from ..served import CacheSlab, alloc_served
 
 RECORD = 32  # tokens per record (tools/launch_harness/tables.py: chunk_n_tokens)
@@ -92,10 +102,20 @@ def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[d
             )
         )
     fp8 = index_k_fp8()
+    bfp4 = compress_kv_served_bfp4()  # COMPRESS_KV_SERVED=bfp4_rows: 320-byte records, the decoder's split cache
     for r, (cn, ik) in ((2, CONFIG_ORDER[1:3]), (1, CONFIG_ORDER[3:5])):
         src = [i for i in layer_ids if cfg.is_kv_source(i) and cfg.ratio(i) == r]
         if src:
-            out.append(dict(name=cn, kind="compress_kv", ratio=r, width=cfg.head_dim, dedup=True, layers=src))
+            ckv = dict(name=cn, kind="compress_kv", ratio=r, width=cfg.head_dim, dedup=True, layers=src, bfp4=bfp4)
+            if compress_kv_alias():  # COMPRESS_KV_SERVE=alias (open point 8): reuse layers' entries are their source's
+                users = {
+                    j: cfg.kv_source_of(j)
+                    for j in layer_ids
+                    if cfg.ratio(j) == r and not cfg.is_kv_source(j) and cfg.kv_source_of(j) in src
+                }
+                if users:
+                    ckv.update(layers=sorted(src + list(users)), of=users, alias=True, alloc=list(src))
+            out.append(ckv)
             idx = dict(name=ik, kind="index_k", ratio=r, width=cfg.index_dim, dedup=False, layers=src)
             if fp8:  # P.39: Blaze's rows, also under the re-index layers reading these keys (source of each: "of")
                 mirrors = {j: i for i in src for j in reindex_layers(cfg, layer_ids, i)}
@@ -107,9 +127,10 @@ def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[d
         c.setdefault("alloc", list(c["layers"]))
         c.setdefault("seq", None)  # (None: max_seq, a KV config)
         c["rows"] = RECORD // c["ratio"]  # rows per record
-        c["row_bytes"] = FP8_ROW_BYTES if c.get("fp8") else c["width"] * 2
-        c["alloc_width"] = FP8_ROW_BYTES if c.get("fp8") else c["width"]  # elements a row of the tensor
-        c["dtype"] = ttnn.uint8 if c.get("fp8") else ttnn.bfloat16
+        packed = FP8_ROW_BYTES if c.get("fp8") else BFP4_ROW_BYTES if c.get("bfp4") else None
+        c["row_bytes"] = packed if packed else c["width"] * 2
+        c["alloc_width"] = packed if packed else c["width"]  # elements a row of the tensor
+        c["dtype"] = ttnn.uint8 if packed else ttnn.bfloat16
         c["record_bytes"] = c["rows"] * c["row_bytes"]
         c["engine"] = [layer_ids.index(i) for i in c["layers"]]
     return out
@@ -255,11 +276,20 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def read_rows(
-    table, device_map: dict, config_id: int, layer: int, slot: int, length: int, width: int, fp8: bool = False
+    table,
+    device_map: dict,
+    config_id: int,
+    layer: int,
+    slot: int,
+    length: int,
+    width: int,
+    fp8: bool = False,
+    bfp4: bool = False,
 ) -> torch.Tensor:
     """Natural-order rows of the records covering token positions [0, ceil32(length)) of one table layer (bf16
     ROW_MAJOR records; a record of 32 / r rows), as the KV Manager reads them. ``fp8`` (an index config under
-    INDEX_K_SERVED=fp8_row192): 192-byte rows, decoded to the values they hold (tt/compressor.fp8_rows_decode)."""
+    INDEX_K_SERVED=fp8_row192): 192-byte rows, decoded to the values they hold (tt/compressor.fp8_rows_decode);
+    ``bfp4`` (a compressed-KV config under COMPRESS_KV_SERVED=bfp4_rows): 320-byte records decoded."""
     from models.demos.common.prefill.runners import prefill_producer as P
 
     D = ttnn.experimental.disaggregation
@@ -271,6 +301,10 @@ def read_rows(
         raw = bytes(D.read_dram_umd(uid, loc.noc_addr, loc.size_bytes))
         if fp8:
             out.append(fp8_rows_decode(torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(-1, FP8_ROW_BYTES)))
+        elif bfp4:
+            out.append(
+                bfp4_rows_decode(torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(-1, BFP4_ROW_BYTES))
+            )
         else:
             out.append(torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(-1, width))
     return torch.cat(out).float() if out else torch.zeros(0, width)
@@ -371,7 +405,9 @@ def read_slot_kv_and_check_pcc(table, device_map, slot_id: int, real_len: int, t
                     logger.info(f"  {c['name']} layer {layer}: snapshot at cap {cap}, {want.shape[0]} rows PCC {p:.6f}")
                 continue
             want, lo, mode = golden_rows(golden, c, layer, real_len)
-            got = read_rows(table, device_map, cid, k, slot_id, real_len, c["width"], c.get("fp8", False))
+            got = read_rows(
+                table, device_map, cid, k, slot_id, real_len, c["width"], c.get("fp8", False), c.get("bfp4", False)
+            )
             got = got[lo : lo + want.shape[0]]
             assert got.shape == want.shape, (c["name"], layer, got.shape, want.shape)
             p = _pcc(got, want)

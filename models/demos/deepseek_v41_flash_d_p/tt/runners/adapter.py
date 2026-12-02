@@ -26,8 +26,10 @@ PREFILL_END=end: P.42's path, everything up to actual_end.
      engram step's host input (components.yaml engram_rows, CPU: hash + memory-mapped lookup), and the model's rows are
      natural blocks (tt/model.py), so the ids are put in natural order with the load-time geometry
      (tt/attention.WindowGeometry.server_rows) and embedded (pad ids clamped into the vocabulary, K-72)
-  2. the slot's id history takes [actual_start, actual_end); every engram layer's tail = the compressed ids of the 3
-     positions before actual_start (a follow-up starts inside the slot's earlier prompt); begin_chunk sends the rows
+  2. every engram layer's tail = the compressed ids of the 3 positions before actual_start, from the ids the engine
+     hands with the chunk (prefill_chunk(prev_token_ids=): tt-d-gen's prefill_token_window 3, PAD_ID below position
+     0; no id history per slot); an engine sending none: from the slot's own history of what it was fed
+     (DS41DeviceState.note_tokens); begin_chunk sends the rows
   3. layer by layer: the layer writes its records (window rows, compressed / index rows, the last record's pad rows
      zero) through update_padded_kv_cache; WINDOW_KV_KEEP=snapshot128 (P.42): the window rows go to the slot's ring
      and the layer's served 128-row snapshot at cap(actual_end) is rewritten from it; then the ack: host sink = ttnn.synchronize_device, then
@@ -270,6 +272,7 @@ class DS41PrefillRuntime:
         metadata_msg=None,
         last: bool | None = None,
         write_start: int | None = None,
+        prev_token_ids=None,
     ):
         ttnn = self._ttnn
         model = self.model
@@ -296,12 +299,17 @@ class DS41PrefillRuntime:
             return
         if model.skip_mode == "decode":  # P.51: the decoder never runs in prefill (decode runs [P, N) itself)
             last = False
+        # The engram tails for this chunk: the engine's ids before it (prefill_token_window, the served path: no id
+        # history kept per slot), else (an engine sending none) from this slot's own history of what it was fed.
+        if prev_token_ids is not None:
+            st.take_engram_tail(prev_token_ids)
         if model.engram_on():  # P.87 (ENGRAM_DEVICE=on): the lookup and the embedding read the device ids: no readback
             ids = None
             model.begin_chunk(None, start, last=last, write_start=write_start, device_ids=inp, valid=run_end - start)
         else:
             ids = self._host_ids(inp, start, run_end)
-            st.note_tokens(ids, start, run_end)
+            if prev_token_ids is None:
+                st.note_tokens(ids, start, run_end)
             # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
             model.begin_chunk(ids, start, last=last, write_start=write_start)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
@@ -455,9 +463,14 @@ class DS41PrefillRuntime:
         metadata_msg=None,
         last=None,
         global_write_start=None,
+        prev_token_ids=None,
         **_unused,
     ):
-        """``last`` (P.30): whether the chunk is the request's last. tt-d-gen's chunk header has no such flag yet, so
+        """``prev_token_ids`` (tt-d-gen's prefill_token_window, the runner's PREFILL_TOKEN_WINDOW=3): the prompt's ids
+        at the 3 positions before actual_start, PAD_ID (0xFFFFFFFF) where there is none; the engram layers' tails
+        for this chunk, so no id history is kept per slot. None (an engine sending no window): the tails come from
+        the slot's own history of the chunks it was fed.
+        ``last`` (P.30): whether the chunk is the request's last. tt-d-gen's chunk header has no such flag yet, so
         the engine never passes it: None (every layer, today's behaviour). Under DECODER_SKIP=exact a caller passing
         False gets the decoder skipped (layers 20-39 write no window rows for the chunk); under replay128 (P.31) True
         runs the decoder on the chunk's tail only (the tail model's own caches: not the served decoder rows). The
@@ -487,6 +500,7 @@ class DS41PrefillRuntime:
             metadata_msg=metadata_msg,
             last=None if last is None else bool(last),
             write_start=gws,
+            prev_token_ids=prev_token_ids,
         )
         return None  # last / single rank: the populated cache is the output
 
@@ -621,11 +635,14 @@ class DS41PrefillAdapter(PrefillModelAdapter):
         raw = json.loads((Path(model_path()) / "config.json").read_text())
         return types.SimpleNamespace(**raw.get("text_config", raw))
 
-    def weight_cache_path(self, mesh_shape: tuple) -> Optional[Path]:
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
         """The routed experts' laid-out weight cache (tt/experts.py:expert_cache_dir, EXPERTS_WEIGHT_CACHE); every
-        other weight loads from the checkpoint."""
+        other weight loads from the checkpoint. ``sp_axis`` (the runner's PREFILL_SP_AXIS, base adapter): this model
+        runs SP on mesh axis 0 only."""
         from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_cache_dir
 
+        if int(sp_axis) != 0:
+            raise ValueError(f"PREFILL_SP_AXIS={sp_axis}: DeepSeek-V4.1-Flash prefill runs SP on mesh axis 0 only")
         return expert_cache_dir(bringup_spec())
 
     def num_kv_cache_layers(self, num_layers: int) -> int:

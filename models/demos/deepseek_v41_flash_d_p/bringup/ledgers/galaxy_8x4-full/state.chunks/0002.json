@@ -452,6 +452,71 @@
   },
   "waiting": null
  },
+ "DG.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "0574561f291a00a489e272ac5db45f72b735ab2f",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "c02f9f73-609b-466a-ba15-4ae48e65634f"
+  },
+  "attempt": 1,
+  "attempts": 1,
+  "duration_s": 354.4,
+  "history": [
+   {
+    "s": 6.3,
+    "status": "FAIL",
+    "t": "2026-12-02T14:59:28"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-02T14:59:29"
+   },
+   {
+    "attempt": 1,
+    "from": "STOPPED",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-02T19:08:24"
+   },
+   {
+    "s": 354.4,
+    "status": "PASS",
+    "t": "2026-12-02T19:21:43"
+   }
+  ],
+  "last_run": "2026-12-02T19:21:40",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/DG.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [],
+   "units": {
+    "DG.1": "017db9d17517428f",
+    "DG.1#test_determinism": "236a143bcd842499"
+   }
+  },
+  "started": "2026-12-02T19:15:45",
+  "status": "PASS",
+  "units": {
+   "DG.1": "PASS",
+   "DG.1#test_determinism": "PASS"
+  },
+  "waiting": null
+ },
  "EH.1": {
   "agent": {
    "defs": {

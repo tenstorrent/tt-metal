@@ -1997,3 +1997,47 @@
 - Per-chunk values touched: none.
 - OV-3: n/a (nothing padded).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate CO.1 --spec $BRINGUP_SPEC --check`.
+
+## DG.1 (perf role, OWNER 2026-12-02): Jonathan Azpur's tt-d-gen glue on the converged branch
+- Expected saving per chunk (perf_guide): device 0 ms, host ~0 ms. This is a serving-glue port, not a speed change:
+  every new path is off by default (COMPRESS_KV_SERVE=sources, COMPRESS_KV_SERVED=bf16, PREFILL_TOKEN_WINDOW 0,
+  PREFILL_CACHED_PREFIX 0). The only change on the default path: the history gather's topology fixes now take a
+  cached topology object (tt/served.served_topology, one per mesh) instead of reading the slab's: host-metadata calls
+  only, the same count as before. No device op added or removed.
+- Full loads planned (one line each, owner iteration rule): 8192 load: test_cross_branch (off + decode vs CV.1's
+  bt_cv1_8192 records) + test_header_tail. Needs the full model because the records hash all 40 layers and the
+  header test runs the serving entry. 5120 load: the gate (cross_branch vs mb_cl1_5120 + determinism) + the contract
+  tests. The runner tests (frozen test_runner_contract + new test_runner_dsv4disag) each start their own runner
+  process; that is the serving path itself and cannot be a piece.
+- Done: the 4 commits of origin/jazpur/dsv41-prefill-engram ported (69da148 / 15d373c / 269a4a2 / 88104fa; report
+  results/DG.1_report.md). New paths OFF by default: COMPRESS_KV_SERVE=sources, COMPRESS_KV_SERVED=bf16 (tt/settings.py),
+  PREFILL_TOKEN_WINDOW=0 / PREFILL_CACHED_PREFIX=0 (common/prefill runner / producer env: the 12-byte record).
+- Decisions: prefill_chunk.py layout arguments are keywords (his positional token_window collided with our max_refs;
+  media refs follow the widened records). The runner reads the layout per call (`_layout()`), not frozen at import
+  (the runner tests monkeypatch the globals). His three topology fixes all still apply; the topology comes from
+  tt/served.served_topology (one object per (mesh, dedup), also used by alloc_served) at every full-mesh gather
+  input: the slab in `_gather_full`, `_tail_part`, `_pack`, `_pack_rows`, `tails_input` (not at the top of
+  gather(): the packed default path never gathers the slab). `lanes_ok` refuses packed write_lanes for a bfp4 slab.
+  Not ported (outside DG.1's paths): his hooks.py / migration_configs.md edits; `TtServedRows(bfp4_served=False)`
+  default keeps the hooks' component path bf16.
+- Gotchas: (DS41-458) tt-d-gen dsv4-disag with replay_window / prefill_token_window needs the runner set to
+  PREFILL_CACHED_PREFIX=1, PREFILL_TOKEN_WINDOW=3 and DS41_DECODER_SKIP=decode; the shared driver
+  (common/bringup/testing/dgen_prefill_driver.py) sets no RuntimeConfig fields and sends a 12-byte shutdown:
+  tests/bringup/contract/dgen_driver_cfg.py wraps it (run under tt-d-gen's venv without -I, else no tt_engine) and
+  test_runner_dsv4disag sends the 28-byte sentinel. Cross-branch decode records: CV.1's 8192 one is CROSS_SKIP=decode
+  with the model loaded off; DS41_DECODER_SKIP=decode alone is the wrong switch (the test asserts the mode).
+- Per-chunk values this change touches (rule 20): prev_token_ids (the record's 3 ids -> DS41DeviceState
+  .take_engram_tail -> the engram layers' host tail, the owner-approved engram host input; nothing new on the device)
+  and global_write_start (the record's cached_prefix -> begin_chunk's write_start, a runtime arg as before). The
+  topology objects are host metadata built once per mesh. Nothing rebuilt per chunk.
+- Re-run:
+  `BRINGUP_SERVER_REPO=/scratch/$USER/tt-d-gen-dsv4disag scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_dsv4disag.py` (direct: its runner opens the mesh);
+  `BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile .../tests/test_header_tail.py` (resident);
+  `BRINGUP_CHUNK=8192 CROSS_LABEL=bt_dg1_8192 CROSS_REF_LABEL=bt_cv1_8192 ... test_cross_branch.py` (+ CROSS_SKIP=decode).
+- Results: test_runner_dsv4disag (real dsv4-disag engine, 5120, replay_window/handoff_tail 128, token window 3) PASS;
+  frozen test_runner_contract + test_runner_smoke vs dsv4-disag PASS; test_cross_branch 8192 vs bt_cv1_8192 0/91
+  differ, CROSS_SKIP=decode vs bt_cv1_8192_decode 0/140 differ. STOPPED on INFRA: the safe runner refuses device opens
+  (MemAvailable - load = 39.8 GiB < 40 GiB reserve, 88 GiB driver leaks; reboot needed). Not run: gate DG.1 (5120
+  cross_branch + determinism), test_header_tail (needs its own model: BATCH_MAX_SEQ 147456), test_compress_kv_served,
+  5120 contract tests, `orchestrator measure --task DG.1`. Details: results/DG.1_report.md.

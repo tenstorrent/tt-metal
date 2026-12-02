@@ -49,6 +49,7 @@ def _configure(monkeypatch, *, supports_packed_forward):
     monkeypatch.setattr(runner, "NUM_USERS", 8)
     monkeypatch.setattr(runner, "MAX_SEQ_LEN", 16 * C)
     monkeypatch.setattr(runner, "MTP_LEVELS", 0)
+    monkeypatch.setattr(runner, "CACHED_PREFIX", False)
     monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(supports_packed_forward=supports_packed_forward))
     monkeypatch.setattr(runner, "PER_CHUNK_FORWARDS", F > 1 and not supports_packed_forward)
     monkeypatch.setattr(runner.ttnn, "deallocate", lambda t: None)
@@ -57,10 +58,11 @@ def _configure(monkeypatch, *, supports_packed_forward):
 
 @pytest.fixture
 def loop(monkeypatch):
-    def run(runtime, forwards, *, supports_packed_forward, num_ranks=1, d2d_out=None):
+    def run(runtime, forwards, *, supports_packed_forward, num_ranks=1, d2d_out=None, cached_prefix=False):
         _configure(monkeypatch, supports_packed_forward=supports_packed_forward)
-        words = [forward_metadata_words(pad_chunks(f, F), F) for f in forwards]
-        words.append(sentinel_words(SHUTDOWN_WORD, F))
+        monkeypatch.setattr(runner, "CACHED_PREFIX", cached_prefix)
+        words = [forward_metadata_words(pad_chunks(f, F), F, cached_prefix=runner.CACHED_PREFIX) for f in forwards]
+        words.append(sentinel_words(SHUTDOWN_WORD, F, cached_prefix=runner.CACHED_PREFIX))
         it = iter(words)
 
         def socket_next(service, sockets, n_mtp=0, stage_metadata=None):
@@ -295,11 +297,42 @@ def _request_ids(forwards):
 
 
 class _PerChunkRuntime(_PackedRuntime):
+    def __init__(self):
+        super().__init__()
+        self.write_starts = []  # global_write_start of every call (None when the runner passed none)
+
     def prefill_chunk(
-        self, inp, kv, *, slot_id, actual_start, actual_end, request_id=0, d2h_service=None, metadata_msg=None
+        self,
+        inp,
+        kv,
+        *,
+        slot_id,
+        actual_start,
+        actual_end,
+        request_id=0,
+        d2h_service=None,
+        metadata_msg=None,
+        global_write_start=None,
     ):
         assert not self.calls or request_id > self.calls[-1][0], "request_id must increase"
         self.calls.append((request_id, PrefillChunk(slot_id, actual_start, actual_end)))
+        self.write_starts.append(global_write_start)
+
+
+def test_per_chunk_forwards_hand_the_cached_prefix_to_the_model(loop, monkeypatch):
+    """PREFILL_CACHED_PREFIX=1: each record's cached_prefix word reaches prefill_chunk as global_write_start; without
+    it the runner passes nothing (a model that knows no replay takes no such argument)."""
+    monkeypatch.setattr(runner, "_chunk_rows", lambda inp, k, rows: _Tensor())
+    monkeypatch.setattr(runner, "_device_record", lambda words, dev: _Tensor())
+    monkeypatch.setattr(runner, "_fill_record", lambda record, words: None)
+    replay = [[PrefillChunk(0, 0, C, cached_prefix=0), PrefillChunk(1, 3 * C, 4 * C, cached_prefix=3 * C + 128)]]
+    runtime = _PerChunkRuntime()
+    loop(runtime, replay, supports_packed_forward=False, cached_prefix=True)
+    assert [c for _, c in runtime.calls] == [PrefillChunk(0, 0, C), PrefillChunk(1, 3 * C, 4 * C)]
+    assert runtime.write_starts == [0, 3 * C + 128]
+    runtime = _PerChunkRuntime()
+    loop(runtime, replay, supports_packed_forward=False)
+    assert runtime.write_starts == [None, None]
 
 
 # Above one chunk per forward every ack names one chunk (12 B), whether the runner or prefill_forward runs the chunks.
@@ -383,7 +416,7 @@ class _EchoRuntime(_PackedRuntime):
         self.records = []
 
     def prefill_chunk(
-        self, inp, kv, *, slot_id, actual_start, actual_end, request_id=0, d2h_service=None, metadata_msg=None
+        self, inp, kv, *, slot_id, actual_start, actual_end, request_id=0, d2h_service=None, metadata_msg=None, **_
     ):
         self.calls.append((request_id, PrefillChunk(slot_id, actual_start, actual_end)))
         self.records.append(metadata_msg.origin.flatten().tolist())

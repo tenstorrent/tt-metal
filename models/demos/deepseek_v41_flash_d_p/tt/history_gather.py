@@ -227,6 +227,21 @@ class _Traced:
         return False
 
 
+def _served_records(ckv_cache) -> bool:
+    """COMPRESS_KV_SERVED=bfp4_rows (jazpur 15d373cd515): the served slab already holds the 320 B bfloat4_b records
+    the history buffer gathers, so they move as they are (no pack); off (default): the slab is bf16 rows."""
+    return bool(getattr(ckv_cache, "bfp4_served", False))
+
+
+def _topology(ckv_cache) -> ttnn.TensorTopology:
+    """The served slab's shard topology built from the mesh (tt/served.served_topology, cached), never read off the
+    slab: a page copy whose source is the slab (ttnn.chunk_program) leaves the slab's topology with one axis
+    replicated, and the full-mesh gather then refuses any tensor given it (jazpur 269a4a258a7 / 88104fa288f)."""
+    from .served import served_topology
+
+    return served_topology(ckv_cache.mesh, ckv_cache.tp_axis is not None)
+
+
 def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     """The first ``local_rows`` compressed rows of every owner of ``ckv_cache`` (tt/compressor.TtServedRows) ->
     the persistent buffer of its size (owner q at row q R), returns (the buffer [1, 1, owners R, WIDTH], R)."""
@@ -235,7 +250,10 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     owners, axis = owners_and_axis(mesh, ckv_cache.tp_axis is not None)
     assert owners == ckv_cache.owners, (owners, ckv_cache.owners)
     R = slab.rows
-    assert slab.width == WIDTH and slab.tensor.dtype == ttnn.bfloat16, (slab.width, slab.tensor.dtype)
+    if _served_records(ckv_cache):  # COMPRESS_KV_SERVED=bfp4_rows: the slab is records, the buffer bfp4
+        assert slab.width == REC and slab.tensor.dtype == ttnn.uint8, (slab.width, slab.tensor.dtype)
+    else:
+        assert slab.width == WIDTH and slab.tensor.dtype == ttnn.bfloat16, (slab.width, slab.tensor.dtype)
     assert R % 32 == 0, ("the slab's rows pack in whole tiles (P.77) and gather as before", R)
     assert 0 < local_rows <= R, (local_rows, R)
     buf = _buffer(mesh, _key(ckv_cache))
@@ -275,7 +293,8 @@ def _full(ckv_cache, buf: HistoryBuffer, local_rows: int, owners: int, axis) -> 
     """Every owner's first ``local_rows`` local slab rows -> its fixed slot of ``buf`` (bfp4, P.77: packed into the
     chip's local record buffer first, the records gathered)."""
     src = None
-    if buf.bfp4:
+    assert buf.bfp4 or not _served_records(ckv_cache), "COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4"
+    if buf.bfp4 and not _served_records(ckv_cache):
         with _Traced("pack", ckv_cache):
             src = _pack(ckv_cache, 0, local_rows)
     _gather_full(ckv_cache, buf, src, local_rows, owners, axis)
@@ -301,6 +320,10 @@ def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: in
                 **kw,
             )
             return
+        # the slab's own rows (bf16, or COMPRESS_KV_SERVED=bfp4_rows: its records): re-apply the slab's shard topology
+        # first (host metadata; a page copy whose source was the slab may have left one axis replicated, jazpur
+        # 269a4a258a7, DS41-291)
+        slab.tensor.update_tensor_topology(_topology(ckv_cache))
         ttnn.experimental.high_bw_all_gather(
             slab.tensor,
             2,
@@ -341,7 +364,7 @@ def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn
     ttnn.bringup.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=dm_grid())
     dealloc(tl)
     # (host metadata only: the full-mesh gather checks its input's dim-2 sharding topology, DS41-291)
-    loc.tensor.update_tensor_topology(slab.tensor.tensor_topology())
+    loc.tensor.update_tensor_topology(_topology(ckv_cache))
     return loc.tensor
 
 
@@ -356,7 +379,7 @@ def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     the same bytes as the off path's slice + tilize + ckv_bfp4."""
     slab = ckv_cache.slab
     ttnn.bringup.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=dm_grid())
-    loc.tensor.update_tensor_topology(slab.tensor.tensor_topology())
+    loc.tensor.update_tensor_topology(_topology(ckv_cache))
     return loc.tensor
 
 
@@ -382,10 +405,10 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
 
 def _tail_part(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, loc: HistoryBuffer | None = None):
     """The tail's input: the chip's own rows [h, local_rows) (bfp4: packed into ``loc`` / the shared record buffer
-    first, then sliced) as a full-mesh gather input (the slab's topology)."""
+    first, then sliced; COMPRESS_KV_SERVED=bfp4_rows: the slab's records as they are) as a full-mesh gather input."""
     from .page_copy import dyn, pages_of
 
-    if buf.bfp4:  # P.77: the chunk's own rows packed on their chip first, their records gathered
+    if buf.bfp4 and not _served_records(ckv_cache):  # P.77: the chunk's own rows packed on their chip first
         rec = _pack(ckv_cache, h, local_rows, loc)
         if dyn("hist"):  # PB.7C / MB.2: a page copy (the slice is keyed on h)
             part = pages_of(rec, h, local_rows - h, [1, 1, local_rows - h, REC])
@@ -393,13 +416,14 @@ def _tail_part(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, loc: Hist
             part = ttnn.slice(
                 rec, [0, 0, h, 0], [1, 1, local_rows, REC], memory_config=DRAM, sub_core_grids=sub_cores(rec)
             )
-    elif dyn("hist"):
+    elif dyn("hist"):  # bf16 rows, or COMPRESS_KV_SERVED=bfp4_rows: the served records themselves
         slab = ckv_cache.slab
         part = pages_of(slab.tensor, slab.batch * slab.rows + h, local_rows - h, [1, 1, local_rows - h, slab.width])
     else:
-        part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 512] ROW_MAJOR DRAM interleaved
-    # (host metadata only: the slice's own topology is not the slab's dim-2 sharding the full-mesh gather checks)
-    part.update_tensor_topology(ckv_cache.slab.tensor.tensor_topology())
+        part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 512 | 320] ROW_MAJOR DRAM interleaved
+    # (host metadata only: the copy's own topology is not the slab's dim-2 sharding the full-mesh gather checks; built
+    # fresh, not read off the slab: a page copy of the slab degrades the slab's, jazpur 88104fa288f)
+    part.update_tensor_topology(_topology(ckv_cache))
     return part
 
 
@@ -472,7 +496,7 @@ def prefetch_prepare(ckv_cache, start: int, chunk: int, loc: HistoryBuffer | Non
         return None
     assert h <= ckv_cache.slab.rows, (h, ckv_cache.slab.rows)
     src = None
-    if buf.bfp4:
+    if buf.bfp4 and not _served_records(ckv_cache):  # (bfp4_rows served: the slab's records gather as they are)
         with _Traced("pack", ckv_cache):
             src = _pack(ckv_cache, 0, h, loc)
     return (ckv_cache, buf, src, h, owners, axis, int(start))
@@ -611,7 +635,7 @@ def tails_input(plans: list):
             x = ttnn.concat(parts, dim=2, memory_config=DRAM, sub_core_grids=sub_cores(parts[0]))
     for t in parts:
         dealloc(t)
-    x.update_tensor_topology(first[0].slab.tensor.tensor_topology())  # (host metadata, as _tail_part)
+    x.update_tensor_topology(_topology(first[0]))  # (host metadata, as _tail_part)
     return x
 
 

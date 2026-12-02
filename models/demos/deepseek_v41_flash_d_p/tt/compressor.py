@@ -72,7 +72,7 @@ from . import ccl, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
-from .cores import dm_grid, from_torch, slice_write, sub_cores, sub_cores_tiled, to_rm
+from .cores import dm_grid, from_torch, max_grid, slice_write, sub_cores, sub_cores_tiled, to_rm, to_tile
 from .norm import TtDistributedRmsNorm
 from .rope import (
     GluedStarts,
@@ -218,12 +218,60 @@ def history_only() -> bool:
 
 
 BFP4_ROW_BYTES = 320  # 512 values: the 32 shared exponents twice + 256 bytes of nibbles (ttnn.bringup.ckv_bfp4)
+BFP4_ROW_VALUES, BFP4_GROUP = 512, 16
 FP8_VALUES, FP8_ROW_BYTES = 128, 192  # INDEX_K_SERVED=fp8_row192 (P.39): Blaze decode's indexer key cache row
+
+
+def compress_kv_served_bfp4() -> bool:
+    """COMPRESS_KV_SERVED=bfp4_rows: the served compressed-KV caches hold the 320 B bfloat4_b row records (what the
+    attention reads under HISTORY_FORMAT=bfp4 / CKV_FORMAT=bfp4_rows), not a bf16 copy of their values."""
+    served = settings.get("COMPRESS_KV_SERVED") == "bfp4_rows"
+    if served and not (ckv_bfp4() or settings.get("HISTORY_FORMAT") == "bfp4"):
+        raise ValueError("COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4 or CKV_FORMAT=bfp4_rows")
+    return served
+
+
+def ckv_records(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
+    """[.., n, 512] bf16 ROW_MAJOR rows (device, n % 32 == 0; not consumed) -> [.., n, 320] uint8 ROW_MAJOR bfloat4_b
+    row records (ttnn.bringup.ckv_bfp4: SFPU round to nearest even, the bytes the attention table and the history
+    gather hold for the same rows), a new DRAM interleaved tensor the caller frees."""
+    shape = list(rows_rm.shape)
+    assert shape[-1] == BFP4_ROW_VALUES and shape[-2] % 32 == 0, shape
+    tile = to_tile(rows_rm, memory_config=DRAM)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(shape[:-1] + [BFP4_ROW_BYTES]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
+    )
+    prepared = settings.get("CKV_BFP4_PREPARED") == "on"
+    ttnn.bringup.ckv_bfp4(tile, out, 0, memory_config=DRAM, prepared=prepared, compact=True, max_grid=max_grid())
+    if tile is not rows_rm:
+        dealloc(tile)
+    return out
+
+
+def bfp4_rows_decode(raw: torch.Tensor) -> torch.Tensor:
+    """Host: 320-byte records uint8 [.., 320] -> the values they hold, float32 [.., 512] (copy A's exponent per
+    16-value group, sign-magnitude nibbles m: (-1)^s (m / 4) 2^(E - 127); harness / serving boundary)."""
+    r = raw.reshape(-1, BFP4_ROW_BYTES).to(torch.int64)
+    n = r.shape[0]
+    exp = r[:, : BFP4_ROW_VALUES // BFP4_GROUP].repeat_interleave(BFP4_GROUP, dim=1)
+    packed = r[:, 2 * (BFP4_ROW_VALUES // BFP4_GROUP) :]
+    code = torch.stack([packed & 0xF, packed >> 4], dim=-1).reshape(n, BFP4_ROW_VALUES)
+    mag = (code & 0x7).to(torch.float32)
+    sign = torch.where((code & 0x8) != 0, -1.0, 1.0)
+    out = sign * (mag / 4.0) * torch.pow(2.0, (exp - 127).to(torch.float32))
+    return out.reshape(*raw.shape[:-1], BFP4_ROW_VALUES)
 
 
 def index_k_fp8() -> bool:
     """INDEX_K_SERVED=fp8_row192 (P.39, owner 2026-11-06): the served index keys as Blaze decode's 192-byte rows."""
     return settings.get("INDEX_K_SERVED") == "fp8_row192"
+
+
+def compress_kv_alias() -> bool:
+    """COMPRESS_KV_SERVE=alias: the compressed-KV reuse layers' 1_compress_kv_r2 / 3_compress_kv_r1 table entries are
+    their KV source's records (no slab allocated or written for them). False (sources): those configs list the KV
+    sources only."""
+    return settings.get("COMPRESS_KV_SERVE") == "alias"
 
 
 def reindex_alias() -> bool:
@@ -515,7 +563,13 @@ class TtServedRows:
 
     INDEX_K_SOURCE=served (P.76, ``k_served``; with ``fp8``, the default): neither slab nor k8. A write encodes the
     chunk's bf16 keys into the served rows (and the mirrors) only; the indexer decodes the served rows into the
-    shared bfloat8_b buffer of (crows, ``layer``) (tt/index_keys.py) and scores that."""
+    shared bfloat8_b buffer of (crows, ``layer``) (tt/index_keys.py) and scores that.
+
+    ``bfp4_served`` (COMPRESS_KV_SERVED=bfp4_rows, compressed KV only): ``self.slab`` is the served cache of 320-byte
+    bfloat4_b row records, uint8 [.., rows / r, 320] (the engine's slab, or an own tensor), the bytes the history
+    gather and the attention table hold for the same rows. A write encodes the chunk's server-order bf16 rows once
+    (``ckv_records``) and stores the records; the history gather (HISTORY_FORMAT=bfp4) moves them as they are; a host
+    read decodes them (``bfp4_rows_decode``). No bf16 copy of the compressed rows exists."""
 
     def __init__(
         self,
@@ -530,9 +584,12 @@ class TtServedRows:
         fp8: bool = False,
         mirrors: list | None = None,
         layer: int | None = None,
+        bfp4_served: bool = False,
     ):
         assert width % ratio == 0 and 32 % ratio == 0, (width, ratio)
         assert not (fp8 and (dedup or attn_table or width != FP8_VALUES)), (fp8, dedup, attn_table, width)
+        assert not (bfp4_served and (fp8 or width != BFP4_ROW_VALUES)), (bfp4_served, fp8, width)
+        self.bfp4_served = bool(bfp4_served)
         self.mesh, self.tables, self.geo = mesh, tables, tables.geo
         g = self.geo
         self.width, self.ratio, self.tok_width = width, ratio, width // ratio
@@ -561,13 +618,24 @@ class TtServedRows:
             elif index_k_copy() == "bfp8":
                 self.k8 = _alloc_zeroed(mesh, [1, 1, self.crows, width], ttnn.bfloat8_b)
         if self.k8 is None and not self.k_served:
+            # (COMPRESS_KV_SERVED=bfp4_rows: the slab's rows are 320-byte records, uint8)
+            slab_width = BFP4_ROW_BYTES if self.bfp4_served else width
+            slab_dtype = ttnn.uint8 if self.bfp4_served else ttnn.bfloat16
             if slab is None:  # (an own slab: its rows rounded up to a tile and a whole chunk's stripe, DS41-289)
                 unit = math.lcm(32, self.stripe // ratio)  # (update_padded_kv_cache: rows % the chip's chunk rows)
                 own_rows = -(-self.crows // unit) * unit
-                slab = CacheSlab(alloc_served(mesh, width, own_rows, 32 // ratio, 1, dedup=dedup), owned=True)
-                assert (slab.rows, slab.width) == (own_rows, width), (slab.rows, slab.width, own_rows, width)
+                slab = CacheSlab(
+                    alloc_served(mesh, slab_width, own_rows, 32 // ratio, 1, dedup=dedup, dtype=slab_dtype), owned=True
+                )
+                assert (slab.rows, slab.width) == (own_rows, slab_width), (slab.rows, slab.width, own_rows, slab_width)
             else:
-                assert (slab.rows, slab.width) == (self.crows, width), (slab.rows, slab.width, self.crows, width)
+                assert (slab.rows, slab.width) == (self.crows, slab_width), (
+                    slab.rows,
+                    slab.width,
+                    self.crows,
+                    slab_width,
+                )
+                assert slab.tensor.dtype == slab_dtype, (slab.tensor.dtype, slab_dtype)
         self.slab = slab  # (None under INDEX_K_COPY=bfp8 and INDEX_K_SOURCE=served)
         self.version = 0  # bumped by every write (INDEXER_GLUE=on: tt/sparse_attention.ChunkMemo keys on it)
         # STATIC_TABLES=on (P.21): a KV source's compressed KV keeps the sparse-attention table of its readers in step
@@ -635,6 +703,11 @@ class TtServedRows:
         self.version += 1
         if self.k8 is not None:
             self._put8(slab, start, end)
+            return
+        if self.bfp4_served:  # COMPRESS_KV_SERVED=bfp4_rows: the rows' records (the same bytes in any row order)
+            records = ckv_records(self.mesh, slab)
+            self._put_into(self.slab, records, start, end)
+            dealloc(records)
             return
         if self.k_served:  # P.76: only the served rows (fp8(key), as Blaze's writer and P.44)
             rows8 = fp8_rows(self.mesh, slab)
@@ -797,6 +870,8 @@ class TtServedRows:
             and other.k8 is None
             and other.table is None
             and other.mesh is self.mesh
+            # (COMPRESS_KV_SERVED=bfp4_rows: write_lanes puts bf16 rows; a records slab takes ``_put``'s encode)
+            and not (self.bfp4_served or other.bfp4_served)
         )
 
     @staticmethod
@@ -949,15 +1024,18 @@ class TtServedRows:
 
     def served_bytes(self, length: int, slab: CacheSlab | None = None) -> torch.Tensor:
         """``fp8``: the served 192-byte rows of token positions [0, ceil32(length)) in natural order, host uint8
-        [ceil32(length) / r, 192] (``slab``: a mirror's)."""
-        assert self.fp8, "served_bytes: INDEX_K_SERVED=fp8_row192 only"
+        [ceil32(length) / r, 192] (``slab``: a mirror's). ``bfp4_served``: the 320-byte records, uint8 [.., 320]."""
+        assert self.fp8 or self.bfp4_served, "served_bytes: INDEX_K_SERVED=fp8_row192 / COMPRESS_KV_SERVED=bfp4_rows"
         return self._natural(self._owner_shards(slab or self.served), length)
 
     def to_host(self, length: int) -> torch.Tensor:
         """Natural-order compressed rows of token positions [0, ceil32(length)): host bf16 [ceil32(length) / r,
-        width]. ``fp8``: what is served, the 192-byte rows decoded (fp8_rows_decode; float32)."""
+        width]. ``fp8``: what is served, the 192-byte rows decoded (fp8_rows_decode; float32). ``bfp4_served``: the
+        records decoded (bfp4_rows_decode; float32, exact in bf16)."""
         if self.fp8:
             return fp8_rows_decode(self.served_bytes(length))
+        if self.bfp4_served:
+            return bfp4_rows_decode(self.served_bytes(length))
         return self._natural(self._owner_shards(), length).to(torch.bfloat16)
 
     def load_host(self, rows: torch.Tensor, p0: int) -> None:
@@ -1041,7 +1119,15 @@ class TtCompressCaches:
         self.names = config_names(ratio)
         slabs = slabs or {}
         self.ckv = TtServedRows(
-            mesh, tables, max_seq, head_dim, ratio, dedup=True, slab=slabs.get(self.names[0]), attn_table=True
+            mesh,
+            tables,
+            max_seq,
+            head_dim,
+            ratio,
+            dedup=True,
+            slab=slabs.get(self.names[0]),
+            attn_table=True,
+            bfp4_served=compress_kv_served_bfp4(),
         )
         fp8 = index_k_fp8()
         self.index_k = TtServedRows(

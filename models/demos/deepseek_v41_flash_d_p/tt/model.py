@@ -373,6 +373,23 @@ class DS41DeviceState:
                 t[-last.numel() :] = rows.hasher.token_map[last]
             self.tail[i] = t
 
+    def take_engram_tail(self, prev_ids) -> None:
+        """Host, before ``begin_chunk``: every engram layer's tail from the ids the engine hands with the chunk
+        (tt-d-gen's prefill_token_window: the prompt's ids at the 3 positions before the chunk's start, 0xFFFFFFFF
+        where the position is below 0), compressed as ``note_tokens`` does. The served path: this slot keeps no id
+        history (the engine holds the prompt), and the tail is set for every chunk, a follow-up turn's too."""
+        ids = torch.as_tensor([int(i) & 0xFFFFFFFF for i in prev_ids], dtype=torch.int64)
+        self.engram_where = "host"
+        for i, rows in self.model.engram.items():
+            t = rows.new_tail()
+            n = min(int(ids.numel()), int(t.shape[0]))
+            if n:
+                last = ids[ids.numel() - n :]
+                real = last != 0xFFFFFFFF
+                tail = t[-n:]  # a view: the assignment lands in t
+                tail[real] = rows.hasher.token_map[last[real]]
+            self.tail[i] = t
+
     def device_engram(self, start: int):
         """P.87: (the device id history, the explicit tail tensor or None) for a device-path chunk at ``start``; a slot
         whose tails are current on the host only hands them over (its host history uploaded, the tail explicit)."""

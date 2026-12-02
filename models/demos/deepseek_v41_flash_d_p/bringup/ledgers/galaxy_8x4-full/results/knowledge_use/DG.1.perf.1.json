@@ -1,0 +1,79 @@
+{
+ "used": [
+  {
+   "id": "DS41-291",
+   "how": "the full-mesh gather needs the slab's dim-2 sharding topology; jazpur's re-apply/fresh-topology fixes ported as tt/served.served_topology (cached) at every gather input in tt/history_gather.py",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-455",
+   "how": "the replay path's only slot carry is the engram tail id history; DG.1 feeds it from the record's token window (take_engram_tail) and tests/test_header_tail.py checks it against ST.1's note_tokens path",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-240",
+   "how": "under DECODER_SKIP=decode layers 20-39's window snapshots are never written: test_runner_dsv4disag and test_header_tail exclude decoder layers' 0_window_kv/snapshot from the checks",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-450",
+   "how": "test_header_tail.py declares BATCH_MAX_SEQ as a literal int so the batch plan reads it",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the shared tt-d-gen driver (testing/dgen_prefill_driver.py) sets no RuntimeConfig fields and sends a 12-byte shutdown sentinel: an engine with replay_window/prefill_token_window needs a wrapper (now DS41-458)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "DG.1 pads or inflates nothing: no kernel limit was met; the ported paths keep their real shapes (the record's 3-id window is tt-d-gen's prefill_token_window, the bfp4 record 320 B is the format's own size)"
+  }
+ ],
+ "cited_only": [
+  "DS41-458"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "DG.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T14:58:51",
+  "head": "714cd3abf56",
+  "touched": [
+   "models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md",
+   "models/demos/common/prefill/prefill_chunk.py",
+   "models/demos/common/prefill/runners/prefill_producer.py",
+   "models/demos/common/prefill/runners/prefill_runner.py",
+   "models/demos/common/prefill/tests/test_prefill_chunk.py",
+   "models/demos/common/prefill/tests/test_prefill_producer_forwards.py",
+   "models/demos/common/prefill/tests/test_prefill_runner_forwards.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DG.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DG.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/DG.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/caches.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/dgen_driver_cfg.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_runner_dsv4disag.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_header_tail.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/kv_contract.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/served.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

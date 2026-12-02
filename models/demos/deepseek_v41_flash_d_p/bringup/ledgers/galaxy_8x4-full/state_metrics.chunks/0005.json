@@ -305,6 +305,11 @@
   "steady_tok_s_p524288_tagentic_cc": 72011.3,
   "steady_tok_s_p786432_tagentic_cc": 65389.5
  },
+ "DG.1": {
+  "cross_branch_compared_5120": 91,
+  "cross_branch_mismatch_5120": 0,
+  "cross_branch_repeat_mismatch_5120": 0
+ },
  "FIX.46": {
   "determinism_max_abs_diff": 0.0
  },

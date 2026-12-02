@@ -14,6 +14,19 @@ MediaRef records of ``REF_BYTES``: ``chunk_index``, ``start_pos``, ``end_pos`` (
 ``media_key``. Records past ``n_refs`` are zero; a sentinel fills these words too. ``max_refs`` = 0 keeps the bytes
 above unchanged.
 
+``token_window`` (``PREFILL_TOKEN_WINDOW``, tt-d-gen's ``prefill_token_window``; 0 unless set) widens every record by
+that many words: the prompt's ids at the ``token_window`` positions before ``actual_start``, ``PAD_ID`` where the
+position is below 0 (``PrefillChunk.prev_ids``), zeros on an unused record. A model whose layers hash recent token
+ids (DeepSeek-V4.1's Engram layers) starts a chunk from them instead of a per-slot history of its own. Both sides
+must agree on it: the runner's H2D metadata size is checked at connect.
+
+``cached_prefix`` (``PREFILL_CACHED_PREFIX=1``; tt-d-gen's PrefillReplayMetadata, sent for a model with a
+``replay_window``) adds one word to every record, after the chunk's three and before the token window: the slot's
+resident prefix at admit (``PrefillChunk.cached_prefix``). A chunk may start up to ``replay_window`` positions below
+it; the runner hands the word to ``prefill_chunk(global_write_start=)`` and the model recomputes those positions
+without rewriting what is cached. Both sides must agree on it (the H2D metadata size is checked at connect). The
+media refs (if any) follow the widened records (tt-d-gen pipeline_types.hpp prefill_metadata_bytes).
+
 Pure Python: the runner and host tests import it without a device.
 """
 
@@ -32,16 +45,21 @@ MEDIA_KEY_BYTES = 32
 _REF_COUNT = struct.Struct("<I")
 _MEDIA_REF = struct.Struct(f"<III{MEDIA_KEY_BYTES}s")
 REF_BYTES = _MEDIA_REF.size
+PAD_ID = 0xFFFFFFFF  # a token-window position below 0 (tt-d-gen's PAD_ID)
 
 
 @dataclass(frozen=True)
 class PrefillChunk:
     """[actual_start, actual_end): the chunk's real tokens, half-open, in absolute KV positions of slot ``slot_id``.
-    actual_start is also the prefix already cached (the attention core's ``cached_len``)."""
+    actual_start is also the prefix already cached (the attention core's ``cached_len``). ``prev_ids``: the prompt's
+    ids at the ``token_window`` positions before actual_start (``PAD_ID`` below position 0), empty without a
+    window."""
 
     slot_id: int  # KV-cache slot of the request
     actual_start: int  # absolute KV position of the chunk's first row
     actual_end: int  # past the last real token; == actual_start is an empty chunk (no attention, no KV write)
+    prev_ids: tuple = ()
+    cached_prefix: int = 0  # the record's cached_prefix word (records with ``cached_prefix``), 0 otherwise
 
     @property
     def is_empty(self) -> bool:
@@ -74,18 +92,48 @@ def media_refs_size_bytes(max_refs: int) -> int:
     return _REF_COUNT.size + max_refs * REF_BYTES if max_refs else 0
 
 
-def media_refs_capacity(forward_chunks: int, page_bytes: int) -> int:
+def media_refs_capacity(
+    forward_chunks: int, page_bytes: int, token_window: int = 0, cached_prefix: bool = False
+) -> int:
     """Most refs whose H2D metadata fits ``page_bytes``, the socket page it must fit."""
-    return max(0, (page_bytes - metadata_size_bytes(forward_chunks) - _REF_COUNT.size) // REF_BYTES)
+    text = metadata_size_bytes(forward_chunks, token_window=token_window, cached_prefix=cached_prefix)
+    return max(0, (page_bytes - text - _REF_COUNT.size) // REF_BYTES)
 
 
-def metadata_size_bytes(forward_chunks: int, max_refs: int = 0) -> int:
+def record_words(token_window: int = 0, cached_prefix: bool = False) -> int:
+    """Words of one chunk record: the three of the chunk, its cached_prefix word if any, then its token window."""
+    if token_window < 0:
+        raise ValueError(f"PREFILL_TOKEN_WINDOW={token_window} must be >= 0")
+    return CHUNK_WORDS + int(bool(cached_prefix)) + token_window
+
+
+def metadata_size_bytes(
+    forward_chunks: int, max_refs: int = 0, token_window: int = 0, cached_prefix: bool = False
+) -> int:
     if forward_chunks < 1:
         raise ValueError(
             f"a forward of {forward_chunks} chunks; PREFILL_FORWARD_TOKENS_BUDGET must be >= the chunk size"
         )
-    text = CHUNK_BYTES if forward_chunks == 1 else 4 * (HEADER_WORDS + CHUNK_WORDS * forward_chunks)
+    words = record_words(token_window, cached_prefix)
+    text = 4 * words if forward_chunks == 1 else 4 * (HEADER_WORDS + words * forward_chunks)
     return text + media_refs_size_bytes(max_refs)
+
+
+def _window_words(c: PrefillChunk, token_window: int) -> list:
+    """``c.prev_ids`` as the record's window words: the last ``token_window`` ids, ``PAD_ID`` ahead of a short one."""
+    ids = [int(i) & 0xFFFFFFFF for i in c.prev_ids][-token_window:] if token_window else []
+    return [PAD_ID] * (token_window - len(ids)) + ids
+
+
+def _record_words(c: PrefillChunk, token_window: int, cached_prefix: bool) -> list:
+    words = [c.slot_id, c.actual_start, c.actual_end]
+    if cached_prefix:
+        words.append(int(c.cached_prefix) & 0xFFFFFFFF)
+    return words + _window_words(c, token_window)
+
+
+def _as_int32(words) -> list:
+    return [w - (1 << 32) if w >= 1 << 31 else w for w in words]
 
 
 def pad_chunks(chunks, forward_chunks: int) -> list:
@@ -96,7 +144,7 @@ def pad_chunks(chunks, forward_chunks: int) -> list:
     return chunks + [EMPTY_CHUNK] * (forward_chunks - len(chunks))
 
 
-def forward_metadata_words(chunks, forward_chunks: int) -> list:
+def forward_metadata_words(chunks, forward_chunks: int, token_window: int = 0, cached_prefix: bool = False) -> list:
     """The metadata of a forward of ``chunks`` (empty ones at the tail) as int32 words, as the device tensor
     holds them."""
     if not chunks:
@@ -105,17 +153,18 @@ def forward_metadata_words(chunks, forward_chunks: int) -> list:
         raise ValueError(f"{len(chunks)} chunks do not fit a forward of {forward_chunks}")
     c = chunks[0]
     if c.is_sentinel:
-        return sentinel_words(c.slot_id, forward_chunks)
+        return sentinel_words(c.slot_id, forward_chunks, token_window=token_window, cached_prefix=cached_prefix)
     if forward_chunks == 1:
-        return [c.slot_id, c.actual_start, c.actual_end]
+        return _as_int32(_record_words(c, token_window, cached_prefix))
     real = [c for c in chunks if not c.is_empty]
     if not real:
         raise ValueError(f"a forward of only empty chunks: {chunks}")
     if chunks[: len(real)] != real:
         raise ValueError(f"empty chunks must come after every non-empty one: {chunks}")
-    words = [len(real), 0] + [w for c in real for w in (c.slot_id, c.actual_start, c.actual_end)]
-    words += [INVALID_SLOT, 0, 0] * (forward_chunks - len(real))
-    return [w - (1 << 32) if w >= 1 << 31 else w for w in words]
+    words = [len(real), 0] + [w for c in real for w in _record_words(c, token_window, cached_prefix)]
+    unused = [INVALID_SLOT, 0, 0] + [0] * (record_words(token_window, cached_prefix) - CHUNK_WORDS)
+    words += unused * (forward_chunks - len(real))
+    return _as_int32(words)
 
 
 def _pack_words(words) -> bytes:
@@ -136,56 +185,84 @@ def pack_media_refs(refs, max_refs: int) -> bytes:
     return bytes(out)
 
 
-def pack_forward_metadata(chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0) -> bytes:
+def pack_forward_metadata(
+    chunks,
+    forward_chunks: int,
+    media_refs=(),
+    max_media_refs: int = 0,
+    token_window: int = 0,
+    cached_prefix: bool = False,
+) -> bytes:
+    layout = dict(token_window=token_window, cached_prefix=cached_prefix)
     if chunks and chunks[0].is_sentinel:
         if media_refs:
             raise ValueError("a sentinel carries no media refs")
-        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs)
-    return _pack_words(forward_metadata_words(chunks, forward_chunks)) + pack_media_refs(media_refs, max_media_refs)
+        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs, **layout)
+    words = forward_metadata_words(chunks, forward_chunks, **layout)
+    return _pack_words(words) + pack_media_refs(media_refs, max_media_refs)
 
 
-def sentinel_words(word: int, forward_chunks: int, max_refs: int = 0) -> list:
-    return [word] * (metadata_size_bytes(forward_chunks, max_refs) // 4)
+def sentinel_words(
+    word: int, forward_chunks: int, max_refs: int = 0, token_window: int = 0, cached_prefix: bool = False
+) -> list:
+    return [word] * (metadata_size_bytes(forward_chunks, max_refs, token_window, cached_prefix) // 4)
 
 
-def sentinel_metadata(word: int, forward_chunks: int, max_refs: int = 0) -> bytes:
-    return _pack_words(sentinel_words(word, forward_chunks, max_refs))
+def sentinel_metadata(
+    word: int, forward_chunks: int, max_refs: int = 0, token_window: int = 0, cached_prefix: bool = False
+) -> bytes:
+    return _pack_words(sentinel_words(word, forward_chunks, max_refs, token_window, cached_prefix))
 
 
-def decode_forward_metadata(words, forward_chunks: int) -> list:
+def _decode_record(r, cached_prefix: bool) -> PrefillChunk:
+    """One record's words (int32) as a chunk; its cached_prefix and window words as unsigned."""
+    w0 = CHUNK_WORDS + int(bool(cached_prefix))
+    return PrefillChunk(
+        *r[:CHUNK_WORDS],
+        prev_ids=tuple(int(w) & 0xFFFFFFFF for w in r[w0:]),
+        cached_prefix=int(r[CHUNK_WORDS]) & 0xFFFFFFFF if cached_prefix else 0,
+    )
+
+
+def decode_forward_metadata(words, forward_chunks: int, token_window: int = 0, cached_prefix: bool = False) -> list:
     """The forward's ``forward_chunks`` chunks, empty ones at the tail, from its metadata words read as int32.
     A sentinel decodes to chunks of its word. Words past the metadata (MTP's provided-levels word on D2D) are
     ignored."""
-    n = metadata_size_bytes(forward_chunks) // 4
+    n = metadata_size_bytes(forward_chunks, token_window=token_window, cached_prefix=cached_prefix) // 4
     if len(words) < n:
         raise ValueError(f"metadata has {len(words)} words, a forward of {forward_chunks} chunks needs {n}")
     head = PrefillChunk(*words[:CHUNK_WORDS])
-    if forward_chunks == 1 or head.is_sentinel:
+    rw = record_words(token_window, cached_prefix)
+    if head.is_sentinel:
         return [head] * forward_chunks
+    if forward_chunks == 1:
+        return [_decode_record(words[:rw], cached_prefix)]
     num_chunks = words[0]
     if not 1 <= num_chunks <= forward_chunks:
         raise ValueError(f"num_chunks={num_chunks} outside [1, {forward_chunks}]")
     # A producer still sending one chunk per forward fails these instead of decoding garbage.
     if words[1] != 0:
         raise ValueError(f"reserved header word is {words[1]}, not 0: is the producer sending {forward_chunks} chunks?")
-    records = [
-        words[HEADER_WORDS + CHUNK_WORDS * k : HEADER_WORDS + CHUNK_WORDS * (k + 1)] for k in range(forward_chunks)
-    ]
+    records = [words[HEADER_WORDS + rw * k : HEADER_WORDS + rw * (k + 1)] for k in range(forward_chunks)]
     for k in range(num_chunks, forward_chunks):
-        if records[k][0] & 0xFFFFFFFF != INVALID_SLOT or records[k][1:] != [0, 0]:
+        if records[k][0] & 0xFFFFFFFF != INVALID_SLOT or records[k][1:CHUNK_WORDS] != [0, 0]:
             raise ValueError(f"record {k} past num_chunks={num_chunks} is {records[k]}, not an unused record")
-    return [PrefillChunk(*r) for r in records[:num_chunks]] + [EMPTY_CHUNK] * (forward_chunks - num_chunks)
+    return [_decode_record(r, cached_prefix) for r in records[:num_chunks]] + [EMPTY_CHUNK] * (
+        forward_chunks - num_chunks
+    )
 
 
-def decode_media_refs(raw: bytes, forward_chunks: int, max_refs: int) -> list:
-    """The MediaRefs of a forward's metadata bytes; not for a sentinel."""
+def decode_media_refs(
+    raw: bytes, forward_chunks: int, max_refs: int, token_window: int = 0, cached_prefix: bool = False
+) -> list:
+    """The MediaRefs of a forward's metadata bytes; not for a sentinel. They follow the (widened) chunk records."""
     if not max_refs:
         return []
-    offset = metadata_size_bytes(forward_chunks)
-    if len(raw) < metadata_size_bytes(forward_chunks, max_refs):
-        raise ValueError(
-            f"metadata of {len(raw)} B, {max_refs} media refs need {metadata_size_bytes(forward_chunks, max_refs)}"
-        )
+    layout = dict(token_window=token_window, cached_prefix=cached_prefix)
+    offset = metadata_size_bytes(forward_chunks, **layout)
+    need = metadata_size_bytes(forward_chunks, max_refs, **layout)
+    if len(raw) < need:
+        raise ValueError(f"metadata of {len(raw)} B, {max_refs} media refs need {need}")
     (count,) = _REF_COUNT.unpack_from(raw, offset)
     if count > max_refs:
         raise ValueError(f"n_refs={count}, the metadata holds {max_refs}")

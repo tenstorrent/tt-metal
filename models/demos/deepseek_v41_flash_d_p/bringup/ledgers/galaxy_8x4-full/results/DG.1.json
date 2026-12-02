@@ -1,0 +1,121 @@
+{
+ "metrics": {
+  "cross_branch_compared_5120": {
+   "t": "2026-12-02T19:21:34",
+   "value": 91
+  },
+  "cross_branch_entries_5120": {
+   "t": "2026-12-02T19:21:34",
+   "value": 91
+  },
+  "cross_branch_mismatch_5120": {
+   "t": "2026-12-02T19:21:34",
+   "value": 0
+  },
+  "cross_branch_repeat_mismatch_5120": {
+   "t": "2026-12-02T19:21:34",
+   "value": 0
+  },
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-02T19:20:57",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-02T19:20:56",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-02T19:20:57",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-02T19:20:57",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-02T19:20:57",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-02T19:20:57",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-02T19:20:56",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-02T19:20:57",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-02T19:20:57",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-02T19:20:57",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-02T19:20:57",
+   "value": 97.9
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-02T19:20:57",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-02T19:21:40",
+   "value": 1
+  },
+  "model_loads": {
+   "by": "DG.1#test_determinism.0",
+   "ns": 1796239158082431134,
+   "pid": 1056705,
+   "t": "2026-12-02T19:19:18",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-02T19:20:59",
+   "value": 1
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-02T19:21:36",
+   "value": 2.19
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-02T19:21:36",
+   "value": 0
+  },
+  "resident_model_s": {
+   "t": "2026-12-02T19:21:36",
+   "value": 0.92
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-02T19:21:36",
+   "value": 292.24
+  }
+ },
+ "task": "DG.1"
+}

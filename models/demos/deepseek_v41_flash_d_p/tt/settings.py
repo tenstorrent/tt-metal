@@ -371,6 +371,19 @@ TABLE = {
         "where the host starts to lead the device. Sweep at 142k (median of 14): 1 / 3 / 5 / 7 -> 94.4 / 93.5 / 94.2 "
         "/ 94.9 ms (within noise)",
     ),
+    "COMPRESS_KV_SERVED": Setting(
+        "bf16",
+        ("bf16", "bfp4_rows"),
+        "The served compress_kv caches 1_compress_kv_r2 / 3_compress_kv_r1 (the rows decode reads, tt/runners/"
+        "kv_contract.py). bf16 = bf16 rows (the path before: under HISTORY_FORMAT=bfp4 every chunk packs them into "
+        "records for its gather, so the served rows are a second, 16-bit copy of what attention reads). bfp4_rows = "
+        "the 320 B bfloat4_b row records themselves (ttnn.bringup.ckv_bfp4 at the write, the layout of the attention "
+        "table / history records: [32 exponents | the same 32 | 256 nibble bytes]), uint8 [.., rows / r, 320] "
+        "ROW_MAJOR, the record a decoder's split BFP4 cache stores byte for byte (tt-blaze DSV41_BFP4_KV=1; the KV "
+        "chunk table then moves 16 x 320 / 32 x 320 B records); the history gather moves the served records as they "
+        "are (no pack a chunk), a host load encodes the rows once, a host read decodes them. Needs HISTORY_FORMAT=bfp4 "
+        "(STATIC_TABLES=off) or CKV_FORMAT=bfp4_rows (STATIC_TABLES=on): attention reads records either way",
+    ),
     "HISTORY_FORMAT": Setting(
         "bfp4",
         ("bf16", "bfp4"),
@@ -1813,6 +1826,18 @@ TABLE = {
         "request's last chunk is shortened; decode replays [cap, prompt_len) itself. end = P.42's path: compute and "
         "write every position up to actual_end (only what is served is clamped at cap). Only the serving runtime reads "
         "it; the model's own layer calls take the end they are given",
+    ),
+    "COMPRESS_KV_SERVE": Setting(
+        "sources",
+        ("sources", "alias"),
+        "Migration-configs open point 8 (decode's review: reuse layers get compressed KV through alias_rows too). How "
+        "1_compress_kv_r2 / 3_compress_kv_r1 serve the compressed-KV reuse layers (3-7 -> 2, 9-13 -> 8, 15-19 -> 14, "
+        "21-39 -> 20; every layer of a source's ratio whose kv_source_of is that source). sources (the default, the "
+        "path before) = the table lists those configs on the KV sources only; decode must then run "
+        "DSV41_MIGRATION_COMPRESS_KV=sources to pair, and its reuse layers resume without compressed history. alias = "
+        "the reuse layers' entries are their source's records (same noc_addr, size, positions and device group, as "
+        "REINDEX_SERVE=alias does for the index keys): no slab of their own, nothing written for them; decode pairs "
+        "with its default DSV41_MIGRATION_COMPRESS_KV=all and the KV Manager fills each reuse layer from its source",
     ),
     "REINDEX_SERVE": Setting(
         "alias",

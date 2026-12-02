@@ -52,6 +52,22 @@ def alloc_served(
     mc = ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM, nd_shard_spec=spec)
     t = ttnn.allocate_tensor_on_device(ttnn.Shape([batches, 1, rows, width]), dtype, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
     zero_fill(t)
+    t.update_tensor_topology(served_topology(mesh, dedup))
+    return t
+
+
+_TOPO: dict = {}  # (id(mesh), dedup) -> (mesh, topology): built once a mesh (host metadata)
+
+
+def served_topology(mesh, dedup: bool) -> ttnn.TensorTopology:
+    """The topology alloc_served gives a served slab: ``dedup`` on a TP > 1 mesh = dim 2 sharded over both mesh axes,
+    else replicated. Also re-applied before a full-mesh gather reads the slab or a copy of its rows
+    (tt/history_gather._topology, jazpur 269a4a258a7 / 88104fa288f): a page copy whose source is the slab leaves the
+    slab's topology with one axis replicated."""
+    key = (id(mesh), bool(dedup))
+    hit = _TOPO.get(key)
+    if hit is not None and hit[0] is mesh:
+        return hit[1]
     phys = ttnn.MeshShape(mesh.shape[0], mesh.shape[1])
     coords = [ttnn.MeshCoordinate([c[i] for i in range(c.dims())]) for c in ttnn.MeshCoordinateRange(phys)]
     if dedup and mesh.shape[TP_AXIS] > 1:
@@ -59,8 +75,8 @@ def alloc_served(
     else:
         n = mesh.shape[0] * mesh.shape[1]
         topo = ttnn.TensorTopology(ttnn.MeshShape([n]), [ttnn.PlacementReplicate()], coords)
-    t.update_tensor_topology(topo)
-    return t
+    _TOPO[key] = (mesh, topo)
+    return topo
 
 
 def zero_fill(t: ttnn.Tensor) -> None:

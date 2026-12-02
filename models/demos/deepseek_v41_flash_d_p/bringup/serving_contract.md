@@ -1,8 +1,13 @@
 # Serving contract: DeepSeek-V4.1-Flash prefill under tt-d-gen
 
 Read from tt-d-gen @ a286b6221da5 (main, 2026-10-14), tt-metal's prefill runner (`models/demos/common/prefill`, this
-branch) and disagg_lb @ e001a53c (it pins tt-d-gen ba4c33e3). Line numbers are at those commits; tt-d-gen paths are
-relative to its root. Tests live in `models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/`; the rules they apply
+branch) and disagg_lb @ e001a53c (it pins tt-d-gen ba4c33e3). Line numbers are at those commits unless marked
+**dsv4-disag**; tt-d-gen paths are relative to its root. **DG.1 (2026-12-02): the serving branch is now tt-d-gen
+jazpur/dsv4-disag @ 05e483801** (checkout /scratch/$USER/tt-d-gen-dsv4disag; read and run, never edited); every point
+it changed is marked "dsv4-disag" below with its file and line at that commit. Summary of what it changed: the chunk
+record grows from 12 bytes to {slot, start, end, cached_prefix} + 3 token ids (Input); a prefix hit forwards from
+cached_prefix - 128 (bounded replay, replay_window 128); a PD prefill stops at decode_prompt_start (handoff_tail 128);
+the engram tail ids come with the chunk. Tests live in `models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/`; the rules they apply
 are ported in `server_rules.py`, the cache geometry is `caches.py`.
 
 Numbers used below: **deploy** = galaxy_4x4, SP 4 (mesh rows) x TP 4, chunk 8192, max seq 1,048,576, W = chunk / SP =
@@ -13,9 +18,17 @@ Numbers used below: **deploy** = galaxy_4x4, SP 4 (mesh rows) x TP 4, chunk 8192
 
 Build:
 - `prefill_chunk` gets the H2D tensor: uint32 ROW_MAJOR `[SP, 1, chunk / SP]`, sharded over mesh axis 0, replicated
-  over axis 1 (prefill_runner.py:79, runner_utils.make_h2d_spec), plus the 12-byte header `{slot_id, actual_start,
-  actual_end}` (pipeline_types.hpp:42-53; prefill_runner.py:201-207 decodes it). The runner passes the three as
-  keywords.
+  over axis 1 (prefill_runner.py:79, runner_utils.make_h2d_spec), plus the chunk record. a286b622: the 12-byte header
+  `{slot_id, actual_start, actual_end}` (pipeline_types.hpp:42-53). **dsv4-disag** (DeepSeek-V4.1's engine settings
+  replay_window 128, prefill_token_window 3): 7 words, `{slot_id, actual_start, actual_end, cached_prefix}`
+  (PrefillReplayMetadata, engine/include/engine/pipeline/pipeline_types.hpp:56-63, sent when replay_window != 0:
+  pipeline_config.hpp:67) followed by the prompt's 3 ids at [actual_start - 3, actual_start), PAD_ID below position 0
+  (PrefillRecordLayout pipeline_types.hpp:108-123; packed by prefill_wire.hpp:52-75, filled by
+  engine/src/runtime/prefill_writer.cpp:250-259). The runner must be set to the same layout, `PREFILL_CACHED_PREFIX=1`
+  and `PREFILL_TOKEN_WINDOW=3` (common/prefill/prefill_chunk.py `record_words`; the H2D metadata size is checked at
+  connect), and passes `slot_id, actual_start, actual_end` as keywords plus `global_write_start=cached_prefix` and
+  `prev_token_ids=<the 3 ids>` (prefill_runner.py `_replay_kwargs`; jazpur/dsv41-prefill-engram's runner glue, ported
+  in DG.1). Without the two settings the runner reads the 12-byte record as before.
 - Ids past `actual_end` are PAD_ID 0xFFFFFFFF (types.hpp:20, prefill_writer.cpp:93-97). Mask positions >= actual_end,
   clamp the ids before `ttnn.embedding` (K-72); the engram hash must skip them too.
 - Token order is `ring_sdpa_reshuffle` with kv_offset = actual_start (prefill_pipeline.cpp:146-153,
@@ -30,9 +43,13 @@ Build:
   (prefill_writer.cpp:60-61, types.hpp:22-30); max_seq_len is a multiple of 32 and >= chunk (backend_runtime.cpp:124-129);
   chunk % SP == 0 (prefill_pipeline.cpp:37-39). disagg_lb's tt-d-gen (ba4c33e3) adds `chunk_aligned_start=true`, which
   snaps follow-ups to chunk multiples; main has no such option. Build for main.
-- Engram (layers 1, 14): the hash at positions start..start+2 needs the ids of [start - 3, start), which are not in
-  the payload. Keep per slot the ids by absolute position (written from each chunk's input) and read the three before
-  `start` from it. On a prefill node a slot's earlier positions are always its own: a follow-up remounts the slot that
+- Engram (layers 1, 14): the hash at positions start..start+2 needs the ids of [start - 3, start). **dsv4-disag**: they
+  come with the chunk (the record's token window, above; prefill_writer.cpp:250-259 reads them from the request's
+  prompt buffer, so a continuation's first chunk has them too): the runtime sets every engram layer's tail from them
+  (`DS41DeviceState.take_engram_tail`, tt/model.py; `prefill_chunk(prev_token_ids=)`, tt/runners/adapter.py) and keeps
+  no id history for the slot: the replay path is then stateless (DS41-455's missing input; tests/test_header_tail.py).
+  An engine sending no window (a286b622, PREFILL_TOKEN_WINDOW 0): the old rule, below. Keep per slot the ids by
+  absolute position (written from each chunk's input) and read the three before `start` from it. On a prefill node a slot's earlier positions are always its own: a follow-up remounts the slot that
   holds the prefix (backend_runtime.cpp:527-557), and a prefill node never copies a prefix between slots (copy needs
   `kv_owned_by_control()`, decode only: backend_runtime.hpp:175, backend_runtime.cpp:616-618). d2p is the exception
   (see Questions).
@@ -69,7 +86,9 @@ tt-d-gen jazpur/dsv4-replay-window 48b79127fb1).** Two settings (tt/settings.py)
   in one DRAM bank (the record rule), the same bytes on every chip (one device group: the whole mesh). Published as
   0_window_kv with `KvChunkTensorType.Snapshot` (tt-d-gen#1955's tagging; the branch's KV Manager has it:
   kv_manager/include/kv_tensor_type.hpp, cached_tensor_mode.hpp `movesTensor`, the prefill reader ships snapshot
-  configs with the last chunk's acks of a recurrent model, prefill_reader.cpp:235). Records exist at positions 0, 32,
+  configs with the last chunk's acks of a recurrent model, prefill_reader.cpp:235; **dsv4-disag**: of any
+  snapshot-handoff model, replay_window != 0 included: `tensors = !snapshot_handoff_ || head.is_last_chunk ? ALL :
+  KV`, engine/src/runtime/prefill_reader.cpp:273, RuntimeConfig::snapshot_handoff types.hpp:246). Records exist at positions 0, 32,
   64, 96 only, and the config declares max_sequence_length 128 (P.43), what decode's table declares
   (engine/tests/integration/dsv4_tables.py "swa" snapshot, 128; tt-d-gen's loader reads it as that extent:
   kv_manager/src/control_plane/maps/kv_chunk_table.cpp conformSnapshot -> SnapshotOfExtent). tt-metal's
@@ -117,6 +136,13 @@ tt-d-gen jazpur/dsv4-replay-window 48b79127fb1).** Two settings (tt/settings.py)
 21:38, "stop prefill at the 64 boundary if you are only storing 128 SWA"; Kartik 2026-11-11). Replaces P.42's "prefill
 computes and attends every position up to prompt_len" and its cap formula.** tt-d-gen jazpur/dsv4-replay-window
 48b79127fb1:
+- **dsv4-disag (handoff_tail 128) replaces this bullet's end.** With handoff_tail != 0 (or a snapshot handoff:
+  replay_window != 0) a PD_DISAGG prefill's prompt is cut at decode_prompt_start = align_down(N - handoff_tail,
+  kv_block) (engine/include/engine/runtime/types.hpp:109-116; admit cuts the request, backend_runtime.cpp:462-467,
+  migration_end 1025-1030), so the last chunk's actual_end is P.51's P (N 5002 -> 4864) and cap = P; prefill no longer
+  ends at prompt_len - 1. The model needs nothing new (cap = actual_end // 64 x 64 = P; tt/attention.decoder_skip_stop
+  is the same formula). A LOCAL_PREFIX prefill (no handoff) still computes to the prompt end (handoff_cuts_prompt ->
+  compute_end = prompt_len, backend_runtime.cpp:1095-1096). The a286b622 / 48b79127fb1 reading:
 - **What the engine passes.** Under PD_DISAGG a prefill node computes [0, prompt_compute_end), prompt_compute_end =
   max(prompt_len - 1, 1) (engine/include/engine/runtime/types.hpp:101-110: decode forwards the last prompt token
   itself); the request's last chunk ends there (engine/src/runtime/prefill_writer.cpp:125-131, `hi == prefill_end`),
@@ -135,15 +161,23 @@ computes and attends every position up to prompt_len" and its cap formula.** tt-
   [cap, actual_end)) computes nothing: each layer's snapshot is rewritten at cap from its ring, then the layer acks.
   History records in [cap, actual_end) are not written (they keep the slot's earlier bytes; decode replays those
   positions); "Write only [actual_start, actual_end)" and the pad-row rule below apply with cap in place of actual_end.
-  A non-last chunk ends on a kv block (a recurrent slot always starts cold, backend_runtime.cpp:1063-1064, so chunks
-  start at multiples of the chunk size, itself a multiple of 64), so its cap is its end and nothing changes there.
+  A non-last chunk ends on a kv block, so its cap is its end and nothing changes there: a cold request's chunks start at
+  multiples of the chunk size (itself a multiple of 64), and **dsv4-disag**'s replay_window slot is not recurrent
+  (backend_runtime.cpp:158: replay_window and recurrent_state exclude each other), so it reuses prefixes: its follow-up
+  chunks start at cached_prefix - 128 (a multiple of 64 minus 128: still a multiple of 64), so every non-last chunk
+  still ends on a block. (48b79127fb1's "a recurrent slot always starts cold", backend_runtime.cpp:1063-1064, no longer
+  describes this model's slot.)
 - **Bit-identity.** For the same prompt, every served byte below cap (each layer's 4 snapshot records, every history
   record of [0, cap)) is the same under end and cap: tests/test_prefill_end.py (metric served_bytes_differ == 0, also
   past_cap_written == 0). The contract / acks / runner tests compare [lo, cap) and [0, cap) under cap
   (caches.served_end); under end every range is as before.
 
 **P.51 (OWNER-AUTHORIZED CONTRACT CHANGE 2026-11-12, decode's proposal: Kartik Paigwar, #blaze-deepseek-v4
-2026-11-12; the model's side only, tt-d-gen not yet changed). `DECODER_SKIP=decode` (the shipped default stays `off`
+2026-11-12; written before tt-d-gen had it. dsv4-disag @ 05e483801 implements it: the stop P is handoff_tail's
+decode_prompt_start (types.hpp:109-116, backend_runtime.cpp:462-467), global_write_start is the record's cached_prefix
+word (pipeline_types.hpp:56-63, the runner's PREFILL_CACHED_PREFIX=1), the replay start is cached_prefix - 128
+(backend_runtime.hpp:279-286). tt-d-gen marks no chunk last, so the model runs DECODER_SKIP=decode for that engine: a
+chunk starting below its global_write_start is refused under off). `DECODER_SKIP=decode` (the shipped default stays `off`
 until the owner decides from the A/B).**
 - **What tt-d-gen will send.** Prefill stop P = (N - 128) // KV_BLOCK_SIZE x KV_BLOCK_SIZE (N = prompt length; N 5002
   -> P 4864); chunks with actual_end <= P (positions outside [actual_start, actual_end) are pad); decode runs [P, N)
@@ -268,6 +302,13 @@ Build:
 - **Every start the server sends.** Cold: (0, chunk), (chunk, 2 chunk), ... A follow-up starts at
   `base = align_down_to_tile(resident)`, `resident = min(align_down(prev_end, kv_block_size), reusable_prefix_cap)`
   (backend_runtime.cpp:1238-1247, prefill_writer.cpp:60-61, prefix_indexer.hpp:75-78, prefill_reader.cpp:177).
+  **dsv4-disag, replay_window 128**: a slot resuming on a cached prefix P forwards from P - 128 (0 when P <= 128;
+  engine/include/engine/runtime/backend_runtime.hpp:279-286), and every chunk of the request carries cached_prefix P
+  (the slot's resident prefix at admit, prefill_writer.cpp:256-258): the first chunk is (P - 128, P - 128 + chunk), the
+  model replays [P - 128, P) (windows truncated at the chunk start) and writes no history row below P
+  (global_write_start, P.51 below). Only the KV tensors are reused (reused_tensors, backend_runtime.hpp:276); the
+  window snapshot is rebuilt by the replay. Galaxy test case (chunk 5120): a 2536-token turn, then 10240 tokens: P 2496,
+  chunks (2368, 7488), (5120, 10240) pulled back, cached_prefix 2496 on both (test_runner_dsv4disag.py).
   kv_block_size is 64 in every shipped config (models/*/dynamo.disagg.prefill.json); 32 is legal.
   Deploy: a 3000-token turn, then 9000 tokens: resident 2944, chunk (2944, 9000).
 - **The pulled-back last chunk.** When lo + chunk > max_seq, lo = max_seq - chunk (prefill_writer.cpp:63-67,
@@ -333,7 +374,9 @@ models/demos/common/prefill/adapter.py `ADAPTER_PATHS` (spec `contract.adapter`)
 - **Runtime methods.**
   - `compile(kv)` (689).
   - `prefill_chunk(tokens, kv, *, slot_id, actual_start, actual_end, request_id, d2h_service=None,
-    metadata_msg=None)` (437-447).
+    metadata_msg=None)` (437-447); DG.1 (the runner's dsv4-disag glue): also `global_write_start=` (the record's
+    cached_prefix, under PREFILL_CACHED_PREFIX=1) and `prev_token_ids=` (the record's token window, under
+    PREFILL_TOKEN_WINDOW > 0), passed only when the runner is set for them.
   - `set_layer_completion_sink(sink)` (859) and `set_d2h_ack_service(service)` (762, 847).
   - `kv_migration_stages(kv, first_layer_idx, num_layers)`: one `KvCacheStage(base_addr, first_layer, count)` per
     config, in table order (936).
@@ -386,7 +429,11 @@ Tests:
     uploads. The engram tables stay memory-mapped from the checkpoint on the host.
 - **Worker.** The models/*/dynamo.disagg.prefill.json schema: role prefill, `layers_per_chunk = kv_num_layers = 40`,
   `chunk_size = 8192`, `sp_factor = 4`, `max_seq_len = 1048576`, `kv_block_size = 64`, `max_slots`, `service_id`,
-  `ack_shm_name = /tt_prefill_layer_acks_<service_id>`.
+  `ack_shm_name = /tt_prefill_layer_acks_<service_id>`. **dsv4-disag**: plus `replay_window = 128`,
+  `handoff_tail = 128`, `prefill_token_window = 3` (RuntimeConfig, types.hpp:235-243, engine_ext.cpp:303 / 337-338),
+  and the runner then needs `PREFILL_CACHED_PREFIX=1`, `PREFILL_TOKEN_WINDOW=3` (the record layout) and
+  `DS41_DECODER_SKIP=decode` (a replay chunk's global_write_start is above its start; P.51). The galaxy_8x4 run
+  serves at chunk 5120 (the deployment's default since MB; 8192 is the experimental showcase).
 - **This box (tests).** quietbox_2x2, SP 2 x TP 2, `PREFILL_FABRIC_MODE=2d`, chunk 2048 / max seq 4096, 2 slots.
   - The runner subprocess gets `TT_METAL_OPERATION_TIMEOUT_SECONDS=600` (K-80).
   - tt-d-gen is not built here and `serving.require_engine` is false, so tt-metal's prefill_producer feeds the runner
@@ -395,8 +442,15 @@ Tests:
 
 ## Questions for the owner
 
-1. **Decode-side cache format.** No DeepSeek-V4 decode exists in tt-d-gen or blaze yet. Default: bf16 row-major per
-   position, lossless, the five config names and order above. Decode must use the same names, ids and record sizes.
+1. **Decode-side cache format.** (Stale since P.39 / P.42: Blaze decode exists, tt-blaze's DeepSeek-V4.1 ring.) Served
+   today: the five config names and order above, bf16 rows for the compressed KV, Blaze's 192-byte fp8 index rows,
+   the 128-row window snapshot. **dsv4-disag** declares its own test table with other names and sizes
+   (engine/tests/integration/dsv4_tables.py:26-31: global_m2 [2, 8, 14] 1024 B, global [20] 2048 B, swa snapshot
+   0-39 128 rows 2048 B): an integration-test layout, not a contract with this model; names, ids and record sizes
+   must still match decode's real table (kv_chunk_table_loader.cpp). DG.1 ported, OFF by default: the compressed KV
+   as 320-byte bfloat4_b row records (`COMPRESS_KV_SERVED=bfp4_rows`, the record decode's split BFP4 cache stores:
+   records 16 x 320 / 32 x 320 B) and the compressed-KV reuse layers as aliases of their source
+   (`COMPRESS_KV_SERVE=alias`, migration_configs open point 8). Decode's choice decides which to switch on.
 2. **Window KV memory at 1M.** 10 GiB per chip per slot on galaxy_4x4 when replicated over TP. Default: TP-dedup
    (2.5 GiB). The alternative, fp8 rows, is lossless for this fp8 data but not yet in the server's tools.
 3. **Slots.** Default max_slots 1 at 1M on galaxy_4x4 (the window KV above per slot, on top of the weights);
@@ -407,6 +461,9 @@ Tests:
    in both tables.
 6. **Server tooling for this model.** `tables.layout()` knows only 576 / 128-wide caches (tables.py:106-117), and
    kv_dump_compare assumes 32-row records, while the ratio-2 configs have 16. Default: our tests decode with explicit
-   geometry; tt-d-gen needs a DeepSeek-V4 entry before a launch-harness run.
+   geometry; tt-d-gen needs a DeepSeek-V4 entry before a launch-harness run. **dsv4-disag** still has no DeepSeek-V4
+   entry in tables.layout (tools/launch_harness/tables.py:106-117, MLA_WIDTH 576 only); it added the handoff_tail
+   rule to the harness's prefill-KV range (validation.py:60-69 prefill_kv_end, checks.py:160-174) and a DS-V4 shaped
+   table test (engine/tests/integration/dsv4_tables.py, run_dsv4_pd.sh).
 7. **The runner smoke in this partial run.** It cannot answer, because it needs all 40 layers, yet K.1 requires
    `smoke_runner_ok == 1`. Default: run it on the deployment Galaxy and waive that metric for this run's K.1.

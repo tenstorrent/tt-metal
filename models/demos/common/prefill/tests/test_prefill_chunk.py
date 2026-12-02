@@ -13,6 +13,7 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate
 from models.demos.common.prefill.prefill_chunk import (
     EMPTY_CHUNK,
     INVALID_SLOT,
+    PAD_ID,
     SHUTDOWN_WORD,
     WARMUP_WORD,
     MediaRef,
@@ -131,6 +132,35 @@ def test_decode_ignores_trailing_words_and_rejects_short(expect_error):
     assert decode_forward_metadata(words, 2) == [PrefillChunk(1, 0, C), PrefillChunk(2, 0, 7)]
     with expect_error(ValueError, "needs 11"):
         decode_forward_metadata(words[:6], 3)
+
+
+@pytest.mark.parametrize("token_window", [0, 3])
+def test_cached_prefix_word_follows_the_chunk(token_window):
+    """``cached_prefix`` adds one word after the chunk's three, before the token window, on every record."""
+    tw = token_window
+    assert metadata_size_bytes(1, token_window=tw, cached_prefix=True) == 4 * (4 + tw)
+    assert metadata_size_bytes(4, token_window=tw, cached_prefix=True) == 4 * (2 + 4 * (4 + tw))
+    pad = (PAD_ID,) * tw
+    chunks = [PrefillChunk(1, 0, C, pad, cached_prefix=0), PrefillChunk(2, 4096, 4096 + C, pad, cached_prefix=4224)]
+    one = pack_forward_metadata(chunks[1:], 1, token_window=tw, cached_prefix=True)
+    assert one == struct.pack("<4I", 2, 4096, 4096 + C, 4224) + struct.pack(f"<{tw}I", *pad)
+    assert decode_forward_metadata(as_int32_words(one), 1, tw, cached_prefix=True) == chunks[1:]
+    many = pack_forward_metadata(chunks, 4, token_window=tw, cached_prefix=True)
+    assert len(many) == metadata_size_bytes(4, token_window=tw, cached_prefix=True)
+    assert many[8 : 8 + 16] == struct.pack("<4I", 1, 0, C, 0)
+    assert many[-2 * (16 + 4 * tw) :] == (struct.pack("<4I", INVALID_SLOT, 0, 0, 0) + bytes(4 * tw)) * 2
+    assert decode_forward_metadata(as_int32_words(many), 4, tw, cached_prefix=True) == chunks + [EMPTY, EMPTY]
+    # Without the word the same chunks decode to cached_prefix 0, and the record is the narrower one.
+    plain = decode_forward_metadata(as_int32_words(pack_forward_metadata(chunks, 4, token_window=tw)), 4, tw)
+    assert [c.cached_prefix for c in plain] == [0, 0, 0, 0]
+    assert metadata_size_bytes(4, token_window=tw) == metadata_size_bytes(4, token_window=tw, cached_prefix=True) - 16
+    for word in (SHUTDOWN_WORD, WARMUP_WORD):
+        metadata = sentinel_metadata(word, 4, token_window=tw, cached_prefix=True)
+        assert as_int32_words(metadata) == [word] * (metadata_size_bytes(4, token_window=tw, cached_prefix=True) // 4)
+        assert (
+            decode_forward_metadata(as_int32_words(metadata), 4, tw, cached_prefix=True)
+            == [PrefillChunk(word, word, word)] * 4
+        )
 
 
 def test_pad_chunks(expect_error):

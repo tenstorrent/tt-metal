@@ -37,6 +37,9 @@ def env(monkeypatch):
         monkeypatch.setattr(producer, "SP_FACTOR", sp)
         monkeypatch.setattr(producer, "MTP_LEVELS", 0)
         monkeypatch.setattr(producer, "FORWARD_CHUNKS", forward_chunks)
+        # The record layout the recorded bytes assume, whatever the ambient PREFILL_TOKEN_WINDOW / _CACHED_PREFIX.
+        monkeypatch.setattr(producer, "TOKEN_WINDOW", 0)
+        monkeypatch.setattr(producer, "CACHED_PREFIX", False)
 
     return set_env
 
@@ -172,6 +175,17 @@ def test_single_chunk_payload_unchanged(env, start):
     assert np.array_equal(rows, producer._h2d_rows(producer._chunk_slice(pool, start, isl), start))
     assert mtp is None
     assert metadata == struct.pack("<3I", 2, start, isl)
+
+
+def test_single_chunk_payload_with_the_cached_prefix_word(env, monkeypatch):
+    """PREFILL_CACHED_PREFIX=1 widens the record by the cached_prefix word; the producer's requests start cold (0)."""
+    env(forward_chunks=1)
+    monkeypatch.setattr(producer, "CACHED_PREFIX", True)
+    pool = list(range(10, 10 + 2 * C))
+    _, _, metadata = producer._forward_payload([producer.ChunkPush(2, 0, C, 2 * C - 100, 2 * C - 100)], lambda s: pool)
+    assert metadata == struct.pack("<4I", 2, C, 2 * C - 100, 0)
+    _, _, metadata = producer._shutdown_payload()
+    assert metadata == struct.pack("<iiii", -1, -1, -1, -1)
 
 
 def test_single_chunk_shutdown_unchanged(env):

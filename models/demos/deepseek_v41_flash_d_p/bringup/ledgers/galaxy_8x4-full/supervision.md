@@ -1641,3 +1641,22 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   model_bringup's history with `git merge -s ours` of the backup (no file change). Also the new model_bringup's history:
   everything up to the 2026-11-19 fork is there in rebased form (Phase 1 rebase); MB's 78 post-fork commits only on the
   backup branch (their content carried by CO.1 / bit-identical per CV.1).
+
+### 2026-12-02 ~19:05-19:12 UTC: new overseer session 1f2dbf3c after the node reset (job 250884, booted 16:01:15)
+- Box: no chip-in-use locks, no other users' device jobs; `recover-hosts --skip-reset` succeeded (attempt 1; its
+  cluster-health store write on /data/dcamp failed: disk quota, not ours); test_box PASS (30 s).
+- RAM baseline (free -m): after boot used 46.1 GB, available 335.6 GB; after recover-hosts + box test used 46.3 / avail
+  335.4 GB (device open ~+0.3 GB); resident runner started (ready in 14 s, no model yet): used 47.3 / avail 334.4 GB.
+- Orchestrator: `resume --until GR.1 --attempts 3` in tmux orch (log runs/galaxy_8x4-full/run1/orchestrator.log; a first
+  launch logged to the wrong path for ~1 min before any gate and was restarted). DG.1's gate first, then GR.1. Watch
+  armed, 15-min guard (cron 4,19,34,49).
+- Owner asked (open): push the local commits under both names; tag model_bringup_old_20261202 on 0b09a80c16f.
+- 19:12 UTC: the first resume paused before DG.1 had started (my pause, meant to stop before GR.1). Queued the final
+  gate-only verification (paths [], a failure comes to me), split one model load per gate (spec tests.one_load):
+  VF.1 5120 40 layers (ladder last rung accuracy, determinism x2, decoder-skip, contract, outside history, cross-branch vs
+  mb_cl1_5120, DG.1's never-run 5120 tests: compressed-KV served, cache starts, KV layout, adapter acks, and the tt-d-gen
+  runner tests contract / smoke / dsv4disag); VF.2 8192 40 layers (8192 accuracy, cross-branch vs bt_cv1_8192 off and decode,
+  stateless, DG.1's header tail); VF.3 5120 layers 0-20 (ladder steady + resumed, no-rebuild); VF.4 packed 8192 (strict
+  no-rebuild, ladders 4x2k / 4x1792s / 8x1k steady + resumed, deep sweep). Chain GR.1 -> VF.1..VF.4. Running now:
+  `resume --until DG.1`; after DG.1 passes: spec serving.server_repo -> /scratch/$USER/tt-d-gen-dsv4disag, then
+  `resume --until VF.4`.

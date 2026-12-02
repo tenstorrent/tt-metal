@@ -24,6 +24,7 @@ from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.media_stub import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
+    PAD_ID,
     SHUTDOWN_WORD,
     MediaRef,
     PrefillChunk,
@@ -132,7 +133,7 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, TOKEN_WINDOW, CACHED_PREFIX
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
     # runner's H2D mapper (PREFILL_SP_AXIS) places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
@@ -144,11 +145,18 @@ def _load_env_config(check_budget: bool = True) -> None:
     ), f"PREFILL_FORWARD_TOKENS_BUDGET={forward_tokens_budget} must be a multiple of PREFILL_CHUNK_SIZE={CHUNK_SIZE}"
     FORWARD_CHUNKS = max(forward_tokens_budget // CHUNK_SIZE, 1)
     MAX_SEQ_LEN = int(os.environ.get("PREFILL_MAX_SEQ_LEN", CHUNK_SIZE * 16))
+    # Ids before each chunk in its record (prefill_chunk.py); must match the runner's PREFILL_TOKEN_WINDOW.
+    TOKEN_WINDOW = int(os.environ.get("PREFILL_TOKEN_WINDOW", 0))
+    # The cached_prefix word in each record (prefill_chunk.py); must match the runner's PREFILL_CACHED_PREFIX. The
+    # producer's requests start cold, so it sends 0.
+    CACHED_PREFIX = int(os.environ.get("PREFILL_CACHED_PREFIX", 0)) != 0
     # Must match the runner's. PREFILL_PRODUCER_MEDIA="start:num_tokens,..." places synthetic images at those prompt
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(
+        FORWARD_CHUNKS, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX
+    )
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
     assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
     # Every chunk of a forward may sit at the same positions (one per slot), so size K for the busiest window.
@@ -185,9 +193,17 @@ def _media_refs(chunks, prompt_lens) -> list:
     ]
 
 
+def _prev_ids(pool, actual_start: int) -> tuple:
+    """The pool's ids at the TOKEN_WINDOW positions before ``actual_start``, PAD_ID below position 0."""
+    ids = [int(i) for i in pool[max(0, actual_start - TOKEN_WINDOW) : actual_start]]
+    return tuple([PAD_ID] * (TOKEN_WINDOW - len(ids)) + ids)
+
+
 def _pack_metadata(chunks, refs=()) -> bytes:
     validate_media_refs(refs, chunks)
-    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS)
+    return pack_forward_metadata(
+        chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX
+    )
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:
@@ -246,14 +262,20 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
     if FORWARD_CHUNKS == 1:
         (p,) = pushes
         pool = pool_of(p.slot_id)
-        chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end)]
+        chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool, p.actual_start))]
         return (
             _h2d_rows(_chunk_slice(pool, p.actual_start, p.actual_isl), p.actual_start),
             _mtp_rows(pool, p.actual_start, p.actual_isl, actual_end=p.actual_end),
             _pack_metadata(chunks, _media_refs(chunks, [p.actual_isl])),
         )
     pushes = _partial_runs_last(pushes)
-    chunks = pad_chunks([PrefillChunk(p.slot_id, p.actual_start, p.actual_end) for p in pushes], FORWARD_CHUNKS)
+    chunks = pad_chunks(
+        [
+            PrefillChunk(p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool_of(p.slot_id), p.actual_start))
+            for p in pushes
+        ],
+        FORWARD_CHUNKS,
+    )
     tokens = [_chunk_slice(pool_of(p.slot_id), p.actual_start, p.actual_isl) for p in pushes]
     tokens += [[1] * CHUNK_SIZE] * (FORWARD_CHUNKS - len(pushes))
     rows = _h2d_forward_rows(tokens, [c.actual_start for c in chunks])
@@ -294,7 +316,10 @@ def _shutdown_payload() -> tuple:
     mtp = _mtp_rows([], 0)
     if mtp is not None:
         mtp = np.concatenate([mtp] * FORWARD_CHUNKS, axis=-1)  # one block per chunk position
-    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    sentinel = sentinel_metadata(
+        SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX
+    )
+    return rows, mtp, sentinel
 
 
 def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):
