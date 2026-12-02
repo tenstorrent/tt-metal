@@ -307,26 +307,10 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     const uint32_t HV = d.HV;
     const float scale = scale_opt.has_value() ? *scale_opt : (1.0f / std::sqrt(static_cast<float>(K)));
     (void)Bs;
-    // The geometry: the program config's rules, then what this build serves.
+    // The geometry, with the program config's rules.
     const auto grid = dev->compute_with_storage_grid_size();
     const FusedRecurrentGdnGeometry geo =
         resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, program_config);
-    const uint32_t asked_units_per_core = program_config ? program_config->units_per_core.value_or(1u) : 1u;
-    TT_FATAL(
-        asked_units_per_core == 1,
-        "{}: this build runs one unit per core: program_config.units_per_core must be 1, got {}",
-        kOp,
-        asked_units_per_core);
-    TT_FATAL(
-        geo.units_per_core == 1,
-        "{}: {} units (B * HV * num_slices = {} * {} * {}) exceed the {} compute cores: this build runs one unit per "
-        "core",
-        kOp,
-        geo.num_units,
-        B,
-        HV,
-        geo.num_slices,
-        grid.x * grid.y);
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,

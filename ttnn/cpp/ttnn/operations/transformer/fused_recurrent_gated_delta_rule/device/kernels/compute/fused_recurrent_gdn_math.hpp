@@ -92,9 +92,9 @@ using StateCb = gdn_decode_cb::StateCb;
 // read pointer equals the utd id's (both start at the CB base, and the CB holds exactly one state that is produced and
 // consumed whole, so they stay equal). A no-op in release builds.
 // Points the read pointer of a format view (a second id over a CB's allocation that is never pushed or popped) at the
-// CB's current read position, on the unpack thread, so copy_tile through the view reads the tiles the CB's wait_front
-// made visible. Needed for a CB that holds more than one set of its data (the double-buffered token CBs); the state
-// CBs hold exactly one and need no sync.
+// CB's current read position, on the unpack thread, so a read through the view reads the tiles the CB's wait_front
+// made visible. Needed for a CB that holds more than one set of its data: the double-buffered token CBs, and S, which
+// holds two states. The ring CBs s2 and s3 hold exactly one and need no sync.
 inline void sync_cb_view(uint32_t view, uint32_t cb) {
     UNPACK((get_local_cb_interface(view).fifo_rd_ptr = get_local_cb_interface(cb).fifo_rd_ptr));
 }
@@ -220,12 +220,16 @@ void constants_pass(
 // Read pass: r16[j] <- sum_ki qk16[ki] x S_cur[ki*Vt + j], up to kDstTiles output tiles per acquire. Waits on the
 // state's utd id and unpacks it through its mm view. Waits qk16 (Kt) and S_cur (Kt*Vt); pushes r16 (Vt).
 template <uint32_t Kt, uint32_t Vt>
-void read_pass(uint32_t cb_qk16, StateCb s_cur, uint32_t cb_r16) {
+void read_pass(uint32_t cb_qk16, StateCb s_cur, uint32_t cb_r16, bool sync_view = false) {
     const uint32_t cb_s_cur = s_cur.mm;
     CircularBuffer qk(cb_qk16), s(s_cur.utd), r(cb_r16);
     qk.wait_front(Kt);
     s.wait_front(Kt * Vt);
-    check_state_views(s_cur);
+    if (sync_view) {
+        sync_cb_view(s_cur.mm, s_cur.utd);
+    } else {
+        check_state_views(s_cur);
+    }
     r.reserve_back(Vt);
     reconfig_full_operand<SrcOrder::Reverse>(cb_qk16, cb_s_cur);
     matmul_init(cb_qk16, cb_s_cur, 0);
@@ -302,15 +306,26 @@ void vector_pass(uint32_t cb_r16, uint32_t cb_v16, uint32_t cb_ebc16, uint32_t c
 // copy), so the bits are identical to read_pass + vector_pass. Waits on the state's utd id and unpacks it through its
 // mm view, column by column: (j + 1) * Kt tiles before column j, since the reader pushes the t = 0 state in column
 // groups of Kt as the columns land (its tiles sit at slot i*Vt + j throughout; the count is the number of landed
-// columns times Kt) and every other producer has pushed the whole state before the pass starts. Waits qk16 (Kt), S_cur
-// (as above), v16 (Vt), ebc16 (1); pushes u16 (Vt) and out16 (Vt).
+// columns times Kt) and every other producer has pushed the whole state before the pass starts. With sync_view the mm
+// view's read pointer is first set to the utd id's (S, which holds two states); otherwise the two are asserted equal.
+// Waits qk16 (Kt), S_cur (as above), v16 (Vt), ebc16 (1); pushes u16 (Vt) and out16 (Vt).
 template <uint32_t Kt, uint32_t Vt>
 void read_vector_pass(
-    uint32_t cb_qk16, StateCb s_cur, uint32_t cb_v16, uint32_t cb_ebc16, uint32_t cb_u16, uint32_t cb_out16) {
+    uint32_t cb_qk16,
+    StateCb s_cur,
+    uint32_t cb_v16,
+    uint32_t cb_ebc16,
+    uint32_t cb_u16,
+    uint32_t cb_out16,
+    bool sync_view = false) {
     const uint32_t cb_s_cur = s_cur.mm;
     CircularBuffer qk(cb_qk16), s(s_cur.utd), v(cb_v16), ebc(cb_ebc16), u(cb_u16), out(cb_out16);
     qk.wait_front(Kt);
-    check_state_views(s_cur);
+    if (sync_view) {
+        sync_cb_view(s_cur.mm, s_cur.utd);
+    } else {
+        check_state_views(s_cur);
+    }
     v.wait_front(Vt);
     ebc.wait_front(1);
     u.reserve_back(Vt);
@@ -443,7 +458,8 @@ struct NoHook {
 // (one acquire per V tile for the products and the vector chain; r16 unused) instead of read_pass + vector_pass; the
 // bits are the same. `hook(p)` is called after pass p (0 constants, 1 read, 2 vector, 3 update; fused: 1 after the
 // fused pass and no 2); the gtest stamps the MATH clock there, the op passes nothing. update_run is the update pass's
-// run: kUpdateGroup, or update_run_row(Vt) for a call's last token.
+// run: kUpdateGroup, or update_run_row(Vt) for a call's last token. sync_s_cur_view: s_cur holds more than one state
+// (S), so its mm view is synced before the read.
 template <uint32_t Kt, uint32_t Vt, bool FuseReadVector = false, bool Norm = false, typename Hook = NoHook>
 void decode_token(
     const TokenCbs& cb,
@@ -453,7 +469,8 @@ void decode_token(
     uint32_t scale_bits,
     bool pop_inputs = true,
     Hook&& hook = Hook{},
-    uint32_t update_run = kUpdateGroup) {
+    uint32_t update_run = kUpdateGroup,
+    bool sync_s_cur_view = false) {
     constexpr uint32_t kv = Kt * Vt;
     constants_pass<Kt, Norm>(
         cb.gcol32,
@@ -469,10 +486,10 @@ void decode_token(
         scale_bits);
     hook(0);
     if constexpr (FuseReadVector) {
-        read_vector_pass<Kt, Vt>(cb.qk16, s_cur, cb.v16, cb.ebc16, cb.u16, cb.out16);
+        read_vector_pass<Kt, Vt>(cb.qk16, s_cur, cb.v16, cb.ebc16, cb.u16, cb.out16, sync_s_cur_view);
         hook(1);
     } else {
-        read_pass<Kt, Vt>(cb.qk16, s_cur, cb.r16);
+        read_pass<Kt, Vt>(cb.qk16, s_cur, cb.r16, sync_s_cur_view);
         hook(1);
         vector_pass<Vt>(cb.r16, cb.v16, cb.ebc16, cb.u16, cb.out16);
         hook(2);
