@@ -124,6 +124,10 @@ elif args and args[0].endswith("ttrun.py"):
         else:
             lines = ["rank %d=worker%d slot=0\n" % (i, i) for i in range(4)]
         rankfile.write_text("".join(lines))
+    # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
+    # runner only if the launch exports it.
+    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE"):
+        os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
     record("probe")
@@ -687,13 +691,14 @@ class MultirankPccHarnessTests(unittest.TestCase):
             self.assertIn(f"export {key}={value};", launch)
         runner = self.one_record(records, "runner")["env"]
         self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+        for key, value in knobs.items():
+            self.assertEqual(runner[key], value)
 
     def test_the_callers_trace_setting_wins_over_the_models_own(self):
         """mistral4's RUNNER_ENV exports PREFILL_USE_TRACE=1 itself: the caller's eager run is exported after it."""
         result, records = self.run_harness("mistral4", extra_env={"PREFILL_USE_TRACE": "0"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        launch = " ".join(self.one_record(records, "runner_launch")["args"])
-        self.assertLess(launch.index("export PREFILL_USE_TRACE=1;"), launch.rindex("export PREFILL_USE_TRACE=0;"))
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_USE_TRACE"], "0")
 
     def test_a_malformed_split_or_trace_setting_stops_before_launch(self):
         for key, value in (
@@ -728,13 +733,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     self.assertIn("PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks", out)
 
     def test_the_mtp_gate_on_single_host_stages_wants_only_the_last_rank(self):
-        result, records = self.run_harness("glm53", config="sc1", args=["--variant", "mtp_kv_share"])
-        last = int(self.one_record(records, "producer")["env"].get("TEST_MPI_NP", "0") or 0) - 1
-        for mtp_ranks, passes in ((f"{last}", True), (f"{last - 1},{last}", False)):
+        """GLM-5.3 MTP on sc1: four single-host stages, so only rank 3 may report mtp caches."""
+        for mtp_ranks, passes in (("3", True), ("2,3", False)):
             with self.subTest(mtp_ranks=mtp_ranks):
-                result, _ = self.run_harness(
+                result, records = self.run_harness(
                     "glm53", config="sc1", extra_env={"TEST_MTP_RANKS": mtp_ranks}, args=["--variant", "mtp_kv_share"]
                 )
+                self.assertEqual(self.one_record(records, "producer")["env"]["TEST_MPI_NP"], "4")
                 out = result.stdout + result.stderr
                 self.assertIn("PCC GATE PASS" if passes else "PCC GATE FAIL: expected mtp caches", out)
 

@@ -435,7 +435,7 @@ def test_a_packed_forward_divides_its_tail_by_its_chunks(tmp_path):
 def test_a_tail_does_not_time_a_batch_acked_stage(tmp_path):
     logs = _pipeline_logs(tmp_path / "logs", _uniform([120.0, 100.0], [12, 12]), batched_acks=True, tail_ms=(5.0,))
     rec = _measure(logs)
-    assert math.isnan(rec["chunk_time_ms"]["@100k"])
+    assert math.isnan(rec["stage_ms"]["@100k"][-1])
 
 
 def _rank_lines(ranks, tags):
