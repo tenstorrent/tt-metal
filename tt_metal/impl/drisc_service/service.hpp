@@ -155,6 +155,10 @@ private:
     void join(const ll_api::ElfFile& image);
     void launch(const ll_api::ElfFile& image, uint32_t slot);
     void request_attach(uint32_t slot);
+    // Takes back a request the kernel has not acked, keeping the pages pinned until the kernel cannot write them: it
+    // clears the request, writes DETACH, waits for one slot scan, and if that scan attached, for FREED. False when the
+    // kernel neither scans nor stops in time, so it may still attach and write them.
+    bool withdraw_attach();
     bool acked() const;
     std::optional<uint64_t> post(const abi::KernelCommand& command);
     bool in_own_bank(const abi::NocEndpoint& endpoint, uint32_t size) const;
