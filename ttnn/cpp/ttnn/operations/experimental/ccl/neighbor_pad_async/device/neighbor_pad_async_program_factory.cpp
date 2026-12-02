@@ -399,7 +399,9 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
     const uint32_t w_sem_addr = static_cast<uint32_t>(operation_attributes.w_neighbor_semaphore.address());
     const NeighborPadKernelPresence presence =
         layout.has_value()
-            ? NeighborPadKernelPresence{.has_local_copy = !layout->local_copy_cores.empty(), .has_w_fabric = true}
+            ? NeighborPadKernelPresence{
+                  .has_local_copy = !layout->local_copy_cores.empty(),
+                  .has_w_fabric = operation_attributes.pad_dim2.has_value()}
             : neighbor_pad_kernel_presence(operation_attributes, tensor_args.input_tensor);
 
     // Local reader/writer, when present, sit at indices 2 and 3. They have no semaphore CRTAs.
