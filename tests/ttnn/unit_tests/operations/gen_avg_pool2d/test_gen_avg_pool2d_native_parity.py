@@ -70,7 +70,14 @@ def test_zero_batch_refused(device, expect_error):
     x = ttnn.from_torch(torch.randn(1, 1, 64, 32, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "Batch size must be greater than 0"):
         gen_avg_pool2d(
-            input_tensor=x, batch_size=0, input_h=8, input_w=8, channels=32, kernel_size=[8, 8], stride=[1, 1], padding=[0, 0]
+            input_tensor=x,
+            batch_size=0,
+            input_h=8,
+            input_w=8,
+            channels=32,
+            kernel_size=[8, 8],
+            stride=[1, 1],
+            padding=[0, 0],
         )
 
 
@@ -78,7 +85,9 @@ def test_zero_batch_refused(device, expect_error):
 def test_adaptive_zero_output_size_refused(device, expect_error, output_size):
     x = ttnn.from_torch(torch.randn(1, 1, 64, 32).bfloat16(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "Adaptive pool output_size must be non-zero"):
-        gen_adaptive_avg_pool2d(input_tensor=x, batch_size=1, input_h=8, input_w=8, channels=32, output_size=output_size)
+        gen_adaptive_avg_pool2d(
+            input_tensor=x, batch_size=1, input_h=8, input_w=8, channels=32, output_size=output_size
+        )
 
 
 @pytest.mark.parametrize("input_hw, output_hw", [(6, 4), (10, 4)])
@@ -88,5 +97,53 @@ def test_adaptive_non_uniform_windows_refused(device, expect_error, input_hw, ou
     )
     with expect_error(RuntimeError, "do not produce uniform pooling behavior"):
         gen_adaptive_avg_pool2d(
-            input_tensor=x, batch_size=1, input_h=input_hw, input_w=input_hw, channels=32, output_size=[output_hw, output_hw]
+            input_tensor=x,
+            batch_size=1,
+            input_h=input_hw,
+            input_w=input_hw,
+            channels=32,
+            output_size=[output_hw, output_hw],
         )
+
+
+def _pad_to_tile_device(act, device):
+    t = ttnn.Tensor(act, ttnn.bfloat16)
+    s = list(act.shape)
+    if s[-2] % 32 or s[-1] % 32:
+        t = t.pad_to_tile(0.0)
+    return t.to(device)
+
+
+@pytest.mark.parametrize(
+    "nhwc, kernel, stride, padding",
+    [
+        ([1, 7, 7, 2048], (3, 3), (2, 2), (1, 1)),
+        ([2, 5, 17, 56], (2, 2), (2, 2), (0, 0)),
+        ([1, 9, 30, 64], (3, 3), (1, 1), (1, 1)),
+        ([3, 4, 13, 40], (2, 3), (1, 2), (1, 1)),
+    ],
+    ids=["c2048_k3s2p1", "c56_k2s2", "w30_k3s1p1", "c40_k2x3"],
+)
+def test_avg_pool2d_legacy_pad_to_tile(device, nhwc, kernel, stride, padding):
+    """avg_pool2d on a pad_to_tile RM [N, H, W, C] input: rows are padded-W pages apart."""
+    torch.manual_seed(0)
+    N, H, W, C = nhwc
+    act = torch.randn(nhwc, dtype=torch.bfloat16).float()
+    out = gen_avg_pool2d(_pad_to_tile_device(act, device), N, H, W, C, list(kernel), list(stride), list(padding))
+    golden = torch.nn.functional.avg_pool2d(act.permute(0, 3, 1, 2), kernel, stride, padding)
+    Ho, Wo = golden.shape[-2:]
+    out = ttnn.to_torch(out).float().reshape(N, Ho, Wo, C).permute(0, 3, 1, 2)
+    assert_with_pcc(golden, out, 0.999)
+    torch.testing.assert_close(out, golden, atol=3e-2, rtol=0)
+
+
+@pytest.mark.parametrize("nhwc, out_hw", [([1, 6, 30, 64], (3, 5)), ([2, 4, 16, 56], (2, 4))], ids=["w30", "c56"])
+def test_adaptive_legacy_pad_to_tile(device, nhwc, out_hw):
+    torch.manual_seed(0)
+    N, H, W, C = nhwc
+    act = torch.randn(nhwc, dtype=torch.bfloat16).float()
+    out = gen_adaptive_avg_pool2d(_pad_to_tile_device(act, device), N, H, W, C, list(out_hw))
+    golden = torch.nn.functional.adaptive_avg_pool2d(act.permute(0, 3, 1, 2), out_hw)
+    out = ttnn.to_torch(out).float().reshape(N, out_hw[0], out_hw[1], C).permute(0, 3, 1, 2)
+    assert_with_pcc(golden, out, 0.999)
+    torch.testing.assert_close(out, golden, atol=3e-2, rtol=0)

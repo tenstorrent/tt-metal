@@ -233,7 +233,7 @@ void kernel_main() {
             auto issue_row_rm = [&](uint32_t h, uint32_t slot) {
                 const uint32_t slot_base = ring_base + slot * ring_row_bytes;
                 noc_async_read_set_trid(TRID_ROW0 + slot);
-                const uint32_t row_page0 = (run.n * H + h) * W;
+                const uint32_t row_page0 = rm_row_page(run.n, h);
                 for (uint32_t p = 0; p < sW; ++p) {
                     for (uint32_t q = 0;; ++q) {
                         const uint32_t wp_ = q * sW + p;
@@ -270,7 +270,7 @@ void kernel_main() {
                 for (uint32_t wp_ = in_hi; wp_ < wr.span; ++wp_) {
                     zero_fill(ring_pos_addr(slot_base, wp_ % sW, wp_ / sW), S_in);
                 }
-                const uint32_t p_lo = (run.n * H + h) * W + wr.w_lo;
+                const uint32_t p_lo = rm_row_page(run.n, h) + wr.w_lo;
                 const uint32_t p_end = p_lo + row_cnt;
                 const uint32_t rot = row_nruns > 0 ? read_rot % row_nruns : 0;
                 for (uint32_t i = 0; i < row_nruns; ++i) {
@@ -299,7 +299,7 @@ void kernel_main() {
                 for (uint32_t wp_ = in_hi; wp_ < wr.span; ++wp_) {
                     zero_fill(ring_pos_addr(slot_base, wp_ % sW, ring_slot(wp_ / sW, dK)), S_in);
                 }
-                const uint32_t row_page = (run.n * H + h) * W;  // page of w = 0
+                const uint32_t row_page = rm_row_page(run.n, h);  // page of w = 0
                 const uint32_t p_end = row_page + wr.w_hi;
                 constexpr uint32_t n_ph = kW < sW ? kW : sW;
                 for (uint32_t i0 = 0; i0 < n_ph * run_P; ++i0) {
@@ -560,7 +560,7 @@ void kernel_main() {
                     const uint32_t pos0 = (g0 + k * chunk) * STICKS_PER_GROUP;
                     const uint32_t pos1 = umin(part_pos_end, pos0 + chunk * STICKS_PER_GROUP);
                     for (uint32_t pos = pos0; pos < pos1; ++pos) {
-                        read_stick(in_acc, n * HW + pos, c0, wp + (pos - pos0) * S_in, stick_bytes);
+                        read_stick(in_acc, rm_pos_page(n, pos), c0, wp + (pos - pos0) * S_in, stick_bytes);
                     }
                     if (pos1 < pos0 + chunk * STICKS_PER_GROUP) {
                         // empty slots of the last group (+ unused groups) are summed: they must be zero

@@ -282,7 +282,7 @@ should also help **013** `(1,56,56,1)`, whose 2 B sticks make it even more issue
 misses its latency bar (30.7 µs vs tt-metal 20.5 µs). Record its time after the change. It is not the target,
 since perf work targets flagged shapes, but it must not get slower.
 
-### [ ] Refinement 7 — Native parity gaps found by tt-metal's own avg-pool tests (pad_to_tile input, over-covering height shard, native refusals)
+### [x] Refinement 7 — Native parity gaps found by tt-metal's own avg-pool tests (pad_to_tile input, over-covering height shard, native refusals)
 
 **Type**: bug fix
 
@@ -328,3 +328,10 @@ golden: the op is closer to the float32 result than native there.
 **Done when**:
 - `test_gen_avg_pool2d_native_parity.py` passes (13 of 13).
 - Golden suite green (the 21 cases, the 45 regression rows, the numerics tests), unit suites green.
+
+**Outcome**: parity file 13/13 (+6 added pad_to_tile cases for avg_pool2d / adaptive, all pass: those entries are
+fixed, not refused), golden 21/21, regression 48/48, unit 80/80. Padded RM input: new CT `row_pitch` (padded W) in every
+RM stick address (R1 sticks / bank runs / direct, R2); the `row_pitch == W` branch is constexpr, so unpadded cells
+compile the same address math. Over-covering shard: `_r2_chunk` gave the chunk CBs `max(budget/2, budget - fixed)`, over
+the budget when the fixed CBs passed half of it; now `budget - fixed` (provably the same chunk for every plan that fit
+before). Perf not re-measured: no golden-case kernel code or plan changes.

@@ -266,3 +266,28 @@
 - Issues encountered: the previous session stopped before it finished. This commit adds its last cleanup diff,
   verified.
 - Tests added: 013 added to the `test_gen_avg_pool2d_perf.py` guard list.
+
+## Refinement 7 — Native parity gaps found by tt-metal's own avg-pool tests (pad_to_tile input, over-covering height shard, native refusals)
+- Date: 2026-12-02
+- What was done:
+  - Legacy `pad_to_tile` row-major input: a new compile-time arg `row_pitch` (pages per (n, h) image row = the
+    input's padded W for RM `[.., H, W, C]` inputs, else W) feeds every RM stick address through `rm_row_page` /
+    `rm_pos_page` (common.hpp): R1 per-stick, bank-run and direct row reads, and R2's group reads. Only the logical
+    W x H positions are read; the padded C lanes are zeros from `pad_to_tile(0.0)` and the logical C slice is what
+    gets written. The `row_pitch == W` branch is `if constexpr`, so unpadded inputs compile the same address math.
+    Global, avg_pool2d and adaptive are all right on such input (none refused).
+  - Over-covering HEIGHT shard (`[1,1,49,2048]` on 2 cores of 32 rows): the R2 chunk solve (`_r2_chunk`) gave the
+    chunk CBs `max(budget // 2, budget - fixed)`, which over-ran the budget once the fixed CBs passed half of it
+    (C_t = 32 on 2 cores). Now `budget - fixed`. For every plan that fit before, the balanced chunk is provably
+    unchanged (balancing is monotone and idempotent). R2 reads only positions < H*W, so the 15 rows past the end of
+    the second shard are never read.
+  - Native refusals: `Pool2D: Batch size must be greater than 0, got {N}` (all three entries, before the planner),
+    `Adaptive pool output_size must be non-zero, got (oh, ow)`, and the non-uniform adaptive refusal now uses the
+    native wording (`... Calculated pooling parameters (kernel=[..], stride=[..], padding=[..]) do not produce uniform
+    pooling behavior, ... Input shape: (H,W), Output shape: (oh,ow).`).
+- Accuracy achieved: pad_to_tile global cases pass assert_with_pcc (0.99) + atol 2e-2; avg_pool2d / adaptive
+  pad_to_tile cases pass PCC 0.999 + atol 3e-2; the over-covering shard gives 1.0 on all-ones, PCC >= 0.999 random.
+- Golden test progress: golden 21/21, regression 48/48; unit suites (main, row_reads, sharded, split, tile_out) 80/80.
+- Issues encountered: None. Perf not re-measured: no golden case's plan or generated address math changes.
+- Tests added: `test_gen_avg_pool2d_native_parity.py` + `test_avg_pool2d_legacy_pad_to_tile` (4 cases) and
+  `test_adaptive_legacy_pad_to_tile` (2 cases).

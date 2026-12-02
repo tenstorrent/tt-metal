@@ -107,7 +107,10 @@ constexpr bool r2_bank_affine = r2_bank_stride != 0;
 // ---- R1 RM output bank-run writes (Refinement 6): the writer gathers each finished row segment (L1 -> L1) into
 // cb_out_stage in output-bank order (class c = j mod nb, then j div nb) and issues one write per DRAM bank run.
 constexpr bool out_runs = get_compile_time_arg_val(57) != 0;
-constexpr uint32_t num_common_ct_args = 58;
+// ---- RM input row pitch (Refinement 7): pages per (n, h) image row. W, or the padded W of a legacy pad_to_tile
+// row-major tensor (its padded shape pads W and C to 32; only the first W pages of a row are logical).
+constexpr uint32_t row_pitch = get_compile_time_arg_val(58);
+constexpr uint32_t num_common_ct_args = 59;
 
 constexpr uint32_t OUT_RM = 0;
 constexpr uint32_t OUT_TILE_DIRECT = 1;
@@ -345,6 +348,16 @@ inline void decode_r2(uint32_t u, uint32_t& n, uint32_t& c_blk) {
 }
 constexpr uint32_t HW = H * W;
 constexpr uint32_t r2_num_groups = (HW + 31) / 32;
+// RM input: page of image row (n, h) at w = 0
+inline uint32_t rm_row_page(uint32_t n, uint32_t h) { return (n * H + h) * row_pitch; }
+// RM input: page of position pos = h * W + w of image n
+inline uint32_t rm_pos_page(uint32_t n, uint32_t pos) {
+    if constexpr (row_pitch == W) {
+        return n * HW + pos;
+    } else {
+        return rm_row_page(n, pos / W) + pos % W;
+    }
+}
 // TILE input: tile-row range of image n
 inline uint32_t r2_tr_first(uint32_t n) {
     if constexpr (form_nhwc) {

@@ -177,6 +177,11 @@ def validate(input_tensor, entry, inputs, *, output_dtype, output_layout):
 # ---------------------------------------------------------------------------
 
 
+def _check_batch(N):
+    if N <= 0:
+        raise RuntimeError(f"Pool2D: Batch size must be greater than 0, got {N}")
+
+
 def _out_len(size, k, s, lo, hi, ceil_mode):
     span = size + lo + hi - k
     out = (-(-span // s) if ceil_mode else span // s) + 1
@@ -271,6 +276,7 @@ def gen_avg_pool2d(
     config_tensor_in_dram: bool = False,
 ) -> ttnn.Tensor:
     N, H, W, C = int(batch_size), int(input_h), int(input_w), int(channels)
+    _check_batch(N)
     kernel = _pair(kernel_size)
     strides = _pair(stride)
     pad4 = _pad4(padding)
@@ -331,6 +337,7 @@ def gen_global_avg_pool2d(
     dtype: ttnn.DataType = None,
 ) -> ttnn.Tensor:
     N, H, W, C = _global_nhwc(input_tensor)
+    _check_batch(N)
     out_dtype = ttnn.bfloat16 if dtype is None else dtype
     inputs = ((N, H, W, C), (H, W), (1, 1), (0, 0, 0, 0), False, True, None)
     validate(input_tensor, "global_avg_pool2d", inputs, output_dtype=out_dtype, output_layout=ttnn.TILE_LAYOUT)
@@ -404,7 +411,10 @@ def gen_adaptive_avg_pool2d(
     reallocate_output: bool = True,
 ) -> ttnn.Tensor:
     N, H, W, C = int(batch_size), int(input_h), int(input_w), int(channels)
+    _check_batch(N)
     oh, ow = _pair(output_size)
+    if oh <= 0 or ow <= 0:
+        raise RuntimeError(f"Adaptive pool output_size must be non-zero, got ({oh}, {ow})")
     kh, sh, pt, pb = _adaptive_axis(H, oh)
     kw, sw, pl, pr = _adaptive_axis(W, ow)
     inputs = ((N, H, W, C), (kh, kw), (sh, sw), (pt, pb, pl, pr), False, False, None)
@@ -417,8 +427,9 @@ def gen_adaptive_avg_pool2d(
     )
     if not (_verify_adaptive_axis(H, oh, kh, sh, pt, pb) and _verify_adaptive_axis(W, ow, kw, sw, pl, pr)):
         raise RuntimeError(
-            f"Adaptive pooling configuration not supported. Input ({H}, {W}) -> output ({oh}, {ow}) has adaptive "
-            f"windows that no uniform kernel/stride/padding reproduces."
+            f"Adaptive pooling configuration not supported. Calculated pooling parameters (kernel=[{kh},{kw}], "
+            f"stride=[{sh},{sw}], padding=[{pt},{pb},{pl},{pr}]) do not produce uniform pooling behavior, the "
+            f"adaptive windows differ in size. Input shape: ({H},{W}), Output shape: ({oh},{ow})."
         )
     if input_tensor.is_sharded() and applied_shard_scheme is not None:
         raise RuntimeError("A sharding scheme should not be specified for a sharded input tensor.")

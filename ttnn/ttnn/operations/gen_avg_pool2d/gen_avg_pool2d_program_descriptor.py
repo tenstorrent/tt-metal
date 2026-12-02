@@ -489,8 +489,9 @@ def _r2_chunk(C_t, max_items, fp, budget, min_chunks=1):
     zero-filled short last chunk carries less than one item of fill; at least min_chunks chunks per part."""
     fixed = fp(C_t, 0)
     per_chunk_unit = fp(C_t, 1) - fixed  # chunk CB bytes per item
-    room = max(budget // 2, budget - fixed)
-    chunk_fit = max(1, min(max_items, room // per_chunk_unit, _cdiv(max_items, min_chunks)))
+    # the chunk CBs get what the fixed CBs leave (Refinement 7: a budget // 2 floor over-ran the budget once the fixed
+    # CBs passed half of it — a 2-core HEIGHT shard's 32-tile channel block)
+    chunk_fit = max(1, min(max_items, (budget - fixed) // per_chunk_unit, _cdiv(max_items, min_chunks)))
     # balanced chunks: every chunk pushes the same page count (indexed reduce never crosses the CB end),
     # so the short last chunk is zero-filled; balancing keeps that fill below one group/tile-row per chunk.
     n_chunks = _cdiv(max_items, chunk_fit)
@@ -659,6 +660,15 @@ def _shard_plan(input_tensor, in_tile, Ct_total, out_rm):
         width=width,
         cblk_pin=cblk_pin,
     )
+
+
+def _rm_row_pitch(input_tensor, g: PoolGeometry, in_tile, form_nhwc):
+    """Pages per (n, h) row of an RM [.., H, W, C] input: its padded W. A legacy pad_to_tile row-major tensor pads
+    W (and C) to 32, so a row holds padded-W pages of which the first W are logical. Flat inputs are contiguous."""
+    shape = input_tensor.padded_shape
+    if in_tile or not form_nhwc or len(shape) < 3:
+        return g.W
+    return int(shape[-2])
 
 
 def _even_counts(n, k):
@@ -1011,6 +1021,7 @@ def create_program_descriptor(input_tensor, output_tensor, g: PoolGeometry, comp
         SEM_R2_COMBINE,  # 55  R2_split: combiner semaphore id
         nb_dram if regime == REGIME_R2_GLOBAL and bank_affine else 0,  # 56  R2 bank-affine channel-tile stride
         1 if out_runs else 0,  # 57  R1 RM output: bank-run writes from cb_out_stage
+        _rm_row_pitch(input_tensor, g, in_tile, form_nhwc),  # 58  RM input: pages per (n, h) image row
     ]
 
     reader_ct = list(common_ct) + list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
