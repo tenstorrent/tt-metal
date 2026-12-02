@@ -31,4 +31,5 @@ def toy_spec_mul(
     # spec and run args. Nothing here needs to know what those names are.
     io_tensors = [a, b, out]
     spec, run_args, tensor_indices = create_program_artifacts(a, b, out, tile_limit=tile_limit)
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: io_tensors[i] for name, i in tensor_indices.items()}
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)

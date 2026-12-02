@@ -25,7 +25,7 @@ def test_p17_moe_plan(mesh_device):
         pytest.skip("device test")
     import ttnn
     from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as ad
-    from models.demos.deepseek_v41_flash_d_p.tt.moe_block_main_adapter import x_min_piece_bytes
+    from models.demos.deepseek_v41_flash_d_p.tt.moe_block_v2_adapter import x_min_piece_bytes
 
     rows, cols = tuple(mesh_device.shape)
     epc = N_EXPERTS // (rows * cols)

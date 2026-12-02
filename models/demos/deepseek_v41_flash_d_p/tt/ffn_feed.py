@@ -6,7 +6,7 @@
 Under OWN_ROWS each chip holds S/(SP TP) whole rows; the MoE block's fused head takes the column split [S/SP, H/TP].
 With NORM_IN_MHC the attn_residual's mhc_post (collapse_pre + norm_weight) already writes ffn_norm's output; with
 FFN_FEED its feed_output option also sends each 1280-column block of it into the TP peer's head input (a persistent
-buffer at the same address on every chip, tt/moe_block_main_adapter.py feed_buffer) over the fabric, so the MoE layer
+buffer at the same address on every chip, tt/moe_block_v2_adapter.py feed_buffer) over the fabric, so the MoE layer
 runs no all_to_all_async_generic. This module makes the op's two global semaphores (ready, arrival) once a mesh, at
 load, before the MoE blocks place their persistent L1 (they would move under a later allocation)."""
 

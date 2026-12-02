@@ -19,8 +19,8 @@ New op (Marko Staletovic's, no TTNN source on this tree). Blackhole only.
 - (`flat_combine_overlap`, the flat expert overlapped with combine_fabric2d, was removed on 2026-10-27: upstream's
   merged combine_fabric2d has none of its hooks. To be rebuilt on that combine later; CHANGELOG.md.)
 - `flat_routed_expert_with_program`: the flat expert with another op's MeshProgramDescriptor appended (one program per
-  chip; the y writers report each expert to a collector core). Built for `combine_rf/sparse_combine_rf.py` (the
-  router-forwarded fp32 combine; see ../combine_rf/README.md). The caller owns the arena.
+  chip; the y writers report each expert to a collector core). Built for combine_rf's router-forwarded fp32 combine
+  (deleted in deepseek_v41_flash_d_p CL.1; git history). The caller owns the arena.
 - `FlatRoutedExpert` (flat_expert.py): the model-facing wrapper. Builds the plan, lays out / caches the weights
   (`cache_prefix`), owns the expert-id table and done words; `__call__(x, counts, regions, ...)` calls the op.
   `FlatExpert` is the Python ProgramDescriptor builder kept as the parity reference.
@@ -60,7 +60,7 @@ Realistic (use by default):
 - `max_y_writers=0`: (fork addition, DeepSeek-V4.1 2026-10-27) at most this many y writers (down cores + reader
   tails); the down cores are cut in the plan's order before their column split is chosen, the rest idle. 0 = off (the
   plan unchanged). The plan, every call and flat_routed_expert_with_program must pass the same value (plan cache and
-  program keys include it). For an appended combine's L1 hand-off (combine_rf `sparse_combine_rf.L1_MAX_WRITERS`, 32):
+  program keys include it). For an appended combine's L1 hand-off (the deleted combine_rf's `L1_MAX_WRITERS`, 32):
   a Galaxy chip with east DRAM readers in column 7 plans 40 down cores at V4.1-Flash, column 6 plans 32; capped at 32
   both get the 32 x 5-column down split and the same weight-layout cache key.
 - down weights bfp4 under bfp8 gate/up (fork addition, DeepSeek-V4.1 P.27, 2026-11-02): the op takes the down format from the down tensors' dtype (bfloat8_b gate/up with bfloat4_b down / reader-tail down; any other mix is refused); the plan's `down_weights_bf4=False` argument (flat_routed_expert_plan) sizes the down rings / regions in bfp4 tiles. `FlatRoutedExpert(wdtype="bf8d4")` lays them out (`flat_expert.weight_formats`). Off (default): the programs, keys and weight caches before it, unchanged.
@@ -186,18 +186,9 @@ test_weighted_combine_routes.
 ## Used by
 Every model here passes `layout=LEGACY` (the plan, weight caches and numbers they were validated on; Marko's defaults
 wait for an A/B, marko_expert_ops_update_plan_2026-10-27.md step 12).
-- deepseek_v41_flash_d_p P.8: tt/experts.py + tt/weighted_combine.py (the only routed-expert path since FIX.9, which
-  deleted the P.3 `_flat` separate-combine call with routing_weights / hidden): flat_routed_expert_with_program with
-  combine_rf's sparse_combine_rf appended, token_index x (the column's gathered q(x)), math_fidelity, weights_nk,
-  down_fp32, clamped_silu, bfp4 (EXPERTS_IMPL) / bfp8; patch_addresses + extra_addrs (FIX.5, setting
-  EXPERTS_PROGRAM_KEY patch: the 40 layers share one program per pass, no rebuild when xg moves); max_y_writers =
-  the combine's L1 hand-off (32; 2026-10-27, Galaxy chips with east DRAM readers in column 7).
-- deepseek_v41_flash_d_p P.12: tt/shared_expert.py (the only shared-expert path since FIX.9): the shared expert's TP slice as one
-  always-on expert (counts [S], regions [0]; the real width since FIX.1: 576 on TP 4, 1152 on TP 2, no padded lanes;
-  before, zero-padded to 1280), bfp8 weights_nk, token_index into the routed experts' gathered q(x), y_bf16,
-  down_fp32, LoFi / bfp8 x / h (EXPERTS_PRECISION=glm) (the official-numerics path routing_weights = 1 +
-  fp8_act_quant was deleted in FIX.8). 2x2,
-  1024 rows x 1280 x 5120: 250 us a layer vs 1431 us for the ttnn.linear chain.
+- deepseek_v41_flash_d_p: none since CL.1 (2026-12-02). Before it, P.8 / FIX.9 tt/experts.py + the weighted combine
+  (flat_routed_expert_with_program with combine_rf appended) and P.12 tt/shared_expert.py (the shared expert as one
+  always-on expert); both deleted with the flat MoE path: the model runs the MoE block (moe_block_ttnn).
 - glm53_flash_d_p (via glm53_flash_d_p_lb): tt/experts_ag.py (GLM_EXPERTS_MODE=ag): indexed x, y_row_major,
   down_fp32 (GLM_AG_DOWN_FP32=1 default), clamped_silu.
 - glm53_flash_d_p_lb tests (test_flat_*.py).

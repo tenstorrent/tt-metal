@@ -134,8 +134,7 @@ class Engine:
     """The gather engine of one mesh and placement (made once; module docstring)."""
 
     def __init__(self, mesh, nlinks: int, place: str = "col11", signal_core=None):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
-
+        from .mesh_plan import mesh_plan
         from .window_send import _torus
 
         self.mesh, self.place = mesh, place

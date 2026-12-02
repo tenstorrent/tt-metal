@@ -274,12 +274,11 @@ def test_onecall_host(mesh_device, monkeypatch):
 
 
 def _opnames(run, model=None, marks=None) -> None:
-    """(PB.3K) Host time of one warm chunk by ttnn op name (every FastOperation call) and by the caller of every
-    prepared-program run (ttnn.bringup.run_prepared): count and summed ms, the slowest first."""
+    """(PB.3K) Host time of one warm chunk by ttnn op name (every FastOperation call): count and summed ms, the slowest
+    first. (The prepared-program runs it also booked went with that mechanism, P1.8 / CL.1.)"""
     import sys
     from collections import defaultdict
 
-    import ttnn
     from ttnn import decorators
 
     acc = defaultdict(lambda: [0, 0.0])
@@ -296,7 +295,6 @@ def _opnames(run, model=None, marks=None) -> None:
             gcs.append((gc_t[0], (time.perf_counter() - gc_t[0]) * 1e3, info.get("generation")))
 
     orig_call = decorators.FastOperation.__call__
-    orig_rp = ttnn.bringup.run_prepared
     depth = [0]
 
     def call(self, *a, **k):
@@ -318,20 +316,6 @@ def _opnames(run, model=None, marks=None) -> None:
             e[1] += ms
             seq.append((t, ms, self.python_fully_qualified_name.replace("ttnn.", "") + " @" + site))
 
-    def rp(*a, **k):
-        f = sys._getframe(1)
-        t = time.perf_counter()
-        try:
-            return orig_rp(*a, **k)
-        finally:
-            name = f"run_prepared {f.f_code.co_filename.rsplit('/', 1)[-1]}:{f.f_code.co_name}"
-            e = acc[name]
-            e[0] += 1
-            ms = (time.perf_counter() - t) * 1e3
-            e[1] += ms
-            if not depth[0]:
-                seq.append((t, ms, name))
-
     jobs = []  # (start, ms, layer?) of the engram worker's jobs
     pool = getattr(model, "_engram_pool", None)
     orig_submit = pool.submit if pool is not None else None
@@ -350,13 +334,11 @@ def _opnames(run, model=None, marks=None) -> None:
     if pool is not None:
         pool.submit = submit
     decorators.FastOperation.__call__ = call
-    ttnn.bringup.run_prepared = rp
     gc.callbacks.append(gc_cb)
     try:
         e, w = run(False)
     finally:
         decorators.FastOperation.__call__ = orig_call
-        ttnn.bringup.run_prepared = orig_rp
         gc.callbacks.remove(gc_cb)
         if pool is not None:
             pool.submit = orig_submit

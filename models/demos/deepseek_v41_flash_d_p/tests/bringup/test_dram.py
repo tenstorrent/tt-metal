@@ -176,15 +176,15 @@ def _groups(model, state, contract, load_bytes: int) -> dict:
         }
     )
     put("tables", allt)
-    from models.demos.deepseek_v41_flash_d_p.tt import host_alloc, moe_block_adapter
+    from models.demos.deepseek_v41_flash_d_p.tt import host_alloc, moe_block_v2_adapter
 
     regs = {
         "ccl._SITES": ccl._SITES,
         "ccl._PINS": ccl._PINS,
-        "host_alloc._TAIL_OUT": host_alloc._TAIL_OUT,
         "host_alloc._FORKS": host_alloc._FORKS,
-        "moe_block._BLOCKS": moe_block_adapter._BLOCKS,
-        "moe_block._DONE": moe_block_adapter._DONE,
+        "moe_block._BLOCKS": moe_block_v2_adapter._BLOCKS,
+        "moe_block._INPUTS": moe_block_v2_adapter._INPUTS,
+        "moe_block._FEED": moe_block_v2_adapter._FEED,
     }
     put("buffers", _dram_tensors(regs))
     # (before the model's walk: model.state may be this slot's state; the state's walk skips the model it points back

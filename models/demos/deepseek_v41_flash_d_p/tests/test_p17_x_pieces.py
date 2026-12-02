@@ -5,9 +5,9 @@
 fork (ttnn.bringup.moe_block, main's flat routed expert): the flat routed expert's device time at this model's shapes on
 the whole mesh, the plan the model's MoEBlock runs (its arena budget, weights_nk, MOE_DOWN_BANKS), every chip the same
 expert counts. Both sides share one plan and one set of weights: outputs must be bit-identical. Mesh only (resident
-runner, BATCH_SHARED): no model load. test_expert_x_pieces.py is the same measurement on the old block (moe_block_main).
+runner, BATCH_SHARED): no model load. (P1.7's earlier test_expert_x_pieces.py measured the old main block; removed by CL.1.)
 
-Terms: see test_expert_x_pieces.py (x block, pieces, M, flat ms).
+Terms: x block = a token row's x as the flat routed expert reads it, pieces = its reads, M = tokens, flat ms = device time.
 """
 
 from __future__ import annotations

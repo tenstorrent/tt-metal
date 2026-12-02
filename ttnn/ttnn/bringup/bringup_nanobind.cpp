@@ -75,9 +75,6 @@ void bind_embedding(nb::module_& mod);
 namespace ttnn::operations::bringup::gather_engine {
 void bind_gather_engine(nb::module_& mod);
 }
-namespace ttnn::operations::bringup::moe_block_main {
-void bind_moe_block(nb::module_& bringup);
-}
 
 namespace ttnn::bringup {
 
@@ -104,8 +101,6 @@ void py_module(nb::module_& mod) {
     ::ttnn::operations::bringup::mhc_pre_ttnn::detail::bind_mhc_pre_ttnn(mod);
     ::ttnn::operations::bringup::embedding::bind_embedding(mod);
     // END FORKED OPS (fork_op.py)
-    // ttnn.bringup.moe_block_main: Marko Staletovic's C++ MoE block ops (moe_block_main_ttnn/, a submodule)
-    ::ttnn::operations::bringup::moe_block_main::bind_moe_block(mod);
     // ttnn.bringup.gather_engine: deepseek_v41_flash_d_p GE.1's device-side gather engine (gather_engine_ttnn/)
     ::ttnn::operations::bringup::gather_engine::bind_gather_engine(mod);
 }

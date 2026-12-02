@@ -74,9 +74,11 @@ def toy_variance(
     if input_tensor.memory_config().is_sharded():
         sharded.validate(input_tensor)
         spec, run_args, tensor_indices = sharded.create_program_artifacts(input_tensor, output_tensor, std_dev=std_dev)
-        return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+        run_args.tensor_args = {name: io_tensors[i] for name, i in tensor_indices.items()}
+        return ttnn.experimental.generic_op(io_tensors, spec, run_args)
 
     spec, run_args, tensor_indices = create_program_artifacts(
         input_tensor, output_tensor, block_size=block_size, std_dev=std_dev
     )
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: io_tensors[i] for name, i in tensor_indices.items()}
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)

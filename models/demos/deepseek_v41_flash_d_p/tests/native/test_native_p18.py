@@ -8,7 +8,7 @@ prepared-program mechanism on a gated path, against their Python program. Op lev
     stamp_compute / stamp_gather   tt/gather_hide.Stamps (the packed walls' profiled run, PACKED_GATHER_HIDE=on): the
                          chip's wall clock into a slot, one core ((0, 0) / (12th column, 0)); native = ttnn.chunk_program
                          kind STAMP (the kernel verbatim). Python program = Stamps._build(core, slot) through main's
-                         ttnn.generic_op (and through ttnn.bringup.run_prepared while that exists: the route before).
+                         ttnn.generic_op.
                          A clock is not a bit-identical output: checked instead that the named slot gets a non-zero
                          clock on every chip, later calls later clocks, and every other slot keeps its bytes.
     zero_<geo>           tt/served.zero_fill (alloc_served's ND-sharded served slabs, uint8 fp8 index rows, bf16 rows):
@@ -67,14 +67,6 @@ def _chips(t) -> list:
     return [ttnn.to_torch(d).contiguous().view(torch.uint8).reshape(-1) for d in ttnn.get_device_tensors(t)]
 
 
-def _has_prepared() -> bool:
-    try:
-        ttnn.bringup.prepare_program  # noqa: B018
-    except AttributeError:
-        return False
-    return "removed" not in (getattr(ttnn.bringup.prepare_program, "__doc__", "") or "")
-
-
 # --------------------------------------------------------------------------------------------------------- stamps
 def _stamp_case(mesh, where: str) -> dict:
     from models.demos.deepseek_v41_flash_d_p.tt import gather_hide
@@ -94,7 +86,7 @@ def _stamp_case(mesh, where: str) -> dict:
     )
 
     def python(slot):
-        ttnn.generic_op([st.buf], st._build(core, slot))
+        ttnn.generic_op([st.buf, st.buf], st._build(core, slot))  # (main generic_op: >= 2 io tensors, CL.1)
 
     def clocks():
         out = []
@@ -129,9 +121,6 @@ def _stamp_case(mesh, where: str) -> dict:
     ttnn.synchronize_device(mesh)
     growth = mesh.num_program_cache_entries() - e0
     routes = {"native": lambda: st(where), "python_generic": lambda: python(5)}
-    if _has_prepared():
-        pp = ttnn.bringup.prepare_program(st._build(core), [st.buf], [(0, 1)])
-        routes["python_prepared"] = lambda: ttnn.bringup.run_prepared(pp, [st.buf], [6])
     host = _rounds(mesh, routes)
     ttnn.deallocate(st.buf)
     return {"mismatch": float(bad), "repeat": 0.0, "growth": growth, "host": host}

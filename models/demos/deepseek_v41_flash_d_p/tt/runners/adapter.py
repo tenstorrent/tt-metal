@@ -69,13 +69,12 @@ PAD_ID = 0xFFFFFFFF
 class _FabricPayload(type):
     """``DS41Config.FABRIC_PAYLOAD_SIZE``, read when the runner opens its mesh (runner_utils.open_mesh_device; K-79):
     the payload bringup/hooks.py:device_params gives every bring-up mesh, so the runner's fabric matches the tests':
-    the routed experts' weighted combine (P.8) sends one expert row + trailer per packet (weighted_combine.
-    FABRIC_PAYLOAD, 10880 B). FIX.8, DS41-94: a fixed 4352 hung the runner in FlatWithProgramDeviceOperation. Lazy, so
+    the MoE block's (tt/moe_block_v2_adapter.fabric_payload). FIX.8, DS41-94: a fixed 4352 hung the runner. Lazy, so
     importing the adapter stays light."""
 
     @property
     def FABRIC_PAYLOAD_SIZE(cls) -> int:
-        from models.demos.deepseek_v41_flash_d_p.tt.weighted_combine import fabric_payload
+        from models.demos.deepseek_v41_flash_d_p.tt.moe_block_v2_adapter import fabric_payload
 
         return int(fabric_payload())  # (MOE_BLOCK_SPLIT_ROWS=on: 6208 B)
 

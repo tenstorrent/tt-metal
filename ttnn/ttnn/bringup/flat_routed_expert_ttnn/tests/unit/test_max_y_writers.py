@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """max_y_writers (DeepSeek-V4.1, 2026-10-27): the plan keeps at most this many y writers (down cores + reader tails),
-so an appended combine's L1 hand-off (combine_rf sparse_combine_rf.L1_MAX_WRITERS, 32 landed counters) fits on every
+so an appended combine's L1 hand-off (32 landed counters; that combine was deleted in CL.1) fits on every
 Galaxy chip. A Galaxy chip's DRAM readers sit in columns 0, 1, E, E + 1 by its harvesting: E = 6 leaves V4.1-Flash 32
 down cores of 5 tile columns, E = 7 leaves 40 of 4 (and a weight layout of its own). Capped at 32, an E = 7 chip gets
 the E = 6 chip's down split, so the same weight-layout cache key.
@@ -26,12 +26,14 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from ttnn.bringup.combine_rf.sparse_combine_rf import L1_MAX_WRITERS
 from ttnn.bringup.flat_routed_expert_ttnn.flat_expert import WEIGHT_LAYOUT_KEYS, FlatRoutedExpert
 from ttnn.bringup.flat_routed_expert_ttnn.flat_layouts import LEGACY, flat_layout
 
 pytestmark = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="the flat routed expert is Blackhole-only")
 
+# the model's cap: the old appended combine's L1 hand-off (32 landed counters; the combine was deleted in CL.1, the
+# value is kept here so the plan-cap checks keep their case)
+L1_MAX_WRITERS = 32
 # DeepSeek-V4.1-Flash on 8x4: H 5120, I 2304, 12 local experts of 96 in a column, capacity 5120 (the model's flat_cap)
 H, I, E, NG, M = 5120, 2304, 12, 96, 5120
 # the model's EXPERTS_LAYOUT=marko (tt/experts.py flat_op: rows_hint = round(chunk K / experts), x_helpers 1)

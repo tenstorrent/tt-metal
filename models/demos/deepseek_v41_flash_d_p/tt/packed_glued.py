@@ -686,10 +686,8 @@ class GluedSend:
     COPY_BATCH = 8
 
     def __init__(self, mesh, q_rows: int):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
-        from ttnn.bringup.combine_rf.sparse_combine_l1 import route
-
         from .attention import RING
+        from .mesh_plan import mesh_plan, route
         from .window_send import _torus, segments
 
         self.mesh = mesh

@@ -15,14 +15,7 @@ frees. This module removes the ones whose buffer can be one load-time buffer:
    ``ccl.SITE_MISSES``). Reuse is safe: each site's result is read and dropped inside its step, each chip runs its
    programs in order, and high_bw_all_gather's ready fence keeps a chip from writing a neighbour's output before that
    neighbour started the same call (P.4, the persistent window gathers of P.11 use the same rule).
-2. The block MoE (models/demos/moe_block, outside this model's paths: installed on the built block's instances, as
-   P.14's prepared_tail):
-   - the exchange checks with ``arena_fits`` that its L1 arena would land where its programs baked it, by allocating
-     the arena and freeing it, and its call then allocates the same arena again (2 L1 allocations of ~150-180 us a
-     layer). ``KeptProbeK3`` keeps the probe as the call's arena (the same address by construction): one allocation.
-   - the fused tail (tt/prepared_tail.ShapeKeyedTailA2A, PREPARED_ALL=on) writes a load-time output [S/SP, H/TP]
-     instead of allocating one a call (``reserve_tail_out`` from TtMoEBlockLayer's constructor); the model frees the
-     MoE output after the layer's mhc_post, so one buffer serves every layer.
+2. (CL.1, 2026-12-02: the carried block MoE's kept arena probe and fused-tail output went with that path.)
 3. Fixed-shape intermediates of the attention (ATTN_SP32 on: the chip's own S/(SP TP) query rows), each read and
    freed inside its step: q_a's bfloat8_b input and its projection p (freed by the kv step), _q_stock's scaled q_resid
    and wq_b's output, _out_proj's wo_a input and output (``out`` / ``mm_out``: the op's output_tensor /
@@ -36,15 +29,11 @@ itself, never the op's new wrapper of its buffer (DS41-149).
 
 from __future__ import annotations
 
-import types
-
 import ttnn
 
 from . import ccl, lean
 from .cores import worker_grid
 from .settings import settings
-
-_TAIL_OUT: dict = {}  # (id(mesh), chunk) -> (mesh, the fused tail's load-time output)
 
 
 def on() -> bool:
@@ -87,7 +76,7 @@ def reserve_sites(model) -> None:
     # the attention's window kv rows (ATTN_SP32=on: the chip's own S/(SP TP) rows) gathered over TP to the SP row's W
     ccl.reserve(mesh, "attn.kv_tp", [1, 1, rows, 512], bf16, tile)
     _reserve_attention(model)
-    # LEAN_PY=on (P.66): the block MoE's output on the chip's own rows (OWN_ROWS; tt/moe_block_main_adapter._own_rows),
+    # LEAN_PY=on (P.66): the block MoE's output on the chip's own rows (OWN_ROWS; tt/common.own_rows),
     # read by the layer's ffn_residual only
     if lean_on() and getattr(model, "own", False):
         if any(getattr(b, "moe_block", None) is not None for b in model.blocks.values()):
@@ -158,78 +147,6 @@ def concat_out(mesh, site: str, x, w, dtype):
         return None
     s = [1, 1, int(x.shape[-2]), int(x.shape[1]) * int(w.shape[-1])]
     return ccl._site_out(mesh, site, s, dtype, ttnn.TILE_LAYOUT)
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# the block MoE
-# ---------------------------------------------------------------------------------------------------------------------
-
-
-def reserve_tail_out(mesh, chunk: int, hidden: int, own_rows: bool = False) -> None:
-    """Load time (TtMoEBlockLayer): the fused tail's output [1, 1, S/SP, H/TP] bf16 TILE (OWN_ROWS, P.23: the local
-    tail's [1, 1, S/(SP TP), H]), one for every layer."""
-    if not on() or settings.get("PREPARED_ALL") != "on":
-        return
-    key = (id(mesh), int(chunk))
-    hit = _TAIL_OUT.get(key)
-    if hit is not None and hit[0] is mesh:
-        return
-    sp, tp = tuple(mesh.shape)
-    shape = [1, 1, chunk // (sp * tp), hidden] if own_rows else [1, 1, chunk // sp, hidden // tp]
-    t = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-    )
-    ccl.pin(mesh, t)
-    _TAIL_OUT[key] = (mesh, t)
-
-
-def tail_out(mesh, chunk: int):
-    hit = _TAIL_OUT.get((id(mesh), int(chunk)))
-    return hit[1] if hit is not None and hit[0] is mesh else None
-
-
-def _alloc_arena_kept(self, zero=True):
-    """TtK3TokenSplitMoE.alloc_arena (models/demos/deepseek_v3_d_p/tt/moe/tt_k3_token_split_moe.py) with the arena the
-    last ``arena_fits`` probe kept, when there is one; the rest of its body unchanged."""
-    arena = self.__dict__.pop("_kept_probe", None)
-    if arena is None:
-        return type(self).alloc_arena(self, zero)
-    assert (
-        int(arena.buffer_address()) == self.arena_addr
-    ), f"the arena landed at {int(arena.buffer_address())}, not {self.arena_addr}: an L1 tensor outlives its op"
-    if self.desc is None:
-        self.desc, self.l1_args = self.combine.build_l1(self.y, self.out, arena, getattr(self, "_disp", None))
-        self._desc_arena = arena
-    elif not self.routed_only:
-        self.desc = self.combine.rebind(arena)
-    if zero:  # (P1.8: main's ttnn.generic_op; the prepared dispatch is gone; MOE_BLOCK_SRC=carried only)
-        ttnn.generic_op([arena, self.words], self.zero_desc)
-    return arena
-
-
-def _arena_fits_kept(self):
-    """TtK3TokenSplitMoE.arena_fits keeping the probe (it is the arena the call allocates next, at the same address)."""
-    old = self.__dict__.pop("_kept_probe", None)
-    if old is not None:  # (a probe no call took: give it back first, as the original probe would have)
-        ttnn.deallocate(old)
-    arena = ttnn.allocate_tensor_on_device(*self._arena_spec)
-    ok = int(arena.buffer_address()) == self.arena_addr
-    if ok:
-        self._kept_probe = arena
-    else:
-        ttnn.deallocate(arena)
-    return ok
-
-
-def install_moe(blk) -> None:
-    """HOST_ALLOC=on: the built MoEBlock's exchange keeps its arena probe (instance methods; the class is unchanged)."""
-    if not on():
-        return
-    k3 = getattr(getattr(blk, "exchange", None), "block", None)
-    if k3 is None or not hasattr(k3, "_arena_spec") or not hasattr(k3, "arena_addr"):
-        return
-    k3.arena_fits = types.MethodType(_arena_fits_kept, k3)
-    k3.alloc_arena = types.MethodType(_alloc_arena_kept, k3)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

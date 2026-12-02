@@ -102,8 +102,9 @@ def test_missing_tensor_arg_is_rejected(device, expect_error):
     incomplete = dict(tensor_indices)
     incomplete.popitem()
 
-    with expect_error(RuntimeError, "has no entry in tensor_args"):
-        ttnn.generic_op([a, b, out], spec, run_args, incomplete)
+    run_args.tensor_args = {name: [a, b, out][i] for name, i in incomplete.items()}
+    with expect_error(RuntimeError, "has no tensor in run_args.tensor_args"):
+        ttnn.experimental.generic_op([a, b, out], spec, run_args)
 
 
 def test_spec_hash_is_structural(device):
@@ -112,10 +113,10 @@ def test_spec_hash_is_structural(device):
 
     spec1, _, _ = create_program_artifacts(a, b, out)
     spec2, _, _ = create_program_artifacts(a, b, out)
-    assert ttnn.compute_program_spec_hash(spec1) == ttnn.compute_program_spec_hash(spec2)
+    assert ttnn.experimental.compute_program_spec_hash(spec1) == ttnn.experimental.compute_program_spec_hash(spec2)
 
     spec3, _, _ = create_program_artifacts(a, b, out)
     dataflow_buffers = spec3.dataflow_buffers
     dataflow_buffers[0].num_entries = 4
     spec3.dataflow_buffers = dataflow_buffers
-    assert ttnn.compute_program_spec_hash(spec3) != ttnn.compute_program_spec_hash(spec1)
+    assert ttnn.experimental.compute_program_spec_hash(spec3) != ttnn.experimental.compute_program_spec_hash(spec1)

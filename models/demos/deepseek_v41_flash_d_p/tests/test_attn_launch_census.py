@@ -6,8 +6,7 @@ us a call, for the ATTN_FUSE sides.
 
 One model (CENSUS_LAYERS, default one layer of each block type: 0,1,2,3,14,20,21,24; shipped settings,
 ENGRAM_TABLE=resident), the novel prompt chunks 0..CENSUS_CHUNKS-1 back to back per side; the last chunk of the
-second pass is counted. Terms: launch = one outermost ttnn op call (ttnn.decorators.FastOperation) or one
-ttnn.bringup.run_prepared; us a call = its host time (Python wrapper inclusive); section = run_block's step
+second pass is counted. Terms: launch = one outermost ttnn op call (ttnn.decorators.FastOperation); us a call = its host time (Python wrapper inclusive); section = run_block's step
 (signpost); site = the first frame in the model's tt/ code. Prints, per side and layer, launches by section and
 op, and the top call sites; then per side the host ms a chunk (CENSUS_LAYERS layers) and the launch total.
 With CENSUS_COMPARE=1 (default) the sides' layer outputs are compared byte for byte.
@@ -87,8 +86,6 @@ def _install(monkeypatch, census):
 
     w = census.wrap(opname, orig)
     monkeypatch.setattr(D.FastOperation, "__call__", lambda self, *a, **k: w(self, *a, **k))
-    rp = census.wrap(lambda a: "run_prepared", ttnn.bringup.run_prepared)
-    monkeypatch.setattr(ttnn.bringup, "run_prepared", rp)
     orig_sp = profiler.signpost
 
     def signpost(name):

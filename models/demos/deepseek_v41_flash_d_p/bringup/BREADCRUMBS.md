@@ -1716,3 +1716,51 @@
 - Re-run: `gate PK8.1 --spec .../galaxy_8x4-full/spec.yaml --check`; host vs segments: the walls test with
   LADDER_POS=131072,524288 LADDER_CASES=1x8k,2x4k,4x2k,6x1k3,8x1k; gather hiding at 8: test_gather_engine_ab with
   GE_CELLS=lanes8x1k_p262144,...,lanes8x1k_p1024000 (commands in the report).
+
+## CL.1 (perf role, OWNER 2026-12-01: cleanup only, both branches; no behaviour change, no perf work)
+- Expected saving per chunk: 0 ms device, 0 ms host (only code nobody runs is removed; the default path's modules move
+  unchanged). The A/B can show only noise. No previous-behaviour switch: the removed paths are not selectable any more
+  (MOE_IMPL / MOE_BLOCK_SRC keep only "block"), by the owner's order.
+- Before any change: the default path's layer outputs recorded at the start commit fbdbe16a32d (tests/
+  test_cl1_layer_identity.py CL1_ROLE=before; layers 0-24 = every block kind, one single 8192 chunk at history 40960
+  + one glued 4 x 2048 packed chunk at histories 16k-40k with the packed gate's switches; 273 entries, repeat 0):
+  /scratch/$USER/bringup/deepseek_v41_flash_d_p/cl1/dnijemcevic_model_bringup_batching_8192_before.json.
+- Needs only layers 0-24 (every block kind, each a MoE layer), not the full model: the cleanup is bit-identity at
+  layer level; the cross-branch unit is the only 40-layer load.
+- What went: the flat MoE steps (tt/router.py, experts.py's TtExperts, weighted_combine.py, shared_expert.py,
+  moe_add.py and their perf_* / tests), the carried block (models/demos/moe_block's Python ops, tt/moe_block_adapter.py,
+  prepared_tail, se_engine3, tail_a2a), the main block (models/demos/moe_block_main, ttnn.bringup.moe_block_main,
+  tt/moe_block_main_adapter.py), the combine_rf fork, deepseek_v3_d_p tt_k3_token_split_moe, and 13 settings
+  (ROUTER_IMPL, COMBINE_ACC, COMBINE_PLANNER, EXPERTS_SUM, EXPERTS_LAYOUT, EXPERTS_PREFETCH, EXPERTS_PROGRAM_KEY,
+  EXPERTS_XG_PINNED, SE_PACK_PRECISE, MOE_TAIL, MESH_PROGRAMS, TAIL_A2A_PREPARED, PREPARED_ALL). MOE_IMPL, MOE_HEAD,
+  MOE_BLOCK_SRC keep one value each. tt/MOE_BLOCK.md lists it all.
+- Moved first, unchanged: `mesh_plan` / `route` -> tt/mesh_plan.py (owned_gather, packed_glued, engram_device,
+  snapshot_send, tail_send, window_send, gather_engine); `persist_l1` -> flat_routed_expert_ttnn/persist_l1.py; the
+  Ethernet / NoC maps matmul_reduce_scatter reads -> ttnn/ttnn/operations/matmul_reduce_scatter/eth_maps.py.
+- Routed-weight cache (A)(b): on 8x4 bfp4_mse the block already reads its own `.moe_blk.d6c46dc980bc` files (the legacy
+  key of pe43c82f09b5); the deleted main block's `.moe_main.79cf38c77b96` files are byte-identical, so they are read
+  as an alias (`_MAIN_ALIAS` in tt/moe_block_v2_adapter.py, counted in ROUTED_CACHE_STATS). Nothing renamed (/data is
+  read-only).
+- Kept, other models import them: moe_ag (glm53 experts_ag), unified_routed_expert_ffn (glm53, gemma4_a4b, hy4, mimo,
+  xing40), deepseek_v3_d_p tt/moe_block/flat_gather.py (kimi_k3 moe_block_ffn), and the stock edit moe_grouped_topk
+  fp32_selection (glm53 tt/router.py:99; op check in test_cl1_layer_identity). Reverted to main d8954a394ca: generic_op
+  (one-element io_tensors, ProgramSpec form, generic_op_spec_factory) and freeze_program_hashes. The toy ops call
+  `ttnn.experimental.generic_op(io, spec, run_args)` with `run_args.tensor_args` (main #63251).
+- Import-time work found by test_tree_imports: DS41-447 (study tools ran at import), DS41-448 (git grep option order),
+  DS41-449 (main's generic_op needs >= 2 io tensors).
+- Per-chunk values touched: none (no serving-path code changed; only imports moved and dead code removed).
+- Batching identity after: 0 of 273 entries differ vs the start commit, repeat 0, routed-weight cache 25 hits / 0
+  misses, topk op check 0 set mismatches, deterministic.
+- model_bringup is done in a worktree (/scratch/$USER/cl1/tt-metal): its runs need PYTHONPATH=$WT:$WT/ttnn and
+  TT_METAL_HOME=$WT (else the venv's editable ttnn loads this checkout's _ttnn.so), and the resident must be asked to
+  yield (`python3 -I models/demos/common/bringup/resident.py yield`): the worktree's run_safe_pytest.sh does not see
+  its holder.json. Wrapper: /scratch/$USER/cl1/mb_run.sh (logs host RAM per open to /scratch/$USER/cl1/mb_ram.log).
+- Re-run: `gate CL.1 --spec .../galaxy_8x4-full/spec.yaml --check`; identity alone: `BRINGUP_CHUNK=8192
+  DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_cl1_layer_identity.py` (through the resident).
+- Gotcha: the gate runs one model load per gate (spec tests.one_load, F283). A unit that asks for another layer list
+  fails with NeedsFreshProcess instead of getting a fresh process. test_cl1_layer_identity therefore loads the
+  spec's full layer list (the model test_determinism / test_cross_branch hold) and runs layers 0-24 through it.
+  run_once and run_chunk take the layer list, and DECODER_SKIP=decode does not depend on the decoder count (only
+  exact's last_rows does). The batching baseline came from a 25-layer load and has the same entries. The
+  model_bringup copy (0b09a80c16f) still loads 0-24: it ran there directly, not in a gate.

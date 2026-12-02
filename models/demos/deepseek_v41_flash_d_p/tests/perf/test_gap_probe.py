@@ -42,7 +42,6 @@ BATCH_ITEM_VARS = (
     "GAP_WALLS",
     "GAP_CPROF",
     "GAP_PROF",
-    "GAP_PP",
     "GAP_AB",
     "GAP_AB_KEY",
     "GAP_AB_POS",
@@ -109,41 +108,6 @@ def _runner(runtime, kv, mesh, layers, text, path: str):
         return wall, host, res
 
     return run
-
-
-class _PPBook:
-    """GAP_PP=1: every ttnn.bringup.run_prepared launched outside a wrapped op is booked in a section of its own,
-    "<section>|pp:<caller's caller>:<caller>" (the prepared programs are "(other)" rows otherwise)."""
-
-    def __init__(self):
-        import ttnn
-
-        self.ttnn, self.orig = ttnn, ttnn.bringup.run_prepared
-
-    def __enter__(self):
-        import sys
-
-        orig = self.orig
-
-        def run_prepared(*a, **k):
-            P = profiler._P
-            if P.get("mesh") is None or P.get("depth") or not P.get("current_full"):
-                return orig(*a, **k)
-            f1 = sys._getframe(1)
-            f2 = f1.f_back
-            who = f"{os.path.basename(f2.f_code.co_filename)}:{f2.f_code.co_name}>{f1.f_code.co_name}"
-            prev = P["current_full"]
-            profiler.signpost(f"{P['current']}|pp:{who}")
-            try:
-                return orig(*a, **k)
-            finally:
-                profiler.signpost(prev)
-
-        self.ttnn.bringup.run_prepared = run_prepared
-        return self
-
-    def __exit__(self, *exc):
-        self.ttnn.bringup.run_prepared = self.orig
 
 
 def _summary(prof: dict) -> dict:
@@ -303,8 +267,7 @@ def test_gap_ops(mesh_device, monkeypatch):
                         cp.dump_stats(os.path.join(os.environ["GAP_CPROF"], f"{path}_p{p}.pstats"))
                     if os.environ.get("GAP_PROF", "1") == "1":
                         run(p, True, rot[0])
-                        with _PPBook() if os.environ.get("GAP_PP") == "1" else ExitStack():
-                            _, _, prof = run(p, False, rot[0], prof=True)
+                        _, _, prof = run(p, False, rot[0], prof=True)
                         sm = _summary(prof)
                     else:
                         sm = {"device": 0.0, "sections": {}, "sections_min": {}, "ops": {}, "host_ms": 0.0}

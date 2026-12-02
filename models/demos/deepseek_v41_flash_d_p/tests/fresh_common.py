@@ -18,8 +18,6 @@ Every timed chunk runs at NEW positions and in a NEW serving slot, as serving se
   ``cap`` over the loaded layers, a state per slot bound to its slabs (keep_history=False, the adapter's ``state()``);
 - program-cache misses ALLOWED and COUNTED (never refused): program_builds_after_warmup_<case> = the cache entries the
   timed fresh iterations added (the untimed real previous chunk included: in serving it is a fresh chunk too);
-  ``PrepCount``: ttnn.bringup.prepare_program calls in them (a prepared program with value slots keeps one cache hash,
-  so a new prepare adds no cache entry);
 - the ops that built: ``BuildProbe``: extra fresh draws (untimed) with every ttnn / ttnn.bringup / ttnn.experimental
   callable wrapped; a call that added a cache entry (not one of a nested wrapped call) is charged to (op, the model's
   call site) with the call's arguments diffed against the previous call at that site: the attribute that changed
@@ -248,39 +246,17 @@ def _diff(a, b) -> str:
 
 
 class PrepCount:
-    """Counts ttnn.bringup.prepare_program calls (a prepared program built: a Python descriptor + its prepare) and the
-    host ms inside them while installed. A prepared program whose per-run values are value slots keeps one program-cache
-    hash for every layout, so a NEW prepare for a new layout adds no cache entry: counted here instead. Cheap (one
-    counter around one op), so it is on in the timed runs."""
+    """The gates' counter of prepared programs built in their timed runs (n, ms; ``with`` block). CL.1 (OWNER
+    2026-12-01): the prepared-program mechanism is gone on both branches, so nothing builds one and the count is 0 by
+    construction; kept so the gates that read it (test_no_rebuild, test_skip_positions, the walls) keep their fields."""
 
     def __init__(self):
-        self.n, self.ms, self.f = 0, 0.0, None
+        self.n, self.ms = 0, 0.0
 
     def __enter__(self):
-        import ttnn
-
-        f = self.f = ttnn.bringup.prepare_program
-        me = self
-
-        def g(*a, **k):
-            t0 = time.perf_counter()
-            try:
-                return f(*a, **k)
-            finally:
-                me.n += 1
-                me.ms += (time.perf_counter() - t0) * 1e3
-
-        try:
-            functools.update_wrapper(g, f)
-        except Exception:  # noqa: BLE001
-            g.__doc__ = getattr(f, "__doc__", None)
-        ttnn.bringup.prepare_program = g
         return self
 
     def __exit__(self, *exc):
-        import ttnn
-
-        ttnn.bringup.prepare_program = self.f
         return False
 
 
@@ -301,8 +277,6 @@ class BuildProbe:
         self.undo = []
         self.total = 0
         self.e0 = None
-        self.preps = collections.Counter()  # (op site) -> prepare_program calls
-        self.prep_ms = collections.Counter()
         self.gaps = collections.Counter()  # site -> host ms between the previous op's return and this call (> SLOW_S)
         self.gap_n = collections.Counter()
         self.slow = collections.Counter()  # (op, site) -> host ms inside top-level non-wait calls longer than SLOW_S
@@ -340,9 +314,6 @@ class BuildProbe:
                 return f(*a, **k)
             finally:
                 t1 = time.perf_counter()
-                if name == "prepare_program":
-                    probe.preps[key[1]] += 1
-                    probe.prep_ms[key[1]] += (t1 - t0) * 1e3
                 if top and not wait and t1 - t0 > SLOW_S:
                     probe.slow[key] += (t1 - t0) * 1e3
                     probe.slow_n[key] += 1
@@ -416,8 +387,6 @@ class BuildProbe:
             out.append(f"{op.replace('ttnn.', '')} x{n} [{a}{'; ' + ex if ex else ''}] @ {site.split(' < ')[0]}")
         if self.unattributed():
             out.append(f"(unattributed x{self.unattributed()}: built outside a wrapped call)")
-        for site, n in self.preps.most_common(4):
-            out.append(f"prepare_program x{n} ({self.prep_ms[site]:.0f} ms) @ {site.split(' < ')[0]}")
         return out
 
     def host_spots(self, top: int = 5) -> list:
@@ -434,8 +403,6 @@ class BuildProbe:
         print(f"PROBE {label}: {self.total} program-cache entries added, {self.unattributed()} unattributed")
         for n, op, site, attrs, ex in self.rows():
             print(f"PROBE MISS {n:4d}  {op}  [{attrs}]  {ex}  <-  {site}", flush=True)
-        for site, n in self.preps.most_common():
-            print(f"PROBE PREPARE {n:4d}  {self.prep_ms[site]:.1f} ms  <-  {site}", flush=True)
         for t in self.host_spots(20):
             print(f"PROBE HOST {t}", flush=True)
 
@@ -509,7 +476,6 @@ def summarize(
         row["probe_ops"] = probe.summary()
         row["probe_detail"] = [list(r) for r in probe.rows()[:30]]
         row["probe_host"] = probe.host_spots()
-        row["probe_prepares"] = int(sum(probe.preps.values()))
     row.update(extra)
     print(
         f"FRESH {case} [{path}]: {len(fresh)} timed chunks, {new} new tokens: fresh {row['fresh_tok_s']:.0f} tok/s "
@@ -582,11 +548,7 @@ def write_table() -> None:
             continue
         gap = r["fresh_tok_s"] / r["repeat_tok_s"] - 1 if r.get("repeat_tok_s") else 0.0
         ops = "<br>".join(r.get("probe_ops") or []) or "none"
-        pb = (
-            f" (probe {r['probe_builds']} + {r.get('probe_prepares', '?')} in {r.get('probe_chunks', '?')} chunks)"
-            if "probe_builds" in r
-            else ""
-        )
+        pb = f" (probe {r['probe_builds']} in {r.get('probe_chunks', '?')} chunks)" if "probe_builds" in r else ""
         spots = "<br>".join(r.get("probe_host") or []) or "-"
         prep = "?" if r.get("prepared_builds") is None else f"{r['prepared_builds']} ({r.get('prepared_ms', 0):.0f} ms)"
         lines.append(

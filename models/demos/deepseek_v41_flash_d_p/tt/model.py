@@ -15,9 +15,9 @@ Resting layout between steps (components.yaml header, tt/layout.py): per chip (r
     attn_in / attn_norm / ffn_in   [1, 1, S/SP, H/TP] (hidden split; bf16 under BF16_ACTIVATIONS=on, else fp32)
     q_resid / kv                   [1, 1, S/SP, 1280] (bf16 under BF16_ACTIVATIONS=on, else fp32) / [1, 1, S/SP, 512]
                                    bf16 (row-split, TP-replicated)
-    ffn_norm                       [1, 1, S/SP, H] fp32 (whole rows, replicated over TP; MOE_HEAD=fused: [S/SP, H/TP])
-    experts_out / shared_out       the fp32 partials [1, 1, S/SP, H] before the one MoE exchange (moe_add sums them,
-                                   then one exact all_gather + SFPU add over TP: components.yaml moe_add notes)
+    ffn_norm                       [1, 1, S/SP, H/TP] (the fused MoE head gathers x itself)
+    the MoE layer                  one MoE block call in the experts step (tt/moe_block_v2_adapter.py, tt/MOE_BLOCK.md):
+                                   [1, 1, S/SP, H/TP] bf16, handed on by moe_add
 
 Rows are the chunk's natural blocks: mesh row r holds positions [start + r S/SP, start + (r + 1) S/SP).
 
@@ -90,7 +90,7 @@ from .cores import dm_grid, from_torch, init_caps, sub_cores, sub_cores_tiled
 from .engram import TtEngramRows
 from .engram_add import build_engram_add
 from .engram_kv import build_engram_kv
-from .experts import build_experts, pinned_upload, set_load_order
+from .experts import pinned_upload
 from .indexer import TtCandidateIndexer, TtReindexer, build_indexer, topk_local
 from .kv import TtWindowKv, attn_in_weights, rope_freqs
 from .layout import (
@@ -109,15 +109,10 @@ from .page_copy import ServerIds
 from .q_a import TtAttnInProj, TtQa
 from .residual import build_residual
 from .rope import RopeTable, indexer_glue
-from .router import build_router
 from .settings import settings
-from .shared_expert import build_shared_expert
 from .sparse_attention import ChunkMemo, SparseIndexTables, TtSparseAttention
 
 NONE_ID = 0xFFFFFFFF  # the device's "no index" (top-k / candidate pads)
-# DECODER_SKIP=replay128 (P.31): L1 a core kept at the top for the decoder tail's MoE block's persistent words
-# (moe_block_adapter.reserve_l1; the block checks its words fit, and logs what they take: 41216 B on 8x4, P.31)
-TAIL_L1_RESERVE = 48 * 1024
 
 
 class DevH:
@@ -600,8 +595,8 @@ class TtDS41Block:
         qr_bfp8 = self.norm_gemm and readers.get("q_resid", set()) <= {"attention"}
         qr_twin = self.norm_gemm and readers.get("q_resid", set()) == {"attention", "indexer"}
         self.attn_norm = build_norm(mesh, ck, cfg, i, "attn_norm", rows=self.sp32)
-        # (MOE_IMPL=block, MOE_HEAD=fused: the fused head gathers x over TP itself - ffn_norm keeps the column split)
-        fused_head = settings.get("MOE_IMPL") == "block" and settings.get("MOE_HEAD") == "fused"
+        # (the MoE block's fused head gathers x over TP itself - ffn_norm keeps the column split)
+        fused_head = True
         if self.own:  # OWN_ROWS=on (P.23): a local norm of the chip's own whole rows (the MoE's owner rows)
             self.ffn_norm = build_norm(mesh, ck, cfg, i, "ffn_norm", gather=False, rows=True)
         else:
@@ -664,23 +659,14 @@ class TtDS41Block:
         # MoE
         self.moe_block = None
         if tail_of is not None:  # (P.31: the main block's MoE layer at the tail chunk, its weights shared)
-            assert settings.get("MOE_IMPL") == "block", "DECODER_SKIP=replay128 needs MOE_IMPL=block"
             self.moe_block = tail_of.blocks[i].moe_block.at_chunk(model.chunk)
-            self.router = self.experts = self.shared = None
-        elif settings.get("MOE_IMPL") == "block":  # (tt/MOE_BLOCK.md: one MoEBlock call in the experts step)
-            from .moe_block_adapter import build_moe_block_layer
+        else:  # (the MoE block, tt/moe_block_v2_adapter.py: one MoEBlock call in the experts step)
+            from .moe_block_v2_adapter import build_moe_block_v2_layer
 
-            self.moe_block = build_moe_block_layer(
+            self.moe_block = build_moe_block_v2_layer(
                 mesh, ck, cfg, i, model.chunk, cache_dir=model.weight_cache, own_rows=self.own
             )
-            self.router = self.experts = self.shared = None
-        else:
-            self.router = build_router(mesh, ck, cfg, i, model.chunk)
-            self.experts = build_experts(mesh, ck, cfg, i, model.chunk, cache_dir=model.weight_cache)
-            self.shared = build_shared_expert(mesh, ck, cfg, i, chunk=model.chunk)
-            # P.12: the shared expert reads its x rows from the routed experts' gathered row-major q(x) (experts runs
-            # first in the block graph)
-            self.experts.keep_rows = bool(self.shared.reads_rows)
+        self.router = self.experts = self.shared = None
         # FFN_FEED=on (P.36): ffn_hc's pass (attn_residual's mhc_post) also writes the head's input on the TP peers
         # (the main block's OWN_ROWS path; the carried block and the block's own forward fall back to the all-to-all)
         self.ffn_hc.feed = None
@@ -703,10 +689,6 @@ class TtDS41Block:
             and self.ffn_norm.out_dtype == ttnn.bfloat16
         )
         self._moe_xq_ready = False
-        # INDEXER_GLUE=on (P.16): the experts take the router's own weights (no dense scatter, no gather)
-        self.router_wts = indexer_glue()
-        if self.router is not None:
-            self.router.dense = not self.router_wts
         self.fns = self._fns()
         # boundaries freed after their last reader (never "in": the caller owns it; never "out")
         last = {}
@@ -837,55 +819,31 @@ class TtDS41Block:
             self._moe_xq_ready = False
             return self.ffn_norm(x)
 
+        # the MoE block (tt/moe_block_v2_adapter.py): the step names stay; the experts step runs the whole MoE layer
+        # (router, routed + shared experts, the TP exchange) and its output is moe_add's: [S/SP, H/TP], ffn_residual's
+        # y. router / shared_expert do no work, moe_add hands the block's output on.
         def router(ctx, x):
-            return self.router(x)  # (dense [S/SP, E] fp32 RM, top-k ids, weights)
+            return Keep()
 
         def experts(ctx, x, routing):
-            dense, idx, wts = routing
-            if self.router_wts:  # INDEXER_GLUE=on (P.16)
-                return self.experts.partial(x, dense, idx, wts=wts)
-            return self.experts.partial(x, dense, idx)  # this dispatch group's partial [S/SP, H]
+            ready, self._moe_xq_ready = self._moe_xq_ready, False
+            # PB.4 (PACKED_MOE=on): a packed chunk's pad rows out of the dispatch (packed_device.MoEPadSpan)
+            pk = ctx.extra.get("packed")
+            span = None if pk is None else pk.moe_span
+            kw = {} if span is None else {"span": span}
+            if ctx.extra.pop("ffn_fed", False):  # FFN_FEED=on (P.36): attn_residual's pass wrote the head's x
+                return self.moe_block(x, xq_ready=ready, fed=True, **kw)
+            return self.moe_block(x, xq_ready=ready, **kw)
 
         def shared_expert(ctx, x):
-            # this chip's intermediate share, partial [S/SP, H] (bf16 under CCL_IMPL=fabric_bf16)
-            return self.shared.partial(x, rows=self.experts.take_rows())
+            return Keep()
 
         def moe_add(ctx, a, b):
-            # the two partials summed before the one exchange over TP (components.yaml moe_add notes)
-            # CCL_IMPL=fabric_bf16 (P.6): the sum written in bf16 for the bf16 reduce-scatter (tt/ccl.py:partial_dtype)
-            sdt = ccl.partial_dtype(self.mesh) if self.experts.sum_mode == "gather_add" else ttnn.float32
-            s = ttnn.add(a, b, dtype=sdt, memory_config=DRAM, sub_core_grids=sub_cores(a))
-            # GLUE_FOLD=on (P.19): the bf16 sum as is (ffn_residual's mhc_post takes bf16)
-            out = self.experts.reduce(s, fp32=not self.fold)
-            dealloc(s)
-            return out
+            return a
 
         def ffn_residual(ctx, h, mix, y):
             o, pre = self.ffn_res(h, mix, y)
             return DevH(o, pre)
-
-        if self.moe_block is not None:
-            # MOE_IMPL=block (tt/MOE_BLOCK.md): the step names stay; the experts step runs the whole MoE layer (router,
-            # routed + shared experts, the TP exchange) and its output is moe_add's: [S/SP, H/TP], ffn_residual's y.
-            # router / shared_expert do no work, moe_add hands the block's output on.
-            def router(ctx, x):  # noqa: F811
-                return Keep()
-
-            def experts(ctx, x, routing):  # noqa: F811
-                ready, self._moe_xq_ready = self._moe_xq_ready, False
-                # PB.4 (PACKED_MOE=on): a packed chunk's pad rows out of the dispatch (packed_device.MoEPadSpan)
-                pk = ctx.extra.get("packed")
-                span = None if pk is None else pk.moe_span
-                kw = {} if span is None else {"span": span}
-                if ctx.extra.pop("ffn_fed", False):  # FFN_FEED=on (P.36): attn_residual's pass wrote the head's x
-                    return self.moe_block(x, xq_ready=ready, fed=True, **kw)
-                return self.moe_block(x, xq_ready=ready, **kw)
-
-            def shared_expert(ctx, x):  # noqa: F811
-                return Keep()
-
-            def moe_add(ctx, a, b):  # noqa: F811
-                return a
 
         if self.fused:
             # MHC_FUSED=on (P.14): the hc steps compute their coefficients and collapse the streams with the given pre
@@ -1229,7 +1187,7 @@ class TtDS41Model:
         # tt/ffn_feed.py): needs NORM_IN_MHC's pass, the block MoE and a TP group; its global semaphores made here,
         # before the MoE blocks place their persistent L1. The layers that cannot take it run the TP all-to-all.
         self.ffn_feed = None
-        if self.norm_in_mhc and settings.get("MOE_IMPL") == "block" and self.tp >= 2:
+        if self.norm_in_mhc and self.tp >= 2:
             self.ffn_feed = ffn_feed.prepare(mesh)
         self.tables = WindowTables(mesh, self.chunk)
         self._rope, self._crope, self._sparse = {}, {}, None
@@ -1353,7 +1311,6 @@ class TtDS41Model:
         )  # (OWN_ROWS: the chip's own whole rows, a local norm)
         self.head_w = ck.weight("head.weight", torch.float32) if lm_head else None
         self.blocks = {}
-        set_load_order(self.layers)  # (EXPERTS_PREFETCH: layer i+1's routed-expert cache read while layer i loads)
         # one pinned upload window over every layer's routed experts: the first layer's raises tt-metal's pinned-memory
         # limit, the staging is reused across layers, and leaving this (also on an error) unpins and frees it and
         # restores the limit (tt/experts.py pinned_upload)
@@ -1489,13 +1446,6 @@ class TtDS41Model:
         assert (
             history_only()
         ), "DECODER_SKIP=replay128: the shared table is history only (CKV_FORMAT / WINDOW_KV_FORMAT)"
-        if settings.get("MOE_BLOCK_SRC") == "carried":
-            from .moe_block_adapter import reserve_l1
-
-            # (before this model's MoE block is built: the tail block's persistent words go above the main block's.
-            # MOE_BLOCK_SRC=main: each block's persistent words are in L1_SMALL and its arena is allocated a call -
-            # no L1 baked across blocks, nothing to reserve)
-            reserve_l1(self.mesh, TAIL_L1_RESERVE)
         tail = TtDS41Model(
             self.mesh,
             self.path,

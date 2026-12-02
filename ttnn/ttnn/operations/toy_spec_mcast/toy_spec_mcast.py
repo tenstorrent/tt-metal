@@ -238,10 +238,12 @@ def create_2d_program_artifacts(inp: ttnn.Tensor, rows: int, cols: int, sender=N
 def toy_spec_mcast(inp: ttnn.Tensor, rows: int, cols: int) -> ttnn.Tensor:
     """`inp` is (1, 1, 32*rows, 32); returns (1, 1, 32*rows, 32*cols)."""
     out, spec, run_args, tensor_indices = create_program_artifacts(inp, rows, cols)
-    return ttnn.generic_op([inp, out], spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: [inp, out][i] for name, i in tensor_indices.items()}
+    return ttnn.experimental.generic_op([inp, out], spec, run_args)
 
 
 def toy_spec_mcast_2d(inp: ttnn.Tensor, rows: int, cols: int, sender=None) -> ttnn.Tensor:
     """One 2D mcast of a single tile over a `cols` x `rows` rectangle at the grid origin."""
     out, spec, run_args, tensor_indices = create_2d_program_artifacts(inp, rows, cols, sender)
-    return ttnn.generic_op([inp, out], spec, run_args, tensor_indices)
+    run_args.tensor_args = {name: [inp, out][i] for name, i in tensor_indices.items()}
+    return ttnn.experimental.generic_op([inp, out], spec, run_args)

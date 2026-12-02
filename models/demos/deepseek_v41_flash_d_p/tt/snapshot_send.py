@@ -511,8 +511,7 @@ class SnapshotSend:
     first row), blocks = 4 x (kind, ring row): kind 'zero', 'local' or the owner's chip-linear index."""
 
     def __init__(self, mesh):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
-
+        from .mesh_plan import mesh_plan
         from .window_send import _torus
 
         self.mesh = mesh

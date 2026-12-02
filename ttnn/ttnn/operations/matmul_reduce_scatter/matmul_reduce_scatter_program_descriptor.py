@@ -482,10 +482,7 @@ def _place_ports_near_eth(mesh, coord, strip, gx, gy, L, peers, node, links):
     Ethernet core (fabric rule: a sender right below its router). No probe dispatch: the router's Ethernet channel is
     the first runtime arg setup_fabric_connection emits (asked on a scratch descriptor); it indexes the chip's
     non-harvested Ethernet list. Falls back to _place_ports when the Ethernet map is unavailable."""
-    from ttnn.bringup.combine_rf.fabric_all_gather_py import (
-        _chip_maps,
-        _worker_nearest_noc1,
-    )
+    from ttnn.operations.matmul_reduce_scatter.eth_maps import _chip_maps, _worker_nearest_noc1
 
     allowed = {(x, 0) for x in range(gx)} if strip == "row" else {(gx - 1, y) for y in range(gy)}
     eth_list = _chip_maps(mesh, coord)[0]

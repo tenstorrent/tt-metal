@@ -17,7 +17,7 @@ multiples of 32, so a piece lies on one source and one destination chip) goes fr
 One program a (a, pieces) pattern; P1.8 (OWNER 2026-12-01: the prepared dispatch is gone; DECODER_SKIP=replay128 is not
 a shipped path): its descriptor goes through main's ttnn.generic_op, kept a (a, pieces, addresses) and rebuilt only
 when the two tensors' addresses change (the program cache keys the structure only). Per chip, one core per first fabric hop its pieces take
-(tt-metal's dimension-order routes, Y then X: ttnn.bringup.combine_rf.sparse_combine_l1.route; never two connections
+(tt-metal's dimension-order routes, Y then X: tt/mesh_plan.route; never two connections
 to one router channel, DS41-118), and one core for its local pieces (source = destination chip: NoC copies). A remote
 piece is written page by page in packets of whole 64 B lines (the fabric's payload size), its last packet carrying an
 atomic increment of the receiver's arrival counter (core (0, 0), an L1_SMALL global semaphore); core (0, 0) of every
@@ -135,7 +135,7 @@ class TailSend:
     rows [0, n) of the tail layout, [1, 1, dst_rows, width] TILE (module docstring). ``__call__(src, dst, a, n)``."""
 
     def __init__(self, mesh, src_rows: int, dst_rows: int, width: int, dtype):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
+        from .mesh_plan import mesh_plan
 
         self.mesh, self.dtype = mesh, dtype
         assert dtype in _TILE_BYTES, f"tail send: {dtype} pages not supported"
@@ -168,7 +168,7 @@ class TailSend:
         return out
 
     def _build(self, src, dst, a: int, n: int):
-        from ttnn.bringup.combine_rf.sparse_combine_l1 import route
+        from .mesh_plan import route
 
         node = lambda ch: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*ch))  # noqa: E731
         work = {}  # chip -> {first hop direction or "local": [(src page, dst page, pages, dst chip)]}

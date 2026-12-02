@@ -321,8 +321,7 @@ class OwnedSend:
     """The owned history send of one mesh (module docstring). ``__call__(out, R, axis, entries, dest)``."""
 
     def __init__(self, mesh, nlinks: int):
-        from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
-
+        from .mesh_plan import mesh_plan
         from .window_send import _torus
 
         self.mesh = mesh

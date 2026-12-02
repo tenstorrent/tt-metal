@@ -544,7 +544,7 @@ def _report(res: dict, family: dict) -> str:
     lines += [
         "",
         f"Host us: a warm call, perf_counter over {HOST_ITERS} calls, the median of {HOST_ROUNDS} rounds alternating the "
-        "routes (python = the class's prepared route: ttnn.bringup.prepare_program / run_prepared; native = "
+        "routes (python = the class's Python program, its prepared route until P1.8; native = "
         f"ttnn.chunk_program). Device us: real-time profiler, slowest chip, {ITERS} calls a section. rope / crope: a "
         "call = the cos and the sin rows of one start (python: two programs; native: one). derive4x2k: a call = one "
         "chunk (begin + every section's run: python 8 programs; native 1 begin program + region + 2 srv).",

@@ -134,9 +134,6 @@ get_cb_address = ttnn._ttnn.program_descriptor.get_cb_address
 UnpackToDestMode = ttnn._ttnn.program_descriptor.UnpackToDestMode
 FaceGeometry = ttnn._ttnn.program_descriptor.FaceGeometry
 compute_program_descriptor_hash = ttnn._ttnn.operations.generic.compute_program_descriptor_hash
-freeze_program_hashes = ttnn._ttnn.operations.generic.freeze_program_hashes
-
-compute_program_spec_hash = ttnn._ttnn.operations.generic.compute_program_spec_hash
 
 TensorAccessorArgs = ttnn._ttnn.tensor_accessor_args.TensorAccessorArgs
 

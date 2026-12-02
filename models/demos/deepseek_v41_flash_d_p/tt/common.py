@@ -76,7 +76,7 @@ def own_rows() -> bool:
     programs) and the block MoE with its fused head (MoEOptions residual 'owners'); off whenever one of them is off."""
     if settings.get("OWN_ROWS") != "on" or not attn_sp32():
         return False
-    need = (("MHC_FUSED", "on"), ("GLUE_FOLD", "on"), ("MOE_IMPL", "block"), ("MOE_HEAD", "fused"))
+    need = (("MHC_FUSED", "on"), ("GLUE_FOLD", "on"))  # (the MoE is always the block with its fused head, CL.1)
     return all(settings.get(k) == v for k, v in need)
 
 
