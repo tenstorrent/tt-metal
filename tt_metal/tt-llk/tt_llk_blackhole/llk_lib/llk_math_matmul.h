@@ -836,7 +836,19 @@ inline void matmul_configure_mop_throttled(
  *       _llk_math_matmul_ asserts this precondition under LLK asserts, so a prior op that left PRESERVE
  *       must be followed by this init (or a format-changing reconfig) before the matmul.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL      = 0,
+    bool ROW_MOP            = false,
+    bool tile_mop           = false,
+    int in1_order           = 0,
+    bool tiny_16_rows       = false,
+    bool end_fold           = false,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold       = false,
+    std::uint32_t key_ct    = 0,
+    std::uint32_t key_rt    = 0,
+    bool bias_write         = false>
 inline void _llk_math_matmul_init_(
     const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
     const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
@@ -928,7 +940,14 @@ inline void _llk_math_matmul_uninit_()
  *       invariant before returning, so SFPU ops can follow in the same kernel.
  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL      = 0,
+    bool ROW_MOP            = false,
+    bool tile_mop           = false,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold       = false,
+    bool half_base          = false>
 inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1, const std::uint32_t k_steps = 1)
 {
     // Zero-flag leak guard. MVMUL reads ALU_ACC_CTRL_Zero_Flag_disabled_src, which for
