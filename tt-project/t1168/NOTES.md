@@ -1,0 +1,71 @@
+# Task #1168 notes (second look at the four speed defaults on the low-step files)
+
+Times are PST, 2026-12-02. Outputs: `/home/smarton/fasth3/private/four-defaults/` (RULE.txt, never rewritten;
+TABLE.txt, pages/index.html, pairs/, crops/, clips/). Data: `/home/smarton/fasth3/data/t1168/` (blx04 change
+ledger entry 7007, undo `rm -rf /home/smarton/fasth3/data/t1168`). Nothing of task #1150 is re-rendered; no code
+change (no_push).
+
+## State (13:35, end of run 4259)
+
+- Step 1 done: 472 G free on /home before prep; `prep1168.sh` built the data folder (tree 9cf21b09f31b, the
+  hedgehog start frame, cases). `run1168.sh check` passed for the five arms.
+- Two detached jobs of run 4259 are alive (logs and rc files in `tt-project/state/runs/4259/`):
+  - `seq` (13:14): `seq1168.sh`, chains a, b, c, d, then the optional e, one job in blx04's line at a time through
+    `chain1168.sh` and `blx04-submit.sh` (device lint, `--preemptable`, `-t 600`). Until about 14:00 (maybe 14:30)
+    every submit is refused with exit 75 by FastH3's own hold (`state/holds/blx04-brokerfix-1202.hold`); the chain
+    retries each minute by itself. Never edit the hold.
+  - `own` (13:33): `own1168.sh`, the watcher. For each pair whose two clips exist it builds the pair video, stills,
+    method.py numbers, the script proof (proof.json), TABLE.txt and the page, posts the pair's text with
+    `ttp notify --severity normal`, and writes `/home/smarton/fasth3/data/t1168/own/told/<pair>`.
+- No job of this task has run yet, so no clip, pair or number of its own exists.
+
+## Arms, jobs and pairs
+
+| chain | label | token | arm | cell |
+| --- | --- | --- | --- | --- |
+| a | v1tm025.oq | ex4s-10-f8-a-s44 | ErosMax + Mystic 8, seed 44, to_qkv hifi2 alone | mystic8-qkv-s44 |
+| b | v1tm025 | ex4s-10-f8-a-s42 | ErosMax + Mystic 8, seed 42, the four on | mystic8-on-s42 |
+| c | v1tm025.b | ex4s-10-f8-a-s42 | ErosMax + Mystic 8, seed 42, the four off | mystic8-off-s42 |
+| d | v1t.oqx | ex4s-10-f8-a-s44 | ErosMax 8, seed 44, to_qkv and SDPA hifi2 together | v1t8-qkv-sdpa-s44 |
+| e | v1tm025.oq | ex4s-10-f8-a-s42 | optional fifth: seed 42, to_qkv alone | none |
+
+Pairs (`pairs1168.json`, made by `mkpairs1168.py` from task #1150's list plus these):
+
+| pair | A | B | in the chat |
+| --- | --- | --- | --- |
+| m8-qkv-s44 | #1150's job 223 (four on) | chain a | yes, with m8-qkv-off-s44's numbers |
+| m8-qkv-off-s44 | chain a | #1150's job 224 (four off) | inside m8-qkv-s44's text |
+| m8-s42 | chain b | chain c | yes |
+| v1t-qx-on | #1150's job 227 (four on) | chain d | yes, with v1t-qx-off's numbers |
+| v1t-qx-off | chain d | #1150's job 232 (four off) | inside v1t-qx-on's text |
+| m8-qkv-s42 | chain b | chain e | yes, when e ran |
+| m8-qkv-off-s42 | chain e | chain c | inside m8-qkv-s42's text |
+
+## Scripts
+
+- `post1168.py` is made from `../t1150/post1150.py` by `patch_post1168.py` (rerun it after a change; it renames a
+  temp file over post1168.py, which the chain's export step and the watcher call). What it adds: records of both
+  tasks, render date (record mtime), box and tree (the job log's `SHA=` line) for each pair, the proof of an arm
+  with two switches off (`off_only`), the first-block check of each arm, equal weights / prompt / step schedule /
+  seed / tree for this task's pairs, addendum 3 of RULE.txt (under 20 dB at frame 8 = "different pictures":
+  numbers only), and the "Second look" sections (each arm's share of the four-off change, cost from the job
+  records' forwards times 8).
+- `mkreads1168.py`: the by-eye lines (`mine`) and text sections; then `mkpairs1168.py`; then `page1168.sh table`.
+- Dry run before any clip existed: task #1150's rows, proof verdicts and page blocks are unchanged; added are the
+  header lines, a `rendered:` line per own pair, this task's "not made yet" blocks and the second-look sections.
+  Backups of the files as task #1150 left them: `/home/smarton/fasth3/data/t1168/tmp/before/`.
+
+## Next run (woken by `probe1168.sh`)
+
+1. `tail tt-project/state/runs/4259/seq.log`, `cat tt-project/t1168/*.results`, `ls /home/smarton/fasth3/data/t1168/own/told`.
+   A chain that ended with a failure code: quote the job log's last 20 lines and first error line, then decide.
+   Mark what was handled in `/home/smarton/fasth3/data/t1168/own/seen/<what>`.
+2. Check each arm in `/home/smarton/fasth3/private/four-defaults/pairs/proof.json` (ok, `load_switches`,
+   `first_block_off`, same noise). A clip whose line does not show the arm is not used.
+3. Read the crops of each new pair (`crops/<pair>-detail.png`, `-temporal-sign`, `-temporal-flowers`,
+   `-framediff-text`, `-framediff-leaves`, `-strip`), write the reads in `mkreads1168.py` (`mine`), rerun
+   `mkreads1168.py`, `mkpairs1168.py`, `page1168.sh table`, and `touch own/read/<pair>`. Say nobody watched motion.
+4. One `ttp note --to sulphur` (under 4,000 characters, ends "[Authored by AI]"): whether to_qkv alone helps,
+   harms or does nothing on ErosMax + Mystic 8, with numbers and clip paths; a request only if a pair shows a harm
+   or a gain. Then `ttp obligation progress o423` or the receipt, and the hand-off with `message` for the chat.
+5. Commit changed tracked files with `tp-commit`; `tp-commit --check` must list none.
