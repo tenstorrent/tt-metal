@@ -77,6 +77,39 @@ constexpr auto kFinishSyncRequestDelay = std::chrono::milliseconds(5);
 constexpr auto kFinishSyncResponseTimeout = std::chrono::milliseconds(5000);
 constexpr auto kSyncResponsePollBackoff = std::chrono::microseconds(100);
 
+// Opt-in diagnostics for missing all-chip streams. No L1 reads or device
+// heartbeat stores are added to normal measurements. Enable only in S0.
+bool glm_rt_diagnostics_enabled() {
+    const char* value = std::getenv("GLM_PROFILE_RT_DIAGNOSTICS");
+    TT_FATAL(value == nullptr || std::string(value) == "1", "GLM_PROFILE_RT_DIAGNOSTICS must be absent or 1");
+    return value != nullptr;
+}
+
+void glm_log_rt_delivery_state(IDevice* device, CoreCoord core, uint32_t ring_addr, uint32_t config_addr) {
+    if (!glm_rt_diagnostics_enabled()) {
+        return;
+    }
+    try {
+        constexpr uint32_t header_bytes = offsetof(RtProfilerRingBuffer, data);
+        std::vector<uint32_t> header(header_bytes / sizeof(uint32_t), 0);
+        std::vector<uint32_t> config(RT_PROFILER_SOCKET_CONFIG_SIZE / sizeof(uint32_t), 0);
+        tt::tt_metal::detail::ReadFromDeviceL1(device, core, ring_addr, header_bytes, header, CoreType::WORKER);
+        tt::tt_metal::detail::ReadFromDeviceL1(
+            device, core, config_addr, RT_PROFILER_SOCKET_CONFIG_SIZE, config, CoreType::WORKER);
+        // Header words: producer, consumer, terminate, full waits, then the
+        // twelve RtProfilerNcriscDebug fields in declared order. Config is the
+        // socket metadata, never model tensors. Snapshots are not atomic.
+        for (size_t i = 0; i < header.size(); ++i) {
+            log_info(tt::LogMetal, "GLM_RT_DIAG chip={} ring_addr={} header[{}]={}", device->id(), ring_addr, i, header[i]);
+        }
+        for (size_t i = 0; i < config.size(); ++i) {
+            log_info(tt::LogMetal, "GLM_RT_DIAG chip={} config_addr={} config[{}]={}", device->id(), config_addr, i, config[i]);
+        }
+    } catch (const std::exception& e) {
+        log_warning(tt::LogMetal, "GLM_RT_DIAG chip={} L1 read failed: {}", device->id(), e.what());
+    }
+}
+
 // Last full init sync per chip, process-wide, to avoid repeating ~0.5s run_sync on every mesh open.
 std::mutex g_rt_profiler_init_sync_mu;
 std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> g_rt_profiler_last_init_sync_by_chip;
@@ -758,6 +791,9 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
             ncrisc_config.noc = NOC::RISCV_1_default;
             ncrisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
             ncrisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
+            if (glm_rt_diagnostics_enabled()) {
+                ncrisc_config.defines["RT_PROFILER_NCRISC_DEBUG"] = "1";
+            }
             if (need_pcie_noc_defines) {
                 ncrisc_config.defines["RT_PROFILER_PCIE_NOC_X"] = std::to_string(pcie_noc_x);
                 ncrisc_config.defines["RT_PROFILER_PCIE_NOC_Y"] = std::to_string(pcie_noc_y);
@@ -1515,6 +1551,9 @@ void RealtimeProfilerManager::run_sync(DeviceState& dev_state, uint32_t num_samp
     }
 
     write_sync_request(dev_state, SyncRequest::Clear);
+
+    glm_log_rt_delivery_state(
+        dev_state.device, dev_state.realtime_profiler_core, dev_state.core_l1.ring_buffer, dev_state.core_l1.socket_config);
 
     // Mean-centered linear regression for slope (device cycles per TSC tick); centering avoids catastrophic
     // cancellation at absolute-timestamp magnitudes.
