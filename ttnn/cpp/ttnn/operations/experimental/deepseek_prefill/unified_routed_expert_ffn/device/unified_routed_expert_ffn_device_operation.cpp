@@ -4,6 +4,7 @@
 
 #include "unified_routed_expert_ffn_device_operation.hpp"
 
+#include <cstdlib>
 #include <initializer_list>
 #include <tuple>
 #include <utility>
@@ -516,7 +517,9 @@ ttnn::Tensor unified_routed_expert_moe(
             .x_indexed = x_row_index.has_value(),
             .output_row_major = output.layout() == tt::tt_metal::Layout::ROW_MAJOR,
             .zero_output_row = zero_output_row,
-            .precise = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en},
+            .precise = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en,
+            .one_down_block = std::getenv("UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN") == nullptr,
+            .pipe_out = std::getenv("UNIFIED_ROUTED_EXPERT_NO_PIPE") == nullptr},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,

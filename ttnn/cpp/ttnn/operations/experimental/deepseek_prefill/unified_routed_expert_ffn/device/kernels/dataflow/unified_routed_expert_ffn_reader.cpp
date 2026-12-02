@@ -162,7 +162,13 @@ void kernel_main() {
     // A block size that changed between experts would overshoot fifo_limit, which
     // only wraps on exact equality — see the note in adaptive_chunk.hpp.
     constexpr uint32_t g_in0_block_tiles_max = per_core_M_max * in0_block_w_gu;
-    constexpr uint32_t act_tiles_max = per_core_M_max * in0_block_w_d;
+    // cb_activated holds this core's per_core_N_gu-wide slice of the hidden (one block per chunk).
+    constexpr uint32_t act_tiles_max = per_core_M_max * per_core_N_gu;
+    // One down K-block spanning every grid column (the host's one_down_block): each M-row core multicasts its
+    // activated slice into its column offset of every row core's block at once, one handshake round per chunk.
+    // Otherwise (in0_block_w_d == per_core_N_gu) one K-block per column, column kb sending block kb.
+    constexpr bool one_down_block = in0_block_w_d != per_core_N_gu;
+    static_assert(!one_down_block || in0_block_w_d == per_core_N_gu * GRID_X_NOC, "one down block spans the row");
     // cb_in0_down_full stays sized to the compile-time MAX per-core M: the down
     // matmul keeps a full ring and MAC-skips rows >= the runtime per_core_M, so
     // the reader pushes the full block (filling only per_core_M runtime rows via
@@ -1036,7 +1042,20 @@ void kernel_main() {
                 in1_valid_sem.set(0);
                 in1_ready_sem.up(noc, in1_sender_nx, in1_sender_ny, 1);
             }
-            if (!is_act_sender) {
+            if constexpr (one_down_block) {
+                // Every row core sends its slice into this block: ack all the others (they each wait for
+                // GRID_X - 1 acks). act_valid is cleared first: no sender increments it before this core's ack.
+                act_valid_sem.set(0);
+                for (uint32_t c = 0; c < GRID_X_NOC; ++c) {
+                    if (c != my_nt_d) {
+                        act_ready_sem.up(
+                            noc,
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 0),
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 1),
+                            1);
+                    }
+                }
+            } else if (!is_act_sender) {
                 act_valid_sem.set(0);
                 const uint32_t sender_nx = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 0);
                 const uint32_t sender_ny = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 1);
@@ -1117,6 +1136,51 @@ void kernel_main() {
                         in1_mcast_ny_end,
                         in1_num_receivers);
                 }
+            }
+
+            if constexpr (one_down_block) {
+                // Steps 4+5, one down block: this core multicasts its per_core_N_gu slice of every live row m
+                // (cb_activated row m) to tiles [m * in0_block_w_d + my_nt_d * per_core_N_gu, + per_core_N_gu) of
+                // every row core's block, itself included. The data multicasts are acked (write barrier) before
+                // the valid increments go out, so a receiver that counts GRID_X - 1 increments has every other
+                // slice; its own landed at the barrier. Rows past per_core_M are MAC-skipped by the down matmul.
+                const uint32_t slice_bytes = per_core_N_gu * intermed_tile_bytes;
+                cb_activated_obj.wait_front(act_tiles_max);
+                act_ready_sem.wait(GRID_X_NOC - 1);
+                act_ready_sem.set(0);
+                const uint32_t src_l1 = cb_activated_obj.get_read_ptr();
+                for (uint32_t m = 0; m < per_core_M; ++m) {
+                    noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                        CoreLocalMem<uint32_t>(src_l1 + m * slice_bytes),
+                        cb_in0_down_full_obj,
+                        slice_bytes,
+                        GRID_X_NOC,
+                        {.offset_bytes = 0},
+                        {.noc_x_start = mrow_first_nx,
+                         .noc_y_start = mrow_first_ny,
+                         .noc_x_end = mrow_last_nx,
+                         .noc_y_end = mrow_last_ny,
+                         .offset_bytes = (m * in0_block_w_d + my_nt_d * per_core_N_gu) * intermed_tile_bytes},
+                        /*linked=*/false);
+                }
+                noc.async_write_barrier();
+                for (uint32_t c = 0; c < GRID_X_NOC; ++c) {
+                    if (c != my_nt_d) {
+                        act_valid_sem.up(
+                            noc,
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 0),
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * c + 1),
+                            1);
+                    }
+                }
+                cb_activated_obj.pop_front(act_tiles_max);
+                act_valid_sem.wait(GRID_X_NOC - 1);
+                cb_in0_down_full_obj.push_back(d_in0_block_num_tiles);
+                if (!is_in1_sender) {
+                    in1_valid_sem.wait(IN1_VALID);
+                }
+                cb_in1_down_obj.push_back(d_in1_block_num_tiles);
+                continue;
             }
 
             // Step 4: activated L1 mcast (sender for this K-block = gx==kb). Runs

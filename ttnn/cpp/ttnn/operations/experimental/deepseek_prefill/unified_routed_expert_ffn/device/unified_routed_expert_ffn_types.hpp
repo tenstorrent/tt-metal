@@ -126,6 +126,17 @@ struct UnifiedRoutedExpertFfnParams {
     // reference expert). Default (LoFi, bf16 DEST, bf8 x / intermediates) is unchanged. Part of the cache key.
     bool precise = false;
 
+    // Precise mode only: allow the down matmul as ONE K-block spanning every grid column (each column multicasts its
+    // activated slice at once, one handshake round per chunk) instead of one K-block per column (GRID_X serialized
+    // rounds). Taken only when its CBs fit L1 at no less than half the per-column per_core_M. Cleared by the env
+    // UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN=1 at the call (A/B). Part of the cache key.
+    bool one_down_block = true;
+
+    // Precise mode only: weight-sender writers drain a chunk's output after feeding the next chunk's weights, so the
+    // next chunk's (next expert's) weight read and multicast overlap this chunk's down matmul. Cleared by the env
+    // UNIFIED_ROUTED_EXPERT_NO_PIPE=1 at the call (A/B). Part of the cache key.
+    bool pipe_out = true;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
         "experts_per_chip",
@@ -138,7 +149,9 @@ struct UnifiedRoutedExpertFfnParams {
         "x_indexed",
         "output_row_major",
         "zero_output_row",
-        "precise");
+        "precise",
+        "one_down_block",
+        "pipe_out");
     auto attribute_values() const {
         return std::forward_as_tuple(
             m_tiles,
@@ -152,7 +165,9 @@ struct UnifiedRoutedExpertFfnParams {
             x_indexed,
             output_row_major,
             zero_output_row,
-            precise);
+            precise,
+            one_down_block,
+            pipe_out);
     }
 };
 

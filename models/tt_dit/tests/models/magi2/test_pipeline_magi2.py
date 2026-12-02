@@ -166,6 +166,27 @@ def _fused_ab(model, mesh_device, batched_pass, result: dict) -> None:
     result["pcc_vs_tiered"] = [round(_pcc(a, b), 6) for fo, to in zip(fused_out, tiered_out) for a, b in zip(fo, to)]
     result["cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
     result["core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
+    # Fused-op variants (env switches read at the op call), same input, interleaved with the default so drift shows:
+    # MAGI2_FUSED_VARIANTS="name:ENV=1+ENV2=1,..." (default: the per-column down matmul, the undeferred output drain).
+    spec = os.environ.get("MAGI2_FUSED_VARIANTS",
+                          "per_column_down:UNIFIED_ROUTED_EXPERT_PER_COLUMN_DOWN=1,no_pipe:UNIFIED_ROUTED_EXPERT_NO_PIPE=1")  # fmt: skip
+    for item in filter(None, spec.split(",")):
+        name, envs = item.split(":", 1)
+        env = dict(e.split("=", 1) for e in envs.split("+"))
+        os.environ.update(env)
+        try:
+            out = batched_pass()[1]
+            result[f"{name}_pcc_vs_default"] = [round(_pcc(a, b), 6) for fo, po in zip(fused_out, out)
+                                                for a, b in zip(fo, po)]  # fmt: skip
+            result[f"{name}_max_diff_vs_default"] = [float((a - b).abs().max()) for fo, po in zip(fused_out, out)
+                                                     for a, b in zip(fo, po)]  # fmt: skip
+            result[f"{name}_cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
+            result[f"{name}_core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
+        finally:
+            for k in env:
+                os.environ.pop(k, None)
+        batched_pass()
+        result[f"default_after_{name}_cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
     for m in _moes(model):
         m.fused_experts = False
     batched_pass()
