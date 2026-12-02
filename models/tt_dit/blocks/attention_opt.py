@@ -10,6 +10,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 from models.common.utility_functions import is_blackhole
 
 from ..layers.linear import ColParallelLinear
@@ -674,6 +675,8 @@ class Attention(Module):
                 joint_strategy="rear",
                 program_config=self.sdpa_program_config,
                 compute_kernel_config=self.sdpa_compute_kernel_config,
+                # Joint SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+                precision=sdpa_precision_for(self.sdpa_compute_kernel_config),
             )
 
         spatial = ttnn.transformer.concatenate_heads(spatial)
