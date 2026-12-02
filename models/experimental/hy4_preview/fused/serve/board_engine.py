@@ -23,6 +23,34 @@ import time
 from typing import Sequence
 
 
+def serving_loop_revision() -> str:
+    """Where the serving loop that is driving this process was imported from, and its commit: the plugin's package
+    as it is in ``sys.modules`` (nothing is imported here), ``git rev-parse`` of the checkout it lies in ("+": its
+    ``src`` has uncommitted changes). One line for the server's log, so that a run's figures name the plugin's
+    commit as they name this tree's."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    plugin = sys.modules.get("vllm_tt_plugin")
+    if plugin is None or not getattr(plugin, "__file__", None):
+        return "vllm_tt_plugin is not imported in this process"
+    src = Path(plugin.__file__).resolve().parents[1]
+
+    def git(*args):
+        run = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=10)
+        return run.stdout.strip() if run.returncode == 0 else None
+
+    try:
+        commit = git("rev-parse", "--short=12", "HEAD")
+        dirty = git("status", "--porcelain", "--untracked-files=no", "--", ".") if commit else None
+    except (OSError, subprocess.SubprocessError):
+        commit = dirty = None
+    if commit is None:
+        return f"vllm_tt_plugin from {src} (not a git checkout: no commit to name)"
+    return f"vllm_tt_plugin from {src} at commit {commit}{'+ (uncommitted changes in src)' if dirty else ''}"
+
+
 class BoardEngine:
     def __init__(self, model, clock=None):
         """model: a PrefillDecodeModel in the workbench + pool form. clock: the host calls of a decode pass timed
@@ -94,6 +122,7 @@ class BoardEngine:
     @classmethod
     def _built(cls, build, kwargs) -> "BoardEngine":
         kwargs = dict(kwargs)
+        print(f"HY4_BE the serving loop that drives this engine: {serving_loop_revision()}", flush=True)
         kwargs.setdefault("pool_frames", "auto")
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
