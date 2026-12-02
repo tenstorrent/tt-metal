@@ -1,136 +1,172 @@
 #!/usr/bin/env bash
-# MPI transport, multi-host: does data arrive between hosts over each transport? One rank per host.
-#   layer 1, raw MPI: mpirun with the transport's line runs mpi_transport_probe.cpp directly (no tt-run, no tt-metal);
-#            roce allows only RC verbs (UCX_TLS=rc,self), so a pass means the data crossed RDMA.
-#   layer 2, tt-run + tt-metal's MPI context: tt-run --transport <t> runs two tt-metal ranks (ttrun_transport_probe.py,
-#            no device opened) on the first two hosts; they exchange data through the distributed context.
-# Every rank sends 1 B .. 16 MiB and checks every byte. A transport the launch host cannot run is skipped and says why.
+# MPI transport, multi-host: does data arrive between hosts over each transport? Every rank sends 1 B .. 16 MiB and
+# checks every byte it receives. The cases (the list at the bottom, one command each):
+#   tcp   layer 1  raw_mpi_tcp             mpirun (pml ob1, btl self,tcp) runs mpi_transport_probe.cpp, one rank per host
+#   tcp   layer 2  ttrun_mpi_context_tcp   tt-run --transport tcp runs two tt-metal ranks (ttrun_transport_probe.py)
+#   roce  layer 1  raw_mpi_roce            mpirun (pml ucx, UCX_TLS=rc,self: only RDMA can carry it) runs the probe
+#   roce  layer 2  ttrun_mpi_context_roce  tt-run --transport roce runs the two tt-metal ranks
+# Layer 1 is MPI alone (no tt-run, no tt-metal); layer 2 is tt-run and tt-metal's MPI context. The roce cases are
+# skipped, with the reason, when a host has no RDMA device or the Open MPI has no UCX PML.
 #
-# Run it yourself, from the repository root:
-#   ./run_mpi_transport_multihost_tests.sh --hosts host1,host2[,...] [--transports "tcp roce"]
+# Run it from the repository root:
+#   ./tests/scripts/multihost/run_mpi_transport_multihost_tests.sh --hosts host1,host2[,...] [--dry-run]
 # Needs: the repository and its build at the same path on every host; passwordless ssh between the hosts
 # (MPI_TRANSPORT_REMOTE_USER=user reaches another account), or MPI_TRANSPORT_REMOTE=srun inside a Slurm allocation;
 # tt-run (MPI_TRANSPORT_TTRUN, else tt-run on PATH, else the ttnn module); TT_RUN_ROCE_HOME for a separate
-# UCX-capable Open MPI.
+# UCX-capable Open MPI (as tt-run's --roce-home). --dry-run prints each case's command and runs nothing.
 set -uo pipefail
 
-hosts=""
-transports="tcp roce"
+######################################
+# Arguments and hosts
+######################################
+HOSTS=""
+DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --hosts) hosts="$2"; shift 2;;
-    --transports) transports="$2"; shift 2;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --hosts) HOSTS="$2"; shift 2;;
+    --dry-run) DRY_RUN=1; shift;;
+    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1 (try --help)"; exit 2;;
   esac
 done
-host_list=$(tr ',' ' ' <<<"$hosts")
-num_hosts=$(wc -w <<<"$host_list")
-[ "$num_hosts" -ge 2 ] || { echo "::error::--hosts needs at least two hosts (got: '$hosts')"; exit 2; }
-here="$(pwd)/tests/ttnn/distributed/mpi_transport"
-[ -f "$here/mpi_transport_probe.cpp" ] || { echo "::error::run it from the repository root"; exit 2; }
+HOST_LIST=$(tr ',' ' ' <<<"$HOSTS")
+NUM_HOSTS=$(wc -w <<<"$HOST_LIST")
+[ "$NUM_HOSTS" -ge 2 ] || { echo "::error::--hosts needs at least two hosts (got: '$HOSTS')"; exit 2; }
+HERE="$(pwd)/tests/ttnn/distributed/mpi_transport"
+[ -f "$HERE/mpi_transport_probe.cpp" ] || { echo "::error::run it from the repository root"; exit 2; }
 
-REMOTE_USER="${MPI_TRANSPORT_REMOTE_USER:-}"
+# A command on a host: ssh, or srun --overlap inside a Slurm allocation.
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
 remote_sh() {  # usage: remote_sh host command
   local host="$1"; shift
   if [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then srun --overlap -N1 -n1 -w "$host" bash -c "$*"
-  else ssh "${SSH_OPTS[@]}" "${REMOTE_USER:+$REMOTE_USER@}$host" "$*"; fi
-}
-stage() {  # copy a file to the same path on a host, executable. usage: stage host file
-  local host="$1" f="$2"
-  remote_sh "$host" "mkdir -p '$(dirname "$f")' && cat > '$f.$$' && chmod +x '$f.$$' && mv -f '$f.$$' '$f'" <"$f"
+  else ssh "${SSH_OPTS[@]}" "${MPI_TRANSPORT_REMOTE_USER:+$MPI_TRANSPORT_REMOTE_USER@}$host" "$*"; fi
 }
 
-if [ -n "${MPI_TRANSPORT_TTRUN:-}" ]; then read -r -a ttrun <<<"$MPI_TRANSPORT_TTRUN"
-elif command -v tt-run >/dev/null 2>&1; then ttrun=(tt-run)
-else ttrun=(python3 -m ttnn.distributed.ttrun); fi
+######################################
+# The Open MPI each transport runs on. tcp: tt-run's own (the install mpirun-ulfm resolves into, as get_mpi_launcher
+# finds it), else the mpirun on PATH. roce: TT_RUN_ROCE_HOME's when set, else the same. Every tool comes from that
+# launcher's directory, and its libdir goes first for the probe and the ranks: an Open MPI 4 and 5 both name their
+# library libmpi.so.40, so a probe that loads the other one dies in MPI_Init.
+######################################
+if command -v mpirun-ulfm >/dev/null; then MPI=$(dirname "$(readlink -f "$(command -v mpirun-ulfm)")")
+else MPI=$(dirname "$(readlink -f "$(command -v mpirun)")"); fi
+LIB=$("$MPI/ompi_info" --parsable --path libdir 2>/dev/null | sed -n 's/^path:libdir://p')
+TCP_LD="$LIB:${LD_LIBRARY_PATH:-}"
+if [ -n "${TT_RUN_ROCE_HOME:-}" ]; then
+  ROCE_MPI="$TT_RUN_ROCE_HOME/ompi-ucx/bin" ROCE_LIB="$TT_RUN_ROCE_HOME/ompi-ucx/lib"
+  ROCE_LD="$TT_RUN_ROCE_HOME/ucx/lib:$ROCE_LIB:${LD_LIBRARY_PATH:-}"
+else
+  ROCE_MPI="$MPI" ROCE_LIB="$LIB" ROCE_LD="$TCP_LD"
+fi
 
-work=$(mktemp -d)
+if [ -n "${MPI_TRANSPORT_TTRUN:-}" ]; then read -r -a TTRUN <<<"$MPI_TRANSPORT_TTRUN"
+elif command -v tt-run >/dev/null 2>&1; then TTRUN=(tt-run)
+else TTRUN=(python3 -m ttnn.distributed.ttrun); fi
+
+######################################
+# Placement: layer 1 puts one rank on every host; layer 2's two tt-metal ranks go on the first two hosts through a
+# rankfile (relative to the repository root, as tt-run hands it to PRRTE).
+######################################
+SLOTS=$(for h in $HOST_LIST; do printf '%s:1,' "$h"; done); SLOTS=${SLOTS%,}
+WORK=$(mktemp -d)
 mkdir -p generated/mpi_transport
-rankfile="generated/mpi_transport/rankfile_$$"  # relative to the repository root, as tt-run hands it to PRRTE
-r=0; for h in $(echo "$host_list" | cut -d' ' -f1-2); do echo "rank $r=$h slot=0"; r=$((r + 1)); done >"$rankfile"
+RANKFILE="generated/mpi_transport/rankfile_$$"
+r=0; for h in $(cut -d' ' -f1-2 <<<"$HOST_LIST"); do echo "rank $r=$h slot=0"; r=$((r + 1)); done >"$RANKFILE"
+BINDING=tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml
+TTRUN_MPI_ARGS="--rankfile $RANKFILE --oversubscribe --bind-to none --tag-output"
+# tcp's interface: the site's (OMPI_MCA_btl_tcp_if_*) when it chose one, else everything but docker0 and lo
+TCP_IFACE=(); env | grep -q '^OMPI_MCA_btl_tcp_if_' || TCP_IFACE=(--mca btl_tcp_if_exclude docker0,lo)
 cleanup() {
-  for h in $host_list; do remote_sh "$h" "rm -rf '$work'" >/dev/null 2>&1; done
-  rm -rf "$work" "$rankfile"
+  [ "$DRY_RUN" -eq 1 ] || for h in $HOST_LIST; do remote_sh "$h" "rm -rf '$WORK'" >/dev/null 2>&1; done
+  rm -rf "$WORK" "$RANKFILE"
 }
 trap cleanup EXIT
 
-# The Open MPI a transport runs on: TT_RUN_ROCE_HOME's for roce, else PATH's (as transport_common.py).
-# The Open MPI a transport runs on: TT_RUN_ROCE_HOME's for roce, else tt-run's own (the install mpirun-ulfm resolves
-# into, as get_mpi_launcher finds it), else the mpirun on PATH. Every tool comes from that launcher's directory, and its
-# libdir goes first for the probe and the ranks: an Open MPI 4 and 5 both name their library libmpi.so.40, so a probe
-# that loads the other one dies in MPI_Init.
-mpi_dir() {
-  if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then echo "$TT_RUN_ROCE_HOME/ompi-ucx/bin"
-  elif command -v mpirun-ulfm >/dev/null; then dirname "$(readlink -f "$(command -v mpirun-ulfm)")"
-  else dirname "$(readlink -f "$(command -v mpirun)")"; fi
+######################################
+# The probe for layer 1, built with one Open MPI and copied to the same path on every host. A host where that build
+# does not load (an older glibc there) builds its own from the source. usage: build_probe <mpi bin dir> <libdir> <LD path>
+######################################
+build_probe() {
+  local mpi="$1" lib="$2" ld="$3" dir; dir="$WORK/$(basename "$(dirname "$mpi")")"
+  local probe="$dir/mpi_transport_probe" build
+  build="LD_LIBRARY_PATH=$ld $mpi/mpicxx -O2 -Wl,-rpath,$lib -o $probe $dir/mpi_transport_probe.cpp"
+  mkdir -p "$dir" && cp "$HERE/mpi_transport_probe.cpp" "$dir/"
+  [ "$DRY_RUN" -eq 1 ] && { echo "$probe"; return 0; }
+  bash -c "$build" >&2 || { echo "::error::the probe did not compile: $build" >&2; return 1; }
+  for h in $HOST_LIST; do
+    for f in "$probe" "$dir/mpi_transport_probe.cpp"; do
+      remote_sh "$h" "mkdir -p '$dir' && cat > '$f.$$' && chmod +x '$f.$$' && mv -f '$f.$$' '$f'" <"$f" >&2 \
+        || { echo "::error::could not copy the probe to $h" >&2; return 1; }
+    done
+    remote_sh "$h" "ldd '$probe' | grep -q 'not found'" 2>/dev/null && remote_sh "$h" "$build" >&2
+  done
+  echo "$probe"
 }
-mpi_bin() { echo "$(mpi_dir "$1")/$2"; }
-mpi_libdir() { "$(mpi_bin "$1" ompi_info)" --parsable --path libdir 2>/dev/null | sed -n 's/^path:libdir://p'; }
-mpi_ld() {
-  local ld; ld="$(mpi_libdir "$1"):${LD_LIBRARY_PATH:-}"
-  if [ "$1" = roce ] && [ -n "${TT_RUN_ROCE_HOME:-}" ]; then ld="$TT_RUN_ROCE_HOME/ucx/lib:$ld"; fi
-  echo "$ld"
-}
-unavailable() {  # why the hosts cannot run the transport (nothing when they can)
-  [ "$1" = roce ] || return 0
-  for h in $host_list; do
+
+# Why the hosts cannot run roce (nothing when they can).
+roce_unavailable() {
+  for h in $HOST_LIST; do
     remote_sh "$h" "ls /dev/infiniband/uverbs* >/dev/null 2>&1 && grep -qs ACTIVE /sys/class/infiniband/*/ports/*/state" 2>/dev/null \
       || { echo "no RDMA verbs device with an ACTIVE port on $h"; return; }
   done
-  LD_LIBRARY_PATH=$(mpi_ld roce) "$(mpi_bin roce ompi_info)" --parsable 2>/dev/null | grep -q "mca:pml:ucx:" \
-    || echo "$(mpi_bin roce mpirun) has no UCX PML (set TT_RUN_ROCE_HOME to one that has)"
-}
-raw_line() {
-  case "$1" in
-    tcp) echo "--mca pml ob1 --mca btl self,tcp$(env | grep -q '^OMPI_MCA_btl_tcp_if_' || echo ' --mca btl_tcp_if_exclude docker0,lo')";;
-    roce) echo "--mca pml ucx -x UCX_TLS=rc,self";;
-  esac
+  LD_LIBRARY_PATH=$ROCE_LD "$ROCE_MPI/ompi_info" --parsable 2>/dev/null | grep -q "mca:pml:ucx:" \
+    || echo "$ROCE_MPI/mpirun has no UCX PML (set TT_RUN_ROCE_HOME to one that has)"
 }
 
-fails=0
-result() {  # usage: result name rc log expected-ok-ranks tag
-  local ok; ok=$(grep -aoE "\[$5 r=[0-9]+[^]]*\] ok" "$3" | grep -oE "r=[0-9]+" | sort -u | wc -l)
-  if [ "$2" -eq 0 ] && [ "$ok" -eq "$4" ]; then echo "  PASS  $1  ($ok/$4 ranks intact)"
-  else echo "::error::  FAIL  $1  (exit $2, $ok/$4 ranks intact)"; tail -40 "$3" | sed 's/^/    /'; fails=$((fails + 1)); fi
+######################################
+# run_case <name> <ranks that must report ok> <their marker> <a line the log must hold, or -> <command...>
+# Prints the command, runs it under a 90 s cap (each case takes seconds), and passes when it exits 0, the log holds the line, and every
+# rank printed "[<marker> r=R ...] ok".
+######################################
+FAILS=0
+run_case() {
+  local name="$1" ranks="$2" marker="$3" line="$4"; shift 4
+  echo "+ [$name] $(printf '%q ' "$@")"
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  local log="$WORK/$name.log" rc ok
+  timeout 90 "$@" >"$log" 2>&1; rc=$?
+  ok=$(grep -aoE "\[$marker r=[0-9]+[^]]*\] ok" "$log" | grep -oE "r=[0-9]+" | sort -u | wc -l)
+  if [ "$rc" -eq 0 ] && [ "$ok" -eq "$ranks" ] && { [ "$line" = - ] || grep -q "$line" "$log"; }; then
+    echo "  PASS  $name  ($ok/$ranks ranks intact)"
+  else
+    echo "::error::  FAIL  $name  (exit $rc, $ok/$ranks ranks intact)"; tail -40 "$log" | sed 's/^/    /'
+    FAILS=$((FAILS + 1))
+  fi
 }
 
-echo "=== hosts: $hosts  transports: $transports  tt-run: ${ttrun[*]}"
-for transport in $transports; do
-  why=$(unavailable "$transport")
-  if [ -n "$why" ]; then echo "  SKIP  $transport: $why"; continue; fi
+echo "=== hosts: $HOSTS  tt-run: ${TTRUN[*]}  Open MPI: $MPI"
 
-  echo "--- $transport, layer 1: raw mpirun across $num_hosts hosts"
-  probe="$work/$transport/mpi_transport_probe"
-  mkdir -p "$(dirname "$probe")"
-  LD_LIBRARY_PATH=$(mpi_ld "$transport") "$(mpi_bin "$transport" mpicxx)" -O2 -Wl,-rpath,"$(mpi_libdir "$transport")" -o "$probe" "$here/mpi_transport_probe.cpp" \
-    || { echo "::error::the probe did not compile"; exit 1; }
-  # a probe built here may not load on a host (an older glibc there): that host builds its own from the source
-  cp "$here/mpi_transport_probe.cpp" "$(dirname "$probe")/"
-  for h in $host_list; do
-    stage "$h" "$probe" && stage "$h" "$(dirname "$probe")/mpi_transport_probe.cpp" \
-      || { echo "::error::could not stage the probe on $h"; exit 1; }
-    remote_sh "$h" "ldd '$probe' | grep -q 'not found'" 2>/dev/null \
-      && remote_sh "$h" "LD_LIBRARY_PATH=$(mpi_ld "$transport") $(mpi_bin "$transport" mpicxx) -O2 -Wl,-rpath,$(mpi_libdir "$transport") -o '$probe' '$(dirname "$probe")/mpi_transport_probe.cpp'"
-  done
-  slots=$(for h in $host_list; do printf '%s:1,' "$h"; done); slots=${slots%,}
-  log="$work/raw_$transport.log"
-  # shellcheck disable=SC2046
-  LD_LIBRARY_PATH=$(mpi_ld "$transport") timeout 120 "$(mpi_bin "$transport" mpirun)" $(raw_line "$transport") \
-    -x LD_LIBRARY_PATH --host "$slots" -np "$num_hosts" --bind-to none --tag-output "$probe" >"$log" 2>&1
-  result "raw_mpi_$transport" $? "$log" "$num_hosts" mpi_transport
+######################################
+# tcp: the ob1 PML over the TCP BTL
+######################################
+TCP_PROBE=$(build_probe "$MPI" "$LIB" "$TCP_LD") || exit 1
 
-  echo "--- $transport, layer 2: tt-run --transport $transport, two tt-metal ranks on two hosts"
-  log="$work/ttrun_$transport.log"
-  timeout 600 "${ttrun[@]}" --transport "$transport" \
-    --rank-binding tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml \
-    --mpi-args "--rankfile $rankfile --oversubscribe --bind-to none --tag-output" \
-    python3 "$here/ttrun_transport_probe.py" >"$log" 2>&1
-  rc=$?
-  grep -q "MPI transport: $transport" "$log" || { echo "::error::tt-run did not choose $transport"; rc=1; }
-  result "ttrun_mpi_context_$transport" "$rc" "$log" 2 transport
-done
+run_case raw_mpi_tcp "$NUM_HOSTS" mpi_transport - env LD_LIBRARY_PATH="$TCP_LD" "$MPI/mpirun" \
+  --mca pml ob1 --mca btl self,tcp "${TCP_IFACE[@]}" -x LD_LIBRARY_PATH \
+  --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output "$TCP_PROBE"
 
-if [ "$fails" -eq 0 ]; then echo "=== MPI transport multihost: all cases passed"; else echo "::error::=== MPI transport multihost: $fails case(s) failed"; fi
-exit "$fails"
+run_case ttrun_mpi_context_tcp 2 transport "MPI transport: tcp" "${TTRUN[@]}" --transport tcp \
+  --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" python3 "$HERE/ttrun_transport_probe.py"
+
+######################################
+# roce: the UCX PML over RC verbs (layer 1 allows rc only, so the data has to cross RDMA)
+######################################
+WHY=$( [ "$DRY_RUN" -eq 1 ] || roce_unavailable )
+if [ -n "$WHY" ]; then
+  echo "  SKIP  roce: $WHY"
+else
+  ROCE_PROBE=$(build_probe "$ROCE_MPI" "$ROCE_LIB" "$ROCE_LD") || exit 1
+
+  run_case raw_mpi_roce "$NUM_HOSTS" mpi_transport - env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPI/mpirun" \
+    --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH \
+    --host "$SLOTS" -np "$NUM_HOSTS" --bind-to none --tag-output "$ROCE_PROBE"
+
+  run_case ttrun_mpi_context_roce 2 transport "MPI transport: roce" "${TTRUN[@]}" --transport roce \
+    --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" python3 "$HERE/ttrun_transport_probe.py"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then echo "=== dry run: nothing was run"
+elif [ "$FAILS" -eq 0 ]; then echo "=== MPI transport multihost: all cases passed"
+else echo "::error::=== MPI transport multihost: $FAILS case(s) failed"; fi
+exit "$FAILS"

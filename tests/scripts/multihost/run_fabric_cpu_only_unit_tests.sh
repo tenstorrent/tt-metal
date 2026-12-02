@@ -1242,7 +1242,7 @@ if run_group "teardown-sanity-mpi"; then
 # the user's signals) and, with the C probe, OpenMPI and PRRTE alone (TT_SANITY_MPI_PREFIX picks another MPI
 # install); rows that fail today are xfail(strict) with the error id of the plan, so a fix flips them. Each row
 # kills what it left; the outer cap only guards the whole directory. See the README next to it.
-TT_FABRIC_TEST_TIMEOUT=1500s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
 
 # tt-run in isolation, the whole file: its CLI and launch lines, and (group C of the README) the clock, signal
 # forwarding, leftover sweep, exit-code pass-through and the pre-launch /dev/shm sweep. Pure Python, no device.
@@ -1255,7 +1255,7 @@ fi # teardown-sanity-mpi
 ######################################
 if run_group "teardown-sanity-ttmetal"; then
 
-TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=540s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
 fi # teardown-sanity-ttmetal
 
@@ -1266,7 +1266,7 @@ if run_group "mpi-transport"; then
 
 # Raw mpirun with the C++ probe (layer 1) and tt-run with tt-metal ranks on the mock galaxy (layer 2) send
 # 1 B .. 16 MiB and check every byte; roce is skipped without an RDMA device. See the README next to them.
-TT_FABRIC_TEST_TIMEOUT=600s run_test python3 -m pytest tests/ttnn/distributed/mpi_transport -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=240s run_test python3 -m pytest tests/ttnn/distributed/mpi_transport -v -p no:cacheprovider -p no:benchmark
 
 fi # mpi-transport
 

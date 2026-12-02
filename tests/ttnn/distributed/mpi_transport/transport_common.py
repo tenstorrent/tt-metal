@@ -66,6 +66,9 @@ def mpi_bin(transport: str, name: str) -> str:
 
 @lru_cache(maxsize=None)
 def mpi_libdir(transport: str) -> str:
+    """That Open MPI's library directory (TT_RUN_ROCE_HOME's is known; asking its ompi_info would load the host's)."""
+    if transport == "roce" and ROCE_HOME:
+        return f"{ROCE_HOME}/ompi-ucx/lib"
     out = subprocess.run(
         [mpi_bin(transport, "ompi_info"), "--parsable", "--path", "libdir"], capture_output=True, text=True
     )
