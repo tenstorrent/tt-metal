@@ -155,6 +155,11 @@ def _install_recorders(mesh):
                     setattr(HG, n, timed(f"history_gather.{n}", getattr(HG, n)))
         except Exception as e:  # noqa: BLE001
             logger.info(f"P1D_TIME: history_gather not wrapped ({e})")
+        # the whole history step of a sparse layer, either HISTORY_GATHER mode (rows: pack + whole-mesh gather; rows_axes:
+        # pack_own + TP / SP gathers): the like-for-like time of the gather
+        import models.demos.deepseek_v41_flash_d_p.tt.sparse_attention as SA
+
+        SA.TtSparseAttention._compressed = timed("sparse._compressed", SA.TtSparseAttention._compressed)
 
 
 def _wrap_sync(mesh):

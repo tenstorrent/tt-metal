@@ -192,6 +192,16 @@ class TtSparseAttention(TtWindowAttention):
             buf, stride = history_gather.gather(ckv_cache, loc // r, start)
             return history_gather.Held(buf), nb, stride
         hs = stripe // r
+        if self.gather == "rows_axes" and history_gather.bfp4_on():
+            # P1D (HISTORY_FORMAT=bfp4, the owner's default): pack the chip's own rows into bfp4 records first, then
+            # the per-axis gathers move the records (320 B a row, as HISTORY_GATHER=rows does over the whole mesh);
+            # sparse_sdpa reads them as rows(bfp4)'s (ROW_BFP4, the uint8 table). Owner q's records at q m (m: its
+            # rows rounded to a tile, the table's stride). Was: bf16 rows (3.2x the bytes) under any HISTORY_FORMAT.
+            rec, m = history_gather.pack_own(ckv_cache, loc // r)
+            gat = self._gather_mesh(rec, ckv_cache.tp_axis is not None)
+            if gat is not rec:
+                dealloc(rec)
+            return gat, nb, m
         sl = ckv_cache.slab.slice_rows(0, loc // r)  # [1, 1, loc / r, 512] compressed rows
         if self.gather == "rows_axes":  # P.73: the rows gathered as stored, the table as it lands
             gat = self._gather_mesh(sl, ckv_cache.tp_axis is not None)

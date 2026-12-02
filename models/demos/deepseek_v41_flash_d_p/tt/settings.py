@@ -331,7 +331,8 @@ TABLE = {
         "bfp4",
         ("bf16", "bfp4"),
         "P.77 (OWNER DECISION 2026-11-18: everything optimized from now on is on a 4-bit compressed-KV path, as the "
-        "reference: fp4 e2m1 + e4m3 per 16, ds41_ref.py:78; only with STATIC_TABLES=off, HISTORY_GATHER=rows): the "
+        "reference: fp4 e2m1 + e4m3 per 16, ds41_ref.py:78; only with STATIC_TABLES=off, HISTORY_GATHER=rows, and (P1D "
+        "2026-12-02) HISTORY_GATHER=rows_axes: the records packed before its per-axis TP / SP gathers): the "
         "format of the compressed history sparse attention reads. bfp4 = every chip packs ITS OWN served bf16 rows into "
         "320 B bfloat4_b row records (slice + tilize + ttnn.bringup.ckv_bfp4, SFPU round to nearest even) into a local "
         "record buffer BEFORE the gather (P.11's pack-before-gather), every chunk from the served rows (no private "
