@@ -29,6 +29,9 @@ LAYERS = list(range(int(os.environ.get("PFAB_NLAYERS", "21"))))
 OUT = os.environ.get("PFAB_OUT", "/tmp")
 FAB = os.environ.get("BRINGUP_FABRIC", "spec")
 PROF = os.environ.get("PFAB_PROF", "none")  # none | device | rt
+PIPE = int(
+    os.environ.get("PFAB_PIPE", "0")
+)  # >0: also N consecutive chunks of one prompt, no syncs between (as the serve loop)
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +61,7 @@ def test_pfab_time(mesh_device):
         paths["art"] = os.environ["PFAB_ART"]
     assert S.tt_cache_shared() is None
     logger.info(f"PFAB_TIME weight cache {S.tt_cache()}")
-    S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), max(STARTS) + chunk)
+    S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), max(STARTS) + max(PIPE, 1) * chunk)
     t0 = time.time()
     model = S.hooks().device_model(mesh_device, S, LAYERS, lm_head=False)
     logger.info(f"PFAB_TIME model {LAYERS[0]}..{LAYERS[-1]} loaded in {time.time() - t0:.1f} s, fabric {FAB}")
@@ -99,6 +102,32 @@ def test_pfab_time(mesh_device):
         wall = sorted(walls)[len(walls) // 2]
 
         print(f"PFAB_TIME_WALL {FAB} p{start} wall_ms {wall} runs {walls}", flush=True)
+        if PIPE > 0:  # the serve loop's shape: chunk after chunk of one prompt, host runs ahead, one sync at the end
+            ptoks = torch.randint(100, 120000, (PIPE * chunk,), generator=g, dtype=torch.int64)
+            for rep in range(2):  # rep 0 warms every chunk's programs; rep 1 timed
+                pst = model.new_state(start + PIPE * chunk)
+                model.sync()
+                tw = time.perf_counter()
+                disp = []
+                for k in range(PIPE):
+                    s0 = start + k * chunk
+                    t = ptoks[k * chunk : (k + 1) * chunk]
+                    td = time.perf_counter()
+                    model.begin_chunk(t, s0, last=False)
+                    h = model.embed(t)
+                    for i in LAYERS:
+                        h2 = model.layer(i, h, s0, pst)
+                        model.free(h)
+                        h = h2
+                    model.free(h)
+                    disp.append(round((time.perf_counter() - td) * 1e3, 1))
+                model.sync()
+                tot = (time.perf_counter() - tw) * 1e3
+                pst.free()
+            print(
+                f"PFAB_TIME_PIPE {FAB} p{start} chunks {PIPE} ms_per_chunk {tot / PIPE:.2f} host_dispatch_ms {disp}",
+                flush=True,
+            )
         rec = {"fabric": FAB, "start": start, "chunk": chunk, "layers": LAYERS, "wall_ms": wall, "walls": walls}
         if (
             PROF != "none"
