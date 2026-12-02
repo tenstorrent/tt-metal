@@ -14,7 +14,6 @@ import torch
 
 from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_route_constants, route_factors
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
-from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
@@ -36,7 +35,6 @@ _SOL_ENV = (
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
 )
-_SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
@@ -99,16 +97,6 @@ _LIGHTX2V = "/adapters/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors"
 _LIGHTX2V_REF = "/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors"
 
 
-@pytest.fixture
-def lightx2v_listed(monkeypatch):
-    """The fl2v adapter listed in the default tables, as it was until its still backgrounds failed against tt-metal
-    main: what a preset that passes its checks gets."""
-    monkeypatch.setitem(policy.SOL_DEFAULT_ON, "lightx2v", 243)
-    monkeypatch.setitem(policy.SOL_ONE_DENSE_STEP_IMAGE, "lightx2v", (158, 243))
-    monkeypatch.setitem(policy.RING_MATMUL_LOFI_IMAGE, "lightx2v", (158, 243))
-    monkeypatch.setitem(policy.RING_MATMUL_LOFI_TEXT, "lightx2v", (243,))
-
-
 @pytest.mark.parametrize(
     ("lora", "task", "env", "expected"),
     [
@@ -150,29 +138,14 @@ def test_the_lightx2v_adapters_run_sol_attn_only_on_request(monkeypatch, lora, t
         ({"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"}, None),
     ],
 )
-def test_lightx2v_runs_full_attention_at_hifi2_unless_the_request_asks_for_sol_attn(
+def test_lightx2v_runs_full_attention_unless_the_request_asks_for_sol_attn(
     monkeypatch, env, sparse_from, lora, task, kind, num_frames
 ):
-    monkeypatch.delenv(_SDPA_FLAG, raising=False)
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow, pipeline.lora_path, pipeline.task = None, Path(lora), task
-    pipeline._sol_schedule = pipeline._requested_sol_schedule()
-    latent_frames = video_latent_num_frames(num_frames)
-    sparse = [
-        pipeline._sol_schedule is not None
-        and not pipeline._is_sol_dense_step(
-            step,
-            num_latent_frames=latent_frames,
-            keyframes=kind in ("image", "last-frame"),
-            job=(kind, 4),
-            dense_steps=pipeline._sol_job_dense_steps(),
-        )
-        for step in range(4)
+    assert _sparse_steps(pipeline, kind, num_frames, 4) == [
+        sparse_from is not None and step >= sparse_from for step in range(4)
     ]
-    assert sparse == [sparse_from is not None and step >= sparse_from for step in range(4)]
-    # The ring matmuls stay at HiFi2 with Sol-Attn too, so the warm-up has no LoFi program to compile.
-    assert not pipeline._ring_matmul_lofi(kind, latent_frames)
-    assert pipeline.ring_lofi_image_requests() == []
 
 
 @pytest.mark.parametrize("num_frames", [158, 243])  # 6 s, 10 s
@@ -192,45 +165,9 @@ def test_hyperflow_runs_full_attention_unless_the_request_asks_for_sol_attn(
 ):
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow = object()
-    pipeline._sol_schedule = pipeline._requested_sol_schedule()
-    latent_frames = video_latent_num_frames(num_frames)
-    sparse = [
-        pipeline._sol_schedule is not None
-        and not pipeline._is_sol_dense_step(
-            step,
-            num_latent_frames=latent_frames,
-            keyframes=kind != "text",
-            job=(kind, 8),
-            dense_steps=pipeline._sol_job_dense_steps(),
-        )
-        for step in range(8)
+    assert _sparse_steps(pipeline, kind, num_frames, 8) == [
+        sparse_from is not None and step >= sparse_from for step in range(8)
     ]
-    assert sparse == [sparse_from is not None and step >= sparse_from for step in range(8)]
-
-
-@pytest.mark.parametrize(
-    ("env", "num_frames", "keyframes", "dense_steps"),
-    [
-        ({}, 158, True, 1),  # a 6 s image job
-        ({}, 158, False, 2),  # a 6 s text job
-        ({}, 243, True, 1),  # a 10 s image job
-        ({}, 243, False, 2),  # a 10 s text job
-        ({}, 124, True, 2),  # a length that was not checked
-        ({"H3_SOL_DENSE_STEPS": "2"}, 158, True, 2),  # the switch wins
-        ({"H3_SOL_DENSE_STEPS": "0"}, 158, True, 0),
-        ({"H3_SOL_ATTN": "1"}, 158, True, 2),
-    ],
-)
-def test_image_jobs_of_a_listed_preset_keep_one_dense_step_by_default(
-    monkeypatch, lightx2v_listed, env, num_frames, keyframes, dense_steps
-):
-    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
-    pipeline.hyperflow, pipeline.lora_path = None, Path(_LIGHTX2V)
-    pipeline._sol_schedule = pipeline._requested_sol_schedule()
-    latent_frames = video_latent_num_frames(num_frames)
-    assert [
-        pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=keyframes) for step in range(4)
-    ] == [step < dense_steps for step in range(4)]
 
 
 @pytest.mark.parametrize(
@@ -285,9 +222,7 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
     latent_frames = video_latent_num_frames(num_frames)
     sparse = [
         pipeline._sol_schedule is not None
-        and not pipeline._is_sol_dense_step(
-            step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, steps)
-        )
+        and not pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, job=(kind, steps))
         for step in range(steps)
     ]
     assert sparse == ([False] * 3 + [True] * (steps - 3) if sol else [False] * steps)
@@ -329,9 +264,7 @@ def test_a_t2va_pipeline_runs_its_listed_jobs_sparse_up_to_their_own_length(
     latent_frames = video_latent_num_frames(num_frames)
     sparse = [
         pipeline._sol_schedule is not None
-        and not pipeline._is_sol_dense_step(
-            step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, steps)
-        )
+        and not pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, job=(kind, steps))
         for step in range(steps)
     ]
     assert sparse == ([False] * 3 + [True] * (steps - 3) if sol else [False] * steps)
@@ -346,9 +279,7 @@ def test_the_steps_a_lowres_stage_leaves_are_not_a_listed_t2va_job(monkeypatch, 
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
     assert [
-        pipeline._is_sol_dense_step(
-            step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, 4), after_lowres=True
-        )
+        pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, job=(kind, 4), after_lowres=True)
         for step in range(4)
     ] == dense
 
@@ -371,68 +302,17 @@ def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_ki
     assert sol_ref_job_kind(reference_kinds, keyframe_anchors) == kind
 
 
-@pytest.mark.parametrize(
-    ("env", "lora", "task", "job_kind", "num_frames", "lofi"),
-    [
-        ({}, _LIGHTX2V, "t2va", "image", 158, True),  # a 6 s image job
-        ({}, _LIGHTX2V, "t2va", "image", 243, True),  # a 10 s start-frame job
-        ({}, _LIGHTX2V, "t2va", "last-frame", 243, True),  # a 10 s first-and-last-frame job
-        ({}, _LIGHTX2V, "t2va", "text", 243, True),  # a 10 s text job
-        ({}, _LIGHTX2V, "t2va", "text", 158, False),  # 6 s text jobs are not settled
-        ({}, _LIGHTX2V, "t2va", "reference", 243, False),
-        ({}, _LIGHTX2V, "t2va", "media-reference", 243, False),
-        ({}, _LIGHTX2V, "t2va", "image", 124, False),  # a length that was not checked
-        ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, "t2va", "image", 243, False),  # the switch decides every job
-        ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, "t2va", "text", 243, False),
-        ({_SDPA_FLAG: "lofi"}, _LIGHTX2V, "t2va", "text", 243, False),  # (the attention is then built at LoFi)
-        ({_SDPA_FLAG: ""}, _LIGHTX2V, "t2va", "image", 243, True),  # empty is unset, as the attention reads it
-        ({"H3_SOL_ATTN": "0"}, _LIGHTX2V, "t2va", "image", 243, False),  # checked with Sol-Attn only
-        ({}, _LIGHTX2V_REF, "ref2va", "image", 243, False),  # the other models keep their fidelity
-        ({}, _LIGHTX2V_REF, "ref2va", "text", 243, False),
-        ({}, "/adapters/other.safetensors", "t2va", "image", 243, False),
-        ({}, None, "t2va", "image", 158, False),  # HyperFlow
-    ],
-)
-def test_image_and_10s_text_jobs_of_a_listed_preset_run_the_ring_matmuls_at_lofi_by_default(
-    monkeypatch, lightx2v_listed, env, lora, task, job_kind, num_frames, lofi
-):
-    monkeypatch.delenv(_SDPA_FLAG, raising=False)
-    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
-    pipeline.task = task
-    pipeline.hyperflow, pipeline.lora_path = (None, Path(lora)) if lora else (object(), Path("/adapters/other"))
-    assert pipeline._ring_matmul_lofi(job_kind, video_latent_num_frames(num_frames)) == lofi
-
-
-@pytest.mark.parametrize(
-    ("env", "lora", "lengths"),
-    [({}, _LIGHTX2V, [158, 243]), ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, []), ({}, "/adapters/other.safetensors", [])],
-)
-def test_the_warm_up_runs_both_image_job_kinds_of_each_lofi_length(monkeypatch, lightx2v_listed, env, lora, lengths):
-    monkeypatch.delenv(_SDPA_FLAG, raising=False)
-    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
-    pipeline.hyperflow, pipeline.lora_path = None, Path(lora)
-    requests = pipeline.ring_lofi_image_requests()
-    # A start-frame request, then a first-and-last-frame one, of each length.
-    assert [(request["num_frames"], request["last_image"] is not None) for request in requests] == [
-        (frames, last) for frames in lengths for last in (False, True)
+def _sparse_steps(pipeline, kind, num_frames, steps):
+    """Which of the `steps` forwards of a job run sparse under the schedule the pipeline's settings ask for."""
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    return [
+        pipeline._sol_schedule is not None
+        and not pipeline._is_sol_dense_step(
+            step, num_latent_frames=latent_frames, job=(kind, steps), dense_steps=pipeline._sol_job_dense_steps()
+        )
+        for step in range(steps)
     ]
-    assert all(request["image"].size == (1344, 768) for request in requests)
-    assert all(request["image"].size == (768, 768) for request in pipeline.ring_lofi_image_requests((1, 1)))
-
-
-def test_a_lofi_text_length_has_a_start_frame_warm_request():
-    """A text job shares its rung, and so its LoFi programs, with the start-frame job of its length."""
-    for preset, lengths in pm.RING_MATMUL_LOFI_TEXT.items():
-        assert set(lengths) <= set(pm.RING_MATMUL_LOFI_IMAGE[preset])
-
-
-def test_10eros_max_keeps_its_own_ring_matmul_fidelity(monkeypatch):
-    monkeypatch.delenv(_SDPA_FLAG, raising=False)
-    pipeline = _pipeline(monkeypatch, {})
-    pipeline.transformer_file = Path("/models/v1/v1t.safetensors")
-    assert pipeline._requested_sol_schedule() == _EROS_DEFAULT
-    assert not pipeline._ring_matmul_lofi("image", video_latent_num_frames(243))
-    assert pipeline.ring_lofi_image_requests() == []
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
@@ -475,9 +355,7 @@ def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming
     pipeline.transformer_file, pipeline._warming = Path("/models/v1/v1t.safetensors"), warming
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
-    assert [
-        pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=True) for step in range(8)
-    ] == dense
+    assert [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames) for step in range(8)] == dense
 
 
 def test_a_new_prompt_length_keeps_the_denoise_traces(monkeypatch):
@@ -501,10 +379,7 @@ def test_a_dense_job_runs_every_step_dense_under_the_schedule_in_force(monkeypat
     latent_frames = video_latent_num_frames(num_frames)
 
     def dense():
-        return [
-            pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, 8))
-            for step in range(8)
-        ]
+        return [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, job=(kind, 8)) for step in range(8)]
 
     if env:  # the on switch runs this job sparse after its dense steps
         assert dense() == [True] * 3 + [False] * 5
@@ -523,10 +398,7 @@ def test_a_dense_job_flag_other_than_1_changes_nothing(monkeypatch, value, task,
 
     def steps():
         pipeline._sol_schedule = pipeline._requested_sol_schedule()
-        dense = [
-            pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, 8))
-            for step in range(8)
-        ]
+        dense = [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, job=(kind, 8)) for step in range(8)]
         return pipeline._sol_schedule, dense
 
     unset = steps()
@@ -551,7 +423,7 @@ def test_a_jobs_dense_step_count_adds_no_sparse_step_to_a_job_that_runs_dense(
     pipeline = _pipeline(monkeypatch, env)
     pipeline.transformer_file = Path(f"/models/v1/{file}.safetensors")
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
-    request = {"num_latent_frames": video_latent_num_frames(243), "keyframes": True, **request_kwargs}
+    request = {"num_latent_frames": video_latent_num_frames(243), **request_kwargs}
     assert [pipeline._is_sol_dense_step(step, dense_steps=1, **request) for step in range(8)] == dense
 
 
@@ -561,9 +433,9 @@ def test_a_dense_job_keeps_the_warm_up_schedule(monkeypatch):
     pipeline.transformer_file, pipeline._warming = Path("/models/v1/v1tm025.safetensors"), True
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(243)
-    assert [
-        pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=False) for step in range(8)
-    ] == [True] + [False] * 7
+    assert [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames) for step in range(8)] == [True] + [
+        False
+    ] * 7
 
 
 def test_a_dense_job_between_sol_jobs_keeps_the_schedule_and_the_denoise_traces(monkeypatch):

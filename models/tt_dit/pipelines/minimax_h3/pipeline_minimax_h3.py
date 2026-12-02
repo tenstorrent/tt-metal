@@ -158,8 +158,6 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     REFINE_STEPS_ENV,
-    RING_MATMUL_LOFI_IMAGE,
-    RING_MATMUL_LOFI_TEXT,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
@@ -489,8 +487,6 @@ class _BucketState:
     adaln_tile_map: StateTensor = field(default_factory=StateTensor)
     adaln_expanded: StateTensor = field(default_factory=StateTensor)
     warm: bool = False
-    #: The `_ring_matmul_lofi` values this rung has run since it was last cold.
-    warm_lofi: set[bool] = field(default_factory=set)
     shape_key: tuple | None = None
     tile_rows: bool = False
 
@@ -3151,10 +3147,8 @@ class MiniMaxH3Pipeline:
         """
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
-        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both run
-        `ring_lofi_image_requests` before the capture, which compiles the LoFi programs of the image jobs (a
-        traced pipeline captures a rung's LoFi traces at its second such job there, a warm request or a served
-        one), and end with `lowres_default_requests`, each run as served.
+        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
+        with `lowres_default_requests`, each run as served.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
@@ -3197,8 +3191,6 @@ class MiniMaxH3Pipeline:
             if not skip_decode_warm or trace_audio:
                 cache.warm_stage(self._warm_audio_decode, self._warm_audio_decode, name="audio decode")
             self._warm_prompt_encoder()
-            for request in self.ring_lofi_image_requests(aspect_ratio):
-                self(prompt, **request)
             # Every program is compiled by now; traces are captured last.
             self._capture_traces(prompt, fitted, overrides, trace_audio)
         finally:
@@ -3674,8 +3666,7 @@ class MiniMaxH3Pipeline:
         if transformer is None:
             return False
         tracers = type(transformer).block_stack._tracers_keyed.get(transformer, {})
-        # `key[-1]`: a LoFi trace an image warm request left on the rung does not stand in for the rung's own.
-        return any(key[0] == rung and not key[-1] and tracer.trace_captured for key, tracer in tracers.items())
+        return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
 
     def _timestep_inputs(
         self, levels: tuple[torch.Tensor, torch.Tensor | None]
@@ -3810,14 +3801,12 @@ class MiniMaxH3Pipeline:
         first_stage: bool = False,
         *,
         num_latent_frames: int,
-        keyframes: bool,
         job: tuple[str, int] | None = None,
         after_lowres: bool = False,
         dense_steps: int | None = None,
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
-        first stage does, and all of a clip over the schedule's `max_frames`; a job with a keyframe keeps one dense step
-        at the schedule's `one_dense_step_frames` lengths, on the same two traces. A ref2va pipeline's default goes by
+        first stage does, and all of a clip over the schedule's `max_frames`. A ref2va pipeline's default goes by
         `_sol_ref_jobs` instead: `job`, the kind and step count, names the longest clip there, and a job with no entry
         runs dense; on a t2va pipeline a job `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res
         first stage took some of its steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs
@@ -3846,9 +3835,7 @@ class MiniMaxH3Pipeline:
             if max_frames == 0:  # an entry of 0: the job runs dense at every length
                 return True
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
-        one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
-        dense = schedule.is_dense_step(step) and (dense_steps is None or step < dense_steps)
-        return long or dense and not (one and step > 0)
+        return long or schedule.is_dense_step(step) and (dense_steps is None or step < dense_steps)
 
     def _sol_job_dense_steps(self) -> int | None:
         """The dense step count `H3_SOL_DENSE_STEPS_JOB` (`policy.SOL_DENSE_STEPS_JOB_ENV`) asks of this request, from
@@ -3913,43 +3900,14 @@ class MiniMaxH3Pipeline:
                 sol, tau=schedule.tau, dense_layers=schedule.dense_layers, pooled=schedule.pooled
             )
         if (sol, schedule) != (self._sol_key, self._sol_schedule):
-            one = schedule is not None and schedule.one_dense_step_frames
             self._log(
                 "attention: dense ring"
                 if sol is None
                 else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
                 f"{schedule.dense_layers}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
-                f"{'' if schedule.pooled else ', no pooled term'}"
-                f"{f', 1 dense step for image jobs of {one} frames' if one else ''})"
+                f"{'' if schedule.pooled else ', no pooled term'})"
             )
         self._sol_key, self._sol_schedule = sol, schedule
-
-    def _ring_matmul_lofi(self, job_kind: str, num_latent_frames: int) -> bool:
-        """Whether a job runs its ring attention matmuls at LoFi while Sol-Attn is requested: a job with a keyframe
-        (`sol_ref_job_kind`'s `image` and `last-frame`) of a length in `policy.RING_MATMUL_LOFI_IMAGE`, a text job
-        of one in `policy.RING_MATMUL_LOFI_TEXT`. `MINIMAX_H3_SDPA_MM_FIDELITY`, when set, decides every job."""
-        if os.environ.get("MINIMAX_H3_SDPA_MM_FIDELITY") or self._requested_sol_schedule() is None:
-            return False
-        image, text = RING_MATMUL_LOFI_IMAGE, RING_MATMUL_LOFI_TEXT
-        frames = {"image": image, "last-frame": image, "text": text}.get(job_kind, {}).get(self._sol_preset(), ())
-        return num_latent_frames in map(video_latent_num_frames, frames)
-
-    def ring_lofi_image_requests(self, aspect_ratio: tuple[int, int] = (16, 9)) -> list[dict]:
-        """A short start-frame and a short first-and-last-frame request of each clip length whose image jobs
-        `_ring_matmul_lofi` runs at LoFi, at the canvas of `aspect_ratio`, as `__call__` arguments. A process that
-        has run each once compiles nothing when a served job of that canvas changes kind between text and image
-        (a text job at LoFi runs the start-frame request's programs): `warmup` runs them, and so can a server that
-        warms by requests of its own. A LoFi job on a rung none of them reached (another canvas, a prompt long
-        enough to lift the job a rung) compiles its LoFi programs once, and on a traced pipeline runs untraced
-        that once, which releases the denoise traces."""
-        height, width = resolve_canvas_size(*aspect_ratio)
-        key = Image.new("RGB", (width, height))
-        return [
-            dict(image=key, last_image=last, num_frames=frames, num_inference_steps=3)
-            for frames in map(get_num_frames, MINIMAX_H3_DURATIONS_S)
-            if self._ring_matmul_lofi("image", video_latent_num_frames(frames))
-            for last in (None, key)
-        ]
 
     def _lowres_weights(self) -> str | None:
         """What `LOWRES_DEFAULTS` and `MINIMAX_H3_STEP_CACHE_DEFAULTS` name these weights by; None: the plain ones."""
@@ -4330,7 +4288,6 @@ class MiniMaxH3Pipeline:
                 sol_first_step + i,
                 first_stage,
                 num_latent_frames=num_latent_frames,
-                keyframes=num_cond > 0,
                 job=(job_kind, len(timesteps)),
                 after_lowres=after_lowres,
                 dense_steps=dense_steps_job,
@@ -4350,14 +4307,8 @@ class MiniMaxH3Pipeline:
             )
         if lcm and sampler_noise is None:
             raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
-        lofi = self._ring_matmul_lofi(job_kind, num_latent_frames)
-        transformer.set_ring_matmul_lofi(lofi)
-        if not state.warm:
-            state.warm_lofi.clear()
-        # A rung's first clip at either fidelity runs untraced, as a cold rung's does: `block_stack` captures a new
-        # trace key without a prep run.
-        traced = self.trace_denoise and lofi in state.warm_lofi
-        if self.trace_denoise and not traced:
+        traced = self.trace_denoise and state.warm
+        if self.trace_denoise and not state.warm:
             if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
                 self.release_traces()
             else:
@@ -4672,7 +4623,6 @@ class MiniMaxH3Pipeline:
                     step_cache.release()
                     ttnn.deallocate(valid_rows)
             state.warm = True
-            state.warm_lofi.add(lofi)
             if step_cache is not None:
                 self._log(f"step cache: reused {len(step_cache.cached_steps)} of {len(timesteps)} steps")
             steady_steps = max(len(timesteps) - 1, 1)
