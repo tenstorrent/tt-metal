@@ -62,9 +62,9 @@ inline bool is_datacopy_safe_dtype_conversion(tt::tt_metal::DataType src, tt::tt
     return int32_uint32 || uint8_wide_int;
 }
 
-// On Wormhole, SrcA turns a BFLOAT16 NaN into inf and -0.0 into +0.0 (Blackhole is unchecked); as UInt16 the same bits
-// pass through unchanged on both. Only for compute kernels that move data without arithmetic (tilize, transpose,
-// untilize). Quasar has no UInt16 unpack.
+// SrcA turns a BFLOAT16 NaN into inf and -0.0 into +0.0 (#67719); as UInt16 the same bits pass through unchanged.
+// Only for compute kernels that move data without arithmetic (tilize, transpose, untilize): never use it where the
+// FPU/SFPU does math on the values. Quasar has no UInt16 unpack, so it keeps Float16_b.
 inline tt::DataFormat bit_exact_compute_format(tt::DataFormat fmt, tt::ARCH arch) {
     return fmt == tt::DataFormat::Float16_b && arch != tt::ARCH::QUASAR ? tt::DataFormat::UInt16 : fmt;
 }
