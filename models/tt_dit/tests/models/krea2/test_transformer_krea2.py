@@ -12,8 +12,8 @@ axis 0, SP 8 on mesh axis 1.
 - test_transformer_krea2: the DiT with 2 real blocks (0-1 or 14-15), embeddings and last layer
   (text fusion excluded: its output is the input here), velocity on the image rows.
 
-Each case also runs the reference in bf16 on CPU (the reference model's dtype). Where that bf16
-floor misses the default bar, the bar is FLOOR_FACTOR x the floor (see _floor_bar).
+Each case also runs the reference in bf16 on CPU (the reference model's dtype). The bar is the
+looser of the default and FLOOR_FACTOR x that bf16 floor (see _floor_bar).
 
 The reference runs in fp32 from the bf16 checkpoint; its attention runs one kv head and a block
 of query rows at a time so the score matrix stays small (same math).
@@ -57,8 +57,8 @@ CONFIG = mmdit.SingleMMDiTConfig(
 DEFAULT_BAR = (0.9999, 0.01)
 # Floor rule (pending a person's sign-off, see stage 1c RESULTS.md): the real QK-norm weights make
 # attention close to an argmax (logit std ~ 8600 in block 0), so bf16 itself misses the default bar
-# against fp32. Where the CPU bf16 run of the same module misses it, the device must stay within
-# FLOOR_FACTOR of that measured floor instead.
+# against fp32. The bar is the looser of the default and FLOOR_FACTOR x the CPU bf16 run of the same
+# module (its measured floor).
 FLOOR_FACTOR = 1.5
 
 
