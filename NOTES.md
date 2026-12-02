@@ -13,15 +13,15 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (10:06 PST 12-02, run 4222)
+## Live jobs (10:02 PST 12-02, run 4222)
 - The host rebooted 09:55 PST (broker power cycle 218, chip 18 off the bus). blx04 job 209 (tw-lxd) expired in the
   line and never ran; run 4209's chain and post1124 died with the reboot. Relaunched in run 4222:
   `twins1124c` = chain1124.sh tw-lxd lx.d c4-s42,ex4-s44 - (it took job 209 up as expired, no try; tw-lxd.2 was
-  refused at 09:58 PST: FastH3's own order puts task 1150's job first; it retries every 60 s by itself) and
+  refused once at 09:58 PST behind task 1150 by FastH3's own order, then submitted 10:00 PST as blx04 job 225, queued) and
   `post1124` = after.sh state/runs/4222/twins1124c.rc post1124.sh (readings and sheet rows r3-lightx2v-c4,
   r3b-lightx2v-ex4). Wake check: `ttp detach --check tt-project/state/runs/4222/post1124.rc`. wait.list is not used.
-  Expected end 10:45-11:30 PST, 12:30 PST at the latest. Progress recorded on o410, o413, o440, o408, o379 at 10:03 PST.
-- Budget: about $11 of the task's $110 was left at 10:06 PST. The last wake must stay lean: read post1124.log, the
+  Expected end 10:45-11:30 PST, 12:30 PST at the latest. Progress recorded on o410, o413, o440, o408, o379 at about 10:00 PST.
+- Budget: about $11 of the task's $110 was left at 10:02 PST. The last wake must stay lean: read post1124.log, the
   lx.d rows (grep them from TABLE.txt, do not print the file), two stills (look/twin-*lightx2v-ex4*, lx.d frames),
   one DIFF.txt paragraph, then result.json from FINAL-DRAFT.md (worktree root; fill the LXD: lines and the job id).
   Task 1129's spec had the note to sulphur for 81d383b479ef as its step 8: no second note from here.
