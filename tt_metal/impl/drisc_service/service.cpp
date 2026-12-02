@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -204,7 +203,7 @@ Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, 
     seat.id.noc0_y = static_cast<uint32_t>(noc0.y);
     seat.noc2axi_mask = mask;
     const CoreCoord endpoint = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(seat.bank), noc);
-    seat.bank_base = {soc.get_address_offset(static_cast<int>(seat.bank)), abi::noc_xy(endpoint.x, endpoint.y)};
+    seat.bank_endpoint = abi::noc_xy(endpoint.x, endpoint.y);
     return seat;
 }
 
@@ -477,7 +476,7 @@ SeatClientImpl::~SeatClientImpl() {
 
 // Every DRAM endpoint resolves to the bank's endpoint for the seat's NoC, so one endpoint names the bank.
 bool SeatClientImpl::in_own_bank(const abi::NocEndpoint& endpoint, uint32_t size) const {
-    return endpoint.noc_xy_addr == seat_.bank_base.noc_xy_addr && size <= seat_.bank_size &&
+    return endpoint.noc_xy_addr == seat_.bank_endpoint && size <= seat_.bank_size &&
            endpoint.local_addr <= seat_.bank_size - size;
 }
 

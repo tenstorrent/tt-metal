@@ -5,9 +5,9 @@
 #include "impl/drisc_service/drisc_core.hpp"
 
 #include <tt_stl/assert.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/io_window/io_window.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 
 #include "internal/tt-1xx/blackhole/dev_mem_map.h"
