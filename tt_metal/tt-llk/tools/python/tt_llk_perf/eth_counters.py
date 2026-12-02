@@ -27,6 +27,7 @@ FLAG_SERVICE_ACTIVE = _CAPTURE["FLAG_SERVICE_ACTIVE"]
 FLAG_WRAP_RISK = _CAPTURE["FLAG_WRAP_RISK"]
 FLAG_FW_UNCHECKED = _CAPTURE["FLAG_FW_UNCHECKED"]
 FLAG_BYTE_COUNT_WRAP_RISK = _CAPTURE["FLAG_BYTE_COUNT_WRAP_RISK"]
+FLAG_REMOTE_HOST_TRAFFIC = _CAPTURE["FLAG_REMOTE_HOST_TRAFFIC"]
 NO_QUEUE = headers.NO_QUEUE
 
 
@@ -151,12 +152,10 @@ class ProgramTraffic(NamedTuple):
         return bool(self.flags & FLAG_FW_UNCHECKED)
 
     @property
-    def tx_wire_gbps(self) -> float:
-        return self.tx_wire_bytes / self.elapsed_ns if self.elapsed_ns else 0.0
-
-    @property
-    def rx_wire_gbps(self) -> float:
-        return self.rx_wire_bytes / self.elapsed_ns if self.elapsed_ns else 0.0
+    def remote_host_traffic(self) -> bool:
+        """The cluster has chips without PCIe: host reads and writes to them, such as this capture's own snapshots,
+        cross ethernet links and are counted in the window."""
+        return bool(self.flags & FLAG_REMOTE_HOST_TRAFFIC)
 
     @property
     def resends(self) -> int:
@@ -298,12 +297,12 @@ _SHORTFALL = "  REGISTER_SHORTFALL"
 
 def format_table(programs: List[ProgramTraffic]) -> str:
     lines = [
-        "device program seq  tx_wire_B  rx_wire_B  elapsed_us  tx_wire_GB/s  rx_wire_GB/s  resends  drops  flags"
+        "device program seq  tx_wire_B  rx_wire_B  elapsed_us  resends  drops  flags"
     ]
     for p in programs:
         lines.append(
             f"{p.device:6d} {p.program:7d} {p.seq:3d} {p.tx_wire_bytes:10d} {p.rx_wire_bytes:10d} "
-            f"{p.elapsed_ns / 1e3:11.1f} {p.tx_wire_gbps:13.2f} {p.rx_wire_gbps:13.2f} {p.resends:8d} {p.drops:6d}  {p.flags}{_SHORTFALL if p.register_shortfall else ''}"
+            f"{p.elapsed_ns / 1e3:11.1f} {p.resends:8d} {p.drops:6d}  {p.flags}{_SHORTFALL if p.register_shortfall else ''}"
         )
     return "\n".join(lines)
 

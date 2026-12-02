@@ -77,6 +77,8 @@ Limits:
 
 - Under fast dispatch no host call runs per program, so a run has only its first and last snapshot and the run total is exact only if no register advanced by a full period in between, see the periods in section 2. A longer run on a busy link is flagged `FLAG_WRAP_RISK` and its totals are lower bounds. The 64-bit `FW_BYTES_TXD` and `FW_BYTES_RXD` do not wrap: on Blackhole, when the firmware block is live, the decoder sets `register_shortfall` for a core whose firmware byte count exceeds the bytes of its queue word counters by more than half a register period, which confirms a lost period. Under slow dispatch every program adds a snapshot, so a run is flagged only when two snapshots were further apart than the period, for example after a pause of more than 8.2 s between programs on Blackhole.
 - Other traffic in the window lands in the number, including links that carry a second program of another process or traffic of other chips that cross this chip.
+- On a chip without PCIe, such as the second chip of an N300 or the chips of a T3K or Galaxy that the host reaches through other chips, every host read or write goes over ethernet through the cores set for remote transfers, and those links are active links. The window therefore counts the capture's own snapshots of that chip, the DRAM capture's snapshots and settle loop when both options are on, and the polling that waits for the program to be idle, which grows with the program's duration and is not in the idle rate. The same packets are counted at the PCIe chip's end of the link. Every row of a cluster with such a chip carries `remote_host_traffic`. The links that carry the host traffic are not singled out, so for a link measurement use a program whose traffic is large against it, or compare with the run totals of an idle window.
+- A mesh workload opens the window of every local chip before the first go signal and closes them after the last chip is idle, so no chip starts later than another by a snapshot. A window therefore also holds the snapshots of the chips opened after it, up to one snapshot per chip. The snapshot time is why per-program wire rates are not given: `elapsed_ns` is host time around the launch, and a program of a few milliseconds is dominated by the snapshot. For a rate divide the bytes by the op's device duration from the device profiler, joined on `program_id`.
 - Receive counters on the far chip of a link are read when that chip's own program ends, so a transfer is complete on both sides only in the run totals, or when both chips' programs end together.
 - No settle loop is used, unlike the DRAM capture: the receiving side of a link is on another chip and keeps moving.
 - Each snapshot reads one L1 block and, per queue, five TX and four or five RX registers for every active core: tens of milliseconds on a 16-link chip, more over a remote chip. Cores are read one after another and `elapsed_ns` of a row is the time between the two reads of that core, so the idle rate is taken off for the span that core was watched. Traffic that crosses cores inside a window shorter than a snapshot is attributed with a skew of up to the snapshot duration. The reads are plain NoC or PCIe reads that do not involve the ERISC; they have not been checked with the ethernet firmware owners against running fabric routers.
@@ -119,6 +121,7 @@ Flag bits, defined in `eth_counters_types.h` and `host_capture_types.h`:
 | 5 | `FLAG_WRAP_RISK` | the window is long enough for a 32-bit word counter to advance by a full period, counts are lower bounds |
 | 6 | `FLAG_FW_UNCHECKED` | the arch has no poll counter, `FW_` rows may be stale |
 | 7 | `FLAG_BYTE_COUNT_WRAP_RISK` | the same for `RXQ_BYTE_CNT`, whose period is far shorter |
+| 8 | `FLAG_REMOTE_HOST_TRAFFIC` | the cluster has chips without PCIe, whose host reads and writes cross ethernet links and are in the window |
 
 ## 5. Python decode
 
@@ -135,7 +138,7 @@ for r in eth_counters.per_run(runs, "blackhole", idle):
     print(r.device, r.tx_wire_bytes, r.cores[(25, 25)].get("FW_UNCORR_CW"))
 ```
 
-`per_program` and `per_run` return per launch or run: TX and RX wire bytes (queue words times the word size, summed over queues, headers and padding included, so link occupancy and not payload) per ethernet core and in total, GB/s over the longest `elapsed_ns`, resend and drop totals, every counter per core and per queue, the flags, and `register_shortfall`. `python -m tt_llk_perf.eth_counters <log dir> --arch blackhole` prints both tables. Join with the op table on `program_id`.
+`per_program` and `per_run` return per launch or run: TX and RX wire bytes (queue words times the word size, summed over queues, headers and padding included, so link occupancy and not payload) per ethernet core and in total, resend and drop totals, every counter per core and per queue, the flags, and `register_shortfall`. `python -m tt_llk_perf.eth_counters <log dir> --arch blackhole` prints both tables. Join with the op table on `program_id`.
 
 ## 6. Checks on hardware
 

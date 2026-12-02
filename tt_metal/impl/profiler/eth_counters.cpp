@@ -52,6 +52,7 @@ struct DeviceState {
     bool disabled = false;
     bool prepared = false;
     bool calibrated = false;
+    bool remote_host_traffic = false;  // some chip of the cluster is reached through ethernet
     Plan plan;
     std::vector<std::pair<uint32_t, uint32_t>> cores;  // translated coordinates
     std::vector<int> channels;
@@ -212,6 +213,7 @@ bool prepare(MetalContext& ctx, IDevice& device, DeviceState& st) {
     }
     take_l1_addresses_from_firmware(ctx, *plan);
     st.plan = *plan;
+    st.remote_host_traffic = ctx.get_cluster().number_of_devices() > ctx.get_cluster().number_of_pci_devices();
     st.channels = std::move(channels);
     for (const int channel : st.channels) {
         const CoreCoord core = ctx.get_cluster().get_virtual_eth_core_from_channel(chip, channel);
@@ -256,7 +258,7 @@ void write_launch(
     uint32_t flags = launch.flags;
     const std::vector<Delta> deltas = diff(st.plan, before, after, &flags);
     const uint64_t ns = elapsed_ns(before, after);
-    flags |= wrap_flags(st.plan, double(ns) * 1e-9);
+    flags |= wrap_flags(st.plan, double(ns) * 1e-9) | (st.remote_host_traffic ? FLAG_REMOTE_HOST_TRAFFIC : 0u);
     host_capture::write_log(TRAFFIC_LOG, TRAFFIC_HEADER, [&](std::ostream& out) {
         for (const Delta& d : deltas) {
             const Item& item = st.plan.items[d.item];
@@ -280,7 +282,7 @@ void write_run(DeviceState& st, ChipId chip, const Reading& before, const Readin
             deltas.push_back(d);
         }
     }
-    flags |= wrap_flags(st.plan, st.longest_gap_seconds);
+    flags |= wrap_flags(st.plan, st.longest_gap_seconds) | (st.remote_host_traffic ? FLAG_REMOTE_HOST_TRAFFIC : 0u);
     const size_t per_core = st.plan.items.size();
     for (size_t v = 0; v < st.run_registers.size(); v++) {
         if (st.run_registers[v] != 0) {

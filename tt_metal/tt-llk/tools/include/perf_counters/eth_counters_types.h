@@ -126,5 +126,6 @@ inline constexpr std::uint32_t FLAG_STALE        = 1u << 2; // the firmware link
 inline constexpr std::uint32_t FLAG_WRAP_RISK            = 1u << 5; // the window is long enough for a 32-bit counter to advance by a full period
 inline constexpr std::uint32_t FLAG_FW_UNCHECKED = 1u << 6; // the arch has no poll counter, firmware link rows may be stale
 inline constexpr std::uint32_t FLAG_BYTE_COUNT_WRAP_RISK = 1u << 7; // the same for RXQ_BYTE_CNT, whose period is far shorter
+inline constexpr std::uint32_t FLAG_REMOTE_HOST_TRAFFIC  = 1u << 8; // the cluster has chips without PCIe, whose host reads and writes cross ethernet links and are in the window
 
 } // namespace llk::perf::eth

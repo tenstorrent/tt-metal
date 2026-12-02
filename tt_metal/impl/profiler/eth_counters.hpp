@@ -37,6 +37,7 @@ inline constexpr std::string_view RUN_HEADER = llk::perf::eth::RUN_HEADER;
 inline constexpr std::string_view IDLE_HEADER = llk::perf::eth::IDLE_HEADER;
 using llk::perf::eth::FLAG_BYTE_COUNT_WRAP_RISK;
 using llk::perf::eth::FLAG_FW_UNCHECKED;
+using llk::perf::eth::FLAG_REMOTE_HOST_TRAFFIC;
 using llk::perf::eth::FLAG_RESET;
 using llk::perf::eth::FLAG_STALE;
 using llk::perf::eth::FLAG_WRAP_RISK;
