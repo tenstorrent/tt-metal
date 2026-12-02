@@ -83,7 +83,7 @@ def test_riscv_events_refuse_wormhole_unknown_names_and_bad_counts():
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         ValueError, match="same pipeline domain"
     ):
-        parse_riscv_events("BP_PC_STALL_ANY+BP_STALL_NO_ID_RTR", "blackhole")
+        parse_riscv_events("BP_PC_STALL_ANY+BP_STALL_DECODE_BUSY", "blackhole")
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         ValueError, match="not an event"
     ):
