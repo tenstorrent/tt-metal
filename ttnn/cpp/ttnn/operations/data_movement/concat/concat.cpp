@@ -576,8 +576,9 @@ ttnn::Tensor concat(
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
     }
 
-    // The caller asked for one program across row counts; codegen would build
-    // one per shape.
+    // The caller asked for one program across row counts, which the row-shift
+    // factory gives. Codegen takes row-major inputs only, so this changes
+    // nothing today, but keeps the factory if codegen gains tiled inputs.
     if (runtime_shapes &&
         ttnn::prim::can_use_tiled_row_shift_concat(
             prepared.inputs, static_cast<uint32_t>(prepared.dim), groups, prepared.mem_config, sub_core_grids)) {
