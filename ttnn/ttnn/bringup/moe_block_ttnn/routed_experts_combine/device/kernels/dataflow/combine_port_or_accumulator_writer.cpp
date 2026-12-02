@@ -37,6 +37,7 @@
 #include "combine_options.hpp"
 #include "../combine_names.hpp"
 #include "../../../../common/kernels/combine_plan_words.hpp"
+#include "../../../../common/kernels/route_1d.hpp"
 
 namespace port_role {
 #define COMBINE_ROLE_FUNCTION_NAME role_main

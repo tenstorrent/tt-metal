@@ -52,19 +52,9 @@
 #include "../../../../common/kernels/combine_plan_words.hpp"
 using namespace tt::tt_fabric;
 
-// A header's route: 2D fabrics route by destination node (multi-hop), 1D by hop count along the connection's line
-// (P1D_PLAN 2.2; moe_tail's port_fabric_sender route_to). On 1D every packet carries one leg (relay1d).
-inline void combine_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* header, uint16_t chip_id, uint16_t mesh_id, uint32_t hops) {
-#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0)) || defined(EMULE_FABRIC_2D)
-    (void)hops;
-    (void)fabric_set_unicast_route(header, chip_id, mesh_id);
-#else
-    (void)chip_id;
-    (void)mesh_id;
-    (void)fabric_set_unicast_route<false>(
-        reinterpret_cast<volatile tt_l1_ptr LowLatencyPacketHeader*>(header), static_cast<uint16_t>(hops));
-#endif
-}
+// A header's route (P1D_PLAN 2.2): 2D fabrics route by destination node (multi-hop), 1D by hop count along the
+// connection's line; on 1D every packet carries one leg (relay1d)
+#include "../../../../common/kernels/route_1d.hpp"
 
 // Compile-time args: all named (combine_names.hpp), the same whether this role runs alone or in a two-role kernel;
 // the output's, the device plan's, the header cache's and the accumulator table's accessor args are the only positional
@@ -333,9 +323,9 @@ void kernel_main() {
                     if (w == 0xFFFFFFFFu) {
                         continue;  // (no packet of mine goes there first)
                     }
-                    combine_route(route_header, chip_id[w & 0xFFu], mesh, (w >> 8) & 0xFFu);
+                    p1d::route(route_header, chip_id[w & 0xFFu], mesh, static_cast<uint8_t>((w >> 8) & 0xFFu));
                 } else {
-                    combine_route(route_header, chip_id[i], mesh, 0);
+                    p1d::route(route_header, chip_id[i], mesh, 0);
                 }
                 const volatile tt_l1_ptr uint32_t* route_words =
                     reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(route_header);

@@ -26,6 +26,7 @@
 #include <tt-logger/tt-logger.hpp>
 
 #include "../../common/moe_block_resources.hpp"
+#include "../../common/mesh_routing_1d.hpp"
 #include "../../flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp"
 #include "kernels/combine_names.hpp"
 
@@ -213,8 +214,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     // the 1D relay: on a 1D fabric always; on a 2D one only as the test-only emulation (DS41_COMBINE_RELAY=1)
     {
         const char* env = std::getenv("DS41_COMBINE_RELAY");
-        plan->relay1d = !tt::tt_fabric::is_2d_fabric_config(resources.fabric_config()) ||
-                        (env != nullptr && std::string(env) == "1");
+        plan->relay1d = is_1d(resources.fabric_kind()) || (env != nullptr && std::string(env) == "1");
     }
     // (relay1d: a row's last piece also carries its relay descriptor)
     const uint32_t relay_desc_bytes = plan->relay1d ? combine_formats::kRelayDescBytes : 0u;
@@ -547,6 +547,23 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     // the 1D relay's plan and its rings past the ports' own bytes on the port cores (the same offset on every core)
     if (plan->relay1d) {
         plan->relay = relay_plan(mesh.topo, plan->hops, mesh.chips);
+        if (is_1d(resources.fabric_kind())) {  // (the same legs as Plan1D, which the head and the dispatch follow)
+            const auto& p1 = resources.plan_1d();
+            for (uint32_t s = 0; s < N; ++s) {
+                for (uint32_t t = 0; t < N; ++t) {
+                    if (s == t) {
+                        continue;
+                    }
+                    const auto r = p1.route(s, t);
+                    const uint32_t w = plan->relay.at({s, r.legs[0].dir}).route[t];
+                    const uint32_t target = r.n == 2 ? mesh.topo.index(r.turn) : t;
+                    TT_FATAL(
+                        w != kRelayNone && (w & 0xFFu) == target && ((w >> 8) & 0xFFu) == r.legs[0].hops &&
+                            ((w >> 16 & 0xFFu) == 0xFFu) == (r.n == 1),
+                        "routed_experts_combine: relay route {} -> {} (word {:#x}) differs from Plan1D's", s, t, w);
+                }
+            }
+        }
         for (const auto& [key, p] : plan->relay) {
             plan->relay_inputs_max = std::max<uint32_t>(plan->relay_inputs_max, p.inputs.size());
         }
