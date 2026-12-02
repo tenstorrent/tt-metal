@@ -67,6 +67,9 @@ FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
 QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
+# MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
+# different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
+MOE_SUM_AR = {"on": os.environ.get("MAGI2_MOE_SUM_AR", "1") != "0"}
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -1225,6 +1228,19 @@ class MultiHeadMoELayer(Module):
         if sec:
             sec.mark("norm_split_linear")
         moe_out = self.moe_mlp(split)
+        if MOE_SUM_AR["on"]:
+            # the three row-parallel partial sums (bf16) added on each device, then one all-reduce: the same 3 x tp
+            # bf16 partials summed in another order (instead of three all-reduces and two adds after them)
+            pm = self.merge_linear(moe_out)
+            if sec:
+                sec.mark("merge_linear")
+            x1 = self._swiglu(self.shared_expert_fc1(norm))
+            x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
+            p = ttnn.add(pm, ttnn.add(self.shared_expert_fc2(x1), self.modality_specific_shared_expert_fc2(x2, masks)))
+            out = to_bf16(self.layout.all_reduce(p))
+            if sec:
+                sec.mark("shared_experts")
+            return out
         merged = to_bf16(self.layout.all_reduce(self.merge_linear(moe_out)))
         if sec:
             sec.mark("merge_linear")

@@ -272,6 +272,7 @@ def test_preview_pass_time(mesh_device):
         # same-job A/B of kernels (MAGI2_AB=router,sumsq): each off, then on again, the others at their defaults
         ab_names = os.environ.get("MAGI2_AB", "router" if os.environ.get("MAGI2_ROUTER_AB") == "1" else "")
         from models.tt_dit.models.transformers.magi2 import layers_magi2
+        from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
 
         def _set_router(on):
             for m in _moes(model):
@@ -281,6 +282,7 @@ def test_preview_pass_time(mesh_device):
             "router": (_set_router, lambda: _moes(model)[0].router_kernel),
             "sumsq": (lambda on: layers_magi2.SUMSQ.update(on=on), lambda: layers_magi2.SUMSQ["on"]),
             "eltwise": (lambda on: layers_magi2.ELTWISE.update(on=on), lambda: layers_magi2.ELTWISE["on"]),
+            "moesum": (lambda on: tm_mod.MOE_SUM_AR.update(on=on), lambda: tm_mod.MOE_SUM_AR["on"]),
         }
         for name in [n for n in ab_names.replace("+", ",").split(",") if n in switches]:
             setter, engaged = switches[name]
