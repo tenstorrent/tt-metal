@@ -1232,7 +1232,8 @@ class StackBackend(ModelBackend):
         """
         K = int(os.environ.get("GLM53_SPEC_K", "0") or 0) if self.fl is not None else 0
         drafter = os.environ.get("GLM53_SPEC_KIND") or os.environ.get("GLM53_SPEC_DRAFTER", "mtp")
-        return spec_step_caps(K, drafter, getattr(self.head, "sample", False), int(getattr(self.head, "topk", 1)))
+        return spec_step_caps(K, drafter, getattr(self.head, "sample", False), int(getattr(self.head, "topk", 1)),
+                              head_mask=getattr(self.head, "mask_flags", None) is not None)  # fmt: skip
 
     def allocate_decode_io(self, kv: StackCache) -> DecodeIO:
         B = kv.max_batch

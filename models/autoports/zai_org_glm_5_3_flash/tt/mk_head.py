@@ -91,6 +91,20 @@ def device_grammar(env=None) -> bool:
     return env.get("GLM53_DEVICE_GRAMMAR", "0") == "1"
 
 
+def mask_buffers(device, tp: int, w: int) -> tuple:
+    """GLM53_DEVICE_GRAMMAR: a head's zeroed vocab-mask pages (MkHead mask; kernels/mk/topk.hpp MK_TOPK_MASK) -> (flags
+    [1, 32] replicated: row r constrained if nonzero, pages [tp x w / 32, 32] sharded over the chips: chip r's page i =
+    its tile i, a word per row), uint32 ROW_MAJOR in DRAM. The decode head's (MkHead(mask=True)) and the masked verify
+    head's (tt/spec_mtp.py head_clone(mask=True), GLM53_SPEC_DEVICE_MASK)."""
+    flags = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=device, memory_config=DRAM,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(device) if tp > 1 else None)  # fmt: skip
+    pages = ttnn.from_torch(torch.zeros(tp * (w // TILE), 32, dtype=torch.int32), dtype=ttnn.uint32,
+                            layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
+                            mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0) if tp > 1 else None)  # fmt: skip
+    return flags, pages
+
+
 class MkHead:
     """final norm + lm_head (this chip's vocab shard) as ONE program. __call__(res) -> [logits chunk per split]."""
 
@@ -178,13 +192,7 @@ class MkHead:
         self.mask_flags = self.mask_pages = None
         if mask:
             assert topk, "the vocab mask applies in the readers' top-K scan"
-            self.mask_flags = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32,
-                                              layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
-                                              mesh_mapper=repl())  # fmt: skip
-            self.mask_pages = ttnn.from_torch(torch.zeros(tp * (self.w // TILE), 32, dtype=torch.int32),
-                                              dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
-                                              memory_config=DRAM,
-                                              mesh_mapper=(ttnn.ShardTensorToMesh(device, dim=0) if tp > 1 else None))  # fmt: skip
+            self.mask_flags, self.mask_pages = mask_buffers(device, tp, self.w)
         self.h = None
         self.outs = None
         self.probe = None  # GLM53_HEAD_PROBE=1: [2 NREAD + 1, 16] uint32 phase marks (kernels/mk/probe.hpp)
