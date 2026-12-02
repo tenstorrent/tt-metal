@@ -13,6 +13,13 @@ CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
+# At most one job of this task waits in blx04's queue (coordinator update of 07:20 PST 12-02 on the user's order of
+# 06:13 PST, message id 2483: FastH3's eight waiting places go first to the pairs with the four speed defaults off).
+# A running job of ours does not count. Chains call this script afresh for every submit, so the chains already running
+# take the rule too; the flock makes two chains that submit together see each other's job.
+exec 9>> "$P/t1123/chains/.submit.lock"; flock -w 120 9 || { echo "t1123: another submit of this task is still in progress"; exit 75; }
+W=$(tt-device-mcp status 2> /dev/null | awk '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 ~ /^[0-9]+$/ && /tt-project\/t1123\// { printf "%s ", $2 }')
+[ -z "$W" ] || { echo "t1123: job ${W% } of this task already waits on blx04: at most one of its jobs waits at a time"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
 # A blx04 window of sulphur's (its state/window<msg>/hold_window.sh) cancels every FastH3 job still queued, and the
@@ -21,7 +28,7 @@ ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live strea
 LINT_CAP=$CAP $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 # The FastH3 queue check runs inside the lock (fasth3-blx04-locked-run, correction #1295): chains that start together
 # take the lock one at a time and each sees the jobs the ones before it queued.
-out=$(cd "$WD" && ttp lock blx04-device -- $R/bin/fasth3-blx04-locked-run "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1) && rc=0 || rc=$?
+out=$(cd "$WD" && ttp lock blx04-device -- $R/bin/fasth3-blx04-locked-run "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1 9>&-) && rc=0 || rc=$?
 echo "$out"; [ $rc = 0 ] || exit $rc
 id=$(echo "$out" | grep -oE 'Job [0-9]+' | head -1 | tr -dc 0-9)
 [ -n "$id" ] || exit 1
