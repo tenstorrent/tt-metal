@@ -1,0 +1,79 @@
+From 50c708e7cd9fb198f9c4e2d380fc6b5471a29923 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 09:13:28 +0000
+Subject: [PATCH 4/6] Inline the per-tile zero-flag toggles of the reduce row
+ transpose.
+
+---
+ tt_llk_blackhole/common/inc/cmath_common.h | 32 ++++++++++++++++++++++
+ tt_llk_blackhole/llk_lib/llk_math_reduce.h |  4 +--
+ 2 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/tt_llk_blackhole/common/inc/cmath_common.h b/tt_llk_blackhole/common/inc/cmath_common.h
+index 6f894b2..acea07b 100644
+--- a/tt_llk_blackhole/common/inc/cmath_common.h
++++ b/tt_llk_blackhole/common/inc/cmath_common.h
+@@ -112,6 +112,38 @@ inline void _configure_preserve_zero_flag_state_()
+     _configure_src_zero_flag_(true);
+ }
+ 
++// Per-tile forms of the two configurators above, for ops that flip the flag inside the tile loop (reduce's
++// transpose runs with it preserved, then returns it to the default, every tile). They issue the same RMW
++// under the same conditions and leave the same tracked state. The difference is on the RISC: the write is
++// inlined with a constant value, so the tile loop makes no call and the compiler can keep the tracked
++// value and the operand formats in registers.
++inline void _configure_preserve_zero_flag_state_in_loop_()
++{
++    if (src_zero_flag_hw != 1u)
++    {
++        src_zero_flag_hw = 1u;
++        cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(1);
++    }
++}
++
++inline void _configure_src_zero_flag_in_loop_(const bool disable)
++{
++    if (disable)
++    {
++        _configure_preserve_zero_flag_state_in_loop_();
++    }
++    else if (src_zero_flag_hw != 0u)
++    {
++        src_zero_flag_hw = 0u;
++        cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(0);
++    }
++}
++
++inline void _configure_default_zero_flag_state_in_loop_()
++{
++    _configure_src_zero_flag_in_loop_(requires_disabled_src_zero_flag(src_zero_flag_srca_fmt, src_zero_flag_srcb_fmt));
++}
++
+ // Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and
+ // 16-bit integer datums survive the move. Exception: fp8 (e4m3 / e5m2) sources widen into a SrcA datum
+ // whose zero carries a nonzero high residual, so preserve would read it back as ~2^-15; those must be
+diff --git a/tt_llk_blackhole/llk_lib/llk_math_reduce.h b/tt_llk_blackhole/llk_lib/llk_math_reduce.h
+index 751d3d6..6c5ccc0 100644
+--- a/tt_llk_blackhole/llk_lib/llk_math_reduce.h
++++ b/tt_llk_blackhole/llk_lib/llk_math_reduce.h
+@@ -40,7 +40,7 @@ inline void reduce_row_perform_transpose()
+     // A datum whose low byte is zero (e.g. bf16 0x4400 = 768.0) would be flushed to 0 mid-reduction,
+     // corrupting the sum. Disable the flag (via the math state tracker) around the transpose+add, then
+     // return it to the operand driven baseline. WH does the same in its fp32 transpose.
+-    math::_configure_preserve_zero_flag_state_();
++    math::_configure_preserve_zero_flag_state_in_loop_();
+ 
+     if constexpr (is_int_fpu_en)
+     {
+@@ -72,7 +72,7 @@ inline void reduce_row_perform_transpose()
+     TTI_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_1, 0);
+ 
+     // Restore the operand-driven baseline for the currently configured formats.
+-    math::_configure_default_zero_flag_state_();
++    math::_configure_default_zero_flag_state_in_loop_();
+ }
+ 
+ /**
+-- 
+2.43.0
+

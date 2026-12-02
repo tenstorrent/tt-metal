@@ -1,0 +1,101 @@
+From 86c0e10b8843b5d41437251446bde19171a94467 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 14:24:25 +0000
+Subject: [PATCH 3/7] Program the per-tile packer L1 address with one RISC
+ store under pack-thread Auto TTSync GPR tracking
+
+---
+ .../llk_lib/hal_lib/pack_common.h             | 37 +++++++++++++++++--
+ tt_llk_blackhole/llk_lib/llk_pack.h           |  2 +-
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
+index dddf43a..a8828b2 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
+@@ -230,10 +230,10 @@ inline void set_packer_config(
+                                             place<cfg::PckDestRdCtrl::Read_int8>(read_int8) | place<cfg::PckDestRdCtrl::Round_10b_mant>(round_10b_mant);
+     cfg::write<cfg::Access::MMIO, cfg::PckDestRdCtrl::Read_32b_data, cfg::Sec::S0, 1 /*Count*/>(std::array<std::uint32_t, 1> {dest_rd_ctrl_word});
+ 
+-    // Save to GPR for quick data format reconfig
++    // Save to GPR for quick data format reconfig. Auto TTSync (configure_pack) orders the store before the Tensix
++    // instructions that read it, so the RISC does not wait for it here.
+     namespace scalar = hal::scalar;
+-    scalar::set<scalar::Access::MMIO, scalar::Completion::Wait>(
+-        hal::gpr<p_gpr_pack::EXP0_SEC_SIZE_BFP>(), (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
++    scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::EXP0_SEC_SIZE_BFP>(), (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
+ }
+ 
+ template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+@@ -259,6 +259,15 @@ inline void configure_pack(
+     // back: the STALLWAIT only keeps new packer instructions out, and thread_idle() blocks this RISC until
+     // the packer has gone idle, which is what orders those stores behind a pack still in flight. Without
+     // it the pack samples the new format/width mid-tile.
++    // Auto TTSync on for the pack thread, tracking GPRs against Tensix instructions: a RISC GPR store waits for older
++    // Tensix instructions that use the GPR, and later ones wait for the store (see program_packer_destination_from_risc).
++    // The drain below lets it take effect before anything relies on it.
++    cfg::write<cfg::Access::TensixCfgUnit>(
++        cfg::set<cfg::TensixTriscSync::TrackGlobalCfg, cfg::Sec::S0, 0>(),
++        cfg::set<cfg::TensixTriscSync::EnSubdividedCfgForUnpacr, cfg::Sec::S0, 0>(),
++        cfg::set<cfg::TensixTriscSync::TrackGPR, cfg::Sec::S0, 1>(),
++        cfg::set<cfg::TensixTriscSync::TrackTDMARegs, cfg::Sec::S0, 0>(),
++        cfg::set<cfg::TensixTriscSync::TrackTensixInstructions, cfg::Sec::S0, 1>());
+     sync::wait::stall<sync::StallTarget::Pack, sync::StallCondition::PackerIdle>();
+     sync::wait::thread_idle();
+ 
+@@ -311,11 +320,12 @@ inline void configure_pack(
+         std::array<std::uint32_t, 1> {0}); // All packers use row set mapping 0, edge offset 0 mask
+     cfg::write<cfg::Access::MMIO, cfg::PckEdgeTileFaceSetSelect::select, cfg::Sec::S0, 1 /*Count*/>(std::array<std::uint32_t, 1> {0});
+ 
++    // Auto TTSync orders these GPR stores before the Tensix instructions that read them.
+     namespace scalar = hal::scalar;
+     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER>(), tile_size);
+     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 1>(), 0);
+     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 2>(), 0);
+-    scalar::set<scalar::Access::MMIO, scalar::Completion::Wait>(hal::gpr<p_gpr_pack::TILE_HEADER + 3>(), 0);
++    scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 3>(), 0);
+ }
+ 
+ /**
+@@ -488,6 +498,25 @@ inline void program_packer_destination(const std::uint32_t addr)
+     hal::nop::scalar(); // One NOP should be enough for WRCFG due to SETDMAREG above.
+ }
+ 
++/**
++ * @brief @ref program_packer_destination with the address stored into OUTPUT_ADDR by the RISC.
++ *
++ * configure_pack turns on Auto TTSync GPR tracking for the pack thread: the RISC store waits until the previous tile's
++ * WRCFG has read OUTPUT_ADDR, and the WRCFG below waits for the store, so neither the SETDMAREG writes nor the
++ * scalar-unit STALLWAIT are needed. OUTPUT_ADDR keeps bit 31 set afterwards.
++ *
++ * @param addr: L1 destination address in 16-byte words.
++ */
++inline void program_packer_destination_from_risc(const std::uint32_t addr)
++{
++    LLK_ASSERT(is_valid_L1_address(addr), "L1 address must be in valid L1 memory region");
++    constexpr auto output_addr = hal::gpr<p_gpr_pack::OUTPUT_ADDR>();
++    hal::scalar::set<hal::scalar::Access::MMIO>(output_addr, addr | (1u << 31));
++    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
++        output_addr);
++    hal::nop::scalar(); // WRCFG needs a one-instruction bubble before a consuming PACR.
++}
++
+ } // namespace hal_lib
+ 
+ namespace hal_lib
+diff --git a/tt_llk_blackhole/llk_lib/llk_pack.h b/tt_llk_blackhole/llk_lib/llk_pack.h
+index 49e95bb..0a582ac 100644
+--- a/tt_llk_blackhole/llk_lib/llk_pack.h
++++ b/tt_llk_blackhole/llk_lib/llk_pack.h
+@@ -488,7 +488,7 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
+ 
+     set_dst_write_addr<mutex_ADC>(tile_index);
+ 
+-    hal_lib::program_packer_destination(address);
++    hal_lib::program_packer_destination_from_risc(address);
+ 
+     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+ 
+-- 
+2.43.0
+

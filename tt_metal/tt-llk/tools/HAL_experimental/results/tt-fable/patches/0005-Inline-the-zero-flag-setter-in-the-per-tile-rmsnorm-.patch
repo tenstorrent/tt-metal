@@ -1,0 +1,26 @@
+From 4cbaeb42459a69b135806c7d0f854dd3579c5c53 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 09:20:33 +0000
+Subject: [PATCH 5/6] Inline the zero-flag setter in the per-tile rmsnorm
+ dest-reuse init.
+
+---
+ .../experimental/llk_math_rmsnorm_bcast_scalar_dest_reuse.h   | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_math_rmsnorm_bcast_scalar_dest_reuse.h b/tt_llk_blackhole/llk_lib/experimental/llk_math_rmsnorm_bcast_scalar_dest_reuse.h
+index 1204cbd..b632ec4 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_math_rmsnorm_bcast_scalar_dest_reuse.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_math_rmsnorm_bcast_scalar_dest_reuse.h
+@@ -266,5 +266,7 @@ inline void _llk_math_rmsnorm_bcast_scalar_dest_reuse_init_(const std::uint32_t
+     // ELWADD/ELWMUL/ELWSUB read the Src zero-substitution flag and the addr-mod/MOP setup above does not touch
+     // it, so re-establish the operand-driven DEFAULT here -- otherwise a preceding copy_init/datacopy op that
+     // left PRESERVE leaks into the MOP (denormal Src results differ). Mirrors _llk_math_eltwise_binary_init_.
+-    math::_configure_default_zero_flag_state_();
++    // This init runs once per tile, right after a datacopy init that set the flag to preserve, so the
++    // flag changes on every call: use the inlined setter.
++    math::_configure_default_zero_flag_state_in_loop_();
+ }
+-- 
+2.43.0
+

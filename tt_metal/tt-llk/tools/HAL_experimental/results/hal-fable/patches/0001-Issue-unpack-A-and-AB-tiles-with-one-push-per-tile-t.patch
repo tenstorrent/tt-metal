@@ -1,0 +1,1159 @@
+From d4b23604e39931915ef9a769b43e3fc1c2281c3c Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Mon, 30 Nov 2026 22:24:14 +0000
+Subject: [PATCH 1/7] Issue unpack A and AB tiles with one push per tile: tile
+ in the replay buffer, zmask MOP picks the context-switch ending.
+
+---
+ .../common/inc/ckernel_mop_state.h            | 105 +++++
+ .../common/inc/ckernel_template.h             |   5 +
+ ...unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h |   7 +
+ .../experimental/llk_unpack_A_custom.h        |   2 +-
+ .../experimental/llk_unpack_A_rmsnorm.h       |   7 +
+ .../llk_lib/experimental/llk_unpack_A_sdpa.h  |   7 +
+ .../experimental/llk_unpack_fast_untilize.h   |   8 +
+ tt_llk_blackhole/llk_lib/hal/mop.h            |   3 +
+ tt_llk_blackhole/llk_lib/hal/replay.h         |   3 +
+ .../llk_lib/hal_lib/unpack_common.h           | 240 ++++++++++++
+ tt_llk_blackhole/llk_lib/llk_unpack_A.h       | 143 +++++--
+ tt_llk_blackhole/llk_lib/llk_unpack_AB.h      | 365 +++++++++++++++++-
+ 12 files changed, 849 insertions(+), 46 deletions(-)
+ create mode 100644 tt_llk_blackhole/common/inc/ckernel_mop_state.h
+
+diff --git a/tt_llk_blackhole/common/inc/ckernel_mop_state.h b/tt_llk_blackhole/common/inc/ckernel_mop_state.h
+new file mode 100644
+index 0000000..0f5b73f
+--- /dev/null
++++ b/tt_llk_blackhole/common/inc/ckernel_mop_state.h
+@@ -0,0 +1,105 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <cstdint>
++
++namespace ckernel
++{
++
++// Software view of who owns this thread's MOP configuration and replay buffer, for the one-push tile
++// (hal_lib::tile_mop). Only the unpack thread issues one-push tiles, so the math and pack threads compile the
++// bookkeeping out and keep their MOP programming and replay recording free of extra stores.
++#if defined(TRISC_MATH) || defined(LLK_TRISC_MATH) || defined(TRISC_PACK) || defined(LLK_TRISC_PACK)
++inline constexpr bool TRACKS_TILE_MOP = false;
++#else
++inline constexpr bool TRACKS_TILE_MOP = true;
++#endif
++
++// Whether the tile functions of this kernel (translation unit) may issue one-push tiles. A header whose ops
++// cannot live with them turns them off for every kernel that includes it, by specializing this for ThisKernel:
++// an op that programs its own MOP for a base tile function to run, or that records over the tile's replay
++// slots between tiles. Such a kernel would work without this (see tile_mop_programmed and
++// TILE_REPLAY_CONTENDED) but would pay the bookkeeping below and the fallback's branch on every tile. Several
++// headers of one kernel may do so; they share the include guard HAL_LIB_TILE_MOP_UNAVAILABLE around the
++// specialization. Templates read it through Deferred or DeferredFor with one of their own template arguments,
++// so that it is looked up when they are instantiated, after every header of the kernel.
++struct ThisKernel;
++template <typename Kernel>
++inline constexpr bool tile_mop_available = TRACKS_TILE_MOP;
++template <auto Dependent>
++struct Deferred
++{
++    using Kernel = ThisKernel;
++};
++template <typename Dependent>
++struct DeferredFor
++{
++    using Kernel = ThisKernel;
++};
++
++// Nonzero while this thread's MOP configuration is a one-push tile. Every other routine that programs the MOP
++// clears it, so a tile function that can issue a one-push tile falls back to its own instruction sequence
++// around a MOP that someone else programmed.
++inline std::uint32_t tile_mop_programmed = 0;
++
++// Replay slots of the one-push tile: its instructions, and its two endings in the last four slots. Recordings
++// of other ops start from slot 0 and are short, so they leave these alone.
++inline constexpr std::uint32_t TILE_REPLAY_START         = 10;
++inline constexpr std::uint32_t TILE_REPLAY_ENDINGS_START = 28;
++inline constexpr std::uint32_t TILE_REPLAY_END           = 32;
++
++// Identifies the one-push tile held in the replay buffer: 0 before the first one is recorded, and
++// TILE_REPLAY_CONTENDED once another recording has overwritten one. A kernel that alternates such a recording
++// with one-push tiles would record the tile again on every init, so from then on its inits program the plain
++// MOP of their tile function and stop using the one-push tile.
++inline constexpr std::uint32_t TILE_REPLAY_CONTENDED = 1;
++inline std::uint32_t tile_replay_key                 = 0;
++
++// Nonzero while the replay buffer holds the two tile endings of the one-push tile.
++inline std::uint32_t tile_replay_endings = 0;
++
++/// @brief Note that the MOP configuration is being programmed by something other than a one-push tile.
++inline __attribute__((always_inline)) void note_mop_programmed()
++{
++    if constexpr (TRACKS_TILE_MOP)
++    {
++        tile_mop_programmed = 0;
++    }
++}
++
++/// @brief @ref note_mop_programmed for a template, which skips it in a kernel without one-push tiles.
++template <typename Kernel>
++inline __attribute__((always_inline)) void note_mop_programmed_in()
++{
++    if constexpr (tile_mop_available<Kernel>)
++    {
++        tile_mop_programmed = 0;
++    }
++}
++
++/// @brief Note that replay slots [start, start + count) are being recorded, which may overwrite a one-push tile;
++///        skipped in a kernel without one-push tiles.
++template <typename Kernel>
++inline __attribute__((always_inline)) void note_replay_recorded_in(const std::uint32_t start, const std::uint32_t count)
++{
++    if constexpr (tile_mop_available<Kernel>)
++    {
++        const std::uint32_t end = start + count;
++        if (start < TILE_REPLAY_ENDINGS_START && end > TILE_REPLAY_START)
++        {
++            if (tile_replay_key != 0)
++            {
++                tile_replay_key = TILE_REPLAY_CONTENDED;
++            }
++        }
++        if (end > TILE_REPLAY_ENDINGS_START)
++        {
++            tile_replay_endings = 0;
++        }
++    }
++}
++
++} // namespace ckernel
+diff --git a/tt_llk_blackhole/common/inc/ckernel_template.h b/tt_llk_blackhole/common/inc/ckernel_template.h
+index ea4eafd..5b6b4e9 100644
+--- a/tt_llk_blackhole/common/inc/ckernel_template.h
++++ b/tt_llk_blackhole/common/inc/ckernel_template.h
+@@ -7,6 +7,7 @@
+ #include <cstdint>
+ 
+ #include "ckernel.h"
++#include "ckernel_mop_state.h"
+ 
+ namespace ckernel
+ {
+@@ -357,6 +358,8 @@ inline void ckernel_template::program()
+ 
+     mop_sync(); // wait until previous mops have completed
+ 
++    ckernel::note_mop_programmed();
++
+     mop_cfg[0] = m_outer_loop_len;
+     mop_cfg[1] = m_inner_loop_len;
+     mop_cfg[2] = m_start_op0;
+@@ -392,6 +395,8 @@ inline void ckernel_unpack_template::program() const
+ 
+     mop_sync(); // wait until previous mops have completed
+ 
++    ckernel::note_mop_programmed();
++
+     mop_cfg[1] = m_unpackB | (m_unpack_halo << 1);
+     mop_cfg[2] = m_B_instr;
+     mop_cfg[3] = m_A0_instr;
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
+index f3c31f1..073683a 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
+@@ -21,6 +21,13 @@
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+ 
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below records 30 replay slots on every call, over the tile.
++#ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
++#define HAL_LIB_TILE_MOP_UNAVAILABLE
++template <>
++inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++#endif
++
+ using namespace ckernel;
+ using namespace ckernel::unpacker;
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h
+index 67b7999..cd0447f 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h
+@@ -51,5 +51,5 @@ inline void _llk_unpack_A_custom_(const std::uint32_t address)
+     sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+ 
+     // Switch unpacker config context
+-    hal_lib::switch_config_context(unp_cfg_context);
++    hal_lib::switch_config_context_branchless(unp_cfg_context);
+ }
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h
+index beca0fe..5cfa8d5 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h
+@@ -19,6 +19,13 @@
+ #include "llk_assert.h"
+ #include "llk_unpack_A.h"
+ 
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below programs its own MOP for _llk_unpack_A_ to run.
++#ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
++#define HAL_LIB_TILE_MOP_UNAVAILABLE
++template <>
++inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++#endif
++
+ using namespace ckernel;
+ using namespace ckernel::unpacker;
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h
+index cc75060..a543bb5 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h
+@@ -18,6 +18,13 @@
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+ 
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below programs its own MOP for _llk_unpack_A_ to run.
++#ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
++#define HAL_LIB_TILE_MOP_UNAVAILABLE
++template <>
++inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++#endif
++
+ using namespace ckernel;
+ using namespace ckernel::unpacker;
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
+index 4496202..31aeca6 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
+@@ -27,6 +27,14 @@
+ #include "llk_unpack_A.h"
+ #include "llk_unpack_common.h"
+ 
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below calls
++// _llk_unpack_A_init_ for its configuration and then programs its own MOP.
++#ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
++#define HAL_LIB_TILE_MOP_UNAVAILABLE
++template <>
++inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++#endif
++
+ namespace hal_lib
+ {
+ namespace fast_untilize_unpack
+diff --git a/tt_llk_blackhole/llk_lib/hal/mop.h b/tt_llk_blackhole/llk_lib/hal/mop.h
+index dbe63f9..2cde691 100644
+--- a/tt_llk_blackhole/llk_lib/hal/mop.h
++++ b/tt_llk_blackhole/llk_lib/hal/mop.h
+@@ -8,6 +8,7 @@
+ #include <type_traits>
+ 
+ #include "ckernel.h"
++#include "ckernel_mop_state.h"
+ #include "llk_assert.h"
+ #include "sync.h"
+ #include "utils/helpers.h"
+@@ -434,6 +435,7 @@ inline __attribute__((always_inline)) void program(const cfg<detail::Template0Pl
+ 
+     hal::sync::wait::mop_expander_idle();
+ 
++    ckernel::note_mop_programmed_in<typename ckernel::Deferred<HasB>::Kernel>();
+     mop_cfg[1] = flags;
+     if constexpr (HasB)
+     {
+@@ -472,6 +474,7 @@ inline void program(const cfg<detail::Template1Plan<HasEndOp>> &config)
+ 
+     hal::sync::wait::mop_expander_idle();
+ 
++    ckernel::note_mop_programmed_in<typename ckernel::Deferred<HasEndOp>::Kernel>();
+     mop_cfg[0] = config.outer_count;
+     mop_cfg[1] = config.inner_count;
+     mop_cfg[2] = config.start_op;
+diff --git a/tt_llk_blackhole/llk_lib/hal/replay.h b/tt_llk_blackhole/llk_lib/hal/replay.h
+index bc197a1..5587e62 100644
+--- a/tt_llk_blackhole/llk_lib/hal/replay.h
++++ b/tt_llk_blackhole/llk_lib/hal/replay.h
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "ckernel.h"
++#include "ckernel_mop_state.h"
+ #include "llk_assert.h"
+ #include "lltt.h"
+ #include "utils/operation.h"
+@@ -107,6 +108,7 @@ inline __attribute__((always_inline, flatten)) void record(Callable &&callable,
+ {
+     static_assert(detail::is_valid(Range), "Replay range requires count >= 1 and start + count <= 32");
+ 
++    ckernel::note_replay_recorded_in<typename ckernel::DeferredFor<Callable>::Kernel>(Range.start, Range.count);
+     detail::record(
+         [] __attribute__((always_inline)) { detail::begin_recording<Range, Behavior>(); }, std::forward<Callable>(callable), std::forward<Args>(args)...);
+ }
+@@ -133,6 +135,7 @@ inline __attribute__((always_inline, flatten)) void record(const BufferRange ran
+ {
+     LLK_ASSERT(detail::is_valid(range), "Replay range requires count >= 1 and start + count <= 32");
+ 
++    ckernel::note_replay_recorded_in<typename ckernel::DeferredFor<Callable>::Kernel>(range.start, range.count);
+     detail::record(
+         [range] __attribute__((always_inline)) { detail::begin_recording<Behavior>(range); }, std::forward<Callable>(callable), std::forward<Args>(args)...);
+ }
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+index 79bdf90..9f70a79 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+@@ -16,6 +16,9 @@
+ #include "ckernel_ops.h"
+ #include "cunpack_common.h" // constants, types and pure helpers only (p_gpr_unpack, masked_data_format, canonical_*, ...)
+ #include "hal/cfg.h"
++#include "hal/mop.h"
++#include "hal/nop.h"
++#include "hal/replay.h"
+ #include "hal/scalar.h"
+ #include "hal/sync.h"
+ #include "hal/tensix_counters.h"
+@@ -59,6 +62,226 @@ inline void wait_for_next_context(const std::uint32_t num_contexts)
+     }
+ }
+ 
++// ---- One-push tile ----
++// A tile unpack that the RISC tile loop issues with a single push and no branch on the config context. All of
++// the tile's Tensix instructions sit in the replay buffer, and a one-iteration zmask MOP picks the ending:
++//   replay slots [10, ...): stall on the RISC base-address write, reset Z/W, the tile's UNPACRs
++//   replay slots [28, 30):  release the context, select context 1
++//   replay slots [30, 32):  release the context, select context 0
++//   MOP, zmask bit 0 clear (issued from context 0): the tile, then the ending that selects context 1
++//   MOP, zmask bit 0 set   (issued from context 1): the tile, then the ending that selects context 0
++// The Tensix thread sees the same instructions as from a tile function that pushes them one by one.
++// The first ten replay slots stay free for the short recordings of other ops; a recording that reaches into the
++// tile's slots is noticed (ckernel::note_replay_recorded) and the next init records the tile again.
++// A tile function may only issue the tile while ckernel::tile_mop_programmed is set: any other MOP programming
++// clears that, and the tile function then issues its own sequence around the MOP it finds
++// (@ref tile_mop::programmed).
++namespace tile_mop
++{
++// Whether this kernel's tile functions may issue one-push tiles; see ckernel::tile_mop_available.
++template <auto Dependent>
++inline constexpr bool available = ckernel::tile_mop_available<typename ckernel::Deferred<Dependent>::Kernel>;
++
++inline constexpr hal::Operation begin =
++    hal::sync::wait::stall_operation<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::RiscvAccessProcessed>();
++inline constexpr hal::Operation reset_counters =
++    adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>().operation();
++inline constexpr hal::Operation end = hal::sync::semaphore::get_operation<UNPACK_SYNC_SEM>();
++
++// Replay slots; the replay record instruction takes its start as an immediate.
++inline constexpr std::uint32_t REPLAY_START = ckernel::TILE_REPLAY_START;
++inline constexpr hal::replay::BufferRange ENDINGS {ckernel::TILE_REPLAY_ENDINGS_START, 4 /*count*/};
++inline constexpr hal::replay::BufferRange ENDING_SELECTS_CONTEXT_1 {ckernel::TILE_REPLAY_ENDINGS_START, 2 /*count*/};
++inline constexpr hal::replay::BufferRange ENDING_SELECTS_CONTEXT_0 {ckernel::TILE_REPLAY_ENDINGS_START + 2, 2 /*count*/};
++// Instructions recorded ahead of the tile's own: @ref begin and @ref reset_counters.
++inline constexpr std::uint32_t PREFIX_LENGTH   = 2;
++inline constexpr std::uint32_t MAX_TILE_LENGTH = ckernel::TILE_REPLAY_ENDINGS_START - REPLAY_START - PREFIX_LENGTH;
++
++// SETC16 of both unpackers' config context offset, as @ref switch_config_context issues it.
++constexpr std::uint32_t select_context(const std::uint32_t context)
++{
++    namespace cfg = hal::cfg;
++    return TT_OP_SETC16(
++        cfg::UnpackMiscCfg::CfgContextOffset_0.addr32(cfg::Sec::S0),
++        (context << cfg::UnpackMiscCfg::CfgContextOffset_0.shamt(cfg::Sec::S0)) | (context << cfg::UnpackMiscCfg::CfgContextOffset_1.shamt(cfg::Sec::S0)));
++}
++
++// Recordings that @ref program makes; the kind and its parameters identify the recorded instructions.
++enum class Kind : std::uint32_t
++{
++    UnpackA = 1,
++    UnpackAPartialFace,
++    UnpackATranspose,
++    UnpackAB,
++    UnpackABPartialFace,
++    UnpackABTranspose,
++    UnpackABCol,
++    UnpackABRow,
++    UnpackABScalar,
++};
++
++// Nonzero identity of a recording: its kind and up to four parameters of four bits each.
++constexpr std::uint32_t key(const Kind kind, const std::uint32_t p0 = 0, const std::uint32_t p1 = 0, const std::uint32_t p2 = 0, const std::uint32_t p3 = 0)
++{
++    return (static_cast<std::uint32_t>(kind) << 16) | (p0 << 12) | (p1 << 8) | (p2 << 4) | p3;
++}
++
++/**
++ * @brief Whether another op's recording has overwritten a one-push tile in this kernel.
++ *
++ * An init must then program the plain MOP of its tile function and not record a tile: the two would overwrite
++ * each other on every init.
++ */
++inline __attribute__((always_inline)) bool contended()
++{
++    return ckernel::tile_replay_key == ckernel::TILE_REPLAY_CONTENDED;
++}
++
++/** @brief Whether the replay buffer still holds the recording with this key (see @ref record). */
++inline __attribute__((always_inline)) bool holds(const std::uint32_t recording_key)
++{
++    return ckernel::tile_replay_key == recording_key;
++}
++
++/**
++ * @brief Record unpack instructions into the replay buffer, for @ref issue_prefix to make tiles from.
++ *
++ * Inits run on every reconfiguration and their branches are cold, so a recording should be straight-line
++ * code issuing compile-time instructions: choose between whole recordings, not inside one.
++ *
++ * @param recording_key: Identity of the recording from @ref key; equal keys must record identical instructions.
++ * @param recording_length: Number of instructions that recording issues, at most MAX_TILE_LENGTH.
++ * @param recording: Callable issuing the unpack instructions; Z/W of both unpackers are zero when a tile starts.
++ * @note Uses replay slots [10, 12 + recording_length) of the unpack thread.
++ */
++template <typename Recording>
++inline __attribute__((always_inline)) void record(const std::uint32_t recording_key, const std::uint32_t recording_length, Recording &&recording)
++{
++    LLK_ASSERT(recording_length <= MAX_TILE_LENGTH, "one-push tile does not fit its replay slots");
++    LLK_ASSERT(!contended(), "one-push tile recorded in a kernel whose other recordings overwrite it");
++    ckernel::tile_replay_key = 0; // replacing our own recording is not contention
++    hal::replay::record(
++        hal::replay::BufferRange {REPLAY_START, PREFIX_LENGTH + recording_length},
++        [&recording] __attribute__((always_inline))
++        {
++            hal::run(begin);
++            hal::run(reset_counters);
++            recording();
++        });
++    ckernel::tile_replay_key = recording_key;
++}
++
++/**
++ * @brief Program the MOP to issue the first tile_length recorded instructions as one tile.
++ *
++ * One recording serves every tile that is a prefix of it: record the four-face form of a per-face sequence
++ * once, without a branch on the number of faces. Does nothing while the MOP already issues that tile.
++ *
++ * @param tile_length: Number of leading recorded instructions that make up one tile.
++ * @note Call @ref record first unless the replay buffer @ref holds the recording. Uses replay slots [28, 32) of
++ *       the unpack thread and the thread's MOP configuration.
++ */
++inline void issue_prefix(const std::uint32_t tile_length)
++{
++    LLK_ASSERT(tile_length >= 1 && tile_length <= MAX_TILE_LENGTH, "one-push tile does not fit its replay slots");
++    if (__builtin_expect(ckernel::tile_replay_endings == 0, 1))
++    {
++        hal::replay::record<ENDINGS>(
++            [] __attribute__((always_inline))
++            {
++                hal::run(end);
++                hal::detail::run_immediate<select_context(1)>();
++                hal::run(end);
++                hal::detail::run_immediate<select_context(0)>();
++            });
++        ckernel::tile_replay_endings = 1;
++    }
++    const std::uint32_t tile = hal::replay::get_operation(hal::replay::BufferRange {REPLAY_START, PREFIX_LENGTH + tile_length});
++    if (__builtin_expect(ckernel::tile_mop_programmed != tile, 1))
++    {
++        hal::mop::program(hal::mop::foreach_mask_bit(
++            hal::mop::if_clear(tile, hal::replay::get_operation<ENDING_SELECTS_CONTEXT_1>()),
++            hal::mop::otherwise(tile, hal::replay::get_operation<ENDING_SELECTS_CONTEXT_0>())));
++        ckernel::tile_mop_programmed = tile;
++    }
++}
++
++/**
++ * @brief Record instructions unless the replay buffer already holds them, and issue a prefix of them as the tile.
++ *
++ * An init that runs again for the recording already in the replay buffer skips the recording, and skips the MOP
++ * as well while it still issues the same tile: kernels that re-run an init for every tile or block pay two compares.
++ *
++ * @param recording_key: Identity of the recording from @ref key; equal keys must record identical instructions.
++ * @param recording_length: Number of instructions that recording issues, at most MAX_TILE_LENGTH.
++ * @param tile_length: Number of leading recorded instructions that make up one tile.
++ * @param recording: Callable issuing the unpack instructions; Z/W of both unpackers are zero when a tile starts.
++ */
++template <typename Recording>
++inline __attribute__((always_inline)) void program(
++    const std::uint32_t recording_key, const std::uint32_t recording_length, const std::uint32_t tile_length, Recording &&recording)
++{
++    // A kernel's first init finds no recording, endings or MOP, and its branches are cold: that is the fall-through.
++    if (__builtin_expect(!holds(recording_key), 1))
++    {
++        record(recording_key, recording_length, recording);
++    }
++    issue_prefix(tile_length);
++}
++
++/** @brief @ref program for a recording that is issued whole. */
++template <typename Recording>
++inline __attribute__((always_inline)) void program(const std::uint32_t recording_key, const std::uint32_t recording_length, Recording &&recording)
++{
++    program(recording_key, recording_length, recording_length, recording);
++}
++
++/** @brief Whether the thread's MOP is still the one-push tile that @ref program wrote. */
++inline __attribute__((always_inline)) bool programmed()
++{
++    return ckernel::tile_mop_programmed != 0;
++}
++
++/**
++ * @brief Issue body count times with straight-line code, for count in [1, 4].
++ *
++ * Recordings run in every init, where a counted loop costs more RISC cycles than the instructions it issues.
++ */
++template <typename Body>
++inline __attribute__((always_inline)) void repeat(const std::uint32_t count, Body &&body)
++{
++    LLK_ASSERT(count >= 1 && count <= 4, "tile_mop::repeat issues one to four repetitions");
++    body();
++    if (count > 1)
++    {
++        body();
++        if (count > 2)
++        {
++            body();
++            if (count > 3)
++            {
++                body();
++            }
++        }
++    }
++}
++
++/**
++ * @brief Issue the tile programmed by @ref program from the given config context and move to the other context.
++ *
++ * @param context: Config context the tile's base addresses were written to; set to the other context.
++ * @note Write the base addresses and post UNPACK_SYNC before this call; the MOP releases the semaphore.
++ */
++inline __attribute__((always_inline)) void run(std::uint32_t &context)
++{
++    LLK_ASSERT(context <= 1, "unpack config context must be 0 or 1");
++    // The zmask bit is the context. A runtime-encoded push, not a branch between the two encodings: the branch
++    // flips every tile and costs more than the add.
++    hal::run(hal::detail::make_operation(TT_OP_MOP(0 /*mop_type*/, 0 /*loop_count*/, 0 /*zmask_lo16_or_loop_count*/) + context));
++    context ^= 1;
++}
++} // namespace tile_mop
++
+ /**
+  * @brief @ref switch_config_context as production writes it: a branch between the two immediate SETC16 encodings.
+  *
+@@ -102,6 +325,23 @@ inline void switch_config_context(std::uint32_t &unp_cfg_context)
+     }
+ }
+ 
++// @ref switch_config_context with the SETC16 encoded at run time from the new context, without a branch.
++// For tile loops in which the branch of @ref switch_config_context flips on every tile and is not folded into
++// per-context copies of the loop body: there the mispredicted branch costs more than the shift and adds.
++// Measure before switching a tile function over: it is slower where each call site always sees the same context
++// (two tile functions alternating per loop iteration) and in the unpack AB matmul, reduce and tilize loops.
++inline void switch_config_context_branchless(std::uint32_t &unp_cfg_context)
++{
++    namespace cfg = hal::cfg;
++    LLK_ASSERT(unp_cfg_context <= 1, "unpack config context must be 0 or 1");
++    constexpr std::uint32_t select_context_0 = TT_OP_SETC16(cfg::UnpackMiscCfg::CfgContextOffset_0.addr32(cfg::Sec::S0), 0);
++    const std::uint32_t context              = unp_cfg_context ^ 1;
++    unp_cfg_context                          = context;
++    hal::run(hal::detail::make_operation(
++        select_context_0 +
++        ((context << cfg::UnpackMiscCfg::CfgContextOffset_0.shamt(cfg::Sec::S0)) | (context << cfg::UnpackMiscCfg::CfgContextOffset_1.shamt(cfg::Sec::S0)))));
++}
++
+ inline void reset_config_context()
+ {
+     namespace cfg = hal::cfg;
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_A.h b/tt_llk_blackhole/llk_lib/llk_unpack_A.h
+index 511512a..a6a1170 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_A.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_A.h
+@@ -80,6 +80,11 @@ inline constexpr std::uint32_t srcb_clear_z = adc::AddrCounter {.channel0 = {.z
+ inline constexpr std::uint32_t srca_set_z_1_dest_z_2 =
+     adc::AddrCounter {.channel0 = {.z = 1}, .channel1 = {.z = 2}}.for_clients<adc::Client::Unpacker0>().operation();
+ 
++// Whether the tile is issued by one push (@ref hal_lib::tile_mop); otherwise by a Template 1 MOP between RISC pushes.
++template <BroadcastType BType, bool acc_to_dest, bool unpack_to_dest>
++inline constexpr bool one_push_tile =
++    (BType == BroadcastType::NONE) && !acc_to_dest && !unpack_to_dest && hal_lib::tile_mop::available<BType>;
++
+ } // namespace hal_lib::unpack_A
+ 
+ /**
+@@ -229,28 +234,50 @@ inline void _llk_unpack_A_mop_config_(
+     }
+     else
+     {
+-        if (transpose_of_faces)
++        // No one-push tile in a kernel whose other recordings overwrite it; the tile function then runs this MOP.
++        const bool one_push = one_push_tile<BType, acc_to_dest, unpack_to_dest> && __builtin_expect(!hal_lib::tile_mop::contended(), 1);
++        if (__builtin_expect(transpose_of_faces, 0))
+         {
+-            constexpr hal::replay::BufferRange replay_range {0 /*start*/, 2 /*count*/};
+-            hal::replay::record<replay_range>(
+-                [num_faces]
+-                {
+-                    hal::run(unpack_srcb_set_dvalid);
+-                    if (num_faces > 2)
+-                    {
+-                        hal::unpack::Unpacker0.transfer<unpack_srca_z2>(); // inc srcA ch0_z+=2
+-                    }
+-                    else
+-                    {
+-                        hal::unpack::Unpacker0.transfer<unpack_srca_z1>(); // inc srcA ch0_z+=1
+-                    }
+-                });
+-
++            // Unpack faces 0/2 && 1/3 to srcA, or 0/1 for 2 face tile: one column of faces after the other.
+             const std::uint32_t outerloop = num_faces < 4 ? 1 : 2;
+             const std::uint32_t innerloop = num_faces < 2 ? 1 : 2;
+-            // Unpack faces 0/2 && 1/3 to srcA, or 0/1 for 2 face tile. The end op is a NOP unless the tile has a
+-            // second column of faces.
+-            program(loop(outerloop, loop(innerloop, hal::replay::get_operation<replay_range>()), num_faces > 2 ? srca_set_z_1 : hal::nop::thread_operation()));
++            const auto column = [num_faces, innerloop] __attribute__((always_inline))
++            {
++                hal_lib::tile_mop::repeat(
++                    innerloop,
++                    [num_faces] __attribute__((always_inline))
++                    {
++                        hal::run(unpack_srcb_set_dvalid);
++                        if (num_faces > 2)
++                        {
++                            hal::unpack::Unpacker0.transfer<unpack_srca_z2>(); // inc srcA ch0_z+=2
++                        }
++                        else
++                        {
++                            hal::unpack::Unpacker0.transfer<unpack_srca_z1>(); // inc srcA ch0_z+=1
++                        }
++                    });
++            };
++            const auto tile = [column, outerloop] __attribute__((always_inline))
++            {
++                column();
++                if (outerloop > 1)
++                {
++                    hal::run(srca_set_z_1); // top of the second column of faces
++                    column();
++                }
++            };
++            const std::uint32_t tile_length = 2 * outerloop * innerloop + (outerloop - 1);
++            if (one_push)
++            {
++                hal_lib::tile_mop::program(hal_lib::tile_mop::key(hal_lib::tile_mop::Kind::UnpackATranspose, num_faces), tile_length, tile);
++            }
++            else
++            {
++                const hal::replay::BufferRange replay_range {0 /*start*/, tile_length};
++                hal::replay::record(replay_range, tile);
++                program(loop(1 /*count*/, loop(1 /*count*/, hal::replay::get_operation(replay_range))));
++            }
+         }
+         else
+         {
+@@ -274,16 +301,58 @@ inline void _llk_unpack_A_mop_config_(
+             }
+             else
+             {
+-                const std::uint32_t outerloop     = num_faces;
+-                constexpr std::uint32_t innerloop = 1;
+                 // Datacopy moves all 16 rows of a face. With a partial face, zero the unpacker's own SrcA bank before
+-                // each face, so the rows past the face hold zeros and not the previous op's data. One template either
+-                // way (production edits its template in place), so the function stays small enough to inline.
++                // each face, so the rows past the face hold zeros and not the previous op's data.
+                 const bool partial_face = tensor_shape.face_r_dim < FACE_R_DIM;
+-                program(loop(
+-                    outerloop,
+-                    partial_face ? clear_srca : unpack_srca,
+-                    partial_face ? loop(innerloop, unpack_srca, unpack_srcb_set_dvalid) : loop(innerloop, unpack_srcb_set_dvalid)));
++                if (one_push)
++                {
++                    // The recording holds four faces whatever the tile has: no branch on num_faces in the init.
++                    namespace tile_mop = hal_lib::tile_mop;
++                    if (__builtin_expect(partial_face, 0))
++                    {
++                        tile_mop::program(
++                            tile_mop::key(tile_mop::Kind::UnpackAPartialFace),
++                            3 * TILE_NUM_FACES,
++                            3 * num_faces,
++                            [] __attribute__((always_inline))
++                            {
++#pragma GCC unroll 4
++                                for (std::uint32_t face = 0; face < TILE_NUM_FACES; face++)
++                                {
++                                    hal::run(hal::detail::make_operation(clear_srca));
++                                    hal::run(hal::detail::make_operation(unpack_srca));
++                                    hal::run(unpack_srcb_set_dvalid);
++                                }
++                            });
++                    }
++                    else
++                    {
++                        tile_mop::program(
++                            tile_mop::key(tile_mop::Kind::UnpackA),
++                            2 * TILE_NUM_FACES,
++                            2 * num_faces,
++                            [] __attribute__((always_inline))
++                            {
++#pragma GCC unroll 4
++                                for (std::uint32_t face = 0; face < TILE_NUM_FACES; face++)
++                                {
++                                    hal::run(hal::detail::make_operation(unpack_srca));
++                                    hal::run(unpack_srcb_set_dvalid);
++                                }
++                            });
++                    }
++                }
++                else
++                {
++                    const std::uint32_t outerloop     = num_faces;
++                    constexpr std::uint32_t innerloop = 1;
++                    // One template either way (production edits its template in place), so the function stays
++                    // small enough to inline.
++                    program(loop(
++                        outerloop,
++                        partial_face ? clear_srca : unpack_srca,
++                        partial_face ? loop(innerloop, unpack_srca, unpack_srcb_set_dvalid) : loop(innerloop, unpack_srcb_set_dvalid)));
++                }
+             }
+         }
+     }
+@@ -429,6 +498,26 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
+     namespace adc  = hal::counters::adc;
+     LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+ 
++    // One push per tile when the init programmed a one-push tile and nobody has reprogrammed the MOP since
++    // (an init of another op may program its own Template 1 MOP for this function to run). The whole fast
++    // path sits under one predicted branch, so a tile loop pays one untaken branch for the check.
++    if constexpr (hal_lib::unpack_A::one_push_tile<BType, acc_to_dest, unpack_to_dest>)
++    {
++        if (__builtin_expect(hal_lib::tile_mop::programmed(), 1))
++        {
++            const hal::cfg::StateBank bank = hal::cfg::state_bank();
++            // Wait for free context
++            hal_lib::wait_for_next_context(2);
++            // Set upk0 L1 read addr
++            bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
++            // Trisc::SEMPOST for context acquire
++            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
++            // Stall on the CFG write, reset Z/W, unpack the tile, release the context, switch context
++            hal_lib::tile_mop::run(unp_cfg_context);
++            return;
++        }
++    }
++
+     // Clear z/w start counters
+     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
+ 
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_AB.h b/tt_llk_blackhole/llk_lib/llk_unpack_AB.h
+index 5265c66..a1a0c8c 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_AB.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_AB.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <type_traits>
+ 
+ #include "ckernel.h"
+ #include "ckernel_defs.h"
+@@ -74,24 +75,18 @@ inline std::uint32_t _llk_unpack_AB_srcb_face_r_dim_(const ckernel::TensorShape
+ }
+ 
+ /**
+- * @brief Configure the MOP (Micro-Operation Program) for unpacking two source operands A and B
+- *
+- * B faces read per broadcast type:
+- * - NONE: one per A face.
+- * - COL: the first face of each row of B faces, once per row of A faces.
+- * - ROW: B's first row of faces, for every row of A faces.
+- * - SCALAR: B's first face, once per tile.
++ * @brief Program the Template 1 MOP that @ref _llk_unpack_AB_ runs between its own pushes.
+  *
+- * @note With no broadcast and no inter-face transpose, a face shorter than MAX_FPU_ROWS rows zeroes the unpacker's
+- * own SrcA and SrcB banks before each face, because the FPU reads at least MAX_FPU_ROWS rows per face.
++ * The fallback of @ref _llk_unpack_AB_mop_config_ for a kernel whose other replay recordings overwrite the
++ * one-push tile; it issues the same instructions per tile.
+  *
+- * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+- * @param transpose_of_faces: Whether to transpose faces (reorder faces 0,2,1,3)
+- * @param tensor_shape_a: Tensor shape of source A
+- * @param tensor_shape_b: Tensor shape of source B
++ * @tparam BType: Broadcast type for operand B, values = <NONE/COL/ROW/SCALAR>
++ * @param transpose_of_faces: Whether SrcA faces are reordered (transposed) during the unpack.
++ * @param tensor_shape_a: Tensor shape of operand A.
++ * @param tensor_shape_b: Tensor shape of operand B.
+  */
+ template <BroadcastType BType = BroadcastType::NONE>
+-inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b)
++inline void _llk_unpack_AB_mop_config_plain_(const bool transpose_of_faces, const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b)
+ {
+     using namespace hal::mop;
+ 
+@@ -165,6 +160,320 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
+     }
+ }
+ 
++/**
++ * @brief Configure the MOP (Micro-Operation Program) for unpacking two source operands A and B
++ *
++ * B faces read per broadcast type:
++ * - NONE: one per A face.
++ * - COL: the first face of each row of B faces, once per row of A faces.
++ * - ROW: B's first row of faces, for every row of A faces.
++ * - SCALAR: B's first face, once per tile.
++ *
++ * @note With no broadcast and no inter-face transpose, a face shorter than MAX_FPU_ROWS rows zeroes the unpacker's
++ * own SrcA and SrcB banks before each face, because the FPU reads at least MAX_FPU_ROWS rows per face.
++ *
++ * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
++ * @param transpose_of_faces: Whether to transpose faces (reorder faces 0,2,1,3)
++ * @param tensor_shape_a: Tensor shape of source A
++ * @param tensor_shape_b: Tensor shape of source B
++ */
++template <BroadcastType BType = BroadcastType::NONE>
++inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b)
++{
++    using namespace hal::mop;
++
++    const std::uint32_t num_faces_r_dim = tensor_shape_a.num_faces_r_dim;
++    const std::uint32_t num_faces_c_dim = tensor_shape_a.num_faces_c_dim;
++    // TODO: Remove this assert after testing >4 num_faces because there is no reason to limit this for non-broadcast versions
++    LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_mop_config_", tensor_shape_a);
++    LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_mop_config_", tensor_shape_b);
++
++    if (transpose_of_faces)
++    {
++        LLK_ASSERT(num_faces_r_dim == num_faces_c_dim, "num_faces_r_dim must be equal to num_faces_c_dim when transpose_of_faces is true");
++        LLK_ASSERT(
++            num_faces_c_dim == 1 || num_faces_c_dim == 2,
++            "num_faces_c_dim has to be either 1 or 2 with transpose due to stride limitations in UNPACR instruction");
++    }
++
++    constexpr bool one_push_tile = hal_lib::tile_mop::available<BType>;
++    if (!one_push_tile || __builtin_expect(hal_lib::tile_mop::contended(), 0))
++    {
++        _llk_unpack_AB_mop_config_plain_<BType>(transpose_of_faces, tensor_shape_a, tensor_shape_b);
++        return;
++    }
++
++    const std::uint32_t outerloop = transpose_of_faces ? num_faces_c_dim : num_faces_r_dim;
++    const std::uint32_t innerloop = transpose_of_faces ? num_faces_r_dim : num_faces_c_dim;
++
++    // Every shape below is a one-push tile (@ref hal_lib::tile_mop): the instructions are the ones the Template 1
++    // MOP loop(outerloop, start, loop(innerloop, op, alternate_op), end, second_end) would issue.
++    // A shape with an outer loop is recorded with MAX_OUTERLOOP iterations and issues the first outerloop of them.
++    // Each recording is straight-line code issuing compile-time instructions, and the full 2x2 tile without
++    // transpose is the fall-through of the branches that select one: cold taken branches and runtime-encoded
++    // pushes are what make an init slow.
++    namespace tile_mop                    = hal_lib::tile_mop;
++    constexpr std::uint32_t MAX_OUTERLOOP = 2;
++    LLK_ASSERT(outerloop <= MAX_OUTERLOOP && innerloop <= 2, "one-push unpack AB tile supports at most two faces per dimension");
++    const bool two_inner = __builtin_expect(innerloop > 1, 1);
++    // SrcA face; with transpose it steps down a column of faces.
++    [[maybe_unused]] const auto unpack_srca = [](const auto transposed) __attribute__((always_inline))
++    {
++        if constexpr (decltype(transposed)::value)
++        {
++            hal::run(hal::detail::make_operation(hal_lib::unpack_srca_transpose));
++        }
++        else
++        {
++            hal::run(hal_lib::unpack_srca);
++        }
++    };
++    // With transpose, move SrcA to the top of the next column of faces after each column.
++    [[maybe_unused]] const auto srca_next_column = [](const auto transposed) __attribute__((always_inline))
++    {
++        if constexpr (decltype(transposed)::value)
++        {
++            hal::run(hal::detail::make_operation(hal_lib::setadc_srca_z1));
++        }
++    };
++    using One = std::false_type; // one face (or SrcB face column) per iteration
++    using Two = std::true_type;  // two of them
++
++    if constexpr (BType == BroadcastType::COL)
++    {
++        LLK_ASSERT(num_faces_c_dim >= num_faces_r_dim, "BroadcastType::COL does not support a 32x16 SrcA tile");
++        LLK_ASSERT(tensor_shape_b.num_faces_r_dim >= num_faces_r_dim, "BroadcastType::COL needs a SrcB face for every row of SrcA faces");
++        const std::uint32_t srcb_num_faces_c_dim = tensor_shape_b.num_faces_c_dim;
++        LLK_ASSERT(srcb_num_faces_c_dim == 1 || srcb_num_faces_c_dim == 2, "BroadcastType::COL supports one or two SrcB faces per row");
++        const bool two_srcb_columns = __builtin_expect(srcb_num_faces_c_dim > 1, 1);
++        const auto record           = [=](const std::uint32_t recording_key, const auto transposed, const auto inner, const auto srcb_columns)
++                                __attribute__((always_inline))
++        {
++            constexpr std::uint32_t row_length = 2 + (decltype(inner)::value ? 2 : 1) + (decltype(transposed)::value ? 1 : 0);
++            tile_mop::record(
++                recording_key,
++                MAX_OUTERLOOP * row_length,
++                [=] __attribute__((always_inline))
++                {
++#pragma GCC unroll 2
++                    for (std::uint32_t outer = 0; outer < MAX_OUTERLOOP; outer++)
++                    {
++                        hal::run(hal_lib::unpack_srcb);
++                        unpack_srca(transposed);
++                        if constexpr (decltype(inner)::value)
++                        {
++                            unpack_srca(transposed);
++                        }
++                        // After each row of A faces, move B to its next row of faces.
++                        // The HAL encodes it as SETADC, which sets the same counter as production's SETADCZW.
++                        namespace adc = hal::counters::adc;
++                        if constexpr (decltype(srcb_columns)::value)
++                        {
++                            adc::set<adc::AddrCounter {.channel0 = {.z = 2}}.for_clients<adc::Client::Unpacker1>()>();
++                        }
++                        else
++                        {
++                            adc::set<adc::AddrCounter {.channel0 = {.z = 1}}.for_clients<adc::Client::Unpacker1>()>();
++                        }
++                        srca_next_column(transposed);
++                    }
++                });
++        };
++        const auto record_shape = [=](const std::uint32_t recording_key, const auto transposed) __attribute__((always_inline))
++        {
++            if (two_inner)
++            {
++                if (two_srcb_columns)
++                {
++                    record(recording_key, transposed, Two {}, Two {});
++                }
++                else
++                {
++                    record(recording_key, transposed, Two {}, One {});
++                }
++            }
++            else if (two_srcb_columns)
++            {
++                record(recording_key, transposed, One {}, Two {});
++            }
++            else
++            {
++                record(recording_key, transposed, One {}, One {});
++            }
++        };
++        const std::uint32_t next_column   = transpose_of_faces ? 1 : 0;
++        const std::uint32_t recording_key = tile_mop::key(tile_mop::Kind::UnpackABCol, innerloop, next_column, srcb_num_faces_c_dim);
++        if (__builtin_expect(!tile_mop::holds(recording_key), 1))
++        {
++            if (__builtin_expect(transpose_of_faces, 0))
++            {
++                record_shape(recording_key, std::true_type {});
++            }
++            else
++            {
++                record_shape(recording_key, std::false_type {});
++            }
++        }
++        tile_mop::issue_prefix(outerloop * (2 + innerloop + next_column));
++    }
++    else if constexpr (BType == BroadcastType::ROW)
++    {
++        LLK_ASSERT(num_faces_c_dim >= num_faces_r_dim, "BroadcastType::ROW does not support a 32x16 SrcA tile");
++        LLK_ASSERT(tensor_shape_b.num_faces_c_dim >= num_faces_c_dim, "BroadcastType::ROW needs a SrcB face for every column of SrcA faces");
++        const auto record = [=](const std::uint32_t recording_key, const auto transposed, const auto inner) __attribute__((always_inline))
++        {
++            constexpr std::uint32_t row_length = (decltype(inner)::value ? 4 : 2) + 1 + (decltype(transposed)::value ? 1 : 0);
++            tile_mop::record(
++                recording_key,
++                MAX_OUTERLOOP * row_length,
++                [=] __attribute__((always_inline))
++                {
++#pragma GCC unroll 2
++                    for (std::uint32_t outer = 0; outer < MAX_OUTERLOOP; outer++)
++                    {
++                        hal::run(hal_lib::unpack_srcb);
++                        unpack_srca(transposed);
++                        if constexpr (decltype(inner)::value)
++                        {
++                            hal::run(hal_lib::unpack_srcb);
++                            unpack_srca(transposed);
++                        }
++                        // Re-read B's first row of faces for every row of A faces.
++                        hal::run(hal::detail::make_operation(hal_lib::setadc_srcb_z0));
++                        srca_next_column(transposed);
++                    }
++                });
++        };
++        const auto record_shape = [=](const std::uint32_t recording_key, const auto transposed) __attribute__((always_inline))
++        {
++            if (two_inner)
++            {
++                record(recording_key, transposed, Two {});
++            }
++            else
++            {
++                record(recording_key, transposed, One {});
++            }
++        };
++        const std::uint32_t next_column   = transpose_of_faces ? 1 : 0;
++        const std::uint32_t recording_key = tile_mop::key(tile_mop::Kind::UnpackABRow, innerloop, next_column);
++        if (__builtin_expect(!tile_mop::holds(recording_key), 1))
++        {
++            if (__builtin_expect(transpose_of_faces, 0))
++            {
++                record_shape(recording_key, std::true_type {});
++            }
++            else
++            {
++                record_shape(recording_key, std::false_type {});
++            }
++        }
++        tile_mop::issue_prefix(outerloop * (2 * innerloop + 1 + next_column));
++    }
++    else if constexpr (BType == BroadcastType::SCALAR)
++    {
++        LLK_ASSERT(!transpose_of_faces, "SrcA transpose is not supported with scalar broadcast");
++        // The recording holds four SrcA faces whatever the tile has.
++        tile_mop::program(
++            tile_mop::key(tile_mop::Kind::UnpackABScalar),
++            1 + TILE_NUM_FACES,
++            1 + tensor_shape_a.total_num_faces(),
++            [] __attribute__((always_inline))
++            {
++                hal::run(hal_lib::unpack_srcb);
++#pragma GCC unroll 4
++                for (std::uint32_t face = 0; face < TILE_NUM_FACES; face++)
++                {
++                    hal::run(hal_lib::unpack_srca);
++                }
++            });
++    }
++    else // BType == BroadcastType::NONE
++    {
++        LLK_ASSERT(tensor_shape_b.total_num_faces() >= tensor_shape_a.total_num_faces(), "SrcB needs a face for every SrcA face");
++        if (__builtin_expect(transpose_of_faces, 0))
++        {
++            const auto record = [=](const std::uint32_t recording_key, const auto inner) __attribute__((always_inline))
++            {
++                tile_mop::record(
++                    recording_key,
++                    MAX_OUTERLOOP * (decltype(inner)::value ? 5 : 3),
++                    [=] __attribute__((always_inline))
++                    {
++#pragma GCC unroll 2
++                        for (std::uint32_t outer = 0; outer < MAX_OUTERLOOP; outer++)
++                        {
++                            unpack_srca(std::true_type {});
++                            hal::run(hal_lib::unpack_srcb);
++                            if constexpr (decltype(inner)::value)
++                            {
++                                unpack_srca(std::true_type {});
++                                hal::run(hal_lib::unpack_srcb);
++                            }
++                            srca_next_column(std::true_type {});
++                        }
++                    });
++            };
++            const std::uint32_t recording_key = tile_mop::key(tile_mop::Kind::UnpackABTranspose, innerloop);
++            if (__builtin_expect(!tile_mop::holds(recording_key), 1))
++            {
++                if (two_inner)
++                {
++                    record(recording_key, Two {});
++                }
++                else
++                {
++                    record(recording_key, One {});
++                }
++            }
++            tile_mop::issue_prefix(outerloop * (2 * innerloop + 1));
++        }
++        else if (__builtin_expect(tensor_shape_a.face_r_dim < MAX_FPU_ROWS, 0))
++        {
++            // The FPU reads at least MAX_FPU_ROWS rows per face. Zero the unpacker's own bank of both sources
++            // before each face, so ELWADD and ELWSUB also see zeros in the rows past the face.
++            static constexpr hal::Operation clear_srca =
++                hal::unpack::Unpacker0.operation().clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::Keep}>();
++            static constexpr hal::Operation clear_srcb =
++                hal::unpack::Unpacker1.operation().clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::Keep}>();
++            // The recording holds four faces whatever the tile has: no branch on the number of faces in the init.
++            tile_mop::program(
++                tile_mop::key(tile_mop::Kind::UnpackABPartialFace),
++                4 * TILE_NUM_FACES,
++                4 * num_faces_r_dim * num_faces_c_dim,
++                [] __attribute__((always_inline))
++                {
++#pragma GCC unroll 4
++                    for (std::uint32_t face = 0; face < TILE_NUM_FACES; face++)
++                    {
++                        hal::run(clear_srca);
++                        hal::run(hal_lib::unpack_srca);
++                        hal::run(clear_srcb);
++                        hal::run(hal_lib::unpack_srcb);
++                    }
++                });
++        }
++        else
++        {
++            // The faces follow each other without a counter update between the rows of faces, and the recording
++            // holds four of them whatever the tile has.
++            tile_mop::program(
++                tile_mop::key(tile_mop::Kind::UnpackAB),
++                2 * TILE_NUM_FACES,
++                2 * num_faces_r_dim * num_faces_c_dim,
++                [] __attribute__((always_inline))
++                {
++#pragma GCC unroll 4
++                    for (std::uint32_t face = 0; face < TILE_NUM_FACES; face++)
++                    {
++                        hal::run(hal_lib::unpack_srca);
++                        hal::run(hal_lib::unpack_srcb);
++                    }
++                });
++        }
++    }
++}
++
+ /**
+  * @brief Initialize unpacker to unpack two source operands A and B into SrcA and SrcB registers
+  *
+@@ -295,10 +604,6 @@ inline void _llk_unpack_AB_(
+ {
+     namespace sync = hal::sync;
+ 
+-    // Reset Z and W of both unpackers, channels 0 and 1
+-    hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
+-                                .for_clients<hal::counters::adc::Client::Unpacker0, hal::counters::adc::Client::Unpacker1>()>();
+-
+     if constexpr (BType == BroadcastType::ROW)
+     {
+         if (bcast_row_idx > 0)
+@@ -327,6 +632,30 @@ inline void _llk_unpack_AB_(
+         }
+     }
+ 
++    // One push per tile while the MOP is the one-push tile that the init programmed; another op's init may have
++    // programmed its own Template 1 MOP for this function to run. The whole fast path sits under one predicted
++    // branch, so a tile loop pays one untaken branch for the check.
++    if (hal_lib::tile_mop::available<BType> && __builtin_expect(hal_lib::tile_mop::programmed(), 1))
++    {
++        namespace hcfg = hal::cfg;
++        LLK_ASSERT(is_valid_L1_address(address_a), "L1 address_a must be in valid L1 memory region");
++        LLK_ASSERT(is_valid_L1_address(address_b), "L1 address_b must be in valid L1 memory region");
++        const hcfg::StateBank bank = hcfg::state_bank();
++        // Wait for free context
++        hal_lib::wait_for_next_context(2);
++        bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address_a);
++        bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[1].Cntx[0].Base, hcfg::Unpacker[1].Cntx[1].Base>(unp_cfg_context, address_b);
++        // Trisc::SEMPOST for context acquire
++        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
++        // Stall on the CFG writes, reset Z/W, unpack the tile, release the context, switch context
++        hal_lib::tile_mop::run(unp_cfg_context);
++        return;
++    }
++
++    // Reset Z and W of both unpackers, channels 0 and 1
++    hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
++                                .for_clients<hal::counters::adc::Client::Unpacker0, hal::counters::adc::Client::Unpacker1>()>();
++
+     // Program srcA and srcB base addresses
+ 
+     const hal::cfg::StateBank bank = hal::cfg::state_bank();
+-- 
+2.43.0
+

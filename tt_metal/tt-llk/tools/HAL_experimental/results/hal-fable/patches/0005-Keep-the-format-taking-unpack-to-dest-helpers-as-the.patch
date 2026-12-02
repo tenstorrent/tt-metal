@@ -1,0 +1,101 @@
+From 13dab9a511fe32ed72702c6d09957cc204e67ec1 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 07:10:51 +0000
+Subject: [PATCH 5/7] Keep the format-taking unpack-to-dest helpers as they
+ were; the Z-stride variants are separate functions.
+
+---
+ .../llk_lib/hal_lib/unpack_common.h           | 59 ++++++++++++++++++-
+ 1 file changed, 56 insertions(+), 3 deletions(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+index c10030b..b458c51 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+@@ -634,7 +634,8 @@ inline void wait_for_dest_available()
+ // Callers release UNPACK_SYNC after this returns, so configure_unpack_AB doesn't race these config writes.
+ // Low half of the channel-1 Z-stride word for unpack_dst_format, as set_dst_write_addr and
+ // unpack_to_dest_tile_done write it. A tile function computes it once per tile and passes it to both
+-// (the *_z_stride overloads): the format switch inside costs RISC branches each time it is evaluated.
++// (the *_z_stride variants) where evaluating the format switch twice costs more than encoding the value at run
++// time; measure, the unpack A tile loop is faster with the format-taking functions.
+ inline std::uint32_t unpack_to_dest_z_stride_low(const std::uint32_t unpack_dst_format)
+ {
+     return LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT);
+@@ -673,9 +674,38 @@ inline void unpack_to_dest_tile_done_z_stride(std::uint32_t &context_id, const s
+     // bank pointers
+ }
+ 
++// The same sequence from the format: the format switch folds into the SETDMAREG encodings here.
+ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint32_t unpack_dst_format)
+ {
+-    unpack_to_dest_tile_done_z_stride(context_id, unpack_to_dest_z_stride_low(unpack_dst_format));
++    namespace cfg          = hal::cfg;
++    namespace sync         = hal::sync;
++    constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
++    constexpr auto R2      = cfg::Thcon[cfg::Reg2];
++    constexpr auto R5      = cfg::Thcon[cfg::Reg5];
++
++    // t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST)
++    sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::Unpacker0Idle>();
++    sync::semaphore::post<UNPACK_TO_DEST_SEM>();
++    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT));
++    // Restore canonical Z-stride
++    cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
++        hal::gpr<p_gpr_unpack::TMP_LO>());
++    // Restore config context
++    if (context_id == 0)
++    {
++        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx0, cfg::Sec::S0, 0>();
++        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx0_address, cfg::Sec::S0, 4 * 16>();
++    }
++    else
++    {
++        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx1, cfg::Sec::S0, 0>();
++        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx1_address, cfg::Sec::S0, 4 * 16>();
++    }
++    // Re-enable address bit swizzle
++    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 1>());
++    // No TEN-3868 dummy unpack to SrcA here, unlike Wormhole: Blackhole's LLK sets SrcA's dvalid without an unpack
++    // only in an UNPACR_NOP that also zeroes SrcA (UNP_ZEROSRC with SET_DVALID), and that clear moves both of SrcA's
++    // bank pointers
+ }
+ 
+ inline void set_dst_write_addr_z_stride(const std::uint32_t &context_id, const std::uint32_t z_stride_low)
+@@ -705,9 +735,32 @@ inline void set_dst_write_addr_z_stride(const std::uint32_t &context_id, const s
+     }
+ }
+ 
++// The same sequence from the format: the format switch folds into the SETDMAREG encodings here.
+ inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint32_t &unpack_dst_format)
+ {
+-    set_dst_write_addr_z_stride(context_id, unpack_to_dest_z_stride_low(unpack_dst_format));
++    namespace cfg          = hal::cfg;
++    constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
++    constexpr auto R2      = cfg::Thcon[cfg::Reg2];
++    constexpr auto R5      = cfg::Thcon[cfg::Reg5];
++
++    std::uint32_t dst_byte_addr = 16 * (4 + hal::sync::mailbox::read<hal::sync::Riscv::Math>()); // Apply fixed offset of 4*16 to dest address
++    // Disable address bit swizzle
++    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 0>());
++    // Set unpacker Z-stride to the canonical baseline for unpack_dst_format. Paired with
++    // unpack_to_dest_tile_done's canonical restore; no GPR snapshot of the prior value.
++    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT));
++    cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
++        hal::gpr<p_gpr_unpack::TMP_LO>());
++    if (context_id == 0)
++    {
++        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx0, cfg::Sec::S0, 1>();
++        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx0_address, cfg::Sec::S0>(dst_byte_addr);
++    }
++    else
++    {
++        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx1, cfg::Sec::S0, 1>();
++        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx1_address, cfg::Sec::S0>(dst_byte_addr);
++    }
+ }
+ 
+ template <std::uint32_t UNP_SEL = p_setadc::UNP_AB>
+-- 
+2.43.0
+

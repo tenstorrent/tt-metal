@@ -1,0 +1,8 @@
+b2a26bd 2026-12-01 16:45:43 +0000 Leave bit 31 in the packer OUTPUT_ADDR GPR instead of clearing it with a third SETDMAREG on every packed tile.
+91170bc 2026-12-01 15:26:13 +0000 Issue reduce unpack AB tiles with one push per tile.
+13dab9a 2026-12-01 07:10:51 +0000 Keep the format-taking unpack-to-dest helpers as they were; the Z-stride variants are separate functions.
+0aad187 2026-12-01 03:29:12 +0000 Issue broadcast and acc_to_dest unpack A tiles with one push per tile.
+fc51a06 2026-12-01 02:41:04 +0000 Track one-push tile ownership only in kernels whose headers issue one-push tiles.
+3950f6b 2026-11-30 23:05:08 +0000 Issue tilize unpack tiles with one push per tile, and compute the unpack-to-dest Z stride once per tile.
+d4b2360 2026-11-30 22:24:14 +0000 Issue unpack A and AB tiles with one push per tile: tile in the replay buffer, zmask MOP picks the context-switch ending.
+6ebc73f 2026-11-30 16:50:16 +0000 Baseline.

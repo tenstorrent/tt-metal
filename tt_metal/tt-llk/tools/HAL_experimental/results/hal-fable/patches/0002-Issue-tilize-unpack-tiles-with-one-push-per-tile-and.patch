@@ -1,0 +1,375 @@
+From 3950f6bdc7bd0dcc16cfe9cef2009e3c66586759 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Mon, 30 Nov 2026 23:05:08 +0000
+Subject: [PATCH 2/7] Issue tilize unpack tiles with one push per tile, and
+ compute the unpack-to-dest Z stride once per tile.
+
+---
+ .../llk_lib/hal_lib/unpack_common.h           | 104 ++++++++++---
+ tt_llk_blackhole/llk_lib/llk_unpack_tilize.h  | 142 +++++++++++++++++-
+ 2 files changed, 226 insertions(+), 20 deletions(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+index 9f70a79..2c32e96 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+@@ -118,6 +118,8 @@ enum class Kind : std::uint32_t
+     UnpackABCol,
+     UnpackABRow,
+     UnpackABScalar,
++    UnpackTilize,
++    UnpackTilize8Bit,
+ };
+ 
+ // Nonzero identity of a recording: its kind and up to four parameters of four bits each.
+@@ -172,18 +174,16 @@ inline __attribute__((always_inline)) void record(const std::uint32_t recording_
+ }
+ 
+ /**
+- * @brief Program the MOP to issue the first tile_length recorded instructions as one tile.
++ * @brief Program the MOP to issue one replay range as the tile from context 0 and another from context 1.
+  *
+- * One recording serves every tile that is a prefix of it: record the four-face form of a per-face sequence
+- * once, without a branch on the number of faces. Does nothing while the MOP already issues that tile.
++ * Does nothing while the MOP already issues these tiles.
+  *
+- * @param tile_length: Number of leading recorded instructions that make up one tile.
+- * @note Call @ref record first unless the replay buffer @ref holds the recording. Uses replay slots [28, 32) of
+- *       the unpack thread and the thread's MOP configuration.
++ * @param tile_from_context_0: REPLAY of the tile issued while config context 0 is selected.
++ * @param tile_from_context_1: REPLAY of the tile issued while config context 1 is selected.
++ * @note Uses replay slots [28, 32) of the unpack thread and the thread's MOP configuration.
+  */
+-inline void issue_prefix(const std::uint32_t tile_length)
++inline void issue(const std::uint32_t tile_from_context_0, const std::uint32_t tile_from_context_1)
+ {
+-    LLK_ASSERT(tile_length >= 1 && tile_length <= MAX_TILE_LENGTH, "one-push tile does not fit its replay slots");
+     if (__builtin_expect(ckernel::tile_replay_endings == 0, 1))
+     {
+         hal::replay::record<ENDINGS>(
+@@ -196,16 +196,68 @@ inline void issue_prefix(const std::uint32_t tile_length)
+             });
+         ckernel::tile_replay_endings = 1;
+     }
+-    const std::uint32_t tile = hal::replay::get_operation(hal::replay::BufferRange {REPLAY_START, PREFIX_LENGTH + tile_length});
+-    if (__builtin_expect(ckernel::tile_mop_programmed != tile, 1))
++    if (__builtin_expect(ckernel::tile_mop_programmed != tile_from_context_0, 1))
+     {
+         hal::mop::program(hal::mop::foreach_mask_bit(
+-            hal::mop::if_clear(tile, hal::replay::get_operation<ENDING_SELECTS_CONTEXT_1>()),
+-            hal::mop::otherwise(tile, hal::replay::get_operation<ENDING_SELECTS_CONTEXT_0>())));
+-        ckernel::tile_mop_programmed = tile;
++            hal::mop::if_clear(tile_from_context_0, hal::replay::get_operation<ENDING_SELECTS_CONTEXT_1>()),
++            hal::mop::otherwise(tile_from_context_1, hal::replay::get_operation<ENDING_SELECTS_CONTEXT_0>())));
++        ckernel::tile_mop_programmed = tile_from_context_0;
+     }
+ }
+ 
++/**
++ * @brief Program the MOP to issue the first tile_length recorded instructions as one tile.
++ *
++ * One recording serves every tile that is a prefix of it: record the four-face form of a per-face sequence
++ * once, without a branch on the number of faces. Does nothing while the MOP already issues that tile.
++ *
++ * @param tile_length: Number of leading recorded instructions that make up one tile.
++ * @note Call @ref record first unless the replay buffer @ref holds the recording. Uses replay slots [28, 32) of
++ *       the unpack thread and the thread's MOP configuration.
++ */
++inline void issue_prefix(const std::uint32_t tile_length)
++{
++    LLK_ASSERT(tile_length >= 1 && tile_length <= MAX_TILE_LENGTH, "one-push tile does not fit its replay slots");
++    const std::uint32_t tile = hal::replay::get_operation(hal::replay::BufferRange {REPLAY_START, PREFIX_LENGTH + tile_length});
++    issue(tile, tile);
++}
++
++/**
++ * @brief Record and issue a tile whose instructions depend on the config context it is issued from.
++ *
++ * For a tile that names a per-context register, such as a CFGSHIFTMASK on the context's base address.
++ *
++ * @tparam TileLength: Number of instructions each of the two callables issues; both fit the replay slots together.
++ * @param recording_key: Identity of the recording from @ref key; equal keys must record identical instructions.
++ * @param tile_from_context_0: Callable issuing the tile for config context 0.
++ * @param tile_from_context_1: Callable issuing the tile for config context 1.
++ */
++template <std::uint32_t TileLength, typename Tile0, typename Tile1>
++inline __attribute__((always_inline)) void program_per_context(const std::uint32_t recording_key, Tile0 &&tile_from_context_0, Tile1 &&tile_from_context_1)
++{
++    constexpr std::uint32_t length = PREFIX_LENGTH + TileLength;
++    static_assert(2 * length <= ckernel::TILE_REPLAY_ENDINGS_START - REPLAY_START, "the two tiles do not fit the replay slots");
++    if (__builtin_expect(!holds(recording_key), 1))
++    {
++        LLK_ASSERT(!contended(), "one-push tile recorded in a kernel whose other recordings overwrite it");
++        ckernel::tile_replay_key = 0; // replacing our own recording is not contention
++        hal::replay::record<hal::replay::BufferRange {REPLAY_START, 2 * length}>(
++            [&tile_from_context_0, &tile_from_context_1] __attribute__((always_inline))
++            {
++                hal::run(begin);
++                hal::run(reset_counters);
++                tile_from_context_0();
++                hal::run(begin);
++                hal::run(reset_counters);
++                tile_from_context_1();
++            });
++        ckernel::tile_replay_key = recording_key;
++    }
++    issue(
++        hal::replay::get_operation<hal::replay::BufferRange {REPLAY_START, length}>(),
++        hal::replay::get_operation<hal::replay::BufferRange {REPLAY_START + length, length}>());
++}
++
+ /**
+  * @brief Record instructions unless the replay buffer already holds them, and issue a prefix of them as the tile.
+  *
+@@ -575,7 +627,15 @@ inline void wait_for_dest_available()
+ // snapshotting the prior register value into a GPR, we recompute the canonical baseline so the
+ // restore is deterministic and order-independent.
+ // Callers release UNPACK_SYNC after this returns, so configure_unpack_AB doesn't race these config writes.
+-inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint32_t unpack_dst_format)
++// Low half of the channel-1 Z-stride word for unpack_dst_format, as set_dst_write_addr and
++// unpack_to_dest_tile_done write it. A tile function computes it once per tile and passes it to both
++// (the *_z_stride overloads): the format switch inside costs RISC branches each time it is evaluated.
++inline std::uint32_t unpack_to_dest_z_stride_low(const std::uint32_t unpack_dst_format)
++{
++    return LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT);
++}
++
++inline void unpack_to_dest_tile_done_z_stride(std::uint32_t &context_id, const std::uint32_t z_stride_low)
+ {
+     namespace cfg          = hal::cfg;
+     namespace sync         = hal::sync;
+@@ -586,7 +646,7 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
+     // t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST)
+     sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::Unpacker0Idle>();
+     sync::semaphore::post<UNPACK_TO_DEST_SEM>();
+-    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT));
++    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), z_stride_low);
+     // Restore canonical Z-stride
+     cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+         hal::gpr<p_gpr_unpack::TMP_LO>());
+@@ -608,7 +668,12 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
+     // bank pointers
+ }
+ 
+-inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint32_t &unpack_dst_format)
++inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint32_t unpack_dst_format)
++{
++    unpack_to_dest_tile_done_z_stride(context_id, unpack_to_dest_z_stride_low(unpack_dst_format));
++}
++
++inline void set_dst_write_addr_z_stride(const std::uint32_t &context_id, const std::uint32_t z_stride_low)
+ {
+     namespace cfg          = hal::cfg;
+     constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
+@@ -620,7 +685,7 @@ inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint3
+     cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 0>());
+     // Set unpacker Z-stride to the canonical baseline for unpack_dst_format. Paired with
+     // unpack_to_dest_tile_done's canonical restore; no GPR snapshot of the prior value.
+-    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), LOWER_HALFWORD(canonical_unpA_z_stride(unpack_dst_format) << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT));
++    hal::scalar::set_low(hal::gpr<p_gpr_unpack::TMP_LO>(), z_stride_low);
+     cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+         hal::gpr<p_gpr_unpack::TMP_LO>());
+     if (context_id == 0)
+@@ -635,6 +700,11 @@ inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint3
+     }
+ }
+ 
++inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint32_t &unpack_dst_format)
++{
++    set_dst_write_addr_z_stride(context_id, unpack_to_dest_z_stride_low(unpack_dst_format));
++}
++
+ template <std::uint32_t UNP_SEL = p_setadc::UNP_AB>
+ inline void config_unpacker_x_end(const std::uint32_t face_r_dim)
+ {
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+index ffd3056..061b418 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+@@ -115,6 +115,7 @@ inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
+  * @ref _llk_unpack_tilize_ is the matching execute call.
+  * @ref _llk_math_eltwise_unary_datacopy_init_ (A2D, PackMode::Tilize) is the matching init on the math thread.
+  */
++template <typename Kernel = ckernel::ThisKernel>
+ inline void _llk_unpack_tilize_init_(
+     const std::uint32_t unpack_src_format = 0,
+     const std::uint32_t unpack_dst_format = 0,
+@@ -197,6 +198,62 @@ inline void _llk_unpack_tilize_init_(
+             const std::uint32_t base_address_increment = shift_amount * face_r_dim - 2;
+             hal_lib::unpack_tilize::write_scratch_sec0(base_address_increment);
+         }
++
++        // One-push tile (@ref hal_lib::tile_mop): the instructions that @ref _llk_unpack_tilize_ otherwise pushes.
++        if constexpr (ckernel::tile_mop_available<Kernel>)
++        {
++            namespace tile_mop = hal_lib::tile_mop;
++            using namespace hal_lib::unpack_tilize;
++            if (__builtin_expect(!tile_mop::contended(), 1))
++            {
++                if (num_faces == 4)
++                {
++                    // The bottom face pair is read from the context's own base address, advanced by the scratch value.
++                    constexpr auto top_faces = [] __attribute__((always_inline))
++                    {
++                        hal::unpack::Unpacker0.transfer<unpack_srca_z11>();
++                        hal::unpack::Unpacker0.transfer<unpack_srca_z11>();
++                    };
++                    constexpr auto bottom_faces = [] __attribute__((always_inline))
++                    {
++                        hal::nop::thread();
++                        hal::unpack::Unpacker0.transfer<unpack_srca_z11>();
++                        hal::unpack::Unpacker0.transfer<unpack_srca_z11_dvalid>();
++                        hal::run(unpack_srcb_set_dvalid);
++                    };
++                    tile_mop::program_per_context<7>(
++                        tile_mop::key(tile_mop::Kind::UnpackTilize8Bit, 4),
++                        [top_faces, bottom_faces] __attribute__((always_inline))
++                        {
++                            top_faces();
++                            cfg::add_scratch<cfg::Thcon[cfg::Reg3].Base_address, cfg::Sec::S0, cfg::ScratchSec::Thread>();
++                            bottom_faces();
++                        },
++                        [top_faces, bottom_faces] __attribute__((always_inline))
++                        {
++                            top_faces();
++                            cfg::add_scratch<cfg::Thcon[cfg::Reg3].Base_cntx1_address, cfg::Sec::S0, cfg::ScratchSec::Thread>();
++                            bottom_faces();
++                        });
++                }
++                else // num_faces == 2: top face pair only, no CFGSHIFTMASK
++                {
++                    tile_mop::program(
++                        tile_mop::key(tile_mop::Kind::UnpackTilize8Bit, 2),
++                        3,
++                        [] __attribute__((always_inline))
++                        {
++                            hal::unpack::Unpacker0.transfer<unpack_srca_z11>();
++                            hal::unpack::Unpacker0.transfer<unpack_srca_z11_dvalid>();
++                            hal::run(unpack_srcb_set_dvalid);
++                        });
++                }
++            }
++            else
++            {
++                ckernel::note_mop_programmed(); // the tile function pushes this tile itself
++            }
++        }
+     }
+     else
+     {
+@@ -213,7 +270,27 @@ inline void _llk_unpack_tilize_init_(
+         // Set x-end for Unpackers to (face_r_dim * num_faces * FACE_C_DIM - 1)
+         adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = Tile_x_dim - 1}}.for_clients<adc::Client::Unpacker0>());
+ 
+-        _llk_unpack_tilize_mop_config_(unpack_to_dest);
++        // Without unpack to dest the tile is a one-push tile (@ref hal_lib::tile_mop) of the same two instructions.
++        bool one_push = false;
++        if constexpr (ckernel::tile_mop_available<Kernel>)
++        {
++            one_push = !unpack_to_dest && __builtin_expect(!hal_lib::tile_mop::contended(), 1);
++        }
++        if (one_push)
++        {
++            hal_lib::tile_mop::program(
++                hal_lib::tile_mop::key(hal_lib::tile_mop::Kind::UnpackTilize),
++                2,
++                [] __attribute__((always_inline))
++                {
++                    hal::run(hal::detail::make_operation(hal_lib::unpack_tilize::unpack_srca));
++                    hal::run(hal_lib::unpack_tilize::unpack_srcb_set_dvalid);
++                });
++        }
++        else
++        {
++            _llk_unpack_tilize_mop_config_(unpack_to_dest);
++        }
+     }
+ }
+ 
+@@ -238,6 +315,7 @@ inline void _llk_unpack_tilize_init_(
+  * @note Call @ref _llk_unpack_tilize_init_ before this function, and
+  *       @ref _llk_unpack_tilize_uninit_ after it to restore modified state.
+  */
++template <typename Kernel = ckernel::ThisKernel>
+ inline void _llk_unpack_tilize_(
+     const std::uint32_t base_address,
+     const std::uint32_t tile_index,
+@@ -255,6 +333,28 @@ inline void _llk_unpack_tilize_(
+     // Z/W counters on UNP_A for both channels
+     constexpr adc::AddrCounter clear_zw = adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0>();
+ 
++    const hal::cfg::StateBank bank        = hal::cfg::state_bank();
++    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (narrow_tile ? 0 : 1);
++
++    // One push per tile while the MOP is the one-push tile that the init programmed (not for unpack to dest, and
++    // not once another op has programmed the MOP). The whole fast path sits under one predicted branch, ahead of
++    // everything a tile loop would otherwise evaluate per tile.
++    if constexpr (ckernel::tile_mop_available<Kernel>)
++    {
++        if (__builtin_expect(hal_lib::tile_mop::programmed(), 1))
++        {
++            const std::uint32_t address = base_address + top_face_offset_address;
++            LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
++            hal_lib::wait_for_next_context(2);
++            bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
++            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
++            // Stall on the CFG write, reset Z/W, unpack the tile, release the context, switch context
++            hal_lib::tile_mop::run(unp_cfg_context);
++            return;
++        }
++    }
++
++    // Evaluated after the one-push path, which does not depend on it.
+     // In case of 32-bit numbers, we have to unpack into dest register
+     // For integers, always unpack to dest. For Float32, only if unpack_dst_format is Float32 (lossless tilize mode)
+     auto unpack_source_format = static_cast<DataFormat>(unpack_src_format);
+@@ -263,8 +363,44 @@ inline void _llk_unpack_tilize_(
+     const bool unpack_to_dest =
+         (unpack_source_format == DataFormat::UInt32) || (unpack_source_format == DataFormat::Int32) || (unpack_dest_format == DataFormat::Float32);
+ 
+-    const hal::cfg::StateBank bank        = hal::cfg::state_bank();
+-    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (narrow_tile ? 0 : 1);
++    if (unpack_to_dest)
++    {
++        // Unpack to dest brackets the MOP with RISC work, so it is not a one-push tile. It has its own copy of the
++        // tile sequence, without the branches of the shared one, which makes up for the one-push check above.
++        const std::uint32_t address = base_address + top_face_offset_address;
++        LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
++
++        // Clear z/w start counters
++        adc::set<clear_zw>();
++
++        // Wait for free context
++        hal_lib::wait_for_next_context(2);
++
++        // Get tile address
++        bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
++
++        // Trisc::SEMPOST for context acquire
++        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
++
++        const std::uint32_t z_stride_low = hal_lib::unpack_to_dest_z_stride_low(unpack_src_format);
++        hal_lib::set_dst_write_addr_z_stride(unp_cfg_context, z_stride_low);
++        hal_lib::wait_for_dest_available();
++
++        // Stall unpacker until pending CFG writes from Trisc have completed
++        sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
++
++        // Run MOP
++        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
++
++        hal_lib::unpack_to_dest_tile_done_z_stride(unp_cfg_context, z_stride_low);
++
++        // T6::SEMGET for context release
++        sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
++
++        // Switch unpacker config context
++        hal_lib::switch_config_context_branched(unp_cfg_context);
++        return;
++    }
+ 
+     // 8-bit path: 2-context inline UNPACR sequence. AddrMode=0b00010001 advances BOTH
+     // Ch0.Z (L1 input read) and Ch1.Z (SrcA output write) so face N lands in SrcA rows
+-- 
+2.43.0
+

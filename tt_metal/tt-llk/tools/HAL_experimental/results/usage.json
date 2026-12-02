@@ -1,0 +1,87 @@
+{
+ "tt-fable": {
+  "reported_total_cost_usd": 120.19211619999997,
+  "model_usage_last_session": {
+   "claude-fable-5-2": {
+    "inputTokens": 518,
+    "outputTokens": 240365,
+    "thinkingTokens": 114196,
+    "cacheReadInputTokens": 101964301,
+    "cacheCreationInputTokens": 5636282,
+    "cacheCreationEphemeral5mInputTokens": 0,
+    "cacheCreationEphemeral1hInputTokens": 5636282,
+    "webSearchRequests": 0,
+    "costUSD": 120.19211619999997,
+    "contextWindow": 1000000,
+    "maxOutputTokens": 128000,
+    "canonicalModel": "claude-fable-5-2",
+    "provider": "firstParty",
+    "costBasis": "list"
+   }
+  },
+  "main_thread_tokens_deduped_by_message": {
+   "input_tokens": 518,
+   "cache_creation_input_tokens": 5636282,
+   "cache_read_input_tokens": 101964301,
+   "output_tokens": 3556
+  },
+  "note": "output_tokens in the stream are partial; modelUsage (last result line) is authoritative for the session it covers"
+ },
+ "hal-fable": {
+  "reported_total_cost_usd": 53.9527262,
+  "model_usage_last_session": {
+   "claude-fable-5-2": {
+    "inputTokens": 2982,
+    "outputTokens": 252855,
+    "thinkingTokens": 104987,
+    "cacheReadInputTokens": 175272751,
+    "cacheCreationInputTokens": 547596,
+    "cacheCreationEphemeral5mInputTokens": 236,
+    "cacheCreationEphemeral1hInputTokens": 547360,
+    "webSearchRequests": 0,
+    "costUSD": 53.9527262,
+    "contextWindow": 1000000,
+    "maxOutputTokens": 128000,
+    "canonicalModel": "claude-fable-5-2",
+    "provider": "firstParty",
+    "costBasis": "list"
+   }
+  },
+  "main_thread_tokens_deduped_by_message": {
+   "input_tokens": 858,
+   "cache_creation_input_tokens": 2080095,
+   "cache_read_input_tokens": 225198630,
+   "output_tokens": 7887
+  },
+  "note": "output_tokens in the stream are partial; modelUsage (last result line) is authoritative for the session it covers",
+  "cost_adjust_usd_first_session_estimate": 17.98
+ },
+ "hal-opus": {
+  "reported_total_cost_usd": 99.76767140000003,
+  "model_usage_last_session": {
+   "claude-opus-5-5": {
+    "inputTokens": 5084,
+    "outputTokens": 884328,
+    "cacheReadInputTokens": 334807747,
+    "cacheCreationInputTokens": 1996634,
+    "webSearchRequests": 0,
+    "costUSD": 99.76767140000003,
+    "contextWindow": 1000000,
+    "maxOutputTokens": 128000,
+    "thinkingTokens": 516595,
+    "cacheCreationEphemeral5mInputTokens": 291282,
+    "cacheCreationEphemeral1hInputTokens": 1705352,
+    "canonicalModel": "claude-opus-5-5",
+    "provider": "firstParty",
+    "costBasis": "list"
+   }
+  },
+  "main_thread_tokens_deduped_by_message": {
+   "input_tokens": 1568,
+   "cache_creation_input_tokens": 1996413,
+   "cache_read_input_tokens": 333843336,
+   "output_tokens": 10152
+  },
+  "note": "output_tokens in the stream are partial; modelUsage (last result line) is authoritative for the session it covers"
+ }
+}

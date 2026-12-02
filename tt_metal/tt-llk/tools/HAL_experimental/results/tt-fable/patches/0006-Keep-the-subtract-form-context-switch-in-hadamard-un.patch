@@ -1,0 +1,25 @@
+From 142ea5f481e8a7806e08296319104019956eda5e Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 12:55:09 +0000
+Subject: [PATCH 6/6] Keep the subtract-form context switch in hadamard unpack.
+
+---
+ tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h
+index 6260285..b8bb698 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h
+@@ -151,7 +151,7 @@ inline void _llk_unpack_hadamard_h128_(
+     TTI_SETADCXX(p_setadc::UNP_A, kFaceXEnd, 0x0);
+ 
+     t6_semaphore_get(semaphore::UNPACK_SYNC); // T6::SEMGET for context release
+-    switch_config_context(unp_cfg_context);   // -> context 1
++    switch_config_context_reloaded(unp_cfg_context);   // -> context 1
+ 
+     // ── Phase 2 (context 1): stream H_16 into srcA bank 1 (overlaps MM1) ─
+     // SEC0 context-1 srcA base was preprogrammed to H_16 by _init_, so no
+-- 
+2.43.0
+

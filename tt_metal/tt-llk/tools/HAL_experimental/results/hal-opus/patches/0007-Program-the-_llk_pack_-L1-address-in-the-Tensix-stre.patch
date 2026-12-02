@@ -1,0 +1,60 @@
+From 368a5e7a3c5711a1529729d43df1cdf92dbf062e Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 17:12:19 +0000
+Subject: [PATCH 7/7] Program the _llk_pack_ L1 address in the Tensix stream,
+ since latency-bound per-tile packs lose with the RISC store
+
+---
+ .../llk_lib/hal_lib/pack_common.h             | 22 +++++++++++++++++++
+ tt_llk_blackhole/llk_lib/llk_pack.h           |  2 +-
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
+index a8828b2..5933fca 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
+@@ -498,6 +498,28 @@ inline void program_packer_destination(const std::uint32_t addr)
+     hal::nop::scalar(); // One NOP should be enough for WRCFG due to SETDMAREG above.
+ }
+ 
++/**
++ * @brief @ref program_packer_destination without restoring OUTPUT_ADDR afterwards; the per-tile path of _llk_pack_.
++ *
++ * The address goes through the Tensix stream (two SETDMAREGs, the scalar-unit STALLWAIT, WRCFG), so a pack call never
++ * waits for a RISC store to land. Per-tile packs that are latency-bound (tiny tiles, or the same L1 address packed
++ * again) lose with @ref program_packer_destination_from_risc. OUTPUT_ADDR keeps bit 31 set afterwards, as with the RISC
++ * store; fast-tilize, the one path that adds offsets to OUTPUT_ADDR, writes it through @ref program_packer_destination.
++ *
++ * @param addr: L1 destination address in 16-byte words.
++ */
++inline void program_packer_destination_in_stream(const std::uint32_t addr)
++{
++    LLK_ASSERT(is_valid_L1_address(addr), "L1 address must be in valid L1 memory region");
++    constexpr auto output_addr = hal::gpr<p_gpr_pack::OUTPUT_ADDR>();
++    hal::scalar::set_low(output_addr, LOWER_HALFWORD(addr));
++    hal::scalar::set_high(output_addr, UPPER_HALFWORD(addr) | (1u << 15));
++    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
++    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
++        output_addr);
++    hal::nop::scalar(); // One NOP should be enough for WRCFG due to SETDMAREG above.
++}
++
+ /**
+  * @brief @ref program_packer_destination with the address stored into OUTPUT_ADDR by the RISC.
+  *
+diff --git a/tt_llk_blackhole/llk_lib/llk_pack.h b/tt_llk_blackhole/llk_lib/llk_pack.h
+index 0a582ac..4861e12 100644
+--- a/tt_llk_blackhole/llk_lib/llk_pack.h
++++ b/tt_llk_blackhole/llk_lib/llk_pack.h
+@@ -488,7 +488,7 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
+ 
+     set_dst_write_addr<mutex_ADC>(tile_index);
+ 
+-    hal_lib::program_packer_destination_from_risc(address);
++    hal_lib::program_packer_destination_in_stream(address);
+ 
+     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+ 
+-- 
+2.43.0
+

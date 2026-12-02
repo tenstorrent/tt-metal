@@ -1,0 +1,7 @@
+142ea5f 2026-12-01 12:55:09 +0000 Keep the subtract-form context switch in hadamard unpack.
+4cbaeb4 2026-12-01 09:20:33 +0000 Inline the zero-flag setter in the per-tile rmsnorm dest-reuse init.
+50c708e 2026-12-01 09:13:28 +0000 Inline the per-tile zero-flag toggles of the reduce row transpose.
+77e8110 2026-12-01 05:48:50 +0000 Load csa_index_remap masks once instead of per element.
+b525684 2026-12-01 05:46:51 +0000 Flip the unpacker context with XOR so loops keep one live copy of it.
+9fca0d9 2026-12-01 02:50:32 +0000 Alias-free MMIO stores and branchless unpacker context switch on RISC-bound unpack paths.
+fdeae42 2026-11-30 16:50:16 +0000 Baseline.

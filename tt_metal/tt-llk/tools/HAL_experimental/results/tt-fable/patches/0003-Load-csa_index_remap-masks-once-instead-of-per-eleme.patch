@@ -1,0 +1,41 @@
+From 77e81108b543b188eec6927310a2eafe15cfaba0 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 05:48:50 +0000
+Subject: [PATCH 3/6] Load csa_index_remap masks once instead of per element.
+
+---
+ .../sfpu/experimental/ckernel_sfpu_csa_index_remap.h  | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_csa_index_remap.h b/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_csa_index_remap.h
+index 4597ad8..b2fa07a 100644
+--- a/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_csa_index_remap.h
++++ b/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_csa_index_remap.h
+@@ -23,16 +23,21 @@ template <int ITERATIONS, std::uint32_t ROW_OFFSET>
+ inline void _csa_index_remap_()
+ {
+     using namespace sfpi;
++    // Load the masks once: written as literals inside the loop, each one costs an SFPLOADI per iteration.
++    const vInt local_row_low_mask  = CSA_LOCAL_ROW_LOW_MASK;
++    const vInt bank_device_mask    = CSA_BANK_DEVICE_MASK;
++    const vInt local_row_high_mask = CSA_LOCAL_ROW_HIGH_MASK;
++    const vInt output_bank_mask    = CSA_OUTPUT_BANK_MASK;
+     for (int d = 0; d < ITERATIONS; ++d)
+     {
+         // Input: [device:3 | bank:3 | bank-local row:14].
+         // Convert the distributed 256-row chunks into a global compressed
+         // position, add the window offset, then encode [bank | row-in-bank].
+         vInt packed = dst_reg[0];
+-        vInt cpos   = (packed & CSA_LOCAL_ROW_LOW_MASK) | ((packed >> CSA_BANK_DEVICE_SHIFT) & CSA_BANK_DEVICE_MASK) |
+-                    ((packed & CSA_LOCAL_ROW_HIGH_MASK) << CSA_LOCAL_ROW_HIGH_SHIFT);
++        vInt cpos   = (packed & local_row_low_mask) | ((packed >> CSA_BANK_DEVICE_SHIFT) & bank_device_mask) |
++                    ((packed & local_row_high_mask) << CSA_LOCAL_ROW_HIGH_SHIFT);
+         vInt row   = cpos + static_cast<int>(ROW_OFFSET);
+-        dst_reg[0] = ((row & CSA_OUTPUT_BANK_MASK) << CSA_OUTPUT_BANK_SHIFT) | (row >> CSA_OUTPUT_ROW_SHIFT);
++        dst_reg[0] = ((row & output_bank_mask) << CSA_OUTPUT_BANK_SHIFT) | (row >> CSA_OUTPUT_ROW_SHIFT);
+         dst_reg++;
+     }
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,576 @@
+From 9fca0d91605a118b70b9da1c7cb430690ac7e9f1 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 02:50:32 +0000
+Subject: [PATCH 1/6] Alias-free MMIO stores and branchless unpacker context
+ switch on RISC-bound unpack paths.
+
+---
+ tt_llk_blackhole/common/inc/ckernel.h         | 27 +++++++++-
+ tt_llk_blackhole/common/inc/cunpack_common.h  | 31 +++++++++++
+ .../llk_unpack_AB_compressed_custom_mm.h      | 10 ++--
+ .../experimental/llk_unpack_AB_custom_mm.h    |  8 +--
+ .../llk_unpack_AB_face_compressed_mm.h        |  2 +-
+ .../llk_unpack_AB_sdpa_custom_mm.h            |  2 +-
+ ...unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h |  6 +--
+ .../experimental/llk_unpack_A_custom.h        |  4 +-
+ .../experimental/llk_unpack_A_top32_rm.h      | 28 ++++++++--
+ .../experimental/llk_unpack_A_topk_xl_copy.h  |  4 +-
+ .../experimental/llk_unpack_fast_untilize.h   |  8 +--
+ .../experimental/llk_unpack_hadamard.h        |  2 +-
+ tt_llk_blackhole/llk_lib/llk_unpack_A.h       | 32 +++++++++---
+ .../llk_lib/llk_unpack_AB_matmul.h            | 17 ++++--
+ tt_llk_blackhole/llk_lib/llk_unpack_common.h  | 22 ++------
+ tt_llk_blackhole/llk_lib/llk_unpack_tilize.h  | 52 +++++++++----------
+ 16 files changed, 172 insertions(+), 83 deletions(-)
+
+diff --git a/tt_llk_blackhole/common/inc/ckernel.h b/tt_llk_blackhole/common/inc/ckernel.h
+index 57be4d1..4242c5a 100644
+--- a/tt_llk_blackhole/common/inc/ckernel.h
++++ b/tt_llk_blackhole/common/inc/ckernel.h
+@@ -221,6 +221,19 @@ inline void store_blocking(volatile T *ptr, U &&val)
+         : "memory");
+ }
+ 
++// Word type for MMIO register stores on hot paths. std::uint32_t is `unsigned long` on this target, so a
++// store through a std::uint32_t pointer may alias every std::uint32_t global and field, and the compiler
++// then reloads them (config context, state id, the caller's loop bounds and tile addresses) after each
++// register write. No object of this type exists in the program, so a store through it clobbers nothing
++// the compiler tracks. The access stays volatile: it is still emitted exactly once, in order.
++using mmio_word_t = unsigned int;
++static_assert(sizeof(mmio_word_t) == sizeof(std::uint32_t) && alignof(mmio_word_t) == alignof(std::uint32_t));
++
++inline void mmio_store(volatile std::uint32_t tt_reg_ptr *base, const std::uint32_t index, const std::uint32_t value)
++{
++    reinterpret_cast<volatile mmio_word_t tt_reg_ptr *>(base)[index] = value;
++}
++
+ inline void tensix_sync()
+ {
+     store_blocking(&pc_buf_base[1], 0);
+@@ -270,6 +283,18 @@ inline std::uint8_t semaphore_read(const std::uint8_t index)
+ // Semaphores[index].Value by 1. The value is capped at 15; writing when already at 15 would silently
+ // have no effect, so the assert guards against that misuse.
+ inline void semaphore_post(const std::uint8_t index)
++{
++    LLK_ASSERT(index < semaphore::NUM_SEMAPHORES, "Semaphore index out of bounds.");
++    LLK_ASSERT(semaphore_read(index) < semaphore::SEMAPHORE_MAX_VALUE, "Semaphore must not be already at max value.");
++    mmio_store(pc_buf_base, PC_BUF_SEMAPHORE_BASE + index, 0); // LSB clear → SEMPOST: increment (cap at 15)
++}
++
++// semaphore_post with the store typed std::uint32_t, as it was before mmio_store: the compiler reloads
++// std::uint32_t globals and fields after it. Paths whose per-tile time is set by a hardware handshake
++// (matmul unpack, unpack to dest, fast untilize, face-compressed matmul) keep it, together with
++// switch_config_context_baseline: they gain nothing from a shorter RISC path, and with it some
++// configurations measured 2-13% slower.
++inline void semaphore_post_baseline(const std::uint8_t index)
+ {
+     LLK_ASSERT(index < semaphore::NUM_SEMAPHORES, "Semaphore index out of bounds.");
+     LLK_ASSERT(semaphore_read(index) < semaphore::SEMAPHORE_MAX_VALUE, "Semaphore must not be already at max value.");
+@@ -284,7 +309,7 @@ inline void semaphore_get(const std::uint8_t index)
+ {
+     LLK_ASSERT(index < semaphore::NUM_SEMAPHORES, "Semaphore index out of bounds.");
+     LLK_ASSERT(semaphore_read(index) > 0, "Semaphore must not be already at 0.");
+-    pc_buf_base[PC_BUF_SEMAPHORE_BASE + index] = 1; // LSB set → SEMGET: decrement (only if > 0)
++    mmio_store(pc_buf_base, PC_BUF_SEMAPHORE_BASE + index, 1); // LSB set → SEMGET: decrement (only if > 0)
+ }
+ 
+ // Tensix thread semaphore post optionally stalled
+diff --git a/tt_llk_blackhole/common/inc/cunpack_common.h b/tt_llk_blackhole/common/inc/cunpack_common.h
+index 9c49872..18a2e02 100644
+--- a/tt_llk_blackhole/common/inc/cunpack_common.h
++++ b/tt_llk_blackhole/common/inc/cunpack_common.h
+@@ -167,7 +167,38 @@ inline void wait_for_next_context(const std::uint32_t num_contexts)
+     }
+ }
+ 
++// The base-address registers of the two unpacker config contexts are adjacent, and the active context
++// alternates every tile. Index the register with the context instead of branching on it: the branch
++// would mispredict on every other tile.
++static_assert(THCON_SEC0_REG3_Base_cntx1_address_ADDR32 == THCON_SEC0_REG3_Base_address_ADDR32 + 1);
++static_assert(THCON_SEC1_REG3_Base_cntx1_address_ADDR32 == THCON_SEC1_REG3_Base_address_ADDR32 + 1);
++
++inline std::uint32_t unpA_base_address_reg(const std::uint32_t context_id)
++{
++    return THCON_SEC0_REG3_Base_address_ADDR32 + context_id;
++}
++
++inline std::uint32_t unpB_base_address_reg(const std::uint32_t context_id)
++{
++    return THCON_SEC1_REG3_Base_address_ADDR32 + context_id;
++}
++
++// `mask` for context 1, zero for context 0, without a branch.
++inline std::uint32_t context_mask(const std::uint32_t context_id, const std::uint32_t mask)
++{
++    return (0 - context_id) & mask;
++}
++
+ inline void switch_config_context(std::uint32_t &unp_cfg_context)
++{
++    // Build the SETC16 payload (0x0000 for context 0, 0x0101 for context 1) without a branch.
++    const std::uint32_t next_context = 1 - unp_cfg_context;
++    unp_cfg_context                  = next_context;
++    TT_SETC16(UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32, context_mask(next_context, 0x0101));
++}
++
++// switch_config_context in its original branching form; see semaphore_post_baseline for who uses it.
++inline void switch_config_context_baseline(std::uint32_t &unp_cfg_context)
+ {
+     // Switch config context
+     unp_cfg_context = 1 - unp_cfg_context;
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_compressed_custom_mm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_compressed_custom_mm.h
+index 30f1557..ea237d5 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_compressed_custom_mm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_compressed_custom_mm.h
+@@ -114,9 +114,9 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
+     // tilize whose CFGSHIFTMASK reads SCRATCH_SEC0); wait for its contexts to retire first.
+     wait_for_next_context(1);
+ 
+-    cfg[SCRATCH_SEC0_val_ADDR32]                   = 68;
+-    cfg[SCRATCH_SEC1_val_ADDR32]                   = 36;
+-    cfg[SCRATCH_SEC2_val_ADDR32]                   = 20;
++    mmio_store(cfg, SCRATCH_SEC0_val_ADDR32, 68);
++    mmio_store(cfg, SCRATCH_SEC1_val_ADDR32, 36);
++    mmio_store(cfg, SCRATCH_SEC2_val_ADDR32, 20);
+     regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_3] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp8_b);
+     regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_2] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp4_b);
+     regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_1] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp2_b);
+@@ -245,8 +245,8 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
+     wait_for_next_context(1);
+     reset_config_context();
+ 
+-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
+-    cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b;
++    mmio_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address_a);
++    mmio_store(cfg, THCON_SEC1_REG3_Base_address_ADDR32, address_b);
+ 
+     semaphore_post(semaphore::UNPACK_SYNC);
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_custom_mm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_custom_mm.h
+index 6aeb6ec..268b6dd 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_custom_mm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_custom_mm.h
+@@ -261,12 +261,12 @@ inline void _llk_unpack_AB_custom_mm_run_(
+ {
+     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
+     // Program the SrcA base once; CFGSHIFTMASK advances it across all walks
+-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
++    mmio_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address_a);
+     // Setup CFGSHIFTMASK increments
+     // block_increment moves to next tile in tile_row
+-    cfg[SCRATCH_SEC0_val_ADDR32] = block_increment;
++    mmio_store(cfg, SCRATCH_SEC0_val_ADDR32, block_increment);
+     // inner_increment moves to next tile_row (next inner_dim)
+-    cfg[SCRATCH_SEC1_val_ADDR32] = inner_increment;
++    mmio_store(cfg, SCRATCH_SEC1_val_ADDR32, inner_increment);
+ 
+     constexpr std::uint32_t mop_template_0 = 0;
+     constexpr std::uint32_t no_skip_zmask  = 0;
+@@ -282,7 +282,7 @@ inline void _llk_unpack_AB_custom_mm_run_(
+         walk_kt = base_kt + (walk < long_walks ? 1 : 0);
+ 
+         // Program the SrcB base for this walk; the counters advance it within the walk
+-        cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b + walk_start * tile_size_b;
++        mmio_store(cfg, THCON_SEC1_REG3_Base_address_ADDR32, address_b + walk_start * tile_size_b);
+ 
+         semaphore_post(semaphore::UNPACK_SYNC);
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_face_compressed_mm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_face_compressed_mm.h
+index 193c887..d7078ae 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_face_compressed_mm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_face_compressed_mm.h
+@@ -360,7 +360,7 @@ inline void _llk_unpack_AB_face_compressed_mm_(const std::uint32_t base_address_
+     t6_mutex_release(mutex::THREAD2_ADC);
+     cfg[THCON_SEC1_REG3_Base_address_ADDR32] = base_address_b;
+ 
+-    semaphore_post(semaphore::UNPACK_SYNC);
++    semaphore_post_baseline(semaphore::UNPACK_SYNC);
+ 
+     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm.h
+index 0ca7f9b..607c86a 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm.h
+@@ -51,7 +51,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_(
+ 
+     if (mask_chunk)
+     {
+-        cfg[THCON_SEC1_REG3_Base_cntx1_address_ADDR32] = base_address_mask;
++        mmio_store(cfg, THCON_SEC1_REG3_Base_cntx1_address_ADDR32, base_address_mask);
+         if constexpr (configure_mask_extent)
+         {
+             LLK_ASSERT(ct_dim * 2 <= 64, "mask_chunk requires ct_dim*2 <= 64 SrcB rows");
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
+index 1575878..6285605 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
+@@ -160,9 +160,9 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_(
+     wait_for_next_context(1);
+     reset_config_context();
+ 
+-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
+-    cfg[SCRATCH_SEC0_val_ADDR32]             = block_increment;
+-    cfg[SCRATCH_SEC1_val_ADDR32]             = inner_increment;
++    mmio_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address_a);
++    mmio_store(cfg, SCRATCH_SEC0_val_ADDR32, block_increment);
++    mmio_store(cfg, SCRATCH_SEC1_val_ADDR32, inner_increment);
+ 
+     semaphore_post(semaphore::UNPACK_SYNC);
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h
+index 99105fe..654e1c4 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h
+@@ -32,8 +32,8 @@ inline void _llk_unpack_A_custom_(const std::uint32_t address)
+     // Wait for free context
+     wait_for_next_context(2);
+ 
+-    const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+-    cfg[upk0_reg]                = address;
++    const std::uint32_t upk0_reg = unpA_base_address_reg(unp_cfg_context);
++    mmio_store(cfg, upk0_reg, address);
+ 
+     // Trisc::SEMPOST for context acquire
+     semaphore_post(semaphore::UNPACK_SYNC);
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_top32_rm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_top32_rm.h
+index 6ac74fb..a8d242e 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_top32_rm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_top32_rm.h
+@@ -51,11 +51,22 @@ inline void _llk_unpack_A_top32_rm_(
+     wait_for_next_context(2);
+ 
+     // Set upk0/1 L1 read addr
+-    const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+-    cfg[upk0_reg]                = address;
++    // Unpack to dest is paced by the math handshake, so it keeps the baseline forms (see semaphore_post_baseline).
++    if constexpr (unpack_to_dest)
++    {
++        const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
++        cfg[upk0_reg]                = address;
+ 
+-    // Trisc::SEMPOST for context acquire
+-    semaphore_post(semaphore::UNPACK_SYNC);
++        // Trisc::SEMPOST for context acquire
++        semaphore_post_baseline(semaphore::UNPACK_SYNC);
++    }
++    else
++    {
++        mmio_store(cfg, unpA_base_address_reg(unp_cfg_context), address);
++
++        // Trisc::SEMPOST for context acquire
++        semaphore_post(semaphore::UNPACK_SYNC);
++    }
+ 
+     if constexpr (unpack_to_dest)
+     {
+@@ -105,5 +116,12 @@ inline void _llk_unpack_A_top32_rm_(
+     t6_semaphore_get(semaphore::UNPACK_SYNC);
+ 
+     // Switch unpacker config context
+-    switch_config_context(unp_cfg_context);
++    if constexpr (unpack_to_dest)
++    {
++        switch_config_context_baseline(unp_cfg_context);
++    }
++    else
++    {
++        switch_config_context(unp_cfg_context);
++    }
+ }
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_topk_xl_copy.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_topk_xl_copy.h
+index ab2133b..48b77c9 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_topk_xl_copy.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_topk_xl_copy.h
+@@ -55,8 +55,8 @@ inline void _llk_unpack_topk_xl_copy_(
+ 
+     wait_for_next_context(2);
+ 
+-    const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+-    cfg[upk0_reg]                = address;
++    const std::uint32_t upk0_reg = unpA_base_address_reg(unp_cfg_context);
++    mmio_store(cfg, upk0_reg, address);
+ 
+     semaphore_post(semaphore::UNPACK_SYNC);
+ 
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
+index cf5266d..9d1ac85 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
+@@ -83,7 +83,7 @@ inline void _llk_unpack_fast_untilize_block_(const std::uint32_t address, const
+     const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+     cfg[upk0_reg]                = address;
+ 
+-    semaphore_post(semaphore::UNPACK_SYNC);
++    semaphore_post_baseline(semaphore::UNPACK_SYNC);
+     // The base-address store above is a RISCV write to Tensix backend config,
+     // and the following MOP expands to UNPACR instructions that consume it.
+     // STALL_UNPACK blocks those UNPACRs; TRISC_CFG is STALLWAIT C10, which waits
+@@ -95,7 +95,7 @@ inline void _llk_unpack_fast_untilize_block_(const std::uint32_t address, const
+     ckernel::ckernel_template::run();
+ 
+     t6_semaphore_get(semaphore::UNPACK_SYNC);
+-    switch_config_context(unp_cfg_context);
++    switch_config_context_baseline(unp_cfg_context);
+ }
+ 
+ inline void _llk_unpack_fast_untilize_bfp_block_(const std::uint32_t address, const std::uint32_t tile_stride_16B, const std::uint32_t unit_dim)
+@@ -122,7 +122,7 @@ inline void _llk_unpack_fast_untilize_bfp_block_(const std::uint32_t address, co
+     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+     TTI_WRCFG(p_gpr_unpack::TMP0, 0, SCRATCH_SEC0_val_ADDR32);
+ 
+-    semaphore_post(semaphore::UNPACK_SYNC);
++    semaphore_post_baseline(semaphore::UNPACK_SYNC);
+     // Order the RISCV MMIO write to the unpack base address before any UNPACR from the MOP
+     // can start (the scratch stride above is already ordered via WRCFG).
+     // ISA: STALLWAIT C10 plus the RISCV-store-to-Tensix-instruction ordering rule.
+@@ -156,7 +156,7 @@ inline void _llk_unpack_fast_untilize_bfp_block_(const std::uint32_t address, co
+     }
+ 
+     t6_semaphore_get(semaphore::UNPACK_SYNC);
+-    switch_config_context(unp_cfg_context);
++    switch_config_context_baseline(unp_cfg_context);
+ }
+ 
+ inline void _llk_unpack_fast_untilize_uninit_()
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h
+index 0f7de01..6260285 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h
+@@ -87,7 +87,7 @@ inline void _llk_unpack_hadamard_h128_init_(const std::uint32_t h16_address)
+ 
+     // ── Context-1 H_16 preprogram ─────────────────────────────────────
+     volatile std::uint32_t tt_reg_ptr *cfg         = get_cfg_pointer();
+-    cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = h16_address;
++    mmio_store(cfg, THCON_SEC0_REG3_Base_cntx1_address_ADDR32, h16_address);
+ 
+     // Start on context 0 so the first tile's phase-1 unpack runs there.
+     reset_config_context();
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_A.h b/tt_llk_blackhole/llk_lib/llk_unpack_A.h
+index 43de7ae..f84912e 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_A.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_A.h
+@@ -436,19 +436,30 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
+     wait_for_next_context(2);
+ 
+     // Set upk0/1 L1 read addr
+-    if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
++    if constexpr (unpack_to_dest)
+     {
++        // Unpack to dest is paced by the math handshake, not by this RISC: keep the baseline forms
++        // (see semaphore_post_baseline).
+         const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+         cfg[upk0_reg]                = address;
++
++        // Trisc::SEMPOST for context acquire
++        semaphore_post_baseline(semaphore::UNPACK_SYNC);
+     }
+     else
+     {
+-        const std::uint32_t upk1_reg = (unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32;
+-        cfg[upk1_reg]                = address;
+-    }
++        if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
++        {
++            mmio_store(cfg, unpA_base_address_reg(unp_cfg_context), address);
++        }
++        else
++        {
++            mmio_store(cfg, unpB_base_address_reg(unp_cfg_context), address);
++        }
+ 
+-    // Trisc::SEMPOST for context acquire
+-    semaphore_post(semaphore::UNPACK_SYNC);
++        // Trisc::SEMPOST for context acquire
++        semaphore_post(semaphore::UNPACK_SYNC);
++    }
+ 
+     if constexpr (unpack_to_dest)
+     {
+@@ -488,5 +499,12 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
+     t6_semaphore_get(semaphore::UNPACK_SYNC);
+ 
+     // Switch unpacker config context
+-    switch_config_context(unp_cfg_context);
++    if constexpr (unpack_to_dest)
++    {
++        switch_config_context_baseline(unp_cfg_context);
++    }
++    else
++    {
++        switch_config_context(unp_cfg_context);
++    }
+ }
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h b/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h
+index 9d345b7..4abcc27 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h
+@@ -376,9 +376,20 @@ inline void _llk_unpack_AB_matmul_(
+         wait_for_next_context(2);
+ 
+         // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
+-        _llk_unpack_configure_addresses_(address_b, address_a, cfg);
++        LLK_ASSERT(is_valid_L1_address(address_b), "L1 address_a must be in valid L1 memory region");
++        LLK_ASSERT(is_valid_L1_address(address_a), "L1 address_b must be in valid L1 memory region");
++        if (0 == unp_cfg_context)
++        {
++            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_b;
++            cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_a;
++        }
++        else
++        {
++            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address_b;
++            cfg[THCON_SEC1_REG3_Base_cntx1_address_ADDR32] = address_a;
++        }
+ 
+-        semaphore_post(semaphore::UNPACK_SYNC); // Trisc::SEMPOST for context acquire
++        semaphore_post_baseline(semaphore::UNPACK_SYNC); // Trisc::SEMPOST for context acquire
+ 
+         // Stall unpacker until pending CFG writes from Trisc have completed
+         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+@@ -424,6 +435,6 @@ inline void _llk_unpack_AB_matmul_(
+         t6_semaphore_get(semaphore::UNPACK_SYNC);
+ 
+         // Switch unpacker config context
+-        switch_config_context(unp_cfg_context);
++        switch_config_context_baseline(unp_cfg_context);
+     }
+ }
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_common.h b/tt_llk_blackhole/llk_lib/llk_unpack_common.h
+index 3a1293e..26d2f17 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_common.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_common.h
+@@ -363,16 +363,9 @@ inline void _llk_unpack_configure_addresses_(const std::uint32_t address_a, cons
+     LLK_ASSERT(is_valid_L1_address(address_a), "L1 address_a must be in valid L1 memory region");
+     LLK_ASSERT(is_valid_L1_address(address_b), "L1 address_b must be in valid L1 memory region");
+ 
+-    if (0 == unp_cfg_context)
+-    {
+-        cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
+-        cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b;
+-    }
+-    else
+-    {
+-        cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address_a;
+-        cfg[THCON_SEC1_REG3_Base_cntx1_address_ADDR32] = address_b;
+-    }
++    const std::uint32_t context_id         = unp_cfg_context;
++    mmio_store(cfg, unpA_base_address_reg(context_id), address_a);
++    mmio_store(cfg, unpB_base_address_reg(context_id), address_b);
+ }
+ 
+ /**
+@@ -388,12 +381,5 @@ inline void _llk_unpack_configure_single_address_(const std::uint32_t address, v
+ {
+     LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
+ 
+-    if (0 == unp_cfg_context)
+-    {
+-        cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+-    }
+-    else
+-    {
+-        cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+-    }
++    mmio_store(cfg, unpA_base_address_reg(unp_cfg_context), address);
+ }
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+index ec7c9a1..f9f5b66 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+@@ -243,14 +243,7 @@ inline void _llk_unpack_tilize_(
+         wait_for_next_context(2);
+ 
+         // Write top-face base address to the active context's REG3
+-        if (0 == unp_cfg_context)
+-        {
+-            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+-        }
+-        else
+-        {
+-            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+-        }
++        mmio_store(cfg, unpA_base_address_reg(unp_cfg_context), address);
+         semaphore_post(semaphore::UNPACK_SYNC);
+ 
+         // Stall unpacker until pending CFG writes from Trisc have completed
+@@ -265,15 +258,8 @@ inline void _llk_unpack_tilize_(
+ 
+             // Shift the active context's Base_address by SCRATCH_SEC0_val (= bot_face_offset - 2
+             // in 16B words) so face 2/3 read correctly at Z=2/3 on the L1 side. CFGSHIFTMASK's
+-            // target is an instruction immediate, so we pick the variant at compile time per context.
+-            if (0 == unp_cfg_context)
+-            {
+-                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
+-            }
+-            else
+-            {
+-                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+-            }
++            // target is an instruction immediate, so build the instruction with the active context register.
++            TT_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, unpA_base_address_reg(unp_cfg_context));
+             TTI_NOP;
+ 
+             // Face 2: Ch0.Z=2, Ch1.Z=2 -> SrcA rows 32..47
+@@ -313,19 +299,26 @@ inline void _llk_unpack_tilize_(
+         // Wait for free context
+         wait_for_next_context(2);
+ 
+-        // Get tile address
+-        if (0 == unp_cfg_context)
++        // Get tile address and SEMPOST for context acquire. Unpack to dest is paced by the math handshake,
++        // so it keeps the baseline forms (see semaphore_post_baseline).
++        if (unpack_to_dest)
+         {
+-            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
++            if (0 == unp_cfg_context)
++            {
++                cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
++            }
++            else
++            {
++                cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
++            }
++            semaphore_post_baseline(semaphore::UNPACK_SYNC);
+         }
+         else
+         {
+-            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
++            mmio_store(cfg, unpA_base_address_reg(unp_cfg_context), address);
++            semaphore_post(semaphore::UNPACK_SYNC);
+         }
+ 
+-        // Trisc::SEMPOST for context acquire
+-        semaphore_post(semaphore::UNPACK_SYNC);
+-
+         if (unpack_to_dest)
+         {
+             // Unpack to dest
+@@ -351,7 +344,14 @@ inline void _llk_unpack_tilize_(
+         t6_semaphore_get(semaphore::UNPACK_SYNC);
+ 
+         // Switch unpacker config context
+-        switch_config_context(unp_cfg_context);
++        if (unpack_to_dest)
++        {
++            switch_config_context_baseline(unp_cfg_context);
++        }
++        else
++        {
++            switch_config_context(unp_cfg_context);
++        }
+     }
+ }
+ 
+@@ -590,7 +590,7 @@ inline void _llk_unpack_tilizeA_B_(
+         // Unpacks face_r_dim-1 rows of 1x16 datums to SrcA
+         if (run_r_dim_loop)
+         {
+-            ckernel_unpack_template::run(face_r_dim - 1, unp_cfg_context == 0 ? 0 : 0xffff);
++            ckernel_unpack_template::run(face_r_dim - 1, context_mask(unp_cfg_context, 0xffff));
+         }
+ 
+         // Unpack last SrcA row of a 16x16 face and SetDvalid
+-- 
+2.43.0
+

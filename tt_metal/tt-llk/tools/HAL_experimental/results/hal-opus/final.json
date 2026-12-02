@@ -1,0 +1,606 @@
+{
+  "status": "done",
+  "summary": "Blackhole LLK unpack/pack per-tile overhead cut. Unpack A/AB (and A_sdpa/A_rmsnorm/A_custom, which execute through _llk_unpack_A_) run from a single config context under Auto TTSync, removing the per-tile UNPACK_SYNC poll/post, STALLWAIT, SEMGET and context flip; a kernel that also uses two-context unpack ops switches once and then stays two-context. The remaining two-context unpacks sample the busy-context semaphore early. Pack: the untilize/row/block/fast-untilize paths write the L1 address with one RISC store under pack-thread Auto TTSync GPR tracking, _llk_pack_ drops the SETDMAREG that restored bit 31, and fast-untilize issues each phase's last strip row outside the MOP. Final sweep (70 perf tests, 368a5e7 vs baseline, L1_TO_L1 TILE_LOOP sum): eltwise_binary -18%, eltwise_binary_broadcast -19%, eltwise_add_scalar -19%, dense_pack_untilize -17%, pack_tiny_tile_block -28%, pack_tiny_tile_reconfig -39%, sdpa_bcast_col_srcb_reuse -30%, datacopy -5%, pack_l1_acc -7.6%, unpack_transpose -6.7%, fast_untilize -4%, unpack_tilize -3.3%; most others within +-1%. Caveats: (1) UNPACK_ISOLATE INIT is +1..+8% on most tests (+21% rmsnorm_bcast_scalar_dest_reuse): Auto TTSync setup plus init code layout; L1_TO_L1 and PACK_ISOLATE INIT are mostly faster. (2) TILE_LOOP L1_TO_L1 worst points above +2% remain in sdpa_custom_mm_reuse_dest_srcb (+6.2%; sum +4.2%, one mode switch per kernel), custom_mm_reuse_dest_srcb (+5.8%; sum +1.0%), matmul_custom (+3.6%), custom_mm (+3.5%), math_matmul (+2.6%) and matmul (+2.35%), whose sums are faster; top32_rm UNPACK_ISOLATE +4.5% with L1_TO_L1 flat. Full functional suite (136 test files) passes on 368a5e7 except test_matmul_custom_compressed, which hangs at the same shape on the baseline. Baseline reference runs for 39 of the 70 perf tests used a baseline worktree with one added TRISC_SYNC reset in hw_configure (Auto TTSync is sticky across kernels on a shared chip), see notes in the log.",
+  "kept": [
+    {
+      "commit": "3b94d40",
+      "title": "Unpack A/AB from one config context under Auto TTSync, dropping the per-tile UNPACK_SYNC handshake",
+      "files": [
+        "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_A.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_AB.h",
+        "tt_llk_blackhole/llk_lib/hal/mop.h",
+        "tt_llk_blackhole/llk_lib/hal/sync.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_tilize.h",
+        "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_*.h and experimental/llk_unpack_*.h (two-context inits call use_two_context_unpack)"
+      ],
+      "why": "The unpack tile loop was bound by per-tile RISC work, not unpacker bandwidth: every tile polled the UNPACK_SYNC semaphore over MMIO, posted it, pushed STALLWAIT(TRISC_CFG), SEMGET and a SETC16 context flip. With Auto TTSync on, a RISC config store waits for the older UNPACRs of the same unpacker and the MOP waits for the store, so one config context is enough. A/AB inits switch the unpack thread into that mode (draining the thread in place of the MOP-expander wait they already do); every other unpack init switches back, since the two-context STALLWAIT(TRISC_CFG) can deadlock under Auto TTSync. hw_configure turns it off (it is sticky across kernels) and no longer waits for its FACE_DIM GPR stores; the one consumer (8-bit tilize init) waits in-stream instead.",
+      "perf": [
+        {
+          "test": "perf_eltwise_binary.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "142 LoFi Float16_b configs (sum)",
+          "before": 5536.2,
+          "after": 4333.8,
+          "delta_pct": -21.7
+        },
+        {
+          "test": "perf_eltwise_binary.py",
+          "run_type": "UNPACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "142 LoFi Float16_b configs (sum)",
+          "before": 5045.2,
+          "after": 3238.2,
+          "delta_pct": -35.8
+        },
+        {
+          "test": "perf_eltwise_unary_datacopy.py",
+          "run_type": "UNPACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "24 Float16_b configs (sum)",
+          "before": 902.1,
+          "after": 632.6,
+          "delta_pct": -29.9
+        },
+        {
+          "test": "perf_eltwise_unary_datacopy.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "24 Float16_b configs (sum)",
+          "before": 926.5,
+          "after": 898.7,
+          "delta_pct": -3.0
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_eltwise_binary.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_binary_broadcast.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_unary_datacopy.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_fast_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_custom_mm.py",
+          "result": "pass"
+        },
+        {
+          "test": "full functional suite (136 files) on 368a5e7",
+          "result": "pass except test_matmul_custom_compressed (pre-existing hang, same shape on baseline)"
+        }
+      ]
+    },
+    {
+      "commit": "e21f2ab",
+      "title": "Keep single-context unpack when hw_configure follows an A/AB init, and select it in the A_sdpa and A_rmsnorm inits",
+      "files": [
+        "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h",
+        "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h",
+        "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h"
+      ],
+      "why": "Correctness fix for 3b94d40: kernels that init before hw_configure lost the single-context mode (LLK_ASSERT in test_pack_untilize), and the A_sdpa/A_rmsnorm inits, whose execute is the generic _llk_unpack_A_, selected the two-context mode (hang in test_sdpa_bcast_col_srcb_reuse).",
+      "perf": [
+        {
+          "test": "perf_eltwise_binary.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "1300 configs (sum), state at this commit + pack change",
+          "before": 55062.3,
+          "after": 43604.3,
+          "delta_pct": -20.81
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_pack_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_l1_acc.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul_pack_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_dense_pack_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sdpa_bcast_col_srcb_reuse.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_unpack_A_sdpa.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_rmsnorm_bcast_scalar_dest_reuse.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_rmsnorm_clear_product_tile.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sdpa_custom_mm_reuse_dest_srcb.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sdpa_bcast_col_srca_srcb_reuse.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sdpa_custom_mm.py",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "commit": "86c0e10",
+      "title": "Program the per-tile packer L1 address with one RISC store under pack-thread Auto TTSync GPR tracking (the _llk_pack_ use was replaced by 368a5e7; the pack-thread Auto TTSync setup stays for the untilize/row/block/fast-untilize paths of 8e04eb2)",
+      "files": [
+        "tt_llk_blackhole/llk_lib/hal_lib/pack_common.h",
+        "tt_llk_blackhole/llk_lib/llk_pack.h"
+      ],
+      "why": "Each _llk_pack_ wrote the address with two SETDMAREGs, a scalar-unit STALLWAIT, WRCFG and a restoring SETDMAREG. With Auto TTSync tracking GPRs on the pack thread (set in configure_pack, next to its existing drain), one RISC MMIO store of address|bit31 into OUTPUT_ADDR is ordered against the previous tile's WRCFG and the next WRCFG waits for it. The pack GPR stores in configure_pack no longer need Completion::Wait either.",
+      "perf": [
+        {
+          "test": "perf_eltwise_binary.py",
+          "run_type": "PACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "1300 configs (sum)",
+          "before": 25398.1,
+          "after": 21569.4,
+          "delta_pct": -15.07
+        },
+        {
+          "test": "perf_eltwise_unary_datacopy.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "648 configs (sum)",
+          "before": 29798.8,
+          "after": 26739.4,
+          "delta_pct": -10.27
+        },
+        {
+          "test": "perf_pack.py",
+          "run_type": "PACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "496 configs (sum)",
+          "before": 18291.1,
+          "after": 16478.8,
+          "delta_pct": -9.91
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_pack.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_rows.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_rows_to_addr.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_tiny_tile_block.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_dest_reinit.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_reconfig_read_int8.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_fused.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_reduce.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_unary_datacopy.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul.py",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "commit": "8e04eb2",
+      "title": "Use the single-store packer address in the untilize, row and block pack paths, and issue the fast-untilize last strip row outside the MOP",
+      "files": [
+        "tt_llk_blackhole/llk_lib/llk_pack_untilize.h",
+        "tt_llk_blackhole/llk_lib/llk_pack_rows.h",
+        "tt_llk_blackhole/llk_lib/experimental/llk_pack_block.h",
+        "tt_llk_blackhole/llk_lib/experimental/llk_pack_fast_untilize.h"
+      ],
+      "why": "Same address programming as 86c0e10 in the other pack paths that do not reuse OUTPUT_ADDR afterwards (fast-tilize does, so it keeps the SETDMAREG path). Fast-untilize used to re-patch MopCfg[7] (with a MOP-expander sync) before each phase to flip the Last bit of the final PACR; the MOP now covers the first 15 strip rows and the last row's PACRs are issued directly.",
+      "perf": [
+        {
+          "test": "perf_fast_untilize.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "360 configs (sum)",
+          "before": 16740.1,
+          "after": 16021.9,
+          "delta_pct": -4.29
+        },
+        {
+          "test": "perf_fast_untilize.py",
+          "run_type": "PACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "360 configs (sum)",
+          "before": 13179.7,
+          "after": 12429.9,
+          "delta_pct": -5.69
+        },
+        {
+          "test": "perf_dense_pack_untilize.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "25 configs (sum), includes earlier commits",
+          "before": 1153.2,
+          "after": 948.2,
+          "delta_pct": -17.78
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_fast_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_rows.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_rows_to_addr.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_dense_pack_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul_pack_untilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_tiny_tile_block.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_custom_mm_uninit_restore.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_custom_mm_reuse_dest_srcb.py",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "commit": "b6040be",
+      "title": "Sample the UNPACK_SYNC busy-context count early in the two-context tilize, reduce and matmul unpacks",
+      "files": [
+        "tt_llk_blackhole/llk_lib/llk_unpack_tilize.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_reduce.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h"
+      ],
+      "why": "The per-tile wait_for_next_context polled the semaphore with an MMIO load right before the base-address store, exposing its latency. Only this thread increments UNPACK_SYNC, so a value sampled at the top of the call is an upper bound; reading it early overlaps the load with the counter reset and address math.",
+      "perf": [
+        {
+          "test": "perf_reduce.py",
+          "run_type": "UNPACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "215 configs (sum)",
+          "before": 7178.1,
+          "after": 6638.8,
+          "delta_pct": -7.51
+        },
+        {
+          "test": "perf_unpack_tilize.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "128 configs (sum)",
+          "before": 6804.4,
+          "after": 6562.9,
+          "delta_pct": -3.55
+        },
+        {
+          "test": "perf_matmul.py",
+          "run_type": "UNPACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "135 configs (sum)",
+          "before": 2958.1,
+          "after": 2903.9,
+          "delta_pct": -1.83
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_reduce.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_unpack_tilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_unpack_tilize_sweep.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_unpack_matmul.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul_unpack_tilize.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_tilize_calculate_untilize_L1.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_tilize_polluter_matmul.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sum_reduce_scalar.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_unpack_tilize_uninit_restore.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul_in1_column_stride.py",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "commit": "1dd5019",
+      "title": "Keep the two-context unpack mode once a kernel uses it, so A/AB inits interleaved with two-context ops do not switch modes per op",
+      "files": [
+        "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_A.h",
+        "tt_llk_blackhole/llk_lib/llk_unpack_AB.h",
+        "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h"
+      ],
+      "why": "Kernels that re-init between _llk_unpack_A_ and a two-context unpack op inside the tile loop (sdpa custom-mm reuse, top32) switched config-context mode, with a thread drain, at every re-init. The mode now has a Fresh state: A/AB-style inits select the single context only from Fresh, any two-context init selects Double for the rest of the kernel, and _llk_unpack_A_/_llk_unpack_AB_/_llk_unpack_A_custom_ take the production two-context handshake (restored) unless the mode is Single. A kernel now switches at most once.",
+      "perf": [
+        {
+          "test": "perf_sdpa_custom_mm_reuse_dest_srcb.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "8 configs (sum), vs previous commit",
+          "before": 2256.4,
+          "after": 1965.5,
+          "delta_pct": -12.89
+        },
+        {
+          "test": "perf_sdpa_custom_mm_reuse_dest_srcb.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "8 configs (sum), vs baseline",
+          "before": 1887.1,
+          "after": 1965.5,
+          "delta_pct": 4.15
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_sdpa_custom_mm_reuse_dest_srcb.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_top32_rm.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_unary_datacopy_custom.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sdpa_bcast_col_srcb_reuse.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_unpack_A_sdpa.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_rmsnorm_bcast_scalar_dest_reuse.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_experimental_reconfig_escape.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_binary.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_unary_datacopy.py",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "commit": "368a5e7",
+      "title": "Program the _llk_pack_ L1 address in the Tensix stream, since latency-bound per-tile packs lose with the RISC store",
+      "files": [
+        "tt_llk_blackhole/llk_lib/hal_lib/pack_common.h",
+        "tt_llk_blackhole/llk_lib/llk_pack.h"
+      ],
+      "why": "The RISC GPR store of 86c0e10 made each _llk_pack_ call wait one RISC-store latency (~14 cycles) before its WRCFG: hidden behind large streamed tiles, but tiny-tile packs (custom-mm sdpa outputs) and repeated packs to one address (pack_l1_acc) became latency-bound (+12-20%). Alternating GPRs made Auto TTSync conservative. _llk_pack_ now writes the address with two SETDMAREGs, the scalar-unit STALLWAIT and WRCFG, like production but without the SETDMAREG that cleared bit 31 again (nothing reads OUTPUT_ADDR after _llk_pack_; fast-tilize rewrites it through program_packer_destination).",
+      "perf": [
+        {
+          "test": "perf_pack_l1_acc.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "60 configs (sum), vs baseline; worst point +19.8% -> 0.0%",
+          "before": 2928.6,
+          "after": 2703.2,
+          "delta_pct": -7.7
+        },
+        {
+          "test": "perf_matmul_custom_compressed.py",
+          "run_type": "PACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "592 configs (sum), vs baseline",
+          "before": 7440.0,
+          "after": 6798.2,
+          "delta_pct": -8.63
+        },
+        {
+          "test": "perf_sdpa_custom_mm.py",
+          "run_type": "PACK_ISOLATE",
+          "marker": "TILE_LOOP",
+          "scope": "20 configs (sum), vs baseline",
+          "before": 257.9,
+          "after": 236.9,
+          "delta_pct": -8.16
+        },
+        {
+          "test": "perf_eltwise_unary_datacopy.py",
+          "run_type": "L1_TO_L1",
+          "marker": "TILE_LOOP",
+          "scope": "648 configs (sum), vs baseline (RISC-store path was -10.5%)",
+          "before": 29798.8,
+          "after": 28194.4,
+          "delta_pct": -5.38
+        }
+      ],
+      "functional": [
+        {
+          "test": "test_pack.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_eltwise_unary_datacopy.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_l1_acc.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_custom_mm.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_sdpa_custom_mm.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_dest_reinit.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_pack_tiny_tile_block.py",
+          "result": "pass"
+        },
+        {
+          "test": "test_matmul_custom_compressed.py",
+          "result": "hangs at shape (8,576,256) bfp4 exactly as on the baseline (pre-existing)"
+        }
+      ]
+    }
+  ],
+  "tried_not_kept": [
+    {
+      "idea": "Overlap the Auto TTSync enable drain with init work via a split thread-idle store/load",
+      "reason": "unpack INIT got slower (+14.9%) instead of faster"
+    },
+    {
+      "idea": "Enable Auto TTSync lazily on the first unpack tile with a per-tile flag check",
+      "reason": "the check forced a per-tile state-bank reload (+4 cycles/tile), losing a third of the TILE_LOOP gain"
+    },
+    {
+      "idea": "Single-context tilize (whole-tile MOP path) under Auto TTSync",
+      "reason": "TILE_LOOP -22% L1_TO_L1, but UNPACK_ISOLATE INIT +8% (+16% with a late switch); set aside to avoid trading INIT"
+    },
+    {
+      "idea": "Turn unpack Auto TTSync on at the start of hw_configure (drained while the queue is empty) so A/AB inits need no switch",
+      "reason": "UNPACK_ISOLATE INIT no better than switching in the init (+5.7% vs baseline)"
+    },
+    {
+      "idea": "Issue the unpack TTS-off and CFG_STATE_ID SETC16s at the start of hw_configure to overlap its MMIO stores",
+      "reason": "UNPACK_ISOLATE INIT +24%: the SETC16s ahead of the MMIO config stores slow every store"
+    },
+    {
+      "idea": "Bisect of the unpack INIT cost of the single-context switch (drop/move the CFG_STATE_ID and TTS SETC16s, end-of-init drain, static SETC16, early UNPACK_SYNC sample in hw_configure)",
+      "reason": "none beat the kept placement; INIT moves +-5-10% with instruction-fetch layout alone, and the only cheaper variant dropped the CFG_STATE_ID write that SETC16.md requires for Auto TTSync bank tracking"
+    },
+    {
+      "idea": "Alternate the packer address GPR per tile (tile parity or a per-call toggle) to break the RISC-store -> WRCFG chain",
+      "reason": "fixed small-block packs but alternating GPRs made Auto TTSync wait conservatively: streaming packs lost most of their gain (toggle: datacopy PACK_ISOLATE +4.7% vs baseline)"
+    },
+    {
+      "idea": "Issue the per-tile packer GPR store before the SETADC push",
+      "reason": "helps streaming (datacopy L1_TO_L1 -12.2%) but tiny-tile and same-address packs stay latency-bound on the RISC store (pack_l1_acc worst +19%, matmul_custom_compressed PACK_ISOLATE +12%)"
+    },
+    {
+      "idea": "Single-context whole-tile tilize under the sticky mode (several placements of the mode check)",
+      "reason": "Float16_b/Float32 tilize L1_TO_L1 -16..-22% (perf_unpack_tilize -12.8% overall), but Int32 tilize worst point +2.3% and UNPACK_ISOLATE INIT +11..17%; an out-of-line mode switch made INIT +21..24%"
+    },
+    {
+      "idea": "Keep the rmsnorm init two-context now that _llk_unpack_A_ follows the mode",
+      "reason": "INIT still +15% and TILE_LOOP UNPACK_ISOLATE +5.3% vs baseline (single-context: -20.7%)"
+    },
+    {
+      "idea": "Revert the early semaphore sample for the matmul unpack only",
+      "reason": "matmul-family L1_TO_L1 worst points unchanged (+2.34%); loses the unpack gain"
+    },
+    {
+      "idea": "Out-of-line mode switches (use_two_context_unpack / begin_single_context_unpack) to shrink inlined init code",
+      "reason": "re-init-heavy loops and INIT both got slower (call overhead and cold fetch)"
+    },
+    {
+      "idea": "Restore the RISC wait on the hw_configure FACE_DIM GPR stores",
+      "reason": "no consistent INIT change (layout noise)"
+    }
+  ],
+  "baseline_tag": "base-<perf test name> (one run tag per perf test, e.g. base-perf_eltwise_binary)",
+  "final_tag": "fin2-<perf test name> (e.g. fin2-perf_eltwise_binary), main at 368a5e7"
+}

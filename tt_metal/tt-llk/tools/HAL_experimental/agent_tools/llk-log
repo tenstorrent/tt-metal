@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""llk-log key=value ... : append one attempt record to the experiment log (one JSON line).
+Required: iter file function idea result(kept|reverted|failed) test run_type marker cycles_before cycles_after functional(pass|fail)
+Optional: note, commit.
+Template: setup/make_tools.sh fills @ARM@ (arm dir) into $EXP/<arm>/bin/llk-log."""
+import json
+import sys
+import time
+
+REQ = [
+    "iter",
+    "file",
+    "function",
+    "idea",
+    "result",
+    "test",
+    "run_type",
+    "marker",
+    "cycles_before",
+    "cycles_after",
+    "functional",
+]
+rec = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
+miss = [k for k in REQ if k not in rec]
+if miss:
+    sys.exit("missing: " + " ".join(miss))
+if rec["result"] not in ("kept", "reverted", "failed"):
+    sys.exit("result must be kept|reverted|failed")
+if rec["functional"] not in ("pass", "fail", "n/a"):
+    sys.exit("functional must be pass|fail|n/a")
+for k in ("cycles_before", "cycles_after"):
+    try:
+        rec[k] = float(rec[k])
+    except ValueError:
+        sys.exit(k + " must be a number")
+rec["delta_pct"] = (
+    round(100 * (rec["cycles_after"] - rec["cycles_before"]) / rec["cycles_before"], 3)
+    if rec["cycles_before"]
+    else None
+)
+rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **rec}
+open("@ARM@/log.jsonl", "a").write(json.dumps(rec) + "\n")
+print("logged:", json.dumps(rec))

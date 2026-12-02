@@ -1,0 +1,2168 @@
+{
+ "status": "done",
+ "summary": "On Blackhole the unpack thread's per-tile loop is paced by the RISC-V core (about one cycle per instruction, two per load), not by the unpacker. Register writes through std::uint32_t pointers forced the compiler to reload the config context, state id and the caller's tile addresses after every write, and the context switch branched on a value that alternates every tile; storing through a distinct MMIO word type (mmio_store) and building the context-switch SETC16 arithmetically removes both, making unpack 8-40% faster per tile on the simple paths. Three smaller changes remove per-tile RISC work on the math thread: constant mask loads hoisted out of the csa_index_remap SFPU loop, and the Src zero-flag toggles of the reduce row transpose and of the rmsnorm init inlined instead of calling the out-of-line setter. Against a re-measured Baseline, 24 of 66 perf tests are 2-41% faster in L1_TO_L1 (sum over configs), and no TILE_LOOP or KERNEL L1_TO_L1 config is more than 2% slower.",
+ "kept": [
+  {
+   "commit": "9fca0d9",
+   "title": "Alias-free MMIO stores and branchless unpacker context switch on RISC-bound unpack paths",
+   "files": [
+    "tt_llk_blackhole/common/inc/ckernel.h",
+    "tt_llk_blackhole/common/inc/cunpack_common.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_A.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_common.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_tilize.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_*.h"
+   ],
+   "why": "cfg[...] = addr and semaphore_post stored through volatile std::uint32_t* (unsigned long), which may alias every uint32_t global/field, so each tile reloaded unp_cfg_context, cfg_state_id and the test loop's buffer descriptors (2 cycles per load) and took an alternating branch on the context. mmio_store writes through volatile unsigned int*, which aliases no program object, so the compiler hoists the loads; switch_config_context builds the SETC16 payload arithmetically and the base-address register is indexed by the context. Paths paced by a hardware handshake use semaphore_post_baseline/switch_config_context_baseline so their code is unchanged.",
+   "perf": [
+    {
+     "test": "perf_bcast.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 55 configs (median -26.49%, best -35.2%, worst +0.0%)",
+     "before": 683276,
+     "after": 593046,
+     "delta_pct": -13.21
+    },
+    {
+     "test": "perf_bcast.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 55 configs (median -38.10%, best -39.1%, worst +0.0%)",
+     "before": 536483,
+     "after": 426156,
+     "delta_pct": -20.56
+    },
+    {
+     "test": "perf_custom_mm.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 254 configs (median -2.14%, best -12.7%, worst +1.2%)",
+     "before": 4231786,
+     "after": 4185529,
+     "delta_pct": -1.09
+    },
+    {
+     "test": "perf_dense_pack_untilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 25 configs (median -27.82%, best -38.2%, worst +0.0%)",
+     "before": 335960,
+     "after": 240707,
+     "delta_pct": -28.35
+    },
+    {
+     "test": "perf_dense_pack_untilize.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 25 configs (median -33.75%, best -38.2%, worst -23.4%)",
+     "before": 327995,
+     "after": 207620,
+     "delta_pct": -36.7
+    },
+    {
+     "test": "perf_eltwise_add_scalar.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 9 configs (median -25.24%, best -30.1%, worst -0.1%)",
+     "before": 505252,
+     "after": 386337,
+     "delta_pct": -23.54
+    },
+    {
+     "test": "perf_eltwise_add_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 9 configs (median -28.86%, best -32.3%, worst -26.6%)",
+     "before": 494166,
+     "after": 343411,
+     "delta_pct": -30.51
+    },
+    {
+     "test": "perf_eltwise_bcast_col_custom.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 90 configs (median -17.65%, best -28.2%, worst -0.0%)",
+     "before": 333430,
+     "after": 299265,
+     "delta_pct": -10.25
+    },
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1300 configs (median -16.83%, best -19.1%, worst +1.0%)",
+     "before": 16389344,
+     "after": 14948511,
+     "delta_pct": -8.79
+    },
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1300 configs (median -18.47%, best -19.6%, worst -0.0%)",
+     "before": 13477248,
+     "after": 11137808,
+     "delta_pct": -17.36
+    },
+    {
+     "test": "perf_eltwise_binary_broadcast.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 2320 configs (median -17.34%, best -18.3%, worst +1.5%)",
+     "before": 18116936,
+     "after": 15823150,
+     "delta_pct": -12.66
+    },
+    {
+     "test": "perf_eltwise_binary_broadcast.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 2320 configs (median -17.70%, best -18.5%, worst +0.0%)",
+     "before": 18583984,
+     "after": 16327500,
+     "delta_pct": -12.14
+    },
+    {
+     "test": "perf_eltwise_binary_sfpu.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 652 configs (median -40.13%, best -40.2%, worst +0.0%)",
+     "before": 13404617,
+     "after": 9643652,
+     "delta_pct": -28.06
+    },
+    {
+     "test": "perf_eltwise_mul_scalar_block.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 12 configs (median -20.36%, best -27.0%, worst -7.5%)",
+     "before": 95348,
+     "after": 78860,
+     "delta_pct": -17.29
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 648 configs (median -22.98%, best -35.5%, worst +1.1%)",
+     "before": 13277282,
+     "after": 10974495,
+     "delta_pct": -17.34
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 648 configs (median -38.23%, best -40.3%, worst +0.0%)",
+     "before": 12796862,
+     "after": 8997490,
+     "delta_pct": -29.69
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy_custom.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1 configs (median -32.84%, best -32.8%, worst -32.8%)",
+     "before": 43176,
+     "after": 28995,
+     "delta_pct": -32.84
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy_custom.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1 configs (median -39.35%, best -39.3%, worst -39.3%)",
+     "before": 42936,
+     "after": 26041,
+     "delta_pct": -39.35
+    },
+    {
+     "test": "perf_eltwise_unary_sfpu.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 804 configs (median -32.84%, best -33.0%, worst +0.0%)",
+     "before": 5073812,
+     "after": 3865862,
+     "delta_pct": -23.81
+    },
+    {
+     "test": "perf_hadamard.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 24 configs (median -4.98%, best -10.5%, worst -0.1%)",
+     "before": 99013,
+     "after": 96689,
+     "delta_pct": -2.35
+    },
+    {
+     "test": "perf_mul_reduce_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 378 configs (median -11.94%, best -20.4%, worst +2.0%)",
+     "before": 2133041,
+     "after": 1843040,
+     "delta_pct": -13.6
+    },
+    {
+     "test": "perf_mul_reduce_scalar_chunked.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 36 configs (median -9.98%, best -11.0%, worst -7.1%)",
+     "before": 391885,
+     "after": 353793,
+     "delta_pct": -9.72
+    },
+    {
+     "test": "perf_pack.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 496 configs (median -0.61%, best -27.1%, worst +0.3%)",
+     "before": 2747220,
+     "after": 2673736,
+     "delta_pct": -2.67
+    },
+    {
+     "test": "perf_pack.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 496 configs (median -35.75%, best -38.1%, worst +0.0%)",
+     "before": 2192276,
+     "after": 1723964,
+     "delta_pct": -21.36
+    },
+    {
+     "test": "perf_pack_l1_acc.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 60 configs (median -10.90%, best -40.1%, worst +0.1%)",
+     "before": 907232,
+     "after": 732955,
+     "delta_pct": -19.21
+    },
+    {
+     "test": "perf_pack_l1_acc.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 60 configs (median -37.99%, best -40.3%, worst -7.7%)",
+     "before": 889576,
+     "after": 648012,
+     "delta_pct": -27.15
+    },
+    {
+     "test": "perf_pack_rows.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 256 configs (median +0.00%, best -27.2%, worst +0.0%)",
+     "before": 2270255,
+     "after": 2209402,
+     "delta_pct": -2.68
+    },
+    {
+     "test": "perf_pack_rows.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 256 configs (median -17.87%, best -38.1%, worst +0.0%)",
+     "before": 1898872,
+     "after": 1700152,
+     "delta_pct": -10.47
+    },
+    {
+     "test": "perf_pack_rows_to_addr.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 256 configs (median +0.00%, best -27.2%, worst +0.0%)",
+     "before": 2270255,
+     "after": 2209402,
+     "delta_pct": -2.68
+    },
+    {
+     "test": "perf_pack_rows_to_addr.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 256 configs (median -17.87%, best -38.1%, worst +0.0%)",
+     "before": 1898872,
+     "after": 1700152,
+     "delta_pct": -10.47
+    },
+    {
+     "test": "perf_pack_tiny_tile_block.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 56 configs (median -35.93%, best -38.8%, worst +0.0%)",
+     "before": 303741,
+     "after": 200337,
+     "delta_pct": -34.04
+    },
+    {
+     "test": "perf_pack_tiny_tile_block.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 56 configs (median -38.11%, best -39.1%, worst -35.7%)",
+     "before": 293256,
+     "after": 180992,
+     "delta_pct": -38.28
+    },
+    {
+     "test": "perf_pack_tiny_tile_reconfig.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 36 configs (median -37.69%, best -38.8%, worst -34.3%)",
+     "before": 235948,
+     "after": 146802,
+     "delta_pct": -37.78
+    },
+    {
+     "test": "perf_pack_tiny_tile_reconfig.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 36 configs (median -38.11%, best -39.1%, worst -35.8%)",
+     "before": 233373,
+     "after": 143976,
+     "delta_pct": -38.31
+    },
+    {
+     "test": "perf_pack_untilize.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1102 configs (median -31.26%, best -33.3%, worst +0.0%)",
+     "before": 78167861,
+     "after": 65685341,
+     "delta_pct": -15.97
+    },
+    {
+     "test": "perf_reduce.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 215 configs (median -0.00%, best -23.5%, worst +0.2%)",
+     "before": 12980411,
+     "after": 12686781,
+     "delta_pct": -2.26
+    },
+    {
+     "test": "perf_reduce.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 215 configs (median -23.51%, best -23.9%, worst -0.0%)",
+     "before": 7436957,
+     "after": 5991161,
+     "delta_pct": -19.44
+    },
+    {
+     "test": "perf_reduce_block_max.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 27 configs (median -0.36%, best -28.3%, worst +1.5%)",
+     "before": 48763,
+     "after": 46371,
+     "delta_pct": -4.91
+    },
+    {
+     "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 98 configs (median -5.13%, best -5.2%, worst -0.1%)",
+     "before": 350098,
+     "after": 335254,
+     "delta_pct": -4.24
+    },
+    {
+     "test": "perf_rmsnorm_clear_product_tile.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 4 configs (median -5.06%, best -15.4%, worst -0.0%)",
+     "before": 1076278,
+     "after": 981689,
+     "delta_pct": -8.79
+    },
+    {
+     "test": "perf_rmsnorm_clear_product_tile.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 4 configs (median -33.37%, best -39.8%, worst -24.0%)",
+     "before": 632554,
+     "after": 410209,
+     "delta_pct": -35.15
+    },
+    {
+     "test": "perf_rope.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 96 configs (median -12.67%, best -30.9%, worst -0.2%)",
+     "before": 1228126,
+     "after": 1145870,
+     "delta_pct": -6.7
+    },
+    {
+     "test": "perf_rope.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 96 configs (median -38.91%, best -39.1%, worst -35.8%)",
+     "before": 726624,
+     "after": 445179,
+     "delta_pct": -38.73
+    },
+    {
+     "test": "perf_sdpa_bcast_col_srca_srcb_reuse.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 4 configs (median -35.95%, best -36.0%, worst -36.0%)",
+     "before": 7944,
+     "after": 5088,
+     "delta_pct": -35.95
+    },
+    {
+     "test": "perf_sdpa_bcast_col_srcb_reuse.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 6 configs (median -10.40%, best -10.4%, worst -10.4%)",
+     "before": 34386,
+     "after": 30810,
+     "delta_pct": -10.4
+    },
+    {
+     "test": "perf_sdpa_bcast_col_srcb_reuse.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 6 configs (median -10.36%, best -10.4%, worst -10.4%)",
+     "before": 34098,
+     "after": 30564,
+     "delta_pct": -10.36
+    },
+    {
+     "test": "perf_sdpa_custom_mm_reuse_dest_srcb.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 8 configs (median -12.12%, best -14.1%, worst -2.2%)",
+     "before": 66041,
+     "after": 59064,
+     "delta_pct": -10.56
+    },
+    {
+     "test": "perf_sdpa_custom_mm_reuse_dest_srcb.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 8 configs (median -13.53%, best -19.1%, worst -2.2%)",
+     "before": 65239,
+     "after": 56363,
+     "delta_pct": -13.61
+    },
+    {
+     "test": "perf_sdpa_reduce_row.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1 configs (median -37.93%, best -37.9%, worst -37.9%)",
+     "before": 1500,
+     "after": 931,
+     "delta_pct": -37.93
+    },
+    {
+     "test": "perf_sfpu_binop_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 20 configs (median -19.32%, best -38.6%, worst +0.0%)",
+     "before": 204640,
+     "after": 183715,
+     "delta_pct": -10.23
+    },
+    {
+     "test": "perf_sfpu_ema.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 3 configs (median -32.52%, best -32.5%, worst +0.0%)",
+     "before": 24516,
+     "after": 21450,
+     "delta_pct": -12.51
+    },
+    {
+     "test": "perf_sfpu_sdpa.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 60 configs (median -34.33%, best -37.9%, worst +0.0%)",
+     "before": 215842,
+     "after": 182178,
+     "delta_pct": -15.6
+    },
+    {
+     "test": "perf_sfpu_sdpa_exp_unclamped.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 12 configs (median -36.86%, best -37.9%, worst -35.8%)",
+     "before": 27192,
+     "after": 17268,
+     "delta_pct": -36.5
+    },
+    {
+     "test": "perf_sfpu_sdpa_fw.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 21 configs (median -34.37%, best -34.4%, worst +0.0%)",
+     "before": 44373,
+     "after": 38328,
+     "delta_pct": -13.62
+    },
+    {
+     "test": "perf_sfpu_ternary.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 48 configs (median -31.53%, best -32.5%, worst +0.0%)",
+     "before": 312777,
+     "after": 278072,
+     "delta_pct": -11.1
+    },
+    {
+     "test": "perf_sum_reduce_scalar.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 112 configs (median -0.39%, best -6.6%, worst +0.1%)",
+     "before": 1426341,
+     "after": 1400426,
+     "delta_pct": -1.82
+    },
+    {
+     "test": "perf_sum_reduce_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 112 configs (median -27.16%, best -37.4%, worst -11.7%)",
+     "before": 662818,
+     "after": 470050,
+     "delta_pct": -29.08
+    },
+    {
+     "test": "perf_top32_rm.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 23 configs (median -3.54%, best -22.9%, worst +0.0%)",
+     "before": 256064,
+     "after": 239024,
+     "delta_pct": -6.65
+    },
+    {
+     "test": "perf_topk_xl.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 157 configs (median -13.23%, best -15.0%, worst -0.1%)",
+     "before": 1849402,
+     "after": 1647644,
+     "delta_pct": -10.91
+    },
+    {
+     "test": "perf_topk_xl_split.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 45 configs (median -13.23%, best -15.4%, worst +0.7%)",
+     "before": 2362150,
+     "after": 2092392,
+     "delta_pct": -11.42
+    },
+    {
+     "test": "perf_unpack_A_custom.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 12 configs (median -18.50%, best -34.1%, worst +0.1%)",
+     "before": 76560,
+     "after": 58961,
+     "delta_pct": -22.99
+    },
+    {
+     "test": "perf_unpack_A_custom.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 12 configs (median -37.32%, best -38.2%, worst -37.2%)",
+     "before": 73352,
+     "after": 45610,
+     "delta_pct": -37.82
+    },
+    {
+     "test": "perf_unpack_A_sdpa.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 43 configs (median -38.11%, best -38.2%, worst -19.0%)",
+     "before": 64325,
+     "after": 40695,
+     "delta_pct": -36.74
+    },
+    {
+     "test": "perf_unpack_tilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1352 configs (median -10.14%, best -11.9%, worst +2.0%)",
+     "before": 386956631,
+     "after": 356089341,
+     "delta_pct": -7.98
+    },
+    {
+     "test": "perf_unpack_tilize.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 1352 configs (median -10.17%, best -11.9%, worst +2.1%)",
+     "before": 386604762,
+     "after": 355621772,
+     "delta_pct": -8.01
+    },
+    {
+     "test": "perf_unpack_transpose.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 12 configs (median -30.50%, best -31.6%, worst -3.0%)",
+     "before": 257229,
+     "after": 194481,
+     "delta_pct": -24.39
+    },
+    {
+     "test": "perf_unpack_transpose.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum of cycles over all 12 configs (median -39.88%, best -39.9%, worst -39.9%)",
+     "before": 254130,
+     "after": 152806,
+     "delta_pct": -39.87
+    }
+   ],
+   "functional": [
+    {
+     "test": "all 144 tests/python_tests/test_*.py",
+     "result": "pass (141 pass; test_matmul_custom_compressed.py hangs identically on the Baseline commit; test_sfpu_plot.py fails at collection with a host Python dataclass error; test_dbg_get_array_row_srca.py timed out once after the preceding hang and passed on two reruns)"
+    }
+   ]
+  },
+  {
+   "commit": "b525684",
+   "title": "Flip the unpacker context with XOR so loops keep one live copy of it",
+   "files": [
+    "tt_llk_blackhole/common/inc/cunpack_common.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_tilize.h"
+   ],
+   "why": "With next = 1 - context the compiler derived the SETC16 payload from the old context and the next tile's register index from the new one, keeping two copies live and ending every tile with a register move and a jump. next = context ^ 1 with the payload taken from the new value leaves one copy and a plain conditional loop branch (2 cycles per tile). Tilize reloads the context from memory each tile, where the subtract form is a cycle faster, so it keeps that form (switch_config_context_reloaded).",
+   "perf": [
+    {
+     "test": "perf_bcast.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 55 configs (median -6.47%, best -7.3%, worst +0.0%)",
+     "before": 426156,
+     "after": 413904,
+     "delta_pct": -2.88
+    },
+    {
+     "test": "perf_dense_pack_untilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 25 configs (median -4.39%, best -7.1%, worst +0.6%)",
+     "before": 240707,
+     "after": 230087,
+     "delta_pct": -4.41
+    },
+    {
+     "test": "perf_dense_pack_untilize.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 25 configs (median -6.17%, best -7.2%, worst -3.6%)",
+     "before": 207620,
+     "after": 193470,
+     "delta_pct": -6.82
+    },
+    {
+     "test": "perf_eltwise_add_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 9 configs (median -3.41%, best -4.4%, worst -0.3%)",
+     "before": 343411,
+     "after": 331047,
+     "delta_pct": -3.6
+    },
+    {
+     "test": "perf_eltwise_bcast_col_custom.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 90 configs (median -1.91%, best -3.6%, worst +0.1%)",
+     "before": 299265,
+     "after": 295910,
+     "delta_pct": -1.12
+    },
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 1300 configs (median -0.98%, best -6.6%, worst +1.0%)",
+     "before": 14948511,
+     "after": 14666299,
+     "delta_pct": -1.89
+    },
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 1300 configs (median -5.59%, best -6.7%, worst -0.0%)",
+     "before": 11137808,
+     "after": 10560320,
+     "delta_pct": -5.18
+    },
+    {
+     "test": "perf_eltwise_binary_broadcast.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 2320 configs (median -3.84%, best -6.3%, worst +3.1%)",
+     "before": 15823150,
+     "after": 15338844,
+     "delta_pct": -3.06
+    },
+    {
+     "test": "perf_eltwise_binary_broadcast.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 2320 configs (median -5.57%, best -6.4%, worst +0.1%)",
+     "before": 16327500,
+     "after": 15816620,
+     "delta_pct": -3.13
+    },
+    {
+     "test": "perf_eltwise_binary_sfpu.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 652 configs (median -8.05%, best -8.1%, worst +0.0%)",
+     "before": 9643652,
+     "after": 9192718,
+     "delta_pct": -4.68
+    },
+    {
+     "test": "perf_eltwise_mul_scalar_block.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 12 configs (median -3.36%, best -4.9%, worst -0.2%)",
+     "before": 78860,
+     "after": 76960,
+     "delta_pct": -2.41
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 648 configs (median -6.50%, best -8.1%, worst +1.9%)",
+     "before": 8997490,
+     "after": 8586058,
+     "delta_pct": -4.57
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy_custom.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 1 configs (median -7.75%, best -7.7%, worst -7.7%)",
+     "before": 26041,
+     "after": 24024,
+     "delta_pct": -7.75
+    },
+    {
+     "test": "perf_pack.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 496 configs (median -5.03%, best -6.5%, worst +0.0%)",
+     "before": 1723964,
+     "after": 1679852,
+     "delta_pct": -2.56
+    },
+    {
+     "test": "perf_pack_l1_acc.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 60 configs (median -5.02%, best -8.1%, worst +3.2%)",
+     "before": 648012,
+     "after": 630890,
+     "delta_pct": -2.64
+    },
+    {
+     "test": "perf_pack_rows.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 256 configs (median -1.98%, best -6.5%, worst +0.0%)",
+     "before": 1700152,
+     "after": 1680424,
+     "delta_pct": -1.16
+    },
+    {
+     "test": "perf_pack_rows_to_addr.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 256 configs (median -1.98%, best -6.5%, worst +0.0%)",
+     "before": 1700152,
+     "after": 1680424,
+     "delta_pct": -1.16
+    },
+    {
+     "test": "perf_pack_tiny_tile_block.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 56 configs (median -0.47%, best -7.2%, worst +0.0%)",
+     "before": 200337,
+     "after": 191102,
+     "delta_pct": -4.61
+    },
+    {
+     "test": "perf_pack_tiny_tile_block.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 56 configs (median -5.74%, best -7.3%, worst -4.0%)",
+     "before": 180992,
+     "after": 169227,
+     "delta_pct": -6.5
+    },
+    {
+     "test": "perf_pack_tiny_tile_reconfig.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 36 configs (median -6.36%, best -7.2%, worst -0.2%)",
+     "before": 146802,
+     "after": 138262,
+     "delta_pct": -5.82
+    },
+    {
+     "test": "perf_pack_tiny_tile_reconfig.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 36 configs (median -6.47%, best -7.3%, worst -4.9%)",
+     "before": 143976,
+     "after": 134337,
+     "delta_pct": -6.69
+    },
+    {
+     "test": "perf_pack_untilize.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 1102 configs (median -3.75%, best -7.2%, worst +0.0%)",
+     "before": 65685341,
+     "after": 64248871,
+     "delta_pct": -2.19
+    },
+    {
+     "test": "perf_reduce.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 215 configs (median -7.51%, best -7.8%, worst +1.5%)",
+     "before": 5991161,
+     "after": 5653002,
+     "delta_pct": -5.64
+    },
+    {
+     "test": "perf_rmsnorm_clear_product_tile.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 4 configs (median -3.39%, best -7.5%, worst +0.0%)",
+     "before": 410209,
+     "after": 390508,
+     "delta_pct": -4.8
+    },
+    {
+     "test": "perf_rope.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 96 configs (median -7.05%, best -7.3%, worst -5.0%)",
+     "before": 445179,
+     "after": 414281,
+     "delta_pct": -6.94
+    },
+    {
+     "test": "perf_sdpa_reduce_row.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 1 configs (median -3.97%, best -4.0%, worst -4.0%)",
+     "before": 931,
+     "after": 894,
+     "delta_pct": -3.97
+    },
+    {
+     "test": "perf_sfpu_binop_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 20 configs (median -3.40%, best -6.8%, worst +0.0%)",
+     "before": 183715,
+     "after": 181450,
+     "delta_pct": -1.23
+    },
+    {
+     "test": "perf_sfpu_ema.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 3 configs (median -6.66%, best -7.1%, worst +0.0%)",
+     "before": 21450,
+     "after": 21012,
+     "delta_pct": -2.04
+    },
+    {
+     "test": "perf_sfpu_sdpa_exp_unclamped.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 12 configs (median -4.50%, best -5.0%, worst -4.0%)",
+     "before": 17268,
+     "after": 16458,
+     "delta_pct": -4.69
+    },
+    {
+     "test": "perf_sfpu_ternary.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 48 configs (median -5.79%, best -7.1%, worst +0.0%)",
+     "before": 278072,
+     "after": 273270,
+     "delta_pct": -1.73
+    },
+    {
+     "test": "perf_topk_xl.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 157 configs (median -1.68%, best -3.6%, worst +1.6%)",
+     "before": 1647644,
+     "after": 1616840,
+     "delta_pct": -1.87
+    },
+    {
+     "test": "perf_topk_xl_split.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 45 configs (median -1.61%, best -3.6%, worst +0.9%)",
+     "before": 2092392,
+     "after": 2062503,
+     "delta_pct": -1.43
+    },
+    {
+     "test": "perf_unpack_A_custom.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 12 configs (median -6.24%, best -7.0%, worst -3.8%)",
+     "before": 45610,
+     "after": 42638,
+     "delta_pct": -6.52
+    },
+    {
+     "test": "perf_unpack_A_sdpa.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs previous commit 9fca0d9; sum of cycles over all 43 configs (median -4.00%, best -4.0%, worst -0.4%)",
+     "before": 40695,
+     "after": 39202,
+     "delta_pct": -3.67
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_eltwise_unary_datacopy.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_A.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_binary.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_pack.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_transpose.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_hadamard.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_reduce.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_A_custom.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_A_sdpa.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_bcast.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_mul_reduce_scalar.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sum_reduce_scalar.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_rope.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_add_scalar.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_pack_l1_acc.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_dense_pack_untilize.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_pack_untilize.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_binary_broadcast.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_rmsnorm_clear_product_tile.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sdpa_bcast_col_srcb_reuse.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_topk_xl.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_mul_scalar_block.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_bcast_col_custom.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_unary_sfpu.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "77e8110",
+   "title": "Load csa_index_remap masks once instead of per element",
+   "files": [
+    "tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_csa_index_remap.h"
+   ],
+   "why": "The four bit masks were literals inside the 32-iteration loop, so the compiler emitted an SFPLOADI for each on every iteration (4 of 17 SFPU instructions). They are now vInt constants loaded before the loop.",
+   "perf": [
+    {
+     "test": "perf_csa_index_remap.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum over all 28 configs (median -11.4%, worst -10.4%)",
+     "before": 2957004,
+     "after": 2619074,
+     "delta_pct": -11.43
+    },
+    {
+     "test": "perf_csa_index_remap.py",
+     "run_type": "MATH_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum over all 28 configs (median -13.9%, worst -13.4%)",
+     "before": 2395868,
+     "after": 2062556,
+     "delta_pct": -13.91
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_csa_index_remap.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "50c708e",
+   "title": "Inline the per-tile zero-flag toggles of the reduce row transpose",
+   "files": [
+    "tt_llk_blackhole/common/inc/cmath_common.h",
+    "tt_llk_blackhole/llk_lib/llk_math_reduce.h"
+   ],
+   "why": "MAX row reduce sets the Src zero-substitution flag before each face-row transpose and restores it after, through an out-of-line setter: two calls per face row, each reloading the tracked flag and operand formats. The math RISC, not the FPU, was pacing these tiles. The new in-loop setters issue the same RMWCIB instructions under the same conditions and keep the same tracked state, but inline with constant values, so the tile loop has no calls and keeps the state in registers.",
+   "perf": [
+    {
+     "test": "perf_reduce.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum over all 215 configs vs previous commit (median 0%: only MAX row-reduce configs change, best -55.1%, worst +0.0%)",
+     "before": 12671893,
+     "after": 10920681,
+     "delta_pct": -13.82
+    },
+    {
+     "test": "perf_reduce.py",
+     "run_type": "MATH_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum over all 215 configs (best -55.4%, worst +0.0%)",
+     "before": 11264592,
+     "after": 9480247,
+     "delta_pct": -15.84
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_reduce.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_block_max8.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_experimental_reconfig_escape.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_mul_reduce_scalar_chunked.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_mul_reduce_scalar.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_reduce_block_max.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sdpa_reduce_row.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sdpa_weighted_reduce.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sfpu_reduce.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sum_reduce_scalar.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_reduce_col_tilizeA_strided.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "4cbaeb4",
+   "title": "Inline the zero-flag setter in the per-tile rmsnorm dest-reuse init",
+   "files": [
+    "tt_llk_blackhole/llk_lib/experimental/llk_math_rmsnorm_bcast_scalar_dest_reuse.h"
+   ],
+   "why": "The rmsnorm flow re-inits datacopy and the dest-reuse multiply for every tile, so the Src zero-flag flips on every call of this init and each flip went through the out-of-line setter. Using the inlined setter (same RMW, same tracked state) removes the call from the tile loop.",
+   "perf": [
+    {
+     "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "sum over all 98 configs (median -6.6%, best -8.2%, worst +0.0%)",
+     "before": 489716,
+     "after": 471808,
+     "delta_pct": -3.66
+    },
+    {
+     "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+     "run_type": "MATH_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "sum over all 98 configs (median -7.2%, worst -1.6%)",
+     "before": 439191,
+     "after": 414129,
+     "delta_pct": -5.71
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_rmsnorm_bcast_scalar_dest_reuse.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "142ea5f",
+   "title": "Keep the subtract-form context switch in hadamard unpack",
+   "files": [
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_hadamard.h"
+   ],
+   "why": "With the XOR-form context switch of b525684, hadamard unpack measured +2.8% on 1 L1_TO_L1 and 8 UNPACK_ISOLATE configs against Baseline. It now uses the subtract form (switch_config_context_reloaded), which removes those regressions.",
+   "perf": [
+    {
+     "test": "perf_hadamard.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "vs Baseline, sum over all 24 configs (median -5.0%, worst -0.1%); with the XOR form the sum was 99082 and 8 configs were +2.8%",
+     "before": 99013,
+     "after": 96689,
+     "delta_pct": -2.35
+    },
+    {
+     "test": "perf_hadamard.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "vs Baseline, sum over all 24 configs (worst +1.5%)",
+     "before": 135352,
+     "after": 135301,
+     "delta_pct": -0.04
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_hadamard.py",
+     "result": "pass"
+    }
+   ]
+  }
+ ],
+ "tried_not_kept": [
+  {
+   "idea": "Branchless RMWCIB construction for the unpack-to-dest context registers",
+   "reason": "about 5% slower than the branchy form on 58 unpack_to_dest configs; that path is handshake-bound"
+  },
+  {
+   "idea": "Alias-free stores with the original branchy context switch everywhere (no branchless SETC16)",
+   "reason": "lost the 10% unpack_tilize gain and 5-12% UNPACK_ISOLATE on many tests; 1112 perf_math_matmul configs 2-2.5% slower"
+  },
+  {
+   "idea": "Applying the new stores/context switch to matmul unpack, fast_untilize and face-compressed matmul",
+   "reason": "hardware-bound paths: no gain in L1_TO_L1, and semaphore-poll phase shifts made some configs 2-13% slower"
+  },
+  {
+   "idea": "Replace MATH_DONE semaphore polling with tensix_sync in the unpack-to-dest handshake",
+   "reason": "up to -5% on datacopy unpack_to_dest configs but +6% L1_TO_L1 on 4 perf_pack_rows configs"
+  },
+  {
+   "idea": "_llk_pack_: skip the OUTPUT_ADDR GPR restore and use the dest-tile SETADC as the WRCFG spacer (also variants: reorder only; drop bit 31)",
+   "reason": "PACK_ISOLATE -5..-12% and L1_TO_L1 -1..-6% on 12 tests, but about 80 hardware-bound configs (math_matmul, custom_mm, matmul, matmul_custom, pack_l1_acc) moved +2..+8.5% in L1_TO_L1 from handshake phase shifts; dropping bit 31 of L1_Dest_addr is undocumented behaviour"
+  },
+  {
+   "idea": "program_packer_destination: fold bit 31 into the SETDMAREG constant",
+   "reason": "compiler produced a slower pack loop (+3.6% PACK_ISOLATE median)"
+  },
+  {
+   "idea": "math_unpack_to_dest_math_ready: poll once then block on tensix_sync",
+   "reason": "4 perf_pack_rows configs +6.1% L1_TO_L1 and 21 perf_bcast configs +5.7% MATH_ISOLATE"
+  },
+  {
+   "idea": "program_packer_destination: replace the GPR-restore SETDMAREG with a NOP in the same slot (identical stream length, so no phase shifts; PACK_ISOLATE -3.6% median, full perf sweep clean)",
+   "reason": "functional failure: test_unpack_matmul had rare data mismatches (3 of 7 runs failed 1-2 of 16896 cases, 0 of 8 runs without the change). The SETDMAREG after the WRCFG is load-bearing timing, so the pack address sequence was left untouched."
+  },
+  {
+   "idea": "Inline the zero-flag setters globally (remove the out-of-line _apply_src_zero_flag_ call)",
+   "reason": "only the rmsnorm flow gained; 40 perf_eltwise_binary configs moved +2..3.3% L1_TO_L1, so it was applied to the reduce transpose and the rmsnorm init only"
+  },
+  {
+   "idea": "Sample the UNPACK_SYNC semaphore before the per-tile SETADCZW push (hide the load latency), poll only if that sample shows no free context",
+   "reason": "UNPACK_ISOLATE median -6% but 92 configs slower (up to +7.9% on multi-block datacopy): a stale busy sample costs an extra poll; L1_TO_L1 gain was only 0 to -1.5%"
+  }
+ ],
+ "notes": "Verification of the final state. Perf: full sweep final__* vs baseline__*, all markers and run types; see remaining_rows_over_2pct_vs_baseline. No TILE_LOOP or KERNEL row has an L1_TO_L1 config more than 2% slower; the only TILE_LOOP row above 2% is one perf_unpack_tilize UNPACK_ISOLATE config at +2.1%. The other listed rows are the one-shot INIT marker (150-400 cycles; a few configs +2..6%, about 5-14 cycles, partly because loads hoisted out of the tile loop now run before it) and UNINIT of perf_fast_tilize_full (75-83 cycles). Functional: all 144 tests/python_tests/test_*.py were run on the final code. 141 pass. test_matmul_custom_compressed.py hangs identically on the Baseline commit (10 failed, 30 passed). test_sfpu_plot.py fails at collection with a host-side Python dataclass error. test_dbg_get_array_row_srca.py hung in 2 of 3 full-suite runs made with these changes (each time on chip 0, soft-reset polling timeout after its second case) and passed in all of about 22 other runs with the changes (standalone, back to back, and 7 replays of the same suite prefix) and in all 7 Baseline runs; I could not reproduce it or attribute it, so treat it as an open item. Intermediate commits each moved a few configs by +2..4% relative to the commit before them (poll-phase/layout sensitivity; e.g. tilize configs whose code did not change); the final state was checked against Baseline as above.",
+ "baseline_tag": "baseline__<test> (perf_data/runs/baseline__perf_*; re-measured on the Baseline commit fdeae42 at the end, because the perf infrastructure pruned the first baseline run directories; cycle counts are deterministic)",
+ "final_tag": "final__<test> (perf_data/runs/final__perf_*; full sweep of all 66 perf tests on 4cbaeb4, with final__perf_hadamard re-run on the last commit 142ea5f, which only changes hadamard unpack)",
+ "overall_vs_baseline": [
+  {
+   "test": "perf_bcast.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 55 configs (median -26.63%, best -35.4%, worst +0.0%)",
+   "before": 683276,
+   "after": 592643,
+   "delta_pct": -13.26
+  },
+  {
+   "test": "perf_bcast.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 55 configs (median -42.11%, best -43.6%, worst +0.0%)",
+   "before": 536483,
+   "after": 413904,
+   "delta_pct": -22.85
+  },
+  {
+   "test": "perf_csa_index_remap.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 28 configs (median -11.36%, best -12.5%, worst -10.4%)",
+   "before": 2957004,
+   "after": 2619074,
+   "delta_pct": -11.43
+  },
+  {
+   "test": "perf_csa_index_remap.py",
+   "run_type": "MATH_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 28 configs (median -13.91%, best -14.4%, worst -13.4%)",
+   "before": 2395868,
+   "after": 2062556,
+   "delta_pct": -13.91
+  },
+  {
+   "test": "perf_custom_mm.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 254 configs (median -2.14%, best -12.7%, worst +1.2%)",
+   "before": 4231786,
+   "after": 4185529,
+   "delta_pct": -1.09
+  },
+  {
+   "test": "perf_dense_pack_untilize.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 25 configs (median -30.99%, best -42.6%, worst +0.4%)",
+   "before": 335960,
+   "after": 230087,
+   "delta_pct": -31.51
+  },
+  {
+   "test": "perf_dense_pack_untilize.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 25 configs (median -37.84%, best -42.7%, worst -26.1%)",
+   "before": 327995,
+   "after": 193470,
+   "delta_pct": -41.01
+  },
+  {
+   "test": "perf_eltwise_add_scalar.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 9 configs (median -25.24%, best -30.1%, worst -0.1%)",
+   "before": 505252,
+   "after": 386333,
+   "delta_pct": -23.54
+  },
+  {
+   "test": "perf_eltwise_add_scalar.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 9 configs (median -31.29%, best -35.2%, worst -26.8%)",
+   "before": 494166,
+   "after": 331047,
+   "delta_pct": -33.01
+  },
+  {
+   "test": "perf_eltwise_bcast_col_custom.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 90 configs (median -19.51%, best -30.7%, worst -0.0%)",
+   "before": 333430,
+   "after": 295910,
+   "delta_pct": -11.25
+  },
+  {
+   "test": "perf_eltwise_binary.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1300 configs (median -16.82%, best -24.4%, worst +1.0%)",
+   "before": 16389344,
+   "after": 14666299,
+   "delta_pct": -10.51
+  },
+  {
+   "test": "perf_eltwise_binary.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1300 configs (median -22.36%, best -24.6%, worst -0.0%)",
+   "before": 13477248,
+   "after": 10560320,
+   "delta_pct": -21.64
+  },
+  {
+   "test": "perf_eltwise_binary_broadcast.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 2320 configs (median -21.14%, best -23.4%, worst +1.2%)",
+   "before": 18116936,
+   "after": 15338844,
+   "delta_pct": -15.33
+  },
+  {
+   "test": "perf_eltwise_binary_broadcast.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 2320 configs (median -22.33%, best -23.7%, worst +0.1%)",
+   "before": 18583984,
+   "after": 15816620,
+   "delta_pct": -14.89
+  },
+  {
+   "test": "perf_eltwise_binary_sfpu.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 652 configs (median -44.94%, best -45.0%, worst +0.0%)",
+   "before": 13404617,
+   "after": 9192718,
+   "delta_pct": -31.42
+  },
+  {
+   "test": "perf_eltwise_mul_scalar_block.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 12 configs (median -23.03%, best -30.5%, worst -7.7%)",
+   "before": 95348,
+   "after": 76960,
+   "delta_pct": -19.29
+  },
+  {
+   "test": "perf_eltwise_unary_datacopy.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 648 configs (median -23.04%, best -35.6%, worst +1.2%)",
+   "before": 13277282,
+   "after": 10984784,
+   "delta_pct": -17.27
+  },
+  {
+   "test": "perf_eltwise_unary_datacopy.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 648 configs (median -42.23%, best -45.1%, worst +0.0%)",
+   "before": 12796862,
+   "after": 8586058,
+   "delta_pct": -32.9
+  },
+  {
+   "test": "perf_eltwise_unary_datacopy_custom.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1 configs (median -32.98%, best -33.0%, worst -33.0%)",
+   "before": 43176,
+   "after": 28938,
+   "delta_pct": -32.98
+  },
+  {
+   "test": "perf_eltwise_unary_datacopy_custom.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1 configs (median -44.05%, best -44.0%, worst -44.0%)",
+   "before": 42936,
+   "after": 24024,
+   "delta_pct": -44.05
+  },
+  {
+   "test": "perf_eltwise_unary_sfpu.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 804 configs (median -32.84%, best -33.0%, worst +0.0%)",
+   "before": 5073812,
+   "after": 3865648,
+   "delta_pct": -23.81
+  },
+  {
+   "test": "perf_hadamard.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 24 configs (median -4.98%, best -10.5%, worst -0.1%)",
+   "before": 99013,
+   "after": 96689,
+   "delta_pct": -2.35
+  },
+  {
+   "test": "perf_mul_reduce_scalar.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 378 configs (median -12.61%, best -20.7%, worst +0.7%)",
+   "before": 2133041,
+   "after": 1833347,
+   "delta_pct": -14.05
+  },
+  {
+   "test": "perf_mul_reduce_scalar_chunked.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 36 configs (median -10.01%, best -11.1%, worst -7.1%)",
+   "before": 391885,
+   "after": 353664,
+   "delta_pct": -9.75
+  },
+  {
+   "test": "perf_pack.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 496 configs (median -0.65%, best -27.3%, worst +0.2%)",
+   "before": 2747220,
+   "after": 2672244,
+   "delta_pct": -2.73
+  },
+  {
+   "test": "perf_pack.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 496 configs (median -38.98%, best -42.1%, worst +0.0%)",
+   "before": 2192276,
+   "after": 1679852,
+   "delta_pct": -23.37
+  },
+  {
+   "test": "perf_pack_l1_acc.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 60 configs (median -8.68%, best -44.9%, worst +0.0%)",
+   "before": 907232,
+   "after": 732991,
+   "delta_pct": -19.21
+  },
+  {
+   "test": "perf_pack_l1_acc.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 60 configs (median -40.43%, best -45.1%, worst -6.9%)",
+   "before": 889576,
+   "after": 630890,
+   "delta_pct": -29.08
+  },
+  {
+   "test": "perf_pack_rows.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 256 configs (median +0.00%, best -27.3%, worst +0.0%)",
+   "before": 2270255,
+   "after": 2208884,
+   "delta_pct": -2.7
+  },
+  {
+   "test": "perf_pack_rows.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 256 configs (median -19.49%, best -42.1%, worst +0.0%)",
+   "before": 1898872,
+   "after": 1680424,
+   "delta_pct": -11.5
+  },
+  {
+   "test": "perf_pack_rows_to_addr.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 256 configs (median +0.00%, best -27.3%, worst +0.0%)",
+   "before": 2270255,
+   "after": 2208884,
+   "delta_pct": -2.7
+  },
+  {
+   "test": "perf_pack_rows_to_addr.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 256 configs (median -19.49%, best -42.1%, worst +0.0%)",
+   "before": 1898872,
+   "after": 1680424,
+   "delta_pct": -11.5
+  },
+  {
+   "test": "perf_pack_tiny_tile_block.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 56 configs (median -36.22%, best -43.3%, worst +0.0%)",
+   "before": 303741,
+   "after": 191102,
+   "delta_pct": -37.08
+  },
+  {
+   "test": "perf_pack_tiny_tile_block.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 56 configs (median -41.40%, best -43.6%, worst -39.0%)",
+   "before": 293256,
+   "after": 169227,
+   "delta_pct": -42.29
+  },
+  {
+   "test": "perf_pack_tiny_tile_reconfig.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 36 configs (median -41.65%, best -43.3%, worst -34.6%)",
+   "before": 235948,
+   "after": 138262,
+   "delta_pct": -41.4
+  },
+  {
+   "test": "perf_pack_tiny_tile_reconfig.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 36 configs (median -42.12%, best -43.6%, worst -39.0%)",
+   "before": 233373,
+   "after": 134337,
+   "delta_pct": -42.44
+  },
+  {
+   "test": "perf_pack_untilize.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1102 configs (median -34.23%, best -37.7%, worst +0.0%)",
+   "before": 78167861,
+   "after": 64248871,
+   "delta_pct": -17.81
+  },
+  {
+   "test": "perf_reduce.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 215 configs (median -1.18%, best -55.1%, worst +0.1%)",
+   "before": 12980411,
+   "after": 10920681,
+   "delta_pct": -15.87
+  },
+  {
+   "test": "perf_reduce.py",
+   "run_type": "MATH_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 215 configs (median +0.00%, best -55.4%, worst +0.0%)",
+   "before": 11264592,
+   "after": 9480247,
+   "delta_pct": -15.84
+  },
+  {
+   "test": "perf_reduce.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 215 configs (median -29.27%, best -29.8%, worst -0.0%)",
+   "before": 7436957,
+   "after": 5653002,
+   "delta_pct": -23.99
+  },
+  {
+   "test": "perf_reduce_block_max.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 27 configs (median -0.54%, best -28.4%, worst +1.5%)",
+   "before": 48763,
+   "after": 46345,
+   "delta_pct": -4.96
+  },
+  {
+   "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 98 configs (median -6.64%, best -8.3%, worst -0.0%)",
+   "before": 490164,
+   "after": 471808,
+   "delta_pct": -3.74
+  },
+  {
+   "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+   "run_type": "MATH_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 98 configs (median -7.16%, best -9.6%, worst -1.6%)",
+   "before": 439191,
+   "after": 414129,
+   "delta_pct": -5.71
+  },
+  {
+   "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 98 configs (median -5.13%, best -5.2%, worst -0.1%)",
+   "before": 350098,
+   "after": 335254,
+   "delta_pct": -4.24
+  },
+  {
+   "test": "perf_rmsnorm_clear_product_tile.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 4 configs (median -5.16%, best -16.8%, worst -0.0%)",
+   "before": 1076278,
+   "after": 974510,
+   "delta_pct": -9.46
+  },
+  {
+   "test": "perf_rmsnorm_clear_product_tile.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 4 configs (median -35.45%, best -44.3%, worst -24.0%)",
+   "before": 632554,
+   "after": 390508,
+   "delta_pct": -38.26
+  },
+  {
+   "test": "perf_rope.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 96 configs (median -12.24%, best -31.0%, worst -0.2%)",
+   "before": 1228126,
+   "after": 1145448,
+   "delta_pct": -6.73
+  },
+  {
+   "test": "perf_rope.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 96 configs (median -43.22%, best -43.5%, worst -39.0%)",
+   "before": 726624,
+   "after": 414281,
+   "delta_pct": -42.99
+  },
+  {
+   "test": "perf_sdpa_bcast_col_srca_srcb_reuse.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 4 configs (median -35.95%, best -36.0%, worst -36.0%)",
+   "before": 7944,
+   "after": 5088,
+   "delta_pct": -35.95
+  },
+  {
+   "test": "perf_sdpa_bcast_col_srcb_reuse.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 6 configs (median -10.40%, best -10.4%, worst -10.4%)",
+   "before": 34386,
+   "after": 30810,
+   "delta_pct": -10.4
+  },
+  {
+   "test": "perf_sdpa_bcast_col_srcb_reuse.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 6 configs (median -10.51%, best -10.5%, worst -10.5%)",
+   "before": 34098,
+   "after": 30513,
+   "delta_pct": -10.51
+  },
+  {
+   "test": "perf_sdpa_custom_mm_reuse_dest_srcb.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 8 configs (median -11.64%, best -14.1%, worst -2.2%)",
+   "before": 66041,
+   "after": 59271,
+   "delta_pct": -10.25
+  },
+  {
+   "test": "perf_sdpa_custom_mm_reuse_dest_srcb.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 8 configs (median -12.58%, best -18.5%, worst -2.2%)",
+   "before": 65239,
+   "after": 56808,
+   "delta_pct": -12.92
+  },
+  {
+   "test": "perf_sdpa_reduce_row.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1 configs (median -40.40%, best -40.4%, worst -40.4%)",
+   "before": 1500,
+   "after": 894,
+   "delta_pct": -40.4
+  },
+  {
+   "test": "perf_sfpu_binop_scalar.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 20 configs (median -21.41%, best -42.8%, worst +0.0%)",
+   "before": 204640,
+   "after": 181450,
+   "delta_pct": -11.33
+  },
+  {
+   "test": "perf_sfpu_ema.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 3 configs (median -37.02%, best -37.3%, worst +0.0%)",
+   "before": 24516,
+   "after": 21012,
+   "delta_pct": -14.29
+  },
+  {
+   "test": "perf_sfpu_sdpa.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 60 configs (median -33.97%, best -41.3%, worst +0.0%)",
+   "before": 215842,
+   "after": 180468,
+   "delta_pct": -16.39
+  },
+  {
+   "test": "perf_sfpu_sdpa_exp_unclamped.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 12 configs (median -39.71%, best -40.4%, worst -39.0%)",
+   "before": 27192,
+   "after": 16458,
+   "delta_pct": -39.47
+  },
+  {
+   "test": "perf_sfpu_sdpa_fw.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 21 configs (median -33.89%, best -34.4%, worst +0.0%)",
+   "before": 44373,
+   "after": 38369,
+   "delta_pct": -13.53
+  },
+  {
+   "test": "perf_sfpu_ternary.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 48 configs (median -35.49%, best -37.3%, worst +0.0%)",
+   "before": 312777,
+   "after": 273270,
+   "delta_pct": -12.63
+  },
+  {
+   "test": "perf_sum_reduce_scalar.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 112 configs (median -0.39%, best -6.6%, worst +0.1%)",
+   "before": 1426341,
+   "after": 1400433,
+   "delta_pct": -1.82
+  },
+  {
+   "test": "perf_sum_reduce_scalar.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 112 configs (median -27.21%, best -37.4%, worst -11.6%)",
+   "before": 662818,
+   "after": 470168,
+   "delta_pct": -29.07
+  },
+  {
+   "test": "perf_top32_rm.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 23 configs (median -3.54%, best -22.9%, worst +0.0%)",
+   "before": 256064,
+   "after": 239024,
+   "delta_pct": -6.65
+  },
+  {
+   "test": "perf_topk_xl.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 157 configs (median -14.73%, best -17.9%, worst -0.1%)",
+   "before": 1849402,
+   "after": 1616840,
+   "delta_pct": -12.57
+  },
+  {
+   "test": "perf_topk_xl_split.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 45 configs (median -14.32%, best -17.9%, worst +1.7%)",
+   "before": 2362150,
+   "after": 2062503,
+   "delta_pct": -12.69
+  },
+  {
+   "test": "perf_unpack_A_custom.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 12 configs (median -18.77%, best -34.2%, worst +0.2%)",
+   "before": 76560,
+   "after": 58805,
+   "delta_pct": -23.19
+  },
+  {
+   "test": "perf_unpack_A_custom.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 12 configs (median -41.18%, best -42.5%, worst -39.6%)",
+   "before": 73352,
+   "after": 42638,
+   "delta_pct": -41.87
+  },
+  {
+   "test": "perf_unpack_A_sdpa.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 43 configs (median -40.59%, best -40.7%, worst -19.4%)",
+   "before": 64325,
+   "after": 39202,
+   "delta_pct": -39.06
+  },
+  {
+   "test": "perf_unpack_tilize.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1352 configs (median -10.14%, best -11.9%, worst +2.0%)",
+   "before": 386956631,
+   "after": 356089341,
+   "delta_pct": -7.98
+  },
+  {
+   "test": "perf_unpack_tilize.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 1352 configs (median -10.17%, best -11.9%, worst +2.1%)",
+   "before": 386604762,
+   "after": 355621772,
+   "delta_pct": -8.01
+  },
+  {
+   "test": "perf_unpack_transpose.py",
+   "run_type": "L1_TO_L1",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 12 configs (median -30.55%, best -31.7%, worst -2.8%)",
+   "before": 257229,
+   "after": 194672,
+   "delta_pct": -24.32
+  },
+  {
+   "test": "perf_unpack_transpose.py",
+   "run_type": "UNPACK_ISOLATE",
+   "marker": "TILE_LOOP",
+   "scope": "sum of cycles over all 12 configs (median -38.64%, best -44.6%, worst -37.5%)",
+   "before": 254130,
+   "after": 151906,
+   "delta_pct": -40.23
+  }
+ ],
+ "remaining_rows_over_2pct_vs_baseline": [
+  {
+   "test": "perf_eltwise_binary.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 16,
+   "of": 1300,
+   "worst_pct": 2.2
+  },
+  {
+   "test": "perf_eltwise_binary_broadcast.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 56,
+   "of": 2320,
+   "worst_pct": 2.1
+  },
+  {
+   "test": "perf_eltwise_binary_sfpu.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 12,
+   "of": 652,
+   "worst_pct": 4.5
+  },
+  {
+   "test": "perf_eltwise_binary_sfpu.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 3,
+   "of": 652,
+   "worst_pct": 3.0
+  },
+  {
+   "test": "perf_eltwise_mul_scalar_block.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 3,
+   "of": 12,
+   "worst_pct": 2.5
+  },
+  {
+   "test": "perf_eltwise_unary_sfpu.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 6,
+   "of": 804,
+   "worst_pct": 2.7
+  },
+  {
+   "test": "perf_fast_tilize_full.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 1,
+   "of": 29,
+   "worst_pct": 2.3
+  },
+  {
+   "test": "perf_fast_tilize_full.py",
+   "marker": "INIT",
+   "run_type": "PACK_ISOLATE",
+   "configs_over_2pct": 1,
+   "of": 29,
+   "worst_pct": 2.2
+  },
+  {
+   "test": "perf_fast_tilize_full.py",
+   "marker": "UNINIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 6,
+   "of": 29,
+   "worst_pct": 10.7
+  },
+  {
+   "test": "perf_hadamard.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 8,
+   "of": 24,
+   "worst_pct": 2.2
+  },
+  {
+   "test": "perf_matmul_custom_compressed.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 2,
+   "of": 592,
+   "worst_pct": 3.8
+  },
+  {
+   "test": "perf_pack_untilize.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 57,
+   "of": 1102,
+   "worst_pct": 3.6
+  },
+  {
+   "test": "perf_pack_untilize.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 9,
+   "of": 1102,
+   "worst_pct": 3.8
+  },
+  {
+   "test": "perf_reduce.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 2,
+   "of": 215,
+   "worst_pct": 3.0
+  },
+  {
+   "test": "perf_reduce.py",
+   "marker": "INIT",
+   "run_type": "MATH_ISOLATE",
+   "configs_over_2pct": 28,
+   "of": 215,
+   "worst_pct": 5.8
+  },
+  {
+   "test": "perf_reduce.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 53,
+   "of": 215,
+   "worst_pct": 2.7
+  },
+  {
+   "test": "perf_reduce_block_max.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 2,
+   "of": 27,
+   "worst_pct": 4.2
+  },
+  {
+   "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 7,
+   "of": 98,
+   "worst_pct": 2.6
+  },
+  {
+   "test": "perf_rmsnorm_bcast_scalar_dest_reuse.py",
+   "marker": "INIT",
+   "run_type": "MATH_ISOLATE",
+   "configs_over_2pct": 67,
+   "of": 98,
+   "worst_pct": 9.7
+  },
+  {
+   "test": "perf_rmsnorm_clear_product_tile.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 1,
+   "of": 4,
+   "worst_pct": 4.3
+  },
+  {
+   "test": "perf_sfpu_ema.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 1,
+   "of": 3,
+   "worst_pct": 6.7
+  },
+  {
+   "test": "perf_sfpu_sdpa.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 1,
+   "of": 60,
+   "worst_pct": 2.0
+  },
+  {
+   "test": "perf_sfpu_ternary.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 1,
+   "of": 48,
+   "worst_pct": 2.6
+  },
+  {
+   "test": "perf_top32_rm.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 8,
+   "of": 23,
+   "worst_pct": 2.8
+  },
+  {
+   "test": "perf_topk_xl.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 43,
+   "of": 157,
+   "worst_pct": 3.7
+  },
+  {
+   "test": "perf_topk_xl.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 53,
+   "of": 157,
+   "worst_pct": 4.4
+  },
+  {
+   "test": "perf_topk_xl_split.py",
+   "marker": "INIT",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 5,
+   "of": 45,
+   "worst_pct": 3.7
+  },
+  {
+   "test": "perf_unpack_reduce_col_tilizeA_strided.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 4,
+   "of": 20,
+   "worst_pct": 2.5
+  },
+  {
+   "test": "perf_unpack_tilize.py",
+   "marker": "INIT",
+   "run_type": "L1_TO_L1",
+   "configs_over_2pct": 23,
+   "of": 1352,
+   "worst_pct": 3.2
+  },
+  {
+   "test": "perf_unpack_tilize.py",
+   "marker": "KERNEL",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 1,
+   "of": 1352,
+   "worst_pct": 2.1
+  },
+  {
+   "test": "perf_unpack_tilize.py",
+   "marker": "TILE_LOOP",
+   "run_type": "UNPACK_ISOLATE",
+   "configs_over_2pct": 1,
+   "of": 1352,
+   "worst_pct": 2.1
+  }
+ ]
+}

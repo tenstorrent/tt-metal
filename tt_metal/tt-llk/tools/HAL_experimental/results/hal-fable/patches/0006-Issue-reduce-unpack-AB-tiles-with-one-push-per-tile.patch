@@ -1,0 +1,181 @@
+From 91170bc95f171ad6eb6f4cd27639050d0a78e1ca Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 15:26:13 +0000
+Subject: [PATCH 6/7] Issue reduce unpack AB tiles with one push per tile.
+
+---
+ .../llk_lib/hal_lib/unpack_common.h           |   3 +
+ .../llk_lib/llk_unpack_AB_reduce.h            | 101 +++++++++++++++++-
+ 2 files changed, 103 insertions(+), 1 deletion(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+index b458c51..529b3fa 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h
+@@ -125,6 +125,9 @@ enum class Kind : std::uint32_t
+     UnpackABScalar,
+     UnpackTilize,
+     UnpackTilize8Bit,
++    UnpackABReduceWhole,
++    UnpackABReduceFirstFace,
++    UnpackABReduce,
+ };
+ 
+ // Nonzero identity of a recording: its kind and up to four parameters of four bits each.
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h b/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h
+index 8642b57..b05847c 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h
+@@ -26,6 +26,13 @@
+ using namespace ckernel;
+ using namespace ckernel::unpacker;
+ 
++// The tile function of this header issues one-push tiles (see ckernel::tile_mop_wanted).
++#ifndef HAL_LIB_TILE_MOP_WANTED
++#define HAL_LIB_TILE_MOP_WANTED
++template <>
++inline constexpr bool ckernel::tile_mop_wanted<ckernel::ThisKernel> = true;
++#endif
++
+ namespace hal_lib
+ {
+ 
+@@ -149,6 +156,11 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+     const std::uint32_t num_faces        = tensor_shape.total_num_faces();
+     const std::uint32_t num_scaler_faces = tensor_shape_scaler.total_num_faces();
+ 
++    // One-push tiles (@ref hal_lib::tile_mop) hold the instructions that the Template 1 MOPs below issue. Not in a
++    // kernel whose other recordings overwrite the tile; the tile function then runs the MOP programmed here.
++    namespace tile_mop  = hal_lib::tile_mop;
++    const bool one_push = tile_mop::available<pool_type> && __builtin_expect(!tile_mop::contended(), 1);
++
+     if (swap_operands && num_faces == MAX_NUM_FACES)
+     {
+         // One handoff per tile: the whole data tile, and scaler faces 0 and 1 into the SrcA faces MVMUL reads.
+@@ -156,6 +168,18 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+         const bool clear_scaler = _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+         if (_llk_unpack_AB_reduce_scaler_whole_tile_(tensor_shape, tensor_shape_scaler))
+         {
++            if (one_push)
++            {
++                tile_mop::program(
++                    tile_mop::key(tile_mop::Kind::UnpackABReduceWhole),
++                    2,
++                    [] __attribute__((always_inline))
++                    {
++                        hal::run(unpack_srca_whole);
++                        hal::run(unpack_srcb_whole);
++                    });
++                return;
++            }
+             constexpr hal::replay::BufferRange whole_tile_replay {0 /*start*/, 2 /*count*/};
+             hal::replay::record<whole_tile_replay>(
+                 []
+@@ -166,6 +190,21 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+             program(loop(1, loop(1, hal::replay::get_operation<whole_tile_replay>())));
+             return;
+         }
++        const auto first_face_then_whole = [clear_scaler] __attribute__((always_inline))
++        {
++            if (clear_scaler)
++            {
++                hal::run(clear_srca);
++            }
++            hal::run(unpack_srca_first_face);
++            hal::run(unpack_srca_whole);
++            hal::run(unpack_srcb_whole);
++        };
++        if (one_push)
++        {
++            tile_mop::program(tile_mop::key(tile_mop::Kind::UnpackABReduceFirstFace, clear_scaler ? 1 : 0), (clear_scaler ? 1u : 0u) + 3, first_face_then_whole);
++            return;
++        }
+         const hal::replay::BufferRange replay_range {0 /*start*/, (clear_scaler ? 1u : 0u) + 3};
+         hal::replay::record(
+             replay_range,
+@@ -194,6 +233,45 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+     const bool clear_data_bank    = is_scalar || tensor_shape.face_r_dim < FACE_R_DIM;
+     const bool clear_scaler       = swap_operands && _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+ 
++    constexpr std::uint32_t scaler_face0 = hal_lib::reduce_for_unpacker<scaler_adc>(hal::counters::adc::AddrCounter {.channel0 = {.z = 0}}).operation();
++    const std::uint32_t face_length      = (clear_data_bank ? 1u : 0u) + (clear_scaler ? 1u : 0u) + 2;
++    const std::uint32_t tile_length      = outerloop * (innerloop * face_length + (wrap_scaler ? 1u : 0u));
++    if (one_push && outerloop <= 4 && innerloop <= 4 && tile_length <= tile_mop::MAX_TILE_LENGTH)
++    {
++        // The instructions that the Template 1 MOP below issues for one tile.
++        tile_mop::program(
++            tile_mop::key(tile_mop::Kind::UnpackABReduce, outerloop, innerloop, (clear_data_bank ? 1 : 0) | (clear_scaler ? 2 : 0) | (wrap_scaler ? 4 : 0)),
++            tile_length,
++            [=] __attribute__((always_inline))
++            {
++                tile_mop::repeat(
++                    outerloop,
++                    [=] __attribute__((always_inline))
++                    {
++                        tile_mop::repeat(
++                            innerloop,
++                            [=] __attribute__((always_inline))
++                            {
++                                if (clear_data_bank)
++                                {
++                                    hal::run(clear_data);
++                                }
++                                if (clear_scaler)
++                                {
++                                    hal::run(clear_srca);
++                                }
++                                hal::run(unpack_srca_face);
++                                hal::run(unpack_srcb_face);
++                            });
++                        if (wrap_scaler)
++                        {
++                            hal::detail::run_immediate<scaler_face0>();
++                        }
++                    });
++            });
++        return;
++    }
++
+     const hal::replay::BufferRange replay_range {0 /*start*/, (clear_data_bank ? 1u : 0u) + (clear_scaler ? 1u : 0u) + 2};
+     hal::replay::record(
+         replay_range,
+@@ -212,7 +290,6 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
+         });
+ 
+     // After each pass over the scaler's faces, move it back to face 0
+-    constexpr std::uint32_t scaler_face0 = hal_lib::reduce_for_unpacker<scaler_adc>(hal::counters::adc::AddrCounter {.channel0 = {.z = 0}}).operation();
+     program(loop(outerloop, loop(innerloop, hal::replay::get_operation(replay_range)), wrap_scaler ? scaler_face0 : hal::nop::thread_operation()));
+ }
+ 
+@@ -315,6 +392,28 @@ inline void _llk_unpack_AB_reduce_(const std::uint32_t address_a, const std::uin
+ {
+     namespace adc = hal::counters::adc;
+ 
++    // One push per tile while the MOP is the one-push tile that the init programmed; another op's init may have
++    // programmed its own MOP for this function to run. The whole fast path sits under one predicted branch.
++    if (const std::uint32_t run_tile = hal_lib::tile_mop::available<pool_type> ? ckernel::tile_mop_programmed : 0; __builtin_expect(run_tile != 0, 1))
++    {
++        namespace hcfg                    = hal::cfg;
++        constexpr bool swap               = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
++        const std::uint32_t address_unp_a = swap ? address_b : address_a;
++        const std::uint32_t address_unp_b = swap ? address_a : address_b;
++        LLK_ASSERT(is_valid_L1_address(address_unp_a), "L1 address_a must be in valid L1 memory region");
++        LLK_ASSERT(is_valid_L1_address(address_unp_b), "L1 address_b must be in valid L1 memory region");
++        const hcfg::StateBank bank = hcfg::state_bank();
++        // Wait for free context
++        hal_lib::wait_for_next_context(2);
++        bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address_unp_a);
++        bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[1].Cntx[0].Base, hcfg::Unpacker[1].Cntx[1].Base>(unp_cfg_context, address_unp_b);
++        // Trisc::SEMPOST for context acquire (MMIO)
++        hal::sync::semaphore::post<hal::sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
++        // Stall on the CFG writes, reset Z/W, unpack the tile, release the context, switch context
++        hal_lib::tile_mop::run(unp_cfg_context);
++        return;
++    }
++
+     // Reset address counters for both unpackers
+     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
+ 
+-- 
+2.43.0
+

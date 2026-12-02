@@ -1,0 +1,658 @@
+{
+ "arms": [
+  {
+   "key": "tt",
+   "label": "TT/TTI \u00b7 Fable"
+  },
+  {
+   "key": "hal",
+   "label": "HAL \u00b7 Fable"
+  },
+  {
+   "key": "opus",
+   "label": "HAL \u00b7 Opus 5.5 (checkpoint, still running)"
+  }
+ ],
+ "rows": [
+  {
+   "test": "bcast",
+   "configs": 55,
+   "tt_base": 100.0,
+   "tt_final": 86.74,
+   "hal_base": 89.35,
+   "hal_final": 86.95,
+   "opus_base": 89.35,
+   "opus_final": 83.03
+  },
+  {
+   "test": "compressed_custom_mm",
+   "configs": 120,
+   "tt_base": 100.0,
+   "tt_final": 99.0,
+   "hal_base": 100.13,
+   "hal_final": 100.13,
+   "opus_base": 100.13,
+   "opus_final": 99.92
+  },
+  {
+   "test": "custom_mm",
+   "configs": 254,
+   "tt_base": 100.0,
+   "tt_final": 99.11,
+   "hal_base": 100.12,
+   "hal_final": 100.12,
+   "opus_base": 100.12,
+   "opus_final": 98.28
+  },
+  {
+   "test": "custom_mm_reuse_dest_srcb",
+   "configs": 32,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.09,
+   "hal_final": 99.09,
+   "opus_base": 99.09,
+   "opus_final": 99.78
+  },
+  {
+   "test": "dense_pack_untilize",
+   "configs": 25,
+   "tt_base": 100.0,
+   "tt_final": 68.49,
+   "hal_base": 80.69,
+   "hal_final": 68.82,
+   "opus_base": 80.69,
+   "opus_final": 62.54
+  },
+  {
+   "test": "eltwise_add_scalar",
+   "configs": 9,
+   "tt_base": 100.0,
+   "tt_final": 76.46,
+   "hal_base": 82.1,
+   "hal_final": 70.31,
+   "opus_base": 82.1,
+   "opus_final": 60.35
+  },
+  {
+   "test": "eltwise_bcast_col_custom",
+   "configs": 90,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.99,
+   "hal_final": 99.99,
+   "opus_base": 99.99,
+   "opus_final": 97.97
+  },
+  {
+   "test": "eltwise_binary",
+   "configs": 1300,
+   "tt_base": 100.0,
+   "tt_final": 89.49,
+   "hal_base": 98.22,
+   "hal_final": 88.13,
+   "opus_base": 98.22,
+   "opus_final": 80.63
+  },
+  {
+   "test": "eltwise_binary_broadcast",
+   "configs": 2320,
+   "tt_base": 100.0,
+   "tt_final": 84.67,
+   "hal_base": 98.95,
+   "hal_final": 85.71,
+   "opus_base": 98.95,
+   "opus_final": 74.11
+  },
+  {
+   "test": "eltwise_binary_sfpu",
+   "configs": 652,
+   "tt_base": 100.0,
+   "tt_final": 99.76,
+   "hal_base": 99.8,
+   "hal_final": 99.74,
+   "opus_base": 99.8,
+   "opus_final": 99.71
+  },
+  {
+   "test": "eltwise_mul_scalar_block",
+   "configs": 12,
+   "tt_base": 100.0,
+   "tt_final": 99.99,
+   "hal_base": 100.1,
+   "hal_final": 100.1,
+   "opus_base": 100.1,
+   "opus_final": 96.82
+  },
+  {
+   "test": "eltwise_unary_datacopy",
+   "configs": 648,
+   "tt_base": 100.0,
+   "tt_final": 82.73,
+   "hal_base": 84.79,
+   "hal_final": 81.83,
+   "opus_base": 84.79,
+   "opus_final": 75.34
+  },
+  {
+   "test": "eltwise_unary_datacopy_custom",
+   "configs": 1,
+   "tt_base": 100.0,
+   "tt_final": 67.02,
+   "hal_base": 73.9,
+   "hal_final": 68.03,
+   "opus_base": 73.9,
+   "opus_final": 59.82
+  },
+  {
+   "test": "eltwise_unary_sfpu",
+   "configs": 804,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 100.0,
+   "hal_final": 100.01,
+   "opus_base": 100.0,
+   "opus_final": 99.99
+  },
+  {
+   "test": "eltwise_unary_typecast",
+   "configs": 12,
+   "tt_base": 100.0,
+   "tt_final": 99.99,
+   "hal_base": 99.99,
+   "hal_final": 100.01,
+   "opus_base": 99.99,
+   "opus_final": 99.86
+  },
+  {
+   "test": "fast_tilize_full",
+   "configs": 29,
+   "tt_base": 100.0,
+   "tt_final": 100.2,
+   "hal_base": 100.13,
+   "hal_final": 100.01,
+   "opus_base": 100.13,
+   "opus_final": 99.92
+  },
+  {
+   "test": "fast_tilize_metal_api",
+   "configs": 6,
+   "tt_base": 100.0,
+   "tt_final": 99.98,
+   "hal_base": 100.04,
+   "hal_final": 100.03,
+   "opus_base": 100.04,
+   "opus_final": 100.03
+  },
+  {
+   "test": "fast_untilize",
+   "configs": 1620,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 100.03,
+   "hal_final": 100.03,
+   "opus_base": 100.03,
+   "opus_final": 97.17
+  },
+  {
+   "test": "hadamard",
+   "configs": 24,
+   "tt_base": 100.0,
+   "tt_final": 99.96,
+   "hal_base": 100.34,
+   "hal_final": 100.34,
+   "opus_base": 100.34,
+   "opus_final": 99.63
+  },
+  {
+   "test": "math_matmul",
+   "configs": 30888,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.83,
+   "hal_final": 99.83,
+   "opus_base": 99.83,
+   "opus_final": 98.59
+  },
+  {
+   "test": "matmul",
+   "configs": 4860,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.73,
+   "hal_final": 99.73,
+   "opus_base": 99.73,
+   "opus_final": 99.22
+  },
+  {
+   "test": "matmul_custom",
+   "configs": 4116,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.91,
+   "hal_final": 99.91,
+   "opus_base": 99.91,
+   "opus_final": 99.65
+  },
+  {
+   "test": "matmul_custom_compressed",
+   "configs": 592,
+   "tt_base": 100.0,
+   "tt_final": 99.89,
+   "hal_base": 100.03,
+   "hal_final": 100.03,
+   "opus_base": 100.03,
+   "opus_final": 99.92
+  },
+  {
+   "test": "matmul_face_compressed",
+   "configs": 1168,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 100.0,
+   "hal_final": 100.0,
+   "opus_base": 100.0,
+   "opus_final": 99.98
+  },
+  {
+   "test": "matmul_in1_column_stride",
+   "configs": 4,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 100.02,
+   "hal_final": 100.02,
+   "opus_base": 100.02,
+   "opus_final": 99.91
+  },
+  {
+   "test": "mul_reduce_scalar",
+   "configs": 378,
+   "tt_base": 100.0,
+   "tt_final": 99.46,
+   "hal_base": 99.88,
+   "hal_final": 99.64,
+   "opus_base": 99.89,
+   "opus_final": 99.15
+  },
+  {
+   "test": "mul_reduce_scalar_chunked",
+   "configs": 36,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.86,
+   "hal_final": 99.86,
+   "opus_base": 99.86,
+   "opus_final": 99.83
+  },
+  {
+   "test": "pack",
+   "configs": 496,
+   "tt_base": 100.0,
+   "tt_final": 97.27,
+   "hal_base": 97.84,
+   "hal_final": 97.58,
+   "opus_base": 97.84,
+   "opus_final": 94.1
+  },
+  {
+   "test": "pack_l1_acc",
+   "configs": 60,
+   "tt_base": 100.0,
+   "tt_final": 80.79,
+   "hal_base": 81.98,
+   "hal_final": 69.52,
+   "opus_base": 81.95,
+   "opus_final": 73.83
+  },
+  {
+   "test": "pack_rows",
+   "configs": 256,
+   "tt_base": 100.0,
+   "tt_final": 97.3,
+   "hal_base": 97.52,
+   "hal_final": 97.38,
+   "opus_base": 97.53,
+   "opus_final": 94.86
+  },
+  {
+   "test": "pack_rows_to_addr",
+   "configs": 256,
+   "tt_base": 100.0,
+   "tt_final": 97.3,
+   "hal_base": 97.52,
+   "hal_final": 97.38,
+   "opus_base": 97.53,
+   "opus_final": 94.86
+  },
+  {
+   "test": "pack_tiny_tile_block",
+   "configs": 56,
+   "tt_base": 100.0,
+   "tt_final": 62.92,
+   "hal_base": 76.86,
+   "hal_final": 61.27,
+   "opus_base": 76.93,
+   "opus_final": 47.9
+  },
+  {
+   "test": "pack_tiny_tile_reconfig",
+   "configs": 36,
+   "tt_base": 100.0,
+   "tt_final": 58.6,
+   "hal_base": 74.48,
+   "hal_final": 56.42,
+   "opus_base": 74.54,
+   "opus_final": 41.74
+  },
+  {
+   "test": "pack_untilize",
+   "configs": 1102,
+   "tt_base": 100.0,
+   "tt_final": 99.97,
+   "hal_base": 99.99,
+   "hal_final": 99.97,
+   "opus_base": 99.99,
+   "opus_final": 98.72
+  },
+  {
+   "test": "reduce",
+   "configs": 215,
+   "tt_base": 100.0,
+   "tt_final": 84.13,
+   "hal_base": 99.69,
+   "hal_final": 99.69,
+   "opus_base": 99.69,
+   "opus_final": 98.11
+  },
+  {
+   "test": "reduce_block_max",
+   "configs": 27,
+   "tt_base": 100.0,
+   "tt_final": 100.01,
+   "hal_base": 100.58,
+   "hal_final": 100.58,
+   "opus_base": 100.56,
+   "opus_final": 100.15
+  },
+  {
+   "test": "rmsnorm_bcast_scalar_dest_reuse",
+   "configs": 98,
+   "tt_base": 100.0,
+   "tt_final": 96.26,
+   "hal_base": 99.41,
+   "hal_final": 99.41,
+   "opus_base": 99.43,
+   "opus_final": 99.36
+  },
+  {
+   "test": "rmsnorm_clear_product_tile",
+   "configs": 4,
+   "tt_base": 100.0,
+   "tt_final": 90.54,
+   "hal_base": 93.28,
+   "hal_final": 90.7,
+   "opus_base": 93.27,
+   "opus_final": 86.46
+  },
+  {
+   "test": "rope",
+   "configs": 96,
+   "tt_base": 100.0,
+   "tt_final": 93.27,
+   "hal_base": 93.84,
+   "hal_final": 93.39,
+   "opus_base": 93.89,
+   "opus_final": 92.85
+  },
+  {
+   "test": "sdpa_bcast_col_srca_srcb_reuse",
+   "configs": 4,
+   "tt_base": 100.0,
+   "tt_final": 99.99,
+   "hal_base": 99.46,
+   "hal_final": 99.46,
+   "opus_base": 99.67,
+   "opus_final": 99.55
+  },
+  {
+   "test": "sdpa_bcast_col_srcb_reuse",
+   "configs": 6,
+   "tt_base": 100.0,
+   "tt_final": 89.6,
+   "hal_base": 91.56,
+   "hal_final": 91.56,
+   "opus_base": 91.55,
+   "opus_final": 63.76
+  },
+  {
+   "test": "sdpa_custom_mm",
+   "configs": 20,
+   "tt_base": 100.0,
+   "tt_final": 99.66,
+   "hal_base": 100.28,
+   "hal_final": 100.28,
+   "opus_base": 100.28,
+   "opus_final": 100.35
+  },
+  {
+   "test": "sdpa_custom_mm_reuse_dest_srcb",
+   "configs": 8,
+   "tt_base": 100.0,
+   "tt_final": 89.75,
+   "hal_base": 91.39,
+   "hal_final": 91.39,
+   "opus_base": 91.44,
+   "opus_final": 109.33
+  },
+  {
+   "test": "sdpa_reduce_row",
+   "configs": 1,
+   "tt_base": 100.0,
+   "tt_final": 99.8,
+   "hal_base": 100.15,
+   "hal_final": 100.49,
+   "opus_base": 100.36,
+   "opus_final": 97.34
+  },
+  {
+   "test": "sdpa_weighted_reduce",
+   "configs": 1,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 100.53,
+   "hal_final": 100.53,
+   "opus_base": 100.53,
+   "opus_final": 94.44
+  },
+  {
+   "test": "sfpu_binop_scalar",
+   "configs": 20,
+   "tt_base": 100.0,
+   "tt_final": 99.99,
+   "hal_base": 99.98,
+   "hal_final": 99.98,
+   "opus_base": 99.98,
+   "opus_final": 99.91
+  },
+  {
+   "test": "sfpu_ema",
+   "configs": 3,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.98,
+   "hal_final": 99.99,
+   "opus_base": 99.98,
+   "opus_final": 99.98
+  },
+  {
+   "test": "sfpu_sdpa",
+   "configs": 60,
+   "tt_base": 100.0,
+   "tt_final": 99.99,
+   "hal_base": 100.01,
+   "hal_final": 100.01,
+   "opus_base": 100.0,
+   "opus_final": 99.5
+  },
+  {
+   "test": "sfpu_sdpa_exp_unclamped",
+   "configs": 12,
+   "tt_base": 100.0,
+   "tt_final": 99.98,
+   "hal_base": 100.01,
+   "hal_final": 100.04,
+   "opus_base": 100.03,
+   "opus_final": 99.97
+  },
+  {
+   "test": "sfpu_sdpa_fw",
+   "configs": 21,
+   "tt_base": 100.0,
+   "tt_final": 100.08,
+   "hal_base": 100.03,
+   "hal_final": 100.1,
+   "opus_base": 100.04,
+   "opus_final": 99.67
+  },
+  {
+   "test": "sfpu_ternary",
+   "configs": 48,
+   "tt_base": 100.0,
+   "tt_final": 99.95,
+   "hal_base": 99.96,
+   "hal_final": 99.95,
+   "opus_base": 99.96,
+   "opus_final": 99.86
+  },
+  {
+   "test": "sum_reduce_scalar",
+   "configs": 112,
+   "tt_base": 100.0,
+   "tt_final": 98.18,
+   "hal_base": 98.71,
+   "hal_final": 98.34,
+   "opus_base": 98.7,
+   "opus_final": 97.65
+  },
+  {
+   "test": "top32_rm",
+   "configs": 23,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.88,
+   "hal_final": 99.88,
+   "opus_base": 99.88,
+   "opus_final": 99.94
+  },
+  {
+   "test": "topk_pack_supplied_indices",
+   "configs": 20,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 100.02,
+   "hal_final": 100.01,
+   "opus_base": 100.01,
+   "opus_final": 99.63
+  },
+  {
+   "test": "topk_xl",
+   "configs": 157,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 97.78,
+   "hal_final": 97.78,
+   "opus_base": 97.78,
+   "opus_final": 97.75
+  },
+  {
+   "test": "topk_xl_split",
+   "configs": 45,
+   "tt_base": 100.0,
+   "tt_final": 100.0,
+   "hal_base": 99.97,
+   "hal_final": 99.97,
+   "opus_base": 99.98,
+   "opus_final": 99.96
+  },
+  {
+   "test": "transpose_dest",
+   "configs": 4,
+   "tt_base": 100.0,
+   "tt_final": 99.18,
+   "hal_base": 99.45,
+   "hal_final": 99.51,
+   "opus_base": 99.53,
+   "opus_final": 97.85
+  },
+  {
+   "test": "unpack_A_custom",
+   "configs": 12,
+   "tt_base": 100.0,
+   "tt_final": 76.81,
+   "hal_base": 81.79,
+   "hal_final": 78.57,
+   "opus_base": 81.78,
+   "opus_final": 71.28
+  },
+  {
+   "test": "unpack_A_sdpa",
+   "configs": 43,
+   "tt_base": 100.0,
+   "tt_final": 99.86,
+   "hal_base": 99.86,
+   "hal_final": 99.86,
+   "opus_base": 99.83,
+   "opus_final": 89.01
+  },
+  {
+   "test": "unpack_reduce_col_tilizeA_strided",
+   "configs": 20,
+   "tt_base": 100.0,
+   "tt_final": 99.91,
+   "hal_base": 100.51,
+   "hal_final": 100.51,
+   "opus_base": 100.51,
+   "opus_final": 100.49
+  },
+  {
+   "test": "unpack_tilize",
+   "configs": 1352,
+   "tt_base": 100.0,
+   "tt_final": 92.02,
+   "hal_base": 94.5,
+   "hal_final": 71.04,
+   "opus_base": 94.5,
+   "opus_final": 90.99
+  },
+  {
+   "test": "unpack_transpose",
+   "configs": 12,
+   "tt_base": 100.0,
+   "tt_final": 75.68,
+   "hal_base": 79.25,
+   "hal_final": 75.99,
+   "opus_base": 79.21,
+   "opus_final": 70.31
+  }
+ ],
+ "mean": {
+  "tt_base": 100.0,
+  "tt_final": 94.06,
+  "hal_base": 96.05,
+  "hal_final": 93.82,
+  "opus_base": 96.06,
+  "opus_final": 91.66
+ },
+ "excluded_sfpu": [
+  "perf_csa_index_remap"
+ ],
+ "missing": [
+  "perf_block_max8",
+  "perf_fast_tilize",
+  "perf_fused",
+  "perf_sfpu_reduce",
+  "perf_sfpu_reduce_sdpa",
+  "perf_unpack_a_bcast_eltwise",
+  "perf_vif_equiv_sweep"
+ ]
+}

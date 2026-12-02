@@ -1,0 +1,186 @@
+From fc51a067b9055b8e530a7956cbfd202c6419da1c Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 02:41:04 +0000
+Subject: [PATCH 3/7] Track one-push tile ownership only in kernels whose
+ headers issue one-push tiles.
+
+---
+ .../common/inc/ckernel_mop_state.h            | 25 +++++++++++++------
+ ...unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h |  4 +--
+ .../experimental/llk_unpack_A_rmsnorm.h       |  4 +--
+ .../llk_lib/experimental/llk_unpack_A_sdpa.h  |  4 +--
+ .../experimental/llk_unpack_fast_untilize.h   |  4 +--
+ tt_llk_blackhole/llk_lib/llk_unpack_A.h       |  7 ++++++
+ tt_llk_blackhole/llk_lib/llk_unpack_AB.h      |  7 ++++++
+ tt_llk_blackhole/llk_lib/llk_unpack_tilize.h  |  7 ++++++
+ 8 files changed, 46 insertions(+), 16 deletions(-)
+
+diff --git a/tt_llk_blackhole/common/inc/ckernel_mop_state.h b/tt_llk_blackhole/common/inc/ckernel_mop_state.h
+index 0f5b73f..dc0bc51 100644
+--- a/tt_llk_blackhole/common/inc/ckernel_mop_state.h
++++ b/tt_llk_blackhole/common/inc/ckernel_mop_state.h
+@@ -18,17 +18,26 @@ inline constexpr bool TRACKS_TILE_MOP = false;
+ inline constexpr bool TRACKS_TILE_MOP = true;
+ #endif
+ 
+-// Whether the tile functions of this kernel (translation unit) may issue one-push tiles. A header whose ops
+-// cannot live with them turns them off for every kernel that includes it, by specializing this for ThisKernel:
+-// an op that programs its own MOP for a base tile function to run, or that records over the tile's replay
+-// slots between tiles. Such a kernel would work without this (see tile_mop_programmed and
+-// TILE_REPLAY_CONTENDED) but would pay the bookkeeping below and the fallback's branch on every tile. Several
+-// headers of one kernel may do so; they share the include guard HAL_LIB_TILE_MOP_UNAVAILABLE around the
+-// specialization. Templates read it through Deferred or DeferredFor with one of their own template arguments,
++// Whether the tile functions of this kernel (translation unit) issue one-push tiles. Decided per kernel at
++// compile time by the headers it includes, each of which specializes one of two switches for ThisKernel:
++// - tile_mop_wanted: set by a header whose tile functions can issue one-push tiles (llk_unpack_A.h,
++//   llk_unpack_AB.h, llk_unpack_tilize.h). A kernel without such a header compiles all of the bookkeeping
++//   below out, so its MOP programming and replay recording are exactly what they were without one-push tiles.
++// - tile_mop_unavailable: set by a header whose ops cannot live with them: an op that programs its own MOP
++//   for a base tile function to run, or that records over the tile's replay slots between tiles. Such a kernel
++//   would work without this (see tile_mop_programmed and TILE_REPLAY_CONTENDED) but would pay the bookkeeping
++//   and the fallback's branch on every tile.
++// Several headers of one kernel may set the same switch; they share the include guards
++// HAL_LIB_TILE_MOP_WANTED and HAL_LIB_TILE_MOP_UNAVAILABLE around the specializations.
++// Templates read tile_mop_available through Deferred or DeferredFor with one of their own template arguments,
+ // so that it is looked up when they are instantiated, after every header of the kernel.
+ struct ThisKernel;
+ template <typename Kernel>
+-inline constexpr bool tile_mop_available = TRACKS_TILE_MOP;
++inline constexpr bool tile_mop_wanted = false;
++template <typename Kernel>
++inline constexpr bool tile_mop_unavailable = false;
++template <typename Kernel>
++inline constexpr bool tile_mop_available = TRACKS_TILE_MOP && tile_mop_wanted<Kernel> && !tile_mop_unavailable<Kernel>;
+ template <auto Dependent>
+ struct Deferred
+ {
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
+index 073683a..98a22c9 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h
+@@ -21,11 +21,11 @@
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+ 
+-// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below records 30 replay slots on every call, over the tile.
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_unavailable): the init below records 30 replay slots on every call, over the tile.
+ #ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
+ #define HAL_LIB_TILE_MOP_UNAVAILABLE
+ template <>
+-inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++inline constexpr bool ckernel::tile_mop_unavailable<ckernel::ThisKernel> = true;
+ #endif
+ 
+ using namespace ckernel;
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h
+index 5cfa8d5..ef0f537 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h
+@@ -19,11 +19,11 @@
+ #include "llk_assert.h"
+ #include "llk_unpack_A.h"
+ 
+-// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below programs its own MOP for _llk_unpack_A_ to run.
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_unavailable): the init below programs its own MOP for _llk_unpack_A_ to run.
+ #ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
+ #define HAL_LIB_TILE_MOP_UNAVAILABLE
+ template <>
+-inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++inline constexpr bool ckernel::tile_mop_unavailable<ckernel::ThisKernel> = true;
+ #endif
+ 
+ using namespace ckernel;
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h
+index a543bb5..48cd140 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h
+@@ -18,11 +18,11 @@
+ #include "llk_assert.h"
+ #include "llk_unpack_common.h"
+ 
+-// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below programs its own MOP for _llk_unpack_A_ to run.
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_unavailable): the init below programs its own MOP for _llk_unpack_A_ to run.
+ #ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
+ #define HAL_LIB_TILE_MOP_UNAVAILABLE
+ template <>
+-inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++inline constexpr bool ckernel::tile_mop_unavailable<ckernel::ThisKernel> = true;
+ #endif
+ 
+ using namespace ckernel;
+diff --git a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
+index 31aeca6..3c494f2 100644
+--- a/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
++++ b/tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h
+@@ -27,12 +27,12 @@
+ #include "llk_unpack_A.h"
+ #include "llk_unpack_common.h"
+ 
+-// This header's ops do not live with one-push tiles (see ckernel::tile_mop_available): the init below calls
++// This header's ops do not live with one-push tiles (see ckernel::tile_mop_unavailable): the init below calls
+ // _llk_unpack_A_init_ for its configuration and then programs its own MOP.
+ #ifndef HAL_LIB_TILE_MOP_UNAVAILABLE
+ #define HAL_LIB_TILE_MOP_UNAVAILABLE
+ template <>
+-inline constexpr bool ckernel::tile_mop_available<ckernel::ThisKernel> = false;
++inline constexpr bool ckernel::tile_mop_unavailable<ckernel::ThisKernel> = true;
+ #endif
+ 
+ namespace hal_lib
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_A.h b/tt_llk_blackhole/llk_lib/llk_unpack_A.h
+index a6a1170..a5f895d 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_A.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_A.h
+@@ -27,6 +27,13 @@
+ using namespace ckernel;
+ using namespace ckernel::unpacker;
+ 
++// The tile functions of this header issue one-push tiles (see ckernel::tile_mop_wanted).
++#ifndef HAL_LIB_TILE_MOP_WANTED
++#define HAL_LIB_TILE_MOP_WANTED
++template <>
++inline constexpr bool ckernel::tile_mop_wanted<ckernel::ThisKernel> = true;
++#endif
++
+ namespace llk_unpack_a_detail
+ {
+ template <EltwiseBinaryReuseDestType binary_reuse_dest>
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_AB.h b/tt_llk_blackhole/llk_lib/llk_unpack_AB.h
+index a1a0c8c..c924b96 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_AB.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_AB.h
+@@ -26,6 +26,13 @@
+ using namespace ckernel;
+ using namespace ckernel::unpacker;
+ 
++// The tile functions of this header issue one-push tiles (see ckernel::tile_mop_wanted).
++#ifndef HAL_LIB_TILE_MOP_WANTED
++#define HAL_LIB_TILE_MOP_WANTED
++template <>
++inline constexpr bool ckernel::tile_mop_wanted<ckernel::ThisKernel> = true;
++#endif
++
+ namespace hal_lib
+ {
+ 
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+index 061b418..cefd0f4 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+@@ -25,6 +25,13 @@
+ #include "llk_unpack_common.h"
+ 
+ using namespace ckernel;
++
++// The tile functions of this header issue one-push tiles (see ckernel::tile_mop_wanted).
++#ifndef HAL_LIB_TILE_MOP_WANTED
++#define HAL_LIB_TILE_MOP_WANTED
++template <>
++inline constexpr bool ckernel::tile_mop_wanted<ckernel::ThisKernel> = true;
++#endif
+ using namespace ckernel::unpacker;
+ 
+ namespace hal_lib::unpack_tilize
+-- 
+2.43.0
+

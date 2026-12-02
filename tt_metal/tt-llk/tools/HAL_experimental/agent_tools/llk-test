@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# llk-test --test perf_x.py [--perf] [--k EXPR] [--test-id ID] [--tag TAG] [--maxfail N] [--timeout S]
+# Compiles this tree and runs the test on this experiment's chips (through its own queue); waits; prints the result.
+# Template: setup/make_tools.sh fills @ARM@ (arm dir) and @LLK@ (arm's tt-llk repo) into $EXP/<arm>/bin/llk-test.
+export CHIP_QUEUE_ROOT=@ARM@/queue CHIP_QUEUE_MAIN=@LLK@
+exec python3 @LLK@/.claude/scripts/chip_queue.py run --worktree @LLK@ --impl hal --owner agent "$@"

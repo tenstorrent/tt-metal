@@ -1,0 +1,401 @@
+{
+ "arm": "hal",
+ "baseline_prefix": "base_",
+ "final_prefix": "final_",
+ "n_tests": 70,
+ "suite_avg_pct": 2.336392145175369,
+ "tests_faster_2pct": 14,
+ "tests_faster": 22,
+ "excluded_sfpu": [],
+ "sfpu_files_changed": [],
+ "missing": [
+  "perf_block_max8",
+  "perf_fast_tilize",
+  "perf_fused",
+  "perf_sfpu_reduce",
+  "perf_sfpu_reduce_sdpa",
+  "perf_unpack_a_bcast_eltwise",
+  "perf_vif_equiv_sweep"
+ ],
+ "per_test": {
+  "perf_bcast": {
+   "configs": 55,
+   "before": 610476.0,
+   "after": 594134.0,
+   "delta_pct": -2.6769275123018743
+  },
+  "perf_compressed_custom_mm": {
+   "configs": 120,
+   "before": 1092675.0,
+   "after": 1092675.0,
+   "delta_pct": 0.0
+  },
+  "perf_csa_index_remap": {
+   "configs": 28,
+   "before": 2956972.0,
+   "after": 2956824.0,
+   "delta_pct": -0.005005120102596905
+  },
+  "perf_custom_mm": {
+   "configs": 254,
+   "before": 4558895.0,
+   "after": 4558895.0,
+   "delta_pct": 0.0
+  },
+  "perf_custom_mm_reuse_dest_srcb": {
+   "configs": 32,
+   "before": 434479.0,
+   "after": 434479.0,
+   "delta_pct": 0.0
+  },
+  "perf_dense_pack_untilize": {
+   "configs": 25,
+   "before": 271088.0,
+   "after": 231207.0,
+   "delta_pct": -14.711459009620487
+  },
+  "perf_eltwise_add_scalar": {
+   "configs": 9,
+   "before": 414828.0,
+   "after": 355227.0,
+   "delta_pct": -14.367641528537135
+  },
+  "perf_eltwise_bcast_col_custom": {
+   "configs": 90,
+   "before": 1183036.0,
+   "after": 1183036.0,
+   "delta_pct": 0.0
+  },
+  "perf_eltwise_binary": {
+   "configs": 1300,
+   "before": 16098261.0,
+   "after": 14444398.0,
+   "delta_pct": -10.27355066488237
+  },
+  "perf_eltwise_binary_broadcast": {
+   "configs": 2320,
+   "before": 17926936.0,
+   "after": 15528076.0,
+   "delta_pct": -13.38131624946951
+  },
+  "perf_eltwise_binary_sfpu": {
+   "configs": 652,
+   "before": 153422750.0,
+   "after": 153324009.0,
+   "delta_pct": -0.06435877338921703
+  },
+  "perf_eltwise_mul_scalar_block": {
+   "configs": 12,
+   "before": 229144.0,
+   "after": 229144.0,
+   "delta_pct": 0.0
+  },
+  "perf_eltwise_unary_datacopy": {
+   "configs": 648,
+   "before": 11257220.0,
+   "after": 10864863.0,
+   "delta_pct": -3.485380937744842
+  },
+  "perf_eltwise_unary_datacopy_custom": {
+   "configs": 1,
+   "before": 31905.0,
+   "after": 29372.0,
+   "delta_pct": -7.9391944836232575
+  },
+  "perf_eltwise_unary_sfpu": {
+   "configs": 804,
+   "before": 144709591.0,
+   "after": 144722994.0,
+   "delta_pct": 0.009261998397880333
+  },
+  "perf_eltwise_unary_typecast": {
+   "configs": 12,
+   "before": 345072.0,
+   "after": 345124.0,
+   "delta_pct": 0.015069318866789416
+  },
+  "perf_fast_tilize_full": {
+   "configs": 29,
+   "before": 178210.0,
+   "after": 178001.0,
+   "delta_pct": -0.11727736939565192
+  },
+  "perf_fast_tilize_metal_api": {
+   "configs": 6,
+   "before": 162760.0,
+   "after": 162744.0,
+   "delta_pct": -0.009830425165890944
+  },
+  "perf_fast_untilize": {
+   "configs": 1620,
+   "before": 81704944.0,
+   "after": 81704944.0,
+   "delta_pct": 0.0
+  },
+  "perf_hadamard": {
+   "configs": 24,
+   "before": 135810.0,
+   "after": 135810.0,
+   "delta_pct": 0.0
+  },
+  "perf_math_matmul": {
+   "configs": 30888,
+   "before": 4558821706.0,
+   "after": 4558821706.0,
+   "delta_pct": 0.0
+  },
+  "perf_matmul": {
+   "configs": 4860,
+   "before": 605669062.0,
+   "after": 605669062.0,
+   "delta_pct": 0.0
+  },
+  "perf_matmul_custom": {
+   "configs": 4116,
+   "before": 68242300.0,
+   "after": 68242300.0,
+   "delta_pct": 0.0
+  },
+  "perf_matmul_custom_compressed": {
+   "configs": 592,
+   "before": 26794494.0,
+   "after": 26794494.0,
+   "delta_pct": 0.0
+  },
+  "perf_matmul_face_compressed": {
+   "configs": 1168,
+   "before": 68922208.0,
+   "after": 68922208.0,
+   "delta_pct": 0.0
+  },
+  "perf_matmul_in1_column_stride": {
+   "configs": 4,
+   "before": 207620.0,
+   "after": 207620.0,
+   "delta_pct": 0.0
+  },
+  "perf_mul_reduce_scalar": {
+   "configs": 378,
+   "before": 5098795.0,
+   "after": 5086485.0,
+   "delta_pct": -0.24142959267826614
+  },
+  "perf_mul_reduce_scalar_chunked": {
+   "configs": 36,
+   "before": 1594674.0,
+   "after": 1594726.0,
+   "delta_pct": 0.0032608545696533042
+  },
+  "perf_pack": {
+   "configs": 496,
+   "before": 2687962.0,
+   "after": 2680846.0,
+   "delta_pct": -0.2647358854031445
+  },
+  "perf_pack_l1_acc": {
+   "configs": 60,
+   "before": 743741.0,
+   "after": 630688.0,
+   "delta_pct": -15.200587301224488
+  },
+  "perf_pack_rows": {
+   "configs": 256,
+   "before": 2213916.0,
+   "after": 2210843.0,
+   "delta_pct": -0.13880382092184007
+  },
+  "perf_pack_rows_to_addr": {
+   "configs": 256,
+   "before": 2213916.0,
+   "after": 2210843.0,
+   "delta_pct": -0.13880382092184007
+  },
+  "perf_pack_tiny_tile_block": {
+   "configs": 56,
+   "before": 233462.0,
+   "after": 186089.0,
+   "delta_pct": -20.291524959093987
+  },
+  "perf_pack_tiny_tile_reconfig": {
+   "configs": 36,
+   "before": 175742.0,
+   "after": 133119.0,
+   "delta_pct": -24.25316657372739
+  },
+  "perf_pack_untilize": {
+   "configs": 1102,
+   "before": 152686022.0,
+   "after": 152667016.0,
+   "delta_pct": -0.012447766829626339
+  },
+  "perf_reduce": {
+   "configs": 215,
+   "before": 12940487.0,
+   "after": 12940487.0,
+   "delta_pct": 0.0
+  },
+  "perf_reduce_block_max": {
+   "configs": 27,
+   "before": 86819.0,
+   "after": 86819.0,
+   "delta_pct": 0.0
+  },
+  "perf_rmsnorm_bcast_scalar_dest_reuse": {
+   "configs": 98,
+   "before": 487288.0,
+   "after": 487288.0,
+   "delta_pct": 0.0
+  },
+  "perf_rmsnorm_clear_product_tile": {
+   "configs": 4,
+   "before": 1003900.0,
+   "after": 976155.0,
+   "delta_pct": -2.7637214862038073
+  },
+  "perf_rope": {
+   "configs": 96,
+   "before": 1152457.0,
+   "after": 1146922.0,
+   "delta_pct": -0.48027822296189404
+  },
+  "perf_sdpa_bcast_col_srca_srcb_reuse": {
+   "configs": 4,
+   "before": 15237.0,
+   "after": 15237.0,
+   "delta_pct": 0.0
+  },
+  "perf_sdpa_bcast_col_srcb_reuse": {
+   "configs": 6,
+   "before": 31485.0,
+   "after": 31485.0,
+   "delta_pct": 0.0
+  },
+  "perf_sdpa_custom_mm": {
+   "configs": 20,
+   "before": 149659.0,
+   "after": 149659.0,
+   "delta_pct": 0.0
+  },
+  "perf_sdpa_custom_mm_reuse_dest_srcb": {
+   "configs": 8,
+   "before": 60358.0,
+   "after": 60358.0,
+   "delta_pct": 0.0
+  },
+  "perf_sdpa_reduce_row": {
+   "configs": 1,
+   "before": 3917.0,
+   "after": 3930.0,
+   "delta_pct": 0.3318866479448568
+  },
+  "perf_sdpa_weighted_reduce": {
+   "configs": 1,
+   "before": 1699.0,
+   "after": 1699.0,
+   "delta_pct": 0.0
+  },
+  "perf_sfpu_binop_scalar": {
+   "configs": 20,
+   "before": 651005.0,
+   "after": 651046.0,
+   "delta_pct": 0.006297954700817954
+  },
+  "perf_sfpu_ema": {
+   "configs": 3,
+   "before": 110231.0,
+   "after": 110244.0,
+   "delta_pct": 0.011793415645322547
+  },
+  "perf_sfpu_sdpa": {
+   "configs": 60,
+   "before": 944617.0,
+   "after": 944582.0,
+   "delta_pct": -0.003705205390125421
+  },
+  "perf_sfpu_sdpa_exp_unclamped": {
+   "configs": 12,
+   "before": 574501.0,
+   "after": 574661.0,
+   "delta_pct": 0.027850256135319995
+  },
+  "perf_sfpu_sdpa_fw": {
+   "configs": 21,
+   "before": 206268.0,
+   "after": 206408.0,
+   "delta_pct": 0.06787286442879736
+  },
+  "perf_sfpu_ternary": {
+   "configs": 48,
+   "before": 3697673.0,
+   "after": 3697294.0,
+   "delta_pct": -0.010249689466856893
+  },
+  "perf_sum_reduce_scalar": {
+   "configs": 112,
+   "before": 1407953.0,
+   "after": 1402637.0,
+   "delta_pct": -0.3775694217065473
+  },
+  "perf_top32_rm": {
+   "configs": 23,
+   "before": 2110274.0,
+   "after": 2110265.0,
+   "delta_pct": -0.0004264849019608441
+  },
+  "perf_topk_pack_supplied_indices": {
+   "configs": 20,
+   "before": 439224.0,
+   "after": 439204.0,
+   "delta_pct": -0.004553485237601684
+  },
+  "perf_topk_xl": {
+   "configs": 157,
+   "before": 109324496.0,
+   "after": 109324496.0,
+   "delta_pct": 0.0
+  },
+  "perf_topk_xl_split": {
+   "configs": 45,
+   "before": 108107444.0,
+   "after": 108107444.0,
+   "delta_pct": 0.0
+  },
+  "perf_transpose_dest": {
+   "configs": 4,
+   "before": 15529.0,
+   "after": 15539.0,
+   "delta_pct": 0.06439564685427612
+  },
+  "perf_unpack_A_custom": {
+   "configs": 12,
+   "before": 62619.0,
+   "after": 60152.0,
+   "delta_pct": -3.9396988134591693
+  },
+  "perf_unpack_A_sdpa": {
+   "configs": 43,
+   "before": 79809.0,
+   "after": 79809.0,
+   "delta_pct": 0.0
+  },
+  "perf_unpack_reduce_col_tilizeA_strided": {
+   "configs": 20,
+   "before": 1089226.0,
+   "after": 1089266.0,
+   "delta_pct": 0.0036723324636112054
+  },
+  "perf_unpack_tilize": {
+   "configs": 1352,
+   "before": 365657782.0,
+   "after": 274892821.0,
+   "delta_pct": -24.822379139191952
+  },
+  "perf_unpack_transpose": {
+   "configs": 12,
+   "before": 203852.0,
+   "after": 195468.0,
+   "delta_pct": -4.11278770872986
+  }
+ },
+ "ended_at": "2026-12-01T08:46:03+00:00"
+}

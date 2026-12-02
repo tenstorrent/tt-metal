@@ -1,0 +1,117 @@
+From b6040be4218052ddcf2924248b34d70dbcc198c4 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 14:25:46 +0000
+Subject: [PATCH 5/7] Sample the UNPACK_SYNC busy-context count early in the
+ two-context tilize, reduce and matmul unpacks
+
+---
+ tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h | 5 ++++-
+ tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h | 5 ++++-
+ tt_llk_blackhole/llk_lib/llk_unpack_reduce.h    | 5 ++++-
+ tt_llk_blackhole/llk_lib/llk_unpack_tilize.h    | 7 +++++--
+ 4 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h b/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h
+index 951fd50..7351397 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_AB_matmul.h
+@@ -361,6 +361,9 @@ inline void _llk_unpack_AB_matmul_(
+ 
+     for (std::uint32_t t = 0; t < t_dim; t++)
+     {
++        // Sample the busy-context count early, so its MMIO load overlaps the address math before the wait.
++        const std::uint32_t busy_contexts = hal_lib::sample_busy_contexts();
++
+         std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
+         std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
+         if constexpr (kernel_broadcast_a > 0)
+@@ -376,7 +379,7 @@ inline void _llk_unpack_AB_matmul_(
+         std::uint32_t address_b = base_address_b + offset_address_b;
+ 
+         // Wait for free context
+-        hal_lib::wait_for_next_context(2);
++        hal_lib::wait_for_next_context(2, busy_contexts);
+ 
+         // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
+         _llk_unpack_configure_addresses_(address_b, address_a, bank);
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h b/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h
+index 47c5d1c..eb5946f 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h
+@@ -316,6 +316,9 @@ inline void _llk_unpack_AB_reduce_(const std::uint32_t address_a, const std::uin
+ {
+     namespace adc = hal::counters::adc;
+ 
++    // Sample the busy-context count early, so its MMIO load overlaps the work before the wait.
++    const std::uint32_t busy_contexts = hal_lib::sample_busy_contexts();
++
+     // Reset address counters for both unpackers
+     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
+ 
+@@ -324,7 +327,7 @@ inline void _llk_unpack_AB_reduce_(const std::uint32_t address_a, const std::uin
+ 
+     const hal::cfg::StateBank bank = hal::cfg::state_bank();
+     // Wait for free context
+-    hal_lib::wait_for_next_context(2);
++    hal_lib::wait_for_next_context(2, busy_contexts);
+ 
+     constexpr bool swap_operands = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
+ 
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_reduce.h b/tt_llk_blackhole/llk_lib/llk_unpack_reduce.h
+index b00ecc6..224749d 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_reduce.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_reduce.h
+@@ -123,6 +123,9 @@ inline void _llk_unpack_reduce_(const std::uint32_t address)
+     namespace sync = hal::sync;
+     namespace adc  = hal::counters::adc;
+ 
++    // Sample the busy-context count early, so its MMIO load overlaps the work before the wait.
++    const std::uint32_t busy_contexts = hal_lib::sample_busy_contexts();
++
+     // Clear z/w start counters
+     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
+ 
+@@ -130,7 +133,7 @@ inline void _llk_unpack_reduce_(const std::uint32_t address)
+ 
+     const hal::cfg::StateBank bank = hal::cfg::state_bank();
+     // Wait for free context
+-    hal_lib::wait_for_next_context(2);
++    hal_lib::wait_for_next_context(2, busy_contexts);
+ 
+     // Validate and configure address
+     _llk_unpack_configure_single_address_(address, bank);
+diff --git a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+index 96870f9..89d0879 100644
+--- a/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
++++ b/tt_llk_blackhole/llk_lib/llk_unpack_tilize.h
+@@ -255,6 +255,9 @@ inline void _llk_unpack_tilize_(
+     namespace sync = hal::sync;
+     namespace adc  = hal::counters::adc;
+     using namespace hal_lib::unpack_tilize;
++    // Sample the busy-context count early, so its MMIO load overlaps the work before the wait.
++    const std::uint32_t busy_contexts = hal_lib::sample_busy_contexts();
++
+     // Z/W counters on UNP_A for both channels
+     constexpr adc::AddrCounter clear_zw = adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0>();
+ 
+@@ -295,7 +298,7 @@ inline void _llk_unpack_tilize_(
+         adc::set<clear_zw>();
+ 
+         // Wait for a free context (up to 2 tiles in flight)
+-        hal_lib::wait_for_next_context(2);
++        hal_lib::wait_for_next_context(2, busy_contexts);
+ 
+         // Write top-face base address to the active context's REG3
+         bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
+@@ -360,7 +363,7 @@ inline void _llk_unpack_tilize_(
+         adc::set<clear_zw>();
+ 
+         // Wait for free context
+-        hal_lib::wait_for_next_context(2);
++        hal_lib::wait_for_next_context(2, busy_contexts);
+ 
+         // Get tile address
+         bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
+-- 
+2.43.0
+

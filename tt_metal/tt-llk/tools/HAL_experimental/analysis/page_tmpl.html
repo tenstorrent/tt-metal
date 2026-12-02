@@ -1,0 +1,370 @@
+<meta charset="utf-8">
+<title>LLK Agent Experiment</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a live lab log for colleagues, then the final comparison
+   IDEA a two-lane race log: each arm is a lane, every attempt a mark on its lane at the time it happened
+   PICTURE two lanes over elapsed hours; kept attempts tall yellow, reverted short grey, failed red; spend bar under each
+   COLOUR white, black ink, concrete #d8d8d4 planes, safety yellow for kept work; night #1a1a19
+   TYPE Hanken Grotesk 500 display + Hanken Grotesk text
+   LAYOUT laptop: title + state line, lanes full width, then two arm columns; phone: stacked, lanes stay full width */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111,#ecece8);--mute:light-dark(#5d5d58,#a6a6a0);--plane:light-dark(#d8d8d4,#2c2c2a);--line:light-dark(#c4c4bf,#3d3d3a);--kept:#ffe600;--keptInk:light-dark(#111,#111);--fail:light-dark(#c62d1f,#ff6b5c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip;margin:0}
+.band{padding-block:clamp(24px,3.5vw,52px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:500;font-size:clamp(32px,4.4vw,48px);line-height:1.05;letter-spacing:-.02em;margin:0 0 10px}
+h2{font-weight:500;font-size:24px;letter-spacing:-.01em;margin:0 0 12px}
+h3{font-size:17px;margin:0 0 8px}
+.lead{font-size:17px;max-width:70ch;margin:0;color:var(--ink)}
+.meta{color:var(--mute);font-size:14px;margin-top:8px}
+.plane{background:var(--plane)}
+.lanes{margin-top:22px}
+.lane{display:grid;grid-template-columns:150px minmax(0,1fr);gap:14px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.lane:last-child{border-bottom:1px solid var(--line)}
+.lname b{display:block;font-size:16px}.lname span{font-size:13px;color:var(--mute)}
+.fig{position:relative;height:64px}.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.key{display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:var(--mute);margin-top:10px}
+.key i{display:inline-block;width:10px;height:14px;margin-right:6px;vertical-align:-2px}
+.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(16px,3vw,40px)}
+.card{background:var(--bg);padding:20px}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(7.5em,1fr));gap:12px;margin:10px 0 14px}
+.figs div{border-top:2px solid var(--ink);padding-top:6px}
+.figs b{display:block;font-size:26px;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums}
+.figs span{font-size:13px;color:var(--mute)}
+.now{font-size:14px;color:var(--mute);overflow-wrap:anywhere;border-left:3px solid var(--kept);padding-left:10px;margin:8px 0 0}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th{text-align:left;font-weight:500;color:var(--mute);border-bottom:1px solid var(--ink);padding:6px 8px 6px 0}
+td{border-bottom:1px solid var(--line);padding:7px 8px 7px 0;vertical-align:top}
+td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.k{background:var(--kept);color:var(--keptInk);padding:0 5px}
+.empty{color:var(--mute);font-size:15px;padding:10px 0}
+ul.rules{margin:0;padding-left:18px}ul.rules li{margin:4px 0}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(16px,3vw,40px)}
+.race{margin-top:22px;background:var(--plane);padding:14px 14px 8px}
+.racehead{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px 16px;margin-bottom:6px}
+.racehead b{font-size:17px;font-weight:500}.racehead span{font-size:14px;color:var(--mute)}
+.track{position:relative;height:220px}
+.track text{paint-order:stroke;stroke:var(--plane);stroke-width:4px;stroke-linejoin:round}.track>svg{position:absolute;inset:0;width:100%;height:100%}
+.racebar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-top:6px;font-size:13px;color:var(--mute)}
+.racebar button{font:inherit;font-size:14px;color:var(--ink);background:var(--bg);border:1px solid var(--ink);padding:8px 14px;min-height:40px;cursor:pointer;white-space:nowrap}
+.racebar button:hover{background:var(--kept);color:#111}
+:root{--c-tt:var(--ink);--c-hal:light-dark(#9a7d00,#ffe600);--c-opus:light-dark(#2f6fb5,#8ec5ff)}
+.cmphead{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 16px}
+.cmphead b{font-size:17px;font-weight:500}
+.cmpsum{font-size:14px;color:var(--ink);margin:6px 0 4px}
+.cmpkey{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--mute);margin:6px 0 2px}.cmpkey span{display:inline-flex;align-items:center;gap:6px}
+.cmpplot{position:relative}.cmpplot>svg{display:block;width:100%}
+.cmptip{position:absolute;pointer-events:none;background:var(--bg);color:var(--ink);border:1px solid var(--ink);padding:6px 8px;font-size:12px;line-height:1.45;max-width:300px;display:none;z-index:2}
+.cmp details{margin-top:8px;font-size:13px}.cmp summary{cursor:pointer;color:var(--mute);min-height:32px;display:flex;align-items:center}
+.scrub{display:flex;align-items:center;gap:10px;margin-top:8px;font-size:13px;color:var(--mute)}
+.scrub{margin-top:36px}.scrubwrap{position:relative;flex:1 1 auto;min-width:0}
+.scrub input{display:block;width:100%;height:32px;margin:0;accent-color:var(--ink);cursor:pointer}
+.flag{position:absolute;bottom:22px;transform:translateX(-2px);display:flex;align-items:flex-start;gap:4px;line-height:1;font-size:12px;color:var(--mute);white-space:nowrap}
+@media(max-width:600px){.flag b{display:none}}
+.scrub output{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:6.5em;text-align:right}
+@media(max-width:760px){.lane{grid-template-columns:minmax(0,1fr);gap:4px}}
+@media(max-width:760px){.cols,.two{grid-template-columns:minmax(0,1fr)}.lane{grid-template-columns:minmax(0,1fr);gap:4px}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}}
+</style>
+
+<div class="band"><div class="wrap">
+  <h1>Does an agent speed up HAL code more than TT/TTI code?</h1>
+  <p class="lead" id="lead"></p>
+  <p class="meta" id="meta"></p>
+  <div class="race"><div class="racehead"><b id="raceTitle">Speed race</b><span id="raceClock"></span></div>
+    <div class="track" id="track"></div>
+    <div class="scrub"><label for="scrub">Timeline</label><div class="scrubwrap"><input id="scrub" type="range" min="0" max="1" step="0.01" value="0" aria-label="Race timeline in hours"><div id="flags"></div></div><output id="scrubOut" for="scrub"></output></div>
+    <div class="racebar"><button id="replay" type="button">Replay race</button><span>Distance = average L1-to-L1 main-loop speedup over all perf tests (tests with no gain count as 0%); SFPU code optimizations are excluded, since HAL leaves SFPU code as production. While an agent runs, each kept change counts only on the test it was logged against, using its L1-to-L1 number (from the note when the headline was an isolate run type; changes measured only on isolate run types count 0), so it understates. When an agent finishes (or runs a full checkpoint sweep of all perf tests while still working), its value at that moment is recomputed from its own saved baseline and final perf sweeps, the same way for every agent (every test it sped up counts), and its earlier logged points are scaled by the same factor so the curve keeps its shape and ends at the true value. Work logged after a resume adds on top; when a resumed agent finishes again, its final sweep fixes the end value and the work between its two stops is scaled to match. It tracks progress only; it is not a verdict on which arm is better.</span></div></div>
+  <div class="race cmp" id="cmpbox" hidden><div class="cmphead"><b>Cycles against one reference: TT/TTI starting code = 100</b><span style="font-size:14px;color:var(--mute)">lower is faster</span></div>
+    <p class="cmpsum" id="cmpsum"></p>
+    <div class="scroll" id="cmpscore" style="margin:8px 0 10px"></div>
+    <div class="cmpkey" id="cmpkey"></div>
+    <div class="cmpplot" id="cmpplot"><div class="cmptip" id="cmptip"></div></div>
+    <div class="racebar"><span id="cmpnote"></span></div>
+    <details><summary>Table view</summary><div class="scroll" id="cmptable"></div></details></div>
+  <div id="runs"></div>
+  <div class="key"><span><i style="background:var(--kept)"></i>kept change</span><span><i style="background:var(--mute);height:8px"></i>reverted</span><span><i style="background:var(--fail)"></i>failed</span><span>position = hours since the agent started</span></div>
+</div></div>
+
+<div class="band plane"><div class="wrap" id="arms"></div></div>
+
+<div class="band"><div class="wrap two">
+  <div>
+    <h2>Same task, isolated arms</h2>
+    <ul class="rules">
+      <li>TT/TTI arm starts from main (production llk_lib); HAL arm from the committed hal-final port. Tests and LLK infra are byte-identical.</li>
+      <li>One agent per arm, identical brief: make the Blackhole llk_lib faster as the perf tests measure it. $200 cap each.</li>
+      <li>Tests, test infra and outside headers can't be edited. Kept changes must pass the functional tests, and no L1-to-L1 point may get more than 2% slower.</li>
+      <li>Fallback: if an arm stops on the $200 cap, the other is left to finish, then both arms rerun with Opus 5.5 at xhigh effort.</li>
+      <li>Third racer (day 2, 09:47): a fresh HAL arm from the same hal-final baseline (identical tree), run by Opus 5.5 at xhigh effort, with the HAL design docs in its brief from the start. Same brief otherwise, $200 cap, chips 1 and 3 (handed over after Fable HAL finished). Every racer is plotted from its own start.</li>
+      <li>Mid-run change: at the user's request the HAL arm was given the HAL Confluence design docs (15 pages, as read-only Markdown) at 21:52 on day 1. TT/TTI had no equivalent docs, so HAL results after that point had extra help.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Isolation</h2>
+    <ul class="rules">
+      <li>Each agent runs in a bwrap sandbox that shows only its own arm directory and a read-only toolchain. It has no chip devices, no other arm, no notes and no account connectors.</li>
+      <li>Own queue daemon and chips (TT/TTI 0 and 2, HAL 1 and 3; Opus HAL took over 1 and 3 after Fable HAL finished), own build trees and TMPDIR, own Claude config.</li>
+      <li>Every attempt is logged as one JSON line; final.json holds kept commits with before/after cycles. The arms optimized different kernels, so the comparison is left to a separate human analysis.</li>
+    </ul>
+  </div>
+</div></div>
+
+<script>
+{
+const D = /*DATA*/null;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// log timestamps are UTC without a zone suffix: never let the browser read them as local time
+const toDate = v => v instanceof Date ? v : new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : v + 'Z');
+const hrs = (a, b) => (toDate(b) - toDate(a)) / 3.6e6;
+const fmtTok = n => n > 1e6 ? (n/1e6).toFixed(1) + 'M' : n > 1e3 ? Math.round(n/1e3) + 'k' : String(n);
+const now = toDate(D.generated);
+function armState(a) {
+  const s = a.status;
+  if (s.alive) return 'running';
+  if (s.result && s.result.is_error) return /authenticate/i.test(s.last_text) ? 'stopped: login expired (infra), resuming' : 'stopped: ' + s.result.subtype.replace(/_/g, ' ');
+  if (s.result) return s.result.subtype === 'success' ? 'finished' : 'stopped: ' + s.result.subtype.replace(/_/g, ' ');
+  if (a.final && a.final.status === 'done') return 'finished';
+  return 'running';
+}
+// working hours since the agent started, with breaks (stopped, then resumed later) cut out
+function act(a, ts) {
+  const st = a.status.started_at, t = toDate(ts);
+  let h = hrs(st, t);
+  (a.pauses || []).forEach(([p0, p1]) => { const lo = Math.max(toDate(p0), toDate(st)), hi = Math.min(toDate(p1), t); if (hi > lo) h -= (hi - lo) / 3.6e6; });
+  return Math.max(0, h);
+}
+function elapsed(a) {
+  const s = a.status; if (!s.started_at) return 0;
+  return act(a, !s.alive && s.ended_at ? s.ended_at : now);
+}
+const allArms = D.runs.flatMap(r => r.arms);
+const parts = allArms.map(a => `${a.label}: ${armState(a)}, ${a.status.attempts} attempts, ${a.records.filter(r => r.result === 'kept').length} kept`);
+document.getElementById('lead').textContent = parts.join('. ') + '.';
+document.getElementById('meta').textContent = `Updated ${now.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}.`;
+
+const lanesEl = document.getElementById('runs');
+lanesEl.innerHTML = D.runs.map((r, ri) => `<div class="lanes">${D.runs.length > 1 ? `<h3>${esc(r.name)}</h3>` : ''}${r.arms.map((a, ai) =>
+  `<div class="lane"><div class="lname"><b>${esc(a.label)}</b><span>${elapsed(a).toFixed(1)} h · ${esc(armState(a))}</span></div><div class="fig" id="f${ri}_${ai}"></div></div>`).join('')}</div>`).join('');
+const span = Math.max(3, ...D.runs.flatMap(r => r.arms.map(elapsed)));
+D.runs.forEach((r, ri) => r.arms.forEach((a, ai) => {
+  const s = document.getElementById(`f${ri}_${ai}`);
+  const draw = () => {
+    const W = s.clientWidth, H = s.clientHeight, base = H - 18;
+    const x = h => 4 + (W - 8) * Math.min(h, span) / span;
+    let g = `<line x1="0" x2="${W}" y1="${base}" y2="${base}" stroke="var(--line)"/>`;
+    const step = span > 12 ? 3 : 1;
+    for (let h = 0; h <= span; h += step) g += `<line x1="${x(h)}" x2="${x(h)}" y1="${base}" y2="${base+4}" stroke="var(--line)"/><text x="${x(h)}" y="${H-2}" font-size="12" fill="var(--mute)" text-anchor="${h === 0 ? 'start' : h + step > span ? 'end' : 'middle'}">${W < 520 && h % (2*step) ? '' : h + 'h'}</text>`;
+    const st = a.status.started_at;
+    g += `<rect x="${x(0)}" y="${base-3}" width="${Math.max(0, x(elapsed(a)) - x(0))}" height="3" fill="var(--ink)" opacity=".25"/>`;
+    (a.pauses || []).forEach(([p0, p1]) => { const px = x(act(a, p0)), gap = hrs(p0, p1);
+      g += `<line x1="${px}" x2="${px}" y1="6" y2="${base}" stroke="var(--mute)" stroke-width="1.5" stroke-dasharray="2 3"/><text x="${px - 5}" y="14" font-size="12" fill="var(--mute)" text-anchor="end">stopped here · ${gap.toFixed(1)} h break cut out · resumed</text>`; });
+    a.records.forEach(rc => {
+      if (!st || !rc.ts) return;
+      const px = x(act(a, rc.ts));
+      const kept = rc.result === 'kept', fail = rc.result === 'failed';
+      const h = kept ? base - 4 : fail ? 22 : 14;
+      g += `<rect x="${px-3}" y="${base-h}" width="6" height="${h}" fill="${kept ? 'var(--kept)' : fail ? 'var(--fail)' : 'var(--mute)'}" stroke="${kept ? 'var(--ink)' : 'none'}" stroke-width=".8"><title>${esc(rc.test)} ${esc(rc.run_type)}: ${esc(rc.idea)} (${rc.delta_pct ?? ''}%)</title></rect>`;
+    });
+    if (!a.records.length) g += `<text x="${x(0)+8}" y="${base-10}" font-size="13" fill="var(--mute)">no attempts logged yet</text>`;
+    s.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${g}</svg>`;
+  };
+  const ro = new ResizeObserver(draw); ro.observe(s);
+}));
+
+const armsEl = document.getElementById('arms');
+armsEl.innerHTML = D.runs.slice().reverse().map(r => `${D.runs.length > 1 ? `<h2>${esc(r.name)}</h2>` : ''}<div class="cols">${r.arms.map(a => {
+  const s = a.status, kept = a.records.filter(rc => rc.result === 'kept');
+  const best = kept.length ? Math.min(...kept.map(k => k.delta_pct ?? 0)) : null;
+  const tok = s.usage.input + s.usage.output + s.usage.cache_read + s.usage.cache_write;
+  const adj = s.cost_adjust_usd || 0;
+  const cost = s.result && s.result.total_cost_usd != null ? (adj ? '≈$' + (s.result.total_cost_usd + adj).toFixed(0) : '$' + s.result.total_cost_usd.toFixed(2)) : fmtTok(tok) + ' tok';
+  const costLabel = (s.alive ? (s.result ? 'spent so far (last turn end)' : 'used so far (cost at first turn end)') : 'spent') + (adj ? ' ($' + s.result.total_cost_usd.toFixed(2) + ' measured + ≈$' + adj.toFixed(0) + ' estimated for the session before the 21:52 restart, which never reported a cost)' : '');
+  const q = s.queue, qline = `${q.running} running, ${q.pending + q.compiling + q.compiled} waiting, ${q.done} done`;
+  const rows = a.records.slice().reverse().slice(0, 12).map(rc => `<tr><td>${rc.result === 'kept' ? '<span class="k">kept</span>' : esc(rc.result)}</td><td>${esc(rc.idea)}<br><span style="color:var(--mute);font-size:13px">${esc(rc.test)} · ${esc(rc.run_type)} · ${esc(rc.function)}</span></td><td class="n">${rc.delta_pct == null ? '' : (rc.delta_pct > 0 ? '+' : '') + rc.delta_pct.toFixed(2) + '%'}</td></tr>`).join('');
+  const commits = (s.commits || []).map(c => `<li>${esc(c)}</li>`).join('');
+  const warn = s.test_changes ? `<p class="now" style="border-color:var(--fail)">Test or infra files changed: ${esc(s.test_changes)}</p>` : '';
+  return `<div class="card"><h2>${esc(a.label)}</h2><div class="meta">chips ${esc(a.chips)} · ${esc(armState(a))}</div>
+    <div class="figs"><div><b>${s.attempts}</b><span>attempts</span></div><div><b>${kept.length}</b><span>kept</span></div><div><b>${best == null ? '–' : best.toFixed(1) + '%'}</b><span>best kept</span></div><div><b>${esc(cost)}</b><span>${esc(costLabel)}</span></div></div>
+    ${warn}<p class="now">${esc(s.last_tool || 'starting')}</p><p class="meta">Queue: ${esc(qline)}</p>
+    ${commits ? `<h3 style="margin-top:14px">Commits</h3><ul class="rules">${commits}</ul>` : ''}
+    <h3 style="margin-top:14px">Latest attempts</h3>${rows ? `<div class="scroll"><table><thead><tr><th>Result</th><th>Idea</th><th style="text-align:right">Δ cycles</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="empty">Measuring baselines; no attempt logged yet.</p>'}</div>`;
+}).join('')}</div>`).join('');
+// ---- race ----
+{
+const NPERF = D.n_perf_tests || 70;
+const RACE_STYLE = {Fable: {tt: [null, 'var(--ink)'], hal: ['#ffe600', 'var(--kept)']}, 'Opus 5.5': {hal: ['#8ec5ff', '#4a90d9'], tt: ['#c9c9c4', 'var(--mute)']}};
+const series = allArms.map(a => {
+  const st = a.status.started_at; const per = {}; const pts = [[0, 0]];
+  // L1-to-L1 delta of a kept change: its headline number, or, when it was logged on an isolate run type, the first
+  // figure written right after L1_TO_L1 in its note (that is for the same test; 'L1_TO_L1 worst +x%' is not a delta); changes with no L1-to-L1 number count as 0
+  const l1 = rc => rc.run_type === 'L1_TO_L1' ? rc.delta_pct : (m => m ? +m[1] : null)(/L1_TO_L1(?:\s+(?:TILE_LOOP|total|sum))*\s+([+-]?\d+(?:\.\d+)?)%/.exec(rc.note || ''));
+  a.records.filter(rc => rc.result === 'kept' && l1(rc) != null && rc.ts && st && !/\/sfpu\/|ckernel_sfpu/.test(rc.file || '')).sort((x, y) => x.ts < y.ts ? -1 : 1).forEach(rc => {
+    per[rc.test] = (per[rc.test] ?? 1) * (1 + l1(rc) / 100);
+    pts.push([act(a, rc.ts), Object.values(per).reduce((acc, f) => acc + (1 - f) * 100, 0) / NPERF, Object.values(per).filter(f => f < 1).length]);
+  });
+  // a finished (or resumed) agent's sweep fixes its value at the time it stopped: the logged curve up to then is scaled
+  // so it ends at the sweep value (same shape, true size), and changes logged after a resume add on top
+  // a resumed agent that finished again has two sweeps: the one at its first stop and the final one. The work logged
+  // between them is scaled the same way so the curve runs from the first-stop value to the final value
+  let sweepAt = null, finalAt = null;
+  const first = a.sweep && a.sweep.first, sw0 = first || a.sweep;
+  if (sw0 && sw0.ended_at) {
+    sweepAt = act(a, sw0.ended_at);
+    const before = pts.filter(p => p[0] <= sweepAt), after = pts.filter(p => p[0] > sweepAt);
+    const last = before[before.length - 1], k = last[1] > 0 ? sw0.suite_avg_pct / last[1] : 1;
+    const n0 = last[2] || 0, v0 = last[1];
+    pts.length = 0;
+    before.forEach(p => pts.push([p[0], p[1] * k, p[2]]));
+    pts.push([sweepAt, sw0.suite_avg_pct, sw0.tests_faster_2pct, 'sweep']);
+    if (first && a.sweep.ended_at) {
+      finalAt = act(a, a.sweep.ended_at);
+      const mid = after.filter(p => p[0] < finalAt), dv = mid.length ? mid[mid.length - 1][1] - v0 : 0;
+      const k2 = dv > 0 ? (a.sweep.suite_avg_pct - sw0.suite_avg_pct) / dv : 0;
+      mid.forEach(p => pts.push([p[0], sw0.suite_avg_pct + (p[1] - v0) * k2, sw0.tests_faster_2pct + (p[2] || 0) - n0]));
+      pts.push([finalAt, a.sweep.suite_avg_pct, a.sweep.tests_faster_2pct, 'final']);
+    } else after.forEach(p => pts.push([p[0], sw0.suite_avg_pct + p[1] - v0, sw0.tests_faster_2pct + (p[2] || 0) - n0]));
+  }
+  const [body, color] = (RACE_STYLE[a.model] || RACE_STYLE.Fable)[a.arm];
+  return {label: a.label, pts, end: elapsed(a), finished: !a.status.alive, sweep: sweepAt != null, sweepAt, finalAt, kind: a.sweep ? a.sweep.kind : null, resumed: sweepAt != null && a.sweep.kind !== 'checkpoint' && (a.status.alive || elapsed(a) - sweepAt > 0.05), color, body, ntests: Object.values(per).filter(f => f < 1).length};
+});
+const T = Math.max(0.01, ...series.map(s => s.end));
+const maxGain = Math.max(0.5, ...series.flatMap(s => s.pts.map(p => p[1]))) * 1.15;
+// the car always drives toward its next kept change at a steady speed: distance between the two dots / time between them
+const at = (s, t) => { let v = 0;
+  for (let i = 1; i < s.pts.length; i++) { const [pt, pv] = s.pts[i], [qt, qv] = s.pts[i - 1];
+    if (t >= pt) v = pv; else { v = pt > qt ? qv + (pv - qv) * (t - qt) / (pt - qt) : qv; break; } }
+  return v; };
+const flagSvg = (fill, ink) => `<svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true"><rect x="0" y="0" width="2" height="18" fill="${ink}"/>`
+  + [0, 1, 2, 3].map(c => [0, 1, 2].map(r => `<rect x="${2 + c * 3.5}" y="${r * 3.5}" width="3.5" height="3.5" fill="${(c + r) % 2 ? fill : ink}"/>`).join('')).join('')
+  + `<rect x="2" y="0" width="14" height="10.5" fill="none" stroke="${ink}" stroke-width="1"/></svg>`;
+const tr = document.getElementById('track'), clock = document.getElementById('raceClock');
+document.getElementById('raceTitle').textContent = 'Speed race, every racer from its own hour 0';
+tr.style.height = (30 + 95 * series.length) + 'px';
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let t = reduce ? T : 0, raf = 0, t0 = 0;
+const scrub = document.getElementById('scrub'), scrubOut = document.getElementById('scrubOut');
+scrub.max = T.toFixed(2);
+document.getElementById('flags').innerHTML = series.flatMap(s => [...(s.resumed ? [{...s, end: s.sweepAt, label: s.label + ' first stop', stop: true}] : []), ...(s.finished ? [{...s, label: s.label + ' finished'}] : [])]).sort((p, q) => p.end - q.end).map((s, i, all) => {
+  // a flag whose label would overlap an earlier flag's label moves up a row (label width estimated from its text)
+  const ww = (document.querySelector('.scrubwrap') || {}).clientWidth || 900, f = s.end / T, w = (s.label.length * 6.6 + 24) / ww;
+  s.span = f > .7 ? [f - w, f] : [f, f + w];
+  let row = 0; while (all.slice(0, i).some(o => o.row === row && o.span[0] < s.span[1] + .01 && s.span[0] < o.span[1] + .01)) row++;
+  s.row = row; return s; }).map(s =>
+  `<span class="flag" style="bottom:${22 + s.row * 18}px;left:calc(8px + (100% - 16px) * ${(s.end / T).toFixed(4)});${s.end / T > .7 ? 'flex-direction:row-reverse;transform:translateX(calc(-100% + 2px))' : ''}" title="${esc(s.label)} at hour ${s.end.toFixed(1)}" role="img" aria-label="${esc(s.label)} at hour ${s.end.toFixed(1)}">${s.stop ? '<svg width="2" height="18" aria-hidden="true"><rect width="2" height="18" fill="var(--mute)"/></svg>' : flagSvg('var(--plane)', 'var(--ink)')}<b style="font-weight:400">${esc(s.label)}</b></span>`).join('');
+const car = (x, y, fill, ink) => { const o = '#d97757', e = '#1a1a19';
+  return `<g transform="translate(${x},${y})">`
+  + `<rect x="-56" y="-34" width="12" height="4" fill="${ink}"/><rect x="-52" y="-31" width="3" height="16" fill="${ink}"/>`
+  + `<path d="M-54 -9 L-50 -19 L-24 -21 L-16 -25 L-2 -25 L4 -21 L30 -17 L56 -12 L62 -8 L-54 -8 Z" fill="${fill}" stroke="${ink}" stroke-width="1.5" stroke-linejoin="round"/>`
+  + `<rect x="50" y="-7" width="16" height="3" fill="${ink}"/><rect x="62" y="-11" width="3" height="7" fill="${ink}"/>`
+  + `<rect x="-15" y="-41" width="16" height="15" fill="${o}"/><rect x="-18" y="-34" width="3" height="5" fill="${o}"/><rect x="1" y="-34" width="3" height="5" fill="${o}"/>`
+  + `<rect x="-11" y="-37" width="3" height="4" fill="${e}"/><rect x="-4" y="-37" width="3" height="4" fill="${e}"/>`
+  + `<circle cx="-34" cy="-10" r="10" fill="${ink === '#111' ? '#111' : 'var(--ink)'}"/><circle cx="-34" cy="-10" r="4" fill="var(--plane)"/>`
+  + `<circle cx="38" cy="-8" r="8" fill="${ink === '#111' ? '#111' : 'var(--ink)'}"/><circle cx="38" cy="-8" r="3" fill="var(--plane)"/></g>`; };
+function draw() {
+  const W = tr.clientWidth, H = tr.clientHeight, L = 70, Rm = 70, laneH = (H - 30) / series.length;
+  const x = g => L + (W - L - Rm) * g / maxGain;
+  let g = '';
+  const step = maxGain > 20 ? 5 : maxGain > 8 ? 2 : maxGain > 4 ? 1 : maxGain > 2 ? 0.5 : maxGain > 1 ? 0.25 : 0.1;
+  for (let v = 0; v <= maxGain; v += step) g += `<line x1="${x(v)}" x2="${x(v)}" y1="4" y2="${H-26}" stroke="var(--line)" ${v ? 'stroke-dasharray="3 5"' : 'stroke-width="3" stroke="var(--ink)"'}/><text x="${x(v)}" y="${H-8}" font-size="12" fill="var(--mute)" text-anchor="middle">${(W < 520 && Math.round(v/step) % 2) ? '' : (v ? +v.toFixed(2) + '%' : 'start')}</text>`;
+  series.forEach((s, i) => {
+    const y0 = 4 + i * laneH, base = y0 + laneH - 10, v = at(s, Math.min(t, s.end)), cx = x(v), nt = s.pts.filter(p => p[0] <= Math.min(t, s.end)).reduce((a, p) => p[2] ?? a, 0);
+    g += `<rect x="0" y="${y0}" width="${W}" height="${laneH - 4}" fill="var(--bg)" opacity=".55"/>`;
+    g += `<line x1="${x(0)}" x2="${cx}" y1="${base - 6}" y2="${base - 6}" stroke="${s.color}" stroke-width="6" stroke-linecap="round" opacity=".5"/>`;
+    s.pts.filter(p => p[0] <= t && p[1] > 0).forEach(p => g += `<circle cx="${x(p[1])}" cy="${base - 6}" r="3.5" fill="var(--ink)"/>`);
+    g += car(Math.max(cx, x(0) + 62), base, s.body || 'var(--ink)', s.body ? '#111' : 'var(--ink)');
+    if (s.finished && t >= s.end) g += `<g transform="translate(${Math.max(cx, x(0) + 62) - 4},${base - 62})">${flagSvg('var(--plane)', 'var(--ink)').replace(/<\/?svg[^>]*>/g, '')}</g>`;
+    const tx = Math.min(Math.max(cx, x(0) + 62) + 72, W - 4), narrow = W < 600, tw = narrow ? 100 : 270;
+    g += `<text x="${tx + tw > W ? Math.max(cx, x(0) + 62) - 64 : tx}" y="${base - 34}" font-size="14" font-weight="700" fill="var(--ink)" text-anchor="${tx + tw > W ? 'end' : 'start'}">${esc(s.label)}</text><text x="${tx + tw > W ? Math.max(cx, x(0) + 62) - 64 : tx}" y="${base - 17}" font-size="13" fill="var(--mute)" text-anchor="${tx + tw > W ? 'end' : 'start'}">${narrow ? v.toFixed(2) + '% avg' : `${v.toFixed(2)}% suite average · ${nt} test${nt === 1 ? '' : 's'} sped up${s.finalAt != null && t >= s.finalAt ? ' ≥2% · final sweep' : s.sweep && t >= s.sweepAt ? (s.kind === 'checkpoint' ? (s.pts.some(p => p[0] > s.sweepAt && p[0] <= t) ? ' ≥2% · checkpoint sweep + later work' : ' ≥2% · checkpoint sweep') : s.pts.some(p => p[0] > s.sweepAt && p[0] <= t) ? ' ≥2% · sweep + resumed work' : (s.resumed ? ' ≥2% · sweep at first stop' : ' ≥2% · final sweep')) : ''}`}</text>`;
+  });
+  tr.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="font-family:inherit">${g}</svg>`;
+  const lead = series.map(s => at(s, Math.min(t, s.end)));
+  const top = Math.max(...lead), leaders = series.filter((s, i) => lead[i] === top);
+  scrub.value = t; scrubOut.textContent = `hour ${t.toFixed(1)}`;
+  clock.textContent = `hour ${t.toFixed(1)} of ${T.toFixed(1)}` + (t >= T ? (top <= 0 ? ' · all still on the grid' : leaders.length > 1 ? ' · level at the front' : ` · ${leaders[0].label} leads`) : '');
+}
+function play() { cancelAnimationFrame(raf); t = 0; t0 = performance.now(); const step = now => { t = Math.min(T, (now - t0) / 7000 * T); draw(); if (t < T) raf = requestAnimationFrame(step); }; raf = requestAnimationFrame(step); }
+const ro2 = new ResizeObserver(draw); ro2.observe(tr);
+document.getElementById('replay').addEventListener('click', () => reduce ? (t = T, draw()) : play());
+scrub.addEventListener('input', () => { cancelAnimationFrame(raf); t = Math.min(T, +scrub.value); draw(); });
+if (!reduce) play();
+}
+
+
+// ---- cycles against one reference ----
+if (D.cmp && D.cmp.rows && D.cmp.rows.length) {
+const C = D.cmp, box = document.getElementById('cmpbox'); box.hidden = false;
+const COL = {tt: 'var(--c-tt)', hal: 'var(--c-hal)', opus: 'var(--c-opus)'};
+const arms = C.arms, fmt = v => v.toFixed(1), pct = (a, b) => ((b / a - 1) * 100).toFixed(1) + '%';
+const moved = r => arms.some(a => Math.abs(r[a.key + '_base'] - 100) >= 0.5 || Math.abs(r[a.key + '_final'] - r[a.key + '_base']) >= 0.5);
+const rows = [{test: `mean of ${C.rows.length} tests`, mean: true, ...C.mean}, ...C.rows.filter(moved)
+  .sort((x, y) => Math.min(...arms.map(a => x[a.key + '_final'])) - Math.min(...arms.map(a => y[a.key + '_final'])))];
+const still = C.rows.length - (rows.length - 1);
+document.getElementById('cmpsum').textContent = arms.map(a => `${a.label}: ${fmt(C.mean[a.key + '_base'])} → ${fmt(C.mean[a.key + '_final'])}`).join(' · ') + ' (mean over tests)';
+const hals = arms.filter(a => a.key !== 'tt');
+// end performance only: per kernel, how much faster or slower each HAL run's final code is than TT/TTI's final code
+{
+  const med = v => { const q = [...v].sort((p, r) => p - r), n = q.length; return n ? (n % 2 ? q[(n - 1) / 2] : (q[n / 2 - 1] + q[n / 2]) / 2) : 0; };
+  const sg = v => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+  const who = v => Math.abs(v) < 0.05 ? 'level' : v < 0 ? 'HAL faster' : 'TT/TTI faster';
+  document.getElementById('cmpscore').innerHTML = `<p style="margin:0 0 4px;font-size:14px"><b style="font-weight:500">How much faster HAL ended:</b> final code only, per kernel, HAL vs TT/TTI, then summarised over all ${C.rows.length} kernels</p><table style="min-width:560px"><thead><tr><th>Run</th><th style="text-align:right">overall (mean of per-kernel differences)</th><th style="text-align:right">median kernel</th><th style="text-align:right">kernels won by ≥0.5%</th></tr></thead><tbody>` + hals.map(a => {
+    const d = C.rows.map(r => (r[a.key + '_final'] / r.tt_final - 1) * 100);
+    const mn = d.reduce((p, v) => p + v, 0) / d.length, m1 = med(d);
+    const say = v => Math.abs(v) < 0.005 ? 'level' : `<b style="font-weight:600">HAL ${Math.abs(v).toFixed(2)}% ${v < 0 ? 'faster' : 'slower'}</b>`;
+    return `<tr><td>${esc(a.label)} vs TT/TTI · Fable</td><td class="n">${say(mn)}</td><td class="n">${say(m1)}</td><td class="n">HAL ${d.filter(v => v <= -0.5).length} · TT/TTI ${d.filter(v => v >= 0.5).length} · level ${d.filter(v => Math.abs(v) < 0.5).length}</td></tr>`;
+  }).join('') + '</tbody></table>';
+}
+document.getElementById('cmpkey').innerHTML = `<span><svg width="30" height="10" aria-hidden="true"><line x1="0" x2="30" y1="5" y2="5" stroke="var(--c-tt)" stroke-width="1.5" stroke-dasharray="5 4"/></svg>TT/TTI baseline (= 100)</span><span><svg width="30" height="10" aria-hidden="true"><line x1="0" x2="30" y1="5" y2="5" stroke="var(--c-hal)" stroke-width="2" stroke-dasharray="5 4"/></svg>HAL baseline</span>` + arms.map(a => `<span><svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="${COL[a.key]}"/></svg>${esc(a.label)} final</span>`).join('');
+document.getElementById('cmpnote').textContent = (C.rows.some(r => r.hal_frozen) ? `HAL · Fable's own perf runs made the test framework delete its oldest run dirs, so for ${C.rows.filter(r => r.hal_frozen).length} kernels its numbers are the ones computed before that (same configs). ` : '') + `Each test: TILE_LOOP L1-to-L1 cycles summed over the configs measured in every sweep, as % of the TT/TTI starting code. HAL's starting code (hal-final) already ran ${fmt(100 - C.mean.hal_base)}% faster on average, so its own speedup percentage is taken from a lower start. Not shown: ${still} tests where nothing moved by 0.5% or more; ${C.missing.length} tests without comparable sweeps; SFPU-optimized tests (${C.excluded_sfpu.map(t => t.replace('perf_', '')).join(', ')}).`;
+document.getElementById('cmptable').innerHTML = `<table><thead><tr><th>Test</th><th style="text-align:right">configs</th>${arms.map(a => `<th style="text-align:right">${esc(a.label)} start</th><th style="text-align:right">final</th>`).join('')}</tr></thead><tbody>${[{test: 'mean', configs: '', ...C.mean}, ...C.rows].map(r => `<tr><td>${esc(r.test)}</td><td class="n">${r.configs}</td>${arms.map(a => `<td class="n">${fmt(r[a.key + '_base'])}</td><td class="n">${fmt(r[a.key + '_final'])}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+const plot = document.getElementById('cmpplot'), tip = document.getElementById('cmptip');
+// x = kernels (perf tests), y = cycles as % of the TT/TTI baseline. Dashed: TT/TTI baseline (100) and HAL baseline (per kernel).
+// Each run's final is a dot on its own vertical stem from its baseline, the runs side by side in the kernel's slot.
+const all = rows.flatMap(r => arms.flatMap(a => [r[a.key + '_base'], r[a.key + '_final']]));
+const lo = Math.floor(Math.min(...all) / 10) * 10, hi = Math.max(104, Math.ceil((Math.max(...all) + 3) / 5) * 5);
+let pts = [];
+function drawCmp() {
+  const avail = plot.clientWidth, pad = {l: 46, r: 10, t: 12, b: 170}, slotMin = 30;
+  const W = Math.max(avail, pad.l + pad.r + rows.length * slotMin + 14), slot = (W - pad.l - pad.r - 14) / rows.length, H = 300 + pad.t + pad.b;
+  const y = v => pad.t + (H - pad.t - pad.b) * (hi - v) / (hi - lo), x0 = i => pad.l + i * slot + (i > 0 ? 14 : 0);
+  let g = '';
+  for (let v = lo; v <= hi; v += (100 - lo) > 40 ? 10 : 5) g += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${pad.l - 6}" y="${y(v) + 4}" font-size="12" fill="var(--mute)" text-anchor="end">${v}</text>`;
+  g += `<text transform="translate(12,${pad.t + (H - pad.t - pad.b) / 2}) rotate(-90)" font-size="12" fill="var(--mute)" text-anchor="middle">cycles, % of TT/TTI baseline</text>`;
+  g += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(100)}" y2="${y(100)}" stroke="var(--c-tt)" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+  // HAL baseline: dashed horizontal level across each kernel's slot, joined into one stepped line
+  const hb = hals[0] ? hals[0].key + '_base' : null;
+  if (hb) g += `<path d="${rows.map((r, i) => `${i ? 'L' : 'M'}${x0(i) + 2},${y(r[hb])} L${x0(i) + slot - 2},${y(r[hb])}`).join(' ')}" fill="none" stroke="var(--c-hal)" stroke-width="2" stroke-dasharray="5 4"/>`;
+  pts = [];
+  rows.forEach((r, i) => {
+    const cx = x0(i), n = arms.length, gap = Math.min(10, (slot - 8) / n);
+    if (i % 2 === 0) g += `<rect x="${cx}" y="${pad.t}" width="${slot}" height="${H - pad.t - pad.b}" fill="var(--bg)" opacity=".35"/>`;
+    arms.forEach((a, k) => {
+      const px = cx + slot / 2 + (k - (n - 1) / 2) * gap, b = r[a.key + '_base'], f = r[a.key + '_final'];
+      g += `<line x1="${px}" x2="${px}" y1="${y(b)}" y2="${y(f)}" stroke="${COL[a.key]}" stroke-width="2"/><circle cx="${px}" cy="${y(f)}" r="${r.mean ? 5.5 : 4.5}" fill="${COL[a.key]}" stroke="var(--plane)" stroke-width="1.5"/>`;
+      pts.push({r, x: px, y: y(f)});
+    });
+    g += `<text transform="translate(${cx + slot / 2 + 4},${H - pad.b + 10}) rotate(-60)" font-size="12" fill="var(--ink)" text-anchor="end" font-weight="${r.mean ? 700 : 400}">${esc(r.mean ? 'mean of all' : r.test)}</text>`;
+    g += `<rect class="hit" data-i="${i}" x="${cx}" y="${pad.t}" width="${slot}" height="${H - pad.t}" fill="transparent"/>`;
+  });
+  plot.style.overflowX = W > avail ? 'auto' : '';
+  plot.querySelector('svg')?.remove();
+  plot.insertAdjacentHTML('afterbegin', `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Per kernel: TT/TTI and HAL baselines and each run's final cycles, as percent of the TT/TTI baseline" style="font-family:inherit;max-width:none;width:${W}px">${g}</svg>`);
+}
+plot.addEventListener('mousemove', e => {
+  const h = e.target.closest('.hit'); if (!h) { tip.style.display = 'none'; return; }
+  const r = rows[+h.dataset.i], pr = plot.getBoundingClientRect(), mx = e.clientX - pr.left + plot.scrollLeft, my = e.clientY - pr.top;
+  tip.innerHTML = `<b>${esc(r.mean ? 'mean of all tests' : r.test)}</b>${r.configs ? ` · ${r.configs} configs` : ''}<br>` + arms.map(a => `${esc(a.label)}: ${fmt(r[a.key + '_base'])} → ${fmt(r[a.key + '_final'])} (${pct(r[a.key + '_base'], r[a.key + '_final'])})`).join('<br>');
+  tip.style.display = 'block';
+  tip.style.left = Math.max(4 + plot.scrollLeft, Math.min(mx + 14, plot.scrollLeft + pr.width - tip.offsetWidth - 4)) + 'px'; tip.style.top = (my + 14) + 'px';
+});
+plot.addEventListener('mouseleave', () => tip.style.display = 'none');
+new ResizeObserver(drawCmp).observe(plot);
+}
+
+}
+</script>

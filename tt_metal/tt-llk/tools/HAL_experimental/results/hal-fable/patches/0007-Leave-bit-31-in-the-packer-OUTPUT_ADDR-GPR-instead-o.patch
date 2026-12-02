@@ -1,0 +1,47 @@
+From b2a26bd1d52bbff6593ffc342c2503b56145e777 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 1 Dec 2026 16:45:43 +0000
+Subject: [PATCH 7/7] Leave bit 31 in the packer OUTPUT_ADDR GPR instead of
+ clearing it with a third SETDMAREG on every packed tile.
+
+---
+ tt_llk_blackhole/llk_lib/hal_lib/pack_common.h | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h b/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
+index dddf43a..9608814 100644
+--- a/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
++++ b/tt_llk_blackhole/llk_lib/hal_lib/pack_common.h
+@@ -474,18 +474,22 @@ inline void program_packer_destination(const std::uint32_t addr)
+     // sampled at PACR start -- before the next call's WRCFG reprograms it, and the Last=1 PACR that ends each
+     // pack MOP drains the packer and forces the next pack to re-sample L1_Dest_addr. The STALLWAIT below is
+     // only the GPR-producer fence: it ensures the SETDMAREG write to OUTPUT_ADDR retires before WRCFG reads it.
+-    // The address halves are computed once: bit 31 is set in the high half for the WRCFG, then cleared again.
+-    constexpr auto output_addr  = hal::gpr<p_gpr_pack::OUTPUT_ADDR>();
+-    const std::uint32_t addr_hi = UPPER_HALFWORD(addr);
++    // OUTPUT_ADDR keeps bit 31 after the WRCFG. Production clears it again with a third SETDMAREG, which costs a
++    // runtime encoding on every packed tile; the only reader of OUTPUT_ADDR, the fast-tilize address update, adds
++    // a tile size to it and writes it to L1_Dest_addr again, which then carries the bit as every write from here
++    // does.
++    constexpr auto output_addr = hal::gpr<p_gpr_pack::OUTPUT_ADDR>();
+     hal::scalar::set_low(output_addr, LOWER_HALFWORD(addr));
+-    hal::scalar::set_high(output_addr, addr_hi | (1u << 15));
++    hal::scalar::set_high(output_addr, UPPER_HALFWORD(addr) | (1u << 15));
+ 
+     sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+         output_addr);
+-
+-    hal::scalar::set_high(output_addr, addr_hi);
+-    hal::nop::scalar(); // One NOP should be enough for WRCFG due to SETDMAREG above.
++    // Two bubbles after the WRCFG, where production has the third SETDMAREG and a NOP. The Tensix instruction
++    // count per tile must stay what it was: with one bubble, or with the four instructions above in a replay,
++    // some L1-to-L1 configs whose packer is in step with math get 2-3% slower.
++    hal::nop::scalar();
++    hal::nop::scalar();
+ }
+ 
+ } // namespace hal_lib
+-- 
+2.43.0
+

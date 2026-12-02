@@ -1,0 +1,9 @@
+# Lets /usr/bin/bwrap create user namespaces (Ubuntu restricts them by default). Same as Ubuntu's stock profiles for
+# Chrome/Flatpak: only this one binary is allowed; the global restriction stays on.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}

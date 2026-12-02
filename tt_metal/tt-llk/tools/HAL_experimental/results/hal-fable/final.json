@@ -1,0 +1,542 @@
+{
+ "status": "done",
+ "summary": "The unpack thread's per-tile RISC-V loop, not the unpacker hardware, bounded most perf tests: UNPACK_ISOLATE was ~30 cycles/tile whatever the face count, and every tile cost about 21 RISC instructions plus a context-switch branch that flips (and mispredicts) every tile. _llk_unpack_A_ (incl. broadcast and acc_to_dest), _llk_unpack_AB_, _llk_unpack_AB_reduce_ and _llk_unpack_tilize_ now issue a tile with one runtime-encoded push: the tile's Tensix instructions are recorded in the replay buffer at init, and a one-iteration zmask MOP, whose mask bit is the config context, replays the tile and the SEMGET+SETC16 ending for that context. The Tensix thread sees the same instructions per tile; the RISC loop only waits for a context, writes the base address(es), posts the semaphore and pushes the MOP word. On the pack thread, program_packer_destination no longer restores bit 31 of the OUTPUT_ADDR GPR with a third SETDMAREG per tile. Result over the whole perf suite (54,789 L1_TO_L1 configs, re-measured Baseline sweep base2 vs final sweep fin2 on b2a26bd): no L1_TO_L1 TILE_LOOP config more than 1.9% slower; unpack-bound tests gain 10-25% in L1_TO_L1 (perf_unpack_tilize -24.5%, perf_pack_tiny_tile_reconfig -22.2%, perf_pack_l1_acc -14.4%, perf_eltwise_binary_broadcast -12.4%, perf_eltwise_binary -11.6%, perf_eltwise_add_scalar -10.4%, perf_dense_pack_untilize -9.3%), UNPACK_ISOLATE drops 13-32% where the path applies (perf_reduce -18.4%), and PACK_ISOLATE drops 1-4% in tests that use the standard packer destination. Known costs: one-time unpack INIT grows for the replay recording (cached across repeated inits; see notes), and six one-tile perf_pack_untilize UNPACK_ISOLATE points are 7.6% slower because the replayed tile adds two Tensix instruction slots when the unpacker pipeline, not the RISC loop, is the limiter (their L1_TO_L1 is unchanged).",
+ "kept": [
+  {
+   "commit": "d4b2360",
+   "title": "Issue unpack A and AB tiles with one push per tile (tile in replay buffer, zmask MOP picks the context-switch ending)",
+   "files": [
+    "tt_llk_blackhole/common/inc/ckernel_mop_state.h",
+    "tt_llk_blackhole/common/inc/ckernel_template.h",
+    "tt_llk_blackhole/llk_lib/hal/mop.h",
+    "tt_llk_blackhole/llk_lib/hal/replay.h",
+    "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_A.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_AB.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_custom.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h"
+   ],
+   "why": "Each unpacked tile cost ~21 RISC-V instructions (SETADCZW, STALLWAIT, MOP, SEMGET and SETC16 pushes around the address write) plus a context branch that flips every tile. The tile (stall on the base-address write, Z/W reset, the UNPACRs) is recorded once in replay slots 10..27 as a branch-free four-face layout whose prefix is the tile, the two endings (SEMGET + SETC16 to the other context) sit in slots 28..31, and a Template 0 MOP with the context as zmask bit issues tile + ending. A software flag (cleared by every other MOP programming) makes the tile function fall back to its original sequence around a foreign MOP; kernels whose headers program their own MOP for the base tile functions, or record over the tile, opt out at compile time; repeated inits skip the recording. unpack_A_custom gets a branchless context switch.",
+   "perf": [
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 1300 configs, sum of cycles per tile, baseline vs final state (best config -20.9%, worst +1.1%)",
+     "before": 55062.3,
+     "after": 48662.7,
+     "delta_pct": -11.62
+    },
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 1300 configs, sum of cycles per tile, baseline vs final state (best config -21.4%, worst +0.0%)",
+     "before": 47515.4,
+     "after": 38374.1,
+     "delta_pct": -19.24
+    },
+    {
+     "test": "perf_eltwise_binary_broadcast.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 2320 configs, sum of cycles per tile, baseline vs final state (best config -20.3%, worst +1.4%)",
+     "before": 96156.1,
+     "after": 84282.6,
+     "delta_pct": -12.35
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 648 configs, sum of cycles per tile, baseline vs final state (best config -34.5%, worst +0.0%)",
+     "before": 25651.8,
+     "after": 20554.0,
+     "delta_pct": -19.87
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 648 configs, sum of cycles per tile, baseline vs final state (best config -25.7%, worst +1.9%)",
+     "before": 29798.8,
+     "after": 28611.2,
+     "delta_pct": -3.99
+    },
+    {
+     "test": "perf_pack_tiny_tile_reconfig.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 36 configs, sum of cycles per tile, baseline vs final state (best config -26.7%, worst +0.0%)",
+     "before": 1216.1,
+     "after": 946.7,
+     "delta_pct": -22.15
+    },
+    {
+     "test": "perf_pack_tiny_tile_block.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 56 configs, sum of cycles per tile, baseline vs final state (best config -26.7%, worst +0.0%)",
+     "before": 2299.0,
+     "after": 1988.7,
+     "delta_pct": -13.49
+    },
+    {
+     "test": "perf_dense_pack_untilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 25 configs, sum of cycles per tile, baseline vs final state (best config -23.6%, worst +1.4%)",
+     "before": 1153.2,
+     "after": 1045.7,
+     "delta_pct": -9.32
+    },
+    {
+     "test": "perf_sum_reduce_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 112 configs, sum of cycles per tile, baseline vs final state (best config -25.2%, worst +0.0%)",
+     "before": 5748.0,
+     "after": 4573.1,
+     "delta_pct": -20.44
+    },
+    {
+     "test": "perf_rope.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 96 configs, sum of cycles per tile, baseline vs final state (best config -26.0%, worst +0.0%)",
+     "before": 3094.0,
+     "after": 2310.4,
+     "delta_pct": -25.32
+    }
+   ],
+   "functional": [
+    {
+     "test": "all 144 test_*.py (full sweep on 0aad187)",
+     "result": "pass except test_matmul_custom_compressed.py (10 large-shape timeouts) and test_sfpu_plot.py (pytest collection error), which fail identically on the baseline commit"
+    },
+    {
+     "test": "test_eltwise_binary.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_binary_broadcast.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_unary_datacopy.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_sdpa_bcast_col_srcb_reuse.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "3950f6b",
+   "title": "Issue tilize unpack tiles with one push per tile; unpack-to-dest tilize computes the Z stride once per tile",
+   "files": [
+    "tt_llk_blackhole/llk_lib/llk_unpack_tilize.h",
+    "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h"
+   ],
+   "why": "_llk_unpack_tilize_ pushed the same per-tile bracket and evaluated format checks per tile. The 8-bit path, whose CFGSHIFTMASK names the context's own base register, is recorded as two per-context tiles; other formats as a two-instruction tile. Unpack to dest keeps its RISC-bracketed sequence in a straight copy that computes the Z-stride word once per tile.",
+   "perf": [
+    {
+     "test": "perf_unpack_tilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 1352 configs, sum of cycles per tile, baseline vs final state (best config -36.4%, worst +1.9%)",
+     "before": 74481.5,
+     "after": 56234.8,
+     "delta_pct": -24.5
+    },
+    {
+     "test": "perf_unpack_tilize.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 1352 configs, sum of cycles per tile, baseline vs final state (best config -38.5%, worst +1.0%)",
+     "before": 74284.7,
+     "after": 50469.6,
+     "delta_pct": -32.06
+    },
+    {
+     "test": "perf_pack_l1_acc.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 60 configs, sum of cycles per tile, baseline vs final state (best config -29.2%, worst +0.0%)",
+     "before": 2929.9,
+     "after": 2507.7,
+     "delta_pct": -14.41
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_unpack_tilize.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_tilize_sweep.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_tilize_calculate_untilize_L1.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_tilize_polluter_matmul.py, test_tilize_transition_reconfig.py, test_unpack_tilize_uninit_restore*.py, test_fast_tilize_full.py, test_matmul_unpack_tilize.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "fc51a06",
+   "title": "Track one-push tile ownership only in kernels whose headers issue one-push tiles",
+   "files": [
+    "tt_llk_blackhole/common/inc/ckernel_mop_state.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_A.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_AB.h",
+    "tt_llk_blackhole/llk_lib/llk_unpack_tilize.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_sdpa.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_A_rmsnorm.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb.h",
+    "tt_llk_blackhole/llk_lib/experimental/llk_unpack_fast_untilize.h"
+   ],
+   "why": "The ownership bookkeeping added a store to MOP programming in every unpack kernel, and matmul/custom_mm kernels that never issue one-push tiles moved by a few percent at some configs (layout). The bookkeeping is now compiled in only when a kernel includes a header with one-push tile functions; all other kernels measure exactly as the baseline.",
+   "perf": [
+    {
+     "test": "perf_matmul.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 4860 configs, sum of cycles per tile, baseline vs final state (best config +0.0%, worst +0.0%)",
+     "before": 283411.4,
+     "after": 283411.4,
+     "delta_pct": 0.0
+    },
+    {
+     "test": "perf_math_matmul.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 30888 configs, sum of cycles per tile, baseline vs final state (best config -3.6%, worst +1.7%)",
+     "before": 2545486.6,
+     "after": 2544656.6,
+     "delta_pct": -0.03
+    },
+    {
+     "test": "perf_custom_mm.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 254 configs, sum of cycles per tile, baseline vs final state (best config -5.2%, worst +0.0%)",
+     "before": 6096.3,
+     "after": 6069.6,
+     "delta_pct": -0.44
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_matmul.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_math_matmul.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_custom_mm.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "0aad187",
+   "title": "Issue broadcast and acc_to_dest unpack A tiles with one push per tile",
+   "files": [
+    "tt_llk_blackhole/llk_lib/llk_unpack_A.h",
+    "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h"
+   ],
+   "why": "The COL/ROW/SCALAR broadcast and acc_to_dest (dest reuse) shapes of _llk_unpack_A_ still used the per-tile push sequence; they are recorded as one-push tiles too. Unpack to dest keeps the original sequence.",
+   "perf": [
+    {
+     "test": "perf_eltwise_add_scalar.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 9 configs, sum of cycles per tile, baseline vs final state (best config -19.0%, worst +0.7%)",
+     "before": 368.2,
+     "after": 329.8,
+     "delta_pct": -10.44
+    },
+    {
+     "test": "perf_eltwise_add_scalar.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 9 configs, sum of cycles per tile, baseline vs final state (best config -19.2%, worst +0.0%)",
+     "before": 341.5,
+     "after": 288.2,
+     "delta_pct": -15.62
+    },
+    {
+     "test": "perf_bcast.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 55 configs, sum of cycles per tile, baseline vs final state (best config -27.0%, worst +0.0%)",
+     "before": 3032.6,
+     "after": 2751.8,
+     "delta_pct": -9.26
+    },
+    {
+     "test": "perf_bcast.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 55 configs, sum of cycles per tile, baseline vs final state (best config -15.9%, worst +0.0%)",
+     "before": 4194.8,
+     "after": 4112.5,
+     "delta_pct": -1.96
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_bcast.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_add_scalar.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_binary.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_binary_sfpu.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_rmsnorm_bcast_scalar_dest_reuse.py",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "13dab9a",
+   "title": "Keep the format-taking unpack-to-dest helpers as they were; the Z-stride variants are separate functions",
+   "files": [
+    "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h"
+   ],
+   "why": "Routing set_dst_write_addr/unpack_to_dest_tile_done through the value-taking variants (commit 3950f6b) made unpack_A's unpack-to-dest tile encode two SETDMAREGs at run time: two perf_pack_untilize unpack-to-dest configs were 2.9% slower in L1_TO_L1. The original bodies are restored; only tilize uses the variants.",
+   "perf": [
+    {
+     "test": "perf_pack_untilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 1102 configs, sum of cycles per tile, baseline vs final state (best config -0.4%, worst +0.4%)",
+     "before": 2385719.1,
+     "after": 2385443.0,
+     "delta_pct": -0.01
+    },
+    {
+     "test": "perf_pack_untilize.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "Float32/Int32 unpack-to-dest, 1 tile, 4 faces (the two configs affected)",
+     "before": 524.1,
+     "after": 509.5,
+     "delta_pct": -2.8
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_pack_untilize.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_eltwise_unary_datacopy.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_unpack_tilize.py",
+     "result": "pass"
+    },
+    {
+     "test": "18-test functional subset on HEAD (datacopy, pack, pack_untilize, unpack_A, bcast, eltwise_binary, sfpu, topk, tilize, ...)",
+     "result": "pass"
+    }
+   ]
+  },
+  {
+   "commit": "91170bc",
+   "title": "Issue reduce unpack AB tiles with one push per tile",
+   "files": [
+    "tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h",
+    "tt_llk_blackhole/llk_lib/hal_lib/unpack_common.h"
+   ],
+   "why": "_llk_unpack_AB_reduce_ still ran the legacy per-tile RISC sequence (about 21 instructions plus a context branch that mispredicts every tile). It now uses the same one-push tile as unpack A/AB: the tile is recorded in the replay buffer at init and the RISC loop writes the base addresses, posts the semaphore and pushes one MOP word. The Tensix instruction stream per tile is unchanged.",
+   "perf": [
+    {
+     "test": "perf_reduce.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 215 configs, sum of cycles per tile, baseline vs final state (best config -22.3%, worst +0.0%)",
+     "before": 12672.2,
+     "after": 12401.0,
+     "delta_pct": -2.14
+    },
+    {
+     "test": "perf_reduce.py",
+     "run_type": "UNPACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 215 configs, sum of cycles per tile, baseline vs final state (best config -22.7%, worst +0.0%)",
+     "before": 7178.1,
+     "after": 5859.9,
+     "delta_pct": -18.36
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_reduce.py",
+     "result": "pass"
+    },
+    {
+     "test": "full functional sweep on b2a26bd (144 test files)",
+     "result": "pass except the two files that also fail on Baseline"
+    }
+   ]
+  },
+  {
+   "commit": "b2a26bd",
+   "title": "Leave bit 31 in the packer OUTPUT_ADDR GPR instead of clearing it with a third SETDMAREG on every packed tile",
+   "files": [
+    "tt_llk_blackhole/llk_lib/hal_lib/pack_common.h"
+   ],
+   "why": "program_packer_destination set bit 31 of the high half, wrote L1_Dest_addr, then issued a third SETDMAREG only to clear the bit again. The GPR is rewritten in full before every use, so the restore is dropped and replaced by a scalar NOP: the pack thread still issues the same number of Tensix instructions per tile (changing that count shifts phase-sensitive L1_TO_L1 configs by 2-7%), but the RISC side encodes one instruction less.",
+   "perf": [
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "L1_TO_L1",
+     "marker": "TILE_LOOP",
+     "scope": "all 648 configs, sum of cycles per tile, baseline vs final state (best config -25.7%, worst +1.9%)",
+     "before": 29798.8,
+     "after": 28611.2,
+     "delta_pct": -3.99
+    },
+    {
+     "test": "perf_eltwise_unary_datacopy.py",
+     "run_type": "PACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 648 configs, sum of cycles per tile, baseline vs final state (best config -4.1%, worst +0.0%)",
+     "before": 19961.0,
+     "after": 19482.2,
+     "delta_pct": -2.4
+    },
+    {
+     "test": "perf_eltwise_binary.py",
+     "run_type": "PACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 1300 configs, sum of cycles per tile, baseline vs final state (best config -4.1%, worst +0.0%)",
+     "before": 25398.1,
+     "after": 24748.1,
+     "delta_pct": -2.56
+    },
+    {
+     "test": "perf_hadamard.py",
+     "run_type": "PACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 24 configs, sum of cycles per tile, baseline vs final state (best config -4.2%, worst +0.0%)",
+     "before": 637.8,
+     "after": 613.7,
+     "delta_pct": -3.78
+    },
+    {
+     "test": "perf_matmul_in1_column_stride.py",
+     "run_type": "PACK_ISOLATE",
+     "marker": "TILE_LOOP",
+     "scope": "all 4 configs, sum of cycles per tile, baseline vs final state (best config -3.6%, worst +0.0%)",
+     "before": 111.5,
+     "after": 107.5,
+     "delta_pct": -3.57
+    }
+   ],
+   "functional": [
+    {
+     "test": "test_eltwise_unary_datacopy.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_pack.py",
+     "result": "pass"
+    },
+    {
+     "test": "test_matmul.py",
+     "result": "pass"
+    },
+    {
+     "test": "full functional sweep on b2a26bd (144 test files)",
+     "result": "pass except the two files that also fail on Baseline"
+    }
+   ]
+  }
+ ],
+ "tried_not_kept": [
+  {
+   "idea": "Fold STALLWAIT/SETADCZW/SEMGET into the Template 1 unpack MOP only (context switch stays on the RISC)",
+   "reason": "Works (-9% UNPACK_ISOLATE on datacopy) but superseded by the one-push zmask MOP, which also removes the context-switch branch (-17..-28%)."
+  },
+  {
+   "idea": "Branch between two constant MOP pushes instead of a runtime-encoded MOP word",
+   "reason": "Only -8% instead of -19% on perf_eltwise_binary UNPACK_ISOLATE: a branch that flips every tile costs about 4 cycles."
+  },
+  {
+   "idea": "Two-iteration zmask MOP with the bracket (stall/reset/semget) in MOP slots, replay holding the faces only",
+   "reason": "Less init recording, but a NOP and a second SETC16 per tile on the Tensix side made some unpack-hardware-bound configs 3% slower in L1_TO_L1."
+  },
+  {
+   "idea": "Branchless (runtime-encoded SETC16) context switch in all legacy unpack tile functions",
+   "reason": "Slower where the compiler already folds the context branch into per-context loop copies: perf_matmul UNPACK +5% (worst +17%), hadamard +10%, reduce +4%, rmsnorm +4%; kept only in unpack_A_custom (-7%)."
+  },
+  {
+   "idea": "program_packer_destination: plain GPR + RMWCIB3 for bit 31 of L1_Dest_addr (two fewer runtime pushes per packed tile)",
+   "reason": "PACK_ISOLATE -6.7% and datacopy L1 -3.4%, but the RMW costs about one Tensix cycle when the packer is hardware-bound: L1 +2..7% on 11 perf_matmul/perf_matmul_custom/perf_custom_mm configs."
+  },
+  {
+   "idea": "Branch-free matmul unpack call (indexed address stores, computed zmask, SEMGET+SETC16 as one replayed ending)",
+   "reason": "No gain (perf_matmul UNPACK +0.01%, perf_matmul_custom L1 worst +2.8%): the saved pushes are cancelled by the extra arithmetic."
+  },
+  {
+   "idea": "Always reprogram the tile MOP in init and skip the ownership note in unpack-to-dest inits",
+   "reason": "Kernels that re-run the init per tile lost their gain (perf_sum_reduce_scalar UNPACK -20% -> -3%, worst +12%); the skip-if-same with noted inits is kept."
+  },
+  {
+   "idea": "Let the ownership flag carry the MOP word to save one constant load per call",
+   "reason": "No measurable change."
+  },
+  {
+   "idea": "Record the whole tile once per config context (no MOP, replay only), removing the two extra Tensix slots of the one-push tile",
+   "reason": "No TILE_LOOP change in any run type; reverted (llk-log iter 13)."
+  },
+  {
+   "idea": "Put the SETADCZW counter reset before the STALLWAIT in the recorded tile",
+   "reason": "No gain; reverted (iter 14)."
+  },
+  {
+   "idea": "Packer destination with a single bubble instead of the removed SETDMAREG (one Tensix instruction less per packed tile)",
+   "reason": "11 L1_TO_L1 configs became 2.2-3.5% slower (phase-sensitive pack/math interleave); reverted (iter 16). The two-bubble form that keeps the instruction count was kept as b2a26bd."
+  },
+  {
+   "idea": "Replay-buffer prefix for the packer destination sequence",
+   "reason": "No gain over the direct pushes; reverted (iter 17)."
+  },
+  {
+   "idea": "Considered, not implemented: Auto TTSync single-context unpack; SFPU kernels and the remaining custom unpack kernels",
+   "reason": "Measured as hardware-bound (unpacker/SFPU pipeline, not the RISC loop), so the one-push approach has nothing to remove there."
+  }
+ ],
+ "notes": {
+  "validation": "Baseline: the original base_<test> reports were pruned from perf_data/runs (the directory is capped at 500 runs, oldest removed; only 3 survived), so the Baseline commit 6ebc73f was re-measured as base2_<test>; the 3 surviving original reports match base2 cycle for cycle. Final: fin2_<test>, full perf sweep (70 perf files, all pass) on HEAD b2a26bd. Copies of base2_*, fin2_* and the earlier final_* reports are in $EXP/hal/tmp/keep/. Comparison ignores per-tile deltas below 0.3 cycles. TILE_LOOP, base2 vs fin2: L1_TO_L1 0 of 54,789 configs more than 2% slower (worst +1.9%), MATH_ISOLATE 0 of 52,484 (worst +0.2%), PACK_ISOLATE 0 of 54,793 (worst +0.6%), UNPACK_ISOLATE 6 of 53,605 (perf_pack_untilize, 1 tile x 4 faces, +7.6%, L1 unchanged).",
+  "init_marker": "INIT rows are not held to 2%: the replay recording is a one-time cost on the unpack thread. base2 vs fin2 INIT rows more than 2% slower: L1_TO_L1 2,378 of 54,789 (worst +9.2%), UNPACK_ISOLATE 8,979 of 53,605 (worst +53.7%, perf_reduce), MATH_ISOLATE 355 of 52,484 (worst +7.8%), PACK_ISOLATE 1,336 of 54,793 (worst +7.5%). The math/pack INIT differences are in code paths the commits do not touch on those threads and were not investigated further.",
+  "functional": "Full functional sweep on b2a26bd, 144 test files: 141 pass; test_unpack_matmul.py had 2 of 16,896 cases fail in the sweep and passed 16,896/16,896 on rerun (same intermittent behaviour seen earlier in the run on stochastic-rounding cases; the two failing ids of this sweep were not inspected).",
+  "pre_existing_failures": "test_matmul_custom_compressed.py (TENSIX TIMED OUT / hang on large shapes) and test_sfpu_plot.py (pytest collection ValueError) fail the same way on the Baseline commit."
+ },
+ "baseline_tag": "base2_<perf test name> (perf_data/runs/base2_*, Baseline 6ebc73f re-measured; original base_* reports were pruned)",
+ "final_tag": "fin2_<perf test name> (perf_data/runs/fin2_*, full sweep on commit b2a26bd)"
+}
