@@ -184,6 +184,11 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
 - ltx-rt tip 8b988449e157: SOL_DEFAULT_ON still lists 10eros-max up to 10 s (the tree default still runs Sol-Attn on the
   ErosMax file; sulphur's 7e38e3a3e sends full attention a request). A default change is a code task for the coordinator.
 - blx04 line at 03:25 PST: 135 (another project) running, 136 (task #1124), then 137.
+- Chain j12 queued at 03:30 PST (detached `seqw`, run 4142: seqw1122.sh; log and rc in state/runs/4142/): the as-served cell
+  the driver fault left unrendered, as a NEW set at seed 45 so no kept record is touched: label v1t, plan
+  ex4s-10-f6-a-s45,ex4s-10-f6-c-s45, optional ex4s-10-f8-a-s45,ex4s-10-f8-c-s45, at most 2 jobs. It waits for j11.done (or
+  seqv.rc), then starts arm1122.sh, sub1122.sh and chain1122.sh as seqv1122.sh does. Expect arm a dddsss (dddsssss at 8) with no
+  request switch, arm c full attention, noise sha equal in the set.
 
 ## Next wake (replaces the lists above)
 1. `cat j11.state`; `cat ../state/runs/4121/seqv.rc` (0 = chain j11 ended and exported); `arm.j11.notify.txt` is the facts
@@ -195,5 +200,10 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
 3. Read crops/look/v1tm025-*-still-*.png (a against c), `ttp detach measure -- bash tt-project/t1122/measure1122.sh` (from
    the root), one notify under 1900 bytes with what I see, README section for the Mystic file (edit README.reading.new,
    copy to README.reading, cat README.head README.reading > README), NOT CHECKED and JOBS lines.
-4. out/*/*.yuv gone; tp-commit; receipts for o408, o379, o413, o423, o425 once the Mystic reading is in the folder;
-   result.json `message` with the whole answer.
+4. Chain j12 (v1t start frame 10 s, seed 45): `cat j12.state`, `cat ../state/runs/4142/seqw.rc`, arm.j12.notify.txt. When its
+   job has ended: records (arm a forwards dddsss, no request switch, `arm_a_fault` empty; noise sha equal to arm c's), read
+   crops/look/v1t-ex4s-10-f6-s45-still-*.png, the pair pairs/v1t-ex4s-10-f6-s45-c-vs-a.mp4, measure1122.sh, one notify,
+   README (EROSMAX section: replace 'not rendered yet'; NOT CHECKED; VARIANTS; JOBS). Not ended yet: hand off waiting on
+   `ttp detach --check .../state/runs/4142/seqw.rc`.
+5. out/*/*.yuv gone; tp-commit; receipts for o408, o379, o413 (this task's; o423, o425, o426 are other tasks') once the
+   Mystic reading and the j12 reading are in the folder; result.json `message` with the whole answer.
