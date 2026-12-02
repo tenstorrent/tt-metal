@@ -29,7 +29,8 @@ namespace {
 
 // Every capture family, in the order its rows are written.
 const std::vector<const Family*>& families() {
-    static const std::vector<const Family*> all = {&dram_counters::family()};
+    // Never destroyed: a context closes at exit, after the statics of this file are gone.
+    static const auto& all = *new std::vector<const Family*>{&dram_counters::family()};
     return all;
 }
 
@@ -45,7 +46,6 @@ bool any_enabled(const tt::llrt::RunTimeOptions& rtoptions) {
 struct DeviceCapture {
     std::mutex mutex;
     LaunchTracker tracker;
-    std::vector<std::unique_ptr<FamilyState>> states;  // [family], null until the family first runs on the device
 };
 
 std::mutex g_devices_mutex;
@@ -65,7 +65,6 @@ DeviceCapture* device_of(MetalContext& ctx, ChipId chip, bool create) {
             return nullptr;
         }
         it = g_devices.emplace(key, std::make_unique<DeviceCapture>()).first;
-        it->second->states.resize(families().size());
     }
     return it->second.get();
 }
@@ -84,14 +83,11 @@ void close(
     } else if (how == Close::NotFinished) {
         launch.flags |= FLAG_NOT_FINISHED;
     }
-    for (size_t i = 0; i < families().size(); i++) {
-        if (dev.states[i] == nullptr) {
-            continue;
-        }
+    for (const Family* family : families()) {
         try {
-            families()[i]->end(ctx, chip, *dev.states[i], launch, how);
+            family->end(ctx, chip, launch, how);
         } catch (const std::exception& e) {
-            log_warning(tt::LogMetal, "{}: closing a launch failed ({})", families()[i]->option, e.what());
+            log_warning(tt::LogMetal, "{}: closing a launch failed ({})", family->option, e.what());
         }
     }
 }
@@ -144,11 +140,8 @@ void begin_program(MetalContext& ctx, IDevice& device, const Program& program) {
         (overlapped ? FLAG_OVERLAPPED : 0u) | (service || dev.tracker.internal_active() ? FLAG_SERVICE_ACTIVE : 0u);
     dev.tracker.begin(launch, &program);
     for (const size_t i : active) {
-        if (dev.states[i] == nullptr) {
-            dev.states[i] = families()[i]->make_state();
-        }
         try {
-            families()[i]->begin(ctx, chip, *dev.states[i], launch);
+            families()[i]->begin(ctx, chip, launch);
         } catch (const std::exception& e) {
             log_warning(tt::LogMetal, "{}: opening a launch failed ({})", families()[i]->option, e.what());
         }
@@ -191,7 +184,12 @@ void release(MetalContext& ctx) {
         }
     }
     std::erase_if(g_devices, [context](const auto& entry) { return entry.first.first == context; });
+    for (const Family* family : families()) {
+        family->release(context);
+    }
 }
+
+int context_id(MetalContext& ctx) { return ctx.get_context_id().get(); }
 
 void internal_launched(MetalContext& ctx, ChipId chip, const Program& program) {
     if (!any_enabled(ctx.rtoptions())) {

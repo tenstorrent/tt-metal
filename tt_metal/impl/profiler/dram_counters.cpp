@@ -53,7 +53,7 @@ std::optional<dc::Arch> arch_of(tt::ARCH arch) {
     }
 }
 
-struct DeviceState : host_capture::FamilyState {
+struct DeviceState {
     bool disabled = false;
     bool initialized = false;
     ControllerCapture controller;  // empty unless the controller capture is on and found its registers
@@ -438,10 +438,11 @@ namespace {
 
 bool enabled(const tt::llrt::RunTimeOptions& rtoptions) { return rtoptions.get_profiler_dram_counters_enabled(); }
 
-std::unique_ptr<host_capture::FamilyState> make_state() { return std::make_unique<DeviceState>(); }
+// Never destroyed: a context closes at exit, after the statics of this file are gone.
+host_capture::StateMap<DeviceState>& g_states = *new host_capture::StateMap<DeviceState>();
 
-void begin(MetalContext& ctx, ChipId chip, host_capture::FamilyState& state, const host_capture::Launch&) {
-    DeviceState& st = static_cast<DeviceState&>(state);
+void begin(MetalContext& ctx, ChipId chip, const host_capture::Launch&) {
+    DeviceState& st = g_states.of(host_capture::context_id(ctx), chip);
     try {
         if (!prepare(ctx, chip, st)) {
             return;
@@ -462,16 +463,12 @@ void begin(MetalContext& ctx, ChipId chip, host_capture::FamilyState& state, con
     }
 }
 
-void end(
-    MetalContext& ctx,
-    ChipId chip,
-    host_capture::FamilyState& state,
-    const host_capture::Launch& launch,
-    host_capture::Close how) {
-    DeviceState& st = static_cast<DeviceState&>(state);
-    if (!st.before) {
+void end(MetalContext& ctx, ChipId chip, const host_capture::Launch& launch, host_capture::Close how) {
+    DeviceState* state = g_states.find(host_capture::context_id(ctx), chip);
+    if (state == nullptr || !state->before) {
         return;
     }
+    DeviceState& st = *state;
     const Reading before = std::move(*st.before);
     st.before.reset();
     try {
@@ -500,7 +497,8 @@ void end(
 }  // namespace
 
 const host_capture::Family& family() {
-    static const host_capture::Family dram = {"TT_METAL_PROFILE_DRAM_COUNTERS", enabled, make_state, begin, end};
+    static const host_capture::Family dram = {
+        "TT_METAL_PROFILE_DRAM_COUNTERS", enabled, begin, end, [](int context) { g_states.release(context); }};
     return dram;
 }
 
