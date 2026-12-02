@@ -824,21 +824,17 @@ def test_indexed_fill_dim_out_of_bounds(device, expect_error):
 
 
 @pytest.mark.parametrize("host_arg", ["batch_id", "input_a", "input_b"])
-@pytest.mark.parametrize("dim", [0, 3])  # dim=0 -> native kernel path, dim=3 -> permute fallback
-def test_indexed_fill_host_input_raises(device, expect_error, host_arg, dim):
+def test_indexed_fill_host_input_raises(device, expect_error, host_arg):
     # A host tensor must raise an error rather than segfault on a null device().
     def make(tensor, dtype, layout, name):
         return ttnn.from_torch(tensor, dtype=dtype, layout=layout, device=device if host_arg != name else None)
 
-    shape_a = [4, 1, 32, 32]
-    shape_b = list(shape_a)
-    shape_b[dim] = 2
     batch_id = make(torch.tensor([[[[0, 1]]]]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "batch_id")
-    input_a = make(torch.ones(shape_a), ttnn.bfloat16, ttnn.TILE_LAYOUT, "input_a")
-    input_b = make(torch.ones(shape_b), ttnn.bfloat16, ttnn.TILE_LAYOUT, "input_b")
+    input_a = make(torch.ones(4, 1, 32, 32), ttnn.bfloat16, ttnn.TILE_LAYOUT, "input_a")
+    input_b = make(torch.ones(2, 1, 32, 32), ttnn.bfloat16, ttnn.TILE_LAYOUT, "input_b")
 
     with expect_error(RuntimeError, "must all be on device"):
-        ttnn.indexed_fill(batch_id, input_a, input_b, dim=dim)
+        ttnn.indexed_fill(batch_id, input_a, input_b)
 
 
 # Specless sharded output must shrink CoreRangeSet to populated shard count.

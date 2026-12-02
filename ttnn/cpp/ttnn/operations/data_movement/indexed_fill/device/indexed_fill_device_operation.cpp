@@ -216,6 +216,9 @@ IndexedFillDeviceOperation::tensor_return_value_t indexed_fill(
     const Tensor& input_tensor_b,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     int64_t dim) {
+    // get_indexed_fill_worker_grid dereferences input_tensor_a.device(), which is null for a host
+    // tensor, and it runs before launch() calls validate_on_program_cache_miss.
+    TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "indexed_fill: input_a must be on device!");
     auto worker_grid = ttnn::operations::data_movement::indexed_fill::get_indexed_fill_worker_grid(
         input_tensor_a, input_tensor_b, batch_id, std::optional<tt::tt_metal::MemoryConfig>(output_mem_config));
 
