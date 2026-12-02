@@ -13,7 +13,7 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
   mesh rows (Qwen38FlashNextModel.prefill_slot_split, each row 1/8 of the prompt) instead of one row. The plugin
   passes the slots other live requests hold (occupied_slots, capability accepts_prefill_occupied_slots); without
   them every prefill takes prefill_slots.
-  With prefix caching (QWEN38_PREFIX_CACHE=1, tt/prefix_cache.py), a request vLLM reports as a hit of start_pos
+  With prefix caching (tt/prefix_cache.py; QWEN38_PREFIX_CACHE=0: off), a request vLLM reports as a hit of start_pos
   tokens lands on the chip whose KV holds them (vllm-tt-plugin's row-local KV cache) and resumes at the chip's
   latest GDN / PLE state snapshot at or before start_pos, recomputing the tokens from there; requests that resume at
   the same position are prefilled together. The row split takes precedence (it recomputes the prompt, and
@@ -250,7 +250,7 @@ class Qwen38FlashNextForCausalLM:
 
     # Lane DP (one lane per mesh row) and the model's own RoPE (text only: no M-RoPE deltas, so prefill returns
     # logits only and decode gets no deltas) and sampling (tt/sampling.py; the sampled token's logprob, no top-k
-    # logprobs). Prefix caching with QWEN38_PREFIX_CACHE=1: the KV is per chip (row local), so a hit must land on the
+    # logprobs). Prefix caching unless QWEN38_PREFIX_CACHE=0: the KV is per chip (row local), so a hit must land on the
     # row that computed it. Nothing else yet: no vLLM chunked prefill (the model chunks a prompt itself), no async
     # decode.
     model_capabilities = {
@@ -546,8 +546,8 @@ class Qwen38FlashNextForCausalLM:
         cached = [0] * k if start_pos is None else [int(p) for p in torch.as_tensor(start_pos).reshape(-1)]
         if any(cached) and getattr(model, "prefix_cache", None) is None:
             raise ValueError(
-                "prefill must start at position 0: chunked prefill is not supported, and prefix caching needs "
-                "QWEN38_PREFIX_CACHE=1"
+                "prefill must start at position 0: chunked prefill is not supported, and prefix caching is off "
+                "(QWEN38_PREFIX_CACHE=0)"
             )
         slots = list(range(k)) if empty_slots is None else [int(s) for s in empty_slots]
         assert len(slots) == k, f"{k} prompts for {len(slots)} slots"

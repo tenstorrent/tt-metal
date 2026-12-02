@@ -249,7 +249,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | `QWEN38_TRACE_REGION_SIZE` | Trace region of the traced decode (bytes). The server opens the mesh with the spec's `override_tt_config` `trace_region_size` (vllm-tt-plugin's default is 50 MB): the vLLM wrapper checks it against this value before the start-up captures and stops with an error when they differ | 700 MB |
 | `QWEN38_HF_OVERRIDES` | RoPE without vLLM (bench, demo, tests); `none` runs `config.json`'s plain RoPE. The server passes `--hf-overrides` instead (see [YaRN](#yarn-1m-context)) | the server's YaRN |
 | `QWEN38_MROPE_POSITIONS_FACTOR` | The YaRN correction range is computed from this many times `original_max_position_embeddings`: `4` as vLLM 0.30, the server of the GPU references (dims 16-24), `1` as HF Transformers (dims 14-22); see [YaRN](#yarn-1m-context) | `4` |
-| `QWEN38_PREFIX_CACHE` | Prefix caching on the vLLM server (`tt/prefix_cache.py`): declares it to vllm-tt-plugin and resumes a cached prefix from GDN / PLE state snapshots. Opt-in until it is validated on the Galaxy | `0` |
+| `QWEN38_PREFIX_CACHE` | Prefix caching on the vLLM server (`tt/prefix_cache.py`): declares it to vllm-tt-plugin and resumes a cached prefix from GDN / PLE state snapshots. `0` turns it off | `1` |
 | `QWEN38_PREFIX_CACHE_SNAPSHOTS` | GDN / PLE state snapshots per user with prefix caching (DRAM per chip: the model logs it); at least 1 | `4` |
 | `QWEN35_GDN_STATE_BF16`, `QWEN35_GDN_DECODE_BF16` | bf16 GDN state / decode math; read by the inherited qwen36 GDN as well, not supported: keep unset (bf16 state needs `QWEN38_GDN_DECODE_FUSED=0`) | `0` |
 

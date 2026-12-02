@@ -18,7 +18,7 @@ These are quick checks of the routing. The graded measurement is `run.py --workf
 
 ## Run (Galaxy)
 
-1. Start the server with `QWEN38_PREFIX_CACHE=1`, `enable_prefix_caching` and `block_size` 128, lane DP 8 x 4
+1. Start the server with prefix caching (the default; not `QWEN38_PREFIX_CACHE=0`), `enable_prefix_caching` and `block_size` 128, lane DP 8 x 4
    (`data_parallel_size` 8, `max_num_seqs` 4), and a `max_model_len` that fits the prompts. The routing lines need
    the server's DEBUG logging (the dev-mode server has it).
 2. Once it serves, from a second shell (`L` is the server log):
