@@ -4,6 +4,8 @@ M1 = dark.py's fit (5x5 mean, all pixels), M2 = the same on 32x32 px block means
   fit1136.py clip PICTURE CLIP [FRAME...]      stored luma of the clip's frames against the picture (cover-cropped)
   fit1136.py yuv  PICTURE FILE.yuv W H [FRAME...]   the same on raw yuv420p frames
   fit1136.py pair CLIP A B                     frame B against frame A of one clip (all pixels, both measures)
+  fit1136.py png  PICTURE DIR [FRAME...]       lossless RGB frames DIR/%04d.png (a CPU reference's): each against the
+                                               picture as 16 + 219/255 * luma, and each but the first against the first
 As a module: fits(pic_luma_fullrange, stored_luma) -> dict, row(label, d) -> str.
 """
 import json, math, subprocess, sys
@@ -104,3 +106,14 @@ if __name__ == "__main__":
         clip, a, b = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
         ys = clip_luma(clip, [a, b])
         print(row("%s f%d vs f%d" % (clip.split("/")[-1][:20], b, a), fits(ys[a], ys[b], line=(1.0, 0.0))))
+    elif mode == "png":
+        pic, d = sys.argv[2:4]
+        idx = [int(x) for x in sys.argv[4:]] or [0]
+        stored = lambda i: 16.0 + 219.0 / 255.0 * luma601(np.asarray(Image.open("%s/%04d.png" % (d, i)).convert("RGB")))
+        ys = {i: stored(i) for i in idx}
+        h, w = ys[idx[0]].shape
+        p = pic_luma(pic, w, h)
+        for i in idx:
+            print(row("f%d against the picture" % i, fits(p, ys[i])))
+        for i in idx[1:]:
+            print(row("f%d against f%d" % (i, idx[0]), fits(ys[idx[0]], ys[i], line=(1.0, 0.0))))
