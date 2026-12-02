@@ -226,6 +226,7 @@ void write_idle_log(ChipId chip, const DeviceState& st) {
 
 std::vector<ChannelTile> channel_tiles(const DeviceState& st) {
     std::vector<ChannelTile> out;
+    out.reserve(st.tiles.size());
     for (size_t t = 0; t < st.tiles.size(); t++) {
         out.push_back({st.tile_channel[t], st.tiles[t].first, st.tiles[t].second});
     }
