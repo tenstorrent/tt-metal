@@ -47,6 +47,7 @@ def cpu(folder):
 arms = {"authors (r3, fp32 CPU)": ref}
 for name, load, path in (
     ("device, own encode (job 225)", device, D / "out/lx.d/lx.d-c4-s42"),
+    ("device, tt-metal main ef845e9eb28a (1124)", device, D / "out/lx.e/lx.e-c4-s42"),
     ("device, own encode", device, R / "out/lx.d/lx.d-c4-s42-own"),
     ("device, authors' embeddings", device, R / "out/lx.d/lx.d-c4-s42-auth"),
     ("authors' code, authors' embeddings as bf16", cpu, R / "cpu-auth-bf16"),
