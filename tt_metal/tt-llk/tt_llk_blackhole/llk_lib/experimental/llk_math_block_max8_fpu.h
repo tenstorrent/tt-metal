@@ -219,7 +219,7 @@ inline void _llk_math_block_max8_fpu_init_()
  * are gathered through SrcB, SrcA/SrcB are released, and a final SFPU pass takes
  * the odd lanes from the odd-block rows, since GMPOOL writes whole rows only.
  *
- * @param dst_index: Tile index in the acquired BF16 DST half.
+ * @param dst_index: Tile index in the acquired BF16 DST.
  * @param valid_scores: Length of the valid row-major prefix, from zero through 1024.
  * @note Call @ref _llk_math_block_max8_fpu_init_ first. The unpack thread must
  *       issue @ref _llk_unpack_block_max8_fpu_ for each call.
@@ -266,19 +266,21 @@ inline void _llk_math_block_max8_fpu_(std::uint32_t dst_index, std::uint32_t val
  * the other rows of tile dst_index + 1 are scratch. No scores are masked. A
  * block whose maximum is -0.0 or a denormal returns +0.0.
  *
- * @param dst_index: Source tile index in the acquired BF16 DST half. Tile dst_index + 1 must also be in that half.
+ * @tparam Dst: DST sync mode, SyncHalf or SyncFull.
+ * @param dst_index: Source tile index in the acquired BF16 DST. Tile dst_index + 1 must also be in it.
  * @note Needs no init beyond @ref _llk_math_hw_configure_, which leaves ADDR_MOD_7 at zero advance. The unpack
  *       thread must issue @ref _llk_unpack_block_max8_fpu_ for each call. SrcA and SrcB must be configured as Float16_b.
  */
+template <DstSync Dst>
 inline void _llk_math_block_max8_fpu_out_of_place_(std::uint32_t dst_index)
 {
     using namespace block_max8_gmpool;
 
-    // The output rows are immediates relative to tile dst_index, so an output past the half would overwrite the packer's half.
-    LLK_ASSERT(
-        (get_dest_max_tiles_rt<DstSync::SyncHalf, DstTileShape::Tile32x32>() == DEST_NUM_TILES_FP16_HALF),
-        "FPU block max8 out of place requires BF16 DST accumulation");
-    LLK_ASSERT(dst_index + 1 < DEST_NUM_TILES_FP16_HALF, "Output tile dst_index + 1 exceeds the acquired BF16 DST half");
+    // The output rows are immediates relative to tile dst_index, so an output past the acquired DST would overwrite DST
+    // the math thread does not own.
+    constexpr std::uint32_t DEST_SLOTS = get_dest_max_tiles<Dst, false /*ACCUM_MODE*/, DstTileShape::Tile32x32>();
+    LLK_ASSERT((get_dest_max_tiles_rt<Dst, DstTileShape::Tile32x32>() == DEST_SLOTS), "FPU block max8 out of place requires BF16 DST accumulation");
+    LLK_ASSERT(dst_index + 1 < DEST_SLOTS, "Output tile dst_index + 1 exceeds the acquired BF16 DST");
 
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
     math::reset_counters(p_setrwc::SET_ABD_F);

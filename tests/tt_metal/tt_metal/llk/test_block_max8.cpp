@@ -28,9 +28,10 @@ enum class BlockMax8Variant : uint32_t { Sfpu = 0, Fpu = 1, FpuOutOfPlace = 2 };
  * describe the tile/packing geometry and the SFPU or FPU variant; runtime arguments
  * contain a DST index and valid-score count per acquisition. Dispatch twice to
  * exercise program reuse. The out-of-place variant pools all scores of slot dst
- * into slot dst + 1, and slot dst must not change.
+ * into slot dst + 1, and slot dst must not change. With full_sync, the kernel is
+ * compiled for SyncFull DST; it still uses the first eight slots.
  */
-void run_block_max8(distributed::MeshDevice& mesh, BlockMax8Variant variant) {
+void run_block_max8(distributed::MeshDevice& mesh, BlockMax8Variant variant, bool full_sync = false) {
     const bool out_of_place = variant == BlockMax8Variant::FpuOutOfPlace;
     constexpr uint32_t slots = 8;
     constexpr uint32_t block_size = 8;
@@ -136,7 +137,9 @@ void run_block_max8(distributed::MeshDevice& mesh, BlockMax8Variant variant) {
         "tests/tt_metal/tt_metal/test_kernels/compute/block_max8.cpp",
         core,
         ComputeConfig{
-            .fp32_dest_acc_en = false, .compile_args = {tiles, slots, result_rows, static_cast<uint32_t>(variant)}});
+            .fp32_dest_acc_en = false,
+            .dst_full_sync_en = full_sync,
+            .compile_args = {tiles, slots, result_rows, static_cast<uint32_t>(variant)}});
     std::vector<uint32_t> cases;
     for (uint32_t batch = 0; batch < batches; ++batch) {
         cases.push_back(dst_indices[batch % dst_index_count]);
@@ -190,6 +193,18 @@ TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuCompactRowsAndNeighborPreserva
 
 TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuOutOfPlaceKeepsSource) {
     run_block_max8(*devices_.at(0), BlockMax8Variant::FpuOutOfPlace);
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FullSync) {
+    run_block_max8(*devices_.at(0), BlockMax8Variant::Sfpu, true /*full_sync*/);
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuFullSync) {
+    run_block_max8(*devices_.at(0), BlockMax8Variant::Fpu, true /*full_sync*/);
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuOutOfPlaceFullSync) {
+    run_block_max8(*devices_.at(0), BlockMax8Variant::FpuOutOfPlace, true /*full_sync*/);
 }
 
 }  // namespace tt::tt_metal
