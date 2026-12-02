@@ -674,6 +674,8 @@ class Attention(Module):
                 joint_strategy="rear",
                 program_config=self.sdpa_program_config,
                 compute_kernel_config=self.sdpa_compute_kernel_config,
+                # Joint SDPA ignores compute_kernel_config: FP32 accumulation is the ACCURATE recipe.
+                precision=ttnn.SDPAPrecision.ACCURATE if self.sdpa_compute_kernel_config.fp32_dest_acc_en else None,
             )
 
         spatial = ttnn.transformer.concatenate_heads(spatial)
