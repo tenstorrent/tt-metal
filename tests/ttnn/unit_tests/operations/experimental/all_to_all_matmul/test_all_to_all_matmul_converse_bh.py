@@ -154,13 +154,13 @@ def _pcc(a, b):
     return float((a @ b) / den) if den > 0 else float("nan")
 
 
-def check_output(out, case, tag=""):
+def check_output(out, case, tag="", buffer=ttnn.BufferType.L1):
     want = [1, case.attn_shape[1] // N, case.attn_shape[2] * N, case.w_shape[-1]]
     assert list(out.shape) == want, f"{tag} shape {list(out.shape)} != {want}"
     assert out.dtype == ttnn.bfloat8_b
     assert out.layout == ttnn.TILE_LAYOUT
     mc = out.memory_config()
-    assert mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, mc
+    assert mc.buffer_type == buffer and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, mc
     actual = read_back(out)
     expected = case.expected()
     assert len(actual) == N
@@ -243,16 +243,18 @@ def test_converse_shapes_on_one_mesh(mesh_device, device_params):
     [
         (1.0, {"num_links": NUM_LINKS, "topology": ttnn.Topology.Ring}),
         (1.0, {"memory_config": ttnn.L1_MEMORY_CONFIG}),
+        (1.0, {"memory_config": ttnn.DRAM_MEMORY_CONFIG}),
         (0.01, {"num_links": NUM_LINKS, "compute_kernel_config": compute_config()}),
         (8.0, {"compute_kernel_config": compute_config()}),
         (1.0, {"compute_kernel_config": compute_config(ttnn.MathFidelity.HiFi4)}),
     ],
-    ids=["kw_links_topology", "kw_l1_memory_config", "small_values", "large_values", "hifi4"],
+    ids=["kw_links_topology", "kw_l1_memory_config", "kw_dram_memory_config", "small_values", "large_values", "hifi4"],
 )
 def test_converse_keywords_and_values(mesh_device, device_params, scale, kwargs):
     case = Case(mesh_device, 3, scale=scale)
     out = converse(case.attn_tt, case.w_tt, **kwargs)
-    check_output(out, case, tag=f"scale{scale}")
+    buffer = kwargs.get("memory_config", ttnn.L1_MEMORY_CONFIG).buffer_type
+    check_output(out, case, tag=f"scale{scale}", buffer=buffer)
 
 
 @_blackhole
@@ -448,7 +450,13 @@ _BAD_INPUTS = [
         NotImplementedError,
         "fp32_dest_acc_en",
     ),
-    ("output_in_dram", {}, {"memory_config": ttnn.DRAM_MEMORY_CONFIG}, NotImplementedError, "memory_config"),
+    (
+        "output_sharded",
+        {},
+        {"memory_config": ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG},
+        NotImplementedError,
+        "memory_config",
+    ),
     ("topology_mesh", {}, {"topology": ttnn.Topology.Mesh}, NotImplementedError, "topology"),
     # Linear on this ring: the fabric routes the far end over the wrap link
     ("topology_linear_on_ring", {}, {"topology": ttnn.Topology.Linear}, ValueError, "does not wrap"),
@@ -500,13 +508,14 @@ def test_converse_direction_and_mode_errors(mesh_device, device_params, expect_e
 @_blackhole
 @_mesh
 def test_converse_too_large_for_l1_refused(mesh_device, device_params, expect_error):
-    """T=4096 tokens per chip: the output block and the L1-interleaved output do not fit beside the circular buffers;
-    refused up front, not at program creation."""
+    """T=4096 tokens per chip (GLM-5.3 heads): the circular buffers alone (cb::OUT holds every output block of a core)
+    exceed L1, so the call is refused up front, not at program creation, with the output in L1 or in DRAM."""
     mesh_device.enable_program_cache()
     case = Case(mesh_device, 90, attn_shape=(1, 64, 4096, 512), w_shape=(1, 64, 512, 256))
     before = mesh_device.num_program_cache_entries()
-    with expect_error(NotImplementedError, "use fewer tokens per device"):
-        converse(case.attn_tt, case.w_tt)
+    for mem in (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG):
+        with expect_error(NotImplementedError, "use fewer tokens per device"):
+            converse(case.attn_tt, case.w_tt, memory_config=mem)
     assert mesh_device.num_program_cache_entries() == before, "a refused call compiled a program"
 
 
@@ -562,3 +571,23 @@ def test_converse_attn_in_l1(mesh_device, device_params, attn_shape, w_shape):
     out_dram = converse(in_dram, in_l1.w_tt)
     for chip, (a, b) in enumerate(zip(read_back(out_dram), got_l1)):
         assert torch.equal(a, b), f"chip {chip}: attn in L1 differs from attn in DRAM"
+
+
+@_blackhole
+@_mesh
+@pytest.mark.parametrize(
+    "attn_shape, w_shape",
+    [((1, 96, 160, 512), (1, 96, 512, 128)), ((1, 64, 160, 512), (1, 64, 512, 256))],
+    ids=["kimi_k31", "glm_53"],
+)
+def test_converse_output_in_dram(mesh_device, device_params, attn_shape, w_shape):
+    """memory_config=DRAM: the output lands in DRAM-interleaved memory, correct, and bit-identical to the default L1
+    output (the same tiles, only the destination addresses differ)."""
+    case = Case(mesh_device, 94, attn_shape=attn_shape, w_shape=w_shape)
+    out_dram = converse(case.attn_tt, case.w_tt, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    got_dram = check_output(out_dram, case, tag="output in DRAM", buffer=ttnn.BufferType.DRAM)
+    out_l1 = converse(case.attn_tt, case.w_tt)
+    for chip, (a, b) in enumerate(zip(read_back(out_l1), got_dram)):
+        assert torch.equal(a, b), f"chip {chip}: the DRAM output differs from the L1 output"
+    ttnn.deallocate(out_dram)
+    ttnn.deallocate(out_l1)
