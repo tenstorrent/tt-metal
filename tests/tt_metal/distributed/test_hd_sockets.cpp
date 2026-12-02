@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -842,6 +843,11 @@ TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsInvalidBuffers) {
     // A zero or unaligned FIFO breaks the ring arithmetic.
     EXPECT_ANY_THROW(make(*good, 0, /*fifo_size=*/0));
     EXPECT_ANY_THROW(make(*good, 0, kExternalL1FifoSize + 1));
+    // A FIFO whose region would wrap past 32 bits to a size the buffer holds.
+    const uint32_t pcie_alignment = MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+    const uint32_t wrapping_fifo_size = std::numeric_limits<uint32_t>::max() / pcie_alignment * pcie_alignment;
+    EXPECT_ANY_THROW((void)H2DSocket::required_l1_size(*mesh_device_, wrapping_fifo_size, H2DMode::HOST_PUSH));
+    EXPECT_ANY_THROW(make(*good, 0, wrapping_fifo_size));
     // Too small for the config buffer and the FIFO, by its size or by the offset.
     EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, recv_core.core_coord, size - l1_alignment)));
     EXPECT_ANY_THROW(make(*good, l1_alignment));

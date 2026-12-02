@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -1166,7 +1167,16 @@ H2DSocket::H2DSocket(
 uint32_t H2DSocket::required_l1_size(const MeshDevice& mesh_device, uint32_t fifo_size, H2DMode h2d_mode) {
     const auto& hal = mesh_device.impl().metal_env().get_hal();
     const uint32_t config_size = receiver_config_size(hal.get_alignment(HalMemType::L1));
-    return h2d_mode == H2DMode::HOST_PUSH ? config_size + hal.get_alignment(HalMemType::HOST) + fifo_size : config_size;
+    if (h2d_mode != H2DMode::HOST_PUSH) {
+        return config_size;
+    }
+    const uint64_t size = static_cast<uint64_t>(config_size) + hal.get_alignment(HalMemType::HOST) + fifo_size;
+    TT_FATAL(
+        size <= std::numeric_limits<uint32_t>::max(),
+        "An H2D socket with a {} B FIFO takes {} B of L1, past 32 bits.",
+        fifo_size,
+        size);
+    return static_cast<uint32_t>(size);
 }
 
 // Out of line so the unique_ptr<H2DSocketImpl> destructor sees the complete type.

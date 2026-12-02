@@ -137,7 +137,7 @@ public:
      * @brief Bytes a socket takes in a caller's L1 buffer (see the MeshBuffer constructor).
      *
      * The config buffer, then in HOST_PUSH one PCIe alignment of slack and the FIFO, so the FIFO fits at the next
-     * PCIe-aligned address wherever the region starts.
+     * PCIe-aligned address wherever the region starts. Throws if that size does not fit in 32 bits.
      */
     static uint32_t required_l1_size(const MeshDevice& mesh_device, uint32_t fifo_size, H2DMode h2d_mode);
 

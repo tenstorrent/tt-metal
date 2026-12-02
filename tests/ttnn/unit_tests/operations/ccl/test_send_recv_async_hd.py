@@ -805,7 +805,7 @@ def test_send_recv_async_hd_shared_l1(
 @skip_for_wormhole_b0("This test is for blackhole")
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_host_sockets_reject_invalid_l1_tensors(mesh_device, expect_error):
-    """Sockets refuse a tensor in DRAM, on another core, or too small for them."""
+    """Sockets refuse a tensor in DRAM, on another core, or too small for them, and a FIFO past 32 bits."""
     core_coord = ttnn.CoreCoord(0, 0)
     socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
     fifo_size_bytes = 256
@@ -824,6 +824,9 @@ def test_host_sockets_reject_invalid_l1_tensors(mesh_device, expect_error):
     for tensor, message in ((dram, in_l1), (other_core, on_core), (small_d2h, fits)):
         with expect_error(RuntimeError, message):
             ttnn.D2HSocket(mesh_device, socket_core, fifo_size_bytes, tensor)
+    # A FIFO whose region would wrap past 32 bits.
+    with expect_error(RuntimeError, "past 32 bits"):
+        ttnn.H2DSocket.required_l1_size(mesh_device, 0xFFFFFFC0)
 
 
 # Runs in a second process: attaches to the exported H2D socket, writes num_pages pages of 0, 1, 2, ..., reports that
