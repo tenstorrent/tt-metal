@@ -3734,18 +3734,16 @@ void ControlPlane::rebuild_intermesh_exit_maps_from_connections(
     intermesh_exit_fabric_node_ids_.clear();
 
     const auto& mesh_edge_ports_to_chip_id = this->mesh_graph_->get_mesh_edge_ports_to_chip_id();
-    auto to_fabric_node_id = [&](std::uint32_t mesh_raw, const auto& port_id) {
-        return FabricNodeId(MeshId{mesh_raw}, mesh_edge_ports_to_chip_id.at(mesh_raw).at(port_id));
+    auto to_fabric_node_id = [&](MeshId mesh_id, const auto& port_id) {
+        return FabricNodeId(mesh_id, mesh_edge_ports_to_chip_id.at(*mesh_id).at(port_id));
     };
 
     for (const auto& connection : intermesh_connections) {
-        const auto& [exit_mesh_raw, exit_port_id] = std::get<0>(connection);
-        const auto& [peer_mesh_raw, peer_port_id] = std::get<1>(connection);
-        const MeshId exit_mesh{exit_mesh_raw};
-        const MeshId peer_mesh{peer_mesh_raw};
-        const FabricNodeId exit_fn = to_fabric_node_id(exit_mesh_raw, exit_port_id);
+        const auto& [exit_mesh, exit_port_id] = std::get<0>(connection);
+        const auto& [peer_mesh, peer_port_id] = std::get<1>(connection);
+        const FabricNodeId exit_fn = to_fabric_node_id(exit_mesh, exit_port_id);
         intermesh_exit_peer_fabric_node_id_pairs_[exit_mesh][peer_mesh].emplace_back(
-            exit_fn, to_fabric_node_id(peer_mesh_raw, peer_port_id));
+            exit_fn, to_fabric_node_id(peer_mesh, peer_port_id));
         intermesh_exit_fabric_node_ids_[exit_mesh][peer_mesh].insert(exit_fn);
     }
     sort_intermesh_exit_peer_fabric_node_id_pairs(intermesh_exit_peer_fabric_node_id_pairs_);
@@ -4003,18 +4001,20 @@ void ControlPlane::validate_requested_intermesh_connections(
     const auto& mesh_edge_ports_to_chip_id = this->mesh_graph_->get_mesh_edge_ports_to_chip_id();
     auto is_z = [](RoutingDirection d) { return d == RoutingDirection::Z; };
     using Boundary = std::pair<uint32_t, uint32_t>;
-    auto node_of = [&](uint32_t mesh_raw, const port_id_t& port) {
-        return FabricNodeId(MeshId{mesh_raw}, mesh_edge_ports_to_chip_id.at(mesh_raw).at(port));
+    auto node_of = [&](MeshId mesh_id, const port_id_t& port) {
+        return FabricNodeId(mesh_id, mesh_edge_ports_to_chip_id.at(*mesh_id).at(port));
     };
     std::map<std::pair<FabricNodeId, RoutingDirection>, FabricNodeId> dir_peer;  // R2: (node, dir) -> peer node
     std::map<Boundary, std::size_t> resolved_between;  // Part 2: directed (src_mesh, dst_mesh) -> #channels placed
     for (const auto& connection : intermesh_connections) {
-        const auto& [src_mesh_raw, src_port] = std::get<0>(connection);
-        const auto& [dst_mesh_raw, dst_port] = std::get<1>(connection);
+        const auto& [src_mesh, src_port] = std::get<0>(connection);
+        const auto& [dst_mesh, dst_port] = std::get<1>(connection);
+        const uint32_t src_mesh_raw = *src_mesh;
+        const uint32_t dst_mesh_raw = *dst_mesh;
         const RoutingDirection src_dir = src_port.first;
         const RoutingDirection dst_dir = dst_port.first;
-        const FabricNodeId src_node = node_of(src_mesh_raw, src_port);
-        const FabricNodeId dst_node = node_of(dst_mesh_raw, dst_port);
+        const FabricNodeId src_node = node_of(src_mesh, src_port);
+        const FabricNodeId dst_node = node_of(dst_mesh, dst_port);
         resolved_between[{src_mesh_raw, dst_mesh_raw}]++;
 
         // R3/R4: endpoints must agree on Z-ness.
@@ -4405,13 +4405,9 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
             const port_id_t sp = (*src_ports)[k];
             const port_id_t dp = (*dst_ports)[k];
             annotated_intermesh.emplace_back(
-                std::pair<uint32_t, port_id_t>{*link.src_node.mesh_id, sp},
-                std::pair<uint32_t, port_id_t>{*link.dst_node.mesh_id, dp},
-                link.connection_hashes[k]);
+                std::pair{link.src_node.mesh_id, sp}, std::pair{link.dst_node.mesh_id, dp}, link.connection_hashes[k]);
             annotated_intermesh.emplace_back(
-                std::pair<uint32_t, port_id_t>{*link.dst_node.mesh_id, dp},
-                std::pair<uint32_t, port_id_t>{*link.src_node.mesh_id, sp},
-                link.connection_hashes[k]);
+                std::pair{link.dst_node.mesh_id, dp}, std::pair{link.src_node.mesh_id, sp}, link.connection_hashes[k]);
         }
         link.placed = true;
         return true;
@@ -4695,13 +4691,13 @@ AnnotatedIntermeshConnections ControlPlane::convert_port_descriptors_to_intermes
     // Apply this rank's side of the broadcast: (mesh, port_id) + conn_hash -> update directions and peer maps.
     for (const auto& connection : intermesh_connections) {
         const auto& my_side = std::get<0>(connection);
-        if (my_side.first != *my_mesh_id) {
+        if (my_side.first != my_mesh_id) {
             continue;
         }
         const auto& peer_side = std::get<1>(connection);
         const auto new_port_id = my_side.second;
         const auto conn_hash = std::get<2>(connection);
-        MeshId peer_mesh_id{peer_side.first};
+        const MeshId peer_mesh_id = peer_side.first;
 
         // Final logical port is on my_chip; must match a PSD cable row for that fabric node + conn_hash.
         ChipId my_chip = mesh_edge_ports_to_chip_id.at(*my_mesh_id).at(new_port_id);
@@ -4928,12 +4924,12 @@ AnnotatedIntermeshConnections ControlPlane::generate_intermesh_connections_on_lo
                                 .dst_exit_node = asic_neighbor,
                                 .eth_conn = current_eth_conn});
                         intermesh_connections.emplace_back(
-                            std::pair<uint32_t, port_id_t>{*local_mesh_id, local_port_id},
-                            std::pair<uint32_t, port_id_t>{*neighbor_node.mesh_id, neighbor_port_id},
+                            std::pair{local_mesh_id, local_port_id},
+                            std::pair{neighbor_node.mesh_id, neighbor_port_id},
                             cable_hash);
                         intermesh_connections.emplace_back(
-                            std::pair<uint32_t, port_id_t>{*neighbor_node.mesh_id, neighbor_port_id},
-                            std::pair<uint32_t, port_id_t>{*local_mesh_id, local_port_id},
+                            std::pair{neighbor_node.mesh_id, neighbor_port_id},
+                            std::pair{local_mesh_id, local_port_id},
                             cable_hash);
 
                         // Update exit node directions
