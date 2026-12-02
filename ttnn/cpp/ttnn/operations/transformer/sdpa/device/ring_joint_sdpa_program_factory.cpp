@@ -2530,6 +2530,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     tt::DataFormat sum_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     // Use fp32 precision for cb_qk_im when fp32 accumulation is enabled so operations on QK retain precision.
     tt::DataFormat qk_im_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    // The eager path (fp32_dest_acc_en) builds lse = scale * max + log(sum) in the max CBs and round-trips it through
+    // cb_stats_in/out and the stats tensor every ring iteration. compute_output_specs makes that tensor fp32 there, so
+    // the max CBs and the stats staging CBs follow it; the streaming path keeps bf16.
+    const tt::DataFormat lse_df = tt::tt_metal::datatype_to_dataformat_converter(stats_output_tensor.dtype());
+    TT_FATAL(
+        lse_df == stats_df || !use_streaming_compute,
+        "ring_joint_sdpa: the streaming compute path expects a bf16 stats tensor, got {}",
+        lse_df);
+    const tt::DataFormat max_df = lse_df;
 
     uint32_t q_tile_size = tt::tile_size(q_df);
     uint32_t k_tile_size = tt::tile_size(k_df);
@@ -2541,6 +2550,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     uint32_t stats_tile_size = tt::tile_size(stats_df);
     uint32_t sum_tile_size = tt::tile_size(sum_df);
     uint32_t qk_im_tile_size = tt::tile_size(qk_im_df);
+    uint32_t lse_tile_size = tt::tile_size(lse_df);
 
     log_debug(tt::LogOp, "q_data_format: {}", q_df);
     log_debug(tt::LogOp, "k_data_format: {}", k_df);
@@ -2599,8 +2609,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t cb_qk_im = allocate_tile_cb(qk_tiles, qk_im_tile_size, qk_im_df);
     const uint32_t cb_out_im_A = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
     const uint32_t cb_out_im_B = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
-    const uint32_t cb_max_A = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
-    const uint32_t cb_max_B = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
+    const uint32_t cb_max_A = allocate_tile_cb(statistics_tiles, lse_tile_size, max_df);
+    const uint32_t cb_max_B = allocate_tile_cb(statistics_tiles, lse_tile_size, max_df);
     const uint32_t cb_sum_A = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     const uint32_t cb_sum_B = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     const uint32_t cb_exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
@@ -2612,11 +2622,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // Q and uses neither, so it aliases them to existing CBs to keep the compile-time ABI without reserving L1.
     const bool needs_accumulator_staging_cbs = !has_sliding_window || ksplit_count > 1;
     const uint32_t cb_stats_in =
-        needs_accumulator_staging_cbs ? allocate_tile_cb(statistics_tiles, im_tile_size, im_df) : cb_max_A;
+        needs_accumulator_staging_cbs ? allocate_tile_cb(statistics_tiles, lse_tile_size, lse_df) : cb_max_A;
     const uint32_t cb_prev_out =
         needs_accumulator_staging_cbs ? allocate_tile_cb(out_im_tiles, out_tile_size, out_df) : cb_out;
     const uint32_t cb_stats_out =
-        needs_accumulator_staging_cbs ? allocate_tile_cb(statistics_tiles, im_tile_size, im_df) : cb_max_B;
+        needs_accumulator_staging_cbs ? allocate_tile_cb(statistics_tiles, lse_tile_size, lse_df) : cb_max_B;
 
     // Streaming compute v2: 1-tile recip scratch CB for normalize_row_streaming.
     // cb_scale_in is live in ring joint, so streaming uses a dedicated scratch CB.

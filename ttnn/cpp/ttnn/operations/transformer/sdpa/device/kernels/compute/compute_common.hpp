@@ -2156,10 +2156,15 @@ void sdpa_inner_loop(
                 uint32_t alias_sub = alias_mm2_cur_out;       // empty
 
                 // alias_sig = sigmoid(alias_cur_lse - cb_lse_in)
+                // The LSE CBs are fp32 with fp32 dest accumulation while the output CBs stay bf16, so set the
+                // formats here rather than inherit them from the output rescale above.
+                reconfig_data_format(alias_cur_lse, cb_lse_in);
+                pack_reconfig_data_format(alias_sig);
                 sigmoid_sub(alias_cur_lse, cb_lse_in, alias_sig, Sq_chunk_t);
 
                 // alias_sub = cb_prev_out - alias_cur_out
                 reconfig_data_format(cb_prev_out, alias_cur_out);
+                pack_reconfig_data_format(alias_sub);
                 sub_block(cb_prev_out, alias_cur_out, alias_sub, out_chunk_tiles);
                 // alias_sub *= alias_sig
                 reconfig_data_format(alias_sub, alias_sig);
@@ -2186,6 +2191,7 @@ void sdpa_inner_loop(
                 pack_reconfig_data_format(cb_out);
                 copy_block(alias_mm2_prev_out, cb_out, out_chunk_tiles);
 
+                reconfig_data_format_srca(alias_prev_max);
                 pack_reconfig_data_format(cb_lse_out);
                 copy_block(alias_prev_max, cb_lse_out, Sq_chunk_t);
             }

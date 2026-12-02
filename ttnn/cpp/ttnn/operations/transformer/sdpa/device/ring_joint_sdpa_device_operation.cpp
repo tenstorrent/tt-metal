@@ -1245,13 +1245,19 @@ RingJointSDPAResultSpec RingJointSDPADeviceOperation::compute_output_specs(
     // head dim as v head dim
     out_shape[3] = v_head_dim;
 
+    // fp32_dest_acc_en selects the eager path, which carries one LSE per row across ring iterations. A bf16 LSE
+    // (|lse| ~ 10) is off by up to ~0.03, a few-percent error in every merge weight; keep it fp32 there. The
+    // streaming path (fp32_dest_acc_en=false) stores max and sum separately and keeps bf16.
+    const DataType stats_dtype =
+        get_fp32_dest_acc_en(args.compute_kernel_config) ? DataType::FLOAT32 : DataType::BFLOAT16;
+
     return {
         tt::tt_metal::TensorSpec(
             out_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config)),
         tt::tt_metal::TensorSpec(
             joint_output_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config)),
         tt::tt_metal::TensorSpec(
-            stats_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config))};
+            stats_shape, TensorLayout(stats_dtype, PageConfig(Layout::TILE), args.output_memory_config))};
 }
 
 RingJointSDPAResult RingJointSDPADeviceOperation::create_output_tensors(
