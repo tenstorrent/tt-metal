@@ -13,6 +13,7 @@
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt;
 using namespace tt::constants;
@@ -219,16 +220,13 @@ ttnn::device_operation::ProgramArtifacts ShardedToInterleavedProgramFactory::cre
 
     // Optional compute kernel for data-format conversion.
     if (convert_df) {
-        // Every field of the legacy ComputeConfigDescriptor{} was left at its default, and the
-        // Metal 2.0 ComputeHardwareConfig defaults match those field for field (HiFi4; math_approx_mode
-        // false = Precise SFPU; bfp8_pack_precise false = Approximate pack; fp32_dest_acc_en
-        // false; dst_full_sync_en false = double_buffer_dest true), so an all-default config
-        // reproduces the legacy settings exactly.
+        // All-default config reproduces the legacy ComputeConfigDescriptor{}. fp32 -> bf16 (the predicate
+        // excludes Quasar) switches to a 32-bit DEST so the packer rounds to nearest instead of truncating.
         ComputeHardwareConfig compute_hw = ComputeHardwareConfig{};
-        if (input.device()->arch() == tt::ARCH::QUASAR) {
-            // The WH/BH config sets no fields, so the Quasar config copies none.
-            // TODO(#52269): Quasar unpack_modes are copied from WH/BH and not yet optimized for Quasar.
-            compute_hw = ComputeHardwareConfig{};
+        if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+                input.device()->arch(), input_data_format, output_data_format)) {
+            compute_hw.enable_32_bit_dest = true;
+            compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{IN_DFB, UnpackMode::UnpackToSrc}};
         }
         kernels.push_back(KernelSpec{
             .unique_id = COMPUTE,
