@@ -163,8 +163,9 @@ from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
 MESH = (8, 4)
 CHUNK = 4096  # the stack's chunk on 32 chips: 128-token blocks, the stripe decode addresses
 # The stack's dispatch-buffer capacity factor: rows of a MoE layer's dispatch buffer = factor x the pass's tokens (+ a
-# tile an expert). 8 = the picks a token: the whole-expert layers' buffers hold every pass. The sliced layers are
-# built with tt/hy4/shared_experts.py capacity_factor(this): 4 unless HY4_SHARED_CAPACITY says otherwise.
+# tile an expert). 8 = the picks a token: the whole-expert layers' buffers hold every pass. The sliced layers have
+# the picks a token as their own default (tt/hy4/shared_experts.py capacity_factor; HY4_SHARED_CAPACITY=stack
+# takes this number instead, <n> a smaller buffer).
 CAPACITY_FACTOR = 8
 PREFILL_LAYOUT = "glm_prefill_sp8_tp4"  # the layout the stack can run today (its tp32 is refused at start)
 PREFILL_L1_SMALL = 1536  # what the stack opens the mesh with

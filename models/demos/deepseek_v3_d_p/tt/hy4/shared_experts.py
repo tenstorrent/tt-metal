@@ -101,17 +101,23 @@ def _trims(value: str | None = None) -> frozenset:
     return frozenset(names)
 
 
-def capacity_factor(stack_factor: int, default: int = 4) -> int:
-    """Rows of a sliced layer's dispatch buffer, in chunks of the pass's tokens, for a layer of a stack whose
-    dispatch-buffer capacity factor is ``stack_factor`` (tt_prefill_block.py hands it down). HY4_SHARED_CAPACITY:
-      unset    ``default`` (4: the buffers as they have been measured; a column of 64 experts that gets more than
-               about 4 picks a token of a FULL pass does not fit: TtSlicedRoutedExperts, "cap")
-      stack    the stack's own factor (Hy4's bridge builds with 8 = the picks a token: no pass can overflow)
-      <n>      n
-    The factor is the same number for the whole-expert layers (rows = factor x tokens + a tile an expert)."""
+def capacity_factor(topk: int, stack_factor: int | None = None) -> int:
+    """Rows of a sliced layer's dispatch buffer, in chunks of the pass's tokens (rows = factor x tokens + a tile an
+    expert), for a model of ``topk`` picks a token. HY4_SHARED_CAPACITY:
+      unset    ``topk``: every (token, pick) pair of a column has a row whatever the picks are, so no pass can
+               overflow the buffer. This is the default because overflow is NOT handled (TtSlicedRoutedExperts,
+               "cap") and the host cannot see it coming: with a buffer of 4 x the tokens a column that got about 6
+               picks a token came out wrong in 609 of 1,024 and in 3,543 of 4,096 tokens on the board
+               (tests/hy4/test_hy4_sliced_cell.py test_sliced_cell_overfull with HY4_PF_CELL_CAPACITY=4). The larger
+               buffer changes no value and no time that was measured while nothing overflows (the stack's cache rows
+               at 78 layers equal in every bit, the pass within 0.3 %).
+      <n>      n: an explicit smaller buffer (it warns at build; 4 is the buffer of the forms before 2026-12-02)
+      stack    the factor of the stack that builds the layer (``stack_factor``: tt_prefill_block.py hands its
+               dispatch_buffer_capacity_factor down; Hy4's bridge builds with 8). Without a stack: ``topk``.
+    """
     value = os.environ.get("HY4_SHARED_CAPACITY", "").strip()
-    if not value:
-        return int(default)
+    if not value or (value == "stack" and stack_factor is None):
+        return int(topk)
     factor = int(stack_factor) if value == "stack" else int(value)
     assert factor >= 1, f"HY4_SHARED_CAPACITY={value!r}"
     return factor
@@ -122,14 +128,6 @@ def buffer_rows(tokens: int, capacity: int, local: int = 64, topk: int = 8) -> i
     ``topk`` picks a token: every pair then has a row) and a tile of alignment per local expert, in whole tiles."""
     rows = min(int(capacity), int(topk)) * tokens + ttnn.TILE_SIZE * (local - 1)
     return -(-rows // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-
-
-def work_bytes(tokens: int, capacity: int, emb_dim: int = 6144, local: int = 64, topk: int = 8) -> int:
-    """DRAM a chip the sliced path's own tensors take at their worst in a pass (arithmetic from the shapes): the
-    routed experts' BFP8 output [rows, emb] in tiles beside the dispatch buffer or beside its row-major copy
-    ([rows, emb] bf16 each)."""
-    rows = buffer_rows(tokens, capacity, local, topk)
-    return rows * 2 * emb_dim + rows // ttnn.TILE_SIZE * (emb_dim // ttnn.TILE_SIZE) * BF8_TILE_BYTES
 
 
 def _page(row_bytes: int) -> int:
@@ -217,7 +215,7 @@ class TtSlicedRoutedExperts:
         sp_topology,
         tp_topology,
         activation,
-        capacity_factor: int = 4,
+        capacity_factor: int | None = None,
         compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI,
         routing_use_l1_small_for_semaphores: bool = False,
     ):
@@ -235,8 +233,8 @@ class TtSlicedRoutedExperts:
         self.activation, self.compute_kernel_config = activation, compute_kernel_config
         # rows of the chip's dispatch buffer: capacity_factor x the chunk's tokens (a chip reads the rows of ALL the
         # (token, pick) pairs of its column's experts: 2 x the tokens when the picks are even over the 4 columns),
-        # and a tile of alignment per local expert. With capacity_factor = the picks a token every pair has a row.
-        # With less, a column whose regions (each rounded up to a tile) need more than ``cap`` rows OVERFLOWS, and
+        # and a tile of alignment per local expert. With capacity_factor = the picks a token (None: the default)
+        # every pair has a row. With less, a column whose regions (each rounded up to a tile) need more than ``cap`` rows OVERFLOWS, and
         # that is NOT handled: the counts and region offsets stay whole (offset_cumsum knows no cap), the pairs at
         # and past row ``cap`` get the skip value as their row (shared_index.cpp), are not gathered and not
         # computed (unit_reader.cpp stops at the buffer's end; the stock op reads past the dispatch buffer for
@@ -246,6 +244,8 @@ class TtSlicedRoutedExperts:
         # on the device only (masked_bincount inside the pass): the host cannot refuse such a pass. So a factor
         # below the picks a token is right only while no column of a pass exceeds it (``overflows``: the host's
         # check for a test that knows the picks).
+        if capacity_factor is None:
+            capacity_factor = num_experts_per_tok
         self.capacity_factor = min(int(capacity_factor), num_experts_per_tok)
         self.cap = buffer_rows(self.tokens, capacity_factor, self.local, num_experts_per_tok)
         global _CAPACITY_WARNED
@@ -255,7 +255,7 @@ class TtSlicedRoutedExperts:
                 f"HY4_G50S sliced routed experts: dispatch buffer {self.cap} rows = {self.capacity_factor} x "
                 f"{self.tokens} tokens + alignment, less than the {num_experts_per_tok} picks a token: a pass with "
                 f"more pairs in one column of {self.local} experts is computed wrong and nothing raises "
-                f"(HY4_SHARED_CAPACITY=stack sizes the buffer for every pass)"
+                f"(the default, {num_experts_per_tok}, holds every pass)"
             )
         self.gate_views, self.up_views, self.down_views = shared.views(emb_dim)
         self.stage_times = bool(os.environ.get("HY4_SHARED_STAGE_TIMES"))

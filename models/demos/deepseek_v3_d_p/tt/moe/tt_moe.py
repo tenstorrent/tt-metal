@@ -425,8 +425,9 @@ class TtMoe(LightweightModule):
                 model shares (tt/hy4/shared_experts.py); this layer's whole-expert weights are not loaded, and
                 dispatch / combine are not used. Needs the 2D-TP shared expert and no latent space.
             hy4_shared_capacity_factor: rows of a chip's dispatch buffer of a sliced layer, in chunks of the pass's
-                tokens (None: tt/hy4/shared_experts.py capacity_factor, 4 unless HY4_SHARED_CAPACITY says
-                otherwise). Below num_experts_per_tok a pass can overflow the buffer: see TtSlicedRoutedExperts.
+                tokens (None: tt/hy4/shared_experts.py capacity_factor: num_experts_per_tok, where no pass can
+                overflow the buffer, unless HY4_SHARED_CAPACITY names a smaller one). Below num_experts_per_tok a
+                pass can overflow and overflow is not handled: see TtSlicedRoutedExperts.
             sp_axis: Mesh axis the dispatch groups (SP) run along; TP is the other axis. 0 (default)
                 is the 8x4 Galaxy layout; 1 puts SP on the 4-wide ring axis for the 4x4 prefill
                 stages. Dispatch / combine run on sp_axis; the gate all-reduce, shared expert, latent
