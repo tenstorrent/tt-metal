@@ -69,6 +69,12 @@ constexpr uint32_t pv_w = get_named_compile_time_arg_val("recipe_pv_w");
 // STANDARD, FAST: the most K tiles a PV accumulates in DEST before the packer adds it to O in FP32 (the policy's
 // pv_fold_tiles; 0: no limit).
 constexpr uint32_t pv_fold = get_named_compile_time_arg_val("recipe_pv_fold");
+// srcA operands with no low mantissa bits (dequantized power-of-two-scaled FP8: at most four significant bits). The
+// fidelity phases that multiply srcA's low bits (1 and 3) then add exactly zero, so dropping them leaves every result
+// bit-identical: BALANCED's QK runs phases 0 and 2 (not 0, 1, 2) on its first qk_short_srca_tiles inner tiles (K's
+// dequantized latent; the RoPE tiles after them keep all three), and PV (V = the latent) runs phase 0 of its HiFi2.
+constexpr uint32_t qk_short_srca_tiles = get_named_compile_time_arg_val("recipe_qk_short_srca_tiles");
+constexpr bool pv_short_srca = get_named_compile_time_arg_val("recipe_pv_short_srca") != 0;
 
 constexpr bool k_tail = k_primary_rows > 0;
 constexpr bool sink = sink_cb != 0;

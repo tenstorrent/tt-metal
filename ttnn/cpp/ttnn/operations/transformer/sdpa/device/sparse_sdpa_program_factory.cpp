@@ -674,6 +674,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // token's last chunk (recipe_ring_mask 0) and keeps each pass's state resident.
     auto compute_args = recipes::recipe_named_args(layout.compute.named_compile_time_args);
     recipes::set_named_arg(compute_args, "recipe_ring", 1);
+    if (d.scaled_kv && policy.selection.recipe == recipes::Recipe::C) {
+        // Scaled FP8 KV (power-of-two scales, sparse_sdpa.hpp): K's dequantized latent tiles (the first vDHt of K^T's
+        // inner dim) and V (the latent) carry at most FP8's four significant bits, so the fidelity phases that multiply
+        // srcA's low bits add zero: BALANCED's QK takes phases 0 and 2 on them, its PV phase 0. Bit-identical outputs
+        // (recipe_config.hpp recipe::qk_short_srca_tiles; main's sparse_sdpa drops the same phases, #67681).
+        recipes::set_named_arg(compute_args, "recipe_qk_short_srca_tiles", vDHt);
+        recipes::set_named_arg(compute_args, "recipe_pv_short_srca", 1);
+    }
     if (d.use_attention_sink) {
         recipes::set_named_arg(compute_args, "recipe_sink_cb", sparse_cb::sink);
         recipes::set_named_arg(compute_args, "recipe_sink_bf16", 1);
