@@ -79,7 +79,8 @@ struct FlatRoutedExpertPlan {
     uint32_t weight_block_tiles = 1;     // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
     uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
     uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
-    uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: 2 expert slices (K-blocks)
+    uint32_t gate_up_ring_experts = 2;           // expert slices the gate/up weight ring holds (2, or 1 where 2 do not fit)
+    uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: gate_up_ring_experts slices (K-blocks)
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
