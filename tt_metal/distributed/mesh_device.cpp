@@ -1404,7 +1404,7 @@ void MeshDeviceImpl::release_completed_workloads(
     const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
     auto lock = lock_api();
     auto& held = held_workloads_.at(mesh_cq.id());
-    auto& command_queue = *mesh_command_queues_.at(mesh_cq.id());
+    auto& command_queue = *mesh_command_queues_[mesh_cq.id()];
     // Releasing on completion would free, and so let later allocations reuse, at different points on different hosts.
     const bool release_on_completion = !spans_hosts();
     std::erase_if(held, [&](const HeldWorkload& h) {

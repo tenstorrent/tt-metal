@@ -410,10 +410,16 @@ TEST_F(UncachedWorkloadLifetimeTest, HeldWorkloadDoesNotBlockOtherSubDevice) {
 
         (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
         EXPECT_EQ(num_pending(), 1u);
+        // The opener's kernel binary upload is a buffer write, which waits for every sub-device of the stall group, so
+        // the gated op must be out of it.
+        mesh_device_->set_sub_device_stall_group({{tt::tt_metal::SubDeviceId{1}}});
         (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(Attrs{.global_semaphores = {gate}}, args);
         // Hangs if holding the gated op stalls the opener's dispatch.
         tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+        EXPECT_EQ(num_pending(), 1u) << "A finish of the opener's sub-device should not release the gated op";
 
+        mesh_device_->reset_sub_device_stall_group();
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
         EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
         EXPECT_EQ(num_pending(), 0u);
     }
