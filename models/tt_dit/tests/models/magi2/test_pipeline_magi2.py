@@ -204,9 +204,10 @@ def test_preview_pass_time(mesh_device):
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
     model.speculate = True  # the speculative MoE path first; host-read passes below on the same node
-    if os.environ.get("MAGI2_FUSED_AB") == "1":  # the tiered path except in the A/B (MAGI2_FUSED_EXPERTS may be set)
-        for m in _moes(model):
-            m.fused_experts = False
+    # The tiered MoE path for the measurements below (they read its loads and stats); the fused default is measured
+    # against it in the same-job A/B (MAGI2_FUSED_AB, on unless 0).
+    for m in _moes(model):
+        m.fused_experts = False
     (t_len, h, w), n_audio = pipe.latent_shape(seconds, width, height)
     gen = torch.Generator().manual_seed(SEED)
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
@@ -243,7 +244,7 @@ def test_preview_pass_time(mesh_device):
 
     batched_first, batched, batched_phase_s, batch_diff, batched_host_read = None, None, None, None, None
     hot_off_host_read = None
-    fused_ab, fused_ab_result = os.environ.get("MAGI2_FUSED_AB") == "1", {}
+    fused_ab, fused_ab_result = os.environ.get("MAGI2_FUSED_AB", "1") == "1", {}
     try:
         model.speculate = False  # the pipeline default: MoE loads read per layer
         batched_first = batched_pass()[0]
@@ -420,9 +421,9 @@ def test_preview_layer_profile(mesh_device):
     seq = model.sequence((t_len, h, w), n_audio, TEXT_TOKENS[0])
     rows = model.prepare_text(seq, text)
     model.speculate = False  # host-read MoE loads in both runs: the profiled run compiles nothing new
-    if os.environ.get("MAGI2_FUSED_PROF") == "1":  # routed experts as one fused op
+    if "MAGI2_FUSED_PROF" in os.environ:  # 1: routed experts as one fused op (the default), 0: the tiered path
         for m in _moes(model):
-            m.fused_experts = True
+            m.fused_experts = os.environ["MAGI2_FUSED_PROF"] == "1"
     model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
@@ -582,7 +583,7 @@ def test_preview_real_velocity(mesh_device):
         (vc, _), (vu, _) = model.forward_cfg(pair, model.pair_text_rows(rows), inp["video"], inp["audio"], inp["t"])
         out[f"repeat{r}_cond_vs_first"] = _pcc(vc, batched[0][0])
         out[f"repeat{r}_finite"] = bool(torch.isfinite(vc).all() and torch.isfinite(vu).all())
-        out[f"repeat{r}_moe_stats_first3"] = [str(m.stats[-1]) for m in _moes(model)[:3]]
+        out[f"repeat{r}_moe_stats_first3"] = [str(m.stats[-1]) for m in _moes(model)[:3] if m.stats]
         try:
             out[f"repeat{r}_max_expert_load"] = max(int(m.stats[-1][1]) for m in _moes(model))
         except (TypeError, ValueError, IndexError):

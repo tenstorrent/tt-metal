@@ -342,8 +342,9 @@ class CoreMultiHeadMoE(Module):
         # replicated hot experts (_hot), opt-in: slower in the pass test and out of DRAM in the pipeline (job 248364)
         self.hot = os.environ.get("MAGI2_HOT", "0") == "1"
         self.hot_min = 0  # at least this many hot experts per head (tests)
-        # Routed experts as one fused op (`_fused_experts`), opt-in: no host read, no tiers, no weight gather.
-        self.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "0") == "1"
+        # Routed experts as one fused op (`_fused_experts`), the default: no host read, no tiers, no weight gather.
+        # MAGI2_FUSED_EXPERTS=0: the tiered path (host-read loads, capacity tiers, optional speculation / hot experts).
+        self.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "1") == "1"
         self._fused_w: list[list[ttnn.Tensor]] | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -379,7 +380,7 @@ class CoreMultiHeadMoE(Module):
                 ttnn.deallocate(t)
         self._fused_w = None
 
-    # ---- routed experts as one fused op (MAGI2_FUSED_EXPERTS=1)
+    # ---- routed experts as one fused op (the default; MAGI2_FUSED_EXPERTS=0 for the tiered path)
     # `unified_routed_expert_moe` (deepseek_prefill) in its precise mode (HiFi4, fp32 DEST and partials, bf16 x and
     # hidden) runs every local (head, expert) on its own routed rows in one program: it gathers the rows by
     # x_row_index, runs gate / up, swiglu7 (its SwiGLU-OAI: clamp 7, alpha 1.702, up + 1), down, and writes each
