@@ -1173,6 +1173,15 @@ notes:
     switches; 0.1 ms a drain), more regions at shorter phases. Any change that adds regions, pieces or segments (more windows,
     8 segments, index-driven sends) must keep host time a chunk flat or lower: build the table without Python per piece
     (vectorised / native), off the GIL-contended path, reuse it across regions; measure host ms a chunk next to the walls.'
+- id: OV-111
+  tasks:
+  - PK8.2
+  status: open
+  t: '2026-12-02T05:54:44'
+  text: 'Settings lint left by CL.1: ttnn/ttnn/bringup/flat_routed_expert_ttnn/persist_l1.py (moved unchanged from combine_rf)
+    reads PERSIST_L1_SEMS and PERSIST_L1 from the environment (lines 21, 26). A fork must take them as op arguments from
+    tt/settings.py (or mark a pure diagnostic knob `diagnostic` on that line). Fix it in this task; no behaviour change
+    at the defaults (48 slots, not small).'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
