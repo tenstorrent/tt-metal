@@ -13,14 +13,23 @@ message id 2382: memory file preference-model-accuracy-method-standing-user-msg-
   clips/; TABLE.txt and pairs/ still to write).
 - Ledger: blx04 changes #6919 (data folder), #6920 (result folder).
 
-## Live jobs (02:15 PST 12-02)
-- ref-r1d (run 4100's launch; log tt-project/state/runs/4100/ref-r1d.log): authors' HyperFlow, c4 text, seed 42.
-  Forward 7 ended 02:00 PST (21-23.7 min a forward); forward 8 about 02:23 PST, decode about 15 min: ends about 02:40 PST.
-- ref-ex4-hf (run 4100's launch): authors' HyperFlow, ex4 start frame, seed 44. Forward 2 ended 01:57 PST (22.7, 23.3 min);
-  ends about 04:15-04:30 PST.
-- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log): chain1124.sh per label, in this order:
-  tw-lxe (blx04 job 127, main's LightX2V, adopted from run 4100's driver), tw-hfd, tw-hfe, tw-lxs, tw-lxd. Never jump
-  the line. tw-hfe needs 150 GB of host memory, so it waits for R1 to end.
+## Live jobs (03:00 PST 12-02)
+- 02:32 PST: a box-wide out-of-memory kill (kernel log: global_oom, called by a python of another tenant's device job
+  126) took R1 in its decode and ex4-hf in its 4th forward, plus a sibling's reference. blx04 has 566 GB, no swap; a
+  reference holds 136 GB. All finished forwards are on disk. Since then refrun.sh (root commit f11bcff0f410) starts a
+  run only with NEED + 100 GB free (WAIT_MEM=1 waits up to 8 h, else exit 75), gives it oom_score_adj 1000 and ends
+  it (exit 75, forwards kept) once the box has under 40 GB free; ref1124.py --replay-only (REPLAY_ONLY=1) loads the
+  transformer as stored and only decodes (the process stayed at 14 GB).
+- ref-r1e (run 4136's launch; tt-project/state/runs/4136/ref-r1e.log, .rc): R1's decode, REPLAY_ONLY=1, started
+  02:49 PST, 8 forwards replayed in 26 s; ends about 03:10 PST (ref-r1/DONE, frames/, r1.mp4, authors-export.mp4).
+- ref-ex4-hf2 (run 4136's launch; .../runs/4136/ref-ex4-hf2.log, .rc): WAIT_MEM=1, waits for 240 GB free (155-190 GB
+  at 02:55 PST: task 1135's ab-ex4-b holds 130 GB and has 6 forwards left, about 04:55 PST; task 1125's two ComfyUI
+  references hold about 80 GB each). Forwards 0-2 on disk; 5 forwards x 23 min + decode = 2.2 h once it starts.
+  Relaunch the same way if it exits 75: `ttp detach <name> --cores 8 --mem-gb 140 -- env WAIT_MEM=1 bash
+  tt-project/t1124/refrun.sh r1 ref-ex4-hf 24-27,52-55 <data>/ex4-prompt.txt <data>/ex4-first-448x256.png 44`.
+- twins1124b (run 4128's launch; tt-project/state/runs/4128/twins1124b.log): chain1124.sh per label: tw-lxe done
+  (blx04 job 127), tw-hfd is blx04 job 136 (queued 02:50 PST), then tw-hfe (needs 150 GB of host memory), tw-lxs,
+  tw-lxd. Never jump the line.
 - tw-hfs is done: blx04 job 114, clips hf.s-c4-s42, hf.s-c4-s42-sol0, hf.s-ex4-s44 in out/hf.s/. Its tw-hfs.done says 1
   because run1124.sh's pass check matched a loader log line ("0 failed"); the test passed (fixed, 6c309df7b174).
   hf.s-c4-s42-sol0's record says pattern_ran "ssssssss": a driver label fault (fixed); it ran the dense ring on every
@@ -77,13 +86,26 @@ Rows are appended to look2/look1124.jsonl. Each reading goes to the user by `ttp
   Difference stills (static/windows-ex4.hf-twin-over-lx-reference.png): the twin's letter edges change in bursts
   (frames 30, 70, 90 lit; 50, 110 near black); the reference's windows are crossed by colour blobs.
 
+- lx.e twins read (run 4136; blx04 job 127, tt-metal main's tree of task 1108, LightX2V, 448x256, 124 frames), sent
+  by notify 03:00 PST. Stills (output folder look/twin-main-over-authors.lightx2v-{ex4,c4}.frames.png): the device
+  twin shows the authors' picture frame by frame, with the same colour blobs at the same places (ex4: blue top right
+  f4, black top left f12, blue and red f120; c4: the same small red and green patches). So the blobs are the LightX2V
+  adapter at 448x256, not the reference set-up and not the device.
+  lx.e-ex4-s44 lossless shares f0-12 / f24: 0.97 0.96 1.03 1.07 1.08 1.09 1.09 1.09 1.08 1.02 1.01 1.01 1.01; plain f0
+  1332, f24 1376, f120 1235 (authors: 1398, 1323, 1245). dark.py frame 0: 0.863 x pic + 12.8 (601; authors 0.869 x +
+  12.8); f8/f24/f120 against f0 on still pixels 0.992 x + 1.0, 0.991 x + 1.1, 0.989 x + 1.3 (authors 0.989-0.991 x +
+  0.7..1.3). Method fit on still pixels (27%): f0 0.874 x + 11.3, f120 0.865 x + 12.5. Static windows 6.8 and 7.8:
+  blobs cross them.
+  lx.e-c4-s42 lossless shares: 1.10 1.00 1.00 1.03 1.08 0.94 0.95 0.95 0.98 0.90 0.90 0.86 0.88; plain f0 1199, f24 1091,
+  f120 1187 (R3: 1298, 1212, 1278: the twin is 8-10% lower; not visible on the stills at this size).
+
 ## Next
 0. Every reading from here on in the method's forms (look1124.py prints them; give --picture for ex4), each number
    quoted only after its difference stills or crops were read.
-1. R1 (about 02:35 PST): look1124.py on ref-r1/frames, stills, notify (clip path, minutes a forward); copy the clip to
+1. R1 (about 03:10 PST): look1124.py on ref-r1/frames, stills, notify (clip path, minutes a forward); copy the clip to
    clips/; sheet1124.py again: its "reference" column then stands beside hf.s (tree defaults and Sol off), with PSNR and
    the pair clips. Say whether the authors' clip is sharper than the full-attention twin on the same crops.
-2. ex4-hf (about 04:15-04:30 PST): the same with --picture, then the one-line answers of message id 2375 (same curves?
+2. ex4-hf (end not known, see Live jobs): the same with --picture, then the one-line answers of message id 2375 (same curves?
    same LightX2V-over-HyperFlow gap? frame 0 faithful?). Say 448x256, 124 frames against the user's 1344x768, 10 s.
 3. Each twin label as its <name>.done appears (tw-lxe, tw-hfd, tw-hfe, tw-lxs, tw-lxd): look1124.py, stills, notify.
    tw-hfd and tw-hfe keep the latents after each forward: sheet1124.py compares them with the references' forwardNN.pt.
