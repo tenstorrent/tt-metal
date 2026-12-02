@@ -345,6 +345,10 @@ class CoreMultiHeadMoE(Module):
         # replicated hot experts (_hot), opt-in: slower in the pass test and out of DRAM in the pipeline (job 248364)
         self.hot = os.environ.get("MAGI2_HOT", "0") == "1"
         self.hot_min = 0  # at least this many hot experts per head (tests)
+        # Routed experts as one fused op (`_fused_experts`), the default: no host read, no tiers, no weight gather.
+        # MAGI2_FUSED_EXPERTS=0: the tiered path (host-read loads, capacity tiers, optional speculation / hot experts).
+        self.fused_experts = os.environ.get("MAGI2_FUSED_EXPERTS", "1") == "1"
+        self._fused_w: list[list[ttnn.Tensor]] | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -362,6 +366,7 @@ class CoreMultiHeadMoE(Module):
     def deallocate_weights(self) -> None:
         self._drop_spec()
         self._drop_ranked()
+        self._drop_fused()
         for key in [k for k in self._consts if isinstance(k, tuple) and k[0] == "gate_chunks"]:  # from the gate
             self._consts.pop(key)
         super().deallocate_weights()
@@ -371,6 +376,87 @@ class CoreMultiHeadMoE(Module):
             for t in w:
                 ttnn.deallocate(t)
         self.ranked = None
+
+    def _drop_fused(self) -> None:
+        for ws in self._fused_w or []:
+            for t in ws:
+                ttnn.deallocate(t)
+        self._fused_w = None
+
+    # ---- routed experts as one fused op (the default; MAGI2_FUSED_EXPERTS=0 for the tiered path)
+    # `unified_routed_expert_moe` (deepseek_prefill) in its precise mode (HiFi4, fp32 DEST and partials, bf16 x and
+    # hidden) runs every local (head, expert) on its own routed rows in one program: it gathers the rows by
+    # x_row_index, runs gate / up, swiglu7 (its SwiGLU-OAI: clamp 7, alpha 1.702, up + 1), down, and writes each
+    # expert's rows into a fixed region of n rows (region of local expert g = head * ec + e starts at g * n). Counts
+    # stay on device: no host read, no capacity tiers, no weight gather. post_combine_reduce then sums each token's
+    # expert rows times its routing weight (the reference's order: (hidden @ W_down) * prob, summed).
+
+    def _fused_weights(self) -> list[list[ttnn.Tensor]]:
+        """Per local (head, expert) its gate / up [1, d, I] and down [1, I, d] TILE weights, made once."""
+        if self._fused_w is None:
+            hl, ec, d, inter = self.local_heads, self.local_experts, self.d, self.inter
+            self._fused_w = []
+            for k, w in enumerate((self.w_gate, self.w_up, self.w_down_t)):
+                t = ttnn.to_layout(ttnn.reshape(w.data, [hl * ec, d, inter]), ttnn.TILE_LAYOUT)
+                if k == 2:
+                    t = ttnn.transpose(t, -2, -1)  # down [hl * ec, I, d]
+                if self.bf8_experts:
+                    t = ttnn.typecast(t, ttnn.bfloat8_b)
+                rows, cols = t.shape[-2], t.shape[-1]
+                self._fused_w.append([ttnn.slice(t, [g, 0, 0], [g + 1, rows, cols]) for g in range(hl * ec)])
+                ttnn.deallocate(t)
+        return self._fused_w
+
+    @staticmethod
+    def _activation_swiglu_oai():
+        return ttnn.RoutedExpertActivation.SwiGluOai
+
+    def _fused_experts(self, x_all: ttnn.Tensor, wl: ttnn.Tensor, mask: ttnn.Tensor) -> ttnn.Tensor:
+        """x_all [1, hl, n, d] bf16, wl [1, hl, n, ec] fp32 routing weights of this device's experts (0 off the
+        top-k), mask = wl > 0 -> [1, hl, n, d] bf16: the sum over this device's experts of expert(x) * weight."""
+        lay, hl, d, ec = self.layout, self.local_heads, self.d, self.local_experts
+        n, g_count = x_all.shape[2], hl * ec
+        rm = ttnn.ROW_MAJOR_LAYOUT
+        u32 = lambda t: lay.replicated(t, dtype=ttnn.uint32, layout=rm)  # noqa: E731
+        idx_table, offsets, tokens, base, region = self._const(("fused_consts", n), lambda: (
+            u32(torch.arange(g_count, dtype=torch.int32).view(1, g_count)),
+            u32((torch.arange(g_count, dtype=torch.int32) * n).view(1, g_count)),
+            # x_row_index values: head h's token t is row h * n + t of the [hl * n, d] input
+            u32((torch.arange(hl, dtype=torch.int32).view(1, hl, 1, 1) * n
+                 + torch.arange(n, dtype=torch.int32).view(1, 1, 1, n)).expand(1, hl, ec, n).contiguous()),
+            # unused buffer rows read input row hl * n: past the last row, never read
+            u32(torch.full((1, hl, ec, n + 1), hl * n, dtype=torch.int32)),
+            lay.replicated(((torch.arange(hl).view(hl, 1) * ec + torch.arange(ec).view(1, ec)) * n).float()
+                           .view(1, hl, 1, ec)),
+        ))  # fmt: skip
+        counts = ttnn.typecast(ttnn.sum(mask, dim=2, keepdim=True), ttnn.uint32)  # [1, hl, 1, ec]
+        counts = ttnn.reshape(ttnn.to_layout(counts, rm), [1, g_count])
+        rank = ttnn.subtract(ttnn.cumsum(mask, dim=2), 1.0)  # each routed token's rank among its expert's tokens
+        # Buffer row of (expert g, rank r) = g * n + r reads token row h * n + t (scatter of the routed pairs; the
+        # unrouted ones go to the spare column n, sliced off).
+        dest = ttnn.where(mask, rank, float(n))
+        dest = ttnn.to_layout(ttnn.typecast(ttnn.transpose(dest, -2, -1), ttnn.uint32), rm)  # [1, hl, ec, n]
+        slots = ttnn.slice(ttnn.scatter(base, -1, dest, tokens), [0, 0, 0, 0], [1, hl, ec, n])
+        x_row_index = ttnn.reshape(slots, [1, g_count * n])
+        x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
+        w_g, w_u, w_d = self._fused_weights()
+        y = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+            x_rm, offsets, counts, idx_table, w_g, w_u, w_d, n,
+            compute_kernel_config=self.compute, activation=self._activation_swiglu_oai(),
+            x_row_index=x_row_index, output_row_major=True,
+        )  # [g_count * n, d] bf16 row-major: expert rows, region g at g * n  # fmt: skip
+        if self.sections:
+            self.sections.mark("fused_experts")
+        # Combine: token (h, t), slot e reads row (h * ec + e) * n + rank, times its routing weight.
+        row_index = ttnn.typecast(ttnn.where(mask, ttnn.add(rank, region), float(self.SKIP_ROW)), ttnn.uint32)
+        ri = ttnn.to_layout(ttnn.reshape(row_index, [1, 1, hl * n, ec]), rm)
+        wt = ttnn.to_layout(ttnn.reshape(to_bf16(wl), [1, 1, hl * n, ec]), rm)
+        combined = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri,
+            skip_row=self.SKIP_ROW,
+        )  # [1, 1, hl * n, d]  # fmt: skip
+        ttnn.deallocate(y)
+        return ttnn.reshape(to_bf16(combined), [1, hl, n, d])
 
     def _const(self, key, make):
         if key not in self._consts:
@@ -974,6 +1060,14 @@ class CoreMultiHeadMoE(Module):
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = mm(w_all, self.select)  # [1, hl, n, ec] this device's experts' weights (exact: 0/1 selection)
         mask = ttnn.gtz(wl)
+        if self.fused_experts:  # one fused expert op, counts on device (no host read)
+            combined = self._fused_experts(x_all, wl, mask)
+            if sec:
+                sec.mark("combine")
+            out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            if sec:
+                sec.mark("reduce_scatter")
+            return merge_heads(out)
         # Every device's expert loads (host sync): the tiers and each device's experts in load order.
         load = ttnn.sum(mask, dim=2, keepdim=True)  # [1, hl, 1, ec] tokens per local expert
         state = self.spec.get(n) if self.speculate and self.ranked is not None else None

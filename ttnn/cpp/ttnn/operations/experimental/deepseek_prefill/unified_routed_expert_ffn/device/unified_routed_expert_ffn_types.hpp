@@ -121,6 +121,11 @@ struct UnifiedRoutedExpertFfnParams {
     // pairs point at) names it here instead of zeroing it with a separate op.
     uint32_t zero_output_row = std::numeric_limits<uint32_t>::max();
 
+    // Precise mode (compute_kernel_config with fp32_dest_acc_en=True and HiFi4): fp32 DEST, bf16 tilized x and
+    // bf16 intermediates, fp32 K-loop partials, HiFi4 matmuls (the bf16-in / fp32-accumulate numerics of a
+    // reference expert). Default (LoFi, bf16 DEST, bf8 x / intermediates) is unchanged. Part of the cache key.
+    bool precise = false;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
         "experts_per_chip",
@@ -132,7 +137,8 @@ struct UnifiedRoutedExpertFfnParams {
         "l1_end",
         "x_indexed",
         "output_row_major",
-        "zero_output_row");
+        "zero_output_row",
+        "precise");
     auto attribute_values() const {
         return std::forward_as_tuple(
             m_tiles,
@@ -145,7 +151,8 @@ struct UnifiedRoutedExpertFfnParams {
             l1_end,
             x_indexed,
             output_row_major,
-            zero_output_row);
+            zero_output_row,
+            precise);
     }
 };
 

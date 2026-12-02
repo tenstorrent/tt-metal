@@ -128,6 +128,50 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
 
 
+def _timed_moes(model, mesh_device, batched_pass) -> float:
+    """Mean ms per CoreMultiHeadMoE call (synchronized before and after) over one batched pass."""
+    times: list[float] = []
+    for m in _moes(model):
+        fwd = type(m).forward.__get__(m)
+
+        def timed(*a, _fwd=fwd, **k):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            o = _fwd(*a, **k)
+            ttnn.synchronize_device(mesh_device)
+            times.append(time.time() - t0)
+            return o
+
+        m.forward = timed
+    try:
+        batched_pass()
+    finally:
+        for m in _moes(model):
+            m.__dict__.pop("forward", None)
+    return round(1000 * sum(times) / max(1, len(times)), 2)
+
+
+def _fused_ab(model, mesh_device, batched_pass, result: dict) -> None:
+    """MAGI2_FUSED_AB=1: CFG-in-one-pass steps with the routed experts as one fused op against the tiered path on the
+    same input (host-read loads): pass times, outputs (max |diff|, PCC), synchronized ms per CoreMultiHeadMoE call."""
+    tiered_out = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+    result["tiered_core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
+    for m in _moes(model):
+        m.fused_experts = True
+    first_s, out = batched_pass()
+    result["first_s"] = first_s
+    fused_out = [tuple(t.clone() for t in o) for o in out]
+    result["max_diff_vs_tiered"] = [float((a - b).abs().max()) for fo, to in zip(fused_out, tiered_out)
+                                    for a, b in zip(fo, to)]  # fmt: skip
+    result["pcc_vs_tiered"] = [round(_pcc(a, b), 6) for fo, to in zip(fused_out, tiered_out) for a, b in zip(fo, to)]
+    result["cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
+    result["core_moe_ms"] = _timed_moes(model, mesh_device, batched_pass)
+    for m in _moes(model):
+        m.fused_experts = False
+    batched_pass()
+    result["tiered_cfg_pass_s"] = [batched_pass()[0] for _ in range(3)]
+
+
 def _low_precision_compare(model, batched_pass) -> dict:
     """MAGI2_LP_COMPARE=1: one CFG-in-one-pass step lossless, then the low-precision configuration
     (MAGI2_LP_FIDELITY / MAGI2_LP_BF8 / MAGI2_LP_ROUTER) on the same input: its time and its velocity against the
@@ -167,6 +211,10 @@ def test_preview_pass_time(mesh_device):
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
     model.speculate = True  # the speculative MoE path first; host-read passes below on the same node
+    # The tiered MoE path for the measurements below (they read its loads and stats); the fused default is measured
+    # against it in the same-job A/B (MAGI2_FUSED_AB, on unless 0).
+    for m in _moes(model):
+        m.fused_experts = False
     (t_len, h, w), n_audio = pipe.latent_shape(seconds, width, height)
     gen = torch.Generator().manual_seed(SEED)
     texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
@@ -203,12 +251,24 @@ def test_preview_pass_time(mesh_device):
 
     batched_first, batched, batched_phase_s, batch_diff, batched_host_read = None, None, None, None, None
     hot_off_host_read, router_ab = None, None
+    fused_ab, fused_ab_result = os.environ.get("MAGI2_FUSED_AB", "1") == "1", {}
     try:
         model.speculate = False  # the pipeline default: MoE loads read per layer
         batched_first = batched_pass()[0]
         batched_pass()
         batched_host_read = [batched_pass()[0] for _ in range(2)]
         logger.info(f"CFG in one pass, host-read MoE loads: {batched_host_read} s")
+        if fused_ab:  # same-job A/B: routed experts as one fused op (no host read)
+            try:
+                _fused_ab(model, mesh_device, batched_pass, fused_ab_result)
+            except Exception as e:  # noqa: BLE001 - recorded; the rest still runs on the tiered path
+                fused_ab_result["error"] = f"{type(e).__name__}: {e}"
+                logger.warning(f"fused experts A/B failed: {fused_ab_result['error']}")
+            for m in _moes(model):
+                m.__dict__.pop("forward", None)
+                m.fused_experts = False
+                m._drop_fused()
+            logger.info(f"FUSED EXPERTS A/B {json.dumps(fused_ab_result)}")
         if os.environ.get("MAGI2_ROUTER_AB") == "1":  # same-job A/B: router logits kernel off, then on again
             router_ab = {"kernel_engaged": _moes(model)[0].router_kernel}
             for kernel in (False, True):
@@ -327,7 +387,7 @@ def test_preview_pass_time(mesh_device):
         "new_noise_cfg_pass_s": new_noise_pass, "new_noise_regathers": new_noise_regathers,
         "regathers_before": regathers, "spec_vs_exact_max_diff": spec_diff,
         "spec_redos": sum(m.spec_redos for m in _moes(model)), "spec_replans": sum(m.replans for m in _moes(model)),
-        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "hot_off_host_read_cfg_pass_s": hot_off_host_read, "batched_phase_s": batched_phase_s,
+        "batched_cfg_pass_s": batched, "batched_first_pass_s": batched_first, "batched_host_read_cfg_pass_s": batched_host_read, "hot_off_host_read_cfg_pass_s": hot_off_host_read, "fused_experts_ab": fused_ab_result, "batched_phase_s": batched_phase_s,
         "batched_vs_separate_max_diff": batch_diff, "traced_cfg_pass_s": traced, "traced_capture_s": traced_capture,
         "traced_vs_untraced_max_diff": trace_diff, "default_repeat_max_diff": repeat_diff,
         **_low_precision_compare(model, batched_pass),
@@ -378,6 +438,9 @@ def test_preview_layer_profile(mesh_device):
     seq = model.sequence((t_len, h, w), n_audio, TEXT_TOKENS[0])
     rows = model.prepare_text(seq, text)
     model.speculate = False  # host-read MoE loads in both runs: the profiled run compiles nothing new
+    if "MAGI2_FUSED_PROF" in os.environ:  # 1: routed experts as one fused op (the default), 0: the tiered path
+        for m in _moes(model):
+            m.fused_experts = os.environ["MAGI2_FUSED_PROF"] == "1"
     model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
@@ -443,7 +506,7 @@ def test_pipeline_magi2(mesh_device):
                                            num_inference_steps=steps, seed=SEED)  # fmt: skip
         torch.save({"video_latent": latent, "audio_latent": audio_latent, "steps": steps},
                    os.path.join(out_dir, "latents.pt"))  # fmt: skip
-        moe_stats = [m.stats[-1] for m in _moes(pipe.transformer)]
+        moe_stats = [m.stats[-1] for m in _moes(pipe.transformer) if m.stats]  # none on the fused path
         logger.info(f"MoE (rows, max expert load, rows run, pairs), last call per layer: {moe_stats}")
         regathers = [m.regathers for m in _moes(pipe.transformer)]
         logger.info(f"MoE expert re-rankings (weight gathers) per layer over {2 * steps} calls: {regathers}")
@@ -537,7 +600,7 @@ def test_preview_real_velocity(mesh_device):
         (vc, _), (vu, _) = model.forward_cfg(pair, model.pair_text_rows(rows), inp["video"], inp["audio"], inp["t"])
         out[f"repeat{r}_cond_vs_first"] = _pcc(vc, batched[0][0])
         out[f"repeat{r}_finite"] = bool(torch.isfinite(vc).all() and torch.isfinite(vu).all())
-        out[f"repeat{r}_moe_stats_first3"] = [str(m.stats[-1]) for m in _moes(model)[:3]]
+        out[f"repeat{r}_moe_stats_first3"] = [str(m.stats[-1]) for m in _moes(model)[:3] if m.stats]
         try:
             out[f"repeat{r}_max_expert_load"] = max(int(m.stats[-1][1]) for m in _moes(model))
         except (TypeError, ValueError, IndexError):
