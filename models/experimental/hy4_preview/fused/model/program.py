@@ -673,12 +673,18 @@ class Stack:
             assert af.sm is a.sm
         self._sel = sel
 
-    def set_indexer(self, keys, full_layers, bits=(6, 5, 5)):
+    def set_indexer(self, keys, full_layers, bits=(6, 5, 5), key_slots=None):
         """The full-indexer layers in the step (PLAN.md sections 52, 53). Before the first add_layer.
 
         keys: the index-key store, per chip [8 users x full_layers, 1, stripe rows, 128] BFP8 tiles (indexer_scan
         key_memory_config; slot = user * full_layers + rank), striped as the model stripes a conversation (128
-        positions a chip and turn). What this makes:
+        positions a chip and turn).
+        key_slots (None: the store above, 8 slots): K: the store is [K x full_layers, 1, stripe rows, 128], a pool
+        of K x (stripe rows / 256) frames read and appended through the rows' frame tables ONLY (the scan and the
+        key append with frame tables: DecodeModel(tables=True)); no row has a slot of its own and the rows start on
+        pool frame r (kv_store/frames.py Store.start_tables). The programs are the 8-slot store's: a layer's slot
+        step is the only argument that addresses the store, and the stripe rows are the longest conversation's.
+        What this makes:
           af      a SECOND program set, AttnLayer(full=True, index_query=True, host=the first), with the first one's
                   arguments: it uses the first's arena, words, site and streams, and (aliased here) its RoPE tiles,
                   cos / sin tensor, positions and latent frame tables, so that a pass's inputs are written ONCE
@@ -697,7 +703,24 @@ class Stack:
         assert a.append is not None, "the full-indexer form: Stack(attn_kwargs=dict(append=...)): every layer appends"
         assert not self.layers and self.af is None and self.topo.whole_mesh
         slots, _, stripe_rows, dim = tuple(keys.shape)
-        assert slots == ROWS * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
+        key_tables, scan_frames = None, {}
+        if key_slots is None:
+            assert slots == ROWS * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
+        else:
+            from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
+
+            assert slots == int(key_slots) * full_layers and dim == isc.KEY_DIM, (
+                tuple(keys.shape),
+                full_layers,
+                key_slots,
+            )
+            assert (
+                isc.FRAMES_DEFAULT and stripe_rows % kv_frames.FRAME_ROWS == 0
+            ), "a key store of K slots: frame tables"
+            kind = kv_frames.Kind("index", int(full_layers), isc.KEY_DIM, isc.KEY_BLOCK_BYTES, 0)
+            store = kv_frames.Store(kind, int(key_slots), stripe_rows // kv_frames.FRAME_ROWS)
+            key_tables = store.start_tables(ROWS)
+            scan_frames = dict(frames=(store.geometry, 0), tables=key_tables)
         self.af = af = A.AttnLayer(self.mesh, full=True, index_query=True, host=a, **self._attn_kwargs)
         self.declare_arena()  # (the full set's ranges at rest, should they differ from the first set's)
         af.t.pair_sum = self.attn_pair_sum
@@ -715,7 +738,7 @@ class Stack:
             mode="tree",
             query_rows=True,
         )
-        self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(ROWS)])
+        self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(ROWS)], **scan_frames)
         if self.timing:
             # (the timing build: the scan's and the cut's stamps, 16 words a core: tests/test_step_map.py)
             self.sel_stamps = tp.core_buffer(self.mesh, tp.grid_set(self.mesh), 64, ttnn.uint32, width=16)
@@ -749,7 +772,7 @@ class Stack:
             # (the timing build: the hub's and the user cores' stamps: tests/test_step_map.py's SELECT line)
             **({"timing": True} if self.timing else {}),
         )
-        af.set_keys(keys, 0, self.full_layers)
+        af.set_keys(keys, 0, self.full_layers, **({} if key_tables is None else {"tables": key_tables}))
         af.set_scan(self.scan)
         ttnn.synchronize_device(self.mesh)
         return af
