@@ -155,7 +155,7 @@ TEST(RingSDPAScheduleTest, LoadBalancingNoneMatchesExecutionInfo) {
     }
 }
 
-// ZigZag on a ring of 4, Backward: skip at step 0, then the expected chunk per device and step.
+// ZigZag on a ring of 4, Backward: the expected chunk per device and step; step 0 throws.
 TEST(RingSDPAScheduleTest, ZigZagRing4BackwardTable) {
     struct Row {
         uint32_t device;
@@ -164,19 +164,15 @@ TEST(RingSDPAScheduleTest, ZigZagRing4BackwardTable) {
         uint32_t chunk;
     };
     static constexpr Row kRows[] = {
-        {0, 0, false, 0},
         {0, 1, true, 1},
         {0, 2, true, 1},
         {0, 3, true, 1},
-        {1, 0, false, 0},
         {1, 1, true, 1},
         {1, 2, true, 1},
         {1, 3, true, 0},
-        {2, 0, false, 0},
         {2, 1, true, 1},
         {2, 2, true, 0},
         {2, 3, true, 0},
-        {3, 0, false, 0},
         {3, 1, true, 0},
         {3, 2, true, 0},
         {3, 3, true, 0},
@@ -191,9 +187,21 @@ TEST(RingSDPAScheduleTest, ZigZagRing4BackwardTable) {
             RingLoadBalancing::ZigZag);
         EXPECT_EQ(work.execute, row.execute) << "device " << row.device << " step " << row.step;
         EXPECT_EQ(work.mask_type, AttentionMaskType::None) << "device " << row.device << " step " << row.step;
-        if (row.execute) {
-            EXPECT_EQ(work.chunk, row.chunk) << "device " << row.device << " step " << row.step;
-        }
+        EXPECT_EQ(work.chunk, row.chunk) << "device " << row.device << " step " << row.step;
+    }
+    for (uint32_t device = 0; device < 4U; ++device) {
+        EXPECT_THAT(
+            [device] {
+                get_ring_step_work(
+                    device,
+                    0U,
+                    4U,
+                    AttentionMaskType::Causal,
+                    RingShiftDirection::Backward,
+                    RingLoadBalancing::ZigZag);
+            },
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("not defined for step 0")))
+            << "device " << device;
     }
 }
 
@@ -220,12 +228,9 @@ TEST(RingSDPAScheduleTest, ZigZagCoversCausalTriangleExactlyOnceAndBalances) {
                     } else {
                         ++full_count[second_chunk(device)][first_chunk(src)];
                         work_units += 1.0;
-                    }
-                    const auto work = get_ring_step_work(
-                        device, step, ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::ZigZag);
-                    EXPECT_EQ(work.execute, step != 0)
-                        << "ring " << ring_size << " device " << device << " step " << step;
-                    if (work.execute) {
+                        const auto work = get_ring_step_work(
+                            device, step, ring_size, AttentionMaskType::Causal, direction, RingLoadBalancing::ZigZag);
+                        EXPECT_TRUE(work.execute) << "ring " << ring_size << " device " << device << " step " << step;
                         EXPECT_EQ(work.mask_type, AttentionMaskType::None);
                         if (work.chunk == 0U) {
                             ++full_count[first_chunk(device)][first_chunk(src)];

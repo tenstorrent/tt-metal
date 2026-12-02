@@ -41,7 +41,8 @@ inline uint32_t get_ring_source_device(
     switch (ring_direction) {
         case ttnn_fixed::distributed::RingShiftDirection::Backward: return (device_ring_id + step) % ring_size;
         case ttnn_fixed::distributed::RingShiftDirection::Forward:
-            // step % ring_size first: d - s would wrap in uint32 when s > d, which is wrong unless ring_size is 2^k.
+            // step % ring_size first: device_ring_id - step would wrap in uint32 when step > device_ring_id, which is
+            // wrong unless ring_size is 2^k.
             return (device_ring_id + ring_size - (step % ring_size)) % ring_size;
     }
     TT_THROW("Unknown ring direction {}", static_cast<int>(ring_direction));
@@ -105,9 +106,9 @@ inline RingStepWork get_ring_step_work(
                 "Zig-zag load balancing is only defined for causal attention, got mask type {}",
                 static_cast<int>(mask_type));
             const uint32_t src_device = get_ring_source_device(device_ring_id, step, ring_size, ring_direction);
-            if (src_device == device_ring_id) {
-                return {.execute = false, .mask_type = AttentionMaskType::None, .chunk = 0U};
-            }
+            TT_FATAL(
+                src_device != device_ring_id,
+                "Zig-zag load balancing is not defined for step 0 (every device holds its own K/V)");
             return {
                 .execute = true,
                 .mask_type = AttentionMaskType::None,
