@@ -14,7 +14,9 @@ the decode pass of the defaults.
 Averages of the client's own table (`agentx/profile_export_console.txt`: "Output Token Throughput Per User", "E2E
 Output Token Throughput", "Time to First Token"); the decode pass is the server's pass clock. AgentX starts every
 conversation with a random id, so two runs never send the same texts: compare averages, not requests. The rounds
-before it are in `../RESULTS.md`, section 17.
+before it are in `../RESULTS.md`, section 17. That life ran from the development tree, where the serving loop
+(server, scheduler, policies, store) was still beside the engine; in this tree the same modules are the plugin's
+(`../_plugin.py`), which the lives through `vllm serve` ran (`g50v3_L78_b`: 79.58 / 55.41 in the form of `g50e_r28`).
 
 **These scripts have not started a server on a board.** They are a transcription of that life's launch files and
 driver; "How this directory was checked" says what ran.
