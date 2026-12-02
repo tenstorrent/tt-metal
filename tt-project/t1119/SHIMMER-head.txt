@@ -1,3 +1,4 @@
+Withdrawn as a verdict 12-01 (correction #2312): the user sees shimmer on HyperFlow 8 and 10Eros-Max in motion; these numbers are no verdict, and every pair here is all dense, not as served.
 t1119: is the shimmer on tt-metal main? shimmer_p90 of the main / ltx-rt pairs already on disk (task 1119 continues task 1108).
 written 2026-12-01 21:10 PST. Rule: RULE.txt in this folder, the task 1119 addendum (20:44 PST) and its dated lines (20:47, 21:02 PST).
 CPU only, no device job. Every clip measured here is 1344x768, 243 frames at 24 fps, yuv420p (ffprobe, 21:09 PST), so every

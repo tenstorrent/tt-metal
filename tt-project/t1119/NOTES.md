@@ -1,3 +1,4 @@
+Withdrawn as a verdict 12-01 (correction #2312): the user sees shimmer on HyperFlow 8 and 10Eros-Max in motion; these numbers are no verdict, and every pair here is all dense, not as served.
 # t1119: the cells task #1108 left without a valid result (is the shimmer on tt-metal main?)
 
 Runs 4085 and 4089, 2026-12-01 PST. Finished at 21:12 PST. No device job. Nothing for ltx-rt (`no_push`).
