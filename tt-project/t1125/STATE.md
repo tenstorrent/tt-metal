@@ -1,4 +1,60 @@
-# Task 1125 STATE (written 06:18 PST 12-02, end of run 4157; everything under "State at 03:52 PST" is history)
+# Task 1125 STATE (written 07:50 PST 12-02, end of run 4177; sections below "State at 06:18 PST" are history)
+
+## Order 2483 (user msg 2483, 06:13 PST): the four speed defaults off on the low-step ErosMax file (v1t)
+The four: `MINIMAX_H3_AGMM_MODE=accurate`, `MINIMAX_H3_QKV_MM_FIDELITY=hifi2`, `MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2`,
+`MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`; read when the model is built (worker start, not per request).
+
+What is rendered, and where (so the new task for Mystic 8, the one-at-a-time split and the table renders nothing twice).
+All 10 s, 1344x768, exported crf 17 under `/home/smarton/fasth3/private/turbo-sampler/clips/`, records under
+`/home/smarton/fasth3/data/t1125/out/<label>/<name>.json` (switches in `arm_env`, forward seconds in `step_s`):
+| label | blx04 job | tree | model, defaults | clips (token = case-10-f<forwards>-<arm>-s<seed>) |
+|---|---|---|---|---|
+| v1t | 155 | 3159993419c8 | ErosMax v1t, four ON | ex4i f8 t, e, k; f6 t, e (hedgehog start frame, seed 44) |
+| v1t.b | 165 | 3159993419c8 | ErosMax v1t, four OFF | ex4i f8 e, t; f6 e |
+| v1t.b | 187 (re-planned in place, waiting, place 7 at 07:40 PST) | 3159993419c8 | ErosMax v1t, four OFF | alley f8 e s6; optional ex4i f4 e s44, alley f4 e s6 |
+| m025 | 171 (ended 07:21 PST) | 3159993419c8 | Mystic 0.25 v1tm025, four ON | ex4i f8 e, k, t (not read yet) |
+| v1t.r / v1t.rb | 141 / 168 | 3159993419c8 | 448x256 twins of ComfyUI's run, four ON / OFF | arms c, l, e, n, p (latents only) |
+Arms: e = full attention (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0), t = tree default, k = the card's two passes.
+Not rendered by this task: Mystic with the four off (any), the one-at-a-time split, Sulphur 3 at 50 steps (task #1143).
+Arm A (as served: full attention, four on) is never re-rendered where it exists: job 155's `v1t-ex4i-10-f8-e-s44.mp4`,
+the front-door clips `/home/smarton/chat-run/hf/row44/erosmax{8,4}-ex4-i2v-s44.mp4` and
+`/home/smarton/chat-run/hf/alley/erosmax{8,4}-alley-s6.mp4`; for Mystic 8 the job 171 clip `m025-ex4i-10-f8-e-s44.mp4`.
+
+Hedgehog 8-forward pair (A job 155, B job 165), method.py (`pairs/o2483/method-hh8.json`): static text 0.50 -> 0.36,
+leaves 0.36 -> 0.27; detail f0 0.92 -> 1.00, f24 0.84 -> 0.94, f120 0.91 -> 1.00; brightness f0 -6.3 -> -5.5 (the
+darkening stays). Forward seconds from the job records: 1.81 s (A) against 2.29 s (B), about +3.8 s on 8 forwards.
+Notified (two notifies, sent when run 4177 ended); sulphur notes c3adda23f1a28830 (switches) and 1a602655eea0115d (paths).
+
+## Re-plan hook
+`run1125.sh` reads `tt-project/t1125/replan.txt` at job start: line 1 "<sha> <label> <plan>" of the waiting job, line 2
+what it runs instead; used once (renamed `replan.txt.used`). Job 187 was submitted as `v1t.L` on 4141754e7513
+(chain `land2`, run 4177); it now runs the arm B plan above. `o2483.sh` (detached as `o2483`, run 4177) waits for
+`land2.rc`, exports with post1125.py, runs method.py on the hedgehog 4-forward pair and crops her face (760,380
+224x256, frames 150-154, x3) on the alley pairs into `pairs/o2483/`. Its log: `state/runs/4177/o2483.log`.
+
+## The landing commit
+Branch `ttp/t1125-land`, worktree `/home/smarton/fasth3/data/t1125/land`, head 4141754e7513 on ltx-rt 07d96d4d2f21:
+`v1t` leaves `SOL_DEFAULT_ON_WEIGHTS` (full attention unless `H3_SOL_ATTN=1`) and is in the new
+`policy.PRUNED_SPEED_DEFAULTS_OFF` (the four off unless their flags ask). 57 added lines. CPU tests 347 passed;
+`ttp checks --target origin/ltx-rt` passed on 4141754e7513 (run 4177). The opus ponytail lane said FAIL
+(`state/runs/4177/ponytail.json`): (1) blocking: no test of which file gets `pruned_speed_defaults` at
+`pipeline_minimax_h3.py:2051`: add a device-free test with the `_pipeline` helper of the pipeline tests and
+`pm.MiniMaxH3Transformer3DModel` replaced by a recorder (False for v1t; True for v1tm, v1tm025 and no file);
+(2) comments at `transformer_block_minimax_h3.py:106` and `:165` still say every pruned checkpoint runs LoFi;
+(3) `pipeline_minimax_h3.py:860`: say "on a t2va pipeline".
+Left: fix those three, amend, CPU tests, a tree copy of the new head (`git archive` into `tree-<sha12>` with COMMIT and
+BUILD.wt as in tree-4141754e7513), the default-path device run on it (label `v1t.L`, plan `ex4i-10-f8-t-s44`; the
+load record's `block0` must show HiFi2 and no pins, the clip record sparse_forwards 0), `ttp checks` and the ponytail
+lane on that head, `ttp slop --diff origin/ltx-rt..HEAD`, `ttp push --detach`, `landed:` note, note to sulphur.
+Also open on it: follow-up 9694 of task #1122 (`/home/smarton/fasth3/private/served-vs-dense/README`, sections
+EROSMAX LOW-STEP FILE and MYSTIC 0.25 FILE): whether Mystic 0.25's sparse default leaves in the same commit.
+
+## Other open steps
+- Read job 171's Mystic clips (mystic-check cell) or leave them to the new task; r2chain (run 4134) text-scene reference
+  about 10:30 PST; DIFF.txt sections (job 168, reference softness, RoPE, job 165 rows, the 6-forward leaves crop,
+  the order-2483 pairs), TABLE.txt, pairs, the four-column sheet; obligation receipts o408 o379 o410 o423.
+
+# State at 06:18 PST (history)
 
 ## Done by 06:18 PST
 - Loader compare 531/531 bit-equal; RoPE three-way compare; device twins job 141 (four speed defaults ON).

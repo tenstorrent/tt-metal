@@ -3,6 +3,7 @@
 A clip is a plan token <case>-10-f<forwards>-<arm>-s<seed>, its name <label>-<token>:
   case     ex1, ex4 = text jobs: the text after 'Generated video:' of chat-int's mode_matrix_inputs/ex<N>/prompt.txt;
            ex4i = ex4's text with serving's start frame of ex4 (a start-frame job)
+           alley = the alley text of order 2483 (/home/smarton/chat-run/hf/alley.txt, t1022's case of seed 6; a text job)
   10 s (243 frames), 1344x768, sound
   arm      every arm runs all dense at full resolution (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0 on the request); the
            tree's other defaults stay and each record names them (LoFi ring matmuls, step cache, AdaLN tables, decode)
@@ -159,7 +160,7 @@ def _ref_rows(path, stream, patch_size):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex1|ex4|ex4i|c4r|ex4r)-(10|r)-f(\d+)-([elgctknp])-s(\d+)", token)
+    m = re.fullmatch(r"(ex1|ex4|ex4i|alley|c4r|ex4r)-(10|r)-f(\d+)-([elgctknp])-s(\d+)", token)
     assert m, f"plan token {token!r}"
     case, forwards, arm, seed = m.group(1), int(m.group(3)), m.group(4), int(m.group(5))
     assert arm in ARMS, f"token {token}: no arm {arm!r}"
@@ -175,7 +176,7 @@ def clip_of(token):
                 "files": {"image": Path(os.environ[image])} if image else {}}
     dur = int(m.group(2))
     return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "frames": policy.get_num_frames(dur),
-            "forwards": forwards, "mode": arm, "seed": seed, "prompt": case[:3], "size": (WIDTH, HEIGHT), "ref": None,
+            "forwards": forwards, "mode": arm, "seed": seed, "prompt": case if case == "alley" else case[:3], "size": (WIDTH, HEIGHT), "ref": None,
             "files": {"image": Path(os.environ["T1125_FRAME"])} if case == "ex4i" else {}}
 
 
@@ -243,8 +244,15 @@ def test_t1125(mesh_device):
     requested = pipeline._requested_sol_schedule()
     preset = pipeline._sol_preset()
     vae = pipeline._vae
+    try:  # what the first block really runs: the proof that a head's defaults reached the model
+        b0 = pipeline._transformer.transformer_blocks[0]
+        block0 = {"sdpa_mm": str(b0.attn.sdpa_matmul_fidelity), "ff1_mm": str(b0.ff1_compute_kernel_config.math_fidelity),
+                  "qkv_mm": str(getattr(b0.attn, "qkv_matmul_fidelity", "?")), "ff1_pins": b0._ff1_pins is not None,
+                  "agmm": str(getattr(b0.attn, "agmm_mode", "?"))}
+    except Exception as e:  # a record field only: never fails the job
+        block0 = {"error": repr(e)[:200]}
     _append("setup.jsonl", {
-        "kind": "load", "load_s": load_s, "weights": weights, "transformer_file": str(getattr(pipeline, "transformer_file", None)),
+        "kind": "load", "block0": block0, "load_s": load_s, "weights": weights, "transformer_file": str(getattr(pipeline, "transformer_file", None)),
         "adapter": ADAPTER or None, "transformer_cache": cached or None,
         "hyperflow": getattr(pipeline, "hyperflow", None) is not None, "dit_weight_mode": pipeline._dit_weight_mode(),
         "trace_denoise": pipeline.trace_denoise, "switches": switches, "requested_sol": str(requested),

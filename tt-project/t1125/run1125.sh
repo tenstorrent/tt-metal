@@ -12,6 +12,13 @@
 set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
+# Order 2483: a waiting job is re-planned in place. replan.txt holds two lines: "<sha> <label> <plan>" of the waiting
+# job, and "<sha> <label> <plan> <optional plan|->" that it runs instead. Used once (then renamed); never by a check.
+RP=$(dirname "$0")/replan.txt
+if [ "$BUDGET" != check ] && [ -e "$RP" ] && [ "$(sed -n 1p "$RP")" = "$SHA $LABEL $PLAN" ]; then
+  read -r SHA LABEL PLAN OPT < <(sed -n 2p "$RP"); [ "$OPT" != - ] || OPT=
+  mv "$RP" "$RP.used"; echo "T1125_REPLAN now $SHA $LABEL $PLAN optional=${OPT:-none}"
+fi
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1125; D=$P/t1125
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 W=$R/tree-${SHA:0:12}
