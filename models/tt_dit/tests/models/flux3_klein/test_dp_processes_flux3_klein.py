@@ -46,8 +46,6 @@ def test_quarters_are_the_four_2x4_blocks():
         (dp.QUARTER_PCIE_IDS[3][::-1], (2, 2), (2, 4)),
         (dp.GROUP_PCIE_IDS[0][::-1], (4, 2), (4, 2)),
         (dp.HALF_PCIE_IDS[1][::-1], (4, 2), (4, 4)),
-        (dp.HALF_PCIE_IDS[1], (4, 4), (4, 4)),
-        (dp.HALF_PCIE_IDS[0], (2, 8), (2, 8)),
     ],
 )
 def test_group_env(pcie_ids, group_shape, shape):
@@ -64,9 +62,7 @@ def test_group_env(pcie_ids, group_shape, shape):
         ([0, 4, 8, 12, 16, 20, 24, 24], (4, 2)),
         (list(range(12)), (4, 2)),
         (list(range(24)), (4, 2)),
-        (list(range(8)), (2, 8)),
-        (list(range(32)), (2, 8)),
-        (list(range(32)), (4, 4)),
+        (list(range(32)), (4, 2)),
     ],
 )
 def test_a_process_needs_8_or_16_distinct_chips(pcie_ids, group_shape, expect_error):
@@ -74,9 +70,7 @@ def test_a_process_needs_8_or_16_distinct_chips(pcie_ids, group_shape, expect_er
         dp.group_env(pcie_ids, group_shape)
 
 
-@pytest.mark.parametrize(
-    ("shape", "types"), [((4, 2), "RING, LINE"), ((4, 4), "RING, LINE"), ((2, 8), "LINE, RING"), ((2, 4), "LINE, LINE")]
-)
+@pytest.mark.parametrize(("shape", "types"), [((4, 2), "RING, LINE"), ((4, 4), "RING, LINE"), ((2, 4), "LINE, LINE")])
 def test_mesh_graph_descriptor_is_one_ring_line_mesh(shape, types):
     text = dp.MESH_GRAPH_DESCRIPTORS[shape].read_text()
     assert re.search(rf"dims: \[ {shape[0]}, {shape[1]} \] dim_types: \[ {types} \]", text)
@@ -103,7 +97,7 @@ def test_line_axes_are_the_descriptor_lines_longer_than_2_chips():
 
 @pytest.mark.parametrize(
     ("shape", "fabric"),
-    [((4, 2), "FABRIC_1D_RING"), ((2, 8), "FABRIC_1D_RING"), ((4, 4), "FABRIC_2D_TORUS_Y"), ((2, 4), "FABRIC_1D")],
+    [((4, 2), "FABRIC_1D_RING"), ((4, 4), "FABRIC_2D_TORUS_Y"), ((2, 4), "FABRIC_1D")],
 )
 def test_process_mesh_is_opened_as_in_one_process(monkeypatch, shape, fabric):
     import ttnn
@@ -133,8 +127,6 @@ class FakeMesh:
         (1, (4, 2), True, ()),
         (1, (4, 2), (1024,), ((1024,),)),
         (2, (4, 2), (1024,), ((1024,),)),
-        (1, (2, 8), (1024,), ((1024,),)),
-        (1, (4, 4), (1024,), ((1024,),)),
         (2, (2, 2), (1024,), ((1024,),)),
     ],
 )
@@ -172,12 +164,10 @@ def test_serve_warms_every_group_before_ready_and_closes_the_mesh(monkeypatch, g
     thread.start()
     assert [parent.recv() for parent, _ in pipes] == [("ready", None)] * groups
     meshes = ["sub0", "sub1"] if groups == 2 else ["mesh"]
-    sp_axis, tp_axis = (1, 0) if group_shape == (2, 8) else (0, 1)
-    axis_topologies = {1: ttnn.Topology.Linear} if group_shape == (4, 4) else {}
     kw = {
-        "sp_axis": sp_axis,
-        "tp_axis": tp_axis,
-        "axis_topologies": axis_topologies,
+        "sp_axis": 0,
+        "tp_axis": 1,
+        "axis_topologies": {},
         "upsample": False,
         "free_other_sizes": warmup is True,  # every size, or one
     }
@@ -431,19 +421,6 @@ def test_a_set_executor_thread_count_wins(thread_groups, monkeypatch):
         assert {p.env["TT_METAL_EXECUTOR_THREADS"] for p in groups._processes} == {"5"}
 
 
-@pytest.mark.parametrize("group_shape", [(2, 8), (4, 4)])
-def test_two_processes_of_one_16_chip_group(thread_groups, group_shape):
-    with dp.Flux3KleinProcessGroups(dp.HALF_PCIE_IDS, group_shape=group_shape, warmup=(1024,)) as dp2:
-        assert [p.env["TT_MESH_GRAPH_DESC_PATH"] for p in dp2._processes] == [
-            str(dp.MESH_GRAPH_DESCRIPTORS[group_shape])
-        ] * 2
-        assert [(len(p.args[0]), p.args[3]) for p in dp2._processes] == [(1, group_shape)] * 2
-        assert dp2.alive_groups == 2
-        results = dp2.generate([f"r{i}" for i in range(6)])
-        assert [r for r, _ in results] == [f"r{i}" for i in range(6)]
-        assert len({group for _, group in results}) == 2
-
-
 def test_requests_are_answered_in_order_across_groups(groups):
     results = groups.generate([f"r{i}" for i in range(9)])
     assert [r for r, _ in results] == [f"r{i}" for i in range(9)]
@@ -506,7 +483,6 @@ def test_dp4_and_dp8_groups_default_to_the_throughput_serve(thread_groups):
     assert serve_args(text_batch=2) == {(8, 2, 4)}
     assert serve_args(decode_batch=1) == {(8, 4, 1)}
     assert serve_args(upsample=True) == {(1, 1, 1)}
-    assert serve_args(group_shape=(4, 4)) == {(1, 1, 1)}
     assert serve_args(dp.QUARTER_PCIE_IDS, group_shape=(2, 2)) == {(8, 2, 2)}
     assert serve_args(dp.QUARTER_PCIE_IDS, group_shape=(2, 2), depth=1) == {(1, None, None)}
 

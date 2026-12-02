@@ -92,7 +92,7 @@ def mm(m, k, n, grid):
     return c.M_block_size, c.K_block_size, c.N_block_size, (c.subblock_h, c.subblock_w)
 
 
-@pytest.mark.parametrize("sp, tp", [(8, 4), (4, 4), (4, 2), (2, 2)])  # SP8, DP2, DP4, DP8
+@pytest.mark.parametrize("sp, tp", [(8, 4), (4, 2), (2, 2)])  # SP8, DP4, DP8
 def test_each_layout_registers_only_its_entries(shape_tables, sp, tp):
     register(sp, tp)
     assert shape_tables == LAYOUT_TABLES.get((sp, tp), ({}, {}))

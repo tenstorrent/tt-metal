@@ -3,16 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """FLUX 3 Klein data parallel across processes: one Flux3KleinPipeline per group of a Blackhole Galaxy, (4, 2) by
-default (DP4), a 16-chip (2, 8) / (4, 4) group (DP2) or a (2, 2) group (DP8). Each process sees only its chips
-(TT_VISIBLE_DEVICES), opens them as one mesh (TT_MESH_GRAPH_DESC_PATH) and serves one group (GROUP_PCIE_IDS) or two in
-two threads (HALF_PCIE_IDS, the default: two processes of two (4, 2) groups), so the groups' host dispatch does not
-share one Python GIL. With `depth` > 1 a group holds that many requests and prepares the next while one runs
-(Flux3KleinPipeline.serve).
+default (DP4) or (2, 2) (DP8). Each process sees only its chips (TT_VISIBLE_DEVICES), opens them as one mesh
+(TT_MESH_GRAPH_DESC_PATH) and serves one group (GROUP_PCIE_IDS) or two in two threads (HALF_PCIE_IDS, the default: two
+processes of two (4, 2) groups), so the groups' host dispatch does not share one Python GIL. With `depth` > 1 a
+group holds that many requests and prepares the next while one runs (Flux3KleinPipeline.serve).
 
 Measured picks per Galaxy (bf16, max img/s with the Galaxy loaded, 0-10 references): DP8 at 1024 with 0, 1, 4 or 10
 references and at 2048 with 10 (Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2))), DP4 (the default) at
 every other size and reference count. For the lowest latency of one request: one SP8 x TP4 Flux3KleinPipeline on the
-whole Galaxy. DP2 is opt-in and not a pick: no measured cell had it ahead of DP4 or DP8."""
+whole Galaxy."""
 
 from __future__ import annotations
 
@@ -35,19 +34,18 @@ SERVE_DEFAULTS = {
     (4, 2): {"depth": 8, "text_batch": 4, "decode_batch": 4},
     (2, 2): {"depth": 8, "text_batch": 2, "decode_batch": 2},
 }
-# Each group shape's (sp_axis, tp_axis): the sequence runs on the group's ring axis. (2, 8) keeps the Galaxy's 8-chip
-# ring (SP8 x TP2); (4, 4) is a 4x4 half (SP4 x TP4, the TP axis a line).
-GROUP_AXES = {(4, 2): (0, 1), (2, 8): (1, 0), (4, 4): (0, 1), (2, 2): (0, 1)}
+# Each group shape's (sp_axis, tp_axis): the sequence runs on the group's ring axis.
+GROUP_AXES = {(4, 2): (0, 1), (2, 2): (0, 1)}
 # Each group shape's longer axes that close no ring (the LINE dims of its mesh graph descriptor): their CCLs run as
 # lines.
-GROUP_LINE_AXES = {(4, 2): (), (2, 8): (), (4, 4): (1,), (2, 2): ()}
+GROUP_LINE_AXES = {(4, 2): (), (2, 2): ()}
 # DP8: (2, 2) groups, two per process on a 2 x 4 block (QUARTER_PCIE_IDS). No axis closes a ring: the block opens on
 # FABRIC_1D and its pipelines run every CCL as a line (topology Linear).
 LINE_GROUP_SHAPE = (2, 2)
-# By process mesh shape: one (4, 2) group, two of them or one (4, 4) group, one (2, 8) group.
+# By process mesh shape: one (4, 2) group, two of them (a 4x4 half), two (2, 2) groups (a 2 x 4 block).
 MESH_GRAPH_DESCRIPTORS = {
     shape: Path(__file__).with_name(f"dp_group_{shape[0]}x{shape[1]}_mesh_graph_descriptor.textproto")
-    for shape in ((4, 2), (4, 4), (2, 8), (2, 4))
+    for shape in ((4, 2), (4, 4), (2, 4))
 }
 
 # The PCIe devices (/dev/tenstorrent/N) of the processes. One group each: FABRIC_1D_RING needs the 4-chip axis to
@@ -205,8 +203,7 @@ class Flux3KleinProcessGroups:
         with Flux3KleinProcessGroups() as groups:  # DP4: two processes of two (4, 2) groups (HALF_PCIE_IDS)
             results = groups.generate(requests)
 
-    DP8: Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2)). DP2, one 16-chip group per process:
-    Flux3KleinProcessGroups(sets, group_shape=(2, 8)), or (4, 4) on HALF_PCIE_IDS.
+    DP8: Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2)).
 
     A group whose process dies fails the requests it holds and is dropped (logged, `alive_groups` shrinks); once none
     is left, every request fails. A hung device hangs its request, as in one process.

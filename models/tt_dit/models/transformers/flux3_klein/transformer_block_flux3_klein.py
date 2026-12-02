@@ -37,8 +37,7 @@ RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 # SP4 x TP2 (DP4 groups) has no key in the shared table, whose default there is a 256 k chunk: twice SP8 x TP4's softmax
 # merges, 7 dB of image at 4096. A length neither table has takes SP8 x TP4's default k 512 (q 128, Klein's cap), and
 # the 4096 image / single-stage rows (each reference and text bucket) take the (224, 512) measured there (28.4 -> 35.3
-# dB of image vs SP8 x TP4; 4096 + 4 MP: 25.0 -> 31.2 dB). Every split the shared table lacks (SP8 x TP2, SP4 x TP4:
-# DP2 groups) takes the same default, and every SP4 split the SP4 rows' chunks.
+# dB of image vs SP8 x TP4; 4096 + 4 MP: 25.0 -> 31.2 dB).
 SP4_TP2_RING_SDPA_CHUNKS = (128, 512)
 SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     rows: (224, 512) for rows in (16384, 16640, 16896, 17408, 17920, 18432, 20736, 20992, 21504)
