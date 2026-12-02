@@ -121,6 +121,14 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   characters over 2000 and are cut after a whole sentence: keep a notify under 1900 bytes).
 - Detached `cpu1` (cpu1122.sh, run 4121): measure1122.sh (done), first.py on task #1108's main clips (done), tcrop sheets with
   main beside mine: crops/tcrop-hf-ex4s-10-f8-s44-with-main-*.jpg (two read) and crops/tcrop-lx-ex4s-10-f4-s44-with-main-*.jpg.
+- Read 02:22 PST: crops/look/hf-ex1-10-f8-s43-still-1.png (job 121): a (LLdddsss) shows change over the wheel, the wheel arch,
+  the mirror and the door lettering; b (LLdddddd), c and d (dddddddd) nearly black. HyperFlow text sets: 6 of 6 (README updated).
+- Order o426 (user msg 2385, 02:22 PST update; text cut at '[...]'): full-steps baselines of the finetunes (Sulphur 3, ErosMax raw
+  v1n, Mystic at 50 steps; alley seed 6 and hedgehog ex4 seed 44, four-way). Not in this task's plan: its clips are the low-step
+  files. Nothing started for it here; said so in the hand-off. The four-way arms it names are drive_t1122.py a, c, d and
+  run1122e.sh (main) for whoever takes it.
+- Run 4121 handed off `waiting` at about 02:30 PST with jobs 128 (j6.2) and 130 (j10) in line and cpu1 still making the
+  LightX2V with-main sheets.
 ## Next wake (replaces the lists above where they differ)
 1. `ttp detach --list`; `cat j6.state j10.state j11.state`; each `arm.<chain>.notify.txt` here is the text a watcher sent. For a
    chain whose job ended with no notify: `python -I arm1122.py <chain> <label> <clips>` and send it (under 1900 bytes).
@@ -129,6 +137,6 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
    and pattern_ran; arm c dddddd / dddddddd), read crops/look/v1t-*-still-*.png and v1tm025-*, `bash measure1122.sh`, one notify a
    job with what I see (a against c; no measure as verdict; nobody watched motion; say what is not checked). A chain that ended
    exit 7 submits one more job by itself (max 2 a chain).
-4. Read crops/tcrop-lx-ex4s-10-f4-s44-with-main-*.jpg (main beside d and dp, first frames) and hf-ex1-10-f8-s43's sheets (job 121).
+4. Read crops/tcrop-lx-ex4s-10-f4-s44-with-main-*.jpg (main beside d and dp, first frames) and the hf w0_270 with-main sheets.
 5. Check out/*/*.yuv is gone after each export; README.reading.new -> README.reading -> README (cat README.head README.reading);
-   tp-commit; obligations o408, o379, o413 (progress every 2 h, receipt when the folder is complete); result.json `message`.
+   tp-commit; obligations o408, o379, o413, o423, o425 (progress every 2 h: last 02:22 PST, receipt when the folder is complete); result.json `message`.
