@@ -215,9 +215,14 @@ def run_blocks(blocks, name, layout, conv_ids, slots, truth, kept, right, label)
 def keep_plain(model, truth, kept, label):
     """The plain run's generated tokens, the logits of its last generated rows and the last full layer's selection of
     its last pass, kept per variant of the build (frame tables / no frame tables; before the trunk's
-    Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits."""
+    Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits.
+    """
     # (HY4_DM_WALK=1: a variant of its own, held against the same build with the switch off: "frames_feed")
-    variant = ("frames" if FRAMES else "noframes") + ("_feed" if FEED else "") + ("_walk" if getattr(model, "walk", False) else "")
+    variant = (
+        ("frames" if FRAMES else "noframes")
+        + ("_feed" if FEED else "")
+        + ("_walk" if getattr(model, "walk", False) else "")
+    )
     name = lambda v: os.path.join(KEEP_DIR, f"plain_L{LAYERS}_{SPLIT}_{SEQS}_P{PROMPT}_G{GEN}_{v}.pt")
     os.makedirs(KEEP_DIR, exist_ok=True)
     last = [sorted(k)[-min(GEN, 6) :] for k in kept]
@@ -278,9 +283,7 @@ def run_time(blocks, truth, label):
         ]
         unions = probe.union()
         largest = probe.group_max()
-        per_group = [
-            round(statistics.mean(probe.union(list(layout.rows_of(g)))), 2) for g in range(layout.groups)
-        ]
+        per_group = [round(statistics.mean(probe.union(list(layout.rows_of(g)))), 2) for g in range(layout.groups)]
         blocks.step(plan)  # (the traced pass on these inputs)
         runs = [time_pass(model) for _ in range(3)]
         status = model.status()
@@ -382,7 +385,9 @@ def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
             s = state[g]
             w = max(1, min(widths[g], 1 + len(s["drafts"]), s["left"]))
             rows = tuple(range(firsts[g], firsts[g] + w))
-            out.append(Block(rows, s["token"], s["position"], tuple(s["drafts"][: w - 1]), widths[g] - 1, PROMPT - 1, last))
+            out.append(
+                Block(rows, s["token"], s["position"], tuple(s["drafts"][: w - 1]), widths[g] - 1, PROMPT - 1, last)
+            )
         return out
 
     while live():
@@ -432,8 +437,70 @@ def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
     return same, diverged, min(pccs, default=1.0), hist
 
 
+def check_pass_host(model, label, expect_error):
+    """DecodeModel._check_pass off the board (the mock runs no pass, so the method is called as the pass's forms call
+    it): what ONE status() read is in host calls (its milliseconds are the board's: /stats pass_clock "status read"
+    of a serving life, or this file's board run with check_every=1), and that an id outside the vocabulary and a
+    status that is not at rest raise, on the walk's read too."""
+    names = ("synchronize_device", "get_device_tensors", "to_torch")
+    kept, calls, words = {n: getattr(ttnn, n) for n in names}, {}, [0]
+
+    def counted(name):
+        def call(*a, **k):
+            calls[name] = calls.get(name, 0) + 1
+            out = kept[name](*a, **k)
+            if name == "to_torch":
+                words[0] += out.numel()
+            return out
+
+        return call
+
+    for name in names:
+        setattr(ttnn, name, counted(name))
+    try:
+        status = model.status()
+    finally:
+        for name in names:
+            setattr(ttnn, name, kept[name])
+    logger.info(
+        f"HY4_G50D {label}: ONE status() read on {model.mesh.get_num_devices()} chips is {calls} host calls, {words[0]} "
+        f"words read; on the mock it says {'at rest' if not status else str(status)[:200]}"
+    )
+    vocab, every, live = model.vocab, model.check_every, [True] * 4 + [False] * 4
+    assert every > 1, every
+    reads = []
+    model.status = lambda: reads.append(1) or {}
+    try:
+        model._check_pass([5] * 4 + [vocab] * 4, live, 0.01, every + 1)  # (an idle row's id is nobody's)
+        assert not reads, "a pass that is neither slow nor the check_every-th reads no status"
+        model._check_pass([5] * 8, live, 0.01, 2 * every)
+        model._check_pass([5] * 8, live, model.slow_pass_s + 0.5, every + 1)
+        model._check_pass([5] * 8, live, model.slow_pass_s + 0.5, every + 1, probed=True)
+        assert len(reads) == 2 == model.status_reads, (reads, model.status_reads)
+        with expect_error(RuntimeError, "outside the vocabulary"):
+            model._check_pass([5, vocab] + [5] * 6, live, 0.01, every + 1)
+        model.status = lambda: {("mlp", "moe", (0, 0), (1, 1)): {5: "0x1"}}
+        with expect_error(RuntimeError, "left a status"):
+            model._check_pass([5] * 8, live, 0.01, 3 * every)
+        with expect_error(RuntimeError, "left a status"):
+            model._check_pass([5] * 8, live, model.slow_pass_s + 0.5, every + 1)
+        if getattr(model, "walk", False):  # (the walk's read: the same checks, nothing queued behind the pass)
+            read, model.feed.read = model.feed.read, lambda: [vocab] * 8
+            h = {"t0": time.perf_counter(), "level": 1, "step": every + 1, "live": 1, "active": [True] + [False] * 7}
+            try:
+                with expect_error(RuntimeError, "outside the vocabulary"):
+                    model.walk_collect(h)
+                model.feed.read = lambda: [5] * 8
+                with expect_error(RuntimeError, "left a status"):
+                    model.walk_collect(dict(h, step=4 * every))
+            finally:
+                model.feed.read = read
+    finally:
+        del model.status
+
+
 @galaxy
-def test_blocks(mesh_device):
+def test_blocks(mesh_device, expect_error):
     label = (
         f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}{'' if FRAMES else ', no frame tables'}{', inputs on the device' if FEED else ', inputs from the host'}"
         f"{'' if SEQS == 'mixed' else ', sequences ' + SEQS}]"
@@ -460,9 +527,16 @@ def test_blocks(mesh_device):
             if walked:  # (the walk's path through the model: on the mock every pass is host-written)
                 from models.experimental.hy4_preview.fused.serve.engine import Block
 
-                both = [Block((0, 1), seqs[0][8], 8, (seqs[0][9],), 3, 0, 100), Block((4,), seqs[4][8], 8, (), 3, 0, 100)]
+                both = [
+                    Block((0, 1), seqs[0][8], 8, (seqs[0][9],), 3, 0, 100),
+                    Block((4,), seqs[4][8], 8, (), 3, 0, 100),
+                ]
                 out = model.decode_blocks_walk(both, ahead=True)
-                assert len(out) == 2 and not model.in_flight and model.walk_stats()["host"] == 1, (out, model.walk_stats())
+                assert len(out) == 2 and not model.in_flight and model.walk_stats()["host"] == 1, (
+                    out,
+                    model.walk_stats(),
+                )
+        check_pass_host(model, label, expect_error)
         logger.info(
             f"HY4_G50D {label}: built {'with' if FRAMES else 'WITHOUT'} the readers' frame tables and compiled on the mock: {len(model.programs) + 2} "
             f"programs a step, L1 tensors {model.st.l1_bytes()} B per core"
@@ -491,14 +565,18 @@ def test_blocks(mesh_device):
         )
     if walked and "walk" in os.environ.get("HY4_BLK_PHASES", "walk"):
         results["walk4"] = run_walk(blocks, "WALK 4", P.Layout.uniform(8, 4), [0, 4], [3, 7], truth, kept, mixed, label)
-        results["walk2"] = run_walk(blocks, "WALK 2", P.Layout.uniform(8, 2), [0, 2, 4, 6], [1, 5, 2, 6], truth, kept, mixed, label)
+        results["walk2"] = run_walk(
+            blocks, "WALK 2", P.Layout.uniform(8, 2), [0, 2, 4, 6], [1, 5, 2, 6], truth, kept, mixed, label
+        )
         for name in ("walk4", "walk2"):
             same, diverged, low, hist = results.pop(name)
             assert all(d[3] < 0.5 for d in diverged.values()), f"{name}: {diverged}"
             assert low > 0.99, f"{name}: a committed row's logits are far from the plain run's ({low})"
             assert all(v == GEN for c, v in same.items() if c not in diverged), (name, same)
             k = 3 if name == "walk4" else 1
-            assert all(hist.get((k, a), 0) > 0 for a in range(k + 1)), f"{name}: not every acceptance pattern ran: {hist}"
+            assert all(
+                hist.get((k, a), 0) > 0 for a in range(k + 1)
+            ), f"{name}: not every acceptance pattern ran: {hist}"
     logger.info(f"HY4_G50D {label}: canary {model.st.canary_summary()}")
     for name in ("b4_oracle", "b4_mixed", "b2_mixed"):
         if name in results:
