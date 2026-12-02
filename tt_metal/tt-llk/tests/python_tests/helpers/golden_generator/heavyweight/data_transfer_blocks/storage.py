@@ -188,6 +188,11 @@ def saturate_to_integer(
         values = torch.nan_to_num(
             values.double(), nan=0.0, posinf=float(high), neginf=float(low)
         )
+    else:
+        # Widen first: clamp applies the bounds in the tensor's own dtype, so
+        # an Int8 src carrying an Int32 Dest's bounds raises rather than
+        # saturating. That pair is a datacopy with dest_acc on.
+        values = values.to(torch.int64)
     return values.clamp(low, high).to(dtype)
 
 
