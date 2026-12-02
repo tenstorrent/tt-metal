@@ -24,13 +24,18 @@ START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1140; D=$P/t1140
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 W=$R/tree-${SHA:0:12}
+# A tree copy with a BUILD.wt file runs on the build worktree that file names (its build commit: COMMIT.build beside
+# this script; the ltx-rt tip after the weekly main merge 0a817e50a13a), with a kernel cache of its own (jit-tip).
+JIT=$R/jit
+if [ -s $W/BUILD.wt ]; then B=$(cat $W/BUILD.wt); BUILD=$(cat $D/COMMIT.build 2>/dev/null); JIT=$R/jit-tip
+  [ -n "$BUILD" ] && [ -d "$B" ] || { echo "T1140_INPUT no recorded build for $B"; exit 3; }; fi
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1140_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ -n "$want" ] && [ "${want:0:12}" = "${SHA:0:12}" ] || { echo "T1140_INPUT no tree copy of $SHA at $W"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1140_INPUT build worktree sources differ from $want"; exit 3; }
 git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "T1140_INPUT the build $BUILD differs from $want outside kernels"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$R/jit
+export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$JIT
 unset CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
 unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS H3_SOL_POOLED \
   H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
