@@ -18,34 +18,29 @@ its device proof (blx04 job 153, the task's third and last job) is queued; nothi
 - Proposal for the model's own part (not landed, needs the user's yes): +2 full-range RGB levels on the start picture
   before the encode: LightX2V -1.8 -> -0.1, HyperFlow -2.1 -> -0.4; chained -1.9 / -2.0 -> -0.3 / -0.3. +3 overshoots.
 
-## The device proof (running detached)
-- Proof commit 08063d8f1f235a219339c580d19f10b25077e8ba = e1d48ddcc360 (job 132's tree) + the same change, tag
-  t1136-proof-fp32enc, tree copy /home/smarton/fasth3/data/t1136/tree-08063d8f1f23.
-- Detached as c1136lxe: tt-project/t1136/proof1136e.sh = chain1136.sh c1136lxe lxe ex4s-10-f4-a-s44 ex4s-10-f4-b-s44 1
-  (blx04 job 153, submitted 04:16 PST, 10th in line), then the CPU reads. Marker: tt-project/t1136/proof1136e.done;
-  rc: tt-project/state/runs/4143/c1136lxe.rc. Clips land under /home/smarton/fasth3/data/t1136/out/lxe (names lxe-*).
-- Reads it writes: /home/smarton/fasth3/private/darkening/device-lxe.txt (fits, facts, sheets sheets/lxe-*.png) and
-  stage-c-latent-fp32.txt (encoder dtype from the job record, device latent against the CPU encode).
-- What the result means: slope of the device latent on the CPU one near 1.000 (it was 0.9865) proves the cause;
-  frame 0 mean of lxe arm a against job 132's arm a (-1.8) is the gain for the user (expected about -1.35).
-  If the slope stays at 0.9865, the dtype is not the cause: do not land, report it.
+## The device proof and the landing (done)
+- blx04 job 153 (LightX2V, float32 encoder, proof commit 08063d8f1f23 = e1d48ddcc360 + the change) ended clean.
+  Latent against the authors' encode: gain 0.9865 -> 0.9928, rms 0.071 -> 0.039. Frame 0: 0.860 x + 14.0 ->
+  0.869 x + 13.3 (highlights -1.6 -> -0.4, mean -1.8 -> -1.4, shadows -1.9 -> -2.4), PSNR 36.9 -> 37.2.
+  Chained second clip mean -1.9 -> -1.6. Not FIXED by RULE.txt (2.4 under at luma 30): partial, the rest is the model's.
+- Ponytail lane: round 1 blocked the host test and the helper (both deleted); round 2 passed on 07d96d4d2f21.
+  `ttp checks --target origin/ltx-rt` passed on it (4 checks).
+- Landed 05:58 PST 12-02: https://github.com/tenstorrent/tt-metal/commit/07d96d4d2f2189817ac2b688cb6b0d71cfe3e80a
+  (one line in pipeline_minimax_h3.py, off switch H3_VAE_ENCODER_BF16=1). `landed:` note posted.
+- Sulphur note e60cc1ac45e30cd0 sent. Obligation receipts o421 and o413 recorded 06:00 PST.
+- This branch carries the same one-line change (6e556138ce18, after reverting the old helper + test form).
 
-## Next steps (the wake)
-1. Read tt-project/t1136/c1136lxe.results and the job record; if the job failed, quote its last 20 log lines and first
-   error line (/var/log/tt-device-broker/*_153.log). The float32 encoder has no cache: the job converts it (first risk).
-2. Read stage-c-latent-fp32.txt and device-lxe.txt; look at sheets/lxe-ex4s-10-f4-a-s44.png; write what I see.
-3. Replace [PROOF153] and [LAND153] in REPORT.txt and NOTE-FOR-MAIN.txt with the result.
-4. If proven: CPU tests by exact id, `ttp checks --target origin/ltx-rt`, count added lines (40), `ttp push --detach`,
-   `ttp note "landed: <sha> ..."`, `ttp note --to sulphur` (default change, off switch H3_VAE_ENCODER_BF16=1, the new
-   encoder cache folder converted at first start), `ttp obligation receipt o421` and `o413`.
-5. result.json with `message` = the full answer for the chat (stage table, fits, the encoder fix, the lift proposal and
-   its yes/no question, what is not checked), the 13 cells, self_check, follow-ups (main port of the encoder change;
-   lift default after a yes; decoder's bf16 part; YUV kernel; authors' HyperFlow reference read; 448x256 twin).
-6. Remove scratch /tmp/tmp.rMD3Ixui07.
+## Left for follow-ups (no device job is left in this task)
+- One blx04 job on the landed head: HyperFlow and LightX2V fits and the chained pair with the float32 encoder, and
+  the +2 lift re-measured on it (only if the user says yes to a compensation).
+- A gain assertion in test_fl2va_conditioning_rows_proxy (device run); the encoder change for main when PRs are asked.
+- Float32 encoder with reference pictures/videos, end frames, other sizes; the 0.5-0.7% latent gain still missing;
+  the decoder's bf16 part; the YUV kernel (shared op on main); the authors' HyperFlow reference of task 1124.
 
 ## Where things are
 - Report: /home/smarton/fasth3/private/darkening/REPORT.txt; note for main: NOTE-FOR-MAIN.txt (same folder).
 - Scripts: tt-project/t1136/ in the project root (committed with tp-commit). Data: /home/smarton/fasth3/data/t1136/.
 - Device jobs: blx04 132 (LightX2V), 133 (HyperFlow), 153 (float32 encoder proof). No job is left after 153.
-- Sent: stage notifies, the last at 04:18 PST (stage c, the encoder gain). Obligations o421/o413 progress 04:18 PST.
+- Sent: stage notifies, the last at 04:18 PST (stage c, the encoder gain); the final answer is result.json's message.
 - The authors' HyperFlow reference (task 1124): 5 of 8 forwards at 04:18 PST, no frames: follow-up, not waited for.
+- Scratch folders are removed.
