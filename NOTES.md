@@ -344,7 +344,8 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   twin against its reference): PSNR mean 21.07 dB, frames 0-8 25.08 dB; state PCC 0.99998 / 0.99984 / 0.99765
   after forwards 1/2/3.
 - o425: final receipt filed 11:13 PST (main leg and adapter rows on the checked page; it names the twins as still
-  open). R/told/DEADLINE now equals R/told/REF-BY (13:20 PST). dit_cache-s3h deleted (under 1 G), noted.
+  open). R/told/REF-BY and R/told/DEADLINE are both 15:31 PST now (1796254271): the reference alone is already read,
+  so a wake before the twins exist would judge nothing. dit_cache-s3h deleted (under 1 G), noted.
 - Twins: job 238 (s3tf.1) at place 2 and job 241 (s3th.1) at place 4 of blx04's line at 11:14 PST.
 - Next wake (when `bash tt-project/t1140/tell1140.sh --probe` passes):
   `cd /tmp && /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu
@@ -353,4 +354,4 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
   s3-ref, twin against twin, latents per forward, luma change by frame 8) beside the yardstick, and look.jpg;
   rewrite the `ref` text in seen1140.json; rerun page1140.py; tp-commit; delete the two twin leaves (look first)
   and note the G freed; `touch R/told/JUDGED-ref`; final hand-off with the follow-ups of "For the final hand-off".
-  A twin that did not render by 13:20 PST: say so, quote its job log's last 20 lines and first error line.
+  A twin that did not render by 15:31 PST: say so, quote its job log's last 20 lines and first error line.
