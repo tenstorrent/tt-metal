@@ -1,6 +1,6 @@
 # t1115 notes (H3 ref2va: a reference picture as the clip's first or last frame)
 
-State at 21:20 PST 12-01 (end of run 4088): finished. The worktree's NOTES.md of the first hours is under tag `archive/t1115-pre-rebase`.
+State at 21:08 PST 12-01 (end of run 4088): finished. The worktree's NOTES.md of the first hours is under tag `archive/t1115-pre-rebase`.
 
 ## Done
 - Landed: `3159993419c835d11bfd3161d1c3a7cc22552e8c` on origin/ltx-rt, pushed 20:30 PST (62f41ece11eb + 4c054eb16579 design A +
