@@ -16,6 +16,10 @@
 #include "perf_counters/noc_counters_inventory.h"
 #endif
 
+#if defined(PROFILE_ROUTER_COUNTERS) && !defined(PROFILE_STREAMING) && (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR))
+#include "perf_counters/router_counters_inventory.h"
+#endif
+
 namespace kernel_profiler {
 
 // One TS_DATA marker: the timer marker plus two payload words.
@@ -38,7 +42,16 @@ constexpr uint32_t NOC_COUNTERS_HOLD_BACK_WORDS =
 constexpr uint32_t NOC_COUNTERS_HOLD_BACK_WORDS = 0;
 #endif
 
+#if defined(PROFILE_ROUTER_COUNTERS) && !defined(PROFILE_STREAMING) && (defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR))
+// A header marker and one marker per pair of values.
+constexpr uint32_t ROUTER_COUNTERS_HOLD_BACK_WORDS =
+    (1 + (llk::perf::router::value_count(PROFILE_ROUTER_COUNTERS) + 1) / 2) * TS_DATA_MARKER_WORDS;
+#else
+constexpr uint32_t ROUTER_COUNTERS_HOLD_BACK_WORDS = 0;
+#endif
+
 // Each capture family adds its words here.
-constexpr uint32_t CAPTURE_HOLD_BACK_WORDS = RISCV_PMC_HOLD_BACK_WORDS + NOC_COUNTERS_HOLD_BACK_WORDS;
+constexpr uint32_t CAPTURE_HOLD_BACK_WORDS =
+    RISCV_PMC_HOLD_BACK_WORDS + NOC_COUNTERS_HOLD_BACK_WORDS + ROUTER_COUNTERS_HOLD_BACK_WORDS;
 
 }  // namespace kernel_profiler

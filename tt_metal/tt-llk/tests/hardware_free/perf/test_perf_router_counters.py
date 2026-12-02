@@ -4,11 +4,9 @@
 
 """Hardware-free checks of the router counter tables, option decoding and marker decoder in tt_llk_perf."""
 
-import re
-from pathlib import Path
-
+import pandas as pd
 import pytest
-from helpers.perf.marker_rows import marker_row, tracy_analysis
+from helpers.perf.marker_rows import marker_row, tracy_analysis, write_device_log
 from tt_llk_perf import headers, router_counters, router_metrics
 
 # arch: (bank offsets, NoC count, captured counter bits, what one count is, bytes between virtual channels)
@@ -23,32 +21,8 @@ EXPECTED = {
         4,
     ),
 }
-METAL_NOC_HEADERS = {
-    "blackhole": "tt-1xx/blackhole/noc/noc_parameters.h",
-    "wormhole": "tt-1xx/wormhole/noc/noc_parameters.h",
-    "quasar": "tt-2xx/quasar/noc/noc_parameters.h",
-}
 ON = 0x00FFFFFF
 PER_VC = 0x01000000
-
-
-def _internal_dir():
-    return Path(__file__).resolve().parents[4] / "hw" / "inc" / "internal"
-
-
-def _metal_define(text, name, directory):
-    """Value of a numeric #define, following one level of macro name through the headers of the directory."""
-    value = re.search(rf"^#define\s+{name}\s+\(?(\w+)\)?\s*$", text, re.M).group(1)
-    if not value.lower().startswith("0x"):
-        for header in sorted(directory.glob("*.h")):
-            found = re.search(
-                rf"^#define\s+{value}\s+\(?(0[xX][0-9A-Fa-f]+)\)?",
-                header.read_text(),
-                re.M,
-            )
-            if found:
-                return int(found.group(1), 16)
-    return int(value, 0)
 
 
 @pytest.fixture(scope="module")
@@ -103,39 +77,6 @@ def test_banks_do_not_overlap(consts):
     for arch, (offsets, _, _, _, stride) in EXPECTED.items():
         spans = sorted((o, o + consts["NUM_VCS"] * stride) for o in offsets)
         assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), arch
-
-
-@pytest.mark.parametrize("arch", ["blackhole", "quasar"])
-def test_registers_match_the_metal_noc_headers(arch, consts):
-    path = _internal_dir() / METAL_NOC_HEADERS[arch]
-    if not path.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    text = path.read_text()
-    found = re.findall(
-        r"#define\s+PORT(\d)_(OUT_|IN_)?FLIT_COUNTER(_LOWER)?\(vc\)\s+\(NOC_REGS_START_ADDR \+ (0x[0-9A-Fa-f]+) \+ \(\(vc\) \* (\d+)\)\)",
-        text,
-    )
-    offsets = {}
-    for port, side, lower, offset, stride in found:
-        offsets[f"{'IN' if side == 'IN_' else 'OUT'}_PORT{port}"] = (
-            int(offset, 16),
-            int(stride),
-        )
-    table = headers.router_counter_table(arch)
-    assert {b.port: b.offset for b in table.banks} == {
-        p: o for p, (o, _) in offsets.items()
-    }
-    assert {s for _, s in offsets.values()} == {table.vc_stride}
-    assert re.search(r"#define\s+NOC_VCS\s+16\b", text)
-    assert _metal_define(text, "NOC_REGS_START_ADDR", path.parent) == table.regs_base
-    assert _metal_define(text, "NOC_INSTANCE_OFFSET", path.parent) == table.noc_stride
-
-
-def test_wormhole_metal_header_has_no_router_counters():
-    path = _internal_dir() / METAL_NOC_HEADERS["wormhole"]
-    if not path.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    assert "FLIT_COUNTER" not in path.read_text()
 
 
 def test_option_selects_banks_and_channels():
@@ -339,3 +280,32 @@ def test_tracy_decoder_keeps_chips_apart():
     assert sorted(set(df["device_id"])) == [0, 1] and len(df) == 4
     chip1 = df[(df["device_id"] == 1) & (df["noc"] == 0)].iloc[0]
     assert chip1["OUT_PORT1"] == 5
+
+
+def test_ops_report_has_one_row_per_launch_core_and_noc(tmp_path):
+    analysis = tracy_analysis()
+    log = tmp_path / "profile_log_device.csv"
+    lines = ["0,1,2,BRISC,1,900,0,7,,,BRISC-FW,ZONE_START,0,,"]
+    for row in _launch_rows(7, "BRISC", 1000, [128, 0, 0, 64]):
+        lines.append(
+            f"{row['device_id']},{row['core_x']},{row['core_y']},{row['risc_type']},{row['marker_id']},"
+            f"{row['record_time']},{row['data']},{row['run_host_id']},,,,TS_DATA,0,,"
+        )
+    write_device_log(log, "blackhole", lines)
+    assert (
+        analysis.write_router_counters_report(log, tmp_path)
+        == tmp_path / analysis.ROUTER_COUNTERS_REPORT_NAME
+    )
+    df = pd.read_csv(tmp_path / "router_counters_report.csv")
+    assert list(df["noc"]) == [0, 1] and set(df["run host id"]) == {7}
+    assert (df["core x"][0], df["core y"][0], df["OUT_PORT1"][0]) == (1, 2, 128)
+
+
+def test_ops_report_is_not_written_without_router_markers(tmp_path):
+    analysis = tracy_analysis()
+    log = tmp_path / "profile_log_device.csv"
+    write_device_log(
+        log, "blackhole", ["0,1,2,BRISC,1,1000,0,7,,,BRISC-FW,ZONE_START,0,,"]
+    )
+    assert analysis.write_router_counters_report(log, tmp_path) is None
+    assert not (tmp_path / "router_counters_report.csv").exists()

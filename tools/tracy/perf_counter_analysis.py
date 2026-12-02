@@ -465,6 +465,26 @@ def decode_router_counter_markers(rows: List[Dict[str, Any]], device_arch: str) 
     )
 
 
+ROUTER_COUNTERS_REPORT_NAME = "router_counters_report.csv"
+
+
+def write_router_counters_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
+    """Write ROUTER_COUNTERS_REPORT_NAME next to the ops report: one row per launch, core and NoC, from the device log's
+    router counter markers. Returns None and writes nothing when the log has none."""
+    marker_log = _read_marker_log(device_log_path, _router_counters.MARKER_IDS)
+    if marker_log is None:
+        return None
+    arch, rows = marker_log
+    df = decode_router_counter_markers(rows, arch)
+    if df is None:
+        return None
+    names = {"device_id": "device", "run_host_id": "run host id", "core_x": "core x", "core_y": "core y"}
+    out_path = Path(out_folder) / ROUTER_COUNTERS_REPORT_NAME
+    df.rename(columns={**names, "risc_type": "RISC"}).to_csv(out_path, index=False)
+    logger.info(f"Router counters report generated at: {out_path}")
+    return out_path
+
+
 def print_counter_statistics_summary(perf_counter_df: pd.DataFrame, device_id: int) -> None:
     """Print statistics for all raw performance counters."""
     if perf_counter_df is None or perf_counter_df.empty:
