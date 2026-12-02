@@ -11,7 +11,6 @@
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/hal_types.hpp>
 #include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include "../common/host_floats.hpp"
 #include "../common/kernels/tile_bytes.hpp"
@@ -72,7 +71,7 @@ HeadShape head_shape_of(
     shape.transposed = topology.transposed;
     // (1D fabric: the routing exchange goes X first with a relay on the turn chip, every row send by hops -
     // P1D_HEAD_DESIGN.md; any 2D config: today's routes)
-    shape.fabric_1d = !tt::tt_fabric::is_2d_fabric_config(resources.fabric_config());
+    shape.fabric_1d = is_1d(resources.fabric_kind());
     TT_FATAL(
         first_hops.N == topology.num_chips(),
         "moe_head: first hops for {} chips, the mesh has {}",
