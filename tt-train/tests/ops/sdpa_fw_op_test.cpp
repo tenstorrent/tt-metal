@@ -1635,10 +1635,12 @@ INSTANTIATE_TEST_SUITE_P(
                 .test_name = "NIGHTLY_Causal_HeadStacking"},
             {{32, 64, 4}, {128, 256, 2}, {64, 32, 4}, {128, 64, 4}, {0, 0, 2}}},
         // Blocking, GQA (two heads per K/V head): whole-sequence chunks (one item per sequence,
-        // Sk_chunk_t = St), and two stacked heads, the causal stamp at a nonzero row_base.
+        // Sk_chunk_t = St), and two stacked heads, the causal stamp at a nonzero row_base. Two batches, so
+        // decode_item takes both the batch and the first head from the stack index (the batch is a runtime
+        // arg, so this adds no compile).
         ChunkKnobCase{
             SDPATestConfig{
-                .batch_size = 1U,
+                .batch_size = 2U,
                 .sequence_length = 256U,
                 .query_dim = 256U,      // 4 heads * 64
                 .key_value_dim = 128U,  // 2 kv heads * 64
