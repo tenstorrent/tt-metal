@@ -1018,7 +1018,7 @@ def test_sparse_sdpa_plan_follows_free_l1(device):
 
 # ---- production shapes: 160 query rows per chip (more rows than cores, not a multiple of the core count), all
 #      heads after the head-to-sequence reshard (GLM-5.3: 64, Kimi K3.1: 96), TOPK=2048, k_chunk=128, scaled-FP8 KV ----
-#      On the full grid (split-K) and on the first 8 columns, sparse MLA's grid beside the sparse KV push (whole
+#      On the full grid (split-K) and on the first 8 columns, sparse MLA's grid beside the sparse KV dispatch (whole
 #      tokens), the latter with L1 q and output as the sparse MLA passes them.
 @run_for_blackhole()
 @pytest.mark.parametrize("H", [64, 96], ids=["glm53", "k31"])
