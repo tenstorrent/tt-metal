@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology, resolve_per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,
@@ -1790,6 +1790,12 @@ class ttMLA:
         ttnn.deallocate(rope)
         return prefix, rope_seq
 
+    def _a2amm_topology(self):
+        """The fused all_to_all_matmul's topology: Ring if the opened fabric wraps the TP axis, else Linear (a 4x4
+        tray half's TP line). From the fabric, not tp_ccl_topology: a scalar topology argument may say Linear on a
+        torus, which the op refuses (its Linear path needs an axis without a wrap link)."""
+        return per_axis_topology(mesh_device=self.mesh_device)[self.tp_axis]
+
     def _a2amm_kwargs(self, seq_len_local):
         """all_to_all_matmul arguments of the early-Q stem: the chain's wkv_b1 settings (HiFi2, 16-bit DEST, output in
         L1 when it fits), the TP ring."""
@@ -1799,7 +1805,7 @@ class ttMLA:
         compute_config.math_approx_mode = False
         return dict(
             cluster_axis=self.tp_axis,
-            topology=ttnn.Topology.Ring,
+            topology=self._a2amm_topology(),
             num_links=self.ccl_num_links,
             memory_config=self._early_q_wkv_b1_kwargs(seq_len_local)["memory_config"],
             compute_kernel_config=compute_config,
@@ -2131,7 +2137,7 @@ class ttMLA:
         compute_config.math_approx_mode = False
         kwargs = dict(
             cluster_axis=self.tp_axis,
-            topology=ttnn.Topology.Ring,
+            topology=self._a2amm_topology(),
             num_links=self.ccl_num_links,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             compute_kernel_config=compute_config,

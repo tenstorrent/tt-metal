@@ -168,6 +168,9 @@ def _galaxy_box() -> PerfBox:
     topologies = set(mesh_descriptor_topologies(descriptor)) if descriptor else set()
     if topologies == {STAGE_4X4_TOPOLOGY}:
         return PerfBox("Galaxy 4x4", (4, 4), torus_x_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
+    if topologies == {("4", "4", "LINE", "LINE")}:
+        # A tray half with no wrap at all (FABRIC_2D): the 4x4 stage with SP on a line too.
+        return PerfBox("Galaxy 4x4 line", (4, 4), fabric2d_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
     if topologies == {("4", "4", "RING", "RING")}:
         return PerfBox("Galaxy 4x4 subtorus", (4, 4), torus_xy_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
     assert not any(t[:2] == ("4", "4") for t in topologies), f"{descriptor}: unsupported 4x4 layout {topologies}"
