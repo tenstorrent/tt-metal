@@ -401,7 +401,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
 
     // The event carries the record's header and its first 3 data words; the host reads the rest from L1.
     if (arc_forwarded && events) {
-        const auto source = static_cast<uint16_t>(test_target_.x | test_target_.y << 6);
+        const uint16_t source = arc_event_source_tile(test_target_.x, test_target_.y);
         bool found = false;
         for (const tt::umd::DeviceEvent& e : events->read_for(16, std::chrono::milliseconds(1000)).events) {
             if (e.source != source) {
