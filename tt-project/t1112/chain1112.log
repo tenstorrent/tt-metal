@@ -1,0 +1,39 @@
+T1112 check ok: attn on 2c54fa19e0ee180289df918657bcdc39161b0286, build 637749d9365e50e6d6606036abca19e6577b39b5, arm attn, seeds 42,44, file /home/sulphur/models/v1/v1t.safetensors
+[chain] 2026-12-02 00:49:02 attn.1: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 0 s ago; next of those waiting) 
+[chain] 2026-12-02 00:50:38 attn.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 95 s ago; next of those waiting) 
+[chain] 2026-12-02 00:52:12 attn.1: submit refused (try 3): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 189 s ago; next of those waiting) 
+[chain] 2026-12-02 00:53:14 attn.1: submit refused (try 4): blx04: broker holds the device:   --          🔧 broker   30s      device HELD (degraded): device is dirty and unverified: chip(s) 31 heartbeat fro ttp-heal-key: blx04-degraded-hold 
+[chain] 2026-12-02 00:54:16 attn.1: submit refused (try 5): blx04: broker holds the device:   --          🔧 broker   1m32s    device HELD (degraded): device unverified: gate/pre-job: eth/fabric fault on a p ttp-heal-key: blx04-degraded-hold 
+[chain] 2026-12-02 00:55:18 attn.1: submit refused (try 6): blx04 not ready: broker mid-recovery: fsm.json recovering/eth_frozen, escalated: gate/pre-job: eth/fabric fault on a present mesh (all 32 chips on the bus) — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-12-02 00:56:20 attn.1: submit refused (try 7): blx04 not ready: broker mid-recovery: fsm.json recovering/eth_frozen, escalated: gate/pre-job: eth/fabric fault on a present mesh (all 32 chips on the bus) — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-12-02 00:57:54 attn.1: submit refused (try 8): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 531 s ago; next of those waiting) 
+[chain] 2026-12-02 00:59:29 attn.1: submit refused (try 9): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 626 s ago; next of those waiting) 
+[chain] 2026-12-02 01:01:06 attn.1: submit refused (try 10): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 723 s ago; next of those waiting) 
+[chain] 2026-12-02 01:02:43 attn.1: submit refused (try 11): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 820 s ago; next of those waiting) 
+[chain] 2026-12-02 01:04:22 attn.1: submit refused (try 12): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 919 s ago; next of those waiting) 
+[chain] 2026-12-02 01:06:01 attn.1: submit refused (try 13): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1018 s ago; next of those waiting) 
+[chain] 2026-12-02 01:07:44 attn.1: submit refused (try 14): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1120 s ago; next of those waiting) 
+[chain] 2026-12-02 01:09:48 attn.1: submit refused (try 15): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1245 s ago; next of those waiting) 
+[chain] 2026-12-02 01:11:28 attn.1: submit refused (try 16): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1345 s ago; next of those waiting) 
+[chain] 2026-12-02 01:13:08 attn.1: submit refused (try 17): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1445 s ago; next of those waiting) 
+[chain] 2026-12-02 01:14:54 attn.1: submit refused (try 18): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1551 s ago; next of those waiting) 
+[chain] 2026-12-02 01:16:34 attn.1: submit refused (try 19): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1651 s ago; next of those waiting) 
+[chain] 2026-12-02 01:18:13 attn.1: submit refused (try 20): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1750 s ago; next of those waiting) 
+[chain] 2026-12-02 01:19:52 attn.1: submit refused (try 21): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1849 s ago; next of those waiting) 
+[chain] 2026-12-02 01:21:30 attn.1: submit refused (try 22): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 1947 s ago; next of those waiting) 
+[chain] 2026-12-02 01:23:06 attn.1: submit refused (try 23): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 2043 s ago; next of those waiting) 
+[chain] 2026-12-02 01:24:43 attn.1: submit refused (try 24): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 2140 s ago; next of those waiting) 
+[chain] 2026-12-02 01:26:27 attn.1: submit refused (try 25): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 2243 s ago; next of those waiting) 
+[chain] 2026-12-02 01:28:08 attn.1: submit refused (try 26): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 2344 s ago; next of those waiting) 
+[chain] 2026-12-02 01:29:08 attn.1: submit refused (try 27): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-12-02 01:30:08 attn.1: submit refused (try 28): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-12-02 01:31:08 attn.1: submit refused (try 29): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-12-02 01:33:43 attn.1: submitted job 029
+[chain] 2026-12-02 01:46:15 attn.1: job 029 ended: status completed exit 0
+T1112 check ok: mlp on 2c54fa19e0ee180289df918657bcdc39161b0286, build 637749d9365e50e6d6606036abca19e6577b39b5, arm mlp, seeds 42,44, file /home/sulphur/models/v1/v1t.safetensors
+[chain] 2026-12-02 01:47:09 mlp.1: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 0 s ago; 1 waiting go first, next t1108 (t1108/run1108.sh ef845e9eb28a v1t)) 
+[chain] 2026-12-02 01:48:42 mlp.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 (this chain: t1112, rank 1, refused 93 s ago; 1 waiting go first, next t1108 (t1108/run1108.sh ef845e9eb28a v1t)) 
+[chain] 2026-12-02 01:50:16 mlp.1: submitted job 034
+[chain] 2026-12-02 02:30:54 mlp.1: job 034 ended: status completed exit 0
+T1112 check ok: cand on 2c54fa19e0ee180289df918657bcdc39161b0286, build 637749d9365e50e6d6606036abca19e6577b39b5, arm cand, seeds 42,44, file /home/sulphur/models/v1/v1t.safetensors
+[chain] 2026-12-02 02:33:36 cand.1: submitted job 043

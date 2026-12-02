@@ -4,6 +4,40 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
 (RULE.txt written 16:13 PST 12-01 before any clip; never rewrite it, only dated lines at the end). Data folder:
 `/home/smarton/fasth3/data/t1112/` (8 G at 16:47 PST 12-01; ledger #6886).
 
+## State at the hand-off of run 4061 (18:40 PST 12-01)
+
+- Arm B (MLP-only) = blx04 job 034: ended 18:30 PST, exit 0, both seeds kept. `valid1112.py attn mlp` exit 0.
+  **Arm B HOLDS, 2 of 2 seeds** (stills read first, measure after; they agree): seed 42 kept_50 0.691 / kept_100
+  0.608 / kept_min 0.608, seed 44 0.856 / 0.830 / 0.819; both read Turbo-like (the MLP half alone carries little of
+  the Mystic look on this case). `ttp notify` (normal) for arm B sent at 18:34 PST.
+- **Verdict by RULE 6: A REPAINTS and B HOLDS: the attention half does it.** So the candidate was ordered.
+- The Mystic 0.25 end now exists on this box: task #1109's `s025-f8-d-s42/-s44.mp4` (blx04 job 035, the same commit,
+  start-noise hashes, 243 frames, dense, export; `/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/clips/`).
+  Read REPAINTED on both seeds, then measured: kept_min 0.394 (near the line) and 0.200. Their crc32 (32f58b10,
+  954bd116) differ from both arms': RULE 4's same-box comparison is closed for 0.25. No Turbo (s000) clip on blx04.
+  They are rows of TABLE.txt ('end: Mystic 0.25, this box') and the left side of the pair.
+- The candidate = blx04 job 043: `run1112.sh ... cand check` ok, chain `chain1112c` (pid 114656, rc file
+  `tt-project/state/runs/4061/chain1112c.rc`) submitted it at 18:33 PST, place 3 (behind 036 of task #1108, 042 of
+  task #1109). It is the task's 3rd started job (`chain1112.ran`; cap 4 = 3 plus one retry).
+- `pair1112.sh <seed>...` builds the pair (this box's Mystic 0.25 end left, the candidate right, labelled, 1280x394,
+  crf 17, no sound) into `pairs/`; dry-run on 1 s with arm B's clip as the right side: ok.
+- `beat1112c` (pid 161468) notes progress every 100 minutes while the chain waits.
+- TABLE.txt is rewritten (arm B's rows, this box's ends, the verdict; the candidate's rows empty). README.txt is not
+  written yet.
+
+### Next steps (a wake after `post-cand.done` exists)
+
+1. `python3 tt-project/t1112/valid1112.py attn mlp cand` (`proof_match` true, 82 fused, dense, crc32 differ).
+2. Read `strips/cand-mlpfile025-ex4-i2v-10s-f8-dense-s4{2,4}.jpg` by RULE 1 into `reads.txt` BEFORE the measure
+   (`fasth3-cpu python_env/bin/python -I tt-project/t1112/bgkept.py <clips>` from a `mktemp -d`); rows to
+   `bgkept.jsonl`; the look line against the Mystic 0.25 end of this box and arm B.
+3. `bash tt-project/t1112/pair1112.sh 42 44`; `ttp notify --severity normal` the candidate's result with the pair's path.
+4. The candidate passes only if KEPT on every seed AND Mystic-like (RULE 6); else report what failed. Say it is not
+   arm B (other MLP deltas, blocks 10-49, Mystic's audio layers).
+5. Task #1110's reference: say first what it means if it has an answer. Final TABLE.txt, README.txt,
+   `ttp obligation receipt o379`, `tp-commit`, scratch removed, hand off `done` (a proposal; nothing changes in serving).
+   No clip for the candidate and a preempt or kill: the one retry (4th job) is left; else stop and report the log.
+
 ## State at the hand-off of run 4051 (17:55 PST 12-01)
 
 - Arm A (attention-only) = blx04 job 029: submitted 17:33 PST 12-01 (30 refused tries since 16:49 PST: two FastH3

@@ -1,0 +1,4 @@
+attn.1 job=029 status=completed exit=0 rc=0 box=blx04: 2 clips kept 17:46 PST
+mlp.1 job=034 status=completed exit=0 rc=0 box=blx04: 2 clips kept 18:31 PST
+chain done fail=0 jobs=2: attn 2 clips kept; mlp 2 clips kept;  18:31 PST
+relaunch 18:33 PST: cand
