@@ -36,7 +36,7 @@ void bind_squeeze(nb::module_& mod) {
         R"doc(
         Returns `input_tensor` with dimensions of size 1 removed: every dimension of size 1 when `dim` is `None`, or only the dimensions of size 1 that `dim` lists.
 
-        When every removed dimension comes before the last two, the output is a view of `input_tensor`: it shares the input's buffer and no data moves.
+        When every removed dimension comes before the last two, or, for a ROW_MAJOR input, before the last one, the output is a view of `input_tensor`: it shares the input's buffer and no data moves.
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
@@ -53,28 +53,28 @@ void bind_squeeze(nb::module_& mod) {
 
                * - Dtypes
                  - Layouts
-               * - BFLOAT16, FLOAT32, INT32, UINT32
+               * - BFLOAT16, FLOAT32, INT32, UINT32, UINT8
                  - TILE, ROW_MAJOR
                * - BFLOAT8_B, BFLOAT4_B
                  - TILE
 
-            Also supported when every removed dimension comes before the last two:
+            Also supported when the output is a view:
 
             .. list-table::
                :header-rows: 1
 
                * - Dtypes
                  - Layouts
-               * - UINT16, UINT8
+               * - UINT16
                  - TILE, ROW_MAJOR
 
             Removing the last dimension of a ``BFLOAT8_B`` or ``BFLOAT4_B`` tensor regroups its values into new blocks of 16 that share one exponent.
 
-            On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout, when every removed dimension comes before the last two.
+            On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout, when the output is a view.
 
         Memory Support:
             - Interleaved: DRAM and L1
-            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, when every removed dimension comes before the last two
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, when the output is a view
         )doc",
         &squeeze_wrapper,
         nb::arg("input_tensor"),
