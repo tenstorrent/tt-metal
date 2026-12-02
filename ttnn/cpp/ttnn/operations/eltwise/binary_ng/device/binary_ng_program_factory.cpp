@@ -1498,7 +1498,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     // instead of MOVB2D.  Fall back to the software-broadcast path for the affected
     // broadcast types on Blackhole when FP32 dest accumulation is active.
     // Wormhole's ROW broadcast also corrupts results in that mode when a source is not 32-bit
-    // (e.g. bfloat16 inputs into a float32 output), so it falls back too.
+    // (bfloat16, bfloat8_b or bfloat4_b inputs into a float32 output), so it falls back too (#68023).
     if (use_llk_bcast && fp32_dest_acc_en) {
         auto sbt = operation_attributes.subtile_broadcast_type;
         const bool row_bcast = sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||

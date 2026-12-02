@@ -200,6 +200,41 @@ def test_binary_bf16_in_fp32_out_bcast(device, op_name, bcast, bcast_input):
     assert torch.equal(ttnn.to_torch(result), getattr(torch, op_name)(lhs, rhs))
 
 
+# maximum rejects mixed input dtypes, so the mixed fp32/bf16 pairs only use add and multiply.
+_ROW_BCAST_DTYPE_CASES = [
+    (op, full_dtype, small_dtype)
+    for full_dtype, small_dtype in [(ttnn.bfloat8_b, ttnn.bfloat8_b), (ttnn.bfloat4_b, ttnn.bfloat4_b)]
+    for op in ["add", "multiply", "maximum"]
+] + [
+    (op, full_dtype, small_dtype)
+    for full_dtype, small_dtype in [(ttnn.float32, ttnn.bfloat16), (ttnn.bfloat16, ttnn.float32)]
+    for op in ["add", "multiply"]
+]
+
+
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+@pytest.mark.parametrize(
+    "op_name, full_dtype, small_dtype",
+    _ROW_BCAST_DTYPE_CASES,
+    ids=[f"{op}-full_{f.name.lower()}-row_{r.name.lower()}" for op, f, r in _ROW_BCAST_DTYPE_CASES],
+)
+def test_binary_row_bcast_fp32_out_other_dtypes(device, op_name, bcast_input, full_dtype, small_dtype):
+    """Row broadcasts into a float32 output with block-float or mixed-width inputs. The reference is computed from
+    the values the device holds after quantization."""
+    torch.manual_seed(0)
+    full = ttnn.from_torch(
+        torch.randint(-8, 8, _FULL_SHAPE).float(), dtype=full_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    small = ttnn.from_torch(
+        torch.randint(-8, 8, _BCAST_SHAPES["row"]).float(), dtype=small_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+
+    result = getattr(ttnn, op_name)(lhs, rhs, output_tensor=_fp32_output(device))
+    expected = getattr(torch, op_name)(ttnn.to_torch(lhs).float(), ttnn.to_torch(rhs).float())
+    assert torch.equal(ttnn.to_torch(result), expected)
+
+
 @pytest.mark.parametrize("bcast", list(_BCAST_SHAPES))
 @pytest.mark.parametrize("variant", ["TTS", "TST"])
 def test_where_bf16_in_fp32_out_bcast(device, variant, bcast):
