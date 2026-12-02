@@ -49,6 +49,7 @@ using internal::drisc_service::Client;
 using internal::drisc_service::Copy;
 using internal::drisc_service::DriscCore;
 using internal::drisc_service::IssuePath;
+using internal::drisc_service::num_nocs;
 using internal::drisc_service::Seat;
 using internal::drisc_service::seat_of;
 using internal::drisc_service::SeatClient;
@@ -629,7 +630,7 @@ TEST_F(DriscService, KernelSkipsAttachAlreadyDetached) {
 TEST_F(DriscService, FirstClientLaunchesAndLastStops) {
     std::optional<Client> client;
     attach(client, {0});
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         const SeatClient& seat = client->seat(0, noc);
         EXPECT_TRUE(seat.launched()) << "NoC" << noc;
         EXPECT_TRUE(seat.running()) << "NoC" << noc;
@@ -645,7 +646,7 @@ TEST_F(DriscService, CopiesOnBothSeatsOfTwoBanks) {
     attach(client, {0, last_bank()});
     Exerciser exerciser(device(), *client, 0, 1);
     for (const uint32_t bank : client->banks()) {
-        for (uint32_t noc = 0; noc < 2; noc++) {
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
             const abi::NocEndpoint expected = device().dram_endpoint(bank, dram_test_offset, noc);
             const abi::NocEndpoint named =
                 SeatClientAccess::impl(client->seat(bank, noc)).resolve(client->dram(bank, dram_test_offset));
@@ -674,7 +675,7 @@ TEST_F(DriscService, ClientDrainWaitsForEverySeat) {
     const auto src = [](uint32_t noc) { return dram_test_offset + noc * copy_size; };
     std::vector<uint64_t> nonces;
     for (const uint32_t bank : client->banks()) {
-        for (uint32_t noc = 0; noc < 2; noc++) {
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
             const uint64_t nonce = next_nonce();
             std::vector<uint32_t> words(copy_size / sizeof(uint32_t));
             fill_pattern(words.data(), copy_size, nonce, bank, src(noc));
@@ -688,7 +689,7 @@ TEST_F(DriscService, ClientDrainWaitsForEverySeat) {
     client->drain(drain_timeout);
     uint32_t index = 0;
     for (const uint32_t bank : client->banks()) {
-        for (uint32_t noc = 0; noc < 2; noc++, index++) {
+        for (uint32_t noc = 0; noc < num_nocs; noc++, index++) {
             EXPECT_EQ(client->seat(bank, noc).in_flight(), 0u);
             EXPECT_EQ(pattern_mismatch(host.at(index * copy_size), copy_size, nonces[index], bank, src(noc)), "");
         }
@@ -702,13 +703,13 @@ TEST_F(DriscService, SecondClientJoinsAndOutlivesTheFirst) {
     std::optional<Client> second;
     attach(first, {0});
     attach(second, {0});
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         EXPECT_FALSE(second->seat(0, noc).launched()) << "NoC" << noc << ": a second client relaunched the kernel";
         EXPECT_NE(second->seat(0, noc).slot(), first->seat(0, noc).slot()) << "NoC" << noc;
     }
     first.reset();
     Exerciser exerciser(device(), *second, 0, 2);
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         EXPECT_TRUE(second->seat(0, noc).running()) << "NoC" << noc;
         for (const Op op : all_ops) {
             const std::string mismatch = exerciser.round(0, noc, op, 4, false);
@@ -732,7 +733,7 @@ TEST_F(DriscService, NinthClientIsRefused) {
         EXPECT_NE(std::string_view(e.what()).find("client slots"), std::string_view::npos) << e.what();
     }
     Exerciser exerciser(device(), *clients.back(), 0, 3);
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         const std::string mismatch = exerciser.round(0, noc, Op::local, 4, true);
         EXPECT_TRUE(mismatch.empty()) << "after the refusal: " << mismatch;
     }
@@ -942,7 +943,7 @@ TEST_F(DriscService, L1EndpointTakesLogicalCoords) {
         payload[i] = 0x11C0FFEEu ^ i;
     }
     device().write_dram(0, dram_test_offset, payload.data(), size);
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         const std::vector<uint32_t> zeros(payload.size(), 0);
         device().umd.write_to_device(zeros.data(), size, chip_id, logical, l1_addr);
         SeatClient& seat = client->seat(0, noc);
@@ -1005,7 +1006,7 @@ TEST_F(DriscService, KernelSetsNiuModesAtBoot) {
     std::optional<Client> client;
     attach(client, {0});
     Exerciser exerciser(device(), *client, 1, 11);
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         EXPECT_EQ(exerciser.round(0, noc, Op::d2h, 4, true), "") << "NoC" << noc;
     }
     client.reset();
@@ -1157,22 +1158,22 @@ TEST_F(DriscService, WindowsAreCappedPerChip) {
     Exerciser exerciser(device(), *client, 1, 40);
     uint32_t windows = 0;
     for (const uint32_t bank : all_banks()) {
-        for (uint32_t noc = 0; noc < 2; noc++) {
-            const std::string mismatch =
-                exerciser.round(bank, noc, all_ops[(2 * bank + noc) % all_ops.size()], max_round_commands, noc == 1);
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            const std::string mismatch = exerciser.round(
+                bank, noc, all_ops[(num_nocs * bank + noc) % all_ops.size()], max_round_commands, noc == 1);
             EXPECT_TRUE(mismatch.empty()) << "bank " << bank << " NoC" << noc << ": " << mismatch;
-            windows += client->seat(bank, noc).has_window() ? 1 : 0;
+            windows += SeatClientAccess::impl(client->seat(bank, noc)).has_window() ? 1 : 0;
         }
     }
     std::optional<Client> second;
     attach(second, {0});
     Exerciser second_exerciser(device(), *second, 2, 41);
-    for (uint32_t noc = 0; noc < 2; noc++) {
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         const std::string mismatch = second_exerciser.round(0, noc, all_ops[noc], max_round_commands, noc == 1);
         EXPECT_TRUE(mismatch.empty()) << "second client NoC" << noc << ": " << mismatch;
-        windows += second->seat(0, noc).has_window() ? 1 : 0;
+        windows += SeatClientAccess::impl(second->seat(0, noc)).has_window() ? 1 : 0;
     }
-    EXPECT_EQ(windows, std::min(2 * device().num_banks() + 2, internal::drisc_service::max_windows_per_chip));
+    EXPECT_EQ(windows, std::min(num_nocs * (device().num_banks() + 1), internal::drisc_service::max_windows_per_chip));
     second.reset();
     client.reset();
     expect_all_stopped(all_banks());

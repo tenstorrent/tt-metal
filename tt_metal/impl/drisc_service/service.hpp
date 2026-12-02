@@ -23,7 +23,6 @@
 #include "hostdev/drisc_service/abi.hpp"
 #include "impl/drisc_service/drisc_core.hpp"
 #include "impl/drisc_service/seat_lock.hpp"
-#include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 
 struct metal_SocDescriptor;
 
@@ -53,7 +52,7 @@ struct Seat {
 // The two seats of DRAM view `bank`, as named by dram_sender_logical_cores: [0] is the bank's NOC1-endpoint DRISC,
 // running on NoC0; [1] is its free DRISC, running on NoC1. Throws when `bank` is not one of the chip's DRAM views,
 // whatever dram_sender_logical_cores throws, or when a seat's NoC is one its NIU must keep in NOC2AXI mode.
-std::array<Seat, NUM_NOCS> bank_seats(
+std::array<Seat, num_nocs> bank_seats(
     tt::umd::Cluster& cluster, ChipId chip, const metal_SocDescriptor& soc, uint32_t bank);
 
 // This process's RunTimeOptions, built once: construction reads every TT_METAL_* variable. Its root dir is found the
@@ -119,10 +118,8 @@ public:
     // True once the command behind `ticket` has completed. Does not block.
     bool done(uint64_t ticket) const { return completed() >= ticket; }
 
-    // Spins until in_flight() is 0. Throws on `timeout`, with the counters, the seat's state and heartbeat, and the
-    // slot words.
-    void drain(std::chrono::milliseconds timeout) const;
-    // drain() against a deadline, which Client::drain() shares across its seats.
+    // Spins until in_flight() is 0. Throws at `deadline`, with the counters, the seat's state and heartbeat, and the
+    // slot words. Client::drain() passes one deadline to all its seats.
     void drain_until(std::chrono::steady_clock::time_point deadline) const;
 
     // abi::ServiceState, from L1 over PCIe.

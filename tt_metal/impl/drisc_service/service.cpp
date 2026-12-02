@@ -27,6 +27,7 @@
 #include <tt-umd-workload/cluster.hpp>
 
 #include "impl/buffers/dram_sender_topology.hpp"
+#include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_elffile.hpp"
@@ -59,6 +60,7 @@ uint32_t pcie_noc_xy(tt::umd::Cluster& cluster, ChipId chip) {
 static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
 static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
 static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
+static_assert(num_nocs == NUM_NOCS);
 
 // The kernel trusts every field.
 void validate_command(const abi::KernelCommand& command) {
@@ -209,7 +211,7 @@ Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, 
 
 }  // namespace
 
-std::array<Seat, NUM_NOCS> bank_seats(
+std::array<Seat, num_nocs> bank_seats(
     tt::umd::Cluster& cluster, ChipId chip, const metal_SocDescriptor& soc, uint32_t bank) {
     TT_FATAL(
         bank < soc.get_num_dram_views(),
@@ -224,7 +226,7 @@ std::array<Seat, NUM_NOCS> bank_seats(
         .id = {.asic_id = cluster.get_cluster_description()->get_chip_unique_ids().at(chip)},
         .bank_size = soc.dram_view_size,
         .bank_noc_xy_addr = bank_endpoints(soc, chip, bank)};
-    std::array<Seat, NUM_NOCS> seats{};
+    std::array<Seat, num_nocs> seats{};
     for (uint32_t noc = 0; noc < seats.size(); noc++) {
         seats[noc] = place_seat(soc, bank_fields, noc, logical.at(1 - noc));
     }
@@ -433,7 +435,7 @@ bool SeatClientImpl::acked() const {
 
 SeatClientImpl::~SeatClientImpl() {
     try {
-        drain(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS));
+        drain_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS));
     } catch (const std::exception& e) {
         log_error(tt::LogMetal, "drisc_service: drain at detach failed: {}", e.what());
     }
@@ -498,7 +500,7 @@ std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) 
         return std::nullopt;
     }
     const uint32_t entry_addr = abi::L1CommandBlockLayout::command_queue_addr(slot_) +
-                                (issued_ % abi::CLIENT_QUEUE_CAPACITY) * sizeof(abi::KernelCommand);
+                                (issued_ & (abi::CLIENT_QUEUE_CAPACITY - 1)) * sizeof(abi::KernelCommand);
     const uint32_t doorbell = static_cast<uint32_t>(issued_ + 1);
     if (issue_path_ == IssuePath::Window && !window_tried_) {
         window_tried_ = true;
@@ -533,7 +535,7 @@ std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const Copy> copies
     if (in_flight() >= abi::CLIENT_QUEUE_CAPACITY) {
         return std::nullopt;
     }
-    const uint32_t entry = issued_ % abi::CLIENT_QUEUE_CAPACITY;
+    const uint32_t entry = issued_ & (abi::CLIENT_QUEUE_CAPACITY - 1);
     // The entry is free, and nothing is posted unless every copy passes.
     std::ranges::transform(
         copies, batch_slots_ + entry * abi::BATCH_MAX_COMMANDS, [this](const Copy& copy) { return prepare(copy); });
@@ -545,10 +547,6 @@ uint32_t SeatClientImpl::in_flight() const { return static_cast<uint32_t>(issued
 
 uint32_t SeatClientImpl::done_count() const {
     return std::atomic_ref(control_page_->done_count).load(std::memory_order_acquire);
-}
-
-void SeatClientImpl::drain(std::chrono::milliseconds timeout) const {
-    drain_until(std::chrono::steady_clock::now() + timeout);
 }
 
 void SeatClientImpl::drain_until(std::chrono::steady_clock::time_point deadline) const {
@@ -587,14 +585,15 @@ std::string SeatClientImpl::describe_state() const {
 
 SeatClient::SeatClient(std::unique_ptr<SeatClientImpl> impl) : impl_(std::move(impl)) {}
 SeatClient::~SeatClient() = default;
-bool SeatClient::has_window() const { return impl_->has_window(); }
 std::optional<uint64_t> SeatClient::issue(const Copy& copy) { return impl_->issue(copy); }
 std::optional<uint64_t> SeatClient::issue_batch(std::span<const Copy> copies) { return impl_->issue_batch(copies); }
 uint32_t SeatClient::in_flight() const { return impl_->in_flight(); }
 uint32_t SeatClient::done_count() const { return impl_->done_count(); }
 uint64_t SeatClient::completed() const { return impl_->completed(); }
 bool SeatClient::done(uint64_t ticket) const { return impl_->done(ticket); }
-void SeatClient::drain(std::chrono::milliseconds timeout) const { impl_->drain(timeout); }
+void SeatClient::drain(std::chrono::milliseconds timeout) const {
+    impl_->drain_until(std::chrono::steady_clock::now() + timeout);
+}
 bool SeatClient::running() const { return impl_->state() == abi::SERVICE_RUNNING; }
 uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
@@ -617,8 +616,8 @@ Client::Client(
     banks_.erase(std::unique(banks_.begin(), banks_.end()), banks_.end());
     const metal_SocDescriptor soc = soc_descriptor(cluster, chip);
     for (int bank = 0; bank < static_cast<int>(soc.get_num_dram_views()); bank++) {
-        std::array<uint16_t, NUM_NOCS> noc_xy{};
-        for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
+        std::array<uint16_t, num_nocs> noc_xy{};
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
             const CoreCoord endpoint = soc.get_preferred_worker_core_for_dram_view(bank, noc);
             noc_xy[noc] = static_cast<uint16_t>(abi::noc_xy(endpoint.x, endpoint.y));
         }
@@ -634,12 +633,12 @@ Client::Client(
                 elf_path(root, 0));
         });
     }
-    const std::array<ll_api::ElfFile, 2> images = {
+    const std::array<ll_api::ElfFile, num_nocs> images = {
         load_service_image(elf_path(root, 0)), load_service_image(elf_path(root, 1))};
     std::vector<Seat> seats;
-    seats.reserve(2 * banks_.size());
+    seats.reserve(num_nocs * banks_.size());
     for (const uint32_t bank : banks_) {
-        const std::array<Seat, NUM_NOCS> pair = bank_seats(cluster, chip, soc, bank);
+        const std::array<Seat, num_nocs> pair = bank_seats(cluster, chip, soc, bank);
         seats.insert(seats.end(), pair.begin(), pair.end());
     }
     seats_.reserve(seats.size());
@@ -661,8 +660,8 @@ void Client::drain(std::chrono::milliseconds timeout) const {
 SeatClient& Client::seat(uint32_t bank, uint32_t noc) {
     const auto it = std::lower_bound(banks_.begin(), banks_.end(), bank);
     TT_FATAL(it != banks_.end() && *it == bank, "drisc_service: bank {} is not one of this client's banks", bank);
-    TT_FATAL(noc < 2, "drisc_service: NoC {} is not 0 or 1", noc);
-    return *seats_[2 * (it - banks_.begin()) + noc];
+    TT_FATAL(noc < num_nocs, "drisc_service: NoC {} is not below {}", noc, num_nocs);
+    return *seats_[num_nocs * (it - banks_.begin()) + noc];
 }
 
 Endpoint Client::dram(uint32_t bank, uint64_t offset) const {
