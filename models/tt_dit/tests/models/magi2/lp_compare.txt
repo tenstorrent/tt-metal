@@ -1,0 +1,1 @@
+on: the pass test also measures the low-precision configuration against lossless (same as MAGI2_LP_COMPARE=1)
