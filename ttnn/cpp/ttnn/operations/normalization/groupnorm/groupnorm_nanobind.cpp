@@ -194,6 +194,11 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("output_tensor") = nb::none());
 
     mod.def(
+        "_group_norm_reset_deprecation_warnings",
+        &gn::reset_deprecation_warnings,
+        "Test hook: forget which once-per-process group_norm deprecation warnings were already logged.");
+
+    mod.def(
         "group_norm_plan",
         &plan_group_norm,
         "The plan group_norm would run for these inputs, without a launch, with group_norm's defaults (inplace=None, "

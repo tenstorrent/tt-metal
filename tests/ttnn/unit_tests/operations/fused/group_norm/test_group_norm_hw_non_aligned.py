@@ -101,7 +101,7 @@ def _run_direct(device, x, num_groups, dtype, layout, *, pad_fill=None):
     tt_g = ttnn.from_torch(gamma, dtype=dtype, layout=RM, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     tt_b = ttnn.from_torch(beta, dtype=dtype, layout=RM, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     out = ttnn.group_norm(tt_x, num_groups, weight=tt_g, bias=tt_b, epsilon=EPS)
-    check_output(out, expected, shape=(N, 1, HW, C), dtype=dtype, expected_layout=TILE, tolerance=TOLERANCES[dtype])
+    check_output(out, expected, shape=(N, 1, HW, C), dtype=dtype, expected_layout=layout, tolerance=TOLERANCES[dtype])
 
 
 @pytest.mark.parametrize("pad_fill", [1.0e4, float("nan")], ids=["pad_1e4", "pad_nan"])

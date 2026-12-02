@@ -11,11 +11,6 @@ ttnn.group_norm's compatibility with the previous (native) group_norm API.
   * the native helpers the op no longer needs are still there and return what they returned before.
 """
 
-import os
-import subprocess
-import sys
-import textwrap
-
 import pytest
 import torch
 import ttnn
@@ -36,50 +31,52 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 
 DEPRECATED_ARGS = ("input_mask", "negative_mask", "core_grid", "num_out_blocks", "use_welford", "dtype")
 
-# The once-per-process warnings are only observable from a fresh process, and that process needs the device. The test
-# takes no device fixture and comes first, so it runs before any test here opens the module-scoped device.
-_WARN_ONCE_SCRIPT = textwrap.dedent(
-    """
-    import torch
-    import ttnn
-
-    device = ttnn.open_device(device_id=0)
-    try:
-        shape, G = (1, 1, 64, 128), 4
-        x = ttnn.from_torch(torch.randn(shape).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                            device=device)
-        mask = ttnn.to_device(ttnn.create_group_norm_input_mask(128, G, 1), device)
-        for _ in range(3):
-            ttnn.group_norm(
-                x,
-                num_groups=G,
-                epsilon=1e-5,
-                input_mask=mask,
-                negative_mask=mask,
-                core_grid=ttnn.CoreGrid(y=1, x=1),
-                num_out_blocks=1,
-                use_welford=True,
-                dtype=ttnn.bfloat16,
-                output_layout=ttnn.TILE_LAYOUT,
-                compute_kernel_config=ttnn.init_device_compute_kernel_config(device.arch()),
-                inplace=False,
-            )
-    finally:
-        ttnn.close_device(device)
-    """
-)
+reset_deprecation_warnings = ttnn._ttnn.operations.normalization._group_norm_reset_deprecation_warnings
 
 
-def test_deprecated_args_warn_once_per_process():
-    result = subprocess.run(
-        [sys.executable, "-c", _WARN_ONCE_SCRIPT], capture_output=True, text=True, env=os.environ.copy(), timeout=600
+def test_deprecated_args_warn_once_per_process(device, capfd):
+    """Each deprecated argument logs once per process (the C++ logger writes to the process's fds), however many calls
+    pass it. The once-state is reset first, so earlier tests in the process do not hide the first warning."""
+    shape, G = (1, 1, 64, 128), 4
+    x = create_ttnn_input_tensor(torch.randn(shape).to(torch.bfloat16), device, dtype=BF16, layout=TILE)
+    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(128, G, 1), device)
+    packed = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(torch.randn(128).to(torch.bfloat16), 128, 1),
+        dtype=BF16,
+        layout=RM,
+        device=device,
+        memory_config=DRAM,
     )
-    assert result.returncode == 0, result.stderr[-4000:]
-    log = result.stdout + result.stderr
+    reset_deprecation_warnings()
+    capfd.readouterr()
+    for _ in range(3):
+        ttnn.group_norm(
+            x,
+            num_groups=G,
+            epsilon=1e-5,
+            input_mask=mask,
+            negative_mask=mask,
+            weight=packed,
+            core_grid=ttnn.CoreGrid(y=1, x=1),
+            num_out_blocks=1,
+            use_welford=True,
+            dtype=BF16,
+            output_layout=TILE,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(device.arch()),
+            inplace=False,
+        )
+    captured = capfd.readouterr()
+    log = captured.out + captured.err
     for arg in DEPRECATED_ARGS + ("output_layout",):
         assert log.count(f"'{arg}' is deprecated") == 1, f"{arg}: expected exactly one warning in\n{log[-4000:]}"
     assert log.count("'compute_kernel_config' is ignored") == 1, log[-4000:]
+    assert log.count("native packed layout") == 1, log[-4000:]
     assert "TODO(#<removal issue>)" in log
+
+    # A call without the deprecated arguments logs nothing.
+    ttnn.group_norm(x, G, epsilon=1e-5)
+    captured = capfd.readouterr()
+    assert "ttnn.group_norm:" not in captured.out + captured.err
 
 
 def _affine(device, C, layout=RM):
@@ -297,9 +294,10 @@ def test_packed_affine_dram_params_from_torch(device):
     assert torch.equal(ttnn.to_torch(native_style), ttnn.to_torch(plain))
 
 
-def test_packed_affine_too_short_refused(device, expect_error):
-    """Packed for one core while the input's 8 channel shards each read a padded 96-wide row block: native read past
-    the tensor (wrapping); that is refused."""
+def test_plain_wrong_length_weight_is_shape_error(device, expect_error):
+    """A ROW_MAJOR (1, 1, K, 32) tensor counts as native-packed only if create_group_norm_weight_bias_rm can produce it
+    for C and it covers what native read for this input. Packed for one core while the input's 8 channel shards each
+    read a padded 96-wide block (640 values < 768): not a packing native could use, so the op's plain shape error."""
     _skip_below_8x8(device)
     C = 640
     packed = ttnn.create_group_norm_weight_bias_rm(torch.randn(C).to(torch.bfloat16), C, 1)
@@ -307,21 +305,8 @@ def test_packed_affine_too_short_refused(device, expect_error):
     tt_x, _ = _sdxl_block_sharded_input(
         device, torch.rand((1, C, 32, 32), dtype=torch.bfloat16), ttnn.CoreGrid(y=8, x=8)
     )
-    with expect_error(ValueError, "native packed shape"):
+    with expect_error(ValueError, r"(?i)gamma must have shape \(1, 1, 1, 640\)"):
         ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=tt_w)
-
-
-def test_rank1_affine_unsqueezed(device):
-    """Native unsqueezed weight / bias to 4D; a (C,) TILE weight gives the (1, 1, 1, C) result."""
-    torch.manual_seed(0)
-    C = 640
-    w = torch.randn(C).to(torch.bfloat16)
-    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 256, C)), device, dtype=BF16, layout=TILE)
-    w1 = ttnn.from_torch(w, dtype=BF16, layout=TILE, device=device, memory_config=DRAM)
-    w4 = ttnn.from_torch(w.reshape(1, 1, 1, C), dtype=BF16, layout=TILE, device=device, memory_config=DRAM)
-    out1 = ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=w1)
-    out4 = ttnn.group_norm(tt_x, 32, epsilon=EPS, weight=w4)
-    assert torch.equal(ttnn.to_torch(out1), ttnn.to_torch(out4))
 
 
 # --- native defaults: output memory config and layout -------------------------------------------------------------

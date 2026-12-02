@@ -5,6 +5,7 @@
 
 #include <array>
 #include <mutex>
+#include <unordered_set>
 #include <stdexcept>
 #include <string_view>
 
@@ -25,16 +26,25 @@ namespace {
 
 constexpr std::string_view kRemovalIssue = "TODO(#<removal issue>)";
 
-// group_norm runs inside per-step model loops, so each argument warns once per process, not per call.
-void warn_once(std::once_flag& flag, std::string_view arg, std::string_view effect) {
-    std::call_once(flag, [&] {
+// group_norm runs inside per-step model loops, so each warning fires once per process, not per call. A set rather
+// than std::once_flag so tests can start from a clean state (reset_deprecation_warnings).
+std::mutex warned_mutex;
+std::unordered_set<std::string_view> warned;
+
+bool first_warning(std::string_view key) {
+    const std::lock_guard lock(warned_mutex);
+    return warned.insert(key).second;
+}
+
+void warn_once(std::string_view arg, std::string_view effect) {
+    if (first_warning(arg)) {
         log_warning(
             tt::LogOp,
             "ttnn.group_norm: '{}' is deprecated and {}. It will be removed after the deprecation period; see {}.",
             arg,
             effect,
             kRemovalIssue);
-    });
+    }
 }
 
 // The native op read a ROW_MAJOR weight / bias as rows of 32 (create_group_norm_weight_bias_rm's (1, 1, K, 32)): the
@@ -42,7 +52,7 @@ void warn_once(std::once_flag& flag, std::string_view arg, std::string_view effe
 // input's shard width (all of C for an interleaved or height-sharded input). Returns the plain (1, 1, 1, C) tensor
 // that reproduces those values; nullopt when the tensor is not in that layout. A (1, 1, 1, C) tensor is always taken
 // as plain, which only differs from native when C == 32 and the channels span more than one core.
-std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, std::string_view name, const Tensor& input) {
+std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, const Tensor& input) {
     constexpr uint32_t kRow = tt::constants::TILE_WIDTH;
     if (!t.has_value() || t->layout() != Layout::ROW_MAJOR) {
         return std::nullopt;
@@ -70,19 +80,19 @@ std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, std::
     }
     const uint32_t stride = tt::round_up(chunk, kRow);
     const uint32_t count = C / chunk;
-    if (static_cast<uint64_t>(K) * kRow < static_cast<uint64_t>(count) * stride) {
-        throw std::invalid_argument(fmt::format(
-            "group_norm: {} has the native packed shape {}, which holds fewer than the {} channel shards of {} the "
-            "input's layout reads; pass a plain (1, 1, 1, {}) tensor",
-            name,
-            s,
-            count,
-            chunk,
-            C));
+    // Packed only if create_group_norm_weight_bias_rm can produce K rows for C (n chunks of C / n padded to 32) and
+    // they cover what native read for this input; anything else is a plain tensor of the wrong shape, left to the
+    // op's own shape check.
+    const uint64_t packed_values = static_cast<uint64_t>(K) * kRow;
+    bool helper_size = false;
+    for (uint32_t n = 1; n <= C && !helper_size; ++n) {
+        helper_size = C % n == 0 && static_cast<uint64_t>(n) * tt::round_up(C / n, kRow) == packed_values;
+    }
+    if (!helper_size || packed_values < static_cast<uint64_t>(count) * stride) {
+        return std::nullopt;
     }
 
-    static std::once_flag packed_warned;
-    std::call_once(packed_warned, [] {
+    if (first_warning("packed affine")) {
         log_warning(
             tt::LogOp,
             "ttnn.group_norm: weight / bias in the native packed layout (create_group_norm_weight_bias_rm, "
@@ -90,7 +100,7 @@ std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, std::
             "call. Pass plain (1, 1, 1, C) tensors. The packed layout will no longer be accepted after the "
             "deprecation period; see {}.",
             kRemovalIssue);
-    });
+    }
 
     const std::array<uint32_t, 4> step{1, 1, 1, 1};
     Tensor flat = ttnn::reshape(*t, ttnn::Shape({1, 1, 1, K * kRow}));
@@ -106,11 +116,11 @@ std::optional<Tensor> unpack_native_affine(const std::optional<Tensor>& t, std::
 
 // Native took weight / bias of any rank up to 4 (unsqueezed to 4D) and in its packed layout; the op takes plain
 // (1, 1, 1, C).
-std::optional<Tensor> native_affine(const std::optional<Tensor>& t, std::string_view name, const Tensor& input) {
+std::optional<Tensor> native_affine(const std::optional<Tensor>& t, const Tensor& input) {
     if (!t.has_value()) {
         return t;
     }
-    if (auto plain = unpack_native_affine(t, name, input)) {
+    if (auto plain = unpack_native_affine(t, input)) {
         return plain;
     }
     return t->logical_shape().rank() < 4 ? std::optional(ttnn::unsqueeze_to_4D(*t)) : t;
@@ -138,28 +148,25 @@ Tensor group_norm(
     namespace gn = operations::normalization::group_norm;
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
 
-    static std::once_flag input_mask_warned, negative_mask_warned, core_grid_warned, num_out_blocks_warned,
-        use_welford_warned, dtype_warned, output_layout_warned, compute_kernel_config_warned;
     if (input_mask.has_value()) {
-        warn_once(input_mask_warned, "input_mask", "ignored: the op builds its own group masks");
+        warn_once("input_mask", "ignored: the op builds its own group masks");
     }
     if (negative_mask.has_value()) {
-        warn_once(negative_mask_warned, "negative_mask", "ignored: the op builds its own group masks");
+        warn_once("negative_mask", "ignored: the op builds its own group masks");
     }
     if (core_grid.has_value()) {
-        warn_once(core_grid_warned, "core_grid", "ignored: the op picks its own core grid");
+        warn_once("core_grid", "ignored: the op picks its own core grid");
     }
     if (num_out_blocks.has_value()) {
-        warn_once(num_out_blocks_warned, "num_out_blocks", "ignored: the op sizes its own L1 blocking");
+        warn_once("num_out_blocks", "ignored: the op sizes its own L1 blocking");
     }
     if (use_welford) {
         warn_once(
-            use_welford_warned,
             "use_welford",
             "ignored: the op always computes two-pass statistics with fp32 accumulation, which is what it requested");
     }
     if (dtype.has_value()) {
-        warn_once(dtype_warned, "dtype", "only checked: the output always has the input's dtype");
+        warn_once("dtype", "only checked: the output always has the input's dtype");
         TT_FATAL(
             *dtype == input_tensor.dtype(),
             "group_norm output dtype must match input dtype ({}), got dtype={}",
@@ -168,18 +175,16 @@ Tensor group_norm(
     }
     if (output_layout.has_value()) {
         warn_once(
-            output_layout_warned,
-            "output_layout",
-            "applied with a ttnn.to_layout on the result; call ttnn.to_layout on the output instead");
+            "output_layout", "applied with a ttnn.to_layout on the result; call ttnn.to_layout on the output instead");
     }
     if (compute_kernel_config.has_value()) {
         // Not on the removal list: the argument stays for caller compatibility, only its value is unused.
-        std::call_once(compute_kernel_config_warned, [] {
+        if (first_warning("compute_kernel_config")) {
             log_warning(
                 tt::LogOp,
                 "ttnn.group_norm: 'compute_kernel_config' is ignored: the op needs fp32 Dest accumulation and picks "
                 "its own math fidelity.");
-        });
+        }
     }
 
     const bool in_place =
@@ -197,8 +202,8 @@ Tensor group_norm(
             *output_layout,
             output_tensor->layout());
     }
-    const std::optional<Tensor> gamma = native_affine(weight, "weight", input_tensor);
-    const std::optional<Tensor> beta = native_affine(bias, "bias", input_tensor);
+    const std::optional<Tensor> gamma = native_affine(weight, input_tensor);
+    const std::optional<Tensor> beta = native_affine(bias, input_tensor);
 
     const gn::ResolvedCall call =
         gn::resolve_call(input_tensor, num_groups, epsilon, gamma, beta, in_place, memory_config, output_tensor);
@@ -217,6 +222,11 @@ Tensor group_norm(
 }  // namespace ttnn
 
 namespace ttnn::operations::normalization::group_norm {
+
+void reset_deprecation_warnings() {
+    const std::lock_guard lock(warned_mutex);
+    warned.clear();
+}
 
 bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional<Layout> output_layout) {
     return input.is_sharded() && input.memory_config().shard_spec().has_value() && !has_output_tensor &&

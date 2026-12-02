@@ -61,6 +61,9 @@ Tensor group_norm(
 
 namespace ttnn::operations::normalization::group_norm {
 
+// Forgets which once-per-process deprecation warnings group_norm already logged, so a test sees them fire again.
+void reset_deprecation_warnings();
+
 // inplace=None: in place exactly where the native default (true) ran, a sharded input with no preallocated output
 // and no layout change.
 bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional<Layout> output_layout);
