@@ -159,6 +159,10 @@ def test_pfab_prof(mesh_device, device_params):
             model.sync()
             dt = (time.perf_counter() - tw) * 1e3
             logger.info(f"PFAB_PROF chunk {c} at {s0}: layers {LAYERS} host-synced wall {dt:.2f} ms")
+            if (
+                prof and os.environ.get("PFAB_SAVE") == "1"
+            ):  # the profiled chunk's output (bit-identity gate of a tuning arm)
+                torch.save(model.to_host(h).detach().cpu().to(torch.bfloat16), os.path.join(OUT, "out_p.pt"))
             model.free(h)
         ttnn.synchronize_device(mesh_device)
         ttnn.ReadDeviceProfiler(mesh_device)

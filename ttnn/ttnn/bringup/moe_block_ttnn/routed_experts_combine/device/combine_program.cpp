@@ -572,9 +572,15 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
                                       : plan->port_table_cb_offset + kTabCbBytes;
         plan->relay_rings_offset = align64(port_end);
         const int64_t room = static_cast<int64_t>(inputs.arena_bytes) - plan->relay_rings_offset;
+        // slots a relay sub-ring holds: at most 4 (default) or DS41_COMBINE_RELAY_DEPTH (P1D tuning; the arena's room
+        // caps it)
+        int64_t depth_cap = 4;
+        if (const char* e = std::getenv("DS41_COMBINE_RELAY_DEPTH"); e != nullptr && *e != '\0') {
+            depth_cap = std::max<int64_t>(1, std::atoll(e));
+        }
         const int64_t depth = plan->relay_inputs_max == 0
                                   ? 1
-                                  : std::min<int64_t>(4, room / (int64_t(plan->relay_inputs_max) * slot_bytes));
+                                  : std::min<int64_t>(depth_cap, room / (int64_t(plan->relay_inputs_max) * slot_bytes));
         TT_FATAL(
             depth >= 1,
             "routed_experts_combine: relay1d: {} relay sub-rings of {} B do not fit the port cores' arena ({} B free "
