@@ -281,14 +281,16 @@ class MiniMaxH3Transformer3DModel(Module):
         use_persistent_ccl_buffers: bool = True,
         dynamic_length: bool = False,
         agmm_mode: AgmmMode | str | None = None,
+        pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
         are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the
-        blocks' feed-forward intermediate dtype (None: bfloat16)."""
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `pruned_speed_defaults` False gives a
+        pruned checkpoint's blocks the defaults of a full one. `ff1_output_dtype` is the blocks' feed-forward
+        intermediate dtype (None: bfloat16)."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -413,6 +415,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     dynamic_length=dynamic_length,
                     norm_row_capacity=norm_row_capacity,
                     agmm_mode=agmm_mode,
+                    pruned_speed_defaults=pruned_speed_defaults,
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
                 )
