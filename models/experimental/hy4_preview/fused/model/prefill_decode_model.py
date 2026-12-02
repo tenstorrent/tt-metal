@@ -86,6 +86,13 @@ TRACE_STACK_FUSED = 64 << 20
 TRACE_REST = 16 << 20
 TRACE_DECODE_MB = 8  # what the build's check keeps for the decode side's captures (4 MB measured)
 LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
+# The decode model's append for each way the prefill stack's pack rounds the FP8 latent (append, latent_scale): a
+# stored row does not say how it was rounded, so the rows a prompt brings and the rows decode appends must be
+# rounded alike. "truncate": the pack cuts the mantissa (per_token_cast_to_fp8 as it is on this base), decode
+# appends the same way and one scalar in the weights answers the bias; "nearest": the pack rounds to nearest, ties
+# away from zero (the stack's cache then says so: MlaKvCache.fp8_rounding), which is decode's own append
+# (HY4A_FP8_NEAREST), and no scalar.
+APPEND_FORMS = {"truncate": ("truncate", LATENT_SCALE), "nearest": ("nearest", None)}
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
 RESERVE_GB = {6: 3.0, 78: 16.5}  # (78 layers: 15,709 MB with experts tp32, 16,002 MB with tp8g4)
@@ -121,6 +128,24 @@ DRAFT_MB = 1700
 # MiB a chip, a table
 TABLE_SHARD_MB = 1370
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+
+
+def append_form(kvpe_caches) -> tuple:
+    """(append, latent_scale) of a decode model that appends to the caches the prefill stacks write (APPEND_FORMS),
+    from the rounding each stack's KVPE cache declares (``fp8_rounding``: "truncate" / "nearest", or an enum with
+    that value; a cache that declares none truncates: the pack before it had the choice). Refuses stacks that
+    round differently and a rounding this model has no append for, at the build: a mismatch would be read as
+    plausible rows about 4 % off, not as a failure."""
+    said = []
+    for cache in kvpe_caches:
+        rounding = getattr(cache, "fp8_rounding", None)
+        said.append("truncate" if rounding is None else str(getattr(rounding, "value", rounding)))
+    names = sorted(set(said)) or ["truncate"]
+    assert len(names) == 1, f"the prefill stacks' KVPE caches round the FP8 latent differently: {said}"
+    assert (
+        names[0] in APPEND_FORMS
+    ), f"the prefill stack's KVPE cache rounds the FP8 latent {names[0]!r}; the decode model appends {sorted(APPEND_FORMS)}"
+    return APPEND_FORMS[names[0]]
 
 
 def _ints(value) -> list:
@@ -558,6 +583,8 @@ class PrefillDecodeModel:
                 from models.experimental.hy4_preview.fused.model.capture_books import CaptureBooks
 
                 self.capture_books = tracing.books = CaptureBooks(mesh_device)
+            # (the append follows the stacks' pack: APPEND_FORMS; stores handed in, no stack: the truncating pack's)
+            append, latent_scale = append_form([s["bridge"].kv_caches.kvpe for s in self.stacks])
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,
@@ -567,8 +594,8 @@ class PrefillDecodeModel:
                 keep_logits=keep_logits,
                 check_every=check_every,
                 mlp_split=mlp_split,
-                append="truncate",
-                latent_scale=LATENT_SCALE,
+                append=append,
+                latent_scale=latent_scale,
                 stores=stores,
                 tables=self.pooled,
                 **({"shard_tables": True} if self.shard_tables else {}),

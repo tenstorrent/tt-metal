@@ -16,7 +16,12 @@ import numpy as np
 import pytest
 import torch
 
-from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import FRAME, HYV4EngineForCausalLM
+from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import (
+    FRAME,
+    ONE_HOT_ENV,
+    HostSamplingRefused,
+    HYV4EngineForCausalLM,
+)
 from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN, ScriptedPoolModel, expected
 
 CHUNK, WIDTH = 4096, 8  # a pass of the stack; frames a page-table row has
@@ -148,8 +153,11 @@ def test_a_second_turn_over_cached_frames_and_a_fork_of_a_running_conversation()
     assert m.count["split_steps"] == 5 and m.count["decode_passes"] - passes == 10  # two passes a step
 
 
-def test_host_sampled_steps_get_logits_or_one_hot_logits():
+def test_host_sampled_steps_get_logits_or_one_hot_logits(monkeypatch):
+    """Host-sampled steps: a model with logits gives them; one without gives one-hot logits only where the launch
+    says so (HY4_VLLM_ONE_HOT=1: the form before)."""
     for keep in (True, False):
+        monkeypatch.setenv(ONE_HOT_ENV, "0" if keep else "1")
         m, blocks = make(keep_logits=keep)
         rng = random.Random(4)
         prompt = rand(rng, 5000)
@@ -158,6 +166,36 @@ def test_host_sampled_steps_get_logits_or_one_hot_logits():
         out = generate(m, {2: (frames, prompt, first)}, 6, sampling=False)[2]
         assert out == expected(prompt, 6)
         assert (m.count["logit_reads"] > 0) == keep and (m.count["onehot_steps"] > 0) == (not keep)
+
+
+def test_a_host_sampled_decode_step_without_logits_is_refused(monkeypatch):
+    """A model built without keep_logits has only its argmax. A prefill step's first token asked on the host (the
+    plugin does that for a greedy request too, when an intermediate chunk is in the step) is the argmax as one-hot
+    logits; a DECODE step asked on the host is a request the argmax cannot answer (a sampled one, logprobs, a
+    penalty, a token filter): refused by name, before anything of the step runs, and the class goes on serving
+    the steps it can."""
+    monkeypatch.delenv(ONE_HOT_ENV, raising=False)
+    m, blocks = make()
+    rng = random.Random(6)
+    prompt = rand(rng, 5000)
+    frames = frames_for(blocks, len(prompt))
+    first = prefill(m, prompt, frames, slot=1, sampling=False)
+    assert first == expected(prompt, 1)[0] and m.count["onehot_steps"] == 1
+    before = dict(m.count)
+    refused = None
+    try:
+        decode(m, {1: (frames, first, len(prompt))}, sampling=False)
+    except HostSamplingRefused as error:
+        refused = str(error)
+    assert refused is not None and "keep_logits" in refused and ONE_HOT_ENV in refused, refused
+    assert dict(m.count) == before, "the refused step ran nothing and counted nothing"
+    out = generate(m, {1: (frames, prompt, first)}, 6)[1]  # (the same request, sampled on the device: the argmax)
+    assert out == expected(prompt, 6)
+    # a model with logits serves the same step
+    m, blocks = make(keep_logits=True)
+    frames = frames_for(blocks, len(prompt))
+    first = prefill(m, prompt, frames, slot=1, sampling=False)
+    assert generate(m, {1: (frames, prompt, first)}, 6, sampling=False)[1] == expected(prompt, 6)
 
 
 def test_a_prefill_step_of_two_short_prompts_and_an_intermediate_chunk():
@@ -327,7 +365,11 @@ def test_the_output_budgets_reach_the_deal_and_cut_a_block():
         B = 8
         tokens = torch.full((B, 1 + K), spec.PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
         pos = torch.full((B, 1 + K), -1, dtype=torch.int32)
-        valid, tables, budgets = torch.zeros(B, dtype=torch.int32), [[] for _ in range(B)], torch.full((B,), -1, dtype=torch.int32)
+        valid, tables, budgets = (
+            torch.zeros(B, dtype=torch.int32),
+            [[] for _ in range(B)],
+            torch.full((B,), -1, dtype=torch.int32),
+        )
         tokens[:, 0] = 0
         for row, p in prompts.items():
             at = len(p) + len(done[row]) - 1

@@ -194,11 +194,13 @@ class DecodeModel:
         the first step runs program by program (it compiles), at the second the programs are captured and the step
         is the capture's first replay, every later step is a replay.
         keep_logits: HEAD also writes the step's logits to a DRAM tensor (read_logits; step(want_logits=True)).
-        check_every, slow_pass_s: ``status()`` is read, and a status that is not at rest raises out of ``step``,
+        check_every, slow_pass_s: ``status()`` is read, and a status that is not at rest raises out of the pass,
         after every pass that took longer than slow_pass_s on the host and after every check_every-th pass (0:
         only the slow ones). A bounded wait that ran out leaves a status and wrong data and takes seconds (its
         bound is 30,000,000 polls); one status() read costs 0.42 s on the host (32 chips' words, measured:
         mf_dm_L6_rw_tr), so it is not read after every pass. A stuck program raises by the operation timeout.
+        The same in every form of the pass (_check_pass): the host-written inputs, ``feed``, and ``walk`` (there
+        behind the pass's one read and before the next pass is queued ahead: the device is at rest).
         mlp_split: the MoE layers' expert layout (Stack(mlp_split=)): "tp32", or "tp8g4" (a mesh column owns 64
         routed experts, 1/8 of each on each of its 8 chips); the prepared streams of that split must be on disk
         (fused/model/convert.py --split). Layer 0's dense FFN is tp32 either way.
@@ -490,6 +492,7 @@ class DecodeModel:
         self.programs = None  # the layers' programs, built at the first step
         self._trace_id = None
         self.steps = 0
+        self.status_reads, self.status_s = 0, 0.0  # _check_pass: the status reads behind passes, their seconds
         self._next = [0] * ROWS
         self._last = None
         # the MLP half's live rows (MlpLayer.set_rows: bit r = row r decodes; an idle row then picks no experts): what
@@ -718,7 +721,7 @@ class DecodeModel:
         the greedy next-token id back. Returns a list of 8: ids, None for idle rows; with want_logits (an instance
         built with keep_logits=True) the pair (that list, the pass's logits: a host fp32 tensor [8, vocab]; an idle
         row's are of no use). A pass that failed raises: a stuck program by the operation timeout, an id outside the
-        vocabulary, a status that is not at rest (check_every)."""
+        vocabulary, a status that is not at rest (check_every, slow_pass_s: _check_pass)."""
         ids = self._step(tokens, positions)
         return (ids, self.read_logits()) if want_logits else ids
 
@@ -1048,26 +1051,37 @@ class DecodeModel:
                 self._pack_read = (self.feed.last_read, self.steps)
             if spin is not None:
                 spin.note(live, time.perf_counter() - t0)
+            self._check_pass(out, active, self.last_wait_s, self.steps, probed=after is not None)
         else:
             ttnn.synchronize_device(self.mesh)
             out = EF.read_ids(self.ids_out, chip=self.root)
-            bad = [r for r in range(ROWS) if active[r] and not 0 <= out[r] < self.vocab]
-            if bad:
-                raise RuntimeError(
-                    f"DecodeModel: step {self.steps}: rows {bad} got ids outside the vocabulary: {[out[r] for r in bad]}"
-                )
-            slow = time.perf_counter() - t0 > self.slow_pass_s
-            if after is None and (slow or (self.check_every and self.steps % self.check_every == 0)):
-                status = self.status()
-                if status:
-                    raise RuntimeError(
-                        f"DecodeModel: step {self.steps} left a status (a wait ran out; the pass's data are not valid): {str(status)[:600]}"
-                    )
+            self._check_pass(out, active, time.perf_counter() - t0, self.steps, probed=after is not None)
         for r in range(ROWS):
             if active[r]:
                 self._next[r] += 1
         self._last = [out[r] if active[r] else None for r in range(ROWS)]
         return list(self._last)
+
+    def _check_pass(self, ids, active, seconds: float, step: int, probed: bool = False) -> None:
+        """Behind a pass's id read, in every form of the pass (host-written inputs, feed, the walk's passes), with
+        the device at rest: an id outside the vocabulary on a row the pass ran raises; ``status()`` is read after a
+        pass that took longer than slow_pass_s (``seconds``: from the pass queued to its ids on the host; a wait
+        that ran out takes seconds) and after every check_every-th pass, and a status that is not at rest raises.
+        probed: a pass launched program by program (the caller reads the device itself): no status read."""
+        bad = [r for r in range(ROWS) if active[r] and not 0 <= int(ids[r]) < self.vocab]
+        if bad:
+            raise RuntimeError(
+                f"DecodeModel: step {step}: rows {bad} got ids outside the vocabulary: {[ids[r] for r in bad]}"
+            )
+        slow = seconds > self.slow_pass_s
+        if not probed and (slow or (self.check_every and step % self.check_every == 0)):
+            t0 = time.perf_counter()
+            status = self.status()
+            self.status_reads, self.status_s = self.status_reads + 1, self.status_s + time.perf_counter() - t0
+            if status:
+                raise RuntimeError(
+                    f"DecodeModel: step {step} left a status (a wait ran out; the pass's data are not valid): {str(status)[:600]}"
+                )
 
     def step_probed(self, tokens, positions, after):
         """A step launched program by program with ``after(name)`` between programs (names: "in", "p1[n]",
@@ -1579,7 +1593,7 @@ class DecodeModel:
             for step in self.draft_steps:
                 step["sin"].queued()
         self.steps += 1
-        return {"t0": t0, "level": level}
+        return {"t0": t0, "level": level, "step": self.steps}
 
     def walk_queue(self) -> dict:
         """WalkDriver: the next pass as the device's pages make it, queued: no host write."""
@@ -1589,12 +1603,15 @@ class DecodeModel:
         """WalkDriver: what the queued pass h runs (None: an idle row)."""
         self._pass = (list(tokens), list(positions))
         h["live"] = sum(p is not None for p in positions)
+        h["active"] = [p is not None for p in positions]
         for r, p in enumerate(positions):
             if p is not None:
                 self._next[r] = int(p) + 1
 
     def walk_collect(self, h):
-        """WalkDriver: the wait for pass h (the spin, the blocking read) and its ONE read: the read pack's five pages."""
+        """WalkDriver: the wait for pass h (the spin, the blocking read) and its ONE read: the read pack's five pages.
+        Then the pass's checks (_check_pass): an id outside the vocabulary or a status that is not at rest raises
+        here, with nothing queued behind the pass."""
         from models.experimental.hy4_preview.fused.model import walk as W
 
         if "words" in h:
@@ -1614,6 +1631,9 @@ class DecodeModel:
             if spin is not None:
                 spin.note(live, now - h["t0"])
             words = self.feed.last_read
+            # (the pass's checks, as _step makes them: nothing is queued behind this pass yet, the device is at rest;
+            # a pass that compiled or was captured went through _step and was checked there)
+            self._check_pass(self._last, h["active"], now - h["t0"], h["step"])
         steps = len(self.draft_steps) if h["level"] >= 2 else 0
         if words is None:  # (the mock: no device behind the read)
             zero = [0] * EF.ID_WORDS
@@ -1628,6 +1648,15 @@ class DecodeModel:
         if self._bound is not None and self._bound[row] is not None:
             limit = min(limit, len(self._bound[row]) * kv_frames.FRAME_TOKENS)
         return int(position) + int(i) < limit
+
+    def walk_limit(self, row: int) -> int:
+        """WalkDriver: the last position row ``row`` can run: the last one its frame table maps (_inputs' rule for a
+        host-written pass; a row no table was written for: max_positions - 1). The driver puts no block's limit
+        beyond it, so a pass the device makes itself idles a row there instead of running it without a frame."""
+        limit = self.max_positions
+        if self._bound is not None and self._bound[row] is not None:
+            limit = min(limit, len(self._bound[row]) * kv_frames.FRAME_TOKENS)
+        return limit - 1
 
     def walk_sync(self) -> None:
         ttnn.synchronize_device(self.mesh)
