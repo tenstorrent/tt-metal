@@ -1089,6 +1089,30 @@ class DeepSeekV41Model(DeepSeekV4Model):
                     self._split_from.setdefault(li, start)
         split_from = ", ".join(f"layer {li} from pos {p}" for li, p in sorted(self._split_from.items())) or "none"
         logger.info(f"key-split selects: traced decode {split_from}; fixed (verify) layers {sorted(split_layers)}")
+        # An unsplit select over a layer's own page table runs only below the position where the layer switches to
+        # the key split (a fixed-split layer; the decode picks the split from _split_from on) or, for a candidate
+        # consumer, to the candidate pool: bound its keys there, so the select's per-core buffers are sized by that
+        # rather than by max_seq (at 1M a 4-row block's would not fit L1).
+        pool_from = None
+        if self._candidate_group is not None:
+            g = int(cfg.compress_ratios[self._candidate_group])
+            pool_from = (cfg.candidate_topk_blocks * cfg.candidate_block_size + 1) * g - 1
+        bounds = {}
+        for layer in self.layers:
+            if not layer.self_attn.is_index_source:
+                continue
+            li, indexer = layer.layer_idx, layer.self_attn.indexer
+            ends = []
+            if li in split_layers and li in self._split_from:
+                ends.append(self._split_from[li])
+            if pool_from is not None and li in self._candidate_layers and not indexer.is_candidate_source:
+                ends.append(pool_from)
+            # The last unsplit row: a block starting just below the switch reaches verify_rows - 1 further.
+            ratio = int(cfg.compress_ratios[li])
+            indexer.unsplit_max_keys = (min(ends) + self.verify_rows + 1) // ratio + 1 if ends else 0
+            if indexer.unsplit_max_keys:
+                bounds[li] = indexer.unsplit_max_keys
+        logger.info(f"unsplit selects bounded to keys {bounds or 'none'}")
         self.submeshes_io = []
         for stage in self.pipeline_submesh_ids:
             device = self.submeshes[stage]

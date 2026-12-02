@@ -98,6 +98,9 @@ namespace ttnn::experimental::deepseek {
 //                    may then be ``[num_sessions, max_blocks_per_user]`` and this row is read; with
 //                    ``row_table`` it selects the ``kv_page_table`` row. Read on device, so one traced
 //                    call serves whichever session the tensor names.
+//   max_selectable_keys: the most selectable keys any call of the program sees (0: the page table's whole width);
+//                    sizes the per-core score and candidate buffers, which otherwise cover every key the table
+//                    addresses. A larger num_keys than the bound overruns them.
 //   query_row_tensor: optional ``[1]`` INT32, a row split (one query row per device, e.g. a batch step's
 //                    rows over the TP ranks): ``query`` / ``head_weights`` hold Sq rows (Sq sessions' rows),
 //                    this device selects only row ``query_row_tensor[0]``. ``cur_pos_tensor``,
@@ -155,6 +158,7 @@ std::vector<Tensor> fused_lightning_select_kv(
     const std::optional<Tensor>& page_table_row_tensor = std::nullopt,
     const std::optional<Tensor>& kv_page_table = std::nullopt,
     const std::optional<Tensor>& row_mask_table = std::nullopt,
-    const std::optional<Tensor>& query_row_tensor = std::nullopt);
+    const std::optional<Tensor>& query_row_tensor = std::nullopt,
+    uint32_t max_selectable_keys = 0);
 
 }  // namespace ttnn::experimental::deepseek

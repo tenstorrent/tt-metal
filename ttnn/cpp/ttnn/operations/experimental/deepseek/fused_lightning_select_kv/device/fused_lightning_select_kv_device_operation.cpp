@@ -590,7 +590,8 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
     const std::optional<ttnn::Tensor>& page_table_row_tensor,
     const std::optional<ttnn::Tensor>& kv_page_table,
     const std::optional<ttnn::Tensor>& row_mask_table,
-    const std::optional<ttnn::Tensor>& query_row_tensor) {
+    const std::optional<ttnn::Tensor>& query_row_tensor,
+    uint32_t max_selectable_keys) {
     using OperationType =
         ttnn::operations::experimental::deepseek::fused_lightning_select_kv::FusedLightningSelectKvDeviceOperation;
 
@@ -612,6 +613,7 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
         .candidate_topk_blocks = candidate_topk_blocks,
         .candidate_block_size = candidate_block_size,
         .num_parts = num_parts,
+        .max_selectable_keys = max_selectable_keys,
         // SDPA reads the gathered rows next, so they stay in L1 by default.
         .output_mem_config = memory_config.value_or(
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1}),

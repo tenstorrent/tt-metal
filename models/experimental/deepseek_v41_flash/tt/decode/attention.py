@@ -286,6 +286,10 @@ class DeepSeekV41Indexer(DeepSeekV4Indexer):
         self.device = device
         self.tp_size = tp_size
         self.split_keys = tp_size > 1
+        # The most keys an unsplit select over this layer's own page table scores (0: as many as the table
+        # addresses): set by the model from where the layer switches to the key split or the candidate pool, it
+        # sizes the select's per-core buffers by that instead of by the whole context.
+        self.unsplit_max_keys = 0
         self.cluster_axis = _tp_cluster_axis(device) if tp_size > 1 else None
         # Rank r scores part r: a trace runs one program on every rank, so the part is read on device.
         self.part_index = (
@@ -587,6 +591,8 @@ class DeepSeekV41Indexer(DeepSeekV4Indexer):
         if split:
             extra.update(num_parts=self.tp_size, part_index_tensor=self.part_index)
         else:
+            if page_table is scache.idx_page_table and self.unsplit_max_keys:
+                extra["max_selectable_keys"] = self.unsplit_max_keys
             extra.update(
                 output_tensor=output,
                 output_row_offset=row_offset,

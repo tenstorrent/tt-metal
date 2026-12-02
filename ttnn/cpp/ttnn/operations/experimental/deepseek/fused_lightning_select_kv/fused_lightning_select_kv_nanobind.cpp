@@ -122,6 +122,9 @@ void bind_fused_lightning_select_kv(nb::module_& mod) {
                 ``[1, 1, 1, 2k + 16]`` over the whole key range (for ``merge_select_kv`` with
                 ``num_queries`` = Sq after an all-gather), and in candidate source mode writes the row's
                 ``candidate_blocks`` / ``pool_count`` locally.
+            max_selectable_keys (int): the most selectable keys any call of this program sees (0: the page table's
+                whole width). Sizes the per-core score and candidate buffers, which otherwise cover every key
+                the page table addresses; a call scoring more keys than this overruns them.
 
         Returns:
             List[ttnn.Tensor]: ``[kv_rows, scores]``, plus ``[candidate_blocks, pool_count]`` in
@@ -166,7 +169,8 @@ void bind_fused_lightning_select_kv(nb::module_& mod) {
         nb::arg("page_table_row_tensor") = std::nullopt,
         nb::arg("kv_page_table") = std::nullopt,
         nb::arg("row_mask_table") = std::nullopt,
-        nb::arg("query_row_tensor") = std::nullopt);
+        nb::arg("query_row_tensor") = std::nullopt,
+        nb::arg("max_selectable_keys") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::fused_lightning_select_kv::detail

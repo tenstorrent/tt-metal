@@ -86,8 +86,7 @@ What V4.1 imposes on the serving side:
   ``sliding_window`` prompt tokens are replayed through decode (KV-only prefill, and the DSpark drafter's rings).
   ``--no-prefill`` replays whole prompts through decode instead. The 4-row verify attends the compressed groups densely, so it covers
   positions below ~508; past them the reply decodes a step at a time. ``--max-context`` defaults to
-  :data:`_PERSISTENT_MAX_CONTEXT` here (one-level select; longer contexts are untested on this layout), and
-  ``--total-context`` to :data:`_PERSISTENT_TOTAL_CONTEXT` (4M tokens per instance, shared by its running user and
+  :data:`_MAX_CONTEXT` here too (the model's full context, as with ``--prefill-url``), and ``--total-context`` to :data:`_PERSISTENT_TOTAL_CONTEXT` (4M tokens per instance, shared by its running user and
   any number of conversations parked in its device RAM).
   ``--instances 1`` serves the single stage on row 4 with the drafter on row 3. The rest of this docstring describes
   the stage pipeline.
@@ -352,12 +351,10 @@ _DSPARK_STAGES = 7
 # The most --dspark-drafts takes: one user's rounds take ~1 ms more per draft up to 3, then stall to twice the round
 # (test_dspark_spec.py's draft-count sweep: 81 tok/s at 3 drafts, 43 at 4, against 56 greedy).
 _DSPARK_MAX_DRAFTS = 3
-# --persistent-moe: the rows of a DSpark verify step (3 drafts + 1), the L1_SMALL its CCLs need (as
-# tests/decode/test_dspark_spec.py opens the mesh), and the default --max-context (below the two-level select's
-# 16384 compressed entries; the persistent layout has not run longer contexts).
+# --persistent-moe: the rows of a DSpark verify step (3 drafts + 1) and the L1_SMALL its CCLs need (as
+# tests/decode/test_dspark_spec.py opens the mesh).
 _PERSISTENT_VERIFY_ROWS = 4
 _PERSISTENT_L1_SMALL_SIZE = 16384
-_PERSISTENT_MAX_CONTEXT = 16384
 # Default --total-context with --persistent-moe: each instance's compressed-KV pool, shared by its running user and
 # every conversation parked in its device RAM (any number of them, until the pool is full). ~13.4 GB per chip of the
 # instance's TP4 row (~3.2 KB per token: 4 compressed groups of bf16 KV and index keys).
@@ -5158,7 +5155,7 @@ def parse_args(argv: list[str] | None = None):
         help="decode on TP4 stages above the persistent TP12 MoE server (rows 5-7), --instances of them, and, with "
         "--dspark, each reply in 4-row verify rounds (3 drafts + 1, one step) or one-row steps as --dspark-drafts "
         "picks by load; then one session per instance, greedy on-device sampling, prompts replayed through decode "
-        f"and no --vision (default: on, --max-context {_PERSISTENT_MAX_CONTEXT}; --no-persistent-moe or "
+        f"and no --vision (default: on, --max-context {_MAX_CONTEXT}; --no-persistent-moe or "
         "DEEPSEEK_V41_PERSISTENT_MOE=0 serves the stage pipeline)",
     )
     p.add_argument(
@@ -5276,7 +5273,7 @@ def parse_args(argv: list[str] | None = None):
             os.environ.setdefault("DEEPSEEK_V4_GCB_HEADROOM", "16384")
         args.device_sampling = True
         if args.max_context is None:
-            args.max_context = _MAX_CONTEXT if args.prefill_url else _PERSISTENT_MAX_CONTEXT
+            args.max_context = _MAX_CONTEXT
         if not 1 <= args.instances <= len(pmoe.INSTANCE_ROWS):
             p.error(f"--instances takes 1 to {len(pmoe.INSTANCE_ROWS)} (the mesh rows above the MoE)")
         if args.dspark:

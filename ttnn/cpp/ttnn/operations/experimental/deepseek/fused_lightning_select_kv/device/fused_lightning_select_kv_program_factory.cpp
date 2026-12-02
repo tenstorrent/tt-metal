@@ -199,7 +199,13 @@ FusedLightningSelectKvDeviceOperation::ProgramFactory::create_program_artifacts(
     // page table so the writer can keep every score this core produces resident for the top-k select.
     const uint32_t cores_in_grid = all_cores.num_cores();
     const uint32_t max_num_blocks = tensor_args.page_table_tensor.logical_shape()[-1];
-    const uint32_t max_blocks_per_part = tt::div_up(max_num_blocks, args.num_parts);
+    // The blocks a call can score: the whole table, or the caller's max_selectable_keys bound (the kernels split the
+    // blocks holding the call's num_keys over the cores, so a per-core share sized for the bound holds any smaller
+    // count).
+    const uint32_t capacity_blocks =
+        args.max_selectable_keys > 0 ? std::min(max_num_blocks, tt::div_up(args.max_selectable_keys, page_block_size))
+                                     : max_num_blocks;
+    const uint32_t max_blocks_per_part = tt::div_up(capacity_blocks, args.num_parts);
     const uint32_t max_blocks_per_core = tt::div_up(max_blocks_per_part, cores_in_grid);
     const uint32_t local_key_capacity = std::max(max_blocks_per_core, 1u) * page_block_size;
     constexpr tt::DataFormat scores_format = tt::DataFormat::Float32;

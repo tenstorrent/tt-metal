@@ -36,6 +36,10 @@ struct FusedLightningSelectKvDeviceOperation {
         // contiguous ranges of page blocks and outputs its local top-k candidates instead of
         // gathering rows (see ``merge_select_kv``).
         uint32_t num_parts = 1;
+        // Most selectable keys any call of this program sees (0: the page table's whole width). Sizes the
+        // per-core score / candidate buffers, which otherwise cover every key the page table can address; a
+        // caller that never scores past a bound (an unsplit select below the key-split crossover) passes it.
+        uint32_t max_selectable_keys = 0;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
     };
@@ -134,6 +138,7 @@ std::vector<ttnn::Tensor> fused_lightning_select_kv(
     const std::optional<ttnn::Tensor>& page_table_row_tensor = std::nullopt,
     const std::optional<ttnn::Tensor>& kv_page_table = std::nullopt,
     const std::optional<ttnn::Tensor>& row_mask_table = std::nullopt,
-    const std::optional<ttnn::Tensor>& query_row_tensor = std::nullopt);
+    const std::optional<ttnn::Tensor>& query_row_tensor = std::nullopt,
+    uint32_t max_selectable_keys = 0);
 
 }  // namespace ttnn::prim

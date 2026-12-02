@@ -148,8 +148,13 @@ std::optional<CoalescedPlan> plan_coalesced(
     // A TILE input (a several-row block) is too large for L1_SMALL at production sizes; rather than the slow
     // uncoalesced path it takes the largest packets that fit, with the ping-pong scratch in L1.
     const bool l1_scratch_fallback = input.layout() == Layout::TILE;
+    // That L1 scratch lives as long as the program is cached, under every later program's circular buffers, so the
+    // fallback first takes the largest packets whose scratch stays within kBlockScratchBytes per core (more reducers,
+    // smaller packets) and only then the largest packets at any scratch size.
+    constexpr uint64_t kBlockScratchBytes = 8 * 1024;
     std::optional<CoalescedPlan> fallback;
     std::optional<CoalescedPlan> capped_fallback;
+    std::optional<CoalescedPlan> small_fallback;
     for (uint32_t r_link = 1; r_link <= max_r_link; ++r_link) {
         if (pages_per_link % r_link != 0) {
             continue;
@@ -169,6 +174,10 @@ std::optional<CoalescedPlan> plan_coalesced(
         if (l1_scratch_fallback && !capped_fallback.has_value()) {
             capped_fallback = CoalescedPlan{.reducers_per_link = r_link, .group_pages = group_pages};
         }
+        if (l1_scratch_fallback && !small_fallback.has_value() &&
+            2ull * ring_size * group_bytes <= kBlockScratchBytes) {
+            small_fallback = CoalescedPlan{.reducers_per_link = r_link, .group_pages = group_pages};
+        }
         if (l1_small_enabled) {
             const uint64_t scratch_bytes = tt::align(2ull * ring_size * group_bytes, l1_small_align);
             const bool fits =
@@ -178,6 +187,9 @@ std::optional<CoalescedPlan> plan_coalesced(
             }
         }
         return CoalescedPlan{.reducers_per_link = r_link, .group_pages = group_pages};
+    }
+    if (small_fallback.has_value()) {
+        return small_fallback;
     }
     return capped_fallback.has_value() ? capped_fallback : fallback;
 }
