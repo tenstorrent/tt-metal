@@ -9,8 +9,9 @@
 
 namespace ckl = compute_kernel_lib;
 
-// per_core_block_cnt is a runtime arg, so the binary does not depend on how
-// many blocks a core converts.
+// The typecast ops pass per_core_block_cnt as a runtime arg, so their binary
+// does not depend on how many blocks a core converts. get_arg also takes it as
+// a compile-time arg, as some tests pass it.
 void kernel_main() {
     const uint32_t per_core_block_cnt = get_arg(args::per_core_block_cnt);
     constexpr uint32_t per_core_block_dim = get_arg(args::per_core_block_dim);
