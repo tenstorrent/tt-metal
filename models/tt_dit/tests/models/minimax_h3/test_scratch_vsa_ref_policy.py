@@ -94,6 +94,9 @@ CASES = {
     # From the logged packed length and condition rows (175410 / 57456, 125563 / 13104).
     "uc7_15s": (_synthetic(175410 - 57456 - 107 * FRAME, 57456, 2330), 107, (1,)),
     "uc4_15s": (_synthetic(125563 - 13104 - 107 * FRAME, 13104, 2330), 107, (1,)),
+    # test_pdd_ref2va_end_to_end[15s_768p] (pshah 069337f4716, "3.74 s/forward VSA vs 6.06 dense"): one reference
+    # image, no reference video or audio. ~111 K rows, rung 125440.
+    "pdd_1img_15s": ((6, 1010, 2330), 107, ()),
     # Rung inflation: dense serves 167867 rows at 173824, VSA at 204544.
     "uc5_15s": (_synthetic(167867 - 47376 - 107 * FRAME, 47376, 2330), 107, (1,)),
 }
