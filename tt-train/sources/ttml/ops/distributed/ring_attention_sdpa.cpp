@@ -7,6 +7,8 @@
 #include <fmt/core.h>
 
 #include <cmath>
+#include <mutex>
+#include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 
 #include "autograd/auto_context.hpp"
@@ -591,6 +593,20 @@ autograd::TensorPtr ring_attention_sdpa_zigzag(
     return out;
 }
 
+void warn_once_if_unbalanced(const RingSpec& ring, AttentionMaskType mask_type) {
+    if (mask_type != AttentionMaskType::Causal || ring.ring_size < 2U) {
+        return;
+    }
+    static std::once_flag warned;
+    std::call_once(warned, [] {
+        log_warning(
+            tt::LogAlways,
+            "Causal ring attention with contiguous CP sharding: the last device in the ring does the most work and the "
+            "others wait. Zig-zag CP sharding (device_config.cp_sharding: zigzag) balances it and is faster at long "
+            "local sequences; at short ones, where the pass is host-bound, contiguous can be faster.");
+    });
+}
+
 }  // namespace
 
 autograd::TensorPtr ring_attention_sdpa(
@@ -621,6 +637,7 @@ autograd::TensorPtr ring_attention_sdpa(
 
     switch (cp_sharding.value_or(pctx.get_cp_config().sharding)) {
         case core::distributed::CpSharding::Contiguous:
+            warn_once_if_unbalanced(ring, mask_type);
             return ring_attention_sdpa_contiguous(query, key, value, ring, mask_type, reuse_forward_kv);
         case core::distributed::CpSharding::ZigZag:
             TT_FATAL(
