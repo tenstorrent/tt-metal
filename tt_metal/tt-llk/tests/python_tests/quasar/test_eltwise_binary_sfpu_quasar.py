@@ -34,6 +34,7 @@ from helpers.param_config import (
     resolve_quasar_sfpu_variant,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
@@ -255,10 +256,13 @@ def _run_sfpu_binary_llk_golden(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
-    if compute_api_kernels:
-        # Appended, not listed above: a functional-only switch that adds no perf column, and the perf
-        # column gate (test_perf_header_gate.py) cannot read a conditional entry in that list.
-        test_config_kwargs["templates"].append(SFPU_COMPUTE_API_KERNELS(True))
+    if compute_api_kernels or is_perf:
+        # Appended, not listed above: compile-only, so it adds no perf column, and the perf column gate
+        # (test_perf_header_gate.py) cannot read a conditional entry in that list. Perf ids time the
+        # kernels the compute API calls.
+        test_config_kwargs["templates"].append(
+            compile_only(SFPU_COMPUTE_API_KERNELS(True))
+        )
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -360,9 +364,11 @@ INT_SWEEP = dict(
         MathOperation.SfpuGcd,
         MathOperation.SfpuLcm,
     ],
-    # SMAG staging is validated for ADD only.
+    # SMAG staging is validated for ADD and MUL, the two the compute API runs in SMAG.
     sign_magnitude=lambda mathop: (
-        [False, True] if mathop == MathOperation.SfpuElwadd else [False]
+        [False, True]
+        if mathop in (MathOperation.SfpuElwadd, MathOperation.SfpuMulInt32)
+        else [False]
     ),
 )
 
@@ -611,6 +617,27 @@ def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
         mathop,
         prepare_stimuli=_prepare_float_stimuli,
         format_variant=format_variant,
+        compute_api_kernels=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32], same=True),
+    dest_acc=[DestAccumulation.Yes],
+    sign_magnitude=[False, True],
+)
+def test_add_int_compute_api_kernel_quasar(formats, dest_acc, sign_magnitude):
+    """Int32 ADD through calculate_add_int, the kernel add_int_tile calls."""
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        DEFAULT_SFPU_BINARY_TILE_INDICES,
+        MathOperation.SfpuElwadd,
+        prepare_stimuli=lambda f, dims, s0, s1, op: _prepare_int_stimuli(
+            f, dims, s0, s1, op, None
+        ),
+        sign_magnitude=sign_magnitude,
         compute_api_kernels=True,
     )
 
@@ -1238,6 +1265,12 @@ def _run_max_min(
         "dest_acc": dest_acc,
     }
 
+    if is_perf:
+        # Compile-only, like the other binary perf ids: every perf build sets it.
+        test_config_kwargs["templates"].append(
+            compile_only(SFPU_COMPUTE_API_KERNELS(True))
+        )
+
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -1497,6 +1530,11 @@ def _run_quant(
         "unpack_to_dest": True,
         "dest_acc": dest_acc,
     }
+    if is_perf:
+        # Compile-only, like the other binary perf ids: every perf build sets it.
+        test_config_kwargs["templates"].append(
+            compile_only(SFPU_COMPUTE_API_KERNELS(True))
+        )
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,

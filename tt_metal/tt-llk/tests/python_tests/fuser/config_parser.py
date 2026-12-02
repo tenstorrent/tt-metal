@@ -42,6 +42,22 @@ OperationSchema = _get_parser().OperationSchema
 YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
+LOOP_FACTOR_ENV = "LLK_PERF_LOOP_FACTOR"
+
+
+def resolve_loop_factor(yaml_value: int) -> int:
+    raw = os.environ.get(LOOP_FACTOR_ENV)
+    if raw is None or raw == "":
+        return yaml_value
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{LOOP_FACTOR_ENV}={raw!r} is not an integer") from None
+    if value < 1:
+        raise ValueError(f"{LOOP_FACTOR_ENV}={raw!r} must be >= 1")
+    return value
+
+
 def _format_loc(loc):
     parts = []
     i = 0
@@ -306,7 +322,7 @@ class FuserConfigSchema(BaseModel):
                 if hasattr(entry, "indexes") and entry.indexes is not None:
                     entry.indexes = self._resolve_index_ref(entry.indexes)
 
-    def to_fuser_config(self, test_name: str):
+    def to_fuser_config(self, test_name: str, *, unrouted: bool = False):
         operands = OperandRegistry()
 
         for op_def in self.operands:
@@ -335,6 +351,14 @@ class FuserConfigSchema(BaseModel):
         if errors:
             raise ValueError("\n\n".join(errors))
 
+        shape = getattr(_get_parser(), "apply_production_forms", None)
+        if shape is not None:
+            shape(pipeline, self.dest_acc)
+        route = getattr(_get_parser(), "route_unpack_to_dest", None)
+        routed = False
+        if route is not None and not unrouted:
+            routed = route(pipeline, self.dest_acc, self.quasar_use_dvalid)
+
         num_stages = len(pipeline)
         for i, operation in enumerate(pipeline):
             operation.stage_id = i + 1
@@ -355,9 +379,10 @@ class FuserConfigSchema(BaseModel):
             global_config=GlobalConfig(
                 dest_acc=self.dest_acc,
                 test_name=test_name,
-                loop_factor=self.loop_factor,
+                loop_factor=resolve_loop_factor(self.loop_factor),
                 quasar_use_dvalid=self.quasar_use_dvalid,
-                skip_for_perf=self.skip_for_perf,
+                skip_for_perf=self.skip_for_perf or unrouted,
+                unpack_routed=routed,
             ),
             operand_registry=operands,
         )
@@ -396,7 +421,13 @@ class FuserConfigSchema(BaseModel):
         return config_dict
 
     @classmethod
-    def load(cls, test_name: str, config_dict: Optional[dict] = None):
+    def load(
+        cls,
+        test_name: str,
+        config_dict: Optional[dict] = None,
+        *,
+        unrouted: bool = False,
+    ):
         if config_dict is None:
             config_dict = cls.load_definition(test_name)
         config_dict = config_dict.copy()
@@ -413,6 +444,6 @@ class FuserConfigSchema(BaseModel):
             ) from None
 
         try:
-            return schema.to_fuser_config(test_name)
+            return schema.to_fuser_config(test_name, unrouted=unrouted)
         except ValueError as e:
             raise ValueError(f"Validation failed for {test_name}:\n{e}") from None
