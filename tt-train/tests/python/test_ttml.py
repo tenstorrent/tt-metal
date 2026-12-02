@@ -9,6 +9,11 @@ into the ttml Python package, with Python implementations taking precedence.
 """
 
 import inspect
+import os
+import subprocess
+import sys
+import textwrap
+
 import pytest
 import numpy as np
 
@@ -884,3 +889,30 @@ class TestModuleDict:
 
         modules.update({"second": SimpleModule(), "third": SimpleModule()})
         assert len(modules) == 3
+
+
+# A stand-in for _ttml that is found on sys.path but fails to load, the way a .so with an undefined symbol does.
+_BROKEN_TTML = {
+    "load_error": 'raise ImportError("_ttml.so: undefined symbol: marker_symbol")',
+    "missing_dependency": "import marker_missing_dependency",
+}
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_reraises_real_ttml_load_error(tmp_path, failure):
+    """A _ttml that is found but fails to load surfaces its own error, not the fallback import's."""
+    (tmp_path / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(tmp_path)!r})
+        try:
+            import ttml
+        except ImportError as e:
+            print("IMPORT_ERROR:", e)
+        """
+    )
+    # A fresh interpreter: this one has already imported the real _ttml.
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=os.environ.copy())
+    assert "IMPORT_ERROR:" in out.stdout, out.stdout + out.stderr
+    assert "marker_" in out.stdout, out.stdout
