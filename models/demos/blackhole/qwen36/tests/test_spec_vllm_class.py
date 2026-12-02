@@ -153,7 +153,7 @@ class PluginRunner:
         self.m, self.kv, self.K = model, kv, K
         self.speculable = speculable
         self.logprobs = logprobs
-        self.logprob_errors = {"logprob": 0.0, "top": 0.0, "columns": 0, "lower_bound_ranks": 0}
+        self.logprob_errors = {"logprob": 0.0, "top": 0.0, "columns": 0}
         self.gen = torch.Generator().manual_seed(sample_seed)
         self.bs = layout.block_size
         self.width = math.ceil(MAX_MODEL_LEN / self.bs)
@@ -334,11 +334,10 @@ class PluginRunner:
         assert torch.equal(payload.top_token_ids[0, : n + 1].to(torch.int64), order[:, :top])
         want_rank = (x >= x.gather(1, tok[:, None])).sum(dim=1)
         rank = payload.selected_token_ranks[0, : n + 1].to(torch.int64)
-        assert bool((rank <= want_rank).all()), f"ranks {rank.tolist()} above {want_rank.tolist()}"
+        assert torch.equal(rank, want_rank), f"ranks {rank.tolist()}, vLLM's {want_rank.tolist()}"
         e = self.logprob_errors
         e["logprob"], e["top"] = max(e["logprob"], float(err)), max(e["top"], float(top_err))
         e["columns"] += n + 1
-        e["lower_bound_ranks"] += int((rank < want_rank).sum())
 
 
 def _log(name, out, st):

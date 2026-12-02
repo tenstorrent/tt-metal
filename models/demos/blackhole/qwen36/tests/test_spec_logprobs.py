@@ -7,9 +7,8 @@ The trace runs as the model runs it: a trace of its own over a persistent buffer
 at the full verify width (B = 8 users x T = 4 = 32 rows) and at the row counts of the verify row buckets (4, 8, 16
 rows). For each logits kind, the payload of the argmax and of tokens deeper in each row's top-32 (the tokens a device
 draw can take) is compared with vLLM's raw logprobs of the same bfloat16 logits (Sampler.compute_logprobs in float32
-and log_softmax in float64): the logprob within LOGPROB_TOL, the rank equal (or a lower bound when the token ties a
-shard's last candidate), the top-20 ids those of a stable sort of the row and their logprobs within LOGPROB_TOL. The
-largest difference seen is logged.
+and log_softmax in float64): the logprob within LOGPROB_TOL, the rank equal, the top-20 ids those of a stable sort of
+the row and their logprobs within LOGPROB_TOL. The largest difference seen is logged.
 
     pytest models/demos/blackhole/qwen36/tests/test_spec_logprobs.py    (Blackhole, up to 2 chips; MESH_DEVICE=P150x8)
 """
@@ -30,7 +29,7 @@ MESH = _resolve_mesh_shape(2)
 # The largest |device - float64 log_softmax| a payload logprob may have: the device sums 31040 float32 terms per shard
 # relative to the row maximum and adds the shards' sums in float32.
 LOGPROB_TOL = 1e-4
-KINDS = ("random", "peaked", "coarse", "flat")
+KINDS = ("random", "peaked", "coarse", "flat", "one-shard tie")
 
 
 def _parametrize(fn):
@@ -49,10 +48,15 @@ def _mapper(mesh):
 
 def _logits(kind, rows, seed):
     """bfloat16-valued logits [rows, V] of a ``kind``: random (N(0, 3)), peaked (random plus a few large logits, as a
-    confident next token), coarse (rounded to 0.5: thousands of exact ties) and flat (N(0, 0.3): a nucleus far wider
-    than the candidates)."""
+    confident next token), coarse (rounded to 0.5: thousands of exact ties), flat (N(0, 0.3): a nucleus far wider
+    than the candidates) and one-shard tie (random plus 40 equal maxima in one chunk of a shard, more than its 32
+    candidates)."""
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(rows, VOCAB, generator=g) * (0.3 if kind == "flat" else 3.0)
+    if kind == "one-shard tie":
+        for r in range(rows):
+            start = int(torch.randint(0, VOCAB - 40, (1,), generator=g))
+            x[r, start : start + 40] = 30.0
     if kind == "peaked":
         for r in range(rows):
             idx = torch.randint(0, VOCAB, (6,), generator=g)
@@ -103,7 +107,6 @@ def test_the_payload_equals_vllms_logprobs_of_the_same_logits(mesh_device, B, T,
     from vllm.v1.sample.sampler import Sampler
 
     worst = worst_top = 0.0
-    lower_bounds = 0
     try:
         for i, kind in enumerate(KINDS):
             for rows, buf in bufs.items():
@@ -137,12 +140,9 @@ def test_the_payload_equals_vllms_logprobs_of_the_same_logits(mesh_device, B, T,
                 assert torch.equal(top_ids.to(torch.int64), order[:, :TOP_LOGPROBS]), f"{where}: top ids differ"
                 want_rank = (x >= x.gather(1, chosen[:rows, None])).sum(dim=1).to(torch.int32)
                 assert torch.equal(want_rank, ref.selected_token_ranks.to(torch.int32))
-                tied = rank != want_rank
-                lower_bounds += int(tied.sum())
-                assert bool((rank[tied] < want_rank[tied]).all()), f"{where}: rank above vLLM's"
+                assert torch.equal(rank, want_rank), f"{where}: ranks {rank.tolist()}, vLLM's {want_rank.tolist()}"
         logger.info(
-            f"logprobs payload vs float64 log_softmax: max |diff| {worst:.2e} (tokens), {worst_top:.2e} (top-20); "
-            f"{lower_bounds} lower-bound ranks"
+            f"logprobs payload vs float64 log_softmax: max |diff| {worst:.2e} (tokens), {worst_top:.2e} (top-20)"
         )
     finally:
         for t in traces.values():

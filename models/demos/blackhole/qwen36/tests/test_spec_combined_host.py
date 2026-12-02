@@ -50,8 +50,9 @@ def _params(**rows):
 
 
 def _candidates(x):
-    """The logprobs trace's outputs for logits x [R, V]: per shard the stable top-32 with global ids, and the float32
-    sums of exp(x - M) over the vocabulary, M the row maximum (spec_logprobs.VerifyLogprobs.body)."""
+    """The logprobs trace's outputs for logits x [R, V]: per shard the stable top-32 with global ids, the float32
+    sums of exp(x - M) over the vocabulary, M the row maximum, and the counts of tokens at or above the 32nd largest
+    candidate (spec_logprobs.VerifyLogprobs.body)."""
     per = V // SHARDS
     vals, ids, parts = [], [], []
     m = x.max(dim=1, keepdim=True).values
@@ -63,10 +64,13 @@ def _candidates(x):
         parts.append((sh - m).exp().sum(1))
     R = x.shape[0]
     sums = torch.stack(parts).to(torch.float32).sum(0)
+    vals = torch.cat(vals, 1)
+    counts = (x >= torch.topk(vals, SAMPLER_TOP_K, dim=1).values[:, -1:]).sum(1).to(torch.float32)
     return [
-        torch.cat(vals, 1).to(torch.bfloat16).reshape(1, 1, R, -1),
+        vals.to(torch.bfloat16).reshape(1, 1, R, -1),
         torch.cat(ids, 1).reshape(1, 1, R, -1),
         sums.reshape(1, 1, R, 1),
+        counts.reshape(1, 1, R, 1),
     ]
 
 
@@ -88,7 +92,7 @@ def deferred(monkeypatch):
         rope=SimpleNamespace(rope_delta=0),
         _vfy_mask=object(),
         _vfy_sampler=SimpleNamespace(draws="draws"),
-        _vfy_logprobs=SimpleNamespace(outputs=["lp_vals", "lp_ids", "lp_sums"]),
+        _vfy_logprobs=SimpleNamespace(outputs=["lp_vals", "lp_ids", "lp_sums", "lp_counts"]),
         _vfy_ids_out="ids",
         _vfy_rows_out="rows",
         verify_enqueue=lambda *a, **kw: calls.append(("forward", kw)),
@@ -109,7 +113,7 @@ def deferred(monkeypatch):
         lanes = torch.zeros(1, 32, dtype=torch.int64)
         lanes[0, : B * T] = raw.argmax(dim=1)
         out = {"ids": lanes, "draws": masked.argmax(dim=1)}
-        out.update(zip(["lp_vals", "lp_ids", "lp_sums"], _candidates(masked)))
+        out.update(zip(["lp_vals", "lp_ids", "lp_sums", "lp_counts"], _candidates(masked)))
         host = [out[t] for t in tensors]
         return SimpleNamespace(result=lambda: host, event="event")
 
@@ -150,7 +154,7 @@ def test_a_deferred_verify_with_logprobs_replays_the_logprobs_trace_after_the_ma
     post = calls[-1][1]
     assert calls[-1][0] == "post" and post["logprobs"] is True and post["mask"] is not None
     assert post["sample_plan"].sampled == [True] * T + [False] * T, "only the masked user draws"
-    assert reads[-1] == ["ids", "draws", "lp_vals", "lp_ids", "lp_sums"]
+    assert reads[-1] == ["ids", "draws", "lp_vals", "lp_ids", "lp_sums", "lp_counts"]
     raw = device["logits"]
     ids = step.result()
     for j in range(T):
