@@ -26,7 +26,7 @@ cell, a_dir, b_dir, pair_dir, out_dir, start = sys.argv[1:7]
 extras = dict(arg.split("=", 1) for arg in sys.argv[7:])
 a_dir, b_dir, out_dir = Path(a_dir), Path(b_dir), Path(out_dir)
 REGIONS = {"left": 0, "right": 192}  # x offset of each 256 px region, full height
-SETS = {"ex4": (0, 60), "c4": (60,)}[cell]
+SETS = {"ex4": (0, 60), "ex4lx": (0, 60), "c4": (60,)}[cell]  # ex4lx: the LightX2V A/B of cell ex4
 FFMPEG = "/usr/bin/ffmpeg"
 DARK = "/home/smarton/chat-run/dark.py"
 lines = []
