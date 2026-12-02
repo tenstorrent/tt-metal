@@ -147,6 +147,9 @@ class TTFPN:
         # Each level is (1, 1, N*H*W, C); a camera's rows are its H*W consecutive rows.
         level_rows = [conv.conv.input_height * conv.conv.input_width for conv in self.lateral_convs]
         num_cams = input_tensor[0].shape[-2] // level_rows[0]
+        if num_cams == 1:
+            # ttnn.concat would return the lone camera's levels themselves, which the deallocation below frees.
+            return tuple(self._forward(list(input_tensor)))
         cameras = []
         for camera in range(num_cams):
             levels = [

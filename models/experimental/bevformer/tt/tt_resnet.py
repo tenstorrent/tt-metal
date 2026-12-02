@@ -1130,6 +1130,9 @@ class TTResNet:
         for image in images:
             signpost(header="TTNN ResNet Forward Start")
             levels.append(self._run_layers(self._dram_stem(image), group_input=None))
+        if len(levels) == 1:
+            # ttnn.concat returns a lone input itself, which the deallocation below would free.
+            return tuple(levels[0])
         outs = []
         for level in zip(*levels):
             outs.append(ttnn.concat(list(level), dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG))
