@@ -81,8 +81,14 @@ for b in $new; do
     s3hf-*) extra=" HyperFlow: it ran on the folder copy of Sulphur 3 with all its targets merged at strength 1 (targets merged, of 316: $(merged $R/out/s3hf.d/setup.jsonl)); its 4 time-embedder targets are merged onto base H3's time embedder, which Sulphur 3 keeps (its 8-wide table equals it within 2.14e-4)." ;;
     s3lx-*) extra=" LightX2V: merged in the tree onto the folder copy of Sulphur 3 at strength 1 (targets merged, of 312: $(merged $R/out/s3lx.d/setup.jsonl $R/out/s3lx/setup.jsonl))." ;;
   esac
-  M="task #1140: new Sulphur 3 clip, $(now): $C/$b.mp4 ($(what $b); $(row $b)).$extra Not looked at yet; crops and the page follow."
+  # the page's scene detector on the clip (cut1140.py, CPU, one process through fasth3-cpu): the cut's time or none, two stills
+  mkdir -p $R/cut
+  cut=$( (cd $R/tmp && timeout 270 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I $D/cut1140.py $C/$b.mp4 /home/smarton/fasth3/private/sulphur3/pages/cut) 2> $R/cut/$b.err | grep '^CUT ' | tail -1 | sed "s/^CUT $b: //")
+  if [ -n "$cut" ]; then echo "$cut" > $R/cut/$b.txt; cut=" By script, ${cut}."; else cut=" The scene detector did not run on it ($R/cut/$b.err)."; fi
+  case $b in s3-ex4s-10-f49-d-s44) ;; *-ex4s*-10-f49-*) cut="$cut For comparison: s3-ex4s-10-f49-d-s44 (our tree, seed 44, the case prompt as it was) cuts at 4.75 s." ;; esac
+  M="task #1140: new Sulphur 3 clip, $(now): $C/$b.mp4 ($(what $b); $(row $b)).$extra$cut No person or model has looked at it yet; crops and the page follow."
   ttp note "$M" > /dev/null 2>&1; ttp notify --severity normal "$M" > /dev/null 2>&1; touch $R/told/$b; echo "TOLD $b: $M"
+  ttp obligation progress o425 "$(now): clip kept and sent: $C/$b.mp4 ($(what $b)).$cut" > /dev/null 2>&1
 done
 if [ -s $D/clean1140.freed ]; then n=$(wc -l < $D/clean1140.freed); m=$(cat $R/told/FREED 2>/dev/null || echo 0)
   if [ "$n" -gt "$m" ]; then F="task #1140 disk: weight caches of finished legs deleted from /home/smarton/fasth3/data/t1140 (time, leg, path, size): $(tail -n +$((m + 1)) $D/clean1140.freed | tr '\n' ';') /home has $(df --output=avail -BG /home | tail -1 | tr -d ' ') free"
