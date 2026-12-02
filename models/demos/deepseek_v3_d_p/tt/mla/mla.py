@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import cached_sparse_sdpa_plan
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import full_grid as sparse_sdpa_plan_grid
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_sdpa_plan import sparse_sdpa_plan5
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
@@ -71,6 +72,25 @@ def _staging_plan_kwargs(context_rows):
     if _EXACT_PLAN_ENV != "auto" or context_rows is None or context_rows < _PLAN_SAMPLED_MIN:
         return None
     return _PLAN_SAMPLED if context_rows < _PLAN_EXACT_MIN else _PLAN_EXACT
+
+
+# Full (indexer) layers: row-exact staging through a sparse_sdpa_plan of the layer's own (logical, block-cyclic) indices,
+# made right before its attention and not reused. SPARSE_SDPA_FULL_PLAN: "auto" (default) = the sampled plan from
+# _FULL_PLAN_MIN context rows on (LOG "fullplan", traced full layers: -50..-80 us at 256K and L58 512K, +15 on L42 512K,
+# +20..+30 at 128K, where block staging stays), "0" block staging only, "exact" / "sampled" always that plan.
+_FULL_PLAN_ENV = os.environ.get("SPARSE_SDPA_FULL_PLAN", "auto")
+_FULL_PLAN_MIN = int(os.environ.get("SPARSE_SDPA_FULL_PLAN_MIN", str(192 * 1024)))
+_FULL_PLAN_AUTO = os.environ.get("SPARSE_SDPA_FULL_PLAN_AUTO", "sampled")
+
+
+def _full_plan_kwargs(context_rows):
+    """sparse_sdpa_plan kwargs for a full layer's attention over `context_rows` rows, or None for block staging."""
+    mode = _FULL_PLAN_ENV
+    if mode == "auto":
+        if context_rows is None or context_rows < _FULL_PLAN_MIN:
+            return None
+        mode = _FULL_PLAN_AUTO
+    return {"exact": _PLAN_EXACT, "sampled": _PLAN_SAMPLED}.get(mode)
 
 
 class ttMLA:
@@ -2998,6 +3018,8 @@ class ttMLA:
             kvpe_cache=kvpe_cache,
             seq_len_local=seq_len_local,
             prefetch=prefetch,
+            # this chunk's end: the cache rows its picks can reach (host value, also on the traced path)
+            context_rows=(kv_actual_isl or 0) + seq_len_local * self.sp_factor,
         )
         return output, indices
 
@@ -3280,6 +3302,22 @@ class ttMLA:
             exact = cached_sparse_sdpa_plan(indices, idx, kv_rows, sparse_sdpa_plan_grid(self.mesh_device), **plan_kw)
             attn_idx = exact.indices
             staged = {"staged_rows": exact.staged_rows}
+        full_plan = None
+        full_kw = (
+            _full_plan_kwargs(context_rows)
+            if not compact and kvpe.format == MlaKvCacheFormat.SCALED_FP8 and cache_batch_idx is None
+            else None
+        )
+        if full_kw is not None:
+            # A full layer plans its own logical picks (the attention's copy and DRAM reads apply the block-cyclic
+            # remap); the plan runs on the whole grid before the attention and is dropped after it.
+            if os.environ.get("SPARSE_SDPA_PLAN_DEBUG") == "1":
+                print(f"SPARSE_SDPA_PLAN_DEBUG full layer {self.layer_idx} context_rows={context_rows} plan={full_kw}")
+            full_plan = sparse_sdpa_plan5(
+                idx, kvpe.storage.shape[2], sparse_sdpa_plan_grid(self.mesh_device), **full_kw
+            )
+            attn_idx = full_plan.indices
+            staged = {"staged_rows": full_plan.staged_rows}
         attention = lambda: ttnn.transformer.sparse_sdpa(
             q_rm,
             kvpe.storage,
@@ -3297,6 +3335,8 @@ class ttMLA:
         # chunk) no sub-device manager is loaded, so sparse_sdpa takes sub-device 0 = the whole compute grid (12x10 on
         # Blackhole Galaxy, split-K over 120 cores); beside a pre-send it gets dispatch_grids()' attention grid (80).
         out = attention() if prefetch is None else self._beside_prefetch(prefetch, attention)
+        if full_plan is not None:
+            full_plan.deallocate()
         if q_rm is not q:  # the caller owns q
             ttnn.deallocate(q_rm)
         if idx is not indices:
