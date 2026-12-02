@@ -1,0 +1,1343 @@
+{
+  "summary": {
+    "total": 69,
+    "supported_pass": 21,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 41,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 4,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 3
+  },
+  "by_category": {
+    "xfail_expected": [
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H256_W256_C160_k2x2_s2x2_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=disjoint-window_size=2-16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H512_W512_C160_k2x2_s2x2_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=disjoint-window_size=2-16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N6_H20_W50_C768_k20x50_s1x1_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=global_avg_pool2d-input_form=nhwc-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=65-1024]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "input_form": "nhwc",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H10_W44_C576_k10x44_s1x1_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=global_avg_pool2d-input_form=nhwc-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=65-1024]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "input_form": "nhwc",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H20_W88_C216_k20x88_s1x1_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=unaligned-divisor_mode=window-dtype=BFLOAT16-entry=global_avg_pool2d-input_form=nhwc-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=>1024]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "input_form": "nhwc",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "unaligned",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N32_H7_W7_C2048_k7x7_s1x1_p0.0.0.0_floor_incl-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT8_B-entry=avg_pool2d-input_form=flat-layout=TILE-memory_layout=WIDTH_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "WIDTH_SHARDED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N16_H7_W7_C2048_k7x7_s1x1_p0.0.0.0_floor_incl-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT8_B-entry=avg_pool2d-input_form=flat-layout=TILE-memory_layout=WIDTH_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "WIDTH_SHARDED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N5_H208_W156_C8_k208x156_s1x1_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=narrow-divisor_mode=window-dtype=BFLOAT16-entry=global_avg_pool2d-input_form=nhwc-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=>1024]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "input_form": "nhwc",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H230_W47_C4_k230x47_s1x1_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=narrow-divisor_mode=window-dtype=BFLOAT16-entry=global_avg_pool2d-input_form=nhwc-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=global-window_size=>1024]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "input_form": "nhwc",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H56_W56_C256_k7x7_s2x2_p0.0.0.0_floor_excl-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT4_B-output_layout=TILE-padding_mode=none-rounding=floor-window_mode=overlap-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT4_B",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H56_W56_C256_k7x7_s2x2_p1.1.1.1_floor_incl-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT8_B-entry=avg_pool2d-input_form=flat-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_included-rounding=floor-window_mode=overlap-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "BLOCK_SHARDED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H56_W56_C256_k7x7_s2x2_p1.1.1.1_floor_excl_div5-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=override-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=pad_excluded-rounding=floor-window_mode=overlap-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "override"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H40_W40_C256_k14x14_s13x13_p0.0.0.0_floor_incl-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=adaptive_avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=WIDTH_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=none-rounding=floor-window_mode=overlap-window_size=65-1024]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "WIDTH_SHARDED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H12_W12_C16_k5x5_s1x1_BFLOAT8_B_TILE_to_BFLOAT4_B]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT4_B",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "narrow",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H12_W12_C16_k7x7_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT8_B]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT8_B",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "narrow",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H12_W12_C16_k3x3_s1x1_BFLOAT8_B_TILE_to_BFLOAT4_B]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT4_B",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "narrow",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N2_H10_W10_C290_k3x3_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "override"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N2_H10_W10_C290_k7x7_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "override"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H8_W8_C1536_k3x3_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H48_W48_C320_k36x36_s2x2_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": ">1024",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H264_W40_C192_k3x3_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT4_B]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT4_B",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H264_W40_C192_k7x7_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT8_B]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT8_B",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H264_W40_C192_k5x5_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT8_B]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT8_B",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H1_W32_C32_k1x32_s1x1_BFLOAT16_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "nhwc",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H205_W1_C12_k205x1_s1x1_BFLOAT16_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H8_W48_C9_k8x48_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H8_W48_C10_k8x48_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H167_W33_C4_k167x33_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H230_W47_C3_k230x47_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H134_W32_C8_k134x32_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H230_W47_C4_k230x47_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H114_W123_C4_k114x123_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H164_W251_C2_k164x251_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H1_W49_C2048_k1x49_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "buffer_type": "L1",
+          "input_form": "nhwc",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N1_H253_W171_C10_k253x171_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "hwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[global_N5_H208_W156_C8_k208x156_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "global_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "input_form": "nhwc",
+          "channel_alignment": "narrow",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H17_W17_C64_k5x7_s4x6_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H7_W7_C512_k1x1_s1x1_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "1",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H14_W14_C480_k2x2_s2x2_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H32_W32_C512_k16x8_s16x8_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H224_W224_C64_k32x32_s32x32_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "xfail"
+      }
+    ],
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H32_W64_C2048_k32x64_s1x1_p0.0.0.0_floor_incl-buffer_type=L1-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=none-rounding=floor-window_mode=global-window_size=>1024]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "L1",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": ">1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N2_H1024_W1024_C32_k3x3_s2x2_p1.1.1.1_ceil_incl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_included-rounding=ceil-window_mode=overlap-window_size=2-16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_included",
+          "rounding": "ceil",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H64_W256_C64_k8x8_s8x8_p0.0.0.0_floor_incl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=none-rounding=floor-window_mode=disjoint-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "disjoint",
+          "window_size": "17-64",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H48_W48_C320_k36x36_s2x2_p1.1.1.1_floor_excl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_excluded-rounding=floor-window_mode=overlap-window_size=>1024]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": ">1024",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H56_W56_C1_k7x7_s2x2_p1.1.1.1_floor_excl-buffer_type=DRAM-channel_alignment=narrow-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_excluded-rounding=floor-window_mode=overlap-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "narrow",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H12_W12_C16_k7x7_s2x2_p1.1.1.1_floor_excl-buffer_type=DRAM-channel_alignment=narrow-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_excluded-rounding=floor-window_mode=overlap-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "narrow",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N2_H10_W10_C290_k7x7_s2x2_p1.1.1.1_floor_excl-buffer_type=DRAM-channel_alignment=unaligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_excluded-rounding=floor-window_mode=overlap-window_size=17-64]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_golden.py::test_op_loose[N1_H48_W48_C320_k9x9_s2x2_p1.1.1.1_ceil_excl-buffer_type=DRAM-channel_alignment=tile_aligned-divisor_mode=window-dtype=BFLOAT16-entry=avg_pool2d-input_form=flat-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=pad_excluded-rounding=ceil-window_mode=overlap-window_size=65-1024]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "input_form": "flat",
+          "dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "65-1024",
+          "padding_mode": "pad_excluded",
+          "rounding": "ceil",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H1_W1_C512_k1x1_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "global",
+          "window_size": "1",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H12_W12_C16_k7x7_s2x2_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "narrow",
+          "window_mode": "overlap",
+          "window_size": "17-64",
+          "padding_mode": "pad_included",
+          "rounding": "ceil",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N2_H10_W10_C290_k3x3_s2x2_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "override"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N2_H10_W10_C290_k9x9_s2x2_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "override"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N2_H10_W10_C290_k9x9_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "65-1024",
+          "padding_mode": "pad_excluded",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H47_W47_C290_k9x9_s2x2_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "unaligned",
+          "window_mode": "overlap",
+          "window_size": "65-1024",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N4_H40_W40_C256_k2x2_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H264_W40_C192_k9x9_s1x1_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "65-1024",
+          "padding_mode": "none",
+          "rounding": "floor",
+          "divisor_mode": "override"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_compute_kernel_config[LoFi_fp32]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_compute_kernel_config[HiFi2_fp32]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_compute_kernel_config[HiFi3_fp32]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_compute_kernel_config[HiFi4_fp32]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_compute_kernel_config[HiFi4_fp16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "channel_alignment": "tile_aligned",
+          "window_mode": "overlap",
+          "window_size": "2-16",
+          "padding_mode": "pad_included",
+          "rounding": "floor",
+          "divisor_mode": "window"
+        },
+        "status": "passed"
+      }
+    ],
+    "xfail_wrong_mode": [
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[avg_N1_H96_W96_C64_k3x3_s2x2_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat"
+        },
+        "status": "failed",
+        "failure_category": "signature"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H384_W384_C8_k6x6_s6x6_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat"
+        },
+        "status": "failed",
+        "failure_category": "signature"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H256_W256_C64_k4x4_s4x4_BFLOAT16_ROW_MAJOR_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat"
+        },
+        "status": "failed",
+        "failure_category": "signature"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_tt_metal_row[adaptive_N1_H1024_W1024_C16_k8x8_s8x8_BFLOAT8_B_TILE_to_BFLOAT16]",
+        "axes": {
+          "entry": "adaptive_avg_pool2d",
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_dtype": "BFLOAT16",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "buffer_type": "DRAM",
+          "input_form": "flat"
+        },
+        "status": "failed",
+        "failure_category": "signature"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_float32_input_refused[avg]",
+        "test_name": "test_float32_input_refused[avg]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_float32_input_refused[global]",
+        "test_name": "test_float32_input_refused[global]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_avg_pool2d/test_regression.py::test_float32_input_refused[adaptive]",
+        "test_name": "test_float32_input_refused[adaptive]",
+        "status": "failed"
+      }
+    ]
+  }
+}
