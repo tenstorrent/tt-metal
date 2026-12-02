@@ -1,0 +1,6 @@
+tray top kimi_k3_1 chain exit 1
+tray bottom glm_5_3 chain exit 0
+tray top kimi_k3_1 fused exit 1
+tray bottom glm_5_3 fused exit 0
+subtorus chain exit 1
+subtorus fused exit 1

@@ -1,0 +1,1117 @@
+2026-12-02 14:26:19.587 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/malimpic/.cache/ttnn,model_cache_path=/home/malimpic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-02 14:26:21.924 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/malimpic/.cache/ttnn,model_cache_path=/home/malimpic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-02 14:26:24.519 | INFO     | models.demos.minimax_m3.tt.runners.adapters.minimax_m3:__init__:115 - [minimax_m3] model variant MiniMax-M3
+============================= test session starts ==============================
+platform linux -- Python 3.10.22, pytest-9.0.3, pluggy-1.7.0 -- /opt/venv/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /tmp/malimpic/tt-metal-glx4x4
+configfile: pytest.ini
+plugins: repeat-0.9.4, split-0.11.0, anyio-4.16.0, github-actions-annotate-failures-0.3.0, cov-7.0.0, dash-2.15.0, benchmark-5.2.3, timeout-2.4.0
+timeout: 7140.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-02 14:26:24.598 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:258)
+2026-12-02 14:26:24.598 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-02 14:26:24.629 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:145)
+2026-12-02 14:26:24.629 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-02 14:26:24.694 | info     |             UMD | Established firmware bundle version: 19.16.0 (topology_discovery.cpp:686)
+2026-12-02 14:26:24.697 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-02 14:26:24.728 | warning  |             UMD | Board 0x47331831011 has 16 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1413)
+2026-12-02 14:26:24.737 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}/[2, 3, 6, 7, 10, 11, 14, 15, 26, 27, 30, 31, 18, 19, 22, 23] and remote chip ids {} (cluster.cpp:186)
+2026-12-02 14:26:24.768 | info     |             UMD | IOMMU: enabled (cluster.cpp:160)
+2026-12-02 14:26:24.768 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:163)
+2026-12-02 14:26:24.768 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-02 14:26:24.781 | info     |             UMD | Starting devices in cluster (cluster.cpp:1509)
+2026-12-02 14:26:26.216 | warning  |             UMD | AICLK settled at 1343 MHz, within 5% of the requested 1350 MHz but not an exact match. Proceeding. (blackhole_device_firmware.cpp:251)
+2026-12-02 14:26:26.716 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1518)
+collected 24 items / 8 deselected / 16 selected
+
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-fabric_2d-sp0] 2026-12-02 14:26:26.927 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:26:26.950 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:26:26.950 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:26:26.950 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_2D, reinitializing control plane (metal_env.cpp:495)
+2026-12-02 14:26:26.950 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:26:26.972 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:26.972 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:26.972 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:26.972 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:27.296 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:27.296 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:27.296 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:27.296 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:27.338 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:26:27.338 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=LINE (control_plane.cpp:2700)
+2026-12-02 14:26:36.227 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:26:36.227 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:26:40.211 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:26:40.212 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:26:40.212 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:26:41.209 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:26:41.235 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:26:41.677 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:26:41.735 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:26:42.392 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:26:42.416 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:26:42.471 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:26:42.502 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:26:43.373 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:26:43.649 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:26:43.649 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:26:43.901 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:26:44.097 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:26:44.097 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:26:44.206 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:26:44.206 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:26:45.206 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:26:45.558 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:26:45.559 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-fabric_2d-sp0] 2026-12-02 14:26:45.878 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:26:45.878 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:26:45.878 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:26:45.901 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:45.901 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:45.901 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:45.901 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:46.356 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:46.356 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:46.356 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:46.356 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:26:46.366 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:26:46.366 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=LINE (control_plane.cpp:2700)
+2026-12-02 14:26:56.375 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:26:56.375 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:26:59.753 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:26:59.754 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:26:59.754 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:27:01.075 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:27:01.098 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:27:01.620 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:27:01.638 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:27:02.361 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:27:02.385 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:02.443 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:27:02.477 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:03.325 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:27:03.647 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [kimi_k3_1] sparse MLA chunked: running CPU reference
+2026-12-02 14:27:03.648 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/kimi_k3_1_mla_ref_cache/chunked_random_seed42_funcidx_knormeps1e-05_seq5120_c2560.pt
+2026-12-02 14:27:03.914 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@0: 0.9990264823949283
+2026-12-02 14:27:04.120 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@2560: 0.990691557033741
+2026-12-02 14:27:04.120 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [kimi_k3_1] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:27:04.235 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [kimi_k3_1] kvpe prefix: 0.9996978323577753
+2026-12-02 14:27:04.235 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [kimi_k3_1] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:27:04.289 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [kimi_k3_1] Chunked indexer cache PCC: 0.9999212948593058
+2026-12-02 14:27:04.733 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [kimi_k3_1] Chunked output PCC: 0.9975239468768503
+2026-12-02 14:27:04.734 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [kimi_k3_1] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-fabric_2d-sp1] 2026-12-02 14:27:05.063 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:27:05.064 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:27:05.064 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:27:05.088 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.088 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.088 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.088 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.548 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.548 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.548 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.548 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:05.558 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:27:05.558 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=LINE (control_plane.cpp:2700)
+2026-12-02 14:27:05.638 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:27:05.638 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:27:09.111 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:27:09.112 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:27:09.112 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:27:10.081 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:27:10.096 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:27:10.471 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:27:10.498 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:27:11.123 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:27:11.135 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:11.136 | error    |              Op | the output would shard tensor dim 2 on more than one mesh axis in a layout no TensorTopology can express (per-axis result TensorTopology(distribution_shape=MeshShape([4, 4]), placements=SmallVector([PlacementShard(2), PlacementShard(-2)]), mesh_coords=MeshCoordinate([0, 0]), MeshCoordinate([0, 1]), MeshCoordinate([0, 2]), MeshCoordinate([0, 3]), MeshCoordinate([1, 0]), MeshCoordinate([1, 1]), MeshCoordinate([1, 2]), MeshCoordinate([1, 3]), MeshCoordinate([2, 0]), MeshCoordinate([2, 1]), MeshCoordinate([2, 2]), MeshCoordinate([2, 3]), MeshCoordinate([3, 0]), MeshCoordinate([3, 1]), MeshCoordinate([3, 2]), MeshCoordinate([3, 3])) for input TensorTopology(distribution_shape=MeshShape([4, 4]), placements=SmallVector([PlacementShard(-1), PlacementShard(-2)]), mesh_coords=MeshCoordinate([0, 0]), MeshCoordinate([0, 1]), MeshCoordinate([0, 2]), MeshCoordinate([0, 3]), MeshCoordinate([1, 0]), MeshCoordinate([1, 1]), MeshCoordinate([1, 2]), MeshCoordinate([1, 3]), MeshCoordinate([2, 0]), MeshCoordinate([2, 1]), MeshCoordinate([2, 2]), MeshCoordinate([2, 3]), MeshCoordinate([3, 0]), MeshCoordinate([3, 1]), MeshCoordinate([3, 2]), MeshCoordinate([3, 3]))); the output keeps the input's TensorTopology, which may claim Replicate on a mesh axis whose devices now hold different pieces and so lose data when serialised. Strict mode (ttnn.CONFIG.strict_ccl_topology) is the only safe mode for reduce_scatter / mesh_partition / all_to_all labels. (ccl_topology_utils.cpp:107)
+2026-12-02 14:27:11.159 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:27:11.174 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:11.240 | error    |              Op | the output would shard tensor dim 2 on more than one mesh axis in a layout no TensorTopology can express (per-axis result TensorTopology(distribution_shape=MeshShape([4, 4]), placements=SmallVector([PlacementShard(2), PlacementShard(-2)]), mesh_coords=MeshCoordinate([0, 0]), MeshCoordinate([0, 1]), MeshCoordinate([0, 2]), MeshCoordinate([0, 3]), MeshCoordinate([1, 0]), MeshCoordinate([1, 1]), MeshCoordinate([1, 2]), MeshCoordinate([1, 3]), MeshCoordinate([2, 0]), MeshCoordinate([2, 1]), MeshCoordinate([2, 2]), MeshCoordinate([2, 3]), MeshCoordinate([3, 0]), MeshCoordinate([3, 1]), MeshCoordinate([3, 2]), MeshCoordinate([3, 3])) for input TensorTopology(distribution_shape=MeshShape([4, 4]), placements=SmallVector([PlacementReplicate(), PlacementShard(-2)]), mesh_coords=MeshCoordinate([0, 0]), MeshCoordinate([0, 1]), MeshCoordinate([0, 2]), MeshCoordinate([0, 3]), MeshCoordinate([1, 0]), MeshCoordinate([1, 1]), MeshCoordinate([1, 2]), MeshCoordinate([1, 3]), MeshCoordinate([2, 0]), MeshCoordinate([2, 1]), MeshCoordinate([2, 2]), MeshCoordinate([2, 3]), MeshCoordinate([3, 0]), MeshCoordinate([3, 1]), MeshCoordinate([3, 2]), MeshCoordinate([3, 3]))); the output keeps the input's TensorTopology, which may claim Replicate on a mesh axis whose devices now hold different pieces and so lose data when serialised. Strict mode (ttnn.CONFIG.strict_ccl_topology) is the only safe mode for reduce_scatter / mesh_partition / all_to_all labels. (ccl_topology_utils.cpp:107)
+2026-12-02 14:27:11.631 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:27:11.912 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:27:11.912 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:27:12.132 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:27:12.301 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:27:12.301 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:27:12.400 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:27:12.400 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:27:13.392 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:27:13.719 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:27:13.719 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-fabric_2d-sp1] 2026-12-02 14:27:14.042 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:27:14.042 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:27:14.042 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:27:14.068 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.068 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.068 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.068 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.522 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.522 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.522 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.522 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:14.533 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:27:14.533 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=LINE (control_plane.cpp:2700)
+2026-12-02 14:27:14.609 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:27:14.609 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:27:17.841 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:27:17.842 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:27:17.842 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:27:19.167 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:27:19.181 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:27:19.692 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:27:19.711 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:27:20.424 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:27:20.439 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:20.463 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:27:20.478 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:21.002 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:27:21.322 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [kimi_k3_1] sparse MLA chunked: running CPU reference
+2026-12-02 14:27:21.322 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/kimi_k3_1_mla_ref_cache/chunked_random_seed42_funcidx_knormeps1e-05_seq5120_c2560.pt
+2026-12-02 14:27:21.578 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@0: 0.9990264823949283
+2026-12-02 14:27:21.794 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@2560: 0.990691557033741
+2026-12-02 14:27:21.794 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [kimi_k3_1] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:27:21.908 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [kimi_k3_1] kvpe prefix: 0.9996978323577753
+2026-12-02 14:27:21.908 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [kimi_k3_1] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:27:21.958 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [kimi_k3_1] Chunked indexer cache PCC: 0.9999212948593058
+2026-12-02 14:27:22.342 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [kimi_k3_1] Chunked output PCC: 0.9975239468768503
+2026-12-02 14:27:22.342 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [kimi_k3_1] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_x-sp0] 2026-12-02 14:27:22.665 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:27:22.665 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:27:22.665 | info     |           Metal | Fabric config changed from FabricConfig::FABRIC_2D to FabricConfig::FABRIC_2D_TORUS_X, reinitializing control plane (metal_env.cpp:495)
+2026-12-02 14:27:22.665 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:27:22.691 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:22.691 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:22.691 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:22.691 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:23.140 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:23.140 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:23.140 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:23.140 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:23.151 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:27:23.151 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-02 14:27:32.697 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:27:32.697 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:27:36.177 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:27:36.178 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:27:36.178 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:27:37.124 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:27:37.146 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:27:37.542 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:27:37.580 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:27:38.231 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:27:38.250 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:38.290 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:27:38.314 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:38.977 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:27:39.249 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:27:39.249 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:27:39.469 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:27:39.633 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:27:39.633 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:27:39.733 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:27:39.733 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:27:40.729 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:27:41.069 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:27:41.070 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_x-sp0] 2026-12-02 14:27:41.374 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:27:41.374 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:27:41.374 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:27:41.402 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.402 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.402 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.402 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.848 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.848 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.848 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.848 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:41.859 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:27:41.859 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-02 14:27:51.372 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:27:51.372 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:27:55.195 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:27:55.196 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:27:55.196 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:27:56.391 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:27:56.408 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:27:56.879 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:27:56.897 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:27:57.615 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:27:57.636 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:57.675 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:27:57.698 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:27:57.963 | critical |          Always | TT_FATAL: all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring (assert.hpp:104)
+FAILED2026-12-02 14:27:58.236 | INFO     | conftest:pytest_runtest_teardown:1253 - In custom teardown, open device ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_x-sp1] 2026-12-02 14:27:58.425 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:27:58.425 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:27:58.425 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:27:58.454 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.454 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.454 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.454 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.912 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.912 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.912 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.912 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:27:58.923 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:27:58.924 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-02 14:27:59.000 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:27:59.000 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:28:03.055 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:28:03.056 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:28:03.056 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:28:04.015 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:28:04.030 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:28:04.404 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:28:04.430 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:28:05.052 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:28:05.064 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:05.088 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:28:05.103 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:05.566 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:28:05.835 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:28:05.836 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:28:06.042 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:28:06.196 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:28:06.196 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:28:06.294 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:28:06.294 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:28:07.283 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:28:07.587 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:28:07.587 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_x-sp1] 2026-12-02 14:28:07.932 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:28:07.932 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:28:07.932 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:28:07.962 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:07.962 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:07.962 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:07.962 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:08.408 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:08.408 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:08.408 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:08.408 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:08.420 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:28:08.420 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=LINE X=RING (control_plane.cpp:2700)
+2026-12-02 14:28:08.497 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:28:08.497 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_X (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:28:11.727 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:28:11.729 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:28:11.729 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:28:12.973 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:28:12.988 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:28:13.485 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:28:13.505 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:28:14.217 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:28:14.233 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:14.258 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:28:14.273 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:14.801 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:28:15.120 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [kimi_k3_1] sparse MLA chunked: running CPU reference
+2026-12-02 14:28:15.120 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/kimi_k3_1_mla_ref_cache/chunked_random_seed42_funcidx_knormeps1e-05_seq5120_c2560.pt
+2026-12-02 14:28:15.363 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@0: 0.9990264823949283
+2026-12-02 14:28:15.552 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@2560: 0.990691557033741
+2026-12-02 14:28:15.552 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [kimi_k3_1] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:28:15.666 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [kimi_k3_1] kvpe prefix: 0.9996978323577753
+2026-12-02 14:28:15.666 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [kimi_k3_1] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:28:15.716 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [kimi_k3_1] Chunked indexer cache PCC: 0.9999212948593058
+2026-12-02 14:28:16.082 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [kimi_k3_1] Chunked output PCC: 0.9975239468768503
+2026-12-02 14:28:16.083 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [kimi_k3_1] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_y-sp0] 2026-12-02 14:28:16.395 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:28:16.395 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:28:16.395 | info     |           Metal | Fabric config changed from FabricConfig::FABRIC_2D_TORUS_X to FabricConfig::FABRIC_2D_TORUS_Y, reinitializing control plane (metal_env.cpp:495)
+2026-12-02 14:28:16.395 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:28:16.427 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.427 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.427 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.427 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.883 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.883 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.883 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.883 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:16.896 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:28:16.896 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-02 14:28:25.157 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:28:25.157 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:28:28.390 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:28:28.391 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:28:28.391 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:28:29.305 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:28:29.320 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:28:29.679 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:28:29.706 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:28:30.324 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:28:30.336 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:30.360 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:28:30.375 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:34.728 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:28:34.999 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:28:35.000 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:28:35.223 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:28:35.388 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:28:35.388 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:28:35.487 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:28:35.488 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:28:36.485 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:28:36.843 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:28:36.843 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_y-sp0] 2026-12-02 14:28:37.169 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:28:37.169 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:28:37.169 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:28:37.202 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.202 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.202 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.202 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.662 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.662 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.662 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.662 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:37.674 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:28:37.674 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-02 14:28:44.313 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:28:44.313 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:28:48.763 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:28:48.764 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:28:48.764 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:28:50.019 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:28:50.034 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:28:50.503 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:28:50.520 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:28:51.211 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:28:51.224 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:51.249 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:28:51.264 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:28:55.772 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:28:56.088 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [kimi_k3_1] sparse MLA chunked: running CPU reference
+2026-12-02 14:28:56.088 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/kimi_k3_1_mla_ref_cache/chunked_random_seed42_funcidx_knormeps1e-05_seq5120_c2560.pt
+2026-12-02 14:28:56.324 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@0: 0.9990264823949283
+2026-12-02 14:28:56.512 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [kimi_k3_1] chunk@2560: 0.990691557033741
+2026-12-02 14:28:56.512 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [kimi_k3_1] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:28:56.627 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [kimi_k3_1] kvpe prefix: 0.9996978323577753
+2026-12-02 14:28:56.627 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [kimi_k3_1] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:28:56.675 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [kimi_k3_1] Chunked indexer cache PCC: 0.9999212948593058
+2026-12-02 14:28:57.020 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [kimi_k3_1] Chunked output PCC: 0.9975239468768503
+2026-12-02 14:28:57.021 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [kimi_k3_1] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_y-sp1] 2026-12-02 14:28:57.324 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:28:57.324 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:28:57.324 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:28:57.357 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.357 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.357 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.357 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.818 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.818 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.818 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.818 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:28:57.831 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:28:57.831 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-02 14:28:57.909 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:28:57.909 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:29:01.731 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:29:01.732 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:29:01.732 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:29:02.625 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:29:02.642 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:29:02.989 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:29:03.017 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:29:03.634 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:29:03.646 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:03.671 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:29:03.687 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:08.023 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:29:08.280 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:29:08.280 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:29:08.487 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:29:08.644 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:29:08.644 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:29:08.745 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:29:08.745 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:29:09.715 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:29:10.022 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:29:10.022 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_y-sp1] 2026-12-02 14:29:10.315 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:29:10.315 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:29:10.315 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:29:10.349 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.349 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.349 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.349 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.797 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.797 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.797 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.797 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:10.810 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:29:10.810 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=LINE (control_plane.cpp:2700)
+2026-12-02 14:29:10.889 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:29:10.889 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_Y (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:29:14.121 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:29:14.122 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:29:14.122 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:29:15.320 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:29:15.340 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:29:15.846 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:29:15.863 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:29:16.574 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:29:16.588 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:16.614 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:29:16.630 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:20.631 | critical |          Always | TT_FATAL: all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring (assert.hpp:104)
+FAILED2026-12-02 14:29:20.788 | INFO     | conftest:pytest_runtest_teardown:1253 - In custom teardown, open device ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_xy-sp0] 2026-12-02 14:29:20.973 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:29:20.973 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:29:20.973 | info     |           Metal | Fabric config changed from FabricConfig::FABRIC_2D_TORUS_Y to FabricConfig::FABRIC_2D_TORUS_XY, reinitializing control plane (metal_env.cpp:495)
+2026-12-02 14:29:20.973 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:29:21.008 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.008 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.008 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.008 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.461 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.461 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.461 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.461 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:21.473 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:29:21.473 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=RING (control_plane.cpp:2700)
+2026-12-02 14:29:25.238 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:29:25.238 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_XY (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:29:29.184 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:29:29.185 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:29:29.186 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:29:30.138 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:29:30.157 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:29:30.526 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:29:30.553 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:29:31.170 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:29:31.182 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:31.206 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:29:31.222 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:31.572 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:29:31.843 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:29:31.843 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:29:32.041 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:29:32.189 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:29:32.189 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:29:32.295 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:29:32.295 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:29:33.278 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:29:33.564 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:29:33.565 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_xy-sp0] 2026-12-02 14:29:33.909 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:29:33.911 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:29:33.911 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:29:33.945 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:33.945 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:33.945 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:33.945 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:34.397 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:34.397 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:34.397 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:34.397 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:34.410 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:29:34.410 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=RING (control_plane.cpp:2700)
+2026-12-02 14:29:38.374 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:29:38.374 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_XY (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:29:41.606 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:29:41.607 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=0 ds_input=False
+2026-12-02 14:29:41.607 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:29:42.818 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:29:42.834 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:29:43.294 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:29:43.313 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:29:44.007 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:29:44.021 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:44.047 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:29:44.062 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:44.133 | critical |          Always | TT_FATAL: all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring (assert.hpp:104)
+FAILED2026-12-02 14:29:44.292 | INFO     | conftest:pytest_runtest_teardown:1253 - In custom teardown, open device ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_xy-sp1] 2026-12-02 14:29:44.477 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:29:44.477 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:29:44.477 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:29:44.513 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.513 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.513 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.513 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.974 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.974 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.974 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.974 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:44.987 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:29:44.987 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=RING (control_plane.cpp:2700)
+2026-12-02 14:29:45.070 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:29:45.070 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_XY (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:29:49.134 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:29:49.135 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [glm_5_3] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:29:49.135 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [glm_5_3] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:29:50.084 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [glm_5_3] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:29:50.102 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [glm_5_3] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:29:50.460 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 8 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:29:50.488 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:29:51.108 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:29:51.120 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:51.145 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:29:51.165 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:29:51.515 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [glm_5_3] sparse MLA chunked TT chunk 2/2: actual_start=2560
+2026-12-02 14:29:51.772 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:547 - [glm_5_3] sparse MLA chunked: running CPU reference
+2026-12-02 14:29:51.772 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference:run_cpu_reference_chunked:147 - Loading cached chunked CPU reference from /tmp/glm_5_3_mla_ref_cache/chunked_random_seed42_funcidx_seq5120_c2560.pt
+2026-12-02 14:29:51.973 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@0: 0.9974887749202541
+2026-12-02 14:29:52.127 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:554 - [glm_5_3] chunk@2560: 0.9831468918019586
+2026-12-02 14:29:52.127 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:556 - [glm_5_3] sparse MLA chunked: collecting KVPE cache
+2026-12-02 14:29:52.224 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:564 - [glm_5_3] kvpe prefix: 0.9998799378188201
+2026-12-02 14:29:52.225 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:566 - [glm_5_3] sparse MLA chunked: collecting indexer key cache
+2026-12-02 14:29:53.203 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:580 - [glm_5_3] Chunked indexer cache PCC: 0.999897750546038
+2026-12-02 14:29:53.506 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:583 - [glm_5_3] Chunked output PCC: 0.9948166731602844
+2026-12-02 14:29:53.506 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:585 - [glm_5_3] sparse MLA chunked complete
+PASSED
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_xy-sp1] 2026-12-02 14:29:53.855 | INFO     | models.ttt_compat.demo.trace_region_config:get_mesh_device_name:63 - Unsupported number of devices: 16 for blackhole
+2026-12-02 14:29:53.856 | INFO     | conftest:mesh_device:653 - No trace region size for (4, 4)
+2026-12-02 14:29:53.857 | info     |     Distributed | Using custom mesh graph descriptor: /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto (metal_env.cpp:612)
+2026-12-02 14:29:53.891 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:53.891 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:53.891 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:53.891 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:54.343 | warning  |          Fabric | phys 11 M0D3 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:54.343 | warning  |          Fabric | phys 7 M0D7 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:54.343 | warning  |          Fabric | phys 3 M0D11 in direction 2 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:54.343 | warning  |          Fabric | phys 15 M0D15 in direction 0 has 4 eth channels, but only 2 routing planes are available (control_plane.cpp:1609)
+2026-12-02 14:29:54.356 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:345)
+2026-12-02 14:29:54.356 | info     |          Fabric | mesh 0 shape 4x4: axis topologies derived as Y=RING X=RING (control_plane.cpp:2700)
+2026-12-02 14:29:54.435 | info     |           Metal | Fabric initialized on 16 devices (fabric_firmware_initializer.cpp:614)
+2026-12-02 14:29:54.435 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D_TORUS_XY (fabric_firmware_initializer.cpp:364)
+2026-12-02 14:29:58.590 | DEBUG    | conftest:mesh_device:688 - multidevice with 16 devices is created
+2026-12-02 14:29:58.592 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:466 - [kimi_k3_1] sparse MLA chunked start: seq_len=5120 chunk=2560 mesh=(4, 4) sp_axis=1 ds_input=False
+2026-12-02 14:29:58.592 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:470 - [kimi_k3_1] sparse MLA chunked: building TT/CPU weights
+2026-12-02 14:29:59.851 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:479 - [kimi_k3_1] sparse MLA chunked: initializing KVPE cache mesh_shape=[4, 4]
+2026-12-02 14:29:59.871 | DEBUG    | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:495 - [kimi_k3_1] sparse MLA chunked: constructing TT module and indexed RoPE tensors
+2026-12-02 14:30:00.347 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.mla:__init__:761 - Loaded 9 weights in MLA layer 0 (kv_only=False)
+2026-12-02 14:30:00.366 | INFO     | models.demos.deepseek_v3_d_p.tt.tt_ccl:get_sparse_mla_overlap_resources:411 - Sparse MLA overlap profile loudbox_rows1: top-k=108 cores, KV gather=12 cores
+2026-12-02 14:30:01.054 | INFO     | models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla:run_sparse_mla_chunked_case:522 - [kimi_k3_1] sparse MLA chunked TT chunk 1/2: actual_start=0
+2026-12-02 14:30:01.069 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:30:01.096 | INFO     | models.demos.deepseek_v3_d_p.tt.mla.indexer:score:1110 - indexer stem: _chain_stem (layer slot 0, tp 4, key_only False, DS_INDEXER_FUSED=0)
+2026-12-02 14:30:01.111 | warning  |              Op | Allocating semaphores in L1, which may fragment L1 and reduce headroom for subsequent op allocations. Pass a non-zero l1_small_size to ttnn.open_device / ttnn.open_mesh_device to reserve an L1_SMALL region for them. (ccl_common.cpp:167)
+2026-12-02 14:30:01.182 | critical |          Always | TT_FATAL: all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring (assert.hpp:104)
+FAILED2026-12-02 14:30:01.348 | INFO     | conftest:pytest_runtest_teardown:1253 - In custom teardown, open device ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+
+
+=================================== FAILURES ===================================
+_ test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_x-sp0] _
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:1488: in test_sparse_mla_chunked_4x4_fabrics
+    run_sparse_mla_chunked_case(
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:531: in run_sparse_mla_chunked_case
+    out = mla_tt.forward(
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2346: in forward
+    out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2139: in _o_proj_epilogue
+    g = self._output_gate(hidden_states, seq_len_local)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2082: in _output_gate
+    g = ttnn.experimental.all_gather_minimal_matmul_async(
+/opt/venv/lib/python3.10/site-packages/ttnn/decorators.py:1267: in __call__
+    result = self.function(*function_args, **function_kwargs)
+E   RuntimeError: TT_FATAL @ /tmp/malimpic/tt-metal-glx4x4/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp:920: tt::tt_fabric::pipeline_get_forwarding_direction(*device, self_node, *linear_far_end_node) == tt::tt_fabric::pipeline_get_forwarding_direction( *device, self_node, device->get_fabric_node_id(*line_neighbour))
+E   info:
+E   all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring
+E   backtrace:
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x10c9c68) [0x734d98bf1c68]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN6detail46all_gather_minimal_matmul_async_factory_helperERKN4ttnn6TensorES3_RKSt8optionalIS2_ERKS4_INS0_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS0_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIS1_SaIS1_EES3_RKNS0_19ComputeKernelConfigERKN2tt8tt_metal11distributed14MeshCoordinateERKS4_ISX_ES12_jjjNSU_9tt_fabric8TopologyERKSM_INSV_15GlobalSemaphoreESaIS15_EERKS4_IS15_EbbjjjRKSM_IjSaIjEES4_IfES7_S7_S7_S12_S12_jjS19_S14_bS12_+0x3776) [0x734d99c13ba6]
+E    --- ttnn::experimental::prim::build_program_descriptor_at(ttnn::experimental::prim::AllGatherMinimalMatmulAsyncParams const&, tt::tt_metal::distributed::MeshCoordinate const&, ttnn::experimental::prim::AllGatherMinimalMatmulAsyncInputs const&, std::vector<ttnn::Tensor, std::allocator<ttnn::Tensor> >&)
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn12experimental4prim41AllGatherMinimalMatmulAsyncProgramFactory20create_mesh_workloadERKNS1_33AllGatherMinimalMatmulAsyncParamsERKN2tt8tt_metal11distributed22MeshCoordinateRangeSetERKNS1_33AllGatherMinimalMatmulAsyncInputsERSt6vectorINS_6TensorESaISG_EE+0x236) [0x734d99c1f456]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x2163ec4) [0x734d99c8bec4]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail20create_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEN2tt8tt_metal13program_cache6detail20CachedProgramFactoryERKNT_22operation_attributes_tERKNSD_13tensor_args_tERNSD_21tensor_return_value_tEPNS9_11distributed10MeshDeviceE+0x84) [0x734d99c8bd84]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail30create_and_cache_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RNSJ_13program_cache6detail12ProgramCacheERKNS19_15ProgramCacheKeyERKT0_+0x37) [0x734d99c889d7]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail17use_mesh_workloadITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RKNS1_18ProgramCacheLookupERKT0_+0xd9) [0x734d99c86459]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEvRKNT_22operation_attributes_tERKNS8_13tensor_args_tERNS8_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchE+0x36f) [0x734d99c83d4f]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail16launch_operationITkNS0_22DeviceOperationConceptENS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEENT_21tensor_return_value_tERKNS6_22operation_attributes_tERKNS6_13tensor_args_tEPKNS1_14CompiledLaunchE+0x15d) [0x734d99c832dd]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn4prim31all_gather_minimal_matmul_asyncERKNS_6TensorES3_RKSt8optionalIS1_ES4_IfES7_S7_S4_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISO_EENSM_9tt_fabric8TopologyERKS4_INSN_12MemoryConfigEES4_IKNSN_8DataTypeEES4_INS_19ComputeKernelConfigEES7_jS4_IjERKS4_ISO_EbjjiiS14_SS_S7_S4_ISU_EbRKSL_IjSaIjEES4_IbEb+0x84d) [0x734d99c6173d]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn31all_gather_minimal_matmul_asyncERKNS_6TensorES2_RKSt8optionalIS0_ES3_IfES6_S6_S3_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS3_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISN_EENSL_9tt_fabric8TopologyERKS3_INSM_12MemoryConfigEES3_IKNSM_8DataTypeEES3_INS_19ComputeKernelConfigEES6_jS3_IjERKS3_ISN_EbjjiiS13_SR_S6_S3_IST_EbRKSK_IjSaIjEES3_IbEb+0x1f9) [0x734d99c60e79]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b118e) [0x734d9ce5e18e]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b0d7a) [0x734d9ce5dd7a]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x497ddd) [0x734d9cc44ddd]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x3536f) [0x626dc72e3e3f]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+_ test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_y-sp1] _
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:1488: in test_sparse_mla_chunked_4x4_fabrics
+    run_sparse_mla_chunked_case(
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:531: in run_sparse_mla_chunked_case
+    out = mla_tt.forward(
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2346: in forward
+    out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2139: in _o_proj_epilogue
+    g = self._output_gate(hidden_states, seq_len_local)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2082: in _output_gate
+    g = ttnn.experimental.all_gather_minimal_matmul_async(
+/opt/venv/lib/python3.10/site-packages/ttnn/decorators.py:1267: in __call__
+    result = self.function(*function_args, **function_kwargs)
+E   RuntimeError: TT_FATAL @ /tmp/malimpic/tt-metal-glx4x4/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp:920: tt::tt_fabric::pipeline_get_forwarding_direction(*device, self_node, *linear_far_end_node) == tt::tt_fabric::pipeline_get_forwarding_direction( *device, self_node, device->get_fabric_node_id(*line_neighbour))
+E   info:
+E   all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring
+E   backtrace:
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x10c9c68) [0x734d98bf1c68]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN6detail46all_gather_minimal_matmul_async_factory_helperERKN4ttnn6TensorES3_RKSt8optionalIS2_ERKS4_INS0_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS0_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIS1_SaIS1_EES3_RKNS0_19ComputeKernelConfigERKN2tt8tt_metal11distributed14MeshCoordinateERKS4_ISX_ES12_jjjNSU_9tt_fabric8TopologyERKSM_INSV_15GlobalSemaphoreESaIS15_EERKS4_IS15_EbbjjjRKSM_IjSaIjEES4_IfES7_S7_S7_S12_S12_jjS19_S14_bS12_+0x3776) [0x734d99c13ba6]
+E    --- ttnn::experimental::prim::build_program_descriptor_at(ttnn::experimental::prim::AllGatherMinimalMatmulAsyncParams const&, tt::tt_metal::distributed::MeshCoordinate const&, ttnn::experimental::prim::AllGatherMinimalMatmulAsyncInputs const&, std::vector<ttnn::Tensor, std::allocator<ttnn::Tensor> >&)
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn12experimental4prim41AllGatherMinimalMatmulAsyncProgramFactory20create_mesh_workloadERKNS1_33AllGatherMinimalMatmulAsyncParamsERKN2tt8tt_metal11distributed22MeshCoordinateRangeSetERKNS1_33AllGatherMinimalMatmulAsyncInputsERSt6vectorINS_6TensorESaISG_EE+0x236) [0x734d99c1f456]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x2163ec4) [0x734d99c8bec4]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail20create_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEN2tt8tt_metal13program_cache6detail20CachedProgramFactoryERKNT_22operation_attributes_tERKNSD_13tensor_args_tERNSD_21tensor_return_value_tEPNS9_11distributed10MeshDeviceE+0x84) [0x734d99c8bd84]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail30create_and_cache_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RNSJ_13program_cache6detail12ProgramCacheERKNS19_15ProgramCacheKeyERKT0_+0x37) [0x734d99c889d7]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail17use_mesh_workloadITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RKNS1_18ProgramCacheLookupERKT0_+0xd9) [0x734d99c86459]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEvRKNT_22operation_attributes_tERKNS8_13tensor_args_tERNS8_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchE+0x36f) [0x734d99c83d4f]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail16launch_operationITkNS0_22DeviceOperationConceptENS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEENT_21tensor_return_value_tERKNS6_22operation_attributes_tERKNS6_13tensor_args_tEPKNS1_14CompiledLaunchE+0x15d) [0x734d99c832dd]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn4prim31all_gather_minimal_matmul_asyncERKNS_6TensorES3_RKSt8optionalIS1_ES4_IfES7_S7_S4_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISO_EENSM_9tt_fabric8TopologyERKS4_INSN_12MemoryConfigEES4_IKNSN_8DataTypeEES4_INS_19ComputeKernelConfigEES7_jS4_IjERKS4_ISO_EbjjiiS14_SS_S7_S4_ISU_EbRKSL_IjSaIjEES4_IbEb+0x84d) [0x734d99c6173d]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn31all_gather_minimal_matmul_asyncERKNS_6TensorES2_RKSt8optionalIS0_ES3_IfES6_S6_S3_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS3_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISN_EENSL_9tt_fabric8TopologyERKS3_INSM_12MemoryConfigEES3_IKNSM_8DataTypeEES3_INS_19ComputeKernelConfigEES6_jS3_IjERKS3_ISN_EbjjiiS13_SR_S6_S3_IST_EbRKSK_IjSaIjEES3_IbEb+0x1f9) [0x734d99c60e79]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b118e) [0x734d9ce5e18e]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b0d7a) [0x734d9ce5dd7a]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x497ddd) [0x734d9cc44ddd]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x3536f) [0x626dc72e3e3f]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+_ test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_xy-sp0] _
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:1488: in test_sparse_mla_chunked_4x4_fabrics
+    run_sparse_mla_chunked_case(
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:531: in run_sparse_mla_chunked_case
+    out = mla_tt.forward(
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2346: in forward
+    out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2139: in _o_proj_epilogue
+    g = self._output_gate(hidden_states, seq_len_local)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2082: in _output_gate
+    g = ttnn.experimental.all_gather_minimal_matmul_async(
+/opt/venv/lib/python3.10/site-packages/ttnn/decorators.py:1267: in __call__
+    result = self.function(*function_args, **function_kwargs)
+E   RuntimeError: TT_FATAL @ /tmp/malimpic/tt-metal-glx4x4/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp:920: tt::tt_fabric::pipeline_get_forwarding_direction(*device, self_node, *linear_far_end_node) == tt::tt_fabric::pipeline_get_forwarding_direction( *device, self_node, device->get_fabric_node_id(*line_neighbour))
+E   info:
+E   all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring
+E   backtrace:
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x10c9c68) [0x734d98bf1c68]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN6detail46all_gather_minimal_matmul_async_factory_helperERKN4ttnn6TensorES3_RKSt8optionalIS2_ERKS4_INS0_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS0_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIS1_SaIS1_EES3_RKNS0_19ComputeKernelConfigERKN2tt8tt_metal11distributed14MeshCoordinateERKS4_ISX_ES12_jjjNSU_9tt_fabric8TopologyERKSM_INSV_15GlobalSemaphoreESaIS15_EERKS4_IS15_EbbjjjRKSM_IjSaIjEES4_IfES7_S7_S7_S12_S12_jjS19_S14_bS12_+0x3776) [0x734d99c13ba6]
+E    --- ttnn::experimental::prim::build_program_descriptor_at(ttnn::experimental::prim::AllGatherMinimalMatmulAsyncParams const&, tt::tt_metal::distributed::MeshCoordinate const&, ttnn::experimental::prim::AllGatherMinimalMatmulAsyncInputs const&, std::vector<ttnn::Tensor, std::allocator<ttnn::Tensor> >&)
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn12experimental4prim41AllGatherMinimalMatmulAsyncProgramFactory20create_mesh_workloadERKNS1_33AllGatherMinimalMatmulAsyncParamsERKN2tt8tt_metal11distributed22MeshCoordinateRangeSetERKNS1_33AllGatherMinimalMatmulAsyncInputsERSt6vectorINS_6TensorESaISG_EE+0x236) [0x734d99c1f456]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x2163ec4) [0x734d99c8bec4]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail20create_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEN2tt8tt_metal13program_cache6detail20CachedProgramFactoryERKNT_22operation_attributes_tERKNSD_13tensor_args_tERNSD_21tensor_return_value_tEPNS9_11distributed10MeshDeviceE+0x84) [0x734d99c8bd84]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail30create_and_cache_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RNSJ_13program_cache6detail12ProgramCacheERKNS19_15ProgramCacheKeyERKT0_+0x37) [0x734d99c889d7]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail17use_mesh_workloadITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RKNS1_18ProgramCacheLookupERKT0_+0xd9) [0x734d99c86459]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEvRKNT_22operation_attributes_tERKNS8_13tensor_args_tERNS8_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchE+0x36f) [0x734d99c83d4f]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail16launch_operationITkNS0_22DeviceOperationConceptENS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEENT_21tensor_return_value_tERKNS6_22operation_attributes_tERKNS6_13tensor_args_tEPKNS1_14CompiledLaunchE+0x15d) [0x734d99c832dd]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn4prim31all_gather_minimal_matmul_asyncERKNS_6TensorES3_RKSt8optionalIS1_ES4_IfES7_S7_S4_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISO_EENSM_9tt_fabric8TopologyERKS4_INSN_12MemoryConfigEES4_IKNSN_8DataTypeEES4_INS_19ComputeKernelConfigEES7_jS4_IjERKS4_ISO_EbjjiiS14_SS_S7_S4_ISU_EbRKSL_IjSaIjEES4_IbEb+0x84d) [0x734d99c6173d]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn31all_gather_minimal_matmul_asyncERKNS_6TensorES2_RKSt8optionalIS0_ES3_IfES6_S6_S3_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS3_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISN_EENSL_9tt_fabric8TopologyERKS3_INSM_12MemoryConfigEES3_IKNSM_8DataTypeEES3_INS_19ComputeKernelConfigEES6_jS3_IjERKS3_ISN_EbjjiiS13_SR_S6_S3_IST_EbRKSK_IjSaIjEES3_IbEb+0x1f9) [0x734d99c60e79]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b118e) [0x734d9ce5e18e]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b0d7a) [0x734d9ce5dd7a]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x497ddd) [0x734d9cc44ddd]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x3536f) [0x626dc72e3e3f]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+_ test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_xy-sp1] _
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:1488: in test_sparse_mla_chunked_4x4_fabrics
+    run_sparse_mla_chunked_case(
+models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py:531: in run_sparse_mla_chunked_case
+    out = mla_tt.forward(
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2346: in forward
+    out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2139: in _o_proj_epilogue
+    g = self._output_gate(hidden_states, seq_len_local)
+models/demos/deepseek_v3_d_p/tt/mla/mla.py:2082: in _output_gate
+    g = ttnn.experimental.all_gather_minimal_matmul_async(
+/opt/venv/lib/python3.10/site-packages/ttnn/decorators.py:1267: in __call__
+    result = self.function(*function_args, **function_kwargs)
+E   RuntimeError: TT_FATAL @ /tmp/malimpic/tt-metal-glx4x4/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp:920: tt::tt_fabric::pipeline_get_forwarding_direction(*device, self_node, *linear_far_end_node) == tt::tt_fabric::pipeline_get_forwarding_direction( *device, self_node, device->get_fabric_node_id(*line_neighbour))
+E   info:
+E   all_gather_minimal_matmul_async: Fabric2D Linear needs the line's far end routed along the line; this axis wraps, so use Ring
+E   backtrace:
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x10c9c68) [0x734d98bf1c68]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN6detail46all_gather_minimal_matmul_async_factory_helperERKN4ttnn6TensorES3_RKSt8optionalIS2_ERKS4_INS0_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS0_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIS1_SaIS1_EES3_RKNS0_19ComputeKernelConfigERKN2tt8tt_metal11distributed14MeshCoordinateERKS4_ISX_ES12_jjjNSU_9tt_fabric8TopologyERKSM_INSV_15GlobalSemaphoreESaIS15_EERKS4_IS15_EbbjjjRKSM_IjSaIjEES4_IfES7_S7_S7_S12_S12_jjS19_S14_bS12_+0x3776) [0x734d99c13ba6]
+E    --- ttnn::experimental::prim::build_program_descriptor_at(ttnn::experimental::prim::AllGatherMinimalMatmulAsyncParams const&, tt::tt_metal::distributed::MeshCoordinate const&, ttnn::experimental::prim::AllGatherMinimalMatmulAsyncInputs const&, std::vector<ttnn::Tensor, std::allocator<ttnn::Tensor> >&)
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn12experimental4prim41AllGatherMinimalMatmulAsyncProgramFactory20create_mesh_workloadERKNS1_33AllGatherMinimalMatmulAsyncParamsERKN2tt8tt_metal11distributed22MeshCoordinateRangeSetERKNS1_33AllGatherMinimalMatmulAsyncInputsERSt6vectorINS_6TensorESaISG_EE+0x236) [0x734d99c1f456]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x2163ec4) [0x734d99c8bec4]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail20create_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEN2tt8tt_metal13program_cache6detail20CachedProgramFactoryERKNT_22operation_attributes_tERKNSD_13tensor_args_tERNSD_21tensor_return_value_tEPNS9_11distributed10MeshDeviceE+0x84) [0x734d99c8bd84]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail30create_and_cache_mesh_workloadITkNS0_22DeviceOperationConceptENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RNSJ_13program_cache6detail12ProgramCacheERKNS19_15ProgramCacheKeyERKT0_+0x37) [0x734d99c889d7]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail17use_mesh_workloadITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEZNS1_29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterES7_EEvRKNT_22operation_attributes_tERKNS9_13tensor_args_tERNS9_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchEEUlRNSK_12MeshWorkloadEPKSt13unordered_mapINSK_19MeshCoordinateRangeENS7_18SpecBindingSupport19SpecSharedVariablesESt4hashIST_ESt8equal_toIST_ESaISt4pairIKST_SV_EEEE_EEvSC_SF_SH_SM_RKNS1_18ProgramCacheLookupERKT0_+0xd9) [0x734d99c86459]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail29launch_operation_with_adapterITkNS0_36DeviceOperationWithMeshDeviceAdapterENS0_26MeshDeviceOperationAdapterINS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEEEEvRKNT_22operation_attributes_tERKNS8_13tensor_args_tERNS8_21tensor_return_value_tEPN2tt8tt_metal11distributed10MeshDeviceEPKNS1_14CompiledLaunchE+0x36f) [0x734d99c83d4f]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn16device_operation6detail16launch_operationITkNS0_22DeviceOperationConceptENS_12experimental4prim29AllGatherMinimalMatmulAsyncOpEEENT_21tensor_return_value_tERKNS6_22operation_attributes_tERKNS6_13tensor_args_tEPKNS1_14CompiledLaunchE+0x15d) [0x734d99c832dd]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn4prim31all_gather_minimal_matmul_asyncERKNS_6TensorES3_RKSt8optionalIS1_ES4_IfES7_S7_S4_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS4_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISO_EENSM_9tt_fabric8TopologyERKS4_INSN_12MemoryConfigEES4_IKNSN_8DataTypeEES4_INS_19ComputeKernelConfigEES7_jS4_IjERKS4_ISO_EbjjiiS14_SS_S7_S4_ISU_EbRKSL_IjSaIjEES4_IbEb+0x84d) [0x734d99c6173d]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(_ZN4ttnn31all_gather_minimal_matmul_asyncERKNS_6TensorES2_RKSt8optionalIS0_ES3_IfES6_S6_S3_INS_10operations5unary19BasicUnaryWithParamIJfEEEERKS3_IKNS_12experimental4prim19MinimalMatmulConfigEERKSt6vectorIN2tt8tt_metal15GlobalSemaphoreESaISN_EENSL_9tt_fabric8TopologyERKS3_INSM_12MemoryConfigEES3_IKNSM_8DataTypeEES3_INS_19ComputeKernelConfigEES6_jS3_IjERKS3_ISN_EbjjiiS13_SR_S6_S3_IST_EbRKSK_IjSaIjEES3_IbEb+0x1f9) [0x734d99c60e79]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b118e) [0x734d9ce5e18e]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x6b0d7a) [0x734d9ce5dd7a]
+E    --- /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x497ddd) [0x734d9cc44ddd]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x3536f) [0x626dc72e3e3f]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7e12) [0x626dc72b68e2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(_PyEval_EvalFrameDefault+0x8f71) [0x626dc72b7a41]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1bcc5) [0x626dc72ca795]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x3010ec) [0x626dc72e40ec]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+E    --- python3(+0x3012e8) [0x626dc72e42e8]
+E    --- python3(_PyEval_EvalFrameDefault+0x1cfe8) [0x626dc72cbab8]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x7a02) [0x626dc72b64d2]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(+0x273829) [0x626dc7256829]
+E    --- python3(_PyEval_EvalFrameDefault+0x97b0) [0x626dc72b8280]
+E    --- python3(_PyFunction_Vectorcall+0x2e3) [0x626dc7254373]
+E    --- python3(_PyObject_Call_Prepend+0x116) [0x626dc7255a16]
+E    --- python3(+0x3b9b7e) [0x626dc739cb7e]
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+models/demos/deepseek_v3/utils/test_utils.py:32
+  /tmp/malimpic/tt-metal-glx4x4/models/demos/deepseek_v3/utils/test_utils.py:32: DeprecationWarning: models.tt_transformers is deprecated; import models.ttt_compat instead.
+    from models.tt_transformers.tt.common import PagedAttentionConfig
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /tmp/malimpic/tt-metal-glx4x4/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+14.06s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-fabric_2d-sp0]
+14.01s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_x-sp0]
+13.69s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_x-sp0]
+13.47s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-fabric_2d-sp0]
+12.18s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_y-sp0]
+11.79s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_y-sp0]
+8.51s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_y-sp0]
+8.40s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_xy-sp0]
+8.33s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_y-sp1]
+8.30s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_y-sp0]
+7.92s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_xy-sp0]
+6.51s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_y-sp1]
+5.41s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-fabric_2d-sp0]
+5.06s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-fabric_2d-sp0]
+4.95s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_xy-sp1]
+4.94s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_x-sp0]
+4.84s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_xy-sp1]
+4.82s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_x-sp1]
+4.68s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-fabric_2d-sp1]
+4.59s setup    models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_y-sp1]
+4.58s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_x-sp1]
+4.58s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-fabric_2d-sp1]
+4.43s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_xy-sp0]
+4.42s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-glm_5_3-4x4-subtorus-torus_xy-sp1]
+4.40s call     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_chunked_4x4_fabrics[blackhole-c2560-seq5120-kimi_k3_1-4x4-subtorus-torus_x-sp1]
+====== 4 failed, 12 passed, 8 deselected, 3 warnings in 216.81s (0:03:36) ======
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-02 14:30:03.325 | info     |    BuildKernels | JIT cache stats: 728/1812 hits (40.2%) [728 cached, 14607 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-02 14:30:03.325 | info     |    BuildKernels | JIT telemetry: 47 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-02 14:30:03.471 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:610)
+2026-12-02 14:30:03.471 | info     |             UMD | Closing devices in cluster (cluster.cpp:1523)
+2026-12-02 14:30:04.830 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1533)
+2026-12-02 14:30:04.831 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-02 14:30:04.831 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)
+run_subtorus_4x4_tests: pytest exited 1

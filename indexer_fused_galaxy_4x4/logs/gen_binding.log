@@ -1,0 +1,20 @@
+/tmp/malimpic/tt-metal-glx4x4/tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp:108:14: warning: variable 'wait_iters' set but not used [-Wunused-but-set-variable=]
+  108 |     uint32_t wait_iters = 0;
+      |              ^~~~~~~~~~
+/tmp/malimpic/tt-metal-glx4x4/tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp:144:14: warning: variable 'loop_count' set but not used [-Wunused-but-set-variable=]
+  144 |     uint32_t loop_count = 0;
+      |              ^~~~~~~~~~
+/tmp/malimpic/tt-metal-glx4x4/tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp:145:14: warning: variable 'push_count' set but not used [-Wunused-but-set-variable=]
+  145 |     uint32_t push_count = 0;
+      |              ^~~~~~~~~~
+2026-12-02 14:22:53.958 | INFO     | __main__:main:135 - full 8x4 device ids (row-major): [0, 4, 12, 8, 1, 5, 13, 9, 2, 6, 14, 10, 3, 7, 15, 11, 27, 31, 23, 19, 26, 30, 22, 18, 25, 29, 21, 17, 24, 28, 20, 16]
+2026-12-02 14:22:53.959 | INFO     | __main__:main:137 -   rank0: 0,4,12,8,1,5,13,9,2,6,14,10,3,7,15,11
+2026-12-02 14:22:53.959 | INFO     | __main__:main:137 -   rank1: 24,28,20,16,25,29,21,17,26,30,22,18,27,31,23,19
+2026-12-02 14:22:53.959 | INFO     | __main__:main:146 - wrote models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.bh-glx-110-a09u08.yaml (2 rank bindings)
+2026-12-02 14:22:54.148 | info     |    BuildKernels | JIT cache stats: 0/99 hits (0.0%) [0 cached, 928 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-02 14:22:54.148 | info     |    BuildKernels | JIT telemetry: 71 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-02 14:22:54.420 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:610)
+2026-12-02 14:22:54.420 | info     |             UMD | Closing devices in cluster (cluster.cpp:1523)
+2026-12-02 14:22:57.602 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1533)
+2026-12-02 14:22:57.603 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-02 14:22:57.603 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)
