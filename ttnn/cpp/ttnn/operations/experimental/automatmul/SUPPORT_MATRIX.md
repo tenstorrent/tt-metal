@@ -19,7 +19,7 @@ QB2 demo on main; 2026-12-01, about 124 rows, +-2). Tests are in `tests/ttnn/uni
 * QB2 (TTOP qb2-120-p04t03, branch tcheda/automatmul-io built in tree on main 21a3626, 2026-12-02; job run-20261202T031839-309a80): test_automatmul_io 421 passed; raw 110 / 1 skipped; l1s 81 / 2 skipped; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 170 / 2 skipped (incl. the uneven DRAM-sharded weight cases). 1378 passed, 0 failed. (io / raw / l1s / epi / act ran on 1ed7b27f108's build; the later files on 55d44071a1e's, which adds only the uneven-shard wrap.)
 * QB2 test_automatmul_ccl in one pytest process: 25 passed, then a segfault in test_matmul_reduce_scatter[op=down-S=1024-priced] (inside the collective entry). The release protocol runs ccl one process per case (cpp-op run_suite_c4.sh); that run is queued.
 * BH Galaxy chip (TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): io 421; l1s 81 / 2 skipped; raw 110 / 1; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 163 / 2 skipped / 1 deselected (GLX-11). 1371 passed, 0 failed.
-* test_automatmul_kargs (device-free, TTOP sandbox): AMM_KARGS_QUICK=1 7 passed (51 min); the full sweep exceeded --timeout=3600 in its module planning fixture on the loaded sandbox (7 errors, all 'Timeout >3600 s', none an assertion); rerun with --timeout=14400: IO_HANDOVER.md.
+* test_automatmul_kargs (device-free, TTOP sandbox, this branch): AMM_KARGS_QUICK=1 7 passed (51 min); full sweep 7 passed (90 min, --timeout=14400: with --timeout=3600 its module planning fixture timed out on the loaded sandbox, 7 errors, all 'Timeout >3600 s', none an assertion).
 
 ## What the models use, and what changed (ranked by model rows)
 
