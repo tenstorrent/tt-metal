@@ -4,7 +4,8 @@
 
 // Client side of the DRISC data mover service: a client-counted kernel on each of a bank's two DRISC seats, shared by
 // up to max_clients_per_seat client processes. The first client launches it, later ones join, and it stops when the
-// last one leaves or dies. Needs no metal device: a bare UMD cluster is enough.
+// last one leaves or dies. Needs no metal device: a bare UMD cluster is enough. Needs an IOMMU: without one the KMD
+// pins only physically contiguous memory, and each seat pins a 12 KB host buffer that is not.
 
 #pragma once
 
