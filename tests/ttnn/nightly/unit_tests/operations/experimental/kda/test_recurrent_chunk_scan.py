@@ -156,43 +156,34 @@ def test_recurrent_chunk_scan_work_golden() -> None:
     assert sfpu == perf_model.SfpuOps()
 
 
+# (batch_heads, num_chunks, key_dim, value_dim, bf16 outputs, input memory, output memory): the contract cases, which the
+# determinism test checks too.
+_CONTRACT_CASES = {
+    "single-chunk-fp32": (2, 1, 32, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    "three-chunk-all-allowed-bf16": (2, 3, 32, 64, BF16_ALLOWED, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+    "production-four-chunk": (
+        2,
+        4,
+        32,
+        64,
+        frozenset({"kd", "q_decay", "final_decay"}),
+        ttnn.DRAM_MEMORY_CONFIG,
+        ttnn.DRAM_MEMORY_CONFIG,
+    ),
+    "grouped-batch-heads": (6, 2, 64, 32, frozenset(), ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+    # Five key tiles: the state update's DST blocks must divide them (one row of one column with FP32 DST).
+    "wide-key": (2, 2, 160, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    # Six key rows: the state update's DST blocks must divide them (three rows of one column with FP32 DST).
+    "six-key-tiles": (1, 2, 192, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    "value-sharding-above-eight-heads": (9, 2, 32, 64, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+}
+
+
 @pytest.mark.parametrize(
     ("batch_heads", "num_chunks", "key_dim", "value_dim", "bf16_names", "input_memory", "output_memory"),
-    [
-        pytest.param(
-            2, 1, 32, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, id="single-chunk-fp32"
-        ),
-        pytest.param(
-            2, 3, 32, 64, BF16_ALLOWED, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, id="three-chunk-all-allowed-bf16"
-        ),
-        pytest.param(
-            2,
-            4,
-            32,
-            64,
-            frozenset({"kd", "q_decay", "final_decay"}),
-            ttnn.DRAM_MEMORY_CONFIG,
-            ttnn.DRAM_MEMORY_CONFIG,
-            id="production-four-chunk",
-        ),
-        pytest.param(6, 2, 64, 32, frozenset(), ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, id="grouped-batch-heads"),
-        # Five key tiles: the state update's DST blocks must divide them (one row of one column with FP32 DST).
-        pytest.param(2, 2, 160, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, id="wide-key"),
-        # Six key rows: the state update's DST blocks must divide them (three rows of one column with FP32 DST).
-        pytest.param(1, 2, 192, 32, frozenset(), ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, id="six-key-tiles"),
-        pytest.param(
-            9,
-            2,
-            32,
-            64,
-            frozenset(),
-            ttnn.DRAM_MEMORY_CONFIG,
-            ttnn.DRAM_MEMORY_CONFIG,
-            id="value-sharding-above-eight-heads",
-        ),
-    ],
+    [pytest.param(*values, id=case_id) for case_id, values in _CONTRACT_CASES.items()],
 )
-def test_recurrent_chunk_scan_contract_and_trace(
+def test_recurrent_chunk_scan_contract(
     zero_actual_start,
     device: ttnn.Device,
     batch_heads: int,
@@ -210,7 +201,6 @@ def test_recurrent_chunk_scan_contract_and_trace(
     state = to_device(host_state, device, memory_config=input_memory)
 
     assert_runtime_contract(
-        device,
         (*inputs, state),
         lambda: run_recurrent(inputs, state, memory_config=output_memory, actual_start=zero_actual_start),
         expected,
@@ -269,21 +259,34 @@ def _production_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelC
     )
 
 
-def test_recurrent_chunk_scan_is_device_deterministic(zero_actual_start, device: ttnn.Device) -> None:
+@pytest.mark.parametrize("case", ["regression", *_CONTRACT_CASES])
+def test_recurrent_chunk_scan_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    if case == "regression":
+        _, _, inputs, state = _regression_inputs(device, protocol_seed=1441, state_seed=1442)
+        output_memory = None
+    else:
+        batch_heads, num_chunks, key_dim, value_dim, bf16_names, input_memory, output_memory = _CONTRACT_CASES[case]
+        host_inputs = host_protocol(batch_heads, num_chunks, key_dim, value_dim, bf16_names=bf16_names)
+        inputs = tuple(to_device(tensor, device, memory_config=input_memory) for tensor in host_inputs)
+        state = to_device(initial_state(batch_heads, key_dim, value_dim), device, memory_config=input_memory)
+    assert_deterministic(
+        device,
+        lambda: run_recurrent(inputs, state, memory_config=output_memory, actual_start=zero_actual_start),
+        name=f"recurrent {case}",
+        outputs=["token_output", "final_state"],
+    )
+
+
+def test_recurrent_chunk_scan_regression_is_accurate(zero_actual_start, device: ttnn.Device) -> None:
     case = _REGRESSION_CASE
     host_inputs, host_state, inputs, state = _regression_inputs(device, protocol_seed=1441, state_seed=1442)
     expected = recurrent_oracle(host_inputs, host_state)
-
-    def run() -> list[ttnn.Tensor]:
-        return run_recurrent(inputs, state, actual_start=zero_actual_start)
-
-    assert_deterministic(device, run, name="recurrent", outputs=["token_output", "final_state"])
-    reference = run()
+    reference = run_recurrent(inputs, state, actual_start=zero_actual_start)
     for name, golden, output in zip(("token_output", "final_state"), expected, reference, strict=True):
         assert_accurate(
             golden,
             ttnn.to_torch(output),
-            name=f"deterministic recurrent reference {name}",
+            name=f"regression recurrent {name}",
             pcc_threshold=0.999,
             nrmse_threshold=0.006,
         )

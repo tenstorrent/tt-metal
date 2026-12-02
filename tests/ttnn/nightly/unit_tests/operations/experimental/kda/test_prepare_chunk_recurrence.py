@@ -359,7 +359,7 @@ def _assert_t_inv_strict_lower_accurate(
     [_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE],
     ids=lambda case: case.case_id,
 )
-def test_prepare_chunk_recurrence_contract_accuracy_and_determinism(
+def test_prepare_chunk_recurrence_contract_and_accuracy(
     device: ttnn.Device,
     case: _TestCase,
 ) -> None:
@@ -369,19 +369,15 @@ def test_prepare_chunk_recurrence_contract_accuracy_and_determinism(
     expected = _oracle(host_inputs, case.num_heads, output_bf16_mask)
     inputs = _device_inputs(host_inputs, device)
 
-    def run() -> tuple[ttnn.Tensor, ...]:
-        return tuple(
-            _run(
-                inputs,
-                case.num_heads,
-                output_bf16_mask=output_bf16_mask,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                compute_kernel_config=compute_kernel_config,
-            )
+    reference_outputs = tuple(
+        _run(
+            inputs,
+            case.num_heads,
+            output_bf16_mask=output_bf16_mask,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=compute_kernel_config,
         )
-
-    assert_deterministic(device, run, name=case.case_id, outputs=OUTPUT_NAMES)
-    reference_outputs = run()
+    )
     actual = tuple(ttnn.to_torch(output) for output in reference_outputs)
     assert len(reference_outputs) == 7
     expected_shapes = (
@@ -410,17 +406,45 @@ def test_prepare_chunk_recurrence_contract_accuracy_and_determinism(
         ttnn.deallocate(output)
 
 
+def _correlated_keys_inputs() -> tuple[tuple[torch.Tensor, ...], int]:
+    host_inputs = _t_inv_numerical_stress_inputs()
+    return host_inputs, host_inputs[-1].shape[0]
+
+
+# Per case: (host inputs and head count, whether it runs at the production output mask and compute config). The
+# contract test's cases run as there; the correlated-keys stress inputs at the defaults, as their accuracy test.
+_DETERMINISM_CASES = {
+    **{
+        case.case_id: (lambda case=case: (_case_host_inputs(case, seed=52797), case.num_heads), True)
+        for case in (_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE)
+    },
+    "correlated-keys": (_correlated_keys_inputs, False),
+}
+
+
+@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
+def test_prepare_chunk_recurrence_is_deterministic(device: ttnn.Device, case: str) -> None:
+    host_and_heads, production = _DETERMINISM_CASES[case]
+    host_inputs, num_heads = host_and_heads()
+    options = (
+        dict(
+            output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=_production_compute_config(device),
+        )
+        if production
+        else {}
+    )
+    inputs = _device_inputs(host_inputs, device)
+    assert_deterministic(device, lambda: tuple(_run(inputs, num_heads, **options)), name=case, outputs=OUTPUT_NAMES)
+
+
 def test_prepare_chunk_recurrence_t_inv_is_stable_for_correlated_keys(device: ttnn.Device) -> None:
     host_inputs = _t_inv_numerical_stress_inputs()
     num_heads = host_inputs[-1].shape[0]
     expected = _oracle(host_inputs, num_heads, 0)
     device_inputs = _device_inputs(host_inputs, device)
-
-    def run() -> tuple[ttnn.Tensor, ...]:
-        return tuple(_run(device_inputs, num_heads))
-
-    assert_deterministic(device, run, name="correlated keys", outputs=OUTPUT_NAMES)
-    reference = run()
+    reference = tuple(_run(device_inputs, num_heads))
     _assert_output_accurate(
         "t_inv",
         expected[-1],

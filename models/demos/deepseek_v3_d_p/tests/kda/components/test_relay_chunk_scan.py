@@ -578,7 +578,7 @@ _DETERMINISM_CASES = {
 
 @_MESH
 @pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
-def test_relay_chunk_scan_determinism(mesh_device, case):
+def test_relay_chunk_scan_is_deterministic(mesh_device, case):
     """Eager calls, trace replays and the first replay against the first eager call return bit-identical outputs and
     carries: the relay keeps its arrival and final counters, landing buffers and per-core seed counts across calls, and
     a replay must not see what a previous call left. A split start exercises the separated tail and its final

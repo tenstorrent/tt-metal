@@ -14,13 +14,12 @@ from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_referen
 from models.demos.deepseek_v3_d_p.tests.kda.chronology_oracle import chronological_topology
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
-    collect_mesh_accuracy_and_determinism_results,
     distributed_prefix,
     kda_device_params,
     pack_complement,
     reconstruct_state_at_sp_rank,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tt.kda import recurrence
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDARecurrenceProgramConfig
@@ -112,7 +111,7 @@ def _run_recurrence(
     return result.final_state, result.output
 
 
-@pytest.mark.parametrize(
+_CASES = pytest.mark.parametrize(
     "sequence,heads,key_dim,value_dim,summary_group_chunks,local_scan_strategy",
     [
         pytest.param(32, 2, 32, 32, 8, "direct", id="direct-minimal"),
@@ -124,16 +123,10 @@ def _run_recurrence(
         pytest.param(5152, 12, 128, 128, 20, "direct", id="direct-long-sequence"),
     ],
 )
-@pytest.mark.use_module_device
-def test_recurrence_matches_reference_and_is_deterministic(
-    device: ttnn.Device,
-    sequence: int,
-    heads: int,
-    key_dim: int,
-    value_dim: int,
-    summary_group_chunks: int,
-    local_scan_strategy: Literal["direct", "grouped"],
-) -> None:
+
+
+def _case_inputs(sequence: int, heads: int, key_dim: int, value_dim: int) -> tuple[torch.Tensor, ...]:
+    """Host q, k, v, gate, beta logits, beta and initial state of one case."""
     generator = torch.Generator().manual_seed(401 + sequence + heads)
     shape = (1, sequence, heads)
     q = torch.randn(*shape, key_dim, generator=generator)
@@ -143,19 +136,35 @@ def test_recurrence_matches_reference_and_is_deterministic(
     beta_logits = torch.randn(*shape, generator=generator).to(torch.bfloat16)
     beta = torch.sigmoid(beta_logits.float())
     state = 0.02 * torch.randn(1, heads, key_dim, value_dim, generator=generator)
-    print("KDA_CPU_REFERENCE_CACHE=disabled; computing deterministic operation oracle", flush=True)
-    reference_start = time.perf_counter()
-    golden_output, golden_state = kda_recurrent_reference(q, k, v, gate, beta, state)
-    golden_output = golden_output.to(torch.bfloat16)
-    print(f"KDA_CPU_REFERENCE_SECONDS={time.perf_counter() - reference_start:.3f}", flush=True)
+    return q, k, v, gate, beta_logits, beta, state
 
-    q_tt = _to_device(q.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16)
-    k_tt = _to_device(k.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16)
-    v_tt = _to_device(v.reshape(1, sequence, heads * value_dim), device, ttnn.bfloat16)
-    gate_tt = _to_device(gate.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16)
-    beta_tt = _to_device(beta_logits, device, ttnn.bfloat16)
-    state_tt = _to_device(state, device, ttnn.float32)
 
+def _case_device_inputs(device: ttnn.Device, q, k, v, gate, beta_logits, state) -> tuple[ttnn.Tensor, ...]:
+    _, sequence, heads, key_dim = q.shape
+    value_dim = v.shape[-1]
+    return (
+        _to_device(q.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16),
+        _to_device(k.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16),
+        _to_device(v.reshape(1, sequence, heads * value_dim), device, ttnn.bfloat16),
+        _to_device(gate.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16),
+        _to_device(beta_logits, device, ttnn.bfloat16),
+        _to_device(state, device, ttnn.float32),
+    )
+
+
+@_CASES
+@pytest.mark.use_module_device
+def test_recurrence_is_deterministic(
+    device: ttnn.Device,
+    sequence: int,
+    heads: int,
+    key_dim: int,
+    value_dim: int,
+    summary_group_chunks: int,
+    local_scan_strategy: Literal["direct", "grouped"],
+) -> None:
+    q, k, v, gate, beta_logits, _, state = _case_inputs(sequence, heads, key_dim, value_dim)
+    q_tt, k_tt, v_tt, gate_tt, beta_tt, state_tt = _case_device_inputs(device, q, k, v, gate, beta_logits, state)
     # Built once, outside the step: a trace cannot capture the host write of actual_start.
     executor = _recurrence(
         device,
@@ -183,11 +192,38 @@ def test_recurrence_matches_reference_and_is_deterministic(
 
     label = f"H={heads},K={key_dim},V={value_dim},T={sequence},group={summary_group_chunks}"
     assert_deterministic(device, run, name=label, outputs=["output", "final state"])
-    output_tt, final_state_tt = run()
+
+
+@_CASES
+@pytest.mark.use_module_device
+def test_recurrence_matches_reference(
+    device: ttnn.Device,
+    sequence: int,
+    heads: int,
+    key_dim: int,
+    value_dim: int,
+    summary_group_chunks: int,
+    local_scan_strategy: Literal["direct", "grouped"],
+) -> None:
+    q, k, v, gate, beta_logits, beta, state = _case_inputs(sequence, heads, key_dim, value_dim)
+    print("KDA_CPU_REFERENCE_CACHE=disabled; computing deterministic operation oracle", flush=True)
+    reference_start = time.perf_counter()
+    golden_output, golden_state = kda_recurrent_reference(q, k, v, gate, beta, state)
+    golden_output = golden_output.to(torch.bfloat16)
+    print(f"KDA_CPU_REFERENCE_SECONDS={time.perf_counter() - reference_start:.3f}", flush=True)
+
+    with ttnn.manage_config("throw_exception_on_fallback", True):
+        final_state_tt, output_tt = _run_recurrence(
+            device,
+            *_case_device_inputs(device, q, k, v, gate, beta_logits, state),
+            summary_group_chunks=summary_group_chunks,
+            local_scan_strategy=local_scan_strategy,
+        )
     actual_output, actual_state = ttnn.to_torch(output_tt), ttnn.to_torch(final_state_tt)
 
     assert final_state_tt.memory_config() == ttnn.DRAM_MEMORY_CONFIG
     actual_output = actual_output.reshape(1, heads, sequence, value_dim).permute(0, 2, 1, 3)
+    label = f"H={heads},K={key_dim},V={value_dim},T={sequence},group={summary_group_chunks}"
     failures = [
         *measure_accuracy(
             golden_output, actual_output, name=f"{label} output", pcc_threshold=0.999, nrmse_threshold=0.02
@@ -427,7 +463,21 @@ def _run_distributed_recurrence(
 
 
 @_ON_DISTRIBUTED_MESHES
-def test_distributed_recurrence_matches_serial_and_is_deterministic(
+def test_distributed_recurrence_is_deterministic(
+    mesh_device: ttnn.MeshDevice,
+    tensor_parallel_axis: int,
+) -> None:
+    executor, inputs, _, _, _, actual_start = _distributed_recurrence_case(mesh_device, tensor_parallel_axis)
+    assert_deterministic(
+        mesh_device,
+        lambda: _run_distributed_recurrence(executor, inputs, actual_start),
+        name=f"distributed recurrence tp_axis={tensor_parallel_axis}",
+        outputs=["output", "state"],
+    )
+
+
+@_ON_DISTRIBUTED_MESHES
+def test_distributed_recurrence_matches_serial(
     mesh_device: ttnn.MeshDevice,
     tensor_parallel_axis: int,
 ) -> None:
@@ -435,9 +485,7 @@ def test_distributed_recurrence_matches_serial_and_is_deterministic(
         mesh_device, tensor_parallel_axis
     )
 
-    (output_tt, state_tt), mismatch_markers = collect_mesh_accuracy_and_determinism_results(
-        lambda: _run_distributed_recurrence(executor, inputs, actual_start)
-    )
+    output_tt, state_tt = _run_distributed_recurrence(executor, inputs, actual_start)
     ttnn.synchronize_device(mesh_device)
     cache_entries = mesh_device.num_program_cache_entries()
     repeated_output, repeated_state = _run_distributed_recurrence(executor, inputs, actual_start)
@@ -447,7 +495,6 @@ def test_distributed_recurrence_matches_serial_and_is_deterministic(
     ttnn.deallocate(repeated_state)
     assert output_tt.dtype == ttnn.bfloat16
     assert state_tt.dtype == ttnn.float32
-    assert all(marker.item() == 0 for marker in mismatch_markers), "distributed recurrence is not bit-identical"
 
     dims = _activation_dims(sp_axis, tensor_parallel_axis)
     actual_output = _reconstruct_recurrence_output(output_tt, mesh_device, dims, _DISTRIBUTED_HEADS)
@@ -455,32 +502,6 @@ def test_distributed_recurrence_matches_serial_and_is_deterministic(
     label = f"tp_axis={tensor_parallel_axis}"
     assert_accurate(expected_output, actual_output, name=f"{label} output", nrmse_threshold=0.02, pcc_threshold=0.999)
     assert_accurate(expected_state, actual_state, name=f"{label} state", nrmse_threshold=0.01, pcc_threshold=0.999)
-
-
-@_ON_DISTRIBUTED_MESHES
-def test_distributed_recurrence_trace_replay_matches_eager(
-    mesh_device: ttnn.MeshDevice,
-    tensor_parallel_axis: int,
-) -> None:
-    executor, inputs, _, _, sp_axis, actual_start = _distributed_recurrence_case(mesh_device, tensor_parallel_axis)
-    eager_output_tt, eager_state_tt = _run_distributed_recurrence(executor, inputs, actual_start)
-
-    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    traced_output_tt, traced_state_tt = _run_distributed_recurrence(executor, inputs, actual_start)
-    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-    for _ in range(3):
-        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
-    ttnn.synchronize_device(mesh_device)
-
-    dims = _activation_dims(sp_axis, tensor_parallel_axis)
-    eager_output = _reconstruct_recurrence_output(eager_output_tt, mesh_device, dims, _DISTRIBUTED_HEADS)
-    traced_output = _reconstruct_recurrence_output(traced_output_tt, mesh_device, dims, _DISTRIBUTED_HEADS)
-    eager_state = reconstruct_state_at_sp_rank(eager_state_tt, mesh_device, sp_axis, tensor_parallel_axis, sp_rank=0)
-    traced_state = reconstruct_state_at_sp_rank(traced_state_tt, mesh_device, sp_axis, tensor_parallel_axis, sp_rank=0)
-    ttnn.release_trace(mesh_device, trace_id)
-
-    assert_equal(eager_output, traced_output, name=f"tp_axis={tensor_parallel_axis} traced output", bitwise=True)
-    assert_equal(eager_state, traced_state, name=f"tp_axis={tensor_parallel_axis} traced state", bitwise=True)
 
 
 _STRADDLE_RANKS, _STRADDLE_LOCAL_ROWS = 4, 128
