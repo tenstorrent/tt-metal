@@ -41,8 +41,7 @@ struct JitBuildMockArchName {
 };
 
 // JIT-build fixture on a mock device of MockArch, so every compile is pure host-side JIT and no
-// silicon or simulator is touched on any runner. Kernels are compiled, never dispatched. Test files
-// instantiate it for every arch with TYPED_TEST_SUITE(..., JitBuildMockArchs, JitBuildMockArchName).
+// silicon or simulator is touched on any runner. Kernels are compiled, never dispatched.
 //
 // Lives in the named namespace, as do the arch tags: gtest's generated test classes derive from it
 // with external linkage, and an anonymous-namespace base trips -Werror=subobject-linkage under gcc
@@ -68,8 +67,7 @@ protected:
 
     static constexpr bool is_quasar() { return MockArch::arch == tt::ARCH::QUASAR; }
 
-    // HAL processor type of each binary the kernel builds (BH compute: unpack, math, pack; Quasar
-    // compute: one per TRISC slot in use).
+    // Quasar compute kernels build one binary per active TRISC slot rather than Blackhole's fixed 0..2.
     static std::vector<uint32_t> binary_processor_types(const Kernel& kernel) {
         std::vector<uint32_t> types;
         types.reserve(kernel.expected_num_binaries());
@@ -96,8 +94,7 @@ protected:
         return program.impl().get_kernel(0);
     }
 
-    // Build state for one of the kernel's processors (a value from binary_processor_types()). Core
-    // and class are derived from the kernel, so this works for any kernel type and architecture.
+    // processor_id is a HAL processor type (from binary_processor_types()), not a binary index.
     const JitBuildState& kernel_build_state(const Kernel& kernel, uint32_t processor_id) {
         distributed::MeshDevice* device = devices_.at(0).get();
         const auto& hal = MetalContext::instance(kernel.get_context_id()).hal();

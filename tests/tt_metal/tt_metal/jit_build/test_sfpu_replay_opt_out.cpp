@@ -62,7 +62,6 @@ std::string without_flag(std::string cflags) {
 template <typename MockArch>
 class SfpuReplayOptOutFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
-    // Legacy-API build (Wormhole/Blackhole only; Quasar rejects legacy compute kernels).
     std::shared_ptr<Kernel> compile_blank(bool disable_sfpu_replay_optimization) {
         distributed::MeshDevice* device = this->devices_.at(0).get();
         Program program = CreateProgram(*device);

@@ -52,14 +52,13 @@ namespace {
 constexpr const char* kRvvKernelPath = "tests/tt_metal/tt_metal/test_kernels/compute/trisc2_rvv_vadd.cpp";
 // Matches the flags HalJitBuildQueryBlackHole::rvv_compile_flags emits.
 constexpr const char* kBhVectorTensixMcpu = "-mcpu=tt-bh-vector-tensix";
-// L1 scratch base + element count for the vadd; compile-only, never dispatched.
+// Arbitrary values; compile-only, never dispatched.
 constexpr uint32_t kVaddScratchBase = 512 * 1024;
 constexpr uint32_t kVaddNumElements = 64;
 constexpr const char* kQuasarBlackholeOnly =
     "enable_trisc2_rvv is Blackhole-only (Quasar's RVV opt-in is enable_unpack_rvv on TRISC0), and the legacy "
     "ComputeConfig path this test uses is rejected on Quasar";
 
-// True when the bundled sfpi compiler accepts the Blackhole-vector-tensix mcpu option.
 bool sfpi_supports_bh_vector_tensix() {
     return jit_build_test::sfpi_gxx_accepts(
         MetalContext::instance().rtoptions().get_root_dir(),
@@ -125,8 +124,6 @@ bool elf_contains_vector_instructions(const std::string& elf_path) {
 template <typename MockArch>
 class Trisc2RvvFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
-    // Create + JIT-compile the RVV vadd kernel through the legacy API (Wormhole/Blackhole only);
-    // returns the kernel (full name is set by compile).
     std::shared_ptr<Kernel> compile_rvv_kernel(bool enable_trisc2_rvv) {
         distributed::MeshDevice* device = this->devices_.at(0).get();
         Program program = CreateProgram(*device);
@@ -142,15 +139,13 @@ protected:
         return program.impl().get_kernel(handle);
     }
 
-    // Quasar: the same vadd kernel with no RVV opt-in and the same positional compile args, built
-    // through Metal 2.0 and compiled. The kernel reads the args only under TRISC_PACK with RVV enabled,
-    // so this knob-off build never reaches the reads.
     std::shared_ptr<Kernel> compile_rvv_kernel_metal2_knob_off() {
         KernelSpec kernel_spec{
             .unique_id = KernelSpecName{"trisc2_rvv_vadd"},
             .source = std::filesystem::path(kRvvKernelPath),
             .hw_config = ComputeHardwareConfig{},
         };
+        // Passed for parity with compile_rvv_kernel(false); knob-off never compiles the RVV reads.
         kernel_spec.advanced_options.compile_time_varargs = {kVaddScratchBase, kVaddNumElements};
         return this->compile_single_kernel_spec(std::move(kernel_spec));
     }

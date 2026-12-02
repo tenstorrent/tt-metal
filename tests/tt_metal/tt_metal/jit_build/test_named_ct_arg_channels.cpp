@@ -87,7 +87,6 @@ protected:
         };
     }
 
-    // A second logical worker core besides {0, 0}, from the queried compute grid; nullopt on a 1-core grid.
     std::optional<CoreCoord> second_worker_core() const {
         const CoreCoord grid = this->devices_.at(0)->compute_with_storage_grid_size();
         if (grid.x > 1) {
@@ -99,10 +98,9 @@ protected:
         return std::nullopt;
     }
 
-    // Quasar stand-in for a ProgramDescriptor holding one data-movement kernel duplicated on {0, 0} and
-    // second_core: two Metal 2.0 KernelSpecs with the same inline source and named CT args, one work unit each.
-    // They still share one build: unique_ids feed neither Kernel::compute_hash nor the generated headers, and
-    // the DM processor solver gives each lone single-threaded kernel the same processor.
+    // Distinct unique_ids are required by ProgramSpec, yet both kernels still share one build:
+    // unique_ids feed neither Kernel::compute_hash nor the generated headers, and the DM processor
+    // solver assigns each lone single-threaded kernel the same processor.
     static ProgramSpec duplicate_dm_kernels_spec(
         const std::string& source, const KernelSpec::CompileTimeArgs& compile_time_args, const CoreCoord& second_core) {
         ProgramSpec spec{.name = "named_ct_arg_channels_duplicates"};
@@ -260,7 +258,6 @@ static_assert(get_named_compile_time_arg_val("value") == 42);
 void kernel_main() {}
 )";
     if (this->is_quasar()) {
-        // compile_time_varargs are the positional CT args, compile_time_args the named ones.
         KernelSpec kernel{
             .unique_id = KernelSpecName{"compute"},
             .source = KernelSpec::SourceCode{source},
@@ -441,8 +438,6 @@ TYPED_TEST(NamedCtArgChannelsFixture, SameProgramDuplicateDoesNotRetryFailedBuil
 }
 
 TYPED_TEST(NamedCtArgChannelsFixture, PlacementFailureDoesNotStartBuilds) {
-    // Ahead of the dispatch check: Tensix-dispatch Quasar has WORKER dispatch cores, so that check alone would
-    // let the test reach the legacy-kernel fatal.
     JIT_BUILD_SKIP_ON_QUASAR(
         "builds through ProgramDescriptor, whose legacy kernels Quasar rejects; a Metal 2.0 port would fail at "
         "spec validation, not compile");

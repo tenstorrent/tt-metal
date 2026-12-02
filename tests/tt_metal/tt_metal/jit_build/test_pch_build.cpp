@@ -87,9 +87,8 @@ public:
     }
 };
 
-// Whether the sfpi g++ can compile the PCH umbrella's standard-library headers for the Quasar TENSIX DM
-// -mcpu. A preprocess-only check would pass on toolchains that lack the rv64 libstdc++ and then fail the
-// test (rather than skip it) on every runner.
+// Compile with the PCH umbrella rather than -E: a preprocess-only check passes on toolchains
+// lacking rv64 libstdc++ and would fail the test instead of skipping it.
 bool sfpi_supports_quasar_dm_mcpu(const std::string& root) {
     return jit_build_test::sfpi_gxx_accepts(
         root,
@@ -174,7 +173,6 @@ TEST(PchBuildDeathTest, QuasarPchSeparatesFromOtherArchs) {
     const auto* directory = mkdtemp(pattern.data());
     ASSERT_NE(directory, nullptr);
     const fs::path root = directory;
-    // Environment changes and JIT memoization are confined to the child.
     const auto compile_profiles = [&] {
         setenv("TT_METAL_CACHE", (root.string() + "/").c_str(), 1);
         llrt::RunTimeOptions options;

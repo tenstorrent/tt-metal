@@ -17,7 +17,7 @@
 
 namespace tt::tt_metal::jit_build_test {
 
-// The sfpi g++ the JIT build uses (<root_dir>runtime/sfpi, then system sfpi); empty when neither exists.
+// Mirrors the JIT build's sfpi lookup order.
 inline std::string sfpi_gxx_path(const std::string& root_dir) {
     for (const std::string& sfpi_root : {root_dir + "runtime/sfpi", std::string("/opt/tenstorrent/sfpi")}) {
         auto gxx = sfpi_root + "/compiler/bin/riscv-tt-elf-g++";
@@ -28,9 +28,9 @@ inline std::string sfpi_gxx_path(const std::string& root_dir) {
     return {};
 }
 
-// True when the sfpi g++ exists and exits 0 on `flags`. Runs through the JIT build's shell-free launcher
-// (posix_spawn with a fixed argv). Throws when the scratch directory cannot be made, so a broken TMPDIR
-// fails the caller instead of reading as a toolchain that rejects the flags (callers skip on false).
+// Runs in a temporary scratch working directory that is removed afterward. Throws if that directory
+// cannot be created so a broken TMPDIR fails the caller instead of looking like unsupported flags
+// (callers skip on false).
 inline bool sfpi_gxx_accepts(const std::string& root_dir, const std::vector<std::string>& flags) {
     const std::string gxx = sfpi_gxx_path(root_dir);
     if (gxx.empty()) {
