@@ -4,7 +4,7 @@ Times are PST (America/Los_Angeles). Results folder: `/home/smarton/fasth3/priva
 (RULE.txt written 16:13 PST 12-01 before any clip; never rewrite it, only dated lines at the end). Data folder:
 `/home/smarton/fasth3/data/t1112/` (REMOVED at 19:45 PST 12-01, ledger #6886 closed; the jobs' small records are under `jobs/` and `cand/` of the results folder).
 
-## State at the hand-off of run 4075 (19:50 PST 12-01): FINAL, the task is done, no next step
+## State at the hand-off of run 4075 (19:47 PST 12-01): FINAL, the task is done, no next step
 
 - Ladder 1.0 (`c100`) = blx04 job 052: ended 19:39 PST, exit 0, export done (`post-c100.done` 0).
   `valid1112.py attn mlp cand c050 c100` exit 0 (fused 82, proof match, dense, 0 Sol lines; frames crc32 3b3549c2 /
