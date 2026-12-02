@@ -70,7 +70,20 @@ ttnn::Tensor unified_routed_expert_moe(
     // dropped like a zero count. Wide open by default; a hybrid dispatch narrows it so this
     // op and moe_fused_swiglu split the experts by load over ONE shared counts vector.
     uint32_t min_active_tokens = 0,
-    uint32_t max_active_tokens = std::numeric_limits<uint32_t>::max());
+    uint32_t max_active_tokens = std::numeric_limits<uint32_t>::max(),
+    // Geometry requests (0 = the op's own choice: K-blocks of 16 tiles, up to 4 tile-rows a core). gu_block_w: the
+    // gate/up K-block width in tiles the L1 fit starts from (a divisor of K is taken at or below it); max_per_core_m:
+    // the tile-rows of a chunk a core takes at most. An expert slice of few rows and a narrow N (N = 8 tiles: one
+    // weight tile column a core) is bound by the fixed cost of each K-block, not by its bytes: a wide K-block and a
+    // small chunk suit it.
+    uint32_t gu_block_w = 0,
+    uint32_t max_per_core_m = 0,
+    // x_row_index (optional; UINT32 ROW_MAJOR [1, R], one page, DRAM interleaved; x ROW_MAJOR): x is then a TABLE of
+    // token rows and row r of the regions (expert_region_offsets / counts address rows of [0, R)) is x[x_row_index[r]]:
+    // the reader fetches each region row's token row by index, so no dispatch buffer holding a copy of the row per
+    // (token, expert) is needed. The output is [R, emb].
+    // NOT USABLE YET: the first board run with it hung the chip (2026-11-26; the reader's index fetch).
+    const std::optional<ttnn::Tensor>& x_row_index = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn
 
