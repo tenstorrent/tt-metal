@@ -24,7 +24,10 @@ def _params():
     from models.demos.deepseek_v41_flash_d_p.bringup.hooks import device_params
 
     p = dict(device_params(spec()))
-    p["fabric_config"] = ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+    p["fabric_config"] = {
+        "torus_xy": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+        "1d_ring": ttnn.FabricConfig.FABRIC_1D_RING,
+    }[os.environ.get("PFAB_FAB", "torus_xy")]
     return p
 
 
@@ -94,7 +97,7 @@ def _recorder(rows):
 
 @pytest.mark.parametrize(
     "mesh_device, device_params",
-    [pytest.param((8, 4), _params(), id="p8x4")],
+    [pytest.param(tuple(int(v) for v in os.environ.get("PFAB_MESH", "8x4").split("x")), _params(), id="p")],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(7200)
