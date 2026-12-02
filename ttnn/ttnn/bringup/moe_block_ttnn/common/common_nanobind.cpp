@@ -20,6 +20,7 @@
 
 #include "core_grid.hpp"
 #include "mesh_routing.hpp"
+#include "mesh_routing_1d.hpp"
 #include "moe_block_config.hpp"
 #include "moe_block_resources.hpp"
 
@@ -148,6 +149,37 @@ void bind_routing(nb::module_& mod) {
         nb::arg("torus_y"),
         nb::arg("num_links"),
         "Host-only mesh plan: every neighbour on links 0..num_links-1 ({(r, c): {dir: {peer, links}}}).");
+    mod.def(
+        "plan_1d_table",
+        [](uint32_t R, uint32_t C, bool wrap_x, bool wrap_y, bool x_first) {
+            const auto plan = plan_1d(MeshTopology::of(R, C, wrap_x, wrap_y), x_first);
+            nb::list out;
+            const uint32_t N = plan.topo.num_chips();
+            for (uint32_t s = 0; s < N; ++s) {
+                for (uint32_t t = 0; t < N; ++t) {
+                    const Route r = plan.route(s, t);
+                    nb::list legs;
+                    for (uint32_t i = 0; i < r.n; ++i) {
+                        legs.append(nb::make_tuple(std::string(dir_name(r.legs[i].dir)), uint32_t(r.legs[i].hops)));
+                    }
+                    out.append(nb::make_tuple(
+                        nb::make_tuple(s / plan.topo.C, s % plan.topo.C),
+                        nb::make_tuple(t / plan.topo.C, t % plan.topo.C),
+                        uint32_t(r.n),
+                        legs,
+                        nb::make_tuple(r.turn.r, r.turn.c),
+                        pack_route(r, plan.topo)));
+                }
+            }
+            return out;
+        },
+        nb::arg("R"),
+        nb::arg("C"),
+        nb::arg("wrap_x"),
+        nb::arg("wrap_y"),
+        nb::arg("x_first") = true,
+        "P1D (relpf/P1D_PLAN.md 2.1): every pair's 1D route [((r, c), (r, c), n, [(dir, hops)], turn (r, c), packed)] "
+        "on an R x C mesh in the block's coordinates (wrap: the axis is a ring on FABRIC_1D_RING).");
 }
 
 void bind_resources(nb::module_& mod) {

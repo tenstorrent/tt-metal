@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_block_resources.hpp"
+#include "mesh_routing_1d.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -42,9 +43,12 @@ void check_topology(
     tt::tt_fabric::FabricConfig cfg,
     const MeshTopology& topo,
     const MoEModelDims& dims) {
+    // P1D (relpf/P1D_PLAN.md): a 1D fabric (FABRIC_1D lines / FABRIC_1D_RING) is accepted; its routes come from
+    // Plan1D (mesh_routing_1d.hpp), each op relays the 2-leg ones
     TT_FATAL(
-        tt::tt_fabric::is_2d_fabric_config(cfg),
-        "moe_block: needs a 2D fabric (FABRIC_2D or a 2D torus), the mesh was opened with fabric config {}",
+        tt::tt_fabric::is_2d_fabric_config(cfg) || is_1d(fabric_kind(cfg)),
+        "moe_block: needs a 2D fabric (FABRIC_2D or a 2D torus) or FABRIC_1D / FABRIC_1D_RING, the mesh was opened "
+        "with fabric config {}",
         static_cast<uint32_t>(cfg));
     TT_FATAL(
         !topo.wrap_y || ttnn::ccl::is_axis_wrap_wired(mesh_device, topo.transposed ? 1 : 0),
@@ -149,8 +153,8 @@ MoEBlockResources::MoEBlockResources(
     plan_ = moe_block::mesh_plan(
         mesh_device,
         config_.num_links,
-        resources_detail::torus_x_of(fabric_config_),
-        resources_detail::torus_y_of(fabric_config_),
+        fabric_wraps(fabric_config_).first,
+        fabric_wraps(fabric_config_).second,
         config_.sp_axis);
     TT_FATAL(
         dims_.num_experts % plan_.topo.num_chips() == 0,
@@ -168,7 +172,10 @@ MoEBlockResources::MoEBlockResources(
         const uint32_t rows = config_.chunk_tokens / plan_.topo.R, unit = 32 * plan_.topo.C;
         config_.pad_tokens = (unit - rows % unit) % unit * plan_.topo.R;
     }
-    first_hops_ = fabric_first_hops(mesh_device, plan_.topo);
+    fabric_kind_ = moe_block::fabric_kind(fabric_config_);
+    plan_1d_ = moe_block::plan_1d(plan_.topo, /*x_first=*/true);
+    // 2D: the fabric's own first hops (unchanged); 1D: the first legs of Plan1D (no fabric route exists off-axis)
+    first_hops_ = is_1d(fabric_kind_) ? plan_1d_.first_hops() : fabric_first_hops(mesh_device, plan_.topo);
     luts_ = moe_block::port_luts(plan_);
     plan_key_ = make_plan_key();
 }
