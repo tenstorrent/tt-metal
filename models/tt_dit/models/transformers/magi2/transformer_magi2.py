@@ -40,6 +40,7 @@ from .layers_magi2 import (
     head_gate_expand,
     head_perm_matrix,
     hifi4,
+    matmul,
     merge_heads,
     modality_masks,
     padded_len,
@@ -1330,10 +1331,10 @@ class PreviewLayer(Module):
         norm = self.mhc_norm
         if not self.fold_norm:
             y = norm(s, masks if norm.num_modality > 1 else None)
-            return ttnn.matmul(y, phi.data, dtype=ttnn.float32, compute_kernel_config=self.compute)
+            return matmul(y, phi.data, dtype=ttnn.float32, compute=self.compute)
         ms = ttnn.multiply(sumsq(s), 1.0 / norm.dim)
         rs = ttnn.rsqrt(ttnn.add(ms, norm.eps))
-        p = ttnn.matmul(s, self._phi_folded(phi), dtype=ttnn.float32, compute_kernel_config=self.compute)
+        p = matmul(s, self._phi_folded(phi), dtype=ttnn.float32, compute=self.compute)
         if norm.num_modality > 1:
             nw, r = phi.data.shape[-1], p.shape[2]
             p = select_rows([ttnn.slice(p, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + nw]) for m in range(norm.num_modality)],
