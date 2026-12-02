@@ -91,3 +91,32 @@ rewritten; clips/, strips/, TABLE.txt). Data: /home/smarton/fasth3/data/t1108/ (
    NEW, kept_50 / kept_100 / kept_min, stills read, strip path), an `export:` line, that Turbo and Mystic went through
    the same re-pack, how the seed is set and how the frame conditions, what could not run and why.
 5. `ttp obligation progress o379` then `receipt`; tp-commit; remove /tmp/t1108.dNOvO5 and /tmp/t1108_*.py; result.json.
+
+## State at 18:54 PST 12-01 (run 4064): Turbo read, the control FAILS
+
+- Turbo on main (job 036, 3 clips): stills repainted 3 of 3 (looks.json), kept_min 0.46 / 0.50 / 0.44 (measure says kept:
+  'stills and measure disagree', the stills decide). `looked.v1t` = 3.
+- Like-for-like ltx-rt side: task #1109's same-driver rows, copied read-only to `clips/ltxrt-box-<arm>-ex4-s<seed>.mp4`
+  (s000 = Turbo as served, job 042; s025 = Mystic 0.25, job 035; both all dense, same start-noise sha on 42/43/44).
+  Our bgkept run on them: `bgkept.ltxrt-box.jsonl` (Turbo 0.59 / 0.58 / 0.85, Mystic 0.39 / 0.26 / 0.20). Turbo stills read
+  by this task: kept 3 of 3. So the same Turbo request keeps on ltx-rt and repaints on main through the re-pack.
+- Meaning: main's Mystic and Turbo rows do not answer the question; re-pack first suspect, main's tree second.
+  `table1108.py` prints a CAUTION under the arm verdicts and the same-driver block; `TABLE-notes.txt` has the Turbo
+  control, the reconcile (17:55 PST update) and the 11 differences as checked / not checked.
+- New: `pairs1108box.sh <m025|v1t>` (same-driver ltx-rt left, main right; six pairs made), strips of the ltxrt-box and
+  ltxrt-served Turbo clips under strips/ and strips/look/.
+- Start-frame conditioning compared by code read (encode + noise-augment to t = 0.999 same in both trees, apart from
+  ltx-rt's optional low-res stage). Nothing else of the 15 differing pipeline files was read.
+- Sent: `ttp notify` (normal) with the Turbo result (cut to 2,000 chars by the harness; full text in
+  `state/runs/4064/notify-v1t.txt`), the full answer in result.json `message`.
+- Queue at 18:53 PST: Quad's job 044 running (25 min cap, since 18:45 PST), hf.1 = job 045 next. lx.1 would be the 5th
+  and last started job (no retry left for either arm).
+- Follow-up filed in the hand-off (not run here: outside the 5 jobs): the re-packed Turbo weights on ltx-rt, to split
+  re-pack from tree.
+
+Next step: as before from (1): `tail chain1108.results`; for hf then lx: read `strips/look/main-<label>-ex4-s<seed>.jpg`,
+RULE.txt beside `bgkept.<label>.jsonl`, looks.json, `looked.<label>`, notify (under 2,000 chars), table1108.py. The hf and
+lx rows have no ltx-rt clip of the same request: say so; they answer only 'does main's tree with main's own loader keep
+this background'. At the chain's end: final TABLE.txt, `ttp obligation receipt o379`? NO: the receipt is the
+coordinator's call once the shimmer order is met; record `ttp obligation progress o379` only. Remove /tmp/t1108.dNOvO5
+and /tmp/t1108_*.py, tp-commit, result.json `done`.

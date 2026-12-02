@@ -22,6 +22,11 @@ def lines(p):
     return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
 
+def served_look(looks, stem, seed):
+    look = looks.get(f"ltxrt-served-{'m025' if stem == 'mystic8d' else 'v1t'}-ex4-s{seed}")
+    return f"{look['read']}: {look['note']}" if look else "not read by this task"
+
+
 def main(sha, dest):
     dest = Path(dest)
     looks = json.loads((D / "looks.json").read_text()) if (D / "looks.json").exists() else {}
@@ -86,6 +91,12 @@ def main(sha, dest):
             top = max(("kept", "repainted", "unclear"), key=words.count)
             verdicts.append(f"{name} ({cell}): " + (f"{WORD[top]} ({words.count(top)} of {len(words)} seeds read)" if words.count(top) >= 2 else f"no arm verdict (seeds differ: {', '.join(words)})"))
     out += ["", "Per arm (at least 2 of its seeds, by RULE.txt; the stills decide where the measure differs):"] + ["  " + v for v in verdicts]
+    if any(v.startswith("10Eros-Max Turbo") and "repainted on main too" in v for v in verdicts):
+        out += [
+            "  CAUTION: Turbo is the control for the re-pack and it repaints on main, while the same Turbo request keeps its background on ltx-rt",
+            "  (same-driver rows below). So the Mystic and Turbo words above describe main THROUGH OUR RE-PACK; they do not show that the Mystic",
+            "  repaint is on main too, and they do not clear ltx-rt or blame it. See 'The Turbo control' and 'Reconcile' in the notes below.",
+        ]
     # existing cells carried on the coordinator's order (15:32 PST update): the relayer's served-API clips, not ours
     rel = {r["clip"]: r for r in lines(D / "bgkept.relayer.jsonl")}
     if rel:
@@ -96,8 +107,8 @@ def main(sha, dest):
             "  the rows' own field (all dense). export: the served stream's own x264 crf 17 (me=hex subme=2 in the file header; whether the web",
             "  path's sharpen is on cannot be read from the file), so not the same export run as our rows. The relayer's line: Mystic 0.38 / 0.59 /",
             "  0.25 (repainted on 42 and 44), Turbo 0.56 / 0.56 / 0.86 (kept). Numbers below: our own bgkept.py run on those six files (they match).",
-            "  Stills of these six were read by the relayer, not by this task.",
-            "model | seed | tree | forwards | attention | new | kept_50 | kept_100 | kept_min | measure says | strip",
+            "  Stills of these six were read by the relayer; the three Turbo ones also by this task (strips/look/ltxrt-served-v1t-ex4-s<seed>.jpg).",
+            "model | seed | tree | forwards | attention | new | kept_50 | kept_100 | kept_min | measure says | stills read by this task (AI) | strip",
         ]
         for stem, name in (("mystic8d", "Mystic 0.25"), ("turbo8", "10Eros-Max Turbo")):
             for seed in (42, 43, 44):
@@ -106,8 +117,36 @@ def main(sha, dest):
                     out.append(
                         f"{name} | {seed} | served ltx-rt | 8 | all dense (Sol off) | existing (relayer, served API, 15:18-15:22 PST 12-01) | "
                         f"{k['kept_50']:.2f} | {k['kept_100']:.2f} | {k['kept_min']:.2f} | {'repainted' if k['kept_min'] < 0.4 else 'kept'} | "
-                        f"/home/smarton/chat-run/drift2/{stem}-ex4-i2v-10s_{seed}.strip.jpg"
+                        f"{served_look(looks, stem, seed)} | /home/smarton/chat-run/drift2/{stem}-ex4-i2v-10s_{seed}.strip.jpg"
                     )
+    # existing cells of the sister task (17:55 PST update: the like-for-like ltx-rt rows for the reconcile), not ours
+    box = {Path(r["clip"]).stem: r for r in lines(D / "bgkept.ltxrt-box.jsonl")}
+    if box:
+        out += [
+            "",
+            "Existing cells, NOT rendered by this task: 'task #1109, same driver, blx04, 12-01' (ltx-rt 2c54fa19e0ee through our own driver on the",
+            "  same box: label s000 = the Turbo file as served, job 042, 18:42 PST; s025 = Mystic 0.25, that task's same-box end). Same case, start",
+            "  frame only, 10 s, 1344x768, 243 frames, 8 forwards, all dense (H3_SOL_ATTN=0, pattern dddddddd by the rows' records), ltx-rt's own",
+            "  loader (no re-pack). export: the same recipe as our rows (x264 veryfast crf 17, no sharpen, from lossless frames). Copies in",
+            "  clips/ltxrt-box-<arm>-ex4-s<seed>.mp4; numbers: our bgkept.py run on those copies. These are task #1109's rows to report; they are",
+            "  here as the like-for-like ltx-rt side. The Turbo stills were read by this task; the Mystic ones are task #1109's read, not ours.",
+            "model | seed | tree | forwards | attention | new | kept_50 | kept_100 | kept_min | measure says | stills read by this task (AI) | strip | noise sha256",
+        ]
+        for label, name, src in (("m025", "Mystic 0.25", "s025"), ("v1t", "10Eros-Max Turbo", "s000")):
+            for seed in (42, 43, 44):
+                clip = f"ltxrt-box-{label}-ex4-s{seed}"
+                k, look = box.get(clip), looks.get(clip)
+                if not k:
+                    continue
+                rec = Path(f"/home/smarton/fasth3/data/t1109/out/{src}/{src}-f8-d-s{seed}.json")
+                rec = json.loads(rec.read_text()) if rec.exists() else {}
+                sha = ((rec.get("noise_sha256") or [{}])[0] or {}).get("video", "-")
+                strip = f"strips/{clip}.jpg" if (dest / "strips" / f"{clip}.jpg").exists() else f"/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/strips/{src}-f8-d-s{seed}.jpg"
+                out.append(
+                    f"{name} | {seed} | ltx-rt 2c54fa19e0ee | 8 | all dense (Sol off) | existing (task #1109, same driver, blx04 job {rec.get('job', '-')}) | "
+                    f"{k['kept_50']:.2f} | {k['kept_100']:.2f} | {k['kept_min']:.2f} | {'repainted' if k['kept_min'] < 0.4 else 'kept'} | "
+                    f"{look['read'] + ': ' + look['note'] if look else 'not read by this task'} | {strip} | {sha}"
+                )
     notes = D / "TABLE-notes.txt"
     if notes.exists():
         out += ["", notes.read_text().rstrip()]

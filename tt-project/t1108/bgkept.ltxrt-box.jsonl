@@ -1,0 +1,6 @@
+{"clip": "ltxrt-box-v1t-ex4-s42.mp4", "frames": 243, "kept_25": 0.857, "kept_50": 0.636, "kept_75": 0.591, "kept_100": 0.613, "kept_min": 0.591}
+{"clip": "ltxrt-box-v1t-ex4-s43.mp4", "frames": 243, "kept_25": 0.77, "kept_50": 0.72, "kept_75": 0.58, "kept_100": 0.593, "kept_min": 0.58}
+{"clip": "ltxrt-box-v1t-ex4-s44.mp4", "frames": 243, "kept_25": 0.947, "kept_50": 0.868, "kept_75": 0.854, "kept_100": 0.86, "kept_min": 0.854}
+{"clip": "ltxrt-box-m025-ex4-s42.mp4", "frames": 243, "kept_25": 0.839, "kept_50": 0.452, "kept_75": 0.418, "kept_100": 0.394, "kept_min": 0.394}
+{"clip": "ltxrt-box-m025-ex4-s43.mp4", "frames": 243, "kept_25": 0.808, "kept_50": 0.566, "kept_75": 0.552, "kept_100": 0.26, "kept_min": 0.26}
+{"clip": "ltxrt-box-m025-ex4-s44.mp4", "frames": 243, "kept_25": 0.867, "kept_50": 0.258, "kept_75": 0.214, "kept_100": 0.2, "kept_min": 0.2}

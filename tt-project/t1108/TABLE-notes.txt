@@ -25,3 +25,42 @@ Pairs for the user's own look: pairs/ex4-s<seed>-<arm>-ltxrt-served_left-main_ri
   clips/ltxrt-served-<arm>-ex4-s<seed>.mp4 are copies of those served clips beside main's.
 The look: an AI read stills of main's clips at 0/50/100% (strips/look/), not the playing clips; nobody has watched the clips or pairs.
   No VBench and no audio check were ordered or run.
+The Turbo control (added 18:55 PST 12-01, job 036): it FAILS. The same Turbo file, seeds, start noise, prompt, step grid, all-dense
+  attention, box and export keep the background on ltx-rt 2c54fa19e0ee (task #1109's same-driver rows above: stills kept 3 of 3, kept_min
+  0.59 / 0.58 / 0.85) and repaint it on main through our re-pack (stills repainted 3 of 3, kept_min 0.46 / 0.50 / 0.44). So main's
+  rows for the two re-packed files (Mystic 0.25 and Turbo) do NOT answer whether the Mystic repaint is on main too: main's side of the
+  comparison adds a repaint of its own. Suspects: the re-pack first (the one part that is in neither tree), then main's tree (857 commits
+  behind ltx-rt's H3 work). These rows cannot tell the two apart. HyperFlow and LightX2V load through main's own loader with no re-pack:
+  their rows say whether main's tree alone keeps this background. The clean split (the re-packed Turbo weights run on ltx-rt) is one more
+  device job, outside this task's 5 jobs: a follow-up.
+Reconcile of the two measures (17:55 PST update). Mystic 0.25 kept_min, seeds 42 / 43 / 44: main 0.20 / 0.20 / 0.20; served ltx-rt
+  (relayer, served API) 0.38 / 0.59 / 0.25; ltx-rt same driver (task #1109) 0.39 / 0.26 / 0.20. Turbo: main 0.46 / 0.50 / 0.44; served
+  0.56 / 0.56 / 0.86; ltx-rt same driver 0.59 / 0.58 / 0.85. (a) Served against same driver, both ltx-rt: Turbo agrees on all three seeds
+  and Mystic on 42 and 44; Mystic seed 43 keeps on the served API (0.59) and reads 0.26 through our driver: that gap is inside ltx-rt
+  (served request path against our driver; the served clip's start noise is not on record), not between the trees. (b) Main against
+  ltx-rt same driver: main reads lower with BOTH files (Turbo by 0.08 to 0.41, Mystic by 0.19, 0.06 and 0.00), and Turbo's stills flip from
+  kept to repainted. So main's 0.20 x 3 is the Mystic repaint ltx-rt already shows through our driver plus the extra repaint main's side
+  adds to Turbo as well; it is not evidence that Mystic repaints more, or the same, on main. (c) The measure itself: it read main's Turbo
+  as kept (0.44 to 0.50) where the stills show the sign replaced or the wall covered; a kept_min between 0.4 and about 0.55 needs the stills.
+Every known difference between main's render and ltx-rt's same-driver render, each as checked or not checked:
+  1. weight loader: ltx-rt reads the pruned file as it is (the folded step table, read by lerp); main cannot, so our driver re-packs it
+     (base H3's time embedder, the table unfolded by a fit). CHECKED on CPU only: the re-packed AdaLN output against ltx-rt's formula at
+     17 step times including 0, 0.999 and 1: off by 0.13% of the whole output, 1.4 to 2.4% of its time-dependent part (worst step 4 to 5%).
+     NOT CHECKED: a full forward, or anything on the device.
+  2. start noise for a seed: CHECKED, the same sha256 on seeds 42, 43 and 44 (video and audio) as task #1109's Turbo job 042.
+     The served API's start noise: NOT CHECKED (no record of it in the served clips).
+  3. prompt: CHECKED same text (1215 chars, sha256 f5588a0c87f7). The text encoder's output: NOT CHECKED.
+  4. step grid: CHECKED same (shift 12, the 9 sigmas above, 8 forwards, Euler).
+  5. attention: mode CHECKED, all dense on both (main has no Sol switch; ltx-rt ran with H3_SOL_ATTN=0, pattern dddddddd). The dense
+     attention code differs between the trees and its output was NOT CHECKED.
+  6. start-frame conditioning: CHECKED by reading the code only: the keyframe encode and the noise-augment to t = 0.999 are the same
+     in both trees, apart from ltx-rt's optional low-res first stage (off here). Tensors NOT CHECKED.
+  7. the rest of the H3 pipeline: NOT CHECKED. 15 files differ between the trees (+3005 / -1189 lines: pipeline 2004 changed lines,
+     policy.py 294, scheduler.py 51, packing.py 15).
+  8. weights on the device: ltx-rt took Turbo from its own dit_cache, main converted the re-packed weights in memory under main's
+     policy.py. NOT CHECKED.
+  9. frames and export: CHECKED same for the same-driver rows (243 frames, x264 veryfast crf 17 from lossless frames). The served cells
+     differ here (245 frames, the serving box's own export run).
+  10. box and driver: same box (blx04), our own drivers on both (drive_t1108.py on main, drive_t1109.py on ltx-rt), not the served API.
+  11. VAE decode and audio decode code: NOT CHECKED.
+Pairs with the same-driver ltx-rt clip on the left: pairs/ex4-s<seed>-<arm>-ltxrt-samedriver_left-main_right.mp4 (Mystic and Turbo).

@@ -1,5 +1,14 @@
 {
  "main-m025-ex4-s42": {"read": "repainted", "note": "50%: only the sign's lower line is left, moved right and up while the characters stay put; plant shelves and a shelf wall that frame 0 lacks cover the left and back. 100%: the sign is a strip at the top edge, word Greenfield gone; shelves of plants over the wall"},
  "main-m025-ex4-s43": {"read": "repainted", "note": "50%: sign and wall still there (a small zoom in). 100%: the sign is a green band with no readable words; new plant shelves on the left and a new small green sign in the middle of the wall"},
- "main-m025-ex4-s44": {"read": "repainted", "note": "50% and 100%: the Greenfield sign is gone; the whole wall behind the counter is plant shelves that frame 0 lacks"}
+ "main-m025-ex4-s44": {"read": "repainted", "note": "50% and 100%: the Greenfield sign is gone; the whole wall behind the counter is plant shelves that frame 0 lacks"},
+ "main-v1t-ex4-s42": {"read": "repainted", "note": "50%: the word Greenfield is still there, but a row of potted plants on shelves that frame 0 lacks covers the sign's lower line and the wall under it. 100%: Greenfield still readable, its lower line gone, a shelf row of potted plants across the wall behind the counter (partial repaint: the sign's word stays)"},
+ "main-v1t-ex4-s43": {"read": "repainted", "note": "50%: sign and wall still there. 100%: the Greenfield sign is replaced by a green sign reading 'Welcome to', with plant shelves at the upper left that frame 0 lacks"},
+ "main-v1t-ex4-s44": {"read": "repainted", "note": "50% and 100%: the Greenfield sign is gone, replaced by a lit panel of shelves with potted plants"},
+ "ltxrt-box-v1t-ex4-s42": {"read": "kept", "note": "50% and 100%: Greenfield sign, wall, flower shelves and price sign still there (a slow zoom in only)"},
+ "ltxrt-box-v1t-ex4-s43": {"read": "kept", "note": "50% and 100%: Greenfield sign, wall, flower shelves and price sign still there (a slow zoom in only)"},
+ "ltxrt-box-v1t-ex4-s44": {"read": "kept", "note": "50% and 100%: sign, wall and shelves as in frame 0, no zoom"},
+ "ltxrt-served-v1t-ex4-s42": {"read": "kept", "note": "50% and 100%: sign and wall still there (zoom only)"},
+ "ltxrt-served-v1t-ex4-s43": {"read": "kept", "note": "50% and 100%: sign and wall still there (zoom only)"},
+ "ltxrt-served-v1t-ex4-s44": {"read": "kept", "note": "50% and 100%: sign and wall still there"}
 }
