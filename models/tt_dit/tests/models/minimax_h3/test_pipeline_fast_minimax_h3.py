@@ -19,7 +19,6 @@ from loguru import logger
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
-from ....models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT
@@ -62,7 +61,6 @@ HEIGHT, WIDTH = 768, 1344
 DURATIONS_S = (15,)
 SEED = 0
 PROMPT = CALIBRATED_FOX_PROMPT
-SPARSITY = 0.9
 
 # 362 LoRA pairs, 82 `.diff`/`.diff_b` and one VSA gate per transformer block.
 FASTH3_LORA_TARGETS = 362
@@ -90,9 +88,6 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s):
         dit_fsdp=False,
         vae_output_type="yuv420",
         lora_path=lora_path,
-        video_shift=VIDEO_SHIFT,
-        audio_shift=AUDIO_SHIFT,
-        vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY),
     )
 
     # A cache hit merged nothing this run; its entry is keyed on this adapter's digest and strength.
@@ -132,7 +127,7 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s):
         num_frames=num_frames,
         fps=MINIMAX_H3_FPS,
         num_inference_steps=FASTH3_NUM_GRID_POINTS,
-        extra_lines=(f"adapter {Path(lora_path).name}", f"VSA sparsity {SPARSITY}"),
+        extra_lines=(f"adapter {Path(lora_path).name}", f"VSA sparsity {pipeline.vsa_config.sparsity}"),
     )
 
     check_audio_sanity(
@@ -183,7 +178,6 @@ def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set):
         dit_fsdp=True,
         vae_output_type="yuv420",
         pdd_export_dir=export,
-        vsa_config=MiniMaxH3PDDPipeline.export_vsa_config(export),
     )
     steps = pipeline.pdd.num_forwards + 1
     request = dict(references=references, num_frames=num_frames, height=height, width=width, seed=SEED)
