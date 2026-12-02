@@ -313,13 +313,6 @@ TEST_F(MeshDeviceFixture, TestDeviceToHostMemChannelAssignment) {
 
 // Test to ensure writing from 16B aligned L1 address to 16B aligned PCIe address works
 TEST_F(MeshDeviceFixture, TensixTestL1ToPCIeAt16BAlignedAddress) {
-    // Zebu emulation has no host-memory bridge. aether's emulation adapter has no AxiRamUMD models (it logs "AXI RAM
-    // UMD callbacks are not supported in emulation mode"), so NOC writes to the PCIe tile never reach host sysmem and
-    // the kernel waits at its write barrier forever. RTL simulation (vcs-*) does have the bridge.
-    if (MetalContext::instance().rtoptions().get_simulator_name().starts_with("emu-")) {
-        GTEST_SKIP() << "Skipped on Zebu emulation: writes from the device to host memory over PCIe are not "
-                        "supported in emulation mode.";
-    }
     auto mesh_device = this->devices_.at(0);
     auto* device = mesh_device->impl().get_devices()[0];
     auto& cq = mesh_device->mesh_command_queue();
