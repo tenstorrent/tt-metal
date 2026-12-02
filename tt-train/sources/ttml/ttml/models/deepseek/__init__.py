@@ -199,9 +199,13 @@ class DeepSeek(AbstractModuleBase):
 
 
 from .flops import calculate_flops_per_token
+from .safetensors_loader import export_hf_checkpoint, export_hf_model, load_from_safetensors
 
 __all__ = [
     "DeepSeek",
     "DeepSeekConfig",
     "calculate_flops_per_token",
+    "export_hf_checkpoint",
+    "export_hf_model",
+    "load_from_safetensors",
 ]
