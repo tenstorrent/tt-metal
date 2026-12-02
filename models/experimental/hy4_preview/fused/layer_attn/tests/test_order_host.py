@@ -55,6 +55,8 @@ def placed_binary(tmp_path_factory):
 # places handed over in the fixed order): the column stage (7 partners), the row stage (3), a pair (1)
 @pytest.mark.parametrize("partners", [7, 3, 2, 1])
 def test_placed_every_arrival_order(placed_binary, partners):
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     out = subprocess.run([str(placed_binary), str(partners)], capture_output=True, text=True)
     assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
     cases, longest = (int(v) for v in out.stdout.split())

@@ -24,6 +24,8 @@ def expected(top, start, chip, cap):
 
 def test_row_range(tmp_path):
     exe = tmp_path / "host_ranges"
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     subprocess.run(
         ["g++", "-std=c++17", "-O2", "-Wall", "-Werror", "-o", str(exe), str(HERE / "host_ranges.cpp")], check=True
     )
@@ -37,10 +39,15 @@ def test_row_range(tmp_path):
         (5, 9, 0, 2048),
     ]
     for _ in range(4000):
+        # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+        # bearer:disable python_lang_weak_random
         top = rng.choice([rng.randrange(0, 5000), rng.randrange(0, 1 << 20), rng.randrange(4000, 4200)])
+        # bearer:disable python_lang_weak_random
         start = rng.choice([0, rng.randrange(0, top + 2), max(0, top - rng.randrange(0, 3000))])
+        # bearer:disable python_lang_weak_random
         cases.append((top, start, rng.randrange(32), rng.choice([2048, 2048, 128, 1])))
     text = "".join(f"{t} {s} {c} {k}\n" for t, s, c, k in cases)
+    # bearer:disable python_lang_os_command_injection
     out = subprocess.run([str(exe)], input=text, capture_output=True, text=True, check=True).stdout.split("\n")
     total = 0
     for (top, start, chip, cap), line in zip(cases, out):

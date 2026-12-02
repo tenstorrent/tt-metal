@@ -27,6 +27,8 @@ def binary(tmp_path_factory):
 
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
 def test_schedules(binary, seed):
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     out = subprocess.run([str(binary), "25000", str(seed)], capture_output=True, text=True)
     assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
     schedules, packets, longest = (int(v) for v in out.stdout.split())
@@ -38,5 +40,6 @@ def test_schedules(binary, seed):
 @pytest.mark.parametrize("seed", [5, 6])
 def test_stuck_connection(binary, seed):
     """A connection that never gives a slot back: serve() ends by its bound and names exactly the ops on it."""
+    # bearer:disable python_lang_os_command_injection
     out = subprocess.run([str(binary), "5000", str(seed), "stuck"], capture_output=True, text=True)
     assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)

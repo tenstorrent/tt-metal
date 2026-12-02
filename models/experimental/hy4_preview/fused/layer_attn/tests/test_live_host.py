@@ -28,6 +28,8 @@ def binary(tmp_path_factory):
 
 @pytest.mark.parametrize("sources", [7, 3, 1])
 def test_live_host(binary, sources):
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
     out = subprocess.run([str(binary), str(sources)], capture_output=True, text=True)
     assert out.returncode == 0, out.stdout + out.stderr
     # every live row reads one partial from every source; a pass without a live row sends row 0

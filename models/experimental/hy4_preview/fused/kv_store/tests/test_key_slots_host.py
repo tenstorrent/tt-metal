@@ -28,6 +28,8 @@ def test_slots_for_a_pool():
     with pytest.raises(AssertionError):  # allow-pytest.raises: a host assertion, no device
         fr.key_slots_for(769, 96)  # (more than 8 slots of the longest conversation: no table could reach the rest)
     for _ in range(2000):
+        # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
+        # bearer:disable python_lang_weak_random
         cap, pool = random.randint(1, 128), random.randint(1, 1024)
         if pool > 8 * cap:
             continue
@@ -39,7 +41,9 @@ def test_pool_for_given_slots_is_todays_rule():
     """slots=8: the rule PrefillDecodeModel has without the switch: the key store first, the rest in latent frames,
     at most the key store's frames."""
     for _ in range(2000):
+        # bearer:disable python_lang_weak_random
         cap = random.choice([4, 32, 64, 96, 128])
+        # bearer:disable python_lang_weak_random
         room = random.randint(0, 16_000) * MIB
         want = min((room - 8 * cap * IDX.frame_bytes_per_chip) // LAT.frame_bytes_per_chip, 8 * cap)
         assert fr.pool_for(room, LAT, IDX, cap, slots=8) == (max(want, 0), 8)
@@ -47,7 +51,9 @@ def test_pool_for_given_slots_is_todays_rule():
 
 def test_pool_for_auto_is_the_best_of_every_slot_count():
     for _ in range(3000):
+        # bearer:disable python_lang_weak_random
         cap = random.choice([1, 2, 4, 32, 64, 96, 128])
+        # bearer:disable python_lang_weak_random
         room = random.randint(0, 16_000) * MIB
         pool, k = fr.pool_for(room, LAT, IDX, cap)
         every = {s: fr.pool_for(room, LAT, IDX, cap, slots=s)[0] for s in range(1, 9)}
@@ -117,6 +123,7 @@ def test_tables_of_k_slots(slots, cap):
     assert len({t[0] for t in start}) == 8
     # a conversation of the longest length whose frames lie in every slot, in any order
     rng = random.Random(slots * 1000 + cap)
+    # bearer:disable python_lang_weak_random
     ids = rng.sample(range(store.frames), min(cap, store.frames))
     table = store.table(ids)
     assert all(v == fr.UNMAPPED for v in table[len(ids) :])

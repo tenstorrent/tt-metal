@@ -56,7 +56,8 @@ async def main():
     args = ap.parse_args()
     rng = random.Random(args.seed)
     # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
-    rand = lambda n: [LOW + rng.randrange(SPAN) for _ in range(n)]  # nosec B311
+    # bearer:disable python_lang_weak_random
+    rand = lambda n: [LOW + rng.randrange(SPAN) for _ in range(n)]
     bad, lines = 0, []
 
     def check(name, prompt, got, n):
