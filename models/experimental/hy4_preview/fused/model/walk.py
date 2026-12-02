@@ -97,9 +97,14 @@ class WalkMismatch(RuntimeError):
     it goes up through the device loop (Scheduler._run: ``fatal``; the server answers errors and /health 503 until
     it is stopped; the device is at rest and is closed the normal way). Nothing is queued when it is raised.
     The text ENDS with MARK: /health shows the last 400 characters of the loop's traceback, and a driver that sees the
-    word there knows the server is stopped, not hung (a SIGTERM closes it)."""
+    word there knows the server is stopped, not hung. What closes it depends on who runs the loop: the standalone
+    server (server.py) waits for a SIGTERM, which closes the device; under ``vllm serve`` the plugin's loop has the
+    engine release the model and close the mesh itself, and the engine process then ends without a signal."""
 
-    MARK = "[WalkMismatch: the device loop stopped itself; the device is at rest; SIGTERM closes it]"
+    MARK = (
+        "[WalkMismatch: the device loop stopped itself; the device is at rest; the standalone server: SIGTERM "
+        "closes it; vllm serve: the engine closes the mesh itself and ends]"
+    )
 
     def __init__(self, text):
         super().__init__(f"{text} {self.MARK}")
