@@ -455,6 +455,61 @@ def test_slot_attention_kv_take_their_configs_in_decode_only(monkeypatch, calls,
         assert out == "base" and not calls
 
 
+# The folded [q | k | v | gate] input projection of a full-attention layer (one user per chip) as a prefill call.
+QKVG = mc.DECODE_MATMULS["slot_qkvg"]
+
+
+def _prefill_qkvg(tokens, **kwargs):
+    return mc.prefill_2d_config(tokens, QKVG.k, QKVG.n, QKVG.weight_dtype, GALAXY_GRID, **kwargs)
+
+
+@pytest.mark.parametrize("tokens", [128, 1024, 1536, 1600])
+def test_a_prefill_block_that_fits_keeps_the_automatic_program(tokens):
+    """Up to 5 x 35 tiles per core (1,171,840 B) the whole block is far enough from a core's L1."""
+    assert _prefill_qkvg(tokens) is None
+
+
+@pytest.mark.parametrize("tokens, per_core_m, block", [(1664, 6, (3, 35)), (1792, 6, (3, 35)), (2048, 7, (7, 7))])
+def test_a_prefill_block_near_the_l1_limit_is_chosen_from_the_shapes(tokens, per_core_m, block):
+    """6 x 35 tiles per core need 1,390,976 B, which the Galaxy's L1 holds or not depending on a few kilobytes of other
+    allocations: the block is the one ttnn falls back to (3 x 35; 7 x 7 for the 7 x 35 that never fits)."""
+    config = _prefill_qkvg(tokens)
+    assert (config.per_core_M, config.per_core_N) == (per_core_m, 35)
+    assert (config.out_block_h, config.out_block_w) == block
+    assert config.per_core_M % config.out_block_h == 0 and config.per_core_N % config.out_block_w == 0
+    assert config.out_block_h % config.out_subblock_h == 0 and config.out_block_w % config.out_subblock_w == 0
+    assert config.out_subblock_h * config.out_subblock_w <= mc.MAX_DEST_TILES[True]
+    assert (*_grid(config), config.in0_block_w) == (GALAXY_GRID.x, GALAXY_GRID.y, 1)
+    assert mc.l1_estimate(config, QKVG.weight_dtype) <= mc.PREFILL_L1_CB_BUDGET_BYTES
+
+
+def test_the_whole_1792_token_block_is_the_one_at_the_l1_limit():
+    whole = _prefill_qkvg(1792, budget=1 << 21)
+    assert whole is None  # with room for it, the whole 6 x 35 block: the automatic program
+    assert 1_388_288 < 6 * 35 * (2048 + 4096) + 2 * 6 * 2048 + 2 * 35 * 1088 < 1_393_920  # the two measured L1 states
+
+
+def test_a_tighter_budget_reduces_the_block_further():
+    config = _prefill_qkvg(1792, budget=512 << 10)
+    assert (config.out_block_h, config.out_block_w) == (6, 7)  # 42 tiles: 3 x 35 and 2 x 35 are above 512 KB
+    assert mc.l1_estimate(config, QKVG.weight_dtype) <= 512 << 10
+
+
+@pytest.mark.parametrize("rows, pinned", [(1792, True), (1536, False), (1, False)], ids=["limit", "fits", "decode"])
+def test_slot_attention_projection_pins_the_block_near_the_l1_limit(monkeypatch, rows, pinned):
+    """Qwen38SlotAttention._col_proj: the shape-derived config for the chunk at the limit, qwen36's call otherwise."""
+    monkeypatch.setattr(TPAttention, "_col_proj", lambda self, x, w, progcfg: "automatic")
+    linear = []
+    monkeypatch.setattr(ttnn, "linear", lambda x, w, **kwargs: linear.append(kwargs) or "pinned")
+    attn = _slot(True, fused=True)
+    x = SimpleNamespace(shape=(1, 1, rows, QKVG.k), dtype=ttnn.bfloat16)
+    weight = SimpleNamespace(shape=(QKVG.k, QKVG.n), dtype=QKVG.weight_dtype)
+    assert attn._col_proj(x, weight, None) == ("pinned" if pinned else "automatic")
+    if pinned:
+        assert repr(linear[0]["program_config"]) == repr(_prefill_qkvg(rows))
+        assert linear[0]["memory_config"] == ttnn.DRAM_MEMORY_CONFIG
+
+
 @pytest.mark.parametrize("on, rows, takes_config", [(True, 1, True), (True, 2 * TILE, False), (False, 1, False)])
 def test_slot_attention_out_takes_its_config_in_decode_only(monkeypatch, calls, on, rows, takes_config):
     monkeypatch.setattr(TPAttention, "_wo_proj", lambda self, x, w: "qwen36")

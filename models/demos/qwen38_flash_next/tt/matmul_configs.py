@@ -512,6 +512,65 @@ def call_program_config(enabled, name, x, w, device_grid, batch=1):
     return decode_program_config(name, x.shape[-2], x.shape[-1], w.shape[-1], w.dtype, device_grid, batch=batch)
 
 
+# ------------------------------------------------------------------------------------------- prefill projections
+# A prefill projection [m, k] x [k, n] with its input, weight and output interleaved in DRAM runs ttnn's automatic 2D
+# program on the whole device grid: ceil(mt / rows) x ceil(nt / cols) output tiles per core. ttnn takes that whole
+# per-core block as the program's output block only when its circular buffers fit the L1 that is free at the call (up
+# to the lowest allocated L1 address), and a smaller block otherwise. A block that only just fits therefore gets one
+# program on an emptier L1 and another one a few kilobytes later, and no program may compile once a trace exists
+# (Qwen38FlashNextModel.ensure_warm). Measured on the Galaxy (12 x 10 grid, 1,436,800 B of L1 per core, 39 to 43 KB of
+# it allocated at the call): the folded [q | k | v | gate] projection of a 1792-token row-split step (6 x 35 tiles per
+# core, 1,390,976 B of buffers) took the whole block at the warm-up, with 1,393,920 B free, and a 3 x 35 block when
+# serving, with 1,388,288 B free. Such a call gets its config here, from its shapes alone.
+# A whole block above this is not left to the L1 of the moment; the budget leaves ~125 KB of a core's L1 to others.
+PREFILL_L1_CB_BUDGET_BYTES = 1280 << 10
+
+
+def _divisors(n):
+    return [d for d in range(n, 0, -1) if n % d == 0]
+
+
+def prefill_2d_config(m, k, n, weight_dtype, device_grid, fp32_acc=True, budget=PREFILL_L1_CB_BUDGET_BYTES):
+    """Program config of a prefill projection [m, k] x [k, n] (bf16 in and out, everything interleaved in DRAM) whose
+    whole per-core output block does not fit `budget` (l1_estimate): ttnn's automatic 2D program with the output block
+    chosen as ttnn chooses it (the largest block of divisors of the per-core block that fits, the squarest of equally
+    large ones, K steps reduced before the block), against the fixed budget instead of the free L1 of the moment.
+    None when the whole block fits: ttnn then takes it too, so the caller keeps the automatic program."""
+    cols, rows = device_grid.x, device_grid.y
+    mt, kt, nt = (-(-d // TILE) for d in (m, k, n))
+    per_core_m, per_core_n = -(-mt // rows), -(-nt // cols)
+    in0_block_w = kt // cols if kt % cols == 0 else 1
+
+    def config(block_h, block_w, block_k):
+        sub_h, sub_w = _subblock(block_h, block_w, fp32_acc)
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(cols, rows),
+            in0_block_w=block_k,
+            out_subblock_h=sub_h,
+            out_subblock_w=sub_w,
+            out_block_h=block_h,
+            out_block_w=block_w,
+            per_core_M=per_core_m,
+            per_core_N=per_core_n,
+            transpose_mcast=False,
+            fused_activation=None,
+            fuse_batch=False,
+        )
+
+    def fits(candidate):
+        return l1_estimate(candidate, weight_dtype, fp32_acc=fp32_acc) <= budget
+
+    if fits(config(per_core_m, per_core_n, in0_block_w)):
+        return None
+    blocks = [(h, w) for h in _divisors(per_core_m) for w in _divisors(per_core_n)]
+    for block_h, block_w in sorted(blocks, key=lambda b: (-b[0] * b[1], max(b) / min(b))):
+        for block_k in _divisors(in0_block_w):
+            candidate = config(block_h, block_w, block_k)
+            if fits(candidate):
+                return candidate
+    return config(1, 1, 1)
+
+
 # ------------------------------------------------------------------------------- QSA indexer block scores (TEN-149)
 # The block scores of one decode / verify step's n queries (one user per chip, every indexer head on the chip) against
 # `width` pooled block keys (slot_attention.SlotQSAIndexer._fast_block_scores):
