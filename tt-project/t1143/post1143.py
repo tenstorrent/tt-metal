@@ -201,7 +201,7 @@ def windows(scene):
 def frames_of(clip):
     p = run([FP, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(clip)], capture_output=True, text=True)
     w, h = (int(x) for x in p.stdout.strip().split(",")[:2])
-    raw = run([FF, "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], capture_output=True).stdout
+    raw = run([FF, "-v", "error", "-i", str(clip), "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], capture_output=True).stdout  # the frames as stored
     fs = w * h * 3 // 2
     n = len(raw) // fs
     buf = np.frombuffer(raw, np.uint8)[: n * fs].reshape(n, fs)
@@ -352,9 +352,41 @@ def page():
     print(f"POST1143 page {OUT / 'pages' / 'index.html'}", flush=True)
 
 
+BY_CODE = ("Its speed defaults, by our tree's code and not from a job record: matmul mode balanced, to_qkv, FF-up and ring attention "
+           "matmuls LoFi (on for every ComfyUI-layout file at any length); no Sol-Attn, low-res steps or step cache at 10 s.")
+
+
+def pair_text(mine, front, by, got):
+    """One of our clips beside the front-door clip of the same seed: paths, crops, what was seen, each clip's speed defaults."""
+    r, f = by[mine], by[front]
+    same = {k: (a, b) for k, a, b in (("seed", r.get("seed"), f.get("seed")), ("size", got.get(mine, {}).get("size"), got.get(front, {}).get("size")),
+                                      ("frames", got.get(mine, {}).get("frames"), got.get(front, {}).get("frames")))}
+    differ = {k: v for k, v in same.items() if v[0] is None or v[0] != v[1]}
+    noise = (r.get("noise_sha256") or [{}])[0].get("video", "")[:16]
+    out = [f"{title(r)} beside the front-door clip, {r['scene']}, seed {r.get('seed')} (ours first):",
+           r["clip"], f["from"] if f.get("from") else f["clip"],
+           f"Difference videos (x8): {OUT / 'diff'}/diff-{mine}.mp4 and diff-{front}.mp4. Crops x3 at frames 120 and 216: {OUT / 'crops'}/{mine}-*.png and {front}-*.png. Page: {OUT / 'pages' / 'index.html'}"]
+    if os.environ.get("POST1143_SEEN"):
+        out.append("What I see: " + os.environ["POST1143_SEEN"])
+    if differ:
+        out.append("NOT the same start: " + ", ".join(f"{k} {v[0]} against {v[1]}" for k, v in differ.items()) + ".")
+    else:
+        size = same["size"][0]
+        out.append(f"Seed {same['seed'][0]}, {size[0]}x{size[1]} and {same['frames'][0]} frames in both: the same start noise if serving passes the seed on unchanged (task #1123's check; ours {noise}).")
+    out.append(f"Ours: blx04 job {r.get('job')}, device time {r.get('render_s')} s, rendered {r.get('rendered')}, release {(r.get('release') or r.get('commit') or '')[:12]}. {switches(r)}")
+    out.append(f"Front door: mode {f.get('served_mode_id')}, rendered {f.get('rendered')} on {f.get('box')} ({f.get('job')}), {f.get('render_s')} s, serving's own release, the stream as delivered. "
+               + (BY_CODE if "10eros" in (f.get("served_mode_id") or "") else "Its speed defaults are serving's: not read."))
+    return out
+
+
 def text(names):
     """The notify text for the named clips: paths first, then each clip's switches from its job's records."""
     by = {r["name"]: r for r in rows()}
+    got = json.loads((OUT / "measures.json").read_text()) if (OUT / "measures.json").exists() else {}
+    mine, front = [n for n in names if by[n].get("source") in JOBS], [n for n in names if by[n].get("source") not in JOBS]
+    if len(names) == 2 and len(mine) == 1 and len(front) == 1:
+        print("\n".join(pair_text(mine[0], front[0], by, got)))
+        return
     out = [f"Full-steps clips ({', '.join(names)}), colour clip then its difference video (x8):"]
     for n in names:
         out.append(f"{title(by[n])}: {by[n]['clip']} | {OUT / 'diff' / ('diff-' + n + '.mp4')}")
@@ -448,4 +480,5 @@ if __name__ == "__main__":
     else:
         export_label(arg)
         measure()
+        crops()
         page()
