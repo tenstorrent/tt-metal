@@ -253,7 +253,7 @@ Program create_quasar_compile_stress_program(
         }
     }
 
-    return BuildProgramFromSpec(mesh_device, spec);
+    return BuildProgramFromSpec(mesh_device, distributed::MeshCoordinateRange(mesh_device.shape()), spec);
 }
 
 struct StressResult {

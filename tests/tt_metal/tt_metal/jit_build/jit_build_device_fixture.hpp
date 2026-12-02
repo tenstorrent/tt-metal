@@ -89,7 +89,8 @@ protected:
     }
 
     Program build_program_from_spec(const ProgramSpec& spec) {
-        return BuildProgramFromSpec(*devices_.at(0), spec);
+        distributed::MeshDevice& mesh_device = *devices_.at(0);
+        return BuildProgramFromSpec(mesh_device, distributed::MeshCoordinateRange(mesh_device.shape()), spec);
     }
 
     // compile() alone: recipes need no allocation, so compile_and_allocate is not needed.
