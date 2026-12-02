@@ -97,23 +97,6 @@ def split_mantissa(
     return high, values.to(torch.float32) - high
 
 
-def operand_halves(
-    srcA: torch.Tensor,
-    srcB: torch.Tensor,
-    split: Tuple[int, int],
-    phase: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """The slice of each operand that fidelity `phase` multiplies."""
-    a_bits, b_bits = split
-    a_half, b_half = PHASE_OPERAND_HALVES[phase]
-    a_hi, a_lo = split_mantissa(srcA, a_bits)
-    b_hi, b_lo = split_mantissa(srcB, b_bits)
-    return (
-        a_hi if a_half is MantissaHalf.HIGH else a_lo,
-        b_hi if b_half is MantissaHalf.HIGH else b_lo,
-    )
-
-
 class OperandSplit:
     """Both operands of one multiply, split once into the halves phases pick from.
 

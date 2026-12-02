@@ -306,7 +306,6 @@ multiply and the matmul because the two decompose identically.
 | Member | Notes |
 |---|---|
 | `split_mantissa(values, keep_bits)` | `(high, low)` where `low = value - high`. |
-| `operand_halves(srcA, srcB, split, phase)` | The slice of each operand a phase multiplies. |
 | `min_normal_exponent(dest_format)` | The lowest exponent Dest holds as a normal, or `None` for an integer. |
 | `ieee_exponent(values)` | `frexp`'s exponent minus one, which is the field an IEEE float stores. |
 | `pre_carry_dead_lanes(srcA, srcB, min_exponent)` | The lanes the flush rule kills. Depends on the operands alone, so one multiply needs it once however many phases it runs. |
