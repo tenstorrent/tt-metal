@@ -6,3 +6,20 @@
 {"event":"verdict","idea":"bank_adjacent_placement","verdict":"WIN","Q2198":"950->877","Q2221":"1106->1006","F320":"1762->1588","carve_out":"tiles>=cores measured regression (Q2188 +8-10%), L1 flat->default","ts":"2026-11-28T01:46:39+01:00"}
 {"event":"verdict","idea":"subtile_split","verdict":"WIN","Q2228":"1150->1015 (stock 1130)","carve_out":"packer-only arms measured regression","ts":"2026-11-28T02:40:51+01:00"}
 {"event":"graduation_summary","graduated":["zone_gating","pure_copy_R0","int32_bf16_rne","inits_once","live_faces+one_packet","bank_placement","subtile_split"],"result":"65/65 production cases faster than stock (min 1.05x Q2218); golden 71/71; unit 111+1xf","ts":"2026-11-28T02:40:51+01:00"}
+{"event":"breakdown","round":2,"focus":"F322","full_ns":1486809,"noc_only_no_moves":1280863,"writes_only":917723,"reads_only":676641,"moves_only":577563,"all_stubbed":36516,"no_write":950858,"no_read":1102719,"floor_dram_peak_ns":1057000,"ranked":["dram write throughput (292GB/s writes-only vs 397 reads-only)","row moves exposed ~206us (578us alone)","per-block DMA queue drain between blocks"],"ts":"2026-12-01T23:05:43+01:00"}
+{"event":"idea","round":2,"slug":"rm_write_two_noc","ts":"2026-12-01T23:06:03+01:00"}
+{"event":"idea","round":2,"slug":"rm_dram_multi_endpoint","ts":"2026-12-01T23:06:03+01:00"}
+{"event":"idea","round":2,"slug":"rm_continuous_inflight","ts":"2026-12-01T23:06:03+01:00"}
+{"event":"idea","round":2,"slug":"rm_dm_only_convert","ts":"2026-12-01T23:06:03+01:00"}
+{"event":"idea","round":2,"slug":"rm_faster_movers","ts":"2026-12-01T23:06:03+01:00"}
+{"event":"idea","round":2,"slug":"tile_bank_affine","ts":"2026-12-01T23:06:03+01:00"}
+{"event":"verdict","slug":"rm_write_two_noc","verdict":"REGRESSION","ts":"2026-12-02T00:22:21+01:00"}
+{"event":"verdict","slug":"rm_dram_multi_endpoint","verdict":"WIN","ts":"2026-12-02T00:22:21+01:00"}
+{"event":"verdict","slug":"rm_continuous_inflight","verdict":"NULL","ts":"2026-12-02T00:22:21+01:00"}
+{"event":"verdict","slug":"rm_dm_only_convert","verdict":"WIN_NARROW","ts":"2026-12-02T00:22:21+01:00"}
+{"event":"verdict","slug":"rm_faster_movers","verdict":"WIN","ts":"2026-12-02T00:22:21+01:00"}
+{"event":"verdict","slug":"tile_bank_affine","verdict":"WIN_SMALL_WITH_REGRESSIONS","ts":"2026-12-02T00:22:21+01:00"}
+{"event":"graduation","slug":"rm_dram_multi_endpoint","F322":[1495318,1316980],"F317":[353381,322067],"domain":"all NoC1 writers","carveouts":[],"ts":"2026-12-02T00:48:24+01:00"}
+{"event":"graduation","slug":"rm_faster_movers","F322_on_ep":[1321182,1204817],"F317_on_ep":[322241,312740],"domain":"all R2","carveouts":[],"ts":"2026-12-02T01:09:14+01:00"}
+{"event":"not_graduated","slugs":{"rm_dm_only_convert":"superseded by endpoint+movers (1233686/1281270 vs 1198956)","tile_bank_affine":"Q2218 -2.6% inside noise, Q2224 -4.6%, Q2185 +15% needs carve-out + second split path","rm_write_two_noc":"regression","rm_continuous_inflight":"null"},"ts":"2026-12-02T01:09:14+01:00"}
+{"event":"final","F322":[1495318,1205677],"F317":[353381,312088],"golden":"71/71","guard":"no regression beyond noise; Q2218 7987 vs stock 8112","ts":"2026-12-02T01:09:14+01:00"}

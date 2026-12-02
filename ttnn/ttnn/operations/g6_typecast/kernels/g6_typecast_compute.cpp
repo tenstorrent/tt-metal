@@ -101,6 +101,9 @@ void kernel_main() {
 #else
             constexpr uint32_t part = 2;
 #endif
+            // One zone per block per TRISC (the DM kernels already spend 2 per block: a third would pass the
+            // per-RISC marker budget on F322 and silently drop records). Includes the wait for GO.
+            G6_ZONE("RM_COMPACT_HELP");
             g6_rm::help_block(
                 mailbox,
                 g6_rm::kMbCompact,
@@ -116,6 +119,7 @@ void kernel_main() {
         eltwise_chain<InitReconfigOwner::Caller>(
             shape, CopyTile<in_spec_hoisted>{dfb_in}, element(), PackTile<out_spec_hoisted>{dfb_out});
 #if defined(G6_RM_MOVERS) && defined(TRISC_PACK)
+        G6_ZONE("RM_EXPAND_HELP");  // includes the wait for GO
         g6_rm::help_block(
             mailbox,
             g6_rm::kMbExpand,

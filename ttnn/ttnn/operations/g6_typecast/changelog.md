@@ -323,3 +323,118 @@ Nulls and options measured but not graduated:
 - Golden test progress: targeted slice (F322, F317, Q2189, F321, Q2218, Q2232, Q2185, P39, every ROW_MAJOR cell) 23/23. Unit dir: 120 passed, 1 expected xfail.
 - Issues encountered: the `noc_estimate` CLI is not built in this checkout, so the DM ceiling comes from device ablations only.
 - Tests added: `test_g6_typecast_rm_row_knobs` in test_g6_typecast_perf.py (granule and stagger knobs forced on: ragged / w6 / odd-row shapes).
+
+## Perf 2 — perf tournament, round 2: the uint8 ROW_MAJOR focus (F322, F317)
+- Date: 2026-12-02. Board: p150b (Blackhole), chip 0, 1350 MHz, 110 worker cores.
+- How times were taken: `DEVICE KERNEL DURATION` in ns, the median of launches 2..12 of the case bench, one profiler
+  session per case, stage zones off (`perf_experiments/_coord2/bench.sh`, which wraps
+  `generated/meta/g6_typecast/bench/bench_cases.py`). Stock is timed as a black box (`BENCH_SIDE=stock`).
+- Only cells of more than 32 tiles were timed. Raw runs are in `perf_experiments/_coord2/`.
+- **Outcome:** 6 ideas measured. 2 graduated, 1 was a narrow win that the graduated pair beat, 1 was a small TILE win
+  not graduated (it needs a carve-out), and 2 were null or regressions.
+  - F322: 1 495 318 → 1 205 677 ns (−19.4 %; stock 14.6 ms).
+  - F317: 353 381 → 312 088 ns (−11.7 %).
+  - Golden 71/71 after every commit. Unit dir: 120 passed, 1 expected xfail. SUPPORTED, EXCLUSIONS and the precision
+    contract are unchanged.
+
+### Measured breakdown (Step 1) and ranked bottleneck — F322, cumulative ablation (stubbed payload, sync kept)
+| variant | ns |
+|---|---|
+| full | 1 486 809 |
+| no row moves (NoC only) | 1 280 863 |
+| no writes | 950 858 |
+| no reads | 1 102 719 |
+| writes only (reads + moves stubbed) | 917 723 (≈ 292 GB/s on 268 MB of 64 B slots) |
+| reads only (writes + moves stubbed) | 676 641 (≈ 397 GB/s) |
+| row moves only (no NoC) | 577 563 |
+| everything stubbed | 36 516 |
+
+- **Roofline gate:** DRAM at the measured chip peak (376 B/cycle ≈ 508 GB/s) moves the 537 MB of slot traffic in
+  ≈ 1.06 ms. The NoC-only run is at 82 % of that, so headroom remains.
+- **Ranked bottleneck:**
+  1. DRAM write throughput: writes alone run at 0.74× the read rate on the same slots.
+  2. The row moves: 578 µs on their own, of which ≈ 206 µs lands on the critical path.
+  3. DMA queues drain at every block boundary.
+- **This confirms the operator's diagnosis (the writes bind),** and adds that the moves are the second cost.
+- **Instrumentation:** the existing `G6_ZONE` stage zones (READ_BLOCK, READ_WAIT_SPACE, WRITE_BLOCK, WRITE_WAIT_DATA,
+  CONVERT). The new TRISC mover paths get `RM_COMPACT_HELP` (TRISC0/1) and `RM_EXPAND_HELP` (TRISC2), one per block.
+  The DM kernels get no new zone: at 2 zones per block × 56 blocks they are near the 125-marker per-RISC budget on
+  F322, and a third zone would drop records silently.
+
+### Portfolio and verdicts (experiment dirs under `perf_experiments/`)
+| idea | verdict | focus before → after | domain / exceptions |
+|---|---|---|---|
+| `rm_write_two_noc`: writer (and reader twin) alternate bank runs over NoC0/NoC1 (DM_DYNAMIC_NOC) | REGRESSION | F322 1 494 051 → 1 515 407 (wr2), 1 500 739 (rd+wr); F317 353 063 → 382 463..389 781 (+8.5..9.8 %) | none. Dynamic NoC mode fixes the Perf 1 hang and costs nothing (base_dyn flat) |
+| `rm_dram_multi_endpoint`: writer alternates each bank's two correct NoC1 entry nodes | **WIN, graduated** | F322 1 495 318 → 1 316 980; F317 353 381 → 322 067 | every NoC1 writer. NoC0 has no correct alternate node (inexpressible: reads, R0 chunk mover) |
+| `rm_continuous_inflight`: transaction-id retire of the oldest block only, S staging slots, both directions | NULL | F322 1 489 021 → 1 485 734 (S3) / 1 498 664 (S4). Only S8 + RM_BLOCK_TILES 1 wins (1 427 735, −4.1 %; F317 −5.8 %) | S8 BT1 regresses fp32→bf16 RM W=3 +8.6 % and bf16→u8 W=64 +5.6 %. Not graduated |
+| `rm_dm_only_convert`: no compute; RISC-V integer/LUT convert, reader and writer each convert half the bank runs | WIN alone, superseded | F322 1 486 507 → 1 231 381 alone. On the graduated op: 1 233 686 (1 281 270 with the endpoint split) vs op 1 198 956..1 205 293; F317 318 521 / 312 233 vs 313 648 | only bf16→u8 with W ≤ 3, large tensors (W ≥ 5 and 16K-row tensors regress). Loses to the graduated pair, so not graduated |
+| `rm_faster_movers`: each block's compaction on NCRISC + TRISC0 + TRISC1, expansion on BRISC + TRISC2 | **WIN, graduated** | alone: F322 1 489 596 → 1 356 495, F317 354 627 → 340 400. On top of the endpoint split: F322 1 321 182 / 1 314 264 → 1 204 817 / 1 200 881, F317 322 241 / 323 808 → 312 740 / 312 213 | every R2 cell (6 arms × W 1..1000, ragged blocks, L1, tiny), bit-exact. No exception |
+| `tile_bank_affine` (operator candidate 2): bank-major TILE split + one NoC transfer per block | small WIN, not graduated | on the graduated op: Q2218 7 926 / 7 989 → 7 756 / 7 744 (−2.6 %, inside noise); Q2224 2 565 / 2 510 → 2 426 / 2 416 (−4.6 %); Q2187 flat | measured regression on dead-face shapes: Q2185 16 944..17 020 → 19 368 / 19 770 (+15 %), Q2186 +4.8 %. L1 inexpressible |
+
+Options measured, not graduated:
+- **Endpoint choice per core instead of per transfer:** F317 335 263 vs 323 747, Q2215 2 764 vs 2 264. Worse.
+- **Endpoint by fewest hops:** F322 1 446 776. Round-robin over all 3 nodes corrupts output (33–62 % wrong), because
+  the third node aliases other memory.
+- **Reader moved to NoC1 to use two nodes:** F322 1 575 471. Regression.
+- **Batched loads in the movers (faster asm):** compaction alone 476 → 363 µs, but the full op is flat (1 475 167),
+  and the batching adds nothing on top of the parallel split.
+- **LUT variants of the DM-only convert:** 1 223 655..1 240 058. A 64 KiB table costs ≈ 18 µs per launch to load.
+- **Precision:** no option traded precision. This op has no compute-config knob, and every variant was bit-exact.
+
+### What graduated, how widely, carve-outs (one commit each)
+1. **`Perf 2: writer DRAM writes alternate between two NoC endpoints per bank`** (`kernels/g6_typecast_dram_endpoint.hpp`).
+   - Every writer issuing on NoC1 alternates, per DRAM transfer, between the bank's NoC1-preferred node and its
+     NoC0-preferred node: the R1/R2 writer, the R0 page-mode copy writer, and the split writer.
+   - L1 and non-DRAM addresses pass through unchanged.
+   - No carve-out. Large whole-tile DRAM cells read +2–3 % in repeated alternating runs, inside the 2–3 % noise
+     band (see the guard table):
+     - Q2218 7 855 / 7 834 → 8 058 / 7 998 / 8 059
+     - F316 4 818 / 4 787 / 4 849 → 4 944 / 4 924 / 4 873
+     - Q2186 8 854 / 8 704 / 8 819 → 9 056 / 9 036 / 8 859
+     - F324 1 413 / 1 405 / 1 419 → 1 447 / 1 457 / 1 451
+     - Q2203 1 123 / 1 116 / 1 114 → 1 155 / 1 150 / 1 153
+   - Correctness: the third node aliases other memory, and DRAM is not cleared between processes, so a lost write
+     could read back an earlier correct result. All 65 production cases therefore also pass with the output buffer
+     poisoned with random bytes before the launch (`_coord2/test_poison_golden.py`). Control: the same test fails
+     F317 when its writes are stubbed.
+2. **`Perf 2: R2 row moves split across the DM RISC and the idle TRISCs`** (`kernels/g6_typecast_rm_rows.hpp`
+   `lead_block` / `help_block` / `compact_part` / `expand_part`, compute `G6_RM_MOVERS`, mailbox CB 4).
+   - It replaces the single-RISC compact/expand calls on every R2 cell. The old calls are deleted; no dual path.
+   - The GO/DONE counters are the tiles_received registers of the unused CB ids 8..13. BRISC firmware has the TRISCs
+     zero every CB register (`RUN_SYNC_MSG_INIT_SYNC_REGISTERS`) before any kernel starts, so a stale counter from
+     the previous launch cannot be seen.
+
+### Whole-op result and guard set (every cell > 32 tiles; base = d04372e, final = 5b975e7 + zones; stock where checked)
+| case | base | final | stock |
+|---|---|---|---|
+| F322 | 1 495 318 | 1 205 677 (−19.4 %) | 14 603 734 (operator) |
+| F317 | 353 381 | 312 088 (−11.7 %) | 3 642 431 (operator) |
+| Q2215 | 3 050 | 2 291 (−24.9 %) | |
+| Q2188 | 1 761 | 1 484 (−15.7 %) | |
+| Q2219 | 1 798 | 1 546 (−14.0 %) | 2 830 (operator) |
+| Q2192 | 1 255 | 1 164 (−7.3 %) | |
+| Q2209 | 2 488 | 2 430 | |
+| Q2185 / Q2187 / Q2190 / Q2224 | 16 852 / 7 443 / 4 913 / 2 516 | 16 928 / 7 436 / 4 883 / 2 496 | Q2187 8 431 |
+| Q2218 | 7 917 (rechecks 7 855, 7 834) | 7 987 | 8 112 (margin 1.016; was ≈ 1.03) |
+| Q2186 | 8 699 (rechecks 8 854, 8 704, 8 819) | 8 984 | 17 483 |
+| Q2203 / Q2212 | 1 118 / 1 053 | 1 153 / 1 048 | 1 243 / 1 110 |
+| F315 / F316 / F319 / F320 / F323 / F324 | 1 659 / 4 798 / 1 647 / 1 415 / 1 331 / 1 411 | 1 689 / 4 869 / 1 687 / 1 447 / 1 348 / 1 446 | F316 5 192, F324 1 770 |
+| Q2189 / Q2220 (R0 copy) | 724 / 744 | 725 / 738 | |
+| P22 / P31 / P39 / P46 / P50 (L1, nothing changed for them) | 2 187 / 5 006 / 16 849 / 3 112 / 9 101 | 2 239 / 5 030 / 16 715 / 3 116 / 9 136 | |
+
+- **No regression beyond the noise band.** P22 moved +2.4 % with no effective change (L1: the endpoint rewrite is a
+  pass-through, and the movers are R2 only), which sizes the band on this board.
+- **Every cell checked against stock still beats it.** The thinnest margin is still Q2218, now 7 987 vs 8 112. This
+  is the one cell to watch in the operator's paired re-measure. `tile_bank_affine` would win back about 2.6 % there,
+  at the price of a second TILE split path with a carve-out.
+
+### Operator candidates
+- operator candidate 1a (writes on the second NoC): not graduated - regression; split writes/reads across NoC0/NoC1 measured F322 1 494 051 -> 1 500 739..1 559 096, F317 353 063 -> 382 463..389 781 - the writes are not NoC-link bound.
+- operator candidate 1b (each DRAM bank through more than one NoC endpoint): graduated - F322 1 495 318 -> 1 316 980 (endpoint alone), 1 205 677 final; F317 353 381 -> 322 067, 312 088 final.
+- operator candidate 2 (bank-affine TILE assignment): not graduated - affinity alone is flat (Q2218 7 982 -> 7 924..8 153) and spatially grouped cores are +9..10 %; with one transfer per block: Q2218 7 926/7 989 -> 7 756/7 744 (inside noise), Q2224 -4.6 %, Q2185 +15 % (needs a carve-out and a second split path).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `TensorAccessor::get_noc_addr` (DRAM interleaved) | capability | It always routes a bank's traffic through the ONE NoC node that `dram_bank_to_noc_xy[noc][bank]` names. No API selects or rotates among a bank's other valid entry nodes. On Blackhole, NoC1 can also reach the bank through its NoC0-preferred node, and the third node aliases other memory, so the valid alternates need per-NoC knowledge the accessor does not expose. | 1 495 318 (F322) | 1 316 980 | `kernels/g6_typecast_dram_endpoint.hpp:40` (`WriteEndpointSplit`), used at `kernels/g6_typecast_writer.cpp:106,142`, `g6_typecast_copy_writer.cpp:37`, `g6_typecast_split_writer.cpp:41-44` |
+| no helper (cross-RISC work sharing of one CB block) | capability | No kernel_lib primitive lets a data-movement kernel hand part of a block's software work to the compute TRISCs and wait for it. That needs a mailbox, GO/DONE counters each written by one RISC, a launch-safe reset, and the MATH thread's lack of a CB interface (it gets the mailbox address through `get_tile_address`). The raw stream-register handshake is in `g6_rm::lead_block` / `help_block`. | 1 321 182 / 1 314 264 (single-RISC movers, F322) | 1 204 817 / 1 200 881 | `kernels/g6_typecast_rm_rows.hpp:240,264`; `kernels/g6_typecast_compute.cpp:107,123` |
