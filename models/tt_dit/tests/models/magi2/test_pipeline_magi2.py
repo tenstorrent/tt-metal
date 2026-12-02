@@ -308,6 +308,7 @@ def test_preview_pass_time(mesh_device):
 
         switches["normwrow"] = (lambda on: ek_mod.WROW.update(on=on), lambda: ek_mod.WROW["on"])
         switches["rope"] = (lambda on: ek_mod.ROPE.update(on=on), lambda: ek_mod.ROPE["on"])
+        switches["postexact"] = (lambda on: tm_mod.POST_EXACT.update(on=on), lambda: tm_mod.POST_EXACT["on"])
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
