@@ -28,6 +28,8 @@ The names (a pass's calls in order):
                      the pass, so it holds the device's whole pass less what the host did since the replay call
   drafts read        the fill's drafts (dm.read_drafts), device at rest
   draft steps read   the steps' drafts (dm.read_draft_steps), device at rest
+  status read        dm.status() behind a pass (DecodeModel._check_pass: every check_every-th pass and every pass
+                     slower than slow_pass_s), device at rest: its synchronizes are also under "synchronize"
   pass               the engine's whole decode call (BoardEngine.decode_blocks / decode_pass)
 A read of 64 B with the device at rest ("drafts read") is what a read costs by itself; "ids read" less that is the
 host's wait for the device.
@@ -92,6 +94,7 @@ class PassClock:
             (getattr(dm, "feed", None), "read", "ids read", None),
             (dm, "read_drafts", "drafts read", None),
             (dm, "read_draft_steps", "draft steps read", None),
+            (dm, "status", "status read", "status read (outside a pass)"),
         ):
             if owner is not None:
                 self.wrap(owner, name, key, outside)

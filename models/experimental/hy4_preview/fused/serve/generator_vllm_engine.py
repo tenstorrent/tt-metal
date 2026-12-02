@@ -48,8 +48,22 @@ its page-table row; ``slot_remap`` / ``empty_slots`` / ``release_request`` have 
 
 Sampling. The model's own choice is argmax (ids). With ``keep_logits`` in the model's arguments the pass's logits can
 be read ([8, vocab] from DRAM, about 9 ms more a pass) and vLLM's host sampler serves temperature, top_p, penalties,
-logprobs. Without it a step the plugin wants host-sampled (a sampled request, or a prefill step with an intermediate
-chunk in it) gets ONE-HOT logits of the model's argmax: greedy whatever was asked, said once in the log.
+logprobs. Without it (the default) the model has no logits, and two things follow:
+  the class DECLARES it (``model_capabilities["greedy_tokens_only"]``, from HY4_VLLM_MODEL_ARGS: the plugin reads the
+      class before the model exists), and the plugin refuses at admission, with a 400 for that request alone, what
+      needs the model's logits on the host: logprobs / top_logprobs, logprob_token_ids, structured output, logit_bias,
+      bad_words, allowed_token_ids, min_tokens, the penalties, n > 1 (the plugin's docs/MODEL_CAPABILITIES.md).
+      A request with a temperature, top_p, top_k, min_p or a seed is NOT refused: it is answered with the model's
+      greedy tokens, as the serving class (generator_vllm_board.py with the plugin's loop) answers it;
+  a step the plugin still samples on the host gets ONE-HOT logits of the model's argmax (1e4 on the token, -1e4 on
+      the others): a PREFILL step with an intermediate chunk in it (the plugin samples it on the host for greedy
+      requests too), and a prefill or DECODE step with a request of the kind above in it (a temperature with top-k
+      other than 1: the host's draw from one-hot logits is the argmax). Each kind is said once in the log. This is
+      also the backstop under a plugin that does not know the capability: nothing is refused there, and logprobs
+      read from such a step are 0 / -9999. HY4_VLLM_ONE_HOT=0 is the strict form: a host-sampled decode step RAISES
+      (``HostSamplingRefused``) before anything of it runs. The class is handed no request and cannot answer one of
+      them with an error, so that error ends vLLM's engine (500 for every request, /health 503): for a launch that
+      prefers a dead server to a greedy answer nobody asked for.
 
 Verify blocks (``draft_steps`` in the model's arguments, --speculative-config with the plugin's model-owned drafter).
 The model is the draft form on the base model's RANGE form (PrefillDecodeModel builds ``DecodeModel(mtp=True)``):
@@ -84,6 +98,7 @@ DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_mode
 POOL_ENV, STATS_ENV = "HY4_VLLM_POOL_FRAMES", "HY4_VLLM_STATS"
 RULE_ENV, DRAFT_S_ENV, DEAL_LOG_ENV = "HY4_VLLM_BLOCK_RULE", "HY4_VLLM_DRAFT_PASS_S", "HY4_VLLM_DEAL_LOG"
 ACCEPT_ENV = "HY4_VLLM_ACCEPT_HIST"
+ONE_HOT_ENV = "HY4_VLLM_ONE_HOT"  # "0": a host-sampled decode step of a model without logits raises (the strict form)
 FRAME = 8192  # positions of a pool frame (kv_store/frames.py FRAME_TOKENS) = the vLLM block size
 ROWS = 8  # decode rows of a pass
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
@@ -128,6 +143,17 @@ def mock_bench(mesh_device, layers: int, max_positions: int):
     )
 
 
+def keeps_logits() -> bool:
+    """Whether the launch builds its model with logits (``keep_logits`` in HY4_VLLM_MODEL_ARGS): what is known of it
+    before the model exists, when the plugin reads the class's capabilities."""
+    return bool(json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("keep_logits", False))
+
+
+class HostSamplingRefused(RuntimeError):
+    """The strict form (HY4_VLLM_ONE_HOT=0): a decode step asked for logits (host sampling) and the model has none
+    (built without keep_logits)."""
+
+
 class HYV4EngineForCausalLM:
     model_capabilities = {
         "supports_chunked_prefill": True,  # a chunk is a pass of the prefill stack
@@ -139,6 +165,11 @@ class HYV4EngineForCausalLM:
         "supports_device_penalties": False,
         "supports_device_logprobs": False,
         "supports_device_grammar": False,
+        # a model built without keep_logits has its argmax and no logits: the plugin refuses at admission what needs
+        # them on the host (logprobs, penalties, token filters, structured output, n > 1) and a temperature is
+        # answered greedily (the module docstring: Sampling). Read from the launch's model arguments when this
+        # module is imported; the built model is held against it (__init__)
+        "greedy_tokens_only": not keeps_logits(),
         "supports_async_decode": False,  # every decode carries the host's tokens, positions and page table
         "output_tokens_per_step": 1,
         "fabric_config": mesh_fabric(),
@@ -170,11 +201,25 @@ class HYV4EngineForCausalLM:
         self.max_batch_size, self.max_seq_len = int(max_batch_size), int(max_seq_len)
         self.supports_logits = bool(getattr(getattr(model, "dm", None), "supports_logits", False))
         self.model_capabilities = dict(type(self).model_capabilities)
+        # what the plugin was told before the model existed, held against the model that was built
+        if not self.model_capabilities["greedy_tokens_only"] and not self.supports_logits:
+            raise ValueError(
+                f"HY4_VLLM engine class: the launch declared a model with logits ({MODEL_ARGS_ENV} keep_logits) and "
+                "the model that was built has none: the plugin would admit requests for logprobs, penalties and "
+                "token filters, and they would be answered from one-hot logits"
+            )
+        if self.model_capabilities["greedy_tokens_only"] and self.supports_logits:
+            logger.warning(
+                "HY4_VLLM engine class: the model has logits and the class declared greedy_tokens_only (no "
+                f"keep_logits in {MODEL_ARGS_ENV} when the class was imported): the plugin refuses requests this "
+                "model could serve"
+            )
         self.vocab = None
         self._version = [0] * self.pool_frames  # per pool frame: bumped by every write of it
         self._bench = {}  # workbench frame -> (pool frame, version) it equals
         self._tables = [[] for _ in range(self.rows)]  # the rows' frame lists as the device's tables hold them
-        self._onehot_said, self._split = False, False
+        self._onehot_said, self._split = set(), False  # (the kinds of one-hot step the log has named)
+        self.one_hot = os.environ.get(ONE_HOT_ENV, "1") != "0"  # (host-sampled decode steps without logits: greedy)
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
         self._cap = (
@@ -197,7 +242,7 @@ class HYV4EngineForCausalLM:
         self._deal_log = os.environ.get(DEAL_LOG_ENV)  # a JSON line a deal (tests: what was dealt, from what)
         self.deals = {"short": 0, "young": 0, "equal": 0}
         self.blocks, self.accepted = {}, {}  # blocks by rows; by (drafts, accepted)
-        self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut", "drafts_not_sent", "draftless_first_steps")}  # fmt: skip
+        self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "onehot_decode_steps", "block_passes", "tokens_committed", "drafts_cut", "drafts_not_sent", "draftless_first_steps")}  # fmt: skip
         self.busy_s = {
             "prefill": 0.0,
             "decode": 0.0,
@@ -560,22 +605,51 @@ class HYV4EngineForCausalLM:
             valid[row] = n
         return DraftOutput(draft_token_ids=ids, num_valid=valid)
 
+    def _host_sampled_decode(self) -> None:
+        """Before a host-sampled DECODE step (the module docstring: Sampling). A model with logits serves it. One
+        without answers it greedily, with one-hot logits of its argmax: what a request with a temperature gets. The
+        plugin has refused at admission what needs real logits (greedy_tokens_only), so this is also the backstop
+        under a plugin that does not: said once. The strict form (HY4_VLLM_ONE_HOT=0) raises instead, before
+        anything of the step is run or noted."""
+        if self.supports_logits:
+            return
+        if not self.one_hot:
+            raise HostSamplingRefused(
+                "HY4_VLLM engine class: a decode step was asked for logits (host sampling: a request with a "
+                "temperature and top-k other than 1, or one the plugin's admission did not refuse: a penalty, "
+                "logprobs, a token filter) and the model was built without keep_logits, so it has only its argmax. "
+                f"{ONE_HOT_ENV}=0 refuses the step instead of answering it greedily with one-hot logits. Send "
+                "temperature 0; or build the model with keep_logits "
+                f"({MODEL_ARGS_ENV}: the pass's logits are read when a step needs them); or drop {ONE_HOT_ENV}=0."
+            )
+        self.count["onehot_decode_steps"] += 1
+        self._say_one_hot(
+            "decode",
+            "a DECODE step is sampled on the host (a request with a temperature and top-k other than 1, or a launch "
+            "without device sampling) and the model was built without keep_logits: such steps get one-hot logits of "
+            "the model's argmax, so a request is answered with the GREEDY tokens whatever it asked. The plugin "
+            "refuses at admission what "
+            "needs real logits (greedy_tokens_only); under a plugin that does not, logprobs read from these steps "
+            f"are 0 / -9999. {ONE_HOT_ENV}=0 raises instead (that ends vLLM's engine); keep_logits in "
+            f"{MODEL_ARGS_ENV} serves such requests from the pass's logits",
+        )
+
+    def _say_one_hot(self, kind: str, text: str) -> None:
+        """One line in the log the first time a step of this kind gets one-hot logits."""
+        if kind not in self._onehot_said:
+            self._onehot_said.add(kind)
+            logger.warning(f"HY4_VLLM engine class: {text} (said once)")
+
     def _step(self, steps: dict, host_sampled: bool):
-        """A decode step for the plugin: ({row: id}, {row: logits [V] float32} or None). A host-sampled step of a
-        model without logits answers with one-hot logits of the argmax."""
+        """A decode pass for the plugin: ({row: id}, {row: logits [V] float32} or None). A host-sampled step of a
+        model without logits answers with one-hot logits of the argmax (a prefill step's first token; a decode step
+        unless HY4_VLLM_ONE_HOT=0, where decode_forward has refused it)."""
         if not host_sampled:
             return self._passes(steps, False)
         if self.supports_logits:
             ids, logits = self._passes(steps, True)
             self.vocab = int(next(iter(logits.values())).shape[-1])
             return ids, logits
-        if not self._onehot_said:
-            self._onehot_said = True
-            logger.warning(
-                "HY4_VLLM engine class: the plugin asked for logits (a sampled request, or a prefill step with an "
-                "intermediate chunk) and the model was built without keep_logits: one-hot logits of the argmax are "
-                "returned (greedy whatever the request asked)"
-            )
         self.count["onehot_steps"] += 1
         ids, _ = self._passes(steps, False)
         logits = {}
@@ -630,6 +704,13 @@ class HYV4EngineForCausalLM:
         on_device = sampling_params is not None
         ids, logits = {}, None
         if firsts:
+            if not on_device and not self.supports_logits:
+                self._say_one_hot(
+                    "prefill",
+                    "a PREFILL step is sampled on the host (an intermediate chunk is in it, or a request with a "
+                    "temperature) and the model was built without keep_logits: a prompt's first token of such a "
+                    "step is returned as one-hot logits of the model's argmax (the greedy token)",
+                )
             ids, logits = self._step(firsts, not on_device)
             self.count["first_token_passes"] += 1
         self.busy_s["prefill_call"] += time.perf_counter() - t_call
@@ -679,6 +760,8 @@ class HYV4EngineForCausalLM:
             steps[row] = (self._frames(page_table[row], position // FRAME + 1), int(tokens[row, 0]), position)
         assert steps, "a decode without a live row"
         on_device = sampling_params is not None or spec_mode is not None
+        if not on_device:
+            self._host_sampled_decode()
         if self._drafting(steps, on_device):
             given = {}
             if spec_mode is not None:

@@ -86,6 +86,13 @@ TRACE_STACK_FUSED = 64 << 20
 TRACE_REST = 16 << 20
 TRACE_DECODE_MB = 8  # what the build's check keeps for the decode side's captures (4 MB measured)
 LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
+# The decode model's append for each way the prefill stack's pack rounds the FP8 latent (append, latent_scale): a
+# stored row does not say how it was rounded, so the rows a prompt brings and the rows decode appends must be
+# rounded alike. "truncate": the pack cuts the mantissa (per_token_cast_to_fp8 as it is on this base), decode
+# appends the same way and one scalar in the weights answers the bias; "nearest": the pack rounds to nearest, ties
+# away from zero (the stack's cache then says so: MlaKvCache.fp8_rounding), which is decode's own append
+# (HY4A_FP8_NEAREST), and no scalar.
+APPEND_FORMS = {"truncate": ("truncate", LATENT_SCALE), "nearest": ("nearest", None)}
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
 RESERVE_GB = {6: 3.0, 78: 16.5}  # (78 layers: 15,709 MB with experts tp32, 16,002 MB with tp8g4)
@@ -101,7 +108,11 @@ RESERVE_HEADROOM_MB = 192
 # free passed, one with 845 MB ran out in the middle of the capture, after which the mesh could not be closed.
 PREFILL_WORK_MB = {6: 256, 78: 960}
 # With layers whose experts the stack reads sliced from the shared tensors: the sliced path's work tensors are larger
-# (a dispatch buffer of 226 MB, the op's output and its untilized copy; arithmetic from the shapes, not a capture)
+# (at first by arithmetic from the shapes of a dispatch buffer of 4 x the tokens: 226 MB, the op's output and its
+# untilized copy). It is NOT raised for the buffer of 8 x the tokens the sliced layers have by default (427 MB): the
+# long stack's capture took 674 MB a chip at its worst at 78 layers with EITHER buffer (its peak is not in the sliced
+# layers; logs g50c1m2_eng78_1m at 4 x, g50c1m2_rev1c8_eng78_1m and g50pf_rev1c8_rows78 at 8 x) against the 960 +
+# 400 = 1,360 MB assumed here, and the 1,024-row stack's 192 MB instead of 171.
 SHARED_WORK_MB = 400
 # DRAM a chip a shared layer's two tensors take outside the decode range (gate | up 116,785,536 B + down 58,392,576 B;
 # rounded down: the range is the decode side's without them)
@@ -121,6 +132,24 @@ DRAFT_MB = 1700
 # MiB a chip, a table
 TABLE_SHARD_MB = 1370
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
+
+
+def append_form(kvpe_caches) -> tuple:
+    """(append, latent_scale) of a decode model that appends to the caches the prefill stacks write (APPEND_FORMS),
+    from the rounding each stack's KVPE cache declares (``fp8_rounding``: "truncate" / "nearest", or an enum with
+    that value; a cache that declares none truncates: the pack before it had the choice). Refuses stacks that
+    round differently and a rounding this model has no append for, at the build: a mismatch would be read as
+    plausible rows about 4 % off, not as a failure."""
+    said = []
+    for cache in kvpe_caches:
+        rounding = getattr(cache, "fp8_rounding", None)
+        said.append("truncate" if rounding is None else str(getattr(rounding, "value", rounding)))
+    names = sorted(set(said)) or ["truncate"]
+    assert len(names) == 1, f"the prefill stacks' KVPE caches round the FP8 latent differently: {said}"
+    assert (
+        names[0] in APPEND_FORMS
+    ), f"the prefill stack's KVPE cache rounds the FP8 latent {names[0]!r}; the decode model appends {sorted(APPEND_FORMS)}"
+    return APPEND_FORMS[names[0]]
 
 
 def _ints(value) -> list:
@@ -451,6 +480,7 @@ class PrefillDecodeModel:
                             else f"; weight files taken from the memo {memo.hits}, loaded {memo.misses}; routed-expert "
                             f"layers taken {memo.routed_hits}, loaded {memo.routed_misses}"
                         )
+                        + f"; TTNN weight cache root (PREFILL_TTNN_CACHE) {os.environ.get('PREFILL_TTNN_CACHE')}"
                         + f"; DRAM a chip {d1}"
                     )
                 self.bridge = self.stacks[0]["bridge"]
@@ -558,6 +588,8 @@ class PrefillDecodeModel:
                 from models.experimental.hy4_preview.fused.model.capture_books import CaptureBooks
 
                 self.capture_books = tracing.books = CaptureBooks(mesh_device)
+            # (the append follows the stacks' pack: APPEND_FORMS; stores handed in, no stack: the truncating pack's)
+            append, latent_scale = append_form([s["bridge"].kv_caches.kvpe for s in self.stacks])
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,
@@ -567,8 +599,8 @@ class PrefillDecodeModel:
                 keep_logits=keep_logits,
                 check_every=check_every,
                 mlp_split=mlp_split,
-                append="truncate",
-                latent_scale=LATENT_SCALE,
+                append=append,
+                latent_scale=latent_scale,
                 stores=stores,
                 tables=self.pooled,
                 **({"shard_tables": True} if self.shard_tables else {}),
@@ -887,13 +919,12 @@ class PrefillDecodeModel:
         steps). The block input's parameter pages are L1 tensors the host writes once: they are in the registry
         before the restore is made."""
         from models.experimental.hy4_preview.fused.mtp import block_input as BI
-        from models.experimental.hy4_preview.fused.projections import prepare as PP
 
         t0 = time.perf_counter()
         parts = BI.Parts()
-        cached = os.path.isfile(os.path.join(MTP_TABLE_DIR, BI.TABLE_FILE))
-        embedding = None if cached else PP.checkpoint_tensors(["model.embed_tokens.weight"])[0]
-        table = BI.token_table(parts, embedding, MTP_TABLE_DIR)
+        # (the kept table is used only with the stamp of this checkpoint and layer; made again when it is not:
+        # block_input.token_table, which logs the file it loaded or why it made the table)
+        table = BI.token_table(parts, None, MTP_TABLE_DIR)
         self.dm.set_draft_input(BI.DeviceBlockInput(self.dm, parts, table), steps=self.draft_steps)
         ttnn.synchronize_device(self.mesh)
         logger.info(

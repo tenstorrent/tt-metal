@@ -97,9 +97,14 @@ class WalkMismatch(RuntimeError):
     it goes up through the device loop (Scheduler._run: ``fatal``; the server answers errors and /health 503 until
     it is stopped; the device is at rest and is closed the normal way). Nothing is queued when it is raised.
     The text ENDS with MARK: /health shows the last 400 characters of the loop's traceback, and a driver that sees the
-    word there knows the server is stopped, not hung (a SIGTERM closes it)."""
+    word there knows the server is stopped, not hung. What closes it depends on who runs the loop: the standalone
+    server (server.py) waits for a SIGTERM, which closes the device; under ``vllm serve`` the plugin's loop has the
+    engine release the model and close the mesh itself, and the engine process then ends without a signal."""
 
-    MARK = "[WalkMismatch: the device loop stopped itself; the device is at rest; SIGTERM closes it]"
+    MARK = (
+        "[WalkMismatch: the device loop stopped itself; the device is at rest; the standalone server: SIGTERM "
+        "closes it; vllm serve: the engine closes the mesh itself and ends]"
+    )
 
     def __init__(self, text):
         super().__init__(f"{text} {self.MARK}")
@@ -131,6 +136,8 @@ class WalkDriver:
       walk_fed(h, tokens, positions)          what the pass h runs, by the host's mirror (None: idle rows)
       walk_collect(h) -> Read                 the wait for pass h and its ONE read
       walk_step_live(row, position, i) -> bool   the row ran draft step i (1 ..) in a pass at ``position``
+      walk_limit(row) -> int                  (optional) the last position the device can hold for the row: the
+                                              walk's limit of a block is never beyond it (_layout)
       walk_sync()                             wait for everything queued (a dropped pass)
     """
 
@@ -218,18 +225,30 @@ class WalkDriver:
 
     def _layout(self, blocks):
         """The blocks' rows as the device holds them: wiring[8], last[8], the layout's rows (a block's rows in the
-        layout: rows[0] .. rows[0] + want, consecutive; ``rows`` itself may be cut to the drafts and tokens left)."""
+        layout: rows[0] .. rows[0] + want, consecutive; ``rows`` itself may be cut to the drafts and tokens left).
+        A block's limit is the request's ``last``, and never beyond the last position the device can hold for any
+        row of the block (``dev.walk_limit(row)``, when the device has one: DecodeModel's is the last position the
+        row's frame table maps). The device walks a block up to its limit with no host in between: a row it ran
+        beyond its table would append nothing (the append kernels skip a frame that is not mapped) and read through
+        a table entry that names no frame. With the limit at the table's end the device idles that row instead, the
+        pass is not the one the loop asks for (_explain), and the blocks run again host-written, where the model
+        refuses the position by name (DecodeModel._inputs). A caller that reserves a request's frames before its
+        first pass (the serving loop: at admission, prompt + output limit) never meets this limit."""
         wiring, last, rows = [0] * ROWS, [0] * ROWS, set()
+        held = getattr(self.dev, "walk_limit", None)
         for b in blocks:
             first, width = int(b.rows[0]), int(b.want) + 1
             assert tuple(b.rows) == tuple(range(first, first + len(b.rows))) and len(b.rows) <= width, (b.rows, b.want)
             assert first + width <= ROWS and len(b.rows) == 1 + len(b.drafts), (b.rows, b.want, b.drafts)
             limit = int(getattr(b, "last", -1))
+            limit = limit if limit >= 0 else IDLE_FROM - 1
+            if held is not None:  # (the walk limits a block by its FIRST row's word: one limit for all its rows)
+                limit = max(0, min([limit] + [int(held(first + k)) for k in range(width)]))
             for k in range(width):
                 assert first + k not in rows, f"row {first + k} is in two blocks"
                 rows.add(first + k)
                 wiring[first + k] = wiring_word(first, k, width)
-                last[first + k] = limit if limit >= 0 else IDLE_FROM - 1
+                last[first + k] = limit
         return wiring, last, rows
 
     def _explain(self, fed, blocks) -> str:

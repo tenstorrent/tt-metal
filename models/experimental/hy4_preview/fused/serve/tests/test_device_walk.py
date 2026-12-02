@@ -635,3 +635,124 @@ def test_walk_loop_counts():
         f"HY4_WALKLOOP queued ahead and run for nobody: {c['dropped']}; stale rows {c['stale_rows']} in {c['stale_passes']} passes (rows the chips ran: {eng.chips.rows_run}); mismatches {c['mismatch']}"
     )
     assert c["mismatch"] == 0 and c["host"] + c["device"] == passes
+
+
+# THE WALK'S LIMIT AND THE ROWS' TABLES (walk.WalkDriver._layout with a device that says what its rows can hold:
+# DecodeModel.walk_limit, the last position a row's frame table maps). The device walks a block up to its limit
+# with no host in between; a host-written pass is refused by the model when a row lies beyond its table
+# (DecodeModel._inputs), a pass queued ahead is checked by nobody on the device.
+
+
+class TableDev:
+    """WalkDriver's device with frame tables: row r's table maps positions [0, mapped[r]). The chips walk their own
+    pages (walk.walk); every draft is right (the text's token at position q is 1000 + q); a row the chips run
+    beyond its table is recorded (on the board: its appends are skipped and its reads go through an entry that
+    names no frame). A host-written pass is refused as DecodeModel._inputs refuses it. limit=False: a device
+    that does not say what its rows hold (the driver before the limit)."""
+
+    def __init__(self, mapped, limit=True):
+        self.mapped = list(mapped)
+        self.page, self.forced = [0] * 8 + [W.IDLE] * 8 + [0] * 16, [0] * 16
+        self.read = [[0] * 16 for _ in range(4)] + [[0] * 8 + [W.IDLE] * 8]
+        self.beyond, self.host_writes, self.pages = [], 0, []
+        if limit:
+            self.walk_limit = lambda row: self.mapped[row] - 1
+
+    def _run(self):
+        tokens, positions = W.walk(self.page, *self.read[:4], self.forced)
+        self.page[0:8], self.page[8:16] = tokens, positions
+        self.forced = W.forced_after(self.forced)
+        out = [[0] * 16 for _ in range(4)]
+        for r, q in enumerate(positions):
+            if q < W.IDLE_FROM:
+                if q >= self.mapped[r]:
+                    self.beyond.append((r, q))
+                for i in range(4):
+                    out[i][r] = 1000 + q + 1 + i
+        self.read = out + [list(tokens) + list(positions)]
+        return len(self.pages)
+
+    def walk_write(self, blocks, tokens, positions, page, forced, rows):
+        for r, p in enumerate(positions):
+            assert p is None or p < self.mapped[r], f"row {r}: position {p} is beyond the frames its table maps"
+        self.host_writes += 1
+        self.page, self.forced = list(page), list(forced)
+        self.pages.append(list(page))
+        return self._run()
+
+    def walk_queue(self):
+        return self._run()
+
+    def walk_fed(self, h, tokens, positions):
+        pass
+
+    def walk_collect(self, h):
+        r = self.read
+        return W.Read(r[0], r[1], r[2], r[3], list(r[4]), 2)
+
+    def walk_step_live(self, row, position, i):
+        return position + i < self.mapped[row]
+
+    def walk_sync(self):
+        pass
+
+
+def _serve(dev, start, last, passes):
+    """The loop's side of one request on rows 0 .. 3 (blocks of up to 4, every pass asks for the next one ahead):
+    returns the driver, the committed tokens and what a pass raised (None: the request ran to its end)."""
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    wd = W.WalkDriver(dev, log=lambda text: None)
+    token, position, drafts, out = 1000 + start, start, (), []
+    for _ in range(passes):
+        w = max(1, min(4, 1 + len(drafts), last - position + 1))
+        block = Block(tuple(range(w)), token, position, tuple(drafts[: w - 1]), 3, start, last)
+        try:
+            ((a, tokens, drafts),) = wd.decode_blocks([block], ahead=True)
+        except AssertionError as e:
+            return wd, out, str(e)
+        out += list(tokens)
+        token, position = tokens[-1], position + a + 1
+        if position > last:
+            break
+    return wd, out, None
+
+
+def test_walk_limit_inside_the_tables_changes_nothing():
+    """A request whose last position lies in the frames its rows map (the serving loop: reserved at admission): the
+    pages the device is written and the passes are the same with and without the device's limit."""
+    start, last = FRAME - 11, FRAME + 40  # (the answer crosses into the second frame; both are mapped)
+    runs = []
+    for limit in (False, True):
+        dev = TableDev([2 * FRAME] * 8, limit=limit)
+        wd, out, error = _serve(dev, start, last, 40)
+        assert error is None and out == [1000 + q for q in range(start + 1, last + 2)] and not dev.beyond
+        assert wd.c["mismatch"] == 0 and wd.c["host"] == 1 and wd.c["device"] >= 12, wd.c
+        runs.append((dev.pages, out, dict(wd.c)))
+    assert runs[0] == runs[1]
+    assert runs[1][0][0][24:28] == [last] * 4
+
+
+def test_walk_limit_is_the_rows_table():
+    """A request whose ``last`` lies beyond the frames its rows map (a caller that did not reserve the next frame).
+    Without the limit the device's own pass runs rows beyond the table, the driver explains the pass and the loop
+    is given their tokens; the refusal comes a pass later, from the host-written pass. With the limit the device
+    idles those rows, the pass is not the loop's, nothing of it is used, and the same refusal follows: no row ran
+    beyond its table and no token came from one."""
+    start, last = FRAME - 11, FRAME + 40  # (blocks at FRAME - 10, - 6, - 2: the third one's rows 2, 3 lie beyond)
+    refusal = "beyond the frames its table maps"
+
+    dev = TableDev([FRAME] * 8, limit=False)
+    wd, out, error = _serve(dev, start, last, 40)
+    assert dev.beyond[:2] == [(2, FRAME), (3, FRAME + 1)] and refusal in error
+    assert max(out) == 1000 + FRAME + 2, "the form before: tokens of rows that ran beyond their table were committed"
+
+    dev = TableDev([FRAME] * 8, limit=True)
+    wd, out, error = _serve(dev, start, last, 40)
+    assert not dev.beyond and refusal in error, (dev.beyond, error)
+    assert wd.c["mismatch"] == wd.c["fallback"] == 1 and max(out) <= 1000 + FRAME - 2, (wd.c, max(out))
+    assert dev.pages[0][24:28] == [FRAME - 1] * 4, "the block's limit is the table's last position"
+    # (a block without ``last``: the same limit; rows no block has: nothing)
+    block = type("B", (), dict(rows=(4, 5), token=1, position=3, drafts=(2,), want=1))()
+    wiring, limits, rows = W.WalkDriver(dev)._layout([block])
+    assert limits == [0] * 4 + [FRAME - 1] * 2 + [0] * 2 and rows == {4, 5}
