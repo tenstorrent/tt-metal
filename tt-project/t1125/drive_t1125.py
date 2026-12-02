@@ -187,7 +187,7 @@ def test_t1125(mesh_device):
     for k in SOL_KEYS:
         assert k not in os.environ, f"{k}={os.environ.get(k)!r}: the job starts with every request switch unset"
     assert bool(ADAPTER) == TREE, (LABEL, ADAPTER)
-    assert VARIANT in ("", "r", "rd", "b", "rb"), LABEL
+    assert VARIANT in ("", "r", "rd", "b", "rb", "L"), LABEL  # L: the landing head, nothing set at the load
     os.environ.update(JOB_ENV)
     for k in ("H3_TRANSFORMER_FILE", "H3_TRANSFORMER_LAYOUT", "MINIMAX_H3_LORA_PATH", "MINIMAX_H3_LORA_STRENGTH"):
         assert not TREE or k not in os.environ, f"{k} is set on an adapter label"
@@ -250,7 +250,8 @@ def test_t1125(mesh_device):
         "trace_denoise": pipeline.trace_denoise, "switches": switches, "requested_sol": str(requested),
         "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)), "sol_preset": preset,
         "sol_presets": {k: str(v) for k, v in policy.SOL_PRESETS.items()},
-        "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_text": dict(policy.SOL_DEFAULT_ON_TEXT),
+        "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_text": {str(k): str(v) for k, v in (getattr(policy, "SOL_DEFAULT_ON_TEXT", None) or getattr(policy, "SOL_DEFAULT_ON_T2VA", {})).items()},
+        "sol_default_on_weights": {k: [d[:12] for d in v] for k, v in getattr(policy, "SOL_DEFAULT_ON_WEIGHTS", {}).items()},
         "lowres_defaults": [[str(k[0])[:12], *k[1:], *v] for k, v in pm.LOWRES_DEFAULTS.items()],
         "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift, "host": _host(),
         "latent_upscaler": os.environ.get("MINIMAX_H3_LOWRES_UPSCALER"), "latent_upscaler_loaded": getattr(pipeline, "_latent_upscaler", None) is not None,

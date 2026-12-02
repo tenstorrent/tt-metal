@@ -15,6 +15,9 @@ START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1125; D=$P/t1125
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 W=$R/tree-${SHA:0:12}
+# a tree copy of a commit past the weekly main merge names its own build in BUILD.wt: line 1 the build worktree,
+# line 2 the file that holds the built commit (label <model>.L: the default path on the landing head, no switch set)
+if [ -s $W/BUILD.wt ]; then B=$(sed -n 1p $W/BUILD.wt); BUILD=$(cat "$(sed -n 2p $W/BUILD.wt)"); fi
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1125_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ -n "$want" ] && [ "${want:0:12}" = "${SHA:0:12}" ] || { echo "T1125_INPUT no tree copy of $SHA at $W"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1125_INPUT build worktree sources differ from $want"; exit 3; }
