@@ -3096,3 +3096,9 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
 - Fix: _file_map drops a deleted file (a submodule keeps its commit). CL.1's under-test alias (9348223a -> 5ffbedbc)
   recorded with stamps.add_code_alias (the stamps predate the fix). Selftest:
   selftest/test_gate_report_kill.py::test_a_deleted_file_keys_like_an_absent_one.
+
+## F320 (2026-12-02, DeepSeek-V4.1 CL.2): a task with no paths gates first
+- Symptom: CL.2 (a gate-only verification task: role fix, precheck, paths []) started an agent before its gate: the
+  precheck ran only when one of the task's paths existed (`existing`), and a task with no paths has none.
+- Fix: Orchestrator: `existing` is true for a task with no paths (its gate is the work). Selftest:
+  selftest/test_orchestrator.py::test_a_task_with_no_paths_gates_first_and_starts_no_agent (fails without the fix).

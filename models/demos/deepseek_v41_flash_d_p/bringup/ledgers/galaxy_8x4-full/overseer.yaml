@@ -1182,6 +1182,13 @@ notes:
     reads PERSIST_L1_SEMS and PERSIST_L1 from the environment (lines 21, 26). A fork must take them as op arguments from
     tt/settings.py (or mark a pure diagnostic knob `diagnostic` on that line). Fix it in this task; no behaviour change
     at the defaults (48 slots, not small).'
+- id: OV-112
+  tasks:
+  - CL.2
+  status: open
+  t: '2026-12-02T06:04:38'
+  text: 'The overseer stopped attempt 1 (fix): CL.2 is a gate-only verification task; the orchestrator started an agent
+    because a task with no paths never gates first. The overseer runs the gate itself.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

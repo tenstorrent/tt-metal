@@ -2641,6 +2641,9 @@ class Orchestrator:
             # The work may already exist (e.g. R.3 once R.2's reference is written, a swap test once its components
             # pass): try the gate before starting an agent.
             existing = any((self.spec.repo / p).exists() for p in task.get("paths") or [])
+            # F320 (2026-12-02, DeepSeek-V4.1 CL.2): a task with no paths has nothing to write: its gate IS the work
+            # (a verification task); with a precheck it gates first instead of starting an agent that can change nothing
+            existing = existing or not (task.get("paths") or [])
             # F87: a task resumed after a stop (a fix job included) gates first: its work may be done meanwhile
             hist = self.led.state().get(tid, {}).get("history") or []
             resumed = bool(hist) and hist[-1].get("status") == "RESUMED"

@@ -1475,3 +1475,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   PERSIST_L1_SEMS / PERSIST_L1 from the environment: note OV for PK8.2 (op arguments or `diagnostic`), not a CL.1 re-run.
 - 06:0x Framework F318 (selftest): stage_paths keeps a task path whose folder was deleted while HEAD tracks files there. Applied CL.2 (verification) and PK8.2 (deps CL.2). Resume --until PK8.2: CL.1 closes on its kept units (framework edit, not under test).
 - 06:2x Resume would have re-run all six CL.1 units (stale). Cause: F319 (a deleted-but-committed file keyed '-' vs absent); fixed with a selftest; CL.1's alias recorded (same tree on disk); gate --status: 6 kept. Resume --until PK8.2 (CL.1 closes, CL.2 verification, PK8.2).
+- 06:0x CL.2 started an AGENT (fix attempt 1) instead of its gate: a task with no paths never gated first (existing = any(path exists) = False). Paused + aborted the agent (OV-112); its own `gate CL.2 --check` (pid 3434249) was already running: the orchestrator waits for it and keeps its units. Framework F320 (orchestrator: a task with no paths gates first; selftest fails without, passes with) parked as pending/F320.patch, applied at the pause so CL.2's path check is not charged with it.
+- 06:1x CL.2 partial (the agent's gate check, stopped by my abort): determinism PASS; accuracy 8192 40 layers PASS and
+  unchanged vs P1.Z: err_final_hidden from 0 0.13905 (P1.Z 0.1391), last 0.13479 (0.1348), top-5 / top-1 1.0. The deep
+  sweep was refused by the one-load rule (F283: its packed model differs from the accuracy load) and the ladder process
+  exited rc 1 in 4 s: my gate mixed loads. Split: CL.2 = accuracy (+ determinism, kept), CL.3 = deep sweep, CL.4 =
+  ladders (packed walls + single skip_positions); PK8.2 after CL.4. F320 applied (selftests). Host RAM leak 58.9 GiB.

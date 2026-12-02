@@ -554,3 +554,25 @@ def test_the_ledger_gitignore_the_gate_writes_is_never_the_agents_change(orch):
     ign = rel(o.spec, o.led.dir / ".gitignore")
     assert allowed(ign, o.allowed_paths(o.led.task("C.1"), "implement"))
     assert allowed(ign, o.allowed_paths(o.led.task("C.1"), "perf"))
+
+
+def test_a_task_with_no_paths_gates_first_and_starts_no_agent(orch, sandbox):
+    """F320 (DeepSeek-V4.1 CL.2): a verification task (role fix, precheck, no paths) started an agent before its gate,
+    because the precheck ran only when one of the task's paths existed."""
+    o = orch(
+        [
+            {
+                "id": "V.1",
+                "title": "verify",
+                "step": "perf",
+                "role": "fix",
+                "precheck": True,
+                "ab_mode": "none",
+                "paths": [],
+                "gate": {"cmd": record_cmd(n=1), "metrics": {"n": "== 1"}},
+            }
+        ],
+        {},
+    )
+    assert o.run() == DONE
+    assert orch.calls() == []
