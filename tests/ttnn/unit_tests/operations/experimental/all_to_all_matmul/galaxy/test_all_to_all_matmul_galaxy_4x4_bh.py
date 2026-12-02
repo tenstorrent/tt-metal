@@ -12,7 +12,7 @@ process per layout):
 Each test runs the exchange along cluster_axis 0 and 1 (four groups of four side by side), with topology=Ring on a
 wrapped axis and Linear on the other, at the 2560-token stage chunk: q-stem S = 640 rows per chip in, T = 160 rows per
 chip after the exchange, the Kimi K3.1 and GLM-5.3 shapes. Accuracy against the torch reference on all 16 chips, then
-the device time of back-to-back traced replays (logged; no gate yet). Without a 4x4 descriptor every test skips.
+the device time of back-to-back traced replays (logged where the real-time profiler is active; no gate yet). Without a 4x4 descriptor every test skips.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to
     QSTEM_KERNEL,
     traced_device_ns,
 )
-from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0
 
 MESH = (4, 4)
@@ -99,6 +98,31 @@ def position(i, axis):
     return i // MESH[1] if axis == 0 else i % MESH[1]
 
 
+def traced(mesh_device, run_once, kernel, label):
+    """A captured trace of run_once, replayed: (its outputs, median device ns or None). The device time needs the
+    real-time profiler; where it is not active (some CI runners) the replays still run and the outputs are checked."""
+    if ttnn.device.IsProgramRealtimeProfilerActive():
+        median_ns, durations, outs = traced_device_ns(mesh_device, run_once, kernel, label)
+        return outs, (median_ns, min(durations), max(durations))
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    outs = run_once()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for _ in range(3):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    return outs, None
+
+
+def log_time(what, times):
+    if times is None:
+        logger.info(f"A2AMM-PERF {what}: not measured (real-time profiler not active)")
+    else:
+        median_ns, lo, hi = times
+        logger.info(f"A2AMM-PERF {what}: median {median_ns / 1e3:.2f} us (min {lo / 1e3:.2f}, max {hi / 1e3:.2f})")
+
+
 def tag(axis):
     dims = layout()
     return f"galaxy 4x4 {dims[0].lower()}-{dims[1].lower()} axis{axis} {TOPOLOGY[dims[axis]].name.lower()}"
@@ -112,7 +136,6 @@ _blackhole = skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @pytest.mark.parametrize("case", QSTEM.keys())
 @pytest.mark.parametrize("axis", [0, 1])
 def test_qstem_4x4(mesh_device, axis, case, buf):
-    require_realtime_profiler("all_to_all_matmul 4x4 device times")
     shape = QSTEM[case]
     H, K, R, N, S = shape
     q, w = fwd.qstem_inputs(shape, seed=0)
@@ -154,14 +177,11 @@ def test_qstem_4x4(mesh_device, axis, case, buf):
     check(prefix, rope_seq, "eager")
     for t in (prefix, rope_seq):
         ttnn.deallocate(t)
-    median_ns, durations, traced = traced_device_ns(mesh_device, run_once, QSTEM_KERNEL, case)
-    check(*traced, "traced")
-    for t in traced:
+    outs, times = traced(mesh_device, run_once, QSTEM_KERNEL, case)
+    check(*outs, "traced")
+    for t in outs:
         ttnn.deallocate(t)
-    logger.info(
-        f"A2AMM-PERF {tag(axis)} qstem {case} {buf} input: median {median_ns / 1e3:.2f} us "
-        f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f})"
-    )
+    log_time(f"{tag(axis)} qstem {case} {buf} input", times)
 
 
 @_blackhole
@@ -169,7 +189,6 @@ def test_qstem_4x4(mesh_device, axis, case, buf):
 @pytest.mark.parametrize("case", CONVERSE.keys())
 @pytest.mark.parametrize("axis", [0, 1])
 def test_converse_4x4(mesh_device, axis, case, buf):
-    require_realtime_profiler("all_to_all_matmul 4x4 device times")
     H, L, V = CONVERSE[case]
     torch.manual_seed(0)
     chips = [torch.randn(1, H, T, L, dtype=torch.float32).to(torch.bfloat16) for _ in range(G)]
@@ -213,13 +232,10 @@ def test_converse_4x4(mesh_device, axis, case, buf):
     ttnn.synchronize_device(mesh_device)
     check(out, "eager")
     ttnn.deallocate(out)
-    median_ns, durations, traced = traced_device_ns(mesh_device, run_once, CONVERSE_KERNEL, case)
-    check(traced, "traced")
-    ttnn.deallocate(traced)
-    logger.info(
-        f"A2AMM-PERF {tag(axis)} converse {case} {buf} input: median {median_ns / 1e3:.2f} us "
-        f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f})"
-    )
+    outs, times = traced(mesh_device, run_once, CONVERSE_KERNEL, case)
+    check(outs, "traced")
+    ttnn.deallocate(outs)
+    log_time(f"{tag(axis)} converse {case} {buf} input", times)
 
 
 @_blackhole

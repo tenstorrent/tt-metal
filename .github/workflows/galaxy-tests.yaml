@@ -48,7 +48,6 @@ on:
           - bh-galaxy-socket-pipeline
           - bh-galaxy-tensor-prefetcher
           - bh-galaxy-complete-host-tensor-dual-rank
-          - bh-galaxy-ttnn-all-to-all-matmul-4x4
       wormhole:
         required: false
         type: boolean
