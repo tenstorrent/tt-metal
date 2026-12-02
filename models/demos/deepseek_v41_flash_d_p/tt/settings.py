@@ -343,14 +343,18 @@ TABLE = {
         "kv_window)",
     ),
     "HISTORY_ROWS_TRANSPORT": Setting(
-        "auto",
+        "mesh",
         ("auto", "axes", "mesh"),
         "P1D (2026-12-02): how HISTORY_GATHER=rows moves the history (bf16 or HISTORY_FORMAT=bfp4 records). mesh = one "
         "whole-mesh high_bw_all_gather (cluster_axis None: 2D fabrics only; on a 1D fabric HISTORY_GATHER=rows then "
         "falls back to rows_axes, the path before); axes = per-axis gathers (TP then SP) into compact staging + "
         "slice_write into the persistent buffer's owner slots (tt/history_gather._axes_rows): same bytes, same rows, "
         "FABRIC_1D-capable, so rows' buffers, HISTORY_FORMAT=bfp4 and HISTORY_GATHER_HIDE's prefetch (the gather "
-        "overlapped with the Engram idle) all work on 1D; auto = axes on a 1D fabric, mesh on 2D",
+        "overlapped with the Engram idle) all work on 1D; auto = axes on a 1D fabric, mesh on 2D. Default mesh [M .33 "
+        "2026-12-02, layers 1-3 real block, critical-path history step, nested synced timers]: axes (+ prefetch) is "
+        "bit-identical but SLOWER than rows_axes(bfp4) on 1D_RING: chunk 0 2790 vs 2266 us (torus), 66,560 prefix 2974 "
+        "(ring, prefetch on) / 3036 (off) vs 2104 us (ring rows_axes): the per-axis gathers are latency-bound at these "
+        "sizes, the prefetch moves only bytes (-60 us) while the tail still pays two gathers + slice + slice_write",
     ),
     "ROWS_AXES_BUFFERS": Setting(
         "persistent",
