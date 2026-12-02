@@ -2087,11 +2087,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         scale_packed,
         sliding_window_size.value_or(0),
         static_cast<std::uint32_t>(use_attention_sink),
-        static_cast<std::uint32_t>(use_streaming_compute),  // arg 26
-        // arg 27: unpadded K tile count for streaming padded_k_tiles
+        static_cast<std::uint32_t>(use_streaming_compute),  // arg 24
+        // arg 25: unpadded K tile count for streaming padded_k_tiles
         seq_len_ct(valid_Skt),
-        k_partial_col,                                // arg 28: K partial-tile col (0 = no partial)
-        static_cast<uint32_t>(use_zigzag_balancing),  // arg 29: unified zigzag remap
+        k_partial_col,                                // arg 26: K partial-tile col (0 = no partial)
+        static_cast<uint32_t>(use_zigzag_balancing),  // arg 27: unified zigzag remap
         static_cast<uint32_t>(use_k_range_ctrl),      // arg 28: K-range narrowing (windowed mode or a mask block map)
         kv_retain,                                    // arg 29: K/V retention, Q heads per retention key (0 = off)
     };
