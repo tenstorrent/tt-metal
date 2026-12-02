@@ -52,13 +52,13 @@ inline void calculate_rdiv(const uint value) {
                 sfpi::vFloat r = val - q * in;
 
                 if constexpr (rounding_mode == RoundingMode::Floor) {
-                    // floor invariant: remainder shares the divisor's sign, |r| < |in|
-                    v_if ((r < 0.0f) != (in < 0.0f)) { q = q - 1.0f; }
+                    // floor invariant: remainder shares divisor's sign (or is zero), |r| < |in|
+                    v_if (r != 0.0f && ((r < 0.0f) != (in < 0.0f))) { q = q - 1.0f; }
                     v_elseif (sfpi::abs(r) >= sfpi::abs(in)) { q = q + 1.0f; }
                     v_endif;
                 } else {
                     // trunc invariant: r has the dividend's sign (or is zero) and |r| < |in|
-                    v_if (((r < 0.0f) != (val < 0.0f)) || sfpi::abs(r) >= sfpi::abs(in)) {
+                    v_if (r != 0.0f && (((r < 0.0f) != (val < 0.0f)) || sfpi::abs(r) >= sfpi::abs(in))) {
                         v_if ((r < 0.0f) == (in < 0.0f)) { q = q + 1.0f; }
                         v_else { q = q - 1.0f; }
                         v_endif;

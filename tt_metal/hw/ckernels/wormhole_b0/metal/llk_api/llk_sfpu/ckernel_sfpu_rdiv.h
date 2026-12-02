@@ -53,12 +53,12 @@ inline void calculate_rdiv(const uint value) {
 
                 if constexpr (rounding_mode == RoundingMode::Floor) {
                     // floor invariant: remainder shares divisor's sign (or is zero), |r| < |in|
-                    v_if ((r < 0.0f) != (in < 0.0f)) { q = q - 1.0f; }
+                    v_if (r != 0.0f && ((r < 0.0f) != (in < 0.0f))) { q = q - 1.0f; }
                     v_elseif (sfpi::abs(r) >= sfpi::abs(in)) { q = q + 1.0f; }
                     v_endif;
                 } else {
                     // trunc invariant: remainder shares dividend's sign (or is zero), |r| < |in|
-                    v_if (((r < 0.0f) != (val < 0.0f)) || sfpi::abs(r) >= sfpi::abs(in)) {
+                    v_if (r != 0.0f && (((r < 0.0f) != (val < 0.0f)) || sfpi::abs(r) >= sfpi::abs(in))) {
                         v_if ((r < 0.0f) == (in < 0.0f)) { q = q + 1.0f; }
                         v_else { q = q - 1.0f; }
                         v_endif;
