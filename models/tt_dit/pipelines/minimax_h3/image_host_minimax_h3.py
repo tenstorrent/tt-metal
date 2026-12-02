@@ -8,14 +8,25 @@ Everything here is torch/numpy/PIL only (no ttnn), so it unit-tests on any host.
 the release's SGLang image pipeline exactly; the comments name the step, not the file, because the reference is not
 public. The device pipeline (`pipeline_minimax_h3_image.py`) composes these.
 
-Request flow (t2i: no references; edit: >= 1 reference image, numbered `Picture 1..n` in request order):
-  canvas = resolve_image_canvas(w, h, min_area)                       # generated size; resized back afterwards
-  refs: qwen copy = bound_short_edge(img, 1024, 1024); vae copy = bound_short_edge(img, 1024, 2048)
-  noise (one CPU generator, fixed order): target eps, then per ref anchor eps (even grid), then per ref posterior eps
-  ref rows  = patchify(normalize(fp16(posterior sample)) even-cropped);  anchors = 0.999*rows + (1-0.999)*eps_anchor
-  packed sequence: [text L | ref 1 .. ref n | target | pad];  timestep slots [t_k, 0.999] (refs use slot 1)
-  6 steps on the pdd_config sigma grid: DiT(t = 1 - sigma_k, head k) -> x += (sigma_k - sigma_{k+1}) * v  (fp32)
-  decode: z*std+mean -> VAE -> ImageNet de-norm -> clamp(0,1) -> uint8 by truncation -> LANCZOS back to request size
+How a request runs. A text-to-image request has no reference images; an edit request has 1 to 16, which the prompt
+names `Picture 1` .. `Picture n` in request order. Steps 2 and 4 apply to edits only.
+
+1. Pick the canvas: `resolve_image_canvas` scales the requested size up (keeping its aspect) to at least the minimum
+   generation area and snaps it to the 32-px grid. The image is generated at the canvas size and resized to the
+   requested size at the end.
+2. Check the references against the per-request area limit (`check_references`), then make two copies of each:
+   one for the text encoder and one for the VAE (`bound_short_edge` with `QWEN_REFERENCE_SHORT_EDGE` and
+   `VAE_REFERENCE_SHORT_EDGE`).
+3. Draw all of the request's noise from one CPU generator seeded by the request (`draw_request_noise`), in a fixed
+   order: the target's noise, then (edits) each reference's anchor noise, then each reference's posterior noise.
+4. Turn each VAE-encoded reference into latent rows (`reference_rows`: a posterior sample, normalized, patchified)
+   and blend in a little of its anchor noise (`anchor_rows`), so the references sit at timestep 0.999.
+5. Lay out the DiT's input (`build_image_packed_sequence`): the prompt's text rows, then each reference's rows, then
+   the target's rows, with 3D positions per block. The target uses timestep slot 0 and the references slot 1.
+6. Denoise in the schedule's 6 steps (`PddSchedule`): step k runs the DiT at timestep `1 - sigma_k` with output head
+   k, and the target moves by `(sigma_k - sigma_{k+1})` times the predicted velocity (fp32 Euler).
+7. Decode the target latents with the VAE, undo the ImageNet normalization, and finish the image (`finish_image`):
+   clamp to [0, 1], truncate to uint8, and resize to the requested size with LANCZOS if the canvas differs.
 """
 
 from __future__ import annotations

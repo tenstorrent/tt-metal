@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -54,8 +56,7 @@ from .pipeline_minimax_h3 import MiniMaxH3ArenaCaps, MiniMaxH3Pipeline, resolve_
 
 MODEL_NAME_IMAGE = "minimax-h3-image"  # DiT + VAE cache namespace; the Qwen conditioner is H3's own ("minimax-h3")
 
-# Packed lengths, multiples of SP * TILE = 256. 2K t2i ~4.4k, 2K edit (1024^2 ref) ~6.5k, 4K t2i ~16.7k,
-# 4K edit ~20.8k (one 2048^2 ref), the 21:9 recommended size ~17k.
+# Bucketed (non-ring) path: packed lengths, multiples of SP * TILE = 256, covering 2K and 4K t2i and edits.
 IMAGE_BUCKET_LADDER_4X8 = (4608, 5376, 6656, 8192, 10240, 12800, 16384, 17920, 20480, 25600, 32768)
 
 # Target rows: 6272x2688 (21:9) is 16464, 4096^2 is 16384.
@@ -107,6 +108,59 @@ def largest_reference_area_limit(max_packed: int) -> int:
     if lo == 0:
         raise ValueError(f"a {max_packed}-row ladder top cannot hold a request at the arenas' target and prompt caps")
     return lo * 1024
+
+
+@contextmanager
+def _timed(record: Callable[[float], None]) -> Iterator[None]:
+    """Pass the block's wall time in seconds to `record` once the block completes."""
+    started = time.perf_counter()
+    yield
+    record(time.perf_counter() - started)
+
+
+class _StepProbe:
+    """Opt-in diagnostics for one DiT step. H3_IMAGE_STEP_TIMING=1 logs its host enqueue, device wait and readback
+    times (enqueue close to the step time means the step is host-dispatch bound). H3_IMAGE_PROFILE_STEP=k brackets
+    step k with Tracy signposts, reading the device profiler out on both sides so one step fits its buffers."""
+
+    def __init__(self, mesh_device: ttnn.MeshDevice, step: int, rows: int) -> None:
+        self.mesh_device, self.step, self.rows = mesh_device, step, rows
+        self.timing = os.environ.get("H3_IMAGE_STEP_TIMING") == "1"
+        self.profile = os.environ.get("H3_IMAGE_PROFILE_STEP") == str(step)
+        self.marks: list[tuple[str, float]] = []
+        self._last = 0.0
+
+    def _mark(self, name: str) -> None:
+        now = time.perf_counter()
+        self.marks.append((name, now - self._last))
+        self._last = now
+
+    def start(self) -> None:
+        if self.profile:
+            from tracy import signpost
+
+            ttnn.synchronize_device(self.mesh_device)
+            ttnn.ReadDeviceProfiler(self.mesh_device)
+            signpost("start")
+        self._last = time.perf_counter()
+
+    def enqueued(self) -> None:
+        self._mark("enqueue")
+        if self.timing or self.profile:
+            ttnn.synchronize_device(self.mesh_device)
+        self._mark("device wait")
+        if self.profile:
+            from tracy import signpost
+
+            signpost("stop")
+            ttnn.ReadDeviceProfiler(self.mesh_device)
+
+    def done(self, readback: bool) -> None:
+        if readback:
+            self._mark("readback")
+        if self.timing:
+            spans = ", ".join(f"{name} {1e3 * seconds:.1f} ms" for name, seconds in self.marks)
+            logger.info(f"STEP_TIMING step {self.step} rows {self.rows}: {spans}")
 
 
 @dataclass
@@ -175,19 +229,41 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         # reused helpers read are set here.
         self.mesh_device = mesh_device
         self.weights_dir = Path(weights_dir)
-        preset = resolve_mesh_preset(tuple(mesh_device.shape), required=False) or {}
+        num_links, topology = self._init_mesh(tp_axis, sp_axis, num_links, topology)
+        self._init_lengths(
+            topology, dynamic_length, bucket_ladder, reference_area_limit, arena_caps, max_sequence_length
+        )
+        self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
+        # Keep the latents and the Euler update on device (same bits as the host update); see `_denoise_image`.
+        self.device_latents = device_latents
+        self.dit_fsdp = dit_fsdp
+        self._init_request_state()
+        self._init_ccl(num_links, topology)
+        self._init_model_configs(precompute_adaln)
+        self._build_models(load_dit)
+
+    def _init_mesh(self, tp_axis, sp_axis, num_links, topology) -> tuple[int, ttnn.Topology]:
+        """TP / SP axes and factors (the mesh preset's unless given); returns the link count and fabric topology."""
+        preset = resolve_mesh_preset(tuple(self.mesh_device.shape), required=False) or {}
         self.tp_axis = preset.get("tp_axis", 0) if tp_axis is None else tp_axis
         self.sp_axis = preset.get("sp_axis", 1) if sp_axis is None else sp_axis
         num_links = preset.get("num_links", 1) if num_links is None else num_links
         if topology is None:
             line = ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_1D
             topology = ttnn.Topology.Linear if line else preset.get("topology", ttnn.Topology.Linear)
-        shape = tuple(mesh_device.shape)
+        shape = tuple(self.mesh_device.shape)
         self.tp_factor, self.sp_factor = shape[self.tp_axis], shape[self.sp_axis]
+        # What the reused H3 helpers read about the task.
         self.task = "image"
         self.transformer_subfolder = "transformer"
         self.coresident = True
         self.trace_denoise = False
+        return num_links, topology
+
+    def _init_lengths(
+        self, topology, dynamic_length, bucket_ladder, reference_area_limit, arena_caps, max_sequence_length
+    ) -> None:
+        """The denoise path (dynamic length or bucketed), the reference limit and the caps and ladders it sets."""
         ring = topology == ttnn.Topology.Ring
         if dynamic_length is None:
             dynamic_length = ring
@@ -212,20 +288,16 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             max_sequence_length = _arena_rows(arena_caps)
         self.dynamic_length = dynamic_length
         self.bucket_denoise = not dynamic_length
-        self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
-        # Keep the latents and the Euler update on device (same bits as the host update); see _denoise_image.
-        self.device_latents = device_latents
-        self.dit_fsdp = dit_fsdp
         self.bucket_ladder = bucket_ladder
         validate_bucket_ladder(self.bucket_ladder, self.sp_factor * ttnn.TILE_SIZE)
         alignment = self.sp_factor * ttnn.TILE_SIZE
         self.max_sequence_length = -(-max_sequence_length // alignment) * alignment
-        # Not `kv_gather_capacity`: on main that is a read-only property of the H3 pipeline.
+        # Not `kv_gather_capacity`: on the H3 pipeline that is a read-only property.
         self._dit_kv_capacity = self.max_sequence_length if dynamic_length else self.bucket_ladder[-1]
         self.arena_caps = arena_caps
         self.arena_caps.validate()
         # The Qwen3-VL encoder compiles one program set per presentation length, so prompts pad up to a rung of this
-        # ladder (warmed by `warmup`); it is weight-bound at these lengths, so the padding costs ~nothing.
+        # ladder (warmed by `warmup`); it is weight-bound at these lengths, so the padding costs little.
         self.presentation_ladder = tuple(r for r in IMAGE_PRESENTATION_LADDER if r < self.arena_caps.prompt) + (
             self.arena_caps.prompt,
         )
@@ -234,15 +306,20 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         self.vision_patch_ladder = tuple(r for r in IMAGE_VISION_PATCH_LADDER if r < self.vision_patch_cap) + (
             self.vision_patch_cap,
         )
+
+    def _init_request_state(self) -> None:
         self._force_bucket = self._force_prompt_pad = self._force_vision_pad = self._force_dit_rows = None
         self._log_generation = True
-        # Each SP device gathers only its own rows, so forward skips `mesh_partition` -- the one op whose program was
-        # still keyed on the padded length (one JIT compile per new length in the hot path).
-        self._shard_assembly_indices = dynamic_length and self.sp_factor > 1
+        # Each SP device gathers only its own rows, so forward skips `mesh_partition`, whose program is keyed on the
+        # padded length.
+        self._shard_assembly_indices = self.dynamic_length and self.sp_factor > 1
         self._tokenizer = self._image_processor = None
         self._vision_tower = self._vision_config = None
         self.last_program_cache_misses: dict[str, int] = {}
 
+    def _init_ccl(self, num_links: int, topology: ttnn.Topology) -> None:
+        """The CCL managers and the DiT / encoder / VAE parallel configs."""
+        mesh_device = self.mesh_device
         self.ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         # Ring joint SDPA hangs on a ring of two devices (a 4x2 DP replica's SP pair). Two chips are the same link pair
         # as a line, so at SP=2 every ring SDPA -- the DiT's and the encoders' -- runs as a line; the DiT's other
@@ -250,11 +327,9 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         self._sdpa_topology = ttnn.Topology.Linear if self.sp_factor == 2 else None
         encoder_topology = self._sdpa_topology or topology
         self.encoder_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=encoder_topology)
-        # The base `encode_prompt` frees this manager's transient ping-pong pairs after every encode (on video it is
-        # shared by the VAE and the vision tower); here nothing else allocates through it, so the scope is a no-op.
+        # Read by the base `encode_prompt`, which frees its transient pairs after every encode.
         self.vae_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
-        # The base `_encode_prompt_device` runs the encoder to this depth; None (all layers) outside the video
-        # pipeline's reduced warm-up, which the image pipeline does not use (it warms every presentation rung in full).
+        # The base `_encode_prompt_device` runs the encoder to this depth; None is every layer.
         self._warm_encoder_layers: int | None = None
         self.dit_parallel_config = DiTParallelConfig(
             tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=self.tp_factor),
@@ -269,6 +344,8 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         )
         self.vae_parallel_config = VAEParallelConfig(tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=1))
 
+    def _init_model_configs(self, precompute_adaln: bool) -> None:
+        """The checkpoint's DiT and VAE configs, the PDD schedule and the DiT's weight-cache key."""
         self.transformer_config = self._read_config("transformer")
         if self.transformer_config.get("audio_enabled", True):
             raise ValueError("transformer/config.json is not audio-free; convert with convert_h3_image.py")
@@ -281,18 +358,20 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         self.precompute_adaln = precompute_adaln
         self.host_adaln = precompute_adaln  # read by `_dit_weight_mode` (the cache key) and `_build_transformer`
         self._host_modulation = None  # HostModulation, built with the transformer
-        # Once here: `_prepare_request` calls `_prepare_transformer` on every request, and hashing the weight files
-        # there would re-read the config and index each time.
+        # Computed once: `_prepare_transformer` runs on every request.
         self._dit_cache_subfolder = (
             f"transformer_{self._weights_fingerprint()}_pdd{self.schedule.num_steps}"
             f"{'fp32' if self.pdd_head_fp32 else ''}_{self._dit_weight_mode()}"
         )
         self.vae_config = MiniMaxH3VaeConfig.from_pretrained(self.weights_dir / "vae")
 
+    def _build_models(self, load_dit: bool) -> None:
+        """Text encoder, DiT (+ its host modulation), VAE; then the DiT's weights unless `load_dit` is off. The Qwen
+        conditioner's weights load on the first `encode_prompt`, so a DiT- or VAE-only test never pays for them."""
         self._host_log("building the Qwen3-VL text encoder")
         self._text_encoder, self._text_config = build_minimax_h3_text_encoder(
             self.weights_dir / "text_encoder",
-            mesh_device=mesh_device,
+            mesh_device=self.mesh_device,
             parallel_config=self.encoder_parallel_config,
             ccl_manager=self.encoder_ccl_manager,
             is_fsdp=True,
@@ -301,13 +380,14 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
         )
         self._transformer = self._build_transformer()
+        # Prompts arrive padded to a warmed presentation rung, so the token refiner runs at that rung.
         self._transformer.refine_at_input_length = True
         if self.host_adaln:
             self._host_modulation = self._build_host_modulation()
         self._vae = MiniMaxH3Vae(
             self.vae_config,
             task="image",
-            mesh_device=mesh_device,
+            mesh_device=self.mesh_device,
             weight_loader=self._cache_submodel,
             ccl_manager=self.encoder_ccl_manager,
             dtype=ttnn.bfloat16,
@@ -317,8 +397,6 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         self._vae.load_state(self._read_safetensors("vae"))
         if load_dit:
             self._prepare_transformer()
-        # The Qwen conditioner (~64 GB) loads on the first encode_prompt (`_encode_prompt_device` prepares it), so a
-        # DiT- or VAE-only test never pays for it.
 
     # ------------------------------------------------------------------ construction overrides
 
@@ -339,8 +417,7 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
             kv_gather_capacity=self._dit_kv_capacity,
             use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
             dynamic_length=self.dynamic_length,
-            # The image-tuned all-gather-matmul pins (agmm_config.IMAGE_AGMM_PINS); H3_IMAGE_MATMUL_PROFILE=video
-            # takes the video pins instead, for an A/B.
+            # H3_IMAGE_MATMUL_PROFILE=video: the video-tuned all-gather-matmul pins instead of the image ones.
             matmul_profile=None if os.environ.get("H3_IMAGE_MATMUL_PROFILE") == "video" else "image",
             host_modulation=self.host_adaln,
             sdpa_topology=self._sdpa_topology,
@@ -511,8 +588,8 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
 
     def __call__(self, prompt: str, **kwargs) -> ImageResult:
         """Generate one image. Host torch runs at half the CPU mask for the call: at torch's default (every logical
-        CPU) its OpenMP pool fights tt-metal's busy-polling dispatch threads, which measured 130x slower on the
-        decode's tile stitch (7.8 s vs 0.06 s at 2K) -- the same fix as the Wan/LTX pipelines (#60670)."""
+        CPU) its OpenMP pool fights tt-metal's busy-polling dispatch threads and the host stitch slows down by
+        orders of magnitude."""
         previous = torch.get_num_threads()
         torch.set_num_threads(self._torch_threads(deferred=bool(kwargs.get("defer_finish"))))
         if kwargs.get("defer_finish"):
@@ -526,11 +603,9 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
 
     @staticmethod
     def _torch_threads(deferred: bool = False) -> int:
-        """Half the CPU mask, or 8 when the host tail is deferred: then it overlaps the next request, and at half the
-        CPUs it slowed that request's device path by up to ~0.1 s (dispatch threads starved). Measured on a 4x8
-        Galaxy, 4 t2i + 2 edits at 4K back to back: 24 threads 3.2% faster than serial, 8 threads 6.6% (the tile
-        stitch is memory-bound: 0.28 s at 8 threads vs 0.33 s at 24). H3_IMAGE_TORCH_THREADS overrides both, e.g.
-        several replicas in one process should split the CPUs between them."""
+        """Half the CPU mask, or 8 when the host tail is deferred: it then overlaps the next request, whose dispatch
+        threads more torch threads would starve (the memory-bound stitch gains nothing from them).
+        H3_IMAGE_TORCH_THREADS overrides both, e.g. for several replicas in one process."""
         override = int(os.environ.get("H3_IMAGE_TORCH_THREADS", 0))
         if override:
             return override
@@ -563,76 +638,90 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
                 f"{width}x{height} resolves to a {cw}x{ch} canvas of {target_rows} latent rows, over the "
                 f"{self.arena_caps.video_rows}-row target cap (4096x4096 is 16384)"
             )
+        qwen_refs, vae_refs, geometry = self._prepare_references(images)
+        noise = host.draw_request_noise(seed, canvas, geometry)
 
+        with self._stage(timings, "prompt", "encode_prompt"):
+            prompt_embeds, text_tags = self.encode_prompt(prompt, keyframes=qwen_refs)
+        with self._stage(timings, "refs", "encode_references"):
+            ref_rows = self._encode_references(vae_refs, noise)
+        layout = host.build_image_packed_sequence(text_tags, geometry, (lh, lw))
+        with self._stage(timings, "denoise", "denoise"):
+            target = self._denoise_image(prompt_embeds, layout, ref_rows, host.patchify(noise.target), timings)
+
+        with _timed(partial(setattr, timings, "decode")):
+            with self._stage(timings, "decode"):
+                finish = self._decode(target, (lh, lw), (width, height), timings, defer_finish)
+            result = ImageResult(
+                image=None, canvas=canvas, packed_length=layout.sequence_length, rung=self.last_rung, timings=timings
+            )
+            if defer_finish:
+                result.finish = finish
+            else:
+                result.image = finish()
+                timings.finish = 0.0  # part of `decode` here
+        timings.total = time.perf_counter() - started
+        return result
+
+    @contextmanager
+    def _stage(self, timings: ImageRequestTimings, misses: str, seconds: str | None = None) -> Iterator[None]:
+        """Record the block's program-cache misses as `timings.program_misses[misses]` (nonzero on a warm pipeline is
+        a JIT compile on the serving path) and, with `seconds`, its wall time in that `timings` field."""
+        programs = self.mesh_device.num_program_cache_entries
+        before = programs()
+        with _timed(partial(setattr, timings, seconds) if seconds else lambda _: None):
+            yield
+        timings.program_misses[misses] = programs() - before
+
+    def _prepare_references(self, images: Sequence[Image.Image] | None):
+        """The request's references: the Qwen copies, the VAE copies and their latent geometry. Over the reference
+        limit a request is rejected (the served API answers 422 first), never shrunk."""
         refs_rgb = [host.load_reference_image(image) for image in images or ()]
-        if refs_rgb:  # over the limit is rejected (the served API answers 422 first), never shrunk
+        if refs_rgb:
             host.check_references([im.size for im in refs_rgb], self.reference_area_limit)
         qwen_refs = [host.bound_short_edge(im, *host.QWEN_REFERENCE_SHORT_EDGE) for im in refs_rgb]
         vae_refs = [host.bound_short_edge(im, *host.VAE_REFERENCE_SHORT_EDGE) for im in refs_rgb]
-        geometry = [host.reference_geometry(im) for im in vae_refs]
-        noise = host.draw_request_noise(seed, canvas, geometry)
+        return qwen_refs, vae_refs, [host.reference_geometry(im) for im in vae_refs]
 
-        programs = self.mesh_device.num_program_cache_entries
-
-        def miss_since(start: int, stage: str) -> int:
-            timings.program_misses[stage] = programs() - start
-            return programs()
-
-        count = programs()
-        mark = time.perf_counter()
-        prompt_embeds, text_tags = self.encode_prompt(prompt, keyframes=qwen_refs)
-        timings.encode_prompt = time.perf_counter() - mark
-        count = miss_since(count, "prompt")
-
-        mark = time.perf_counter()
+    def _encode_references(self, vae_refs: list[Image.Image], noise: host.RequestNoise) -> torch.Tensor:
+        """Each reference VAE-encoded and turned into its anchor rows (`[R, 96]`, all references concatenated)."""
         anchors = []
         for im, eps_post, eps_anchor in zip(vae_refs, noise.posteriors, noise.anchors):
             moments = self._vae.encode_clip(host.vae_reference_pixels(im))
             clean, _ = host.reference_rows(moments, eps_post, self.vae_config.latents_mean, self.vae_config.latents_std)
             anchors.append(host.anchor_rows(clean, eps_anchor))
-        ref_rows = torch.cat(anchors) if anchors else torch.zeros(0, 96)
-        timings.encode_references = time.perf_counter() - mark
-        count = miss_since(count, "refs")
+        return torch.cat(anchors) if anchors else torch.zeros(0, 96)
 
-        layout = host.build_image_packed_sequence(text_tags, geometry, (lh, lw))
-        mark = time.perf_counter()
-        target = self._denoise_image(prompt_embeds, layout, ref_rows, host.patchify(noise.target), timings)
-        timings.denoise = time.perf_counter() - mark
-        count = miss_since(count, "denoise")
-
-        mark = time.perf_counter()
+    def _decode(
+        self,
+        target: torch.Tensor,
+        latent_hw: tuple[int, int],
+        requested: tuple[int, int],
+        timings: ImageRequestTimings,
+        defer_finish: bool,
+    ) -> Callable[[], Image.Image]:
+        """Run the VAE decode on device and read the tiles back; returns the host tail (stitch, un-normalize, uint8,
+        resize), which records `timings.finish`."""
+        lh, lw = latent_hw
         latents = host.unpatchify(target, lh, lw)
         mean = torch.tensor(self.vae_config.latents_mean, dtype=torch.float32).view(1, -1, 1, 1, 1)
         std = torch.tensor(self.vae_config.latents_std, dtype=torch.float32).view(1, -1, 1, 1, 1)
         stitch = self._vae.decode_clip_deferred(latents * std + mean)
-        miss_since(count, "decode")
         torch_threads = self._torch_threads(deferred=defer_finish)
 
         def finish() -> Image.Image:
-            finish_started = time.perf_counter()
-            if defer_finish:  # on the caller's thread, maybe after `__call__` returned
-                torch.set_num_threads(torch_threads)
-            decoded = stitch()[0, :, 0].float()  # ImageNet-normalized pixels
-            pm = torch.tensor(host.PIXEL_MEAN).view(3, 1, 1)
-            ps = torch.tensor(host.PIXEL_STD).view(3, 1, 1)
-            # In place on the decoder's own output: the same ops in the same order as `(x * ps + pm).clamp(0, 1)`, so
-            # the same bits, without three 4K-sized float temporaries.
-            pixels01 = decoded.mul_(ps).add_(pm).clamp_(0, 1)
-            image = host.finish_image(pixels01, (width, height))
-            timings.finish = time.perf_counter() - finish_started
+            with _timed(partial(setattr, timings, "finish")):
+                if defer_finish:  # on the caller's thread, maybe after `__call__` returned
+                    torch.set_num_threads(torch_threads)
+                decoded = stitch()[0, :, 0].float()  # ImageNet-normalized pixels
+                pm = torch.tensor(host.PIXEL_MEAN).view(3, 1, 1)
+                ps = torch.tensor(host.PIXEL_STD).view(3, 1, 1)
+                # In place: the same ops in the same order as `(x * ps + pm).clamp(0, 1)`, without 4K temporaries.
+                pixels01 = decoded.mul_(ps).add_(pm).clamp_(0, 1)
+                image = host.finish_image(pixels01, requested)
             return image
 
-        result = ImageResult(
-            image=None, canvas=canvas, packed_length=layout.sequence_length, rung=self.last_rung, timings=timings
-        )
-        if defer_finish:
-            result.finish = finish
-        else:
-            result.image = finish()
-            timings.finish = 0.0  # part of `decode` here
-        timings.decode = time.perf_counter() - mark
-        timings.total = time.perf_counter() - started
-        return result
+        return finish
 
     # ------------------------------------------------------------------ denoise
 
@@ -644,17 +733,13 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         target_rows: torch.Tensor,
         timings: ImageRequestTimings,
     ) -> torch.Tensor:
-        programs = self.mesh_device.num_program_cache_entries
-        before = programs()
-        request = self._prepare_request(prompt_embeds, layout, ref_rows)
-        timings.program_misses["denoise_prepare"] = programs() - before
-        before = programs()
+        with self._stage(timings, "denoise_prepare"):
+            request = self._prepare_request(prompt_embeds, layout, ref_rows)
         x = target_rows.float().clone()  # fp32 on host, as the reference keeps it
-        with self.ccl_manager.transient_ping_pong_buffers():
+        with self._stage(timings, "denoise_steps"), self.ccl_manager.transient_ping_pong_buffers():
             if self.device_latents:
-                # Latents stay on device (fp32, replicated) and the Euler update runs there, so the host can enqueue
-                # step k+1 while step k still runs: no readback / host update / upload between steps. Measured
-                # byte-identical to the host update at 2K and 4K, and ~0.1 s faster per request.
+                # The latents and the Euler update stay on device (fp32, replicated; same bits as the host update), so
+                # the host can enqueue step k+1 while step k runs.
                 cap = self.arena_caps.video_rows
                 x_dev = ttnn.from_torch(
                     self._pad_host_rows(x, cap).reshape(1, 1, cap, -1),
@@ -664,22 +749,19 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
                     mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
                 )
                 for k in range(self.schedule.num_steps):
-                    step_started = time.perf_counter()
-                    video = ttnn.typecast(x_dev, ttnn.bfloat16)
-                    velocity = self._step(request, None, k, video_1BVC=video, readback=False)
-                    update = ttnn.multiply(ttnn.typecast(velocity, ttnn.float32), self.schedule.dt(k))
-                    x_dev = ttnn.add(x_dev, update)
-                    for t in (video, velocity, update):
-                        ttnn.deallocate(t)
-                    timings.denoise_steps.append(time.perf_counter() - step_started)
+                    with _timed(timings.denoise_steps.append):
+                        video = ttnn.typecast(x_dev, ttnn.bfloat16)
+                        velocity = self._step(request, None, k, video_1BVC=video, readback=False)
+                        update = ttnn.multiply(ttnn.typecast(velocity, ttnn.float32), self.schedule.dt(k))
+                        x_dev = ttnn.add(x_dev, update)
+                        for t in (video, velocity, update):
+                            ttnn.deallocate(t)
                 x = local_device_to_torch(x_dev).reshape(-1, x_dev.shape[-1])[: request["target_rows"]].float()
                 ttnn.deallocate(x_dev)
             else:
                 for k in range(self.schedule.num_steps):
-                    step_started = time.perf_counter()
-                    x += self.schedule.dt(k) * self._step(request, x, k)
-                    timings.denoise_steps.append(time.perf_counter() - step_started)
-        timings.program_misses["denoise_steps"] = programs() - before
+                    with _timed(timings.denoise_steps.append):
+                        x += self.schedule.dt(k) * self._step(request, x, k)
         return x
 
     def _prepare_request(
@@ -689,7 +771,6 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         caps = self.arena_caps
         transformer = self._prepare_transformer()
         L, R, T = layout.text_len, layout.num_ref_rows, layout.target_rows
-        # A guard: `_generate` already rejects an oversized canvas and `check_references` oversized references.
         if L > caps.prompt or R > caps.condition_video_rows or T > caps.video_rows:
             raise ValueError(
                 f"request exceeds the arena caps: text {L}/{caps.prompt}, refs {R}/{caps.condition_video_rows}, "
@@ -787,19 +868,8 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         if self._host_modulation is not None:
             modulation_key = self._host_modulation.acquire(self._modulation_key(k))
         rope_cos, rope_sin = request["rope"]
-        # Diagnostics, off by default. H3_IMAGE_STEP_TIMING=1 splits each step into host enqueue / device wait /
-        # readback (enqueue close to the step time means the step is host-dispatch bound). H3_IMAGE_PROFILE_STEP=k
-        # brackets step k with Tracy signposts for a `--profile` run, flushing the device profiler on both sides so
-        # one step fits its buffers.
-        timing = os.environ.get("H3_IMAGE_STEP_TIMING") == "1"
-        profile = os.environ.get("H3_IMAGE_PROFILE_STEP") == str(k)
-        if profile:
-            from tracy import signpost
-
-            ttnn.synchronize_device(self.mesh_device)
-            ttnn.ReadDeviceProfiler(self.mesh_device)
-            signpost("start")
-        started = time.perf_counter()
+        probe = _StepProbe(self.mesh_device, k, request["rung"])
+        probe.start()
         velocity, _ = transformer(
             video_1BVC=video_1BVC if video_1BVC is not None else self._upload_rows(x, self.arena_caps.video_rows),
             audio_1BAC=None,
@@ -819,28 +889,13 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
         )
         if self._host_modulation is not None:
             self._host_modulation.release(modulation_key)  # frees a streamed key's tables; resident ones stay
-        enqueued = time.perf_counter()
-        if timing or profile:
-            ttnn.synchronize_device(self.mesh_device)
-        synced = time.perf_counter()
-        if profile:
-            signpost("stop")
-            ttnn.ReadDeviceProfiler(self.mesh_device)
+        probe.enqueued()
         if not readback:
-            if timing:  # device-resident latents: no readback to time
-                logger.info(
-                    f"STEP_TIMING step {k} rows {request['rung']}: enqueue {1e3 * (enqueued - started):.1f} ms, device "
-                    f"wait {1e3 * (synced - enqueued):.1f} ms"
-                )
+            probe.done(readback=False)
             return velocity  # [1, 1, V_cap, C] on device; the caller owns it
         v = local_device_to_torch(velocity).reshape(-1, velocity.shape[-1])[: request["target_rows"]].float()
         ttnn.deallocate(velocity)
-        if timing:
-            done = time.perf_counter()
-            logger.info(
-                f"STEP_TIMING step {k} rows {request['rung']}: enqueue {1e3 * (enqueued - started):.1f} ms, device "
-                f"wait {1e3 * (synced - enqueued):.1f} ms, readback {1e3 * (done - synced):.1f} ms"
-            )
+        probe.done(readback=True)
         return v
 
     # ------------------------------------------------------------------ warmup
