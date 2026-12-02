@@ -8,8 +8,9 @@
 #           place in memory at load (whole tensors); the converted weights are never cached (create_cache off) and
 #           cache-attn holds the other components only
 #   mlp     the same with the 100 MLP tensors; cache-mlp
-#   cand    Turbo with the LoRA author's MLP-only file fused at 0.25 (a file under the data folder, written by
-#           t1049/fuse_det.py); never cached either; cache-cand
+#   cand    the served Turbo file; drive_t1112_cand.py fuses the LoRA author's MLP-only file at 0.25 in memory at load
+#           (the plain add in fp32 cast to bf16, as t1049/fuse_det.py; no file written), checked against
+#           cand/fuse-proof.json (3 tensors fused on the CPU by fuse_det.py's own arithmetic); never cached; cache-cand
 # Environment as run1109.sh's (the sweep task's jobs, whose clips are the ends): H3_SOL_ATTN=0 at load, so every
 # forward is dense, and MINIMAX_H3_LOWRES_STEPS=0. Ends itself before its limit: 600 s, never more (user msg #945).
 # exit: 0 both seeds kept, 7 stopped by the clock or a signal, or a seed left (resumable), 6 the test failed,
@@ -43,19 +44,20 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_PROMPT_REUSE=0 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_LOWRES_STEPS=0 H3_TRANSFORMER_LAYOUT=comfy_pruned \
   H3_SOL_ATTN=0
 TURBO=/home/sulphur/models/v1/v1t.safetensors; M025=/home/sulphur/models/v1/v1tm025.safetensors
-CAND=$R/cand/v1t-mlpfile025.safetensors
+LORA=/home/sulphur/models/mystic-h3/MysticXXX_MMH3-V5-ref2va.safetensors
+DRIVER=$D/drive_t1112.py
 case $LABEL in
 attn|mlp) export H3_TRANSFORMER_FILE=$TURBO T1112_ARM=$LABEL ;;
-cand) export H3_TRANSFORMER_FILE=$CAND T1112_ARM=file ;;
+cand) export H3_TRANSFORMER_FILE=$TURBO T1112_ARM=cand T1112_LORA=$LORA T1112_LORA_STRENGTH=0.25 T1112_FUSE_PROOF=$R/cand/fuse-proof.json
+  DRIVER=$D/drive_t1112_cand.py ;;
 *) echo "T1112_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export TT_DIT_CACHE_DIR=$R/cache-$LABEL
 E=$TT_DIT_CACHE_DIR/minimax-h3
 O=$R/out/$LABEL
-DRIVER=$D/drive_t1112.py
 export T1112_ROOT=$O T1112_CASES=$R/in/cases.json T1112_FRAME=$R/in/ex4-first.png T1112_TURBO=$TURBO T1112_MYSTIC=$M025 \
   T1112_SEEDS=${T1112_SEEDS:-42,44}
-for f in $DRIVER $H3_TRANSFORMER_FILE $TURBO $M025 $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
+for f in $DRIVER $H3_TRANSFORMER_FILE $TURBO $M025 ${T1112_LORA:+$T1112_LORA $T1112_FUSE_PROOF} $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7 \
@@ -81,25 +83,8 @@ if [ "$BUDGET" = check ] && [ ! -e $D/gate.passed ]; then
   done
   echo "$(TZ=America/Los_Angeles date '+%H:%M PST %m-%d') $s" > $D/gate.passed
 fi
-last=$(tail -1 $D/chain1112.jobs 2>/dev/null | awk '{ print $2 }')
-if [ "$BUDGET" = check ] && [ -n "$last" ] && [ ! -e $D/gate.after-$last ]; then
-  # The sweep goes first between our jobs too (as task #1108's chain does): after a job of ours ended, the next is
-  # submitted only once a job of task #1109 is queued or running on blx04 or was submitted after ours; after 30
-  # minutes with none, submit and say so in a note.
-  ended=$(stat -c %Y $D/chain1112.jobs)
-  while :; do
-    s=$(timeout 40 tt-device-mcp status 2>/dev/null | awk -v last="$last" '/^RECENT/ { r = 1; next }
-      r && $3 ~ /^[0-9]+$/ && /\/t1109\// && ($8 == "queued" || $8 == "running" || $3 + 0 > last + 0) { print "job " $3 " " $8; exit }')
-    [ -z "$s" ] || break
-    if [ $(( $(date +%s) - ended )) -ge 1800 ]; then
-      s="no job of task #1109 in the 30 minutes after our job $last ended"
-      ttp note "task #1112: no job of task #1109 reached the blx04 broker in the 30 minutes after our job $last ended: our next job ($LABEL) is submitted now" > /dev/null 2>&1 || true
-      break
-    fi
-    sleep 60
-  done
-  echo "$(TZ=America/Los_Angeles date '+%H:%M PST %m-%d') $s" > $D/gate.after-$last
-fi
+# No gate between our jobs (the 17:10 PST 12-01 update: the next job is queued right away; fasth3-blx04-locked-run
+# and the broker keep the order on the box).
 [ "$BUDGET" != check ] || { echo "T1112 check ok: $LABEL on $SHA, build $BUILD, arm $T1112_ARM, seeds $T1112_SEEDS, file $H3_TRANSFORMER_FILE"; exit 0; }
 left=$((START + BUDGET - $(date +%s)))
 mkdir -p $O/home $R/tmp; cd $O || exit 3
