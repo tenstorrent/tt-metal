@@ -90,3 +90,13 @@ Rules for every form this refinement adds: the output must equal native ttnn's o
 - No program on either side: zero-volume `(1,24,0,128)` (tie).
 - Stock writes from the host while ours dispatches one 1.06–1.36 µs program: Qwen RM `(1|8|16,3,2560)`. The one-dispatch rule puts the op's work in its own program.
 - What binds now: DRAM write bandwidth on p1, and per-program launch overhead on the small forms. There is no further lever, because the small forms are already at about one write burst per bank.
+
+### [ ] Refinement 4 — Launch no program where native zeros writes the tensor from the host (Qwen 2237, 2239, 2240)
+
+**Type**: perf
+
+**Goal**: three Qwen3.8-27B zeros forms are slower than stock in device time after Refinement 3: Qwen 2237, 2239 and 2240, the rank-3 ROW_MAJOR bfloat16 forms (shape `[1, 3, 2560]` and its relatives in `/localdev/pmilojevic/e2e/probe_data/qwen_scen.json`): native ttnn.zeros writes them from the host and launches no device program, while g6_zeros launches one program of 1.03, 1.15 and 1.35 us (data: `/localdev/pmilojevic/campaign/group6/ab/zeros_r9/ab_final.md`). Find from native's behaviour exactly which zeros calls launch no program (the forms the A/B lists with `trace_stock_programs` 0) and make g6_zeros return native's result for exactly those calls, with no device program. Keep the device path (and its speedups: Qwen 2236 2.46x, 2238 2.50x, 2241 2.66x, FLUX 369 1.35x) for every call where native launches a program.
+
+**Done when**: the A/B of the 8 zeros scenarios (harness in `/localdev/pmilojevic/campaign/group6/ab/zeros_r9/`: run.sh, ab_harness.py, scenarios.json) shows 0 programs on both sides for the host-written forms and device time not above stock, and the faster scenarios stay faster; a unit test proves the zero-program forms launch no program; the golden suite is green.
+
+Rules: the output must equal native ttnn's output exactly (values, shape, padded shape, dtype, layout, memory config, tensor topology). Where native serves a call with no device program, this op launches no program either (a tie is the best a creation op can do there; list those forms in the changelog). Where native launches a program, ours must be faster. Do not call the op itself through the public name `ttnn.zeros` from inside the op (a model shim may replace that name by this op): reach native through the API it is built on. No case that is faster than stock today may become slower, and the golden suite stays green.
