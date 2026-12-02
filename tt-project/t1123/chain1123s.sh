@@ -60,7 +60,7 @@ post() {  # export of what the label has kept so far (CPU; one at a time through
     b=$(basename $c .mp4)
     [ ! -e $R/sent/$b ] || continue
     : > $R/sent/$b
-    ttp notify --severity normal "task #1123 clip, rendered on blx04 by our driver ($TREE ${SHA:0:12}), exported $(now) 12-02: $c ($(what $b)). Its job record is its row in $O/clips/index.jsonl. Nobody has looked at it yet; the difference video and the method's numbers follow." >> $C/$N.log 2>&1 || true
+    ttp notify --severity normal "task #1123 clip, rendered on blx04 by our driver ($TREE ${SHA:0:12}), exported $(now) $(TZ=America/Los_Angeles date +%m-%d): $c ($(what $b)). Its job record is its row in $O/clips/index.jsonl. Nobody has looked at it yet; the difference video and the method's numbers follow." >> $C/$N.log 2>&1 || true
     ttp note "task #1123 clip: $c ($(what $b)), exported $(now)" >> $C/$N.log 2>&1 || true
   done
 }
