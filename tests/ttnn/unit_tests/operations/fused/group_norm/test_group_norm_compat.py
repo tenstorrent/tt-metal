@@ -1,0 +1,289 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""
+ttnn.group_norm's compatibility with the previous (native) group_norm API.
+
+  * every native argument is accepted; the ones the op no longer needs are ignored, so a call written against the
+    native API returns bit-identical results to the same call without them, and each warns once per process.
+  * inplace=None (the default) runs in place exactly where the native default (True) succeeded: a sharded input
+    without output_tensor.
+  * the native helpers the op no longer needs are still there and return what they returned before.
+"""
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+import torch
+import ttnn
+from loguru import logger
+
+from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
+    EPS,
+    block_shard_memory_config,
+    create_ttnn_input_tensor,
+)
+
+pytestmark = pytest.mark.use_module_device
+
+BF16 = ttnn.bfloat16
+TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+
+DEPRECATED_ARGS = ("input_mask", "negative_mask", "core_grid", "num_out_blocks", "use_welford", "dtype")
+
+# The once-per-process warnings are only observable from a fresh process, and that process needs the device. The test
+# takes no device fixture and comes first, so it runs before any test here opens the module-scoped device.
+_WARN_ONCE_SCRIPT = textwrap.dedent("""
+    import torch
+    import ttnn
+
+    device = ttnn.open_device(device_id=0)
+    try:
+        shape, G = (1, 1, 64, 128), 4
+        x = ttnn.from_torch(torch.randn(shape).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                            device=device)
+        mask = ttnn.to_device(ttnn.create_group_norm_input_mask(128, G, 1), device)
+        for _ in range(3):
+            ttnn.group_norm(
+                x,
+                num_groups=G,
+                epsilon=1e-5,
+                input_mask=mask,
+                negative_mask=mask,
+                core_grid=ttnn.CoreGrid(y=1, x=1),
+                num_out_blocks=1,
+                use_welford=True,
+                dtype=ttnn.bfloat16,
+                output_layout=ttnn.TILE_LAYOUT,
+                compute_kernel_config=ttnn.init_device_compute_kernel_config(device.arch()),
+                inplace=False,
+            )
+    finally:
+        ttnn.close_device(device)
+    """)
+
+
+def test_deprecated_args_warn_once_per_process():
+    result = subprocess.run(
+        [sys.executable, "-c", _WARN_ONCE_SCRIPT], capture_output=True, text=True, env=os.environ.copy(), timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    log = result.stdout + result.stderr
+    for arg in DEPRECATED_ARGS + ("output_layout",):
+        assert log.count(f"'{arg}' is deprecated") == 1, f"{arg}: expected exactly one warning in\n{log[-4000:]}"
+    assert log.count("'compute_kernel_config' is ignored") == 1, log[-4000:]
+    assert "TODO(#<removal issue>)" in log
+
+
+def _affine(device, C, layout=RM):
+    torch.manual_seed(1)
+    g = torch.randn((1, 1, 1, C)).to(torch.bfloat16)
+    b = torch.randn((1, 1, 1, C)).to(torch.bfloat16)
+    return (
+        ttnn.from_torch(g, dtype=BF16, layout=layout, device=device, memory_config=DRAM),
+        ttnn.from_torch(b, dtype=BF16, layout=layout, device=device, memory_config=DRAM),
+    )
+
+
+@pytest.mark.parametrize(
+    "shape, num_groups, sharded",
+    [
+        # SDXL VAE decoder norm_out shape (DRAM interleaved, num_out_blocks tuning on the native op).
+        pytest.param((1, 1, 4096, 256), 32, False, id="vae_dram"),
+        # SDXL UNet resnet norm (block sharded input, memory_config=input's own).
+        pytest.param((1, 1, 1024, 640), 32, True, id="unet_block_sharded"),
+    ],
+)
+def test_native_call_matches_new_call(device, shape, num_groups, sharded):
+    """The SDXL call pattern from before the switch, masks and tuning arguments included, gives bit-identical output
+    to the same call with them dropped."""
+    torch.manual_seed(0)
+    C = shape[-1]
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device) if sharded else DRAM
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE, memory_config=mem)
+    gamma, beta = _affine(device, C)
+    cores_across_channel = 4 if sharded else 1
+    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, cores_across_channel), device)
+    negative_mask = ttnn.to_device(
+        ttnn.create_group_norm_input_negative_mask(C, num_groups, cores_across_channel), device
+    )
+
+    native_style = ttnn.group_norm(
+        tt_x,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        negative_mask=negative_mask,
+        weight=gamma,
+        bias=beta,
+        epsilon=EPS,
+        memory_config=tt_x.memory_config(),
+        core_grid=ttnn.CoreGrid(y=4, x=4) if sharded else ttnn.CoreGrid(y=8, x=4),
+        num_out_blocks=None if sharded else 4,
+        use_welford=True,
+        dtype=BF16,
+        inplace=False,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=False
+        ),
+    )
+    new_style = ttnn.group_norm(
+        tt_x, num_groups, weight=gamma, bias=beta, epsilon=EPS, memory_config=tt_x.memory_config(), inplace=False
+    )
+    assert native_style.layout == new_style.layout
+    assert native_style.memory_config() == new_style.memory_config()
+    assert torch.equal(ttnn.to_torch(native_style), ttnn.to_torch(new_style))
+
+
+def test_dtype_must_match_input(device):
+    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, 128)), device, dtype=BF16, layout=TILE)
+    with pytest.raises(RuntimeError, match="dtype"):
+        ttnn.group_norm(tt_x, 4, epsilon=EPS, dtype=ttnn.float32)
+
+
+def test_output_layout_applied(device):
+    """The native op honoured output_layout; the result is the TILE output converted with ttnn.to_layout."""
+    torch.manual_seed(0)
+    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, 128)), device, dtype=BF16, layout=TILE)
+    tile_out = ttnn.group_norm(tt_x, 4, epsilon=EPS)
+    rm_out = ttnn.group_norm(tt_x, 4, epsilon=EPS, output_layout=RM)
+    assert rm_out.layout == RM
+    assert torch.equal(ttnn.to_torch(rm_out), ttnn.to_torch(ttnn.to_layout(tile_out, RM)))
+
+
+def test_output_layout_refused_in_place(device):
+    shape = (1, 1, 256, 640)
+    mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device)
+    tt_x = create_ttnn_input_tensor(torch.randn(shape), device, dtype=BF16, layout=TILE, memory_config=mem)
+    with pytest.raises(RuntimeError, match="(?i)in-place"):
+        ttnn.group_norm(tt_x, 32, epsilon=EPS, inplace=True, output_layout=RM)
+
+
+def test_packed_weight_refused(device):
+    C = 128
+    packed = ttnn.create_group_norm_weight_bias_rm(torch.randn(C).to(torch.bfloat16), C, 2)
+    tt_w = ttnn.from_torch(packed, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
+    tt_x = create_ttnn_input_tensor(torch.randn((1, 1, 64, C)), device, dtype=BF16, layout=TILE)
+    with pytest.raises(ValueError, match="create_group_norm_weight_bias_rm"):
+        ttnn.group_norm(tt_x, 4, epsilon=EPS, weight=tt_w)
+
+
+# --- inplace default ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", [RM, TILE], ids=["rm", "tile"])
+def test_default_inplace_sharded_aliases_input(device, layout):
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=layout, dtype=BF16, device=device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=layout, memory_config=mem)
+    gamma, beta = _affine(device, shape[-1])
+    address = tt_x.buffer_address()
+
+    out = ttnn.group_norm(tt_x, 32, weight=gamma, bias=beta, epsilon=EPS)
+
+    assert out.buffer_address() == address
+    assert out.memory_config() == mem
+
+
+def test_default_interleaved_is_out_of_place(device):
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    x = torch.randn(shape).to(torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+    before = ttnn.to_torch(tt_x)
+
+    out = ttnn.group_norm(tt_x, 32, epsilon=EPS)
+
+    assert out.buffer_address() != tt_x.buffer_address()
+    assert torch.equal(ttnn.to_torch(tt_x), before)
+
+
+def test_default_sharded_with_output_tensor_writes_output(device):
+    torch.manual_seed(0)
+    shape = (1, 1, 256, 640)
+    x = torch.randn(shape).to(torch.bfloat16)
+    mem = block_shard_memory_config(shape, (4, 4), layout=TILE, dtype=BF16, device=device)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE, memory_config=mem)
+    before = ttnn.to_torch(tt_x)
+    preallocated = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), BF16, TILE, device, mem)
+
+    out = ttnn.group_norm(tt_x, 32, epsilon=EPS, output_tensor=preallocated)
+
+    assert out.buffer_address() == preallocated.buffer_address()
+    assert out.buffer_address() != tt_x.buffer_address()
+    assert torch.equal(ttnn.to_torch(tt_x), before)
+    reference = ttnn.group_norm(tt_x, 32, epsilon=EPS, inplace=False)
+    assert torch.equal(ttnn.to_torch(out), ttnn.to_torch(reference))
+
+
+# --- restored helpers ---------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def helper_warnings(monkeypatch):
+    """Fresh once-per-process state for the Python helpers, and the warnings they log."""
+    import ttnn.operations.normalization as normalization
+
+    monkeypatch.setattr(normalization, "_group_norm_deprecations_warned", set())
+    messages = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    yield messages
+    logger.remove(sink)
+
+
+def test_cores_across_channel(helper_warnings):
+    grid = ttnn.CoreGrid(y=4, x=8)
+    layouts = ttnn.types.TensorMemoryLayout
+    assert ttnn.get_group_norm_cores_across_channel(layouts.BLOCK_SHARDED, grid) == 4
+    assert ttnn.get_group_norm_cores_across_channel(layouts.BLOCK_SHARDED, grid, ttnn.ShardOrientation.ROW_MAJOR) == 8
+    assert ttnn.get_group_norm_cores_across_channel(layouts.HEIGHT_SHARDED, grid) == 1
+    assert ttnn.get_group_norm_cores_across_channel(layouts.INTERLEAVED, grid) == 32
+    assert len([m for m in helper_warnings if "get_group_norm_cores_across_channel" in m]) == 1
+
+
+def test_virtual_columns_and_dram_grid(helper_warnings):
+    from ttnn.operations.normalization import dram_group_norm_virtual_columns, _find_expected_dram_grid
+
+    # Largest nvc <= min(grid_x, G) with (C / nvc) % 32 == 0 and G % nvc == 0.
+    assert dram_group_norm_virtual_columns(ttnn.CoreGrid(y=8, x=8), 1280, 32) == 8
+    assert dram_group_norm_virtual_columns(ttnn.CoreGrid(y=8, x=8), 320, 32) == 2
+    assert len([m for m in helper_warnings if "dram_group_norm_virtual_columns" in m]) == 1
+
+    def grid(*args):
+        g = _find_expected_dram_grid(*args)
+        return (g.x, g.y)
+
+    # Ht = 3: rows of 1 virtual row per y; Ht % rows == 0 picks y = 3; with 2 batches only y = 1 keeps groups even.
+    assert grid(8, 8, 1280, 32, 96, 1) == (8, 3)
+    assert grid(8, 8, 1280, 32, 96, 2) == (8, 1)
+    assert grid(8, 8, 1280, 32, 1024, 1) == (8, 8)
+
+
+def test_dram_grid_size_matches_finder(device, helper_warnings):
+    from ttnn.operations.normalization import _find_expected_dram_grid
+
+    compute_grid = device.compute_with_storage_grid_size()
+    got = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=1280, num_groups=32, input_nhw=1024
+    )
+    want = _find_expected_dram_grid(compute_grid.x, compute_grid.y, 1280, 32, 1024, 1)
+    assert (got.x, got.y) == (want.x, want.y)
+    assert len([m for m in helper_warnings if "determine_expected_group_norm_dram_grid_size" in m]) == 1
+
+
+def test_negative_mask_is_complement_of_input_mask():
+    # C = 64, G = 4: 16 channels a group, two groups per tile, starting at column 0, 16, 0, 16.
+    mask = ttnn.to_torch(ttnn.create_group_norm_input_mask(64, 4, 1))
+    negative = ttnn.to_torch(ttnn.create_group_norm_input_negative_mask(64, 4, 1))
+    assert tuple(mask.shape) == (1, 4, 32, 32)
+    expected = torch.zeros((1, 4, 32, 32))
+    for group, start in enumerate((0, 16, 0, 16)):
+        expected[0, group, :, start : start + 16] = 1
+    assert torch.equal(mask.float(), expected)
+    assert torch.equal(negative.float(), 1 - expected)
