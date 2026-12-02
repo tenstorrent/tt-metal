@@ -99,8 +99,9 @@ LAYERFUSE = {"on": os.environ.get("MAGI2_LAYERFUSE", "1") != "0", "stats": True,
              # bitwise against the ttnn ops on the first call per shape
              "coef": os.environ.get("MAGI2_LAYERFUSE_COEF", "1") != "0",
              # with "on": h_res (slice, pad, 5 small ops, Sinkhorn, slice, typecast) as one generic_op (mhc_hres),
-             # checked bitwise against the ttnn path on the first call per shape
-             "hres": os.environ.get("MAGI2_LAYERFUSE_HRES", "1") != "0"}  # fmt: skip
+             # checked bitwise against the ttnn path on the first call per shape; opt-in (MAGI2_LAYERFUSE_HRES=1):
+             # its self-check failed in job 251288 (max diff 0.00195), so it fell back anyway
+             "hres": os.environ.get("MAGI2_LAYERFUSE_HRES", "0") == "1"}  # fmt: skip
 
 
 _HRES_CHECKED: dict = {}  # padded shape -> mhc_hres was bitwise the ttnn path on the first call
