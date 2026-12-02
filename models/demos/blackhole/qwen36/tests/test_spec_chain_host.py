@@ -1302,7 +1302,7 @@ def _greedy(B):
     return SimpleNamespace(temperature=[0.0] * B, top_k=[1] * B, top_p=[1.0] * B, seed=[None] * B)
 
 
-def test_a_token_masked_chained_verify_draws_every_live_row_under_the_mask_it_gets_later(chained):
+def test_a_token_masked_chained_verify_draws_every_live_row_under_the_mask_it_gets_later(chained, expect_error):
     """vllm-tt-plugin supports_spec_device_mask with supports_chained_spec_verify: a chained verify submitted with
     deferred sampling enqueues the chain program and the verify only. Every live row draws (a greedy one with top-k
     1, which reads no random state), so any row may take a token mask at sample_deferred, after the predecessor's
@@ -1341,12 +1341,12 @@ def test_a_token_masked_chained_verify_draws_every_live_row_under_the_mask_it_ge
     assert set(seed_cand.reshape(T, B, T)[:, [0, 1, 3]].reshape(-1).tolist()) == {1.0}
     plan = payload.step.sample_plan
     assert plan.k[: 2 * T] == [1] * (2 * T) and plan.seeds is None
-    with pytest.raises(RuntimeError, match="deferred sampling is still to come"):
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
         _host_verify(eng, tokens0, starts0, nv0)
     committed0, counts0 = _walk(res0, tokens0, nv0)
     _propose(eng, starts0, committed0, counts0)
     assert res0.argmax_ids.successor is payload.step
-    with pytest.raises(ValueError, match="chain program counted"):
+    with expect_error(ValueError, "chain program counted"):
         eng.sample_deferred(payload, sampling=_greedy(B), num_valid_drafts=torch.tensor([K, 1, 0, K]))
     assert eng._deferred is payload and not posts
     mask = torch.full((B, T, VOCAB // 32), -1, dtype=torch.int32)
