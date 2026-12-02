@@ -10,6 +10,9 @@ SOURCE is a folder of lossless RGB frames (0000.png ..., a CPU reference) or a d
   dark   /home/smarton/chat-run/dark.py unchanged (frame 0 against the start picture, later frames against frame 0).
   rgb    start-frame references only: frame 0's luma straight from the PNG (no export, no range conversion) fitted
          against the start picture's, 5x5 means as dark.py: a faithful copy reads 1.000 * picture + 0.0.
+  method the standing model accuracy method's forms (method1124.py): sharpness of frames 0-24 as a share of frame 24 and
+         of the start picture's own, luma fits of frames 0, 8, 24, 120 against the picture, the mean luma curve, the
+         static windows.
 Run with -I from a folder that holds no downloaded tree.
 """
 import argparse
@@ -20,6 +23,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from method1124 import X264, lines, method  # noqa: E402
+
 CHAT = Path("/home/smarton/chat-run")  # read only
 ap = argparse.ArgumentParser()
 ap.add_argument("--picture")
@@ -28,7 +34,6 @@ ap.add_argument("items", nargs="+")
 a = ap.parse_args()
 out = Path(a.out)
 out.mkdir(parents=True, exist_ok=True)
-X264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p"]
 
 
 def ff(*args):
@@ -66,19 +71,19 @@ for item in a.items:
 
         w, h = Image.open(src / "0000.png").size
         feed = ["-framerate", "24", "-i", str(src / "%04d.png")]
-        if not lossless.exists():
-            ff(*feed, "-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0", str(lossless))
+        exact = ["-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0"]
     else:
         rec = json.loads(src.read_text())
         w, h = map(int, rec["size"].split("x"))
         feed = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-framerate", "24", "-i", str(src.with_suffix(".yuv"))]
-        if not lossless.exists():
-            ff(*feed, "-c:v", "libx264", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "yuv420p", str(lossless))
+        exact = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "yuv420p"]
+    if not lossless.exists():
+        ff(*feed, *exact, str(lossless))
     if not served.exists():
         ff(*feed, *X264, str(served))
     row = {"name": name, "source": str(src), "size": f"{w}x{h}"}
     print(f"== {name} ({w}x{h}, {src})")
-    for kind, clip in (("lossless", lossless), ("served recipe", served)):
+    for kind, clip, codec in (("lossless", lossless, exact), ("served recipe", served, X264)):
         y = gray(clip, w, h)
         ref = lap(y[24])
         last = 120 if len(y) > 120 else len(y) - 1
@@ -90,6 +95,8 @@ for item in a.items:
         print("  first.py: " + chat("first.py", clip))
         if a.picture:
             print("  dark.py [" + kind + "]:\n    " + chat("dark.py", a.picture, clip).replace("\n", "\n    "))
+        row[kind]["method"] = method(clip, a.picture, codec, still_camera=bool(a.picture))
+        print(f"  method [{kind}]:\n    " + "\n    ".join(lines(row[kind]["method"])))
     if a.picture and src.is_dir():
         from PIL import Image
 

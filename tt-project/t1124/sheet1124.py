@@ -11,8 +11,12 @@ out/<label>/<label>-<clip>.yuv, .json, .fwd.pt) under /home/smarton/fasth3/data/
   crops/<row>.<column>.<L|R>.png  frames 58-65 of the 256x256 region (L x 0, R x 192), cut from the decoded export
                                   without scaling, 4x nearest-neighbour, 4 across and 2 down
   static/<row>.<column>.png       ex4 only: |frame 63 - frame 62| of luma in the 128x128 window at x 0 y 0, gain 8, 4x
+  diff/<row>.<column>.mp4         the difference video: each frame minus the one before, absolute value per colour
+                                  channel, times 8, encoded as the colour clip; on the page directly below it
   look/<row>.<start|mid|change>.png   half the work of reading: every column of a row in one picture (for the AI's read)
   TABLE.txt, numbers.json, index.html
+The numbers of the standing model accuracy method (method1124.py) go into numbers.json and TABLE.txt per clip; each
+clip on the page carries its render date, box and release.
 Every number is an aid beside the pictures, never a verdict. Each clip's attention pattern, matmul fidelity, switches,
 seconds and job id are copied from its record json here, not typed.
 """
@@ -20,12 +24,18 @@ import html
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from PIL import Image, ImageDraw
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from method1124 import difference_video, lines, method  # noqa: E402
+
 D = Path("/home/smarton/fasth3/data/t1124")
+PICTURE = {"ex4": D / "ex4-first-448x256.png"}  # the start picture of a start-frame case; ex4 is the still-camera clip
 FFMPEG = "/usr/bin/ffmpeg"
 W, H, N = 448, 256, 124
 ROWS = {  # row: (model, case, reference folder, clip token)
@@ -91,8 +101,7 @@ def numbers(frames, case, clip):
            "sharpness_share_frames_0_8": shares, "start_mean_share_frames_1_8": round(float(np.mean(shares[1:])), 3)}
     out["darkens"] = out["luma_frame24_over_frame0"] < 0.95
     out["starts_soft"] = out["start_mean_share_frames_1_8"] < 0.80
-    if case == "ex4":
-        out["static_mean_change"] = round(float(np.abs(np.diff(y[:, :128, :128], axis=0)).mean()), 3)
+    out["method"] = method(clip, PICTURE.get(case), still_camera=case == "ex4")
     try:
         line = subprocess.run([sys.executable, "/home/smarton/chat-run/shimmer.py", str(clip)], capture_output=True,
                               text=True, timeout=600).stdout.strip().splitlines()[-1]
@@ -100,6 +109,15 @@ def numbers(frames, case, clip):
     except Exception as error:  # an aid only
         out["shimmer_p90"] = f"not computed: {type(error).__name__}"
     return out
+
+
+def label(kind, src, rec):
+    """Render date, box and release of a clip, from its files."""
+    done = (src / "DONE") if kind == "png" else Path(f"{src}.json")
+    os_tz = datetime.fromtimestamp(done.stat().st_mtime, ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %Z")
+    if kind == "png":
+        return f"rendered {os_tz}; box blx04, CPU fp32; release: the authors' code, diffusers facc812ea3c6 ({rec.get('diffusers')})"
+    return f"rendered {os_tz}; box blx04, device job {rec.get('job')}; release: tt-metal {str(rec.get('tree'))[:12]}"
 
 
 def latents(ref, base):
@@ -164,7 +182,7 @@ def tag(frame, text):
 def main():
     out = Path(sys.argv[1])
     wanted = sys.argv[2:] or list(ROWS)
-    for sub in ("clips", "pairs", "strips", "crops", "static", "look"):
+    for sub in ("clips", "pairs", "strips", "crops", "static", "look", "diff"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     store = out / "numbers.json"
     result = json.loads(store.read_text()) if store.exists() else {}
@@ -193,6 +211,8 @@ def main():
             else:
                 rec = json.loads((src / "record.json").read_text())
                 cell["record"] = {k: v for k, v in rec.items() if not isinstance(v, (list, dict)) or k in ("recipe",)}
+            cell["label"] = label(kind, src, rec)
+            difference_video(frames, out / "diff" / f"{row}.{name}.mp4")
             for left in ("reference", "main"):
                 if left in got and left != name and not (left == "main" and "reference" in got and name == "reference"):
                     cell[f"psnr_against_{left}"] = psnr(frames, got[left][2])
@@ -215,21 +235,37 @@ def main():
 
 
 def write_table(out, result):
-    lines = []
+    out_lines = []
     for row, cells in result.items():
-        lines.append(f"== {row}")
+        out_lines.append(f"== {row}")
         for name, c in cells.items():
             r = c.get("record", {})
-            lines.append(f"  {name}")
-            lines.append(f"    numbers: luma f24/f0 {c['luma_frame24_over_frame0']} (darkens: {c['darkens']}); start share f1-8 "
+            out_lines.append(f"  {name}")
+            out_lines.append(f"    numbers: luma f24/f0 {c['luma_frame24_over_frame0']} (darkens: {c['darkens']}); start share f1-8 "
                          f"{c['start_mean_share_frames_1_8']} (starts soft: {c['starts_soft']}); shares f0-8 {c['sharpness_share_frames_0_8']}"
-                         + (f"; static mean change {c['static_mean_change']}" if "static_mean_change" in c else "")
                          + f"; shimmer_p90 {c.get('shimmer_p90')}"
                          + "".join(f"; PSNR against {k[13:]} {v}" for k, v in c.items() if k.startswith("psnr_against_")))
+            out_lines.append(f"    {c['label']}")
+            out_lines += [f"    method: {text}" for text in lines(c["method"])]
             if c.get("latents_against_reference"):
-                lines.append(f"    state after each forward against the reference's: {json.dumps(c['latents_against_reference'])}")
-            lines.append(f"    record: {json.dumps(r, default=str)}")
-    (out / "TABLE.txt").write_text("\n".join(lines) + "\n")
+                out_lines.append(f"    state after each forward against the reference's: {json.dumps(c['latents_against_reference'])}")
+            out_lines.append(f"    record: {json.dumps(r, default=str)}")
+    (out / "TABLE.txt").write_text("\n".join(out_lines) + "\n")
+
+
+def curve(cells):
+    """The mean luma (Y as stored) of every frame, one line a clip."""
+    colours = ("#000", "#c00", "#07c", "#080", "#a0a")
+    low = min(min(c["method"]["mean_luma"]) for c in cells.values()) - 2
+    high = max(max(c["method"]["mean_luma"]) for c in cells.values()) + 2
+    parts = [f'<svg width=640 height=160 style="border:1px solid #ccc"><text x=4 y=12 font-size=11>mean luma {high:.0f}</text>'
+             f'<text x=4 y=156 font-size=11>{low:.0f}; frames 0 to last</text>']
+    for colour, (name, c) in zip(colours, cells.items()):
+        v = c["method"]["mean_luma"]
+        points = " ".join(f"{640 * i / (len(v) - 1):.1f},{160 - 160 * (y - low) / (high - low):.1f}" for i, y in enumerate(v))
+        parts.append(f'<polyline fill=none stroke="{colour}" points="{points}"/>')
+    key = " ".join(f'<span style="color:{colour}">{html.escape(name)}</span>' for colour, name in zip(colours, cells))
+    return "".join(parts) + f"</svg><br>{key}"
 
 
 def write_page(out, result):
@@ -239,7 +275,9 @@ def write_page(out, result):
             "<h2>HyperFlow and LightX2V at 448x256, 124 frames: the authors' code on CPU beside our device clips, one start noise</h2>",
             f"<pre>{html.escape(reading.read_text()) if reading.exists() else 'READING.txt: not written yet'}</pre>"]
     for row, cells in result.items():
-        page.append(f"<h3>{row}</h3><table><tr>" + "".join(f"<th>{name}</th>" for name in cells) + "</tr><tr>")
+        page.append(f"<h3>{row}</h3><button onclick=\"for(const v of this.nextElementSibling.querySelectorAll('video'))"
+                    "{v.currentTime=0;v.play()}\">play all from the start</button>"
+                    "<table><tr>" + "".join(f"<th>{name}</th>" for name in cells) + "</tr><tr>")
         for name, c in cells.items():
             r = c.get("record", {})
             facts = {k: r[k] for k in ("job", "pattern_ran", "ring_matmul_lofi", "video_shift", "render_s", "step_s") if k in r}
@@ -247,10 +285,13 @@ def write_page(out, result):
             page.append(f'<td><video src="{c["clip"]}" controls loop muted playsinline width=448></video><br>'
                         f'<a href="strips/{row}.{name}.strip.jpg">strip</a> <a href="crops/{row}.{name}.L.png">crops L</a> '
                         f'<a href="crops/{row}.{name}.R.png">crops R</a>{pairs}<br>'
+                        f"{html.escape(c['label'])}<br>"
                         f"luma f24/f0 {c['luma_frame24_over_frame0']}; start share {c['start_mean_share_frames_1_8']}"
-                        + (f"; static {c['static_mean_change']}" if "static_mean_change" in c else "")
-                        + f"<pre>{html.escape(json.dumps(facts, default=str))}</pre></td>")
-        page.append("</tr></table>")
+                        f"<pre>{html.escape(json.dumps(facts, default=str))}</pre></td>")
+        page.append("</tr><tr>" + "".join(
+            f'<td><video src="diff/{row}.{name}.mp4" controls loop muted playsinline width=448></video><br>'
+            f"difference: |frame - the one before| per colour channel, times 8<pre>{html.escape(chr(10).join(lines(c['method'])))}</pre></td>"
+            for name, c in cells.items()) + "</tr></table>" + curve(cells))
     page.append('<p>Every switch and the full record of each clip: <a href="TABLE.txt">TABLE.txt</a>. Numbers: <a href="numbers.json">numbers.json</a>.</p>')
     (out / "index.html").write_text("\n".join(page) + "\n")
 
