@@ -35,6 +35,7 @@ import torch.nn.functional as F
 from loguru import logger
 
 import ttnn
+from models.tt_dit.models.transformers.magi2 import expert_kernel
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref_ops
 from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
@@ -261,10 +262,20 @@ def test_preview_moe_layer(mesh_device):
     # Routed experts as one fused op (unified_routed_expert_moe, precise mode): same routing, same bars.
     core = moe.moe_mlp
     core.fused_experts = True
+    expk, combk = tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"]
+    # the ops (unified_routed_expert_moe, post_combine_reduce) first, then the expert-parallel and combine kernels
+    tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = False
     out_fused = tok.to_host(moe(tok.to_device(x), tok.masks))
     assert torch.equal(_device_topk(core, tok.n), dev_idx)
     logger.info(f"fused experts: max |fused - tiered| {float((out_fused - out).abs().max())}")
     check("preview_moe_layer_fused", out_fused, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    tm.EXPERT_KERNEL["on"] = tm.COMBINE_KERNEL["on"] = True
+    out_expk = tok.to_host(moe(tok.to_device(x), tok.masks))
+    assert torch.equal(_device_topk(core, tok.n), dev_idx)
+    logger.info(f"expert kernel: max |expk - fused op| {float((out_expk - out_fused).abs().max())}, "
+                f"max |expk - tiered| {float((out_expk - out).abs().max())}")  # fmt: skip
+    check("preview_moe_layer_expk", out_expk, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+    tm.EXPERT_KERNEL["on"], tm.COMBINE_KERNEL["on"] = expk, combk
     core.fused_experts = False
     # Random routing has no hot experts: force 4 per head (replicated, on each device's own rows) and check again.
     core.hot = True  # off by default (MAGI2_HOT=0 since 174c4a0e)
@@ -275,6 +286,157 @@ def test_preview_moe_layer(mesh_device):
     logger.info(f"hot experts per local head {core.ranked['k']}: max |hot - tiered| {float((out_hot - out).abs().max())}")
     assert sum(core.ranked["k"]) > 0
     check("preview_moe_layer_hot", out_hot, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n, agreement=agreement)
+
+
+def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch.Generator) -> torch.Tensor:
+    """[1, hl, n, ec] fp32 routing weights of one device's ec experts: per head, top-k of e by Gumbel-perturbed
+    log-popularity (popularity of the expert of rank r ~ (r + 1)^-s, ranks shuffled), weights uniform in [0.1, 1)."""
+    out = torch.zeros(1, hl, n, ec)
+    for hh in range(hl):
+        logp = -s * torch.log(torch.randperm(e, generator=gen).float() + 1.0)
+        u = torch.rand(n, e, generator=gen).clamp_min(1e-9)
+        idx = (logp - torch.log(-torch.log(u))).topk(k, dim=-1).indices  # [n, k]
+        w = torch.zeros(n, e).scatter_(1, idx, 0.1 + 0.9 * torch.rand(n, k, generator=gen))
+        out[0, hh] = w[:, :ec]
+    return out
+
+
+@GALAXY
+@pytest.mark.timeout(1500)
+def test_expert_kernel_time(mesh_device):
+    """Routed experts of the fused MoE path at the pass test's rows (n = 14,848 per head group and device): the
+    expert-parallel kernel (expert_kernel.py) vs unified_routed_expert_moe on the same inputs. Per-call time of the
+    routed rows alone and of the whole routed part with the combine (synchronized, mean of 10 calls), and the combined
+    outputs on vs off. Routing: top-6 of 256 per head with Zipf expert popularity (s in MAGI2_EXPK_ZIPF, default
+    "1.2,0"), random weights at trained scale."""
+    import json
+    import time
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    state = {
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    }
+    core.load_torch_state_dict(state)
+    del state
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    first = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+    results = {}
+    for s in [float(v) for v in os.environ.get("MAGI2_EXPK_ZIPF", "1.2,0").split(",")]:
+        wl_host = _zipf_routing(hl, n, e, ec, core.top_k, s, gen)
+        loads = (wl_host > 0).sum(2)[0]  # [hl, ec]
+        wl = layout.replicated(wl_host)
+        mask = ttnn.gtz(wl)
+        rank, x_rm, x_row_index, counts = core._fused_inputs(x_all, mask)
+        res = {"max_load": int(loads.max()), "rows": int(loads.sum()), "row_tiles": int(((loads + 31) // 32).sum())}
+
+        def timed(fn):  # ms per call, mean of 10 synchronized calls
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(10):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            return round((time.time() - t0) * 100, 3)
+
+        # the parts on their own: index ops (_fused_inputs), the combine kernel, post_combine_reduce
+        res["index_ops_ms"] = timed(lambda: core._fused_inputs(x_all, mask))
+        tm.EXPERT_KERNEL["on"] = True
+        y = core._routed_rows(x_rm, x_row_index, counts, n)
+        region = core._fused_consts(n)[4]
+        row_index = ttnn.typecast(ttnn.where(mask, ttnn.add(rank, region), float(core.SKIP_ROW)), ttnn.uint32)
+        rm = ttnn.ROW_MAJOR_LAYOUT
+        ri = ttnn.to_layout(ttnn.reshape(row_index, [1, 1, hl * n, ec]), rm)
+        wf = ttnn.to_layout(ttnn.reshape(wl, [1, 1, hl * n, ec]), rm)
+        wt = ttnn.to_layout(ttnn.reshape(ttnn.typecast(wl, ttnn.bfloat16), [1, 1, hl * n, ec]), rm)
+        res["combine_kernel_ms"] = timed(lambda: expert_kernel.combine(y, ri, wf, core.SKIP_ROW, min(core.top_k, ec)))
+        res["post_combine_reduce_ms"] = timed(lambda: ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri,
+            skip_row=core.SKIP_ROW))  # fmt: skip
+        ttnn.deallocate(y)
+        logger.info(f"EXPERT KERNEL zipf {s} parts: {res}")
+        outs = {}
+        for on in (False, True):
+            tm.EXPERT_KERNEL["on"] = on
+            tm.COMBINE_KERNEL["on"] = on
+            core._drop_fused()
+
+            def rows():
+                y = core._routed_rows(x_rm, x_row_index, counts, n)
+                ttnn.deallocate(y)
+
+            def full():
+                return core._fused_experts(x_all, wl, mask)
+
+            for fn, name in ((rows, "routed_rows_ms"), (full, "routed_and_combine_ms")):
+                out = fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):
+                    out = fn()
+                ttnn.synchronize_device(mesh_device)
+                res[f"{name}_{'on' if on else 'off'}"] = round((time.time() - t0) * 100, 3)
+                logger.info(f"EXPERT KERNEL zipf {s} so far: {res}")
+            outs[on] = first(out)
+        # expert kernel with the old combine (post_combine_reduce): the combine kernel's share
+        tm.COMBINE_KERNEL["on"] = False
+        out = core._fused_experts(x_all, wl, mask)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(10):
+            out = core._fused_experts(x_all, wl, mask)
+        ttnn.synchronize_device(mesh_device)
+        res["routed_and_combine_ms_expk_oldcombine"] = round((time.time() - t0) * 100, 3)
+        oc = first(out).flatten()
+        tm.COMBINE_KERNEL["on"] = True
+        diff = (outs[True] - outs[False]).abs().max().item()
+        a, b = outs[True].flatten(), outs[False].flatten()
+        res["pcc_on_vs_off"] = round(torch.corrcoef(torch.stack([a, b]))[0, 1].item(), 8)
+        res["max_diff_on_vs_off"] = diff
+        res["rel_rmse_on_vs_off"] = round(((a - b).pow(2).mean().sqrt() / b.std()).item(), 6)
+        res["pcc_expk_oldcombine_vs_off"] = round(torch.corrcoef(torch.stack([oc, b]))[0, 1].item(), 8)
+        res["max_diff_expk_oldcombine_vs_off"] = (oc - b).abs().max().item()
+        # kernel configurations (MAGI2_EXPK_SWEEP: "nb=4+mt=12+xrows=12/..."): routed rows time, output vs the op
+        default = dict(expert_kernel.CFG)
+        sweep = os.environ.get("MAGI2_EXPK_SWEEP", "")
+        sweep_file = os.path.join(os.path.dirname(__file__), "expk_sweep.txt")  # overrides the variable if present
+        if os.path.exists(sweep_file):
+            with open(sweep_file) as f:
+                sweep = f.read().strip()
+        for spec in [c for c in sweep.split("/") if c]:
+            expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
+            try:
+                y = core._routed_rows(x_rm, x_row_index, counts, n)
+                ttnn.deallocate(y)
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):
+                    ttnn.deallocate(core._routed_rows(x_rm, x_row_index, counts, n))
+                ttnn.synchronize_device(mesh_device)
+                res[f"routed_rows_ms[{spec}]"] = round((time.time() - t0) * 100, 3)
+                o = first(core._fused_experts(x_all, wl, mask)).flatten()
+                res[f"pcc_vs_off[{spec}]"] = round(torch.corrcoef(torch.stack([o, b]))[0, 1].item(), 8)
+            except Exception as ex:  # noqa: BLE001 - e.g. L1 too small for a configuration
+                res[f"error[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
+            expert_kernel.CFG.clear()
+            expert_kernel.CFG.update(default)
+        logger.info(f"EXPERT KERNEL zipf {s}: {res}")
+        results[f"zipf_{s}"] = res
+    tm.EXPERT_KERNEL["on"] = True
+    out_dir = os.environ.get("MAGI2_OUTPUT")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "expk_time.json"), "w") as f:
+            json.dump(results, f, indent=1)
+    for res in results.values():  # the kernels accumulate in fp32 (op: tf32 copies) and weigh by fp32 (op: bf16)
+        assert res["pcc_on_vs_off"] >= 0.9999, res
 
 
 @GALAXY
