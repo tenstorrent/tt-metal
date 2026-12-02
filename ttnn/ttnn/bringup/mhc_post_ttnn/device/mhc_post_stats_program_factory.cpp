@@ -246,6 +246,9 @@ FeedTable feed_table(
         h[FT_UHI + t] = std::min((((t + 1) * cpt + B - 1) / B), (col_tiles + B - 1) / B) * RT;
     }
     // the channels: the link-l channel of side d's direction on each chip (append_fabric_connection_rt_args' choice)
+    const auto fcfg = tt::tt_fabric::GetFabricConfig();
+    const bool one_d =
+        fcfg == tt::tt_fabric::FabricConfig::FABRIC_1D || fcfg == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     ft.chan.assign(FT_CHAN_WORDS, 0xFFFFFFFFu);
     for (uint32_t pos = 0; pos < R * C; ++pos) {
         const uint32_t me = axis == 1 ? pos % C : pos / C;
@@ -258,6 +261,19 @@ FeedTable feed_table(
             }
             if (tgt == G) {
                 continue;
+            }
+            if (one_d) {
+                // P1D: a 1D fabric connects a worker to a NEIGHBOUR only (append_fabric_connection_rt_args finds no
+                // forwarding direction to a chip 2+ hops away): the side's 1-hop group neighbour (me - 1 or me + 1,
+                // round the ring where it has one), the line the kernel's hop-count packets then follow
+                uint32_t nb = G;
+                for (const uint32_t t : {(me + 1) % G, (me + G - 1) % G}) {
+                    if (nb == G && t != me && side[me * G + t] == static_cast<int32_t>(d)) {
+                        nb = t;
+                    }
+                }
+                TT_FATAL(nb != G, "mhc_post stats: feed on a 1D fabric: chip {} side {} has no 1-hop group neighbour", pos, d);
+                tgt = nb;
             }
             for (uint32_t l = 0; l < L; ++l) {
                 tt::tt_metal::ProgramDescriptor scratch;

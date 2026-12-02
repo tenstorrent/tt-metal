@@ -165,7 +165,10 @@ void kernel_main() {
 #if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
     (void)fabric_set_unicast_route(hdr, chip_id, mesh_id);
 #else
-#error "the snapshot send needs a 2D fabric (agent rule 4)"
+    // FABRIC_1D / _RING (p1d): every send of the tree is to a direct neighbour (SnapshotSend.__init__): 1 hop
+    (void)chip_id;
+    (void)mesh_id;
+    (void)fabric_set_unicast_route<false>(reinterpret_cast<volatile tt_l1_ptr LowLatencyPacketHeader*>(hdr), 1);
 #endif
     conn.open();
     for (uint32_t b = 0; b < NB; ++b) {
@@ -402,7 +405,10 @@ void kernel_main() {
 #if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0))
     (void)fabric_set_unicast_route(hdr, chip_id, mesh_id);
 #else
-#error "the snapshot send needs a 2D fabric (agent rule 4)"
+    // FABRIC_1D / _RING (p1d): every send of the tree is to a direct neighbour (SnapshotSend.__init__): 1 hop
+    (void)chip_id;
+    (void)mesh_id;
+    (void)fabric_set_unicast_route<false>(reinterpret_cast<volatile tt_l1_ptr LowLatencyPacketHeader*>(hdr), 1);
 #endif
     bool busy = false;  // (a port with no block this call never touches its fabric connection)
     for (uint32_t b = 0; b < NB; ++b) {
@@ -500,7 +506,12 @@ class SnapshotSend:
         self.R, self.C = tuple(mesh.shape)
         self.n = self.R * self.C
         assert self.n > 1, "the snapshot send needs at least two chips"
-        self.chips, self.nb, (self.wrap_x, self.wrap_y) = mesh_plan(mesh, 1, _torus(mesh))
+        from . import route_1d
+
+        # (FABRIC_1D, p1d: lines; FABRIC_1D_RING: rings, route_1d.wraps; either way every parent of the tree is a
+        # direct neighbour, so every send is one hop)
+        torus = route_1d.wraps() if route_1d.is_1d() else _torus(mesh)
+        self.chips, self.nb, (self.wrap_x, self.wrap_y) = mesh_plan(mesh, 1, torus)
         payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.page = 1024
         k = max(1, min(BROWS, payload // self.page))
