@@ -236,19 +236,34 @@ def test_ops_report_has_one_row_per_launch_core_and_noc(tmp_path):
     write_device_log(
         log,
         "blackhole",
-        ["0,1,2,BRISC,1,900,0,7,,,BRISC-FW,ZONE_START,0,,"] + [_log_line(r) for r in rows],
+        ["0,1,2,BRISC,1,900,0,7,,,BRISC-FW,ZONE_START,0,,"]
+        + [_log_line(r) for r in rows],
     )
-    assert analysis.write_noc_counters_report(log, tmp_path) == tmp_path / analysis.NOC_COUNTERS_REPORT_NAME
+    assert (
+        analysis.write_noc_counters_report(log, tmp_path)
+        == tmp_path / analysis.NOC_COUNTERS_REPORT_NAME
+    )
     df = pd.read_csv(tmp_path / "noc_counters_report.csv")
-    assert list(df["noc"]) == [0, 1] and set(df["run host id"]) == {7} and set(df["RISC"]) == {"BRISC"}
+    assert (
+        list(df["noc"]) == [0, 1]
+        and set(df["run host id"]) == {7}
+        and set(df["RISC"]) == {"BRISC"}
+    )
     assert (df["core x"][0], df["core y"][0], df["device"][0]) == (1, 2, 0)
-    assert df["MST_RD_DATA_WORD_RECEIVED"][0] == 4096 and df["noc_issued_write_bytes"][1] == 128 * 1024
+    assert (
+        df["MST_RD_DATA_WORD_RECEIVED"][0] == 4096
+        and df["noc_issued_write_bytes"][1] == 128 * 1024
+    )
 
 
 def test_ops_report_is_not_written_without_noc_markers(tmp_path):
     analysis = tracy_analysis()
     log = tmp_path / "profile_log_device.csv"
-    write_device_log(log, "blackhole", ["0,1,2,BRISC,1,1000,0,7,,,BRISC-FW,ZONE_START,0,,"])
+    write_device_log(
+        log, "blackhole", ["0,1,2,BRISC,1,1000,0,7,,,BRISC-FW,ZONE_START,0,,"]
+    )
     assert analysis.write_noc_counters_report(log, tmp_path) is None
-    assert analysis.write_noc_counters_report(tmp_path / "missing.csv", tmp_path) is None
+    assert (
+        analysis.write_noc_counters_report(tmp_path / "missing.csv", tmp_path) is None
+    )
     assert not (tmp_path / "noc_counters_report.csv").exists()
