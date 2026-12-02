@@ -129,6 +129,13 @@ AGMM_PINS: dict[tuple[int, int], dict[AgmmMode, dict[tuple[int, int], AgmmLayerP
                 subblock={"short": (3, 1), "long": (2, 2)},
             ),
             (7168, 1344): AgmmLayerPin({"short": (6, 8, 6), "long": (6, 8, 6)}, transpose_core_grid=True),
+            # VSA's to_gate_compress, not swept: the ladder's v3 rule config (utils/agmm_rules.py) across the long
+            # class, on one subblock. The short class's M block is 6, not the rule's 8: at 8 the 12 M workers hold a
+            # single M block up to 3072 rows, a separate program, so the shortest request (2368 rows) would not warm
+            # the class's longer requests.
+            (5376, 1792): AgmmLayerPin(
+                {"short": (6, 7, 7), "long": (10, 7, 7)}, transpose_core_grid=True, subblock=(2, 1)
+            ),
         },
     },
     WORMHOLE_COMPUTE_GRID: {
