@@ -3,6 +3,8 @@
 # the main build, as blx04 broker jobs of run1108.sh: one job in the queue at a time, one model load a job, a cut job
 # continued by the next one. Arm order: Mystic 0.25, 10Eros-Max Turbo, HyperFlow, LightX2V.
 # Job cap: 5 started jobs in all (4 plus one retry, 600 s each; never 1200). Which arm the next job goes to:
+#   0. the arm named in <name>.prefer while it has fewer than 3 clips and fewer than 2 jobs (run 4069, 19:25 PST 12-01:
+#      lx, the last job: its weights are cached, so one job can give all 3 clips; HyperFlow's load takes 381 s);
 #   1. Mystic, then Turbo, while it has no clip (at most 3 jobs each): seed 42 of this pair is the question;
 #   2. else the first arm in order with fewer than 2 clips and fewer than 2 jobs;
 #   3. else the first arm in order with fewer than 3 clips and fewer than 3 jobs.
@@ -65,6 +67,8 @@ cutjob() { grep -qx "$1" $D/$N.cut 2>/dev/null; }
 declare -A TRY=([m025]=0 [v1t]=0 [hf]=0 [lx]=0)
 pick() {
   local L
+  L=$(cat $D/$N.prefer 2>/dev/null || true)
+  [ -n "$L" ] && [ "$(clips $L)" -lt 3 ] && [ ${TRY[$L]} -lt 2 ] && { echo $L; return; }
   for L in m025 v1t; do [ "$(clips $L)" = 0 ] && [ ${TRY[$L]} -lt 3 ] && { echo $L; return; }; done
   for L in m025 v1t hf lx; do [ "$(clips $L)" -lt 2 ] && [ ${TRY[$L]} -lt 2 ] && { echo $L; return; }; done
   for L in m025 v1t hf lx; do [ "$(clips $L)" -lt 3 ] && [ ${TRY[$L]} -lt 3 ] && { echo $L; return; }; done

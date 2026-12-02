@@ -120,3 +120,28 @@ lx rows have no ltx-rt clip of the same request: say so; they answer only 'does 
 this background'. At the chain's end: final TABLE.txt, check it, then `ttp obligation receipt o379 "<TABLE.txt path, the
 four arms' words>"` (task rules: this task is a required owner of o379; the receipt is owed once the deliverable exists
 and is checked). Remove /tmp/t1108.dNOvO5 and /tmp/t1108_*.py, tp-commit, result.json `done`.
+
+## State at 19:35 PST 12-01 (run 4069): rows void, HyperFlow seed 42 kept, last job to LightX2V
+
+- 19:00 PST update done: `table1108.py` marks main's Mystic and Turbo rows VOID (set `VOID`), prints the reason, and lists
+  task #1109's ltx-rt adapter rows (labels hf, lx; read from its index.jsonl and bgkept.jsonl) once on record.
+  TABLE-notes.txt: the decision, 'why the re-pack differs: not known' (only the AdaLN step table error was measured).
+  No job, no repair, no follow-up for the re-pack.
+- HyperFlow on main, job 045: one clip (seed 42), kept (kept_min 0.85; stills kept, looks.json; `looked.hf` = 1).
+  Load 381 s (HyperFlow weights converted, 325 s, not cached) + first clip 85 s: the time guard stopped before seed 43.
+  Notify sent (normal), text in /tmp/t1108_notify_hf.txt until the scratch is removed.
+- Last job re-pointed: the chain had queued hf.2 as job 049 (one more clip at best). Stopped the chain with
+  `ttp detach --stop chain1108b`, cancelled 049 in the queue (never started: not in chain1108.jobs), added rule 0 to
+  `chain1108.sh` (`chain1108.prefer` = lx), removed the hf.2 lines from chain1108.state, relaunched as detached job
+  `chain1108c` of run 4069 (`chain1108.rcfile` points at its rc file). lx.1 = job 053, queued 19:27 PST behind jobs 050,
+  051 (task #1109) and 052 (task #1112). It is the 5th started job: after it the chain says 'job cap reached' and ends.
+- LightX2V: 4 forwards, steps=5, shifts 6.0 / 3.0; the transformer leaf is task #1060's (symlink in dit_cache); if it
+  misses, the load is about 380 s and 1 to 3 clips fit.
+
+Next step (standard wake, reads stills): `tail chain1108.results`; job 053's log if it failed (last 20 lines, first error);
+read `strips/look/main-lx-ex4-s<seed>.jpg` beside `bgkept.lx.jsonl` by RULE.txt; looks.json; `echo <n> > looked.lx`;
+notify (normal, under 2,000 chars); `python3 table1108.py ef845e9eb28a370e7f7c19f3cba6dd46803dddc5`; check TABLE.txt
+(#1109's hf/lx rows on ltx-rt beside ours; its lx default is dsss, like for like only with its all-dense clips);
+`ttp obligation receipt o379`; delete /home/smarton/fasth3/data/t1108/repack (re-packed files) and what else is not
+needed; remove /tmp/t1108.dNOvO5 and /tmp/t1108_*; tp-commit; result.json `done`, `no_push`, with a follow-up
+'continue: HyperFlow seeds 43 and 44 on main' (and LightX2V seeds if any are missing).

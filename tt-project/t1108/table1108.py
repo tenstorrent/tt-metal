@@ -14,6 +14,9 @@ from pathlib import Path
 
 D = Path(__file__).resolve().parent
 R = Path("/home/smarton/fasth3/data/t1108/out")
+# 19:00 PST 12-01 (coordinator): the re-packed arms are void: Turbo through the re-pack repaints on main while the same
+# request on ltx-rt keeps, so neither row says anything about main's tree
+VOID = {"m025", "v1t"}
 ARMS = (("m025", "Mystic 0.25", "mystic8-main"), ("v1t", "10Eros-Max Turbo", "turbo8-main"), ("hf", "HyperFlow", "hyperflow-main"), ("lx", "LightX2V", "lightx2v-main"))
 WORD = {"kept": "kept on main", "repainted": "repainted on main too", "unclear": "unclear"}
 
@@ -79,24 +82,34 @@ def main(sha, dest):
                 word = f"stills and measure disagree (stills decide: {WORD[read]})"
             if look and read in WORD:
                 words.append(read)
+            if label in VOID:
+                word = f"VOID, no answer (through the re-pack: {word})"
             nums = " | ".join("-" if k is None else f"{k[x]:.2f}" for x in ("kept_50", "kept_100", "kept_min"))
             out.append(
                 f"{name} | {seed} | {sha[:12]} | {r.get('events_denoise') or r['forwards']} | all dense | NEW | {nums} | {says} | "
                 f"{read}{': ' + look['note'] if look and look.get('note') else ''} | {word} | strips/{clip}.jpg | "
                 f"{setup.get('video_shift', '-')} | {(r.get('noise_sha256') or {}).get('video', '-')[:16]}"
             )
-        if len(words) < 2:
+        if label in VOID:
+            verdicts.append(
+                f"{name} ({cell}): VOID, no answer about main (stills through our re-pack: {words.count('repainted')} of {len(words)} repainted; "
+                "the re-pack control failed)"
+            )
+        elif len(words) < 2:
             verdicts.append(f"{name} ({cell}): no arm verdict ({len(words)} clip{'s' if len(words) != 1 else ''} read; the rule asks for 2 seeds)")
         else:
             top = max(("kept", "repainted", "unclear"), key=words.count)
             verdicts.append(f"{name} ({cell}): " + (f"{WORD[top]} ({words.count(top)} of {len(words)} seeds read)" if words.count(top) >= 2 else f"no arm verdict (seeds differ: {', '.join(words)})"))
     out += ["", "Per arm (at least 2 of its seeds, by RULE.txt; the stills decide where the measure differs):"] + ["  " + v for v in verdicts]
-    if any(v.startswith("10Eros-Max Turbo") and "repainted on main too" in v for v in verdicts):
-        out += [
-            "  CAUTION: Turbo is the control for the re-pack and it repaints on main, while the same Turbo request keeps its background on ltx-rt",
-            "  (same-driver rows below). So the Mystic and Turbo words above describe main THROUGH OUR RE-PACK; they do not show that the Mystic",
-            "  repaint is on main too, and they do not clear ltx-rt or blame it. See 'The Turbo control' and 'Reconcile' in the notes below.",
-        ]
+    out += [
+        "  VOID (coordinator's decision, 19:00 PST 12-01): main's Mystic 0.25 and 10Eros-Max Turbo rows are void. Reason: Turbo is the control",
+        "  for our driver-side re-pack; through it Turbo repaints on main (stills 3 of 3), while the same Turbo request on ltx-rt 2c54fa19e0ee",
+        "  through our own driver keeps 3 of 3 (same-driver rows below: same start noise, prompt, step grid, all dense, box and export). So",
+        "  these six clips show the re-pack (or the re-pack plus main), not main: they neither show the Mystic repaint on main nor clear or",
+        "  blame ltx-rt. The re-pack is not repaired or debugged and gets no further job. The clips, strips and numbers stay as a record.",
+        "  HyperFlow and LightX2V are loaded by main's own loader with no re-pack: their rows stand, and they answer only 'does main's tree",
+        "  keep this background with these adapters' (no ltx-rt clip of the same request was rendered by this task).",
+    ]
     # existing cells carried on the coordinator's order (15:32 PST update): the relayer's served-API clips, not ours
     rel = {r["clip"]: r for r in lines(D / "bgkept.relayer.jsonl")}
     if rel:
@@ -147,6 +160,30 @@ def main(sha, dest):
                     f"{k['kept_50']:.2f} | {k['kept_100']:.2f} | {k['kept_min']:.2f} | {'repainted' if k['kept_min'] < 0.4 else 'kept'} | "
                     f"{look['read'] + ': ' + look['note'] if look else 'not read by this task'} | {strip} | {sha}"
                 )
+    # the adapters on ltx-rt: task #1109's cells hyperflow-ltxrt and lightx2v-ltxrt (its records and its own bgkept run, read only)
+    q = Path("/home/smarton/fasth3/private/fine-noise/repaint-ltx-rt")
+    qk = {r["clip"]: r for r in lines(q / "bgkept.jsonl")}
+    qi = [r for r in lines(q / "clips" / "index.jsonl") if r.get("label") in ("hf", "lx")]
+    out += [
+        "",
+        "Existing cells, NOT rendered or read by this task: the adapters on ltx-rt, task #1109's rows (ltx-rt 2c54fa19e0ee, our own driver, blx04,",
+        "  12-01; that task's records and its own bgkept.py run, read at this table's time; the stills read and the verdict are that task's to",
+        "  give: /home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/TABLE.txt). Same case, start frame only, 10 s, 1344x768, same export",
+        "  recipe. The attention mode is the tree's own for the adapter, as its record names it: a row that is not all dense is not like for",
+        "  like with main's all-dense row.",
+    ]
+    if not qi:
+        out.append("  none on record yet at this table's time.")
+    else:
+        out.append("model | seed | tree | forwards | attention (pattern run) | new | kept_50 | kept_100 | kept_min | measure says | strip | noise sha256")
+        for r in sorted(qi, key=lambda r: (r["label"], r["name"])):
+            k = qk.get(r["name"] + ".mp4")
+            nums = " | ".join("-" if k is None else f"{k[x]:.2f}" for x in ("kept_50", "kept_100", "kept_min"))
+            out.append(
+                f"{'HyperFlow' if r['label'] == 'hf' else 'LightX2V'} | {r['seed']} | ltx-rt 2c54fa19e0ee | {r['forwards']} | {r.get('attention', '-')} ({r.get('pattern_ran', '-')}) | "
+                f"existing (task #1109, blx04 job {r.get('job', '-')}) | {nums} | {'-' if k is None else ('repainted' if k['kept_min'] < 0.4 else 'kept')} | "
+                f"{q}/strips/{r['name']}.jpg | {((r.get('noise_sha256') or [{}])[0] or {}).get('video', '-')}"
+            )
     notes = D / "TABLE-notes.txt"
     if notes.exists():
         out += ["", notes.read_text().rstrip()]

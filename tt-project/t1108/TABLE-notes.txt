@@ -8,6 +8,12 @@ Same conversion path for the pair (the 15:20 and 15:55 PST updates): main's Turb
 Jobs: blx04 job 007 (Mystic 0.25, 16:08-16:18 PST 12-01) made no clip: its first clip compiled every kernel cold and pytest's 555 s
   timeout cut it in the audio decode, after the 8 forwards and the VAE decode had run (log: last lines and first error in the hand-off).
   What it compiled stays in the kernel cache; the job script now counts such a cut as out of time, and the next job goes on.
+  Job 045 (HyperFlow, 19:11-19:19 PST 12-01) gave one clip, seed 42: the load took 381 s (325 s of it the conversion of the HyperFlow
+  weights for the device, which this task does not save to its cache), the first clip 85 s, and the job's own time guard stopped before
+  seed 43 ('60 s left, the clip needs about 98 s'; exit 7, no fault). A second HyperFlow job would load cold again and add one clip.
+  So the 5th and last job went to LightX2V, whose device weights are cached (task #1060's leaf, linked): job 049 (HyperFlow, queued)
+  was cancelled by the task before it started (not a started job) and job 053 (LightX2V) queued at 19:27 PST. HyperFlow seeds 43 and 44
+  are not rendered: the job cap (5 started jobs) is used up.
 Like for like with ltx-rt's own renders of this request (task #1109, blx04 job 016, ltx-rt 2c54fa19e0ee, read from its records at
   17:46 PST 12-01): the start noise is the same on both trees for the same seed (sha256 of the drawn noise, seed 42: video 8373e3a61427c5c3,
   audio 349daab088c9b032; seed 44: video 3cf73970d8b8d41b, audio 2661cf4b2d127018), so no noise was loaded from a file; the prompt is the
@@ -21,7 +27,8 @@ Clip time on main, a side note (Mystic 0.25, job 017, warm clip seed 43; nothing
   (first runs of each stage). Model load 208 s. ltx-rt's dense forward for the same request reads 1.81 s (task #1109, job 016: clip 16.7 s).
   gap: this task changes no speed; against the 3.7 s target for the 10 s clip main's all-dense clip is 17.1 s over, and it opens no cut.
 Pairs for the user's own look: pairs/ex4-s<seed>-<arm>-ltxrt-served_left-main_right.mp4 (the relayer's served ltx-rt clip left, main right,
-  labelled, 1280 px wide, main's sound; Mystic and Turbo only: no ltx-rt clip of this request is on record for HyperFlow or LightX2V).
+  labelled, 1280 px wide, main's sound; Mystic and Turbo only. HyperFlow and LightX2V on ltx-rt are task #1109's rows, labels hf and lx: the table lists them
+  once they are on record; no pair is made with them here).
   clips/ltxrt-served-<arm>-ex4-s<seed>.mp4 are copies of those served clips beside main's.
 The look: an AI read stills of main's clips at 0/50/100% (strips/look/), not the playing clips; nobody has watched the clips or pairs.
   No VBench and no audio check were ordered or run.
@@ -31,8 +38,13 @@ The Turbo control (added 18:55 PST 12-01, job 036): it FAILS. The same Turbo fil
   rows for the two re-packed files (Mystic 0.25 and Turbo) do NOT answer whether the Mystic repaint is on main too: main's side of the
   comparison adds a repaint of its own. Suspects: the re-pack first (the one part that is in neither tree), then main's tree (857 commits
   behind ltx-rt's H3 work). These rows cannot tell the two apart. HyperFlow and LightX2V load through main's own loader with no re-pack:
-  their rows say whether main's tree alone keeps this background. The clean split (the re-packed Turbo weights run on ltx-rt) is one more
-  device job, outside this task's 5 jobs: a follow-up.
+  their rows say whether main's tree alone keeps this background.
+  Decision (coordinator, 19:00 PST 12-01): main's Mystic 0.25 and Turbo rows are VOID for that reason; the re-pack is not repaired or
+  debugged and no job is spent on it (so the split 're-packed Turbo weights on ltx-rt' is not run).
+  Why the re-pack differs: not known. The one error measured is the unfolded AdaLN step table (off by 1.4 to 2.4% of its
+  time-dependent part, 4 to 5% at the worst step, CPU check); whether that is enough to repaint was not tested. Nothing else of the
+  re-pack (the base H3 time embedder put in place of the file's folded one, main's own conversion of the weights for the device) was
+  checked on a full forward.
 Reconcile of the two measures (17:55 PST update). Mystic 0.25 kept_min, seeds 42 / 43 / 44: main 0.20 / 0.20 / 0.20; served ltx-rt
   (relayer, served API) 0.38 / 0.59 / 0.25; ltx-rt same driver (task #1109) 0.39 / 0.26 / 0.20. Turbo: main 0.46 / 0.50 / 0.44; served
   0.56 / 0.56 / 0.86; ltx-rt same driver 0.59 / 0.58 / 0.85. (a) Served against same driver, both ltx-rt: Turbo agrees on all three seeds
