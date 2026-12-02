@@ -301,6 +301,41 @@
   },
   "waiting": null
  },
+ "CL.4": {
+  "attempts": 0,
+  "duration_s": 874.4,
+  "history": [
+   {
+    "reused": [
+     "CL.4#test_determinism"
+    ],
+    "s": 874.4,
+    "status": "PASS",
+    "t": "2026-12-02T07:14:23"
+   }
+  ],
+  "last_run": "2026-12-02T07:14:20",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CL.4.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "CL.4#test_determinism"
+   ],
+   "units": {
+    "CL.4#test_determinism": "44bd78850cda3129",
+    "CL.4#test_packed_walls": "9f3ba336357209a1",
+    "CL.4#test_skip_positions": "5ad5a624084edcb7"
+   }
+  },
+  "started": "2026-12-02T06:59:45",
+  "status": "PASS",
+  "units": {
+   "CL.4#test_determinism": "PASS",
+   "CL.4#test_packed_walls": "PASS",
+   "CL.4#test_skip_positions": "PASS"
+  }
+ },
  "EH.1": {
   "agent": {
    "defs": {
