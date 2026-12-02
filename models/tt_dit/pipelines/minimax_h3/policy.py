@@ -134,7 +134,13 @@ SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_F
 #: to_qkv, FF up and ring attention matmuls) unless their flags ask. Turbo (`v1t`): fed the start and step noise of
 #: ComfyUI's own fp32 run of the file (one scene, one seed, 448x256, 8 LCM forwards), the device's first forward
 #: matches that run at PCC 0.9947 and its final latent at 0.9987 without them, against 0.952 and 0.688 with them.
-PRUNED_SPEED_DEFAULTS_OFF = ("v1t",)
+#: The 50-step builds (`v1n`, and `v1nm` and `v1nm025` with the MysticXXX LoRA fused in) are the full-steps baseline the
+#: low-step files are judged against. On 10 s clips at 1344x768 from the same start noise (two scenes, one seed each,
+#: frames and crops read, not watched in motion) a start-frame clip keeps 0.79-0.86 (`v1n`) and 0.74-0.84 (`v1nm025`)
+#: of its start picture's sharpness without them, against 0.69-0.80 and 0.65-0.78 with them, and a seated woman's face
+#: `v1nm025` smudges with them has eyes, nose and mouth without them. Of the four, the ring attention matmul alone
+#: brings that face back; the pins alone and the FF up alone do not. `v1nm` was not rendered: it goes with its base.
+PRUNED_SPEED_DEFAULTS_OFF = ("v1t", "v1n", "v1nm", "v1nm025")
 
 #: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights, the longest clip
 #: (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job with no entry

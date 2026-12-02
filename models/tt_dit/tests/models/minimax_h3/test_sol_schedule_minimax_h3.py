@@ -313,10 +313,14 @@ def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_ki
         ("/models/v1/v1t.safetensors", False),  # Turbo itself: a full checkpoint's pins and matmul fidelities
         ("/models/v1/v1tm.safetensors", True),
         ("/models/v1/v1tm025.safetensors", True),
+        # The 50-step builds, the full-steps baseline: built as Turbo is.
+        ("/models/v1/v1n.safetensors", False),
+        ("/models/v1/v1nm.safetensors", False),
+        ("/models/v1/v1nm025.safetensors", False),
         (None, True),
     ],
 )
-def test_only_the_turbo_file_is_built_without_the_pruned_speed_defaults(monkeypatch, file, expected):
+def test_the_turbo_file_and_the_50_step_builds_are_built_without_the_pruned_speed_defaults(monkeypatch, file, expected):
     pipeline = MagicMock(transformer_file=file and Path(file), _adaln_t_table=None)
     pipeline.transformer_config = {"patch_size": [1, 2, 2], "num_layers": 1}
     monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
