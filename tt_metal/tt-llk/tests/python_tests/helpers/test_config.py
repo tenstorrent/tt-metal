@@ -2218,6 +2218,13 @@ class TestConfig:
                     write_words_to_device(
                         TestConfig.TENSIX_LOCATION, launch_done, [0], safe_mode=False
                     )
+                _l1_dump = os.environ.get("LLK_L1_DUMP_DIR")
+                if _l1_dump:
+                    TestConfig.L1_DUMP_N = getattr(TestConfig, "L1_DUMP_N", 0) + 1
+                    Path(_l1_dump).mkdir(parents=True, exist_ok=True)
+                    (Path(_l1_dump) / f"pre_{TestConfig.L1_DUMP_N}.bin").write_bytes(
+                        bytes(read_from_device(TestConfig.TENSIX_LOCATION, 0, num_bytes=0x16E000))
+                    )
                 # Not a committed write: a short kernel can be done and back in reset before a readback.
                 set_tensix_soft_reset(0, [RiscCore.BRISC], TestConfig.TENSIX_LOCATION)
             case BootMode.TRISC:

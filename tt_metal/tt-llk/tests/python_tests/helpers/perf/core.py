@@ -1101,6 +1101,26 @@ class PerfConfig(TestConfig):
                     self.test_name, self.variant_id, TestConfig.TENSIX_LOCATION
                 )
                 assert_zones_dont_overlap(profiler_data)
+                if os.environ.get("LLK_L1_DUMP_DIR"):
+                    import pickle
+
+                    from ttexalens.tt_exalens_lib import read_from_device
+
+                    _d = Path(os.environ["LLK_L1_DUMP_DIR"])
+                    _n = TestConfig.L1_DUMP_N
+                    (_d / f"post_{_n}.bin").write_bytes(
+                        bytes(read_from_device(TestConfig.TENSIX_LOCATION, 0, num_bytes=0x16E000))
+                    )
+                    with open(_d / f"meas_{_n}.pkl", "wb") as _f:
+                        pickle.dump(
+                            {
+                                "meta": Profiler._get_meta(self.test_name, self.variant_id),
+                                "run_type": run_type.name,
+                                "df": profiler_data.df,
+                                "stats": Profiler.STATS_FUNCTION[run_type](profiler_data),
+                            },
+                            _f,
+                        )
 
                 if TestConfig.ENABLE_PERF_COUNTERS:
                     self._read_counters_of_launch(variant_counter_results, run_index)
