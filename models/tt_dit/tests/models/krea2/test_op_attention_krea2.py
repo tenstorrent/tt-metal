@@ -9,7 +9,13 @@ head_dim 128) over [512 text | 16384 image] tokens, with the padded text tokens 
 keys. Ring SDPA takes no mask, so the device sees the tokens reordered to
 [valid text | image | text padding] and masks the tail with logical_n. Positions are explicit
 (RoPE is applied before attention), so the reorder is exact for the valid rows.
+
+Ring SDPA measured a ~3% RMSE/std floor at every fidelity, accumulation, chunk size and padded
+length (jobs 249462, 249562). Logged-only controls locate it: torch SDPA in bf16 on CPU (what any
+bf16 implementation gets), and single-chip ttnn SDPA at the full and at shorter lengths.
 """
+
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -24,6 +30,7 @@ from models.tt_dit.utils.test import ring_params
 
 TEXT_LEN = 512
 IMAGE_LEN = 16384  # 256 x 256 latent patches at 2048 x 2048
+SEQ_LEN = TEXT_LEN + IMAGE_LEN
 NUM_HEADS = 48
 NUM_KV_HEADS = 12
 HEAD_DIM = 128
@@ -34,6 +41,28 @@ K_CHUNK_SIZE = 512
 PCC_MIN = 0.9999
 RELATIVE_RMSE_MAX = 0.01
 
+# HiFi2 + fp32 accumulation. HiFi4 + fp32 acc and HiFi2 + bf16 acc measured the same ~3% floor.
+MATH_FIDELITY = ttnn.MathFidelity.HiFi2
+FP32_DEST_ACC = True
+
+# Sequence lengths for the single-chip SDPA control, to see whether the error grows with N.
+SINGLE_CHIP_LENGTHS = [2048, 4096, SEQ_LEN]
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    valid_text_len: int  # text tokens kept; the rest of TEXT_LEN is padding
+    q_scale: float  # at 1 the logits have std ~1 (near-uniform attention), at 3 std ~3
+
+
+RING_CASES = [
+    Case("pad300_qscale1", 300, 1.0),
+    Case("nopad_qscale1", TEXT_LEN, 1.0),
+    Case("nopad_qscale3", TEXT_LEN, 3.0),
+]
+CONTROL_CASE = RING_CASES[1]
+
 
 def _qk_like(heads: int, seq_len: int, norm_weight: torch.Tensor) -> torch.Tensor:
     # Like the reference QKNorm output: unit RMS over head_dim times a learned per-channel weight.
@@ -42,21 +71,27 @@ def _qk_like(heads: int, seq_len: int, norm_weight: torch.Tensor) -> torch.Tenso
 
 
 def _reference(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, key_mask: torch.Tensor, query_rows: torch.Tensor
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    key_mask: torch.Tensor,
+    query_rows: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """fp32 SDPA with a key-only padding mask, returned for query_rows only.
+    """torch SDPA with a key-only padding mask, returned in fp32 for query_rows only.
 
     The reference model masks with mask[q] & mask[k] (`_mask`); padded query rows are then fully
     masked and give NaN in torch's math backend. Their outputs are never read, so a key-only mask
     is equivalent on the valid rows and stays finite.
     """
-    q = q[:, :, query_rows]
-    group = NUM_HEADS // NUM_KV_HEADS
+    q, k, v = q[:, :, query_rows].to(dtype), k.to(dtype), v.to(dtype)
+    num_kv_heads = k.shape[1]
+    group = q.shape[1] // num_kv_heads
     attn_mask = key_mask.reshape(1, 1, 1, -1)
-    out = torch.empty(1, NUM_HEADS, q.shape[2], HEAD_DIM)
+    out = torch.empty(1, q.shape[1], q.shape[2], HEAD_DIM)
     # One kv head and a block of query rows at a time bounds the materialized scores to ~1 GB.
     rows_per_block = 4096
-    for kv_head in range(NUM_KV_HEADS):
+    for kv_head in range(num_kv_heads):
         heads = slice(kv_head * group, (kv_head + 1) * group)
         for start in range(0, q.shape[2], rows_per_block):
             rows = slice(start, start + rows_per_block)
@@ -66,7 +101,7 @@ def _reference(
                 v[:, kv_head : kv_head + 1],
                 attn_mask=attn_mask,
                 enable_gqa=True,
-            )
+            ).float()
     return out
 
 
@@ -89,58 +124,75 @@ def test_attention_krea2(
     mesh_device: ttnn.MeshDevice, sp_axis: int, tp_axis: int, num_links: int, topology: ttnn.Topology
 ) -> None:
     torch.manual_seed(0)
-    seq_len = TEXT_LEN + IMAGE_LEN
     sp_factor = tuple(mesh_device.shape)[sp_axis]
     tp_factor = tuple(mesh_device.shape)[tp_axis]
-    assert seq_len % (ttnn.TILE_SIZE * sp_factor) == 0
+    assert SEQ_LEN % (ttnn.TILE_SIZE * sp_factor) == 0
     assert NUM_KV_HEADS % tp_factor == 0
 
     ccl_manager = CCLManager(mesh_device, num_links=num_links, topology=topology)
-
-    # Ring SDPA reserves the last core row for the K/V all-gather (as transformer_ideogram4.py).
     grid = mesh_device.compute_with_storage_grid_size()
-    program_config = ttnn.SDPAProgramConfig(
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(),
+        math_fidelity=MATH_FIDELITY,
+        math_approx_mode=False,
+        fp32_dest_acc_en=FP32_DEST_ACC,
+    )
+    ring_program_config = ttnn.SDPAProgramConfig(
+        # Ring SDPA reserves the last core row for the K/V all-gather (as transformer_ideogram4.py).
         compute_with_storage_grid_size=(grid.x, grid.y - 1),
         q_chunk_size=Q_CHUNK_SIZE,
         k_chunk_size=K_CHUNK_SIZE,
         exp_approx_mode=False,
         min_blocked_pack_tiles=2,
     )
-    compute_kernel_config = ttnn.init_device_compute_kernel_config(
-        mesh_device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi2,
-        math_approx_mode=False,
-        fp32_dest_acc_en=False,
+    sdpa_program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=(grid.x, grid.y),
+        q_chunk_size=Q_CHUNK_SIZE,
+        k_chunk_size=K_CHUNK_SIZE,
+        exp_approx_mode=False,
+        min_blocked_pack_tiles=2,
     )
-    mesh_axes = [None, tp_axis, sp_axis, None]
+    ring_mesh_axes = [None, tp_axis, sp_axis, None]
+    # Heads split over TP, sequence whole on every chip: each chip runs plain SDPA on 12 q / 3 kv heads.
+    single_chip_mesh_axes = [None, tp_axis, None, None]
 
+    # Inputs in the reference's token order [text (valid then padding) | image].
     norm_weight = 1.0 + 0.2 * torch.randn(HEAD_DIM)
-    # Inputs in the reference's token order [text (valid then padding) | image], rounded to bf16 so
-    # the comparison measures the op and not the input cast.
-    q = _qk_like(NUM_HEADS, seq_len, norm_weight).bfloat16().float()
-    k = _qk_like(NUM_KV_HEADS, seq_len, norm_weight).bfloat16().float()
-    v = torch.randn(1, NUM_KV_HEADS, seq_len, HEAD_DIM).bfloat16().float()
+    q_unscaled = _qk_like(NUM_HEADS, SEQ_LEN, norm_weight)
+    k = _qk_like(NUM_KV_HEADS, SEQ_LEN, norm_weight).bfloat16().float()
+    v_all = torch.randn(1, NUM_KV_HEADS, SEQ_LEN, HEAD_DIM).bfloat16().float()
 
-    results = {}
-    for case, valid_text_len in [("pad300", 300), ("nopad", TEXT_LEN)]:
-        text_valid = torch.arange(valid_text_len)
-        text_pad = torch.arange(valid_text_len, TEXT_LEN)
-        image = torch.arange(TEXT_LEN, seq_len)
-        valid = torch.cat([text_valid, image])
-        device_order = torch.cat([valid, text_pad])
-        logical_n = len(valid)
-
-        key_mask = torch.ones(seq_len, dtype=torch.bool)
-        key_mask[text_pad] = False
-
+    def case_inputs(case: Case):
+        # Rounded to bf16 so the comparison measures the op and not the input cast.
+        q = (case.q_scale * q_unscaled).bfloat16().float()
+        text_pad = torch.arange(case.valid_text_len, TEXT_LEN)
         # Padding values far from the valid ones, so a key leak past logical_n shows in the metrics.
-        v_case = v.clone()
-        v_case[:, :, text_pad] = 10.0 * v_case[:, :, text_pad] + 5.0
+        v = v_all.clone()
+        v[:, :, text_pad] = 10.0 * v[:, :, text_pad] + 5.0
+        valid = torch.cat([torch.arange(case.valid_text_len), torch.arange(TEXT_LEN, SEQ_LEN)])
+        key_mask = torch.zeros(SEQ_LEN, dtype=torch.bool)
+        key_mask[valid] = True
+        return q, v, key_mask, valid, text_pad
 
-        tt_q = tensor.from_torch(q[:, :, device_order], device=mesh_device, mesh_axes=mesh_axes)
-        tt_k = tensor.from_torch(k[:, :, device_order], device=mesh_device, mesh_axes=mesh_axes)
-        tt_v = tensor.from_torch(v_case[:, :, device_order], device=mesh_device, mesh_axes=mesh_axes)
+    def report(variant: str, case: Case, n: int, expected: torch.Tensor, actual: torch.Tensor, note: str = ""):
+        pcc, rmse_std = _metrics(expected, actual)
+        print(  # noqa: T201
+            f"METRIC variant={variant} case={case.name} n={n} q_scale={case.q_scale:g} "
+            f"pcc={pcc:.6f} rmse_std={rmse_std:.6f}{note}"
+        )
+        measured.append((variant, case.name, n, pcc, rmse_std))
 
+    measured = []
+    asserted = {}
+
+    # Ring SDPA, the model's path. Only these are asserted.
+    for case in RING_CASES:
+        q, v, key_mask, valid, text_pad = case_inputs(case)
+        logical_n = len(valid)
+        device_order = torch.cat([valid, text_pad])
+        tt_q, tt_k, tt_v = (
+            tensor.from_torch(x[:, :, device_order], device=mesh_device, mesh_axes=ring_mesh_axes) for x in (q, k, v)
+        )
         # GQA is refused with joint tensors, so the joint inputs stay None: text is in the main sequence.
         tt_out, _joint_out, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
             tt_q,
@@ -150,7 +202,7 @@ def test_attention_krea2(
             persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(tt_v.shape, 2, sp_axis),
             joint_strategy="rear",
             logical_n=logical_n,
-            program_config=program_config,
+            program_config=ring_program_config,
             compute_kernel_config=compute_kernel_config,
             dim=2,
             multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
@@ -161,15 +213,45 @@ def test_attention_krea2(
             subdevice_id=ccl_manager.ccl_sub_device_id,
             ccl_core_grid_offset=(0, grid.y - 1),
         )
-        tt_out = tensor.to_torch(tt_out, mesh_axes=mesh_axes)[:, :, :logical_n].float()
+        actual = tensor.to_torch(tt_out, mesh_axes=ring_mesh_axes)[:, :, :logical_n].float()
+        logger.info(f"{case.name}: CPU reference over {logical_n} valid rows")
+        expected = _reference(q, k, v, key_mask, valid)
+        report("ring", case, logical_n, expected, actual)
+        asserted[case.name] = (expected, actual)
+        if case == CONTROL_CASE:
+            control_expected = expected
 
-        logger.info(f"{case}: CPU reference over {logical_n} valid rows")
-        expected = _reference(q, k, v_case, key_mask, valid)
+    # Controls over the first n tokens (no padding in the control case), against the fp32 reference:
+    # torch SDPA in bf16 on CPU (one kv head, q heads 0-3, keeps the CPU time short), and plain
+    # single-chip ttnn SDPA.
+    q, v, key_mask, valid, _ = case_inputs(CONTROL_CASE)
+    group = NUM_HEADS // NUM_KV_HEADS
+    for n in SINGLE_CHIP_LENGTHS:
+        if n == SEQ_LEN:
+            expected = control_expected
+        else:
+            expected = _reference(q[:, :, :n], k[:, :, :n], v[:, :, :n], key_mask[:n], torch.arange(n))
+        cpu_bf16 = _reference(
+            q[:, :group, :n], k[:, :1, :n], v[:, :1, :n], key_mask[:n], torch.arange(n), dtype=torch.bfloat16
+        )
+        report("cpu_bf16", CONTROL_CASE, n, expected[:, :group], cpu_bf16, note=" heads=0-3")
 
-        pcc, rmse_std = _metrics(expected, tt_out)
-        print(f"METRIC case={case} pcc={pcc:.6f} rmse_std={rmse_std:.6f} logical_n={logical_n}")  # noqa: T201
-        results[case] = (expected, tt_out)
+        tt_q, tt_k, tt_v = (
+            tensor.from_torch(x[:, :, :n], device=mesh_device, mesh_axes=single_chip_mesh_axes) for x in (q, k, v)
+        )
+        tt_out = ttnn.transformer.scaled_dot_product_attention(
+            tt_q,
+            tt_k,
+            tt_v,
+            is_causal=False,
+            program_config=sdpa_program_config,
+            compute_kernel_config=compute_kernel_config,
+        )
+        actual = tensor.to_torch(tt_out, mesh_axes=single_chip_mesh_axes).float()
+        report("single_chip_sdpa", CONTROL_CASE, n, expected, actual)
 
-    for case, (expected, actual) in results.items():
-        logger.info(f"checking {case}")
+    for variant, case_name, n, pcc, rmse_std in measured:
+        logger.info(f"{variant} {case_name} n={n}: PCC {pcc:.6f}, RMSE/std {rmse_std:.4%}")
+    for case_name, (expected, actual) in asserted.items():
+        logger.info(f"checking ring {case_name}")
         assert_quality(expected, actual, pcc=PCC_MIN, relative_rmse=RELATIVE_RMSE_MAX)
