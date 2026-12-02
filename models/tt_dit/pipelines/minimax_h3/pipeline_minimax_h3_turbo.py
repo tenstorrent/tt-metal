@@ -185,7 +185,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return super().__call__(prompt, **kwargs)
 
     def _dit_weight_mode(self) -> str:
-        return f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"
+        mode = f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"
+        # Apart from the caches written before the adapter was merged onto a single file: those hold the file alone.
+        return mode if self.transformer_file is None else f"{mode}_merged"
 
     def _lowres_weights(self) -> str | None:
         # The adapter as its clips were judged: at its own strength, over the plain weights.
@@ -193,8 +195,14 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
 
     def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
         state = super()._read_safetensors(subfolder)
-        if subfolder != self.transformer_subfolder:
-            return state
+        return self._merge_adapter(state) if subfolder == self.transformer_subfolder else state
+
+    def _read_transformer_state(self) -> dict[str, torch.Tensor]:
+        state = super()._read_transformer_state()
+        # The folder was merged in `_read_safetensors`, which a single transformer file does not pass through.
+        return state if self.transformer_file is None else self._merge_adapter(state)
+
+    def _merge_adapter(self, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         host_prefixes = HYPERFLOW_HOST_PREFIXES if self.hyperflow is not None else ()
         generator = torch.Generator().manual_seed(0)
         merged = 0
@@ -232,7 +240,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
     ) -> None:
         weight = state.get(key)
         if weight is None:
-            raise KeyError(f"turbo adapter target {key} is not in the {self.transformer_subfolder} checkpoint")
+            source = self.transformer_file or self.transformer_subfolder
+            raise KeyError(f"turbo adapter target {key} is not in the {source} checkpoint")
         if weight.shape != delta.shape:
             raise ValueError(f"turbo adapter target {key}: delta {tuple(delta.shape)} != {tuple(weight.shape)}")
         if weight.dtype == torch.bfloat16:
@@ -241,8 +250,15 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             state[key] = weight + delta.to(weight.dtype)
 
     def _prepare_transformer(self):
-        transformer = super()._prepare_transformer()
         contract = self.hyperflow
+        if contract is not None and self.transformer_file is not None:
+            # Refused before the weights load. Both time embedders are fused onto the folder's, and a pruned file
+            # has a table in their place.
+            raise ValueError(
+                f"hyperflow adapter {self.lora_path.name} cannot run on the single transformer file "
+                f"{self.transformer_file}: it needs a checkpoint folder with a time embedder"
+            )
+        transformer = super()._prepare_transformer()
         if contract is None:
             return transformer
         if self._time_embedder_states is None:
