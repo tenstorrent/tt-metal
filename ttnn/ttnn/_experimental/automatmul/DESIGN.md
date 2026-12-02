@@ -4449,7 +4449,10 @@ call caches key on every property their programs depend on. Handover with the ex
     another spec, bias, transpose_a / transpose_b, compute_kernel_config / program_config / core_grid / output_tile /
     optional_output_tensor arguments. Still refused: SUPPORT_MATRIX.md "Still refused".
   - Verified [M] (BH Galaxy chip, TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): test_automatmul_io 421
-    passed, the rest of the suite 950 passed (GLX-11's node deselected), 0 failed. QB2 run queued (no QB2 free).
+    passed, the rest of the suite 950 passed (GLX-11's node deselected), 0 failed. QB2 (TTOP qb2-120-p04t03, main
+    21a3626, 2026-12-02): 1378 passed, 0 failed over every file but ccl (incl. the uneven DRAM-sharded weight cases);
+    ccl in one process: 25 passed, then a segfault inside matmul_reduce_scatter (priced, S = 1024); the release
+    protocol (one process per case) is queued. kargs quick 7 passed.
     Converted-cell cost (traced, us over the native call, `fp_model/io/io_cost.py`): bf8 out +1.6..+2.1 at M = 32,
     +16 at M = 512 (2560 x 4096); bf8 in +4.6..+9.7 / +13; bias +2.6..+3.5 / +23; fp32 in +4.8..+20; batch fold
     +1.1..+1.4 at decode (the padded rows). ttnn.linear (program_config None) is slower on every one of these cells
