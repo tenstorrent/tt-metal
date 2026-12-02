@@ -146,7 +146,7 @@ class TtSparseAttention(TtWindowAttention):
         # HISTORY_GATHER (STATIC_TABLES=off): how ``_compressed`` gathers the history. rows (P.74): one whole-mesh
         # high_bw_all_gather from the served slab into the persistent buffer (tt/history_gather.py); rows_axes (P.73):
         # the sliced rows gathered as ROW_MAJOR rows over TP then SP (no tilize / untilize); tiles: P.19 / P.72
-        self.gather = settings.get("HISTORY_GATHER")
+        self.gather = history_gather.mode()  # (P1D: rows -> rows_axes on a 1D fabric)
 
     # ------------------------------------------------------------------ parts
     def _gather_mesh(self, t: ttnn.Tensor, dedup: bool) -> ttnn.Tensor:
@@ -170,7 +170,7 @@ class TtSparseAttention(TtWindowAttention):
 
     @gather_rows.setter
     def gather_rows(self, on: bool) -> None:
-        loaded = settings.get("HISTORY_GATHER")  # (rows needs the buffer its caches acquired at build: else rows_axes)
+        loaded = history_gather.mode()  # (rows needs the buffer its caches acquired at build: else rows_axes)
         self.gather = "tiles" if not on else (loaded if loaded != "tiles" else "rows_axes")
 
     def _compressed(self, ckv_cache, start: int) -> tuple:

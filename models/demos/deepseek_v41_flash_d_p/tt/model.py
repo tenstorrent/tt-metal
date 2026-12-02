@@ -1225,7 +1225,7 @@ class TtDS41Model:
         self._hide = (
             settings.get("HISTORY_GATHER_HIDE") == "on"
             and settings.get("STATIC_TABLES") == "off"
-            and settings.get("HISTORY_GATHER") == "rows"
+            and history_gather.mode() == "rows"
         )
         self._pf_start = None
         self._kpf_start = None  # P.76 (INDEX_K_SOURCE=served): the chunk's start until prefetch_index_keys ran

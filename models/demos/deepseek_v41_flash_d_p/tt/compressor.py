@@ -547,7 +547,7 @@ class TtServedRows:
         self.history_rows = None
         self.history_key = None  # P.75: (rows, source layer) when HISTORY_GATHER_HIDE=on (a buffer per source)
         self._history_tails = ()
-        self.history_gathered = attn_table and not static_tables() and settings.get("HISTORY_GATHER") == "rows"
+        self.history_gathered = attn_table and not static_tables() and history_gather.mode() == "rows"
         self.history_gathered = self.history_gathered and g.n > 1
         if ratio > 1:  # metadata-path values (load time): starts / valid ends in compressed rows, slot ids
             self._pos = tables.scalars(32 // ratio, max_seq // 32 + 1)
