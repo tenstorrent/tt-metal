@@ -383,3 +383,19 @@ it fires). Milestone beside-arms is task #1123's. The final receipt waits for th
      and (5) of "For the final hand-off"; `self_check` from there; no new code, so no checks rerun.
   If job 241 did not render by 15:31 PST: say so in the `{{TWIN2}}` line, quote its log's last 20 lines and first
   error line, and still hand off `done` (the landed path's twin is judged).
+
+## State of 15:27 PST 12-02 (run 4284): finished
+
+- Twin 2 judged at 15:20 PST: blx04 job 266 (chain s3th.2; Sulphur 3 as the folder copy + LightX2V, tree
+  e73131f2687c, 448x256, 124 frames, noise equal by sha256, warnings []). Against the authors'-code reference: PSNR
+  mean 28.82 dB, frames 0-8 32.65, lowest 24.75; state PCC after forwards 1/2/3 0.99998 / 0.99995 / 0.99974; luma
+  +1.0 by frame 8, -0.7 by frame 120. Twin against twin: 28.09 dB mean, 33.57 on frames 0-8. look.jpg: the same clip
+  pose for pose in all three Sulphur 3 rows. Nobody watched motion.
+- Job 241 (s3th.1) ended exit 7 at 12:02 PST with no clip: "T1140T loaded in 499.121 s (18 s left)" then "OutOfTime:
+  s3h-lx.d-ex4-s44: 18 s left, the clip needs about 40 s" (/var/log/tt-device-broker/2026-12-02_185119_241.log line
+  221 and its tail). The chain's second job waited out the broker hold (12:15 to 14:31 PST) and ran as job 266.
+- `ref` text of D/seen1140.json finished (root commit 1968f803f7cf); page and TABLE.txt rebuilt (27 clips).
+- Deleted R/dit_cache (101 G) and R/jit-main (3.3 G): 103 G freed by df; R holds 12 G. R/jit-tip kept (task #1143
+  reflinks it). `R/told/JUDGED-ref` set; the probe prints "to tell: none" and no JUDGE line.
+- Hand-off `done` filed from FINAL-DRAFT.md with the twin 2 line. Nothing is left running; no job of this task is in
+  blx04's line.
