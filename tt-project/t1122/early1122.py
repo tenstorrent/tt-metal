@@ -8,6 +8,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script
 import facts1122  # noqa: E402
 
 OUT = Path("/home/smarton/fasth3/private/served-vs-dense")
+# early.retired, one clip list a line: a watcher an earlier run started for these clips sends nothing (its non-zero exit ends
+# early1122.sh before the notify); arm1122.sh's job-end notify names the clips instead (update of 00:50 PST 12-02)
+RETIRED = Path(__file__).resolve().parent / "early.retired"
+if RETIRED.exists() and " ".join(sys.argv[1:]) in RETIRED.read_text().splitlines():
+    sys.exit("early1122: retired for these clips; the job-end notify (arm1122.sh) names them")
 ARM = {"a": "tree defaults of served commit 9cf21b09f31b, before sulphur's switch", "cp": "c with the same text in MiniMax's official start-frame prompt format", "dp": "d with the same text in MiniMax's official start-frame prompt format", "b": "every forward dense", "c": "every forward dense, no low-res first forwards", "d": "c + main's matmul fidelity, no step cache, no AdaLN precompute",
        "d12": "d at video shift 12, beside d at shift 6: not the vendor's setting (the vendor recommends 6 for this adapter)", "e": "tt-metal main"}
 rows = {}
