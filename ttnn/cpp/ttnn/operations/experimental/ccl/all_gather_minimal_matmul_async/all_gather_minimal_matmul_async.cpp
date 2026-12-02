@@ -43,6 +43,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     const std::vector<uint32_t>& chunk_sizes,
     std::optional<bool> transpose_core_grid,
     bool use_mcast,
+    bool gather_in1,
+    bool transpose_b,
     bool swiglu_last_chunk) {
     return ttnn::prim::all_gather_minimal_matmul_async(
         input_tensor,
@@ -75,6 +77,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         chunk_sizes,
         transpose_core_grid,
         use_mcast,
+        gather_in1,
+        transpose_b,
         swiglu_last_chunk);
 }
 

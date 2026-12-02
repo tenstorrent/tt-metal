@@ -12,7 +12,6 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
 
 #include <tt-metalium/discovery/hal.hpp>
@@ -221,7 +220,7 @@ ProgramDescriptor InterleavedToShardedPartialProgramFactory::create_descriptor(
                 "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/"
                 "writer_unary_sharded_stick_layout_start_id.cpp";
         }
-        shard_builder::extend_sharding_compile_time_args(output, writer_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(*dst_buffer).append_to(writer_compile_time_args);
     } else {
         writer_desc.kernel_source =
             "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/writer_unary_sharded.cpp";
@@ -303,10 +302,9 @@ ProgramDescriptor InterleavedToShardedPartialProgramFactory::create_descriptor(
                 writer_rt.push_back(curr_num_units_per_shard);
                 writer_rt.push_back(num_units_offset);
                 writer_rt.push_back(curr_idx_h + curr_idx_w);
-                writer_rt.push_back(starting_idx_h);
-                std::vector<uint32_t> extra;
-                shard_builder::extend_sharding_run_time_args(output, extra);
-                writer_rt.append(extra);
+                // The output holds a single slice, so its pages start at 0. starting_idx_h is the slice's
+                // offset in the input and belongs to the reader only.
+                writer_rt.push_back(0u);
                 writer_desc.emplace_runtime_args(core, writer_rt);
             } else {
                 writer_desc.emplace_runtime_args(core, {curr_num_units_per_shard});
@@ -403,9 +401,6 @@ ProgramDescriptor InterleavedToShardedPartialProgramFactory::create_descriptor(
                 writer_rt.push_back(padded_offset_bytes);
                 writer_rt.push_back(start_id);
                 writer_rt.push_back(output_width_in_pages);
-                std::vector<uint32_t> extra;
-                shard_builder::extend_sharding_run_time_args(output, extra);
-                writer_rt.append(extra);
                 writer_desc.emplace_runtime_args(core, writer_rt);
             } else {
                 writer_desc.emplace_runtime_args(core, {curr_num_units_per_shard});
@@ -440,7 +435,7 @@ void InterleavedToShardedPartialProgramFactory::override_runtime_arguments(
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // Cache-hit fast path. Only TILE layout is supported (validate_on_program_cache_miss); the static
     // work-split (shard extents, curr_idx, num_units) is pinned by the hashed shape/shard-spec. The only
-    // per-dispatch values are the source/output buffer addresses and the slice_index-dependent
+    // per-dispatch values are the source/output buffer addresses and the reader's slice_index-dependent
     // starting_idx_h. Patch just those slots in place instead of rebuilding the whole descriptor (O(1)
     // per core rather than O(num_cores) descriptor work).
     const uint32_t starting_idx_h = operations::data_movement::detail::calculate_starting_idx_h(
@@ -455,8 +450,9 @@ void InterleavedToShardedPartialProgramFactory::override_runtime_arguments(
 
     // Kernel push order in create_descriptor: reader (0), writer (1)[, compute (2)].
     // Reader TILE RT args: {src, shard_h, shard_w, padded_offset, num_units_offset, units_per_shard,
-    //   curr_idx_h+curr_idx_w, starting_idx_h}; the DRAM-output writer mirrors src->dst at 0 and
-    //   starting_idx_h at 7. The sharded-output writer carries neither (address rides on the output CB).
+    //   curr_idx_h+curr_idx_w, starting_idx_h}; the DRAM-output writer carries dst at 0 and a constant 0
+    //   start base at 7 (the output holds only this slice), so only its address is patched. The
+    //   sharded-output writer carries neither (address rides on the output CB).
     constexpr uint32_t kReaderKernelIdx = 0;
     constexpr uint32_t kWriterKernelIdx = 1;
     constexpr uint32_t kBufferAddrArgIdx = 0;
@@ -468,7 +464,6 @@ void InterleavedToShardedPartialProgramFactory::override_runtime_arguments(
         if (dst_is_dram) {
             auto& writer_rt = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx, core);
             writer_rt[kBufferAddrArgIdx] = dst_buffer->address();
-            writer_rt[kStartingIdxHArgIdx] = starting_idx_h;
         }
     }
 

@@ -249,6 +249,39 @@ FOUR_BIT_INTEGER_RANGE = {
 # Bare in mind that MX formats can have multiple contiguous scales with corresponding values after.
 MX_FORMAT_BLOCK_SIZE = 32
 
+#: How every MX format stores its per-block scale: an 8-bit exponent with bias
+#: 127, plus two reserved codes -- 0xFF for an all-NaN block, 0xFE for one that
+#: saturated. Use these names only for MX block scales. The same numbers turn up
+#: elsewhere as the fp32 bias and as register limits, and those are not this.
+E8M0_BIAS = 127
+E8M0_NAN_CODE = 0xFF
+E8M0_INF_CODE = 0xFE
+
+
+#: The exponent range of the register MX data is unpacked into. It has no
+#: subnormals, so anything at or above the ceiling becomes +/-Inf and anything
+#: at or below the floor becomes +/-0. The floor happens to be -127, the same
+#: number as :data:`E8M0_BIAS`, but it is a register limit rather than a bias.
+REG_EXP_SATURATE_AT = 128
+REG_EXP_FLUSH_AT = -127
+
+
+def e8m0_scale_factors(scales_e8m0_array):
+    """E8M0 scale codes decoded to float32 multipliers, NaN where the code is 0xFF.
+
+    Only a block that is *entirely* NaN gets 0xFF, and unpacking then turns all
+    32 of its datums into NaN. If just one datum is NaN the scale carries
+    nothing, and whether that NaN survives depends on the element format: MXFP8
+    can hold one, MXFP4 and MxInt cannot. The hardware behaves the same way.
+
+    0xFF is swapped for a harmless code before exponentiating, because
+    ``exp2(128)`` overflows float32.
+    """
+    nan_scales = scales_e8m0_array == E8M0_NAN_CODE
+    safe_scales = np.where(nan_scales, E8M0_BIAS, scales_e8m0_array).astype(np.float32)
+    return np.where(nan_scales, np.nan, np.exp2(safe_scales - E8M0_BIAS))
+
+
 # Map of MX formats to their maximum normal values
 # Per OCP MX Specification:
 # - E5M2 (MxFp8R): Max normal = ± 2^15 × 1.75 = ± 57,344

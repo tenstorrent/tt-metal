@@ -46,8 +46,10 @@ unpack and math for unary unpack paths. Multiply it by `LOOP_FACTOR`.
   `UNPACK_TO_DEST` semaphore. Unary unpack-to-dest posts no source dvalids,
   but on Blackhole a broadcast with 32-bit input also posts one SrcB dvalid
   per tile, which math's broadcast datacopy consumes.
-  - `UNPACK_ISOLATE`: math keeps its real unpack-to-dest path (the block
-    helper, no source wait) as the stand-in.
+  - `UNPACK_ISOLATE`: on Wormhole, with a 32-bit input, the math stand-in
+    does only the Dest handshake per tile (`math_unpack_to_dest_math_ready`,
+    `set_dst_write_addr`, `math_unpack_to_dest_tile_ready`). On Blackhole
+    math keeps its real unpack-to-dest datacopy as the stand-in.
   - `MATH_ISOLATE`: a plain unpack-to-dest copy has no math stage to
     measure; leave that run type out, or report it as empty. A broadcast
     does real `MOVD2B`/`MOVB2D` work: measure it with an unpack stand-in that
