@@ -368,6 +368,26 @@ std::vector<Tensor> launch(
     if (!resources.scratch.has_value()) {
         throw std::invalid_argument("all_to_all_matmul: resources hold no landing scratch");
     }
+    // The landing scratch must hold this call's landed slots on every compute core (the ports write slot s at
+    // base + s * slot_bytes): resources made for a larger call fit, a smaller scratch would be written past its end.
+    {
+        const Tensor& scratch = *resources.scratch;
+        const auto& spec = scratch.memory_config().shard_spec();
+        const uint64_t have_bytes =
+            spec.has_value()
+                ? static_cast<uint64_t>(spec->shape[0] / tt::constants::TILE_HEIGHT) * scratch.buffer()->page_size()
+                : 0;
+        const uint64_t need_bytes =
+            static_cast<uint64_t>(plan.cap_tiles) * static_cast<uint64_t>(input_tensor.buffer()->page_size());
+        if (!spec.has_value() || spec->grid != mesh_topo.compute_cores || scratch.dtype() != input_tensor.dtype() ||
+            have_bytes < need_bytes) {
+            throw std::invalid_argument(fmt::format(
+                "all_to_all_matmul: the resources' landing scratch holds {} B per compute core; this call needs {} B: "
+                "make the resources with this call's arguments (or with a larger one's)",
+                have_bytes,
+                need_bytes));
+        }
+    }
     const CoreRangeSet ports = a2a::port_cores(mesh_topo);
     check_semaphores_on(resources, mesh, 0, need.arrival, mesh_topo.compute_cores, "arrival");
     check_semaphores_on(resources, mesh, resources.num_arrival, need.ready, ports, "ready");

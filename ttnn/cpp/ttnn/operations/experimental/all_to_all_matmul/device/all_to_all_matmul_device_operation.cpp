@@ -298,12 +298,24 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     const MeshTopology& topology = mesh_topology(
         mesh_device, attrs.cluster_axis, attrs.num_links, attrs.topology == tt::tt_fabric::Topology::Ring);
     const Plan& plan = solve_plan(topology, plan_inputs_of(attrs, topology, t.input, t.weight));
+    // The scratch of resources made for this call or a larger one: the same layout as the plan's (L1 height-sharded
+    // over the compute cores, the input's dtype, tiles one wide) with at least the plan's cap_tiles per core. The
+    // ports write slot s at base + s * slot_bytes, so a larger shard only leaves its tail unused.
     const TensorSpec expected = scratch_spec(topology, plan, t.input.dtype());
+    const TensorSpec& have = t.scratch->tensor_spec();
+    const auto& have_shard = have.memory_config().shard_spec();
+    const auto& want_shard = expected.memory_config().shard_spec();
+    const bool fits = have.data_type() == expected.data_type() && have.layout() == expected.layout() &&
+                      have.memory_config().buffer_type() == expected.memory_config().buffer_type() &&
+                      have.memory_config().memory_layout() == expected.memory_config().memory_layout() &&
+                      have_shard.has_value() && want_shard.has_value() && have_shard->grid == want_shard->grid &&
+                      have_shard->orientation == want_shard->orientation &&
+                      have_shard->shape[1] == want_shard->shape[1] && have_shard->shape[0] >= want_shard->shape[0];
     TT_FATAL(
-        t.scratch->tensor_spec() == expected,
-        "all_to_all_matmul: the resources' scratch spec {} does not match the plan's {}; make the resources with this "
-        "call's arguments",
-        t.scratch->tensor_spec(),
+        fits,
+        "all_to_all_matmul: the resources' scratch spec {} does not hold the plan's {}; make the resources with this "
+        "call's arguments (or a larger call's)",
+        have,
         expected);
 }
 

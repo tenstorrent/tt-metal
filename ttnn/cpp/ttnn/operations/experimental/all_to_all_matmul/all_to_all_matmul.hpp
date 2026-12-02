@@ -18,8 +18,10 @@
 namespace ttnn::experimental {
 
 // What a call keeps in L1 between calls, owned by the caller: made once by all_to_all_matmul_resources for one set of
-// call arguments and passed to every such call (traced or not). The op allocates no persistent L1 of its own; freeing
-// this object frees all of it. Calls sharing one object must not run concurrently.
+// call arguments and passed to every such call (traced or not). Resources made for the largest chunk (tokens per
+// device) of a call site also serve its smaller ones: a call takes as many semaphores and as much landing scratch as
+// it needs and refuses resources that hold too few. The op allocates no persistent L1 of its own; freeing this object
+// frees all of it. Calls sharing one object must not run concurrently.
 struct AllToAllMatmulResources {
     // Forward direction: the landing scratch (height-sharded L1 over the compute cores). Converse: none.
     std::optional<Tensor> scratch;
@@ -42,7 +44,7 @@ struct AllToAllMatmulResources {
 //   weight                 (1, H, K, N), bfloat16 or bfloat8_b, TILE, interleaved, replicated
 //   memory_config          output placement (interleaved, DRAM or L1; default DRAM)
 //   compute_kernel_config  default HiFi4, fp32 DEST, no approximation
-//   resources              from all_to_all_matmul_resources with the same arguments (required)
+//   resources              from all_to_all_matmul_resources with the same arguments, or a larger chunk (required)
 //
 // Returns (B, H, S/G, N) per device, bfloat16, TILE.
 //

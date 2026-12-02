@@ -124,7 +124,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         Keyword Args:
             cluster_axis (int): mesh axis of the exchange groups (0 or 1).
             resources (ttnn.experimental.AllToAllMatmulResources): from ``ttnn.experimental.all_to_all_matmul_resources``
-                with this call's arguments (required).
+                with this call's arguments, or with a larger chunk's (more tokens per device) (required).
             topology (ttnn.Topology): of the devices along ``cluster_axis``: ``Ring`` when the fabric wraps that
                 axis, ``Linear`` when it does not. Defaults to ``ttnn.Topology.Ring``.
             num_links (int): links per ring direction. Defaults to 2.
@@ -183,7 +183,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         forward direction's landing scratch, both directions' global semaphores) and returns it as an
         ``AllToAllMatmulResources``, to pass as ``resources`` to every such call, traced or not. Make it once per set of
         arguments, before ``begin_trace_capture`` (making it writes to the device and synchronizes the mesh, which a
-        trace capture refuses). Calls sharing one object must not run concurrently.
+        trace capture refuses). Calls sharing one object must not run concurrently. Resources made for a call site's
+        largest chunk (tokens per device) also serve its smaller chunks; a call refuses resources too small for it.
 
         Takes the call's arguments: ``qk_rope_head_dim`` for a q-stem call, ``in_dim=2, out_dim=1`` for the converse.
         )doc",
