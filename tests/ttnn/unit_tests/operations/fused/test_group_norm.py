@@ -1910,18 +1910,16 @@ def test_group_norm_rejects_tile_input_with_inplace(device, expect_error):
 
 @pytest.mark.parametrize("input_type", ["tile", "row_major", "row_major_sharded"])
 @pytest.mark.parametrize("C, num_groups", [(4, 1), (40, 5)])
-def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_groups, expect_error):
-    # TILE input and ROW_MAJOR sharded input support C that is not a multiple of 32; interleaved ROW_MAJOR input does not.
+def test_group_norm_channels_not_multiple_of_32(device, input_type, C, num_groups):
+    if input_type == "row_major" and not is_wormhole_b0():
+        pytest.skip("interleaved ROW_MAJOR group_norm is Wormhole-only, see #52279")
     torch.manual_seed(0)
     x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
 
     if input_type == "row_major":
         tt_x = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-        with expect_error(RuntimeError, "must be a multiple of the tile width"):
-            ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
-        return
-
-    if input_type == "tile":
+        out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
+    elif input_type == "tile":
         tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
         out = ttnn.group_norm(tt_x, num_groups=num_groups, inplace=False)
     else:
