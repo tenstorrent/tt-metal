@@ -3,13 +3,14 @@
 
 """g6_zeros_like program descriptor.
 
-Each participating core writes zeros to the output pages it owns: the first MEM_ZEROS_HEAD_PAGES straight
+A page is whatever the output buffer's page is: one tile (TILE) or one row (ROW_MAJOR); the output is DRAM
+or L1 interleaved. Each participating core writes zeros to the output pages it owns: the first MEM_ZEROS_HEAD_PAGES straight
 from the firmware zero region, the rest from an L1 scratch it zero-fills after issuing them. One writer
 kernel per participating core; no reader, no compute kernel. The input tensor is never bound to the
 program. Two regimes decide what a core owns:
 
 - `page_split_local_zero`: a contiguous range of the folded page index; one write per page.
-- `bank_run_coalesced`: a run of consecutive in-bank pages of one DRAM bank (page ids b, b + B, b + 2B, ...
+- `bank_run_coalesced` (DRAM only): a run of consecutive in-bank pages of one DRAM bank (page ids b, b + B, b + 2B, ...
   with B banks), which are contiguous bytes; written in scratch-sized chunks.
 """
 
@@ -51,6 +52,10 @@ WRITER_NOC = ttnn.NOC.NOC_1
 # Transfer-size knob: pages of zero scratch per core, clamped to the pages one write may cover (1 in the
 # page split, the longest run in bank_run_coalesced). Sizes the CB, the fill and every bank-run chunk.
 ZERO_SCRATCH_PAGES = 1
+# bank_run_coalesced: floor on the scratch (= chunk) size in bytes, so small pages (ROW_MAJOR rows) still go
+# out in tile-sized chunks; the scratch is the larger of ZERO_SCRATCH_PAGES pages and this many bytes rounded
+# up to whole pages, clamped like above. 4096 leaves a float32 tile page at one page (TILE plans unchanged).
+MIN_BANK_RUN_CHUNK_BYTES = 4096
 
 # Pages at the head of every core's range written straight from the firmware MEM_ZEROS region (512 B per
 # write) before the scratch is filled; None = the whole range (no core fills its scratch), 0 = fill first.
@@ -233,6 +238,10 @@ def _bank_run_split(device, core_range_set, num_pages, num_banks):
     return plans
 
 
+def _is_dram(tensor) -> bool:
+    return tensor.memory_config().buffer_type == ttnn.BufferType.DRAM
+
+
 def plan(tensor) -> Plan:
     """Work split for a tensor with the output's spec. Every page in [0, P) lands on exactly one core."""
     num_pages = tensor.buffer_num_pages()
@@ -240,11 +249,12 @@ def plan(tensor) -> Plan:
     device = tensor.device()
     _, core_range_set = _participating_cores(device, num_pages)
 
-    cores = None
-    if REGIME == "bank_run_coalesced":
-        cores = _bank_run_split(device, core_range_set, num_pages, _num_dram_banks(device))
-    elif REGIME != "page_split_local_zero":
+    if REGIME not in ("bank_run_coalesced", "page_split_local_zero"):
         raise ValueError(f"g6_zeros_like: unknown REGIME {REGIME!r}")
+    cores = None
+    # Bank runs address the DRAM banks' contiguous bytes; an L1-interleaved output takes the page split.
+    if REGIME == "bank_run_coalesced" and _is_dram(tensor):
+        cores = _bank_run_split(device, core_range_set, num_pages, _num_dram_banks(device))
     if cores is not None:
         regime, all_cores = "bank_run_coalesced", core_range_set
     else:
@@ -257,7 +267,11 @@ def plan(tensor) -> Plan:
     assert covered == list(range(num_pages)), f"g6_zeros_like: {regime} does not cover [0, {num_pages}) exactly once"
 
     max_range_pages = max(c.num_pages for c in cores)
-    scratch_pages = max(1, min(ZERO_SCRATCH_PAGES, max_range_pages if regime == "bank_run_coalesced" else 1))
+    if regime == "bank_run_coalesced":
+        chunk_floor_pages = -(-MIN_BANK_RUN_CHUNK_BYTES // page_size)
+        scratch_pages = max(1, min(max(ZERO_SCRATCH_PAGES, chunk_floor_pages), max_range_pages))
+    else:
+        scratch_pages = 1
     head_pages = max_range_pages if MEM_ZEROS_HEAD_PAGES is None else min(MEM_ZEROS_HEAD_PAGES, max_range_pages)
     return Plan(
         regime=regime,
@@ -278,6 +292,9 @@ def cache_key(tensor):
         tensor.buffer_num_pages(),
         tensor.buffer_aligned_page_size(),
         tensor.dtype,
+        # The accessor's bank kind (DRAM / L1) is a CT arg and picks the regime; the layout changes only what
+        # a page is (tile or row), which num_pages and the page size already carry.
+        tensor.memory_config().buffer_type,
         grid.x,
         grid.y,
         _num_dram_banks(device),
@@ -288,6 +305,7 @@ def cache_key(tensor):
         WRITER_PROCESSOR,
         WRITER_NOC,
         ZERO_SCRATCH_PAGES,
+        MIN_BANK_RUN_CHUNK_BYTES,
         MEM_ZEROS_HEAD_PAGES,
     )
 

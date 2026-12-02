@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_zeros_like: +0.0 into every page of a DRAM-interleaved TILE tensor shaped like the input.
+"""g6_zeros_like: +0.0 into every page of a DRAM- or L1-interleaved TILE or ROW_MAJOR tensor shaped like the input.
 
 Matches torch.zeros_like(x), and torch.ops.aten.zeros_like.out(x, out=optional_tensor) when
 optional_tensor is given. The input's data is never read: only its metadata shapes the program.
@@ -36,7 +36,8 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.float32, ttnn.bfloat8_b],
+    # bfloat16: the ROW_MAJOR model form (Qwen cases 2244 / 2246, (1, 3, 2560) bf16 RM DRAM).
+    "dtype": [ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat16],
 }
 
 
@@ -56,30 +57,37 @@ def _is_device_tensor(t):
     return isinstance(t, ttnn.Tensor) and ttnn.is_tensor_storage_on_device(t)
 
 
-def _is_dram_interleaved(memory_config):
-    return (
-        memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-        and memory_config.buffer_type == ttnn.BufferType.DRAM
+def _is_interleaved_dram_or_l1(memory_config):
+    return memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and memory_config.buffer_type in (
+        ttnn.BufferType.DRAM,
+        ttnn.BufferType.L1,
     )
 
 
 def _validate_structure(input_tensor, optional_tensor=None):
-    """Checks that hold for every TARGET cell; no SUPPORTED gate."""
+    """Checks that hold for every TARGET cell; no SUPPORTED gate.
+
+    The program writes zeros to every page of the output buffer, whatever a page is: one tile (TILE) or one
+    row (ROW_MAJOR), in interleaved DRAM or L1. Rank is free; a TILE tensor keeps the tile-aligned last two
+    dims (the scope of the golden cells; ROW_MAJOR pages carry no tile padding).
+    """
     if not _is_device_tensor(input_tensor):
         raise ValueError("g6_zeros_like: input_tensor must be a ttnn.Tensor on device")
 
     shape = tuple(input_tensor.shape)
-    if input_tensor.layout != ttnn.TILE_LAYOUT:
-        raise ValueError(f"g6_zeros_like: input_tensor layout must be TILE, got {input_tensor.layout}")
-    if len(shape) != 4:
-        raise ValueError(f"g6_zeros_like: input_tensor must be rank 4, got shape {shape}")
-    if shape[-1] % 32 != 0 or shape[-2] % 32 != 0:
-        raise ValueError(f"g6_zeros_like: last two dims of input_tensor must be multiples of 32, got {shape}")
+    if input_tensor.layout not in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT):
+        raise ValueError(f"g6_zeros_like: input_tensor layout must be TILE or ROW_MAJOR, got {input_tensor.layout}")
+    if len(shape) < 1:
+        raise ValueError(f"g6_zeros_like: input_tensor must have rank >= 1, got shape {shape}")
+    if input_tensor.layout == ttnn.TILE_LAYOUT and (len(shape) < 2 or shape[-1] % 32 != 0 or shape[-2] % 32 != 0):
+        raise ValueError(f"g6_zeros_like: last two dims of a TILE input_tensor must be multiples of 32, got {shape}")
     if input_tensor.logical_volume() == 0:
         raise ValueError(f"g6_zeros_like: input_tensor has zero volume, shape {shape}")
 
-    if not _is_dram_interleaved(input_tensor.memory_config()):
-        raise ValueError(f"g6_zeros_like: input_tensor must be DRAM interleaved, got {input_tensor.memory_config()}")
+    if not _is_interleaved_dram_or_l1(input_tensor.memory_config()):
+        raise ValueError(
+            f"g6_zeros_like: input_tensor must be DRAM or L1 interleaved, got {input_tensor.memory_config()}"
+        )
 
     if optional_tensor is not None:
         if not _is_device_tensor(optional_tensor):

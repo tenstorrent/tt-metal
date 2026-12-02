@@ -196,3 +196,50 @@ def test_profile_head_long_runs_fp32(device, monkeypatch, request, shape, head_p
     """MEM_ZEROS head on ranges longer than the production ones (10 and 38 pages per core)."""
     monkeypatch.setattr(pd, "MEM_ZEROS_HEAD_PAGES", head_pages)
     _sweep(device, request, shape, ttnn.float32, torch.float32)
+
+
+# Refinement 4: the forms the TILE-only gate refused, each timed against stock ttnn.zeros_like in the same
+# profiler session. Per form the calls alternate ours / stock, so the CSV rows pair up by OP CODE.
+_VS_STOCK_FORMS = {
+    # Qwen cases 2244 / 2246: the model's ROW_MAJOR form.
+    "rm_bf16_1x3x2560_dram": ((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "rm_bf16_1x3x2560_l1": ((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    "rm_fp32_1x12x128x128_dram": ((1, 12, 128, 128), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "rm_bf16_1x12x128x128_l1": ((1, 12, 128, 128), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    "tile_fp32_1x12x128x128_l1": ((1, 12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    "tile_fp32_1x12x128x128_dram": ((1, 12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+}
+
+
+@pytest.mark.parametrize("form", list(_VS_STOCK_FORMS))
+def test_profile_vs_stock(device, form):
+    shape, dtype, layout, memory_config = _VS_STOCK_FORMS[form]
+    x = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.float32), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    for _ in range(PROFILE_CALLS):
+        for fn in (g6_zeros_like, ttnn.zeros_like):
+            out = fn(x)
+            ttnn.synchronize_device(device)
+            ttnn.deallocate(out)
+    ttnn.ReadDeviceProfiler(device)
+
+
+@pytest.mark.parametrize("head_pages", [2, 8, 16], ids=lambda h: f"head{h}")
+@pytest.mark.parametrize("chunk_floor", [0, 4096, 8192], ids=lambda c: f"floor{c}")
+def test_profile_rm_bank_run_chunks(device, monkeypatch, chunk_floor, head_pages):
+    """Refinement 4 lamp: bank-run chunk floor x MEM_ZEROS head on ROW_MAJOR float32 (512 B row pages)."""
+    monkeypatch.setattr(pd, "MIN_BANK_RUN_CHUNK_BYTES", chunk_floor)
+    monkeypatch.setattr(pd, "MEM_ZEROS_HEAD_PAGES", head_pages)
+    x = ttnn.from_torch(
+        torch.zeros((1, 12, 128, 128), dtype=torch.float32),
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    for _ in range(PROFILE_CALLS):
+        out = g6_zeros_like(x)
+        ttnn.synchronize_device(device)
+        ttnn.deallocate(out)
+    ttnn.ReadDeviceProfiler(device)

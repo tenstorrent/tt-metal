@@ -239,17 +239,23 @@ def _height_sharded_l1():
 
 _INVALID_CALLS = {
     "input_on_host": lambda d: (_fp32_host(), None),
-    "input_row_major": lambda d: (_fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT), None),
-    "input_rank_3": lambda d: (_fp32(d, shape=(12, 128, 128)), None),
     "input_height_not_multiple_of_32": lambda d: (_fp32(d, shape=(1, 12, 120, 128)), None),
     "input_width_not_multiple_of_32": lambda d: (_fp32(d, shape=(1, 12, 128, 100)), None),
-    "input_l1_interleaved": lambda d: (_fp32(d, memory_config=ttnn.L1_MEMORY_CONFIG), None),
     "input_height_sharded": lambda d: (_fp32(d, memory_config=_height_sharded_l1()), None),
     "optional_shape": lambda d: (_fp32(d), _fp32(d, shape=(1, 12, 128, 64))),
     "optional_dtype": lambda d: (_fp32(d), _to_device(torch.zeros(FP32_SHAPE), d, ttnn.bfloat16)),
     "optional_layout": lambda d: (_fp32(d), _fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT)),
     "optional_l1_interleaved": lambda d: (_fp32(d), _fp32(d, memory_config=ttnn.L1_MEMORY_CONFIG)),
     "optional_on_host": lambda d: (_fp32(d), _fp32_host()),
+    "input_tile_rank_1": lambda d: (_fp32(d, shape=(1024,)), None),
+    "input_row_major_height_sharded": lambda d: (
+        _fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=_height_sharded_l1()),
+        None,
+    ),
+    "optional_row_major_shape": lambda d: (
+        _fp32(d, shape=(1, 3, 2560), layout=ttnn.ROW_MAJOR_LAYOUT),
+        _fp32(d, shape=(1, 3, 2048), layout=ttnn.ROW_MAJOR_LAYOUT),
+    ),
 }
 
 
@@ -258,3 +264,66 @@ def test_validation_errors(device, expect_error, case):
     input_tensor, optional_tensor = _INVALID_CALLS[case](device)
     with expect_error((ValueError, RuntimeError), ""):
         g6_zeros_like(input_tensor, optional_tensor=optional_tensor)
+
+
+# Refinement 4: ROW_MAJOR inputs, L1-interleaved placement and any rank. Each form is checked against native
+# ttnn.zeros_like on every output attribute (shape, padded shape, dtype, layout, memory config) and on the
+# bytes: all output elements are +0 (bit pattern 0), in both call forms (fresh output, NaN-prefilled
+# optional_tensor).
+_NEW_FORMS = {
+    # Qwen cases 2244 / 2246: the model's ROW_MAJOR form.
+    "rm_bf16_1x3x2560_dram": ((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "rm_bf16_1x3x2560_l1": ((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    # Unaligned row: 14 B of data in a 64 B (DRAM) aligned page.
+    "rm_bf16_1x3x7_dram": ((1, 3, 7), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    # Bank runs of 512 B row pages, written in MIN_BANK_RUN_CHUNK_BYTES chunks.
+    "rm_fp32_1x12x128x128_dram": ((1, 12, 128, 128), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "rm_fp32_2x33x100_l1": ((2, 33, 100), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    "rm_fp32_rank1_dram": ((3000,), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "tile_fp32_rank3_dram": ((12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "tile_fp32_1x12x128x128_l1": ((1, 12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    "tile_bf8_5x1x32x256_l1": ((5, 1, 32, 256), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+}
+
+
+def _raw_bits(t):
+    t = t.contiguous()
+    return t.view(torch.int32) if t.element_size() == 4 else t.view(torch.int16)
+
+
+@pytest.mark.parametrize("with_optional_tensor", [False, True], ids=["new_output", "into_optional"])
+@pytest.mark.parametrize("form", list(_NEW_FORMS))
+def test_row_major_and_l1_forms_match_native(device, form, with_optional_tensor):
+    shape, dtype, layout, memory_config = _NEW_FORMS[form]
+    torch.manual_seed(SEED)
+    x = _to_device(torch.randn(shape), device, dtype, layout=layout, memory_config=memory_config)
+    before = ttnn.to_torch(x)
+    optional = None
+    if with_optional_tensor:
+        optional = _to_device(
+            torch.full(shape, float("nan")), device, dtype, layout=layout, memory_config=memory_config
+        )
+    out = g6_zeros_like(x, optional_tensor=optional)
+    if optional is not None:
+        assert out.buffer_address() == optional.buffer_address()
+    native = ttnn.zeros_like(x)
+    for attr in ("shape", "padded_shape", "dtype", "layout"):
+        assert getattr(out, attr) == getattr(native, attr), f"{attr}: {getattr(out, attr)} != {getattr(native, attr)}"
+    assert out.memory_config() == native.memory_config()
+    actual = ttnn.to_torch(out)
+    assert list(actual.shape) == list(shape)
+    n_wrong = int((_raw_bits(actual) != 0).sum().item())
+    assert n_wrong == 0, f"{n_wrong} of {actual.numel()} elements are not +0"
+    assert torch.equal(_raw_bits(actual), _raw_bits(ttnn.to_torch(native)))
+    assert torch.equal(_raw_bits(ttnn.to_torch(x)), _raw_bits(before)), "input_tensor changed"
+
+
+def test_row_major_bank_run_uses_chunk_floor(device):
+    """ROW_MAJOR float32 rows are 512 B pages; the bank-run scratch must still be a 4 KiB chunk."""
+    x = _fp32(device, layout=ttnn.ROW_MAJOR_LAYOUT)
+    p = pd.plan(x)
+    assert p.regime == "bank_run_coalesced"
+    assert p.page_size == 512
+    assert p.zero_scratch_bytes == max(pd.MIN_BANK_RUN_CHUNK_BYTES, pd.ZERO_SCRATCH_PAGES * p.page_size)
+    # The TILE float32 production plan is untouched by the floor: one 4 KiB page.
+    assert pd.plan(_fp32(device)).zero_scratch_bytes == 4096

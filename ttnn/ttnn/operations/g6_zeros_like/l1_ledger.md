@@ -15,8 +15,8 @@ Before any sizing: the op has one phase that needs storage (a zero source for No
 
 | Symbol | Bound | Established by |
 |--------|-------|----------------|
-| `page_size` | 4096 B (float32 TILE tile) or 1088 B (bfloat8_b TILE tile: 1024 B mantissas + 64 B exponents); ≤ 4096 B for every TARGET dtype | `validate()`: TILE layout, dtype ∈ TARGET; value read from `output_tensor.buffer_aligned_page_size()` |
-| `zero_scratch_pages` | `max(1, min(ZERO_SCRATCH_PAGES, max run pages))`; 1 at the shipped `ZERO_SCRATCH_PAGES = 1`; ≤ the longest run (≤ 6 pages = 24 KiB float32 production) | host `Plan.zero_scratch_bytes`; the CB capacity, the kernel's fill size and the bank-run chunk all derive from it through CT arg `zero_scratch_bytes`; the kernel `static_assert`s `zero_scratch_bytes >= page_size` and `% page_size == 0` |
+| `page_size` | 4096 B (float32 TILE tile) or 1088 B (bfloat8_b TILE tile: 1024 B mantissas + 64 B exponents); since Refinement 4 also one ROW_MAJOR row, aligned (e.g. 5120 B for the bf16 (1,3,2560) model form, 512 B for float32 W=128). A ROW_MAJOR row page is bounded by the tensor width: the scratch is one page (page split) or ≈ 4 KiB (bank runs), so a model-sized row stays far below the 1347776 B budget | `validate()`: TILE layout, dtype ∈ TARGET; value read from `output_tensor.buffer_aligned_page_size()` |
+| `zero_scratch_pages` | bank runs: `max(1, min(max(ZERO_SCRATCH_PAGES, ceil(MIN_BANK_RUN_CHUNK_BYTES / page_size)), max run pages))`, page split: 1 (Refinement 4: the 4096 B chunk floor keeps ROW_MAJOR row pages, e.g. 512 B float32 rows, at 4 KiB chunks; it is 1 page for a float32 tile); formerly `max(1, min(ZERO_SCRATCH_PAGES, max run pages))`; 1 at the shipped `ZERO_SCRATCH_PAGES = 1`; ≤ the longest run (≤ 6 pages = 24 KiB float32 production) | host `Plan.zero_scratch_bytes`; the CB capacity, the kernel's fill size and the bank-run chunk all derive from it through CT arg `zero_scratch_bytes`; the kernel `static_assert`s `zero_scratch_bytes >= page_size` and `% page_size == 0` |
 | `NOC_MAX_BURST_SIZE` | 16384 B (BH: 256 words · 64 B) | `noc_parameters.h:289-290`; scratch must cover `min(page_size, 16384)` = `page_size` |
 | `num_pages_this_core` | does not appear in any capacity expression | the block extent is free of L1: the live set does not span `page` |
 
@@ -44,3 +44,7 @@ Total per tier:
 | Core-local (loopback fill) | 81920 B (20 cores with > 2 pages × 4096; 80 × 4096 before Refinement 3) | 0 B (1 page per core, inside the head; 43520 B before Refinement 3) |
 
 > Cheapest-traffic split considered: folded page split with a core-local zero page — 0 B read, one write of the output, 0 B cross-core; it ties at DRAM and cross-core with `bank_run_coalesced` (same bytes, fewer write commands; core-local fill `min(r·page, 16 KiB)` per core). Implemented: both. They tie on every tier (same DRAM bytes, 0 cross-core; core-local `C · zero_scratch_bytes`), so the choice is not about bytes: `bank_run_coalesced` wins on where the bytes go (each core streams to one bank, `segment_rows` keeps the banks' NoC routes disjoint), measured 3.59 → 2.08 µs on float32 production. It falls back to the page split when every run would be one page (bfloat8_b), where it measured ~4 % slower.
+
+## Refinement 4 note
+
+ROW_MAJOR and L1-interleaved outputs reuse the single `cb_zero_page`; no CB added. L1-interleaved outputs always take `page_split_local_zero` (bank runs are DRAM-only). Model form (1,3,2560) bf16 RM DRAM: 3 pages of 5120 B on 3 cores, each written whole from `MEM_ZEROS` (head), so the scratch is never filled; DRAM crossings: output 1 write, input 0.

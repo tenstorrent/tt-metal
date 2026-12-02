@@ -81,3 +81,56 @@
   - `test_g6_zeros_like.py::test_mem_zeros_head_knob`: 16 cases, head 0 / 1 / 2 / whole × (float32 bank run, bank run with 2-page scratch, float32 page split, bfloat8_b) into a NaN / ones-prefilled `optional_tensor`.
   - `test_g6_zeros_like_perf.py`: lamp drivers `test_profile_fixed_cost_fp32` (head × cap), `test_profile_fixed_cost_bf8`, `test_profile_head_long_runs_fp32`.
   - `test_g6_zeros_like_ablation.py` with `probes/ablate_no_writes_writer.cpp`: the no-payload floor (perf only; output wrong by design).
+
+## Refinement 4 — Accept ROW_MAJOR inputs
+- Date: 2026-12-02
+- What was done:
+  - Host gate:
+    - Layout TILE or ROW_MAJOR. Any rank ≥ 1. Tile-aligned last two dims are still required for TILE only.
+    - DRAM or L1 interleaved (sharded is still refused).
+    - `SUPPORTED["dtype"]` gains `bfloat16`, the model's ROW_MAJOR dtype.
+  - The program is page-generic: a page is one tile or one row (`buffer_aligned_page_size()`).
+  - Plan: `bank_run_coalesced` is DRAM-only, so L1 outputs take the page split. The buffer type is added to `cache_key`.
+  - New knob `MIN_BANK_RUN_CHUNK_BYTES = 4096` (in `cache_key`): a byte floor on the bank-run scratch and chunk. It is 1 page for a float32 tile, so TILE plans are unchanged.
+  - Kernel: `store_zero_block` uses the DRAM zeros overload when `Accessor::is_dram`, else a plain `async_write` from the scratch. The final barrier is `async_write_barrier()`, which is identical to `write_zeros_dram_barrier()` and also valid for L1.
+  - Reused: the one writer kernel, both regimes, the MEM_ZEROS head, the single scratch CB. Added: the L1 write branch, the chunk floor, the relaxed gate.
+- Model forms (from `qwen_scen.json`; `flux_scen.json` has no zeros_like; the refusal stats show only the RM refusal, 3 calls in `qwen_dt3_on_stats.json`):
+  - Cases 2244 and 2246: (1,3,2560) bf16 ROW_MAJOR DRAM, plain form. Our output is identical to native's in values, shape, padded shape, dtype, layout and memory config.
+- How stock serves the forms (black-box, same profiler session):
+  - On every ROW_MAJOR form, stock `ttnn.zeros_like` launches **no device program**. It returns a new buffer (not its input, not a view), so the bytes reach it by a host write.
+  - That host write cannot be trace-captured: TT_FATAL `fd_mesh_command_queue.cpp:921 !trace_id_.has_value()`. Ours captures and replays.
+  - So "return the input / view, launch no program" does not apply. One device program is the only form BB-01 permits.
+  - No-program stock forms (listed as asked): RM bf16 (1,3,2560) DRAM and L1, RM fp32 (1,12,128,128) DRAM, RM bf16 (1,12,128,128) L1.
+  - On TILE L1, stock launches a UnaryDeviceOperation on 110 cores.
+- Device kernel ns (median of 12, BH, same session as stock):
+
+  | Form | Ours | Stock |
+  |---|---|---|
+  | RM bf16 (1,3,2560) DRAM, model form | 484 ns, 3 cores | no program |
+  | RM bf16 (1,3,2560) L1 | 554 ns | no program |
+  | RM fp32 (1,12,128,128) DRAM | 2080 ns | no program |
+  | RM bf16 (1,12,128,128) L1 | 1232 ns | no program |
+  | TILE fp32 (1,12,128,128) L1 | 2040 ns | 2299 ns, program |
+  | TILE fp32 (1,12,128,128) DRAM, regression check | 2062 ns | 5061 ns |
+  | TILE bfloat8_b production | 533 ns | — |
+
+  - Lever sweep, RM fp32 DRAM:
+
+    | Chunk floor | head 2 | head 8 | head 16 |
+    |---|---|---|---|
+    | 0 | 2806 ns | 2749 ns | 2690 ns |
+    | 4096 | 2107 ns | 2056 ns | 2061 ns |
+    | 8192 | 2191 ns | 2167 ns | 2168 ns |
+
+    The 4096 floor ships. The head stays 2: the byte-equivalent head is within the ~2.5 % noise band.
+- Host wall, untraced, model form: ours 39.5 µs/call vs stock 15 µs/call. The cost is the Python generic_op dispatch, outside device-ns; under trace, stock cannot run at all.
+- Accuracy achieved: bit-exact. Every element is +0 (raw bits 0) and byte-equal to native, in both call forms (NaN-prefilled `optional_tensor`), on 9 forms: RM bf16/fp32, ranks 1/3/4, DRAM/L1, an unaligned 14 B row in a 64 B page, TILE rank 3, TILE L1 fp32 and bf8b. PCC = 1.0; relative RMS is undefined against an all-zero reference.
+- Golden test progress: 6 / 6 axis cells pass. The suite has no ROW_MAJOR cells and no xfail_expected cells.
+- Issues encountered: none in the kernels.
+  - The `elif REGIME != ...` guard first rejected the L1 path; the regime check now comes before the DRAM gate.
+  - The refinement heading has no `**Done when**` line; the Outcome line is appended at the end of the heading.
+- Tests added:
+  - `test_g6_zeros_like.py::test_row_major_and_l1_forms_match_native`: 9 forms × 2 call forms, compared attribute by attribute and bit by bit against native.
+  - `test_row_major_bank_run_uses_chunk_floor`.
+  - `test_validation_errors`: drops the now-legal cases (RM, rank 3, L1 input) and adds TILE rank 1, RM height-sharded, and an RM optional shape mismatch.
+  - `test_g6_zeros_like_perf.py`: `test_profile_vs_stock` (ours and stock alternating, 6 forms) and `test_profile_rm_bank_run_chunks` (chunk floor × head).

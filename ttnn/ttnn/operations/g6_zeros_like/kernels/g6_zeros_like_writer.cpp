@@ -110,7 +110,8 @@ FORCE_INLINE void store_zero_head(
     }
 }
 
-// Pages [range.start_page + first_page, range end), one write each.
+// Pages [range.start_page + first_page, range end), one write each. A page is one tile (TILE) or one
+// row (ROW_MAJOR); the output may be DRAM or L1 interleaved.
 template <typename Accessor>
 FORCE_INLINE void store_zero_block(
     const Noc& noc,
@@ -122,7 +123,12 @@ FORCE_INLINE void store_zero_block(
     DeviceZoneScopedN("g6zl-issue-writes");
     const uint32_t end_page = range.start_page + range.num_pages;
     for (uint32_t page = range.start_page + first_page; page < end_page; ++page) {
-        noc.async_write_zeros(output, page_size, {.page_id = page}, cb_zero_page);
+        if constexpr (Accessor::is_dram) {
+            noc.async_write_zeros(output, page_size, {.page_id = page}, cb_zero_page);
+        } else {
+            // L1 interleaved: the zeros overload takes DRAM accessors only; a plain write from the scratch.
+            noc.async_write(cb_zero_page, output, page_size, {}, {.page_id = page});
+        }
     }
 }
 
@@ -153,7 +159,8 @@ FORCE_INLINE void store_zero_bank_run(
 
 FORCE_INLINE void drain_writes(const Noc& noc) {
     DeviceZoneScopedN("g6zl-write-barrier");
-    noc.write_zeros_dram_barrier();
+    // Every write of the kernel (DRAM or L1 destination) is an ordinary NoC write; this waits for all acks.
+    noc.async_write_barrier();
 }
 
 }  // namespace
