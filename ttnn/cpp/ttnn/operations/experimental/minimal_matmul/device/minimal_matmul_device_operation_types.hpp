@@ -21,12 +21,9 @@ struct MinimalMatmulConfig {
 
     tt::tt_metal::CoreCoord compute_with_storage_grid_size = {0, 0};
 
-    // Sets the grid orientation of minimal_matmul, minimal_matmul_split and
-    // dit_minimal_matmul_addcmul_fused. Transposed puts M on the cores' x axis
-    // and N on y. Unset, the op transposes when M > N, so a matmul whose rows
-    // cross N compiles a second program. Setting it keeps one program for every
-    // row count. The fused CCL matmuls choose their own orientation and reject
-    // a set value.
+    // true splits M over the grid's x axis and N over its y axis, and false does the
+    // reverse. When unset, the op uses true if M > N. When set, one program serves
+    // every row count. The fused CCL matmuls reject a config that sets it.
     std::optional<bool> transpose_core_grid = std::nullopt;
 };
 
