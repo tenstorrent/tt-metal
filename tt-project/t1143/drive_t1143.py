@@ -237,7 +237,7 @@ def test_t1143(mesh_device):
         "trace_denoise": pipeline.trace_denoise, "switches": switches, "requested_sol": str(requested),
         "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)), "sol_preset": preset,
         "sol_presets": {k: str(v) for k, v in policy.SOL_PRESETS.items()},
-        "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_text": dict(policy.SOL_DEFAULT_ON_TEXT),
+        "sol_default_on": {k: v for k, v in policy.SOL_DEFAULT_ON.items()}, "sol_default_on_tables": {n: repr(getattr(policy, n)) for n in dir(policy) if n.startswith("SOL_DEFAULT_ON_")},
         "lowres_defaults": [[str(k[0])[:12], *k[1:], *v] for k, v in pm.LOWRES_DEFAULTS.items()],
         "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift, "host": _host(),
         "applied": _applied(pipeline), "adaln_curve": bool(getattr(pipeline._transformer, "adaln_curve", False)),

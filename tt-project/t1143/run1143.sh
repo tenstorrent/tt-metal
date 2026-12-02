@@ -19,6 +19,16 @@ set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1143; D=$P/t1143
+# label.<label> here gives a job already queued to another label, once (the FastH3 cap of 8 waiting jobs left job 152 as
+# our only place when jobs 143 and 144 failed on a driver line): line 1 the label, line 2 the plan, line 3 the optional
+# plan or -. Read at job start and renamed, so the next job of <label> runs its own; a check never reads it.
+if [ -s "$D/label.$LABEL" ] && [ "$BUDGET" != check ]; then
+  NL=$(sed -n 1p "$D/label.$LABEL" | tr -d ' '); NP=$(sed -n 2p "$D/label.$LABEL" | tr -d ' '); NO=$(sed -n 3p "$D/label.$LABEL" | tr -d ' ')
+  [ -n "$NL" ] && [ -n "$NP" ] || { echo "T1143_INPUT label.$LABEL needs a label on line 1 and a plan on line 2"; exit 2; }
+  mv "$D/label.$LABEL" "$D/label.$LABEL.used-${TT_DEVICE_MCP_JOB_TAG%%-*}"
+  echo "T1143 label.$LABEL gives this queued job of $LABEL to $NL: $NP | ${NO:-none}"
+  LABEL=$NL; PLAN=$NP; OPT=$NO; [ "$OPT" != - ] || OPT=
+fi
 # plan.<label> here replaces the plan of a job already queued, so it keeps its place (the update of 00:25 PST 12-02 added the
 # prompt-format clips): line 1 the plan, line 2 the optional plan or -. Read at job start; kept clips are skipped as ever.
 if [ -s "$D/plan.$LABEL" ]; then

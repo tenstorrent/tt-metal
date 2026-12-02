@@ -363,6 +363,53 @@ def text(names):
     print("\n".join(out))
 
 
+def pair(a, b):
+    """First pass on two clips of one start noise: PSNR and PCC of the luma over frames 24.., and at frames 24, 120, 216."""
+    by = {r["name"]: r for r in rows()}
+    wa, ha, A = frames_of(Path(by[a]["clip"]))
+    wb, hb, B = frames_of(Path(by[b]["clip"]))
+    n = min(len(A), len(B))
+    assert (wa, ha) == (wb, hb), f"sizes differ: {wa}x{ha} against {wb}x{hb}"
+    Ya, Yb = (x[:n, : wa * ha].astype(np.float32) for x in (A, B))
+    psnr = lambda x, y: round(float(10 * np.log10(255.0**2 / max(float(((x - y) ** 2).mean()), 1e-9))), 2)
+    pcc = lambda x, y: round(float(np.corrcoef(x.ravel(), y.ravel())[0, 1]), 4)
+    out = {"a": a, "b": b, "frames": n, "psnr_from_24": psnr(Ya[24:], Yb[24:]),
+           "at": {str(i): {"psnr": psnr(Ya[i], Yb[i]), "pcc": pcc(Ya[i], Yb[i])} for i in (0, 24, 120, 216) if i < n}}
+    p = OUT / "pairs.jsonl"
+    with open(p, "a") as f:
+        f.write(json.dumps(out) + "\n")
+    print(f"POST1143 pair {json.dumps(out)}", flush=True)
+
+
+def table():
+    """TABLE.txt: arm x scene, every number and switch from measures.json and the job records; what was seen from seen.json."""
+    got = json.loads((OUT / "measures.json").read_text()) if (OUT / "measures.json").exists() else {}
+    seen = json.loads((OUT / "seen.json").read_text()) if (OUT / "seen.json").exists() else {}
+    out = ["Full steps as the quality baseline (task 1143). Change per frame on the fixed windows is in grey levels (frame minus",
+           "previous, the frame's own mean step removed, frames 24 on). On the alley the camera pushes in, so its windows are",
+           "not still: they are no stillness measure there. 'Seen' is what frames 24/120/216, the difference video and the crops show.", ""]
+    for scene, head in (("alley", "Alley, text only, seed 6, 10 s, 1344x768"), ("ex4s", "Hedgehog start frame (case ex4), seed 44, 10 s, 1344x768")):
+        out.append(head)
+        for r in rows():
+            if r["scene"] != scene or r.get("seconds") not in (10, None):
+                continue
+            m = got.get(r["name"], {})
+            out += [f"  {title(r)}  [{r['name']}]", f"    clip: {r['clip']}",
+                    f"    change per frame: {json.dumps(m.get('static', {}))}; device seconds: {r.get('render_s')}; rendered {r.get('rendered')} on {r.get('box')}, job {r.get('job')}",
+                    f"    defaults: {switches(r)}", f"    seen: {seen.get(r['name'], 'not looked at yet')}", ""]
+    six = [r for r in rows() if r.get("seconds") == 6]
+    if six:
+        out.append("6 s step-cache pairs")
+        for r in six:
+            m = got.get(r["name"], {})
+            out += [f"  {title(r)}  [{r['name']}]", f"    clip: {r['clip']}", f"    change per frame: {json.dumps(m.get('static', {}))}; device seconds: {r.get('render_s')}",
+                    f"    defaults: {switches(r)}", f"    seen: {seen.get(r['name'], 'not looked at yet')}", ""]
+    tmp = OUT / ".TABLE.txt"
+    tmp.write_text("\n".join(out))
+    os.replace(tmp, OUT / "TABLE.txt")
+    print(f"POST1143 table {OUT / 'TABLE.txt'}", flush=True)
+
+
 if __name__ == "__main__":
     import fcntl
 
@@ -388,6 +435,10 @@ if __name__ == "__main__":
         page()
     elif arg == "--method":
         method()
+    elif arg == "--pair":
+        pair(sys.argv[2], sys.argv[3])
+    elif arg == "--table":
+        table()
     else:
         export_label(arg)
         measure()
