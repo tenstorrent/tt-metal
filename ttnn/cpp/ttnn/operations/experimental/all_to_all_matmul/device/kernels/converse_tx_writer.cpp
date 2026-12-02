@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // all_to_all_matmul converse (in_dim=2 -> out_dim=1) fabric_tx writer (BRISC) — send_block + handshakes for one stream,
-// with the destination addresses pre-encoded in the address table.
+// with the destination addresses pre-encoded in the address table. A stream goes over one fabric connection to one
+// destination (ring) or to several (a line end, where more destinations than links share a direction): each destination
+// has its own route, headers and peer, and every handshake below happens once per destination (up to MAX_DESTS).
 //
 //   announce_ready : fabric atomic inc -> peer fabric_tx sem_ready on the destination
 //   await_ready    : local wait sem_ready >= 1, reset 0 (destination has started this program)
@@ -27,16 +29,17 @@
 //
 // Packet headers: a fabric send writes the payload, then the header, from L1 with non-blocking NoC
 // writes, so a header must not be re-programmed until the previous packet that used it has left L1.
-// Packets of a batch therefore rotate over a ring of independently armed scatter headers
-// (hdr_ring, derived from the per-RISC header pool); the ring is only reused after a flush (per batch,
-// or mid-batch when a batch is longer than the ring). Re-arming one header per packet without a flush would
+// Packets of a batch therefore rotate over a ring of independently armed scatter headers (ring_len, from the per-RISC
+// header pool, shared by a core's destinations); the ring is only reused after a flush (per batch, or mid-batch when a
+// batch is longer than the ring). Re-arming one header per packet without a flush would
 // send packet i's payload with packet i+1's addresses.
 //
-// The peer is the destination's stream that targets this chip; it sends exactly one ready and one
-// done per call, so every count is 1. Each semaphore is reset right after its wait, and no further increment
-// reaches it in the same call, so the next call (or a trace replay) always starts from 0.
+// A destination's peer is the destination's tx core that sends back to this chip; it sends exactly one ready and
+// one done per call to this core, so each count is the number of destinations. Each semaphore is reset right after
+// its wait, and no further increment reaches it in the same call, so the next call (or a trace replay) starts from 0.
 
 #include <cstdint>
+#include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
@@ -66,6 +69,9 @@ void kernel_main() {
     constexpr uint32_t tx_batch = get_compile_time_arg_val(args::tx_writer_ct::TX_BATCH);
     constexpr uint32_t cb_tx_addrs = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_ADDRS);
     constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_META);
+    // Most destinations on one tx core anywhere in the plan: 1 on a ring, so its program carries no multi-destination
+    // code (that path alone costs a ring GLM converse ~1.6 us).
+    constexpr uint32_t max_dests = get_compile_time_arg_val(args::tx_writer_ct::MAX_DESTS);
     constexpr auto out_args = TensorAccessorArgs<args::tx_writer_ct::COUNT>();
 
     // tiles_per_packet is clamped on the host to the scatter cap (and the fabric payload); restated
@@ -76,12 +82,11 @@ void kernel_main() {
     constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;
     constexpr uint32_t packet_bytes = tiles_per_packet * tile_bytes;
     constexpr uint32_t batch_pages = tx_batch * tiles_per_packet;
-    // Header pool: inc + unicast take one header each, the rest (up to tx_batch) form the scatter ring.
+    // Header pool: one inc header per destination and one unicast header; the rest (up to tx_batch) form the scatter
+    // header ring.
+    static_assert(max_dests >= 1 && max_dests < ring_size, "destinations per tx core out of range");
     constexpr uint32_t headers_per_risc = NUM_PACKET_HEADERS / MaxDMProcessorsPerCoreType;
-    constexpr uint32_t other_headers = 2;
-    static_assert(headers_per_risc > other_headers, "no packet header left for the scatter ring");
-    constexpr uint32_t hdr_ring =
-        tx_batch < headers_per_risc - other_headers ? tx_batch : headers_per_risc - other_headers;
+    static_assert(headers_per_risc >= max_dests + 2, "no packet header left for a scatter ring");
 
     // Connection block first: [has_forward][forward connection][has_backward][backward connection], exactly one of
     // the two present (built on the host with append_fabric_connection_rt_args); the cursor ends after it. The open
@@ -90,14 +95,20 @@ void kernel_main() {
     auto conn = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
 
-    // Per-core slots after the connection block (relative to its end), then one h_local per head.
+    // Per-core slots after the connection block (relative to its end): destination blocks, then one head word per head.
     const size_t op_args = arg_idx;
-    const uint32_t dst_mesh_id = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::DST_MESH_ID);
-    const uint32_t dst_chip_id = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::DST_CHIP_ID);
-    const uint32_t peer_noc_x = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::PEER_NOC_X);
-    const uint32_t peer_noc_y = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::PEER_NOC_Y);
+    const uint32_t dests_arg = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::NUM_DESTS);
     const uint32_t num_heads = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::NUM_HEADS);
-    const uint32_t heads_base = op_args + args::tx_writer_rt::HEADS;  // h_local (on the destination) per head
+    if (dests_arg == 0) {
+        return;  // idle tx core (no connection was opened)
+    }
+    const uint32_t num_dests = max_dests == 1 ? 1u : dests_arg;  // a constant on a ring: its per-destination loops fold
+    const uint32_t dests_base = op_args + args::tx_writer_rt::DESTS;
+    const uint32_t heads_base = dests_base + num_dests * args::tx_writer_dest::COUNT;  // head words
+    auto dest_arg = [&](uint32_t d, uint32_t field) {
+        return get_arg_val<uint32_t>(dests_base + d * args::tx_writer_dest::COUNT + field);
+    };
+    auto head_word = [&](uint32_t s) { return get_arg_val<uint32_t>(heads_base + s); };
     // The same on every tx core of the chip: common args.
     const uint32_t out_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::OUT_ADDR);
     // source index j on the destination
@@ -107,28 +118,38 @@ void kernel_main() {
 
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
 
-    ccl_routing_utils::line_unicast_route_info_t route{};
-    route.dst_mesh_id = static_cast<uint16_t>(dst_mesh_id);
-    route.dst_chip_id = static_cast<uint16_t>(dst_chip_id);
-
-    // Fabric NoC addresses are noc0-encoded.
-    const uint64_t peer_ready_noc = safe_get_noc_addr(peer_noc_x, peer_noc_y, sem_ready_addr, 0);
-    const uint64_t peer_done_noc = safe_get_noc_addr(peer_noc_x, peer_noc_y, sem_done_addr, 0);
+    ccl_routing_utils::line_unicast_route_info_t route[max_dests]{};
+    uint64_t peer_ready_noc[max_dests];
+    uint64_t peer_done_noc[max_dests];
+    for (uint32_t d = 0; d < num_dests; ++d) {
+        route[d].dst_mesh_id = static_cast<uint16_t>(dest_arg(d, args::tx_writer_dest::DST_MESH_ID));
+        route[d].dst_chip_id = static_cast<uint16_t>(dest_arg(d, args::tx_writer_dest::DST_CHIP_ID));
+        // Fabric NoC addresses are noc0-encoded.
+        const uint32_t px = dest_arg(d, args::tx_writer_dest::PEER_NOC_X);
+        const uint32_t py = dest_arg(d, args::tx_writer_dest::PEER_NOC_Y);
+        peer_ready_noc[d] = safe_get_noc_addr(px, py, sem_ready_addr, 0);
+        peer_done_noc[d] = safe_get_noc_addr(px, py, sem_done_addr, 0);
+    }
     volatile tt_l1_ptr uint32_t* sem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready_addr);
     volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr);
 
     conn.open_finish();
     auto* snd = conn.has_forward_connection() ? &conn.get_forward_connection() : &conn.get_backward_connection();
 
-    // inc header, armed once (= FabricStream::arm_inc(1): Val|Flush)
-    auto* inc_hdr = PacketHeaderPool::allocate_header();
-    lf::fabric_unicast_noc_unicast_atomic_inc_set_state<
-        UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
-        inc_hdr, static_cast<uint8_t>(route.distance_in_hops), tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0, 1});
-    ccl_routing_utils::fabric_set_line_unicast_route(inc_hdr, route);
-    auto send_inc = [&](uint64_t sem_noc_addr) {
+    // inc header per destination, armed once (= FabricStream::arm_inc(1): Val|Flush)
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* inc_hdr[max_dests];
+    for (uint32_t d = 0; d < num_dests; ++d) {
+        inc_hdr[d] = PacketHeaderPool::allocate_header();
+        lf::fabric_unicast_noc_unicast_atomic_inc_set_state<
+            UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
+            inc_hdr[d],
+            static_cast<uint8_t>(route[d].distance_in_hops),
+            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0, 1});
+        ccl_routing_utils::fabric_set_line_unicast_route(inc_hdr[d], route[d]);
+    }
+    auto send_inc = [&](uint32_t d, uint64_t sem_noc_addr) {
         lf::fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
-            snd, inc_hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_noc_addr, 0});
+            snd, inc_hdr[d], tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_noc_addr, 0});
     };
 
     // Packets arrive in the tx reader's order (as blocks become ready, see the tx reader); each batch's meta
@@ -151,7 +172,7 @@ void kernel_main() {
     uint32_t f_mb = 0, f_s = 0, f_pp = 0;  // table position of entry `filled`
     auto fill_next = [&]() {
         const uint32_t block_tiles = f_mb + 1 == num_mt_blocks ? last_block_tiles : mt_block * Nt;
-        const uint32_t h_local = get_arg_val<uint32_t>(heads_base + f_s);
+        const uint32_t h_local = head_word(f_s) & args::head_word::H_LOCAL_MASK;
         const uint32_t tile0 =
             h_local * tiles_per_source_head + (my_pos * Mt + f_mb * mt_block) * Nt + f_pp * tiles_per_packet;
         const uint32_t chunks = (block_tiles - f_pp * tiles_per_packet) < tiles_per_packet
@@ -180,7 +201,9 @@ void kernel_main() {
     };
 
     // announce_ready / await_ready
-    send_inc(peer_ready_noc);
+    for (uint32_t d = 0; d < num_dests; ++d) {
+        send_inc(d, peer_ready_noc[d]);
+    }
 
     {
         MaybeDeviceZoneScope("tx_writer_addr_table");
@@ -190,24 +213,25 @@ void kernel_main() {
     }
     {
         MaybeDeviceZoneScope("tx_writer_await_ready");
-        noc_semaphore_wait_min(sem_ready, 1);
+        noc_semaphore_wait_min(sem_ready, num_dests);
         noc_semaphore_set(sem_ready, 0);
     }
 
-    // single-tile tail header (= FabricStream::arm_unicast_write(tile_bytes))
-    auto* uni_hdr = PacketHeaderPool::allocate_header();
+    // One single-tile tail header (= FabricStream::arm_unicast_write(tile_bytes)) and one scatter header ring
+    // (= FabricStream::arm_scatter_write(tile_bytes, tiles_per_packet) x ring_len: send type, route, chunk sizes, chunk
+    // count, payload size; addresses zero), armed with destination 0's route. With several destinations they are
+    // shared: a header is re-routed (route_words copied in) when its next packet goes elsewhere.
+    const uint32_t ring_len = headers_per_risc - num_dests - 1 < tx_batch ? headers_per_risc - num_dests - 1 : tx_batch;
+    constexpr uint32_t arm_chunks = tiles_per_packet > 1 ? tiles_per_packet : 2;
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* uni_hdr = PacketHeaderPool::allocate_header();
     lf::fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::PayloadSize>(
         uni_hdr,
-        static_cast<uint8_t>(route.distance_in_hops),
+        static_cast<uint8_t>(route[0].distance_in_hops),
         nullptr,
         static_cast<uint16_t>(align(tile_bytes, l1_alignment)));
-    ccl_routing_utils::fabric_set_line_unicast_route(uni_hdr, route);
-
-    // scatter header ring (= FabricStream::arm_scatter_write(tile_bytes, tiles_per_packet) x hdr_ring:
-    // send type, route, chunk sizes, chunk count, payload size; addresses zero)
-    constexpr uint32_t arm_chunks = tiles_per_packet > 1 ? tiles_per_packet : 2;
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* scatter_ring[hdr_ring];
-    for (uint32_t r = 0; r < hdr_ring; ++r) {
+    ccl_routing_utils::fabric_set_line_unicast_route(uni_hdr, route[0]);
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* scatter_ring[tx_batch];
+    for (uint32_t r = 0; r < ring_len; ++r) {
         scatter_ring[r] = PacketHeaderPool::allocate_header();
         uint64_t zero_addrs[NOC_SCATTER_WRITE_MAX_CHUNKS] = {0, 0, 0, 0};
         uint16_t chunk_sizes[NOC_SCATTER_WRITE_MAX_CHUNKS - 1] = {tile_bytes, tile_bytes, tile_bytes};
@@ -215,11 +239,40 @@ void kernel_main() {
             UnicastScatterWriteUpdateMask::DstAddrs | UnicastScatterWriteUpdateMask::ChunkSizes |
             UnicastScatterWriteUpdateMask::PayloadSize>(
             scatter_ring[r],
-            static_cast<uint8_t>(route.distance_in_hops),
+            static_cast<uint8_t>(route[0].distance_in_hops),
             tt::tt_fabric::NocUnicastScatterCommandHeader(zero_addrs, chunk_sizes, static_cast<uint8_t>(arm_chunks)),
             static_cast<uint16_t>(tile_bytes * arm_chunks));
-        ccl_routing_utils::fabric_set_line_unicast_route(scatter_ring[r], route);
+        ccl_routing_utils::fabric_set_line_unicast_route(scatter_ring[r], route[0]);
     }
+
+    // Several destinations: each one's route, built once in local memory, as the header words [routing_fields, end)
+    // (everything a route writes; the command fields before it are set per packet or by the arming above), and the
+    // destination each shared header is routed to now.
+    constexpr uint32_t hdr_words = (sizeof(PACKET_HEADER_TYPE) + 3) / 4;
+    alignas(16) uint32_t route_img[max_dests > 1 ? max_dests : 1][hdr_words];
+    uint32_t route_w0 = hdr_words;
+    uint8_t ring_dest[tx_batch];
+    uint8_t uni_dest = 0;
+    for (uint32_t r = 0; r < tx_batch; ++r) {
+        ring_dest[r] = 0;
+    }
+    if constexpr (max_dests > 1) {
+        for (uint32_t d = 0; d < num_dests; ++d) {
+            auto* img_hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(route_img[d]);
+            ccl_routing_utils::fabric_set_line_unicast_route(img_hdr, route[d]);
+            // offsetof is rejected on the (non-standard-layout) header type: take the member's address
+            route_w0 =
+                static_cast<uint32_t>(
+                    reinterpret_cast<uintptr_t>(&img_hdr->routing_fields) - reinterpret_cast<uintptr_t>(route_img[d])) /
+                4;
+        }
+    }
+    auto reroute = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint32_t d) {
+        volatile tt_l1_ptr uint32_t* hw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdr);
+        for (uint32_t w = route_w0; w < hdr_words; ++w) {
+            hw[w] = route_img[d][w];
+        }
+    };
 
     // One scatter packet (= ScatterWriteChannel::write_scatter with pre-encoded addresses): per-packet
     // header fields, wait for an EDM slot, payload then header NoC writes into the slot + credit.
@@ -240,9 +293,11 @@ void kernel_main() {
         snd->send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
     };
 
-    // No per-batch zone (batches can be one packet: the marker budget would run out silently).
-    {
-        MaybeDeviceZoneScope("tx_writer_stream");  // waits on the tx reader + fabric sends + flushes
+    // The send loop, specialised on the destination count: one destination (every ring core) runs with a fixed
+    // header ring and no per-packet destination lookup; several (a line end) pick each packet's headers by its head's
+    // destination. Headers are re-armed only after a flush (their previous packet has left L1).
+    auto stream = [&](auto multi_tag) {
+        constexpr bool multi = decltype(multi_tag)::value;
         for (uint32_t sent = 0; sent < stream_packets;) {
             cb_wait_front(cb_tx_meta, 1);
             cb_wait_front(cb_tx_stage, batch_pages);
@@ -267,13 +322,32 @@ void kernel_main() {
                     if (unicast_used) {
                         noc_async_writes_flushed();  // the unicast header is still being read by the previous tail
                     }
+                    if constexpr (multi) {
+                        const uint32_t d = head_word(s) >> args::head_word::DEST_SHIFT;
+                        if (uni_dest != d) {
+                            if (!unicast_used) {
+                                noc_async_writes_flushed();  // its last packet (an earlier batch) has left L1
+                            }
+                            reroute(uni_hdr, d);
+                            uni_dest = static_cast<uint8_t>(d);
+                        }
+                    }
                     lf::fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::DstAddr>(
                         snd, uni_hdr, l1, tt::tt_fabric::NocUnicastCommandHeader{dst_addrs[0]});
                     unicast_used = true;
                 } else {
-                    const uint32_t r = i % hdr_ring;
+                    const uint32_t r = i % ring_len;
                     if (r == 0 && i != 0) {
                         noc_async_writes_flushed();  // ring wraps inside the batch: its headers must have left L1
+                    }
+                    if constexpr (multi) {
+                        // re-routing is safe: this header's previous packet left L1 at the last flush (end of the
+                        // previous batch or the wrap above)
+                        const uint32_t d = head_word(s) >> args::head_word::DEST_SHIFT;
+                        if (ring_dest[r] != d) {
+                            reroute(scatter_ring[r], d);
+                            ring_dest[r] = static_cast<uint8_t>(d);
+                        }
                     }
                     send_scatter(scatter_ring[r], dst_addrs, chunks, l1);
                 }
@@ -283,13 +357,26 @@ void kernel_main() {
             cb_pop_front(cb_tx_stage, batch_pages);
             cb_pop_front(cb_tx_meta, 1);
         }
+    };
+    // No per-batch zone (batches can be one packet: the marker budget would run out silently).
+    {
+        MaybeDeviceZoneScope("tx_writer_stream");  // waits on the tx reader + fabric sends + flushes
+        if constexpr (max_dests == 1) {
+            stream(std::false_type{});
+        } else if (num_dests == 1) {
+            stream(std::false_type{});
+        } else {
+            stream(std::true_type{});
+        }
     }
 
     // announce_done (flush: lands after every data packet of this stream), then close (= FabricStream::close:
     // drain writes + atomics, then the connection)
     {
         MaybeDeviceZoneScope("tx_writer_close");
-        send_inc(peer_done_noc);
+        for (uint32_t d = 0; d < num_dests; ++d) {
+            send_inc(d, peer_done_noc[d]);
+        }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
         conn.close();
@@ -297,6 +384,6 @@ void kernel_main() {
 
     // await_done
     MaybeDeviceZoneScope("tx_writer_await_done");
-    noc_semaphore_wait_min(sem_done, 1);
+    noc_semaphore_wait_min(sem_done, num_dests);
     noc_semaphore_set(sem_done, 0);
 }

@@ -317,7 +317,9 @@ def test_forward_refused(mesh_device, device_params, expect_error):
     x, w = forward_inputs(B, Hl, S, K, N, seed=0)
     x_tt = forward_to_mesh(x, mesh_device)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
-    with expect_error(NotImplementedError, "topology=Linear not supported"):
+    with expect_error(NotImplementedError, "topology=Mesh not supported"):
+        forward(x_tt, w_tt, topology=ttnn.Topology.Mesh)
+    with expect_error(ValueError, "does not wrap"):  # this ring's fabric routes the far end over the wrap link
         forward(x_tt, w_tt, topology=ttnn.Topology.Linear)
     with expect_error(NotImplementedError, "num_links=1 not supported"):
         forward(x_tt, w_tt, num_links=1)

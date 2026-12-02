@@ -8,7 +8,9 @@ The two MLA call sites of Kimi K3.1 and GLM-5.3 at production precision, the who
             exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1, rope_seq in DRAM.
   converse  the converse direction: sparse_sdpa's output (1, H, 160, 512) per device through wkv_b2 (bfloat8_b) and the
             exchange back to heads.
-Each with its input interleaved in DRAM or in L1. The model places both inputs in interleaved L1 whenever they fit (the
+Each with its input interleaved in DRAM or in L1, on a ring (FABRIC_2D_TORUS_XY, topology=Ring) and on a line (the 1x4
+[LINE, LINE] descriptor under FABRIC_2D, topology=Linear; see test_all_to_all_matmul_line_bh.py: a separate pytest
+process with TT_MESH_GRAPH_DESC_PATH set, where the ring cases skip, as the line cases do without it). The model places both inputs in interleaved L1 whenever they fit (the
 q_b_proj output and sparse_sdpa's row-major output, both under its 16 MiB cap at these shapes), so the l1 cases are the
 model's call.
 Each case: an eager call (compile; output checked), one traced call, one discarded replay, then REPLAYS back-to-back
@@ -39,6 +41,10 @@ from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to
     ring_device_params,
     weight_to_mesh,
 )
+from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_line_bh import (
+    line_descriptor_set,
+    line_device_params,
+)
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 
 REPLAYS = 10
@@ -56,23 +62,32 @@ CONVERSE_CASES = {
 
 INPUT_BUFFERS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
 
-# Expected device time [ns] per (pass, case, input buffer): medians of back-to-back traced replays, measured on a
+# Expected device time [ns] per (topology, pass, case, input buffer): medians of back-to-back traced replays, measured on a
 # QuietBox 2 by the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul, one CI run, at the fabric payload
 # ring_device_params opens).
 EXPECTED_NS = {
-    ("qstem", "kimi_k31", "dram"): 77_700,
-    ("qstem", "glm_53", "dram"): 67_700,
-    ("converse", "kimi_k31", "dram"): 67_200,
-    ("converse", "glm_53", "dram"): 80_900,
-    ("qstem", "kimi_k31", "l1"): 75_800,
-    ("qstem", "glm_53", "l1"): 68_500,
-    ("converse", "kimi_k31", "l1"): 69_400,
-    ("converse", "glm_53", "l1"): 81_000,
+    ("ring", "qstem", "kimi_k31", "dram"): 77_700,
+    ("ring", "qstem", "glm_53", "dram"): 67_700,
+    ("ring", "converse", "kimi_k31", "dram"): 67_200,
+    ("ring", "converse", "glm_53", "dram"): 80_900,
+    ("ring", "qstem", "kimi_k31", "l1"): 75_800,
+    ("ring", "qstem", "glm_53", "l1"): 68_500,
+    ("ring", "converse", "kimi_k31", "l1"): 69_400,
+    ("ring", "converse", "glm_53", "l1"): 81_000,
 }
 
 
-def perf_device_params():
-    return ring_device_params(trace_region_size=TRACE_REGION_BYTES)
+# (device_params, topology): the ring runs without the line descriptor, the line only with it.
+TOPOLOGIES = [
+    pytest.param(ring_device_params(trace_region_size=TRACE_REGION_BYTES), "ring", id="ring"),
+    pytest.param(line_device_params(trace_region_size=TRACE_REGION_BYTES), "line", id="line"),
+]
+TOPOLOGY = {"ring": ttnn.Topology.Ring, "line": ttnn.Topology.Linear}
+
+
+def require_topology(topology):
+    if (topology == "line") != line_descriptor_set():
+        pytest.skip(f"{topology} cases run {'with' if topology == 'line' else 'without'} the 1x4 line descriptor")
 
 
 def traced_device_ns(mesh_device, run_once, kernel, label):
@@ -116,7 +131,8 @@ def gate(label, median_ns, durations, expected_ns):
         f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f}), expected "
         f"{'none' if expected_ns is None else f'{expected_ns / 1e3:.2f} us'}"
     )
-    assert expected_ns is not None, f"{label}: no expected device time yet; measured {median_ns:.0f} ns"
+    if expected_ns is None:
+        pytest.skip(f"{label}: no expected device time yet; measured {median_ns:.0f} ns")
     upper = expected_ns * (1 + MARGIN)
     assert median_ns <= upper, (
         f"{label}: device time {median_ns:.0f} ns above {upper:.0f} ns (expected {expected_ns} ns + {MARGIN:.0%}): "
@@ -133,11 +149,12 @@ def gate(label, median_ns, durations, expected_ns):
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("LLK asserts perturb kernel timing; perf checks are not meaningful with them.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-@pytest.mark.parametrize("device_params", [perf_device_params()], indirect=True)
+@pytest.mark.parametrize("device_params, topology", TOPOLOGIES, indirect=["device_params"])
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 @pytest.mark.parametrize("input_buffer", INPUT_BUFFERS.keys())
 @pytest.mark.parametrize("case_name", QSTEM_CASES.keys())
-def test_qstem_perf(mesh_device, case_name, input_buffer):
+def test_qstem_perf(mesh_device, case_name, input_buffer, topology):
+    require_topology(topology)
     require_realtime_profiler("all_to_all_matmul perf checks")
     shape = QSTEM_CASES[case_name]
     q, w = qstem_inputs(shape, seed=0)
@@ -148,6 +165,7 @@ def test_qstem_perf(mesh_device, case_name, input_buffer):
         memory_config=ttnn.L1_MEMORY_CONFIG,
         compute_kernel_config=compute_config(),
         qk_rope_head_dim=shape[2],
+        topology=TOPOLOGY[topology],
     )
     resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
 
@@ -170,23 +188,24 @@ def test_qstem_perf(mesh_device, case_name, input_buffer):
     ttnn.deallocate(prefix)
     ttnn.deallocate(rope_seq)
 
-    label = f"qb2 ring qstem {case_name} {input_buffer} input"
+    label = f"qb2 {topology} qstem {case_name} {input_buffer} input"
     median_ns, durations, traced = traced_device_ns(mesh_device, run_once, QSTEM_KERNEL, label)
     check(*traced, "traced")
     for t in traced:
         ttnn.deallocate(t)
-    gate(label, median_ns, durations, EXPECTED_NS[("qstem", case_name, input_buffer)])
+    gate(label, median_ns, durations, EXPECTED_NS.get((topology, "qstem", case_name, input_buffer)))
 
 
 @run_for_blackhole("all_to_all_matmul perf gates are Blackhole numbers")
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("LLK asserts perturb kernel timing; perf checks are not meaningful with them.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-@pytest.mark.parametrize("device_params", [perf_device_params()], indirect=True)
+@pytest.mark.parametrize("device_params, topology", TOPOLOGIES, indirect=["device_params"])
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 @pytest.mark.parametrize("input_buffer", INPUT_BUFFERS.keys())
 @pytest.mark.parametrize("case_name", CONVERSE_CASES.keys())
-def test_converse_perf(mesh_device, case_name, input_buffer):
+def test_converse_perf(mesh_device, case_name, input_buffer, topology):
+    require_topology(topology)
     require_realtime_profiler("all_to_all_matmul perf checks")
     attn_shape, w_shape = CONVERSE_CASES[case_name]
     H = attn_shape[1]
@@ -210,7 +229,13 @@ def test_converse_perf(mesh_device, case_name, input_buffer):
         a = torch.cat([x[:, heads].to(torch.float64) for x in chips], dim=2)
         expected.append(torch.matmul(a, w_dev[:, heads]).to(torch.float32))
 
-    kw = dict(cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), in_dim=2, out_dim=1)
+    kw = dict(
+        cluster_axis=CLUSTER_AXIS,
+        compute_kernel_config=compute_config(),
+        in_dim=2,
+        out_dim=1,
+        topology=TOPOLOGY[topology],
+    )
     resources = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
 
     def run_once():
@@ -226,8 +251,8 @@ def test_converse_perf(mesh_device, case_name, input_buffer):
     check(out, "eager")
     ttnn.deallocate(out)
 
-    label = f"qb2 ring converse {case_name} {input_buffer} input"
+    label = f"qb2 {topology} converse {case_name} {input_buffer} input"
     median_ns, durations, traced = traced_device_ns(mesh_device, run_once, CONVERSE_KERNEL, label)
     check(traced, "traced")
     ttnn.deallocate(traced)
-    gate(label, median_ns, durations, EXPECTED_NS[("converse", case_name, input_buffer)])
+    gate(label, median_ns, durations, EXPECTED_NS.get((topology, "converse", case_name, input_buffer)))

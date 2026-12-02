@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -17,9 +18,9 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
-// The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring stream plan, worker /
-// fabric_tx core placement and the per-chip head assignment. The ring plan walks the fabric control plane; the entry
-// plans once per call to size and check the caller's resources, the factory once per program-cache miss.
+// The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring or line stream plan,
+// worker / fabric_tx core placement and the per-chip head assignment. The ring plan walks the fabric control plane; the
+// entry plans once per call to size and check the caller's resources, the factory once per program-cache miss.
 namespace ttnn::operations::experimental::all_to_all_matmul::converse {
 
 // Block and transport constants.
@@ -67,16 +68,39 @@ struct Stream {
     std::vector<uint32_t> heads;
 };
 
+// What one fabric_tx core sends over its one fabric connection: the heads of one or more destinations (several only on
+// a line, where an end chip has more destinations in one direction than links).
+struct TxSub {
+    uint32_t dst = 0;  // destination position along cluster_axis
+    uint32_t hops = 0;
+    std::vector<uint32_t> heads;  // local head indices on the destination, in send order
+};
+struct TxStream {
+    int dir = 1;  // +1 towards higher positions (ring: r+1), -1 towards lower
+    uint32_t link = 0;
+    std::vector<TxSub> subs;  // empty: an idle tx core (a line end with fewer streams than tx cores)
+    uint32_t num_heads() const;
+};
+
 struct RingPlan {
-    std::vector<Stream> streams;  // sorted by (-dir, link, slot)
+    bool line = false;            // false: ring streams (chip-relative offsets); true: per-position line streams
+    std::vector<Stream> streams;  // ring only: sorted by (-dir, link, slot)
+    uint32_t num_tx = 0;          // fabric_tx cores per chip (the same on every chip)
+    uint32_t num_links = 0;
+    uint32_t max_dests_per_tx = 1;  // most destinations one tx core carries on any chip
     uint32_t max_stream_heads = 0;
     uint32_t max_stream_packets = 0;
 };
 // One stream per destination offset k (dir +1 for 2k <= n, else -1; one link per stream within a dir). The antipode is
 // sent whole, not split over both ports: plan_chip connects every stream to the port the fabric routes it through.
 std::vector<Stream> folded_streams(uint32_t n, uint32_t hpc);
-// folded_streams, plus the per-stream maxima. Checks links per direction == num_links.
-RingPlan solve_ring_plan(const Geometry& geom, uint32_t num_links);
+// The tx streams of position r on a line of n chips: per direction and link, one tx core carrying every destination of
+// that direction (nearest first) with the heads h % num_links == link, so both routing planes of every edge carry equal
+// shares. Always 2 * num_links entries (idle ones at the end of a line's ends).
+std::vector<TxStream> line_tx_streams(uint32_t r, uint32_t n, uint32_t num_links, uint32_t hpc);
+// Ring: folded_streams plus the per-stream maxima (checks links per direction == num_links). Line: the tx core count
+// and the per-core maxima over every position.
+RingPlan solve_ring_plan(const Geometry& geom, uint32_t num_links, bool line = false);
 // (dir, link, slot) of the destination's stream that targets this chip.
 std::tuple<int, uint32_t, uint32_t> peer_key(const Stream& s, const RingPlan& plan, uint32_t n);
 
@@ -105,9 +129,16 @@ struct ChipPlan {
     std::vector<uint32_t> ring;  // logical ring indices in physical cycle order
     std::vector<WorkerAssign> worker_assign;
     std::map<uint32_t, std::pair<CoreCoord, uint32_t>> head_owner;  // global head -> (core, index in core)
-    // Per stream: (neighbour fabric node to connect to, link index on that router).
-    std::vector<std::pair<tt::tt_fabric::FabricNodeId, uint32_t>> connections;
+    std::vector<TxStream> tx;  // per fabric_tx core (RingPlan::num_tx), destinations as positions
+    // Per tx core: (neighbour fabric node to connect to, link index on that router); none for an idle core.
+    std::vector<std::optional<std::pair<tt::tt_fabric::FabricNodeId, uint32_t>>> connections;
 };
+// The tx streams of the chip at position r (ring: the folded streams at r's offsets on `ring`; line: line_tx_streams).
+std::vector<TxStream> chip_tx_streams(
+    const RingPlan& plan, uint32_t r, uint32_t n, uint32_t hpc, const std::vector<uint32_t>& ring);
+// Index of the tx core on `dst_tx` (the destination's streams) that sends to position r, on `link` when one does (every
+// line pair and every ring pair; otherwise the first that sends to r).
+uint32_t peer_tx_index(const std::vector<TxStream>& dst_tx, uint32_t r, uint32_t link);
 ChipPlan plan_chip(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     const ttnn::MeshCoordinate& coord,
@@ -116,11 +147,13 @@ ChipPlan plan_chip(
     const RingPlan& ring_plan,
     const CorePlan& core_plan);
 
+// Ring: logical indices in physical cycle order. Line: 0 .. n-1.
 std::vector<uint32_t> physical_ring(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     const ttnn::MeshCoordinate& coord,
     uint32_t cluster_axis,
-    uint32_t n);
+    uint32_t n,
+    bool line = false);
 uint32_t ring_dst(uint32_t r, uint32_t step, uint32_t n, const std::vector<uint32_t>& ring);
 ttnn::MeshCoordinate coord_with(const ttnn::MeshCoordinate& coord, uint32_t axis, uint32_t value);
 

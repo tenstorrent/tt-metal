@@ -449,7 +449,9 @@ _BAD_INPUTS = [
         "fp32_dest_acc_en",
     ),
     ("output_in_dram", {}, {"memory_config": ttnn.DRAM_MEMORY_CONFIG}, NotImplementedError, "memory_config"),
-    ("topology_linear", {}, {"topology": ttnn.Topology.Linear}, NotImplementedError, "topology"),
+    ("topology_mesh", {}, {"topology": ttnn.Topology.Mesh}, NotImplementedError, "topology"),
+    # Linear on this ring: the fabric routes the far end over the wrap link
+    ("topology_linear_on_ring", {}, {"topology": ttnn.Topology.Linear}, ValueError, "does not wrap"),
 ]
 
 
