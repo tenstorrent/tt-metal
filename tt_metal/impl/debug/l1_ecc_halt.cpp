@@ -14,7 +14,7 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-umd/tt_device/device_event_reader.hpp>
+#include <tt-umd/device_events/device_event_reader.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "context/metal_context.hpp"

@@ -12,7 +12,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd-workload/cluster_device_event_listener.hpp>
-#include <tt-umd/tt_device/device_event_reader.hpp>
+#include <tt-umd/device_events/device_event_reader.hpp>
 
 namespace tt::tt_metal::internal {
 

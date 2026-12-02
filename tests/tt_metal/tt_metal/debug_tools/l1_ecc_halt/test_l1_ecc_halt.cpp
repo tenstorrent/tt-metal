@@ -28,7 +28,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-umd/tt_device/device_event_reader.hpp>
+#include <tt-umd/device_events/device_event_reader.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 
 #include <tt-metalium/vocabulary/hal_types.hpp>
