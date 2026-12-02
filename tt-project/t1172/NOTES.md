@@ -79,7 +79,7 @@ None by this task. Taken by task #1147's worker while this task ran (12.4 G):
 | t1123/dit_cache-s3m025 (2 leaves) | 126 | open task #1123 | goes when that base's rows end; nothing sooner |
 | t1140/dit_cache | 100.7 | open task #1140 | its chain deletes it at its last step: let that job run first |
 | t772/dit_cache | 66.8 | linked store | keep while tasks 1122-1131 are open |
-| t1123/h3-layout (base copy, 14 files) | 61.7 | open task #1123 | only needed to build another cache of this base: task #1123 deletes it once its last adapter's cache exists |
+| t1123/h3-layout (base copy, 14 files) | 61.7 | open task #1123 | `run1123s.sh` points the pipeline at it, so it stays while this base's rows run; `seq1123s.sh` removes it with the base's caches when they end |
 | t1125/comfy-models | 53.4 | never-touch | keep |
 | t807/dit_cache, t648/dit_cache | 38.6 each | linked stores | keep while linked |
 | te0817/text_encoders, t498/text_encoders | 24.5 each | LTX (stopped) | the user's word on LTX |
