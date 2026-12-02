@@ -89,7 +89,7 @@ RUN_XML="${REPORT}-run.xml"
 if [[ "$PHASE" != run ]]; then
   pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "$PYTEST_MARK_EXPR" --timeout=60 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-    --junitxml="$COMPILE_XML" --node-list="$NODES" "${TRIAL_FILES[@]}"
+    --junitxml="$COMPILE_XML" --node-list="$NODES" "${PMC_ARGS[@]}" "${TRIAL_FILES[@]}"
 fi
 [[ "$PHASE" == compile ]] && exit 0
 
