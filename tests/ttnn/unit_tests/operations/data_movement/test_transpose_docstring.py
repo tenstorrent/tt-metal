@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import re
 
 import pytest
@@ -19,6 +20,14 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
 
 # Every pair of dims of a rank-4 tensor.
 _DIM_PAIRS = [pytest.param((a, b), id=f"{a}-{b}") for a, b in [(2, 3), (1, 2), (0, 1), (0, 2), (0, 3), (1, 3)]]
+
+# Every pair of dims of a tile-aligned rank-4 tensor, of a rank-4 tensor whose last two dims are not multiples of 32,
+# and of such a rank-3 tensor.
+_SHAPES_AND_DIM_PAIRS = [
+    pytest.param(shape, dims, id=f"{name}-{dims[0]}-{dims[1]}")
+    for name, shape in [("aligned", (2, 3, 32, 64)), ("unaligned", (2, 3, 33, 40)), ("rank3", (3, 33, 40))]
+    for dims in itertools.combinations(range(len(shape)), 2)
+]
 
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
@@ -83,28 +92,30 @@ def _docstring_sharded_params():
         return [pytest.param(reason, reason, reason, id="docstring-unreadable")]
 
 
-@pytest.mark.parametrize("dims", _DIM_PAIRS)
+@pytest.mark.parametrize("shape, dims", _SHAPES_AND_DIM_PAIRS)
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.transpose))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.transpose))
-def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, dims, device):
+def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape, dims, device):
     """Runs every dtype, layout and interleaved buffer type the ttnn.transpose docstring lists, swapping each pair of
-    dims of a rank-4 tensor.
+    dims of a tile-aligned rank-4 tensor, of a rank-4 tensor with last dims 33 and 40, and of such a rank-3 tensor.
+    The rank-3 case covers the docstring's rank rule for ``BFLOAT8_B`` and ``BFLOAT4_B``.
 
     Each case swaps the dims with the default ``memory_config``, and again with negative dims in reverse order and a
     given ``memory_config``. When exactly one of the dims is among the last two, it also checks ``pad_value``: the tile
-    padding of a TILE output holds it for the dtypes the docstring's ``pad_value`` line names, and a ROW_MAJOR output
-    has no padding.
+    padding that the transpose exposes on a TILE output (new rows when the second-to-last dim is swapped, new columns
+    when the last one is) holds it for the dtypes the docstring's ``pad_value`` line names, and a ROW_MAJOR output has
+    no padding.
     """
     check_readable(dtype, layout, buffer_type)
     pad_value_dtypes = _docstring_pad_value_dtypes()
     check_readable(pad_value_dtypes)
     memory_config = interleaved_memory_config(buffer_type)
-    shape = (2, 3, 32, 64)
+    rank = len(shape)
     # A swap with the last dim runs a compute kernel that holds BFLOAT16 zeros by value: a BFLOAT16 input leaves out
     # NaN, as the docstring requires, and -0.0 as well. Values also move into new blocks, so block
     # floats get values with one exponent.
-    last_dim_bfloat16 = 3 in dims and dtype == ttnn.bfloat16
-    if 3 in dims and dtype in _BLOCK_FLOATS:
+    last_dim_bfloat16 = rank - 1 in dims and dtype == ttnn.bfloat16
+    if rank - 1 in dims and dtype in _BLOCK_FLOATS:
         x = _one_exponent_input(shape)
     else:
         x = full_range_input(shape, dtype, nan=not last_dim_bfloat16, negative_zero=not last_dim_bfloat16)
@@ -121,11 +132,11 @@ def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, dims, 
     other_memory_config = interleaved_memory_config(
         ttnn.BufferType.L1 if buffer_type == ttnn.BufferType.DRAM else ttnn.BufferType.DRAM
     )
-    output = ttnn.transpose(input_tensor, dims[1] - 4, dims[0] - 4, memory_config=other_memory_config)
+    output = ttnn.transpose(input_tensor, dims[1] - rank, dims[0] - rank, memory_config=other_memory_config)
     assert output.memory_config() == other_memory_config
     assert_exact(expected, ttnn.to_torch(output))
 
-    if (dims[0] >= 2) != (dims[1] >= 2):
+    if (dims[0] >= rank - 2) != (dims[1] >= rank - 2):
         # The swapped dim of size 2 or 3 lands in the last two dims, so a TILE output has tile padding to fill.
         # The docstring asks for a pad_value of 0.0 for an INT32 TILE output.
         pad_value = 0.0 if dtype == ttnn.int32 and layout == ttnn.TILE_LAYOUT else 7.0
@@ -136,8 +147,10 @@ def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, dims, 
         elif dtype in pad_value_dtypes or dtype == ttnn.int32:
             height, width = list(output.shape)[-2:]
             padded = ttnn.from_device(output).to_torch_with_padded_shape()
-            assert torch.all(padded[..., height:, :] == pad_value)
-            assert torch.all(padded[..., :, width:] == pad_value)
+            if rank - 1 in dims:
+                assert torch.all(padded[..., :, width:] == pad_value)
+            else:
+                assert torch.all(padded[..., height:, :] == pad_value)
 
 
 # Input shape per pair of dims. The flattened height and the width of the input and of the output are multiples of 64,
