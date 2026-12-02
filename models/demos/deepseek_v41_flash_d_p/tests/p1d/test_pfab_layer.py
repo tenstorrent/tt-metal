@@ -169,6 +169,8 @@ def test_pfab_layer(mesh_device, device_params):
     g = torch.Generator().manual_seed(1234)
     tokens = torch.randint(100, 120000, (CHUNK,), generator=g, dtype=torch.int64)
 
+    save_each = [os.environ.get("PFAB_SAVE_EACH") == "1"]  # (first chunk only: each layer's output streams to PFAB_OUT)
+
     def one(state, timed=False):
         begin_chunk(model, tokens, 0)
         h = model.embed(tokens)
@@ -177,6 +179,9 @@ def test_pfab_layer(mesh_device, device_params):
             h2 = model.layer(i, h, 0, state)
             model.free(h)
             h = h2
+            if save_each[0]:
+                torch.save(model.to_host(h).detach().cpu().to(torch.bfloat16), os.path.join(OUT, f"each_{ID}_L{i}.pt"))
+        save_each[0] = False
         model.sync()
         dt = (time.perf_counter() - t) * 1e3
         return h, dt
