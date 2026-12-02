@@ -338,6 +338,22 @@ def test_per_chunk_forwards_run_each_chunk_once(loop, monkeypatch):
     assert runtime.calls == list(zip(_request_ids(FORWARDS), (c for f in FORWARDS for c in f)))
 
 
+@pytest.mark.parametrize(
+    "max_refs, first_rank, has_hook, attached",
+    [(2, True, True, True), (0, True, True, False), (2, False, True, False), (2, True, False, False)],
+    ids=["first_rank_with_media", "no_media", "later_rank", "runtime_without_hook"],
+)
+def test_d2h_first_rank_with_media_gets_a_failure_sink(monkeypatch, max_refs, first_rank, has_hook, attached):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", max_refs)
+    sinks = []
+    runtime = SimpleNamespace(config=SimpleNamespace(is_first_rank=first_rank))
+    if has_hook:
+        runtime.set_chunk_failure_sink = sinks.append
+    producer = runner._attach_media_failure_sink(runtime, lambda: "producer")
+    assert [type(s) for s in sinks] == ([runner.LayerCompletionRingWriter] if attached else [])
+    assert producer == ("producer" if attached else None)
+
+
 def test_per_chunk_forwards_pass_each_chunk_its_media_refs(monkeypatch):
     _configure(monkeypatch, supports_packed_forward=False)
     monkeypatch.setattr(runner, "_chunk_rows", lambda inp, k, rows: _Tensor())

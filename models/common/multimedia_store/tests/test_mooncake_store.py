@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable, StoreUnreachable
 
 if not sys.platform.startswith("linux"):
     pytest.skip("Mooncake publishes Linux wheels only", allow_module_level=True)
@@ -234,12 +234,16 @@ def test_failed_buffer_registration_is_unavailable(setup, expect_error):
     that fits registers one."""
     client, reader, local, remote = setup
     client.registrable = remote.nbytes - 1
-    with expect_error(StoreUnavailable, "registering a"):
+    with expect_error(StoreUnavailable, "registering a") as e:
         reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
+    assert type(e.value) is StoreUnavailable
     assert not client.registered and reader.stats.snapshot()["errors"] == 1
     assert bytes(reader.fetch(_key(1))) == local.tobytes()  # in place: needs no buffer
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 4096)])
     assert bytes(rows) == remote[:4096].tobytes() and list(client.registered.values()) == [4096]
+    client.registrable = 6000  # doubling to 8192 B does not register
+    (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
+    assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
 
 
 def test_missing_key(setup, expect_error):
@@ -263,23 +267,24 @@ def test_unfinished_put_reads_as_missing(setup, expect_error):
 def test_replicated_value_is_unavailable(setup, expect_error):
     client, reader, local, _ = setup
     client.put(_key(5), ME, local, replicas=2)
-    with expect_error(StoreUnavailable, "2 replicas"):
+    with expect_error(StoreUnavailable, "2 replicas") as e:
         reader.fetch(_key(5))
+    assert type(e.value) is StoreUnavailable
 
 
-def test_unreachable_master_is_unavailable(setup, expect_error):
+def test_unreachable_master_is_unreachable(setup, expect_error):
     client, reader, _, _ = setup
     client.master_up = False
-    with expect_error(StoreUnavailable, "unreachable"):
+    with expect_error(StoreUnreachable, "unreachable"):
         reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
     assert reader.stats.snapshot()["errors"] == 1
 
 
-def test_closed_reader_is_unavailable(setup, expect_error):
+def test_closed_reader_is_unreachable(setup, expect_error):
     _, reader, _, _ = setup
     reader.close()
     for read in (reader.fetch, reader.size):
-        with expect_error(StoreUnavailable, "closed"):
+        with expect_error(StoreUnreachable, "closed"):
             read(_key(1))
 
 
@@ -304,8 +309,9 @@ def test_failed_remote_read_is_unavailable(setup, rc, expect_error):
     """The codes Mooncake returns when the host holding the value, or the master, has died."""
     client, reader, _, _ = setup
     client.get_into_ranges_from_snapshot = lambda *args: [[[rc]]]
-    with expect_error(StoreUnavailable, f"read {rc} of"):
+    with expect_error(StoreUnavailable, f"read {rc} of") as e:
         reader.fetch_batch([FetchRequest(_key(1), 0, 8), FetchRequest(_key(2), 0, 8)])
+    assert type(e.value) is StoreUnavailable
 
 
 def test_mooncake_raising_is_unavailable(setup, expect_error):
