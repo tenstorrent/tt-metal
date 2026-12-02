@@ -1810,3 +1810,145 @@ tasks:
       resumed_tok_s_p*: '> 0'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
+- id: CO.1
+  title: 'OWNER 2026-12-02: carry model_bringup''s unique content onto this branch before model_bringup is reset to it (CV.1
+    section 4): MB-only tests, the 5120 sweep recipe, MM_TUNED160 call-time, the MB ledger evidence, the 5120 README'
+  step: perf
+  role: perf
+  precheck: false
+  device: false
+  ab_mode: none
+  deps:
+  - CV.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB_ledger
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - DEEPSEEK41_README.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CO.1_report.md
+  brief:
+    prior_work: 'results/CV.1_report.md section 4 (the carry list; model code is NOT on it: this branch is the single-request
+      superset, 0 of 462 cross-branch entries differ). Source: origin/dnijemcevic/model_bringup_backup_20261202 (= model_bringup
+      0b09a80c16f); read MB files with git show <ref>:<path>; never check MB out in this tree.'
+    details: 'Content moves only; no model behaviour change. (1) Add MB-only tests: tests/ladder_common.py (or re-point its
+      users to tests/packed/ladder_common.py, whichever keeps every importer working; fix tests/perf/test_mb4_history_probe.py''s
+      import), tests/native/mb_nc_report.py, tests/perf/test_mb6_bsel_crossover.py; restore MB.9''s 5120 sweep recipe in tests/perf/test_matmul_sweep.py
+      (P23_WIDE + the docstring recipe) beside this branch''s 8192 one. (2) bringup/hooks.py: MM_TUNED160 call-time beside
+      MM_TUNED256 (batch_call_settings and batch_call_apply''s snap refresh). (3) Copy MB''s ledger evidence into results/MB_ledger/:
+      its results/MB.* files (incl. knowledge_use/MB.*), ladder_5120_20261121.md, and MB''s tasks.yaml / state for the MB.*
+      tasks as read-only archive files (README.md there: what it is, the backup ref). (4) DEEPSEEK41_README.md: one branch
+      now (model_bringup = this branch; model_bringup_batching an alias): 5120 single request is the default (MB''s 5120 section,
+      numbers updated to CV.1 / MB.P9: 78.5k / 75.2k / 72.0k / 66.1k steady new tok/s at 51k / 139k / 524k / 1M, steady +
+      resumed), 8192 single and packed (4x2k, 4x1792s, 8x1k) as the experimental showcase pending tt-d-gen segment support;
+      fix section 12.6''s stale claims (MM_TUNED160 exists here; the block-select threshold). The gate imports every test
+      module of the model (CPU).'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_tree_imports.py
+    metrics:
+      tree_import_errors: == 0
+- id: DG.1
+  title: 'OWNER 2026-12-02: Jonathan Azpur''s tt-metal glue (jazpur/dsv41-prefill-engram, 4 commits) on the converged branch;
+    single-chunk serving tested against tt-d-gen jazpur/dsv4-disag @ 05e483801 (5120 default as it used to work, plus 8192);
+    tt-d-gen never edited'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - CO.1
+  paths:
+  - models/demos/common/prefill
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/contract_tests.yaml
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DG.1_report.md
+  brief:
+    prior_work: 'Research 2026-12-02 (supervision.md 10:3x): tt-d-gen''s DS4.1 work is on jazpur/dsv4-disag @ 05e483801 (record
+      {slot, start, end, cached_prefix} 16 B + prefill_token_window ids; replay_window / handoff_tail; no last flag); built
+      at /scratch/$USER/tt-d-gen-dsv4disag (+ -build; BRINGUP_SERVER_REPO selects it; dgen_engine find). Jonathan Azpur''s
+      tt-metal branch origin/jazpur/dsv41-prefill-engram (88104fa288f; our pre-rebase model_bringup ~11-28 + 4 commits): PREFILL_TOKEN_WINDOW
+      / PREFILL_CACHED_PREFIX in common/prefill/prefill_chunk.py + prefill_runner.py (cached_prefix -> prefill_chunk(global_write_start=),
+      window ids -> prev_token_ids), COMPRESS_KV_SERVE=alias / COMPRESS_KV_SERVED=bfp4_rows (default off), history-gather
+      topology fixes. ST.1 F1: the engram tail ids must come from the header (this glue). Stale contract points: serving_contract.md
+      line 6, the 12-B header, the engram per-slot ids rule, P.42 reader line, P.49 cold start / cap wording, P.51 "tt-d-gen
+      not yet changed", follow-up starts (cached_prefix - 128), questions 1 / 6.'
+    details: 'Never edit tt-d-gen (read and run it only). (1) Port the 4 commits of origin/jazpur/dsv41-prefill-engram onto
+      this branch (cherry-pick or re-apply; resolve against our newer code; his history-gather topology fixes: check each
+      against our current gather code, apply what still applies, say why for any skipped); COMPRESS_KV_SERVE / _SERVED ported
+      but OFF by default. Defaults unchanged otherwise: single requests at the default chunk (5120) must stay bit-identical
+      to before the port when the header carries no window ids / cached prefix (the cross-branch unit). (2) Run our serving
+      contract tests (contract_tests.yaml) and the runner test with tt-d-gen''s real engine (BRINGUP_SERVER_REPO=/scratch/$USER/tt-d-gen-dsv4disag,
+      its engine settings replay_window=128, handoff_tail=128, prefill_token_window=3, kv_block_size=64) at 5120, and a single-chunk
+      check at 8192; a follow-up / prefix-hit request on the replay path with the header''s ids (stateless, ST.1). (3) Update
+      serving_contract.md for every stale point (cite dsv4-disag files and lines). Report results/DG.1_report.md. Do not switch
+      the spec''s serving.server_repo (the overseer does it after this passes).'
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_dg1_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+- id: GR.1
+  title: 'OWNER 2026-12-02 (overseer decision, owner silent): cut the gather engine''s per-region overhead: the engine resident
+    across a layer''s consecutive regions (one launch + one sub-device split a layer, not a region), and the "done" written
+    by our own forked ops that end a region (no signal program there)'
+  step: perf
+  role: perf
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - DG.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GR.1_report.md
+  brief:
+    prior_work: 'results/GE.1_report.md section 6 (host cost a chunk at 1M: table + init 0.64, region launches 2.25 (20),
+      signals 0.67 (20), sub-device load / clear 0.50 / 0.50 (20), drains 0.31 (3)); results/GZ.1_report.md (left at 786k-1M:
+      0.6-0.7 ms exposed a chunk, ~0.3-0.4 of it the regions'' fixed cost: launch / STOP / clear); GS.1 (host work is what
+      loses walls). Today: per region the host loads the sub-device split, launches the engine on column 11, enqueues the
+      compute, then a one-core signal program writes STOP into the engine''s control word (in-order dispatch = the compute
+      is done). The MoE needs the full grid (column 11) each layer, so the engine cannot stay resident across the MoE. OWNER:
+      do not touch the MoE.'
+    details: 'STEP 0 FIRST (CPU / one traced chunk, decide before building): map each layer''s op sequence on the packed path
+      (tails / score / topk / attention / decodes regions, and every op between them) and mark which regions are BACK TO BACK
+      (nothing between them needs the gather column) vs separated by full-grid ops (CCLs, mhc / norm ops on the 12x10 grid
+      since P1.6d, the MoE). OWNER core rule: only matmuls are capped, so a full-grid op between regions stays full-grid (no
+      capping non-matmul ops to merge regions). Estimate the saving per chunk (launches, sub-device switches, signals removed)
+      from that map and the GE.1 host costs; build (1) only where it pays. Behind call-time switches, off / on in one load:
+      (1) a layer''s consecutive regions (everything between two MoE blocks) under ONE engine launch and ONE sub-device load
+      / clear; region boundaries become control-word writes (RUN / BACK-OFF / STOP) instead of launches; the engine exits
+      before the MoE. (2) where a region ends with one of our own forks (sparse_sdpa, mhc_post, topk / indexer forks), the
+      fork writes the control word at its end (an op option, default off; a few lines a kernel; bounded, every write lands)
+      and the signal program is skipped; stock ops (matmul) keep the signal program. Measure walls (median of >= 10), host
+      enqueue ms a chunk, exposed gathers (stamps), device ms, at 4x2k, 4x1792s, 8x1k (OV-114), 262k-1M, steady and resumed
+      (OV-115). Outputs bit-identical. Native C++ for anything new; no rebuild per layout; smallest shapes first, bounded
+      waits. Keep on by default only what wins; else report and leave it off.'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=262144,524288,786432,1024000
+      LADDER_CASES=4x2k,4x1792s,8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      ladder_lanes4x2k_tok_s_p*: '> 0'
+      ladder_lanes4x1792s_tok_s_p*: '> 0'
+      ladder_lanes8x1k_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0

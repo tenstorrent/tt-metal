@@ -2094,6 +2094,35 @@ fixes:
   paths:
   - models/demos/deepseek_v41_flash_d_p/tests
   placed: '2026-12-02T06:21:25'
+- id: FIX.47
+  title: Remove the IX.2 selective-fetch experiment from the tree (OWNER; history keeps it at 7fd694c2b9e)
+  gate:
+  - IX.2
+  status: placed
+  t: '2026-12-02T11:40:53'
+  text: 'OWNER 2026-12-02: IX.2''s selective fetch (gather_engine kind SELECT) gave no gain anywhere (every A/B cell inside
+    its noise band; all three sources -2.6 ms). Remove it from the tree so less has to be ported when mainlining; git history
+    keeps it (commit 7fd694c2b9e, results/IX.2_report.md stays). Do it as an exact code revert of that commit: for every
+    NON-record file 7fd694c2b9e changed (git show --stat 7fd694c2b9e), restore it to 7fd694c2b9e^ (git checkout 7fd694c2b9e^
+    -- <file>) and delete the files it added (tt/selective_fetch.py, tests/packed/test_selective_fetch_op.py, the four select_*
+    kernels, gather_engine_ttnn/tests/unit/test_select.py); the SELECT kind, PACKED_SELECTIVE_FETCH and SELECTIVE_FETCH_MIN_HIST
+    go. Keep: results/IX.2_report.md, the ledger. Add one CHANGELOG line to gather_engine_ttnn (SELECT kind removed, history
+    7fd694c2b9e, IX.2_report) and one known_issues / BREADCRUMBS pointer with the finding (bulk selective fetch 0.75 ms
+    vs 2.56 ms drain at op level; neutral in the model after GZ.1). No other change: the model at its defaults must be byte-identical
+    to before IX.2 (check git diff 7fd694c2b9e^ -- the code paths is empty apart from the CHANGELOG / docs lines). Rebuild
+    (cmake --build build --target install) since C++ changes.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup/gather_engine_ttnn
+  - ttnn/ttnn/bringup/INDEX.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  units:
+  - IX.2#test_packed_fast_tier
+  - IX.2#test_no_rebuild
+  - IX.2#test_packed_walls
+  placed: '2026-12-02T11:56:17'
 classified:
   L.smoke:
     kind: framework

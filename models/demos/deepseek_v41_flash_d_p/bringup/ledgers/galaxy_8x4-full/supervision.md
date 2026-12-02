@@ -1592,3 +1592,9 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 13:2x OWNER: backup of model_bringup saved and pushed: origin dnijemcevic/model_bringup_backup_20261202 at  (= model_bringup's tip; the convergence force-update follows CV.1).
 - 13:2x OWNER: backup of model_bringup saved and pushed: origin dnijemcevic/model_bringup_backup_20261202 at 0b09a80c16f (= model_bringup's tip 0b09a80c16f; the convergence force-update follows CV.1).
 - 13:4x OWNER: no bandwidth for scheduling strategies now: PS.1 (scheduler stand-in) and option B (tt-d-gen's batched wire) NOT queued; parked here as ideas. The packed showcase stays as is (packed path behind switches, ladders 4x2k / 4x1792s / 8x1k steady + resumed, leakage sweeps, stateless test). RAM: 47 GB available with the model held (trigger 20-30 GB).
+- 13:50 CV.1 PASS -> ce3f2b7926c: single requests bit-identical on both branches (0 of 462 entries: 5120 / 8192, DECODER_SKIP
+  off and decode (cap + replay)); 5120 ladder at parity (device BT vs MB -1.1..+0.5 ms every rung, steady and resumed; walls in
+  noise); the 524k serving-wall scatter is NOT a BT regression (60 runs a branch: median 71.2 BT / 71.5 MB, p90 74.2 / 73.7;
+  host stalls on both, DS41-457); cold no-rebuild 5120 PASS. MB worktree removed. Carry list in CV.1_report section 4.
+- 13:5x Applied CO.1 (carry-over, CPU) -> DG.1 (deps CO.1) -> GR.1. Run --until CO.1, then force-update model_bringup :=
+  this branch (owner approved; backup pushed: model_bringup_backup_20261202), then resume --until GR.1.
