@@ -43,6 +43,7 @@ from ..kv_export import (
     cp2_split,
     index_split_chunk,
 )
+from ..runtime import V41PrefillRuntime
 from .engine_client import EngineClient
 from .row_store import SOURCES, RowStore
 
@@ -67,8 +68,9 @@ class _RmWriter:
         self._T._write_rm_pieces(self, cache, self._T._rm_pieces(self, block_tile, piece, cache.dtype), batch_idx, row)
 
 
-class SsRemoteRuntime:
-    """The ``V41PrefillRuntime`` surface the generic runner calls, without a local model."""
+class SsRemoteRuntime(V41PrefillRuntime):
+    """The ``V41PrefillRuntime`` surface the generic runner calls, without a local model: the export allocation, KV table and
+    migration stages are inherited (``V41PrefillRuntime.__init__`` is NOT called -- it builds the model)."""
 
     def __init__(self, mesh_device, cfg, *, chunk_size, max_seq_len, num_users=1, sp_axis=0, tp_axis=1, remote=None):
         self.mesh_device, self.cfg = mesh_device, cfg
@@ -97,10 +99,11 @@ class SsRemoteRuntime:
         self.client = EngineClient(remote or os.environ["SSPORT_REMOTE"])
         self.pool = ThreadPoolExecutor(max_workers=max(4, self.num_users))
         self.stats = dict(flushes=0, chunks=0, remote_s=0.0, write_s=0.0, stored_rows=0, remote_rows=0)
-        self.store = RowStore(
-            int(os.environ.get("SSPORT_STORE_GRID", str(self.chunk_size))),
-            int(float(os.environ.get("SSPORT_STORE_GB", "64")) * 2**30),
-        )
+        # entry writes start on whole 32-row tiles, or (CP2) on whole 2 x index_split_chunk() blocks: ALIGN tokens at ratio 2
+        self.align = 2 * (2 * index_split_chunk() if cp2_split() else TILE)
+        grid = int(os.environ.get("SSPORT_STORE_GRID", str(max(self.chunk_size, self.align))))
+        assert grid % self.align == 0, f"SSPORT_STORE_GRID {grid} must be a multiple of {self.align}"
+        self.store = RowStore(grid, int(float(os.environ.get("SSPORT_STORE_GB", "64")) * 2**30))
         assert HOLD < max(8, 4 * self.num_users), f"SSPORT_HOLD {HOLD} must stay below tt-d-gen's chunk FIFO"
         logger.info(
             f"[ssport] remote prefill {self.client.desc()}: {self.num_users} slot(s), chunk {self.chunk_size}, hold {HOLD}, "
@@ -197,8 +200,10 @@ class SsRemoteRuntime:
                 want[slot] = max(want.get(slot, 0), e)
         local, start = {}, {}
         for slot, E in want.items():
-            lo = self.done[slot]
-            if E <= lo:
+            lo = (
+                self.done[slot] // self.align
+            ) * self.align  # a mid-burst flush restarts on the write grid (rows re-sent)
+            if E <= self.done[slot]:
                 continue
             if lo == 0:
                 B, blocks = self.store.match(self.toks[slot], E)
