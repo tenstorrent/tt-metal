@@ -1,4 +1,4 @@
-ANSWER (NOT FINAL, 20:00 PST 12-01: HyperFlow seeds 43 and 44 on main are in blx04's queue, job 057; the look is an AI's on stills, nobody has watched the clips or pairs):
+ANSWER (NOT FINAL, 19:57 PST 12-01: HyperFlow seeds 43 and 44 on main are in blx04's queue, job 057; the look is an AI's on stills, nobody has watched the clips or pairs):
   1. Mystic 0.25 and 10Eros-Max Turbo on main: NO ANSWER. Main's loader cannot read these pruned single files, and the driver-side
      re-pack that made them loadable fails its own control: Turbo through it repaints on main on 3 of 3 seeds, while the same request on
      ltx-rt (same seed, noise, step grid, all dense) keeps the background on 3 of 3. Both rows are VOID. So whether Mystic's repaint is

@@ -146,7 +146,7 @@ notify (normal, under 2,000 chars); `python3 table1108.py ef845e9eb28a370e7f7c19
 needed; remove /tmp/t1108.dNOvO5 and /tmp/t1108_*; tp-commit; result.json `done`, `no_push`, with a follow-up
 'continue: HyperFlow seeds 43 and 44 on main' (and LightX2V seeds if any are missing).
 
-## State at 20:05 PST 12-01 (run 4076): LightX2V read (kept 3 of 3), one more job for HyperFlow seeds 43 and 44
+## State at 19:57 PST 12-01 (run 4076): LightX2V read (kept 3 of 3), one more job for HyperFlow seeds 43 and 44
 
 - Job 053 (LightX2V): 3 clips, kept on 3 of 3 (kept_min 0.626 / 0.797 / 0.822; stills kept; looks.json; `looked.lx` = 3).
   Notify (normal) queued, text in state/runs/4076/notify-lx-final.txt. It called the table final: that was before the
