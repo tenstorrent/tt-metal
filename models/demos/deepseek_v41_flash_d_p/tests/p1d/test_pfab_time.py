@@ -28,6 +28,7 @@ RUNS = int(os.environ.get("PFAB_RUNS", "5"))
 LAYERS = list(range(int(os.environ.get("PFAB_NLAYERS", "21"))))
 OUT = os.environ.get("PFAB_OUT", "/tmp")
 FAB = os.environ.get("BRINGUP_FABRIC", "spec")
+PROF = os.environ.get("PFAB_PROF", "none")  # none | device | rt
 
 
 @pytest.fixture(autouse=True)
@@ -97,34 +98,28 @@ def test_pfab_time(mesh_device):
         walls = walls[1:]
         wall = sorted(walls)[len(walls) // 2]
 
-        model.steady_state(start)
-        model.sync()
-        profiler.enable(mesh_device, ops=True, rt=True)
-        try:
-            run_chunk(True)
-            profiler.finish_rt()
-            r = profiler.result()
-        finally:
-            profiler.disable()
-        dev = {k: v / 1e3 for k, v in r["kernel_ns"].items()}  # us per section (slowest chip)
-        layer_us = sum(v for k, v in dev.items() if k != "end")
-        path = os.path.join(OUT, f"pfab_time_{FAB}_p{start}.json")
-        json.dump(
-            {
-                "fabric": FAB,
-                "start": start,
-                "chunk": chunk,
-                "layers": LAYERS,
-                "wall_ms": wall,
-                "walls": walls,
-                "kernel_us": dev,
-                "op_ns": r.get("op_ns", {}),
-            },
-            open(path, "w"),
-        )
-        logger.info(
-            f"PFAB_TIME fabric {FAB} start {start}: wall median {wall} ms (runs {walls}); device sum {layer_us / 1e3:.2f} ms "
-            f"-> {path}"
-        )
-        print(f"PFAB_TIME_RESULT {FAB} p{start} wall_ms {wall} device_ms {layer_us / 1e3:.2f}", flush=True)
+        print(f"PFAB_TIME_WALL {FAB} p{start} wall_ms {wall} runs {walls}", flush=True)
+        rec = {"fabric": FAB, "start": start, "chunk": chunk, "layers": LAYERS, "wall_ms": wall, "walls": walls}
+        if (
+            PROF != "none"
+        ):  # rt: the program real-time profiler (must be active on the mesh); device: TT_METAL_DEVICE_PROFILER=1 etc.
+            model.steady_state(start)
+            model.sync()
+            profiler.enable(mesh_device, ops=True, rt=PROF == "rt")
+            try:
+                run_chunk(True)
+                if PROF == "rt":
+                    profiler.finish_rt()
+                r = profiler.result()
+            finally:
+                profiler.disable()
+            dev = {k: v / 1e3 for k, v in r["kernel_ns"].items()}  # us per section (slowest chip)
+            rec.update(kernel_us=dev, op_ns=r.get("op_ns", {}), profiler=PROF)
+            print(
+                f"PFAB_TIME_DEVICE {FAB} p{start} device_ms {sum(v for k, v in dev.items() if k != 'end') / 1e3:.2f}",
+                flush=True,
+            )
+        path = os.path.join(OUT, f"pfab_time_{FAB}_p{start}_{PROF}.json")
+        json.dump(rec, open(path, "w"))
+        logger.info(f"PFAB_TIME {FAB} start {start} -> {path}")
         state.free()
