@@ -18,6 +18,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/typecast.h"
+#include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
@@ -61,6 +62,32 @@ FORCE_INLINE void output_o(uint32_t o) {
         mul_binary_tile(D_COEF, D_OPND, D_COEF);
         add_binary_tile_init();
         add_binary_tile(D_ACC, D_COEF, D_ACC);
+    }
+    typecast_tile_init<F32, BF16>();
+    typecast_tile<F32, BF16>(D_ACC);
+}
+#elif MHC_MODE == 3
+// Mode 0 with each later term acc + c * x as one SFPU addcmul (acc + (1 * c) * x, one fused multiply-add) instead of
+// a multiply and an add. c and x are bf16 values, so c * x is exact in fp32 and mode 0's multiply does not round it:
+// both round acc + c * x once. Bit-identical to mode 0 (checked on the first call, mhc_mix._mix_fma), half the SFPU
+// passes for the terms after the first.
+constexpr uint32_t ONE = 0x3F800000u;
+FORCE_INLINE void output_o(uint32_t o) {
+    copy_tile(CB_BCAST, o * N, D_COEF);
+    copy_tile(CB_X, 0, D_OPND);
+    mul_binary_tile_init();
+    mul_binary_tile(D_COEF, D_OPND, D_ACC);
+    for (uint32_t i = 1; i < N; ++i) {
+        copy_tile(CB_BCAST, o * N + i, D_COEF);
+        copy_tile(CB_X, i, D_OPND);
+        addcmul_tile_init();
+        addcmul_tile<DataFormat::Float32>(D_ACC, D_COEF, D_OPND, D_ACC, ONE);
+    }
+    if constexpr (HAS_Y) {
+        copy_tile(CB_BCAST, N_COMB + o, D_COEF);
+        copy_tile(CB_Y, 0, D_OPND);
+        addcmul_tile_init();
+        addcmul_tile<DataFormat::Float32>(D_ACC, D_COEF, D_OPND, D_ACC, ONE);
     }
     typecast_tile_init<F32, BF16>();
     typecast_tile<F32, BF16>(D_ACC);
@@ -121,7 +148,7 @@ void kernel_main() {
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / CT;
         if (r != cur_r) {
-#if MHC_MODE != 0
+#if MHC_MODE == 1 || MHC_MODE == 2
             // FPU modes read the column tiles directly (column 0 broadcast by the unpacker)
             if (cur_r != 0xFFFFFFFFu) {
                 cbcol.pop_front(N_COEF);
@@ -172,7 +199,7 @@ void kernel_main() {
         }
     }
     if (cur_r != 0xFFFFFFFFu) {
-#if MHC_MODE != 0
+#if MHC_MODE == 1 || MHC_MODE == 2
         cbcol.pop_front(N_COEF);
 #else
         cbb.pop_front(N_COEF);

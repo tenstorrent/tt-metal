@@ -177,7 +177,9 @@ def _low_precision_compare(model, batched_pass) -> dict:
     (MAGI2_LP_* env vars, see Magi2PreviewTransformer.low_precision_env) on the same input: its time and its velocity
     against the lossless one (PCC, relative RMSE). MAGI2_LP_SWEEP="name:KEY=v+KEY=v;name2:..." measures several
     configurations in turn (bf8 weights, once set, stay). Changes the model, so it runs last."""
-    if os.environ.get("MAGI2_LP_COMPARE") != "1":
+    # or a file lp_compare.txt next to the test (for a job already queued)
+    lp_file = os.path.exists(os.path.join(os.path.dirname(__file__), "lp_compare.txt"))
+    if os.environ.get("MAGI2_LP_COMPARE") != "1" and not lp_file:
         return {}
     # "+" separates keys too (sbatch --export splits on commas)
     sweep = [item.split(":", 1) if ":" in item else (item, item)
@@ -290,6 +292,10 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"FUSED EXPERTS A/B {json.dumps(fused_ab_result)}")
         # same-job A/B of kernels (MAGI2_AB=router,sumsq): each off, then on again, the others at their defaults
         ab_names = os.environ.get("MAGI2_AB", "router" if os.environ.get("MAGI2_ROUTER_AB") == "1" else "")
+        ab_file = os.path.join(os.path.dirname(__file__), "ab_extra.txt")  # more A/B names for a job already queued
+        if os.path.exists(ab_file):
+            with open(ab_file) as f:
+                ab_names = "+".join(n for n in (ab_names, f.read().strip()) if n)
         from models.tt_dit.models.transformers.magi2 import layers_magi2
         from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
 
@@ -325,6 +331,16 @@ def test_preview_pass_time(mesh_device):
         # fused matmul + reduce-scatter for the row-parallel linears (opt-in MAGI2_MMRS; left at its default after)
         switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
         switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
+        switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
+
+        def _set_expk(on):  # expert-parallel routed experts kernel vs the fused op; one path's weights in DRAM
+            tm_mod.EXPERT_KERNEL.update(on=on)
+            tm_mod.COMBINE_KERNEL.update(on=on)
+            for m in _moes(model):
+                m._drop_fused()
+
+        switches["expk"] = (_set_expk, lambda: [tm_mod.EXPERT_KERNEL["on"], tm_mod.COMBINE_KERNEL["on"]])
+        switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
         switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
         from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
@@ -348,6 +364,16 @@ def test_preview_pass_time(mesh_device):
             hres=on and all(tm_mod._HRES_CHECKED.values()))), a21_state)  # fmt: skip
         # mhc_post_stats alone (the others on)
         switches["layerfuse"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(post=on)), a21_state)
+
+        # a25: the mHC mixes (pre mix, post mix in mhc_post_stats) with one SFPU addcmul per term (bit-identical by
+        # construction; stays off if a first-call bitwise self-check failed or the build failed)
+        def _fma_ok():
+            return (3 not in mix_mod._BAD_MODES and all(mix_mod._FMA_CHECKED.values())
+                    and all(v for (_, f), v in tm_mod._POST_CHECKED.items() if f))  # fmt: skip
+
+        switches["mixfma"] = (lambda on: mix_mod.MIX.update(fma=on and _fma_ok()), lambda: [
+            mix_mod.MIX["fma"], sorted(mix_mod._BAD_MODES), [int(v) for v in mix_mod._FMA_CHECKED.values()],
+            [int(v) for (_, f), v in tm_mod._POST_CHECKED.items() if f]])  # fmt: skip
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
 

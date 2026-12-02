@@ -33,8 +33,47 @@ MODE = int(os.environ.get("MAGI2_MHC_MODE", "0"))
 # The mixes' default mode, read per call. Mode 2 (FPU column-broadcast products into fresh dest tiles, then mode 0's
 # SFPU adds) is NOT bit-identical to mode 0 (job 250941: 64 / 1248 differing values of 2.9M, up to 1 bf16 ulp), so
 # it is opt-in (MAGI2_MHC_MIX2=1); post mix 0.26 -> 0.20 ms there.
-MIX = {"mode": 2 if os.environ.get("MAGI2_MHC_MIX2", "0") == "1" else MODE}
+MIX = {"mode": 2 if os.environ.get("MAGI2_MHC_MIX2", "0") == "1" else MODE,
+       # a25: mode 0's terms acc + c * x as one SFPU addcmul each (mode 3 here, MHC_FMA in mhc_post_stats). c and x
+       # are bf16, so c * x is exact in fp32 and both round acc + c * x once: bit-identical by construction, checked
+       # bitwise against mode 0 on the first call per shape (_FMA_CHECKED; off for good if they differ).
+       # MAGI2_MIX_FMA=1; toggled by the pass A/B (MAGI2_AB=mixfma).
+       "fma": os.environ.get("MAGI2_MIX_FMA", "0") == "1"}
 _BAD_MODES: set = set()
+_FMA_CHECKED: dict = {}  # (shape, n_out, has y, offsets) -> mode 3 was bitwise mode 0 on the first call
+
+
+def _bitwise_equal(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
+    """a and b (bf16, same shape) bitwise equal on the first device (as the other first-call self-checks)."""
+    import torch
+
+    ta, tb = (ttnn.to_torch(ttnn.get_device_tensors(t)[0]) for t in (a, b))
+    return list(ta.shape) == list(tb.shape) and bool((ta.view(torch.int16) == tb.view(torch.int16)).all())
+
+
+def _mix_fma(x, comb, n, y, post, n_out, comb_off, post_off) -> ttnn.Tensor | None:
+    """mhc_mix in mode 3, checked bitwise against mode 0 on the first call per configuration. None: not used."""
+    from loguru import logger
+
+    try:
+        out = mhc_mix(x, comb, n, y, post, 3, n_out=n_out, comb_off=comb_off, post_off=post_off)
+        key = (tuple(x.padded_shape), n_out, y is not None, comb_off, post_off)
+        if key not in _FMA_CHECKED:
+            ref = mhc_mix(x, comb, n, y, post, 0, n_out=n_out, comb_off=comb_off, post_off=post_off)
+            same = _bitwise_equal(out, ref)
+            _FMA_CHECKED[key] = same
+            logger.info(f"mhc_mix fma self-check {key}: bitwise equal to mode 0: {same}")
+            if not same:
+                MIX["fma"] = False
+                ttnn.deallocate(out)
+                return ref
+            ttnn.deallocate(ref)
+        return out
+    except Exception as e:  # noqa: BLE001 - e.g. a kernel build error: mode 0 from then on
+        _BAD_MODES.add(3)
+        MIX["fma"] = False
+        logger.warning(f"mhc_mix fma (mode 3) failed, using mode 0: {type(e).__name__}: {e}")
+        return None
 
 _PLANS: dict[tuple, tuple] = {}
 
@@ -95,6 +134,10 @@ def mhc_mix(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, y: ttnn.Tensor | None = N
 
                 logger.warning(f"mhc_mix mode {mode} failed, using mode {MODE}: {type(e).__name__}: {e}")
                 mode = MODE
+        if mode == 0 and MIX["fma"] and 3 not in _BAD_MODES:
+            got = _mix_fma(x, comb, n, y, post, n_out, comb_off, post_off)
+            if got is not None:
+                return got
     has_y = y is not None
     if n_out is None:
         n_out = comb.shape[-1] // n
