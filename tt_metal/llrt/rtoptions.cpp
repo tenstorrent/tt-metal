@@ -283,11 +283,12 @@ enum class EnvVarID {
     TT_METAL_TRACE_ALLOC_TRACKING,            // Enable per-trace unsafe allocation accounting
     TT_METAL_TRACE_ALLOC_TRACEBACKS,          // Capture diagnostics for unsafe trace allocations
     TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE,  // Exclude program-cache buffers from trace accounting
+    TT_METAL_SOCKET_COOWNERS_MIRROR,          // Every co-owner of a shared mesh builds matching sockets
 
     // ========================================
     // SHM TRACKING
     // ========================================
-    TT_METAL_SHM_TRACKING_DISABLED,  // Disable shared memory tracking for tt-smi
+    TT_METAL_SHM_TRACKING_DISABLED,  // Shared memory tracking for memory monitor tools (0 enables it)
     TT_METAL_SHM_VERBOSE,            // Enable verbose logging for SHM tracking
 };
 
@@ -2083,6 +2084,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_ALLOCATOR_MODE_HYBRID=1
         case EnvVarID::TT_METAL_ALLOCATOR_MODE_HYBRID: this->allocator_mode_hybrid = is_env_enabled(value); break;
 
+        // TT_METAL_SOCKET_COOWNERS_MIRROR
+        // Every rank co-owning a mesh builds a matching socket of the same shape in the same order, so lockstep socket
+        // buffers and service-core claims are symmetric across the co-owners. The caller vouches for that.
+        // Accepts exactly 0 or 1.
+        // Default: false
+        // Usage: export TT_METAL_SOCKET_COOWNERS_MIRROR=1
+        case EnvVarID::TT_METAL_SOCKET_COOWNERS_MIRROR: {
+            const std::string_view flag(value);
+            TT_FATAL(flag == "0" || flag == "1", "TT_METAL_SOCKET_COOWNERS_MIRROR must be 0 or 1, got '{}'.", flag);
+            this->socket_coowners_mirror = flag == "1";
+            break;
+        }
+
         // These process-wide settings are parsed together by get_trace_allocation_options(). That snapshot may be
         // initialized before this instance exists and is explicitly touched at the start of the constructor.
         case EnvVarID::TT_METAL_TRACE_ALLOC_TRACKING:
@@ -2090,10 +2104,22 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE: break;
 
         // TT_METAL_SHM_TRACKING_DISABLED
-        // Disable shared memory tracking for tt-smi.
-        // Default: 0 (SHM tracking enabled)
-        // Usage: export TT_METAL_SHM_TRACKING_DISABLED=1
-        case EnvVarID::TT_METAL_SHM_TRACKING_DISABLED: this->shm_tracking_disabled = is_env_enabled(value); break;
+        // Write per-device allocation stats to /dev/shm/tt_device_<chip_unique_id>_memory for memory monitor tools.
+        // Only the exact value 0 enables tracking.
+        // Default: unset (SHM tracking disabled)
+        // Usage: export TT_METAL_SHM_TRACKING_DISABLED=0
+        case EnvVarID::TT_METAL_SHM_TRACKING_DISABLED: {
+            const std::string_view setting(value);
+            this->shm_tracking_disabled = setting != "0";
+            if (setting != "0" && setting != "1") {
+                log_warning(
+                    tt::LogMetal,
+                    "TT_METAL_SHM_TRACKING_DISABLED=\"{}\" is not 0 or 1. SHM tracking stays off. Set it to 0 to "
+                    "turn tracking on.",
+                    setting);
+            }
+            break;
+        }
 
         // TT_METAL_SHM_VERBOSE
         // Enable verbose logging for SHM tracking.
