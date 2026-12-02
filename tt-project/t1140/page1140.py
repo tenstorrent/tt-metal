@@ -283,7 +283,11 @@ def main():
                     f"play this row together</button> <a href='../look/{row}.jpg'>stills of every column (frames {', '.join(map(str, LOOK_FRAMES))})</a></p>"
                     f"<table><tr>{''.join(cells)}</tr></table>")
     (OUT / "numbers.json").write_text(json.dumps(numbers, indent=1))
-    (OUT / "TABLE.txt").write_text("".join(table))
+    ref = OUT / "ref" / "REF.txt"  # refjudge1140.py: the authors'-code reference at 448x256 and its device twins
+    reftext = ref.read_text() if ref.exists() else ""
+    (OUT / "TABLE.txt").write_text("".join(table) + ("\nref   the authors'-code reference of Sulphur 3 + LightX2V at 448x256, 124 frames "
+                                                     "(refjudge1140.py)\n" + (seen.get("ref", "") + "\n" if seen.get("ref") else "")
+                                                     + reftext if reftext else ""))
     (OUT / "SWITCHES.txt").write_text(
         "The switches each clip's job really applied, copied by switch1140.py from the job's records (never typed):\n"
         "the load record of the job (the environment the pipeline was built in), the clip record (what the request set and\n"
@@ -299,7 +303,11 @@ def main():
         + "".join(f"<p>{html.escape(p)}</p>" for p in head.split("\n") if p)
         + f"<p><a href='../RULE.txt'>RULE.txt</a> (written before any clip was opened) &middot; <a href='../TABLE.txt'>TABLE.txt</a> &middot; "
         "<a href='../SWITCHES.txt'>SWITCHES.txt</a> (each job's switches, copied from its records) &middot; "
-        "<a href='../numbers.json'>numbers.json</a></p>" + "".join(body))
+        "<a href='../numbers.json'>numbers.json</a></p>" + "".join(body)
+        + ("<h2>The reference by the authors' code: Sulphur 3 + LightX2V at 448x256, 124 frames</h2>"
+           + (f"<p class=s>{html.escape(seen['ref'])}</p>" if seen.get("ref") else "")
+           + "<p>Rows: each source; columns: frames 0, 8, 31, 62, 92, 123.</p><img src='../ref/look.jpg' style='width:1344px'>"
+           + f"<pre>{html.escape(reftext)}</pre>" if reftext else ""))
     print("page:", OUT / "pages" / "index.html", "clips:", len(numbers))
 
 
