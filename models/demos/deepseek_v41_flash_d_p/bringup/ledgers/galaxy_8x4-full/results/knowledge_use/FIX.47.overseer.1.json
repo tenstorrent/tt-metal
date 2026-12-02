@@ -1,0 +1,90 @@
+{
+ "used": [
+  {
+   "id": "DS41-453",
+   "how": "kept the lesson, repointed its code pointer to 7fd694c2b9e since select_port.cpp is deleted",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-454",
+   "how": "kept the lesson, repointed its code pointer to 7fd694c2b9e since select_common.hpp is deleted",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a fork whose CMakeLists globs device/kernels needs a cmake reconfigure after a kernel file is deleted, else install fails"
+ ],
+ "overseer": [
+  {
+   "id": "FIX.47",
+   "answer": "done",
+   "evidence": "files restored to 7fd694c2b9e^, added files deleted; git diff 7fd694c2b9e^ over tt/tests/gather_engine_ttnn/INDEX.md shows only ST.1's test_stateless.py and the CHANGELOG lines; rebuilt"
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "revert only, no padding"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "superseded by rule 21; no Python-built program added or touched"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suites run; only the gate's model-level units"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "gate walls run LADDER_CASES=4x2k,4x1792s,8x1k; no new table"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "no new perf table; noted in BREADCRUMBS that the revert drops IX.2's GE_KINDS resumed side from test_gather_engine_ab.py"
+  }
+ ],
+ "cited_only": [
+  "DS41-456"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.47",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-02T12:22:55",
+  "head": "f98d83c2d15",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.47.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.47.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_selective_fetch_op.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/selective_fetch.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/README.md",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/gather_engine_program_factory.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_common.hpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_home.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_port.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/device/kernels/select_worker.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/gather_engine.cpp",
+   "ttnn/ttnn/bringup/gather_engine_ttnn/tests/unit/test_select.py"
+  ]
+ }
+}

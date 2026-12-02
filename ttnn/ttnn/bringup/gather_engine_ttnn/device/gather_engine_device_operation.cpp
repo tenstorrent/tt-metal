@@ -22,12 +22,6 @@ void check_counts(const EnginePlan& p, size_t n_io, size_t n_values) {
         case EngineKind::SIGNAL:
             TT_FATAL(n_io == 1 && n_values == 1, "gather_engine signal: io [any tensor on the mesh], values [value]");
             break;
-        case EngineKind::SELECT:
-            TT_FATAL(
-                n_io == 3 && n_values == 3 + 8 + (3 * p.consts.at(5)),
-                "gather_engine select: io [top-k rows, history buffer, scratch], values [gen, R, magic, map x 8, "
-                "(A, B, h) x NS]");
-            break;
     }
 }
 
@@ -64,25 +58,6 @@ void GatherEngineDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             p.consts.at(8) % 64 == 0 && p.consts.at(8) <= 6208, "gather_engine: PAYLOAD a multiple of 64, <= 6208");
         TT_FATAL(p.consts.at(0) <= 64, "gather_engine: at most 64 chips");
-    }
-    if (p.kind == EngineKind::SELECT) {
-        for (const auto& t : io) {
-            const auto& mc = t.memory_config();
-            TT_FATAL(
-                t.buffer() != nullptr && mc.buffer_type() == BufferType::DRAM &&
-                    mc.memory_layout() == TensorMemoryLayout::INTERLEAVED,
-                "gather_engine select: every io DRAM interleaved (one accessor config)");
-        }
-        TT_FATAL(io.at(0).buffer()->page_size() == p.consts.at(9) * 4, "gather_engine select: top-k rows of KW uint32");
-        TT_FATAL(io.at(2).buffer()->page_size() == p.consts.at(7), "gather_engine select: scratch pages of RB bytes");
-        TT_FATAL(io.at(2).buffer()->num_pages() == 3 * p.consts.at(0), "gather_engine select: scratch 3 N pages");
-        TT_FATAL(
-            p.consts.at(7) % 64 == 0 && p.consts.at(7) <= p.consts.at(4),
-            "gather_engine select: RB a multiple of 64, <= PAYLOAD (a request is one packet)");
-        TT_FATAL(
-            io.at(1).buffer()->page_size() % 64 == 0 && io.at(1).buffer()->page_size() <= p.consts.at(4),
-            "gather_engine select: history pages a multiple of 64 B, <= PAYLOAD");
-        TT_FATAL(p.consts.at(0) <= 64, "gather_engine select: at most 64 chips");
     }
 }
 

@@ -1695,27 +1695,6 @@ TABLE = {
         "4x1792s), 393k +0.45 / +1.61, 524k +0.22..+1.14 / +0.74..+1.80 (walls) / +0.8..+1.6 (exposure), host flat: "
         "393216 (384k) (results/GZ.1_report.md)",
     ),
-    "PACKED_SELECTIVE_FETCH": Setting(
-        "on",
-        None,
-        "IX.2 (OWNER 2026-12-02: index first, then a bulk fetch of only the selected history rows), read per packed "
-        "chunk (CALL-TIME: packed_common.switch / the settings snapshot). The KV sources whose history a packed chunk "
-        "on the gather engine (PACKED_GATHER_ENGINE=on, GATHER_ENGINE_MIN_HIST) fetches selectively: off = none (every "
-        "source's history sent whole ahead by the engine: the path before); on = layer 2; '2,8' / '2,8,14' / all = "
-        "those. A selective source's history and tails are not sent ahead: after its indexer top-k ONE launch of "
-        "ttnn.bringup.gather_engine's SELECT program builds every chip's request bitmaps from its top-k, exchanges "
-        "them, each owner sends each requester its selected records packed into full payloads (19 a packet) into the "
-        "requester's history buffer [q R, q R + count), and the top-k rows are remapped on the device to that compact "
-        "table (tt/selective_fetch.py). Bit-identical to the gather-all path (the same records in the same order); "
-        "only chunks whose longest segment history reaches SELECTIVE_FETCH_MIN_HIST take it",
-    ),
-    "SELECTIVE_FETCH_MIN_HIST": Setting(
-        0,
-        None,
-        "IX.2, read per packed chunk from runtime data (the chunk header's largest segment start, tokens): "
-        "PACKED_SELECTIVE_FETCH applies only to a chunk whose longest segment history is at least this (and which runs "
-        "the gather engine); shorter chunks send the history ahead as before. Both paths are warmed at startup",
-    ),
     "GATHER_ENGINE_STALL": Setting(
         "compute",
         ("compute", "all"),

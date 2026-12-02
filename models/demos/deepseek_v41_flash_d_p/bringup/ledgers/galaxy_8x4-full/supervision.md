@@ -1573,3 +1573,15 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 11:2x Owner silent on IX.2's default: decided to KEEP it on (source 2, engine chunks): neutral and bit-identical; flipping it needs a fix job re-running IX.2's gate (~1 device-hour). PACKED_SELECTIVE_FETCH=off is a call-time switch if the owner wants it off.
 - 11:4x OWNER: IX.2's selective fetch brings no gain -> default OFF. Queued fix job (PACKED_SELECTIVE_FETCH default off; op and switch kept) with a light gate (IX.2's fast tier, cold no-rebuild, packed walls; single-path units skipped: the switch is packed-only); it runs at the next task boundary (after ST.1, before CV.1). My earlier 'keep it on' (cost of a gate re-run) was wrong.
 - 11:5x OWNER: remove the selective-fetch experiment from the tree (history keeps it at 7fd694c2b9e). FIX.47 (still queued) rewritten: exact revert of IX.2's code files to 7fd694c2b9e^ (op SELECT kind, model hooks, settings, tests), keep the report, a CHANGELOG / known_issues pointer; same light gate.
+- 11:5x ST.1 PASS -> f98d83c2d15: the bounded-replay path is stateless (8x1k 0 / 1680, 4x2k 0 / 840, single 0 / 210 differ
+  with another request in the slot or every carry wiped / scrambled); replay accuracy within every limit (err_final_hidden
+  0.155 vs steady 0.134, limit 0.242; top-5 1.0); F1: the engram tail ids must come from the header (Jonathan's glue,
+  DG.1); F2: STATIC_TABLES=on / INDEX_K_SOURCE=private add per-slot state (both off by default). model_bringup checked via
+  CV.1 instead of a worktree (147 fork files differ: own build; batching is the single-path superset). FIX.47 started.
+- 11:5x OWNER plan: model_bringup_batching becomes the new model_bringup (default 5120; 8192 / packed / 8 requests kept as the
+  experimental showcase); force-update model_bringup after CV.1 passes, backup tag first (APPROVED); keep the _batching
+  name as an alias at the same commit; then DG.1 (Jonathan's glue, tests against tt-d-gen jazpur/dsv4-disag at 5120 +
+  8192; pending/DG.1.yaml; his branch fetched: origin/jazpur/dsv41-prefill-engram 88104fa288f = 0ec637742fb + 4 commits),
+  then a final gate-only verification (accuracy 5120 / 8192, determinism, cross-branch vs the backup, 5120 ladder steady +
+  resumed, stateless, no-rebuild, packed ladders + deep sweep). OWNER RAM rule: keep going until available RAM (with the
+  model held) is 20-30 GB, then commit a hand-off and ask for the reset.

@@ -92,3 +92,6 @@
   remapped ids and the compact buffer, R 64 / 2176 / 8192 / 16384, 3 launches in a row each, no program after the
   first launch of a shape); tests/unit/test_select.py here (the same test). The engine's own tests unchanged (no
   engine / signal source changed).
+
+## 2026-12-02: SELECT kind removed (deepseek_v41_flash_d_p FIX.47, OWNER)
+- SELECT (the IX.2 selective history fetch) removed as an exact revert of 7fd694c2b9e (history keeps it; results in models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.2_report.md): no model-level gain; engine and signal kinds unchanged.

@@ -1907,3 +1907,25 @@
 - Gotchas: the resident submit refuses `-k` (use file::test); per-chunk values the test touches: none in model code
   (slot, start, end, gws reach the device as before through the adapter).
 - Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate ST.1 --spec $BRINGUP_SPEC --check`: PASS (1429 s).
+
+## FIX.47 (overseer fix, OWNER 2026-12-02): IX.2 selective fetch removed
+- What: exact code revert of 7fd694c2b9e: every non-record file it changed restored to 7fd694c2b9e^ (tt/gather_hide.py,
+  tt/packed_glued.py, tt/settings.py, tests/perf/test_gather_engine_ab.py, gather_engine_ttnn device op / types /
+  program factory / gather_engine.cpp / README.md, bringup INDEX.md, this model's repo_map.md); deleted tt/selective_fetch.py,
+  tests/packed/test_selective_fetch_op.py, device/kernels/select_{common.hpp,home,port,worker}.cpp,
+  gather_engine_ttnn/tests/unit/test_select.py. SELECT kind, PACKED_SELECTIVE_FETCH, SELECTIVE_FETCH_MIN_HIST gone.
+  Kept: results/IX.2_report.md, the ledger, the CHANGELOG's IX.2 section (+ one removal entry), DS41-453/454 (now point
+  at 7fd694c2b9e). `git diff 7fd694c2b9e^ -- tt tests gather_engine_ttnn INDEX.md` = ST.1's tests/test_stateless.py
+  (added after IX.2, untouched) + the CHANGELOG lines only.
+- Why: IX.2 neutral everywhere (every A/B cell inside its noise band, all three sources -2.6 ms) though the op is fast
+  in isolation (bulk select 0.75 ms vs 2.56 ms drain of the whole history, ~7.5 % of a 1M slot's layer-2 rows): after
+  GZ.1 the history send is hidden (DS41-456). Less to port when mainlining.
+- Lost with the revert: test_gather_engine_ab.py's GE_KINDS=steady,resumed (OV-115) was added by IX.2; a later A/B on
+  that harness must re-add the resumed side.
+- Gotcha: the fork's CMakeLists globs device/kernels at configure time: after deleting kernels, `cmake build` before
+  `cmake --build build --target install` (else install fails "cannot find select_common.hpp").
+- Per-chunk values touched: none added; the restored path is the pre-IX.2 one (history sent ahead by the engine).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.47 --spec $BRINGUP_SPEC --check`.
+- Gate `FIX.47 --check`: PASS (1268 s, 1 device open, 1 model load). Walls (tok/s, steady) after vs IX.2: 4x2k 131k
+  79380 / 80789, 1M 67148 / 67647; 8x1k 131k 76920 / 75572, 1M 62919 / 63113; 4x1792s 131k 81351 / 80630, 1M 65799 /
+  66494: within noise, as IX.2's A/B said. no_rebuild 1, builds after warm-up 0, determinism 0.
