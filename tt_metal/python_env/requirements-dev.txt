@@ -95,7 +95,7 @@ open_clip_torch==2.26.1 # Required for SDXL accuracy evaluation
 pyyaml>=5.4
 matplotlib
 Pillow==12.3.0
-jupyterlab==4.5.9
+jupyterlab==4.5.11
 ipywidgets==8.1.1
 bokeh==3.8.2
 click==8.1.7
