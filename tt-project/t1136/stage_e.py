@@ -126,6 +126,10 @@ n = int(rec["raw"]["shape"][0])
 raw = np.memmap(os.path.join(ROOT, NAME + ".yuv"), dtype=np.uint8, mode="r").reshape(n, H * 3 // 2, W)
 canvas, how = load("stage_f").canvas(ROOT, NAME)
 say("device RGB before the YUV step: %s" % (how if canvas is not None else "none (%s): only the clip's Y is compared" % how))
+# the canvas starts with the decoder's lead-in frames; stage_f.py found which canvas frame is clip frame 0
+sf = os.path.join(ROOT, NAME + ".stage_f.json")
+SHIFT = int(json.load(open(sf)).get("canvas_frame_of_clip_frame_0", 0)) if os.path.exists(sf) else 0
+say("clip frame 0 is canvas frame %d" % SHIFT)
 ARMS = (("m", "the model's own latents", lambda z: z),
         ("x", "latent 0 = the device-encoded picture", lambda z: torch.cat([e0, z[:, 1:]], dim=1)),
         ("y", "latent 0 = the CPU-encoded picture", lambda z: torch.cat([c0, z[:, 1:]], dim=1)))
@@ -151,8 +155,8 @@ for tile, r0, q0, (ra, rb), (ca, cb) in TILES:
         line = "(e) %s f%d, rows %d-%d cols %d-%d: clip Y minus CPU decode's Y: mean %+.2f, mean abs %.2f" % (
             tile, f, ra, rb, ca, cb, (dy - Y(m)).mean(), np.abs(dy - Y(m)).mean())
         row = {"tile": tile, "frame": f, "clip_minus_cpu_y": round(float((dy - Y(m)).mean()), 3)}
-        if canvas is not None and f < canvas.shape[1]:
-            dev = np.moveaxis((np.clip(canvas[:, f, ra:rb, ca:cb], -1, 1) + 1.0) * 127.5, 0, -1)
+        if canvas is not None and f + SHIFT < canvas.shape[1]:
+            dev = np.moveaxis((np.clip(canvas[:, f + SHIFT, ra:rb, ca:cb], -1, 1) + 1.0) * 127.5, 0, -1)
             d = dev - np.clip(m, 0, 255)
             row.update(dev_minus_cpu_rgb=[round(float(t), 3) for t in d.reshape(-1, 3).mean(0)], dev_minus_cpu_y=round(float((Y(dev) - Y(m)).mean()), 3))
             line += " | device RGB minus CPU decode's RGB: %+.2f %+.2f %+.2f (mean abs %.2f), as stored Y %+.2f" % (

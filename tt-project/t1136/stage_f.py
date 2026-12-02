@@ -63,9 +63,15 @@ def main():
     raw = np.memmap(os.path.join(root, name + ".yuv"), dtype=np.uint8, mode="r").reshape(n, h * 3 // 2, w)
     print("canvas %s (%s), min %.3f max %.3f; clip %s" % (list(cv.shape), how, cv.min(), cv.max(), list(raw.shape)))
     pic = F.pic_luma(os.path.join(root, name + ".start.png"), w, h)
-    out = {"name": name, "canvas": list(cv.shape), "frames": []}
-    for f in [t for t in (0, 1, 4, 8, 12, 16) if t < cv.shape[1]]:
-        y, u, v, p = bt601(cv[:, f])
+    # The canvas starts with the decoder's lead-in frames, which the clip does not keep: clip frame 0 is the canvas
+    # frame nearest to it (stage_f_align.py lists every frame; 3 on the 10 s clips of jobs 132 and 133).
+    near = [float(np.abs(raw[0, :h:4, ::4] - bt601(cv[:, o, ::4, ::4])[0]).mean()) for o in range(min(6, cv.shape[1]))]
+    off = int(np.argmin(near))
+    print("clip frame 0 is canvas frame %d (mean abs on every 4th pixel, canvas frames 0-%d: %s)"
+          % (off, len(near) - 1, " ".join("%.2f" % t for t in near)))
+    out = {"name": name, "canvas": list(cv.shape), "canvas_frame_of_clip_frame_0": off, "frames": []}
+    for f in [t for t in (0, 1, 4, 8, 12, 16) if t + off < cv.shape[1]]:
+        y, u, v, p = bt601(cv[:, f + off])
         dy = raw[f, :h].astype(np.float64)
         du = raw[f, h : h + h // 4].reshape(h // 2, w // 2).astype(np.float64)
         dv = raw[f, h + h // 4 :].reshape(h // 2, w // 2).astype(np.float64)
