@@ -47,6 +47,7 @@ from .layers_magi2 import (
     sdpa_setup,
     select_rows,
     split_heads,
+    sumsq,
     swiglu7,
     swiglu7_halves,
     swiglu7_scaled,
@@ -1305,8 +1306,7 @@ class PreviewLayer(Module):
         if not self.fold_norm:
             y = norm(s, masks if norm.num_modality > 1 else None)
             return ttnn.matmul(y, phi.data, dtype=ttnn.float32, compute_kernel_config=self.compute)
-        x = to_f32(s)
-        ms = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True), 1.0 / norm.dim)
+        ms = ttnn.multiply(sumsq(s), 1.0 / norm.dim)
         rs = ttnn.rsqrt(ttnn.add(ms, norm.eps))
         p = ttnn.matmul(s, self._phi_folded(phi), dtype=ttnn.float32, compute_kernel_config=self.compute)
         if norm.num_modality > 1:

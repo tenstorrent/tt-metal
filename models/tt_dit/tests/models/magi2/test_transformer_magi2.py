@@ -366,6 +366,48 @@ def test_moe_router_logits(mesh_device):
     assert all(identical[m] for m in identical if m.endswith("_kernel")), identical
 
 
+@GALAXY
+@pytest.mark.timeout(900)
+def test_row_sumsq(mesh_device):
+    """The row sum of squares kernel (router_kernel.row_sumsq) vs fp64 on the host, at the mHC norm's width (12288)
+    and the hidden width (3072), 930 rows per device (padded), and per head [1, 4, 930, 128]. Asserted: error <= 1e-6
+    of the sum (fp32 accumulation level). Also logs the ttnn path's error (typecast, multiply, ttnn.sum) and both
+    times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import layers_magi2
+    from models.tt_dit.models.transformers.magi2.router_kernel import row_sumsq
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(33)
+    results = {}
+    for shape in ((1, 1, 930, 12288), (1, 1, 930, 3072), (1, 4, 930, 128)):
+        x = (torch.randn(*shape, generator=gen) * torch.rand(*shape[:-1], 1, generator=gen) * 3).bfloat16()
+        xd = layout.replicated(x, dtype=ttnn.bfloat16)
+        ref = (x.double() ** 2).sum(-1, keepdim=True)
+        got = ttnn.to_torch(ttnn.get_device_tensors(row_sumsq(xd))[0]).double().view(ref.shape)
+        layers_magi2.SUMSQ["on"] = False
+        old = ttnn.to_torch(ttnn.get_device_tensors(layers_magi2.sumsq(xd))[0]).double().view(ref.shape)
+        layers_magi2.SUMSQ["on"] = True
+        times = {}
+        for name, fn in (("kernel", lambda: row_sumsq(xd)), ("ttnn", lambda: layers_magi2.sumsq(xd))):
+            layers_magi2.SUMSQ["on"] = name == "kernel"
+            fn()
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            for _ in range(10):
+                fn()
+            ttnn.synchronize_device(mesh_device)
+            times[name] = round((time.time() - t0) * 100, 3)
+        layers_magi2.SUMSQ["on"] = True
+        rel = ((got - ref).abs() / ref).max().item()
+        rel_old = ((old - ref).abs() / ref).max().item()
+        results[str(shape)] = dict(max_rel=rel, ttnn_max_rel=rel_old, ms=times)
+        logger.info(f"row_sumsq {shape}: {results[str(shape)]}")
+    for shape, r in results.items():
+        assert r["max_rel"] <= 1e-6, (shape, r)
+
+
 def _round_mantissa(t: torch.Tensor, bits: int) -> torch.Tensor:
     """t rounded to `bits` significant bits (implicit bit included)."""
     m, e = torch.frexp(t.double())

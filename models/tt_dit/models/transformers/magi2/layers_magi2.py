@@ -21,12 +21,14 @@ import os
 from dataclasses import dataclass
 
 import torch
+from loguru import logger
 
 import ttnn
 
 from ....layers.module import Module, Parameter
 from ....utils import tensor
 from ....utils.mochi import get_rot_transformation_mat
+from .router_kernel import row_sumsq
 
 TILE = 32
 KCAT = os.environ.get("MAGI2_KCAT", "1") != "0"  # multi-modality linears as one K-concatenated matmul
@@ -34,6 +36,21 @@ KCAT = os.environ.get("MAGI2_KCAT", "1") != "0"  # multi-modality linears as one
 # operands truncated in the multiplies) is not lossless (test_preview_mlp RMSE 3.6e-3 -> 5.1e-3); off = `exact`.
 FUSED_NORM = os.environ.get("MAGI2_FUSED_NORM", "0") == "1"
 _ADD_ACT_OK = True
+# Row sums of squares of bf16 inputs (RMS norms, the mHC norm) as one generic_op (router_kernel.row_sumsq, exact fp32
+# SFPU sums) instead of typecast + multiply + ttnn.sum (FPU reduce: fp32 terms truncated); "on" is toggled by tests.
+SUMSQ = {"on": os.environ.get("MAGI2_SUMSQ_KERNEL", "1") != "0"}
+
+
+def sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
+    """sum(x^2) over the last dim, keepdim, fp32."""
+    if SUMSQ["on"] and x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded():
+        try:
+            return row_sumsq(x)
+        except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
+            SUMSQ["on"] = False
+            logger.warning(f"row_sumsq kernel failed, using the ttnn ops: {e}")
+    x = to_f32(x)
+    return ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)
 
 
 def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
@@ -183,8 +200,8 @@ class MultiModalityRMSNorm(Module):
         """`forward` (rounded to `dtype`) in fewer ops with the same fp32 math: +eps as an output activation of the
         mean, the weight rows sliced once, the rounding in the last multiply. x [..., dim] -> same shape."""
         global _ADD_ACT_OK
+        ss = sumsq(x)
         x = to_f32(x)
-        ss = ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True)
         ms = None
         if _ADD_ACT_OK:
             try:
