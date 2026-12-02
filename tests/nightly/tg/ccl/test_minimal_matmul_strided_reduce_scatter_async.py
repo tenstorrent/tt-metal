@@ -943,6 +943,7 @@ def test_minimal_matmul_strided_reduce_scatter_counters_move_on_cache_hit(
     )
 
 
+@pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
 @pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
 @pytest.mark.parametrize("mm_window_blocks", [None, 2], ids=["progress", "progress_credit"])

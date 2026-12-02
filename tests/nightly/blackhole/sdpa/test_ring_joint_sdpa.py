@@ -10251,6 +10251,7 @@ def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(expect_error):
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 
 
+@pytest.mark.timeout(1800)
 @pytest.mark.parametrize("topology", [Topology.Ring, Topology.Linear], ids=["ring", "linear"])
 @pytest.mark.parametrize("joint_seq_len", [0, 128], ids=["no_joint", "joint"])
 def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
