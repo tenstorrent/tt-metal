@@ -1,0 +1,33 @@
+{
+  "model": "perplexity-ai/pplx-embed-v2-context-0.6b",
+  "revision": "6d1fddab0a18478acc0a51edd1e81333fe441095",
+  "component": "text stack (12 layers + final norm)",
+  "hardware": "1x Blackhole P150a",
+  "hf_advertised_context": 262144,
+  "pcc_bar": 0.995,
+  "tested_lengths": [1, 32, 77, 128, 511, 1000, 2048, 8192],
+  "tested_padded_batches": [[333, 128]],
+  "validated_max_length": 8192,
+  "stack_pcc_measured": {
+    "1": 0.999965,
+    "32": 0.999671,
+    "77": 0.998308,
+    "128": 0.999318,
+    "511": 0.999692,
+    "1000": 0.999767,
+    "2048": 0.999577,
+    "8192": 0.999105,
+    "333x128": 0.999681
+  },
+  "diagnostic_lengths_not_in_test_suite": {
+    "16384": {"stack_pcc": 0.998449, "min_token_cos": 0.343, "meanpool_cos": 0.999927, "deterministic": true, "warm_forward_s": 1.68},
+    "32768": {"stack_pcc": 0.996581, "min_token_cos": 0.174, "meanpool_cos": 0.999891, "deterministic": true, "warm_forward_s": 5.33}
+  },
+  "known_limits": {
+    "cu_window_seqlens_max_entries": 1024,
+    "rope_table_rows_default": 262144,
+    "single_pass_dram_blocker": "GDN fp32 qkvz [S,8192] and conv intermediates [S,6144]: about 30 GiB at S=262144, so GDN and MLP need token chunking with state and conv-history carry",
+    "precision_drift": "SDPA bf16 accumulator across K chunks and chunk_gated_delta_rule error on no-decay heads grow with length; stack PCC forecast below 0.995 between 50k and 65k tokens (guess from the 8192/16384/32768 trend)"
+  },
+  "source": "doc/functional_text/README.md"
+}
