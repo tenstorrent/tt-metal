@@ -1791,17 +1791,20 @@ class Magi2PreviewTransformer(Module):
     def low_precision_env(spec: str | None = None) -> dict:
         """set_low_precision's arguments from MAGI2_LP_* env vars, or from `spec` ("KEY=v,KEY=v", the same keys
         without the MAGI2_LP_ prefix, e.g. "EXPERT_FIDELITY=LoFi,FUSED=1"; unset keys take the env / defaults).
-        Defaults (the low-precision configuration): HiFi2 + bf8 weights, the exact router kernel (ROUTER=0; the
-        split-bf16 router matmuls predate it), fused norms / q-k RoPE, bf16 swiglu in the dense MLP / shared experts."""
+        Defaults (the low-precision configuration, jobs 250000 / 250020): HiFi2 + bf8 weights; split-bf16 router
+        matmuls (ROUTER=1: ~55 ms per CFG pass faster than the router kernel in LP, same PCC); routed experts in the
+        fused op's fast mode (EXPERT_FIDELITY=LoFi, -45 ms); fused pre-norms (FUSED_NORM=1, -65 ms). Off: fused q-k
+        norm + RoPE (FUSED_QK=0: -30 ms but one-step audio PCC 0.992 / 0.990, below the lossless reorder level),
+        bf16 swiglu (no gain), bf8 hidden (no gain, audio PCC down)."""
         spec = os.environ.get("MAGI2_LP_SPEC", "") if spec is None else spec  # (MAGI2_LP_SPEC: the same, one var)
         over = dict(kv.split("=", 1) for kv in spec.replace("+", ",").split(",") if "=" in kv)
         get = lambda k, d: over.get(k, os.environ.get(f"MAGI2_LP_{k}", d))  # noqa: E731
-        fid = lambda k: getattr(ttnn.MathFidelity, get(k, "")) if get(k, "") else None  # noqa: E731
-        opt = lambda k: get(k, "") == "1" if get(k, "") else None  # noqa: E731
+        fid = lambda k, d="": getattr(ttnn.MathFidelity, get(k, d)) if get(k, d) else None  # noqa: E731
+        opt = lambda k, d="": get(k, d) == "1" if get(k, d) else None  # noqa: E731
         return dict(fidelity=getattr(ttnn.MathFidelity, get("FIDELITY", "HiFi2")), bf8_weights=get("BF8", "1") == "1",
-                    router_matmul=get("ROUTER", "0") == "1", expert_fidelity=fid("EXPERT_FIDELITY"),
-                    fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK"),
-                    bf16_swiglu=get("BF16_SWIGLU", "1") == "1",
+                    router_matmul=get("ROUTER", "1") == "1", expert_fidelity=fid("EXPERT_FIDELITY", "LoFi"),
+                    fused=get("FUSED", "1") == "1", fused_norm=opt("FUSED_NORM"), fused_qk=opt("FUSED_QK", "0"),
+                    bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
                     bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"))  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
