@@ -16,6 +16,17 @@ reads = {
         "Brightness: both arms sit 6 to 7 grey levels under the start picture; the four off do not change that.",
         "Both clips ran on tree 3159993419c8 with task 1125's driver, not on the served tree 9cf21b09f31b: the split below renders both ends again on the served tree.",
     ],
+    "own-m8-ex4": [
+        "RESULT (cell mystic8-ex4): this pair does not show the gain by RULE.txt. Detail is 2% lower in B at frame 24 and 24% higher at frame 120 (the rule asks for 10% at both frames). Static regions: text 14% higher in B, leaves 1% lower (small). Brightness: B is 1.9 grey levels further from the start picture at frame 24 and the same at frame 120 (small); the darkening by frame 120 (-11.3 against -11.4) is not cured.",
+        AI + "4x crops at frame 120: B is crisper. The hedgehog's eyes and eyelids are drawn more clearly and the sign's letter edges are sharper; A is softer on both. The temporal sign crops (frames 120 to 127) are steady in both arms, B crisper in each.",
+        AI + "frame-difference images of the text window: the letters' outlines are about as bright in both arms; in B a leaf moves into the window's lower right corner at frames 60 and 120, which adds to B's text number. These stills show no flicker in either arm.",
+        AI + "strip: the same start noise, but the arms part. The store backdrop has changed to plant shelves by frame 60 in B and only by frame 121 in A (20 dB between the arms at frame 24, 17 dB at frame 120).",
+    ],
+    "own-m8-alley": [
+        "RESULT (cell mystic8-alley): no verdict. The two arms are different pictures from frame 0 although the start noise is the same (17 dB at frames 0 and 8; text to video; RULE.txt addendum 3).",
+        AI + "face crops, frames 150 to 154: a small, far-away face in both. A: glasses and a dark mouth made out in all five frames, the face smeared. B: glasses made out in all five, nose and mouth fainter. The same count in both: no difference, and it compares two scenes.",
+        AI + "strip: the same alley, blue door, scooter and seated woman in both, with different walls, flower pots and camera path.",
+    ],
     "fd-v1t8-ex4": [
         "RESULT: small gain in detail (+4% at frame 24, +10% at frame 120); no difference in brightness; no static verdict (f301 filters its encode, f302 does not).",
         AI + "4x hedgehog crop at frame 120: B (f302) shows eyelashes and a little finer fur; A is smoother.",
@@ -73,22 +84,25 @@ sections = {
         "  ErosMax 4 steps: hedgehog 10.24 against 11.60 (+1.36 s, +13%); alley 9.81 against 11.51 (+1.69 s, +17%).",
         "  ErosMax + Mystic 8 steps: hedgehog 18.55 against 21.34 (+2.79 s, +15%); alley 16.89 against 20.24 (+3.35 s, +20%).",
         "blx04, task 1125's jobs 155 and 165 (ErosMax 8 forwards, tree 3159993419c8): a forward takes 1.81 s with the four on and 2.29 s with them off (+0.49 s, +27%), about +3.9 s on 8 forwards. (A blx04 job's clip time holds its first-clip set-up: compare the forwards.)",
+        "blx04, this task's jobs 223 and 224 (ErosMax + Mystic, 8 forwards, served tree 9cf21b09f31b, full attention in both): a forward takes 1.81 s with the four on and 2.29 s with them off on the hedgehog (+0.48 s, +27%), 1.78 against 2.25 s on the alley (+0.47 s, +26%). The alley clip, second of each job and so without the first clip's set-up: 16.8 s against 20.3 s (+3.6 s, +21%).",
         "50-step builds, task 1143's job logs: tree defaults 97 to 104 s a clip; speed defaults off 123 to 146 s a clip.",
         "Sulphur 3, 49 forwards (task 1140): 1.82 s a forward with the four on, 3.53 s with its strict arm (hifi4, step cache off): that arm's cost is not the four's cost.",
         "Per switch: no job on record has one of the four off alone. The split's four arms give each switch's time a forward; they wait in blx04's line.",
     ],
     "The split (which single switch carries the gain)": [
         "On the worst low-step pair whose clips are both ours: ErosMax, 8 forwards, hedgehog start frame, seed 44. Six one-clip jobs on the served tree 9cf21b09f31b: the four on, the four off, and each of the four off alone (ring SDPA, matmul mode, FF-up, to_qkv). RULE.txt: a switch carries the gain when its arm alone reaches two thirds of the four-off gain on the measure that showed it.",
-        "State: submitted to blx04's line from 08:17 PST 12-02 (a task holds three places there; the line holds jobs of five tasks). The pairs named split-* and check-* fill in as the jobs end; this section is rewritten when all six arms are in.",
+        "State: submitted to blx04's line from 08:17 PST 12-02; the box rebooted at 09:51 PST (the broker's power cycle after chip 18 left the bus) and the three jobs waiting there expired without running. Resubmitted from 10:00 PST behind the two ErosMax + Mystic jobs (a task holds three places in the line); the four-on end (job 227) started at 10:10 PST. The pairs named split-* and check-* fill in as the jobs end; this section is rewritten when all six arms are in.",
         "For comparison, task 1143's split on the 50-step Mystic build: the ring-attention matmul alone brings the face back (+0.34 s a forward); matmul mode alone and FF-up alone do not (+0.05 and +0.045 s a forward).",
     ],
     "Told to sulphur": [
         "Note ccc4c2117fec789b (08:31 PST 12-02): the four values, that they are set at worker start through BASE_MATMUL_BOXES, the own pair's paths and numbers, f301's filter, the cost, and what is not shown (the alley face, 4 steps). Nothing was asked of sulphur: serving stays as it is until the user has looked at a pair.",
+        "ErosMax + Mystic 8 with both clips ours (own-m8-ex4, own-m8-alley; jobs 223 and 224): the pair does not show the gain by RULE.txt, so no note went to sulphur for it. The tree keeps the four on for the Mystic fuse (v1tm025).",
     ],
     "Not checked": [
         "Nobody watched motion: every read is an AI's read of stills, crops and frame-difference images.",
         "The legs against tt-metal main and against a CPU reference are out of this task's scope.",
-        "Pairs with both clips ours and the same start noise that are not rendered yet say 'not made yet' above: low-step ErosMax at 4 forwards (both scenes) and at 8 forwards on the alley ride the split's two end jobs; ErosMax + Mystic 8 (both scenes) is two more jobs. The front-door alley arms are different pictures.",
+        "Pairs with both clips ours and the same start noise that are not rendered yet say 'not made yet' above: low-step ErosMax at 4 forwards (both scenes) and at 8 forwards on the alley ride the split's two end jobs (227 and 232). The alley arms are different pictures through the front door and in our own ErosMax + Mystic 8 pair too.",
+        "One seed a scene: the ErosMax + Mystic 8 result (sharper at frame 120, not at frame 24) rests on the hedgehog with seed 44 alone.",
         "Sulphur 3's four-off arm is task 1140's strict arm (more than the four), proved from its load env only.",
     ],
 }

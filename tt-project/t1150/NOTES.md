@@ -85,6 +85,21 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
 - The watcher is `own3` of run 4216 (same own1150.sh); `after1150.sh` (pgs2) is not relaunched: the watcher builds
   the pairs, the last run rebuilds the whole page with `./page1150.sh pairs method proof index table`.
 - probe1150.sh now looks at run 4216's s1, s2, s3, own3.
+- ErosMax + Mystic 8, both clips ours: job 223 (v1tm025, the four on, 10:00:47, 126 s) and job 224 (v1tm025.b, the
+  four off, 115 s), two clips each, proofs ok (`pairs/proof.json`), same start noise in A and B on both scenes.
+  own3 built and told both pairs at 10:07; I read the stills and marked `own/read/own-m8-ex4`, `own-m8-alley`.
+  - own-m8-ex4: does NOT show the gain by RULE.txt. Detail -2% at frame 24, +24% at frame 120 (0.792 / 0.696
+    against 0.78 / 0.865); static text +14% in B (a leaf moves into the window), leaves -1%; brightness B 1.9
+    levels further at frame 24, equal at frame 120. By eye B is crisper at frame 120 (eyes, sign letters). The arms
+    part (20 dB at frame 24, 17 dB at frame 120): the backdrop changes by frame 60 in B, by frame 121 in A.
+  - own-m8-alley: different pictures from frame 0 (17 dB): no verdict. Face: glasses in 5 of 5 frames in both.
+  - No note to sulphur for it (the rule's trigger is not met). The v1tm025 tree default stays as it is.
+  - Cost from the two records: 1.81 against 2.29 s a forward (hedgehog), 1.78 against 2.25 s (alley); the alley
+    clip 16.8 against 20.3 s.
+- A `ttp notify` made while a run of this task is alive (the watcher's too) is queued and sent when that run
+  ends: a run that has posted a pair ends soon after with `waiting`.
+- 10:10: job 227 (e0, v1t, the four on: hedgehog 8 forwards, both scenes at 4 forwards, alley 8 optional) started;
+  job 232 (e1, v1t.b) fifth in the line; job 235 is the next one-off arm (ox). og, of, oq submit as places free.
 
 ## Next run (woken by probe1150.sh)
 
