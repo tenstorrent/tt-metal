@@ -44,8 +44,8 @@ def main(argv: list[str] | None = None) -> None:
     cfg = load_config(resolve_model_dir())
     if args.synthetic:
         root = cases.capture_root()
-        if not (root / cases.INPUTS).is_file():
-            parser.error(f"--synthetic reads {root / cases.INPUTS}; set ALPAMAYO_CAPTURE to the official capture")
+        if root is None or not (root / cases.INPUTS).is_file():
+            parser.error(f"--synthetic reads the official capture's inputs; set {cases.CAPTURE_ENV} to the capture")
         inputs = inputs_from(cases.load_pinned(root, cases.INPUTS)[cases.SAMPLE_ASPECT])
     else:
         inputs = load_inputs(args.inputs)

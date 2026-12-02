@@ -11,12 +11,8 @@ import torch
 
 from models.experimental.alpamayo2_edge.validation.manifest import check_file, read_manifest
 
-# Maintainer-provisioned assets, as for the other models under /mnt/MLPerf; `ALPAMAYO_CAPTURE` points elsewhere.
-DEFAULT_CAPTURE = Path("/mnt/MLPerf/tt_dnn-models/nvidia/Alpamayo2-Edge/official-capture-20261201")
 # SHA256 of the capture's manifest.json, which holds every file's SHA256; a new capture changes it here on purpose.
 MANIFEST_SHA256 = "678dd908fd544fc2bd1c95b0c15e9c0db4c364e589d13b3457ccf51af16623fa"
-# Set to 1, a missing capture fails the tests that need it instead of skipping them.
-REQUIRE_ENV = "ALPAMAYO_REQUIRE_DEVICE_TESTS"
 
 # Weight sets and depths captured: the checkpoint and seeded random weights of its shapes, at full depth and at the
 # one layer `ALPAMAYO_NUM_LAYERS=1` builds.
@@ -54,8 +50,13 @@ FORCED = "forced.pt"
 SAMPLED = "sampled.pt"
 
 
-def capture_root() -> Path:
-    return Path(os.environ.get("ALPAMAYO_CAPTURE") or DEFAULT_CAPTURE)
+# The capture directory `capture_official.py` wrote.
+CAPTURE_ENV = "ALPAMAYO_CAPTURE"
+
+
+def capture_root() -> Path | None:
+    value = os.environ.get(CAPTURE_ENV)
+    return Path(value) if value else None
 
 
 def variant(weights: str, layers: int | None) -> str:
