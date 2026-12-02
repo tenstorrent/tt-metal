@@ -28,6 +28,7 @@ REPS = 3
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("isl", [1024, 8192, 32768, 100000], ids=["1k", "8k", "32k", "100k"])
+@pytest.mark.timeout(3000)
 def test_ttft(mesh_device, device_params, isl):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:isl])

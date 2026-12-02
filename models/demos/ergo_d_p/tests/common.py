@@ -60,14 +60,14 @@ def pcc(name: str, reference: torch.Tensor, output: torch.Tensor) -> float:
     return value
 
 
-def min_position_pcc(name: str, reference: torch.Tensor, output: torch.Tensor) -> float:
-    """Lowest PCC over positions (rows) of ``output`` vs ``reference``, logged with its position."""
+def position_pccs(name: str, reference: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    """PCC of each position (row) of ``output`` vs ``reference``; logs the lowest and its position."""
     ref = reference.float() - reference.float().mean(-1, keepdim=True)
     out = output.float() - output.float().mean(-1, keepdim=True)
     per_row = (ref * out).sum(-1) / (ref.norm(dim=-1) * out.norm(dim=-1)).clamp_min(1e-30)
     worst = int(per_row.argmin())
     logger.info(f"[ergo-pf] {name} min_position_pcc={per_row[worst]:.5f} at position {worst}")
-    return float(per_row[worst])
+    return per_row
 
 
 class Prefill:
@@ -78,7 +78,8 @@ class Prefill:
         self.rows, self.cols = tuple(mesh_device.shape)
         self.chunk_size = chunk_size
         self.n_chunks = -(-n_tokens // chunk_size)
-        self.max_seq_len = max(2, self.n_chunks) * chunk_size
+        # The sliding ring SDPA's two-halo gather buffer must stay shorter than the cache.
+        self.max_seq_len = (self.n_chunks + 2) * chunk_size
         self.ccl = CCLManager(mesh_device, num_links=get_default_num_links(mesh_device), topology=ttnn.Topology.Ring)
         self.rope = build_indexed_rope(
             mesh_device,

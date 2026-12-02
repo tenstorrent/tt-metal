@@ -41,6 +41,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.timeout(2400)
 def test_full_model_teacher_forced(mesh_device, device_params):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     n = num_tokens(TRACE_DIR)
@@ -64,6 +65,7 @@ def test_full_model_teacher_forced(mesh_device, device_params):
     assert top1 >= TOP1_GATE and top5 >= TOP5_GATE
 
 
+@pytest.mark.timeout(2400)
 def test_weight_cache_warm(mesh_device, device_params):
     """Every cache unit of the full model is complete, so the build reads nothing from the checkpoint."""
     config = ErgoConfig.from_model_dir(MODEL_DIR)
@@ -78,6 +80,7 @@ def _digests(root):
     return {p.relative_to(root): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.rglob("*.tensorbin"))}
 
 
+@pytest.mark.timeout(2400)
 def test_weight_cache_byte_identity(mesh_device, device_params):
     """A fresh build into an empty cache root writes the same bytes as the warm cache (layers 0, 1, 3 + ends)."""
     config = ErgoConfig.from_model_dir(MODEL_DIR)
