@@ -31,13 +31,16 @@ PICTURE = {"ex4": "/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/
 CHAT = "/home/smarton/chat-run"
 PY = sys.executable
 CASES = {"alley": "the alley with the sitting person (text, seed 6)", "ex4": "the hedgehog start frame (ex4, seed 44)",
-         "c4": "text cell case 4 (seed 42)"}
+         "c4": "text cell case 4 (seed 42)",
+         "ex4o": "the hedgehog start frame, seed 44, the prompt in base H3's official format (cut check)"}
 SHORT = {"d": "speed defaults off", "a": "tree defaults", "e": "tt-metal main"}
 LEG = {"d": "our tree, speed-ups off (full attention, full resolution, main's matmul setting)",
        "e": "tt-metal main (the reference leg)", "a": "our tree, defaults as served"}
 # The alley: where the face and the potted plants are at frame 150, per scene (read off look/alley-f150-grid.jpg).
 ALLEY = {"s3": ((816, 436), (440, 390)), "h3full": ((532, 430), (240, 400)), "erosmaxfull": ((820, 428), (500, 390)),
-         "mysticfull": ((826, 424), (490, 380))}
+         "mysticfull": ((826, 424), (490, 380)),
+         # each leg of the text clip draws the person elsewhere: per clip name (read off R/judgeA/*-f150-grid.jpg)
+         "s3h-alley-10-f49-e-s6": ((804, 420), (440, 400)), "s3-alley-10-f49-a-s6": ((806, 422), (470, 390))}
 LOOK_FRAMES = (0, 8, 24, 60, 120, 180, 242)
 
 
@@ -55,6 +58,16 @@ def merged(label):
                 "table equals it within 2.14e-4).") if model == "s3hf" else (312, "")
     return (f"adapter merged in the tree onto the folder copy of Sulphur 3 at strength 1; targets merged, of {of}: "
             + (", ".join(dict.fromkeys(got)) or "not recorded") + "." + more)
+
+
+def rowcase(r):
+    """The page row of a clip of ours. tt-metal main's driver names the hedgehog case ex4s: the same cell as ex4.
+    Another seed is other start noise and the base-format prompt other text: rows of their own."""
+    c = {"ex4s": "ex4", "ex4so": "ex4o"}.get(r["case"], r["case"])
+    if c in ("ex4", "ex4o") and r.get("seed") != 44:
+        c += f"s{r['seed']}"
+        CASES.setdefault(c, f"the hedgehog start frame, seed {r['seed']} (cut check: other start noise)")
+    return c
 
 
 def columns():
@@ -79,7 +92,7 @@ def columns():
                  f"render {r.get('render_s')} s (not a timing run)"]
         if ad:
             facts.append(merged(r["label"]))
-        rows.setdefault((r["case"], "full" if r["forwards"] >= 40 else "low"), []).append(
+        rows.setdefault((rowcase(r), "full" if r["forwards"] >= 40 else "low"), []).append(
             {"name": r["name"], "title": title, "clip": r["clip"], "ours": True, "facts": facts, "scene": "s3", "record": r})
     text = BESIDE.read_text().splitlines()
     for i, line in enumerate(text):
@@ -141,7 +154,7 @@ def one(col, case):
     if cache.exists() and json.loads(cache.read_text()).get("stamp") == stamp:
         return json.loads(cache.read_text())
     w, h = M.size(clip)
-    pic = PICTURE.get(case)
+    pic = PICTURE["ex4"] if case.startswith("ex4") else PICTURE.get(case)
     n = M.method(str(clip), picture=pic, still_camera=True)
     g = M.read(str(clip), w, h, "gray")
     whole = np.abs(np.diff(g, axis=0)).mean((1, 2))
@@ -162,8 +175,8 @@ def one(col, case):
     d8 = lambda t, box: (np.abs(f[t + 1][box].astype(np.int16) - f[t][box]) * 8).clip(0, 255).astype(np.uint8)  # noqa: E731
     (OUT / "crops").mkdir(exist_ok=True)
     tiles, labels = [], []
-    if case == "alley" and col["scene"] in ALLEY:
-        (fx, fy), (px, py) = ALLEY[col["scene"]]
+    if case == "alley" and (col["name"] in ALLEY or col["scene"] in ALLEY):
+        (fx, fy), (px, py) = ALLEY.get(col["name"]) or ALLEY[col["scene"]]
         face = (slice(max(0, fy - 64), fy + 64), slice(max(0, fx - 64), fx + 64))
         plants = (slice(py, py + 192), slice(px, px + 192))
         for t in range(148, 156):
@@ -204,7 +217,7 @@ def verdicts(n, col, case):
     """RULE.txt's thresholds by number only; the page says the difference video and crops decide."""
     out = []
     cut = min([c for c in n["cuts"] if c > 30] or [10**6])
-    if case == "ex4":
+    if case.startswith("ex4"):
         for k in ("text", "leaves"):
             v = n[f"static_{k}_to_cut"]
             out.append(f"{k} window {v}: " + ("still" if v <= 0.20 else "borderline" if v <= 0.30 else "over 0.30"))
@@ -259,7 +272,7 @@ def main():
             look.paste(Image.open(CACHE / "strips" / f"{col['name']}.jpg"), (0, 270 * i))
         (OUT / "look").mkdir(exist_ok=True)
         look.save(OUT / "look" / f"{row}.jpg", quality=85)
-        body.append(f"<h2 id='{row}'>{html.escape(CASES[case])}, {'full steps' if steps == 'full' else 'low steps'}</h2>"
+        body.append(f"<h2 id='{row}'>{html.escape(CASES.get(case, case))}, {'full steps' if steps == 'full' else 'low steps'}</h2>"
                     + (f"<p class=s>{html.escape(seen[row])}</p>" if row in seen else "")
                     + f"<p><button onclick=\"for (const v of this.parentNode.nextElementSibling.querySelectorAll('video')) {{v.currentTime = 0; v.play()}}\">"
                     f"play this row together</button> <a href='../look/{row}.jpg'>stills of every column (frames {', '.join(map(str, LOOK_FRAMES))})</a></p>"
