@@ -76,8 +76,8 @@ struct Copy {
 // How SeatClient::issue() and issue_batch() write a command and its doorbell into the seat's L1.
 // Window, the default: through a write-combining TLB window the seat maps on its first issue and keeps; about 1 us per
 // issue instead of 3 us on a host with a TSC clock. Each window holds one of the device's TLBs, which every process on
-// the device shares, so a process maps at most max_windows_per_chip per chip. Seats past that cap, or seats that find
-// no TLB free, issue through Shared.
+// the device shares, so a process maps at most max_windows_per_chip per chip, across all its Clients: the first seats
+// to issue get them. Seats past that cap, or seats that find no TLB free, issue through Shared.
 // Shared: through UMD's per-device register window, holding no TLB of its own.
 enum class IssuePath { Shared, Window };
 inline constexpr uint32_t max_windows_per_chip = 16;

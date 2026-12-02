@@ -652,8 +652,8 @@ TEST_F(DriscService, CopiesOnBothSeatsOfTwoBanks) {
     expect_all_stopped({0, last_bank()});
 }
 
-// One DRAM->host copy issued on every seat of two banks, none drained on its own: client.drain() returns only once
-// every seat is idle and every copy has landed.
+// One DRAM->host copy issued on every seat of two banks, none drained on its own. Waiting with client.drain(), or on
+// each seat's ticket with done(), returns only once every copy has landed.
 TEST_F(DriscService, ClientDrainWaitsForEverySeat) {
     constexpr uint32_t copy_size = 1 << 20;
     const std::vector<uint32_t> banks{0, last_bank()};
@@ -661,25 +661,45 @@ TEST_F(DriscService, ClientDrainWaitsForEverySeat) {
     std::optional<Client> client;
     attach(client, banks);
     const auto src = [](uint32_t noc) { return dram_test_offset + noc * copy_size; };
-    std::vector<uint64_t> nonces;
-    for (const uint32_t bank : client->banks()) {
-        for (uint32_t noc = 0; noc < num_nocs; noc++) {
-            const uint64_t nonce = next_nonce();
-            std::vector<uint32_t> words(copy_size / sizeof(uint32_t));
-            fill_pattern(words.data(), copy_size, nonce, bank, src(noc));
-            device().write_dram(bank, src(noc), words.data(), copy_size);
-            SeatClient& seat = client->seat(bank, noc);
-            EXPECT_TRUE(seat.issue(
-                {client->dram(bank, src(noc)), client->host(host.device_addr(nonces.size() * copy_size)), copy_size}));
-            nonces.push_back(nonce);
+    for (const bool by_ticket : {false, true}) {
+        SCOPED_TRACE(by_ticket ? "each seat's ticket" : "client drain");
+        std::vector<uint64_t> nonces;
+        std::vector<uint64_t> tickets;
+        for (const uint32_t bank : client->banks()) {
+            for (uint32_t noc = 0; noc < num_nocs; noc++) {
+                const uint64_t nonce = next_nonce();
+                std::vector<uint32_t> words(copy_size / sizeof(uint32_t));
+                fill_pattern(words.data(), copy_size, nonce, bank, src(noc));
+                device().write_dram(bank, src(noc), words.data(), copy_size);
+                const std::optional<uint64_t> ticket = client->seat(bank, noc).issue(
+                    {client->dram(bank, src(noc)),
+                     client->host(host.device_addr(nonces.size() * copy_size)),
+                     copy_size});
+                ASSERT_TRUE(ticket) << "bank " << bank << " NoC" << noc;
+                tickets.push_back(*ticket);
+                nonces.push_back(nonce);
+            }
         }
-    }
-    client->drain(drain_timeout);
-    uint32_t index = 0;
-    for (const uint32_t bank : client->banks()) {
-        for (uint32_t noc = 0; noc < num_nocs; noc++, index++) {
-            EXPECT_EQ(client->seat(bank, noc).in_flight(), 0u);
-            EXPECT_EQ(pattern_mismatch(host.at(index * copy_size), copy_size, nonces[index], bank, src(noc)), "");
+        if (by_ticket) {
+            const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
+            uint32_t index = 0;
+            for (const uint32_t bank : client->banks()) {
+                for (uint32_t noc = 0; noc < num_nocs; noc++, index++) {
+                    while (!client->seat(bank, noc).done(tickets[index])) {
+                        ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+                            << "bank " << bank << " NoC" << noc << " ticket " << tickets[index] << " not done";
+                    }
+                }
+            }
+        } else {
+            client->drain(drain_timeout);
+        }
+        uint32_t index = 0;
+        for (const uint32_t bank : client->banks()) {
+            for (uint32_t noc = 0; noc < num_nocs; noc++, index++) {
+                EXPECT_EQ(client->seat(bank, noc).in_flight(), 0u);
+                EXPECT_EQ(pattern_mismatch(host.at(index * copy_size), copy_size, nonces[index], bank, src(noc)), "");
+            }
         }
     }
     client.reset();
@@ -777,39 +797,32 @@ TEST_F(DriscService, DetachWaitsForTheSeatGate) {
     expect_all_stopped({0});
 }
 
-TEST_F(DriscService, MetalSeatLockRefusesClients) {
-    const Seat seat = device().seats(0)[0];
-    const std::optional<internal::drisc_service::SeatLock> metal =
-        internal::drisc_service::SeatLock::try_acquire_exclusive(seat.id);
-    ASSERT_TRUE(metal.has_value()) << "something else holds bank 0's NoC0 seat";
-    std::optional<Client> client;
-    try {
-        attach(client, {0});
-        ADD_FAILURE() << "a client attached to a seat metal holds";
-    } catch (const std::exception& e) {
-        EXPECT_NE(std::string_view(e.what()).find("held exclusively"), std::string_view::npos) << e.what();
-    }
-}
-
-// A client refused its last seat detaches the seats it already took, so their kernels stop.
+// A seat metal holds refuses a client, and a client refused its last seat detaches the seats it already took, so their
+// kernels stop.
 TEST_F(DriscService, RefusedClientReleasesItsOtherSeats) {
     const Seat seat = device().seats(last_bank())[1];
     const std::optional<internal::drisc_service::SeatLock> metal =
         internal::drisc_service::SeatLock::try_acquire_exclusive(seat.id);
     ASSERT_TRUE(metal.has_value()) << "something else holds the last bank's NoC1 seat";
     std::optional<Client> client;
-    EXPECT_ANY_THROW(attach(client, {0, last_bank()})) << "a client attached to a seat metal holds";
+    try {
+        attach(client, {0, last_bank()});
+        ADD_FAILURE() << "a client attached to a seat metal holds";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string_view(e.what()).find("held exclusively"), std::string_view::npos) << e.what();
+    }
     expect_all_stopped({0});
     const std::string problem = check_stopped(device(), device().seats(last_bank())[0]);
     EXPECT_TRUE(problem.empty()) << problem;
 }
 
-// issue() and issue_batch() refuse what the kernel would run wrongly, issuing nothing, and the queue stays usable.
-// A bank past the chip's last one fails the client before any seat attaches; seat() rejects a bank the client did not
-// attach and a NoC other than 0 or 1.
+// Bad arguments throw and change nothing. A bank past the chip's last one fails the client before any seat attaches;
+// seat() rejects a bank the client did not attach and a NoC other than 0 or 1; dram() rejects a bank the chip does not
+// have, and l1() a core that is not a Tensix. issue() and issue_batch() refuse what the kernel would run wrongly,
+// issuing nothing, and the queue stays usable.
 // A seat that has not run the service since the last reset holds no service state, so the refused client is checked by
 // comparing state words, not by expecting STOPPED.
-TEST_F(DriscService, RejectsBadBanksAndSeats) {
+TEST_F(DriscService, RejectsBadArguments) {
     const auto states = [] {
         std::vector<uint32_t> words;
         for (const uint32_t bank : all_banks()) {
@@ -827,14 +840,7 @@ TEST_F(DriscService, RejectsBadBanksAndSeats) {
     attach(client, {0});
     EXPECT_THROW(client->seat(last_bank(), 0), std::exception);
     EXPECT_THROW(client->seat(0, 2), std::exception);
-    client.reset();
-    expect_all_stopped({0});
-}
 
-// dram() refuses a bank the chip does not have, and l1() a core that is not a Tensix.
-TEST_F(DriscService, RejectsInvalidCopies) {
-    std::optional<Client> client;
-    attach(client, {0});
     SeatClient& seat = client->seat(0, 0);
     // Far enough apart that only the check named by each case below can reject it.
     const Copy valid{client->dram(0, dram_test_offset), client->dram(0, dram_test_offset + 2 * slot_size), slot_size};
@@ -1043,8 +1049,8 @@ TEST_F(DriscService, HungKernelIsRelaunchedOnlyBySoleClient) {
     expect_all_stopped({0});
 }
 
-// issue() and issue_batch() return consecutive tickets (a batch takes one), and done() turns true for each, without
-// blocking, once it completes.
+// issue() and issue_batch() return consecutive tickets (a batch takes one), a full queue refuses the next command
+// without issuing it, and done() turns true for each, without blocking, once it completes.
 TEST_F(DriscService, Tickets) {
     std::optional<Client> client;
     attach(client, {0});
@@ -1060,6 +1066,8 @@ TEST_F(DriscService, Tickets) {
     const std::optional<uint64_t> batch_ticket = seat.issue_batch(std::array{slow, slow});
     ASSERT_TRUE(batch_ticket) << "the batch found the queue full";
     tickets.push_back(*batch_ticket);
+    EXPECT_FALSE(seat.issue(slow)) << "the queue took more than " << abi::CLIENT_QUEUE_CAPACITY << " commands";
+    EXPECT_EQ(seat.in_flight(), abi::CLIENT_QUEUE_CAPACITY);
     for (size_t i = 1; i < tickets.size(); i++) {
         EXPECT_EQ(tickets[i], tickets[0] + i) << "ticket " << i;
     }
@@ -1134,7 +1142,7 @@ TEST_F(DriscService, SharedSeatKeepsEveryByte) {
     expect_all_stopped({0});
 }
 
-// A client on IssuePath::Shared runs random verified rounds on both seats of two banks.
+// A client on IssuePath::Shared maps no window, and runs random verified rounds on both seats of two banks.
 TEST_F(DriscService, SharedIssueKeepsEveryByte) {
     std::optional<Client> client;
     attach(client, {0, last_bank()}, IssuePath::Shared);
@@ -1143,6 +1151,12 @@ TEST_F(DriscService, SharedIssueKeepsEveryByte) {
         const std::string mismatch = exerciser.round(
             r % 2 == 0 ? 0 : last_bank(), (r / 2) % 2, all_ops[r % all_ops.size()], max_round_commands, r % 3 == 0);
         EXPECT_TRUE(mismatch.empty()) << "round " << r << ": " << mismatch;
+    }
+    for (const uint32_t bank : client->banks()) {
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            EXPECT_FALSE(SeatClientAccess::impl(client->seat(bank, noc)).has_window())
+                << "bank " << bank << " NoC" << noc;
+        }
     }
     client.reset();
     expect_all_stopped({0, last_bank()});
