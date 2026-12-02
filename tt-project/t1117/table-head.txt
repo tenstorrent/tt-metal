@@ -1,7 +1,9 @@
-TABLE.txt, task #1109: is the background of the start frame kept or repainted on ex4 start-frame clips (hedgehog and
+TABLE.txt, tasks #1109 and #1117: is the background of the start frame kept or repainted on ex4 start-frame clips (hedgehog and
 rabbit, the Greenfield sign), 10 s, 1344x768, on ltx-rt 2c54fa19e0ee, box blx04. A measure and a look: nothing landed,
 nothing changed in serving.
-STATE: FINAL (19:42 PST 12-01). Every row ordered and rendered is read; what did not run is under NOT RUN.
+STATE: FINAL (20:42 PST 12-01). Task #1109's rows are as of 19:42 PST 12-01 (that table: TABLE-task1109-final.txt); task
+#1117 added the 10 rows of the arm 'prompt without the plant clause' (jobs 059 and 060) and ANSWER point 8. Every
+row ordered and rendered is read; what did not run is under NOT RUN.
 Every look is by an AI on stills (5 stills a clip at 0 / 25 / 50 / 75 / 100% of its frames); nobody watched a clip
 play. The rule for a look is RULE.txt, written before any clip was opened; each read in strips/READS.txt was written
 before the measure was run on that clip.
@@ -45,11 +47,24 @@ ANSWER
    top 45% band of frame 0 with later frames; the price tag, posters and ears in that band stay when the wall is
    swapped, and a camera tilt moves the whole band. The Mystic rows of seed 42 sit close to the line (0.38-0.39).
    Between 0.40 and 0.50 the stills decide (19:00 PST 12-01 update); one more row sits there, s000r-f8-d-s45 (0.50).
-8. A lead, NOT tested here: the prompt. The ex4 prompt (serving's text) ends: "... lighting that highlights the lush
-   potted green plants on the metal shelving in the softly blurred background ...". The start frame shows a plain
-   wall and the sign behind the characters, with potted flowers only at the left edge. What the repainted clips
-   paint in is potted plants on metal shelving behind the characters: what that sentence asks for. No clip was
-   rendered with the sentence changed, so this is a reading of the prompt beside the stills, not a result.
+8. The prompt's plant clause causes it (task #1117, tested). The ex4 prompt (serving's text) ends its lighting
+   sentence with "that highlights the lush potted green plants on the metal shelving in the softly blurred
+   background". The start frame shows a plain wall and the sign behind the characters, with potted flowers only at
+   the left edge; the repainted clips paint in what the clause names. With exactly those words dropped (1215 ->
+   1115 characters) and nothing else changed (same file, start frame, start noise per seed, 8 forwards all dense):
+   - plain Turbo: the 3 seeds REPAINTED with the full prompt (51, 53, 54) are all KEPT (kept_min 0.54 / 0.63 / 0.66
+     against 0.21 / 0.20 / 0.20), and the 4 seeds KEPT with it (45-48) stay KEPT. Repaints: 0 of 7 against 3 of 7.
+   - Mystic 0.25: the 2 seeds REPAINTED with the full prompt (42, 44) are both KEPT (kept_min 0.66 / 0.85 against
+     0.39 / 0.20), and seed 43 stays KEPT (0.64; with the full prompt 0.26 by the measure, a disputed row). Repaints:
+     0 of 3 against 2 of 3.
+   Together: 5 of 5 repainted seeds turn KEPT and 5 of 5 kept seeds stay KEPT; stills and measure agree on all 10
+   new clips. The picture otherwise: the same characters and motion; the camera push-in that came with the plant
+   shelves on Turbo seeds 51, 53 and 54 is gone with them. Ten seeds over two models at one setting is a small
+   sample: it shows the clause is what triggers the repaint on these seeds, not that a prompt without it never
+   repaints. This is a lead for the prompt writer (the chat pipeline owns the prompt text): do not describe, in the
+   prompt of a start-frame job, background objects the start frame does not show. It is not a model change, and
+   nothing changed in serving. It also re-reads points 2 and 3: the model moves how often the clause wins over the
+   start frame (Mystic 0.25 more often than Turbo on seeds 42-44), and the clause is what it follows.
 
 HOW THE CLIPS WERE MADE
 export: every clip measured and shown is the same export: `-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p
@@ -61,9 +76,18 @@ route: strengths 0.05, 0.10 and 0.15 are the Mystic LoRA fused into the Turbo we
   Mystic 0.25 file (/home/smarton/fasth3/data/t1109/fuse025.json: all 202 tensors). Strength 0 is the served Turbo
   file v1t.safetensors, 0.25 the served file v1tm025.safetensors, both read only.
 settings: all dense = H3_SOL_ATTN=0 at load, no sparse schedule built; Euler; no step cache; shifts 12 / 3;
-  MINIMAX_H3_LOWRES_STEPS=0 (every step at full resolution); the prompt is serving's 1215-character ex4 text;
+  MINIMAX_H3_LOWRES_STEPS=0 (every step at full resolution); the prompt is serving's 1215-character ex4 text
+  (the rows of the arm 'prompt without the plant clause': the 1115-character text, below);
   serving's first-frame pin is not in the tree. Whether the served API drew the same start noise for a seed as this
   tree does was not checked (its noise digest is not visible to us).
+prompts: full (case ex4) = serving's ex4 text, 1215 characters, sha256
+  f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085. Without the plant clause (case ex4nc) = 1115
+  characters, sha256 9c05b2fabf1edc47cc799063a430afbe5514fb426caedb660917c32644005f67. The edit drops exactly the
+  words "that highlights the lush potted green plants on the metal shelving in the softly blurred background" (99
+  characters) and the one space before them, so the text reads "... lighting, while the characters ..." and not
+  "lighting , while". Nothing else differs. Both are in /home/smarton/fasth3/data/t1117/cases.json; each no-clause
+  clip's job record carries the length and the digest of the text it rendered. The no-clause rows also set
+  H3_SOL_DENSE_JOB=1 on each request, beside H3_SOL_ATTN=0 at load.
 adapters: MiniMaxH3TurboPipeline with the adapter on the plain H3 transformer, the tree's defaults: HyperFlow
   (minimax_h3_hyperflow_8step_v1.0) 8 forwards, shifts 12 / 3; LightX2V (minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16)
   4 forwards, shifts 6 / 3. 'tree default' = the schedule the tree applies by itself; the pattern that ran is read
@@ -73,18 +97,31 @@ like-for-like: every NEW row is case ex4, the same start frame, prompt, size, le
   noise per seed (CHECKS below). What differs is named in the row: the model (file or fuse strength), the forward
   count, the attention mode. An adapter row also differs in the pipeline and its shifts and, for LightX2V's default
   rows, in sparse steps and LoFi: it is not a one-switch comparison with a Turbo or Mystic row.
+  A row of the arm 'prompt without the plant clause' differs from the full-prompt row of the same model and seed
+  in the prompt text only: the same file, start frame, start noise (digests equal, CHECKS), forwards, attention mode,
+  tree, build, box and export. That pair is a one-switch comparison.
 the attention mode of a NEW row is read from its job log; for the relayer's and the older clips it is not in a log of
   ours and is given as the clip's maker names it.
 
 NOT RUN, AND WHY
-- Seed 43 and the 4-forward clips at each strength as jobs of their own (cell sweep-rest): not rendered. Reason: box
-  time goes to the layer test and the controls. Clips of that set that rode along in a job already paid for are in
-  the rows (8 forwards seed 43 and 4 forwards seeds 42 and 44, at 0, 0.05, 0.15 and 0.25); 0.10 has neither, and no
-  strength has 4 forwards on seed 43.
-- Sol rows (Turbo and Mystic with sparse attention): not rendered. The task was re-ordered into the strength sweep
-  and the controls; Sol was optional and last. So 'Sol against all dense' is open.
-- Mystic on seeds 45-54: not rendered. The 19:00 PST 12-01 update ordered Turbo's rate on those seeds only, so the
-  rates compare on seeds 42-44 (Turbo 0 of 3, Mystic 0.25 2 of 3) and Turbo alone has the 13-seed rate.
+- The nine cells task #1109 left open, none rendered by task #1117 (the coordinator's update of 19:58 PST 12-01):
+  mystic8-dense and turbo8-dense are answered by rows here under other labels (Mystic 0.25 on this box, job 035;
+  plain Turbo, jobs 042 and 051). sweep-8fwd is the 0.05 / 0.10 / 0.15 sweep in the rows (jobs 033, 016, 032).
+  The Sol rows (mystic8-sol, turbo8-sol, sol-at-chosen, sol-025-and-0: Turbo and Mystic with sparse attention) were
+  dropped by the chat's 15:26 PST message, and no strength was chosen; a queued Sol job (058) was pulled before it
+  started. So 'Sol against all dense' is open for Turbo and Mystic. sweep-4fwd and sweep-rest (seed 43 and the
+  4-forward clips at each strength as jobs of their own) are not rendered unless the chat asks (coordinator
+  decision 17:55 PST). Clips of that set that rode along in a job already paid for are in the rows (8 forwards seed
+  43 and 4 forwards seeds 42 and 44, at 0, 0.05, 0.15 and 0.25); 0.10 has neither, and no strength has 4 forwards
+  on seed 43.
+- The clause test on Turbo seeds 49, 50 and 52 (KEPT with the full prompt): not rendered. The data folder's 10 G
+  cap held seven clips' lossless frames beside the kernel cache, so the job's plan was seeds 51, 53, 54, then 45-48;
+  it rendered all seven. Turbo seeds 42-44 (KEPT with the full prompt) were not in the order.
+- Mystic on seeds 45-54: not rendered, with either prompt. The 19:00 PST 12-01 update ordered Turbo's rate on those
+  seeds only, so the rates compare on seeds 42-44 (Turbo 0 of 3, Mystic 0.25 2 of 3) and Turbo alone has the
+  13-seed rate.
+- The clause test at 4 forwards, with Sol, with an adapter, or with any other edit of the prompt (the clause
+  reworded, another sentence dropped): not rendered (not in the order).
 - LightX2V all dense on seed 43, and the adapters on seeds 45-54: not rendered (not in the order).
 - VBench, PSNR / PCC against a reference, audio checks, speed: not run and not part of this task. No time in this
   table is a speed measurement.
@@ -103,4 +140,6 @@ FILES (under /home/smarton/fasth3/private/fine-noise/repaint-ltx-rt/)
 RULE.txt; strips/READS.txt and strips/existing/READS.txt (the reads); bgkept.jsonl; clips/ (the exports and
 index.jsonl); strips/ (one strip a clip; strips/sheets/ a clip between its Turbo and Mystic ends, and s000r-1.jpg to
 s000r-4.jpg; strips/relayer/ the served ends, with ends-s42.jpg, ends-s43.jpg, ends-s44.jpg); sheet-s42.jpg (every
-arm of seed 42, top to bottom); sheet-turbo-rate.jpg (plain Turbo, seeds 45-54).
+arm of seed 42, top to bottom); sheet-turbo-rate.jpg (plain Turbo, seeds 45-54); sheet-clause-turbo.jpg and
+sheet-clause-mystic.jpg (every seed of the clause test: full prompt above, without the clause below; one sheet a
+seed in strips/sheets/s000nc-*.jpg and s025nc-*.jpg); TABLE-task1109-final.txt (the table before the clause rows).

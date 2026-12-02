@@ -90,3 +90,15 @@ by stills (measure 0.26, a disputed row: the camera tilts).
 - Run 4077 (started 19:48 PST 12-01): first-line notify sent 19:56 PST; prep, the Sol label queued (job 058), then the
   20:01 PST update: job 058 pulled, the clause scripts written, jobs 059 and 060 queued 20:06-20:07 PST behind jobs
   055 (another project's, running), 056 and 057. Handed off waiting on the probe.
+- Run 4084 (woke 20:36 PST 12-01 on the probe): FINISHED, nothing left to do. Job 059 (Mystic 0.25, seeds 42, 44, 43:
+  3 clips kept 20:35 PST) and job 060 (Turbo, seeds 51, 53, 54, 45, 46, 47, 48: 7 clips kept 20:39 PST; seeds 49, 50,
+  52 not rendered, the 10 G data cap held seven clips) both ended 0; no retry used, never 1200. All 10 records:
+  pattern_ran dddddddd, case ex4nc, prompt 1115 characters sha256 9c05b2fabf1e, start noise equal to the full-prompt
+  row of the seed. Stills read first (READS.txt batches of 20:37 PST and after), then bgkept: all 10 KEPT, stills and
+  measure agree.
+  Result: without the clause 0 of 7 Turbo clips and 0 of 3 Mystic 0.25 clips repaint (full prompt: 3 of 7 and 2 of
+  3). The 5 repainted seeds (Turbo 51, 53, 54; Mystic 42, 44) all turn KEPT; the 5 kept seeds stay KEPT.
+  Two normal notifies sent (one a job). table-head.txt edited, `read1117.sh final` run: TABLE.txt FINAL (63 rows,
+  written 20:42 PST), TABLE-task1109-final.txt kept, sheet-clause-turbo.jpg and sheet-clause-mystic.jpg written.
+  Receipt on o379 filed. `/home/smarton/fasth3/data/t1117/jit` and `tmp/*` removed (folder now 262 M; ledger entry
+  #6906 stays open until 12-15 for the records in `out/`). Handed off done, no_push.
