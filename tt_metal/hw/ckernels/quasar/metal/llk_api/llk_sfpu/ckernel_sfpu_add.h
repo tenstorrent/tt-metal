@@ -21,26 +21,19 @@ namespace sfpu {
 /**
  * @brief Float ADD math policy, shared by Dest and SrcS.
  *
- * @tparam ROUND_TO_BF16: Round the sum to bf16 (nearest even) in software; SFPSTORE to a 16-bit register truncates.
+ * @tparam ROUND_TO_BF16: Round the sum to bf16 (nearest even) with SFPSTOCHRND; SFPSTORE to a 16-bit register
+ * truncates.
  */
 template <bool ROUND_TO_BF16 = false>
 struct AddFloatMath {
     using value_type = sfpi::vFloat;
-    static constexpr bool single_instruction = true;  // one SFPADD
-    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) { return a + b; }
-};
-
-/** @brief The rounding variant: its two constants are loaded once per row loop, not on every row. */
-template <>
-struct AddFloatMath<true /*ROUND_TO_BF16*/> {
-    using value_type = sfpi::vFloat;
-    struct Setup {
-        sfpi::vUInt bias;
-        sfpi::vUInt mask;
-    };
-    sfpi_inline static Setup setup() { return Setup{kBf16RneBias, kBf16RneMask}; }
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat a, sfpi::vFloat b) {
-        return float32_to_bf16_rne(a + b, setup.bias, setup.mask);
+    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
+        if constexpr (ROUND_TO_BF16) {
+            return sfpi::convert<sfpi::vFloat16b>(a + b, sfpi::RoundMode::Nearest);
+        } else {
+            return a + b;
+        }
     }
 };
 
