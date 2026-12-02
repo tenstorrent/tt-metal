@@ -13,20 +13,21 @@ from ttnn.operations.g6_to_layout import g6_to_layout
 
 
 @pytest.mark.parametrize(
-    "shape",
+    "shape, memory_config",
     [
-        pytest.param((1, 1, 1, 256), id="c16-panoptic"),
-        pytest.param((1, 1, 32, 256), id="q3"),
-        pytest.param((1, 1, 1024, 512), id="w16-h1024"),
-        pytest.param((1, 2, 70, 208), id="w7-ragged"),
-        pytest.param((4, 1, 96, 32), id="w1"),
+        pytest.param((1, 1, 1, 256), ttnn.DRAM_MEMORY_CONFIG, id="c16-panoptic"),
+        pytest.param((1, 1, 32, 256), ttnn.DRAM_MEMORY_CONFIG, id="q3"),
+        pytest.param((1, 1, 1024, 512), ttnn.DRAM_MEMORY_CONFIG, id="w16-h1024"),
+        pytest.param((1, 2, 70, 208), ttnn.DRAM_MEMORY_CONFIG, id="w7-ragged"),
+        pytest.param((4, 1, 96, 32), ttnn.DRAM_MEMORY_CONFIG, id="w1"),
+        pytest.param((3, 1, 1000, 200), ttnn.L1_MEMORY_CONFIG, id="w7-l1-ragged"),
     ],
 )
-def test_ab_row_major_to_bf8b(device, shape):
+def test_ab_row_major_to_bf8b(device, shape, memory_config):
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.bfloat16)
     tt_x = ttnn.from_torch(
-        x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
     )
     g6 = g6_to_layout(tt_x, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
     stock = ttnn.to_layout(tt_x, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)

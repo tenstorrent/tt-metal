@@ -77,7 +77,8 @@ FORCE_INLINE void load_tile_row(const Block& block, uint32_t i, uint32_t stage, 
 constexpr bool zero_padding = condition_for_bfp8 && (Geometry::width % TILE_HW != 0 || Geometry::height % TILE_HW != 0);
 constexpr bool reader_conditions = zero_group_tails || zero_padding;
 
-FORCE_INLINE void zero_block_padding(const Block& block, uint32_t stage) {
+// Issued right after the block's reserve, before its row reads (disjoint bytes of the stage).
+FORCE_INLINE void issue_padding_zeros(const Block& block, uint32_t stage) {
     Noc noc;
     const uint32_t live_bytes = row_segment_bytes(block);
     // Past the CPU-zeroed group tail; GROUP_BYTES-aligned, so the NoC alignment holds.
@@ -99,12 +100,17 @@ FORCE_INLINE void zero_block_padding(const Block& block, uint32_t stage) {
                 (TILE_HW - live_rows) * Geometry::stage_row_bytes);
         }
     }
-    noc.write_zeros_l1_barrier();
 }
 
+// After the block's read barrier: the padding zeros have landed (issued with the reads, so they overlap
+// the read latency) and the CPU group tails are zeroed. On BH a zero is a NoC loopback read, so the
+// pipelined path issues a block's zeros under the block's transaction id and its trid barrier covers
+// them (zeros_barrier = false); write_zeros_l1_barrier would wait for the next block's reads too.
+template <bool zeros_barrier = true>
 FORCE_INLINE void condition_block_for_bfp8(const Block& block, uint32_t stage) {
-    if constexpr (zero_padding) {
-        zero_block_padding(block, stage);
+    if constexpr (zero_padding && zeros_barrier) {
+        Noc noc;
+        noc.write_zeros_l1_barrier();
     }
     if constexpr (!zero_group_tails) {
         return;
@@ -142,6 +148,9 @@ FORCE_INLINE void load_for_tilize(uint32_t tile_begin, uint32_t num_tiles, const
             G6_ZONE("load_rows_block");
             if constexpr (pace_by_bytes) {
                 pacer.set_segment(row_segment_bytes(block), full_row_bytes);
+            }
+            if constexpr (zero_padding) {
+                issue_padding_zeros(block, stage);
             }
             for (uint32_t i = 0; i < block.rows; ++i) {
                 load_tile_row(block, i, stage + i * Geometry::stage_tile_row_bytes, input, pacer);
@@ -208,6 +217,9 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
                 pacer.set_segment(row_segment_bytes(block), full_row_bytes);
             }
             dkl::set_read_trid(noc, trid);
+            if constexpr (zero_padding) {
+                issue_padding_zeros(block, stage);
+            }
             for (uint32_t i = 0; i < block.rows; ++i) {
                 load_tile_row(block, i, stage + i * Geometry::stage_tile_row_bytes, input, pacer);
             }
@@ -219,7 +231,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
             }
             if constexpr (reader_conditions) {
                 invalidate_l1_cache();
-                condition_block_for_bfp8(prev, prev_stage);
+                condition_block_for_bfp8<false>(prev, prev_stage);
                 invalidate_l1_cache();
             }
             cb_push_back(cb_row_stage, block_tiles);
@@ -234,7 +246,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
         dkl::async_read_barrier_with_trid(noc, prev_trid);
         if constexpr (reader_conditions) {
             invalidate_l1_cache();
-            condition_block_for_bfp8(prev, prev_stage);
+            condition_block_for_bfp8<false>(prev, prev_stage);
             invalidate_l1_cache();
         }
         cb_push_back(cb_row_stage, block_tiles);

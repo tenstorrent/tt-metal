@@ -867,3 +867,38 @@ Operator candidates:
 (The graduated change uses plain `noc_async_write` + `TensorAccessor::get_noc_addr(page, offset)`; no kernel_lib helper covers per-face partial tile writes, but none was bypassed — the writer was already raw dataflow.)
 
 Artifacts: `perf_experiments/{r7_noc_split,r7_dual_noc_traffic,to_tile_live_face_rows,r1_reader_shares_writes}/`.
+
+## Refinement 6 — Same-layout target and the Panoptic ROW_MAJOR -> TILE mismatch
+- Date: 2026-12-02
+- What was done:
+  - **Same-layout target** (Qwen3.8-27B `[1,128,5120]` TILE→TILE ×8, FLUX.2-dev `[1,1024,1024,3]` TILE→TILE ×3 per pass): `validate()` no longer refuses it and `g6_to_layout` returns the input tensor itself (same buffer, shape, padded shape, dtype, layout, memory config, topology), dispatching nothing, as stock does (stock also ignores `dtype` / `memory_config` there, with a warning; so do we). These are no-op forms, so a tie with stock is the best possible: TILE→TILE (any dtype, incl. bfloat8_b) and ROW_MAJOR→ROW_MAJOR, with or without the ignored keywords. `select_plan` reports `regime = same_layout`, 0 cores.
+  - **Panoptic `[1,1,1,256]` bf16 ROW_MAJOR DRAM → TILE bfloat8_b ("values differ")**. The difference was the bfp8 rounding, not the shape or padding spec. Stock's tilize rounds each datum's 8-bit significand **once**, half up, to the group's shared exponent. Ours ran the default packer (`pack_src_format = Bfp8_b`), which rounds the significand to 7 bits first and then aligns it, rounding a second time (exactly modeled on the host: 0 differing datums over 337,920). About 10% of datums came out one step off stock (c16: 25 of 256).
+    - The fix is a host choice, `bfp8_pack_precise_for(plan)`: `ComputeConfigDescriptor.bfp8_pack_precise = True` for a packer_tilize row wider than one tile. Stock itself double-rounds a one-tile-wide row, so the default packer stays there.
+    - Perf 4's SFPU all-ones-mantissa lowering pass is removed: under stock's rounding it only made datums differ from stock. R6 is back on `compute_kernel_lib::tilize` (the raw-LLK loop existed only for that DEST hook). The kernel shrinks from 236 lines to 48.
+    - The tile padding is now stock's zeros. Before, the stage held stale bytes of earlier blocks in the padding rows and columns. The reader zeroes them over the NoC (`issue_padding_zeros`, issued right after the reserve so it overlaps the row reads). On the two-blocks-in-flight L1 path the zeros carry the block's transaction id, so its trid barrier covers them. The CPU group-tail zeroing for `W % 16 ≠ 0` is unchanged.
+  - Measured (stock = `ttnn.to_layout`, BH): bit-identical values **and padding** for every row 1..32 tiles wide that was tried, any H, DRAM and L1, random and all-ones-mantissa data: c16, Q3, `[1,1,1,33]`, `[1,1,1,185]`, `[1,2,70,208]`, `[4,1,96,32]`, `[1,1,1024,512]`, `[1,32,64,256]`, `[1,1,64,1024]`, `[3,1,1000,200]` L1, `[1,8,70,1000]` L1, `[2,3,250,100]`.
+- Perf (device kernel ns, one A/B profiler session each, g6 / stock; `test_g6_to_layout_bf8b_native_ab.py`):
+
+  | form | before | after | stock |
+  |---|---|---|---|
+  | c16 `[1,1,1,256]` (Panoptic) | 1,101 | 1,176 | 10,334 |
+  | Q3 `[1,1,32,256]` | 1,741 | 1,552 | 2,287 |
+  | `[1,1,1024,512]` | 7,514 | 6,873 | 6,536 |
+  | `[1,2,70,208]` | 1,956 | 2,442 | 8,436 |
+  | `[4,1,96,32]` (W = 1 tile) | 1,702 | 1,520 | 1,608 |
+  | `[3,1,1000,200]` L1 | — | 4,977 | 8,159 |
+
+  - The removed SFPU pass speeds up the aligned forms (Q3 −11%, `[1,1024,512]` −9%, W=32 −11%, which now beats stock).
+  - The ragged forms pay for the padding zeros (c16 +75 ns, `[1,2,70,208]` +25%: 26 padding rows plus one 32-B column tail zero per live row per tile).
+  - Every form above except `[1,1024,512]` is faster than stock. That one is not a model form, was already slower than stock before this change, and is now closer.
+- Findings (not fixed here):
+  - Stock double-rounds a lone trailing tile column of some rows 33+ tiles wide (its own core split: e.g. W = 111, 220 tiles at H = 32; 33..109 tiles at H = 32 double-round the whole row). We use precise there, so those (non-model) forms differ from stock by one step in ~10% of that tile's datums. Matching them would mean replicating stock's work split.
+  - The bf16 ROW_MAJOR → TILE path (R5) leaves the tile padding unwritten (Perf 5 writes only the live face rows), so FLUX 289 `[1,1,1,256]` bf16 has stock-equal logical values but non-zero padding (stock pads with 0). The shim's bit-exact verification compares logical values and passes. Zeroing it would cost Perf 5's win; it is left as is.
+  - `bfp8_pack_precise` reaches the packer through the genfiles `pack_src_format[]`. The BH 2.0 LLK `data_format_derive.h` hardcodes it to false, which does not matter for the APIs this op uses.
+- Accuracy achieved: bfloat8_b output bit-identical to stock (decoded values and padding) on the shapes above. Against the host's bfp8 rendering (the golden `block_step` gate), within one step. bf16 paths unchanged (exact).
+- Golden test progress: targeted slice 8/8 (c16, Q3 loose, c289, c310, c1989, c38 incl. loose); previous full run 91/91, no xfail cells.
+- Issues encountered: the first `bfp8_pack_precise` probe showed no effect because the device program cache kept the earlier variant. A probe that sets it from the start showed it.
+- Tests added:
+  - `test_g6_to_layout_native_forms.py` (34): same-layout forms return the input with no device operation, and bf8b output equal to stock incl. padding (14 shapes × random / all-ones mantissas).
+  - `test_g6_to_layout_bf8b_native_ab.py`: the A/B profiler form.
+  - `test_g6_to_layout.py::test_rejects_layout_equal_to_input` became `test_layout_equal_to_input_returns_input`.
