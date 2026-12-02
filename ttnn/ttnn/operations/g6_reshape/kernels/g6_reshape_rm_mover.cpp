@@ -67,7 +67,12 @@ void kernel_main() {
     constexpr uint32_t kMovers = get_compile_time_arg_val(21);
     // Refinement 6: L1 interleaved tensors (kAlign is then the L1 alignment): the bank groups are L1 banks.
     constexpr bool kL1Banks = get_compile_time_arg_val(22) != 0;
-    constexpr auto in_args = TensorAccessorArgs<23>();
+    // Refinement 6 page runs (rm_page_runs): both row sizes are multiples of kAlign, so every output page is
+    // kAlign-aligned byte runs of the input stream. An atom is one whole output page: the block's stream range is
+    // read straight into staging (one read per input row, landing at its stream offset) and every output page is
+    // written straight from staging. No image, no permute, no CPU copy.
+    constexpr bool kPageRuns = get_compile_time_arg_val(23) != 0;
+    constexpr auto in_args = TensorAccessorArgs<24>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t kNumBanks = kL1Banks ? NUM_L1_BANKS : NUM_DRAM_BANKS;
@@ -102,6 +107,62 @@ void kernel_main() {
     // Interleaved accessors align the page size to the DRAM alignment themselves (the slot pitch).
     const auto in = TensorAccessor(in_args, in_addr, kInPageBytes);
     const auto out = TensorAccessor(out_args, out_addr, kOutPageBytes);
+
+    // No device-profiler zones on this path: on tiny tensors their markers measured ~100 ns of a ~700 ns program.
+    if constexpr (kPageRuns) {
+        static_assert(
+            !kPageRuns || (kInPageBytes % kAlign == 0 && kOutPageBytes % kAlign == 0), "page runs need aligned rows");
+        static_assert(!kPageRuns || (!kSharedRead && kLinearFold), "page runs: one mover, one stream range per block");
+        // kAlign bytes of CB slack: the slots start aligned, so every run lands at its source's phase.
+        const uint32_t stage_cb_base = (get_write_ptr(cb_stage) + kAlign - 1) & ~(kAlign - 1);
+        uint32_t stage_slot = 0;
+        const uint32_t page_end = atom_begin + atom_count;
+        for (uint32_t p0 = atom_begin; p0 < page_end; p0 += kBlockAtoms) {
+            const uint32_t n = min_u32(kBlockAtoms, page_end - p0);
+            const uint32_t base = stage_cb_base + stage_slot * kStageSlotBytes;
+            {
+                if (p0 != atom_begin) {
+                    // An earlier block's writes may still source this staging slot.
+                    noc_async_writes_flushed(noc);
+                }
+                uint32_t pos = p0 * kOutPageBytes;  // stream byte offset
+                const uint32_t end = pos + n * kOutPageBytes;
+                uint32_t row = pos / kInPageBytes;
+                uint32_t off = pos - row * kInPageBytes;
+                uint32_t dst = base;
+                while (pos < end) {
+                    const uint32_t len = min_u32(end - pos, kInPageBytes - off);
+                    if constexpr (kInPageBytes <= NOC_MAX_BURST_SIZE) {
+                        noc_async_read_one_packet(in.get_noc_addr(row, off, noc), dst, len, noc);
+                    } else {
+                        noc_async_read(in.get_noc_addr(row, off, noc), dst, len, noc);
+                    }
+                    dst += len;
+                    pos += len;
+                    off = 0;
+                    ++row;
+                }
+            }
+            {
+                noc_async_read_barrier(noc);
+            }
+            {
+                for (uint32_t j = 0; j < n; ++j) {
+                    if constexpr (kOutPageBytes <= NOC_MAX_BURST_SIZE) {
+                        noc_async_write_one_packet(
+                            base + j * kOutPageBytes, out.get_noc_addr(p0 + j, 0, noc), kOutPageBytes, noc);
+                    } else {
+                        noc_async_write(base + j * kOutPageBytes, out.get_noc_addr(p0 + j, 0, noc), kOutPageBytes, noc);
+                    }
+                }
+            }
+            stage_slot = stage_slot + 1 == kStageDepth ? 0 : stage_slot + 1;
+        }
+        {
+            noc_async_write_barrier(noc);
+        }
+        return;
+    }
 
     // The CBs carry kAlign bytes of slack so the slots start DRAM-aligned whatever the CB base.
     const uint32_t stage_cb_base = (get_write_ptr(cb_stage) + kAlign - 1) & ~(kAlign - 1);

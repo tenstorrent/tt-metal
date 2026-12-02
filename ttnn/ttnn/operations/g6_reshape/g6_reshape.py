@@ -91,6 +91,14 @@ RM_SHARED_READ = True
 # take alternate bank groups of the core's whole staged range instead of its two stream halves, so each mover
 # issues ~NB / movers writes instead of ~NB, with the same atom count.
 RM_BANK_SPLIT = True
+# rm_page_runs (Refinement 6): when both row sizes are multiples of the buffer alignment, every output page is aligned
+# byte runs of the input stream, moved by NoC alone (no atoms, no image, no CPU copy). False: rm_row_gather for every
+# ROW_MAJOR call. Measured on row split / merge forms (L1 and DRAM): rm_row_gather lost to native 1.4-3.9x there.
+RM_PAGE_RUNS = True
+# rm_page_runs work split: a core takes at least this many bytes of output pages before another core is taken (0: one
+# page per core while pages last). On tiny tensors launch and latency dominate, so fewer, fuller cores win:
+# swept 0 / 256 / 512 / 1024 / 2048 on six L1 + DRAM split / merge forms, 256 best or tied on every one.
+RM_PAGE_RUNS_MIN_CORE_BYTES = 256
 
 # BB-05: L1 the model leaves to the op on every core.
 L1_OP_BUDGET = 1347776
@@ -130,6 +138,8 @@ def _knobs():
         RM_FOLD,
         RM_SHARED_READ,
         RM_BANK_SPLIT,
+        RM_PAGE_RUNS,
+        RM_PAGE_RUNS_MIN_CORE_BYTES,
         MOVER_NOCS,
         L1_OP_BUDGET,
     )
@@ -396,7 +406,7 @@ def _core_bytes(stage_slot, image_slot, plan):
     return MOVERS_PER_CORE * (STAGE_DEPTH * stage_slot + IMAGE_DEPTH * image_slot + plan)
 
 
-def _split_atoms(atoms_total, grid, two_halves=None, atoms_share_tiles=False):
+def _split_atoms(atoms_total, grid, two_halves=None, atoms_share_tiles=False, min_core_atoms=1):
     """Atoms [0, atoms_total) over min(max_cores, atoms_total) cores taken row-major from the grid, each
     core's range split over its movers. Returns (num_cores, roles per mover, max atoms of any mover).
 
@@ -406,7 +416,7 @@ def _split_atoms(atoms_total, grid, two_halves=None, atoms_share_tiles=False):
     the core's last atom) would idle mover 1 (f120 +14%); with one atom per output tile (dst H <= atom_rows) and
     several atoms per core, both movers would walk every tile of the core (q364 +13%)."""
     max_cores = grid.x * grid.y if MAX_CORES is None else min(MAX_CORES, grid.x * grid.y)
-    num_cores = min(max_cores, atoms_total)
+    num_cores = min(max_cores, -(-atoms_total // min_core_atoms))
     roles = [[] for _ in range(MOVERS_PER_CORE)]
     max_mover_atoms = 0
     for i in range(num_cores):
@@ -531,9 +541,18 @@ class _RmPlan(_CoreRangesMixin):
     shared_read: bool  # one covering read per core, shared by its movers (RM_SHARED_READ)
     bank_split: bool  # movers split the core's bank groups (RM_BANK_SPLIT)
     l1_banks: bool  # the tensors are L1 interleaved (NUM_L1_BANKS banks, L1 alignment), else DRAM
+    page_runs: bool  # rm_page_runs: atom = one whole output page, moved by NoC alone (RM_PAGE_RUNS)
 
-    regime = "rm_row_gather"
     atom_rows = 1
+
+    @property
+    def regime(self):
+        return "rm_page_runs" if self.page_runs else "rm_row_gather"
+
+    @property
+    def out_page_slot_bytes(self):
+        """The output page slot the plan assumes (checked against the allocated output)."""
+        return self.w_out * self.elem if self.page_runs else self.atoms_per_page * self.dram_align
 
     @property
     def out_pages(self):
@@ -591,13 +610,21 @@ def _make_rm_plan(in_shape, out_shape, elem, grid, dram_align, l1_banks=False):
     if not 0 <= read_gap <= dram_align:
         raise ValueError(f"g6_reshape: RM_READ_GAP_BYTES must be in [0, {dram_align}], got {read_gap}")
 
-    num_cores, roles, max_mover_atoms = _split_atoms(atoms_total, grid)
-    block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(
-        max_mover_atoms, lambda n: _rm_slot_bytes(n, s_bound, dram_align, read_gap, RM_FOLD == "linear")
+    page_runs = RM_PAGE_RUNS and (w_in * elem) % dram_align == 0 and (w_out * elem) % dram_align == 0
+    if page_runs:
+        # atom = one output page; staging holds a block's stream range (+ A of slack to start it aligned).
+        atoms_per_page, atoms_total, s_bound = 1, rows_out, 1
+        slot_fn = lambda n: (n * w_out * elem + dram_align, 0, 0)
+    else:
+        slot_fn = lambda n: _rm_slot_bytes(n, s_bound, dram_align, read_gap, RM_FOLD == "linear")
+    num_cores, roles, max_mover_atoms = _split_atoms(
+        atoms_total, grid, min_core_atoms=max(1, -(-RM_PAGE_RUNS_MIN_CORE_BYTES // (w_out * elem))) if page_runs else 1
     )
+    block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(max_mover_atoms, slot_fn)
     # The shared read stages the core's whole range (every mover's single block) in one CB.
     shared_read = (
-        RM_SHARED_READ
+        not page_runs
+        and RM_SHARED_READ
         and RM_FOLD == "linear"
         and MOVERS_PER_CORE > 1
         and STAGE_DEPTH == 1
@@ -627,6 +654,7 @@ def _make_rm_plan(in_shape, out_shape, elem, grid, dram_align, l1_banks=False):
         # mover count) stays DRAM-only.
         bank_split=shared_read and RM_BANK_SPLIT and atoms_per_page == 1 and not l1_banks,
         l1_banks=l1_banks,
+        page_runs=page_runs,
     )
 
 
@@ -741,6 +769,7 @@ def _rm_compile_args(plan, cb_stage, cb_image, cb_plan, mover):
         mover,
         MOVERS_PER_CORE,
         int(plan.l1_banks),
+        int(plan.page_runs),
     ]
 
 
@@ -749,7 +778,7 @@ def _build_descriptor(plan, input_tensor, output_tensor):
     in_accessor = ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
     out_accessor = ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
     common_args = [input_tensor.buffer_address(), output_tensor.buffer_address()]
-    row_major = plan.regime == "rm_row_gather"
+    row_major = isinstance(plan, _RmPlan)
     kernel_source = RM_KERNEL if row_major else KERNEL
     compile_args_fn = _rm_compile_args if row_major else _tile_compile_args
 
@@ -859,12 +888,10 @@ def g6_reshape(input_tensor: ttnn.Tensor, shape, padded_shape=None) -> ttnn.Tens
             raise RuntimeError(
                 f"g6_reshape: output holds {output_tensor.buffer_num_pages()} pages, geometry expects {plan.out_pages}"
             )
-        if plan.regime == "rm_row_gather" and output_tensor.buffer_aligned_page_size() != (
-            plan.atoms_per_page * plan.dram_align
-        ):
+        if isinstance(plan, _RmPlan) and output_tensor.buffer_aligned_page_size() != plan.out_page_slot_bytes:
             raise RuntimeError(
                 f"g6_reshape: output page slot is {output_tensor.buffer_aligned_page_size()} B, "
-                f"rm_row_gather assumes {plan.atoms_per_page * plan.dram_align} B"
+                f"{plan.regime} assumes {plan.out_page_slot_bytes} B"
             )
         descriptor = _build_descriptor(plan, input_tensor, output_tensor)
         _DESCRIPTOR_CACHE[key] = descriptor

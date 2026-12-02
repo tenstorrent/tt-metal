@@ -10,3 +10,4 @@
 {"event":"test_run","refinement":2,"result":"pass","detail":"unit dir 139/139; golden slice ROW_MAJOR+16x1x5120 26/26; flagged ~2900 ns warm (bank fold ~4300); MOVER_NOCS native kept","ts":"2026-11-27T22:04:07+01:00"}
 {"event":"test_run","refinement":3,"status":"pass","test":"unit dir + golden slice","note":"flagged 2915->1878 ns, 3844 2897->1844; levers plan-free permute, shared read, bank split","ts":"2026-11-27T22:29:09+01:00"}
 {"event":"test_run","status":"pass","test":"test_model_call_forms.py","detail":"38/38: bf8b/L1/sharded views, 3-arg relabel, L1 tile+RM copies vs native","ts":"2026-12-02T11:06:37+01:00"}
+{"event":"fix_applied","detail":"rm_page_runs regime (aligned split/merge RM: NoC-only page moves, no zones, min 256 B/core): L1 7x96 1.55->0.95x native, 64x64 1.87->1.00x, 128x512 3.86->0.95x; DRAM 128x512 2.91->1.00x","ts":"2026-12-02T11:22:42+01:00"}

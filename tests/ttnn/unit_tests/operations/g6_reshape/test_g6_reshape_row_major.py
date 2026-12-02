@@ -123,7 +123,7 @@ def test_row_major_cases(case, device):
     src, dst, dtype = case
     ttnn_input = _run_and_check(_input(src, dtype), dst, dtype, ttnn.ROW_MAJOR_LAYOUT, device)
     plan = describe_plan(ttnn_input, list(dst))
-    assert plan["regime"] == "rm_row_gather"
+    assert plan["regime"] in ("rm_row_gather", "rm_page_runs")  # rm_page_runs: Refinement 6
     assert plan["l1_bytes_per_core"] <= L1_OP_BUDGET
 
 
