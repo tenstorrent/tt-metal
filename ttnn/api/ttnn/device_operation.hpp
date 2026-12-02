@@ -36,7 +36,6 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/device_operation_detail.hpp"
 #include "ttnn/compiled_program.hpp"
-#include "ttnn/uncached_workloads.hpp"
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
 
 namespace ttnn::device_operation {
@@ -495,7 +494,7 @@ std::optional<CachedProgramFactory> create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
-    release_completed_uncached_workloads(*mesh_device);
+    program_cache.release_completed();
     auto created = create_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
@@ -611,7 +610,7 @@ std::optional<CachedProgramFactory> use_mesh_workload(
 // Holds `uncached`, a workload just passed to enqueue_mesh_workload but not cached, until the device has finished it.
 // A workload that was not enqueued, or was enqueued during a trace capture, which cannot record an event, is destroyed
 // now.
-inline void retire_uncached_mesh_workload(
+inline void hold_uncached_mesh_workload(
     ttnn::MeshDevice& mesh_device, std::optional<CachedProgramFactory>&& uncached, bool enqueued) {
     if (!uncached.has_value() || !enqueued) {
         return;
@@ -620,7 +619,7 @@ inline void retire_uncached_mesh_workload(
     if (cq.trace_id().has_value()) {
         return;
     }
-    retire_uncached_workload(mesh_device, cq.enqueue_record_event_to_host(), std::move(*uncached));
+    mesh_device.get_program_cache().hold_until_complete(cq.enqueue_record_event_to_host(), std::move(*uncached));
 }
 
 // Tells graph capture which program factory the operation used.
@@ -699,7 +698,7 @@ void launch_operation_with_adapter(
     } else {
         auto uncached = use_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, mesh_device, lookup, enqueue);
-        retire_uncached_mesh_workload(*mesh_device, std::move(uncached), enqueued);
+        hold_uncached_mesh_workload(*mesh_device, std::move(uncached), enqueued);
     }
 
     // Stash factory identity after adapter work so nested function_end events cannot consume it.

@@ -9,8 +9,6 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 
-#include "ttnn/uncached_workloads.hpp"
-
 namespace ttnn {
 
 namespace device {
@@ -88,10 +86,7 @@ void enable_program_cache(MeshDevice& device) { device.enable_program_cache(); }
 
 void disable_and_clear_program_cache(MeshDevice& device) { device.disable_and_clear_program_cache(); }
 
-void close_device(MeshDevice& device) {
-    ttnn::device_operation::detail::drain_uncached_workloads(device);
-    device.close();
-}
+void close_device(MeshDevice& device) { device.close(); }
 
 bool is_wormhole_or_blackhole(tt::ARCH arch) { return arch == tt::ARCH::WORMHOLE_B0 or arch == tt::ARCH::BLACKHOLE; }
 

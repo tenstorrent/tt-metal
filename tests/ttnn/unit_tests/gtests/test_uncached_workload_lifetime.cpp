@@ -31,7 +31,6 @@
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
-#include "ttnn/uncached_workloads.hpp"
 
 namespace uncached_workload_lifetime_test {
 
@@ -286,7 +285,7 @@ protected:
         return std::vector<uint32_t>(mesh_device_->shape().mesh_size(), value);
     }
 
-    size_t num_pending() const { return ttnn::device_operation::detail::num_pending_uncached_workloads(*mesh_device_); }
+    size_t num_pending() const { return mesh_device_->get_program_cache().num_held(); }
 
     // Launches the gated op with the program cache disabled. What its factory allocated must stay allocated while the
     // op waits at the gate, and be released once the op has finished.
@@ -309,7 +308,7 @@ protected:
         if (owned_semaphore) {
             EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
         }
-        ttnn::device_operation::detail::release_completed_uncached_workloads(*mesh_device_);
+        mesh_device_->get_program_cache().release_completed();
         EXPECT_EQ(num_pending(), 0u);
         EXPECT_LT(l1_allocated(), held) << "The factory's allocation should be held until the op has finished";
     }

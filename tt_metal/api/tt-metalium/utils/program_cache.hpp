@@ -7,13 +7,16 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/unique_any.hpp>
 
+#include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <utility>
@@ -163,10 +166,31 @@ struct ProgramCache {
 
     std::size_t num_entries() const { return this->cache_.size(); }
 
+    // Workloads enqueued but not cached, e.g. because the cache is disabled. The host must keep everything a workload's
+    // program factory allocated for it (GlobalSemaphores, buffers, op-owned tensors, kernel binaries) until the device
+    // has finished it, so each is held until `completion`, a host-notify event recorded after its enqueue on the
+    // command queue that ran it, completes. clear() does not release them; those still held when the cache is
+    // destroyed are released with its entries.
+
+    // Releases the completed held workloads, then holds `workload`. Waits for the oldest if too many are held.
+    void hold_until_complete(distributed::MeshEvent completion, CachedProgramFactory&& workload);
+
+    // Releases the held workloads whose events have completed. Does not wait.
+    void release_completed();
+
+    std::size_t num_held() const;
+
 private:
+    struct HeldWorkload {
+        distributed::MeshEvent completion;
+        CachedProgramFactory workload;
+    };
+
     bool is_enabled_ = true;
     bool allow_cache_misses_ = true;
     std::unordered_map<ProgramCacheKey, CachedProgramFactory, ProgramCacheKeyHasher> cache_;
+    mutable std::mutex held_mutex_;
+    std::vector<HeldWorkload> held_;  // in enqueue order
 };
 
 }  // namespace tt::tt_metal::program_cache::detail
