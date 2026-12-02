@@ -73,6 +73,19 @@ Six one-clip jobs on the served tree 9cf21b09f31b, hedgehog start frame seed 44,
 - 09:47: after task 1143's job 200 the broker isolated chip 18 (AER burst) and held the device for its own recovery
   (`fasth3-box-health blx04`: "broker mid-recovery ... held for self-heal"). Jobs 201, 203, 205 keep their places.
 
+## Run 4216 (from 09:58): after the host reboot
+
+- 09:51 to 09:56: the broker power-cycled blx04 for chip 18 (its job 218), the host rebooted. Jobs 201, 203, 205
+  expired in the line ("the host rebooted since it was queued"), every detached job of runs 4183 and 4207 died
+  (q1, q2, q3, pgs2, ma, mb, own2). No clip had been rendered: `out/` was empty.
+- 09:59 relaunched, detached from run 4216, the own pairs first (three places a task):
+  s1 = ma (v1tm025) then e1 (v1t.b) then og; s2 = mb (v1tm025.b) then ox then of; s3 = e0 (v1t) then oq.
+  ma is job 223 (started 10:01), mb job 224. e0 and e1 carry the 4-forward clips of both scenes through
+  `extra-<label>.plan` (and the 8-forward alley clip as optional), as before.
+- The watcher is `own3` of run 4216 (same own1150.sh); `after1150.sh` (pgs2) is not relaunched: the watcher builds
+  the pairs, the last run rebuilds the whole page with `./page1150.sh pairs method proof index table`.
+- probe1150.sh now looks at run 4216's s1, s2, s3, own3.
+
 ## Next run (woken by probe1150.sh)
 
 1. `bash probe1150.sh` says why. `/home/smarton/fasth3/data/t1150/own/own.log`, `told/`, each chain's `.results`.
