@@ -190,20 +190,40 @@ jN.state (job ids), jN.log, jN.exported (after its post), jN.done (rc at exit) h
   seqv.rc), then starts arm1122.sh, sub1122.sh and chain1122.sh as seqv1122.sh does. Expect arm a dddsss (dddsssss at 8) with no
   request switch, arm c full attention, noise sha equal in the set.
 
+## Run 4151 (03:55 to about 04:15 PST 12-02): the Mystic 0.25 file read
+- Job 137 (chain j11) ended exit 0 at 03:53 PST; 13 clips exported (index.jsonl 93 rows). Records: noise sha equal inside every
+  set; `arm_a_fault` empty on every arm a row (index rows have no `arm` key: take it from the clip name). a = c bit for bit
+  (latent sha) on ex4 10 s (b too), ex1 10 s, ex4s 6 s, ex4s 10 s; only the two 6 s text sets ran dddsssss in arm a.
+- Read (7 sheets): both still sheets of v1tm025-ex1-6 and v1tm025-ex4-6, still-1 of ex1-10, ex4-10, ex4s-10. Car scene 6 s:
+  a has brighter outlines in the change panels (1.14 against 0.62, 1.22 against 0.66), flat panels dark in both; hedgehog 6 s:
+  no difference seen. README section MYSTIC 0.25 FILE, NOT CHECKED, VARIANTS and JOBS lines written; notify sent
+  (look-v1tm025.notify.txt, 1862 bytes).
+- Read under the exception for user message 2377, part (1): 'checking that the 10Eros-Max model is correct ... the as-served
+  and full-attention arms', taken to cover the served file with Mystic fused (the user's words: 'did you fix the sulphur
+  variants the same way you fixed hyperflow?'). The hand-off says so.
+- Found: clips/v1tm025-ex4-10-f8-a-s42.mp4 (the job's first clip) differs from b and c at equal latent and audio sha: 33 of
+  243 decoded frames, PSNR 73 dB at the worst, 85 dB mean (ffmpeg psnr through fasth3-cpu). Not visible; cause not looked
+  for. In README and NOT CHECKED.
+- measure1122.sh rerun detached as `measure` (run 4151; rc in state/runs/4151/measure.rc): TABLE.txt gets job 137's rows
+  when it ends.
+- Chain j12: started 03:55 PST by seqw (run 4142), its first submit refused: 8 FastH3 jobs already wait on blx04 (at most 8);
+  the chain retries by itself and is next of those waiting. No job id yet at 04:05 PST.
+- Obligations: progress filed for o408, o379 and o413 at about 04:10 PST. No receipt yet: the orders are fixes this task
+  does not land, and a plain receipt can close an obligation (o364 closed on task 1098's receipt with the order not met).
+
 ## Next wake (replaces the lists above)
-1. `cat j11.state`; `cat ../state/runs/4121/seqv.rc` (0 = chain j11 ended and exported); `arm.j11.notify.txt` is the facts
-   text the watcher sent. A chain that ended exit 7 submits one more job by itself (max 2 a chain): wait for seqv.rc.
-2. Records of the v1tm025 clips (clips/index.jsonl): noise sha equal inside a set; forwards of arm a against arm c;
-   `python3 -I -c "import facts1122"`-style check with `arm_a_fault` (empty on every arm a row). Serving sends the dense-job
-   switch for this file on ("image", 8) always and on ("text", 8) over 6 s: expect a = c at 10 s text and on the start frame,
-   a with sparse forwards at 6 s text only.
-3. Read crops/look/v1tm025-*-still-*.png (a against c), `ttp detach measure -- bash tt-project/t1122/measure1122.sh` (from
-   the root), one notify under 1900 bytes with what I see, README section for the Mystic file (edit README.reading.new,
-   copy to README.reading, cat README.head README.reading > README), NOT CHECKED and JOBS lines.
-4. Chain j12 (v1t start frame 10 s, seed 45): `cat j12.state`, `cat ../state/runs/4142/seqw.rc`, arm.j12.notify.txt. When its
-   job has ended: records (arm a forwards dddsss, no request switch, `arm_a_fault` empty; noise sha equal to arm c's), read
-   crops/look/v1t-ex4s-10-f6-s45-still-*.png, the pair pairs/v1t-ex4s-10-f6-s45-c-vs-a.mp4, measure1122.sh, one notify,
-   README (EROSMAX section: replace 'not rendered yet'; NOT CHECKED; VARIANTS; JOBS). Not ended yet: hand off waiting on
-   `ttp detach --check .../state/runs/4142/seqw.rc`.
-5. out/*/*.yuv gone; tp-commit; receipts for o408, o379, o413 (this task's; o423, o425, o426 are other tasks') once the
-   Mystic reading and the j12 reading are in the folder; result.json `message` with the whole answer.
+1. `cat j12.state`; `cat ../state/runs/4142/seqw.rc`; `cat ../state/runs/4151/measure.rc` (0: TABLE.txt has job 137's rows;
+   `grep -c v1tm025 /home/smarton/fasth3/private/served-vs-dense/TABLE.txt`); arm.j12.notify.txt is the facts text the
+   watcher sent.
+2. j12's job ended: records of v1t-ex4s-10-f6-{a,c}-s45 (clips/index.jsonl): arm a forwards dddsss with no request switch,
+   `arm_a_fault` empty, noise sha equal to arm c's. Read crops/look/v1t-ex4s-10-f6-s45-still-1.png and -still-2.png (and the
+   f8 ones if the optional pair rendered); pair pairs/v1t-ex4s-10-f6-s45-c-vs-a.mp4. Then
+   `ttp detach measure -- bash tt-project/t1122/measure1122.sh` (from the root), one notify under 1900 bytes, README
+   (EROSMAX section: replace 'not rendered yet' and the j12 sentence; NOT CHECKED; VARIANTS; JOBS; edit README.reading.new,
+   copy to README.reading, cat README.head README.reading > README).
+3. j12 not ended: `ttp obligation progress o408` and `o379` with the state, hand off waiting on the same probe.
+4. Final: out/*/*.yuv gone; tp-commit; for o408, o379 and o413 a receipt with `--milestone t1122-folder` (it leaves the obligation
+   open: this task's part is the folder and the reading, not the fix; o423, o425, o426 are other tasks');
+   result.json `message` with the whole answer (HyperFlow, LightX2V, ErosMax file, Mystic file; what clears it; ruled out;
+   not checked; every job id), cells and cells_unrunnable, followups (main from the 1344x768 start picture; the ErosMax
+   tree default is task #1125's).
