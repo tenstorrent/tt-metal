@@ -118,7 +118,7 @@ def word(ratio):
 
 
 def cmp(a, b):
-    """(ratio text, word) of one region. Rule lines of 20:50 PST: no ratio under an ltx-rt number of 0.005; none = no word."""
+    """(ratio text, word) of one region. Rule lines of 20:47 PST 12-01: no ratio under an ltx-rt number of 0.005; none = no word."""
     if a is None or b is None:
         return "none", None
     if b < 0.005:

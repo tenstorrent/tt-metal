@@ -34,13 +34,13 @@ appended before shimmer.py ran on any of these clips (the clips themselves were 
   clips `clips/*-c4-s4[23].mp4` with `clips/index-1119.jsonl`.
 - Run as `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1119/score1119.py ...`.
 
-## State at the first hand-off (run 4085, 20:52 PST 12-01): waiting on the detached measure
-- Detached job `score1119` (pid 3741266), started 20:45 PST, about 35 s a reading, 48 readings and 12 exports: likely
-  done about 21:20 PST. Log `tt-project/state/runs/4085/score1119.log`, exit code `.../score1119.rc`; its last line is
+## State at the first hand-off (run 4085, 20:48 PST 12-01): waiting on the detached measure
+- Detached job `score1119` (pid 3741266), started 20:45 PST, about 17 s a reading, 48 readings and 12 exports: likely
+  done about 21:02 PST. Log `tt-project/state/runs/4085/score1119.log`, exit code `.../score1119.rc`; its last line is
   `score1119: measure done`. A rerun of the same command resumes (it skips what `shimmer1119.jsonl` holds).
 - Scratch folder `/tmp/t1119.n0az1f` (window cuts, two still sheets): remove it at the last hand-off.
 - First readings: HyperFlow ex4 seeds 42 and 43 read 0.001 whole frame and 0.000 window on both trees: a scene that
-  hardly shimmers at all. Two dated lines for such numbers were added to RULE.txt at 20:50 PST.
+  hardly shimmers at all. Two dated lines for such numbers were added to RULE.txt at 20:47 PST.
 - clips-folder cell: checked at 20:45 PST with ffprobe: 30 clips in clips/ and 18 pairs in pairs/, all h264 with aac
   sound, 10.125 s (243 frames; the 6 served stream clips are fragmented files with no frame count in the header).
 
