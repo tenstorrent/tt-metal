@@ -72,6 +72,10 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    // The cache's per-shard chunk length when the cache is striped by another chunk than the one q comes from (a
+    // pass of fewer rows than the cache's block-cyclic period). It replaces block_cyclic_chunk_local in the remap's
+    // layout; block_cyclic_chunk_local stays the chunk q is cross-checked against. Unset = the op as it was.
+    std::optional<uint32_t> block_cyclic_cache_chunk_local = std::nullopt);
 
 }  // namespace ttnn::transformer

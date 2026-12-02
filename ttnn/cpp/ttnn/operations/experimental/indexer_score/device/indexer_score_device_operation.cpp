@@ -465,6 +465,9 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         fused_mesh_cols,
         fused_route_plan_hash,
         attrs.key_stripe_split,  // bakes the reader's invP divisors: unsplit vs tp-split must not share a program
+        // A query slab apart from the key stripe is a define of the reader and shapes the host geometry.
+        attrs.query_slab_rows.has_value(),
+        attrs.query_slab_rows.value_or(0u),
         tensor_args);
 }
 
@@ -929,7 +932,9 @@ ttnn::Tensor launch_indexer_score(
     // layer terms below (see tensor_args_t::cache_batch_idx_tensor). nullopt = the scalar path.
     std::optional<ttnn::Tensor> cache_batch_idx_tensor = std::nullopt,
     uint32_t index_cache_num_layers = 1,
-    uint32_t index_cache_layer_idx = 0) {
+    uint32_t index_cache_layer_idx = 0,
+    // Query slab rows apart from the key stripe (see operation_attributes_t::query_slab_rows). nullopt = derived.
+    std::optional<uint32_t> query_slab_rows = std::nullopt) {
     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
     const auto [cluster_axis, seq_subshard_axis] = split_seq_shard_axes(seq_shard_axes, allow_subshard);
     using OperationType = ttnn::operations::experimental::indexer_score::IndexerScoreDeviceOperation;
@@ -989,16 +994,45 @@ ttnn::Tensor launch_indexer_score(
             "indexer_score fused: block_cyclic_sp_axis ({}) must equal cluster_axis (the ring axis)",
             *block_cyclic_sp_axis);
     }
+    TT_FATAL(
+        !query_slab_rows.has_value() || (full_mesh && block_cyclic_chunk_local.has_value()),
+        "indexer_score: query_slab_rows is supported only on the fused full-mesh ring with a block-cyclic key "
+        "cache (ring_indexer_score_dsa, cluster_axis=None, block_cyclic_chunk_local set)");
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt;
     uint32_t key_stripe_split = 1;  // >1 only for a TP-deduplicated (GLM-5.3) key cache; see below
     if (full_mesh && block_cyclic_chunk_local.has_value()) {
         const uint32_t sp = q.device()->get_view().shape().mesh_size();
         const uint32_t query_chunk_local = *block_cyclic_chunk_local;
-        TT_FATAL(
-            query_chunk_local == Sq,
-            "indexer_score fused full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
-            query_chunk_local,
-            Sq);
+        if (query_slab_rows.has_value()) {
+            // A pass of fewer rows than the cache's period: block_cyclic_chunk_local names the KEY stripe of a
+            // device, and the queries rotate over SP slabs of query_slab_rows, each device holding one of the
+            // inner mesh axis' windows of its slab.
+            const auto mesh_shape = q.device()->get_view().shape();
+            const uint32_t inner = fused_ring->column_major ? mesh_shape[0] : mesh_shape[1];
+            TT_FATAL(
+                key_compression_ratio == 1,
+                "indexer_score: query_slab_rows supports key_compression_ratio 1 only (got {})",
+                key_compression_ratio);
+            TT_FATAL(
+                *query_slab_rows == Sq * inner,
+                "indexer_score fused full-mesh query_slab_rows ({}) must equal q_isl ({}) x the inner mesh "
+                "dimension ({})",
+                *query_slab_rows,
+                Sq,
+                inner);
+            TT_FATAL(
+                query_chunk_local % tt::constants::TILE_WIDTH == 0 && Sq <= query_chunk_local,
+                "indexer_score fused full-mesh with query_slab_rows: the key stripe block_cyclic_chunk_local "
+                "({}) must be tile-aligned and hold q_isl ({}) rows",
+                query_chunk_local,
+                Sq);
+        } else {
+            TT_FATAL(
+                query_chunk_local == Sq,
+                "indexer_score fused full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
+                query_chunk_local,
+                Sq);
+        }
         TT_FATAL(
             query_chunk_local % key_compression_ratio == 0,
             "indexer_score: block_cyclic_chunk_local ({}) must be divisible by key_compression_ratio ({})",
@@ -1160,6 +1194,7 @@ ttnn::Tensor launch_indexer_score(
     tensor_args.cache_batch_idx_tensor = std::move(cache_batch_idx_tensor);
     operation_attributes.index_cache_num_layers = index_cache_num_layers;
     operation_attributes.index_cache_layer_idx = index_cache_layer_idx;
+    operation_attributes.query_slab_rows = query_slab_rows;
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 
@@ -1271,7 +1306,8 @@ ttnn::Tensor ring_indexer_score_dsa(
     const std::optional<ttnn::Tensor>& cache_batch_idx_tensor,
     uint32_t index_cache_num_layers,
     uint32_t index_cache_layer_idx,
-    uint32_t full_mesh_outer_axis) {
+    uint32_t full_mesh_outer_axis,
+    std::optional<uint32_t> query_slab_rows) {
     // Fused DSA: same knobs as indexer_score_dsa (relu, one plane, no pool, real weights) + the all-gather it
     // subsumes. The factory auto-reserves the AG worker column(s) off the compute rectangle.
     ttnn::operations::experimental::indexer_score::FusedRingConfig fused_ring;
@@ -1383,7 +1419,8 @@ ttnn::Tensor ring_indexer_score_dsa(
         valid_end_tensor,
         cache_batch_idx_tensor,
         index_cache_num_layers,
-        index_cache_layer_idx);
+        index_cache_layer_idx,
+        query_slab_rows);
 }
 
 }  // namespace ttnn::experimental
