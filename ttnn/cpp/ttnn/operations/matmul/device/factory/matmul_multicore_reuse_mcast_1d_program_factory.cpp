@@ -3550,10 +3550,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // the bias add keeps reading the partials buffer via SrcA. The alias is handed to the compute
     // kernel as the MM_PARTIALS_RELOAD_ALIAS define plus its own binding, which selects the alias
     // reload path there. Without bias the reload reads the partials buffer and the flag is set on it.
-    // Not on Quasar: there unpack-to-dest is a mode of the whole compute kernel, not of one buffer, and the
-    // partials are reloaded through SrcA (as in the sparse matmul factory).
-    const bool reload_partials_to_dest =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && device.arch() != tt::ARCH::QUASAR;
+    // Quasar's buffers cannot move the alias's read pointer, so with a fused bias the reload stays on SrcA there
+    // (#67010).
+    const bool reload_partials_to_dest = fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 &&
+                                         !(device.arch() == tt::ARCH::QUASAR && bias_tensor.has_value());
     const bool bias_reload_alias = reload_partials_to_dest && bias_tensor.has_value();
 
     // ------------------------------------------------------------------
