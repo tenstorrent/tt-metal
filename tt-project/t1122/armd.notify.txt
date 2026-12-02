@@ -1,0 +1,10 @@
+task #1122, HyperFlow arm d read (blx04 job 096, exit 0): ltx-rt 9cf21b09f31b with every switchable optimization of ours off shows no shimmer in the crops; the served default does.
+Arm d = every forward dense (dddddddd, read from the log), no low-res first forwards, accurate/HiFi4 matmuls (DiT and VAE decode), no step cache, no AdaLN precompute. Still on in arm d: the ltx-rt VAE decode code itself and any ltx-rt change that has no switch (arm e, tt-metal main, job 106, shows those). Same start noise as arms a-c: video sha256 3fde9827836fc7a0 (seed 42), 79fed4900cfd250f (seed 43), in every record.
+What I see in the crops, 10 s text 1344x768 (an AI read stills, 8-frame crops and difference panels; nobody watched motion):
+- ex4 seed 42: arm a (as served, LLdddsss) shows the label lettering and hose edges changing in place; b (LLdddddd), c (dddddddd) and d are dark there; d has c's picture, slightly shifted.
+- ex1 seed 42: a shows the car outline, window frames and lettering changing; b faint; c and d dark, d like c.
+- ex4 seed 43: a shows the "Greenfield!" lettering outline changing; b a faint outline; c and d dark apart from faint lines along the hose edges.
+So among arms a-d only the 3 Sol-Attn sparse forwards add shimmer; matmul fidelity, step cache and AdaLN precompute (c against d) change nothing I can see. Not shown yet: main (arm e) and LightX2V (jobs 103, 105, 106 wait behind three other jobs).
+The chat agent's first.py (data, no verdict; text clips, windows not proven still): sign window a 0.47-0.81, b 0.14-0.18, c 0.14-0.17, d 0.12-0.16 (0.38 on ex1 seed 43, d only); luma at 1 s against frame 0 between -0.3 and +1.2 in all arms; sharpness frame 0 / frame 24 1.02-1.42.
+Device seconds a clip, warm, from the job logs (no timing run): a 14.8-14.9, b 17.1-17.5, c 20.2-20.9, d 30.4-30.8 at 10 s (3.45 s a dense forward against 2.25 s), d 16.7 at 6 s.
+Folder: /home/smarton/fasth3/private/served-vs-dense/ (clips/, pairs/ with -d-vs-a and -d-vs-c, crops/look/, TABLE.txt). Not checked: motion by eye, audio, 6 s arms a-c, start-frame clips.
