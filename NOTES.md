@@ -1,30 +1,31 @@
 # Task 1135 notes (adapter merge on base H3)
 
-Written 2026-12-02 01:40 PST by run 4117, updated 02:45 PST by run 4135. No code change so far: this branch equals origin/ltx-rt plus this file.
+Written 2026-12-02 01:40 PST by run 4117, updated 02:45 PST by run 4135 and 06:25 PST by run 4170. No code change:
+this branch equals origin/ltx-rt plus this file.
 
-## Where things are
-- Results: `/home/smarton/fasth3/private/adapter-merge/` (TABLE.txt, layers-hyperflow.tsv, NOISE-LEVEL.txt, RULE.txt,
-  RULE-ex4.txt, READING.txt, MAXERR-hyperflow.txt; later SHEET-ex4.txt, SHEET-c4.txt and their pictures and pairs).
-  Never rewrite RULE.txt or RULE-ex4.txt.
-- Scripts: `tt-project/t1135/` in the project root (tp-commits f579fe73c3b5, 8cb258de3749, 68c176c8d369, 0abd213a9299).
-- Scratch: `/home/smarton/fasth3/data/t1135/` (blx04 ledger #6944; results folder #6943).
-- Run 4117's `ex4b` died at 02:32 PST (rc 7 from arm B's rc 137): the host ran out of memory (user.slice peak
-  553.7 GB of 566 GB, `memory.events oom_kill 3`); the kernel killed arm B after forward 2 and task #1124's
-  `ref-ex4-hf` (after forward 3) and `ref-r1` (in its decode). Run 4135 stopped run 4117's `lxtable` and `c4b`.
-- Detached jobs of run 4135 (started 02:41 PST), logs and rc files in `tt-project/state/runs/4135/`:
-  - `ex4b`: hedgehog A/B (ex4 seed 44). Arm B restarted from forward 2 in `data/t1135/ab-ex4-b` (6 forwards of about
-    20.5 min, then the decode: about 05:00 PST); then it waits up to 4 h for #1124's `data/t1124/ref-ex4-hf/DONE`
-    (arm A: #1124 must rerun it, 5 forwards of 23 min and the decode), copies it to `ab-ex4-a` and writes the sheet.
-    Arm B now runs with `choom -n 1000` (the kernel's first pick), gives way under 30 GB of free host memory and starts
-    again (up to 6 starts) once 170 GB is free. Exit codes: 3 rc wait, 4 weights incomplete, 5 memory wait, 6 cd,
-    7 arm B failed, 8 pair wait, 9 copy, 10 sheet, 12 stopped for memory 6 times.
-  - `lxtable`: starts when `ab-ex4-b/DONE` or `ex4b.rc` exists: LightX2V measure, hash, cache, table (about 40 min).
-  - `c4b`: starts when `lxtable.rc` exists: the c4 seed 42 A/B and its sheet (about 3.3 h; arm A is #1124's `ref-r1`,
-    which needs only its decode rerun).
-  Relaunch pattern (from `/home/smarton/fasth3/data/t1135`):
-  `ttp detach ex4b --cores 4 --results 'ab-ex4-b/forward*.pt' -- tt-project/t1135/ab1135.sh ex4`.
-- First numbers of the hedgehog A/B (arm B against the authors' side branch, `ab-ex4-b/progress.jsonl`): forward 1
-  (same input) model output differs by 0.50% (cosine 0.999993), forward 2 by 0.32% with its input 0.004% apart.
+## Where things are (06:25 PST)
+- Results: `/home/smarton/fasth3/private/adapter-merge/` (ledger #6943). Never rewrite NOISE-LEVEL.txt, RULE.txt,
+  RULE-ex4.txt or RULE-ex4lx.txt.
+- Scripts: `tt-project/t1135/` in the project root (last tp-commits 1a128016dc6d, 67ab08fcff35).
+- Scratch: `/home/smarton/fasth3/data/t1135/` (ledger #6944).
+- HyperFlow hedgehog A/B (cell ex4, seed 44): done and judged. SHEET-ex4.txt (05:57 PST), LOOK-ex4.txt (06:07 PST):
+  pass by RULE-ex4.txt on stills; the merge explains neither HyperFlow's soft frames 1-4 nor the LightX2V gap.
+  The notify with this result was queued at 06:05 PST in run 4170 (its text says 06:08 PST; over 2000 characters,
+  so its end is cut).
+- c4 seed 42 text case (RULE.txt): not run. Run 4135's `c4b` was stopped at 06:06 PST before it started, to delete
+  the 38 G `ours-hyperflow` while the data folder was near its limit. 39.8 G deleted in run 4170 (ours-hyperflow,
+  hash-hyperflow.jsonl.keep, lossless frames of ab-ex4-a and ab-ex4-b).
+- Run 4135's `lxtable` (LightX2V measure, hash, cache, table) still runs; expected end about 06:45 PST. It fills the
+  LightX2V line of TABLE.txt's READING.
+- Run 4170's `lxab2` (`tt-project/t1135/ablx1135.sh`, log and rc in `tt-project/state/runs/4170/`): the LightX2V A/B
+  of the hedgehog, cell name `ex4lx`. Waits for `runs/4135/lxtable.rc`, notes the table's LightX2V reading, deletes
+  `hash-lightx2v.jsonl.keep` if the table job ended 0, saves our loader's 312 LightX2V weights (38 G, about 11 min),
+  runs arm B (about 1.8 h, restart loop as in ab1135.sh), deletes the saved weights once `ab-ex4lx-b/b.mp4` exists,
+  writes SHEET-ex4lx.txt and its pictures and pairs, deletes both arms' lossless frames. Arm A is a copy of task
+  1124's `ref-ex4-lx` in `ab-ex4lx-a`. Expected end about 08:50 PST. Exit codes: 3 rc wait, 4 weights incomplete,
+  5 memory wait, 6 cd, 7 arm B failed, 9 arm A missing, 10 sheet, 11 weights differ from the table job's load,
+  12 stopped for memory 6 times. Safe to start again from the start (`--resumable`).
+  `lxab` of run 4170 was the same job, stopped after seconds to add result reports to the driver.
 
 ## Step 1 result so far (HyperFlow, all 312 device-merged weights)
 - Adapter change against the bf16 grid: median 0.029 of a step; 95% of entries under half a step.
@@ -34,17 +35,19 @@ Written 2026-12-02 01:40 PST by run 4117, updated 02:45 PST by run 4135. No code
 - Rule: N1, N2, N3, N5, N6 pass; N4 fails (218 of 312 layers) -> the A/B is required.
 - LightX2V: first 23 layers only (error 5.5x the change; nearest keeps about 10%); full run is job `lxtable`.
 
-## Next step on the wake (after `ex4b.rc` exists)
-1. `cat tt-project/state/runs/4135/ex4b.rc; tail -30 tt-project/state/runs/4135/ex4b.log`.
-2. Read `private/adapter-merge/SHEET-ex4.txt`, then look-ex4-*, detail-ex4-*, strips-ex4.png, maps-ex4.png. Judge by
-   RULE-ex4.txt (M1-M3). Write the line on what is seen; say nobody watched motion.
-3. `ttp notify` the A/B result at once: (a) sharpness curve frames 0-12 and last frame, (b) frame difference in still
-   windows, (c) dark.py fit, and whether the merge explains HyperFlow's soft frames 1-4, the 158 against 97 gap, or
-   neither. If the merge is the cause: the fix is a side branch on the device (not small) -> name it as a follow-up
-   with its size. `ttp obligation progress o413 ...` and `o408 ...`.
-4. After `lxtable.rc`: read the LightX2V section of TABLE.txt. After `c4b.rc`: SHEET-c4.txt by RULE.txt.
-5. Final hand-off: delete lossless frames once exported and `data/t1135/ours-hyperflow` (40 GB); close ledger #6944 if
-   the data folder is removed; `tp-commit --check`; obligation receipts for o413 and o408.
+## Next step on the wake (after `runs/4170/lxab2.rc` exists)
+1. `cat tt-project/state/runs/4170/lxab2.rc; tail -30 tt-project/state/runs/4170/lxab2.log`; same for
+   `runs/4135/lxtable.rc` and `.log`.
+2. TABLE.txt: read the LightX2V section and its READING line; check READING.txt still holds for both adapters.
+3. SHEET-ex4lx.txt, then crops-ex4lx-*, look-ex4lx-*, detail-ex4lx-*, strips-ex4lx.png, maps-ex4lx.png (tile the 4x
+   crops with `python_env/bin/python -I` from a mktemp folder). Judge by RULE-ex4lx.txt (M1, M1s, M2, M3 and its
+   number lines). Write LOOK-ex4lx.txt; say nobody watched motion.
+4. `ttp notify` the LightX2V result (under 2000 characters).
+5. Clean up: whatever the chain left in `data/t1135` that no step reads (ours-lightx2v, hash-lightx2v.jsonl.keep,
+   lossless frames); note the G freed. `tp-commit --check`. Obligation receipts for o413 and o408.
+6. Final hand-off `done`, `no_push` (notes only). Fix cell: no small fix; the merge is not the cause for HyperFlow
+   (numbers in LOOK-ex4.txt); for LightX2V by the A/B. The exact alternatives (side branch on the device, fp32
+   weights) are a follow-up only if an A/B shows a visible cost.
 
 ## To disclose in the final hand-off
 - The step-1 notify was queued at 01:23 PST in run 4117 (sent when that run ended).
@@ -57,3 +60,6 @@ Written 2026-12-02 01:40 PST by run 4117, updated 02:45 PST by run 4135. No code
   reference runs; it restarted from its saved forwards, so the clip is the same computation.
 - Scripts changed after the first A/B start (tp-commit 34cd3fcd9c7b): restart loop, 30 GB give-way, forwards saved by
   rename. Arm B's numbers of forwards 1-2 come from the first start.
+- Times written without reading the clock in run 4170: LOOK-ex4.txt first said 06:15 PST (fixed to 06:07 PST); the
+  obligation progress text says 06:15 PST (it was about 06:07 PST); the notify text says 06:08 PST (queued 06:05 PST).
+- The c4 text case of RULE.txt was not run (see above).
