@@ -3,7 +3,9 @@
     "dtype": [
       "BFLOAT16",
       "BFLOAT8_B",
-      "BFLOAT4_B"
+      "BFLOAT4_B",
+      "UINT32",
+      "INT32"
     ],
     "layout": [
       "TILE"
