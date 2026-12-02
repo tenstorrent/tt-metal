@@ -10,8 +10,7 @@ keys. Ring SDPA takes no mask, so the device sees the tokens reordered to
 [valid text | image | text padding] and masks the tail with logical_n. Positions are explicit
 (RoPE is applied before attention), so the reorder is exact for the valid rows.
 
-Ring SDPA measured a ~3% RMSE/std floor at every fidelity, accumulation, chunk size and padded
-length (jobs 249462, 249562). Logged-only controls locate it: torch SDPA in bf16 on CPU (what any
+Logged-only controls separate the op's error from bf16's: torch SDPA in bf16 on CPU (what any
 bf16 implementation gets), and single-chip ttnn SDPA at the full and at shorter lengths.
 """
 
@@ -41,8 +40,7 @@ K_CHUNK_SIZE = 512
 PCC_MIN = 0.9999
 RELATIVE_RMSE_MAX = 0.01
 
-# HiFi2 + fp32 accumulation. HiFi4 + fp32 acc and HiFi2 + bf16 acc measured the same ~3% floor.
-MATH_FIDELITY = ttnn.MathFidelity.HiFi2
+# fp32 accumulation keeps the ring LSE in fp32 between ring iterations (bf16 LSE gave a ~3% floor).
 FP32_DEST_ACC = True
 
 # Sequence lengths for the single-chip SDPA control, to see whether the error grows with N.
@@ -120,8 +118,18 @@ def _metrics(expected: torch.Tensor, actual: torch.Tensor) -> tuple[float, float
     [pytest.param((4, 8), 1, 0, 2, ring_params, ttnn.Topology.Ring, id="bh_galaxy_sp8tp4")],
     indirect=["mesh_device", "device_params"],
 )
+@pytest.mark.parametrize(
+    "math_fidelity",
+    [ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4],
+    ids=["hifi2", "hifi4"],
+)
 def test_attention_krea2(
-    mesh_device: ttnn.MeshDevice, sp_axis: int, tp_axis: int, num_links: int, topology: ttnn.Topology
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    topology: ttnn.Topology,
+    math_fidelity: ttnn.MathFidelity,
 ) -> None:
     torch.manual_seed(0)
     sp_factor = tuple(mesh_device.shape)[sp_axis]
@@ -133,7 +141,7 @@ def test_attention_krea2(
     grid = mesh_device.compute_with_storage_grid_size()
     compute_kernel_config = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
-        math_fidelity=MATH_FIDELITY,
+        math_fidelity=math_fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=FP32_DEST_ACC,
     )
@@ -177,7 +185,7 @@ def test_attention_krea2(
     def report(variant: str, case: Case, n: int, expected: torch.Tensor, actual: torch.Tensor, note: str = ""):
         pcc, rmse_std = _metrics(expected, actual)
         print(  # noqa: T201
-            f"METRIC variant={variant} case={case.name} n={n} q_scale={case.q_scale:g} "
+            f"METRIC variant={variant} fidelity={math_fidelity.name} case={case.name} n={n} q_scale={case.q_scale:g} "
             f"pcc={pcc:.6f} rmse_std={rmse_std:.6f}{note}"
         )
         measured.append((variant, case.name, n, pcc, rmse_std))
@@ -218,37 +226,38 @@ def test_attention_krea2(
         expected = _reference(q, k, v, key_mask, valid)
         report("ring", case, logical_n, expected, actual)
         asserted[case.name] = (expected, actual)
-        if case == CONTROL_CASE:
-            control_expected = expected
 
-    # Controls over the first n tokens (no padding in the control case), against the fp32 reference:
-    # torch SDPA in bf16 on CPU (one kv head, q heads 0-3, keeps the CPU time short), and plain
-    # single-chip ttnn SDPA.
-    q, v, key_mask, valid, _ = case_inputs(CONTROL_CASE)
+    # Controls over the first n tokens of the unpadded cases, against the fp32 reference: torch SDPA
+    # in bf16 on CPU (one kv head, q heads 0-3, keeps the CPU time short), and plain single-chip
+    # ttnn SDPA. The q_scale 3 case runs at the full length only.
     group = NUM_HEADS // NUM_KV_HEADS
-    for n in SINGLE_CHIP_LENGTHS:
-        if n == SEQ_LEN:
-            expected = control_expected
-        else:
-            expected = _reference(q[:, :, :n], k[:, :, :n], v[:, :, :n], key_mask[:n], torch.arange(n))
-        cpu_bf16 = _reference(
-            q[:, :group, :n], k[:, :1, :n], v[:, :1, :n], key_mask[:n], torch.arange(n), dtype=torch.bfloat16
-        )
-        report("cpu_bf16", CONTROL_CASE, n, expected[:, :group], cpu_bf16, note=" heads=0-3")
+    controls = [(CONTROL_CASE, SINGLE_CHIP_LENGTHS), (RING_CASES[2], [SEQ_LEN])]
+    for control_case, lengths in controls:
+        q, v, key_mask, valid, _ = case_inputs(control_case)
+        for n in lengths:
+            if n == SEQ_LEN:
+                expected = asserted[control_case.name][0]
+            else:
+                expected = _reference(q[:, :, :n], k[:, :, :n], v[:, :, :n], key_mask[:n], torch.arange(n))
+            cpu_bf16 = _reference(
+                q[:, :group, :n], k[:, :1, :n], v[:, :1, :n], key_mask[:n], torch.arange(n), dtype=torch.bfloat16
+            )
+            report("cpu_bf16", control_case, n, expected[:, :group], cpu_bf16, note=" heads=0-3")
 
-        tt_q, tt_k, tt_v = (
-            tensor.from_torch(x[:, :, :n], device=mesh_device, mesh_axes=single_chip_mesh_axes) for x in (q, k, v)
-        )
-        tt_out = ttnn.transformer.scaled_dot_product_attention(
-            tt_q,
-            tt_k,
-            tt_v,
-            is_causal=False,
-            program_config=sdpa_program_config,
-            compute_kernel_config=compute_kernel_config,
-        )
-        actual = tensor.to_torch(tt_out, mesh_axes=single_chip_mesh_axes).float()
-        report("single_chip_sdpa", CONTROL_CASE, n, expected, actual)
+            tt_q, tt_k, tt_v = (
+                tensor.from_torch(x[:, :, :n], device=mesh_device, mesh_axes=single_chip_mesh_axes)
+                for x in (q, k, v)
+            )
+            tt_out = ttnn.transformer.scaled_dot_product_attention(
+                tt_q,
+                tt_k,
+                tt_v,
+                is_causal=False,
+                program_config=sdpa_program_config,
+                compute_kernel_config=compute_kernel_config,
+            )
+            actual = tensor.to_torch(tt_out, mesh_axes=single_chip_mesh_axes).float()
+            report("single_chip_sdpa", control_case, n, expected, actual)
 
     for variant, case_name, n, pcc, rmse_std in measured:
         logger.info(f"{variant} {case_name} n={n}: PCC {pcc:.6f}, RMSE/std {rmse_std:.4%}")
