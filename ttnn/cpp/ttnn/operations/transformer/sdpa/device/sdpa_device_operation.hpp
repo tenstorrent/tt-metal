@@ -29,9 +29,9 @@ struct SDPAOperation {
     };
 
     // With runtime_seq_len it is the same program, keyed without the sequence
-    // lengths; a cache hit at another length rebuilds the descriptor and
-    // applies its runtime args (the work split and the K/V chains follow the
-    // length). It is a factory of its own so that the other callers keep the
+    // lengths; a cache hit at another length rewrites the cached program's
+    // runtime args (the work split and the K/V chains follow the length). It
+    // is a factory of its own so that the other callers keep the
     // binding-only hit path.
     struct SDPARuntimeSeqLenFactory {
         static tt::tt_metal::ProgramDescriptor create_descriptor(
