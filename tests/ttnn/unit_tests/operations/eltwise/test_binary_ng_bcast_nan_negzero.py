@@ -40,8 +40,8 @@ def _flush(t):
     return torch.where(t.abs() < 2.0**-126, torch.zeros_like(t), t)
 
 
-def _to_device(t, device):
-    return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+def _to_device(t, device, dtype=ttnn.bfloat16):
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
 def _run(device, ttnn_op, torch_op, a, b):
@@ -100,7 +100,7 @@ def test_snake_beta_row_bcast(device):
     _assert_match(ttnn.to_torch(out), golden)
 
 
-# These ops mishandle -0.0 and subnormals, so the broadcast flushes them to +0.0, as before this fix.
+# These ops mishandle -0.0 and subnormals, so the broadcast flushes them to +0.0.
 FLUSHED = {
     "where": (lambda c, x: ttnn.where(c, x, ttnn.neg(x)), lambda c, x: torch.where(c != 0, x, -x), [1.0, 2.0]),
     "pow": (lambda b, x: ttnn.pow(x, b), lambda b, x: torch.pow(x, b), [0.0, 1.0]),
@@ -109,11 +109,15 @@ FLUSHED = {
 }
 
 
-@pytest.mark.parametrize("op", list(FLUSHED))
-def test_bcast_flushes_negzero_for_some_ops(device, op):
+# where's only LLK broadcast of the condition is the ternary row kernel.
+@pytest.mark.parametrize(
+    "op, kind", [(op, kind) for op in FLUSHED for kind in SHAPES if op != "where" or kind == "row"]
+)
+def test_bcast_flushes_negzero_for_some_ops(device, op, kind):
     ttnn_op, torch_op, x_vals = FLUSHED[op]
-    bcast = _pattern(ROW, [-0.0, 1e-39, -1e-39, 0.0])
-    x = _pattern(FULL, x_vals)
+    bcast_shape, other_shape = SHAPES[kind]
+    bcast = _pattern(bcast_shape, [-0.0, 1e-39, -1e-39, 0.0])
+    x = _pattern(other_shape, x_vals)
     out = ttnn.to_torch(ttnn_op(_to_device(bcast, device), _to_device(x, device)))
     _assert_match(out, _golden(torch_op, _flush(bcast), x))
 
@@ -136,3 +140,13 @@ def test_where_tensor_scalar_bcast(device, kind, bcast, scalar_side):
         out = ttnn.where(_to_device(c, device), _to_device(t, device), s)
         golden = _golden(lambda c_, t_: torch.where(c_ != 0, t_, s), _flush(c), t)
     _assert_match(ttnn.to_torch(out), golden)
+
+
+@pytest.mark.parametrize("kind", list(SHAPES))
+def test_bcast_bfloat8_b(device, kind):
+    # bfloat8_b has no -0.0 or NaN; powers of two keep the shared-exponent blocks and the quotients exact.
+    bcast_shape, other_shape = SHAPES[kind]
+    a = _pattern(other_shape, [1.0, 2.0, -4.0, 0.5])
+    b = _pattern(bcast_shape, [2.0, -0.5, 4.0, 1.0])
+    out = ttnn.divide(_to_device(a, device, ttnn.bfloat8_b), _to_device(b, device, ttnn.bfloat8_b), dtype=ttnn.bfloat16)
+    _assert_match(ttnn.to_torch(out), _golden(torch.div, a, b))
