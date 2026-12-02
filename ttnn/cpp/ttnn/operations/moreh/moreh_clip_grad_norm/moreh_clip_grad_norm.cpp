@@ -69,7 +69,7 @@ Tensor moreh_clip_grad_norm(
         device->arch(),
         compute_kernel_config,
         tt::tt_metal::MathFidelity::HiFi4,
-        /*default_approx_mode=*/true,
+        /*default_approx_mode=*/false,
         /*default_fp32_acc=*/true);
 
     // Loop variable
@@ -128,11 +128,8 @@ Tensor moreh_clip_grad_norm(
         compute_kernel_config_val);
 
     if (error_if_nonfinite) {
-        const auto host_total_norm = output_total_norm.cpu();
         const auto fp32_total_norm =
-            host_total_norm.dtype() == DataType::FLOAT32
-                ? cast_vec<float>(tt::tt_metal::host_buffer::get_as<float>(host_total_norm)).at(0)
-                : cast_vec<float>(tt::tt_metal::host_buffer::get_as<bfloat16>(host_total_norm)).at(0);
+            cast_vec<float>(tt::tt_metal::host_buffer::get_as<bfloat16>(output_total_norm.cpu())).at(0);
         TT_FATAL(
             std::isfinite(fp32_total_norm),
             "The total norm of order {} for gradients from `parameters` is non-finite, so it cannot be "

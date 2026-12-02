@@ -142,8 +142,8 @@ autograd::TensorPtr clip_grad_norm(
         throw std::logic_error("clip_grad_norm: no gradients to clip");
     }
 
-    // step1/step3 currently ignore this (their factories build a default compute config) and accumulate
-    // Sum[|g|^p] in bf16, so the norm is underestimated for gradients of more than ~1k tiles per device (#63505).
+    // With fp32 dest accumulation step1 adds each gradient's Sum[|g|^p] in fp32; per_grad then stores it in the
+    // gradients' dtype.
     const auto compute_config = ComputeKernelConfig::precise();
 
     // A gradient's pieces along its sharded axes add up to its sum; along the other axes each device holds a copy that

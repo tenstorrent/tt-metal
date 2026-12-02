@@ -21,8 +21,8 @@ namespace ttml::core {
 // all-reduced over the mesh axes its parameter's placement says it is sharded on (tensor parallel, FSDP, or both),
 // and counted once along the axes it is replicated on. Replicated gradients must therefore be identical on every
 // device: call this after DDP gradient sync, and all-reduce partial-sum grads first (e.g. Qwen3 QK-norm); otherwise
-// the norm is wrong. Per-gradient sums accumulate in bf16 (moreh step1), so the norm is underestimated for gradients
-// of more than ~1k tiles per device (#63505).
+// the norm is wrong. Each gradient's Sum[|g|^p] accumulates in fp32 (moreh step1) and is stored in the gradients'
+// dtype.
 autograd::TensorPtr clip_grad_norm(
     const serialization::NamedParameters& parameters,
     float max_norm,
