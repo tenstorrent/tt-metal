@@ -1,27 +1,19 @@
-# Task 1254: notes (state at 13:22 PST 12-03, run 4616)
+# Task 1254: notes (state at 15:05 PST 12-03, run 4634: finished)
 
 Rule: /home/smarton/fasth3/private/flicker-17/vae/RULE-VAE17.txt (written 11:45 PST, before any decode; never rewritten).
 Result files: /home/smarton/fasth3/private/flicker-17/vae/ (rows-<stage>.txt, look-*.png, diff-*.png, map-*.png).
-Table: /home/smarton/fasth3/private/flicker-17/vae/TABLE-VAE17.txt. Sections 1 (S) and 2 (R7), the why and the
-departure are written and final (run 4616). Still to write: section 3 (R), section 4 (L), the KEY LINES V/D/F/X
-and the STATE line (remove it).
+Table: /home/smarton/fasth3/private/flicker-17/vae/TABLE-VAE17.txt. All four sections, the KEY LINES V/D/F/X and the departures are
+written and final (run 4634). The table before run 4634: /home/smarton/fasth3/data/t1254/TABLE-VAE17.before-run4634.txt.
 Data: /home/smarton/fasth3/data/t1254/ (S, R7, L, R: saved single decodes, frames, read-<stage>.json and .log).
 
-## Running
+## Ran
 
-`chain1254` (detached from run 4616 at 13:20 PST, after the host power cycle of 13:16 PST killed run 4595's):
-`fasth3-cpu bash tt-project/t1254/chain.sh`, decodes L then R and runs `read1254.py` after each.
-Log and rc: tt-project/state/runs/4616/chain1254.log and .rc.
-Wait: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/4616/chain1254.rc`.
-L: decodes 00 and 01 were saved before the reboot (20 min each at 1344x768) and are reused; decodes 02 and 03
-run from 13:20 PST, then read L, then R (encode, 7 small decodes, read). Expected end 14:20 PST, at the latest 14:45.
-The chain is resumable: saved decodes are reused. After another reboot: start it again with the same command
-(`ttp detach chain1254 --cores 4 --mem-gb 24 --resumable -- tt-project/harness/bin/fasth3-cpu bash
-tt-project/t1254/chain.sh`).
-read1254.py's L stage has not run yet (reviewed by eye in run 4616: luma is float32, joins and pair read as the
-rule says); its first run is in the chain.
+`chain1254` (run 4616, restarted 13:20 PST after the host power cycle) ended rc 0 at 14:34 PST: L and R decoded and read.
+Run 4634 added `check3.py` (the arithmetic of the device's 8-bit join on L's saved decodes) and `strip3.py`
+(diff-L.join-L.cpu.png), both run through fasth3-cpu.
 
-## Read so far (lossless frames; 448x256)
+## Read (lossless frames)
+ (lossless frames; 448x256)
 
 S, the start picture x124 through the authors' VAE (input has no change at all):
 - R17 1.73 text, 1.65 leaves, 1.54 grid median (27 of 28 boxes show it); controls 0.93-1.00.
@@ -50,11 +42,21 @@ and the controls, met in all three (1.73, 1.65, 1.54). Read as V = yes, with thi
 
 Unpack check for L: CPU tile of job 366's first decode against the device frames, luma PSNR 49.55-50.88 dB.
 
+R, the authors' HyperFlow CPU clip whole, chunks aligned (448x256):
+- Input R17 1.89 / 1.94 / 1.85 (excess +2.133 / +1.331 / +0.919); round trip 1.69 / 1.69 / 1.52 (+1.429 / +0.794 /
+  +0.543) = 0.67 / 0.60 / 0.59 x: 'does not add'. The round trip returns about S's step, not the clip's larger one.
+- Round trip against input: PSNR 33.24-34.50 dB, D 3.03 (text 5.75, leaves 4.20: first-pass miss, the VAE's own loss).
+
+L, job 366's latents on CPU against the device's frames (1344x768, frames 0-68):
+- L.dev / L.cpu / L.join R17: text 1.55 / 1.55 / 1.53, leaves 1.70 / 1.73 / 1.69, grid 1.93 / 2.03 / 1.98. Same step.
+- Phase 3: text 1.09 / 0.96 / 1.11, leaves 1.26 / 1.00 / 1.29, grid 1.31 / 1.00 / 1.35: the device's 8-bit join
+  (`_crossfade_uint8`, temporal_minimax_h3.py on ltx-rt) adds at 17k+3; the device's arithmetic does not.
+- check3.py: 8-bit decodes one level apart on 31-32% of luma pixels; there the joined frame = the earlier decode at
+  17k+1, +2 and the later at 17k+3, +4; mean change into 17k+3 is 0.124-0.137 above the float join's.
+- Level: L.dev - L.cpu PSNR 49.65-50.96 dB, D 0.418, even in time, along edges, no seam; boxes 14-16 0.55-0.71.
+- Joins of L.cpu: J1 worse (1.75 / 2.08), J2 1.51 / 1.66, J3 1.55 / 1.73: none helps.
+
 ## Next step
 
-When the chain's rc exists: read rows-L.txt and rows-R.txt (grep the verdict lines: `against`, `the step:`,
-`first-pass`, `stand out`, `Joins`, `->`, `export share`; cut long lines at 300, never print `D per frame`),
-look at diff-L.dev-L.cpu.png, look-L.dev.png, look-L.cpu.png, look-R.rt.png and the maps (map-*-x32-half.png);
-a `FAILED: read` line in the chain log: fix read1254.py (temp file + mv) and rerun that read through fasth3-cpu.
-Then fill sections 3 and 4 and the KEY LINES of TABLE-VAE17.txt (V, D, F, X, export shares, Departures),
-`ttp obligation receipt o413`, and the hand-off (message = the answer for the chat, V/D/F/X first).
+None: the task is handed off done from run 4634 (obligation o413 receipt filed). A fix of the 8-bit join is a
+follow-up in the hand-off, not part of this task.
