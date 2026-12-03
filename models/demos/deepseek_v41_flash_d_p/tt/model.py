@@ -1390,6 +1390,14 @@ class TtDS41Model:
 
     def compress_rope(self, ratio: int) -> CompressRope:
         if ratio not in self._crope:
+            from .compressor import SharedCompressRope, crope_rel7
+
+            if crope_rel7():  # pone Z5: rel7's compressed-layer table, read at positions r j (no table of P's own)
+                ext = weight_source.rope("yarn")
+                if ext is None:
+                    raise ValueError("PONE_P_CROPE_SRC=rel7 needs ROPE_SRC=rel7 (rel7's compact rope tables)")
+                self._crope[ratio] = SharedCompressRope(self.mesh, ext, self.max_seq, ratio)
+                return self._crope[ratio]
             probe = next(i for i in range(self.cfg.n_layers) if self.cfg.ratio(i) == ratio)
             self._crope[ratio] = CompressRope(self.mesh, rope_freqs(self.cfg, probe), self.max_seq, ratio)
         return self._crope[ratio]
@@ -1729,6 +1737,10 @@ class TtDS41Model:
         DECODER_SKIP mode: every loaded compressed layer's source, but under decode none whose readers are all
         decoder layers (their attention never runs: only the KV source's kv_only head; layer 20)."""
         cfg = self.cfg
+        from . import store_api
+
+        if store_api.p_slabs_off():  # (pone Z1: the history is the store's view; no source is gathered, no buffer held)
+            return set()
         skipped = self._decoder_set if self.skip_mode == "decode" else frozenset()
         return {cfg.kv_source_of(i) for i in self.layers if cfg.ratio(i) and i not in skipped}
 
@@ -1905,7 +1917,8 @@ class TtDS41Model:
             return
         for i in sorted(self.index_sources()):
             c = st.compress.get(i)
-            if c is not None and getattr(c.index_k, "k_served", False):
+            # (pone Z1: a slab-less cache has no served rows / decoded-key buffer; its indexer scores the store's keys)
+            if c is not None and getattr(c.index_k, "k_served", False) and not getattr(c.index_k, "off", False):
                 index_keys.prefetch(c.index_k, start)
 
     def take_engram_rows(self, layer: int) -> ttnn.Tensor:

@@ -406,6 +406,56 @@ def key_block_on() -> bool:
     return settings.get("INDEX_K_SOURCE") == "store"
 
 
+def p_slabs_off() -> bool:
+    """pone Z1 (PONE_P_SLABS_OFF=1, default off; wire composes it in Phase B): P keeps NO slot slab of its compressed KV / index keys (the
+    engine's 1_compress_kv_* / 2,4_index_k_* served rows, the P.76 decoded-key buffer, the P.74 / P.75 history-gather buffers) when it reads
+    its history from the store's view (HISTORY_SRC=view) and its index keys from the store (INDEX_K_SOURCE=store) of a paged store: no
+    reader of them is left on that path (G0 test_p_slabs_off_cpu); P's compressor then only publishes its rows to the store. Read per call:
+    the caches built (or released, release_p_slabs) under it stay slab-less."""
+    import os
+
+    if os.environ.get("PONE_P_SLABS_OFF", "0") != "1":
+        return False
+    # (STATIC_TABLES=on reads its attention tables, no view: excluded)
+    return mode() == "paged" and view_on() and key_block_on() and settings.get("STATIC_TABLES") == "off"
+
+
+def release_p_slabs(states, kv=None, log=None) -> dict:
+    """pone Z1 for a P built on its slabs and switched to the store's views afterwards (wire's Phase B: P compiles on its slabs, then
+    HISTORY_SRC=view / INDEX_K_SOURCE=store): every compressed cache of ``states`` (P's slot states; the decoder tail's shared caches
+    belong to their slot state) releases its slabs (TtServedRows.release_slab: own tensors, history-gather and decoded-key buffers),
+    then the engine's served tensors of those configs in ``kv`` (DS41KvCaches: by_config) are freed; 0_window_kv (the served snapshot,
+    the final carry's source) stays. Call it after the switch, before rel7's first capture; it requires p_slabs_off(). -> counts.
+    """
+    import ttnn
+
+    assert (
+        p_slabs_off()
+    ), "release_p_slabs: PONE_P_SLABS_OFF=1 with HISTORY_SRC=view, INDEX_K_SOURCE=store, STORE=paged first"
+    caches = 0
+    for st in states:
+        shared = getattr(st, "shared_compress", ()) or ()
+        for i, c in st.compress.items():
+            if i in shared:
+                continue
+            for cache in (c.ckv, c.index_k):
+                if not getattr(cache, "off", False):
+                    cache.release_slab()
+                    caches += 1
+    tensors = 0
+    by = getattr(kv, "by_config", None) or {}
+    for name, t in list(by.items()):
+        if (
+            name[:2] in ("1_", "2_", "3_", "4_") and t is not None and t.is_allocated()
+        ):  # (compress_kv / index_k configs)
+            ttnn.deallocate(t)
+            tensors += 1
+    out = dict(caches=caches, engine_tensors=tensors)
+    if log is not None:
+        log(f"pone Z1: P's slot slabs released {out}")
+    return out
+
+
 def key_block_view(role: tuple):
     """The installed store's block-cyclic key cache of index source ``role`` = ("keys", layer) (tt/compressor.TtServedRows.
     store_role): [1, 1, crows, 128] bfloat8_b TILE a chip, P's served-key layout, rel7's key values (persistent: never freed).

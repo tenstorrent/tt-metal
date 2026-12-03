@@ -57,6 +57,11 @@ assert (
 CBATCH = (
     os.environ.get("PONE_STORE_CARRY_BATCH", "0") == "1"
 )  # run B's final carries: store_api.final_carries + one put_carries
+# pone Z1: run B's (and the paged latency reps') P states keep no slot slab (store_api.p_slabs_off: with PSTORE_VIEW + PSTORE_KEYBLOCK);
+# run B's own rows for the checks are then the ones P published (recorded at the store's writes), not its slab
+SLABS_OFF = os.environ.get("PONE_P_SLABS_OFF", "0") == "1"
+# pone Z5 on device: SharedCompressRope (rel7's compressed-layer rows at r j, one strided page copy) == CompressRope (P's own table)
+CROPE = os.environ.get("PSTORE_CROPE", "0") == "1"
 RTAG = "pstore-runB"  # (run B's request tag: the switch halos it saves load only for a bind with the same tag)
 LBATCH = (
     os.environ.get("PONE_STORE_LOAD_BATCH", "0") == "1"
@@ -424,6 +429,88 @@ def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
     model.sync()
 
 
+def _crope_rows_equal(model, md, monkeypatch, settings):
+    """pone Z5 on device: for every compression ratio, P's CompressRope (its own table) and SharedCompressRope over rel7's compressed-
+    layer table (built here as rel7 builds it: the checkpoint's precompute_freqs_cis, rope_tables, bf16 [P, 64] replicated) give the
+    same tiled rows a chip for several chunk starts (bit-equal), POS_DYNAMIC on. -> {ratio: {equal, starts}}"""
+    from models.demos.blackhole.deepseek_v41_flash.reference import ref_layer as RL
+    from models.demos.blackhole.deepseek_v41_flash.tt.attention import rope_tables
+    from models.demos.deepseek_v41_flash_d_p.tt.compressor import CompressRope, SharedCompressRope
+    from models.demos.deepseek_v41_flash_d_p.tt.kv import rope_freqs
+
+    monkeypatch.setenv("DS41_POS_DYNAMIC", "on")
+    settings.refresh()
+    ck = os.environ.get("BRINGUP_HF", "/mnt/tt-data/ssinghal/deepseek-v41-flash-1017")
+    old = (RL.CKPT_DIR, RL._model_module)
+    RL.CKPT_DIR, RL._model_module = ck, None
+    try:
+        mod, args = RL.load_model_module(), RL.model_args()
+        npos = MAXSEQ + 64
+        fc = mod.precompute_freqs_cis(
+            args.rope_head_dim,
+            npos,
+            args.original_seq_len,
+            args.compress_rope_theta,
+            args.rope_factor,
+            args.beta_fast,
+            args.beta_slow,
+        )
+    finally:
+        RL.CKPT_DIR, RL._model_module = old
+    c, s = rope_tables(fc)
+    rep_ = ttnn.ReplicateTensorToMesh(md)
+    ext = {
+        k: ttnn.from_torch(
+            v.to(torch.bfloat16).contiguous(),
+            device=md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep_,
+        )
+        for k, v in (("cos", c), ("sin", s))
+    }
+    cfg = model.cfg
+    out = {}
+    for r in sorted({cfg.ratio(i) for i in range(cfg.n_layers) if cfg.ratio(i)}):
+        probe = next(i for i in range(cfg.n_layers) if cfg.ratio(i) == r)
+        own = CompressRope(md, rope_freqs(cfg, probe), MAXSEQ, r)
+        shr = SharedCompressRope(md, ext, MAXSEQ, r)
+        n = CHUNK // r
+        starts = [g0 for g0 in (0, n, 2 * n, own.rows_max - n) if 0 <= g0 and g0 + n <= own.rows_max]
+        eq = True
+        for g0 in starts:
+            a, b = own._rows(g0, n), shr._rows(g0, n)
+            for x, y in zip(a, b):
+                for k in (0, R_ * C_ - 1):
+                    eq &= bool(
+                        torch.equal(
+                            _dev(x, k // C_, k % C_).view(torch.int16), _dev(y, k // C_, k % C_).view(torch.int16)
+                        )
+                    )
+                ttnn.deallocate(x)
+                ttnn.deallocate(y)
+        out[str(r)] = dict(equal=bool(eq), starts=starts)
+        for t in (own.cos, own.sin):
+            ttnn.deallocate(t)
+    for t in ext.values():
+        ttnn.deallocate(t)
+    return out
+
+
+def _dram_mib(md):
+    """DRAM allocated a bank (MiB, synced), or None where the runtime has no memory view (the dry run)"""
+    try:
+        from pf_two_node.p7_memprobe import dram
+
+        return dram(md)["alloc_mib"]
+    except Exception:
+        return None
+
+
+def _dram_delta(a, b):
+    return None if a is None or b is None else round(b - a, 2)
+
+
 def _slab_bytes(state):
     out = {}
     for L in (2, 8, 14, 20):
@@ -526,7 +613,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if MODE != "mock":  # ---- run A: P's own slabs only
         monkeypatch.setenv("DS41_STORE", "slab")
         settings.refresh()  # (P's load froze the settings: HOST_GLUE snapshot)
+        m0 = _dram_mib(mesh_device)
         sa = model.new_state(MAXSEQ)
+        res.setdefault("state_alloc_mib_per_bank", {})["slab"] = _dram_delta(m0, _dram_mib(mesh_device))
         outs_a = []
         _run(model, tokens, sa, outs=outs_a)
         if (
@@ -550,7 +639,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     monkeypatch.setenv("DS41_STORE", "paged")
     settings.refresh()
     assert store_api.mode() == "paged", store_api.mode()
-    keys_bf16 = {}
+    keys_bf16, lat_bf16, orig_lat = {}, {}, None
     if MODE != "mock":
         orig = store.write_keys
 
@@ -558,6 +647,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             r = PS.SRC_RATIO[layer]
             keys_bf16[(layer, lo)] = _dev(keys_dev, 0, 0).reshape(-1, 128)[: hi // r - lo // r].float()
             return orig(layer, keys_dev, lo, hi)
+
+        if SLABS_OFF:  # (Z1: run B's latents as P published them: the checks' reference in place of its slab)
+            orig_lat = store.write_latents
+
+            def write_latents(layer, rows_dev, lo, hi):
+                r = PS.SRC_RATIO[layer]
+                lat_bf16[(layer, lo)] = _dev(rows_dev, 0, 0).reshape(-1, 512)[: hi // r - lo // r].to(torch.bfloat16)
+                return orig_lat(layer, rows_dev, lo, hi)
+
+            store.write_latents = write_latents
 
         store.write_keys = write_keys
     prev = store_api.install(store)
@@ -602,7 +701,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if TRACE:  # (TRACE_SAFE at the state's build: its window caches allocate their persistent carry buffers then)
         monkeypatch.setenv("DS41_TRACE_SAFE", "on")
         settings.refresh()
+    m0 = _dram_mib(mesh_device)
     sb = model.new_state(MAXSEQ)  # (P's slot state exists before rel7's captures, as the engine caches do)
+    res.setdefault("state_alloc_mib_per_bank", {})["paged"] = _dram_delta(m0, _dram_mib(mesh_device))
+    if SLABS_OFF:
+        offs = [getattr(c.ckv, "off", False) and getattr(c.index_k, "off", False) for c in sb.compress.values()]
+        res["slabs_off_caches"] = f"{sum(offs)}/{len(offs)}"
+        assert offs and all(offs), (
+            "PONE_P_SLABS_OFF: run B's caches kept their slabs (needs PSTORE_VIEW + PSTORE_KEYBLOCK)",
+            offs,
+        )
     guard = replay = keep_alive = None
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
@@ -1062,13 +1170,23 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         logger.info(f"PSTORE_RESULT {ID}: BUILD_OK (mock: every program of P + the store built and enqueued)")
         json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1)
         return
-    got = _slab_bytes(sb)
+    if SLABS_OFF:  # (Z1: no slab in run B's state; P's published rows, natural order, no served index rows)
+        if orig_lat is not None:
+            store.write_latents = orig_lat
+        got = {
+            L: (torch.cat([lat_bf16[(L, lo)] for lo, _ in _chunks() if (L, lo) in lat_bf16]), None)
+            for L in (2, 8, 14, 20)
+            if any((L, lo) in lat_bf16 for lo, _ in _chunks())
+        }
+    else:
+        got = _slab_bytes(sb)
     ok = True
     if "pad_writes" in res:  # (the pool rows of positions >= n untouched: a pad write would be read by a later resume)
         ok &= all(v for k, v in res["pad_writes"].items() if k.endswith("_untouched"))
     # ---- P unchanged by the store (run A == run B, P's own served bytes)
     res["p_slab_equal"] = {
-        L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
+        L: bool(torch.equal(ref[L][0], got[L][0]) and got[L][1] is not None and torch.equal(ref[L][1], got[L][1]))
+        for L in ref
     }
     if not (
         VIEW or KBLOCK
@@ -1095,10 +1213,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         E = NTOK // r
         nat = torch.cat([keys_bf16[(L, lo)] for lo, _ in _chunks()])[:E]
         emu = _fp4_ref(nat) if fmt == "fp4" else nat
-        zc = got[L][1]  # served fp8 rows (uint8 [.., 192])
+        zc = got[L][1]  # served fp8 rows (uint8 [.., 192]; None under Z1: P serves none)
         from models.demos.deepseek_v41_flash_d_p.tt.compressor import fp8_rows_decode
 
-        zcv = fp8_rows_decode(zc)[:E].float()
+        zcv = fp8_rows_decode(zc)[:E].float() if zc is not None else None
         kc = {c: _dev(ix.k_cache, mrow, c).float() for c in range(C_)}  # [U, 1, nl, 128]
         dev = torch.zeros(E, 128)
         for c in range(C_):
@@ -1115,8 +1233,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             pcc_vs_format=round(_pcc(dev, emu), 6),
             exact_frac_vs_format=round(float((dev == emu).float().mean()), 6),
             max_abs_vs_format=float((dev - emu).abs().max()),
-            pcc_vs_zc=round(_pcc(dev, zcv), 6),
-            pcc_format_vs_zc=round(_pcc(emu, zcv), 6),
+            pcc_vs_zc=round(_pcc(dev, zcv), 6) if zcv is not None else None,
+            pcc_format_vs_zc=round(_pcc(emu, zcv), 6) if zcv is not None else None,
             head_entries=m,
             head_equals_slab=head_eq,
             other_users_zero=others_zero,
@@ -1369,6 +1487,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
+    if CROPE and MODE != "mock":
+        res["crope_rows_equal"] = _crope_rows_equal(model, mesh_device, monkeypatch, settings)
+        ok &= all(v["equal"] for v in res["crope_rows_equal"].values())
+        logger.info(f"PSTORE {ID}: Z5 compressed rope rows, rel7's vs P's own: {res['crope_rows_equal']}")
     if TRACED_LAT and MODE != "mock":
         try:  # (a measurement: its failure is recorded with every other result, the run is then not ok)
             tl = _traced_chunk_ms(model, tokens, store, mesh_device, monkeypatch, settings, store_api)

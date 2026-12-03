@@ -384,10 +384,22 @@ class DryWin:
 
 
 def _compress_caches(L):
-    """P's TtCompressCaches as _slab_bytes reads them: ckv.to_host(n) bf16 rows, index_k (fp8 served rows)."""
+    """P's TtCompressCaches as _slab_bytes reads them: ckv.to_host(n) bf16 rows, index_k (fp8 served rows). Under pone Z1
+    (store_api.p_slabs_off() at the state's build) slab-less as P's: ``off`` and every slab read raises."""
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
     r = _SRC[L]
-    ckv = types.SimpleNamespace(to_host=lambda n: torch.zeros(-(-int(n) // r), 512, dtype=torch.bfloat16))
+    if store_api.p_slabs_off():
+
+        def gone(n):
+            raise AssertionError("pone Z1 (PONE_P_SLABS_OFF): P's slab is not kept")
+
+        ckv = types.SimpleNamespace(off=True, to_host=gone)
+        ik = types.SimpleNamespace(off=True, fp8=True, served_bytes=gone, to_host=gone)
+        return types.SimpleNamespace(ckv=ckv, index_k=ik, ratio=r)
+    ckv = types.SimpleNamespace(off=False, to_host=lambda n: torch.zeros(-(-int(n) // r), 512, dtype=torch.bfloat16))
     ik = types.SimpleNamespace(
+        off=False,
         fp8=True,
         served_bytes=lambda n: torch.zeros(-(-int(n) // r), 192, dtype=torch.uint8),
         to_host=lambda n: torch.zeros(-(-int(n) // r), 128),
@@ -649,6 +661,11 @@ def _run_arm(dk, monkeypatch, tmp_path, env, mode, tag):
     for k, v in dict(env, PSTORE_MODE=mode, PSTORE_OUT=str(tmp_path)).items():
         monkeypatch.setenv(k, str(v))
     mod = _load(monkeypatch, tag)
+    # (PSTORE_CROPE: the Z5 row check runs P's real CompressRope / SharedCompressRope on device tables; its body is G0's
+    # test_p_crope_rel7_cpu (values) + test_shared_compress_rope_rows_map_to_positions (the page copy); here only its call and gate)
+    monkeypatch.setattr(
+        mod, "_crope_rows_equal", lambda *a, **k: {"1": dict(equal=True, starts=[0]), "2": dict(equal=True, starts=[0])}
+    )
     models = []
 
     def build(*a, **k):
@@ -713,6 +730,13 @@ ARMS = [
         ),
         id="all-rbatch-traced",
     ),
+    # (pone Z1: run B's and the paged reps' P states slab-less; refs from the published rows)
+    pytest.param(dict(_VK, PONE_P_SLABS_OFF="1", PONE_STORE_IDS_DATA="1"), id="view-kblock-slabsoff"),
+    pytest.param(
+        dict(_VK, PONE_P_SLABS_OFF="1", PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", **_RS), id="all-slabsoff"
+    ),
+    # (pone Z5 on device: the compressed rope rows check (stubbed body, see _run_arm))
+    pytest.param(dict(_VK, PONE_P_SLABS_OFF="1", PSTORE_CROPE="1"), id="view-kblock-slabsoff-crope"),
     # (g1_traced2: the traced number on the composition's read path (views, block keys, ids as data, batched carries))
     pytest.param(
         dict(_VK, PONE_STORE_IDS_DATA="1", PONE_STORE_CARRY_BATCH="1", PSTORE_TRACED_LAT="1"),
@@ -772,6 +796,12 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
             assert sorted(res["rebuild_timing_ms"]) == ["keys_batch", "keys_per_owner", "kv_batch", "kv_per_source"]
             assert res["rebuild_stats"]["rebuild_kv_pieces"] >= 1 and any(c[0] == "copy_runs" for c in dk.calls)
             assert res["rebuild_stats"]["rebuild_key_pieces"] >= 1
+    if mod.CROPE:
+        assert sorted(res["crope_rows_equal"]) == ["1", "2"]
+    if mod.SLABS_OFF:
+        assert res.get("slabs_off_caches", "").endswith(f"/{len(srcs)}") and "state_alloc_mib_per_bank" in res, res.get(
+            "slabs_off_caches"
+        )
     if mod.TRACED_LAT:
         tl = res["traced_chunk_ms"]
         assert sorted(tl) == ["paged", "slab"] and "traced_store_overhead_pct" in res, tl
