@@ -1,2 +1,10 @@
 T1226 check ok: lxhc on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan s2_a-k1,s2_mlev085-k2,s2_mlev085-k3,s2_mlev085-k4,s2_mlev085-k5,s2_mlev085-k6,s2_mlev085-k7,s2_mlev085-k8, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, load switches H3_SOL_ATTN=0 
 [chain] 2026-12-03 13:52:57 chain1226e.1: submitted job 429
+T1226 check ok: lxhc on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan s2_a-k1,s2_mlev085-k2,s2_mlev085-k3,s2_mlev085-k4,s2_mlev085-k5,s2_mlev085-k6,s2_mlev085-k7,s2_mlev085-k8, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, load switches H3_SOL_ATTN=0 
+[chain] 2026-12-03 14:46:45 chain1226e.1: adopting job 429 submitted by an earlier driver
+[chain] 2026-12-03 14:46:45 chain1226e.1: job 429 ended: status killed exit -
+T1226 check ok: lxhc on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan s2_a-k1,s2_mlev085-k2,s2_mlev085-k3,s2_mlev085-k4,s2_mlev085-k5,s2_mlev085-k6,s2_mlev085-k7,s2_mlev085-k8, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, load switches H3_SOL_ATTN=0 
+[chain] 2026-12-03 15:01:49 chain1226e.2: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-12-03 15:02:49 chain1226e.2: submit refused (try 2): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-12-03 15:03:49 chain1226e.2: submit refused (try 3): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-12-03 15:05:09 chain1226e.2: submitted job 438

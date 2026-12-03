@@ -1,2 +1,11 @@
 chain1226e.1	pending
 chain1226e.1	job	429
+chain1226e.1	end	429	killed	-
+chain1226e.2	pending
+chain1226e.2	refused
+chain1226e.2	pending
+chain1226e.2	refused
+chain1226e.2	pending
+chain1226e.2	refused
+chain1226e.2	pending
+chain1226e.2	job	438
