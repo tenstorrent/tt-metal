@@ -427,8 +427,9 @@ class SFTTrainer:
         FLOAT32 numpy arrays).  When ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
         tokenizers, configs, RNG state, etc. A saver that writes somewhere other
-        than the path it is given (a directory, say) returns that path, which
-        ``on_save`` then reports; one that returns nothing wrote to the given path.
+        than the path it is given (a directory, say) returns that path (a ``str``
+        or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
+        that returns anything else wrote to the given path.
         ``ttml.trainers.DcpCheckpointing`` is a saver and loader that resume a run
         exactly, on any mesh; the default saver is deprecated in its favour.
 
@@ -447,7 +448,7 @@ class SFTTrainer:
 
         if self._checkpoint_saver is not None:
             written = self._checkpoint_saver(self, path)
-            return written if isinstance(written, str) else path
+            return os.fspath(written) if isinstance(written, (str, os.PathLike)) else path
 
         warnings.warn(
             "SFTTrainer's default checkpoint (a pickle of the parameters, without the optimizer state or the data "
