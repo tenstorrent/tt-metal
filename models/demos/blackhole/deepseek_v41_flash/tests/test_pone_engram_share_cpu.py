@@ -108,9 +108,9 @@ def test_compose_forces_the_shared_table_and_check_env():
     PW.compose_env(env, log=logs.append)
     assert env["DS41_ENGRAM_TABLE"] == "shared" and any("DS41_ENGRAM_TABLE" in x and "resident" in x for x in logs)
     PW.check_env(env)
-    with pytest.raises(ValueError, match="ENGRAM_DEVICE"):  # allow-pytest.raises: CPU G0 (--noconftest), host-side errors
+    with pytest.raises(ValueError, match="ENGRAM_DEVICE"):  # allow-pytest.raises: host error, G0
         PW.check_env(dict(env, DS41_ENGRAM_DEVICE="on"))
-    with pytest.raises(ValueError, match="DS41_ENGRAM_TABLE=shared"):  # allow-pytest.raises: CPU G0 (--noconftest), host-side errors
+    with pytest.raises(ValueError, match="DS41_ENGRAM_TABLE=shared"):  # allow-pytest.raises: host error, G0
         PW.check_env(dict(env, DS41_ENGRAM_TABLE="resident"))
 
 
@@ -136,9 +136,9 @@ def test_install_shared_engram_gives_rel7s_bytes():
         new = t.w.view(torch.uint8).clone()
         t.w, t.in_ram = new.view(torch.float8_e4m3fn), True  # (rel7's load_ram swaps its tensors)
         assert PE._SHARED(1)[0].data_ptr() == new.data_ptr()
-        with pytest.raises(ValueError, match="DEAD"):  # allow-pytest.raises: CPU G0 (--noconftest), host-side errors
+        with pytest.raises(ValueError, match="DEAD"):  # allow-pytest.raises: host error, G0
             PW.install_shared_engram(_rel7(dead=7), log=lambda *a: None)
-        with pytest.raises(ValueError, match="no host Engram table"):  # allow-pytest.raises: CPU G0 (--noconftest), host-side errors
+        with pytest.raises(ValueError, match="no host Engram table"):  # allow-pytest.raises: host error, G0
             PW.install_shared_engram(types.SimpleNamespace(host_rows=None), log=lambda *a: None)
     finally:
         PE.install_shared(None)
@@ -164,3 +164,14 @@ def test_load_ram_background(monkeypatch):
     tables, fut = E7.start_load_ram_background(None, [1, 14])
     assert fut.result(timeout=30) >= 0 and all(t.in_ram for t in tables.values())
     assert [x[0] for x in seen] == [1, 14] and all(x[1].startswith("engram_ram_bg") for x in seen)
+
+
+def test_bind_engram_tail_only_while_the_wire_writes_rels_history():
+    """es 12-03 18:42Z: PoneBackend.warm turns the wire's rel7-history writes off for its junk requests; P must keep its own tails there
+    (the shared source read an unwritten history: CHECK raised at boot)"""
+    st = types.SimpleNamespace(cache=torch.arange(40).reshape(2, 20), DEAD=-1)
+    pst = types.SimpleNamespace(tail_src=None, tail_check=False)
+    PW.bind_engram_tail(pst, True, st, 1, check=True)
+    assert pst.tail_src(10, 3).tolist() == [27, 28, 29] and pst.tail_check is True
+    PW.bind_engram_tail(pst, False, st, 1, check=True)  # (warm: no writes -> P's own tails, no check)
+    assert pst.tail_src is None and pst.tail_check is False

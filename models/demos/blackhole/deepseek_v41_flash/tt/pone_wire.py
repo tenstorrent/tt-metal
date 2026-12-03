@@ -199,6 +199,17 @@ def rel7_tail(cache, user: int, start: int, n: int, dead: int = -1) -> torch.Ten
     return out
 
 
+def bind_engram_tail(pst, writes: bool, st, user: int, check: bool = False) -> None:
+    """P's slot state ``pst`` (DS41DeviceState) for the next chunk of rel7 user ``user``: ``writes`` (the wire writes rel7's n-gram history
+    ``st`` (hasher.st) of the user after every chunk) -> P's tails from that history (one history; ``check``: also P's own, raise on a
+    difference); else P's own tails (warm's / the trace capture's junk requests write no rel7 history)."""
+    if writes:
+        pst.tail_src = lambda start, n, _c=st.cache, _u=int(user), _d=int(st.DEAD): rel7_tail(_c, _u, start, n, _d)
+        pst.tail_check = bool(check)
+    else:
+        pst.tail_src, pst.tail_check = None, False
+
+
 def install_shared_engram(m, log=print) -> None:
     """DSV41_PONE_ENGRAM_SHARE=1, before P is built: P's engram rows read rel7's host tables (``m.host_rows.tables``: the load_ram copy,
     or the checkpoint mapping with DSV41_ENGRAM_RAM=0; read at every gather, so a table that moves into RAM later is followed).
@@ -526,10 +537,9 @@ class PoneBackend:
             r.last_lo = lo
         rt = self.p.runtime
         if self.engram_share and getattr(self.m, "hasher", None) is not None:
-            pst = rt.state(self.p.kv, r.slot)
-            st7 = self.m.hasher.st
-            pst.tail_src = lambda start, n, _c=st7.cache, _u=u, _d=int(st7.DEAD): rel7_tail(_c, _u, start, n, _d)
-            pst.tail_check = self.engram_share_check
+            # (one history only while this wire writes rel7's history of u after every chunk (self.engram); warm / the trace capture
+            #  pass turn that off for their junk requests, so P keeps its own tails there: es 12-03 18:42Z, CHECK caught it)
+            bind_engram_tail(rt.state(self.p.kv, r.slot), self.engram, self.m.hasher.st, u, self.engram_share_check)
         if self.tail is not None and not r.tail_bound:
             self.tail.bind(u, r.total, bool(want_logits))
             r.tail_bound = True
