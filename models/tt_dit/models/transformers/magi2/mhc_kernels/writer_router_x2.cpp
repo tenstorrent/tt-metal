@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 router logits, two expert tiles per unit (compute_router2.cpp), x side and output. Unit u = (head * RT + r)
+// * EP + ep (ep: expert-tile pair): the DT bf16 x tiles of (head, r) into a private scratch (re-read when (head, r)
+// changes), then per lane l (natural order) and step m (j = l + LANES * m) one COLUMN-broadcast source tile (fp32,
+// column 0 = x[head, r*32 : r*32+32, j], exact), as writer_router_x.cpp; then the unit's two output tiles.
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/tensor/noc_traits.h"
+
+namespace {
+FORCE_INLINE uint32_t tile_el(uint32_t t, uint32_t c) {
+    return ((t >> 4) * 2 + (c >> 4)) * 256 + (t & 15) * 16 + (c & 15);
+}
+}  // namespace
+
+void kernel_main() {
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t core_i = get_absolute_logical_x() * RT_GRID_Y + get_absolute_logical_y();
+    constexpr uint32_t BASE = RT_TOTAL / RT_NCORES, REM = RT_TOTAL % RT_NCORES;
+    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
+
+    constexpr uint32_t cb_xraw = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_xb = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(2);
+    constexpr uint32_t DT = get_compile_time_arg_val(3);
+    constexpr uint32_t ET = get_compile_time_arg_val(4);
+    constexpr uint32_t LANES = get_compile_time_arg_val(5);
+    constexpr uint32_t STEPS = DT * 32 / LANES;
+    constexpr uint32_t EP = ET / 2;
+    constexpr auto x_args = TensorAccessorArgs<7>();
+    constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+#ifndef RT_GR
+#define RT_GR 1
+#endif
+    // RT_GR row tiles per unit (a36 router4): unit u = (head * RTP + rp) * EP + ep, rows rp * GR + ri (a missing last
+    // row computes a copy of the previous one and is not written)
+    constexpr uint32_t GR = RT_GR;
+    constexpr uint32_t RT = RT_ROWS;
+    constexpr uint32_t RTP = (RT + GR - 1) / GR;
+    const uint32_t x_page = get_local_cb_interface(cb_xraw).fifo_page_size;
+    const uint32_t xb_page = get_local_cb_interface(cb_xb).fifo_page_size;
+    const uint32_t out_page = get_local_cb_interface(cb_out).fifo_page_size;
+    const auto s_x = TensorAccessor(x_args, x_addr);
+    const auto s_out = TensorAccessor(out_args, out_addr);
+
+    Noc noc;
+    CircularBuffer cbraw(cb_xraw), cbxb(cb_xb), cbo(cb_out);
+    cbraw.reserve_back(GR * DT);  // private scratch: reserved once, never pushed (row ri at ri * DT)
+    const uint32_t raw_base = get_write_ptr(cb_xraw);
+
+    uint32_t cur = 0xFFFFFFFFu;
+    for (uint32_t u = start; u < start + count; ++u) {
+        const uint32_t hp = u / EP;
+        const uint32_t ep = u - hp * EP;
+        const uint32_t hh = hp / RTP, r0 = (hp - hh * RTP) * GR;
+        if (hp != cur) {
+            for (uint32_t ri = 0; ri < GR; ++ri) {
+                const uint32_t r = r0 + ri < RT ? r0 + ri : RT - 1;
+                for (uint32_t jb = 0; jb < DT; ++jb) {
+                    noc.async_read(s_x, cbraw, x_page, {.page_id = (hh * RT + r) * DT + jb},
+                                   {.offset_bytes = (ri * DT + jb) * x_page});
+                }
+            }
+            noc.async_read_barrier();
+            cur = hp;
+        }
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            for (uint32_t m = 0; m < STEPS; ++m) {
+                const uint32_t j = lane + LANES * m;
+                const uint32_t jc = j & 31;
+                cbxb.reserve_back(GR);
+                for (uint32_t ri = 0; ri < GR; ++ri) {
+                    volatile tt_l1_ptr uint16_t* src =
+                        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
+                    volatile tt_l1_ptr uint32_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
+#pragma GCC unroll 8
+                    for (uint32_t t = 0; t < 32; ++t) {
+                        dst[tile_el(t, 0)] = static_cast<uint32_t>(src[tile_el(t, jc)]) << 16;  // bf16 -> fp32, exact
+                    }
+                }
+                cbxb.push_back(GR);
+            }
+        }
+        for (uint32_t ri = 0; ri < GR; ++ri) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                cbo.wait_front(1);
+                if (r0 + ri < RT) {
+                    noc.async_write(cbo, s_out, out_page, {.offset_bytes = 0},
+                                    {.page_id = (hh * RT + r0 + ri) * ET + 2 * ep + k});
+                    noc.async_write_barrier();
+                }
+                cbo.pop_front(1);
+            }
+        }
+    }
+}

@@ -20,6 +20,8 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/typecast.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
@@ -34,6 +36,17 @@ constexpr uint32_t CT = get_compile_time_arg_val(4);
 constexpr bool OUT_BF16 = get_compile_time_arg_val(5) != 0;
 constexpr uint32_t CB_FLAG = get_compile_time_arg_val(6);
 constexpr uint32_t D_ACC = 0, D_OP = 1;
+#if NA_SS
+// a36 "nrs": CB_RB carries ss (the row sums of squares, broadcast); rs = rsqrt(ss * INV + EPS) is made here once per
+// row-tile (MultiModalityRMSNorm.exact's scalar multiply with the +eps activation and precise rsqrt, the SFPU calls
+// of compute_a36_qknr.cpp) into CB_RS, which then plays CB_RB's part.
+constexpr uint32_t INV_BITS = get_compile_time_arg_val(7);
+constexpr uint32_t EPS_BITS = get_compile_time_arg_val(8);
+constexpr uint32_t CB_RS = get_compile_time_arg_val(9);
+constexpr uint32_t CB_R = CB_RS;
+#else
+constexpr uint32_t CB_R = CB_RB;
+#endif
 
 FORCE_INLINE void round_to_bf16() {
     constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
@@ -69,6 +82,9 @@ void kernel_main() {
     const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
 
     CircularBuffer cbx(CB_X), cbrb(CB_RB), cbw(CB_W), cbo(CB_OUT);
+#if NA_SS
+    CircularBuffer cbrs(CB_RS);
+#endif
 #if NA_WROW
     CircularBuffer cbf(CB_FLAG);
 #endif
@@ -78,12 +94,37 @@ void kernel_main() {
         const uint32_t r = p / CT;
         if (r != cur_r) {
             if (cur_r != 0xFFFFFFFFu) {
+#if NA_SS
+                cbrs.pop_front(1);
+#else
                 cbrb.pop_front(1);
+#endif
 #if NA_WROW
                 cbf.pop_front(1);
 #endif
             }
             cbrb.wait_front(1);
+#if NA_SS
+            tile_regs_acquire();
+            reconfig_data_format_srca(CB_RB);
+            copy_init(CB_RB);
+            copy_tile(CB_RB, 0, D_ACC);
+            binop_with_scalar_tile_init();
+            mul_unary_tile(D_ACC, INV_BITS);
+            add_unary_tile(D_ACC, EPS_BITS);
+            rsqrt_tile_init();
+            rsqrt_tile<RsqrtMode::Default>(D_ACC);
+            tile_regs_commit();
+            cbrb.pop_front(1);
+            tile_regs_wait();
+            cbrs.reserve_back(1);
+            pack_reconfig_data_format(CB_RS);
+            pack_tile(D_ACC, CB_RS);
+            pack_reconfig_data_format(CB_OUT);
+            cbrs.push_back(1);
+            tile_regs_release();
+            cbrs.wait_front(1);
+#endif
 #if NA_WROW
             cbf.wait_front(1);
             mixed = read_flag();
@@ -96,9 +137,9 @@ void kernel_main() {
         reconfig_data_format_srca(CB_X);
         copy_init(CB_X);
         copy_tile(CB_X, 0, D_ACC);
-        reconfig_data_format_srca(CB_RB);
-        copy_init(CB_RB);
-        copy_tile(CB_RB, 0, D_OP);
+        reconfig_data_format_srca(CB_R);
+        copy_init(CB_R);
+        copy_tile(CB_R, 0, D_OP);
         mul_binary_tile_init();
         mul_binary_tile(D_ACC, D_OP, D_ACC);
         if (mixed) {
@@ -124,7 +165,11 @@ void kernel_main() {
         tile_regs_release();
     }
     if (cur_r != 0xFFFFFFFFu) {
+#if NA_SS
+        cbrs.pop_front(1);
+#else
         cbrb.pop_front(1);
+#endif
 #if NA_WROW
         cbf.pop_front(1);
 #endif

@@ -419,6 +419,27 @@ class MultiModalityRMSNorm(Module):
         global _ADD_ACT_OK
         x_in = x
         ss = sumsq(x)
+        from . import a36_kernels as a36k
+
+        if (a36k.A36["nrs"] and x_in.dtype == ttnn.bfloat16 and _eltwise_ok(x_in) and SUMSQ["on"]
+                and ss.dtype == ttnn.float32 and (self.num_modality == 1 or masks is not None)):  # fmt: skip
+            # a36: the scalar multiply (+eps) and rsqrt inside norm_apply (2 ops fewer), checked bitwise once
+            from .eltwise_kernel import norm_apply
+
+            mk = list(masks)[: self.num_modality] if self.num_modality > 1 else None
+            inv = 1.0 / x.shape[-1]
+            fast = lambda: norm_apply(x_in, ss, self._weight_bcast(), mk, dtype=dtype or ttnn.float32,  # noqa: E731
+                                      ss=(inv, self.eps))  # fmt: skip
+            got = a36k.checked("nrs", (tuple(x_in.padded_shape), self.num_modality, dtype), fast,
+                               lambda: self._exact_tail(x_in, ss, masks, dtype))  # fmt: skip
+            if got is not None:
+                return got
+        return self._exact_tail(x_in, ss, masks, dtype)
+
+    def _exact_tail(self, x_in: ttnn.Tensor, ss: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
+        """`exact` after the row sums of squares."""
+        global _ADD_ACT_OK
+        x = x_in
         ms = None
         if _ADD_ACT_OK:
             try:
@@ -700,6 +721,18 @@ def swiglu7_bf16(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit
 def swiglu7_halves(h: ttnn.Tensor, *, dtype=ttnn.bfloat16, f32: bool = True) -> ttnn.Tensor:
     """[1, 1, R, 2n] bf16 (gate | up, de-interleaved) -> swiglu7 [1, 1, R, n] `dtype` (fp32 math; bf16 math with
     f32=False, low-precision configuration only)."""
+    from . import a36_kernels as a36k
+
+    if a36k.A36["swiglu"] and f32 and dtype == ttnn.bfloat16 and a36k._ok(h, ttnn.bfloat16) \
+            and h.shape[-1] == h.padded_shape[-1] and h.shape[-1] % 64 == 0:  # fmt: skip
+        got = a36k.checked("swiglu", tuple(h.padded_shape), lambda: a36k.swiglu7(h),
+                           lambda: _swiglu7_halves_ops(h, dtype, f32))  # fmt: skip
+        if got is not None:
+            return got
+    return _swiglu7_halves_ops(h, dtype, f32)
+
+
+def _swiglu7_halves_ops(h: ttnn.Tensor, dtype, f32: bool) -> ttnn.Tensor:
     h = to_f32(h) if f32 else h
     r, half = h.shape[2], h.shape[-1] // 2
     g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, r, half])

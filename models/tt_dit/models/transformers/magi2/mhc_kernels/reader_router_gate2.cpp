@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 router logits, two expert tiles per unit (compute_router2.cpp), gate side. Unit u = (head * RT + r) * EP +
+// ep: the 2 x DT gate tiles g[head, jb, 2 ep + k] (fp32) into a private scratch (re-read when (head, ep) changes),
+// then per lane l (natural order) and step m (j = l + LANES * m) two ROW-broadcast source tiles (k = 0, 1): row 0 =
+// g[head, j, (2 ep + k) * 32 : + 32] (face 0 row 0 = columns 0-15, face 1 row 0 = 16-31), as reader_router_gate.cpp.
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/tensor/noc_traits.h"
+
+void kernel_main() {
+    const uint32_t g_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t core_i = get_absolute_logical_x() * RT_GRID_Y + get_absolute_logical_y();
+    constexpr uint32_t BASE = RT_TOTAL / RT_NCORES, REM = RT_TOTAL % RT_NCORES;
+    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
+    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
+
+    constexpr uint32_t cb_graw = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_gb = get_compile_time_arg_val(1);
+    constexpr uint32_t DT = get_compile_time_arg_val(2);  // d / 32
+    constexpr uint32_t ET = get_compile_time_arg_val(3);  // experts / 32
+    constexpr uint32_t RT = get_compile_time_arg_val(4);  // row tiles
+    constexpr uint32_t LANES = get_compile_time_arg_val(5);
+    constexpr uint32_t STEPS = DT * 32 / LANES;
+    constexpr uint32_t EP = ET / 2;
+    constexpr auto g_args = TensorAccessorArgs<7>();
+
+    const uint32_t page = get_local_cb_interface(cb_graw).fifo_page_size;
+    const auto s_g = TensorAccessor(g_args, g_addr);
+
+    Noc noc;
+    CircularBuffer cbraw(cb_graw), cbgb(cb_gb);
+    cbraw.reserve_back(2 * DT);  // private scratch: reserved once, never pushed (tile k * DT + jb)
+    const uint32_t raw_base = get_write_ptr(cb_graw);
+
+    uint32_t cur = 0xFFFFFFFFu;
+    for (uint32_t u = start; u < start + count; ++u) {
+        const uint32_t hr = u / EP;
+        const uint32_t ep = u - hr * EP;
+#ifndef RT_GR
+#define RT_GR 1
+#endif
+        const uint32_t hh = hr / ((RT + RT_GR - 1) / RT_GR);  // unit (head * RTP + rp) * EP + ep (a36 router4)
+        const uint32_t key = hh * EP + ep;
+        if (key != cur) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                for (uint32_t jb = 0; jb < DT; ++jb) {
+                    noc.async_read(s_g, cbraw, page, {.page_id = (hh * DT + jb) * ET + 2 * ep + k},
+                                   {.offset_bytes = (k * DT + jb) * page});
+                }
+            }
+            noc.async_read_barrier();
+            cur = key;
+        }
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            for (uint32_t m = 0; m < STEPS; ++m) {
+                const uint32_t j = lane + LANES * m;
+                const uint32_t jr = j & 31;
+                cbgb.reserve_back(2);
+                for (uint32_t k = 0; k < 2; ++k) {
+                    volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2) * 256 + (jr & 15) * 16;
+                    volatile tt_l1_ptr uint32_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb) + k * page);
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        dst[i] = src[i];
+                        dst[256 + i] = src[256 + i];
+                    }
+                }
+                cbgb.push_back(2);
+            }
+        }
+    }
+}

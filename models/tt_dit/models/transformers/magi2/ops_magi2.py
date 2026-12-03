@@ -106,6 +106,25 @@ class MHCSinkhorn:
                 m = self._normalize(m, self.row_sum)
         return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
 
+    def from_affine(self, h: ttnn.Tensor) -> ttnn.Tensor:
+        """`__call__(x, fused=True)` from its logits h = pad(x) * scale + bias ([..., T, 32] fp32, made by
+        mhc_stats.mhc_coef(res=True)): the same ops after the affine."""
+        nn_ = self.n * self.n
+        shape = list(h.shape)
+        from .mhc_mix import mhc_sinkhorn_steps
+
+        m = ttnn.exp(ttnn.subtract(h, ttnn.max(h, dim=-1, keepdim=True)))
+        m = mhc_sinkhorn_steps(m, self.col_sum, self.row_sum, self.num_iters, self.eps)
+        return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
+
+    def from_affine_bf16(self, h: ttnn.Tensor) -> ttnn.Tensor:
+        """bf16(`from_affine(h)`) in two ops (a36 "hsk"): the row max, then subtract, exp, the steps, the column
+        slice and the bf16 rounding in the Sinkhorn kernel."""
+        from .mhc_mix import mhc_sinkhorn_steps
+
+        mx = ttnn.max(h, dim=-1, keepdim=True)
+        return mhc_sinkhorn_steps(h, self.col_sum, self.row_sum, self.num_iters, self.eps, mx=mx, nn=self.n * self.n)
+
 
 # ---------------------------------------------------------------- attention sink
 

@@ -86,6 +86,26 @@ void kernel_main() {
         noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
         noc.async_read_barrier();
+#if MHC_V2
+        // a36: one compact coefficient tile (magi_post_v2_sfpu.hpp): coefficient k of token t at plane k, lane
+        // l = 8 (t % 4) + t / 4, element (k / 8) * 256 + (((k % 8) / 2) * 4 + l / 8) * 16 + 2 (l % 8) + k % 2
+        cbcol.reserve_back(1);
+        {
+            volatile tt_l1_ptr uint16_t* dst = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_col));
+            for (uint32_t t = 0; t < 32; ++t) {
+                const uint32_t l = 8 * (t & 3) + (t >> 2);
+                for (uint32_t k = 0; k < N_COEF; ++k) {
+                    volatile tt_l1_ptr uint16_t* src = (k < N_COMB) ? comb_w : post_w;
+                    const uint32_t kc = (k < N_COMB) ? k : k - N_COMB + POST_OFF;
+                    dst[(k >> 3) * 256 + (((k & 7) >> 1) * 4 + (l >> 3)) * 16 + 2 * (l & 7) + (k & 1)] =
+                        src[tile_word(t, kc)];
+                }
+            }
+        }
+        cbcol.push_back(1);
+        (void)col_zeroed;
+        (void)col_page;
+#else
         cbcol.reserve_back(N_COEF);
         const uint32_t col_base = get_write_ptr(cb_col);
         if (!col_zeroed) {
@@ -102,6 +122,7 @@ void kernel_main() {
             }
         }
         cbcol.push_back(N_COEF);
+#endif
 
         for (uint32_t cl = 0; cl < CC; ++cl) {
             const uint32_t c = q * CC + cl;

@@ -27,6 +27,26 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out);
 
+#ifdef WR_BATCH
+    // a36: up to WR_BATCH positions per write barrier (the output CB holds 2 batches)
+    const uint32_t end_pos = start_pos + num_pos;
+    for (uint32_t p0 = start_pos; p0 < end_pos;) {
+        const uint32_t nb = end_pos - p0 < WR_BATCH ? end_pos - p0 : WR_BATCH;
+        cbo.wait_front(nb * n_out);
+        for (uint32_t bi = 0; bi < nb; ++bi) {
+            const uint32_t p = p0 + bi;
+            const uint32_t r = p / Ct;
+            const uint32_t c = p - r * Ct;
+            for (uint32_t o = 0; o < n_out; ++o) {
+                noc.async_write(cbo, s_out, out_page, {.offset_bytes = (bi * n_out + o) * out_page},
+                                {.page_id = (r * n_out + o) * Ct + c});
+            }
+        }
+        noc.async_write_barrier();
+        cbo.pop_front(nb * n_out);
+        p0 += nb;
+    }
+#else
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / Ct;
         const uint32_t c = p - r * Ct;
@@ -37,4 +57,5 @@ void kernel_main() {
         noc.async_write_barrier();
         cbo.pop_front(n_out);
     }
+#endif
 }
