@@ -421,7 +421,8 @@ FORCE_INLINE void read_recipe() {
     constexpr uint32_t v_args = v_is_k ? qa.next_compile_time_args_offset() : ka.next_compile_time_args_offset();
     constexpr auto va = TensorAccessorArgs<v_args>();
     constexpr uint32_t after_primary = va.next_compile_time_args_offset();
-    const auto q = recipe_sequence<q_primary_rows, q_joint_rows, q_tiles * 32, 7, after_primary, 0>(sdpa_recipe_args::kReaderQ);
+    const auto q =
+        recipe_sequence<q_primary_rows, q_joint_rows, q_tiles * 32, 7, after_primary, 0>(sdpa_recipe_args::kReaderQ);
     const auto k = recipe_sequence<
         kv_primary_rows,
         kv_joint_rows,
@@ -429,7 +430,8 @@ FORCE_INLINE void read_recipe() {
         qa.next_compile_time_args_offset(),
         after_primary,
         1>(sdpa_recipe_args::kReaderK);
-    const auto v = recipe_sequence<kv_primary_rows, kv_joint_rows, k_chunk_tiles * 32, v_args, after_primary, 2>(sdpa_recipe_args::kReaderV);
+    const auto v = recipe_sequence<kv_primary_rows, kv_joint_rows, k_chunk_tiles * 32, v_args, after_primary, 2>(
+        sdpa_recipe_args::kReaderV);
     const auto k_tensor = TensorAccessor(ka, get_common_arg_val<uint32_t>(sdpa_recipe_args::kReaderK));
     const auto v_tensor = TensorAccessor(va, get_common_arg_val<uint32_t>(sdpa_recipe_args::kReaderV));
     const auto sink = recipe_accessor<has_sink, sink_cta>(sdpa_recipe_args::kReaderSink);
@@ -493,16 +495,23 @@ FORCE_INLINE void read_recipe() {
 
     // Key ranges: the scalar Q offset (per-core arg), then the Q offset, cu_window_seqlens and page table addresses
     // (common args). The tensors land in this kernel's half of the scratch CB (recipe_key_range.hpp: RecipeScratch).
-    RecipeKeyRange<causal, window, segments> keys{.q_offset = recipe_arg<krange>(sdpa_recipe_args::kReaderQOffsetScalar), .k_rows = kv_primary_rows};
+    RecipeKeyRange<causal, window, segments> keys{
+        .q_offset = recipe_arg<krange>(sdpa_recipe_args::kReaderQOffsetScalar), .k_rows = kv_primary_rows};
     [[maybe_unused]] const uint32_t scratch = CircularBuffer(scratch_cb).get_write_ptr();
     if constexpr (krange && q_offset_page != 0) {
         keys.q_offset = recipe_read_index_page(
-            noc, TensorAccessor(TensorAccessorArgs<kr_cta0>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kReaderQOffset)), 0, q_offset_page, scratch);
+            noc,
+            TensorAccessor(
+                TensorAccessorArgs<kr_cta0>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kReaderQOffset)),
+            0,
+            q_offset_page,
+            scratch);
     }
     if constexpr (krange && segments_page != 0) {
         recipe_read_index_page(
             noc,
-            TensorAccessor(TensorAccessorArgs<kr_cta1>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kReaderSegments)),
+            TensorAccessor(
+                TensorAccessorArgs<kr_cta1>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kReaderSegments)),
             0,
             segments_page,
             scratch + RecipeScratch::Segments);
@@ -512,7 +521,8 @@ FORCE_INLINE void read_recipe() {
     const auto page_table = recipe_accessor<has_page_table, kr_cta2>(sdpa_recipe_args::kReaderPageTable);
     uint32_t page_table_batch = UINT32_MAX;
     const auto* blocks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + page_table_offset);
-    const RecipeQSlabs<q_slab_jobs> slabs{{recipe_arg<q_slabs>(sdpa_recipe_args::kReaderSlab), recipe_arg<q_slabs>(sdpa_recipe_args::kReaderSlab + 1)}};
+    const RecipeQSlabs<q_slab_jobs> slabs{
+        {recipe_arg<q_slabs>(sdpa_recipe_args::kReaderSlab), recipe_arg<q_slabs>(sdpa_recipe_args::kReaderSlab + 1)}};
     for (uint32_t qi = 0; qi < jobs; ++qi) {
         uint32_t job;
         if constexpr (krange) {

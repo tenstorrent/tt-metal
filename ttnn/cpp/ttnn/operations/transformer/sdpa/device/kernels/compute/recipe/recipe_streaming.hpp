@@ -116,8 +116,8 @@ ALWI void recipe_opaque_tail_rows(uint32_t& rows) {
 
 // The same ICE under sfpi 7.92 (gimple-rvtt-synth.cc:468 in rvtt_synth_renumber, MATH's blocked_matmul_and_pack_plain)
 // no longer needs the odd-Q tail: Blackhole fused chunks with QK/PV subblock widths 4/2 or 2/4 hit it with even Q
-// chunks too (STANDARD with D64 or D128 and K chunks of 4-14 tiles; routed joint and ring-distributed calls). Hiding the
-// subblock height from constant propagation avoids it; every other build compiles unchanged.
+// chunks too (STANDARD with D64 or D128 and K chunks of 4-14 tiles; routed joint and ring-distributed calls). Hiding
+// the subblock height from constant propagation avoids it; every other build compiles unchanged.
 constexpr bool kRecipeOpaqueSubblockRows = !recipe::wormhole && recipe::fused && recipe::qk_w != recipe::pv_w;
 
 // Q chunks up to 1024 rows (32 tiles). Any tile-aligned K chunk: the QK subblock width (recipe::qk_w,
@@ -524,12 +524,12 @@ ALWI constexpr bool recipe_chunk_masked() {
 // Reference-max state (STANDARD, FAST): P = exp(scale * (s - m_ref)) with m_ref a row's
 // reference max, kept until the true row max exceeds it by theta. O and l live in Float32 L1 (the
 // packer accumulates PV and row sums onto them exactly); a chunk that raises m_ref rescales them once.
-#define REF_MAX_PV_BEGIN(pv_cb, acc)                         \
-    do {                                                \
-        pack_reconfig_data_format(pv_cb);               \
+#define REF_MAX_PV_BEGIN(pv_cb, acc)                     \
+    do {                                                 \
+        pack_reconfig_data_format(pv_cb);                \
         PACK((llk_pack_reconfig_l1_acc((acc) ? 1 : 0))); \
     } while (0)
-#define REF_MAX_PV_END(restore_cb)                  \
+#define REF_MAX_PV_END(restore_cb)             \
     do {                                       \
         PACK((llk_pack_reconfig_l1_acc(0)));   \
         pack_reconfig_data_format(restore_cb); \

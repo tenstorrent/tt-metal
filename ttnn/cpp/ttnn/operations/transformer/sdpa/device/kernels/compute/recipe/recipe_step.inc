@@ -944,8 +944,9 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
     // chunks on the reduce path.
     if constexpr (recipe::fused_active && !recipe::wormhole) {
         if (!is_first_iter && !recipe_chunk_masked()) {
-            if constexpr ((recipe::unpack_thread && (recipe::ring || recipe::krange)) ||
-                          (recipe::pack_thread && recipe::krange)) {
+            if constexpr (
+                (recipe::unpack_thread && (recipe::ring || recipe::krange)) ||
+                (recipe::pack_thread && recipe::krange)) {
                 fused_os::sdpa_fused_chunk<
                     Sq_chunk_t,
                     Sk_chunk_t,
