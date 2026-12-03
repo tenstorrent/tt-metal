@@ -15,6 +15,7 @@
 #include "internal/debug/sanitize.h"
 #include "api/debug/assert.h"
 #include <array>
+#include <type_traits>
 
 // The command queue read interface controls reads from the issue region, host owns the issue region write interface
 // Commands and data to send to device are pushed into the issue region
@@ -149,6 +150,24 @@ FORCE_INLINE uint32_t add_go_signal_done_target(
 }
 
 constexpr bool use_fabric(uint64_t fabric_router_xy) { return fabric_router_xy != 0; }
+
+// Widest transfer length a handler can count down in one register.
+using transfer_length_t = std::conditional_t<sizeof(uintptr_t) == 8, uint64_t, uint32_t>;
+
+// Takes the next part of remaining_length that fits in transfer_length_t. Where that is 64 bits it is all of it,
+// and max_batch_size is unused.
+constexpr FORCE_INLINE transfer_length_t take_transfer_length(uint64_t& remaining_length, uint32_t max_batch_size) {
+    if constexpr (sizeof(transfer_length_t) == 8) {
+        const uint64_t length = remaining_length;
+        remaining_length = 0;
+        return length;
+    } else {
+        const uint32_t length =
+            (remaining_length > max_batch_size) ? max_batch_size : static_cast<uint32_t>(remaining_length);
+        remaining_length -= length;
+        return length;
+    }
+}
 
 #ifdef ARCH_BLACKHOLE
 // NOC_RET_ADDR_MID holds the high 32 bits of the destination and the with_state issuers only reprogram the low
