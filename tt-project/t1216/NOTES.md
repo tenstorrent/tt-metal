@@ -98,9 +98,9 @@ No code lands from this task (renders, measures, notes only).
   (offset-sim.json): most of the saturation and near-black rise is the offset itself.
 - Where the 29 grey go (hop1216.py -> hop-rows.txt): 16.5 at the start of each render (first rendered frame about
   2 grey under the picture given: gain 1.00, offset -2.3 falling to -1.7; task #1203's LightX2V clip k1: gain 1.015,
-  offset -3.3); 10.7 in ffmpeg's default yuv -> RGB conversion of the grabbed last frame (1.3 per hop; 0.0 with
+  offset -3.3); 10.4 in ffmpeg's default yuv -> RGB conversion of the grabbed last frame (1.3 per hop; 0.0 with
   `-vf scale=flags=accurate_rnd+full_chroma_int`; the x264 encode loses nothing: Y 122.77 lossless, 122.79 served);
-  2.1 inside clips 1 and 2. Not split: whether the 2 grey at a render's start is the start-frame encode, the model
+  2.1 net inside the clips (clips 1 and 2 lose 2.0 and 1.3, clip 3 gains 0.7 back, clips 4..8 within 0.4). Not split: whether the 2 grey at a render's start is the start-frame encode, the model
   or the decode (needs the device or a CPU VAE round trip).
 - The in-hand-0300 milestone of obligation o469 has no receipt from this task: a chat message cannot be checked from
   a worker run.
