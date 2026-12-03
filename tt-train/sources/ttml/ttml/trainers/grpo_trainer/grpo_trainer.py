@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import ttml
 import ttnn
+from ttml.common.config import TrainingConfig
 from ttml.common.schedulers import CosineAnnealingScheduler, LambdaScheduler, LinearScheduler, SequentialScheduler
 from ttml import checkpointing
 from ttml.common.utils import (
@@ -170,6 +171,7 @@ def build_rollout_sampler(
             temperature=temperature,
             top_k=remote_rollout.top_k,
             top_p=remote_rollout.top_p,
+            seed=remote_rollout.seed,
             dummy_weights=True,
             multi_turn=multi_turn,
             tools=tools,
@@ -188,6 +190,8 @@ class RemoteRolloutConfig:
     top_p: float = 1.0
     # ttt_remote_async: scored batches buffered on each rank.
     rollout_queue_capacity: int = 2
+    # Seed of the on-device sampling; get_grpo_config sets training_config.seed when the yaml has no key.
+    seed: Optional[int] = None
 
 
 @dataclass
@@ -473,6 +477,7 @@ def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
 
     remote_section = yaml_config.get("remote_rollout_config")
     if remote_section is not None:
+        remote_section = {"seed": TrainingConfig(yaml_config).seed, **remote_section}
         fields.setdefault("remote_rollout", RemoteRolloutConfig(**remote_section))
 
     if "multi_turn" in fields:

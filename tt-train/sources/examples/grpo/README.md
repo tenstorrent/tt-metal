@@ -246,6 +246,7 @@ until rank 0 pushes its weights as version 0, before the first batch.
 | `remote_rollout_config.max_batch_size` | Per-submesh decode capacity. One tt-transformers call serves `max_batch_size * num_submeshes` completions; larger batches are split into several calls. |
 | `remote_rollout_config.max_seq_len` | Max prompt + completion length. A prompt longer than `max_seq_len - max_completion_length` raises `ValueError`; prompts are never truncated. |
 | `remote_rollout_config.top_k` / `top_p` | On-device sampling settings (defaults 32 / 1.0). |
+| `remote_rollout_config.seed` | Seed of the on-device sampling (default `training_config.seed`; `null` for a random seed). With the same seeds, a `ttt_remote_sync` run repeats; a `ttt_remote_async` run does not, because the weight version of each batch depends on timing. |
 
 ### Adapting the rank bindings to other hardware
 

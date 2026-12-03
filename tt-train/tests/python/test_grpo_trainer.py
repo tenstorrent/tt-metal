@@ -66,8 +66,10 @@ from ttml.trainers import (
     TrainerCallback,
     get_grpo_config,
 )
+from ttml.common.config import TrainingConfig
 from ttml.trainers.grpo_trainer import (
     RemoteRolloutConfig,
+    build_rollout_sampler,
     grpo_ttml_model,
     layout_microbatch,
     mask_truncated,
@@ -655,6 +657,39 @@ def test_get_grpo_config_takes_tool_call_format_from_model_type():
 def test_get_grpo_config_keeps_explicit_tool_call_format():
     cfg = get_grpo_config(_multi_turn_yaml({"max_turns": 4, "tool_call_format": "qwen3"}))
     assert cfg.multi_turn.tool_call_format == "qwen3"
+
+
+@pytest.mark.parametrize("training_seed", [5, None])
+def test_get_grpo_config_takes_rollout_seed_from_training_seed(training_seed):
+    yaml_config = _multi_turn_yaml({"max_turns": 4, "tool_call_format": "qwen3"})
+    if training_seed is not None:
+        yaml_config["training_config"]["seed"] = training_seed
+    assert get_grpo_config(yaml_config).remote_rollout.seed == TrainingConfig(yaml_config).seed
+
+
+@pytest.mark.parametrize("seed", [9, None])
+def test_get_grpo_config_keeps_explicit_rollout_seed(seed):
+    yaml_config = _multi_turn_yaml({"max_turns": 4, "tool_call_format": "qwen3"})
+    yaml_config["training_config"]["seed"] = 5
+    yaml_config["remote_rollout_config"]["seed"] = seed
+    assert get_grpo_config(yaml_config).remote_rollout.seed == seed
+
+
+def test_build_rollout_sampler_passes_the_rollout_seed(monkeypatch):
+    from ttml.trainers.grpo_trainer.remote_rollout import ttt_presets, ttt_rollout_sampler
+
+    monkeypatch.setattr(ttt_presets, "stop_and_pad", lambda model_source: ((0,), 0))
+    monkeypatch.setattr(ttt_rollout_sampler, "TTTRolloutSampler", lambda **kwargs: kwargs)
+    kwargs = build_rollout_sampler(
+        "ttt",
+        model_source="Qwen/Qwen3-1.7B",
+        mesh_device=object(),
+        remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=1, max_seq_len=128, seed=3),
+        max_completion_length=8,
+        temperature=1.0,
+        completions_per_prompt=1,
+    )
+    assert kwargs["seed"] == 3
 
 
 @pytest.mark.parametrize("value", [None, "hermes"])
