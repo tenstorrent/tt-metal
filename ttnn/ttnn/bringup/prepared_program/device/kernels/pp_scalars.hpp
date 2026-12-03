@@ -23,6 +23,12 @@
 
 #include <stdint.h>
 
+#if defined(COMPILE_FOR_TRISC)
+// (compute: the runtime-arg accessors and the CB calls; compute_kernel_api.h does not bring them)
+#include "api/compute/common.h"
+#include "api/compute/cb_api.h"
+#endif
+
 namespace pp_scalars {
 constexpr uint32_t TABLE_WORDS = 64;
 constexpr uint32_t TABLE_BYTES = TABLE_WORDS * sizeof(uint32_t);  // one DRAM page (bank 0), 64 B aligned
