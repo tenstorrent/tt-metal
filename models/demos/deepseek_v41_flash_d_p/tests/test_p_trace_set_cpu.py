@@ -142,3 +142,38 @@ def test_host_book_keeps_its_slot_state():
     book = AD._HostBook(st, [], 5120, 10240)
     book.stop()
     assert book.slot_state is st
+
+
+def test_window_carry_pattern_in_the_key():
+    """§11 (a resume at h): the window caches' carry pattern (masked / kept layers at the chunk's start) is part of the key, so
+    a resumed chunk replays only on a trace captured with the same pattern; a cache without the predicates is not traceable
+    """
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    def cache(masked, kept):
+        return types.SimpleNamespace(carry_masked=lambda s: masked, _kept=lambda s: kept)
+
+    normal = types.SimpleNamespace(window={0: cache(False, True), 20: cache(True, False), 21: cache(True, False)})
+    resumed = types.SimpleNamespace(window={0: cache(False, False), 20: cache(False, False), 21: cache(False, False)})
+    a, b = AD._win_sig(normal, 10240), AD._win_sig(resumed, 10240)
+    assert a == ((20, 21), (0,)) and b == ((), ())
+    assert AD._win_sig(types.SimpleNamespace(window={0: object()}), 10240) is None
+    ok = dict(
+        acks=False,
+        vis=False,
+        gap_feed=False,
+        keep_last_out=False,
+        first_layer=0,
+        host_ids=True,
+        dev_ids=False,
+        trace_safe=True,
+        engram_ok=True,
+    )
+    ka = PT.chunk_key(5120, 32, 10240, 15360, False, False, win_sig=a, **ok)[0]
+    kb = PT.chunk_key(5120, 32, 10240, 15360, False, False, win_sig=b, **ok)[0]
+    assert ka.win == a and kb.win == b and ka != kb
+    key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, win_sig=None, **ok)
+    assert key is None and why == "window cache state unknown"

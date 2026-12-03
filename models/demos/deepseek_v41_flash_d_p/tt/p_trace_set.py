@@ -40,6 +40,7 @@ class TraceKey:
     bsel: bool
     ring: int
     store: tuple = ()  # the store's write plan (tt/store_api.chunk_plan): no replay crosses a plan change (§11)
+    win: tuple = ()  # the window caches' carry pattern (runners/adapter._win_sig): masked / kept layers (§11)
 
 
 def ring_bucketed(chunk: int, n_chips: int) -> bool:
@@ -75,12 +76,15 @@ def chunk_key(
     trace_safe: bool,
     engram_ok: bool,
     store_plan=(),
+    win_sig=(),
 ):
     """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
     every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
     Engram inputs, the persistent ids input), and nothing of the chunk may outlive it (TRACE_SAFE's end_chunk inside).
     ``store_plan`` (tt/store_api.chunk_plan): the store's write plan for the chunk, part of the key (a capture bakes which
     store copies run into which slab); None = not traceable.
+    ``win_sig`` (runners/adapter._win_sig): the window caches' carry pattern (masked / kept layers), part of the key (a
+    resumed chunk need not match a normal continued one); None = not traceable.
     """
     for bad, why in (
         (acks, "acks (per-layer sink / d2h)"),
@@ -94,6 +98,7 @@ def chunk_key(
         (not engram_ok, "Engram rows not in load-time inputs"),
         (bsel is None, "block-select undecided"),
         (store_plan is None, "store writes not trace-ready (host-baked plan, e.g. PONE_STORE_KEY_IDS=static)"),
+        (win_sig is None, "window cache state unknown"),
     ):
         if bad:
             return None, why
@@ -102,6 +107,8 @@ def chunk_key(
         return None, "not a full continued / cold chunk, or the tail zone"
     if store_plan and os.environ.get("PONE_P_TRACE_STORE_KEY", "1") != "0":  # (=0: TEST ONLY, the pre-§11 key)
         key = replace(key, store=tuple(store_plan))
+    if win_sig:
+        key = replace(key, win=tuple(tuple(x) for x in win_sig))
     return key, None
 
 
