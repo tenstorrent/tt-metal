@@ -27,7 +27,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "jit_build/build_env_manager.hpp"
-#include "mock_blackhole_fixture.hpp"
+#include "jit_build_device_fixture.hpp"
 
 namespace tt::tt_metal {
 
@@ -74,7 +74,7 @@ bool elf_reads_mhpmcounter3(const std::string& elf_path) {
 
 }  // namespace
 
-class RiscvPmcBuildFixtureBase : public MockBlackholeMeshDispatchFixture {
+class RiscvPmcBuildFixtureBase : public JitBuildDeviceFixture<MockBlackhole> {
 protected:
     // Number of the kernel's ELFs (one for data movement, three TRISCs for compute) that read mhpmcounter3.
     int elfs_reading_counter(const char* path, bool compute) {
