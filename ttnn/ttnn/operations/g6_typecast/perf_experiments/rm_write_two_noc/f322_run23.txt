@@ -1,0 +1,24 @@
+F322   rdwr2x   ok=1 cores= med= B= N= T0= T1= T2=
+ops_csv: WARNING: device-only report (no OP CODE column). The host trace held no ttnn op messages:
+         the tracy capture tool recorded another process (no -t port, or the port was taken),
+         or the report was made with --device-only. Device durations are valid, op names and
+         host columns are missing. Capture again.
+# clock 1350 MHz (derived from FW cycle columns); kernel = DEVICE KERNEL DURATION [ns]; skip_first=1; medians in ns unless named
+  launches        dev      cores     sum_ns     median        min        max median_cyc         fw first2last      BRISC     NCRISC     TRISC0     TRISC1     TRISC2   core_min   core_avg   core_max  op / program hash or block
+        11          0              16570227  1503493.0    1471247    1548866    2029716    1504076        250    1503398    1497264    1497317    1497979    1489393     569633     991361    1503400  (device-only report) /
+# total device kernel time of the selection: 16570227 ns = 22369806 cycles
+F322   wr2      ok=1 cores= med= B= N= T0= T1= T2=
+ops_csv: WARNING: device-only report (no OP CODE column). The host trace held no ttnn op messages:
+         the tracy capture tool recorded another process (no -t port, or the port was taken),
+         or the report was made with --device-only. Device durations are valid, op names and
+         host columns are missing. Capture again.
+# clock 1350 MHz (derived from FW cycle columns); kernel = DEVICE KERNEL DURATION [ns]; skip_first=1; medians in ns unless named
+  launches        dev      cores     sum_ns     median        min        max median_cyc         fw first2last      BRISC     NCRISC     TRISC0     TRISC1     TRISC2   core_min   core_avg   core_max  op / program hash or block
+        11          0              16696192  1521186.0    1488521    1544968    2053601    1521766        259    1521088    1515009    1515052    1515710    1507219     561842     966407    1521113  (device-only report) /
+# total device kernel time of the selection: 16696192 ns = 22539859 cycles
+F322   base_dyn ok=1 cores=110 med=1493073.0 B=1492987 N=1486963 T0=1487016 T1=1487674 T2=1479161
+F322   base     ok=1 cores=110 med=1490315.0 B=1490269 N=1484278 T0=1484319 T1=1484945 T2=1476446
+F322   base     ok=1 cores=110 med=1495736.0 B=1495696 N=1489702 T0=1489746 T1=1490365 T2=1481887
+F322   base_dyn ok=1 cores=110 med=1489242.0 B=1489161 N=1483153 T0=1483198 T1=1483848 T2=1475299
+F322   wr2      ok=1 cores=110 med=1515407.0 B=1515293 N=1509228 T0=1509273 T1=1509941 T2=1501440
+F322   rdwr2x   ok=1 cores=110 med=1489667.0 B=1489598 N=1483443 T0=1483509 T1=1484153 T2=1475571

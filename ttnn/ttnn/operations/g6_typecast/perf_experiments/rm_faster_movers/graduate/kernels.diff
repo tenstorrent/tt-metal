@@ -1,0 +1,220 @@
+--- kernels/g6_typecast_rm_rows.hpp	2026-12-01 21:01:03.778855870 +0100
++++ perf_experiments/rm_faster_movers/graduate/kernels/g6_typecast_rm_rows.hpp	2026-12-02 00:10:05.706271747 +0100
+@@ -23,7 +23,7 @@
+
+ #include <cstdint>
+
+-#include "api/dataflow/dataflow_api.h"
++#include "internal/risc_attribs.h"  // plain L1 pointer code: also compiled into the compute kernel (TRISC helpers)
+
+ namespace g6_rm {
+
+@@ -186,4 +186,80 @@
+     }
+ }
+
++// ---- Parallel movers (Perf 2, rm_faster_movers) ---------------------------------------------------------------
++// Measured (F322, Blackhole 110 cores): the movers cost the op their per-block LATENCY in the reader -> compute ->
++// writer chain, wherever they run (a busy-wait of the compaction's duration on NCRISC or on TRISC0 cost the same as
++// the compaction; two blocks of reads in flight and deeper CBs did not hide it). So each block's compaction is split
++// over NCRISC + the unpack and math TRISCs, and its expansion over BRISC + the pack TRISC (the TRISCs idle while the
++// block is in a mover: compute is ~10 us of F317's 350). Part k of P takes a contiguous row range whose bounds are
++// multiples of G (every part's dense start is word aligned); the last part takes the < G tail rows.
++// Handshake: the DM kernel writes the block's (rows, src, dst) into the mailbox CB, then bumps a GO counter; each
++// helper waits for GO == block sequence, moves its part, fences and sets its DONE counter; the DM kernel waits for
++// every DONE before it pushes (reader) / pops (writer). Counters are the tiles_received stream registers of CB ids
++// that no CB of the program uses: written by exactly one RISC each, zeroed by the TRISC firmware at every launch.
++constexpr uint32_t kCompactParts = 3;  // NCRISC, TRISC0 (unpack), TRISC1 (math)
++constexpr uint32_t kExpandParts = 2;   // BRISC, TRISC2 (pack)
++constexpr uint32_t kSyncCompactGo = 8;
++constexpr uint32_t kSyncCompactDone = 9;  // 9 .. 9 + kCompactParts - 2
++constexpr uint32_t kSyncExpandGo = 12;
++constexpr uint32_t kSyncExpandDone = 13;  // 13 .. 13 + kExpandParts - 2
++constexpr uint32_t kMbCompact = 0;        // mailbox words: rows, staging, dense
++constexpr uint32_t kMbExpand = 4;         // mailbox words: rows, dense, staging
++
++FORCE_INLINE void sync_set(uint32_t id, uint32_t seq) { *get_cb_tiles_received_ptr(id) = seq; }
++FORCE_INLINE void sync_wait(uint32_t id, uint32_t seq) {
++    volatile uint32_t* r = get_cb_tiles_received_ptr(id);
++    while (static_cast<uint16_t>(*r) != static_cast<uint16_t>(seq)) {
++    }
++}
++
++template <uint32_t row_bytes, uint32_t P>
++FORCE_INLINE uint32_t part_start(uint32_t k, uint32_t rows) {
++    constexpr uint32_t G = RowGeom<row_bytes>::group_rows;
++    return k >= P ? rows : ((rows / G) * k / P) * G;
++}
++template <uint32_t row_bytes, uint32_t slot_bytes, uint32_t P>
++FORCE_INLINE void compact_part(uint32_t k, uint32_t staging, uint32_t rows, uint32_t dense) {
++    const uint32_t a = part_start<row_bytes, P>(k, rows);
++    const uint32_t b = part_start<row_bytes, P>(k + 1, rows);
++    if (b > a) {
++        compact_block<row_bytes, slot_bytes>(staging + a * slot_bytes, b - a, dense + a * row_bytes);
++    }
++}
++template <uint32_t row_bytes, uint32_t slot_bytes, uint32_t P>
++FORCE_INLINE void expand_part(uint32_t k, uint32_t dense, uint32_t staging, uint32_t rows) {
++    const uint32_t a = part_start<row_bytes, P>(k, rows);
++    const uint32_t b = part_start<row_bytes, P>(k + 1, rows);
++    if (b > a) {
++        expand_block<row_bytes, slot_bytes>(dense + a * row_bytes, staging + a * slot_bytes, b - a);
++    }
++}
++
++// DM side of one block: post, move part 0, wait for the helpers.
++template <uint32_t P, typename Fn>
++FORCE_INLINE void lead_block(
++    uint32_t mailbox, uint32_t mb, uint32_t go, uint32_t done, uint32_t seq, uint32_t rows, uint32_t a, uint32_t b,
++    Fn&& part0) {
++    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox);
++    m[mb + 0] = rows;
++    m[mb + 1] = a;
++    m[mb + 2] = b;
++    asm volatile("fence" ::: "memory");
++    sync_set(go, seq);
++    part0();
++    for (uint32_t k = 1; k < P; ++k) {
++        sync_wait(done + k - 1, seq);
++    }
++}
++
++// TRISC side of one block: wait, move part k, fence, done.
++template <typename Fn>
++FORCE_INLINE void help_block(uint32_t mailbox, uint32_t mb, uint32_t go, uint32_t done_id, uint32_t seq, Fn&& part) {
++    sync_wait(go, seq);
++    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox);
++    part(m[mb + 0], m[mb + 1], m[mb + 2]);
++    asm volatile("fence" ::: "memory");
++    sync_set(done_id, seq);
++}
++
+ }  // namespace g6_rm
+--- kernels/g6_typecast_reader.cpp	2026-12-01 23:05:43.959358441 +0100
++++ perf_experiments/rm_faster_movers/graduate/kernels/g6_typecast_reader.cpp	2026-12-02 00:10:05.706271747 +0100
+@@ -47,7 +47,8 @@
+     // RM only: bytes read per row (0 = one read per bank run of whole aligned slots; > 0 = one stateful
+     // single-packet read of the row's leading granule per row, so DRAM moves only the granule).
+     constexpr uint32_t rd_granule = get_compile_time_arg_val(17);
+-    constexpr auto input_args = TensorAccessorArgs<18>();
++    constexpr uint32_t cb_rm_mailbox = get_compile_time_arg_val(18);  // RM only (TILE: inert)
++    constexpr auto input_args = TensorAccessorArgs<19>();
+
+     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
+     const uint32_t start_tile = get_arg_val<uint32_t>(0);
+@@ -88,6 +89,8 @@
+                 }
+             });
+         };
++        const uint32_t mailbox = get_write_ptr(cb_rm_mailbox);  // Perf 2: parallel compaction (g6_typecast_rm_rows.hpp)
++        uint32_t seq = 0;
+         uint32_t stage = 0;
+         if (start_tile < end_row) {
+             issue_block(start_tile, staging0);
+@@ -109,7 +112,13 @@
+                 G6_ZONE("READ_WAIT_SPACE");
+                 cb_reserve_back(cb_input_tiles, block_pages);
+             }
+-            g6_rm::compact_block<row_bytes, in_page_bytes>(staging, rows, get_write_ptr(cb_input_tiles));
++            {
++                const uint32_t dense = get_write_ptr(cb_input_tiles);
++                constexpr uint32_t P = g6_rm::kCompactParts;
++                g6_rm::lead_block<P>(
++                    mailbox, g6_rm::kMbCompact, g6_rm::kSyncCompactGo, g6_rm::kSyncCompactDone, ++seq, rows, staging,
++                    dense, [&] { g6_rm::compact_part<row_bytes, in_page_bytes, P>(0, staging, rows, dense); });
++            }
+             cb_push_back(cb_input_tiles, block_pages);
+             if constexpr (staging_depth == 1) {
+                 if (next_blk < end_row) {
+--- kernels/g6_typecast_writer.cpp	2026-12-01 23:05:43.959358441 +0100
++++ perf_experiments/rm_faster_movers/graduate/kernels/g6_typecast_writer.cpp	2026-12-02 00:10:05.706271747 +0100
+@@ -43,7 +43,8 @@
+     // RM only: bytes written per row (0 = one write per bank run of whole aligned slots; > 0 = one stateful
+     // single-packet write of the row's leading granule per row; the rest of the slot is padding, untouched).
+     constexpr uint32_t wr_granule = get_compile_time_arg_val(16);
+-    constexpr auto output_args = TensorAccessorArgs<17>();
++    constexpr uint32_t cb_rm_mailbox = get_compile_time_arg_val(17);  // RM only (TILE: inert)
++    constexpr auto output_args = TensorAccessorArgs<18>();
+
+     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
+     const uint32_t start_tile = get_arg_val<uint32_t>(0);
+@@ -63,6 +64,8 @@
+         const uint32_t staging0 = (get_write_ptr(cb_output_staging) + staging_align - 1) & ~(staging_align - 1);
+         const uint32_t staging_bytes = rows_per_block * out_page_bytes;
+         const uint32_t end_row = start_tile + core_tiles;
++        const uint32_t mailbox = get_write_ptr(cb_rm_mailbox);  // Perf 2: parallel expansion (g6_typecast_rm_rows.hpp)
++        uint32_t seq = 0;
+         uint32_t stage = 0;
+         for (uint32_t blk = start_tile; blk < end_row; blk += rows_per_block) {
+             G6_ZONE("WRITE_BLOCK");
+@@ -76,7 +79,13 @@
+             if constexpr (staging_depth == 1) {
+                 noc_async_writes_flushed();  // previous block's writes have left the (single) staging zone
+             }
+-            g6_rm::expand_block<row_bytes, out_page_bytes>(get_read_ptr(cb_output_tiles), staging, rows);
++            {
++                const uint32_t dense = get_read_ptr(cb_output_tiles);
++                constexpr uint32_t P = g6_rm::kExpandParts;
++                g6_rm::lead_block<P>(
++                    mailbox, g6_rm::kMbExpand, g6_rm::kSyncExpandGo, g6_rm::kSyncExpandDone, ++seq, rows, dense,
++                    staging, [&] { g6_rm::expand_part<row_bytes, out_page_bytes, P>(0, dense, staging, rows); });
++            }
+             cb_pop_front(cb_output_tiles, block_pages);
+             if constexpr (staging_depth > 1) {
+                 noc_async_writes_flushed();  // block blk-1 left its slot (overlapped with the expansion above)
+--- kernels/g6_typecast_compute.cpp	2026-12-01 20:48:26.237262757 +0100
++++ perf_experiments/rm_faster_movers/graduate/kernels/g6_typecast_compute.cpp	2026-12-02 00:10:05.706271747 +0100
+@@ -31,6 +31,10 @@
+ #include "g6_typecast_zones.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+ #include "g6_typecast_sfpu_elements.hpp"
++#if defined(G6_RM_MOVERS)
++#include "api/compute/cb_api.h"
++#include "g6_typecast_rm_rows.hpp"
++#endif
+
+ void kernel_main() {
+     constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
+@@ -77,11 +81,42 @@
+     copy_init(cb_input_tiles);
+     decltype(element())::init();
+
++#if defined(G6_RM_MOVERS)
++    // Perf 2 (R2 only): the TRISCs move part of every block's rows (g6_typecast_rm_rows.hpp, Parallel movers).
++    // Compaction helpers: TRISC0 (part 1), TRISC1 (part 2) before converting the block; expansion helper: TRISC2
++    // (part 1) after packing it. Row geometry comes from the R2 descriptor's defines.
++    const uint32_t mailbox = get_tile_address(G6_RM_MAILBOX, 0);  // UNPACK reads it and mails it to MATH / PACK
++    uint32_t seq = 0;
++#endif
+     G6_ZONE("CONVERT");
+     for (uint32_t done = 0; done < core_tiles; done += block_tiles) {
+         const uint32_t block_extent = (core_tiles - done < block_tiles) ? (core_tiles - done) : block_tiles;
+         const auto shape = IterationShape::tiles(block_extent).block_size(block_extent);
++#if defined(G6_RM_MOVERS)
++        ++seq;
++#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
++        {
++#if defined(TRISC_UNPACK)
++            constexpr uint32_t part = 1;
++#else
++            constexpr uint32_t part = 2;
++#endif
++            g6_rm::help_block(
++                mailbox, g6_rm::kMbCompact, g6_rm::kSyncCompactGo, g6_rm::kSyncCompactDone + part - 1, seq,
++                [](uint32_t rows, uint32_t staging, uint32_t dense) {
++                    g6_rm::compact_part<G6_RM_IN_ROW, G6_RM_IN_SLOT, g6_rm::kCompactParts>(part, staging, rows, dense);
++                });
++        }
++#endif
++#endif
+         eltwise_chain<InitReconfigOwner::Caller>(
+             shape, CopyTile<in_spec_hoisted>{dfb_in}, element(), PackTile<out_spec_hoisted>{dfb_out});
++#if defined(G6_RM_MOVERS) && defined(TRISC_PACK)
++        g6_rm::help_block(
++            mailbox, g6_rm::kMbExpand, g6_rm::kSyncExpandGo, g6_rm::kSyncExpandDone, seq,
++            [](uint32_t rows, uint32_t dense, uint32_t staging) {
++                g6_rm::expand_part<G6_RM_OUT_ROW, G6_RM_OUT_SLOT, g6_rm::kExpandParts>(1, dense, staging, rows);
++            });
++#endif
+     }
+ }

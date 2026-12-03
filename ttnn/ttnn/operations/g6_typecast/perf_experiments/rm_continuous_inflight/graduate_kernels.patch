@@ -1,0 +1,125 @@
+--- ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_reader.cpp	2026-12-01 23:05:43.959358441 +0100
++++ ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_reader.cpp	2026-12-01 23:08:31.930144087 +0100
+@@ -88,36 +88,44 @@
+                 }
+             });
+         };
+-        uint32_t stage = 0;
+-        if (start_tile < end_row) {
+-            issue_block(start_tile, staging0);
++        // rm_continuous_inflight candidate: staging_depth S slots, S-1 blocks in flight. Block i lands in slot i % S
++        // with NoC transaction id (slot + 1); only the OLDEST block's trid is retired before its compaction, so the
++        // read queue never drains to empty at a block boundary (the plain barrier of the baseline waits for all).
++        // Raw NoC trid calls: no dataflow helper exposes a per-transaction-id bank-run stream.
++        auto issue_slot = [&](uint32_t blk, uint32_t slot) {
++            noc_async_read_set_trid(slot + 1);
++            issue_block(blk, staging0 + slot * staging_bytes);
++        };
++        uint32_t slot = 0;
++        {
++            uint32_t pre_blk = start_tile;
++            for (uint32_t k = 0; k + 1 < staging_depth && pre_blk < end_row; ++k, pre_blk += rows_per_block) {
++                issue_slot(pre_blk, k);
++            }
+         }
++        // slot that the block S-1 ahead of the current one lands in = (slot + S - 1) % S = previous slot
++        uint32_t ahead_slot = staging_depth - 1;
++        uint32_t ahead_blk = start_tile + (staging_depth - 1) * rows_per_block;
+         for (uint32_t blk = start_tile; blk < end_row; blk += rows_per_block) {
+             G6_ZONE("READ_BLOCK");
+             const uint32_t rows = block_rows(blk);
+             const uint32_t block_pages = (rows * values_per_row + pseudo_tile_values - 1) / pseudo_tile_values;
+-            const uint32_t staging = staging0 + stage * staging_bytes;
+-            const uint32_t next_stage = (stage + 1 == staging_depth) ? 0 : stage + 1;
+-            const uint32_t next_blk = blk + rows_per_block;
+-            noc_async_read_barrier();  // block blk landed (the only block in flight)
+-            if constexpr (staging_depth > 1) {
+-                if (next_blk < end_row) {
+-                    issue_block(next_blk, staging0 + next_stage * staging_bytes);
+-                }
++            const uint32_t staging = staging0 + slot * staging_bytes;
++            noc_async_read_barrier_with_trid(slot + 1);  // only the oldest block in flight is retired
++            if (staging_depth > 1 && ahead_blk < end_row) {
++                issue_slot(ahead_blk, ahead_slot);  // slot freed by the previous iteration's compaction
+             }
++            ahead_blk += rows_per_block;
++            ahead_slot = (ahead_slot + 1 == staging_depth) ? 0 : ahead_slot + 1;
+             {
+                 G6_ZONE("READ_WAIT_SPACE");
+                 cb_reserve_back(cb_input_tiles, block_pages);
+             }
+             g6_rm::compact_block<row_bytes, in_page_bytes>(staging, rows, get_write_ptr(cb_input_tiles));
+             cb_push_back(cb_input_tiles, block_pages);
+-            if constexpr (staging_depth == 1) {
+-                if (next_blk < end_row) {
+-                    issue_block(next_blk, staging0);
+-                }
+-            }
+-            stage = next_stage;
++            slot = (slot + 1 == staging_depth) ? 0 : slot + 1;
+         }
++        noc_async_read_set_trid(0);
+     } else {
+         constexpr uint32_t Wt = tensor_tile_cols;
+         constexpr uint32_t Ht = tensor_tile_rows;
+--- ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_writer.cpp	2026-12-01 23:05:43.959358441 +0100
++++ ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_writer.cpp	2026-12-01 23:08:31.930144087 +0100
+@@ -63,42 +63,37 @@
+         const uint32_t staging0 = (get_write_ptr(cb_output_staging) + staging_align - 1) & ~(staging_align - 1);
+         const uint32_t staging_bytes = rows_per_block * out_page_bytes;
+         const uint32_t end_row = start_tile + core_tiles;
+-        uint32_t stage = 0;
++        // rm_continuous_inflight candidate: staging_depth S slots; block i is expanded into slot i % S and its bank-run
++        // writes carry NoC transaction id (slot + 1). Before re-expanding into a slot only THAT slot's writes (block
++        // i - S) must have left L1, so up to S-1 older blocks stay on the wire across the block boundary (the baseline
++        // flushes every outstanding write before issuing the next block). Raw NoC trid calls: no dataflow helper
++        // exposes a per-transaction-id bank-run stream.
++        uint32_t slot = 0;
++        uint32_t issued = 0;
+         for (uint32_t blk = start_tile; blk < end_row; blk += rows_per_block) {
+             G6_ZONE("WRITE_BLOCK");
+             const uint32_t rows = (end_row - blk < rows_per_block) ? (end_row - blk) : rows_per_block;
+             const uint32_t block_pages = (rows * values_per_row + pseudo_tile_values - 1) / pseudo_tile_values;
+-            const uint32_t staging = staging0 + stage * staging_bytes;
++            const uint32_t staging = staging0 + slot * staging_bytes;
+             {
+                 G6_ZONE("WRITE_WAIT_DATA");
+                 cb_wait_front(cb_output_tiles, block_pages);
+             }
+-            if constexpr (staging_depth == 1) {
+-                noc_async_writes_flushed();  // previous block's writes have left the (single) staging zone
++            if (issued >= staging_depth) {
++                noc_async_write_flushed_with_trid(slot + 1);  // block i - S left this slot
+             }
+             g6_rm::expand_block<row_bytes, out_page_bytes>(get_read_ptr(cb_output_tiles), staging, rows);
+             cb_pop_front(cb_output_tiles, block_pages);
+-            if constexpr (staging_depth > 1) {
+-                noc_async_writes_flushed();  // block blk-1 left its slot (overlapped with the expansion above)
+-            }
+-            g6_rm::for_each_run(rows, nb, run_rot, [&](uint32_t j, uint32_t slot, uint32_t cnt) {
++            noc_async_write_set_trid(slot + 1);
++            g6_rm::for_each_run(rows, nb, run_rot, [&](uint32_t j, uint32_t s, uint32_t cnt) {
+                 const uint64_t run_addr = output_accessor.get_noc_addr(blk + j);
+-                if constexpr (wr_granule == 0) {
+-                    noc_async_write(staging + slot * out_page_bytes, run_addr, cnt * out_page_bytes);
+-                } else {
+-                    noc_async_write_one_packet_set_state(run_addr, wr_granule);
+-                    uint32_t src = staging + slot * out_page_bytes;
+-                    uint32_t dst = static_cast<uint32_t>(run_addr);
+-                    for (uint32_t k = 0; k < cnt; ++k) {
+-                        noc_async_write_one_packet_with_state(src, dst);
+-                        src += out_page_bytes;
+-                        dst += out_page_bytes;
+-                    }
+-                }
++                noc_async_write(staging + s * out_page_bytes, run_addr, cnt * out_page_bytes);
+             });
+-            stage = (stage + 1 == staging_depth) ? 0 : stage + 1;
++            ++issued;
++            slot = (slot + 1 == staging_depth) ? 0 : slot + 1;
+         }
+         noc_async_write_barrier();
++        noc_async_write_set_trid(0);
+     } else {
+         constexpr uint32_t Wt = tensor_tile_cols;
+         constexpr uint32_t Ht = tensor_tile_rows;

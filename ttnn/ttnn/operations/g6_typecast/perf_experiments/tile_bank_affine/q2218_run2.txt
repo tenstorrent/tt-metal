@@ -1,0 +1,8 @@
+Q2218  rm_burst   ok=1 cores=110 med=7710.0 B=7655 N=7310 T0=7368 T1=4487 T2=6999
+   TBA_PLAN variant=rm_burst N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=1 TBA_VARIANT=rm_burst
+Q2218  base       ok=1 cores=110 med=7967.0 B=7924 N=7508 T0=7578 T1=4102 T2=6801
+   TBA_VARIANT=base
+Q2218  stride1    ok=1 cores=110 med=7845.0 B=7804 N=7381 T0=7461 T1=4093 T2=6924
+   TBA_PLAN variant=stride1 N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=0 TBA_VARIANT=stride1
+Q2218  rm         ok=1 cores=110 med=8153.0 B=8105 N=7677 T0=7727 T1=5069 T2=7361
+   TBA_PLAN variant=rm N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=0 TBA_VARIANT=rm

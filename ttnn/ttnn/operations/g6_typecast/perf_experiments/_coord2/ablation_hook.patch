@@ -1,0 +1,66 @@
+diff --git a/ttnn/ttnn/operations/g6_typecast/g6_typecast_program_descriptor.py b/ttnn/ttnn/operations/g6_typecast/g6_typecast_program_descriptor.py
+index 21f6aaac1a0..856f7d3cc07 100644
+--- a/ttnn/ttnn/operations/g6_typecast/g6_typecast_program_descriptor.py
++++ b/ttnn/ttnn/operations/g6_typecast/g6_typecast_program_descriptor.py
+@@ -103,7 +103,12 @@ def zones_enabled():
+ 
+ 
+ def _defines():
+-    return [("G6_TYPECAST_ZONES", "1")] if zones_enabled() else []
++    d = [("G6_TYPECAST_ZONES", "1")] if zones_enabled() else []
++    # TEMP-ABLATION (perf 2 breakdown; removed before commit)
++    for a in os.environ.get("G6_ABLATE", "").split(","):
++        if a:
++            d.append(("G6_ABL_" + a.upper(), "1"))
++    return d
+ 
+ 
+ def _div_up(a, b):
+diff --git a/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_reader.cpp b/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_reader.cpp
+index 93d050d8830..d0c150800b5 100644
+--- a/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_reader.cpp
++++ b/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_reader.cpp
+@@ -75,7 +75,9 @@ void kernel_main() {
+             g6_rm::for_each_run(block_rows(blk), nb, run_rot, [&](uint32_t j, uint32_t slot, uint32_t cnt) {
+                 const uint64_t run_addr = input_accessor.get_noc_addr(blk + j);
+                 if constexpr (rd_granule == 0) {
++#if !defined(G6_ABL_READ)
+                     noc_async_read(run_addr, staging + slot * in_page_bytes, cnt * in_page_bytes);
++#endif
+                 } else {
+                     noc_async_read_one_packet_set_state(run_addr, rd_granule);
+                     uint32_t src = static_cast<uint32_t>(run_addr);
+@@ -109,7 +111,9 @@ void kernel_main() {
+                 G6_ZONE("READ_WAIT_SPACE");
+                 cb_reserve_back(cb_input_tiles, block_pages);
+             }
++#if !defined(G6_ABL_MOVE)
+             g6_rm::compact_block<row_bytes, in_page_bytes>(staging, rows, get_write_ptr(cb_input_tiles));
++#endif
+             cb_push_back(cb_input_tiles, block_pages);
+             if constexpr (staging_depth == 1) {
+                 if (next_blk < end_row) {
+diff --git a/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_writer.cpp b/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_writer.cpp
+index 1466b2765db..a162677d016 100644
+--- a/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_writer.cpp
++++ b/ttnn/ttnn/operations/g6_typecast/kernels/g6_typecast_writer.cpp
+@@ -76,7 +76,9 @@ void kernel_main() {
+             if constexpr (staging_depth == 1) {
+                 noc_async_writes_flushed();  // previous block's writes have left the (single) staging zone
+             }
++#if !defined(G6_ABL_MOVE)
+             g6_rm::expand_block<row_bytes, out_page_bytes>(get_read_ptr(cb_output_tiles), staging, rows);
++#endif
+             cb_pop_front(cb_output_tiles, block_pages);
+             if constexpr (staging_depth > 1) {
+                 noc_async_writes_flushed();  // block blk-1 left its slot (overlapped with the expansion above)
+@@ -84,7 +86,9 @@ void kernel_main() {
+             g6_rm::for_each_run(rows, nb, run_rot, [&](uint32_t j, uint32_t slot, uint32_t cnt) {
+                 const uint64_t run_addr = output_accessor.get_noc_addr(blk + j);
+                 if constexpr (wr_granule == 0) {
++#if !defined(G6_ABL_WRITE)
+                     noc_async_write(staging + slot * out_page_bytes, run_addr, cnt * out_page_bytes);
++#endif
+                 } else {
+                     noc_async_write_one_packet_set_state(run_addr, wr_granule);
+                     uint32_t src = staging + slot * out_page_bytes;

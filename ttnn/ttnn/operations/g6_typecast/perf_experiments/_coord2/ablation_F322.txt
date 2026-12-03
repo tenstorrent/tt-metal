@@ -1,0 +1,18 @@
+== ablate=
+F322   op    ok=1 cores= med= B= N= T0= T1= T2=
+== ablate=write
+F322   op    ok=1 cores=110 med=950858.0 B=950816 N=945653 T0=945736 T1=946351 T2=936907
+== ablate=read
+F322   op    ok=0 cores=110 med=1102719.0 B=1102678 N=1096679 T0=1096714 T1=1097347 T2=1088849
+== ablate=read,write
+F322   op    ok=0 cores=110 med=577563.0 B=577510 N=572299 T0=572347 T1=572972 T2=563525
+== ablate=read,write,move
+F322   op    ok=0 cores=110 med=36516.0 B=36467 N=34549 T0=34604 T1=36405 T2=35813
+== ablate=read,move
+F322   op    ok=0 cores=110 med=917723.0 B=917673 N=913742 T0=913798 T1=915596 T2=915761
+== ablate=write,move
+F322   op    ok=0 cores=110 med=676641.0 B=676606 N=675792 T0=675836 T1=676530 T2=675951
+== ablate=
+F322   op    ok=1 cores=110 med=1486809.0 B=1486773 N=1480770 T0=1480830 T1=1481441 T2=1472973
+== ablate=move
+F322   op    ok=0 cores=110 med=1280863.0 B=1280821 N=1278387 T0=1278444 T1=1279219 T2=1278914
