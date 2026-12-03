@@ -1020,6 +1020,35 @@ def test_sparse_sdpa_split_k_plan_follows_free_l1(device):
         assert score >= 0.999, f"{name} PCC {score:.5f}"
 
 
+# ---- head passes under less free L1: K3.1's 96 heads at 80 cores with q/out in L1 and an L1 tensor that leaves room for
+#      one 64-head pass only (two tokens per core, so a pass's state meets the next token's) ----
+@run_for_blackhole()
+def test_sparse_sdpa_head_passes_low_l1(device):
+    H, S, T, TOPK, kc = 96, 160, 8192, 2048, 128
+    grid = device.compute_with_storage_grid_size()
+    if grid.y * 8 * 2 != S:
+        pytest.skip("needs a 10-row grid (80 cores at 8 columns)")
+    q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK, seed=81)
+    tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=82)
+    shape = [1, 1, grid.x * grid.y * 120 * 32, 32]
+    mem = ttnn.create_sharded_memory_config(shape, ttnn.CoreGrid(y=grid.y, x=grid.x), ttnn.ShardStrategy.HEIGHT)
+    blocker = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+        memory_config=mem,
+    )
+    try:
+        tt_q = ttnn.to_memory_config(bf16_dev(q, device), ttnn.L1_MEMORY_CONFIG)
+        sub = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, grid.y - 1))])
+        out = scaled_sdpa(
+            tt_q, tt_packed, idx_dev(indices, device), kc, memory_config=ttnn.L1_MEMORY_CONFIG, sub_core_grids=sub
+        )
+        actual = ttnn.to_torch(out).float()
+    finally:
+        ttnn.deallocate(blocker)
+    assert torch.isfinite(actual).all(), "non-finite outputs"
+    assert_pcc_per_token(actual, golden(q, reconstructed, indices, SCALE, V_DIM))
+
+
 # ---- production shapes: 160 query rows per chip (more rows than cores, not a multiple of the core count), all
 #      heads after the head-to-sequence reshard (GLM-5.3: 64, Kimi K3.1: 96), TOPK=2048, k_chunk=128, scaled-FP8 KV ----
 #      On the full grid (split-K) and on the first 8 columns, sparse MLA's grid beside the sparse KV dispatch (whole
