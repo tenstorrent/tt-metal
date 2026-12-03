@@ -379,10 +379,13 @@ silicon.
 
 - **Validated against silicon:** Quasar eltwise binary, eltwise reuse-dest and
   matmul, across the formats and fidelities those tests sweep.
-- **Written but unexercised:** the Wormhole and Blackhole bindings and their
-  blocks, the datacopy goldens, `Golden.run_l1`, `l1_to_srcS`, and several
-  `Chain` helpers. Carefully reasoned and reviewed, but no datum has been
-  compared against hardware through them.
+- **Not compared against hardware:** the Wormhole and Blackhole bindings and
+  their blocks, and the datacopy goldens. `test_heavyweight_operations.py` runs
+  all of them on all three architectures, so the behaviour is pinned, but no
+  datum has gone through them against a device.
+- **Not run at all:** `l1_to_srcS`, which no pipeline builds, and the trace
+  machinery, which nothing passes a `trace` to: `summarise`,
+  `StageRecord.__str__` and `Chain.run`'s `trace` branch.
 
 Known gaps, each raising an explicit error rather than guessing:
 
