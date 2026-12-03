@@ -83,3 +83,25 @@ Run 4375 (first run), started 20:41 PST 12-02. Run folder: /home/smarton/fasth3/
 - 12-03 09:02 PST, chain1194 (no model): HyperFlow 8 forwards forward 6 of 8 ended (4334 s; this process at most 186.9 GB, lowest host memory available in it 169.0 GB). Projected end of the whole chain: 15.16 h of the 20 h cap (go).
 - 12-03 10:13 PST, chain1194 (no model): HyperFlow 8 forwards forward 7 of 8 ended (4250 s; this process at most 186.9 GB, lowest host memory available in it 169.0 GB). Projected end of the whole chain: 15.13 h of the 20 h cap (go).
 - 12-03 11:14 PST, chain1194 (no model): HyperFlow 8 forwards forward 8 of 8 ended (3694 s; this process at most 186.9 GB, lowest host memory available in it 169.0 GB). Projected end of the whole chain: 14.96 h of the 20 h cap (go).
+- 12-03 12:40 PST, worker (run 4592, wake 2): the pair is read, TABLE.txt and CONCLUSION.txt are extended, the one
+  notify of step 6 is queued (sent when the run ends), receipts filed for o413 and o440.
+  - Chain: exit 0 at 12:01 PST 12-03, 15.04 h of the 20 h cap (tt-project/state/runs/4375/chain1194.rc); both CPU clips
+    exist (/home/smarton/fasth3/data/t1185/cpu-lx/r3.mp4, cpu-hf/r1.mp4); start noise of the two CPU records equal.
+  - The rule's quantities at frame 24 (rows.txt): lossless Sc 1.328, St 1.318, Rc 1.185, Rt 1.174, Rc/Rt 1.009; served
+    export Sc 1.208, St 1.208, Rc 1.174, Rt 1.166, Rc/Rt 1.007. By the numbers "the adapters' own" on both rows.
+  - Crops (an AI read 4x crops at stored size, zoom1194.py): the gap shows in at most one of three windows (sign
+    text, borderline); leaves and centre alike. The rule needs two. Outcome by the rule as written: undecided, "the
+    number and the crops disagree". Decided inside it: "the device adds it" is ruled out at 39 frames (it needs
+    Sc < 1.10 and Rc < 1.10). No tt-metal main twins (the rule renders them only on a disagreement), no bisect.
+  - LightX2V's rise over the first frames (order o440) is in the authors' code too: whole frame at frames 0 / 8 / 24
+    CPU 1.17 / 1.34 / 1.33, twin 1.15 / 1.33 / 1.32; HyperFlow level (1.11 / 1.17 / 1.12 and 1.12 / 1.16 / 1.12).
+  - Support added at this wake (not part of the rule): edge1194.py (the gap sits on edge pixels, 97-100 % of it;
+    edges 3-6 % steeper), pair1194.py (first pass, CPU clip against its twin: 42.7 dB at frame 0, 26-27 dB whole
+    frame at frame 24, 39-44 dB in the still windows), zoom1194.py. Outputs: /home/smarton/fasth3/data/t1194/{edge,
+    pair,zoom}/, copied to /home/smarton/fasth3/private/hyperflow-8fwd/cpu-1344/wake2-support/.
+  - Files written: cpu-1344/TABLE.txt (lines 85-243, task 1185's 84 lines unchanged) and CONCLUSION.txt (lines
+    70-135, task 1185's 69 lines unchanged); backups and the appended texts in /home/smarton/fasth3/data/t1194/
+    (TABLE.txt.before-wake2, CONCLUSION.txt.before-wake2, TABLE.append-wake2.txt, CONCLUSION.append-wake2.txt).
+    Rule file hash unchanged (696f8224...). No device job at this wake (2 of 5 jobs, about 5 of 45 box-minutes in all).
+  - Not covered: motion (nobody watched), VBench, audio, the background-stability measure, other seeds, scenes and
+    lengths, tt-metal main at 39 frames. Nothing is left to do in this task.
