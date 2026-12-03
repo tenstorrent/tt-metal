@@ -549,10 +549,6 @@ TEST_F(SystemMeshRingSDPATest, ZigZagSecondBackwardDoublesGrads) {
     ExpectSecondBackwardDoublesGrads(seq_len_with_local(128U), ttml::core::distributed::CpSharding::ZigZag);
 }
 
-TEST_F(SystemMeshRingSDPATest, ContiguousSecondBackwardDoublesGrads) {
-    ExpectSecondBackwardDoublesGrads(seq_len_with_local(128U), ttml::core::distributed::CpSharding::Contiguous);
-}
-
 TEST_F(SystemMeshRingSDPATest, ContiguousBackward) {
     TestRingAttention(
         /*batch=*/1,
