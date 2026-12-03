@@ -24,8 +24,13 @@ No chain job was in line before 00:13:38 PST: 16 submits were refused by the TTP
 - after1203.sh (chain1203): LightX2V chain, export X/lx-chain4.mp4, a ttp notify with the path, then t1203/phase2.sh
   (= `fasth3-cpu bash read1203.sh lx`: the join readings of that chain), then leafsum.py, then touches after1203.done.
 - eros1203b.sh: leaf job and chain job, export X/er-chain4.mp4, a ttp notify, touches eros1203.done.
-- finish1203.sh <give-up epoch> (detached `finish1203`, if launched: see the hand-off): waits for both .done files,
-  runs `read1203.sh er` and `read1203.sh cmp`, touches finish1203.done.
+- finish1203.sh <give-up epoch> (detached `finish1203`, run 4426, launched 00:56 PST, gives up 04:30 PST; rc
+  state/runs/4426/finish1203.rc): waits for both .done files, runs `read1203.sh er` and `read1203.sh cmp`, touches
+  finish1203.done.
+- measure1203.py passed its test at 00:53 PST (mtest1203.sh on task #1205's clips: every mode ran, stills looked at).
+- leaf1203a (the weight compare of step 1) was stopped at 00:52 PST to free this task's one CPU place for the join
+  readings: 146 leaf tensors read, all equal to a fresh host merge with stochastic rounding; blocks 4 (ff1, ff2) and 5-9
+  were not read. Rows: /home/smarton/fasth3/private/lightx2v-served/leafcheck-fl2v-v1.3.jsonl. Weights are task #1204's.
 
 ## Reading the joins
 - measure1203.py (modes read, compare, stills, diffvid, export, plot; `--pin` applies serving's frame-0 pin and its
