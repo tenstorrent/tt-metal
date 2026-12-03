@@ -156,6 +156,11 @@ def test_p_apc_ops(mesh_device):
     tid, errs, nrep = None, [], [0]
     if TRACE:
         x_in = ttnn.from_torch(torch.ones(1, 1, 32, 32), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        w_ = ttnn.add(x_in, x_in)  # (the stand-in trace's programs compiled before the capture)
+        w2_ = ttnn.multiply(w_, 0.5)
+        ttnn.synchronize_device(md)
+        ttnn.deallocate(w2_)
+        ttnn.deallocate(w_)
         tid = ttnn.begin_trace_capture(md, cq_id=0)
         ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
         ttnn.end_trace_capture(md, tid, cq_id=0)

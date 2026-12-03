@@ -910,6 +910,7 @@ class BlockIndex:
         """``copy`` (cross-row copy of a donor block, see ``_plan_xrow``): (want halo A, want halo B, b_zone of the donor's halo B); the halo policy is replaced by it, an existing block is left alone.
         ``halo`` (pone, tt/p_apc.py; None = the policy below): True / False replaces the halo policy (P's chunks end at multiples of 1024, so a halo record exists only at a chunk end or a tap:
         the caller decides; False publishes the block with its keys only). ``halo_b`` False (pone, until P runs layers 21-39): no halo B slot, whatever the zone says.
+        ``key_tokens`` None (pone's cross-row copy, which runs at the bind with no tokens): the request's own chain (hashed by ``plan_hit``) gives the key; None when it is too short.
         """
         req = self._reqs.get(req_id)
         if req is None or req.state != "bound":
@@ -922,9 +923,14 @@ class BlockIndex:
             raise ValueError(
                 f"page table of {req_id!r} has {len(req.pages)} pages, the chunk ending at {end} needs {i * self.ppc}"
             )
-        if req.chain is None or req.chain.salt != bytes(salt or b""):
-            req.chain = Chain(c, salt)
-        req.chain.extend(_as_i64(key_tokens), end)
+        if key_tokens is not None:
+            if req.chain is None or req.chain.salt != bytes(salt or b""):
+                req.chain = Chain(c, salt)
+            req.chain.extend(_as_i64(key_tokens), end)
+        elif (
+            req.chain is None or len(req.chain.digests) < i
+        ):  # (pone cross-row copy: the request's own chain, hashed by plan_hit)
+            return None
         key = req.chain.digests[i - 1]
         ri = req.row
         row = self._rows[ri]

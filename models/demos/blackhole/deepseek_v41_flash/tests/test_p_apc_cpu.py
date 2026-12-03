@@ -118,6 +118,20 @@ class FakeTTNN(types.ModuleType):
     def synchronize_device(self, md):
         pass
 
+    class Topology:
+        Ring, Linear = "ring", "linear"
+
+    def all_gather(self, t, dim=0, cluster_axis=0, num_links=1, topology=None):
+        """over the mesh rows (cluster_axis 0): every chip of column c gets the concatenation of the column's row shards along ``dim``"""
+        assert t.is_allocated() and cluster_axis == 0
+        d = {}
+        for r, c in _keys():
+            d[(r, c)] = torch.cat([t.d[(rr, c)] for rr in range(ROWS)], dim=dim).clone()
+        shape = list(t.shape)
+        shape[dim] *= ROWS
+        self.calls.append(("all_gather", tuple(t.shape)))
+        return self._dev(shape, d, t.dtype, t.layout)
+
 
 def _pages(x):
     """[..., R, 128] -> tile pages [R / 32 * 4, 32, 32] (page = flat tile row * 4 + tile column)"""
@@ -157,6 +171,38 @@ def _emu_key_blocks(fk):
         fk.calls.append(("key_blocks", direction, slab.buf.uid))
 
     return key_blocks
+
+
+def _emu_slot_copy(fk):
+    """rel7's paged_kernels/slot_copy.cpp in torch: per chip, dst block tab[nt + i] = src block tab[i] (a block = one first-dim index here)"""
+
+    def slot_copy_pages(tab, src, dst, n, nt, NP, page_b, ncores=16):
+        assert tab.is_allocated() and src.is_allocated() and dst.is_allocated()
+        for k in dst.d:
+            T = tab.d[k].reshape(-1).long()
+            for i in range(int(n)):
+                a, b = int(T[i]), int(T[int(nt) + i])
+                if a == SKIP32 or b == SKIP32 or a >= src.shape[0] or b >= dst.shape[0]:
+                    continue
+                dst.d[k][b] = src.d[k][a]
+        fk.calls.append(("slot_copy", int(NP), int(page_b)))
+
+    return slot_copy_pages
+
+
+class FakeLat:
+    """rel7's XrowD2D latents part on the fake pool (one latent tensor per mesh row)"""
+
+    def __init__(self, m):
+        self.m, self.moves = m, []
+
+    def move_latents(self, sri, dr, ps, pd):
+        self.m.lat_pool[dr][pd] = self.m.lat_pool[sri][ps].clone()
+        self.moves.append((sri, dr, int(ps.numel())))
+        return []
+
+    def warm(self):
+        pass
 
 
 def _emu_halo_rows(fk):
@@ -281,6 +327,9 @@ class FakeModel:
         self.num_pages = pages + APM.IDLE_PAGES * U
         self.pool = FakePool(ROWS, U, self.num_pages)
         self.index_owner = {L: FakeIx(fk, 1 if L == 20 else 2, cs, max_tok=max_tok) for L in (2, 8, 14, 20)}
+        self.lat_pool = {
+            r: torch.zeros(self.num_pages * 320, W8) for r in range(ROWS)
+        }  # (the paged pool's latent rows, one copy per mesh row)
         self.host_rows = None
         self.log_lines = []
 
@@ -329,6 +378,15 @@ class FakeP:
             e0, e1 = lo // r, hi // r
             vals = torch.stack([key_val(L, e, toks, r) for e in range(e0, e1)]) if e1 > e0 else torch.zeros(0, 128)
             ix.write_entries(u, row, e0, vals)
+        from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageLayout
+
+        pages = torch.as_tensor(self.m.pool.allocs[row].pages[user], dtype=torch.long)
+        cs = np.cumsum(toks.astype(np.int64))
+        for k, (L, r) in enumerate(zip((2, 8, 14, 20), (2, 2, 2, 1))):
+            e = torch.arange(lo // r, hi // r)
+            if e.numel():
+                v = torch.tensor((cs[(e.numpy() + 1) * r - 1] % 9973).astype(np.float32)) + L * 0.25
+                self.m.lat_pool[row][PageLayout().phys_rows(pages, k, e)] = v[:, None].expand(-1, W8)
         self.carry[user] = (hi, toks)
         return ("ev", user, lo, hi)
 
@@ -416,6 +474,7 @@ def fk(monkeypatch):
 
     monkeypatch.setattr(PA, "key_blocks", _emu_key_blocks(t))
     monkeypatch.setattr(PA, "halo_rows", _emu_halo_rows(t))
+    monkeypatch.setattr(PA, "slot_copy_pages", _emu_slot_copy(t))
     heads = []
     monkeypatch.setattr(
         PA, "rebuild_head", lambda ix, users_rows, n, cache: heads.append((ix.ratio, dict(users_rows), n))
@@ -432,7 +491,7 @@ def _mk(fk, resume=True, cs=True, pages=200, max_tok=16384):
     pa.install()
     p = FakeP(fk, m, pa.parts, resume=resume)
     be = PA.ApcBackend(p, pa)
-    pa.build(halo_dst=p.halos)
+    pa.build(halo_dst=p.halos, xrow_lat=FakeLat(m))
     fk.warm_calls = list(fk.calls)
     fk.calls.clear()
     return m, pa, p, be
@@ -1020,4 +1079,129 @@ def test_sched_pprefill_abort_releases(fk, stop):
     _all_refs_zero(pa)
     assert pa.hook.plan_hit("z", t, len(t))[0] >= 5632  # P-computed blocks stay published
     pa.hook.cancel("z")
+    _all_refs_zero(pa)
+
+
+# ==================================================================================================== cross-row hits (DSV41_APC_PAGED_XROW=1)
+def _user_lat(m, user, n):
+    """the user's latent rows of entries [0, n / r) of every source, through its page list"""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageLayout
+
+    pages = torch.as_tensor(m.pool.allocs[user // U].pages[user], dtype=torch.long)
+    out = []
+    for k, r in enumerate((2, 2, 2, 1)):
+        out.append(m.lat_pool[user // U][PageLayout().phys_rows(pages, k, torch.arange(n // r))])
+    return torch.cat(out)
+
+
+def _occupy_row(be, m, row, toks):
+    """bind a request on every user of ``row`` (one chunk each, not finished): the row has no free user"""
+    for u in range(row * U, (row + 1) * U):
+        be.begin(u, f"busy{u}", 0, len(toks), False)
+        be.chunk(u, toks, 0, 1024, 1024, False, None, False)
+
+
+@pytest.mark.parametrize("donor", [0, 1])
+def test_xrow_hit_from_another_row_equals_cold(fk, monkeypatch, donor):
+    """blocks published on row ``donor``, every user of that row busy -> the hit is planned on the other row (its pages fragmented first, so donor and
+    receiving page ids differ), copied there, restored, resumed == cold; the receiving row then hits locally"""
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    m, pa, p, be = _mk(fk)
+    assert pa.xr is not None and pa.idx.xrow
+    recv = 1 - donor
+    frag = recv * U + 1
+    _request(
+        be, m, frag, "frag", _toks(60, 2900), 0, stop_after=1
+    )  # (alive: takes the first pages of the receiving row)
+    t1 = _toks(50, 6000)
+    _request(be, m, donor * U, "t1", t1, 0)  # published on the donor row
+    _abort(be, m, donor * U)
+    _occupy_row(be, m, donor, _toks(51, 3000))  # the donor row has no free user now
+    t2 = np.concatenate([t1, _toks(52, 1500)])
+    fk.calls.clear()
+    hit, row = pa.hook.plan_hit("x", t2, len(t2))
+    plan = pa.idx.reservation("x")
+    assert hit == 5632 and row == recv and plan.xrow_src == donor and plan.user == recv * U
+    src_pages = [pg for _, pages, *_ in pa.idx.xrow_source("x") for pg in pages]
+    assert list(plan.page_ids) != src_pages  # (fragmented: the copy must translate the rows)
+    user = plan.user
+    assert be.begin(user, "x", hit, len(t2), False) == hit  # (A-10: honoured: the copy succeeded)
+    assert pa.stats["xrow"] == 1 and pa.stats["xrow_tokens"] == hit
+    assert [c for c in fk.calls if c[0] == "slot_copy"].count(
+        ("slot_copy", 4, 1088)
+    ) == 6  # (3 ratio-2 owners x gather + scatter)
+    assert ("slot_copy", 8, 1088) in fk.calls and ("slot_copy", 128, 1024) in fk.calls
+    for lo, hi, size in _plan_chunks(hit, len(t2)):
+        be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    _abort(be, m, frag)
+    cold = frag  # (cold on the other user of the receiving row)
+    _request(be, m, cold, "c", t2, 0)
+    n = len(t2)
+    assert torch.equal(_user_lat(m, user, n), _user_lat(m, cold, n)), "cross-row latents != cold"
+    for L, ix in m.index_owner.items():
+        a, b = ix.entries(user % U, user // U, n // ix.ratio), ix.entries(cold % U, cold // U, n // ix.ratio)
+        assert torch.equal(a, b), f"layer {L}: cross-row keys != cold"
+    for L in pa.parts["A"]:
+        assert torch.equal(p.halos[L].d[(recv, 4)][user % U, 0], carry_val(L, hit, t2)), L
+    for u in (user, cold, donor * U, donor * U + 1):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+    # the receiving row holds the blocks now: the next request with the same prefix is a LOCAL hit there
+    hit2, row2 = pa.hook.plan_hit("y", t2, len(t2))
+    assert hit2 >= hit and pa.idx.reservation("y").xrow_src == -1
+    pa.hook.cancel("y")
+    _all_refs_zero(pa)
+
+
+def test_xrow_off_plans_no_cross_row_hit(fk):
+    m, pa, p, be = _mk(fk)
+    assert pa.xr is None and not pa.idx.xrow
+    t1 = _toks(53, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    _occupy_row(be, m, 0, _toks(54, 3000))
+    t2 = np.concatenate([t1, _toks(55, 1500)])
+    assert pa.hook.plan_hit("x", t2, len(t2)) == (0, -1)
+    for u in (0, 1):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+
+
+def test_xrow_copy_failure_computes_from_zero(fk, monkeypatch):
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    m, pa, p, be = _mk(fk)
+    t1 = _toks(56, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    _occupy_row(be, m, 0, _toks(57, 3000))
+    t2 = np.concatenate([t1, _toks(58, 1500)])
+    hit, _ = pa.hook.plan_hit("x", t2, len(t2))
+    user = pa.idx.reservation("x").user
+
+    def boom(*a, **k):
+        raise RuntimeError("fabric error")
+
+    monkeypatch.setattr(pa.xr, "move_keys", boom)
+    assert be.begin(user, "x", hit, len(t2), False) == 0 and pa.stats["xrow_failed"] == 1
+    for lo, hi, size in _plan_chunks(0, len(t2)):
+        be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    for u in (0, 1, user):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("rule,b_records", [("zone", 1), ("exact:134", 0), ("exact:400", 1), ("tip", 1)])
+def test_halo_b_rule(fk, monkeypatch, rule, b_records):
+    """part B (the tail's layers) with a zone: a B record only where the rule says the tail's rows are exact (state/pone_apc_to_tail.md)"""
+    monkeypatch.setenv("PONE_APC_PART_B", "4-5")
+    monkeypatch.setenv("PONE_APC_ZONE", "2560")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_B", "8")
+    monkeypatch.setenv("PONE_APC_B_RULE", rule)
+    m, pa, p, be = _mk(fk)
+    assert pa.halo_b_on() and "B" in pa.hs.store
+    t = _toks(59, 9000)  # chunk end 5120 (outside the zone: 9000 - 2560 -> 6144), tip 8704 tapped (n - tip = 296)
+    _request(be, m, 0, "b", t, 0)
+    used_b = pa.idx.caps["b"] - pa.idx.stats()["rows"][0]["halo_b_free"]
+    assert used_b == b_records, (rule, used_b)
+    _abort(be, m, 0)
     _all_refs_zero(pa)
