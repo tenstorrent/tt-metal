@@ -411,10 +411,15 @@ def test_conv2d_fused_halo_boundary_needs_explicit_slices(device, expect_error):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
-@pytest.mark.parametrize("path", ["l1", "dram_width", "auto"])
-def test_conv2d_fused_epilogue_stats(device, path):
-    """epilogue_stats holds the per-channel sum and sum of squares of the output, and leaves the output unchanged."""
-    h, w, c = _FUSED_H, _FUSED_W, _FUSED_C
+@pytest.mark.parametrize(
+    "path, w",
+    [("l1", _FUSED_W), ("dram_width", _FUSED_W), ("auto", _FUSED_W), ("l1", 65)],
+    ids=["l1", "dram_width", "auto", "l1_ragged"],
+)
+def test_conv2d_fused_epilogue_stats(device, path, w):
+    """epilogue_stats holds the per-channel sum and sum of squares of the output, and leaves the output unchanged.
+    l1_ragged: 16 x 65 output pixels, so a core's last tile row is partly past the image (the masked rows)."""
+    h, c = _FUSED_H, _FUSED_C
     torch.manual_seed(1)
     x = torch.rand(1, h, w, c, dtype=torch.bfloat16) * 4 - 2
     slice_config = _FUSED_PATHS[path]
