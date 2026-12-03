@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The tiny-tile addrmods come from llk_math_matmul.h.
-
 #pragma once
 
 #include <cstdint>
@@ -19,32 +17,24 @@
 #include "hal/replay.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
-#include "llk_math_matmul.h" // tile-shape-aware matmul_configure_addrmod reused for 16x32 tiny-tile support
+#include "llk_math_matmul.h" // tiny-tile addrmods: tile-shape-aware matmul_configure_addrmod reused for 16x32 tiny tiles
 
 using namespace ckernel;
 
 namespace hal_lib
 {
 
-// The MVMUL with clear_dvalid = Release, instr_mod19 0, Dest offset 0
-template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>
-inline __attribute__((always_inline)) void no_mop_mvmul()
-{
-    constexpr hal::fpu::Matmul op {.address_modifier = AddrMode, .release = Release};
-    hal::fpu::MatrixUnit.matmul<op>();
-}
-
-// The MVMUL releasing SrcA when reuse_a, else SrcB (production picks CLR_A or CLR_B at runtime)
+// The MVMUL releasing SrcA when reuse_a, else SrcB, chosen at runtime
 template <hal::AddressModifier AddrMode>
 inline __attribute__((always_inline)) void no_mop_mvmul_release(const bool reuse_a)
 {
     if (reuse_a)
     {
-        no_mop_mvmul<AddrMode, hal::fpu::SourceRelease::SrcA>();
+        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcA>();
     }
     else
     {
-        no_mop_mvmul<AddrMode, hal::fpu::SourceRelease::SrcB>();
+        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcB>();
     }
 }
 
@@ -223,81 +213,81 @@ inline void matmul_configure_mop_custom(
             {
                 if (is_in0_16x32)
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
                 }
                 else
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>(); // B1A1 // srca=0,    srcb+=8,  dest=16 (addr_mod_4), bias=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B1A1 // srca=0,    srcb+=8,  dest=16 (addr_mod_4), bias=0
 
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // B2A0 // srca+=16,  srcb+=8,  dest=16
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B3A1 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B2A0 // srca+=16,  srcb+=8,  dest=16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A1 // srca=srca, srcb+=8,  dest+=8
                 }
             }
             else if (is_in0_16x32 || is_in0_32x16)
             {
                 if (partial_face)
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest=+16
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16,  srcb+=16, dest=0 (addr_mod_4), bias=0
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // B1A2 // srca+=16,  srcb=0,   dest=+16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest=+16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16,  srcb+=16, dest=0 (addr_mod_4), bias=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A2 // srca+=16,  srcb=0,   dest=+16
                 }
                 else
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16/=0, srcb=16, dest=0/+=8 (addr_mod_4) // srca=0 dest+=8 if
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16/=0, srcb=16, dest=0/+=8 (addr_mod_4) // srca=0 dest+=8 if
                                                                              // in0_32x16
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8/24 // dest+=24 if transposed
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8/24 // dest+=24 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
                 }
             }
             else
             {
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16/32, srcb=0, dest+=8  // srca+=32 if transposed
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8  // A1 -> A2 if transposed
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // B0A1 // srca=0,    srcb=32,  dest+=8  // A1 -> A2 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16/32, srcb=0, dest+=8  // srca+=32 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8  // A1 -> A2 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A1 // srca=0,    srcb=32,  dest+=8  // A1 -> A2 if transposed
 
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B2A0 // srca+=16/32, srcb=0, dest+=8 // srca+=32 if transposed
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B2A1 // srca=srca, srcb+=8,  dest+=8 // A1 -> A2 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B2A0 // srca+=16/32, srcb=0, dest+=8 // srca+=32 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A1 // srca=srca, srcb+=8,  dest+=8 // A1 -> A2 if transposed
                 if (!is_in1_16x32)
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>(); // B2A1 // srca=32/16,srcb=16,  dest=0 (addr_mod_4) // A1 -> A2 && srca=16 if
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B2A1 // srca=32/16,srcb=16,  dest=0 (addr_mod_4) // A1 -> A2 && srca=16 if
                                                                              // transposed
 
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8 // A2 -> A1 if transposed
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // B1A3 // srca=32,   srcb=48,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A3 // srca=32,   srcb=48,  dest+=8
 
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B3A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>(); // B3A2 // srca+=16,  srcb=0,   dest+=8 // A2 -> A1 if transposed
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>(); // B3A3 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B3A2 // srca+=16,  srcb=0,   dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A3 // srca=srca, srcb+=8,  dest+=8
                 }
             }
 
             if constexpr (high_fidelity)
             {
-                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod5>(); // reset srca/srcb/dest, increment phase (addr_mod_5)
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // reset srca/srcb/dest, increment phase (addr_mod_5)
             }
             else
             {
                 if (reuse_a)
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // reset + increment phase (addr_mod_5), clear src A
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // reset + increment phase (addr_mod_5), clear src A
                 }
                 else
                 {
-                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // reset + increment phase (addr_mod_5), clear src B
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // reset + increment phase (addr_mod_5), clear src B
                 }
             }
         });
@@ -312,50 +302,50 @@ template <>
 void run_throttled_sequence_no_mop<1>()
 {
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
 }
 
 template <>
 void run_throttled_sequence_no_mop<2>()
 {
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
 }
 
 template <>
 void run_throttled_sequence_no_mop<3>()
 {
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
 }
 
@@ -363,12 +353,12 @@ template <>
 void run_throttled_sequence_no_mop<4>()
 {
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
     hal::nop::thread();
 }
@@ -378,13 +368,13 @@ void run_throttled_sequence_no_mop<5>()
 {
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod1>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod0>();
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
     hal::nop::thread();
     hal::nop::thread();
 }
@@ -511,15 +501,15 @@ inline void _llk_math_matmul_no_mop_(
                                 hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>(); // inner loop continuation
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>(); // last inner, not last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, last outer
                                 }
                             }
                         }
@@ -541,11 +531,11 @@ inline void _llk_math_matmul_no_mop_(
                             hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>();
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
                             }
                             else
                             {
-                                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>();
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
                             }
                         }
                         for (std::uint32_t inner = 0; inner < 2; inner++)
@@ -553,7 +543,7 @@ inline void _llk_math_matmul_no_mop_(
                             hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod2>();
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
                             }
                             else
                             {
@@ -575,11 +565,11 @@ inline void _llk_math_matmul_no_mop_(
                                 hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>(); // inner loop continuation
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, not last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, not last outer
                                 }
                                 else
                                 {
@@ -596,7 +586,7 @@ inline void _llk_math_matmul_no_mop_(
                             hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                hal_lib::no_mop_mvmul<hal::AddressModifier::AddrMod4>();
+                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
                             }
                             else
                             {
