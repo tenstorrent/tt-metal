@@ -176,7 +176,6 @@ def clip_of(token):
             "files": files}
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def _encoder_leaves():
     """The start-frame encoder leaves in this job's cache folder, with the newest file's age in seconds (a leaf the job wrote is young)."""
     root, out = Path(os.environ["TT_DIT_CACHE_DIR"]) / "minimax-h3", {}
@@ -186,6 +185,7 @@ def _encoder_leaves():
     return out
 
 
+@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t1187(mesh_device):
     signal.signal(signal.SIGTERM, _term)
     ROOT.mkdir(parents=True, exist_ok=True)
