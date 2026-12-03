@@ -123,6 +123,63 @@ def zone_plan(
     return out
 
 
+def zone_flag(
+    lo: int,
+    hi: int,
+    total: int,
+    R: int | None = None,
+    start: int = 0,
+    carry_from: int | None = None,
+    exact_rows: int = 2668,
+) -> bool | None:
+    """begin_chunk's ``last`` for the chunk [lo, hi) of a request [start, total) whose chunks someone else cut (the server: the plugin's
+    step pieces -> pone_driver.plan_chunks): zone_plan's rule for any chunking. None = a zone chunk (hi > z = max(start, total - R): every
+    layer), False = layers 0-19 + layer 20's KV head. The zone's first chunk (lo <= z < hi) must start at 0, at or before total - exact_rows,
+    or (PONE_TAIL_RESUME_B=1 with the decoder carry restored at the request's start: ``carry_from`` == start, apc's contract row 6) at the
+    request's start; else ValueError (its decoder windows would be inexact at total - 128). Replaces pone_wire.zone_flag (one source).
+    """
+    lo, hi, total, start = int(lo), int(hi), int(total), int(start)
+    R = zone_rows() if R is None else int(R)
+    assert start <= lo < hi <= total, (start, lo, hi, total)
+    restored = carry_from is not None and resume_b_on()
+    if restored and int(carry_from) != start:
+        raise ValueError(f"zone_flag: the decoder carry is restored at {carry_from}, the request starts at {start}")
+    z = max(start, total - R)
+    if hi <= z:
+        return False
+    if lo <= z and lo > 0 and lo > total - exact_rows and not (restored and lo == start):
+        if lo == start:
+            raise ValueError(
+                f"tail zone starts at the request's start {start} with n {total} - start < {exact_rows}: the decoder layers' window "
+                "carry before it is not restored (TODO(Ph2): pass carry_from with PONE_TAIL_RESUME_B=1 when part B was restored)"
+            )
+        raise ValueError(
+            f"tail zone first chunk {lo} > n - exact_rows = {total - exact_rows} (R {R} too small for its chunk)"
+        )
+    return None
+
+
+def piece_end(
+    pos: int, budget_end: int, total: int, chunk: int, R: int | None = None, start: int = 0, split: bool | None = None
+) -> int:
+    """Where a prefill step's piece that starts at ``pos`` must end, given the scheduler's own end ``budget_end`` (pos + its token budget,
+    capped at total): T-stair step 0 (PONE_TAIL_STAIR=split) on a grid someone else cuts. When the rest of the request [pos, total) does
+    not fit one P chunk and the zone [z, total) would (z = max(start, total - R)), the piece ends at cut = floor512(z) if that lies inside it,
+    so the next piece [cut, total) is the one zone chunk (as zone_plan(split=True)); otherwise ``budget_end``. Every end stays on the
+    512 grid (the APC's records). split None: PONE_TAIL_STAIR."""
+    pos, budget_end, total, chunk = int(pos), int(budget_end), int(total), int(chunk)
+    R = zone_rows() if R is None else int(R)
+    if split is None:
+        split = stair_mode() == "split"
+    if not split or total - pos <= chunk:
+        return budget_end
+    z = max(int(start), total - R)
+    cut = max(int(start), z // 512 * 512)
+    if pos < cut < budget_end and total - cut <= chunk:
+        return cut
+    return budget_end
+
+
 # ------------------------------------------------------------------------------------------------------------------- exactness (CPU)
 WIN = 128  # attention window (positions p - 127 .. p)
 STAIR = (

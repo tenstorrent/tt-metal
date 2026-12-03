@@ -453,6 +453,58 @@ def test_resume_b_toy_equals_cold(h, suffix, monkeypatch):
     monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
 
 
+@pytest.mark.parametrize("start", [0, 8192])
+@pytest.mark.parametrize("chunk", [4096, 5120])
+def test_zone_flag_matches_zone_plan(chunk, start, monkeypatch):
+    """zone_flag (the per-chunk rule for a grid someone else cuts: the server's pieces) gives zone_plan's flags on zone_plan's own grids
+    (uniform and split), refuses where zone_plan refuses, and accepts a resume's zone at its start with carry_from (row 6).
+    """
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+    R = 3072
+    for n in range(start + 300, start + 4 * chunk + 700, 61):
+        for split in (False, True):
+            try:
+                plan = PT.zone_plan(n, chunk, R=R, start=start, split=split)
+            except ValueError:
+                first = start  # (the only refusal reachable here: the zone at the request's start, n - start < the exact rows)
+                with raises(ValueError, match="TODO\\(Ph2\\)"):
+                    PT.zone_flag(first, min(first + chunk, n), n, R=R, start=start)
+                monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+                assert PT.zone_flag(first, min(first + chunk, n), n, R=R, start=start, carry_from=start) is None
+                monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+                continue
+            for lo, hi, last in plan:
+                assert PT.zone_flag(lo, hi, n, R=R, start=start) == last, (n, split, plan, lo)
+
+
+@pytest.mark.parametrize("start", [0, 8192])
+@pytest.mark.parametrize("chunk", [4096, 5120])
+def test_piece_end_gives_the_split_grid(chunk, start, monkeypatch):
+    """The server's step pieces with piece_end (a scheduler that takes chunk tokens a step, clipped by piece_end): split on -> exactly
+    zone_plan(split=True)'s grid (one zone chunk where the uniform grid has two), every end but n on the 512 grid; split off -> the uniform
+    grid."""
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    R, two = 3072, 0
+    for n in range(start + 2669, start + 4 * chunk + 700, 37):
+        for split in (False, True):
+            pieces, pos = [], start
+            while pos < n:
+                e = PT.piece_end(pos, min(pos + chunk, n), n, chunk, R=R, start=start, split=split)
+                assert pos < e <= min(pos + chunk, n)
+                pieces.append((pos, e))
+                pos = e
+            plan = PT.zone_plan(n, chunk, R=R, start=start, split=split)
+            assert pieces == [(lo, hi) for lo, hi, _ in plan], (n, split, pieces, plan)
+            flags = [PT.zone_flag(lo, hi, n, R=R, start=start) for lo, hi in pieces]
+            if split:
+                assert flags.count(None) == 1 and flags[-1] is None, (n, pieces, flags)
+                assert all(hi % 512 == 0 for _, hi in pieces[:-1])
+            else:
+                two += flags.count(None) == 2
+    assert two > 0
+
+
 def test_stair_mode_env(monkeypatch):
     monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
     n = 5120 + 77
