@@ -447,8 +447,12 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // MHA only (validated): no GQA grouped chains. One local K head shares K over every core (shared-K chain).
     constexpr bool gqa_grouped_kv = false;
     const bool k_uses_batch_chain = ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
-    const bool use_head_chain =
-        ring_joint::uses_v_head_chain(/*enable_kv_chains=*/true, gqa_grouped_kv, /*v_shares_k_buffer=*/false);
+    // TT_SPARSE_RING_KV_CHAINS=0 (keyed in the program hash): no head-group K/V chains. With chains every member
+    // streams every live piece of every shard in every Q pass (a superset of the members' union, needing no mask
+    // reads); without them each core reads only its own resident blocks' kept pieces from DRAM. Many passes (large
+    // shards, one or two Q blocks per pass) make the superset the cost.
+    const bool use_head_chain = ring_joint::uses_v_head_chain(
+        /*enable_kv_chains=*/sparse_ring_kv_chains_enabled(), gqa_grouped_kv, /*v_shares_k_buffer=*/false);
 
     const uint32_t q_local_padded_Nt = q_local_padded_N / tt::constants::TILE_HEIGHT;
     const uint32_t kv_local_padded_Nt = kv_local_padded_N / tt::constants::TILE_HEIGHT;

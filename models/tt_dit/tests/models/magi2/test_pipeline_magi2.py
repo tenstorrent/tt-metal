@@ -1452,6 +1452,7 @@ def test_refiner_attn_bench(mesh_device):
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())
+        os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=kc, reserve="column", worker=(gx, gy))

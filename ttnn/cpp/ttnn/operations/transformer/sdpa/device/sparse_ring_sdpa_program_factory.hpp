@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
@@ -12,6 +14,13 @@
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_device_operation_types.hpp"
 
 namespace ttnn::prim {
+
+// Head-group K/V chains (default on); TT_SPARSE_RING_KV_CHAINS=0 turns them off (see the program factory). Read on
+// every call and keyed in the program hash.
+inline bool sparse_ring_kv_chains_enabled() {
+    const char* e = std::getenv("TT_SPARSE_RING_KV_CHAINS");
+    return !(e != nullptr && e[0] == '0');
+}
 
 namespace detail {
 

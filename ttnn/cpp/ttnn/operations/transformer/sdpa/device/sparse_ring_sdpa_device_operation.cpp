@@ -463,7 +463,8 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.pooled_k.has_value(),
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
-        tensor_args.logical_n_tensor.has_value());
+        tensor_args.logical_n_tensor.has_value(),
+        sparse_ring_kv_chains_enabled());
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(
