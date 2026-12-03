@@ -812,10 +812,12 @@ def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
         hi = min(hi, n)
         if hi == n:
             want.append(("arm", True, tip))
-        want += [("rows", True, hi, list(p.runtime.layer_ids)), ("free", True, hi)]
+        if hi % 512 == 0:  # (the APC asks only on the 512 grid: n = 2 CH + 700 itself is not asked, pb4)
+            want += [("rows", True, hi, list(p.runtime.layer_ids)), ("free", True, hi)]
         if hi == n:
             want += [("rows", True, tip, list(p.runtime.layer_ids)), ("free", True, tip), ("disarm", True)]
     assert calls == want, calls
+    assert all(c[2] % 512 == 0 for c in calls if c[0] == "rows") and ("rows", True, n, list(p.runtime.layer_ids)) not in calls
     calls.clear()
     monkeypatch.setenv("DSV41_PONE_APC", "0")
     be.warm(5, sizes=(n,))
@@ -1004,10 +1006,12 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
     PW.compose_env(e, log=lambda s: None)
     assert (e["DS41_HISTORY_SRC"], e["DS41_INDEX_K_SOURCE"], e["PONE_STORE_RESUME"], e["PONE_STORE_SWITCH_HALO"], e["PONE_TAIL_RESUME_B"]) == (
         "view", "store", "1", "1", "1")  # fmt: skip
+    assert (e["PONE_STORE_CARRY_BATCH"], e["PONE_STORE_LOAD_BATCH"], e["PONE_STORE_REBUILD_BATCH"]) == ("1", "1", "1")  # (store 17:00Z)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
     PW.compose_env(e2, log=lambda s: None)
     assert "DS41_HISTORY_SRC" not in e2 and "PONE_STORE_RESUME" not in e2  # (Phase A: none of it)
+    assert "PONE_STORE_REBUILD_BATCH" not in e2  # (a view rebuild: Phase B only)
     e3 = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_STORE_IDS_DATA": "0"}
     PW.compose_env(e3, log=lambda s: None)
     with expect_error(ValueError, "PONE_STORE_IDS_DATA"):

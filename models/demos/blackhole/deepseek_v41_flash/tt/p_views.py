@@ -87,6 +87,24 @@ CALL_ROWS = 32768  # rows a gather call (its id list in L1: 128 KiB)
 KEY_STEP = 32  # key views in tile rows
 
 
+def rebuild_batch_on() -> bool:
+    """PONE_STORE_REBUILD_BATCH=1 (default off): the rebuild at bind packs every source's view into shared pieces (KVCache.rebuild_all)."""
+    import os
+
+    return os.environ.get("PONE_STORE_REBUILD_BATCH", "0") == "1"
+
+
+def rebuild_pieces(largest: int) -> list:
+    """PONE_STORE_REBUILD_PIECES (rows, ascending; default "8192,<largest>"): the staging sizes rebuild_all chooses from (one program
+    set each, warmed)."""
+    import os
+
+    v = os.environ.get("PONE_STORE_REBUILD_PIECES", f"8192,{int(largest)}")
+    out = sorted({int(x) for x in v.split(",") if x})
+    assert out and all(p % 16 == 0 and 0 < p <= CALL_ROWS for p in out), out
+    return out
+
+
 def view_rows(pages: torch.Tensor, layer: int, n: int, nb: int) -> torch.Tensor:
     """Pool rows of source ``layer``'s entries [0, n), int64 [nb], SKIP past n (= PagedKVPool.phys_rows(b, layer, e))."""
     r = SRC_RATIO[int(layer)]
@@ -480,6 +498,70 @@ class KVCache:
         row_copy_raw(self.buf[layer], g, cids, P, c0=int(src0), base_offset=int(c0))
         st._free([stage, g, ids, cids], keep=(self.buf[layer], st.pool.pool))
 
+    def rebuild_all(self, h):
+        """PONE_STORE_REBUILD_BATCH=1: every source's view of entries [0, h / r) rebuilt at once: the sources' entry runs packed into
+        staging pieces (sizes from ``rebuild_pieces()``, the smallest that holds what is left, else the largest), each piece ONE gather
+        (gather_raw, n = the rows used) + ONE gather over the mesh rows + ONE copy_runs into every source's view (instead of 2 id
+        uploads + 3 dispatches a source a PIECE of 32768 rows). The same view bytes as rebuild a source (G0). -> pieces.
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import RUNS_MAX, copy_runs
+
+        ttnn, st = self.ttnn, self.store
+        assert self._bcast is not None, "KVCache.rebuild_all: set_broadcast(all_gather over the mesh rows) first"
+        b = st._bound()
+        R = int(st.rows)
+        layers = sorted(self.buf)
+        dsts = [self.buf[L] for L in layers]
+        todo = []  # (k, entry start, entries, pool rows)
+        for k, L in enumerate(layers):
+            E = int(h) // SRC_RATIO[L]
+            assert E <= self.E[L], (L, h, self.E[L])
+            if E > 0:
+                todo.append([k, 0, E, view_rows(st._pages, L, E, E)])
+        sizes = rebuild_pieces(self.PIECE)
+        pieces = 0
+        while todo:
+            left = sum(t[2] - t[1] for t in todo)
+            P = next((p for p in sizes if p >= left), sizes[-1])
+            per = torch.full((P,), SKIP, dtype=torch.long)
+            runs, used = [], 0
+            while todo and used < P and len(runs) < RUNS_MAX:
+                k, e0, E, rows = todo[0]
+                n = min(E - e0, P - used)
+                per[used : used + n] = rows[e0 : e0 + n]
+                runs.append((k, b.row * P + used, e0, n))
+                used += n
+                if e0 + n == E:
+                    todo.pop(0)
+                else:
+                    todo[0][1] = e0 + n
+            ids = st._upload(mesh_rows_ids(per, R, b.row), dims=(0, None))
+            stage = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, P, ROW_B]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, st.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+            gather_raw(st.pool.pool, ids, stage, used, c0=0, n_max=P)
+            g = self._bcast(stage)  # [1, 1, rows x P, 512] on every chip
+            copy_runs(dsts, g, runs, row_b=ROW_B)
+            st._free([stage, g, ids], keep=(*dsts, st.pool.pool))
+            pieces += 1
+        return pieces
+
+    def warm_rebuild_all(self):
+        """rebuild_all's programs (one piece of every size, every id SKIP: nothing moves), before rel7's first capture."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_runs
+
+        ttnn, st, R = self.ttnn, self.store, int(self.store.rows)
+        dsts = [self.buf[L] for L in sorted(self.buf)]
+        for P in rebuild_pieces(self.PIECE):
+            ids = st._upload(torch.full((R, P), SKIP, dtype=torch.long), dims=(0, None))
+            stage = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, P, ROW_B]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, st.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+            gather_raw(st.pool.pool, ids, stage, P, c0=0, n_max=P)
+            g = self._bcast(stage)
+            copy_runs(dsts, g, [], row_b=ROW_B)
+            st._free([stage, g, ids], keep=(*dsts, st.pool.pool))
+
     def warm_rebuild(self):
         """The rebuild's programs (one piece, every id SKIP: nothing moves), before rel7's first capture."""
         from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
@@ -717,6 +799,141 @@ class BlockKeyCache:
         cid = st._upload(cids.to(torch.int32), dims=(None, None))
         row_copy_raw(self.buf[layer], k8, cid, n_out, base_offset=0, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
         st._free([pids, stage, gt, gs, tb, rm, tab, emb, k8, cid], keep=(self.buf[layer], ix.k_cache, sel))
+
+    # ---- PONE_STORE_REBUILD_BATCH=1: the owners of a ratio rebuilt together, pieces sized to what is left
+    def _key_sizes(self, r):
+        """the piece sizes (entries) for ratio r: PONE_STORE_REBUILD_KEY_PIECES (default "5120,10240,25600"), each rounded up to the unit
+        of _piece_rows (whole tile rows of every column, whole chunk periods) and of 128 x cols"""
+        import math
+        import os
+
+        # (+ whole groups of 4 tile rows a column: an owner's page block in the shared staging starts at a multiple of 16 pages, the
+        # gather's c0 alignment)
+        unit = math.lcm(32 * int(self.store.cols), self.S // int(r), 128 * int(self.store.cols))
+        v = os.environ.get("PONE_STORE_REBUILD_KEY_PIECES", "5120,10240,25600")
+        return sorted({-(-int(x) // unit) * unit for x in v.split(",") if x})
+
+    def _by_ratio(self):
+        out = {}
+        for L in sorted(self.buf):
+            out.setdefault(int(self.store.owners[L].ratio), []).append(L)
+        return sorted(out.items())
+
+    @staticmethod
+    def _key_cap():
+        """PONE_STORE_REBUILD_KEY_CAP (entries, default 51200): owners x piece entries of one group piece (its transient mesh gathers
+        scale with it); a ratio's owners go in groups of max(1, cap / the request's first piece)"""
+        import os
+
+        return int(os.environ.get("PONE_STORE_REBUILD_KEY_CAP", "51200"))
+
+    def _sel_multi(self, r, P, K, mrow):
+        """int64 [sp, K P / sp]: _piece_ids for K owners gathered together (owner k's column-c slots at c K P / cols + k P / cols of mesh
+        row m's block m K P), each SP row's entries owner after owner in local-row order"""
+        cols = int(self.store.cols)
+        e = torch.arange(P)
+        q, row = block_rows(e, self.S, self.sp, int(r))
+        out = torch.empty(self.sp, K * (P // self.sp), dtype=torch.long)
+        for k in range(K):
+            src = int(mrow) * K * P + (e % cols) * (K * P // cols) + k * (P // cols) + e // cols
+            for qq in range(self.sp):
+                m = q == qq
+                out[qq, k * (P // self.sp) : (k + 1) * (P // self.sp)] = src[m][torch.argsort(row[m])]
+        return out
+
+    def rebuild_all(self, h):
+        """PONE_STORE_REBUILD_BATCH=1: every owner's block cache for entries [0, h / r) rebuilt, the owners of a ratio TOGETHER (one page-id
+        upload, one gather a source into one staging, the two mesh gathers, one typecast / layout / embedding, one copy_multi into every
+        owner's cache) in pieces sized to what is left (_key_sizes), instead of all of that a owner a 25600-entry piece. The same cache
+        rows < h / r as rebuild an owner (G0). -> pieces."""
+        st = self.store
+        assert self._g_sp is not None, "BlockKeyCache.rebuild_all: set_gathers(over the columns, over the rows) first"
+        b = st._bound()
+        u = b.user % st.U
+        pieces = 0
+        for r, Ls_all in self._by_ratio():
+            E = int(h) // r
+            if E <= 0:
+                continue
+            sizes = self._key_sizes(r)
+            k = max(1, self._key_cap() // next((p for p in sizes if p >= E), sizes[-1]))
+            for i in range(0, len(Ls_all), k):
+                c0 = 0
+                while c0 < E:
+                    P = next((p for p in sizes if p >= E - c0), sizes[-1])
+                    self._key_piece_multi(Ls_all[i : i + k], r, u, c0, P, b.row)
+                    c0 += P
+                    pieces += 1
+        return pieces
+
+    def _key_piece_multi(self, Ls, r, u, c0, P, mrow, warm=False):
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR, copy_multi
+
+        ttnn, st = self.ttnn, self.store
+        cols, R = int(st.cols), int(st.rows)
+        K = len(Ls)
+        ixs = [st.owners[L] for L in Ls]
+        NL = int(ixs[0].k_cache.shape[2])
+        nt = P // cols // 32
+        npg = nt * TILES_W  # (tile pages of a column's slots of one owner in the piece)
+        pages = torch.full((R, K * npg), SKIP, dtype=torch.long)
+        if not warm:
+            t0 = (u * NL + c0 // cols) // 32
+            ntv = max(0, min(nt, NL // 32 - (c0 // cols) // 32))
+            pv = ((t0 + torch.arange(nt))[:, None] * TILES_W + torch.arange(TILES_W)[None, :]).reshape(-1)
+            for k in range(K):  # (the owners of a ratio share the slab layout: the same pages, another source)
+                pages[mrow, k * npg : k * npg + ntv * TILES_W] = pv[: ntv * TILES_W]
+        pids = st._upload(pages, dims=(0, None))
+        stage = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, K * P // cols, KEY_DIM]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, st.md, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for k, ix in enumerate(ixs):
+            gather_raw(ix.k_cache, pids, stage, npg, c0=k * npg, n_max=K * npg, row_b=BFP8_TILE)
+        gt = self._g_tp(stage)  # [1, 1, K P, 128]: column c's block at c K P / cols, owner k's slots at + k P / cols
+        gs = self._g_sp(gt)  # [1, 1, sp K P, 128]: mesh row m's block at m K P
+        tb = ttnn.typecast(gs, ttnn.bfloat16)
+        rm = ttnn.to_layout(tb, ttnn.ROW_MAJOR_LAYOUT)
+        tab = ttnn.reshape(rm, [R * K * P, KEY_DIM])
+        sel = st._upload(
+            torch.zeros(self.sp, K * (P // self.sp), dtype=torch.long) if warm else self._sel_multi(r, P, K, mrow),
+            dims=(0, None),
+        )
+        emb = ttnn.embedding(
+            sel, tab, layout=ttnn.TILE_LAYOUT
+        )  # [1, K P / sp, 128]: owner after owner, local-row order
+        k8 = ttnn.typecast(ttnn.reshape(emb, [1, 1, K * P // R, KEY_DIM]), ttnn.bfloat8_b)
+        n_out = P // R // 32 * TILES_W
+        sids = torch.arange(K * n_out)
+        dids = torch.full((K * n_out,), SKIP, dtype=torch.long)
+        if not warm:
+            dst = (c0 // R) // 32 * TILES_W + torch.arange(n_out)
+            ok = dst < self.crows[Ls[0]] // 32 * TILES_W
+            for k in range(K):
+                dids[k * n_out : (k + 1) * n_out] = torch.where(ok, dst, torch.full_like(dst, SKIP))
+        cid = st._upload(
+            torch.cat([torch.zeros(HDR, dtype=torch.long), sids, dids]).reshape(1, -1).to(torch.int32),
+            dims=(None, None),
+        )
+        copy_multi([self.buf[L] for L in Ls], k8, cid, n_out, base=0, n_cores=64, row_b=BFP8_TILE)
+        st._free(
+            [pids, stage, gt, gs, tb, rm, tab, sel, emb, k8, cid],
+            keep=tuple(self.buf[L] for L in Ls) + tuple(ix.k_cache for ix in ixs),
+        )
+
+    def warm_rebuild_all(self):
+        """rebuild_all's programs (every group size and piece size a request can use, every id SKIP: nothing moves), before rel7's
+        first capture."""
+        for r, Ls_all in self._by_ratio():
+            sizes = self._key_sizes(r)
+            done = set()
+            for P0 in sizes:
+                k = max(1, self._key_cap() // P0)
+                for i in range(0, len(Ls_all), k):
+                    Ls = Ls_all[i : i + k]
+                    for P in sizes:
+                        if P <= P0 and (len(Ls), P) not in done:
+                            done.add((len(Ls), P))
+                            self._key_piece_multi(Ls, r, 0, 0, P, 0, warm=True)
 
     def warm_rebuild(self):
         """The rebuild's programs (one piece per owner ratio, every id SKIP: nothing moves), before rel7's first capture."""

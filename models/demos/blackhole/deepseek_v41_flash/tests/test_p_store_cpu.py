@@ -1924,6 +1924,82 @@ def test_kv_cache_rebuild_at_bind(fk, monkeypatch, h):
     st.finish()
 
 
+def _fake_copy_runs(fk):
+    def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=32):
+        _need(src, *dsts)
+        assert len(runs) <= jmax
+        for key in src.d:
+            S_ = src.d[key].reshape(-1, src.d[key].shape[-1])
+            for k, s0, d0, n in runs:
+                D = dsts[k].d[key].reshape(-1, dsts[k].d[key].shape[-1])
+                assert d0 + n <= D.shape[0] and s0 + n <= S_.shape[0], (k, s0, d0, n)
+                D[d0 : d0 + n] = S_[s0 : s0 + n]
+        fk.calls.append(("copy_runs", len(dsts), len(runs)))
+
+    return copy_runs
+
+
+@pytest.mark.parametrize("pieces", [None, "64,256", "128"])
+@pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
+def test_kv_cache_rebuild_all_equal_rebuild(fk, monkeypatch, h, pieces):
+    """PONE_STORE_REBUILD_BATCH=1: KVCache.rebuild_all (the sources' entry runs packed into shared staging pieces: one gather + one mesh
+    gather + one copy_runs a piece) leaves every view EXACTLY as rebuild a source does (entries < h / r; nothing past them written);
+    pieces split runs across pieces and cap the runs a piece; nothing stays allocated; through the store's bind at h"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    if pieces is None:
+        monkeypatch.delenv("PONE_STORE_REBUILD_PIECES", raising=False)
+    else:
+        monkeypatch.setenv("PONE_STORE_REBUILD_PIECES", pieces)
+    _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc = PV.KVCache(st)
+    monkeypatch.setattr(PV.KVCache, "PIECE", 512)
+    kvc.set_broadcast(_fake_bcast_sp(fk))
+    kvc.warm()
+    kvc.warm_rebuild()
+    kvc.warm_rebuild_all()
+    st.attach_kv_cache(kvc)
+    n_tok = 8 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+            store_api.publish(("latents", L), t, lo, lo + S)
+            fk.deallocate(t)
+    st.finish()
+    want = {L: kvc.view(L).d[(0, 0)].reshape(-1, 8).clone() for L in (2, 8, 14, 20)}
+    for L in (2, 8, 14, 20):
+        for k in kvc.view(L).d:
+            kvc.view(L).d[k].fill_(SENT)
+    live = set(fk.live)
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    fk.calls.clear()
+    st.bind(b, None, h, n_tok)  # (the resume: rebuild_views -> rebuild_all)
+    assert set(fk.live) == live
+    total = sum(h // PS.SRC_RATIO[L] for L in (2, 8, 14, 20))
+    sizes = PV.rebuild_pieces(512)
+    np_ = sum(1 for c in fk.calls if c[0] == "copy_runs")
+    assert np_ >= -(-total // sizes[-1]) and not [c for c in fk.calls if c[0] == "row_copy_raw"], fk.calls
+    stats = st.finish()
+    assert stats["rebuild_kv_pieces"] == np_ and stats["host_ms_rebuild_kv"] >= 0
+    for L in (2, 8, 14, 20):
+        E = h // PS.SRC_RATIO[L]
+        for k in kvc.view(L).d:
+            got = kvc.view(L).d[k].reshape(-1, 8)
+            assert torch.equal(got[:E], want[L][:E]), (L, k)
+            assert bool((got[E:] == SENT).all()), (L, k)
+
+
 @pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
 def test_block_key_cache_rebuild_at_bind(fk, monkeypatch, h):
     """A resume at h: BlockKeyCache.rebuild(L, h) rebuilds entries [0, h / r) of every owner's block cache from rel7's column-sharded
@@ -1973,6 +2049,76 @@ def test_block_key_cache_rebuild_at_bind(fk, monkeypatch, h):
             rows = row[q == k[0]]
             assert torch.equal(got[rows], w[rows]), (L, k)
     st.finish()
+
+
+@pytest.mark.parametrize("cap", [None, "1024"])
+@pytest.mark.parametrize("pieces", [None, "512,1024"])
+@pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
+def test_block_key_cache_rebuild_all_equal_rebuild(fk, monkeypatch, h, pieces, cap):
+    """PONE_STORE_REBUILD_BATCH=1: BlockKeyCache.rebuild_all (a ratio's owners together, pieces sized to what is left, groups capped by
+    PONE_STORE_REBUILD_KEY_CAP) leaves every owner's rows of entries < h / r EXACTLY as rebuild an owner does (through the store's bind
+    at h); one copy_multi a group piece; nothing stays allocated; warm_rebuild_all moves nothing"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    for k_, v_ in (("PONE_STORE_REBUILD_KEY_PIECES", pieces), ("PONE_STORE_REBUILD_KEY_CAP", cap)):
+        if v_ is None:
+            monkeypatch.delenv(k_, raising=False)
+        else:
+            monkeypatch.setenv(k_, v_)
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    U, b, S, S_g = 2, 5, 1024, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kb = PV.BlockKeyCache(st, S_g, 8192)
+    kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+    kb.warm()
+    kb.warm_rebuild()
+    snap = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
+    kb.warm_rebuild_all()
+    assert all(torch.equal(kb.view(L).d[k], snap[L][k]) for L in kb.buf for k in snap[L])  # (warm: nothing moves)
+    st.attach_key_block(kb)
+    n_tok = 8 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _key_rows(L, lo, lo + S, S, r), [1, 1, S // r, 128])
+            store_api.publish(("keys", L), t, lo, lo + S)
+            fk.deallocate(t)
+    st.finish()
+    want = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
+    for L in kb.buf:
+        for k in kb.view(L).d:
+            kb.view(L).d[k].fill_(SENT)
+    live = set(fk.live)
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    fk.calls.clear()
+    st.bind(
+        b, None, h, n_tok
+    )  # (the resume: rebuild_views -> rebuild_all of both view kinds; no KVCache attached here)
+    assert set(fk.live) == live
+    cm = [c for c in fk.calls if c[0] == "copy_multi"]
+    stats = st.finish()
+    assert stats["rebuild_key_pieces"] == len(cm) >= 1, (stats, cm)
+    if cap is None:  # (the 3 ratio-2 owners share their pieces: K = 3 at least once)
+        assert any(c[1] == 3 for c in cm), cm
+    else:
+        assert all(c[1] == 1 for c in cm), cm
+    for L in kb.buf:
+        r = PS.SRC_RATIO[L]
+        E = h // r
+        q, row = PV.block_rows(torch.arange(E), S_g, ROWS, r)
+        for k in kb.view(L).d:
+            got, w = kb.view(L).d[k].reshape(-1, 128), want[L][k].reshape(-1, 128)
+            rows = row[q == k[0]]
+            assert torch.equal(got[rows], w[rows]), (L, k)
 
 
 def test_bind_at_h_rebuilds_views_and_resume_gate(fk, monkeypatch):
@@ -2118,6 +2264,48 @@ def test_lat_once_same_pool_and_views(fk, monkeypatch, ids_data):
     test_kv_cache_append_every_chip(fk, monkeypatch, 1024)
     kinds = [c[0] for c in fk.calls]
     assert kinds.count("copy_offs") >= 16 and "paged_scatter_rows" not in kinds, sorted(set(kinds))
+
+
+@pytest.mark.parametrize("ids_data", ["0", "1"])
+def test_lat_once_table_prepared_in_chunk(fk, monkeypatch, ids_data):
+    """coordinator 12-03 (wire's pb2 audit): under PONE_STORE_LAT_ONCE=1 the latx id table is made current by the store's chunk(), so
+    the latents writes (inside P's chunk, a capture under traces) upload nothing (h2d counted at the copy)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_LAT_ONCE", "1")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", ids_data)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    _fake_views(fk, monkeypatch)
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc = PV.KVCache(st)
+    kvc.warm()
+    st.attach_kv_cache(kvc)
+    store_api.install(st)
+    st.bind(b, None, 0, 3 * S)
+    h2d = []
+    orig = fk.copy_host_to_device_tensor
+
+    def counted(host, dev):
+        h2d.append(tuple(dev.shape))
+        return orig(host, dev)
+
+    monkeypatch.setattr(fk, "copy_host_to_device_tensor", counted)
+    for lo in range(0, 3 * S, S):
+        st.chunk(lo, lo + S, S)
+        n0 = len(h2d)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+            store_api.publish(("latents", L), t, lo, lo + S)
+            fk.deallocate(t)
+        assert len(h2d) == n0, (lo, h2d[n0:])  # (no upload inside the chunk's writes)
+    st.finish()
+    store_api.install(None)
 
 
 # ==================================================================================================== ST-3: the window carry from the rings
@@ -2459,16 +2647,22 @@ def _fake_copy_multi(fk):
         assert int(ids.shape[-1]) == PS.HDR + 2 * N
         d0 = dsts[0]
         assert all(tuple(t.shape) == tuple(d0.shape) for t in dsts)
+        tiles = int(row_b) == 1088  # (bfloat8_b tile pages: page = flat tile row x 4 + tile column)
         for key in src.d:
             w = ids.d[key].reshape(-1).long()
             sids, dids = w[PS.HDR : PS.HDR + N], w[PS.HDR + N : PS.HDR + 2 * N]
-            S_ = src.d[key].reshape(-1, src.d[key].shape[-1])
+            S_ = _pages(src.d[key]) if tiles else src.d[key].reshape(-1, src.d[key].shape[-1])
             for k, t in enumerate(dsts):
                 dk_, sk = dids[k * W : (k + 1) * W], sids[k * W : (k + 1) * W]
                 m = dk_ != -1
                 if bool(m.any()):
-                    D = t.d[key].reshape(-1, t.d[key].shape[-1])
-                    D[dk_[m] + int(base)] = S_[sk[m]]
+                    if tiles:
+                        D = _pages(t.d[key])
+                        D[dk_[m] + int(base)] = S_[sk[m]]
+                        t.d[key].copy_(_unpages(D, t.d[key].shape))
+                    else:
+                        D = t.d[key].reshape(-1, t.d[key].shape[-1])
+                        D[dk_[m] + int(base)] = S_[sk[m]]
         fk.calls.append(("copy_multi", K, W))
 
     return copy_multi

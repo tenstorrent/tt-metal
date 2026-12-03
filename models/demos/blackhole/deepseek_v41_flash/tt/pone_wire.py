@@ -171,6 +171,11 @@ def composed_flags(environ=None):
             ),
             ("PONE_STORE_RESUME", "1", "Phase B: the store answers resume_ok (both views attached, gathers set)"),
             (
+                "PONE_STORE_REBUILD_BATCH",
+                "1",
+                "Phase B: the views' rebuild at a bind at h packed into shared pieces (store 626c0ca78fa / eecd176d709, g1_rbatch1: KV 12.91 -> 2.62 ms host at h 6144)",
+            ),
+            (
                 "PONE_STORE_SWITCH_HALO",
                 "1",
                 "Phase B: exact user switches, per-user bf16 switch halos (store g1_switch4)",
@@ -891,7 +896,9 @@ class PoneBackend:
                     armed = tap is not None and bool(self.tap_arm(user, tap))
                     try:
                         self.chunk(user, ids, lo, hi, self.csize, hi == n, None, k % 2 == 1)
-                        for at in ((hi, tap) if armed else (hi,)) if halos else ():
+                        # (only where the APC asks: a chunk end on the 512 grid (p_apc.block_ends), the armed tip; pb4 [M .32]: the rows
+                        # at a warm request's end 6000 are not kept under snapshot128 and the APC never asks for them)
+                        for at in [x for x in (hi, tap if armed else None) if x is not None and x % 512 == 0] if halos else ():
                             self.free_rows(user, self.halo_rows(user, at, list(self.p.runtime.layer_ids)))
                     finally:
                         if armed:
@@ -1070,11 +1077,15 @@ def build_backend(m, vision_install=None, log=print):
         kvc.set_broadcast(lambda t: PCCL.all_gather(t, 2, SP_AXIS))
         kvc.warm()
         kvc.warm_rebuild()
+        if PV.rebuild_batch_on():  # (PONE_STORE_REBUILD_BATCH=1: the packed rebuild's programs, every staging size; store 17:00Z)
+            kvc.warm_rebuild_all()
         store.attach_kv_cache(kvc)
         kb = PV.BlockKeyCache(store, p.chunk, max_seq)
         kb.set_gathers(lambda t: PCCL.all_gather(t, 2, TP_AXIS), lambda t: PCCL.all_gather(t, 2, SP_AXIS))
         kb.warm()
         kb.warm_rebuild()
+        if PV.rebuild_batch_on():  # (the owners of a ratio rebuilt together: every group x piece size)
+            kb.warm_rebuild_all()
         store.attach_key_block(kb)
         if os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1":
             # (exact user switches: per-user bf16 halos of every carried layer, B x NL x 128 KiB a chip; store's device-test recipe)
