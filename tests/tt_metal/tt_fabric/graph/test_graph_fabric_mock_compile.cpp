@@ -127,7 +127,11 @@ protected:
 };
 
 TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
-    SetFabricConfig(FabricConfig::FABRIC_2D, FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
+    // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
+    const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
+    const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
+    ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
+    SetFabricConfig(*fabric, FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
     using namespace tt::tt_metal::distributed;
     auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
 

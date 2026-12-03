@@ -55,6 +55,44 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
     return pg;
 }
 
+std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot_bytes) {
+    std::vector<std::string> problems;
+    for (RouterIndex r = 0; r < graph.layouts.size(); ++r) {
+        struct Buffer {
+            size_t begin, end;
+            std::string name;
+        };
+        std::vector<Buffer> buffers;
+        const auto& layout = graph.layouts[r];
+        for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
+                const auto& b = layout.senders[vc][i];
+                buffers.push_back(
+                    {b.base_address, b.base_address + (b.num_slots * slot_bytes), fmt::format("tx {}:{}", vc, i)});
+            }
+            for (size_t i = 0; i < layout.receivers[vc].size(); ++i) {
+                const auto& b = layout.receivers[vc][i];
+                buffers.push_back(
+                    {b.base_address, b.base_address + (b.num_slots * slot_bytes), fmt::format("rx {}:{}", vc, i)});
+            }
+        }
+        std::sort(buffers.begin(), buffers.end(), [](const Buffer& a, const Buffer& b) { return a.begin < b.begin; });
+        for (size_t i = 1; i < buffers.size(); ++i) {
+            if (buffers[i].begin < buffers[i - 1].end) {
+                problems.push_back(fmt::format(
+                    "{}: {} at {:#x} overlaps {} [{:#x}, {:#x})",
+                    graph.logical.routers[r].id,
+                    buffers[i].name,
+                    buffers[i].begin,
+                    buffers[i - 1].name,
+                    buffers[i - 1].begin,
+                    buffers[i - 1].end));
+            }
+        }
+    }
+    return problems;
+}
+
 std::vector<chan_id_t> bind_eth_channels(const LogicalGraph& g, const LiveEthChannels& live) {
     std::vector<chan_id_t> chans;
     for (const auto& r : g.routers) {

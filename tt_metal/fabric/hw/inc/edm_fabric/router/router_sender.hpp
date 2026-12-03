@@ -61,12 +61,12 @@ struct SenderChannel {
     static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[vc];
     // Bubble flow control: on a deadlock-avoiding ring or torus an injection channel (the worker channel; on a torus a
     // channel fed from the other axis, a turn) sends only with the host's count of free remote slots, at least two
-    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS); any other channel with one. (The untrimmed array:
-    // GCC rejects the trimmed one's operator[] in this constant expression.)
+    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one. (The
+    // untrimmed array: GCC rejects the trimmed one's operator[] in this constant expression.)
     static constexpr bool bubble_flow_control_injection =
         enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[CH];
     static constexpr uint32_t remote_free_slots_to_send =
-        bubble_flow_control_injection ? BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS : 1;
+        bubble_flow_control_injection ? BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc] : 1;
     // The NoC of its producer's credits and connection handshake (the library's, from SENDER_CH_<i>_ACK_NOC_ID).
     static constexpr uint8_t producer_noc = tt::tt_fabric::worker_handshake_noc;
 

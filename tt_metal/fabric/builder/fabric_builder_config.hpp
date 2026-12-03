@@ -144,11 +144,8 @@ constexpr uint32_t bubble_flow_control_injection_min_free_slots(uint32_t far_rec
     return std::max(arch_floor, beyond_cap);
 }
 
-// Only VC0 uses bubble flow control. VC1's intermesh dependency graph has no bubble proof for
-// arbitrary cross-mesh patterns, so its senders remain unguarded. Injection flags and protected-slot
-// validation must share this predicate. First-level ACK is independent; VC1 ACK paths do not fit in
-// the ACTIVE_ETH kernel config window (see ENABLE_FIRST_LEVEL_ACK_VC1 in erisc_datamover_builder.cpp).
-constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc) { return vc == 0; }
+// The VCs that route over ring/torus wraps. Injection flags and the protected-slot check share this.
+constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc) { return vc <= 1; }
 
 uint32_t get_sender_channel_count(bool is_2D_routing);
 
