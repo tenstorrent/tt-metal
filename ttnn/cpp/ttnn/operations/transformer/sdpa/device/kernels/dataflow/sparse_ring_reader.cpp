@@ -260,6 +260,8 @@ void kernel_main() {
     // Words of per-shard kept-block bits in every plan record (block-form mask).
     constexpr uint32_t plan_block_words = get_named_compile_time_arg_val("plan_block_words");
     static_assert(plan_block_words * 32 >= mask_nb, "block words cover the shard");
+    constexpr uint32_t plan_piece_words = get_named_compile_time_arg_val("plan_piece_words");
+    static_assert(plan_piece_words * 32 >= num_local_k_chunks, "piece words cover the shard's pieces");
     constexpr uint32_t plan_header_bytes = get_named_compile_time_arg_val("plan_header_words") * sizeof(uint32_t);
     // Head group delivery: one producer per head group reads each piece from DRAM and multicasts it to every other
     // member (no forwarding). The head chain's membership and semaphores are reused: sender = the producer's credit
