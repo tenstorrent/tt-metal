@@ -1,6 +1,7 @@
 # Task #1160 notes (LightX2V against HyperFlow at frame 120, 1344x768, base H3: clip length or picture size)
 
-Times are PST (host clock is UTC, PST = UTC-8). Written 15:58 PST 2026-12-02, run 4290 (replaces the notes of run 4241).
+Times are PST (host clock is UTC, PST = UTC-8). Updated 18:20 PST 2026-12-02, run 4331: THE TASK IS FINISHED (see the
+last section). Earlier sections are the notes of runs 4290 and 4320.
 
 ## Done
 - Step 0: the notes fix in `/home/smarton/fasth3/private/hyperflow-8fwd/DIFF.txt` (dated correction, lines 228-234).
@@ -81,36 +82,36 @@ LightX2V, clip kept. 290 (564.7 s): tt-metal main, HyperFlow, no clip. 302: tt-m
 - `mlx243.results` says "2 clips kept under mlx": that counts the `*.json` files (the clip's record and `times.json`).
   One clip is kept.
 
-## Running while no worker is here (detached from run 4320)
-- Step 4, the tt-metal main pair at 10 s (the rule: "10 s if both do"), tt-metal main ef845e9eb28a (build in
-  worktrees/t1108-main), same start frame, seed and start noise (3cf73970d8b8d41b).
-- chain `mhf243` (rc `tt-project/state/runs/4320/mhf243.rc`): watches job 302; started as
-  `env T1160_RUN=runm1160.sh T1160_SHA=ef845e9eb28a370e7f7c19f3cba6dd46803dddc5 T1160_TREE="tt-metal main" T1160_CAP=7
-  bash tt-project/t1160/chain1160.sh mhf243 mhf n243 - 2`. Never relaunch it with a higher cap.
-- `aftermain1160.sh`, detached as `t1160-aftermain3` (rc `tt-project/state/runs/4320/t1160-aftermain3.rc`, started
-  17:33 PST, 8 h limit): waits for `mhf243.done` (`mlx243.done` is there), writes a progress line about every 90 min,
-  then, if both main clips are kept, runs post1160.py for `pair-main-10s`, zoom1160.py (`zoom-main.log`) and
-  edge1160.py (`edge-main.log`), and writes `aftermain1160.done`. Its log: `aftermain1160.log`; the read's log:
-  `aftermain1160.post.log`. It judges nothing. post1160.py rewrites `size-length/rows.txt`, `numbers.json` and
-  `index.html` with the main pair added.
+## Finished (run 4331, 18:20 PST 2026-12-02)
+- Job 302 (tt-metal main, HyperFlow, second try) completed: exit 0, 453.5 s broker time, device 60.812 s, clip kept,
+  rendered 17:55 PST. Log `/var/log/tt-device-broker/2026-12-03_004329_302.log`. The chain submitted nothing more.
+  Seven jobs in all (253, 254, 256, 271, 290, 291, 302), one over the spec's 6; 1858.9 s = 31.0 box-minutes.
+- `aftermain1160.sh` read the main pair at 17:58 PST (post rc 0, zoom rc 0, edge rc 0). Run 4331 fixed one line of
+  post1160.py (a main clip's "rendered" time is its main record's, not the twin record's rewritten at each read) and
+  reran it (`aftermain1160.post2.log`): only rows.txt's line 76 changed (job 291: 16:43 PST, was 17:55 PST).
+- pair-main-10s (tt-metal main ef845e9eb28a, same start frame, seed, start noise 3cf73970d8b8d41b as ltx-rt's pair-10s):
+  sharpness at frame 120 HyperFlow 91, LightX2V 146; LightX2V / HyperFlow frame 0 1.039, frame 24 1.553, R120 1.597, mean
+  of frames 100-123 1.664; windows sign text 1.549, leaves 1.200, centre 1.491; served row R120 1.552.
+- My own read of main's sheet, 4x crops, 8x zooms, Laplacian maps and difference stills at frames 24 and 120 (an AI;
+  nobody watched motion): sign text and leaves a little crisper in LightX2V (two of three crops), centre level => the gap
+  shows on main. Main beside ltx-rt at 10 s: 1.597 beside 1.578, the same verdict by the rule => main shows the same gap.
+- Verdict of the task: the gap is there at 124 frames (1.441) and at 10 s (1.578) => by the rule it comes with picture
+  size, not clip length (at 448x256 task #1124 read the pair level: 1.01-1.07). LightX2V is sharpened beyond the start
+  picture (sign text 1.25-1.49 of it), HyperFlow holds it (0.96-1.00). Main shows the same, so ltx-rt did not add it.
+  Darkening is in both adapters and on main too.
+- TABLE.txt: main's part appended 18:02 PST as a dated addition from line 224 by `tablemain1160.py` (text copy
+  `table-section-main.txt`); before sha256 395c76b62bc4... (copy `/home/smarton/fasth3/data/t1160/TABLE.before-1160-main.txt`),
+  after sha256 b0c9eb4a0eba9d58fad27fc4298ca7a6e33a5d1f45d747f21119bc867da4d865. It also carries the correction that
+  job 290 was cut by its own 555 s test timeout (the section above it says "600 s limit").
+- Receipts on o413 and o440 filed 18:15 PST.
+- Clean-up done: the six `.yuv` raw frame files (the lossless `.mkv` copies in `size-length/clips/` stay), the two
+  dangling `.yuv` links in `size-length/main-records/`, and `jit`, `jit-main`, `dit_cache`, `dit_cache-main`, `tmp` under
+  `/home/smarton/fasth3/data/t1160/` (link targets under t1060, t772 and /home/sulphur/tt_dit_cache checked: still
+  there). The data folder is 505M (job records, logs, the tree copy, the TABLE copies).
+- Still open on purpose: ledger entries 6978 (the data folder, undo `rm -rf /home/smarton/fasth3/data/t1160`, ends
+  2026-12-09 11:47 PST) and 6979 (the result files the user reads, ends 2026-12-31).
+- Not checked: motion (nobody watched the clips play), audio, VBench, other seeds and scenes, the authors' code on CPU
+  at 1344x768.
 
-## Next step at the wake
-1. `cat aftermain1160.done aftermain1160.log mhf243.results`. If job 302 failed: quote the last 20 lines of its broker
-   log (`/var/log/tt-device-broker/*_302.log`) and its first error line. No further job: the answer then carries the
-   ltx-rt verdict, main's LightX2V clip kept and main's HyperFlow "not rendered", with a follow-up for a job built
-   differently (a first job that only converts and writes main's HyperFlow leaf, as drive_main1177 does, then a job that
-   renders from it: the in-memory conversion leaves too little of 600 s).
-2. `numbers.json`: `pair-main-10s` like for like (same commit, seed, start picture; start noise equal to ltx-rt's
-   3cf73970d8b8d41b: `noise_same_as_ltx_rt` in `main-records/`).
-3. Open main's sheet, crops, zooms and difference stills at frames 24 and 120 myself; apply the rule to main's pair.
-   Print R120 of main beside ltx-rt's 1.578 (the chat agent's main reading at 10 s was 158 / 97 = 1.63).
-4. Append main's part to the TABLE.txt section as a dated addition at the end of the file: the `-- pair-main-10s` rows
-   from the new `rows.txt`, main's verdict line by the rule with both R120 side by side, the zoom-main and edge-main
-   readings marked "added after the rule; decides nothing by itself", one line on what I saw in main's crops, that an
-   AI read stills and crops and nobody watched motion.
-5. Receipts: `ttp obligation receipt o413 "<evidence>"`, `ttp obligation receipt o440 "<evidence>"`.
-6. Clean up: the `.yuv` frames, `/home/smarton/fasth3/data/t1160/jit`, `jit-main`, `dit_cache*`, `tmp` (`dit_cache-main`
-   holds links to t1060's leaves: remove the links, not the targets); ledger entries 6978 (data folder) and 6979 (result
-   files); commit `zoom-main.log`, `edge-main.log` and the notes with tp-commit; `tp-commit --check`.
-7. result.json: status done, `message` = the full answer for the chat (no AI tag), `no_push`, `cells`, the 7th job said
-   plainly, what is not checked (motion, audio, VBench, other seeds and scenes, the authors' code on CPU at 1344x768).
+## Next step
+None. No further device job for this task.

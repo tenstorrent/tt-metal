@@ -1,0 +1,10 @@
+15:55 PST start, pid 3952659
+17:25 PST task #1160 progress 17:25 PST, blx04, tt-metal main pair at 10 s: mhf243: job 290 failed exit 7, job 302 queued; mlx243: job 291 completed exit 0, chain ended 0. Records and frames under /home/smarton/fasth3/data/t1160/out/mhf/ and /home/smarton/fasth3/data/t1160/out/mlx/, chain logs /home/smarton/fasth3/tt-metal/tt-project/t1160/mhf243.results and /home/smarton/fasth3/tt-metal/tt-project/t1160/mlx243.results, reads under /home/smarton/fasth3/private/hyperflow-8fwd/size-length/ (rule: /home/smarton/fasth3/private/hyperflow-8fwd/RULE-SIZE-LENGTH.txt)
+progress on o413 recorded for task #1160; the daemon files it within 5 min (only if this task owns o413)
+progress on o440 recorded for task #1160; the daemon files it within 5 min (only if this task owns o440)
+17:33 PST start, pid 3199726
+17:55 PST task #1160 progress 17:55 PST, blx04, tt-metal main pair at 10 s: mhf243: job 290 failed exit 7, job 302 completed exit 0, chain ended 0; mlx243: job 291 completed exit 0, chain ended 0. Records and frames under /home/smarton/fasth3/data/t1160/out/mhf/ and /home/smarton/fasth3/data/t1160/out/mlx/, chain logs /home/smarton/fasth3/tt-metal/tt-project/t1160/mhf243.results and /home/smarton/fasth3/tt-metal/tt-project/t1160/mlx243.results, reads under /home/smarton/fasth3/private/hyperflow-8fwd/size-length/ (rule: /home/smarton/fasth3/private/hyperflow-8fwd/RULE-SIZE-LENGTH.txt)
+progress on o413 recorded for task #1160; the daemon files it within 5 min (only if this task owns o413)
+progress on o440 recorded for task #1160; the daemon files it within 5 min (only if this task owns o440)
+17:58 PST post1160.py pair-main-10s: rc 0: POST1160 ok: pair-124, pair-10s, pair-main-10s in /home/smarton/fasth3/private/hyperflow-8fwd/size-length
+17:58 PST done: main pair at 10 s read (mhf243=0 mlx243=0): post rc 0, zoom rc 0 (/home/smarton/fasth3/tt-metal/tt-project/t1160/zoom-main.log), edge rc 0 (/home/smarton/fasth3/tt-metal/tt-project/t1160/edge-main.log); rows /home/smarton/fasth3/private/hyperflow-8fwd/size-length/rows.txt, page /home/smarton/fasth3/private/hyperflow-8fwd/size-length/index.html

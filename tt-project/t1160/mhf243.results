@@ -1,0 +1,4 @@
+mhf243.1 job=290 ended failed before our script ran (dropped from the line; no try, 1 of 3) 16:41 PST
+correction 17:32 PST by run 4320: the line above is wrong. Job 290 was a real try: its log holds our script's lines, it ran 564.7 s and its own timeout cut it (exit 7, 'Failed: Timeout (>555.0s) from pytest-timeout') while the VAE decoder's weights loaded. The chain's check missed the broker log's '[HH:MM:SS] [stdout] ' prefix; it is fixed, job 290 is counted in mhf243.ran, and job 302 (submitted 16:43 PST by that misread) is taken up as the task's 7th and last job. 17:33 PST
+mhf243.2 job=302 status=completed exit=0 rc=0 box=blx04: 2 clips kept under mhf 17:55 PST
+chain done fail=0 jobs=2: 2 clips kept under mhf 17:55 PST

@@ -182,7 +182,8 @@ def clip_numbers(name, record, picture):
                                          "video_shift", "audio_shift", "commit", "build", "tree", "pipeline", "dit_weight_mode",
                                          "trace_denoise", "coresident", "vae_residency_mode", "arm") if k in s}
     res["job_log"] = job_facts(rec)
-    res["rendered"] = datetime.fromtimestamp(Path(record).stat().st_mtime, PST).strftime("%Y-%m-%d %H:%M PST")
+    # a main clip's twin record is rewritten at each read: its render time is the main record's own
+    res["rendered"] = datetime.fromtimestamp(Path(rec.get("main_record") or record).stat().st_mtime, PST).strftime("%Y-%m-%d %H:%M PST")
     return res, rec
 
 

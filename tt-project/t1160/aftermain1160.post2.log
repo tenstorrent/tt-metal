@@ -1,0 +1,28 @@
+-- pair-main-10s: 1344x768, 243 frames, start frame ex4, seed 44
+   like-for-like: commit same, noise_sha256 same, seed same, frames same, kind same, start_picture same, size same
+   HyperFlow 8 forwards: main-hf-ex4s-n243-f8-a-s44
+     numbers: sharpness (variance of the Laplacian, whole frame) lossless f0 81, f24 82, f120 91; served recipe f0 81, f24 82, f120 92; the start picture's own 75 (lossless), 81 (served)
+     share of the start picture's own (lossless): f0 1.09, f24 1.10, f120 1.22; frames 0-24: 1.09 1.07 1.07 1.02 1.04 1.05 1.09 1.08 1.07 1.05 1.13 1.12 1.10 1.09 1.09 1.08 1.08 1.10 1.03 1.01 0.98 1.03 1.05 1.06 1.10
+     windows at frame 120, share of the start picture's own (lossless): sign text 0.96; leaves 1.24; centre 1.02
+     static windows, mean change a frame (grey levels, frames 24 to the last; served recipe): sign text 0.146, leaves 0.129; lossless: sign text 0.762, leaves 0.612
+     luma against the start picture on still pixels (served recipe; faithful 0.859 x + 16): f0 0.855 x +14.1; f8 0.851 x +14.6; f24 0.849 x +14.7; f120 0.849 x +14.9
+     first.py: main-hf-ex4s-n243-f8-a-s44.lossless. 1344x768 243f | dark 124.5 | 1:-0.3 2:-0.3 4:-0.2 8:+0.4 12:+0.3 24:-1.0 48:-1.0 120:-2.2 | soft 0:0.99 1:0.98 2:0.98 3:0.93 4:0.95 6:0.99 8:0.98 12:1.01 16:0.98 | static text 0.76 leaves 0.61
+     first.py: main-hf-ex4s-n243-f8-a-s44.mp4       1344x768 243f | dark 124.5 | 1:-0.3 2:-0.4 4:-0.2 8:+0.4 12:+0.3 24:-0.9 48:-1.1 120:-2.2 | soft 0:0.99 1:0.96 2:0.96 3:0.92 4:0.95 6:0.98 8:0.98 12:1.02 16:1.00 | static text 0.15 leaves 0.13
+     rendered 2026-12-02 17:55 PST; box blx04, device job 302; tree tt-metal main commit ef845e9eb28a370e7f7c19f3cba6dd46803dddc5; prompt kind: start frame; device seconds a clip, from the job log: 60.812 (record 60.812)
+     as it ran (copied from the job record): tt-metal main (MiniMaxH3TurboPipeline): this tree has no Sol default, no low-res first forwards and no step cache; dit weight mode resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0; trace_denoise False; shifts video 12.0 audio 3.0; start noise the ltx-rt clip's (3cf73970d8b8d41b): True; load switches {"MINIMAX_H3_MODEL_PATH": "/home/smarton/models/minimax-h3", "TT_DIT_CACHE_DIR": "/home/smarton/fasth3/data/t1160/dit_cache-main"} (set by the run script; 0 T1160_* driver inputs left out)
+     start noise sha256 [{"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018"}]; adapter None (sha256 None)
+   LightX2V 4 forwards: main-lx-ex4s-n243-f4-a-s44
+     numbers: sharpness (variance of the Laplacian, whole frame) lossless f0 84, f24 128, f120 146; served recipe f0 84, f24 124, f120 142; the start picture's own 75 (lossless), 81 (served)
+     share of the start picture's own (lossless): f0 1.13, f24 1.70, f120 1.95; frames 0-24: 1.13 1.19 1.22 1.24 1.33 1.44 1.51 1.51 1.51 1.42 1.53 1.54 1.56 1.51 1.55 1.55 1.56 1.57 1.50 1.52 1.51 1.56 1.66 1.68 1.70
+     windows at frame 120, share of the start picture's own (lossless): sign text 1.49; leaves 1.49; centre 1.52
+     static windows, mean change a frame (grey levels, frames 24 to the last; served recipe): sign text 0.156, leaves 0.15; lossless: sign text 0.79, leaves 0.618
+     luma against the start picture on still pixels (served recipe; faithful 0.859 x + 16): f0 0.860 x +13.9; f8 0.876 x +12.9; f24 0.878 x +12.6; f120 0.880 x +12.5
+     first.py: main-lx-ex4s-n243-f4-a-s44.lossless. 1344x768 243f | dark 124.9 | 1:+0.6 2:+0.9 4:+1.2 8:+1.6 12:+1.7 24:+1.2 48:+0.5 120:-0.5 | soft 0:0.66 1:0.70 2:0.72 3:0.73 4:0.78 6:0.88 8:0.89 12:0.91 16:0.91 | static text 0.79 leaves 0.62
+     first.py: main-lx-ex4s-n243-f4-a-s44.mp4       1344x768 243f | dark 124.9 | 1:+0.6 2:+0.8 4:+1.2 8:+1.6 12:+1.7 24:+1.2 48:+0.5 120:-0.4 | soft 0:0.68 1:0.69 2:0.72 3:0.73 4:0.79 6:0.86 8:0.88 12:0.91 16:0.93 | static text 0.16 leaves 0.15
+     rendered 2026-12-02 16:43 PST; box blx04, device job 291; tree tt-metal main commit ef845e9eb28a370e7f7c19f3cba6dd46803dddc5; prompt kind: start frame; device seconds a clip, from the job log: 50.218 (record 50.218)
+     as it ran (copied from the job record): tt-metal main (MiniMaxH3TurboPipeline): this tree has no Sol default, no low-res first forwards and no step cache; dit weight mode resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0; trace_denoise False; shifts video 6.0 audio 3.0; start noise the ltx-rt clip's (3cf73970d8b8d41b): True; load switches {"MINIMAX_H3_MODEL_PATH": "/home/smarton/models/minimax-h3", "TT_DIT_CACHE_DIR": "/home/smarton/fasth3/data/t1160/dit_cache-main"} (set by the run script; 0 T1160_* driver inputs left out)
+     start noise sha256 [{"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018"}]; adapter None (sha256 None)
+   LightX2V / HyperFlow (lossless): frame 0 1.039, frame 24 1.553, frame 120 R120 1.597, mean of frames 100-123 1.664; windows at frame 120: sign text 1.549, leaves 1.200, centre 1.491   => by the number: the number says gap
+   LightX2V / HyperFlow (served): frame 0 1.045, frame 24 1.526, frame 120 R120 1.552, mean of frames 100-123 1.656; windows at frame 120: sign text 1.516, leaves 1.247, centre 1.458
+   static windows at frame 120 against the start picture's own (lossless): hf sign text 0.96 (holds the start picture); hf leaves 1.24 (sharpened beyond the start picture); lx sign text 1.49 (sharpened beyond the start picture); lx leaves 1.49 (sharpened beyond the start picture)
+POST1160 ok: pair-124, pair-10s, pair-main-10s in /home/smarton/fasth3/private/hyperflow-8fwd/size-length
