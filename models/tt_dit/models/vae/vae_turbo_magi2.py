@@ -16,6 +16,7 @@ sliding window over latent frames (`TurboVAED._sliding_window_decode`) stay with
 
 from __future__ import annotations
 
+import time
 from typing import Sequence
 
 import torch
@@ -385,6 +386,10 @@ class TurboVAEDDecoder(Module):
         )
         self.conv_out = TurboVAEDConv3d(channels, out_channels * patch_size**2, kernel_size=3, **common)
         self.norm_compute_kernel_config = _hifi4(mesh_device)
+        # Per-call time split (seconds, summed over calls): host -> device, device (synchronized only when
+        # sync_stats), device -> host, host unpatchify. Read and reset by timing tests.
+        self.sync_stats = False
+        self.stats: dict[str, float] = {}
 
     @classmethod
     def from_config(cls, config: dict, **kwargs) -> TurboVAEDDecoder:
@@ -430,6 +435,7 @@ class TurboVAEDDecoder(Module):
         """One decoder call (one sliding-window chunk) on a de-normalised latent; returns float32 (B, 3, T', H, W)."""
         pc = self.parallel_config
         mesh_axes = [None, None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
+        t0 = time.time()
 
         x = conv_pad_in_channels(z_BCTHW.permute(0, 2, 3, 4, 1))
         x, logical_h = conv_pad_height(x, pc.height_parallel.factor)
@@ -437,9 +443,19 @@ class TurboVAEDDecoder(Module):
         x_tt = tensor.from_torch(
             x, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype, mesh_axes=mesh_axes
         )
+        t1 = time.time()
 
         y_tt, logical_h, logical_w = self.forward_device(x_tt, is_first_chunk, logical_h, logical_w)
+        if self.sync_stats:
+            ttnn.synchronize_device(self.mesh_device)
+        t2 = time.time()
 
         y = tensor.to_torch(y_tt, mesh_axes=mesh_axes)
+        t3 = time.time()
         y = y[:, :, :logical_h, :logical_w, : self.out_channels * self.patch_size**2].float()
-        return _unpatchify(y.permute(0, 4, 1, 2, 3), self.patch_size)
+        y = _unpatchify(y.permute(0, 4, 1, 2, 3), self.patch_size)
+        t4 = time.time()
+        for k, v in (("upload_s", t1 - t0), ("device_s", t2 - t1), ("download_s", t3 - t2), ("host_s", t4 - t3)):
+            self.stats[k] = self.stats.get(k, 0.0) + v
+        self.stats["calls"] = self.stats.get("calls", 0) + 1
+        return y

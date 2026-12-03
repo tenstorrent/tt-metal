@@ -187,8 +187,9 @@ class Magi2Pipeline:
         tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk, tok.backend_tokenizer.pre_tokenizer])
         return tok
 
-    def encode_prompts(self, prompts: list[str]) -> list[torch.Tensor]:
-        """Each prompt -> [T, 5120] bf16 (`hidden_states[-3]` of Qwen3.5-27B)."""
+    def encode_prompts(self, prompts: list[str], *, warm_runs: int = 0) -> list[torch.Tensor]:
+        """Each prompt -> [T, 5120] bf16 (`hidden_states[-3]` of Qwen3.5-27B). `warm_runs`: encode the prompts that
+        many more times and record the fastest as `text_encode_warm_s` (timing tests)."""
         from ...encoders.magi2.encoder_qwen35_magi2 import Qwen35TextEncoderMagi2
 
         t0 = time.time()
@@ -210,6 +211,13 @@ class Magi2Pipeline:
         out = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
         self.timings["text_encode_s"] = time.time() - t0
         logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
+        for _ in range(warm_runs):
+            t0 = time.time()
+            warm = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
+            dt = time.time() - t0
+            self.timings["text_encode_warm_s"] = min(dt, self.timings.get("text_encode_warm_s", dt))
+            self.timings["text_warm_max_abs_diff"] = max(float((a.float() - b.float()).abs().max()) for a, b in zip(out, warm))
+        self.text_tokens = [int(i.shape[1]) for i in ids]
         del encoder
         gc.collect()
         row.quiesce_devices()
@@ -411,12 +419,15 @@ class Magi2Pipeline:
                 last = i + step == n
                 out = self.vae(z[:, :, i - 1 : (i + step if last else i + step + 1)], is_first_chunk=False)
                 chunks.append(out[:, :, overlap:] if last else out[:, :, overlap:-overlap])
+        t1 = time.time()
         video = torch.cat(chunks, dim=2)
         if pad:
             video = video[:, :, : -pad * 4]
-        self.timings["vae_decode_s"] = time.time() - t0
         video = video[0].float().mul(0.5).add(0.5).clamp(0, 1)
-        return video.permute(1, 2, 3, 0).mul(255).numpy().astype(np.uint8)
+        video = video.permute(1, 2, 3, 0).mul(255).numpy().astype(np.uint8)
+        self.timings["vae_post_s"] = time.time() - t1
+        self.timings["vae_decode_s"] = time.time() - t0
+        return video
 
     def load_audio_decoder(self) -> None:
         """Stable Audio Open 1.0's Oobleck decoder on one chip (`audio_decoder.SAAudioFeatureExtractor`)."""
@@ -449,7 +460,10 @@ class Magi2Pipeline:
         audio = wave[0].T.numpy()
         self.audio_chip.quiesce_devices()
         self.timings["audio_decode_s"] = time.time() - t0
-        return resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
+        t0 = time.time()
+        audio = resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
+        self.timings["audio_resample_s"] = time.time() - t0
+        return audio
 
     # ------------------------------------------------------------ end to end
 

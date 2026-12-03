@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 non-DiT parts at the production size (10 s, refined 1088x1920), timed on the 4x8 Galaxy: the text encoder on
+the prompt pair, TurboVAED on a (1, 48, 63, 68, 120) latent (249 frames at 1088x1920) and the Oobleck audio decoder
+on 10 s (250 latent frames). Load, first-call and warm times, written to <MAGI2_OUTPUT>/decoders_time.json (one key
+per test). Random latents (decode time does not depend on the values). Each test well under 15 minutes.
+
+Run: MAGI2_CKPT=<checkpoint> [MAGI2_TEXT_ENCODER=<dir>] pytest models/tt_dit/tests/models/magi2/test_decoders_time_magi2.py
+test_vae_chunk_profile runs only under the profiler (TTNN_OP_PROFILER=1): one decoder chunk, twice.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, PROMPT, _ckpt
+
+VAE_T, VAE_H, VAE_W = 63, 68, 120  # refined latent of a 10 s clip at 1088x1920
+AUDIO_FRAMES = 250  # 10 s at 25 latent frames per second
+
+
+def _record(key: str, value: dict) -> None:
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "decoders_time.json")
+    data = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            data = json.load(f)
+    data[key] = value
+    with open(path, "w") as f:
+        json.dump(data, f, indent=1, default=str)
+    logger.info(f"DECODERS TIME {key} {json.dumps(value, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_text_encode_time(mesh_device):
+    """Prompt + negative prompt: encoder load (weight cache), first encode, warm encodes."""
+    pipe = Magi2Pipeline(mesh_device, _ckpt(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT], warm_runs=int(os.environ.get("MAGI2_TEXT_WARM", 3)))
+    _record("text", {**pipe.timings, "tokens": pipe.text_tokens})
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_vae_decode_time(mesh_device):
+    """TurboVAED on the whole latent of a refined 10 s clip (MAGI2_VAE_T latent frames, default 63), as decode_video
+    runs it (sliding window); first call (compiles) then MAGI2_VAE_REPS - 1 warm calls."""
+    t_len = int(os.environ.get("MAGI2_VAE_T", VAE_T))
+    reps = int(os.environ.get("MAGI2_VAE_REPS", 2))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_vae()
+    pipe.vae.sync_stats = True
+    cfg = {k: v for k, v in pipe.vae_config.items() if "chunk" in k or "step" in k}
+    logger.info(f"TurboVAED chunking {cfg}, load {pipe.timings['vae_load_s']:.1f} s")
+    latent = torch.randn(1, 48, t_len, VAE_H, VAE_W, generator=torch.Generator().manual_seed(0))
+    runs = []
+    for r in range(reps):
+        pipe.vae.stats = {}
+        frames = pipe.decode_video(latent)
+        run = {"decode_s": pipe.timings["vae_decode_s"], "post_s": pipe.timings["vae_post_s"], **pipe.vae.stats}
+        logger.info(f"VAE decode {r}: {json.dumps(run)}, frames {frames.shape}")
+        runs.append(run)
+    _record(
+        "vae",
+        {
+            "latent": [1, 48, t_len, VAE_H, VAE_W],
+            "frames": list(frames.shape),
+            "chunking": cfg,
+            "load_s": pipe.timings["vae_load_s"],
+            "first": runs[0],
+            "warm": runs[1:],
+            "frame_mean": float(frames.mean()),
+        },
+    )
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_audio_decode_time(mesh_device):
+    """Oobleck on 10 s of audio latent (250 frames): load, first call, warm calls (MAGI2_AUDIO_REPS, default 2)."""
+    reps = int(os.environ.get("MAGI2_AUDIO_REPS", 2))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    t0 = time.time()
+    pipe.load_audio_decoder()
+    load_s = time.time() - t0
+    latent = torch.randn(1, AUDIO_FRAMES, 64, generator=torch.Generator().manual_seed(1))
+    runs = []
+    for r in range(reps):
+        audio = pipe.decode_audio(latent)
+        runs.append({"decode_s": pipe.timings["audio_decode_s"], "resample_s": pipe.timings["audio_resample_s"]})
+        logger.info(f"audio decode {r}: {runs[-1]}, samples {audio.shape}")
+    _record("audio", {"latent_frames": AUDIO_FRAMES, "samples": list(audio.shape), "load_s": load_s,
+                      "first": runs[0], "warm": runs[1:]})  # fmt: skip
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_vae_chunk_profile(mesh_device):
+    """Under the profiler only: one TurboVAED call on a middle chunk (MAGI2_PROF_VAE_T latent frames, default 7 = a
+    5-frame step plus one context frame per side), twice (warm-up, then the profiled call: PROF_PARTS=2)."""
+    if os.environ.get("TTNN_OP_PROFILER") != "1":
+        pytest.skip("profiler only")
+    import ttnn
+
+    t_len = int(os.environ.get("MAGI2_PROF_VAE_T", 7))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_vae()
+    z = torch.randn(1, 48, t_len, VAE_H, VAE_W, generator=torch.Generator().manual_seed(0))
+    for i in range(2):
+        t0 = time.time()
+        pipe.vae(z, is_first_chunk=False)
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"VAE chunk call {i}: {time.time() - t0:.2f} s")
