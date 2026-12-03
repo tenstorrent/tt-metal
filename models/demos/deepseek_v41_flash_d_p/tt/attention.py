@@ -1523,8 +1523,23 @@ class TtWindowCache:
         return out
 
     # ------------------------------------------------------------------ harness / serving boundary (host)
-    def load_host(self, rows: torch.Tensor, p0: int) -> None:
-        """Write host rows [n, 512] at positions [p0, p0 + n) (p0 % 32 == 0) through the device write path."""
+    @staticmethod
+    def ring_host(rows: torch.Tensor, p0: int) -> torch.Tensor:
+        """Host [RING, 512] float32: rows [n, 512] of positions [p0, p0 + n) at their ring rows, zeros elsewhere -- the
+        tensor ``load_host`` uploads on the ring path (DS41F-0183 bulk restore: the caller uploads it in one batch)."""
+        n = rows.shape[0]
+        lo, hi = TtWindowCache._ring_span(p0, p0 + n)
+        host = torch.zeros(RING, TtWindowCache.WIDTH)
+        for q in range(lo, hi, 32):
+            m = max(0, min(32, p0 + n - q))
+            host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
+        return host
+
+    def load_host(self, rows: torch.Tensor, p0: int, up: ttnn.Tensor | None = None) -> None:
+        """Write host rows [n, 512] at positions [p0, p0 + n) (p0 % 32 == 0) through the device write path. ``up``
+        (ring path only; DS41F-0183 bulk restore): the device copy of ``ring_host(rows, p0)`` [1, 1, RING, 512] bf16
+        ROW_MAJOR on every chip, already uploaded by the caller (consumed here) -- the same bytes this method would upload.
+        """
         g = self.geo
         assert p0 % 32 == 0, p0
         self._drop_tail()
@@ -1537,18 +1552,22 @@ class TtWindowCache:
             if self.pin is not None:  # (snapshot128: a loaded prefix brings no pulled-back carry)
                 self.pin.reset()
             lo, hi = self._ring_span(p0, p0 + n)
-            host = torch.zeros(RING, self.WIDTH)
             ring.reset()
             for q in range(lo, hi, 32):
                 m = max(0, min(32, p0 + n - q))
-                host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
                 j = (q // 32) % ring.BLOCKS
                 ring.pos[j], ring.vend[j] = q, q + m
-            up = _upload(self.mesh, host.view(1, 1, RING, self.WIDTH), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+            if up is None:
+                host = self.ring_host(rows, p0)
+                up = _upload(self.mesh, host.view(1, 1, RING, self.WIDTH), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
             slice_write(up, ring.t, [0, 0, 0, 0], [1, 1, RING, self.WIDTH], [1, 1, 1, 1])
             dealloc(up)
             self._after_ring_write(p0 + n)
             return
+        if up is not None:
+            raise ValueError(
+                "TtWindowCache.load_host(up=...): the ring path only (WINDOW_KV_KEEP=ring | none | snapshot128)"
+            )
         for a in range(0, n, g.chunk):
             m = min(g.chunk, n - a)
             nat = torch.zeros(g.chunk, self.WIDTH)

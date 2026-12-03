@@ -8,6 +8,100 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefix_reuse import DEFAULT_CHAIN_SEED, ChunkStore, chain_hash
 
+# DS41F-0183 bulk restore (12-03): a restored chunk used to upload each of its ~70 pieces on its own to EVERY chip
+# (ReplicateTensorToMesh: ~2,300 host -> device writes, ~620 MiB per 5,120-token chunk; 67-68 ms, 78 % of the serving
+# runner's time at C32). Now its pieces go up as one batch per row width, each chip taking 1/32 of the batch (one sharded
+# upload), then a fabric all_gather over the TP axis and the SP axis makes the same replicated rows on every chip, and each
+# piece is sliced out of it on the device: the write / export / ring path downstream is unchanged and gets the same bytes.
+# DNIJ_RESTORE_BULK=0: the old per-piece path. DNIJ_RESTORE_GATHER=0: one batch, replicated upload (no gather; the A/B
+# middle). DNIJ_RESTORE_CHECK=1: every bulk piece compared on every chip with the old path's upload (slow; device tests).
+ENV_BULK, ENV_GATHER, ENV_CHECK = "DNIJ_RESTORE_BULK", "DNIJ_RESTORE_GATHER", "DNIJ_RESTORE_CHECK"
+
+
+def _flag(name: str, default: str) -> bool:
+    v = os.environ.get(name, default)
+    if v not in ("0", "1"):
+        raise ValueError(f"{name}={v!r}: 0 or 1")
+    return v == "1"
+
+
+def _model_tt():
+    """Their model's capped-grid helpers and collectives (None under the CPU stub: no mesh, no fabric)."""
+    if not hasattr(ttnn, "ShardTensor2dMesh"):  # (the CPU stub: their modules import but their device calls fail)
+        return None
+    try:
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl, cores
+    except Exception:  # (the CPU stub has no ttnn.bringup / mesh)
+        return None
+    return ccl, cores
+
+
+def _replicated(mesh, hosts: list, width: int):
+    """Host row blocks [n_i, width] -> ONE device tensor [1, 1, R, width] bf16 ROW_MAJOR, the same rows on every chip,
+    and each block's first row. On a mesh with the fabric collectives: a sharded upload (chip (r, c) gets rows
+    [(r cs + c) per, + per)) + all_gather over the TP axis then the SP axis (dim 2, a data move: exact)."""
+    total = sum(int(h.shape[0]) for h in hosts)
+    tt = _model_tt()
+    shape = tuple(int(x) for x in getattr(mesh, "shape", ()) or ()) if tt is not None else ()
+    rs, cs = shape if len(shape) == 2 else (1, 1)
+    gather = tt is not None and rs * cs > 1 and _flag(ENV_GATHER, "1")
+    g = rs * cs if gather else 1
+    per = -(-total // g)
+    flat = torch.zeros(g * per, width, dtype=torch.bfloat16)
+    offs, o = [], 0
+    for h in hosts:
+        n = int(h.shape[0])
+        flat[o : o + n] = h
+        offs.append(o)
+        o += n
+    if not gather:
+        t = ttnn.from_torch(
+            flat.view(1, 1, g * per, width),
+            device=mesh,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        return t, offs
+    ccl, cores = tt
+    part = cores.from_torch(
+        flat.view(rs, 1, cs * per, width),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rs, cs), dims=(0, 2)),
+    )
+    try:
+        row = ccl.all_gather(part, dim=2, cluster_axis=1)  # [1, 1, cs per, width]: this mesh row's blocks
+    finally:
+        ccl.dealloc(part)
+    try:
+        full = ccl.all_gather(row, dim=2, cluster_axis=0)  # [1, 1, rs cs per, width]: every block, in order
+    finally:
+        ccl.dealloc(row)
+    return full, offs
+
+
+def _rows(full, lo: int, hi: int, shape: tuple):
+    """Device rows [lo, hi) of ``full`` as a tensor of ``shape`` (the old path's upload shape)."""
+    tt = _model_tt()
+    kw = {"sub_core_grids": tt[1].sub_cores(full)} if tt is not None else {}
+    width = int(full.shape[-1])
+    t = ttnn.slice(full, [0, 0, lo, 0], [1, 1, hi, width], memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)
+    if tuple(int(x) for x in t.shape) != tuple(shape):
+        t2 = ttnn.reshape(t, list(shape), **kw)
+        if t2 is not t:
+            ttnn.deallocate(t)
+        t = t2
+    return t
+
+
+def _same_on_every_chip(a, b) -> bool:
+    da, db = ttnn.get_device_tensors(a), ttnn.get_device_tensors(b)
+    return len(da) == len(db) and all(torch.equal(ttnn.to_torch(x), ttnn.to_torch(y)) for x, y in zip(da, db))
+
 
 class HostPrefix:
     @classmethod
@@ -116,6 +210,55 @@ class HostPrefix:
         finally:
             self.capture = None
 
+    def _upload_one(self, part):
+        """The old path's upload of one piece: its own replicated from_torch."""
+        return ttnn.from_torch(
+            part,
+            device=self.rt.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.rt.mesh_device),
+        )
+
+    def _bulk(self, st, parts, nkv, wins, end) -> dict:
+        """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
+        pieces keep their shape; a window piece becomes its ring's ``ring_host`` arrangement [1, 1, RING, 512]."""
+        groups = {}  # width -> [(piece index, host rows [n, width] bf16, device shape)]
+        for k, p in enumerate(parts):
+            if k < nkv:
+                h, shape = p.reshape(-1, p.shape[-1]), tuple(p.shape)
+            else:
+                ring = type(st.window[wins[k - nkv]]).ring_host(p, end - 192)
+                h, shape = ring, (1, 1) + tuple(ring.shape)
+            if h.dtype != torch.bfloat16 and not torch.equal(h.to(torch.bfloat16).float(), h.float()):
+                raise ValueError(f"host prefix: piece {k} is not bf16-exact ({h.dtype}); the bulk batch is bf16")
+            groups.setdefault(int(h.shape[-1]), []).append((k, h.to(torch.bfloat16), shape))
+        check = _flag(ENV_CHECK, "0")
+        dev = {}
+        try:
+            for width, items in groups.items():
+                full, offs = _replicated(self.rt.mesh_device, [h for _, h, _ in items], width)
+                try:
+                    for (k, h, shape), o in zip(items, offs):
+                        dev[k] = _rows(full, o, o + int(h.shape[0]), shape)
+                        if check:
+                            ref = self._upload_one(h.reshape(shape))
+                            try:
+                                if not _same_on_every_chip(dev[k], ref):
+                                    raise RuntimeError(
+                                        f"host prefix bulk restore: piece {k} differs from the per-piece upload"
+                                    )
+                            finally:
+                                ttnn.deallocate(ref)
+                finally:
+                    ttnn.deallocate(full)
+        except BaseException:
+            for t in dev.values():
+                ttnn.deallocate(t)
+            raise
+        return dev
+
     def _restore(self, kv, slot, start, end, ids, parts):
         from .runtime import _Chunk
 
@@ -129,36 +272,45 @@ class HostPrefix:
         rt._install_taps(st, slot)
         # Re-run the writers from the unquantized natural-order rows. This repopulates private slabs, index scoring
         # copies, mirrors and the public export, including its CP2 transform. No readback of lossy exported keys.
-        pieces = iter(parts)
-        rt._ctx = ctx = _Chunk(slot, start, end, kv.export)
+        parts = list(parts)
+        nkv = 2 * len(rt.sources)
+        wins = [i for i in rt.layer_ids if i not in rt.decoder_set]
+        if len(parts) != nkv + len(wins):
+            raise ValueError(f"host prefix: a record of {len(parts)} pieces, the model needs {nkv} + {len(wins)}")
+        dev = self._bulk(st, parts, nkv, wins, end) if _flag(ENV_BULK, "1") else None
         try:
-            for i in rt.sources:
-                for cache in (st.compress[i].ckv, st.compress[i].index_k):
-                    up = ttnn.from_torch(
-                        next(pieces),
-                        device=rt.mesh_device,
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        mesh_mapper=ttnn.ReplicateTensorToMesh(rt.mesh_device),
-                    )
-                    try:
-                        cache.write(up, start, end)
-                    finally:
-                        ttnn.deallocate(up)
-            rt._check_entries(ctx)
+            rt._ctx = ctx = _Chunk(slot, start, end, kv.export)
+            try:
+                k = 0
+                for i in rt.sources:
+                    for cache in (st.compress[i].ckv, st.compress[i].index_k):
+                        up = dev.pop(k) if dev is not None else self._upload_one(parts[k])
+                        k += 1
+                        try:
+                            cache.write(up, start, end)
+                        finally:
+                            ttnn.deallocate(up)
+                rt._check_entries(ctx)
+            finally:
+                rt._ctx = None
+                for t in ctx.pending.values():
+                    if t.is_allocated():
+                        ttnn.deallocate(t)
+            k = nkv
+            for i in rt.layer_ids:
+                c = st.window[i]
+                if i in rt.decoder_set:
+                    c.skip(start, end)
+                else:
+                    c.truncate(None)
+                    if dev is not None:
+                        c.load_host(parts[k], end - 192, up=dev.pop(k))
+                    else:
+                        c.load_host(parts[k], end - 192)
+                    k += 1
         finally:
-            rt._ctx = None
-            for t in ctx.pending.values():
-                if t.is_allocated():
-                    ttnn.deallocate(t)
-        for i in rt.layer_ids:
-            c = st.window[i]
-            if i in rt.decoder_set:
-                c.skip(start, end)
-            else:
-                c.truncate(None)
-                c.load_host(next(pieces), end - 192)
+            for t in (dev or {}).values():  # (an error part way: the pieces not handed over yet)
+                ttnn.deallocate(t)
         # Contiguous hits start at zero. Each hit replaces its range of history before deriving the engram tails.
         previous = st.history[:start] if start else ids[:0]
         st.load_tokens(torch.cat((previous, ids)).long())

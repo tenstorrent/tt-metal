@@ -12,6 +12,27 @@ from dnij_t0_common import CHUNK, D28, L30, M29, WIN, golden, stub, ttnn
 from dnij_two_turn import two_turn
 from test_dnij_port_t0 import FakeWindow, make_shim
 
+RING = 192  # tt/attention.RING (the window ring's rows)
+
+
+def ring_host(rows, p0):
+    """tt/attention.TtWindowCache.ring_host's arrangement (the oracle for the bulk restore's window pieces)."""
+    n = rows.shape[0]
+    b = -(-(p0 + n) // 32) * 32
+    lo, hi = max(p0, b - RING), b
+    host = torch.zeros(RING, 512)
+    for q in range(lo, hi, 32):
+        m = max(0, min(32, p0 + n - q))
+        host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
+    return host
+
+
+@pytest.fixture(autouse=True, params=["1", "0"], ids=["bulk", "per_piece"])
+def restore_path(request, monkeypatch):
+    """Every test on the bulk restore (DS41F-0183, one batch + slices) and on the old per-piece upload."""
+    monkeypatch.setenv("DNIJ_RESTORE_BULK", request.param)
+    return request.param
+
 
 def build(monkeypatch, budget=64):
     monkeypatch.setenv("DNIJ_HOST_PREFIX_MIB", str(budget))
@@ -24,13 +45,19 @@ def build(monkeypatch, budget=64):
         assert self.held[lo:hi].all()
         return golden(WIN, self.layer, torch.arange(lo, hi), 512)
 
-    def load(self, rows, lo):
+    def load(self, rows, lo, up=None):
         assert torch.equal(rows, golden(WIN, self.layer, torch.arange(lo, lo + 192), 512))
+        if up is not None:  # the bulk restore: the device copy of the ring arrangement, handed over (consumed)
+            got = ttnn.to_torch(up)
+            assert tuple(got.shape) == (1, 1, RING, 512), tuple(got.shape)
+            assert torch.equal(got.reshape(RING, 512).float(), ring_host(rows, lo).to(torch.bfloat16).float())
+            ttnn.deallocate(up)
         self.held.zero_()
         self.write_rows(lo, lo + 192)
 
     monkeypatch.setattr(FakeWindow, "_ring_natural", ring, raising=False)
     monkeypatch.setattr(FakeWindow, "load_host", load, raising=False)
+    monkeypatch.setattr(FakeWindow, "ring_host", staticmethod(ring_host), raising=False)
     monkeypatch.setattr(FakeWindow, "truncate", lambda self, pos: None, raising=False)
     st = inner.state(kv.their, 0)
     for c in st.window.values():
