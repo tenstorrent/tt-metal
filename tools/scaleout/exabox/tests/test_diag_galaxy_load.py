@@ -426,7 +426,7 @@ class TestLinks(unittest.TestCase):
         after = {"bdfs": {0: "0000:01:00.0", 1: "0000:41:00.0"}, "links": {}}
         tested = []
 
-        def fake_pair_test(phase, out, name, seconds, disc, tt_metal, dry_run, sys_root, cap_s=None):
+        def fake_pair_test(phase, out, name, seconds, disc, tt_metal, dry_run, sys_root, cap_s=None, max_rounds=None):
             tested.append((name, seconds, cap_s, disc))
             return False
 
@@ -586,7 +586,7 @@ class TestLinks(unittest.TestCase):
             else:
                 phase.add(Check(name="reset_links_glx", status=FAIL if reset_fails else PASS, details=""))
 
-        def fake_links(tt_metal, phase, out, pair_s, sweep_s, fault, reset, dry_run):
+        def fake_links(tt_metal, phase, out, pair_s, sweep_s, fault, reset, dry_run, max_rounds=None):
             got["order"].append("links")
             phase.add(Check(name="links_pair", status=FAIL, details="pair 00-01 failed", ip="eth"))
             got["fault"] = fault
