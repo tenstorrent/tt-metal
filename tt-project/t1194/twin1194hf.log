@@ -1,0 +1,2 @@
+T1194 check ok: hf on b6a77fd244e658b1e9f53b40cd31b5b95cfa887f, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-n39-f8-a-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, load switches 
+[chain] 2026-12-03 05:28:26 twin1194hf.1: submitted job 349

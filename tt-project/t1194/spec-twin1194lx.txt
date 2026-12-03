@@ -1,0 +1,7 @@
+ID=t1194-twin1194lx
+TASK=t1194
+CONFIG=t1194-lx
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1194
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1194/run1194.sh b6a77fd244e658b1e9f53b40cd31b5b95cfa887f lx 570 ex4s-n39-f4-a-s44 -

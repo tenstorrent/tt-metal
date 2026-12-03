@@ -32,3 +32,21 @@ Run 4375 (first run), started 20:41 PST 12-02. Run folder: /home/smarton/fasth3/
    Exit 3/4/6/7/75: write up what exists as partial, the same notify, hand off.
 
 ## Lines of the chain (one per ended forward, no model)
+- 12-02 21:45 PST, worker (run 4375): the device twins are queued and the reads are written.
+  - Twins: chains `twin1194hf` (blx04 job 349, HyperFlow 8 forwards, plan ex4s-n39-f8-a-s44) and `twin1194lx`
+    (blx04 job 350, LightX2V 4 forwards, plan ex4s-n39-f4-a-s44), submitted 21:28 PST behind jobs 343-348 of other
+    tasks and tenants; ltx-rt tip b6a77fd244e6, built libraries e73131f2687c, 39 frames, 1344x768, seed 44, tree
+    defaults, 600 s, preemptable, one model load a job. 2 of the task's 5 jobs are used; each chain may add one
+    more job if its first was cut (cap 4 in twin1194.sh). rc files: tt-project/state/runs/4375/twin1194hf.rc and
+    twin1194lx.rc; chain logs and state: tt-project/t1194/twin1194{hf,lx}.{log,state,results,ran,done}.
+    Clips and records: /home/smarton/fasth3/data/t1194/out/{hf,lx}/<plan name with hf- or lx- in front>.yuv, .json
+    (planar yuv420p; ledger entry #7110 on blx04 for the folder).
+  - Start noise (CPU-only test on the tip's code, no device): the tree's own seed-44 draw for 39 frames equals the
+    CPU run's saved noise (video, audio and condition rows), so each twin's record should say noise "equal".
+  - Reads: post1194.py is rewritten (modes `--only lx` and the pair with `--twins`), between1194.sh exists; both
+    tested on made-up frames (synth1194.py; LightX2V alone 35 s, the pair with twins 64 s). The rule's outcome by
+    the numbers is printed in rows.txt; the crops condition there is from the windows' numbers, the crops are
+    read at the wake.
+  - At wake 1 also: `ttp devq status` or the chains' logs for jobs 349 and 350; from each job's log the
+    load_switches line and the record's switches (name every speed default that is on); a failed job: its last 20
+    log lines and first error line. No timing is reported from the twins (no speed measurement).
