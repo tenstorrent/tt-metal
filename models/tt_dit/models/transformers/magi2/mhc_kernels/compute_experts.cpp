@@ -439,7 +439,7 @@ void kernel_main() {
             drain_packer();  // the hidden packs land before L1 accumulation is turned on
             reconfig_data_format(cb_dn, cb_h);
             pack_reconfig_data_format(cb_part);
-            PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
+            PACK((llk_pack_reconfig_l1_acc((j == 0 || (EX_DIAG & 32)) ? 0 : 1)));  // diag 32: no L1 accumulation
             matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t c = 0; c < DT; c += DN_CT) {
@@ -447,9 +447,11 @@ void kernel_main() {
                     EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                     tile_regs_commit();
                     tile_regs_wait();
+#if !(EX_DIAG & 16)  // a40 diagnostic: no partial packs (wrong results), the packer's share
                     for (uint32_t i = 0; i < DN_CT; ++i) {
                         pack_tile<true>(i, cb_part, m * DT + c + i);
                     }
+#endif
                     tile_regs_release();
                 }
             }
