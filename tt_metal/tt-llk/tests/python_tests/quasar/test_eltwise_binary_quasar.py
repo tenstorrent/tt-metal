@@ -33,7 +33,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import BootMode, should_compute_direct_golden
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
@@ -289,7 +293,12 @@ def test_eltwise_binary(
     # What the StimuliConfig below writes to L1: the tensors, unless the golden
     # has already packed them.
     stimuli_A, stimuli_B = src_A, src_B
-    if not is_perf and should_compute_direct_golden("the heavyweight eltwise golden"):
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert rather than on a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
+    if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
         # Packed once and shared: the golden reads these images and the
         # StimuliConfig writes the same bytes to L1 verbatim, so the device

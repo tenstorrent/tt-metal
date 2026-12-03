@@ -35,7 +35,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import BootMode, should_compute_direct_golden
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -209,11 +213,12 @@ def test_eltwise_binary_reuse_dest_quasar(
     # No MX pre-quantization: one packer for both, so pre-quantizing rounds twice.
 
     golden_dest = []
-    # See should_compute_direct_golden: this golden is built directly, so the
-    # run-mode swaps on get_golden_generator do not reach it.
-    if not is_perf and should_compute_direct_golden(
-        "the heavyweight reuse_dest golden"
-    ):
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert rather than on a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
+    if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
             Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
         )

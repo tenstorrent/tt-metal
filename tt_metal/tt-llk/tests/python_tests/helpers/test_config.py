@@ -117,19 +117,30 @@ class StimuliMode(Enum):
     LOAD_CACHED = 2  # load from disk, skip computation
 
 
-def should_compute_direct_golden(subject: str = "this golden") -> bool:
-    """Whether to compute a golden the test constructs itself, not via the registry.
+def skip_if_direct_golden_unsupported(subject: str = "this golden") -> None:
+    """Skip the cached-stimuli modes, which a directly built golden cannot serve.
 
-    ``False`` under ``--compile-producer``, and ``pytest.skip`` for the cached-stimuli
-    modes, which need the ``get_golden_generator`` swap a direct build misses.
+    ``--stimuli-only`` and ``--use-stimuli`` reach ``GeneratorProxy`` through the
+    ``get_golden_generator`` hook. A golden the test constructs itself never passes
+    through that hook, so those modes have nothing to record or replay, and the
+    whole test is skipped rather than run against a golden that was never proxied.
+    Wrapping a directly built golden would lift this, at the cost of a
+    ``helpers.golden_generators`` import back in the heavyweight path.
     """
     if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
         pytest.skip(
             f"{subject} is constructed directly rather than through "
             f"get_golden_generator, so it bypasses GeneratorProxy, which "
-            f"--stimuli-only and --use-stimuli both depend on. Deliberate; "
-            f"see should_compute_direct_golden for how to lift it"
+            f"--stimuli-only and --use-stimuli both depend on"
         )
+
+
+def should_compute_direct_golden() -> bool:
+    """Whether a golden the test constructs itself will be read on this run.
+
+    ``False`` under ``--compile-producer``, where the compile skip lands before
+    anything reads a golden.
+    """
     return TestConfig.BUILD_MODE != BuildMode.PRODUCE
 
 

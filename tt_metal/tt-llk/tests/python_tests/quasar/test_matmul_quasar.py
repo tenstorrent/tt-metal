@@ -46,7 +46,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import should_compute_direct_golden
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
@@ -260,7 +263,8 @@ FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 
 
 def heavyweight_golden_applies(
-    format,
+    *,
+    formats,
     transpose,
     rt_dim,
     ct_dim,
@@ -277,10 +281,10 @@ def heavyweight_golden_applies(
     return (
         rt_dim == ct_dim == kt_dim == 1
         and transpose == Transpose.No
-        and format.input_format == format.input_format_B
-        and not format.input_format.is_mx_format()
-        and not format.output_format.is_mx_format()
-        and format.register_format_hint is None
+        and formats.input_format == formats.input_format_B
+        and not formats.input_format.is_mx_format()
+        and not formats.output_format.is_mx_format()
+        and formats.register_format_hint is None
         and tuple(input_A_tile_dimensions) == (TILE_DIM, TILE_DIM)
         and tuple(input_B_tile_dimensions) == (TILE_DIM, TILE_DIM)
     )
@@ -399,6 +403,11 @@ def test_matmul(
         tile_dimensions=input_B_tile_dimensions,
     )
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them. Bound out here because a perf run skips the
+    # golden entirely and still has to write its stimuli.
+    stimuli_A, stimuli_B = tilized_A.flatten(), tilized_B.flatten()
+
     if not is_perf:
         torch_format = format_dict[formats.output_format]
         src_A_golden = src_A
@@ -451,13 +460,13 @@ def test_matmul(
         pack_src_format = formats_config.pack_src
 
         use_heavyweight = heavyweight_golden_applies(
-            formats,
-            unpack_transpose_faces,
-            rt_dim,
-            ct_dim,
-            kt_dim,
-            input_A_tile_dimensions,
-            input_B_tile_dimensions,
+            formats=formats,
+            transpose=unpack_transpose_faces,
+            rt_dim=rt_dim,
+            ct_dim=ct_dim,
+            kt_dim=kt_dim,
+            input_A_tile_dimensions=input_A_tile_dimensions,
+            input_B_tile_dimensions=input_B_tile_dimensions,
         )
         golden_dimensions = (input_A_dimensions[0], input_B_dimensions[1])
         golden_format = (
@@ -466,12 +475,22 @@ def test_matmul(
             else formats.output_format
         )
 
+        # Bound either way, so a run mode that reaches the comparison without a
+        # golden fails on the assert rather than on a NameError.
+        golden_tensor = None
         if use_heavyweight:
             # L1-layout in and out, so no tilize afterwards.
-            if should_compute_direct_golden("the heavyweight matmul golden"):
+            skip_if_direct_golden_unsupported("the heavyweight matmul golden")
+            if should_compute_direct_golden():
                 generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
+                # Packed once and shared, as the eltwise test does: the golden
+                # reads these images and the StimuliConfig writes the same bytes
+                # verbatim, so the two sides cannot drift apart.
+                stimuli_A, stimuli_B = generate_golden.pack_stimuli(
+                    [stimuli_A, stimuli_B], formats.input_format
+                )
                 golden_tensor = generate_golden.run(
-                    [tilized_A.flatten(), tilized_B.flatten()],
+                    [stimuli_A, stimuli_B],
                     formats.input_format,
                     formats.output_format,
                     dest_acc=dest_acc == DestAccumulation.Yes,
@@ -559,9 +578,9 @@ def test_matmul(
         LOOP_FACTOR(loop_factor),
     ]
     variant_stimuli = IndependentMatmulStimuliConfig(
-        tilized_A.flatten(),
+        stimuli_A,
         formats.input_format,
-        tilized_B.flatten(),
+        stimuli_B,
         formats.input_format_B,
         formats.output_format,
         input_A_tile_dimensions=input_A_shape.tile_dims,
