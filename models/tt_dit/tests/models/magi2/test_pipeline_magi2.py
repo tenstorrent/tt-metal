@@ -355,6 +355,8 @@ def test_preview_pass_time(mesh_device):
         switches["a38rs"] = (lambda on: ccl_ops.update(rs=on), lambda: dict(ccl_ops))
         switches["a38ag"] = (lambda on: ccl_ops.update(ag=on), lambda: dict(ccl_ops))
         switches["a38rsw"] = (lambda on: ccl_ops.update(rs_workers=rsw if on else 0), lambda: dict(ccl_ops))
+        # a26 / a33: attention gate projection inside the qkv matmul (MAGI2_GQKV)
+        switches["gqkv"] = (lambda on: tm_mod.GQKV.update(on=on), lambda: tm_mod.GQKV["on"])
         switches["a38ccl"] = (lambda on: ccl_ops.update(rs=on, ag=on, rs_workers=rsw if on else 0),
                               lambda: dict(ccl_ops))  # fmt: skip
         # a27: the mHC streams split by columns over TP (MAGI2_COLSPLIT); engaged = still on after the passes (a
