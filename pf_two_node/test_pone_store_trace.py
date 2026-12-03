@@ -60,7 +60,9 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
     cap = NCH * chunk
-    max_seq = -(-max(cap + chunk, 131072) // chunk) * chunk
+    # (a whole number of chunks, a multiple of 4 of them: PONE_P_TRACE_HIST=full gathers every source's whole capacity, rows a
+    #  chip = chunks x stripe / ratio, which must be a multiple of 32 for ckv_bfp4_rows: 3072 with 43 chunks gave 2064)
+    max_seq = -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
     if os.environ.get("PT_ART"):  # (the runtime loads its own spec: the art override there too)
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
 

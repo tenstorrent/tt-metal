@@ -57,7 +57,9 @@ def test_pone_store_prof(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
     chunk = int(S.get("target.chunk"))
     cap = NCH * chunk
-    max_seq = -(-max(cap + chunk, 131072) // chunk) * chunk
+    # (a whole number of chunks, a multiple of 4 of them: PONE_P_TRACE_HIST=full gathers every source's whole capacity, rows a
+    #  chip = chunks x stripe / ratio, which must be a multiple of 32 for ckv_bfp4_rows: 3072 with 43 chunks gave 2064)
+    max_seq = -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
     paths = S.data.setdefault("paths", {})
     paths.pop("tt_cache_shared", None)
     if os.environ.get("PT_ART"):
