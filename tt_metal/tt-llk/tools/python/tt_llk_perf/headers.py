@@ -441,3 +441,80 @@ def noc_selected_counters(arch, group_mask, include_dir=None) -> List[NocEntry]:
     """Entries of the groups a mask selects (bit n is NOC_GROUPS[n]), in capture order."""
     table = noc_counter_table(arch, include_dir)
     return [e for e in table.entries if (group_mask >> NOC_GROUPS.index(e.group)) & 1]
+
+
+# DRAM channel tile counters: the slave side NIU counters of noc_counters_types.h, read by the host at the Layout of
+# dram_counters_<arch>.h; dram_counters_types.h has the capture's file names and flag bits.
+_DRAM_ARCH_HEADER = {
+    "blackhole": "dram_counters_blackhole.h",
+    "wormhole": "dram_counters_wormhole.h",
+    "wormhole_b0": "dram_counters_wormhole.h",
+    "quasar": "dram_counters_quasar.h",
+}
+_DRAM_LAYOUT = re.compile(
+    r"Layout\s+layout\s*=\s*\{" + r",".join([r"\s*(\w+)\s*"] * 7) + r"\}"
+)
+_DRAM_STRING = re.compile(
+    r'constexpr\s+const\s+char\s+(\w+)\[\]\s*=\s*((?:"[^"]*"\s*)+);'
+)
+_DRAM_FLAG = re.compile(
+    r"constexpr\s+std::uint32_t\s+(FLAG_\w+)\s*=\s*1u\s*<<\s*(\d+)\s*;"
+)
+
+
+def _dram_header_text(arch, include_dir) -> str:
+    arch = normalize_arch(arch)
+    if arch not in _DRAM_ARCH_HEADER:
+        raise ValueError(
+            f"unknown arch {arch!r}; expected one of {sorted(_DRAM_ARCH_HEADER)}"
+        )
+    header = find_include_dir(include_dir) / _DRAM_ARCH_HEADER[arch]
+    return header.read_text()
+
+
+_DRAM_CAPTURED = re.compile(
+    r'\{\s*noc::NocCounter::\w+\s*,\s*"(\w+)"\s*,\s*(true|false)\s*\}'
+)
+
+
+def dram_captured_counters(include_dir=None) -> List[tuple]:
+    """[(counter name, counts read data)] the host capture reads on every tile and NoC, in capture order, from
+    dram_counters_types.h."""
+    text = _strip_comments(
+        (find_include_dir(include_dir) / "dram_counters_types.h").read_text()
+    )
+    return [(name, read == "true") for name, read in _DRAM_CAPTURED.findall(text)]
+
+
+def dram_capture_constants(include_dir=None) -> Dict[str, object]:
+    """File names, CSV headers and flag bits of the tt-metal DRAM capture: dram_counters_types.h, plus the flag bits
+    every host capture family shares in host_capture_types.h."""
+    inc = find_include_dir(include_dir)
+    text = _strip_comments((inc / "dram_counters_types.h").read_text())
+    out: Dict[str, object] = {
+        name: "".join(re.findall(r'"([^"]*)"', value))
+        for name, value in _DRAM_STRING.findall(text)
+    }
+    shared = _strip_comments((inc / "host_capture_types.h").read_text())
+    for source in (text, shared):
+        out.update({name: 1 << int(bit) for name, bit in _DRAM_FLAG.findall(source)})
+    return out
+
+
+class DramLayout(NamedTuple):
+    niu_base: int
+    noc_instance_stride: int
+    tile_instance_stride: int
+    tile_instance_count: int
+    tile_instance_bias: int
+    word_bytes: int
+    num_nocs: int
+
+
+def dram_layout(arch, include_dir=None) -> DramLayout:
+    """Where the host reads the NIU registers of a DRAM tile. Zeros mean the architecture's map is not known."""
+    text = _strip_comments(_dram_header_text(arch, include_dir))
+    match = _DRAM_LAYOUT.search(text)
+    if match is None:
+        raise ValueError(f"no Layout found for arch {arch!r}")
+    return DramLayout(*(int(g.rstrip("uUlL"), 0) for g in match.groups()))

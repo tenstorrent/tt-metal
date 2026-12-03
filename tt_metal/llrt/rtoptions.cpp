@@ -156,6 +156,7 @@ enum class EnvVarID {
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS,           // Enable NoC events profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS_RPT_PATH,  // NoC events report path
     TT_METAL_PROFILE_PERF_COUNTERS,                // Enable Performance Counter profiling
+    TT_METAL_PROFILE_DRAM_COUNTERS,                // Measure DRAM traffic per program from the DRAM tile counters
     TT_METAL_PROFILE_RISCV_PMC,                    // Enable RISC-V baby-core HPM counters
     TT_METAL_PROFILE_RISCV_PMC_DM,                 // Event selects of the Quasar data-movement cores
     TT_METAL_PROFILE_NOC_COUNTERS,                 // Per-launch NoC interface event counters
@@ -313,6 +314,20 @@ std::string normalize_path(const char* path, const std::string& subdir = "") {
 
 // Helper function to check if environment variable value is "1" (enabled)
 bool is_env_enabled(const char* value) { return value && value[0] == '1'; }
+
+// "1" enables a host capture with its idle calibration, "raw" without it, "0" leaves it off.
+void parse_capture_option(const char* name, const char* value, bool& enabled, bool& calibrate) {
+    const std::string_view text(value);
+    if (text == "raw") {
+        enabled = true;
+        calibrate = false;
+    } else if (text == "1") {
+        enabled = true;
+        calibrate = true;
+    } else if (text != "0") {
+        TT_THROW("{} must be 0, 1 or raw, got '{}'.", name, text);
+    }
+}
 
 std::string trim_copy(const std::string& input) {
     auto first = std::find_if_not(input.begin(), input.end(), [](unsigned char ch) { return std::isspace(ch); });
@@ -1384,6 +1399,21 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 this->profiler_enabled = true;
             }
             break;
+
+        // TT_METAL_PROFILE_DRAM_COUNTERS
+        // Snapshots the NIU slave counters of every DRAM tile around each slow-dispatch program and writes the
+        // deltas to dram_traffic.csv. "1" also measures the idle drift of other agents' traffic once per device, "raw"
+        // skips that. Does not need the device profiler. Default: disabled.
+        // See tt_metal/tt-llk/docs/performance_counters/dram_counters.md.
+        // Usage: export TT_METAL_PROFILE_DRAM_COUNTERS=1
+        case EnvVarID::TT_METAL_PROFILE_DRAM_COUNTERS: {
+            parse_capture_option(
+                "TT_METAL_PROFILE_DRAM_COUNTERS",
+                value,
+                this->profiler_dram_counters_enabled,
+                this->profiler_dram_counters_calibrate);
+            break;
+        }
 
         // TT_METAL_PROFILE_RISCV_PMC
         // RISC-V performance monitor of the cores that carry one: BRISC, NCRISC, TRISC0/1/2 and active ethernet
