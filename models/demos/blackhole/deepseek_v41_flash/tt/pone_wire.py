@@ -397,6 +397,7 @@ class PoneBackend:
         # (P's decoder layers 20-39 built: the zone flags of DECODER_SKIP=exact; none (the ladder's rungs): every chunk runs every layer)
         self.decoder = bool(getattr(p.model, "decoder", None))
         self.req = {}
+        self.last_slot = {}
         self.done = {}
         self.last = {}
         self._payload = payload
@@ -452,6 +453,7 @@ class PoneBackend:
             self.free_slots.insert(0, slot)
             raise
         self.req[u] = _Req(rid, slot, total, nocommit, start=h)
+        self.last_slot[u] = slot  # (the APC's halo hooks read the slot's windows right after the final chunk released it)
         self.stats["requests"] += 1
         return h
 
@@ -787,6 +789,38 @@ class PoneBackend:
             raise RuntimeError(f"pone wire: put_carry for user {user}, the store is bound to user {b.user}")
         return self.p.put_carry(self.store, int(layer), rows, int(end))
 
+    # ---- the APC's halo hooks (apc A-9 row 1, state/pone_apc_to_wire.md: no halo record = no hit at that block; pb3 [M .32]: without
+    # them every turn-2 lookup missed, "halo records 0 taps 0 (missed 8)"): d_p tt/halo_tap over the user's P slot's window caches
+    # ({layer: TtWindowCache}, the pins of WINDOW_KV_KEEP=snapshot128)
+    def _windows_of(self, user):
+        # (the request's slot, or the slot its just-finished request ran in: ApcBackend commits the final chunk after inner.chunk, whose
+        # _final released the request; the slot's windows hold its rows until the next begin)
+        r = self.req.get(int(user))
+        slot = r.slot if r is not None else self.last_slot.get(int(user))
+        if slot is None:
+            raise RuntimeError(f"pone wire: user {user} has no P slot (no request began)")
+        return self.p.runtime.state(self.p.kv, slot).window
+
+    def halo_rows(self, user, at, layers):
+        from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+
+        return halo_tap.rows(self._windows_of(user), int(at), layers)
+
+    def free_rows(self, user, got):
+        from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+
+        halo_tap.free(self._windows_of(user), got)
+
+    def tap_arm(self, user, at):
+        from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+
+        return halo_tap.arm(list(self._windows_of(user).values()), int(at))
+
+    def tap_disarm(self, user):
+        from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+
+        halo_tap.disarm(list(self._windows_of(user).values()))
+
     def carry_restored(self, user, part, h, layers, rows=None):
         """rows 4-6: P's window caches of ``layers`` load the carry at h from the rings on device (store ST-3); part "B" (the decoder
         layers 20-39) also records carry_from = h on the request, so tail's zone_flag accepts a zone at the request's start (row 6)
@@ -836,6 +870,7 @@ class PoneBackend:
             sizes = self.WARM_REQUESTS + ((self.SPLIT_WARM,) if PT.stair_mode() == "split" else ())
         eng = self.engram
         self.engram = False
+        halos = os.environ.get("DSV41_PONE_APC", "0") == "1"  # (the APC's halo hooks run only under it)
         try:
             for k, n in enumerate(sizes):
                 if n > int(self.p.runtime.config.max_seq_len):
@@ -849,7 +884,18 @@ class PoneBackend:
                     else range(self.csize, n + self.csize, self.csize)
                 ):
                     hi = min(hi, n)
-                    self.chunk(user, ids, lo, hi, self.csize, hi == n, None, k % 2 == 1)
+                    # (the APC's halo path as ApcBackend._one runs it: a tap armed at the tip inside the final chunk, the carry rows
+                    # at every chunk end and at the tap, freed; builds those programs before rel7's captures, F-S10)
+                    tip = n // 512 * 512
+                    tap = tip if (halos and hi == n and lo < tip < hi and tip - WINDOW >= lo) else None
+                    armed = tap is not None and bool(self.tap_arm(user, tap))
+                    try:
+                        self.chunk(user, ids, lo, hi, self.csize, hi == n, None, k % 2 == 1)
+                        for at in ((hi, tap) if armed else (hi,)) if halos else ():
+                            self.free_rows(user, self.halo_rows(user, at, list(self.p.runtime.layer_ids)))
+                    finally:
+                        if armed:
+                            self.tap_disarm(user)
                     lo = hi
                 self.first([user], False)
                 m.release_user(user)

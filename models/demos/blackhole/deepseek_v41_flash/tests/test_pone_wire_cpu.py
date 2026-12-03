@@ -772,6 +772,56 @@ def test_carries_batched_through_final_carries(env, monkeypatch):
     assert got == [] and len(puts) == NL
 
 
+def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
+    """apc A-9 row 1 (pb3 [M .32]: without them "halo records 0 taps 0 (missed 8)", every turn-2 lookup missed): PoneBackend's halo_rows /
+    free_rows / tap_arm / tap_disarm run d_p halo_tap over the user's P slot's window caches ({layer: cache}), also right after the
+    final chunk released the request (ApcBackend commits then); under DSV41_PONE_APC=1 the warm runs them the way ApcBackend._one does
+    (a tap armed at the tip inside the final chunk, the rows at every chunk end and at the tap, freed, the tap disarmed)."""
+    from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+
+    ft, m, p, st, tl, be = mk()
+    wins = p.runtime.state(p.kv, 0).window
+    calls = []
+    monkeypatch.setattr(halo_tap, "rows", lambda w, at, layers: (calls.append(("rows", w is wins, at, list(layers))), {"at": at})[1])
+    monkeypatch.setattr(halo_tap, "free", lambda w, got: calls.append(("free", w is wins, got["at"])))
+    monkeypatch.setattr(halo_tap, "arm", lambda ws, at: (calls.append(("arm", ws == list(wins.values()), at)), True)[1])
+    monkeypatch.setattr(halo_tap, "disarm", lambda ws: calls.append(("disarm", ws == list(wins.values()))))
+    with expect_error(RuntimeError, "has no P slot"):
+        be.halo_rows(3, 512, [0])
+    pp = pp_of(be)
+    serve(pp, 3, "h", toks(5, 2 * CH + 700))
+    assert be.req.get(3) is None  # (released by the final chunk)
+    got = be.halo_rows(3, 2 * CH + 512, [0, 21])
+    be.free_rows(3, got)
+    assert be.tap_arm(3, 2 * CH + 512) is True
+    be.tap_disarm(3)
+    assert calls == [
+        ("rows", True, 2 * CH + 512, [0, 21]),
+        ("free", True, 2 * CH + 512),
+        ("arm", True, 2 * CH + 512),
+        ("disarm", True),
+    ]
+    calls.clear()
+    monkeypatch.setenv("DSV41_PONE_APC", "1")
+    n = 2 * CH + 700  # (tip 2 CH + 512 inside the final chunk)
+    be.warm(5, sizes=(n,))
+    ends = [hi for hi in PW.piece_ends(n, be.R, chunk=be.csize)]
+    tip = n // 512 * 512
+    want = []
+    for hi in ends:
+        hi = min(hi, n)
+        if hi == n:
+            want.append(("arm", True, tip))
+        want += [("rows", True, hi, list(p.runtime.layer_ids)), ("free", True, hi)]
+        if hi == n:
+            want += [("rows", True, tip, list(p.runtime.layer_ids)), ("free", True, tip), ("disarm", True)]
+    assert calls == want, calls
+    calls.clear()
+    monkeypatch.setenv("DSV41_PONE_APC", "0")
+    be.warm(5, sizes=(n,))
+    assert calls == []
+
+
 def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
     """PONE_STORE_SNAP_AT=n: the backend allocates the scratch at construction (before rel7's captures) and hands it to every final carry;
     PONE_WIRE_SNAP_FINAL=1: a zone chunk that is not the final one runs with P's _snapshot replaced by a no-op, every other chunk with P's own
@@ -1086,9 +1136,9 @@ def test_apc_wrapper_order_and_no_hits(env):
     assert out[2][0] == 1000 + n % 997
     assert apc.calls == [
         ("begin", 2, 0),
-        ("commit", 2, 0, 5120, True),
-        ("commit", 2, 5120, 10240, True),
-        ("commit", 2, 10240, n, True),
+        ("commit", 2, 0, 5120, False),  # (P's carry offered at every chunk end: PoneBackend.halo_rows, apc A-9 row 1, pb3)
+        ("commit", 2, 5120, 10240, False),
+        ("commit", 2, 10240, n, False),
     ]
     pp.abort(2)
     assert be.free_slots == [0]
