@@ -18,6 +18,22 @@ bfloat16 = DataType.BFLOAT16
 bfloat8_b = DataType.BFLOAT8_B
 bfloat4_b = DataType.BFLOAT4_B
 fp8_e4m3 = DataType.FP8_E4M3
+# OCP microscaling (MX) formats, Quasar only, TILE layout only.
+mxfp8_e4m3 = DataType.MXFP8_E4M3
+mxfp8_e5m2 = DataType.MXFP8_E5M2
+mxfp6_e2m3 = DataType.MXFP6_E2M3
+mxfp6_e3m2 = DataType.MXFP6_E3M2
+mxfp4 = DataType.MXFP4
+mxint8 = DataType.MXINT8
+mxint4 = DataType.MXINT4
+mxint2 = DataType.MXINT2
+MX_DTYPES = (mxfp8_e4m3, mxfp8_e5m2, mxfp6_e2m3, mxfp6_e3m2, mxfp4, mxint8, mxint4, mxint2)
+
+
+def is_mx_dtype(dtype) -> bool:
+    return dtype in MX_DTYPES
+
+
 DumpTensorMode = ttnn._ttnn.tensor.DumpTensorMode
 
 BufferType = ttnn._ttnn.tensor.BufferType
@@ -118,6 +134,48 @@ get_cb_address = ttnn._ttnn.program_descriptor.get_cb_address
 UnpackToDestMode = ttnn._ttnn.program_descriptor.UnpackToDestMode
 FaceGeometry = ttnn._ttnn.program_descriptor.FaceGeometry
 compute_program_descriptor_hash = ttnn._ttnn.operations.generic.compute_program_descriptor_hash
+freeze_program_hashes = ttnn._ttnn.operations.generic.freeze_program_hashes
+
+# Metal 2.0 program spec types (the ttnn.generic_op spec overload)
+UnpackMode = getattr(ttnn._ttnn.program_spec, "UnpackMode", None)  # llk_helper_library name; main's binding may lack it
+Precision = getattr(ttnn._ttnn.program_spec, "Precision", None)  # llk_helper_library name; main's binding may lack it
+DFBEndpointType = getattr(ttnn._ttnn.program_spec, "DFBEndpointType", None)  # llk_helper_library name; main's binding may lack it
+DFBAccessPattern = getattr(ttnn._ttnn.program_spec, "DFBAccessPattern", None)  # llk_helper_library name; main's binding may lack it
+TensorSpecRelaxations = getattr(ttnn._ttnn.program_spec, "TensorSpecRelaxations", None)  # llk_helper_library name; main's binding may lack it
+TensorParameter = getattr(ttnn._ttnn.program_spec, "TensorParameter", None)  # llk_helper_library name; main's binding may lack it
+DFBAdvancedOptions = getattr(ttnn._ttnn.program_spec, "DFBAdvancedOptions", None)  # llk_helper_library name; main's binding may lack it
+DataflowBufferSpec = getattr(ttnn._ttnn.program_spec, "DataflowBufferSpec", None)  # llk_helper_library name; main's binding may lack it
+dfb_spec_from_sharded_tensor = getattr(ttnn._ttnn.program_spec, "dfb_spec_from_sharded_tensor", None)  # llk_helper_library's binding; main's lacks it
+SemaphoreSpec = getattr(ttnn._ttnn.program_spec, "SemaphoreSpec", None)  # llk_helper_library name; main's binding may lack it
+ScratchpadSpec = getattr(ttnn._ttnn.program_spec, "ScratchpadSpec", None)  # llk_helper_library name; main's binding may lack it
+DataMovement1XXConfig = getattr(ttnn._ttnn.program_spec, "DataMovement1XXConfig", None)  # llk_helper_library name; main's binding may lack it
+DataMovement2XXConfig = getattr(ttnn._ttnn.program_spec, "DataMovement2XXConfig", None)  # llk_helper_library name; main's binding may lack it
+DataMovementHardwareConfig = getattr(ttnn._ttnn.program_spec, "DataMovementHardwareConfig", None)  # llk_helper_library name; main's binding may lack it
+Compute1XXConfig = getattr(ttnn._ttnn.program_spec, "Compute1XXConfig", None)  # llk_helper_library name; main's binding may lack it
+Compute2XXConfig = getattr(ttnn._ttnn.program_spec, "Compute2XXConfig", None)  # llk_helper_library name; main's binding may lack it
+ComputeHardwareConfig = getattr(ttnn._ttnn.program_spec, "ComputeHardwareConfig", None)  # llk_helper_library name; main's binding may lack it
+create_reader_dm_config = getattr(ttnn._ttnn.program_spec, "create_reader_dm_config", None)  # llk_helper_library's binding; main's lacks it
+create_writer_dm_config = getattr(ttnn._ttnn.program_spec, "create_writer_dm_config", None)  # llk_helper_library's binding; main's lacks it
+SourceCode = getattr(ttnn._ttnn.program_spec, "SourceCode", None)  # llk_helper_library name; main's binding may lack it
+CompilerOptions = getattr(ttnn._ttnn.program_spec, "CompilerOptions", None)  # llk_helper_library name; main's binding may lack it
+DFBBinding = getattr(ttnn._ttnn.program_spec, "DFBBinding", None)  # llk_helper_library name; main's binding may lack it
+producer_of = getattr(ttnn._ttnn.program_spec, "producer_of", None)  # llk_helper_library name; main's binding may lack it
+consumer_of = getattr(ttnn._ttnn.program_spec, "consumer_of", None)  # llk_helper_library name; main's binding may lack it
+strided_consumer_of = getattr(ttnn._ttnn.program_spec, "strided_consumer_of", None)  # llk_helper_library name; main's binding may lack it
+all_consumer_of = getattr(ttnn._ttnn.program_spec, "all_consumer_of", None)  # llk_helper_library name; main's binding may lack it
+SemaphoreBinding = getattr(ttnn._ttnn.program_spec, "SemaphoreBinding", None)  # llk_helper_library name; main's binding may lack it
+ScratchpadBinding = getattr(ttnn._ttnn.program_spec, "ScratchpadBinding", None)  # llk_helper_library name; main's binding may lack it
+TensorBinding = getattr(ttnn._ttnn.program_spec, "TensorBinding", None)  # llk_helper_library name; main's binding may lack it
+RuntimeArgSchema = getattr(ttnn._ttnn.program_spec, "RuntimeArgSchema", None)  # llk_helper_library name; main's binding may lack it
+KernelAdvancedOptions = getattr(ttnn._ttnn.program_spec, "KernelAdvancedOptions", None)  # llk_helper_library's binding; main's lacks it
+KernelSpec = getattr(ttnn._ttnn.program_spec, "KernelSpec", None)  # llk_helper_library name; main's binding may lack it
+WorkUnitSpec = getattr(ttnn._ttnn.program_spec, "WorkUnitSpec", None)  # llk_helper_library name; main's binding may lack it
+ProgramSpec = getattr(ttnn._ttnn.program_spec, "ProgramSpec", None)  # llk_helper_library name; main's binding may lack it
+AdvancedKernelRunArgs = getattr(ttnn._ttnn.program_spec, "AdvancedKernelRunArgs", None)  # llk_helper_library's binding; main's lacks it
+KernelRunArgs = getattr(ttnn._ttnn.program_spec, "KernelRunArgs", None)  # llk_helper_library name; main's binding may lack it
+DFBRunOverrides = getattr(ttnn._ttnn.program_spec, "DFBRunOverrides", None)  # llk_helper_library name; main's binding may lack it
+ProgramRunArgs = getattr(ttnn._ttnn.program_spec, "ProgramRunArgs", None)  # llk_helper_library name; main's binding may lack it
+compute_program_spec_hash = ttnn._ttnn.operations.generic.compute_program_spec_hash
 
 TensorAccessorArgs = ttnn._ttnn.tensor_accessor_args.TensorAccessorArgs
 

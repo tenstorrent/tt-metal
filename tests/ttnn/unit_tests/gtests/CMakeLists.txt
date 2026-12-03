@@ -48,11 +48,16 @@ add_library(test_common_utils STATIC)
 # symbols when the final executable links both the OBJECT library and this
 # static lib).
 target_sources(test_common_utils PRIVATE common_test_utils.cpp)
+# common_test_utils.cpp #includes <gtest/gtest.h> directly, so the static lib
+# needs the gtest include path. gmock_main brings gtest in via its INTERFACE
+# deps. Without this, fresh Blackhole builds fail with "gtest/gtest.h not
+# found" because TTNN::CPP / TTNN::PCH do not transitively expose gtest.
 target_link_libraries(
     test_common_utils
     PRIVATE
         test_common_libs
         TTNN::CPP
+        gmock_main
 )
 tt_reuse_precompile_headers(test_common_utils TTNN::TestPCH)
 
@@ -100,6 +105,13 @@ add_library(unit_tests_ttnn_basic OBJECT)
 add_library(TTNN::Test::Basic ALIAS unit_tests_ttnn_basic)
 TT_ENABLE_UNITY_BUILD(unit_tests_ttnn_basic)
 target_sources(unit_tests_ttnn_basic PRIVATE ${UNIT_TESTS_TTNN_BASIC_SOURCES})
+# Declares ttnn::experimental, which changes unqualified `experimental::` lookup in files sharing its unity unit.
+set_source_files_properties(
+    test_command_list.cpp
+    PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION
+            ON
+)
 target_include_directories(unit_tests_ttnn_basic PRIVATE ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(
     unit_tests_ttnn_basic
@@ -206,7 +218,6 @@ target_link_libraries(
     test_ccl_multi_cq_multi_device
     PRIVATE
         Boost::asio
-        Boost::lockfree
         test_common_utils
 )
 

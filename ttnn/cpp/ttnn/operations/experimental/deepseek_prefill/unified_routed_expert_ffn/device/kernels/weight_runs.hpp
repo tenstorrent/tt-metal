@@ -92,15 +92,16 @@ struct RingWeights {
     static constexpr uint32_t FULL_G = HALF ? G - 1 : G;
     // compact layout: odd column count, or fewer than 4 columns (moe_ring_common.h w0_w1_compact_for_shape)
     static constexpr bool COMPACT = HALF || (G * 2 < 4);
-    static constexpr uint32_t HALF_ROWS = ((R / 7) * 7 == R ? ((R / 7 + 1) / 2) * 7 : 0);  // stored rows of the half column
+    static constexpr uint32_t HALF_ROWS =
+        ((R / 7) * 7 == R ? ((R / 7 + 1) / 2) * 7 : 0);  // stored rows of the half column
     static constexpr uint32_t PAGES_PER_CE = COMPACT ? (FULL_G * R + (HALF ? HALF_ROWS : 0)) * 4 : G * R * 4;
     // gate (is_up = 0) or up (is_up = 1) tiles of K row `row`, N columns [0, ncols) of column c, into l1_base + nl *
     // page_bytes.
-    // Layout of the w0_w1 tensor (moe_compute_utils.py, compact layout of the upstream op): one DRAM bank per ring core c,
-    // per expert e a contiguous slice of PAGES_PER_CE pages: FULL_G block-columns (4 tiles wide, R K rows each, as before),
-    // and, for an odd per-core column count, one HALF block-column (2 tiles wide: gate/up of one N column) stored
-    // 14 K rows per block, two consecutive K rows per stored row: page = ((row / 2) * 4) + 2 * (row % 2) + is_up.
-    // An even count of at least 4 keeps the old uniform layout (G groups of R rows).
+    // Layout of the w0_w1 tensor (moe_compute_utils.py, compact layout of the upstream op): one DRAM bank per ring core
+    // c, per expert e a contiguous slice of PAGES_PER_CE pages: FULL_G block-columns (4 tiles wide, R K rows each, as
+    // before), and, for an odd per-core column count, one HALF block-column (2 tiles wide: gate/up of one N column)
+    // stored 14 K rows per block, two consecutive K rows per stored row: page = ((row / 2) * 4) + 2 * (row % 2) +
+    // is_up. An even count of at least 4 keeps the old uniform layout (G groups of R rows).
     template <class Acc>
     static FORCE_INLINE void read_gu(
         const Noc& noc,

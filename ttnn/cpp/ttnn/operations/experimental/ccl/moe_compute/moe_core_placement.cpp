@@ -260,6 +260,11 @@ std::vector<tt::tt_metal::CoreCoord> build_matmul_ring_cores(
     ttnn::MeshDevice* mesh_device, uint32_t ring_size, const CoreCoordPairSet& mux_pairs) {
     auto cores = mesh_device->get_optimal_dram_bank_to_logical_worker_assignment(tt::tt_metal::NOC::RISCV_0_default);
     const uint32_t num_banks = static_cast<uint32_t>(cores.size());
+    // Multiple DRAM banks can map to the same logical worker. Such an assignment cannot form a
+    // ring of distinct workers; use the existing compact placement instead.
+    if (core_coords_to_pair_set(cores).size() != cores.size()) {
+        return {};
+    }
 
     // MOE_COMPUTE_PIN_EAST_X=<x> (experiment, default off): the "optimal" bank -> worker assignment differs per chip
     // with harvesting (east column at logical x=7 on some chips, x=6 on others). With x=6 the east-bank read responses

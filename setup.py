@@ -336,9 +336,9 @@ class CMakeBuild(build_ext):
         ]
         ttnn_cpp_patterns = [
             "ttnn/kernel/**/*",
-            "ttnn/operations/**/kernels/**/*",
-            "ttnn/operations/**/kernels_ng/**/*",
-            "ttnn/operations/**/kernels_dfb/**/*",
+            # Every per-op kernel directory (kernels/, kernels_ng/, kernels_dfb/, kernels_qsr/, ...), as the Quasar
+            # ops' CMake kernels FILE_SET globs them: in a wheel, kernel includes resolve against this copy.
+            "ttnn/operations/**/kernels*/**/*",
             "ttnn/operations/**/shared_with_host/**/*",
             "ttnn/operations/**/hostdevcommon/**/*",
             "ttnn/operations/kernel_helper_functions/*",
@@ -346,17 +346,21 @@ class CMakeBuild(build_ext):
             "ttnn/operations/data_movement/**/*",
             "ttnn/operations/moreh/**/*",
             "ttnn/kernel/*",
-            # Kernel-library JIT headers are organized into nested API domains (for example,
+            # Kernel-library JIT sources are organized into nested API domains (for example,
             # eltwise/core and eltwise/unary). Keep this recursive so every migrated kernel sees
-            # the same header tree in an installed wheel as it does in a source checkout.
-            "ttnn/kernel_lib/**/*.{hpp,inl}",
+            # the same tree in an installed wheel as it does in a source checkout; .cpp covers the
+            # kernel_lib test kernels the JIT build compiles.
+            "ttnn/kernel_lib/**/*.{hpp,inl,cpp}",
             "ttnn/operations/normalization/kernel_util/**/*",
+        ]
+        # Ops in the Python tree that keep their kernels in a sibling kernels/ directory resolve
+        # them through Path(__file__).parent, so the sources have to sit next to the installed
+        # module. setup() declares no package_data, so build_py alone ships only the .py files.
+        ttnn_python_kernel_patterns = [
+            "operations/**/kernels/**/*",
         ]
         tt_metal_patterns = [
             "api/tt-metalium/buffer_constants.hpp",
-            "api/tt-metalium/buffer_types.hpp",
-            "api/tt-metalium/circular_buffer_constants.h",
-            "api/tt-metalium/dev_msgs.h",
             "api/tt-metalium/experimental/fabric/fabric_edm_types.hpp",
             "api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp",
             "core_descriptors/*.yaml",
@@ -371,10 +375,9 @@ class CMakeBuild(build_ext):
             "fabric/impl/kernels/tt_fabric_mux_v2_kernel_common.hpp",
             "hw/**/*",
             "hostdevcommon/api/hostdevcommon/**/*",
-            # The DRISC tensor-prefetcher kernel and the two host/device shared headers it
-            # includes: a wheel run resolves kernel includes against the wheel, not TT_METAL_HOME.
+            # The DRISC tensor-prefetcher kernel and the host/device shared header it includes:
+            # a wheel run resolves kernel includes against the wheel, not TT_METAL_HOME.
             "impl/buffers/kernels/**/*",
-            "impl/buffers/dram_sender_state_block.hpp",
             "impl/buffers/tensor_prefetcher_request.hpp",
             "impl/dispatch/kernels/**/*",
             "impl/streaming_profiler/kernels/**/*",
@@ -392,6 +395,7 @@ class CMakeBuild(build_ext):
             source_dir / "runtime", self.build_lib + "/ttnn/runtime", runtime_patterns, runtime_exclude_files
         )
         copy_tree_with_patterns(source_dir / "ttnn", self.build_lib + "/ttnn", ttnn_patterns)
+        copy_tree_with_patterns(source_dir / "ttnn/ttnn", self.build_lib + "/ttnn", ttnn_python_kernel_patterns)
         copy_tree_with_patterns(source_dir / "ttnn/cpp", self.build_lib + "/ttnn/ttnn/cpp", ttnn_cpp_patterns)
         copy_tree_with_patterns(source_dir / "tt_metal", self.build_lib + "/ttnn/tt_metal", tt_metal_patterns)
 

@@ -18,7 +18,6 @@
 # Instead we sweep formats and multiple tile counts, exercising the per-tile
 # source L1 base-address programming inside _llk_unpack_A_custom_.
 
-import torch
 from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.format_config import DataFormat, is_dest_acc_needed
 from helpers.golden_generators import (
@@ -26,7 +25,7 @@ from helpers.golden_generators import (
     DataCopyGolden,
     get_golden_generator,
 )
-from helpers.llk_params import DestAccumulation, DestSync, format_dict
+from helpers.llk_params import DestAccumulation, DestSync, PerfRunType
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
@@ -36,12 +35,14 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
+    LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PERF_RUN_TYPE,
     TILE_COUNT,
 )
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 # _llk_unpack_A_custom_ always unpacks a full 4-face 32x32 tile: it hardcodes
 # TTI_SETADCXX(p_setadc::UNP_A, 1023, 0x0) (llk_unpack_A_custom.h), i.e. 1024 datums =
@@ -96,7 +97,9 @@ def test_unpack_A_custom(
     configuration = TestConfig(
         "sources/eltwise_unary_datacopy_custom_test.cpp",
         formats,
+        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
         runtimes=[
+            LOOP_FACTOR(1),
             TILE_COUNT(tile_cnt_A),
             NUM_FACES(num_faces),
             NUM_BLOCKS(num_blocks),
@@ -120,12 +123,7 @@ def test_unpack_A_custom(
     outcome = configuration.run()
     res_from_L1 = outcome.result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), f"Result length {len(res_from_L1)} != golden length {len(golden_tensor)}"
-
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format

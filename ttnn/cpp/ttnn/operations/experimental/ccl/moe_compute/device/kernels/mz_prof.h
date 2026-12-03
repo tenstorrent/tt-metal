@@ -1,4 +1,5 @@
-// Zone-profile helpers of moe_compute (compiled out unless the device profiler is on: MZ_WALL() = 0 and the timestamped data events vanish).
+// Zone-profile helpers of moe_compute (compiled out unless the device profiler is on: MZ_WALL() = 0 and the timestamped
+// data events vanish).
 #pragma once
 #include <stdint.h>
 #include "api/debug/kernel_profiler.hpp"

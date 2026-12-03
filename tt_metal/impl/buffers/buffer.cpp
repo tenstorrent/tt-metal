@@ -11,15 +11,11 @@
 #include <graph_tracking.hpp>
 #include <enchantum/enchantum.hpp>
 #include <math.hpp>
-#include <nlohmann/json.hpp>
 #include <tt_stl/reflection.hpp>
-#include <tt_stl/overloaded.hpp>
 #include <algorithm>
 #include <atomic>
-#include <map>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include "context/context_types.hpp"
@@ -33,7 +29,6 @@
 #include "tt-metalium/mesh_device.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tracy/Tracy.hpp"
-#include "tt_align.hpp"
 #include <tt-metalium/allocator.hpp>
 
 #include "impl/emulation/emule_live_ranges.hpp"
@@ -245,7 +240,10 @@ void validate_buffer_parameters(
                 }
                 return service_cores->contains(core);
             };
-            for (const auto& core : shard_cores) {
+            // (the common case - every core has a bank - answered from the allocator's validated grids)
+            const bool all_banked =
+                bank_type != BufferType::DRAM && allocator.all_cores_have_bank(bank_type, shard_cores);
+            for (const auto& core : all_banked ? std::vector<CoreCoord>{} : shard_cores) {
                 // Checked separately from the bank lookup below because a DRAM core off row 0 is a
                 // real coordinate -- logical y indexes a DRAM view's subchannels -- it is just not a
                 // bank. The allocator keys DRAM banks as {bank_id, 0}, so such a core aliases onto
@@ -489,7 +487,8 @@ BufferImpl::BufferImpl(
     const BufferShardingArgs& sharding_args,
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id,
-    const bool owns_data) :
+    const bool owns_data,
+    const std::optional<size_t> unique_id) :
     device_(device),
     size_(size),
     buffer_type_(buffer_type),
@@ -524,7 +523,7 @@ BufferImpl::BufferImpl(
         buffer_distribution_spec_,
         *this->allocator_,
         this->device_);
-    unique_id_ = next_unique_id.fetch_add(1);
+    unique_id_ = unique_id.has_value() ? *unique_id : allocate_unique_id();
 }
 
 Buffer::Buffer(BufferImpl impl) : impl_(std::make_unique<BufferImpl>(std::move(impl))) {}
@@ -547,10 +546,50 @@ std::shared_ptr<Buffer> BufferImpl::create(
     const BufferShardingArgs& sharding_args,
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id) {
+    return create_owning(
+        device,
+        size,
+        page_size,
+        buffer_type,
+        sharding_args,
+        bottom_up,
+        sub_device_id,
+        /*unique_id=*/std::nullopt);
+}
+
+std::shared_ptr<Buffer> BufferImpl::create_for_mesh_buffer(
+    IDevice* device,
+    DeviceAddr size,
+    DeviceAddr page_size,
+    const BufferType buffer_type,
+    const BufferShardingArgs& sharding_args,
+    const std::optional<bool> bottom_up,
+    const std::optional<SubDeviceId> sub_device_id,
+    const size_t unique_id) {
+    return create_owning(device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, unique_id);
+}
+
+std::shared_ptr<Buffer> BufferImpl::create_owning(
+    IDevice* device,
+    DeviceAddr size,
+    DeviceAddr page_size,
+    const BufferType buffer_type,
+    const BufferShardingArgs& sharding_args,
+    const std::optional<bool> bottom_up,
+    const std::optional<SubDeviceId> sub_device_id,
+    const std::optional<size_t> unique_id) {
     LIGHT_METAL_TRACE_FUNCTION_ENTRY();
 
     auto buffer = std::make_shared<Buffer>(BufferImpl(
-        device, size, page_size, buffer_type, sharding_args, bottom_up, sub_device_id, true /* owns data */));
+        device,
+        size,
+        page_size,
+        buffer_type,
+        sharding_args,
+        bottom_up,
+        sub_device_id,
+        true /* owns data */,
+        unique_id));
 
     if (buffer->impl().size_ == 0) {
         buffer->impl().allocation_status_ = BufferImpl::AllocationStatus::ALLOCATED;

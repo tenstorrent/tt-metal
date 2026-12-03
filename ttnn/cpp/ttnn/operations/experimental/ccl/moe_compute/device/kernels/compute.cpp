@@ -16,16 +16,7 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/dataflow/circular_buffer.h"
 
-// Need these headers for running SFPU on PACK thread
-#ifdef TRISC_PACK
-#include "ckernel_sfpu_exp.h"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
-#include "ckernel_sfpu_silu.h"
-#include "ckernel_sfpu_binary.h"
-#include "llk_math_eltwise_unary_sfpu_macros.h"
-#include "llk_math_eltwise_binary_sfpu_macros.h"
-#include "ckernel_sfpu_gelu.h"
-#endif
+#include "moe_activation.h"
 
 // per-chunk wait accumulators of the zone profile (UNPACK thread only)
 static uint32_t mz_t, mz_ww, mz_w2w, mz_ring;
@@ -40,153 +31,6 @@ void noc_semaphore_wait_min(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val)
     } while ((*sem_addr) < val);
     WAYPOINT("NSMD");
 }
-
-// Note GELU gets init'd at each iteration in its PackActivation specialization
-template <ttnn::experimental::prim::detail::MoEActivationFunction activation>
-inline void pack_init_activation() {};
-
-template <>
-inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU>() {
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
-};
-
-template <>
-inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU>() {
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
-};
-
-template <>
-inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU>() {
-    PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
-};
-
-// Activation on the packer's SFPU over DEST: dst 0 = act(W0 x) * (W1 x) for the first (W0, W1) pair, dst 2 for the
-// second (dst 1 and 3 hold W1 x). kPairs = 1: only the first pair holds data -- the half block-column of a ring core
-// with an odd gate/up column count.
-template <ttnn::experimental::prim::detail::MoEActivationFunction activation, uint32_t kPairs>
-struct PackActivation {
-    static inline void compute() {}
-};
-
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU, kPairs> {
-    static inline void compute() {
-        PACK(SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_silu,
-            (DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-            0 /*DST_IDX*/,
-            ::ckernel::VectorMode::RC));
-        if constexpr (kPairs == 2) {
-            PACK(SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_silu,
-                (DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-                2 /*DST_IDX*/,
-                ::ckernel::VectorMode::RC));
-        }
-
-        PACK((SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_sfpu_binary,
-            (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-            0 /*DST_IN0*/,
-            1 /*DST_IN1*/,
-            0 /*DST_OUT*/,
-            ::ckernel::VectorMode::RC)));
-        if constexpr (kPairs == 2) {
-            PACK((SFPU_BINARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_binary,
-                (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-                2 /*DST_IN0*/,
-                3 /*DST_IN1*/,
-                2 /*DST_OUT*/,
-                ::ckernel::VectorMode::RC)));
-        }
-    }
-};
-
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU, kPairs> {
-    static inline void compute() {
-        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(0, 1, 0)));
-        if constexpr (kPairs == 2) {
-            PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(2, 3, 2)));
-        }
-    }
-};
-
-// silu(min(gate, limit)) * clamp(up, -limit, limit)
-struct ClampedSiluConfig {
-    static constexpr float alpha = 1.0f;
-    static constexpr float clamp_limit =
-        __builtin_bit_cast(float, get_named_compile_time_arg_val("activation_limit_bits"));
-};
-
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU, kPairs> {
-    static inline void compute() {
-        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(0, 1, 0)));
-        if constexpr (kPairs == 2) {
-            PACK(
-                (llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(2, 3, 2)));
-        }
-    }
-};
-
-template <uint32_t kPairs>
-struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::GELU, kPairs> {
-    static inline void compute() {
-        // GELU programs an SFPU LUT (gelu_init). The trailing binary MUL below clobbers that LUT,
-        // so when the activation loop runs >1 iteration per chunk (tiles_per_step > 2, which happens
-        // for ring sizes where ceil(Nt/ring) is odd — e.g. gemma at ring=8) the next iteration's
-        // gelu reads a stale LUT and produces garbage. Re-init the LUT here so every gelu is valid.
-        // SILU/SWIGLU don't use this LUT, so they keep their cheaper once-per-chunk init.
-        PACK((llk_math_eltwise_unary_sfpu_init<SfpuType::gelu>(ckernel::sfpu::gelu_init<true, DST_ACCUM_MODE>)));
-        PACK(SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_gelu,
-            (true /*APPROXIMATE*/, DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-            0 /*DST_IDX*/,
-            ::ckernel::VectorMode::RC));
-        if constexpr (kPairs == 2) {
-            PACK(SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_gelu,
-                (true /*APPROXIMATE*/, DST_ACCUM_MODE, 8 /*ITERATIONS*/),
-                2 /*DST_IDX*/,
-                ::ckernel::VectorMode::RC));
-        }
-
-        PACK((SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_sfpu_binary,
-            (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-            0 /*DST_IN0*/,
-            1 /*DST_IN1*/,
-            0 /*DST_OUT*/,
-            ::ckernel::VectorMode::RC)));
-        if constexpr (kPairs == 2) {
-            PACK((SFPU_BINARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_binary,
-                (true /*APPROXIMATE*/, ckernel::BinaryOp::MUL, 8 /*ITERATIONS*/, DST_ACCUM_MODE),
-                2 /*DST_IN0*/,
-                3 /*DST_IN1*/,
-                2 /*DST_OUT*/,
-                ::ckernel::VectorMode::RC)));
-        }
-    }
-};
 
 // in @ {W0, W1} for one gate/up block-column, then the activation, packed to the in2 tiles
 // [out_tile, out_tile + kPairs). kPairs = 2: a full block-column, 4 tiles wide (W0 c, W1 c, W0 c+1, W1 c+1);
@@ -268,7 +112,7 @@ FORCE_INLINE void compute_w0_w1_block_column(
     // Make SFPU access the appropriate half of the destination registers
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 
-    PackActivation<activation, kPairs>::compute();
+    ::moe_activation::PackActivation<activation, kPairs>::compute();
 
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 
@@ -450,17 +294,24 @@ void kernel_main() {
             // trailing MUL there clobbers it), so it's its own initializer — skip the per-chunk
             // init for GELU to avoid a redundant gelu_init. SILU/SWIGLU init once here.
             if constexpr (activation_type != ttnn::experimental::prim::detail::MoEActivationFunction::GELU) {
-                ::detail::pack_init_activation<activation_type>();
+                ::moe_activation::pack_init_activation<activation_type>();
             }
 
             // Initialize matmul for W0
-            // MZ_FLAGS bit 4: chunks of <= 16 tokens use the 16x32 tile views of the tilized chunk / of in2 (half the MVMULs, only faces 0 and 1 are read)
-            const uint32_t mz_chunk_tokens = (num_tokens - chunk * tokens_per_chunk) < tokens_per_chunk ? (num_tokens - chunk * tokens_per_chunk) : tokens_per_chunk;
-            const bool mz_small = ((get_named_compile_time_arg_val("mz_flags") & 16u) != 0) && (mz_chunk_tokens <= 16 || (get_named_compile_time_arg_val("mz_flags") & 32u) != 0);  // bit 5: force (probe)
-            const uint32_t mz_in0cb = mz_small ? (((get_named_compile_time_arg_val("mz_flags") & 64u) != 0) ? (uint32_t)tt::CBIndex::c_21 : (uint32_t)tt::CBIndex::c_20) : (uint32_t)cb_s2c_in_id;  // bit 6: probe (wrong CB)
+            // MZ_FLAGS bit 4: chunks of <= 16 tokens use the 16x32 tile views of the tilized chunk / of in2 (half the
+            // MVMULs, only faces 0 and 1 are read)
+            const uint32_t mz_chunk_tokens = (num_tokens - chunk * tokens_per_chunk) < tokens_per_chunk
+                                                 ? (num_tokens - chunk * tokens_per_chunk)
+                                                 : tokens_per_chunk;
+            const bool mz_small = ((get_named_compile_time_arg_val("mz_flags") & 16u) != 0) &&
+                                  (mz_chunk_tokens <= 16 ||
+                                   (get_named_compile_time_arg_val("mz_flags") & 32u) != 0);  // bit 5: force (probe)
+            const uint32_t mz_in0cb =
+                mz_small ? (((get_named_compile_time_arg_val("mz_flags") & 64u) != 0) ? (uint32_t)tt::CBIndex::c_21
+                                                                                      : (uint32_t)tt::CBIndex::c_20)
+                         : (uint32_t)cb_s2c_in_id;  // bit 6: probe (wrong CB)
             const uint32_t mz_in2cb = mz_small ? (uint32_t)tt::CBIndex::c_21 : (uint32_t)cb_s2c_in2_id;
-            matmul_block_init(
-                mz_in0cb, cb_r2c_w0_w1_id, /*transpose=*/false, /*ct_dim=*/4, /*rt_dim=*/1, /*kt_dim=*/1);
+            matmul_block_init(mz_in0cb, cb_r2c_w0_w1_id, /*transpose=*/false, /*ct_dim=*/4, /*rt_dim=*/1, /*kt_dim=*/1);
 
             // Wait for next chunk of tiles to arrive from the tilize cores
             // Min to allow tilize cores to send increment for second expert
@@ -534,7 +385,8 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t tile_id = prod_tiles_per_step; tile_id < num_w0_w1_tiles_w; ++tile_id) {
-                    pack_tile</*out_of_order_output=*/true>(0, cb_s2c_in2_id, /*output_tile_index=*/tile_id + mz_own_slot);
+                    pack_tile</*out_of_order_output=*/true>(
+                        0, cb_s2c_in2_id, /*output_tile_index=*/tile_id + mz_own_slot);
                 }
                 tile_regs_release();
             }
@@ -577,8 +429,9 @@ void kernel_main() {
                 }
                 uint32_t src_core = ring_core_id;
                 uint32_t dm1_tiles_remaining = shard_tiles_lut[ring_core_id];
-                // MZ_FLAGS bit 1 (needs bit 0 in dm1): iterations >= 1 reuse the in2 pieces of iteration 0, no ring tokens
-                // bit 2 (all-gather): ONE token per chunk (waited at iteration 0, popped after the last iteration), no per-piece waits
+                // MZ_FLAGS bit 1 (needs bit 0 in dm1): iterations >= 1 reuse the in2 pieces of iteration 0, no ring
+                // tokens bit 2 (all-gather): ONE token per chunk (waited at iteration 0, popped after the last
+                // iteration), no per-piece waits
                 const bool mz_sync = !(((get_named_compile_time_arg_val("mz_flags") & 2u) != 0) && iter > 0);
                 const bool tok_wait = mz_ag ? (iter == 0) : mz_sync;
                 const bool tok_piece = !mz_ag && mz_sync;

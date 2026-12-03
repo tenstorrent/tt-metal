@@ -357,10 +357,11 @@ void kernel_main() {
             cb_c2w_rdy.pop_front(1);
             MZ_TS("D1_C2W", MZ_WALL() - mz_a);
 
-            // MZ_FLAGS bit 2 (experiment): ALL-GATHER by multicast instead of the ring. Slot k of cb_s2c_in2 holds the piece of ring core k
-            // (compute packs its own piece to slot ring_core_id and reads source core q from slot q). Every core multicasts its piece to the same
-            // slot of all cores of the matmul bounding box (non-posted, barrier = acked), then increments the ring semaphore of every other ring core
-            // by one; a core proceeds when the other num_cores - 1 increments of this chunk arrived and releases compute with ONE token.
+            // MZ_FLAGS bit 2 (experiment): ALL-GATHER by multicast instead of the ring. Slot k of cb_s2c_in2 holds the
+            // piece of ring core k (compute packs its own piece to slot ring_core_id and reads source core q from slot
+            // q). Every core multicasts its piece to the same slot of all cores of the matmul bounding box (non-posted,
+            // barrier = acked), then increments the ring semaphore of every other ring core by one; a core proceeds
+            // when the other num_cores - 1 increments of this chunk arrived and releases compute with ONE token.
             constexpr bool mz_ag = (get_named_compile_time_arg_val("mz_flags") & 4u) != 0;
             if constexpr (mz_ag) {
                 constexpr uint32_t ag_bb_x0 = get_named_compile_time_arg_val("ag_bb_x0");
@@ -372,8 +373,9 @@ void kernel_main() {
                 const uint32_t ag_args = 9 + ag_num_banks + (local_output ? 2 : 0);
                 const uint32_t slot_l1 = local_base_addr + ring_core_id * a2a_xfer_bytes_per_step;
                 if constexpr ((get_named_compile_time_arg_val("mz_flags") & 8u) != 0) {
-                    // bit 3: UNICAST variant: posted writes of the piece to every other ring core (cyclic order starting after this core,
-                    // so the senders do not all hit the same core first), each followed by a semaphore increment on the same core (same path, in order)
+                    // bit 3: UNICAST variant: posted writes of the piece to every other ring core (cyclic order
+                    // starting after this core, so the senders do not all hit the same core first), each followed by a
+                    // semaphore increment on the same core (same path, in order)
                     for (uint32_t j = 1; j < num_cores; ++j) {
                         uint32_t k = ring_core_id + j;
                         k = (k >= num_cores) ? k - num_cores : k;
@@ -391,17 +393,20 @@ void kernel_main() {
                                 get_noc_addr(px, py, slot_l1 + off), a2a_remainder_size, /*noc=*/1, vchannel);
                             noc_async_write_one_packet_with_state</*posted=*/true>(slot_l1 + off, slot_l1 + off);
                         }
-                        noc_semaphore_inc</*posted=*/true>(get_noc_addr(px, py, semaphore_addr), 1, /*noc_id=*/1, vchannel);
+                        noc_semaphore_inc</*posted=*/true>(
+                            get_noc_addr(px, py, semaphore_addr), 1, /*noc_id=*/1, vchannel);
                     }
                 } else {
-                    const uint64_t mc_dst = get_noc_multicast_addr(ag_bb_x1, ag_bb_y1, ag_bb_x0, ag_bb_y0, slot_l1, 1);  // NOC1: swapped corners
+                    const uint64_t mc_dst = get_noc_multicast_addr(
+                        ag_bb_x1, ag_bb_y1, ag_bb_x0, ag_bb_y0, slot_l1, 1);  // NOC1: swapped corners
                     noc_async_write_multicast(slot_l1, mc_dst, a2a_xfer_bytes_per_step, ag_bb_dests, false, 1);
                     noc1_obj.async_write_barrier();
                     for (uint32_t k = 0; k < num_cores; ++k) {
                         if (k != ring_core_id) {
                             const uint32_t px = get_arg_val<uint32_t>(ag_args + 2 * k);
                             const uint32_t py = get_arg_val<uint32_t>(ag_args + 2 * k + 1);
-                            noc_semaphore_inc</*posted=*/true>(get_noc_addr(px, py, semaphore_addr), 1, /*noc_id=*/1, vchannel);
+                            noc_semaphore_inc</*posted=*/true>(
+                                get_noc_addr(px, py, semaphore_addr), 1, /*noc_id=*/1, vchannel);
                         }
                     }
                 }
@@ -418,8 +423,9 @@ void kernel_main() {
             // Ring synchronization: all cores participate regardless of whether they had CB work
             for (uint32_t i = 0; i < (mz_ag ? 0u : Cfg::num_a2a_iters); ++i) {
                 for (uint32_t step = 0; step < num_a2a_steps_per_iter; ++step) {
-                    // MZ_FLAGS bit 0 (experiment): the in2 pieces rotate around the ring ONCE per chunk (iteration 0); later
-                    // W2 iterations reuse the pieces already stored in the in2 buffer (tokens only, no ring wait / send).
+                    // MZ_FLAGS bit 0 (experiment): the in2 pieces rotate around the ring ONCE per chunk (iteration 0);
+                    // later W2 iterations reuse the pieces already stored in the in2 buffer (tokens only, no ring wait
+                    // / send).
                     if constexpr ((get_named_compile_time_arg_val("mz_flags") & 1u) != 0) {
                         if (i > 0) {
                             if constexpr ((get_named_compile_time_arg_val("mz_flags") & 2u) == 0) {

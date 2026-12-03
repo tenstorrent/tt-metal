@@ -31,7 +31,6 @@
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_align.hpp>
 #include <tt-metalium/work_split.hpp>
 #include <tt-metalium/workload_descriptor.hpp>
 #include <cstdlib>
@@ -45,7 +44,8 @@
 namespace {
 // DSV4.1-Flash tuning knobs (read from the environment; override the op arguments):
 // MOE_COMPUTE_FP32_ACC=1 accumulates the matmuls in fp32 DEST, MOE_COMPUTE_FIDELITY=LoFi|HiFi2|HiFi3|HiFi4,
-// MOE_COMPUTE_APPROX=0 disables approximate math, MOE_COMPUTE_BFP8_WEIGHTS=1 reads bfloat8_b instead of bfloat4_b weights.
+// MOE_COMPUTE_APPROX=0 disables approximate math, MOE_COMPUTE_BFP8_WEIGHTS=1 reads bfloat8_b instead of bfloat4_b
+// weights.
 inline bool moe_compute_env_flag(const char* name, bool default_value) {
     const char* v = std::getenv(name);
     return v == nullptr ? default_value : std::string(v) != "0";
@@ -85,7 +85,6 @@ constexpr uint32_t kMatmulComputeKernelIdx = 5;
 constexpr uint32_t kCombineKernelBase = 6;
 // Combine reader, then writer. Fabric Mux V2 kernels (FullCcl only) are appended after the writer.
 constexpr uint32_t kCombineWriterKernelIdx = kCombineKernelBase + 1;
-constexpr uint32_t kCombineWriterCrossDeviceSemaphoreArgIdx = 4;
 
 void push_cb(
     tt::tt_metal::ProgramDescriptor& desc,
@@ -111,11 +110,13 @@ inline uint32_t non_tile_cb_page_size(tt::DataFormat data_format, uint32_t l1_al
     return std::max({tt::datum_size(data_format), l1_alignment, CIRCULAR_BUFFER_COMPUTE_WORD_SIZE});
 }
 
-uint32_t get_num_pages_st(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->num_pages(); }
+uint32_t get_num_pages_st(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().num_pages(); }
 
-uint32_t get_page_size_st(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->page_size(); }
+uint32_t get_page_size_st(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().page_size(); }
 
-uint32_t get_aligned_page_size_st(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->aligned_page_size(); }
+uint32_t get_aligned_page_size_st(const ttnn::Tensor& tensor) {
+    return (uint32_t)tensor.mesh_buffer().aligned_page_size();
+}
 
 uint32_t get_num_rows_st(const ttnn::Tensor& tensor) {
     auto logical_volume = tensor.logical_shape().volume();
@@ -276,23 +277,8 @@ tt::tt_metal::WorkloadDescriptor MoEComputeMeshWorkloadFactory::create_workload_
 
         const auto& combine_core_range_set = std::get<combine_core_range_set_return_index>(core_ret);
 
-        // The barrier semaphores live as long as this cached program. Keep them in L1_SMALL, above every L1 tensor and
-        // circular buffer, where the device has one (as selective_reduce_combine does): created in general L1 while
-        // this call's outputs are alive, they would stay in the middle of L1 after those are freed and refuse later
-        // calls their outputs (#59738).
-        const auto semaphore_buffer_type = ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device);
-        init_barrier_semaphore = ttnn::global_semaphore::create_global_semaphore(
-            mesh_device, combine_core_range_set, 0, semaphore_buffer_type);
-        // only when the caller passes none (value_or would create one either way)
-        final_barrier_semaphore = args.combine_params->optional_cross_device_semaphore.has_value()
-                                      ? *args.combine_params->optional_cross_device_semaphore
-                                      : ttnn::global_semaphore::create_global_semaphore(
-                                            mesh_device, combine_core_range_set, 0, semaphore_buffer_type);
-
-        workload.semaphores.push_back(*init_barrier_semaphore);
-        workload.semaphores.push_back(*final_barrier_semaphore);
-
-        tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
+        std::tie(init_barrier_semaphore, final_barrier_semaphore) = add_selective_reduce_combine_barrier_semaphores(
+            workload, mesh_device, combine_core_range_set, args.combine_params->optional_cross_device_semaphore);
     }
 
     for (const auto& coord : tensor_coords.coords()) {
@@ -620,11 +606,12 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
      * MM: Used as input CB (where tilized chunks arrive)
      * Combine: Stores output of MM, for input to combine
      */
-    // MZ_FLAGS (experiment bits, default 0; 3 when MOE_COMPUTE_RING is set): bit0/1 in2 rotates once per chunk, bit2/3 all-gather,
-    // bit4 (16): chunks of <= 16 tokens multiply with 16x32 in0 tiles (half the MVMULs): alias CBs c_20 (of c_0) and c_21 (of c_6)
+    // MZ_FLAGS (experiment bits, default 0; 3 when MOE_COMPUTE_RING is set): bit0/1 in2 rotates once per chunk, bit2/3
+    // all-gather, bit4 (16): chunks of <= 16 tokens multiply with 16x32 in0 tiles (half the MVMULs): alias CBs c_20 (of
+    // c_0) and c_21 (of c_6)
     const uint32_t mz_flags_used = moe_compute_env_uint("MZ_FLAGS", matmul_num_cores > expected_matmul_n ? 3u : 0u);
-    constexpr uint32_t kSmallIn0Cb = tt::CBIndex::c_20;   // 16x32 tile view of c_0 (tilized chunk)
-    constexpr uint32_t kSmallIn2Cb = tt::CBIndex::c_21;   // 16x32 tile view of c_6 (in2)
+    constexpr uint32_t kSmallIn0Cb = tt::CBIndex::c_20;  // 16x32 tile view of c_0 (tilized chunk)
+    constexpr uint32_t kSmallIn2Cb = tt::CBIndex::c_21;  // 16x32 tile view of c_6 (in2)
     uint32_t tilize_output_cb_id = tt::CBIndex::c_0;
     [[maybe_unused]] uint32_t cb_s2c_in_id = tt::CBIndex::c_0;
     uint32_t matmul_writer_cb_id = tt::CBIndex::c_1;
@@ -1339,7 +1326,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         source_shard_shape[0],
         source_shard_shape[1],
         hidden_size / combine_data_parallel_cores,
-        tilize_output_tensor.buffer()->aligned_size_per_bank(),
+        tilize_output_tensor.mesh_buffer().aligned_size_per_bank(),
         token_segment_size_bytes,
         num_source_buffers);
     const uint32_t token_expert_row_offset = fused_source_layout.rows_per_buffer;
@@ -1364,8 +1351,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // holds w0_w1_bank_blocks_per_expert whole blocks per (layer, expert). dm0 derives the
     // geometry from the shape compile args; check here that the tensor was packed that way
     // (a tensor packed with the old per-core stride has a different page count).
-    const uint32_t w0_w1_total_pages_buf = static_cast<uint32_t>(matmul_w0_w1_tensor.buffer()->num_pages());
-    const uint32_t w2_total_pages_buf = static_cast<uint32_t>(matmul_w2_tensor.buffer()->num_pages());
+    const uint32_t w0_w1_total_pages_buf = static_cast<uint32_t>(matmul_w0_w1_tensor.mesh_buffer().num_pages());
+    const uint32_t w2_total_pages_buf = static_cast<uint32_t>(matmul_w2_tensor.mesh_buffer().num_pages());
     {
         const uint32_t w0_w1_layers = matmul_w0_w1_tensor.logical_shape()[1];
         const uint32_t w0_w1_bank_blocks = moe_ring::w0_w1_bank_blocks_per_expert(
@@ -1431,7 +1418,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         {"has_bias", args.has_bias ? 1u : 0u},
         {"num_cores", static_cast<uint32_t>(matmul_num_cores)},
         {"weight_cb_slots", weight_cb_slots_used},
-        {"mz_flags", mz_flags_used},  // experiment bits (dm1.cpp / compute.cpp); with MOE_COMPUTE_RING default 3 = rotate the in2 pieces once per chunk
+        {"mz_flags", mz_flags_used},  // experiment bits (dm1.cpp / compute.cpp); with MOE_COMPUTE_RING default 3 =
+                                      // rotate the in2 pieces once per chunk
         {"ag_bb_x0", static_cast<uint32_t>(matmul_mcast_start_physical.x)},
         {"ag_bb_y0", static_cast<uint32_t>(matmul_mcast_start_physical.y)},
         {"ag_bb_x1", static_cast<uint32_t>(matmul_mcast_end_physical.x)},
@@ -1552,7 +1540,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         bank2ring_pos[this_bank] = {ring_pos, next_bank};
     }
 
-    // MZ_FLAGS bit 2 (experiment): physical coordinates of the ring cores by ring position (all-gather by multicast + semaphore incs)
+    // MZ_FLAGS bit 2 (experiment): physical coordinates of the ring cores by ring position (all-gather by multicast +
+    // semaphore incs)
     std::vector<uint32_t> ag_ring_coords(2 * matmul_num_cores, 0);
     for (uint32_t i = 0; i < matmul_num_cores; ++i) {
         const auto rp = bank2ring_pos[i].first;
@@ -1620,8 +1609,8 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // helper `get_weight_mem_configs` enforces matching invariants when constructing the
     // ShardSpec, so this is belt-and-braces.
     {
-        const uint32_t w0_w1_total_pages = static_cast<uint32_t>(matmul_w0_w1_tensor.buffer()->num_pages());
-        const uint32_t w2_total_pages = static_cast<uint32_t>(matmul_w2_tensor.buffer()->num_pages());
+        const uint32_t w0_w1_total_pages = static_cast<uint32_t>(matmul_w0_w1_tensor.mesh_buffer().num_pages());
+        const uint32_t w2_total_pages = static_cast<uint32_t>(matmul_w2_tensor.mesh_buffer().num_pages());
         TT_FATAL(
             w0_w1_total_pages % num_dram_banks == 0,
             "moe_compute: w0_w1 total pages ({}) must be divisible by num_banks ({})",
@@ -1754,7 +1743,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
             w2_offset_tiles,
             hidden_tiles);
         // Writer is the kernel after the combine reader. Mux kernels, on FullCcl, follow it.
-        append_selective_reduce_combine_to_descriptor(
+        const uint32_t combine_writer_kernel_idx = append_selective_reduce_combine_to_descriptor(
             desc,
             combine_params,
             mesh_coordinate,
@@ -1766,14 +1755,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
             tilize_combine_sync_semaphore_id,
             matmul_combine_sync_semaphore_id,
             compute_cores_by_combine_column);
-        const uint32_t combine_writer_kernel_idx = kCombineWriterKernelIdx;
         TT_FATAL(
-            desc.kernels.size() > combine_writer_kernel_idx &&
-                desc.kernels[combine_writer_kernel_idx].kernel_source.find("selective_reduce_combine/device/kernels/dataflow/writer.cpp") !=
-                    std::string::npos,
-            "combine writer kernel index drifted: size {} writer {}",
-            desc.kernels.size(),
-            combine_writer_kernel_idx);
+            combine_writer_kernel_idx == kCombineWriterKernelIdx,
+            "combine writer kernel index drifted: writer {}, expected {}",
+            combine_writer_kernel_idx,
+            kCombineWriterKernelIdx);
         if (args.path == MoEComputePath::SingleDevice) {
             TT_FATAL(
                 desc.kernels.size() == combine_writer_kernel_idx + 1,
@@ -1819,17 +1805,11 @@ void MoEComputeMeshWorkloadFactory::override_runtime_arguments(
         !args.combine_params->optional_cross_device_semaphore.has_value()) {
         return;
     }
-    const uint32_t cross_device_semaphore_addr =
-        static_cast<uint32_t>(args.combine_params->optional_cross_device_semaphore->address());
-    auto& writer_args_by_core = tt::tt_metal::GetRuntimeArgs(program, kCombineWriterKernelIdx);
-    for (auto& writer_args_column : writer_args_by_core) {
-        for (auto& writer_args : writer_args_column) {
-            if (writer_args.size() == 0) {
-                continue;
-            }
-            writer_args[kCombineWriterCrossDeviceSemaphoreArgIdx] = cross_device_semaphore_addr;
-        }
-    }
+    override_cross_device_semaphore_arg(
+        program,
+        kCombineWriterKernelIdx,
+        kCombineWriterCrossDeviceSemaphoreArgIdx,
+        *args.combine_params->optional_cross_device_semaphore);
 }
 
 }  // namespace ttnn::experimental::prim

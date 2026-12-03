@@ -36,7 +36,6 @@ import os
 import torch
 from loguru import logger
 from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim, map_shared_experts
-
 from ttnn.operations.ccl import MoEActivationFunction
 
 import ttnn
