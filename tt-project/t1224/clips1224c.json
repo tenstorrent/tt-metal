@@ -1,0 +1,4 @@
+[
+ {"name": "main-hf8-448", "what": "tt-metal main ef845e9eb28a on the device, HyperFlow 8, dense, 448x256, 124 frames, the authors' start noise (blx04 job 173, task 1124)", "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png", "fit": "none", "w": 448, "h": 256, "yuv": "/home/smarton/fasth3/data/t1124/out/hf.e/hf.e-ex4-s44.yuv"},
+ {"name": "main-lx4-448", "what": "tt-metal main ef845e9eb28a on the device, LightX2V 4, dense, 448x256, 124 frames, the authors' start noise (blx04 job 127, task 1124)", "picture": "/home/smarton/fasth3/data/t1124/ex4-first-448x256.png", "fit": "none", "w": 448, "h": 256, "yuv": "/home/smarton/fasth3/data/t1124/out/lx.e/lx.e-ex4-s44.yuv"}
+]
