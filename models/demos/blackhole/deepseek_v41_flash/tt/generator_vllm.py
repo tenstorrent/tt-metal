@@ -54,6 +54,7 @@ from loguru import logger
 from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
+from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
 from models.demos.blackhole.deepseek_v41_flash.tt.prefill_waves import (
     cont_first_on,
@@ -172,6 +173,9 @@ def _chunked_prefill_capabilities():
         # sequence in the step (``prefill_final``); ``Model.prefill_interleaved`` builds the Engram inputs of the next piece's first window while the device replays the last window of this piece and a
         # step with no final row returns once its windows are enqueued. Image launches too: the vision book only reads ``tokens[:end]`` of a row (lookahead inputs are never built for image prompts).
         caps["prefill_lookahead"] = True
+    # pone (DSV41_PONE=1, tt/pone_driver.py): one P chunk per prefill step, no partial cap, request ids on every call
+    if PD.enabled():
+        caps.update(PD.plugin_capabilities(chunk))
     if _apc_on():
         # the scheduler rounds vLLM's prefix-cache hits down to the grid of the snapshot policy (a hit the model cannot resume from would make it recompute the whole prompt in one call)
         caps["prefix_cache_hit_policy"] = os.environ.get(
@@ -826,6 +830,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                         "DSV4.1 paged prefix cache: the plugin has no prefix_hooks module: no hits (commits only)"
                     )
         self.inprog = VS.PrefillTracker()  # users prefilled in chunks and not decoding yet (interleave mode)
+        self.pp = PD.build(self)  # pone (DSV41_PONE=1): the P-only prefill driver, else None
         # DSV41_PREFILL_ROW_AWARE=1 (default off; only effective with few prefill slots per mesh row, DSV41_PREFILL_UP < users per row): place a new prompt only into a mesh row without an
         # in-progress prompt, bind the continuations of a call before claiming users for its new prompts (the plugin shifts state slots when the first finisher starts decoding), and tell the
         # plugin how many prompts the rows can still hold (``prefill_row_capacity``). Off = the shipped placement, unchanged.
@@ -1112,6 +1117,20 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 "mm_identifiers",
             )
         }
+        if self.pp is not None:  # pone (DSV41_PONE=1): every prefill piece runs on P (tt/pone_driver.py)
+            return PD.prefill_forward(
+                self,
+                tokens,
+                lens,
+                empty_slots,
+                start_pos,
+                device_sampling,
+                sampling_params,
+                mm,
+                kwargs.get("prefill_final"),
+                kwargs.get("prefill_total"),
+                kwargs.get("request_ids"),
+            )
         if self.interleave:
             return self._prefill_interleaved(
                 tokens,
@@ -1263,6 +1282,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
     def prefill_row_capacity(self):
         """Prompts the mesh rows can still take into prefill right now: rows without an in-progress prompt that have a free user. None when the row-aware placement is off (the plugin's
         scheduler then keeps its static cap)."""
+        if self.pp is not None:  # pone: P keeps no per-row prefill slot (spread mode; TODO(D1) row-local)
+            return self.pp.capacity().rows_free
         U, Up = getattr(self.m, "U", None), getattr(self.m, "Up", None)
         if not (self.row_aware and U and Up and Up < U):
             return None
@@ -2072,6 +2093,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self._resolve_tail()
         p = self.slots.release(int(slot))
         if p is not None:
+            # pone: P's host plan of the user goes (finish / abort / preempt); pages + APC binding below
+            if self.pp is not None:
+                self.pp.abort(p)
             apc = getattr(self.m, "apc", None)
             if (
                 apc is not None and apc.decode
