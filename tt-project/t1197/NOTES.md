@@ -377,7 +377,7 @@ Woken by the spec's update: submit no new blx04 job of this task until
 
 **Next step at the wake:** RUN 4543's list above, unchanged.
 
-## RUN 4570 (10:36-10:55 PST 12-03): row v1nm025hf read, the note to sulphur sent, task finished
+## RUN 4570 (10:36-10:52 PST 12-03): row v1nm025hf read, the note to sulphur sent, task finished
 
 FINISHED STATE: nothing is left to render or read. Tasks #1123 and #1197 ran 19 of the 19 device jobs they may
 submit. `seq1197d` and `look1197d` ended rc 0; no blx04 job of this task is in line.
@@ -399,9 +399,9 @@ submit. `seq1197d` and `look1197d` ended rc 0; no blx04 job of this task is in l
 - One notice to the user for row v1nm025hf (`ttp notify --severity normal`, queued; it goes out when the run ends).
   The lx row's notice went out in run 4543 and was not resent.
 - The note to sulphur went out once, at 10:46 PST: note 6bdb2e5b8736f84d (3,285 characters, sha256 318d5ee9c9dc),
-  `ttp note --status` at 10:49 PST: delivered. Its text: `tt-project/t1197/SULPHUR-NOTE-DRAFT.md`. It asks nothing
+  `ttp note --status` at 10:48 PST: delivered. Its text: `tt-project/t1197/SULPHUR-NOTE-DRAFT.md`. It asks nothing
   of serving. Do not send it again.
-- Obligations o408, o423, o379: progress at 10:47 PST and a milestone receipt at 10:50 PST
+- Obligations o408, o423, o379: progress at 10:47 PST and a milestone receipt at 10:49 PST (its evidence text says 10:50)
   (`ttp obligation --milestone t1197-two-rows-and-sulphur-note receipt <id> ...`), which leaves each order open:
   this task's part is delivered, but no stack is clean, so no option is ready to serve.
 - Not built: the serving route for ErosMax + LightX2V (merge the adapter's 312 targets into the pruned file and
