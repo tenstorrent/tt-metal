@@ -1,0 +1,21 @@
+CHECK /home/smarton/fasth3/data/t1125/comfy-models at 2026-12-03 09:23:08 PST, /home free 356456 M
+drwxrwxr-x 1 smarton smarton 246 2026-12-02 07:24 /home/smarton/fasth3/data/t1125/comfy-models
+minimax_h3_audio_vae_fp32.safetensors
+minimax_h3_video_vae_fp16.safetensors
+qwen3vl_32b_minimax_h3_bf16.safetensors
+SHA256SUMS
+du: 54665M; files 4; hard-linked files 0
+btrfs (total exclusive shared, bytes): 57319366656  57319366656           0  /home/smarton/fasth3/data/t1125/comfy-models
+-- lines of open tasks' files naming t1125 (this task's own left out):
+   (0 lines in all; 0 name t1125/comfy-models itself)
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  456         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  2  457         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1243/run1243.
+  3  461         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1243/run1243.
+  4  462         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+   job of task 1200: files naming t1125/comfy-models: none; variables set to /home/smarton/fasth3/data/t1125: none
+   job of task 1227: files naming t1125/comfy-models: none; variables set to /home/smarton/fasth3/data/t1125: none
+   job of task 1243: files naming t1125/comfy-models: none; variables set to /home/smarton/fasth3/data/t1125: none
+CHECK ok: /home/smarton/fasth3/data/t1125/comfy-models

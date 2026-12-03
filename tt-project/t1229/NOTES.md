@@ -440,3 +440,26 @@ environment: the harness's shared ssh master opened during that run, not a `ttp 
 the data folder.
 
 The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).
+
+## Wake of 09:21 PST 12-03 (eighth look, out dir `p8`, run 4554): the approved deletes, then build outputs
+
+State at the start: /home 349 G free at 09:21 PST (356 G at 09:23 PST). The three deletes the coordinator
+approved at 08:02 PST (t1125/comfy-models, t1196/out, t1189/out) had not been made: no model run of this task
+ran between 08:13 PST and 09:21 PST (the reads of 08:24 to 09:04 PST were the probe's lines).
+
+### File list of /home/smarton/fasth3/data/t1125/comfy-models (written before its delete)
+
+Source: Hugging Face repo `Comfy-Org/MiniMax-H3` at revision `4b53a35191437de05370da548e59aeabe2a5a09a`
+(public, no token). One run of `tt-project/t1125/fetch1125.sh` brings all three back (curl, CPU only) and
+writes `SHA256SUMS` again.
+
+| file in comfy-models | bytes | sha256 | file in the repo |
+|---|---|---|---|
+| minimax_h3_audio_vae_fp32.safetensors | 605,254,808 | 8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48 | vae/minimax_h3_audio_vae_fp32.safetensors |
+| minimax_h3_video_vae_fp16.safetensors | 5,207,808,496 | 7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522 | vae/minimax_h3_video_vae_fp16.safetensors |
+| qwen3vl_32b_minimax_h3_bf16.safetensors | 51,506,295,256 | 600d567f6a9629c8574e8e7041b199bdd9c59a986afa7906910a81919610607d | text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors |
+| SHA256SUMS | 314 | (the three lines above) | written by the fetch script |
+
+Scripts of ended tasks that read the folder (they need the fetch first if run again): `tt-project/t1125/r2chain.sh`,
+`t1166/ref1166.sh`, `t1170/run1170.sh`, `t1176/run1176cpu.sh`, `t1182/run1182cpu.sh`, `t1188/ref1188.sh`.
+No open task's folder names it (`p8/check-t1125-comfy-models.txt`, `CHECK ok`).
