@@ -764,6 +764,29 @@ def test_the_finer_bucket_trims_its_page_table_but_never_below_the_bounded_windo
     assert generator._g4_tail_gen_by_owner[2] == (1, 256), "the next chunk is expected at the bucket, not at 1024"
 
 
+def _recording_prefill_generator():
+    """A bounded-window mixin that records the tail key each prefill binds and every tail it releases.
+
+    Returns ``(prefill, released)``: ``prefill(first_block, start)`` runs a 128-token single-user prefill from
+    ``start`` for the request whose ring row starts at ``first_block`` and returns the tail key it bound.
+    """
+    generator = _padded_prefill_generator([], window=1024)
+    bound, released = [], []
+    generator._bind_sliding_tail_key = bound.append
+    generator._release_all_sliding_prefill_tails = lambda *_, req_key=None, **__: released.append(req_key)
+    kv_cache = [[SimpleNamespace(shape=(64, 8, 64, 256))], None]
+
+    def prefill(first_block: int, start: int) -> int:
+        page_table = torch.arange(first_block, first_block + 16, dtype=torch.int32).reshape(1, 16)
+        tokens = torch.ones(1, 128, dtype=torch.long)
+        generator.prefill_forward_single_user_text(
+            tokens, page_table, kv_cache=kv_cache, num_cached_tokens=start, last_token_idx=127, model_id=0, user_id=0
+        )
+        return bound[-1]
+
+    return generator, prefill, released
+
+
 def test_a_resumed_request_keeps_its_own_sliding_tail_key_across_other_requests_prefills(monkeypatch):
     """A chunked request resumed after another request's fresh prefill binds its own tail key, not the other's.
 
@@ -772,20 +795,7 @@ def test_a_resumed_request_keeps_its_own_sliding_tail_key_across_other_requests_
     shared through that row index would hand the resumed request the other request's window.
     """
     monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
-    generator = _padded_prefill_generator([], window=1024)
-    bound, released = [], []
-    generator._bind_sliding_tail_key = bound.append
-    generator._release_all_sliding_prefill_tails = lambda *_, req_key=None, **__: released.append(req_key)
-    kv_cache = [[SimpleNamespace(shape=(64, 8, 64, 256))], None]
-
-    def prefill(first_block: int, start: int) -> int:
-        """Prefill 128 tokens from ``start`` for the request whose ring row starts at ``first_block``."""
-        page_table = torch.arange(first_block, first_block + 16, dtype=torch.int32).reshape(1, 16)
-        tokens = torch.ones(1, 128, dtype=torch.long)
-        generator.prefill_forward_single_user_text(
-            tokens, page_table, kv_cache=kv_cache, num_cached_tokens=start, last_token_idx=127, model_id=0, user_id=0
-        )
-        return bound[-1]
+    _, prefill, released = _recording_prefill_generator()
 
     first = prefill(0, 0)
     other = prefill(16, 0)
@@ -793,3 +803,22 @@ def test_a_resumed_request_keeps_its_own_sliding_tail_key_across_other_requests_
     assert other != first, f"two requests with different page tables share tail key {first}"
     assert resumed == first, f"resumed key {resumed} != first-chunk key {first} (other request: {other})"
     assert first not in released, f"the in-flight request's tail was released: {released}"
+
+
+def test_request_owned_tails_stay_within_the_tail_pool(monkeypatch):
+    """A new request beyond the tail pool releases the least recently prefilled request's tail.
+
+    A finished request is never resumed, so without this bound its tail would stay on device until another request
+    happened to start at the same first block.
+    """
+    monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
+    generator, prefill, released = _recording_prefill_generator()
+    generator.model[0].layers[1].self_attn._tail_pool = [None, None]
+
+    first = prefill(0, 0)
+    second = prefill(16, 0)
+    prefill(0, 128)  # the first request resumes, so the second is now the least recently prefilled
+    third = prefill(32, 0)
+    assert released == [second], f"released {released}; expected only the second request's tail {second}"
+    assert list(generator._g4_tail_gen_by_owner) == [1, 33], f"owners kept: {list(generator._g4_tail_gen_by_owner)}"
+    assert third not in released and first not in released, f"a recent request's tail was released: {released}"

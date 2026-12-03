@@ -1548,6 +1548,15 @@ class ChunkedPrefillPageTableGuardMixin:
                 else:
                     attn._release_sliding_prefill_tail(clear_persistent=clear_persistent)
 
+    def _sliding_tail_pool_slots(self):
+        """Slots in a sliding layer's boot-allocated tail pool, or None when no layer has one."""
+        for model in self.model:
+            for layer in getattr(model, "layers", []):
+                pool = getattr(getattr(layer, "self_attn", None), "_tail_pool", None)
+                if pool:
+                    return len(pool)
+        return None
+
     def _bind_sliding_tail_key(self, req_key):
         for model in self.model:
             for layer in getattr(model, "layers", []):
@@ -1613,7 +1622,7 @@ class ChunkedPrefillPageTableGuardMixin:
             if _gens is None:
                 _gens = {}
                 self._g4_tail_gen_by_owner = _gens
-            _gen, _expected = _gens.get(_owner, (0, None))
+            _gen, _expected = _gens.pop(_owner, (0, None))  # re-inserted below, so the dict runs oldest first
             if _start == 0 or _expected is None or _start != _expected:
                 if _gen:
                     # Release the previous generation's tail on every layer, or dead keys exhaust the pool
@@ -1622,6 +1631,13 @@ class ChunkedPrefillPageTableGuardMixin:
                 _gen += 1
             _gens[_owner] = (_gen, _start + int(tokens.shape[-1]))
             req_key = ((_owner + 1) << 24) + _gen
+            # Page-keyed owners never learn their request finished, so keep at most a pool's worth of them.
+            tail_pool_slots = self._sliding_tail_pool_slots()
+            if not isinstance(_gid, int) and tail_pool_slots:
+                while len(_gens) > tail_pool_slots:
+                    _oldest, (_oldest_gen, _) = next(iter(_gens.items()))
+                    del _gens[_oldest]
+                    self._release_all_sliding_prefill_tails(req_key=((_oldest + 1) << 24) + _oldest_gen)
         self._bind_sliding_tail_key(req_key)
         if page_table is not None and kv_cache is not None:
             block_size = self._effective_paged_block_size(kv_cache)
