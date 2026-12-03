@@ -428,13 +428,13 @@ void validate_dynamic_local_n(const RingJointSDPAParams& args, const RingJointSD
     const auto& k_shape = tensor_args.input_k.logical_shape();
     const auto& v_shape = tensor_args.input_v->logical_shape();
     TT_FATAL(
-        (q_shape[1] == k_shape[1] && k_shape[1] == tensor_args.v_num_heads(args.v_heads_in_row)) ||
-            ring_joint::is_gqa_grouped_kv_head_mode(
-                /*v_shares_k_buffer=*/false, q_shape[1], k_shape[1], tensor_args.v_num_heads(args.v_heads_in_row)),
+        (q_shape[1] == k_shape[1] && k_shape[1] == v_shape[1]) ||
+            ring_joint::is_gqa_grouped_kv_head_mode(/*v_shares_k_buffer=*/false, q_shape[1], k_shape[1], v_shape[1]),
         "dynamic_local_n requires MHA or grouped GQA head counts. Got Q: {}, K: {}, V: {}",
         q_shape[1],
         k_shape[1],
-        tensor_args.v_num_heads(args.v_heads_in_row));
+        v_shape[1]);
+    TT_FATAL(!args.v_heads_in_row, "dynamic_local_n is not supported with v_heads_in_row");
     // The per-chip length word and the output allocation both follow the logical rows, so rows padded beyond
     // them would be computed and written past the output.
     TT_FATAL(
@@ -498,6 +498,11 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             !args.has_sliding_window() && !args.kv_cache_batch_idx.has_value() && !tensor_args.has_metadata(),
             "RingJointSDPA output_concat_heads: not with the sliding-window or KV-cache paths");
         TT_FATAL(args.latent_v_head_dim == 0, "RingJointSDPA output_concat_heads: not with a latent V head dim");
+        const auto& q_shape = tensor_args.input_q.logical_shape();
+        TT_FATAL(
+            !args.is_causal && !args.is_balanced && q_shape[1] == tensor_args.input_k.logical_shape()[1] &&
+                q_shape[1] == tensor_args.v_num_heads(args.v_heads_in_row),
+            "RingJointSDPA output_concat_heads: non-causal, unbalanced MHA only");
     }
     if (args.v_heads_in_row) {
         // V as [B, 1, N_local, NHK * vDH]: plain MHA self-attention with its own V (the reader's head offset)
