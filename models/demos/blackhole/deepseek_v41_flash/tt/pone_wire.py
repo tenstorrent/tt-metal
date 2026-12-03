@@ -950,9 +950,25 @@ class PoneBackend:
         return self.p.runtime.state(self.p.kv, slot).window
 
     def halo_rows(self, user, at, layers):
-        from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+        """{layer: the window rows [at - 128, at)}. Where the layer's ring holds them (a chunk end): the store's select_carry, every op
+        fixed-shape (one program set, warmed with the final carries; pb5 [M .44] F-S10: wc.carry's ring read sliced the gathered rings
+        at owner / slot offsets, a new program per offset at serve time). Elsewhere (the tip tap: P's pin; a masked layer: the zero
+        carry): halo_tap's wc.carry."""
+        from models.demos.deepseek_v41_flash_d_p.tt import halo_tap, store_api
 
-        return halo_tap.rows(self._windows_of(user), int(at), layers)
+        wins, at = self._windows_of(user), int(at)
+        out, other = {}, []
+        for L in layers:
+            wc = wins[int(L)]
+            ring = getattr(wc, "ring", None)
+            masked = getattr(wc, "carry_masked", lambda a: False)(at)
+            if ring is not None and not masked and at >= WINDOW and ring.holds(at - WINDOW, at):
+                out[int(L)] = store_api.select_carry(wc, at, self.store)
+            else:
+                other.append(int(L))
+        if other:
+            out.update(halo_tap.rows(wins, at, other))
+        return {int(L): out[int(L)] for L in layers}
 
     def free_rows(self, user, got):
         from models.demos.deepseek_v41_flash_d_p.tt import halo_tap

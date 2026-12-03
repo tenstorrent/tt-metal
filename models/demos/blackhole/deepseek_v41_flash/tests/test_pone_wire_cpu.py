@@ -775,54 +775,61 @@ def test_carries_batched_through_final_carries(env, monkeypatch):
 
 def test_apc_halo_hooks_over_the_users_slot(env, monkeypatch, expect_error):
     """apc A-9 row 1 (pb3 [M .32]: without them "halo records 0 taps 0 (missed 8)", every turn-2 lookup missed): PoneBackend's halo_rows /
-    free_rows / tap_arm / tap_disarm run d_p halo_tap over the user's P slot's window caches ({layer: cache}), also right after the
-    final chunk released the request (ApcBackend commits then); under DSV41_PONE_APC=1 the warm runs them the way ApcBackend._one does
-    (a tap armed at the tip inside the final chunk, the rows at every chunk end and at the tap, freed, the tap disarmed)."""
-    from models.demos.deepseek_v41_flash_d_p.tt import halo_tap
+    free_rows / tap_arm / tap_disarm over the user's P slot's window caches ({layer: cache}), also right after the final chunk released
+    the request (ApcBackend commits then). A layer whose ring holds [at - 128, at) (a chunk end) takes the store's fixed-shape
+    select_carry (pb5 F-S10: wc.carry's ring slices built a program per offset); any other (the tip tap: the pin) halo_tap's wc.carry.
+    Under DSV41_PONE_APC=1 the warm runs them the way ApcBackend._one does (a tap at the tip inside the final chunk, the rows at every
+    chunk end on the 512 grid and at the tap, freed, the tap disarmed)."""
+    from models.demos.deepseek_v41_flash_d_p.tt import halo_tap, store_api
 
     ft, m, p, st, tl, be = mk()
     wins = p.runtime.state(p.kv, 0).window
-    calls = []
-    monkeypatch.setattr(halo_tap, "rows", lambda w, at, layers: (calls.append(("rows", w is wins, at, list(layers))), {"at": at})[1])
-    monkeypatch.setattr(halo_tap, "free", lambda w, got: calls.append(("free", w is wins, got["at"])))
+    calls, asked = [], []
+    monkeypatch.setattr(
+        halo_tap, "rows", lambda w, at, layers: (asked.extend(("rows", at, L) for L in layers), {int(L): ("r", at) for L in layers})[1]
+    )
+    monkeypatch.setattr(
+        store_api, "select_carry", lambda wc, at, store: (asked.append(("select", at, wc, wc.ring.holds(at - 128, at))), ("s", at))[1]
+    )
+    monkeypatch.setattr(halo_tap, "free", lambda w, got: calls.append(("free", w is wins, sorted({v[1] for v in got.values()}))))
     monkeypatch.setattr(halo_tap, "arm", lambda ws, at: (calls.append(("arm", ws == list(wins.values()), at)), True)[1])
     monkeypatch.setattr(halo_tap, "disarm", lambda ws: calls.append(("disarm", ws == list(wins.values()))))
     with expect_error(RuntimeError, "has no P slot"):
         be.halo_rows(3, 512, [0])
     pp = pp_of(be)
-    serve(pp, 3, "h", toks(5, 2 * CH + 700))
+    n = 2 * CH + 700
+    serve(pp, 3, "h", toks(5, n))
     assert be.req.get(3) is None  # (released by the final chunk)
-    got = be.halo_rows(3, 2 * CH + 512, [0, 21])
+    got = be.halo_rows(3, 2 * CH + 512, [0, 21])  # (the tip: no ring holds it -> halo_tap's wc.carry (the pin))
+    assert asked == [("rows", 2 * CH + 512, 0), ("rows", 2 * CH + 512, 21)] and sorted(got) == [0, 21]
     be.free_rows(3, got)
     assert be.tap_arm(3, 2 * CH + 512) is True
     be.tap_disarm(3)
-    assert calls == [
-        ("rows", True, 2 * CH + 512, [0, 21]),
-        ("free", True, 2 * CH + 512),
-        ("arm", True, 2 * CH + 512),
-        ("disarm", True),
-    ]
+    assert calls == [("free", True, [2 * CH + 512]), ("arm", True, 2 * CH + 512), ("disarm", True)]
     calls.clear()
+    asked.clear()
     monkeypatch.setenv("DSV41_PONE_APC", "1")
-    n = 2 * CH + 700  # (tip 2 CH + 512 inside the final chunk)
     be.warm(5, sizes=(n,))
-    ends = [hi for hi in PW.piece_ends(n, be.R, chunk=be.csize)]
+    ends = [min(hi, n) for hi in PW.piece_ends(n, be.R, chunk=be.csize)]
     tip = n // 512 * 512
-    want = []
-    for hi in ends:
-        hi = min(hi, n)
-        if hi == n:
-            want.append(("arm", True, tip))
-        if hi % 512 == 0:  # (the APC asks only on the 512 grid: n = 2 CH + 700 itself is not asked, pb4)
-            want += [("rows", True, hi, list(p.runtime.layer_ids)), ("free", True, hi)]
-        if hi == n:
-            want += [("rows", True, tip, list(p.runtime.layer_ids)), ("free", True, tip), ("disarm", True)]
-    assert calls == want, calls
-    assert all(c[2] % 512 == 0 for c in calls if c[0] == "rows") and ("rows", True, n, list(p.runtime.layer_ids)) not in calls
+    want_at = [hi for hi in ends if hi % 512 == 0] + [tip]  # (the APC asks only on the 512 grid: n itself is not asked, pb4)
+    got_at = sorted({a[1] for a in asked})
+    assert got_at == sorted(set(want_at)) and n not in got_at
+    for at in want_at:  # (every built layer once at each asked point: select where its ring holds the rows, else wc.carry)
+        layers = sorted(int(L) for L in p.runtime.layer_ids)
+        rows_l = sorted(a[2] for a in asked if a[0] == "rows" and a[1] == at)
+        sel_wc = [a[2] for a in asked if a[0] == "select" and a[1] == at]
+        sel_l = sorted(L for L, wc in wins.items() if any(wc is w for w in sel_wc))
+        assert sorted(rows_l + sel_l) == layers, (at, rows_l, sel_l)
+    assert all(a[3] for a in asked if a[0] == "select")  # (select only where the ring held the rows at the call)
+    assert any(a[0] == "select" for a in asked)  # (the chunk ends: the fixed-shape select)
+    assert ("arm", True, tip) in calls and calls[-1] == ("disarm", True)
+    assert [c[2] for c in calls if c[0] == "free"] == [[at] for at in want_at]  # (each asked point's rows freed, in order)
     calls.clear()
+    asked.clear()
     monkeypatch.setenv("DSV41_PONE_APC", "0")
     be.warm(5, sizes=(n,))
-    assert calls == []
+    assert calls == [] and asked == []
 
 
 def test_switch_halos_dropped_at_release_and_after_warm(env):
