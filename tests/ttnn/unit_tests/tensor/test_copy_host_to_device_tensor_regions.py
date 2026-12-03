@@ -23,8 +23,9 @@ def _zeros_on_mesh(mesh_device):
     )
 
 
+@pytest.mark.parametrize("blocking", [False, True], ids=["async", "blocking"])
 @pytest.mark.parametrize("mesh_device", [(1, 1), (2, 2)], indirect=True)
-def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mesh_device):
+def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mesh_device, blocking):
     rows, cols = tuple(mesh_device.shape)
     tensor = _zeros_on_mesh(mesh_device)
     gen = np.random.default_rng(0)
@@ -37,7 +38,7 @@ def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mes
                 writes.append((ttnn.MeshCoordinate(r, c), first * WIDTH * 2, data))
                 want[r, c, first : first + n] = torch.from_numpy(data.view(np.int16))
 
-    ttnn.copy_host_to_device_tensor_regions(tensor, writes)
+    ttnn.copy_host_to_device_tensor_regions(tensor, writes, blocking=blocking)
 
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
     got = ttnn.to_torch(tensor, mesh_composer=composer).view(torch.int16)
@@ -56,3 +57,37 @@ def test_copy_host_to_device_tensor_regions_refuses_a_region_that_is_not_whole_p
     data = np.zeros((1, WIDTH), dtype=np.uint16)
     with expect_error(RuntimeError, "is not whole pages"):
         ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 2, data)])
+
+
+def test_copy_host_to_device_tensor_regions_refuses_a_sharded_tensor(mesh_device, expect_error):
+    sharded = ttnn.create_sharded_memory_config(
+        (ROWS, WIDTH), ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+    )
+    tensor = ttnn.from_torch(
+        torch.zeros(1, 1, ROWS, WIDTH, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=sharded,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    with expect_error(RuntimeError, "interleaved buffers only"):
+        ttnn.copy_host_to_device_tensor_regions(
+            tensor, [(ttnn.MeshCoordinate(0, 0), 0, np.zeros((1, WIDTH), np.uint16))]
+        )
+
+
+def test_copy_host_to_device_tensor_regions_refuses_a_coordinate_outside_the_tensor(mesh_device, expect_error):
+    tensor = _zeros_on_mesh(mesh_device)
+    rows, cols = tuple(mesh_device.shape)
+    data = np.zeros((1, WIDTH), dtype=np.uint16)
+    with expect_error(RuntimeError, "is not a device of this tensor"):
+        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(rows, cols), 0, data)])
+
+
+def test_copy_host_to_device_tensor_regions_skips_an_empty_write(mesh_device):
+    tensor = _zeros_on_mesh(mesh_device)
+    ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 0, np.zeros((0, WIDTH), np.uint16))])
+    rows, cols = tuple(mesh_device.shape)
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
+    assert not ttnn.to_torch(tensor, mesh_composer=composer).any()

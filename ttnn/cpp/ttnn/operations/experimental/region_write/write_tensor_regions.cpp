@@ -5,8 +5,11 @@
 #include "write_tensor_regions.hpp"
 
 #include "ttnn/core.hpp"
+#include "ttnn/graph/graph_serialization.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
+
+#include <algorithm>
 
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/memory/buffer/shard_data_transfer.hpp>
@@ -19,16 +22,24 @@ void write_tensor_regions(
     bool blocking,
     std::optional<QueueId> cq_id) {
     using namespace tt::tt_metal::distributed;
+    tt::tt_metal::GraphTracker::instance().track_function_start(
+        "ttnn::experimental::region_write::write_tensor_regions", device_tensor, blocking, cq_id);
     TT_FATAL(is_device_tensor(device_tensor), "write_tensor_regions needs a device tensor");
     TT_FATAL(!device_tensor.is_sharded(), "write_tensor_regions supports interleaved buffers only");
 
     auto& mesh_buffer = const_cast<MeshBuffer&>(device_tensor.mesh_buffer());
-    const MeshCoordinateRange mesh_range(device_tensor.device()->shape());
+    const auto coords = device_tensor.device_storage().get_coords();
     const uint64_t page_size = mesh_buffer.page_size();
     std::vector<ShardDataTransfer> transfers;
     transfers.reserve(writes.size());
     for (const auto& w : writes) {
-        TT_FATAL(mesh_range.contains(w.coord), "Coordinate {} is outside the mesh", w.coord);
+        TT_FATAL(
+            std::ranges::find(coords, w.coord) != coords.end(),
+            "Coordinate {} is not a device of this tensor",
+            w.coord);
+        if (w.data.empty()) {
+            continue;
+        }
         TT_FATAL(
             w.byte_offset % page_size == 0 && w.data.size() % page_size == 0,
             "Region [{}, {}) is not whole pages of {} bytes",
@@ -47,8 +58,11 @@ void write_tensor_regions(
     }
     // Non-owning: the tensor keeps the buffer alive for the call.
     std::shared_ptr<MeshBuffer> buffer(std::shared_ptr<MeshBuffer>{}, &mesh_buffer);
-    ttnn::core::current_mesh_command_queue(*device_tensor.device(), cq_id)
-        .enqueue_write_shards(buffer, transfers, blocking);
+    if (!transfers.empty()) {
+        ttnn::core::current_mesh_command_queue(*device_tensor.device(), cq_id)
+            .enqueue_write_shards(buffer, transfers, blocking);
+    }
+    tt::tt_metal::GraphTracker::instance().track_function_end(device_tensor);
 }
 
 }  // namespace ttnn::experimental::region_write

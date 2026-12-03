@@ -27,9 +27,10 @@ struct TensorRegionWrite {
 };
 
 // Copies each write's bytes into one device's shard of an interleaved device tensor, at byte_offset. Offset and size
-// must be whole pages (one row of a ROW_MAJOR tensor). The data is copied into the command queue before this returns,
-// so the host buffers can be released right after. It never waits for queued device work, unless one device's writes
-// do not fit in its command queue's free space: then it waits until the device frees enough of it.
+// must be whole pages (one row of a ROW_MAJOR tensor); an empty write is skipped. The data is copied into the command
+// queue before this returns, so the host buffers can be released right after. It never waits for queued device work,
+// unless one device's writes do not fit in its command queue's free space: then it waits until the device frees enough
+// of it.
 void write_tensor_regions(
     ttnn::Tensor& device_tensor,
     const std::vector<TensorRegionWrite>& writes,

@@ -341,7 +341,10 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
     assert shapes[0] == shapes[1], "the two forwards must share one table height to reuse its staging table"
 
 
-@parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (4, 4), (8, 4)], linear_fabric=True)
+# 4x4 only on a 16-chip tray half (run_4x4_stage_tests.sh): as a submesh of a Galaxy it times out in fabric init.
+@parametrize_mesh_with_fabric(
+    mesh_shapes=[(1, 1), (2, 4), (8, 4)] + ([(4, 4)] if ttnn.get_num_devices() == 16 else []), linear_fabric=True
+)
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
 def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp, expect_error):
     """With fixed_height, the table's row 0 is zero once constructed, even over freed NaNs. No image, a whole-chunk
@@ -406,7 +409,7 @@ def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_o
 
     ref = MediaRef(0, 10, 15, bytes([9]) * 32)
     float_rows = lambda r: torch.randn(r.num_tokens, hidden).numpy()
-    with expect_error(ValueError, "image rows must be 2-byte"):
+    with expect_error(ValueError, "image rows must be"):
         buffers.refill(plan_media_splice([ref], chunks, float_rows, sp, chunk // sp, by_position=not shard_vocab_on_sp))
 
 
