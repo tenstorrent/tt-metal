@@ -26,9 +26,11 @@ import ttnn
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 WRITER_KERNEL = str(KERNEL_DIR / "g6_sharded_to_interleaved_writer.cpp")
+CONVERT_KERNEL = str(KERNEL_DIR / "g6_sharded_to_interleaved_convert.cpp")
 
 TILE = 32
 CB_INPUT_SHARD = 0  # the resident input shard (zero-copy, globally allocated on the input buffer)
+CB_CONVERTED = 16  # output_dtype path only: the shard repacked in the output format (compute -> writer)
 
 REGIME = "owner_writes"
 
@@ -76,6 +78,10 @@ L1_OUTPUT_KNOBS = Knobs(bank_stagger=True, dual_noc=True, derive_core_args=DERIV
 L1_OUTPUT_MIN_PAGES = 512
 
 
+# output_dtype path: one writer lane (the single consumer of cb_converted), shard-grid-derived args.
+CONVERT_KNOBS = Knobs(derive_core_args=DERIVE_CORE_ARGS)
+
+
 def select_knobs(output_buffer_type, num_pages):
     """Host predicate: the plan for this call (reported via last_plan(), part of the cache key)."""
     if output_buffer_type == ttnn.BufferType.L1 and num_pages >= L1_OUTPUT_MIN_PAGES:
@@ -95,42 +101,90 @@ def _lane_config(lane, knobs):
     )
 
 
+_SCHEME_CODE = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: 0,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: 1,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: 2,
+}
+SCHEME_HEIGHT, SCHEME_WIDTH, SCHEME_BLOCK = 0, 1, 2
+
+
 def shard_geometry(input_tensor):
-    """Tile-level geometry of the input, alignment-aware (per image)."""
+    """Unit-level geometry of the input (Refinement 4: TILE or ROW_MAJOR, height/width/block).
+
+    A *unit* is the input's page grain along each axis:
+      * TILE      : rows and cols count tiles of the padded shape; one unit = one tile page.
+      * ROW_MAJOR : rows count sticks (logical rows), cols count elements; a shard row is one
+                    input page (a stick of shard-width elements) and lands as ONE contiguous
+                    segment of an output page (= one logical row: the width padding is dropped).
+    ``tensor_cols`` is the extent that is written (logical width for ROW_MAJOR), while the shard
+    count along the width follows the input's page layout (padded width).
+    """
     padded = tuple(input_tensor.padded_shape)
+    logical = tuple(input_tensor.shape)
     spec = input_tensor.memory_config().shard_spec
-    tensor_col_tiles = padded[-1] // TILE
+    rm = input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT
     rows = 1
     for d in padded[:-1]:
         rows *= d
-    tensor_row_tiles = rows // TILE
-    shard_row_tiles = spec.shape[0] // TILE
-    shard_col_tiles = spec.shape[1] // TILE
-    height = input_tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-    if height:
-        num_shards = -(-tensor_row_tiles // shard_row_tiles)
+    if rm:
+        tensor_rows, tensor_cols, padded_cols = rows, logical[-1], padded[-1]
+        shard_rows, shard_cols = spec.shape[0], spec.shape[1]
     else:
-        num_shards = -(-tensor_col_tiles // shard_col_tiles)
+        tensor_rows, tensor_cols = rows // TILE, padded[-1] // TILE
+        padded_cols = tensor_cols
+        shard_rows, shard_cols = spec.shape[0] // TILE, spec.shape[1] // TILE
+    scheme = _SCHEME_CODE[input_tensor.memory_config().memory_layout]
+    n_shard_rows = 1 if scheme == SCHEME_WIDTH else -(-tensor_rows // shard_rows)
+    n_shard_cols = 1 if scheme == SCHEME_HEIGHT else -(-padded_cols // shard_cols)
+    num_shards = n_shard_rows * n_shard_cols
     row_wise = spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
     return dict(
-        height=height,
-        tensor_row_tiles=tensor_row_tiles,
-        tensor_col_tiles=tensor_col_tiles,
-        shard_row_tiles=shard_row_tiles,
-        shard_col_tiles=shard_col_tiles,
+        rm=rm,
+        scheme=scheme,
+        height=scheme == SCHEME_HEIGHT,
+        tensor_row_tiles=tensor_rows,  # units (tiles or sticks)
+        tensor_col_tiles=tensor_cols,  # units (tiles or elements), written extent
+        shard_row_tiles=shard_rows,
+        shard_col_tiles=shard_cols,
+        n_shard_rows=n_shard_rows,
+        n_shard_cols=n_shard_cols,
         num_shards=num_shards,
         grid=spec.grid,
         row_wise=row_wise,
+        elem_bytes=(input_tensor.element_size() if rm else 0),
     )
 
 
-def _shard_rect(geo, k):
-    """(row0, col0, rows, cols) of shard k in the tile grid."""
-    if geo["height"]:
-        row0 = k * geo["shard_row_tiles"]
-        return row0, 0, min(geo["shard_row_tiles"], geo["tensor_row_tiles"] - row0), geo["tensor_col_tiles"]
-    col0 = k * geo["shard_col_tiles"]
-    return 0, col0, geo["tensor_row_tiles"], min(geo["shard_col_tiles"], geo["tensor_col_tiles"] - col0)
+def _shard_rect(geo, i, j):
+    """(row0, col0, rows, cols) in units of shard (i, j) (shard row i, shard column j), clamped."""
+    row0 = i * geo["shard_row_tiles"]
+    col0 = j * geo["shard_col_tiles"]
+    rows = max(0, min(geo["shard_row_tiles"], geo["tensor_row_tiles"] - row0))
+    cols = max(0, min(geo["shard_col_tiles"], geo["tensor_col_tiles"] - col0))
+    return row0, col0, rows, cols
+
+
+def _core_shards(geo, cores):
+    """core -> (i, j) shard coordinates, in the allocator's placement.
+
+    Height / width: shard k (k-th core of the grid walked row- or column-wise) is (k, 0) / (0, k).
+    Block: the shard grid maps onto the bounding box of the (single-range) core grid, shard row i
+    along y for a ROW_MAJOR orientation (along x for COL_MAJOR)."""
+    out = {}
+    if geo["scheme"] == SCHEME_BLOCK:
+        box = geo["grid"].bounding_box()
+        x0, y0 = box.start.x, box.start.y
+        for c in cores:
+            dx, dy = c.x - x0, c.y - y0
+            i, j = (dy, dx) if geo["row_wise"] else (dx, dy)
+            if i < geo["n_shard_rows"] and j < geo["n_shard_cols"]:
+                out[(c.x, c.y)] = (i, j)
+        return out
+    for k, c in enumerate(cores):
+        if k < geo["num_shards"]:
+            out[(c.x, c.y)] = (k, 0) if geo["height"] else (0, k)
+    return out
 
 
 def _split(n, parts):
@@ -145,7 +199,7 @@ def _split(n, parts):
 
 
 def _lane_rects(rows, cols, lanes):
-    """Disjoint sub-rectangles (r_off, c_off, rows, cols) of a shard rectangle, one per lane.
+    """Disjoint sub-rectangles (r_off, c_off, rows, cols) of a walk rectangle, one per lane.
 
     Split along rows when there are enough rows, else along columns."""
     if lanes == 1:
@@ -155,26 +209,45 @@ def _lane_rects(rows, cols, lanes):
     return [(0, off, rows, ln) for off, ln in _split(cols, lanes)]
 
 
-def _lane_rt_args(geo, rect, knobs, num_banks):
-    """RT args [num_blocks, block_rows, block_cols, total_rows, first_page, src_first_slot, start_slot]."""
-    row0, col0, r_off, c_off, rows, cols = rect
-    if rows == 0 or cols == 0:
-        return [0, 0, 0, 0, 0, 0, 0]
+def _walk(geo, rect, out_page_size):
+    """Write walk of a shard rectangle: (first_page, walk_cols, page_row_stride, dst_offset, seg_bytes).
+
+    TILE: one full page per unit, pages row-major over the tile grid. ROW_MAJOR: one segment per
+    shard row (walk_cols = 1) at byte offset col0 * elem of page row0 + r."""
+    row0, col0, rows, cols = rect
+    if geo["rm"]:
+        return row0, 1, 1, col0 * geo["elem_bytes"], cols * geo["elem_bytes"]
+    return row0 * geo["tensor_col_tiles"] + col0, cols, geo["tensor_col_tiles"], 0, out_page_size
+
+
+def _lane_rt_args(geo, rect, knobs, num_banks, out_page_size, src_row_bytes, in_slot_bytes):
+    """RT args [num_blocks, block_rows, walk_cols, total_rows, first_page, src_offset_bytes, start_slot,
+    dst_offset, seg_bytes] of one lane (sub-rectangle r_off, c_off, rows x walk_cols of a shard walk)."""
+    first_page, page_row_stride, dst_offset, seg_bytes, r_off, c_off, rows, cols = rect
+    if rows == 0 or cols == 0 or seg_bytes == 0:
+        return [0] * 9
     block_rows = -(-rows // knobs.blocks_per_shard)
     num_blocks = -(-rows // block_rows)
-    first_page = (row0 + r_off) * geo["tensor_col_tiles"] + (col0 + c_off)
-    src_first_slot = r_off * geo["shard_col_tiles"] + c_off  # slot stride = full shard width
-    start_slot = (first_page // num_banks) % (rows * cols) if knobs.bank_stagger else 0
-    return [num_blocks, block_rows, cols, rows, first_page, src_first_slot, start_slot]
+    lane_first = first_page + r_off * page_row_stride + c_off
+    src_offset = r_off * src_row_bytes + c_off * in_slot_bytes
+    start_slot = (lane_first // num_banks) % (rows * cols) if knobs.bank_stagger else 0
+    return [num_blocks, block_rows, cols, rows, lane_first, src_offset, start_slot, dst_offset, seg_bytes]
 
 
 def _derived_ranges(geo, cores, knobs):
     """Common RT-arg tail [num_ranges, (x0, y0, x1, y1, k_base)*] for derive_core_args, or None.
 
     None when the mode does not apply (two lanes) or the kernel's coordinate -> shard formula does
-    not reproduce the allocator's shard -> core order (then the per-core RT args are used)."""
+    not reproduce the allocator's shard -> core order (then the per-core RT args are used).
+    Block sharding derives (i, j) from the offset in the grid's bounding box (one range)."""
     if not knobs.derive_core_args or knobs.writer_lanes != 1:
         return None
+    if geo["scheme"] == SCHEME_BLOCK:
+        ranges = list(geo["grid"].ranges())
+        if len(ranges) != 1:
+            return None
+        r = ranges[0]
+        return [1, r.start.x, r.start.y, r.end.x, r.end.y, 0]
     tail, k_base, derived = [0], 0, {}
     for r in geo["grid"].ranges():
         x0, y0, x1, y1 = r.start.x, r.start.y, r.end.x, r.end.y
@@ -192,23 +265,39 @@ def _derived_ranges(geo, cores, knobs):
     return tail
 
 
+def _convert_fp32_dest(in_dtype, out_dtype):
+    """DEST format of the convert path, chosen to reproduce ttnn's own conversion bit for bit:
+    a bfloat16 output is the TRUNCATED value (the unpacker's fp32 -> fp16b DEST path), every other
+    output is packed from a full-precision fp32 DEST (block-float exponents from the fp32 value)."""
+    if out_dtype == ttnn.bfloat16:
+        return False
+    return in_dtype == ttnn.float32 or out_dtype == ttnn.float32
+
+
 def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT_KNOBS):
-    """Build the cacheable parts of the program: kernels (with per-core RT args).
+    """Build the cacheable parts of the program: kernels (with per-core RT args) and extra CBs.
 
     Returns (kernel_descriptors, plan). The shard CB is bound per call
-    (``bind_call``) because it carries the input buffer pointer."""
+    (``bind_call``) because it carries the input buffer pointer.
+
+    When the output dtype differs from the input's (``output_dtype``; TILE only) a compute kernel
+    converts the resident shard tile by tile (unpack -> DEST -> pack in the output format) into
+    ``cb_converted`` and the writer stores from there; otherwise the writer stores straight from the
+    zero-copy shard (no compute kernel)."""
     assert knobs.writer_lanes in (1, 2), "writer_lanes must be 1 or 2"
     assert len(knobs.lane_nocs) == 2 and all(n in (0, 1) for n in knobs.lane_nocs)
     assert knobs.blocks_per_shard >= 1
     geo = shard_geometry(input_tensor)
-    assert geo["tensor_row_tiles"] * geo["tensor_col_tiles"] < 2**32
+    assert geo["tensor_row_tiles"] * max(geo["tensor_col_tiles"], 1) < 2**32
+    convert = output_tensor.dtype != input_tensor.dtype
+    assert not (convert and geo["rm"]), "output_dtype conversion is TILE only"
 
     grid = geo["grid"]
     # The allocator's own shard -> core order (buffer.cpp): ranges in set order, each walked
-    # row- or column-wise. Shard k lives on core k.
+    # row- or column-wise. Height/width: shard k lives on core k.
     cores = ttnn.corerange_to_cores(grid, row_wise=geo["row_wise"])
-    num_shards = geo["num_shards"]
-    assert num_shards <= len(cores), "more shards than shard-grid cores"
+    core_shard = _core_shards(geo, cores)
+    assert len(core_shard) == geo["num_shards"], "more shards than shard-grid cores"
 
     out_buffer_type = output_tensor.memory_config().buffer_type
     num_banks = ttnn.get_memory_view(output_tensor.device(), out_buffer_type).num_banks
@@ -216,12 +305,19 @@ def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT
     derive = common_tail is not None
 
     out_page_size = output_tensor.buffer_page_size()
-    in_slot_bytes = input_tensor.buffer_aligned_page_size()
+    out_aligned_page_size = output_tensor.buffer_aligned_page_size()
+    shard_slots = geo["shard_row_tiles"] * (1 if geo["rm"] else geo["shard_col_tiles"])
+    if convert:
+        in_slot_bytes = out_page_size  # cb_converted holds the shard in the output format, densely
+    else:
+        in_slot_bytes = input_tensor.buffer_aligned_page_size()
+    src_row_bytes = in_slot_bytes if geo["rm"] else geo["shard_col_tiles"] * in_slot_bytes
+    src_cb = CB_CONVERTED if convert else CB_INPUT_SHARD
     ct_args = [
-        CB_INPUT_SHARD,
+        src_cb,
         geo["shard_col_tiles"],
         geo["tensor_col_tiles"],
-        out_page_size,
+        out_aligned_page_size,
         in_slot_bytes,
         int(knobs.dual_noc),
     ]
@@ -229,27 +325,47 @@ def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT
     ct_args.extend(
         [
             int(derive),
-            int(geo["height"]),
+            geo["scheme"],
             geo["shard_row_tiles"],
             geo["tensor_row_tiles"],
-            num_shards,
+            geo["num_shards"],
             num_banks,
             knobs.blocks_per_shard,
             int(knobs.bank_stagger),
             int(geo["row_wise"]),
+            int(geo["rm"]),
+            geo["elem_bytes"],
+            src_row_bytes,
+            out_page_size,
+            geo["n_shard_rows"],
+            geo["n_shard_cols"],
+            int(convert),
+            CB_INPUT_SHARD,
+            shard_slots,
         ]
     )
 
     lane_rt = [ttnn.RuntimeArgs() for _ in range(knobs.writer_lanes)]
-    for k, core in enumerate(cores if not derive else ()):
-        if k < num_shards:
-            row0, col0, rows, cols = _shard_rect(geo, k)
-            rects = _lane_rects(rows, cols, knobs.writer_lanes)
-        else:
-            row0 = col0 = 0
-            rects = [(0, 0, 0, 0)] * knobs.writer_lanes
-        for lane, (r_off, c_off, lr, lc) in enumerate(rects):
-            lane_rt[lane][core.x][core.y] = _lane_rt_args(geo, (row0, col0, r_off, c_off, lr, lc), knobs, num_banks)
+    if not derive:
+        for core in cores:
+            ij = core_shard.get((core.x, core.y))
+            if ij is None:
+                for lane in range(knobs.writer_lanes):
+                    lane_rt[lane][core.x][core.y] = [0] * 9
+                continue
+            rect = _shard_rect(geo, *ij)
+            first_page, walk_cols, page_row_stride, dst_offset, seg_bytes = _walk(geo, rect, out_page_size)
+            rows = rect[2] if rect[3] > 0 else 0
+            for lane, (r_off, c_off, lr, lc) in enumerate(_lane_rects(rows, walk_cols, knobs.writer_lanes)):
+                lane_rt[lane][core.x][core.y] = _lane_rt_args(
+                    geo,
+                    (first_page, page_row_stride, dst_offset, seg_bytes, r_off, c_off, lr, lc),
+                    knobs,
+                    num_banks,
+                    out_page_size,
+                    src_row_bytes,
+                    in_slot_bytes,
+                )
 
     kernels = []
     for lane in range(knobs.writer_lanes):
@@ -263,10 +379,38 @@ def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT
                 config=_lane_config(lane, knobs),
             )
         )
+    extra_cbs = []
+    if convert:
+        assert knobs.writer_lanes == 1, "the convert path has one writer lane (single cb_converted consumer)"
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=CONVERT_KERNEL,
+                core_ranges=grid,
+                compile_time_args=[CB_INPUT_SHARD, CB_CONVERTED, shard_slots],
+                runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    fp32_dest_acc_en=_convert_fp32_dest(input_tensor.dtype, output_tensor.dtype),
+                ),
+            )
+        )
+        extra_cbs.append(
+            ttnn.CBDescriptor(
+                total_size=shard_slots * out_page_size,
+                core_ranges=grid,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=CB_CONVERTED, data_format=output_tensor.dtype, page_size=out_page_size
+                    )
+                ],
+            )
+        )
 
     plan = {
         "regime": REGIME,
-        "num_shards": num_shards,
+        "layout": "row_major" if geo["rm"] else "tile",
+        "scheme": ("height", "width", "block")[geo["scheme"]],
+        "convert": convert,
+        "num_shards": geo["num_shards"],
         "grid_cores": len(cores),
         "writer_lanes": knobs.writer_lanes,
         "blocks_per_shard": knobs.blocks_per_shard,
@@ -275,21 +419,22 @@ def build_program_descriptor(input_tensor, output_tensor, knobs: Knobs = DEFAULT
         "dual_noc": knobs.dual_noc,
         "derive_core_args": derive,
         "common_tail": common_tail or [],
+        "extra_cbs": extra_cbs,
         "knobs": knobs,
     }
     return kernels, plan
 
 
-def bind_call(kernels, input_tensor, output_tensor, program_hash, common_tail=()):
+def bind_call(kernels, input_tensor, output_tensor, program_hash, common_tail=(), extra_cbs=(), writer_lanes=None):
     """Per-call patch of a cached build: output address + the shard CB on the current input.
 
     Only the output address changes per call; ``common_tail`` (the derive_core_args shard-grid
     ranges) is part of the cached build."""
     out_addr = output_tensor.buffer_address()
-    for kd in kernels:
+    for kd in kernels[: len(kernels) if writer_lanes is None else writer_lanes]:
         kd.common_runtime_args = [out_addr] + list(common_tail)
     cb_input_shard = ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor)
-    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb_input_shard])
+    desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb_input_shard] + list(extra_cbs))
     desc.custom_program_hash = program_hash
     return desc
 
@@ -298,4 +443,5 @@ def core_roles(input_tensor):
     """BB-21: core -> role ('writer' for shard cores, 'idle' for grid cores without a shard)."""
     geo = shard_geometry(input_tensor)
     cores = ttnn.corerange_to_cores(geo["grid"], row_wise=geo["row_wise"])
-    return {(c.x, c.y): ("writer" if k < geo["num_shards"] else "idle") for k, c in enumerate(cores)}
+    owners = _core_shards(geo, cores)
+    return {(c.x, c.y): ("writer" if (c.x, c.y) in owners else "idle") for c in cores}
