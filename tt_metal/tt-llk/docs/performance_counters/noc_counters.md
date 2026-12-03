@@ -52,6 +52,8 @@ The headers are in tt-llk (`tools/include/perf_counters/noc_counters_*.h`, names
 side is `tools/python/tt_llk_perf/`; the two READMEs there list what each file holds. The metal side is
 `tt_metal/hw/inc/internal/profiler/noc_counters.hpp`: marker ids, payload layout and emission.
 
+Harness: `--perf-noc-counters`, see [performance_counters.md](performance_counters.md#other-counter-families).
+
 Adding a counter: append the enumerator to `NocCounter`, add one `{NocCounter::NAME, index, NocGroup::GROUP}` entry to
 the `noc_counters` table and bump the array size. Keep the counters of every group an even number per NoC (they are
 emitted in pairs). The host parsers read the headers, so nothing else changes.
