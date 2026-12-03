@@ -10138,8 +10138,9 @@ def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
 def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
     """A hit records each binding's runtime-arg slot once and keeps it across calls. Dispatch retargets those slots in
     place: at the first enqueue, in a trace capture, and when cached command sequences are rebuilt. So the hits here
-    alternate the tensor sets around a trace capture + replay and around a switch to another sub-device manager and
-    back. Every output (the replay's too) must equal, byte for byte, a fresh-cache run of the same inputs."""
+    alternate the tensor sets around a trace capture + replay, under another sub-device manager (its own command
+    sequences) and after switching back. Every output (the replay's too) must equal, byte for byte, a fresh-cache run
+    of the same inputs."""
     runtime = open_ring_joint_sdpa_runtime(
         MESH_CONFIG, topology=Topology.Ring, trace_region_size=RING_JOINT_TRACE_REGION_SIZE
     )
@@ -10257,6 +10258,9 @@ def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
         )
         other = mesh_device.create_sub_device_manager([ttnn.SubDevice([crs])], 0)
         mesh_device.load_sub_device_manager(other)
+        mesh_device.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
+        hit("B", "hit under another sub-device manager")
+        hit("A", "second hit under another sub-device manager")
         mesh_device.load_sub_device_manager(runtime.sub_device_manager_id)
         mesh_device.set_sub_device_stall_group([runtime.worker_sub_device_id])
         mesh_device.remove_sub_device_manager(other)
