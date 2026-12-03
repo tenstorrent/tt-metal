@@ -114,3 +114,35 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 2. landed: note; note to sulphur (< 4000 chars, [Authored by AI]); ttp notify normal with the commit link; ttp obligation receipt o479.
 3. Stage 2 job (chain "c", v1t): 4 s, 8 s, 15 s at 1344x768, each eu-w, eu, 2p-w, 2p; LINE: note within 5 min. Then stage 3 (chain "d").
 4. Progress note + o479 progress due by 15:40 PST.
+
+## Stage 1 LANDED (written 14:25 PST 12-03) - DONE, do not redo
+- ltx-rt tip = 68ead95632ea991d7e87469b3d2626ac0a3eed53 (ttp push finished 14:19 PST; `ttp checks --target origin/ltx-rt`
+  passed: 4 checks; runs/4611/checks.rc = 0; ponytail.json names the head, pass). Land branch `...-the-we-land` points at it.
+- Sent: `landed:` note; note to sulphur c47d863addf88b53 (text: /home/smarton/fasth3/data/t1253/notes/sulphur-stage1.txt);
+  `ttp notify` normal (queued until the run ends); `ttp obligation progress o479` at 14:23 PST. Next progress by 16:20 PST.
+- Stage 1's 14 lossless .yuv files were deleted after export (records .json and clips/*.mp4 stay; no re-export possible).
+- Review note left unfixed: stale comment pipeline_minimax_h3.py lines 721-724 ("frames split over the mesh's columns" no
+  longer required). Not in a landing (a comment-only commit would need its own device job); name it in the hand-off.
+
+## Stages 2 and 3 (queued 14:14 and 14:19 PST) - no new code, shapes added by device test and note
+- Stage 2 = chain c: plan /home/smarton/fasth3/data/t1253/plan-c.txt (4, 8, 15 s 1344x768: eu-w, eu, 2p-w, 2p each),
+  blx04 job 520; rc file tt-project/state/runs/4611/chain1253c.rc; list tt-project/t1253/stage2.json.
+- Stage 3 = chain d: plan plan-d.txt (5 s, 6 s at 768x1344; 5 s 768x768; fallbacks 5 s 1024x768 and 768x1024 (fb, single
+  cold renders); 6 s 768x768), blx04 job 522; rc file runs/4611/chain1253d.rc; list tt-project/t1253/stage3.json.
+- LINE notes sent for both (14:16, 14:22 PST). Job count: 495, 496 (expired at the reboot, never ran), 509, 510, 520, 522
+  = 6 of 8. Box time so far 6.7 of 80 min. A job that ends with exit 7 (570 s budget) makes the chain submit one more.
+- clean1253.sh (detached as clean1253, rc runs/4611/clean1253.rc) removes each warm-up render's .yuv once its timed clip's
+  .json exists, so both stages stay under 5 G (all frames would be 7.1 G). Ends when c.done and d.done exist.
+- Probe for both chains: `ttp detach --check <rc file>` on chain1253c.rc and chain1253d.rc.
+- On the wake, per stage (from tt-project/t1253/): read <c|d>.results, .done, .state; a failed job: last 20 log lines and
+  first error line. Then `fasth3-cpu python_env/bin/python -I measure1253.py stageN.json /home/smarton/fasth3/data/t1253/out/stageN-rows.json
+  > .../out/stageN-block.txt`; first.py -I on the exports; sound line per shape; look at crops (open, head, end, bottom);
+  three log lines and program_cache_misses of the timed clips from the records; time reconcile from the records.
+  Append "=== STAGE N SUMMARY ===", "=== STAGE N ROWS ===", "=== STAGE N NOTES TO THE ROWS ===" below stage 1's in
+  TABLE-SHAPES.txt (nothing above rewritten). Padding: 4 s none, 8 s 57->64, 15 s 107->112; first pass of 768x1344 is 512x896.
+  Head pulse at sizes other than 1344x768: "not measured at this size". Flicker windows scale with the size and land
+  on other content at other ratios: say so. Then: `ttp note` with the shapes, note to sulphur (under 4000 chars,
+  `[Authored by AI]`), `ttp notify` normal with the commit link, delete the stage's .yuv files (literal paths).
+- Left as a `continue:` follow-up: portrait and square at 4, 8, 15 s (two more jobs = the cap's last two) and 7, 9,
+  11-14 s (CPU-tested only). Not on sulphur's list until rows exist.
+- Final hand-off: result.json in runs/<current run>/ with message lines C: S: T: Q: F: W: N: X:, cells, self_check.
