@@ -41,7 +41,10 @@ void kernel_main() {
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t hr = u / EP;
         const uint32_t ep = u - hr * EP;
-        const uint32_t hh = hr / RT;
+#ifndef RT_GR
+#define RT_GR 1
+#endif
+        const uint32_t hh = hr / ((RT + RT_GR - 1) / RT_GR);  // unit (head * RTP + rp) * EP + ep (a36 router4)
         const uint32_t key = hh * EP + ep;
         if (key != cur) {
             for (uint32_t k = 0; k < 2; ++k) {

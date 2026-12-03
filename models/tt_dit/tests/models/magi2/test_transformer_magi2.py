@@ -2115,6 +2115,7 @@ def test_a36_kernels(mesh_device):
         gt = ttnn.from_torch(torch.randn(3, 256, 256, generator=gen) / 16, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
                              device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
         cmp(f"router2[{rows}]", lambda: router_logits(xh, gt, 16, pair=True), lambda: router_logits(xh, gt, 16))
+        cmp(f"router4[{rows}]", lambda: router_logits(xh, gt, 16, pair=4), lambda: router_logits(xh, gt, 16))
         # post mix + stats, two outputs per dest acquire vs the default (streams, ss, p)
         from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
 

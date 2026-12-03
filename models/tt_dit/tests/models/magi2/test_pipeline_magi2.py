@@ -387,9 +387,11 @@ def test_preview_pass_time(mesh_device):
         a36_state = lambda: (dict(a36_mod.A36), {f"{k}{list(s)}": v for (k, s), v in a36_mod.CHECKED.items()})  # noqa: E731
         for sw, nm in (("qkfuse", "qk"), ("swigluk", "swiglu"), ("gatek", "gate"), ("coefres", "coefres"),
                        ("postpair", "postpair"), ("router2", "router2"), ("a36dm", "dm"),
-                       ("postv2", "postv2")):  # fmt: skip
+                       ("postv2", "postv2"), ("router4", "router4")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
-        switches["a36"] = (lambda on: _a36(list(a36_mod.A36), on), a36_state)
+        # "a36": the set to turn on (dm: no gain in 252018; postpair: superseded by postv2)
+        a36_set = list(a36_mod.ALL_SET)
+        switches["a36"] = (lambda on: _a36(a36_set, on), a36_state)
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
 
@@ -657,7 +659,7 @@ def test_preview_layer_profile(mesh_device):
         from models.tt_dit.models.transformers.magi2 import a36_kernels as a36_mod
 
         def _a36(on):
-            for nm in list(a36_mod.A36):
+            for nm in a36_mod.ALL_SET:
                 a36_mod.A36[nm] = on and all(v for (k, _), v in a36_mod.CHECKED.items() if k == nm)
 
         _a36(True)

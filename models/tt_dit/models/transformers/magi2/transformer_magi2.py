@@ -1128,13 +1128,15 @@ class CoreMultiHeadMoE(Module):
             return out
         if self.router_kernel:
             try:
-                if a36k.A36["router2"]:  # a36: two expert tiles per unit (bit-identical), self-checked once
-                    g = self.gate.data
-                    got = a36k.checked("router2", tuple(x_heads.padded_shape),
-                                       lambda: router_kernel_logits(x_heads, g, self.router_lanes, pair=True),
-                                       lambda: router_kernel_logits(x_heads, g, self.router_lanes))  # fmt: skip
-                    if got is not None:
-                        return got
+                # a36: two expert tiles (router2) / 2 x 2 tiles (router4) per unit, bit-identical, self-checked once
+                for name, mode in (("router4", 4), ("router2", True)):
+                    if a36k.A36[name]:
+                        g = self.gate.data
+                        got = a36k.checked(name, tuple(x_heads.padded_shape),
+                                           lambda: router_kernel_logits(x_heads, g, self.router_lanes, pair=mode),
+                                           lambda: router_kernel_logits(x_heads, g, self.router_lanes))  # fmt: skip
+                        if got is not None:
+                            return got
                 return router_kernel_logits(x_heads, self.gate.data, self.router_lanes)
             except Exception as e:  # noqa: BLE001 - any rejection falls back to the ttnn ops
                 self.router_kernel = False

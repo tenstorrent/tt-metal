@@ -49,9 +49,14 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     assert out.padded_shape[2] == rp, (out.padded_shape, rp)
     io = [x_heads, gate, out]
-    pair = pair and (e // TILE) % 2 == 0
-    key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (("pair",) if pair else ())
-    kernels, cbs, phash = _PROGRAMS.get(key) or (_build2 if pair else _build)(key, x_heads, gate, out, h, rp, d, e, lanes)
+    gr = 2 if pair == 4 else 1  # pair=4: 2 row tiles x 2 expert tiles per unit (a36 router4)
+    pair = bool(pair) and (e // TILE) % 2 == 0
+    key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
+        (("pair", gr),) if pair else ())
+    if pair:
+        kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr)
+    else:
+        kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
     kernels[0].common_runtime_args = [gate.buffer_address()]
     kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -109,16 +114,17 @@ def _build(key, x, gate, out, h, rp, d, e, lanes):
     return _PROGRAMS[key]
 
 
-def _build2(key, x, gate, out, h, rp, d, e, lanes):
-    """router_logits(pair=True): unit = (head, row-tile, expert-tile pair)."""
+def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1):
+    """router_logits(pair=True): unit = (head, row-tile, expert-tile pair); gr = 2 (pair=4): two row tiles."""
     device = x.device()
     dt, et, rt = d // TILE, e // TILE, rp // TILE
     log_lanes = lanes.bit_length() - 1
-    total = h * rt * (et // 2)
+    total = h * ((rt + gr - 1) // gr) * (et // 2)
     grid = device.compute_with_storage_grid_size()
     _, cores = _plan(total, grid)
     ncores = min(total, grid.x * grid.y)
-    wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y))]
+    wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y)), ("RT_GR", str(gr)),
+          ("RT_ROWS", str(rt))]  # fmt: skip
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(
@@ -130,9 +136,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes):
     cbs = [
         cb(CB_GRAW, 2 * dt, ttnn.float32, F32_TILE),
         cb(CB_GB, SOURCE_PAGES, ttnn.float32, F32_TILE),
-        cb(CB_XRAW, dt, ttnn.bfloat16, BF16_TILE),
+        cb(CB_XRAW, gr * dt, ttnn.bfloat16, BF16_TILE),
         cb(CB_XB, SOURCE_PAGES, ttnn.float32, F32_TILE),
-        cb(CB_LANE, 2 * lanes, ttnn.float32, F32_TILE),
+        cb(CB_LANE, 2 * gr * lanes, ttnn.float32, F32_TILE),
         cb(CB_OUT, 2, ttnn.float32, F32_TILE),
     ]
     reader_ct = [CB_GRAW, CB_GB, dt, et, rt, lanes, log_lanes] + ttnn.TensorAccessorArgs(gate).get_compile_time_args()
@@ -156,7 +162,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes):
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                               defines=wd),
     ]  # fmt: skip
-    phash = zlib.crc32(repr(("magi2_router2",) + key[1:]).encode()) | (0x6D686342 << 32)
+    phash = zlib.crc32(repr(("magi2_router2", gr) + key[1:]).encode()) | (0x6D686342 << 32)
     _PROGRAMS[key] = (kernels, cbs, phash)
     return _PROGRAMS[key]
 

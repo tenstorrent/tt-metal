@@ -36,48 +36,69 @@ void kernel_main() {
     constexpr uint32_t EP = ET / 2;
     constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-
+#ifndef RT_GR
+#define RT_GR 1
+#endif
+    // RT_GR row tiles per unit (a36 router4): unit u = (head * RTP + rp) * EP + ep, rows rp * GR + ri (a missing last
+    // row computes a copy of the previous one and is not written)
+    constexpr uint32_t GR = RT_GR;
+    constexpr uint32_t RT = RT_ROWS;
+    constexpr uint32_t RTP = (RT + GR - 1) / GR;
     const uint32_t x_page = get_local_cb_interface(cb_xraw).fifo_page_size;
+    const uint32_t xb_page = get_local_cb_interface(cb_xb).fifo_page_size;
     const uint32_t out_page = get_local_cb_interface(cb_out).fifo_page_size;
     const auto s_x = TensorAccessor(x_args, x_addr);
     const auto s_out = TensorAccessor(out_args, out_addr);
 
     Noc noc;
     CircularBuffer cbraw(cb_xraw), cbxb(cb_xb), cbo(cb_out);
-    cbraw.reserve_back(DT);  // private scratch: reserved once, never pushed
+    cbraw.reserve_back(GR * DT);  // private scratch: reserved once, never pushed (row ri at ri * DT)
     const uint32_t raw_base = get_write_ptr(cb_xraw);
 
     uint32_t cur = 0xFFFFFFFFu;
     for (uint32_t u = start; u < start + count; ++u) {
-        const uint32_t hr = u / EP;
-        const uint32_t ep = u - hr * EP;
-        if (hr != cur) {
-            for (uint32_t jb = 0; jb < DT; ++jb) {
-                noc.async_read(s_x, cbraw, x_page, {.page_id = hr * DT + jb}, {.offset_bytes = jb * x_page});
+        const uint32_t hp = u / EP;
+        const uint32_t ep = u - hp * EP;
+        const uint32_t hh = hp / RTP, r0 = (hp - hh * RTP) * GR;
+        if (hp != cur) {
+            for (uint32_t ri = 0; ri < GR; ++ri) {
+                const uint32_t r = r0 + ri < RT ? r0 + ri : RT - 1;
+                for (uint32_t jb = 0; jb < DT; ++jb) {
+                    noc.async_read(s_x, cbraw, x_page, {.page_id = (hh * RT + r) * DT + jb},
+                                   {.offset_bytes = (ri * DT + jb) * x_page});
+                }
             }
             noc.async_read_barrier();
-            cur = hr;
+            cur = hp;
         }
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             for (uint32_t m = 0; m < STEPS; ++m) {
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jc = j & 31;
-                volatile tt_l1_ptr uint16_t* src =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (j >> 5) * x_page);
-                cbxb.reserve_back(1);
-                volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb));
+                cbxb.reserve_back(GR);
+                for (uint32_t ri = 0; ri < GR; ++ri) {
+                    volatile tt_l1_ptr uint16_t* src =
+                        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
+                    volatile tt_l1_ptr uint32_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
 #pragma GCC unroll 8
-                for (uint32_t t = 0; t < 32; ++t) {
-                    dst[tile_el(t, 0)] = static_cast<uint32_t>(src[tile_el(t, jc)]) << 16;  // bf16 -> fp32, exact
+                    for (uint32_t t = 0; t < 32; ++t) {
+                        dst[tile_el(t, 0)] = static_cast<uint32_t>(src[tile_el(t, jc)]) << 16;  // bf16 -> fp32, exact
+                    }
                 }
-                cbxb.push_back(1);
+                cbxb.push_back(GR);
             }
         }
-        for (uint32_t k = 0; k < 2; ++k) {
-            cbo.wait_front(1);
-            noc.async_write(cbo, s_out, out_page, {.offset_bytes = 0}, {.page_id = hr * ET + 2 * ep + k});
-            noc.async_write_barrier();
-            cbo.pop_front(1);
+        for (uint32_t ri = 0; ri < GR; ++ri) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                cbo.wait_front(1);
+                if (r0 + ri < RT) {
+                    noc.async_write(cbo, s_out, out_page, {.offset_bytes = 0},
+                                    {.page_id = (hh * RT + r0 + ri) * ET + 2 * ep + k});
+                    noc.async_write_barrier();
+                }
+                cbo.pop_front(1);
+            }
         }
     }
 }

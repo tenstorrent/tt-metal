@@ -25,8 +25,10 @@ import ttnn
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
 _ALL = os.environ.get("MAGI2_A36", "0") == "1"
-A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL else "0") == "1"
-       for k in ("swiglu", "gate", "qk", "coefres", "postpair", "router2", "dm", "postv2")}  # fmt: skip
+# MAGI2_A36=1 turns on all but "dm" (no gain, job 252018) and "postpair" (superseded by "postv2")
+ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
+A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
+       for k in ALL_SET + ("postpair", "dm")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
