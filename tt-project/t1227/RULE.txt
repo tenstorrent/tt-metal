@@ -1,0 +1,9 @@
+RULE (task 1227), written 2026-12-03 05:10 PST, before any new clip of this task is opened.
+Never rewritten after a result.
+
+dark = more than 10 frames of the clip with mean luma (yuv Y, whole frame) under 0.85 x frame 0's mean luma.
+not dark = 10 frames or fewer under that line.
+
+Measured on the served-recipe export (x264 veryfast crf 17, no sharpen) made from the lossless frames;
+the lossless frames' own count is given beside it.
+An arm "removes the darkening" when job 411's request (ex4 pictures, seed 44, 6 s, 1344x768, 4 forwards) is not dark under it.
