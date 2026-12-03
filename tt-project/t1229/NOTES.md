@@ -675,3 +675,10 @@ Nothing here is approved, nothing was done.
 435.9 G free at 10:38 PST: 64 G above the 372 G line, so task #1239's leaf build (job 476) is not refused,
 and one more new leaf fits after it. Open leaves that go back by themselves: `data/t1200/dit_cache-main-s3hf`
 62.1 G (task #1200) and task #1239's leaf.
+
+## End of the watch (12:02 PST 12-03)
+
+- /home free: 528.5 G. Data folder: 831.3 G.
+- Submit check `fasth3-blx04-disk`: exit 0.
+- A new leaf needs 372 G free before its build; submits are refused under 300 G free or over 1300 G in the data folder.
+- Freed by this task: 190.4 G by du, about 148.7 G real, in 31 deletes (rows in `tt-project/t1147/deleted.log`).
