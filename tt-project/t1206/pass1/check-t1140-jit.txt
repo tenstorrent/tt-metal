@@ -1,0 +1,46 @@
+CHECK /home/smarton/fasth3/data/t1140/jit at 2026-12-02 23:29:40 PST, /home free 396146 M
+drwxrwxr-x 1 smarton smarton 160 2026-12-01 13:09 /home/smarton/fasth3/data/t1140/jit
+tt-metal-cache
+tt-metal-cache13535927564808533182
+tt-metal-cache721253017192913126
+du: 6684M; files 46994; hard-linked files 0
+btrfs (total exclusive shared, bytes): 6936383488  1731117056  5205266432  /home/smarton/fasth3/data/t1140/jit
+-- lines of open tasks' files naming t1140 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1203/leafcheck.sh:5:P=/home/smarton/fasth3/tt-metal/tt-project; B=$P/worktrees/t1140-land; W=/home/smarton/fasth3/data/t1194/tree-b6a77fd244e6
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_main1200.py:335:        if "seed" in req:  # the same checksum drive_t1140.py records: the first 16 hex of the sha256 of the float32 rows
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200.sh:31:B=$P/worktrees/t1140-land; BUILD=$(cat $D/COMMIT.build)
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200.sh:84:  DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1140_${LABEL}_collect.py
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200.sh:86:  (cd $R/tmp && T1140_ROOT=$R/tmp/collect T1140_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1140) || rc=$?
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200.sh:97:DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1140_${LABEL}_job.py
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200.sh:100:  --timeout=$((left - 15)) "$DRV" -k test_t1140 2>&1 | tee run.last.log | tee -a run.log
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_ours1200.py:3:A copy of task #1140's drive_t1140.py below this paragraph with one addition: the load row also records the pipeline
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_ours1200.py:8:drive_t1140.py: task #1140's clips of one model (label) in one blx04 job, lossless frames out (run1140.sh starts it).
+/home/smarton/fasth3/tt-metal/tt-project/t1200/drive_ours1200.py:147:def test_t1140(mesh_device):
+/home/smarton/fasth3/tt-metal/tt-project/t1200/blx04-submit.sh:2:# t1200 copy of t1186/blx04-submit.sh (itself from t1140/blx04-submit.sh; preemptable jobs). Submit one spec
+/home/smarton/fasth3/tt-metal/tt-project/t1200/prep1200.sh:17:for pair in /home/smarton/fasth3/data/t1140/jit-tip:jit-ours /home/smarton/fasth3/data/t1177/jit-main:jit-main; do
+/home/smarton/fasth3/tt-metal/tt-project/t1194/prep1194.sh:12:BW=$P/worktrees/t1140-land; SHA=$(head -1 $D/COMMIT.run); T=$R/tree-${SHA:0:12}
+/home/smarton/fasth3/tt-metal/tt-project/t1194/prep1194.sh:13:git -C $BW diff --quiet "$(cat $P/t1140/COMMIT.build)" $SHA -- ttnn tt_metal || { echo "PREP1194 the build's ttnn and tt_metal sources differ from $SHA"; exit 3; }
+/home/smarton/fasth3/tt-metal/tt-project/t1194/prep1194.sh:44:  J=$Q/t1187/jit-tip; [ -d $J ] || J=$Q/t1140/jit-tip
+/home/smarton/fasth3/tt-metal/tt-project/t1194/run1194.sh:8:# The commit is ltx-rt's tip (b6a77fd244e6); the libraries are task 1140's post-merge build (worktree t1140-land,
+/home/smarton/fasth3/tt-metal/tt-project/t1194/run1194.sh:19:B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build)
+/home/smarton/fasth3/tt-metal/tt-project/t1194/run1194.sh:20:[ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1194_INPUT task 1140's build is not finished clean"; exit 3; }
+/home/smarton/fasth3/tt-metal/tt-project/t1194/LEAVES.txt:28:/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land  the built libraries the twins run on (build e73131f2687c, task 1140's; read only)
+/home/smarton/fasth3/tt-metal/tt-project/t1188/prep1188.sh:17:BW=$P/worktrees/t1140-land
+/home/smarton/fasth3/tt-metal/tt-project/t1188/prep1188.sh:54:    J=$Q/t1187/jit-tip; [ -d $J ] || J=$Q/t1140/jit-tip
+/home/smarton/fasth3/tt-metal/tt-project/t1188/run1188.sh:16:B=$P/worktrees/t1140-land; BUILD=$(cat $D/COMMIT.build)  # the build past the weekly main merge
+/home/smarton/fasth3/tt-metal/tt-project/t1188/post1188.py:34:sys.path.insert(0, str(HERE.parent / "t1140"))
+/home/smarton/fasth3/tt-metal/tt-project/t1188/NOTES.md:29:  Tree: ltx-rt b6a77fd244e6 (`COMMIT.run`), build e73131f2687c (`COMMIT.build`, worktree t1140-land).
+/home/smarton/fasth3/tt-metal/tt-project/t1187/LEAVES.txt:24:Not a weight leaf, also reused by copy: the kernel cache /home/smarton/fasth3/data/t1140/jit-tip (the build
+/home/smarton/fasth3/tt-metal/tt-project/t1187/LEAVES.txt:25:e73131f2687c of tt-project/worktrees/t1140-land, whose ttnn and tt_metal sources equal today's ltx-rt tip
+/home/smarton/fasth3/tt-metal/tt-project/t1187/prep1187.sh:16:R=/home/smarton/fasth3/data/t1187; Q=/home/smarton/fasth3/data/t1140
+/home/smarton/fasth3/tt-metal/tt-project/t1187/prep1187.sh:17:BW=$P/worktrees/t1140-land
+/home/smarton/fasth3/tt-metal/tt-project/t1187/post1187.py:23:STRIP = Path(__file__).resolve().parent.parent / "t1140" / "strip1140.py"
+/home/smarton/fasth3/tt-metal/tt-project/t1187/measure1187.py:37:sys.path.insert(0, str(HERE.parent / "t1140"))  # -I leaves the script's folder out
+/home/smarton/fasth3/data/t1187/tmp/cpu_test.sh:2:# cpu_test.sh <tree> <pytest args...>: CPU-only pytest of a tree against the t1140-land build (no device opened).
+/home/smarton/fasth3/data/t1187/tmp/cpu_test.sh:4:B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land
+   (36 lines in all; 0 name t1140/jit itself)
+-- symlinks into it: 0 in the scan of 12-02 23:21:12 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued broker jobs of FastH3 or naming t1140: none
+CHECK ok: /home/smarton/fasth3/data/t1140/jit

@@ -1,0 +1,11 @@
+tt-project/t926/clip926.sh:3:# balance planning. 10Eros-Max v1.0 Turbo as sulphur serves it (/home/sulphur/models/v1/v1t.safetensors, read in
+tt-project/t926/clip926.sh:35:export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+tt-project/t926/clip926.sh:39:for e in audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 comfy_pruned_v1t_40222982712_resident_adaln text_encoder \
+tt-project/t925/spec-time.txt:8:NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors
+tt-project/t925/prep925.sh:35:for e in audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 comfy_pruned_v1t_40222982712_resident_adaln text_encoder \
+tt-project/t925/run925.sh:43:export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+tt-project/t925/spec-reuse.txt:8:NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors
+tt-project/t925/NVIDIA.md:42:it (`/home/sulphur/models/v1/v1t.safetensors`), 1344x768, 243 frames, shift 12, one DiT call a forward.
+tt-project/worktrees/t901/tt-project/t901/clip901.sh:22:export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+tt-project/t890/run890.sh:3:# (/home/sulphur/models/v1/v1t.safetensors, read in place), 10 s (243 frames), 8 forwards: the pre-pass arms of
+tt-project/t890/run890.sh:34:export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned

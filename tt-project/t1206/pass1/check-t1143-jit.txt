@@ -1,0 +1,13 @@
+CHECK /home/smarton/fasth3/data/t1143/jit at 2026-12-02 23:32:10 PST, /home free 397404 M
+drwxrwxr-x 1 smarton smarton 96 2026-12-02 13:31 /home/smarton/fasth3/data/t1143/jit
+tt-metal-cache
+tt-metal-cache13535927564808533182
+du: 4239M; files 27516; hard-linked files 0
+btrfs (total exclusive shared, bytes): 4403081216  1179054080  3224027136  /home/smarton/fasth3/data/t1143/jit
+-- lines of open tasks' files naming t1143 (this task's own left out):
+   (0 lines in all; 0 name t1143/jit itself)
+-- symlinks into it: 0 in the scan of 12-02 23:21:12 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued broker jobs of FastH3 or naming t1143: none
+CHECK ok: /home/smarton/fasth3/data/t1143/jit
