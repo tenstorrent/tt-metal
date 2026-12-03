@@ -1269,6 +1269,62 @@ def test_refiner_pass_time(mesh_device):
 
 
 @MESH
+@pytest.mark.timeout(1200)
+def test_refiner_layer_profile(mesh_device):
+    """Device profile (run under tracy) of warm refiner layers at MAGI2_SECONDS (default 10 s: 63x68x120, the
+    production size), cond sequence: a 3-layer refiner from MAGI2_REFINER_CACHE (layers 0, 1 multi-modality, 2
+    single); one warm-up call of layer 2 and layer 1, then the profiled calls (layer 2, then layer 1), each drained
+    from the profiler and synchronized (signposts `rlayer2` / `rlayer1`; PROF_PARTS=2 keeps the profiled calls)."""
+    from tracy import signpost
+
+    from models.tt_dit.models.transformers.magi2.transformer_magi2_refiner import Magi2RefinerTransformer
+
+    cache = _refiner_cache()
+    if not cache:
+        pytest.skip("set MAGI2_REFINER_CACHE")
+    seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    model = Magi2RefinerTransformer(pipe.layout, num_layers=3)
+    model.load_cache(cache)
+    (t_len, _, _), _ = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
+    seq = model.sequence(thw, TEXT_TOKENS[0])
+    model._set_k_chunk(seq.k_chunk)
+    rows = model.prepare_text(seq, text)
+    tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
+    x = torch.zeros(seq.n, model.pre_adapter.channels[0])
+    x[: seq.n_video, :48] = tv[seq.video_order]
+    v = model.pre_adapter.video_embedder(seq.to_device(x), dtype=ttnn.float32)
+    h0 = ttnn.add(ttnn.multiply(v, seq.masks[0]), rows)  # fp32 residual, as after layer 0
+    logger.info(f"refiner profile {seconds} s: latent {thw}, tokens {seq.n}, rows per device "
+                f"{seq.rows.rows_per_shard}, k chunk {seq.k_chunk}")  # fmt: skip
+    order = [2, 1]
+
+    def call(i, tag=None):
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+        if tag:
+            signpost(f"{tag}_start")
+        t0 = time.time()
+        out = model.layers[i](h0, seq.rope, seq.masks, seq.routing, seq.rows.padded_len)
+        ttnn.synchronize_device(mesh_device)
+        ms = 1000 * (time.time() - t0)
+        if tag:
+            signpost(f"{tag}_stop")
+        ttnn.ReadDeviceProfiler(mesh_device)
+        ttnn.deallocate(out)
+        return ms
+
+    warm = [call(i) for i in order]
+    logger.info(f"refiner warm-up layers {order}: {[round(t, 1) for t in warm]} ms")
+    time.sleep(1.0)
+    prof = [call(i, f"rlayer{i}") for i in order]
+    logger.info(f"PROFILED refiner layers {order}: {[round(t, 1) for t in prof]} ms (synchronized)")
+
+
+@MESH
 @pytest.mark.timeout(3600)
 def test_pipeline_magi2_refined(mesh_device):
     """Opt-in refined pipeline (MAGI2_REFINE=1): preview latent -> refiner (1920x1088, 5 steps, CFG 2) -> TurboVAED
