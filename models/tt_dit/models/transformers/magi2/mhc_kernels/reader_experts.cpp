@@ -62,12 +62,18 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
 
     const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+#if EX_SCATTER  // the deal's core d runs on core (d * EX_SCATTER) mod ncores (coprime): neighbours in the deal
+                // (pieces of one hot expert, small experts) spread over the grid instead of filling columns
+    const uint32_t deal_me = (me * EX_SCATTER_INV) % EX_NCORES;
+#else
+    const uint32_t deal_me = me;
+#endif
     cbplan.reserve_back(1);
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
 #if EX_DIAG & 4  // diagnostic: plan only
-    const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, plan + 1);
+    const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
 #else
-    const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, plan + 1);
+    const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
 #endif
     ASSERT(units <= EX_PLAN_CAP);
     plan[0] = units;
@@ -89,7 +95,9 @@ void kernel_main() {
 #endif
     auto read_block = [&](uint32_t g, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
+#if !EX_DNW  // EX_DNW: the writer reads the down weights
         cbdn.reserve_back(DN_TILES);
+#endif
 #if !(EX_DIAG & 1)  // diagnostic: no weight reads
         const uint32_t gu_page = (g * EX_J + j) * GU_TILES;
         for (uint32_t k = 0; k < GU_TILES; ++k) {
@@ -97,16 +105,20 @@ void kernel_main() {
             i = i < GU_TILES ? i : i - GU_TILES;
             noc.async_read(gu_acc, cbgu, TILE_BYTES, {.page_id = gu_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
+#if !EX_DNW
         const uint32_t dn_page = (g * HT + j * EX_NB) * EX_DT;
         for (uint32_t k = 0; k < DN_TILES; ++k) {
             uint32_t i = k + dn_rot;
             i = i < DN_TILES ? i : i - DN_TILES;
             noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
+#endif
         noc.async_read_barrier();
 #endif
         cbgu.push_back(GU_TILES);
+#if !EX_DNW
         cbdn.push_back(DN_TILES);
+#endif
     };
 
     for (uint32_t u = 0; u < units; ++u) {

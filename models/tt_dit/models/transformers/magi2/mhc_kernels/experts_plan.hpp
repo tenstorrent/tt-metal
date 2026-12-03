@@ -37,7 +37,8 @@ uint32_t deal(
     uint32_t* nunits) {
     uint32_t core = 0, rem = budget, units = 0;
     // a piece of k row tiles runs as ceil(k / mt_max) units, each reading the expert's weights once
-    const auto cost = [&](uint32_t k) { return k + wcost * ((k + mt_max - 1) / mt_max); };
+    // (mt_max == EX_MTMAX: the compile-time value, so the division is by a constant; the deal runs ~12 times)
+    const auto cost = [&](uint32_t k) { return k + wcost * ((k + EX_MTMAX - 1) / EX_MTMAX); };
     for (uint32_t g = 0; g < num_experts; ++g) {
         uint32_t t = tiles[g];
         uint32_t off = 0;

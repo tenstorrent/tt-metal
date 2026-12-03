@@ -23,7 +23,9 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t cb_plan = get_compile_time_arg_val(1);
     constexpr uint32_t cb_stamp = get_compile_time_arg_val(2);
-    constexpr auto y_args = TensorAccessorArgs<3>();
+    constexpr uint32_t cb_dn = get_compile_time_arg_val(3);
+    constexpr auto dn_args = TensorAccessorArgs<4>();
+    constexpr auto y_args = TensorAccessorArgs<dn_args.next_compile_time_args_offset()>();
     constexpr uint32_t ROW_BYTES = EX_DT * 32 * 2;
     const auto y_acc = TensorAccessor(y_args, y_addr, ROW_BYTES);
 
@@ -33,6 +35,16 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
     const uint32_t units = plan[0];
+#if EX_DNW
+    // EX_DNW: the down weights stream through this kernel (the writer's NoC) instead of the reader's: the reader and
+    // writer read the two weight halves over both NoCs. Same blocks in the same order as the reader's gate / up.
+    constexpr uint32_t TILE_BYTES = 32 * 32 * 2;
+    constexpr uint32_t DN_TILES = EX_NB * EX_DT;
+    constexpr uint32_t HT = EX_NB * EX_J;
+    const auto dn_acc = TensorAccessor(dn_args, get_common_arg_val<uint32_t>(2), TILE_BYTES);
+    CircularBuffer cbdn(cb_dn);
+    const uint32_t me_dn = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+#endif
 #if EX_STAMP
     const uint32_t t_plan_seen = get_timestamp_32b();
     uint32_t t_first = 0, tiles = 0;
@@ -44,6 +56,28 @@ void kernel_main() {
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * 4;
         const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
+#if EX_DNW
+        {
+#if EX_JROT
+            const uint32_t jr = (me_dn + 3 * u) % EX_J;
+#else
+            constexpr uint32_t jr = 0;
+#endif
+            for (uint32_t j = 0; j < EX_J; ++j) {
+                uint32_t jj = j + jr;
+                jj = jj < EX_J ? jj : jj - EX_J;
+                cbdn.reserve_back(DN_TILES);
+#if !(EX_DIAG & 1)
+                const uint32_t dn_page = (g * HT + jj * EX_NB) * EX_DT;
+                for (uint32_t i = 0; i < DN_TILES; ++i) {
+                    noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
+                }
+                noc.async_read_barrier();
+#endif
+                cbdn.push_back(DN_TILES);
+            }
+        }
+#endif
         for (uint32_t m = 0; m < mt; ++m) {
 #if EX_STAMP
             while (!cbo.pages_available_at_front(EX_DT)) {
@@ -77,7 +111,7 @@ void kernel_main() {
     // page: core, units, row tiles, reader start, plan done, writer saw the plan, first output, end
     const uint32_t t_end = get_timestamp_32b();
     const uint32_t stamp_addr = get_common_arg_val<uint32_t>(1);
-    constexpr auto s_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
+    constexpr auto s_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();  // after dn, y
     const auto s_acc = TensorAccessor(s_args, stamp_addr, 64);
     CircularBuffer cbs(cb_stamp);
     cbs.reserve_back(1);
