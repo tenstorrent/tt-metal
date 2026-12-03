@@ -15,7 +15,8 @@
 #define LLK_ZEROFLAG_OUTLINE 1
 
 // Optimization levels as the shared ring joint wrapper (ring_joint_sdpa.cpp): Blackhole unpack and pack at the kernel's
-// level, math at -O2; Wormhole math at -Os, unpack and pack at -O2; watcher builds size-optimized but Wormhole's unpack.
+// level, math at -O2; Wormhole math at -Os, unpack and pack at -O2; watcher builds size-optimized but Wormhole's
+// unpack.
 #if (defined(WATCHER_ENABLED) && !(defined(ARCH_WORMHOLE) && defined(TRISC_UNPACK))) || \
     (defined(ARCH_WORMHOLE) && defined(TRISC_MATH))
 #pragma GCC optimize("Os")
@@ -158,7 +159,8 @@ __attribute__((optimize("Os"))) void kernel_main() {
         logical_nt = ckernel::read_tile_value(derived_cb, 0, ring_joint::kDerivedLogicalNt);
         rotation.q_pre_wrap_start_tile = ckernel::read_tile_value(derived_cb, 0, ring_joint::kDerivedQPreWrapStartTile);
         rotation.q_pre_wrap_tile_count = ckernel::read_tile_value(derived_cb, 0, ring_joint::kDerivedQPreWrapTileCount);
-        rotation.q_post_wrap_start_tile = ckernel::read_tile_value(derived_cb, 0, ring_joint::kDerivedQPostWrapStartTile);
+        rotation.q_post_wrap_start_tile =
+            ckernel::read_tile_value(derived_cb, 0, ring_joint::kDerivedQPostWrapStartTile);
         rotation.q_valid_tile_count = ckernel::read_tile_value(derived_cb, 0, ring_joint::kDerivedQValidTileCount);
         if constexpr (num_lanes > 1) {
             for (uint32_t lane = 0; lane < num_lanes; ++lane) {
@@ -186,8 +188,9 @@ __attribute__((optimize("Os"))) void kernel_main() {
     init_sdpa_streaming_semaphores();
     CircularBuffer(col_identity).wait_front(1);
 
-    const uint32_t ring_index = ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
-        fused_op_indexer.seq.ring_index, mesh_rows, mesh_cols, snake_orientation);
+    const uint32_t ring_index =
+        ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
+            fused_op_indexer.seq.ring_index, mesh_rows, mesh_cols, snake_orientation);
     // Sequence-frame masks: the chunk groups' geometry, the logical length and the Q slab's rotation segments.
     recipe_ring_frame.group_tiles = chunk_size_t;
     recipe_ring_frame.region_tiles = kv_region_Nt;
@@ -236,10 +239,9 @@ __attribute__((optimize("Os"))) void kernel_main() {
             kv_pad_rotation_enabled ? &q_mapping : nullptr,
             sliding_local_first);
         ASSERT(plan.is_valid && plan.total_k_chunk_count > 0);
-        const uint32_t q_tile0 =
-            kv_pad_rotation_enabled
-                ? q_chunk * Sq_chunk_t
-                : logical_nt - ring_size * q_local_padded_Nt + ring_index * q_local_padded_Nt + q_chunk * Sq_chunk_t;
+        const uint32_t q_tile0 = kv_pad_rotation_enabled ? q_chunk * Sq_chunk_t
+                                                         : logical_nt - ring_size * q_local_padded_Nt +
+                                                               ring_index * q_local_padded_Nt + q_chunk * Sq_chunk_t;
         // Q tile rows that have seen a visible key (RecipeRingMask::reduce); a row maps to no position counts as
         // seen. Key tile k reaches every row of Q tile q iff k <= q and (q - k) * 32 < window.
         static_assert(Sq_chunk_t <= 32, "one bit per Q tile row");

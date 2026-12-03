@@ -1088,4 +1088,3 @@ ALWI void matmul_blocks(
     }
     cb_in1.pop_front(K * N);
 }
-
