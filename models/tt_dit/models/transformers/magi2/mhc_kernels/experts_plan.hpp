@@ -127,7 +127,60 @@ uint32_t deal(
     return core + (rem < budget ? 1 : 0);
 }
 
+// a44 PLAN2: the smallest budget for weight cost w alone (the same search as make_plan's), with the deal's stats
+// [most row tiles on a core, units]; run on the writer RISC for w = 0 while the reader searches w = wcost.
+FORCE_INLINE uint32_t search_one(
+    volatile tt_l1_ptr uint32_t* counts,
+    uint32_t num_experts,
+    uint32_t max_rows,
+    uint32_t mt_max,
+    uint32_t w,
+    uint32_t ncores,
+    uint32_t* stats) {
+    uint16_t tiles[EX_G];
+    uint32_t total = 0, pieces = 0;
+    for (uint32_t g = 0; g < num_experts; ++g) {
+        uint32_t c = counts[g];
+        c = c < max_rows ? c : max_rows;
+        tiles[g] = (c + 31) >> 5;
+        total += tiles[g];
+        pieces += (tiles[g] + mt_max - 1) / mt_max;
+    }
+    stats[0] = stats[1] = 0;
+    if (total == 0) {
+        return 0;
+    }
+    uint32_t dummy = 0;
+    uint32_t lo = (total + pieces * w + ncores - 1) / ncores, hi = total + pieces * w + w + 1;
+#if EX_GALLOP
+    for (uint32_t step = 1; lo + step < hi; step = 2 * step + 1) {
+        if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, lo + step - 1, 0, nullptr, &dummy) <= ncores) {
+            hi = lo + step - 1;
+            break;
+        }
+        lo = lo + step;
+    }
+#endif
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, mid, 0, nullptr, &dummy) <= ncores) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    while (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, lo, 0, nullptr, &dummy, stats) > ncores) {
+        ++lo;
+    }
+    return lo;
+}
+
 // Smallest budget whose deal fits on ncores cores, then this core's units. Returns the unit count.
+// a44 PLAN2 (EX_WAUTO): ext() returns the w = 0 search's [budget, stats0, stats1] (the writer's); nullptr: here.
+struct NoExt {
+    const uint32_t* operator()() const { return nullptr; }
+};
+template <typename Ext = NoExt>
 FORCE_INLINE uint32_t make_plan(
     volatile tt_l1_ptr uint32_t* counts,
     uint32_t num_experts,
@@ -136,7 +189,8 @@ FORCE_INLINE uint32_t make_plan(
     uint32_t wcost,
     uint32_t ncores,
     uint32_t me,
-    volatile tt_l1_ptr uint32_t* out) {
+    volatile tt_l1_ptr uint32_t* out,
+    Ext ext = Ext()) {
     uint16_t tiles[EX_G];
     uint32_t total = 0, pieces = 0;
     for (uint32_t g = 0; g < num_experts; ++g) {
@@ -182,7 +236,15 @@ FORCE_INLINE uint32_t make_plan(
     // EX_WAUTO = k: deal with weight cost 0 (row tiles balanced, more weight reads) or wcost (whole experts, fewer
     // reads), whichever has the lower k * (most row tiles on a core) + (units: weight reads, the DRAM traffic)
     uint32_t s0[2], s1[2];
-    const uint32_t b0 = search(0, s0), b1 = search(wcost, s1);
+    const uint32_t b1 = search(wcost, s1);
+    uint32_t b0;
+    if (const uint32_t* e = ext()) {  // the writer's w = 0 search (the same values as search(0, s0))
+        b0 = e[0];
+        s0[0] = e[1];
+        s0[1] = e[2];
+    } else {
+        b0 = search(0, s0);
+    }
     const bool pick0 = EX_WAUTO * s0[0] + s0[1] <= EX_WAUTO * s1[0] + s1[1];
     budget = pick0 ? b0 : b1;
     wcost = pick0 ? 0 : wcost;

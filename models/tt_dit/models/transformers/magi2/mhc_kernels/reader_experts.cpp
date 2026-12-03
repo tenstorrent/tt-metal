@@ -103,6 +103,25 @@ void kernel_main() {
             p[3] = rows > m0 * 32 ? rows - m0 * 32 : 0;
         }
     }
+#elif EX_PLAN2 && EX_WAUTO && !(EX_DIAG & 4)
+    // a44 PLAN2: the writer RISC runs the w = 0 budget search (mailbox CB EX_CB_MBOX words 0-2, then semaphore
+    // EX_PLAN2_SEM = 1) while this one runs the w = wcost search: the same plan as make_plan alone
+    uint32_t ext_vals[3];
+    const auto ext = [&]() -> const uint32_t* {
+        volatile tt_l1_ptr uint32_t* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EX_PLAN2_SEM));
+        do {
+            invalidate_l1_cache();
+        } while (*flag == 0);
+        invalidate_l1_cache();
+        CircularBuffer cbmb(EX_CB_MBOX);
+        volatile tt_l1_ptr uint32_t* mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbmb.get_write_ptr());
+        ext_vals[0] = mb[0];
+        ext_vals[1] = mb[1];
+        ext_vals[2] = mb[2];
+        return ext_vals;
+    };
+    const uint32_t units =
+        experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1, ext);
 #elif EX_DIAG & 4  // diagnostic: plan only
     const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
 #else

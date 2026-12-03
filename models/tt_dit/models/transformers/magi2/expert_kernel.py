@@ -71,6 +71,13 @@ CFG = {
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
     "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
+    # a44 (the routed part's overhead; each bit-identical, default off until measured):
+    # xrmag 1: x untilized before the MoE all-gather (1/8 of the rows per device) and gathered row-major, instead of
+    #   untilizing the gathered x_all; nomask 1: no gtz mask on the routing-index path (it is not used there);
+    # plan2 1: the deal's two weight-cost searches (wauto) split over the reader and the writer RISC
+    "xrmag": int(os.environ.get("MAGI2_EXPK_XRMAG", "0")),
+    "nomask": int(os.environ.get("MAGI2_EXPK_NOMASK", "0")),
+    "plan2": int(os.environ.get("MAGI2_EXPK_PLAN2", "0")),
     "stamp": 0,  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
 }
 
@@ -96,6 +103,7 @@ def cfg() -> dict:
 _PROGRAMS: dict[tuple, tuple] = {}
 LAST_STAMP: list = []  # [stamp tensor] of the last routed_experts call with CFG["stamp"]
 CB_STAMP = 9
+CB_MBOX = 10  # a44 PLAN2: the writer's budget search result + its counts copy
 STAMP_WORDS = 16
 
 
@@ -160,12 +168,12 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
-    key += lp + (("duo",) if c["duo"] else ())
+    key += lp + (("duo",) if c["duo"] else ()) + (("plan2",) if c["plan2"] else ())
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
                                                               il, c, fidelity)  # fmt: skip
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
-                                      dn.buffer_address()]  # fmt: skip
+                                      dn.buffer_address(), counts.buffer_address()]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
@@ -447,6 +455,10 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))),
     ]  # fmt: skip
     sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    plan2 = int(bool(c["plan2"] and c["wauto"] and not c["duo"] and not (c["diag"] & 4)))
+    defines += [("EX_PLAN2", str(plan2)), ("EX_PLAN2_SEM", "0"), ("EX_CB_MBOX", str(CB_MBOX))]
+    if plan2:  # a44: semaphore 0 = the writer's w = 0 search is in the mailbox CB
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)]
     if c["duo"]:
         # a39 DUO: core me = x * grid.y + y pairs with me ^ 1 (the same column when grid.y is even); 0 / 1 gate / up,
         # 2 / 3 down: the partner's slot free / its half landed. Both cores of a pair run the same units in the same
@@ -495,10 +507,13 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
     ]
     if stamp is not None:
         cbs.append(cb(CB_STAMP, 1, ttnn.uint32, 4 * STAMP_WORDS))
+    if plan2:
+        cbs.append(cb(CB_MBOX, 1, ttnn.uint32, rounded(64 + 4 * groups)))
     acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
     reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_rm) + acc(x_row_index) + acc(counts)
     reader_ct += acc(gu) + acc(dn)
     writer_ct = [CB_OUT, CB_PLAN, CB_STAMP, CB_DN] + acc(dn) + acc(y) + (acc(stamp) if stamp is not None else [])
+    writer_ct += acc(counts) if plan2 else []
     compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -510,7 +525,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
                               common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(), defines=defines),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_experts.cpp"), core_ranges=cores,
                               compile_time_args=writer_ct, runtime_args=writer_rt,
-                              common_runtime_args=[0] * 3,
+                              common_runtime_args=[0] * 4,
                               config=ttnn.WriterConfigDescriptor(), defines=defines),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_experts.cpp"), core_ranges=cores,
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,

@@ -13,6 +13,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "experts_plan.hpp"
+#include "store_fence.hpp"
 
 #ifndef MEM_L1_ARC_FW_SCRATCH
 #define MEM_L1_ARC_FW_SCRATCH 16  // Blackhole dev_mem_map.h
@@ -30,6 +31,32 @@ void kernel_main() {
     const auto y_acc = TensorAccessor(y_args, y_addr, ROW_BYTES);
 
     Noc noc;
+#if EX_PLAN2 && EX_WAUTO && !EX_DUO && !(EX_DIAG & 4)
+    {
+        // a44 PLAN2: the deal's w = 0 budget search here, while the reader runs the w = wcost one (reader_experts.cpp)
+#if EX_STAMP
+        constexpr auto s_args0 = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
+        constexpr auto c_args = TensorAccessorArgs<s_args0.next_compile_time_args_offset()>();
+#else
+        constexpr auto c_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
+#endif
+        const auto c_acc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(3), EX_G * 4);
+        CircularBuffer cbmb(EX_CB_MBOX);
+        const uint32_t mb_l1 = cbmb.get_write_ptr();
+        noc.async_read(c_acc, CoreLocalMem<uint32_t>(mb_l1 + 64), EX_G * 4, {.page_id = 0}, {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mb_l1);
+        uint32_t st[2];
+        const uint32_t b0 = experts_plan::search_one(mb + 16, EX_G, EX_N, EX_MTMAX, 0, EX_NCORES, st);
+        mb[0] = b0;
+        mb[1] = st[0];
+        mb[2] = st[1];
+        EX_STORE_FENCE();  // the results land in L1 before the flag
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EX_PLAN2_SEM)) = 1;
+        EX_STORE_FENCE();
+    }
+#endif
     CircularBuffer cbo(cb_out), cbplan(cb_plan);
     cbplan.wait_front(1);
     invalidate_l1_cache();

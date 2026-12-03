@@ -818,12 +818,13 @@ class CoreMultiHeadMoE(Module):
         n = x_all.shape[2]
         rm = ttnn.ROW_MAJOR_LAYOUT
         # (lossless: _use_expk = the expert kernel on, bf16; low precision: on the expert kernel with lp_idx)
-        if (EXPIDX["on"] and COMBINE_KERNEL["on"] and self._use_expk()
-                and (self.lp_expk_fidelity is None or self.lp_idx) and expert_kernel.index_supported(wl)):  # fmt: skip
+        if self._idx_path(wl):
             # routing index as kernels (expert_kernel.routing_index / combine_idx): the same rows, bit-identical
             EXPIDX["calls"] = EXPIDX.get("calls", 0) + 1
             x_row_index, counts, tables = expert_kernel.routing_index(wl)
-            x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm)
+            # (a44 xrmag: x_all gathered row-major already)
+            x_rm = ttnn.reshape(x_all, [hl * n, d]) if x_all.layout == rm else ttnn.to_layout(
+                ttnn.reshape(x_all, [hl * n, d]), rm)  # fmt: skip
             y = self._routed_rows(x_rm, x_row_index, counts, n)
             if self.sections:
                 self.sections.mark("fused_experts")
@@ -833,6 +834,10 @@ class CoreMultiHeadMoE(Module):
             for t in (y, tables[0], tables[1], *tables[3:]):  # tables[3]: the combine's mask rows (a35 cmask)
                 ttnn.deallocate(t)
             return ttnn.reshape(combined, [1, hl, n, d])
+        if x_all.layout != ttnn.TILE_LAYOUT:
+            x_all = ttnn.to_layout(x_all, ttnn.TILE_LAYOUT)
+        if mask is None:
+            mask = ttnn.gtz(wl)
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)
         y = self._routed_rows(x_rm, x_row_index, counts, n)
         if self.sections:
@@ -853,6 +858,15 @@ class CoreMultiHeadMoE(Module):
         )  # [1, 1, hl * n, d]  # fmt: skip
         ttnn.deallocate(y)
         return ttnn.reshape(to_bf16(combined), [1, hl, n, d])
+
+    def _idx_path_static(self) -> bool:
+        """_idx_path without the routing weights' checks (known before they exist)."""
+        return (EXPIDX["on"] and COMBINE_KERNEL["on"] and self._use_expk()
+                and (self.lp_expk_fidelity is None or self.lp_idx))  # fmt: skip
+
+    def _idx_path(self, wl: ttnn.Tensor) -> bool:
+        """_fused_experts takes the routing-index kernel path (expert_kernel.routing_index / combine_idx)."""
+        return self._idx_path_static() and expert_kernel.index_supported(wl)
 
     def _routed_rows(self, x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, n: int) -> ttnn.Tensor:
         """The routed expert rows [g_count * n, d] bf16 row-major (region g at g * n): the expert kernel, or the fused
@@ -1588,7 +1602,23 @@ class CoreMultiHeadMoE(Module):
         from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER
 
-        x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        x_all = None
+        if self.fused_experts and self._idx_path_static() and expert_kernel.cfg()["xrmag"] and not NAN_WATCH["on"]:
+            # a44 xrmag: untilize this device's rows (1/8 of x_all) and gather row-major: the expert kernel reads
+            # x_all as rows (bit-identical; _fused_experts skips its untilize of the gathered x)
+            try:
+                x_rm_heads = ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT)
+                x_all = lm.all_gather(lay.ccl_manager, x_rm_heads, dim=2, mesh_axis=lay.sp_axis,
+                                      use_hyperparams=CCL_HYPER["on"])  # fmt: skip
+                ttnn.deallocate(x_rm_heads)
+            except Exception as e:  # noqa: BLE001 - any rejection: the tiled all-gather from then on
+                expert_kernel.CFG["xrmag"] = 0
+                expert_kernel.FAST["cfg"].pop("xrmag", None)
+                logger.warning(f"row-major MoE all-gather failed, gathering tiles: {type(e).__name__}: {e}")
+                x_all = None
+        if x_all is None:
+            x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis,
+                                  use_hyperparams=CCL_HYPER["on"])  # fmt: skip
         w_bf16 = to_bf16(weights)
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = self._local_weights(w_bf16) if MOE_A2A["on"] and lay.sp > 1 else None
@@ -1598,7 +1628,12 @@ class CoreMultiHeadMoE(Module):
         if sec:
             sec.mark("all_gather")
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
-        mask = ttnn.gtz(wl)
+        if self.fused_experts and expert_kernel.cfg()["nomask"] and not NAN_WATCH["on"] and self._idx_path(wl):
+            mask = None  # a44 nomask: the routing-index path does not use it
+        else:
+            mask = ttnn.gtz(wl)
+        if x_all.layout != ttnn.TILE_LAYOUT and not (self.fused_experts and self._idx_path(wl)):
+            x_all = ttnn.to_layout(x_all, ttnn.TILE_LAYOUT)  # (xrmag, but the index path is not taken)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
             _canary("weights", wl.device())
             combined = self._fused_experts(x_all, wl, mask)
