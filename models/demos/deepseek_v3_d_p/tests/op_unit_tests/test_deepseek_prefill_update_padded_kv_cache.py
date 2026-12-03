@@ -2051,7 +2051,8 @@ def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
     ],
     indirect=["mesh_device"],
 )
-@pytest.mark.parametrize("chunk_local", [128, 640], ids=["c128", "c640"])
+# c10240 puts several units on a core, some starting a tile row (RoPE) mid-core; its inputs live in DRAM.
+@pytest.mark.parametrize("chunk_local", [128, 640, 10240], ids=["c128", "c640", "c10240"])
 @pytest.mark.parametrize("path", ["scalar", "metadata"])
 @pytest.mark.parametrize("clamp", [False, True], ids=["full", "clamped"])
 @pytest.mark.timeout(0)
@@ -2060,6 +2061,7 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_ax
     byte for byte, per_token_cast_to_fp8(round_scale_to_power_of_two=True) followed by the scaled split write,
     over consecutive chunks at aligned and unaligned starts, on the scalar and metadata paths, with and
     without a valid_global clamp."""
+    input_memory_config = ttnn.DRAM_MEMORY_CONFIG if chunk_local > 640 else ttnn.L1_MEMORY_CONFIG
     if not is_blackhole():
         pytest.skip("FP8_E4M3 is Blackhole-only")
     sp = mesh_device.shape[sp_axis]
@@ -2086,13 +2088,13 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_ax
     shard_dims[sp_axis] = 2  # the chunk split over SP, replicated over TP, as MLA's KV stem output is
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
 
-    def to_device(t, memory_config=ttnn.L1_MEMORY_CONFIG):
+    def to_device(t):
         return ttnn.from_torch(
             t,
             device=mesh_device,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            memory_config=memory_config,
+            memory_config=input_memory_config,
             mesh_mapper=mapper,
         )
 
@@ -2116,7 +2118,7 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_ax
                 latent[..., :7, :128] = 0  # all-zero blocks take the clamped scale
                 rope = torch.randn(1, 1, chunk_global, 64, dtype=torch.bfloat16)
                 tt_latent, tt_rope = to_device(latent), to_device(rope)
-                valid = start + chunk_global - 5 * ttnn.TILE_SIZE - 3 if clamp else None
+                valid = start + chunk_global * 3 // 4 - 3 if clamp else None
                 if path == "metadata":
                     meta = [scalar_tensor(user), scalar_tensor(start)]
                     position = dict(valid_global=scalar_tensor(valid) if clamp else None)

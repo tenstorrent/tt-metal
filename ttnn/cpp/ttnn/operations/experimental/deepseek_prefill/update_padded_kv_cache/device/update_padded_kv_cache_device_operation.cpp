@@ -298,6 +298,12 @@ void validate_runtime_args(
         tensor_args.input.layout());
 
     TT_FATAL(!tensor_args.scales.has_value() || tensor_args.rope.has_value(), "scales requires a RoPE input");
+    // The scaled-FP8 writers place each field at a fixed byte offset inside one cache page per token.
+    const auto holds_packed_rows = [](const Tensor& t) {
+        namespace packed = ttnn::operations::experimental::deepseek_prefill::pack_scaled_fp8_kv_cache;
+        return t.logical_shape()[-1] == packed::PACKED_ROW_BYTES && t.padded_shape()[-1] == packed::PACKED_ROW_BYTES &&
+               t.mesh_buffer().page_size() == packed::PACKED_ROW_BYTES;
+    };
     if (tensor_args.scales.has_value()) {
         namespace packed = ttnn::operations::experimental::deepseek_prefill::pack_scaled_fp8_kv_cache;
         const auto& input = tensor_args.input;
@@ -305,7 +311,9 @@ void validate_runtime_args(
             cache.layout() == Layout::ROW_MAJOR && cache.dtype() == DataType::FP8_E4M3,
             "scaled split write requires ROW_MAJOR FP8 cache");
         TT_FATAL(
-            cache.padded_shape()[-1] == packed::PACKED_ROW_BYTES, "scaled cache row width must match packed format");
+            holds_packed_rows(cache),
+            "scaled cache pages must each hold one whole {}-byte packed row",
+            packed::PACKED_ROW_BYTES);
         TT_FATAL(
             input.padded_shape().rank() == 4 && input.padded_shape()[0] == 1 && input.padded_shape()[1] == 1,
             "scaled split inputs must be 4D single-batch, single-head");
@@ -339,8 +347,8 @@ void validate_runtime_args(
         const auto& input = tensor_args.input;
         const auto& rope = *tensor_args.rope;
         TT_FATAL(
-            cache.layout() == Layout::ROW_MAJOR && cache.padded_shape()[-1] == packed::PACKED_ROW_BYTES,
-            "quantizing write requires a ROW_MAJOR scaled-FP8 cache of packed width {}",
+            cache.layout() == Layout::ROW_MAJOR && holds_packed_rows(cache),
+            "quantizing write requires a ROW_MAJOR scaled-FP8 cache whose pages each hold one {}-byte packed row",
             packed::PACKED_ROW_BYTES);
         for (const auto& [field, name, width] :
              {std::tuple{&input, "latent", packed::LATENT_WIDTH}, std::tuple{&rope, "rope", packed::ROPE_WIDTH}}) {
