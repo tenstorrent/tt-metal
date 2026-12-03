@@ -84,6 +84,10 @@ FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1",
         "cfg": {"act": 1, "dnw": 1, "wcost": 6, "wauto": 20, "gallop": 1, "iscan": 1, "cdense": 1, "cmask": 1}}  # fmt: skip
 
 
+# a39: DUO on top of FAST (pass A/B name "expkduo": FAST vs FAST + DUO_CFG)
+DUO_CFG = {"duo": 1, "wcost": 0, "wauto": 0}
+
+
 def cfg() -> dict:
     """The kernel configuration in effect: CFG, with FAST["cfg"] on top when FAST is on."""
     return {**CFG, **FAST["cfg"]} if FAST["on"] else CFG
