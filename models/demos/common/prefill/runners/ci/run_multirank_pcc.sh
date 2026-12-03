@@ -69,14 +69,8 @@ sc4_rr_layout() {
   RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
   # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
-  # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
-  # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
-  # per forward reports through the completion router.
-  if [ "${VARIANT%_packed*}" != "${VARIANT}" ]; then
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
-  else
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
-  fi
+  # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
+  # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
   # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
   # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
   RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
