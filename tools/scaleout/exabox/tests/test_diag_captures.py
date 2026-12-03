@@ -918,7 +918,7 @@ class TestAerRate(unittest.TestCase):
     def test_a_count_that_went_down_restarted_and_counts_whole(self):
         before = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 5, "chip correctable TOTAL_ERR_COR": 10}}
         after = {"0000:81:00.0": {"chip nonfatal TOTAL_ERR_NONFATAL": 2, "chip correctable TOTAL_ERR_COR": 3}}
-        self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), ["AER FAIL 81:00.0 (tray 4): corr +3, nonfatal +2 x"])
+        self.assertEqual(aer.aer_lines(before, after, "x"), ["AER FAIL 81:00.0 (tray 4): corr +3, nonfatal +2 x"])
 
     def test_a_root_port_over_the_rate_warns(self):
         d = Fake(self).d
@@ -936,12 +936,14 @@ class TestAerRate(unittest.TestCase):
         counts = {"0000:41:00.0": {"chip correctable TOTAL_ERR_COR": 1, "root port correctable TOTAL_ERR_COR": 7}}
         self.assertEqual(aer.port_corrected(counts, ["0000:41:00.0"], Fake(self).d / "no-port"), 8)
 
-    def test_corr_min_new_correctable_errors_warn_one_fewer_do_not(self):
+    def test_any_new_correctable_error_on_a_chip_s_own_link_warns_at_stage_end(self):
         before = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10}}
-        for n, want in ((aer.CORR_MIN, ["AER WARN 81:00.0 (tray 4): corr +2 x"]), (aer.CORR_MIN - 1, [])):
+        for n, want in ((1, ["AER WARN 81:00.0 (tray 4): corr +1 x"]), (0, [])):
             with self.subTest(n=n):
                 after = {"0000:81:00.0": {"chip correctable TOTAL_ERR_COR": 10 + n}}
-                self.assertEqual(aer.aer_lines(before, after, 0.0, "x"), want)
+                self.assertEqual(aer.aer_lines(before, after, "x"), want)
+        # The run window keeps its own floor: the same one error is background there.
+        self.assertEqual(aer.aer_check({"0000:81:00.0": {"corr": 1}}, 0.0).status, aer.PASS)
 
 
 class TestJudgeBounds(unittest.TestCase):

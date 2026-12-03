@@ -1385,9 +1385,7 @@ def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> lis
         if ln := load_line(d, s["t0"], step):
             log(ln)
         out += _power_lines(d, s, step, st) + _aer_rate(d, s["t0"], step)
-        out += aer.aer_lines(
-            s["aer"], now := aer.read_aer(PCI.parents[2]), (time.time() - s["t0"]) / 3600, f"during {step}"
-        )
+        out += aer.aer_lines(s["aer"], now := aer.read_aer(PCI.parents[2]), f"during {step}")
         st["aer_last"] = now
     if args.brick_mux:
         if s and (ln := _brick_load(d, step, s["t0"])):
@@ -1411,7 +1409,7 @@ def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
         _evidence(bmc, st, d, f"the {step} reset", trays, args)
     last = st.get("aer_last") or (st.get("stage") or {}).get("aer")
     st["aer_last"] = now = aer.read_aer(PCI.parents[2])
-    return aer.aer_lines(last, now, 0.0, f"before {step}") if last is not None else []
+    return aer.aer_lines(last, now, f"before {step}") if last is not None else []
 
 
 def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None = None) -> list[str]:

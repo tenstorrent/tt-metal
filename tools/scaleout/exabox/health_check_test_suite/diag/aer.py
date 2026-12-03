@@ -122,14 +122,19 @@ def aer_new(before: dict, after: dict) -> dict[str, dict[str, int]]:
     return new
 
 
-def judge(new: dict, hours: float) -> tuple[dict, dict]:
+# Correctable errors are normal background: over a run (aer_check) they WARN only at this many new ones and per hour.
+CORR_MIN = 2
+CORR_PER_HOUR = 6.0
+
+
+def judge(new: dict, hours: float, corr_min: int = CORR_MIN) -> tuple[dict, dict]:
     """The chips of *new* (aer_new's result) that FAIL (new nonfatal or fatal errors) and those that WARN (correctable
-    ones at CORR_MIN and CORR_PER_HOUR, and not already FAIL)."""
+    ones at *corr_min* and CORR_PER_HOUR over *hours*, and not already FAIL)."""
     bad = {b: d for b, d in new.items() if d.get("nonfatal") or d.get("fatal")}
     noisy = {
         b: d
         for b, d in new.items()
-        if d.get("corr", 0) >= CORR_MIN and d["corr"] >= CORR_PER_HOUR * hours and b not in bad
+        if d.get("corr", 0) >= corr_min and d["corr"] >= CORR_PER_HOUR * hours and b not in bad
     }
     return bad, noisy
 
@@ -201,9 +206,6 @@ def aer_check(new: dict, hours: float, chips: int = 0, missing: dict | None = No
 # The captures CLI's view: per-stage lines from read_aer's TOTAL_ERR_* counts, root-port rates and kernel events.
 SEVERITY = {"corr": "correctable", "nonfatal": "nonfatal", "fatal": "fatal"}
 
-# Correctable errors are normal background; they WARN only at this many new ones and this many per hour.
-CORR_MIN = 2
-CORR_PER_HOUR = 6.0
 RATE_PER_MIN = 500  # corrected errors a minute on one root port that WARN as a weak link
 BDF = re.compile(r"\b([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b")
 
@@ -241,10 +243,11 @@ def kernel_events(lines) -> dict[str, list[int]]:
     return ev
 
 
-def aer_lines(before: dict, after: dict, hours: float, when: str) -> list[str]:
+def aer_lines(before: dict, after: dict, when: str) -> list[str]:
     """'AER FAIL 81:00.0 (tray 4): nonfatal +1 <when>' per chip between two read_aer reads: FAIL on uncorrectable new
-    errors, WARN on correctable ones at CORR_MIN and CORR_PER_HOUR. A count that went down was restarted (the chip
-    dropped off and came back): it all counts, and so does every count of a chip that was not in *before*."""
+    errors, WARN on any correctable one (a chip's own link; root ports are judged by their rate in _aer_rate). A count
+    that went down was restarted (the chip dropped off and came back): it all counts, and so does every count of a chip
+    that was not in *before*."""
 
     def totals(read: dict) -> dict[str, dict[str, int]]:
         return {
@@ -253,7 +256,7 @@ def aer_lines(before: dict, after: dict, hours: float, when: str) -> list[str]:
         }
 
     new = aer_new(totals(before), totals(after))
-    bad, noisy = judge(new, hours)
+    bad, noisy = judge(new, 0.0, corr_min=1)
     return [
         f"AER {'FAIL' if b in bad else 'WARN'} {b.split(':', 1)[-1]} (tray {(parse_bdf_physical(b) or (None,))[0]}): "
         + ", ".join(f"{k} +{n}" for k, n in new[b].items())
