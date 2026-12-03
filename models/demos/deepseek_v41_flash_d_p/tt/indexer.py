@@ -62,6 +62,7 @@ from models.demos.common.bringup.testing import profiler
 
 from . import ccl, cores, index_keys
 from . import mm_configs as mm
+from . import store_api
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, cast, dense_dtype, gemm_dtype, gemm_input, tp_sum
 from .cores import from_torch, max_grid, mm_cores, sub_cores, sub_cores_tiled, to_rm
@@ -412,6 +413,9 @@ class TtIndexer:
         compressor rounded each chunk's keys into it once; never freed here). INDEX_K_SOURCE=served (P.76): the served
         192-byte rows of [0, the chunk's end) decoded into the source's shared bfloat8_b buffer (tt/index_keys.keys;
         the history usually prefetched at the engram wait; never freed here)."""
+        if store_api.key_block_on():  # pone ST2-P3 (INDEX_K_SOURCE=store): the store's block-cyclic key cache, as it is
+            assert self.k_dtype == ttnn.bfloat8_b, "INDEX_K_SOURCE=store needs INDEX_K_FORMAT=bfp8"
+            return store_api.key_block_view(cache.store_role)
         if getattr(cache, "k_served", False):
             assert self.k_dtype == ttnn.bfloat8_b, "INDEX_K_SOURCE=served needs INDEX_K_FORMAT=bfp8"
             return index_keys.keys(cache, start)
@@ -598,7 +602,9 @@ class TtIndexer:
         # (LOWBIT_HOST=on with INDEX_K_FORMAT=bfp4 / bfp8: the keys are the layer's persistent buffer, never freed; a memo
         # holds it as Kept, which its drop leaves alone; INDEX_K_COPY=bfp8, P.41: the cache's own bfp8 copy, likewise)
         k_kept = (self.lowbit_host and self.k_dtype != ttnn.bfloat16) or cache.k8 is not None
-        k_kept = k_kept or getattr(cache, "k_served", False)  # (P.76: the shared decoded-key buffer)
+        k_kept = k_kept or getattr(
+            cache, "k_served", False
+        )  # (P.76: the shared decoded-key buffer; ST2-P3: the store's)
         if k_local is None:
             k_local = self._keys(cache, start)
             if shared:  # INDEXER_GLUE=on (P.16): the re-index layers score the same tiled keys (L24 = L20's)

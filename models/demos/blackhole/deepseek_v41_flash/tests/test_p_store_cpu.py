@@ -1596,3 +1596,100 @@ def test_kv_cache_append_every_chip(fk, monkeypatch, S):
     with pytest.raises(NotImplementedError, match="Phase B"):
         kvc.rebuild(2)
     kvc.free()
+
+
+# ==================================================================================================== ST2-P3: the block-cyclic key cache
+def _block_ref(e_count, S_g, sp, r):
+    """P's served index-key layout written out as loops: chunk period b, SP row q owns positions [b S + q W, b S + (q + 1) W) at
+    local rows [b W / r, (b + 1) W / r) in order -> {entry: (q, row)}"""
+    W = S_g // sp
+    out = {}
+    for e in range(e_count):
+        p = e * r
+        b, off = divmod(p, S_g)
+        q, inw = divmod(off, W)
+        out[e] = (q, b * (W // r) + inw // r)
+    return out
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        [(0, 5120), (5120, 10240), (10240, 13317)],  # (P's 5120 grid, a partial last chunk, n % 64 != 0)
+        [
+            (0, 5120),
+            (5120, 8192),
+            (8192, 9216),
+            (9216, 11264),
+            (11264, 12288),
+            (12288, 12777),
+        ],  # (5120 / 3072 / 1024 / 2048 mixed)
+        [(0, 1024), (1024, 4096), (4096, 9216), (9216, 10240), (10240, 10275)],  # (small first, a tail of 35 tokens)
+    ],
+)
+def test_block_key_cache_mixed_chunks(fk, monkeypatch, plan):
+    """BlockKeyCache: a request split into chunks of mixed sizes (5120 / 3072 / 2048 / 1024, n % 64 != 0) leaves every key entry
+    e < n / r at P's served-key place (SP row, local row) by position; nothing else of the cache changes; nothing stays allocated
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    S_g, U, b = 5120, 2, 5
+    sizes = sorted(
+        {hi - lo if hi - lo in (1024, 2048, 3072, 5120) else 5120 for lo, hi in plan} | {1024, 2048, 3072, 5120}
+    )
+    d = _dmodel(fk, U, True, max_ctx=16384, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=tuple(sizes))
+    kb = PV.BlockKeyCache(st, S_g, 16384)
+    for L in kb.buf:  # (a sentinel: rows the request does not own must stay)
+        for k in kb.buf[L].d:
+            kb.buf[L].d[k].fill_(SENT)
+    st.attach_key_block(kb)
+    n_tok = plan[-1][1]
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    persistent = set(fk.live)
+    caller, keys = [], {}
+    for lo, hi in plan:
+        S = next(
+            s for s in sizes if s >= hi - lo and lo % 1024 == 0
+        )  # (the chunk's shape: the smallest size holding it)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            ke = _key_rows(L, lo, hi, S, r)
+            for i in range(hi // r - lo // r):
+                keys[(L, lo // r + i)] = ke[i]
+            t = _rep(fk, ke, [1, 1, S // r, 128])
+            caller.append(t)
+            store_api.publish(("keys", L), t, lo, hi)
+    assert set(fk.live) - persistent - {t.buf.uid for t in caller} == set()
+    st.finish()
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        E = n_tok // r
+        ref = _block_ref(E, S_g, ROWS, r)
+        for q in range(ROWS):
+            for c in (0, COLS - 1):
+                got = kb.view(L).d[(q, c)].reshape(-1, 128)
+                want = torch.full_like(got, SENT)
+                for e, (qq, row) in ref.items():
+                    if qq == q:
+                        want[row] = keys[(L, e)]
+                # (rows of a tile the last chunk only partly filled: zeros past n, as the chunk's tiles carry them)
+                mask = want != SENT
+                assert torch.equal(got[mask], want[mask]), (L, q, c)
+                untouched = ~mask.any(dim=1)
+                tail_tiles = set()
+                for e, (qq, row) in ref.items():
+                    if qq == q:
+                        tail_tiles.add(row // 32)
+                rows_in_touched = torch.tensor([i // 32 in tail_tiles for i in range(got.shape[0])])
+                assert bool((got[untouched & ~rows_in_touched] == SENT).all()), (L, q, c)
+    with pytest.raises(NotImplementedError, match="boundary-tile"):
+        st.bind(b, None, 0, n_tok)
+        kb.append(2, fk._dev([1, 1, 512, 128], {k: torch.zeros(512, 128) for k in fk._keys()}, "bfp8", "tile"), 16)
+    st.finish()

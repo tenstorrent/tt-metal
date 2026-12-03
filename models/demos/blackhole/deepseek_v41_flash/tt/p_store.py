@@ -357,6 +357,7 @@ class PagedPStore(Store):
         self._sel_cur = None
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.kv_cache = None  # (D1 (a): attach_kv_cache)
+        self.key_block = None  # (ST2-P3: attach_key_block)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
@@ -580,11 +581,17 @@ class PagedPStore(Store):
         r = SRC_RATIO[int(layer)]
         n = int(keys_dev.shape[-2])
         assert int(keys_dev.shape[-1]) == KEY_DIM and int(lo) >= b.write_from, (keys_dev.shape, lo, b)
-        kc = (
-            self.key_cache
-        )  # (PONE_KEYVIEW=cache: the natural-order key view appended in the same pass, p_views.KeyCache)
-        app = (lambda t: kc.append(int(layer), t, int(lo) // r)) if kc is not None else None
-        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi), append=app)
+        # (the key views appended in the same pass: PONE_KEYVIEW=cache's natural KeyCache, ST2-P3's BlockKeyCache)
+        kc, kb = self.key_cache, self.key_block
+        e0, nv = int(lo) // r, int(hi) // r - int(lo) // r
+
+        def app(t):
+            if kc is not None:
+                kc.append(int(layer), t, e0)
+            if kb is not None:
+                kb.append(int(layer), t, e0, nv)
+
+        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi), append=app if (kc or kb) is not None else None)
         self.stats["key_writes"] += 1
 
     def select_ids(self, sel):
@@ -649,6 +656,15 @@ class PagedPStore(Store):
         """The index owner ``layer``'s natural-order bfp8 key view (KeyCache)."""
         assert self.key_cache is not None, "key_view: no KeyCache attached (attach_key_cache)"
         return self.key_cache.view(int(layer))
+
+    def attach_key_block(self, kb):
+        """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic
+        layout. None: off."""
+        self.key_block = kb
+
+    def key_block_view(self, layer):
+        assert self.key_block is not None, "key_block_view: no BlockKeyCache attached (attach_key_block)"
+        return self.key_block.view(int(layer))
 
     def attach_key_cache(self, kc):
         """p_views.KeyCache (PONE_KEYVIEW=cache): every key write also appends the chunk's tiles to the owner's view. None: off."""

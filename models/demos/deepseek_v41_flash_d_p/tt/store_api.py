@@ -336,3 +336,22 @@ def kv_view(role: tuple):
     kind, layer = role
     assert kind == "latents", role
     return st.kv_view(int(layer))
+
+
+def key_block_on() -> bool:
+    """INDEX_K_SOURCE=store (ST2-P3): P's ring score reads the store's block-cyclic key cache."""
+    return settings.get("INDEX_K_SOURCE") == "store"
+
+
+def key_block_view(role: tuple):
+    """The installed store's block-cyclic key cache of index source ``role`` = ("keys", layer) (tt/compressor.TtServedRows.
+    store_role): [1, 1, crows, 128] bfloat8_b TILE a chip, P's served-key layout, rel7's key values (persistent: never freed).
+    """
+    if mode() != "paged":
+        raise RuntimeError("INDEX_K_SOURCE=store needs DS41_STORE=paged")
+    st = _ACTIVE[0]
+    if st is None:
+        raise RuntimeError("INDEX_K_SOURCE=store but no store is installed (tt/store_api.install)")
+    kind, layer = role
+    assert kind == "keys", role
+    return st.key_block_view(int(layer))

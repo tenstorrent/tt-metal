@@ -1124,7 +1124,7 @@ TABLE = {
     ),
     "INDEX_K_SOURCE": Setting(
         "served",
-        ("served", "private"),
+        ("served", "private", "store"),
         "P.76 (OWNER 2026-11-18, item 3 of the slot-state page): what the prefill indexer scores. served = ONLY the "
         "served state: Blaze decode's 192-byte index rows (INDEX_K_SERVED=fp8_row192) of [0, the chunk's end) decoded "
         "each chunk (ttnn.bringup.unpack_fp8_rows: e4m3 x scale, nearest even onto bfloat8_b) into a persistent "
@@ -1133,7 +1133,10 @@ TABLE = {
         "history gather), the chunk's own W blocks at the indexer. Correct whatever wrote the slot's history (a store "
         "load, a d2p pull, a reused slot). The keys scored are bfp8(fp8(key)). Needs INDEX_K_SERVED=fp8_row192 and "
         "INDEX_K_FORMAT=bfp8 (else falls back to private). private = the path before P.76: the private copy "
-        "INDEX_K_COPY picks (P.41 k8), written by this process only",
+        "INDEX_K_COPY picks (P.41 k8), written by this process only. store = pone ST2-P3 (D1 (a) / D3, track store): the "
+        "ring score reads the installed store's block-cyclic key cache (rel7's tt/p_views.BlockKeyCache: rel7's key values "
+        "bfp8(fp4(k)), P's served-key layout by position, appended by every chunk's key write, persistent); P's own key "
+        "writes as served (no private copy). Needs STORE=paged with a BlockKeyCache attached",
     ),
     "INDEX_Q_FORMAT": Setting(
         "bfp4",

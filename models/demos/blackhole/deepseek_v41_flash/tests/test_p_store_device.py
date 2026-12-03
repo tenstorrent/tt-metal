@@ -45,6 +45,7 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+KBLOCK = os.environ.get("PSTORE_KEYBLOCK", "0") == "1"  # ST2-P3: run B's indexer reads the store's block-cyclic keys
 VIEW = (
     os.environ.get("PSTORE_VIEW", "0") == "1"
 )  # pone ST-2: run B reads the history from the store's KV view (HISTORY_SRC=view)
@@ -55,7 +56,7 @@ TRACE = (
 CSRC = os.environ.get("PONE_STORE_CARRY_SRC") or "auto"
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
 ID += {"snapshot": "-csnap", "auto": "-cauto", "select": "-csel"}.get(CSRC, "")
-ID += "-view" if VIEW else ""
+ID += ("-view" if VIEW else "") + ("-kblock" if KBLOCK else "")
 PAD_ID = 0xFFFFFFFF
 
 
@@ -285,6 +286,14 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kvcache = PVK.KVCache(store)
         kvcache.warm()
+    kblock = None
+    if (
+        KBLOCK and d.index_owner
+    ):  # (ST2-P3: P's grid = the model's chunk, its max_seq; persistent + warmed before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PVB
+
+        kblock = PVB.BlockKeyCache(store, CHUNK, MAXSEQ)
+        kblock.warm()
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -324,6 +333,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     prev = store_api.install(store)
     store.attach_key_cache(kcache)  # (run B's key writes append to the view)
     store.attach_kv_cache(kvcache)  # (run B's latent writes append to the KV view; HISTORY_SRC=view reads it)
+    store.attach_key_block(
+        kblock
+    )  # (run B's key writes place rel7's keys in P's block layout; INDEX_K_SOURCE=store reads it)
+    if KBLOCK:
+        monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
+        settings.refresh()
     if VIEW:
         monkeypatch.setenv("DS41_HISTORY_SRC", "view")
         settings.refresh()
@@ -525,7 +540,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["latents"] = lat
     # ---- keys
     fmt = os.environ.get("PONE_STORE_KEYS", "fp4")
-    keys = {}
+    keys, devs = {}, {}
     for L, ix in d.index_owner.items():
         r = ix.ratio
         E = NTOK // r
@@ -545,6 +560,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         head_eq = bool(torch.equal(kh[u, 0, :m], dev[:m]))
         others_zero = all(bool((kc[c][[x for x in range(U) if x != u]] == 0).all()) for c in range(C_))
         other_rows_zero = all(bool((_dev(ix.k_cache, rr, 0).float() == 0).all()) for rr in range(R_) if rr != mrow)
+        devs[L] = dev
         keys[L] = dict(
             entries=E,
             pcc_vs_format=round(_pcc(dev, emu), 6),
@@ -561,6 +577,25 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         if fmt == "bf16":
             ok &= keys[L]["pcc_vs_zc"] >= 0.999
     res["keys"] = keys
+    if (
+        kblock is not None
+    ):  # (ST2-P3: the block cache == rel7's slab keys (the fp4 emulation exactly) at P's served-key places)
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import block_rows
+
+        kbchk = {}
+        for L, ix in d.index_owner.items():
+            r = int(ix.ratio)
+            E = NTOK // r
+            q, row = block_rows(torch.arange(E), CHUNK, R_, r)
+            good = True
+            for qq in range(R_):
+                got_b = _dev(kblock.view(L), qq, C_ - 1).float().reshape(-1, 128)
+                m = q == qq
+                good &= bool(torch.equal(got_b[row[m]], devs[L][m]))
+            kbchk[L] = good
+        res["key_block_equal_slab"] = kbchk
+        res["key_block_crows"] = {L: int(v) for L, v in kblock.crows.items()}
+        ok &= all(kbchk.values())
     # ---- rings
     rings = {}
     for L, x in carries.items():
@@ -636,6 +671,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             monkeypatch.setenv("DS41_STORE", mode)
             # (PSTORE_VIEW: the paged reps read the history from the KV view (its appends stay attached), the slab reps as before)
             monkeypatch.setenv("DS41_HISTORY_SRC", "view" if VIEW and mode == "paged" else "slab")
+            monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store" if KBLOCK and mode == "paged" else "served")
             settings.refresh()
             st_ = model.new_state(MAXSEQ)
             if mode == "paged":
@@ -656,8 +692,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
     ok &= ok_carry_src
     if (
-        VIEW and "p_out_b_vs_a" in res
-    ):  # (D2's fp8 history vs P's bfp4 records: no gross issue; the benchmark is the bar)
+        VIEW or KBLOCK
+    ) and "p_out_b_vs_a" in res:  # (D2's fp8 history vs P's bfp4 records: no gross issue; the benchmark is the bar)
         ok &= res["p_out_b_vs_a"]["pcc_min"] >= float(os.environ.get("PSTORE_VIEW_PCC", "0.95"))
     if TRACE:
         ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
@@ -669,6 +705,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if kvcache is not None:
         store.attach_kv_cache(None)
         kvcache.free()
+    if kblock is not None:
+        store.attach_key_block(None)
+        kblock.free()
     store.free()
     assert ok, res
 
