@@ -34,21 +34,33 @@ void kernel_main() {
 #if EX_PLAN2 && EX_WAUTO && !EX_DUO && !(EX_DIAG & 4)
     {
         // a44 PLAN2: the deal's w = 0 budget search here, while the reader runs the w = wcost one (reader_experts.cpp)
-#if EX_STAMP
+#if EX_GFOLD
+#elif EX_STAMP
         constexpr auto s_args0 = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
         constexpr auto c_args = TensorAccessorArgs<s_args0.next_compile_time_args_offset()>();
 #else
         constexpr auto c_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
 #endif
-        const auto c_acc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(3), EX_G * 4);
         CircularBuffer cbmb(EX_CB_MBOX);
         const uint32_t mb_l1 = cbmb.get_write_ptr();
+        volatile tt_l1_ptr uint32_t* mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mb_l1);
+#if EX_GFOLD  // the reader sums the counts from the scan's table into its counts page; semaphore 1 = done
+        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        do {
+            invalidate_l1_cache();
+        } while (*ready == 0);
+        invalidate_l1_cache();
+        CircularBuffer cbcnt(EX_CB_CNT);
+        volatile tt_l1_ptr uint32_t* cnts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbcnt.get_write_ptr());
+#else
+        const auto c_acc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(3), EX_G * 4);
         noc.async_read(c_acc, CoreLocalMem<uint32_t>(mb_l1 + 64), EX_G * 4, {.page_id = 0}, {});
         noc.async_read_barrier();
         invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mb_l1);
+        volatile tt_l1_ptr uint32_t* cnts = mb + 16;
+#endif
         uint32_t st[2];
-        const uint32_t b0 = experts_plan::search_one(mb + 16, EX_G, EX_N, EX_MTMAX, 0, EX_NCORES, st);
+        const uint32_t b0 = experts_plan::search_one(cnts, EX_G, EX_N, EX_MTMAX, 0, EX_NCORES, st);
         mb[0] = b0;
         mb[1] = st[0];
         mb[2] = st[1];

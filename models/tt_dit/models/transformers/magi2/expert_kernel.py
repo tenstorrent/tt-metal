@@ -78,6 +78,8 @@ CFG = {
     "xrmag": int(os.environ.get("MAGI2_EXPK_XRMAG", "0")),
     "nomask": int(os.environ.get("MAGI2_EXPK_NOMASK", "0")),
     "plan2": int(os.environ.get("MAGI2_EXPK_PLAN2", "0")),
+    # gfold 1: no gather pass; the expert reader reads the index scan's cnt table and per-chunk lists itself
+    "gfold": int(os.environ.get("MAGI2_EXPK_GFOLD", "0")),
     "stamp": 0,  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
 }
 
@@ -138,7 +140,7 @@ def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tenso
 
 
 def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, gu: ttnn.Tensor,
-                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None, act=None) -> ttnn.Tensor:  # fmt: skip
+                   dn: ttnn.Tensor, n: int, groups: int, fidelity=None, act=None, gf=None) -> ttnn.Tensor:  # fmt: skip
     """x_rm [rows, d] bf16 row-major, x_row_index [1, groups * n] uint32 row-major, counts [1, groups] uint32
     row-major, gu / dn from prepare_weights (bf16, or bfloat8_b in the low-precision configuration) -> y
     [groups * n, d] bf16 row-major in DRAM (region g at g * n). `fidelity`: the matmuls' math fidelity (default
@@ -162,18 +164,22 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
         stamp = ttnn.allocate_tensor_on_device(ttnn.Shape([grid.x * grid.y, STAMP_WORDS]), ttnn.uint32,
                                                ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         LAST_STAMP[:] = [stamp]
+    if gf is not None:  # a44 GFOLD: the reader reads the index scan's cnt table and lists (no gather pass)
+        x_row_index, counts = gf[0], gf[1]
+        c = {**c, "_gf": (gf[2], gf[3])}
     io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + [y]
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash.
     # Weight dtype and fidelity are appended only when not the lossless ones.
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
-    key += lp + (("duo",) if c["duo"] else ()) + (("plan2",) if c["plan2"] else ())
+    key += lp + (("duo",) if c["duo"] else ()) + (("plan2",) if c["plan2"] else ()) + (("gfold", c["_gf"])
+                                                                                       if c.get("_gf") else ())  # fmt: skip
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
                                                               il, c, fidelity)  # fmt: skip
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
-                                      dn.buffer_address(), counts.buffer_address()]  # fmt: skip
+                                      dn.buffer_address(), 0 if gf is not None else counts.buffer_address()]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
@@ -287,9 +293,10 @@ def _u32(device, shape) -> ttnn.Tensor:
                                           ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
 
 
-def routing_index(wl: ttnn.Tensor):
+def routing_index(wl: ttnn.Tensor, gfold: bool = False):
     """wl [1, hl, n, 32] fp32 TILE -> (x_row_index [1, hl * 32 * n], counts [1, hl * 32], tables), uint32 row-major:
-    the same values as CoreMultiHeadMoE._fused_inputs; tables = (cnt, ltab, P) for combine_idx."""
+    the same values as CoreMultiHeadMoE._fused_inputs; tables = (cnt, ltab, P) for combine_idx. gfold (a44): no
+    gather pass -> (None, None, tables, gf) with gf = (cnt, lists, P, LMAX) for routed_experts(gf=gf)."""
     device = wl.device()
     hl, n = wl.shape[1], wl.shape[2]
     g = hl * IX_EC
@@ -299,8 +306,8 @@ def routing_index(wl: ttnn.Tensor):
     cnt = _u32(device, [hl * p, IX_EC])
     ltab = _u32(device, [hl * t, IX_EC])
     lists = _u32(device, [hl * p * IX_EC, lmax])
-    counts = _u32(device, [1, g])
-    xri = _u32(device, [1, g * n])
+    counts = None if gfold else _u32(device, [1, g])
+    xri = None if gfold else _u32(device, [1, g * n])
     defines = [("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
                ("IX_GRID_Y", str(grid.y))]  # fmt: skip
     iscan = cfg()["iscan"]  # a35: scan skips all-zero face rows; gather writes the routed entries only (default off)
@@ -317,35 +324,38 @@ def routing_index(wl: ttnn.Tensor):
             ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=nbytes)])  # fmt: skip
 
     key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, mask, cfg()["fence"], _layouts([wl]))
-    hit = _PROGRAMS.get(key)
+    hit = _PROGRAMS.get(key + (bool(gfold),))
     if hit is None:
         scan = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_expidx_scan.cpp"), core_ranges=cores,
             compile_time_args=[0, 1, 2] + acc(wl) + acc(cnt) + acc(ltab) + acc(lists), runtime_args=ttnn.RuntimeArgs(),
             common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
         scan_cbs = [cb(0, 2 * F32_TILE), cb(1, IX_EC * lmax * 4), cb(2, (1 + (2 if mask else 1) * ntmax) * IX_EC * 4)]
-        gather = ttnn.KernelDescriptor(
+        gather = None if gfold else ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_expidx_gather.cpp"), core_ranges=cores,
             compile_time_args=[0, 1, 2] + acc(cnt) + acc(lists) + acc(counts) + acc(xri),
             runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(),
             defines=defines)  # fmt: skip
         gather_cbs = [cb(0, hl * p * IX_EC * 4), cb(1, p * lmax * 4), cb(2, max(n, g) * 4)]
         base = zlib.crc32(repr(key[:1] + key[2:]).encode())
-        hit = _PROGRAMS[key] = (scan, scan_cbs, base | (0x6D686324 << 32), gather, gather_cbs,
-                                base | (0x6D686325 << 32))  # fmt: skip
+        hit = _PROGRAMS[key + (bool(gfold),)] = (scan, scan_cbs, base | (0x6D686324 << 32), gather, gather_cbs,
+                                                 base | (0x6D686325 << 32))  # fmt: skip
     scan, scan_cbs, scan_hash, gather, gather_cbs, gather_hash = hit
     scan.common_runtime_args = [wl.buffer_address(), cnt.buffer_address(), ltab.buffer_address(),
                                 lists.buffer_address(), mtab.buffer_address() if mask else 0]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=[scan], semaphores=[], cbs=scan_cbs)
     program.custom_program_hash = scan_hash
     ttnn.generic_op([wl, lists, ltab, cnt] + ([mtab] if mask else []), program)
+    tables = (cnt, ltab, p) + ((mtab,) if mask else ())
+    if gfold:  # a44: no gather pass; the expert kernel reads cnt / lists (routed_experts(gf=...)); caller frees lists
+        return None, None, tables, (cnt, lists, p, lmax)
     gather.common_runtime_args = [cnt.buffer_address(), lists.buffer_address(), counts.buffer_address(),
                                   xri.buffer_address()]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=[gather], semaphores=[], cbs=gather_cbs)
     program.custom_program_hash = gather_hash
     ttnn.generic_op([cnt, lists, counts, xri], program)
     ttnn.deallocate(lists)
-    return xri, counts, (cnt, ltab, p) + ((mtab,) if mask else ())
+    return xri, counts, tables
 
 
 def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Tensor:
@@ -456,9 +466,14 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
     ]  # fmt: skip
     sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     plan2 = int(bool(c["plan2"] and c["wauto"] and not c["duo"] and not (c["diag"] & 4)))
-    defines += [("EX_PLAN2", str(plan2)), ("EX_PLAN2_SEM", "0"), ("EX_CB_MBOX", str(CB_MBOX))]
-    if plan2:  # a44: semaphore 0 = the writer's w = 0 search is in the mailbox CB
-        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0)]
+    gfold = c.get("_gf")  # (P, LMAX) of the index scan's tables, or None
+    defines += [("EX_PLAN2", str(plan2)), ("EX_PLAN2_SEM", "0"), ("EX_CB_MBOX", str(CB_MBOX)),
+                ("EX_CB_CNT", str(CB_CNT)), ("EX_GFOLD", "1" if gfold else "0")]  # fmt: skip
+    if gfold:
+        assert groups % 32 == 0 and not c["duo"], "gfold: 32 local experts per head, no duo"
+        defines += [("IX_P", str(gfold[0])), ("IX_LMAX", str(gfold[1]))]
+    if plan2:  # a44: semaphore 0 = the writer's w = 0 search is in the mailbox CB; 1 (gfold) = the counts summed
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2 if gfold else 1)]
     if c["duo"]:
         # a39 DUO: core me = x * grid.y + y pairs with me ^ 1 (the same column when grid.y is even); 0 / 1 gate / up,
         # 2 / 3 down: the partner's slot free / its half landed. Both cores of a pair run the same units in the same
@@ -505,6 +520,9 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups)),
         cb(CB_IDX, 1, ttnn.uint32, rounded(4 * mt_max * TILE + 128)),
     ]
+    if gfold:  # counts page: sums + the scan's cnt table; idx page: ids + staging for the per-chunk list pieces
+        cbs[-2] = cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups) + (groups // 32) * gfold[0] * 128)
+        cbs[-1] = cb(CB_IDX, 1, ttnn.uint32, 2 * rounded(4 * mt_max * TILE) + gfold[0] * 128 + 64)
     if stamp is not None:
         cbs.append(cb(CB_STAMP, 1, ttnn.uint32, 4 * STAMP_WORDS))
     if plan2:
@@ -513,7 +531,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
     reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_rm) + acc(x_row_index) + acc(counts)
     reader_ct += acc(gu) + acc(dn)
     writer_ct = [CB_OUT, CB_PLAN, CB_STAMP, CB_DN] + acc(dn) + acc(y) + (acc(stamp) if stamp is not None else [])
-    writer_ct += acc(counts) if plan2 else []
+    writer_ct += acc(counts) if plan2 and not gfold else []
     compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64

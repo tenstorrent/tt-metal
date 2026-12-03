@@ -44,8 +44,16 @@ void kernel_main() {
     constexpr uint32_t HT = EX_NB * EX_J;  // hidden tiles
 
     const auto x_acc = TensorAccessor(x_args, x_addr, ROW_BYTES);
+#if EX_GFOLD
+    // a44 GFOLD: no gather pass; idx = the index scan's cnt table [HL * P, 32] (page = one 128-byte row), counts =
+    // its per-chunk lists [HL * P * 32, LMAX] (page (h * P + c) * 32 + e: expert e's token rows in chunk c)
+    const auto tab_acc = TensorAccessor(idx_args, idx_addr, 128);
+    const auto list_acc = TensorAccessor(cnt_args, counts_addr, IX_LMAX * 4);
+    constexpr uint32_t TAB_ROWS = EX_G / 32 * IX_P;
+#else
     const auto idx_acc = TensorAccessor(idx_args, idx_addr, EX_IDX_BYTES);
     const auto cnt_acc = TensorAccessor(cnt_args, counts_addr, EX_G * 4);
+#endif
     const auto gu_acc = TensorAccessor(gu_args, gu_addr, TILE_BYTES);
     const auto dn_acc = TensorAccessor(dn_args, dn_addr, TILE_BYTES);
 
@@ -58,6 +66,34 @@ void kernel_main() {
     // counts -> plan
     cbcnt.reserve_back(1);
     const uint32_t cnt_l1 = cbcnt.get_write_ptr();
+#if EX_GFOLD
+    // counts page: [EX_G sums (padded to 64 B)][the cnt table, TAB_ROWS x 32 words]
+    constexpr uint32_t TAB_OFF = (EX_G * 4 + 63) & ~63u;
+    const uint32_t tab_l1 = cnt_l1 + TAB_OFF;
+    for (uint32_t r = 0; r < TAB_ROWS; ++r) {
+        noc.async_read(tab_acc, CoreLocalMem<uint32_t>(tab_l1 + r * 128), 128, {.page_id = r}, {});
+    }
+    noc.async_read_barrier();
+    invalidate_l1_cache();
+    const uint32_t* tab = reinterpret_cast<const uint32_t*>(tab_l1);
+    {
+        uint32_t* sums = reinterpret_cast<uint32_t*>(cnt_l1);
+        for (uint32_t g = 0; g < EX_G; ++g) {
+            const uint32_t* col = tab + (g / 32) * IX_P * 32 + (g % 32);
+            uint32_t s = 0;
+            for (uint32_t c = 0; c < IX_P; ++c) {
+                s += col[c * 32];
+            }
+            sums[g] = s;
+        }
+    }
+    EX_STORE_FENCE();
+#if EX_PLAN2 && EX_WAUTO && !EX_DUO && !(EX_DIAG & 4)
+    // the writer's search reads the sums from this page: semaphore 1 = they are in L1
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)) = 1;
+    EX_STORE_FENCE();
+#endif
+#else
     noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(cnt_l1), EX_G * 4, {.page_id = 0}, {});
     noc.async_read_barrier();
     // Blackhole: the RISC's L1 cache (write-through, 4 x 16 B lines) may still hold these addresses from an earlier
@@ -65,6 +101,7 @@ void kernel_main() {
     // reading data the NoC just wrote (tt-1xx/cache.h). Without it the plan can be made from stale counts / ids.
 #if EX_INVAL
     invalidate_l1_cache();
+#endif
 #endif
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
 
@@ -217,6 +254,46 @@ void kernel_main() {
         constexpr uint32_t jr = 0;
 #endif
         read_block(g, jr);
+#if EX_GFOLD
+        // this unit's x row ids: the expert's rows row0 ... row0 + rows - 1 of the concatenated per-chunk lists. Each
+        // overlapping chunk's piece is read (64-byte aligned) into a staging slot, then copied into place.
+        uint32_t* ids = reinterpret_cast<uint32_t*>(idx_l1);
+        if (rows > 0) {
+            constexpr uint32_t STAGE_OFF = (EX_MTMAX * 32 * 4 + 63) & ~63u;
+            const uint32_t stage_l1 = idx_l1 + STAGE_OFF;
+            const uint32_t h = g / 32, e = g % 32;
+            const uint32_t* col = tab + h * IX_P * 32 + e;
+            uint32_t seg_a[IX_P], seg_n[IX_P];
+            uint32_t nseg = 0, pos = 0, soff = 0;
+            const uint32_t r1 = row0 + rows;
+            for (uint32_t c = 0; c < IX_P && pos < r1; ++c) {
+                const uint32_t k = col[c * 32];
+                if (k > 0 && pos + k > row0) {
+                    const uint32_t a = row0 > pos ? row0 - pos : 0;          // first entry of the chunk's list
+                    const uint32_t b = r1 < pos + k ? r1 - pos : k;          // one past the last
+                    const uint32_t start = (a * 4) & ~63u;
+                    const uint32_t nbytes = ((b * 4 + 63) & ~63u) - start;
+                    noc.async_read(list_acc, CoreLocalMem<uint32_t>(stage_l1 + soff), nbytes,
+                                   {.page_id = (h * IX_P + c) * 32 + e, .offset_bytes = start}, {});  // fmt: skip
+                    seg_a[nseg] = soff + (a * 4 - start);
+                    seg_n[nseg] = b - a;
+                    ++nseg;
+                    soff += nbytes;
+                }
+                pos += k;
+            }
+            noc.async_read_barrier();
+            invalidate_l1_cache();
+            uint32_t q = 0;
+            for (uint32_t s = 0; s < nseg; ++s) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(stage_l1 + seg_a[s]);
+                for (uint32_t i = 0; i < seg_n[s]; ++i) {
+                    ids[q + i] = src[i];
+                }
+                q += seg_n[s];
+            }
+        }
+#else
         // this unit's x row ids: entries g * n + row0 ... (+ rows), read from a 64-byte aligned start
         const uint32_t first_byte = (g * EX_N + row0) * 4;
         const uint32_t start = first_byte & ~63u;
@@ -233,6 +310,7 @@ void kernel_main() {
 #endif
         volatile tt_l1_ptr uint32_t* ids =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1 + (first_byte - start));
+#endif
         for (uint32_t m = 0; m < mt; ++m) {
             cbx.reserve_back(EX_DT);
             const uint32_t l1 = cbx.get_write_ptr();

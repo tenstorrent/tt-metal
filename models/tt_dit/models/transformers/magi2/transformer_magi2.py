@@ -821,14 +821,19 @@ class CoreMultiHeadMoE(Module):
         if self._idx_path(wl):
             # routing index as kernels (expert_kernel.routing_index / combine_idx): the same rows, bit-identical
             EXPIDX["calls"] = EXPIDX.get("calls", 0) + 1
-            x_row_index, counts, tables = expert_kernel.routing_index(wl)
+            gfold = bool(expert_kernel.cfg()["gfold"]) and ec == expert_kernel.IX_EC
+            gf = None
+            if gfold:  # a44: no gather pass (the expert reader reads the scan's tables)
+                x_row_index, counts, tables, gf = expert_kernel.routing_index(wl, gfold=True)
+            else:
+                x_row_index, counts, tables = expert_kernel.routing_index(wl)
             # (a44 xrmag: x_all gathered row-major already)
             x_rm = ttnn.reshape(x_all, [hl * n, d]) if x_all.layout == rm else ttnn.to_layout(
                 ttnn.reshape(x_all, [hl * n, d]), rm)  # fmt: skip
-            y = self._routed_rows(x_rm, x_row_index, counts, n)
+            y = self._routed_rows(x_rm, x_row_index, counts, n, gf=gf)
             if self.sections:
                 self.sections.mark("fused_experts")
-            for t in (x_row_index, counts):
+            for t in (x_row_index, counts) if gf is None else (gf[1],):
                 ttnn.deallocate(t)
             combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, ec))
             for t in (y, tables[0], tables[1], *tables[3:]):  # tables[3]: the combine's mask rows (a35 cmask)
@@ -868,14 +873,16 @@ class CoreMultiHeadMoE(Module):
         """_fused_experts takes the routing-index kernel path (expert_kernel.routing_index / combine_idx)."""
         return self._idx_path_static() and expert_kernel.index_supported(wl)
 
-    def _routed_rows(self, x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, n: int) -> ttnn.Tensor:
+    def _routed_rows(self, x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, n: int,
+                     gf=None) -> ttnn.Tensor:  # fmt: skip
         """The routed expert rows [g_count * n, d] bf16 row-major (region g at g * n): the expert kernel, or the fused
-        op (also in the low-precision configuration)."""
+        op (also in the low-precision configuration). gf (a44 gfold, expert kernel only): the index scan's tables
+        instead of x_row_index / counts."""
         g_count = self.local_heads * self.local_experts
         if self._use_expk():
             gu, dn = self._expk_weights()
             return expert_kernel.routed_experts(x_rm, x_row_index, counts, gu, dn, n, g_count,
-                                                fidelity=self.lp_expk_fidelity, act=self.lp_expk_act)  # fmt: skip
+                                                fidelity=self.lp_expk_fidelity, act=self.lp_expk_act, gf=gf)  # fmt: skip
         if self._expk_w is not None:  # the expert kernel's copy (an earlier setting): DRAM
             for t in self._expk_w:
                 ttnn.deallocate(t)
