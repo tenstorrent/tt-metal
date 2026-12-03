@@ -23,6 +23,9 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#if MHC_MODE == 4
+#include "magi_pre_v3_sfpu.hpp"
+#endif
 
 namespace {
 
@@ -37,6 +40,8 @@ constexpr bool HAS_Y = get_compile_time_arg_val(7) != 0;
 constexpr uint32_t CT = get_compile_time_arg_val(8);
 constexpr uint32_t N_COMB = N_OUT * N;
 constexpr uint32_t N_COEF = N_COMB + (HAS_Y ? N_OUT : 0);
+// coefficient tiles per row tile in CB_COL: one compact tile in mode 4 (a42 prev3), else one column tile each
+constexpr uint32_t N_COL = (MHC_MODE == 4) ? 1 : N_COEF;
 constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
@@ -116,6 +121,21 @@ FORCE_INLINE void output_o(uint32_t o) {
     typecast_tile_init<F32, BF16>();
     typecast_tile<F32, BF16>(D_ACC);
 }
+#elif MHC_MODE == 4
+// a42 "prev3" (pre mix: N = 4, one output, no y): the 4 stream tiles and the row-tile's compact coefficient tile in
+// dest (full sync, 8 slots), one SFPI pass (magi_pre_v3_sfpu.hpp, mode 0's order), mode 0's typecast
+static_assert(N == 4 && N_OUT == 1 && !HAS_Y, "MHC_MODE 4: the 4-stream pre mix only");
+FORCE_INLINE void output_o(uint32_t) {
+    copy_init(CB_X);
+    for (uint32_t i = 0; i < N; ++i) {
+        copy_tile(CB_X, i, i);
+    }
+    copy_tile(CB_COL, 0, N);
+    MATH((SFPU_UNARY_INIT(unused)));
+    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_pre_v3_mix, 0, VectorMode::RC_custom)));
+    typecast_tile_init<F32, BF16>();
+    typecast_tile<F32, BF16>(D_ACC);
+}
 #else
 // FPU column-broadcast multiply-accumulate into the fp32 dest (acc_to_dest; dest starts at zero). Measured exact on
 // bf16 operands (test_mhc_mix: <= 1 bf16 ulp from the float64 mix, as mode 0).
@@ -138,7 +158,10 @@ FORCE_INLINE void output_o(uint32_t o) {
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_OUT);
     // this core's positions: the column-major deal of MHC_TOTAL over MHC_NCORES cores (defines; no runtime args)
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+#ifndef MHC_CORE_OFF
+#define MHC_CORE_OFF 0
+#endif
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
 #ifdef MHC_UNIT
     // a36 "pmss": the deal is over units of MHC_UNIT consecutive positions (a quarter row-tile); each unit also yields
@@ -163,12 +186,12 @@ void kernel_main() {
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / CT;
         if (r != cur_r) {
-#if MHC_MODE == 1 || MHC_MODE == 2
+#if MHC_MODE == 1 || MHC_MODE == 2 || MHC_MODE == 4
             // FPU modes read the column tiles directly (column 0 broadcast by the unpacker)
             if (cur_r != 0xFFFFFFFFu) {
-                cbcol.pop_front(N_COEF);
+                cbcol.pop_front(N_COL);
             }
-            cbcol.wait_front(N_COEF);
+            cbcol.wait_front(N_COL);
             cur_r = r;
 #else
             if (cur_r != 0xFFFFFFFFu) {
@@ -257,8 +280,8 @@ void kernel_main() {
         }
     }
     if (cur_r != 0xFFFFFFFFu) {
-#if MHC_MODE == 1 || MHC_MODE == 2
-        cbcol.pop_front(N_COEF);
+#if MHC_MODE == 1 || MHC_MODE == 2 || MHC_MODE == 4
+        cbcol.pop_front(N_COL);
 #else
         cbb.pop_front(N_COEF);
 #endif

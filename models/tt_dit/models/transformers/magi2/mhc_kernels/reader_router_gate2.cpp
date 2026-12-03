@@ -46,14 +46,40 @@ void kernel_main() {
     const uint32_t raw_base = get_write_ptr(cb_graw);
 
     uint32_t cur = 0xFFFFFFFFu;
-    for (uint32_t u = start; u < start + count; ++u) {
-        const uint32_t hr = u / EP;
-        const uint32_t ep = u - hr * EP;
 #ifndef RT_GR
 #define RT_GR 1
 #endif
+    for (uint32_t u = start; u < start + count; ++u) {
+#if RT_GRES
+        // a42 "rgres": units (head, expert pair)-major, u = (head * EP + ep) * RTP + rp, so a core's consecutive units
+        // share their gate: its 64 compact g pages are read ONCE per (head, ep) into CB_GB (resident, indexed by the
+        // compute kernel) with one barrier, instead of 64 barriered 4 KB reads per unit
+        constexpr uint32_t RTP_ = (RT + RT_GR - 1) / RT_GR;
+        const uint32_t key = u / RTP_;
+        const uint32_t hh = key / EP;
+        const uint32_t ep = key - hh * EP;
+        if (key != cur) {
+            constexpr uint32_t NPG = LANES * (STEPS / 4);
+            constexpr auto gc_args = TensorAccessorArgs<RT_GC_CTA>();
+            const auto s_gc = TensorAccessor(gc_args, get_common_arg_val<uint32_t>(RT_GC_RTA));
+            const uint32_t gb_page = get_local_cb_interface(cb_gb).fifo_page_size;
+            cbgb.reserve_back(NPG);
+            for (uint32_t i = 0; i < NPG; ++i) {
+                noc.async_read(s_gc, cbgb, gb_page, {.page_id = key * NPG + i}, {.offset_bytes = i * gb_page});
+            }
+            noc.async_read_barrier();
+            cbgb.push_back(NPG);
+            cur = key;
+        }
+        (void)raw_base;
+        (void)page;
+        if (false)
+#else
+        const uint32_t hr = u / EP;
+        const uint32_t ep = u - hr * EP;
         const uint32_t hh = hr / ((RT + RT_GR - 1) / RT_GR);  // unit (head * RTP + rp) * EP + ep (a36 router4)
         const uint32_t key = hh * EP + ep;
+#endif
         if (key != cur) {
             for (uint32_t k = 0; k < 2; ++k) {
                 for (uint32_t jb = 0; jb < DT; ++jb) {
@@ -100,7 +126,8 @@ void kernel_main() {
 #endif
 #if RT_GC
         // a38: the unit's precomputed compact g tiles (router_kernel._g_compact: page ((hh * EP + ep) * LANES + lane)
-        // * (STEPS / 4) + ch, one 4 KB page per 4 steps), read as they are
+        // * (STEPS / 4) + ch, one 4 KB page per 4 steps), read as they are (a42 RT_GRES: once per (head, ep) above)
+#if !RT_GRES
         {
             constexpr auto gc_args = TensorAccessorArgs<RT_GC_CTA>();
             const auto s_gc = TensorAccessor(gc_args, get_common_arg_val<uint32_t>(RT_GC_RTA));
@@ -115,6 +142,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
         if (false)
 #endif
         {

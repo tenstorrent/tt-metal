@@ -72,6 +72,10 @@ FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 # Fused sublayer ops: pre-norms as one fused RMSNorm, q / k norm + RoPE + head split as one op per tensor (head dims
 # reordered, see rope_head_perm), v head split and head merge by the nlp head ops, sigmoid gate and swiglu7 fused.
 FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
+# a42 "presk": cores given to the Sinkhorn kernel beside the pre mix (mhc_mix.mhc_mix_sk); the mix gets the rest
+# (shared host a42k1, 928 / 1888 rows: 58 cores 0.105 / 0.195 ms, 40: 0.100 / 0.180, 29: 0.098 / 0.178; the two ops
+# 0.143 / 0.225)
+PRESK_CORES = int(os.environ.get("MAGI2_A42_SKCORES", "29"))
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
 # Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>[,<worker grid width>]]" (a34; unset:
 # 128,256, op default pack (0 = default), full width). Lossless: online-softmax order only. Pass A/B name for the same
@@ -2177,6 +2181,13 @@ class PreviewLayer(Module):
             try:
                 hp = self._hp(h, where)
                 out = self._pre_ss(s, hp) if a36k.A36["pmss"] else None
+                if out is None and a36k.A36["presk"]:
+                    out = self._pre_sk(s, h, hp, where)
+                if (out is None and a36k.A36["prev3"] and MHC_STREAMS == 4 and mix_mod.MIX["mode"] == 0
+                        and not mix_mod.MIX["fma"]):  # fmt: skip
+                    out = a36k.checked("prev3", tuple(s.padded_shape),
+                                       lambda: mhc_mix(s, hp, MHC_STREAMS, mode=4, n_out=1),
+                                       lambda: mhc_mix(s, hp, MHC_STREAMS, mode=0, n_out=1))  # fmt: skip
                 if out is None:
                     out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
                 self._hp_cache = (where, h, hp)
@@ -2195,6 +2206,41 @@ class PreviewLayer(Module):
             term = ttnn.multiply(self._stream(s, i), col)
             out = term if out is None else ttnn.add(out, term)
         return to_bf16(out)
+
+    def _pre_sk(self, s: ttnn.Tensor, h: ttnn.Tensor, hp: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
+        """a42 "presk": the pre mix and this sublayer's Sinkhorn (h_res from the coefficient pass' logits, as a36 hsk)
+        in one op on disjoint cores (mhc_mix.mhc_mix_sk); h_res kept for _post (checked there against the ttnn path
+        on the first call per shape). The row max of the logits stays a separate op before it. None: not used."""
+        from .mhc_mix import mhc_mix_sk
+
+        hr_hit = getattr(self, "_coef_hr", None)
+        n = MHC_STREAMS
+        if (hr_hit is None or hr_hit[0] is not h or hr_hit[1] != where or n != 4 or not a36k.A36["hsk"]
+                or not a36k.A36["coefres"] or (LAYERFUSE["on"] and LAYERFUSE["hres"])
+                or mix_mod.MIX["mode"] != 0 or mix_mod.MIX["fma"]):  # fmt: skip
+            return None
+        sk = self.affine[where]["res"]
+        try:
+            hr = hr_hit[2]
+            mx = ttnn.max(hr, dim=-1, keepdim=True)
+            out, h_res = mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                    PRESK_CORES, half=bool(a36k.A36["skq"]),
+                                    mode=4 if a36k.A36["prev3"] else 0)  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - the separate ops from then on
+            a36k.A36["presk"] = False
+            logger.warning(f"a42 presk failed, using mhc_mix + the Sinkhorn op: {type(e).__name__}: {e}")
+            return None
+        ck = ("presk_mix", tuple(s.padded_shape))
+        if ck not in a36k.CHECKED:  # the mix output bitwise as mhc_mix (h_res is checked in _post)
+            ref = mhc_mix(s, hp, n, n_out=1)
+            same = a36k.bitwise(out, ref)
+            a36k.CHECKED[ck] = same
+            logger.info(f"a42 presk pre mix self-check {ck[1]}: bitwise {same}")
+            if not same:
+                a36k.A36["presk"] = False
+                return ref
+        self._presk = (h, where, h_res)
+        return out
 
     def _pre_ss(self, s: ttnn.Tensor, hp: ttnn.Tensor) -> ttnn.Tensor | None:
         """a36 "pmss": the pre mix that also leaves its output's partial row sums of squares for the sublayer's
@@ -2247,6 +2293,9 @@ class PreviewLayer(Module):
             ref = lambda: to_bf16(self.affine[where]["res"](  # noqa: E731
                 ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]), fused=True))  # fmt: skip
             hr_hit, self._coef_hr = getattr(self, "_coef_hr", None), None
+            pk_hit, self._presk = getattr(self, "_presk", None), None
+            if h_res is None and pk_hit is not None and pk_hit[0] is h and pk_hit[1] == where:  # a42 presk
+                h_res = a36k.checked("presk", tuple(h.padded_shape), lambda: pk_hit[2], ref)
             if h_res is None and a36k.A36["coefres"] and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where:
                 sk = self.affine[where]["res"]
                 if a36k.A36["hsk"]:  # checked against the whole ttnn path from h (coefres + hsk)
@@ -2268,7 +2317,10 @@ class PreviewLayer(Module):
                 layer, phi = target
                 fma = bool(mix_mod.MIX["fma"]) and 3 not in mix_mod._BAD_MODES
                 pair = False
-                if n == 4 and a36k.A36["postv2"] and _POST_CHECKED.get((tuple(s.padded_shape), fma, "v2"), True):
+                deep = bool(a36k.A36["postdeep"])
+                if n == 4 and a36k.A36["postv3"] and _POST_CHECKED.get((tuple(s.padded_shape), fma, "v3"), True):
+                    pair = "v3"
+                elif n == 4 and a36k.A36["postv2"] and _POST_CHECKED.get((tuple(s.padded_shape), fma, "v2"), True):
                     pair = "v2"
                 elif (n == 4 and a36k.A36["postpair"]
                       and _POST_CHECKED.get((tuple(s.padded_shape), fma, "pair"), True)):  # fmt: skip
@@ -2281,8 +2333,12 @@ class PreviewLayer(Module):
                     fin = local and COLSPLIT["fin"]  # summed over TP inside (one small all-gather)
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                   gather=self.layout.tp_gather_cols if fin else None,
-                                                  direct=COLSPLIT["direct"], pair=pair, defer=defer)  # fmt: skip
-                    shape_key = (tuple(s.padded_shape), fma) + (("v2",) if pair == "v2" else ("pair",) if pair else ())
+                                                  direct=COLSPLIT["direct"], pair=pair, defer=defer,
+                                                  deep=deep, v3ss=bool(a36k.A36["postv3ss"]),
+                                                  rbatch=bool(a36k.A36["postrb"]) and not a36k.A36["postrm"],
+                                                  rmajor=bool(a36k.A36["postrm"]))  # fmt: skip
+                    shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
+                                                                ("pair",) if pair else ())  # fmt: skip
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
                         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
@@ -2291,19 +2347,41 @@ class PreviewLayer(Module):
                         logger.info(f"mhc_post_stats self-check {shape_key}: bitwise equal to mhc_mix: {same}")
                         if not same:
                             if pair:
-                                a36k.A36["postv2" if pair == "v2" else "postpair"] = False  # that variant only
+                                a36k.A36[{"v2": "postv2", "v3": "postv3"}.get(pair, "postpair")] = False  # that one
                             elif fma:
                                 mix_mod.MIX["fma"] = False  # the fused multiply-adds only; post_stats stays on
                             else:
                                 LAYERFUSE["post"] = False
                             return ref
+                    v3ss_key = shape_key + ("v3ss", defer, bool(fin))
+                    if a36k.A36["postv3ss"] and v3ss_key not in _POST_CHECKED:
+                        # a42: the SFPI sum of squares' statistics bitwise as the tile-call ones (once per shape)
+                        _, ss2, p2 = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
+                                                    gather=self.layout.tp_gather_cols if fin else None,
+                                                    direct=COLSPLIT["direct"], pair=pair, defer=defer, deep=deep,
+                                                    v3ss=False)  # fmt: skip
+                        if defer:
+                            same = a36k.bitwise(ss.part, ss2.part)
+                        else:
+                            same = a36k.bitwise(ss, ss2) and a36k.bitwise(p, p2)
+                        _POST_CHECKED[v3ss_key] = same
+                        logger.info(f"a42 postv3ss self-check {v3ss_key}: statistics bitwise {same}")
+                        if not same:
+                            a36k.A36["postv3ss"] = False
+                            ss, p = ss2, p2
                     if local and not fin:
                         ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
-                    if pair:  # a36: that variant off from then on
-                        a36k.A36["postv2" if pair == "v2" else "postpair"] = False
+                    if a36k.A36["postrm"]:  # a42: the row-major deal off first
+                        a36k.A36["postrm"] = False
+                    elif a36k.A36["postrb"]:  # a42: the batched data movement off first
+                        a36k.A36["postrb"] = False
+                    elif deep:  # a42: the deep CBs off first
+                        a36k.A36["postdeep"] = False
+                    elif pair:  # a36: that variant off from then on
+                        a36k.A36[{"v2": "postv2", "v3": "postv3"}.get(pair, "postpair")] = False
                     elif fma:  # e.g. the MHC_FMA build: post_stats without it from the next call on
                         mix_mod.MIX["fma"] = False
                         mix_mod._BAD_MODES.add(3)
