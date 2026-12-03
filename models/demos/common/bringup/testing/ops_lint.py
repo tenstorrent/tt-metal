@@ -38,7 +38,7 @@ SECTIONS = (
     "## How to call",
     "## Used by",
 )
-NOT_OPS = {"__pycache__", "_testing"}
+NOT_OPS = {"__pycache__", "_testing", "common", "host"}  # F328: a namespace's shared kernels / host helpers, not ops
 STOCK_ITEM = re.compile(r"`?(ttnn(?:\.\w+)+)`?")
 
 
@@ -64,7 +64,7 @@ def changed_folders(root: Path, changed: list[str]) -> list[str]:
         if len(parts) < 2:
             continue
         if is_namespace(root, parts[0]):
-            if len(parts) >= 3:
+            if len(parts) >= 3 and parts[1] not in NOT_OPS:
                 out.add(f"{parts[0]}/{parts[1]}")
         else:
             out.add(parts[0])

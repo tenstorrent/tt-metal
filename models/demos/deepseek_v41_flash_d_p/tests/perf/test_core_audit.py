@@ -72,7 +72,7 @@ _MM_WHOLE = ("matmul", "linear", "sparse_sdpa", "scaled_dot_product_attention", 
 _MM_BRINGUP = ("rotary_embedding", "rms_norm")  # (the forks: llama's x @ trans_mat; the one-hot combine)
 # ... and fused ops with matmul AND other roles (only their matmul cores are capped; their own tests count those:
 # tests/test_p17_moe_plan.py, indexer.score_config's ccl_beyond_grid, mhc_post feed_ports_beyond)
-_MM_FUSED = ("moe_block", "indexer_score", "routed_expert", "experts_combine", "shared_expert", "combine_rf")
+_MM_FUSED = ("moe_block", "indexer_score", "routed_expert", "experts_combine", "shared_expert")
 _GRID_KW = ("sub_core_grids", "core_grid", "core_range_set", "max_grid", "worker_grid", "cores")
 
 

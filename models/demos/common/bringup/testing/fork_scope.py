@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +28,26 @@ from models.demos.common.bringup.testing.settings_lint import _base_lines
 FORKS = "ttnn/ttnn/bringup/"
 MARKER = "namespace_nanobind.cpp"  # a model namespace folder has it (fork_op.py writes it); a fork folder never does
 NOT_OPS = {"__pycache__", "_testing"}
+
+
+def _other_users(repo: Path, top: str, skip: str | None) -> list[str]:
+    """F328: the models (other than ``skip``) whose code names the legacy fork ``top`` (ttnn.bringup.<top> or its
+    folder); empty when the scoped model was its only user."""
+    pat = re.compile(r"bringup[./]" + re.escape(top) + r"\b")
+    out = []
+    for d in sorted((repo / "models" / "demos").iterdir()):
+        if not d.is_dir() or (skip and str(d.relative_to(repo)) == skip.rstrip("/")):
+            continue
+        for p in d.rglob("*.py"):
+            try:
+                if pat.search(p.read_text(errors="replace")):
+                    out.append(d.name)
+                    break
+            except OSError:
+                pass
+    return out
+
+
 RULE_CALL = (
     "a scoped model calls only its own forks (ttnn.bringup.{ns}.*) and stock ttnn; copy the op into "
     "ttnn/ttnn/bringup/{ns}/ with `fork_op.py --model {ns} --from <its folder>` (skill bringup-fork-op)"
@@ -132,9 +153,12 @@ def _first_changed_line(repo: Path, rel: str, base: str | None) -> int:
     return 1
 
 
-def edit_problems(repo: Path, ns: str, changed: list[str], base: str | None = "HEAD") -> list[str]:
+def edit_problems(
+    repo: Path, ns: str, changed: list[str], base: str | None = "HEAD", model_dir: str | None = None
+) -> list[str]:
     root = repo / FORKS
     out = []
+    retired = {}  # F328: a legacy fork deleted whole, no other model calls it: the move into <ns>/ retires it
     for rel in sorted(set(changed)):
         if not rel.startswith(FORKS):
             continue
@@ -146,6 +170,11 @@ def edit_problems(repo: Path, ns: str, changed: list[str], base: str | None = "H
         top = rest.split("/", 1)[0]
         if top == ns or top in NOT_OPS:
             continue
+        if not is_namespace(root, top) and not (root / top).exists():
+            if top not in retired:
+                retired[top] = not _other_users(repo, top, model_dir)
+            if retired[top]:
+                continue
         what = (
             f"another model's fork folder ({top}/)"
             if is_namespace(root, top)
@@ -163,7 +192,7 @@ def violations(repo: Path, model_dir: str, ns: str | None, changed: list[str], b
     """The refusals for one agent step of a model; none for a model without forks.namespace (opt-in)."""
     if not ns:
         return []
-    return call_problems(repo, model_dir, ns, changed, base) + edit_problems(repo, ns, changed, base)
+    return call_problems(repo, model_dir, ns, changed, base) + edit_problems(repo, ns, changed, base, model_dir)
 
 
 def full_scan(repo: Path, model_dir: str, ns: str) -> list[str]:

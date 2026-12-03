@@ -441,6 +441,43 @@ def test_lint_refuses_edits_of_foreign_fork_folders(scoped_repo):
     assert all("changes only its own fork folder ttnn/ttnn/bringup/ds41/" in b for b in bad)
 
 
+def test_lint_lets_a_move_retire_a_legacy_fork_only_its_model_used(scoped_repo):
+    """F328: a legacy flat fork deleted whole by the move into <ns>/ passes when no other model calls it; deleting
+    one another model still calls, or editing a legacy fork in place, stays refused."""
+    import shutil
+
+    repo = scoped_repo
+    files(
+        repo,
+        {
+            "ttnn/ttnn/bringup/emb/emb.cpp": "int e;\n",
+            "models/demos/other/tt/b.py": "import ttnn\nttnn.bringup.sdpa(x)\n",
+        },
+    )
+    commit_all(repo)
+    shutil.rmtree(repo / "ttnn/ttnn/bringup/emb")  # only models/demos/m used it (nobody here calls it)
+    shutil.rmtree(repo / "ttnn/ttnn/bringup/sdpa")  # models/demos/other still calls ttnn.bringup.sdpa
+    changed = ["ttnn/ttnn/bringup/emb/emb.cpp", "ttnn/ttnn/bringup/sdpa/sdpa.cpp"]
+    bad = fork_scope.violations(repo, "models/demos/m", "ds41", changed)
+    assert len(bad) == 1 and bad[0].startswith("ttnn/ttnn/bringup/sdpa/sdpa.cpp:1: refused"), bad
+
+
+def test_op_lint_skips_a_namespaces_shared_folders(tmp_path):
+    """F328: <ns>/common (shared kernel headers) and <ns>/host (host helpers) are not ops: no README / INDEX asked."""
+    root = tmp_path / "ttnn" / "ttnn" / "bringup"
+    files(
+        tmp_path,
+        {
+            "ttnn/ttnn/bringup/ds41/namespace_nanobind.cpp": "",
+            "ttnn/ttnn/bringup/ds41/common/kernels/h.hpp": "",
+            "ttnn/ttnn/bringup/ds41/host/x.py": "",
+        },
+    )
+    assert not [o for o in ops_lint.op_folders(root) if o.endswith(("/common", "/host"))]
+    ch = ["ttnn/ttnn/bringup/ds41/common/kernels/h.hpp", "ttnn/ttnn/bringup/ds41/host/x.py"]
+    assert ops_lint.changed_folders(root, ch) == []
+
+
 def test_lint_leaves_an_unscoped_model_alone(scoped_repo):
     repo = scoped_repo
     (repo / "models/demos/m/tt/a.py").write_text("import ttnn\nw = ttnn.bringup.glm.mhc_post(x)\n")

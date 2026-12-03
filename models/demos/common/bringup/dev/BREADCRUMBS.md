@@ -3163,3 +3163,13 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   No spec declares forks.namespace yet: DeepSeek's migration (ds41) runs as its own ledger tasks.
   Selftest: selftest/test_fork_scope.py (spec field, fork_op.py from stock / legacy / another model's copy / Python op on
   a temp tree, refusals, the lint, the orchestrator wiring).
+
+## F328 (2026-12-03): a move into the namespace retires the legacy fork; a namespace's shared folders are not ops
+
+- The fork-scope lint refused DS.2 (DeepSeek's first ds41 batch) for deleting the 4 legacy forks it moved into ds41/:
+  deleting a whole legacy fork folder counted as editing it. Now a legacy flat fork deleted whole passes when no
+  other model's code names it (testing/fork_scope.py `_other_users`); deleting one another model still calls, or
+  editing a legacy fork in place, stays refused.
+- The op lint asked for a README / INDEX entry for ds41/common (shared kernel headers). `<ns>/common` and `<ns>/host`
+  (host helpers) are not ops (testing/ops_lint.py NOT_OPS, changed_folders).
+- Selftest: test_fork_scope.py (retire allowed / refused, shared folders skipped).
