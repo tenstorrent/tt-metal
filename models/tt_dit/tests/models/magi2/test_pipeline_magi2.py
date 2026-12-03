@@ -62,7 +62,9 @@ TEXT_TOKENS = (18, 429)  # PROMPT and NEGATIVE_PROMPT token counts (job 246747)
 
 MESH = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 32768,
+    # MAGI2_L1_SMALL=0 for the full-size refiner (stage 1b: its 1024-token K pieces fit L1 only without l1_small)
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices,
+                           "l1_small_size": int(os.environ.get("MAGI2_L1_SMALL", 32768)),
                            "trace_region_size": int(os.environ.get("MAGI2_TRACE_REGION", 640_000_000))}, id="4x8")],  # fmt: skip
     indirect=True,
 )
