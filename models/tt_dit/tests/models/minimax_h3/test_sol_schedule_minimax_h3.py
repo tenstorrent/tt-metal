@@ -53,7 +53,7 @@ _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2)),
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
-        ("/models/v1/v1t.safetensors", "ref2va", {}, _EROS_DEFAULT),
+        ("/models/v1/v1t.safetensors", "ref2va", {}, None),  # and on a ref2va pipeline: no job of it is listed
         ("/models/v1/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
@@ -209,7 +209,7 @@ def test_hyperflow_runs_full_attention_unless_the_request_asks_for_sol_attn(
         ("v1tm025", {}, "image", 8, 158, False),
         ("v1tm025", {"H3_SOL_ATTN": "1"}, "image", 8, 243, True),
         ("v1tm025", {}, "last-frame", 4, 243, False),
-        ("v1t", {}, "reference", 4, 243, True),  # Turbo
+        ("v1t", {}, "reference", 4, 243, False),  # Turbo: no listed job, its reference jobs at 4 steps run dddd
         ("v1t", {}, "reference", 4, 362, False),
         ("v1t", {}, "reference", 8, 243, False),
         ("v1t", {}, "text", 4, 243, False),
