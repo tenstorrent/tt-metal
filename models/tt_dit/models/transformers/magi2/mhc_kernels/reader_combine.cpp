@@ -62,6 +62,7 @@ void kernel_main() {
             noc.async_read(w_acc, CoreLocalMem<uint32_t>(w_l1 + i * IDX_STRIDE), IDX_BYTES, {.page_id = tt * 32 + i}, {});
         }
         noc.async_read_barrier();
+        invalidate_l1_cache();  // Blackhole: the same L1 page was read for the previous tile (stale cached lines)
         uint32_t s_max = 1;
         for (uint32_t i = 0; i < 32; ++i) {
             volatile tt_l1_ptr uint32_t* ri = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ri_l1 + i * IDX_STRIDE);

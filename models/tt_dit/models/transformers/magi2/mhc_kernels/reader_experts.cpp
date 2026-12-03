@@ -59,6 +59,12 @@ void kernel_main() {
     const uint32_t cnt_l1 = cbcnt.get_write_ptr();
     noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(cnt_l1), EX_G * 4, {.page_id = 0}, {});
     noc.async_read_barrier();
+    // Blackhole: the RISC's L1 cache (write-through, 4 x 16 B lines) may still hold these addresses from an earlier
+    // read (an earlier kernel on this core, or the previous unit): NoC writes do not update it, so invalidate before
+    // reading data the NoC just wrote (tt-1xx/cache.h). Without it the plan can be made from stale counts / ids.
+#if EX_INVAL
+    invalidate_l1_cache();
+#endif
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
 
     const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
@@ -141,6 +147,9 @@ void kernel_main() {
         }
         noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
         noc.async_read_barrier();
+#if EX_INVAL
+        invalidate_l1_cache();  // the ids: same L1 page as the previous unit's
+#endif
         volatile tt_l1_ptr uint32_t* ids =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1 + (first_byte - start));
         for (uint32_t m = 0; m < mt; ++m) {
@@ -163,4 +172,16 @@ void kernel_main() {
             read_block(g, jj < EX_J ? jj : jj - EX_J);
         }
     }
+#if EX_DIAG & 8
+    // diagnostic (cache test): leave zeros in this RISC's L1 cache for the counts page's first 64 bytes (experts
+    // 0-15), as an earlier kernel's reads at these addresses would: the next call's counts read must not see them
+    for (uint32_t i = 0; i < 16; ++i) {
+        counts[i] = 0;
+    }
+    uint32_t sink = 0;
+    for (uint32_t i = 0; i < 16; ++i) {
+        sink += counts[i];
+    }
+    counts[16] = sink;  // keep the loads (the counts page is not read after the plan)
+#endif
 }

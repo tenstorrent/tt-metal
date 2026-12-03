@@ -131,6 +131,7 @@ void kernel_main() {
     uint32_t plan_l1 = 0;
     uint32_t units = 0;
     UNPACK(({
+        asm volatile("fence" ::: "memory");  // Blackhole L1 cache invalidate (as invalidate_l1_cache): the plan page was written by the reader (another RISC): no stale cached lines
         plan_l1 = get_local_cb_interface(cb_plan).fifo_rd_ptr << 4;
         units = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1)[0];
     }));

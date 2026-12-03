@@ -588,6 +588,64 @@ def test_expert_kernel_time(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(1200)
+def test_expert_kernel_l1_cache(mesh_device):
+    """The expert kernel's reader must not read stale Blackhole RISC L1-cache lines (4 x 16 B, write-through; NoC
+    writes do not update it) for the counts / ids it reads by NoC: a diagnostic call (MAGI2_EXPK_DIAG bit 8) leaves
+    zeros cached for the counts page's first 64 bytes, as an earlier kernel's reads at those addresses would, and
+    the next normal call must give the same combined output as before. With the invalidates (CFG inval=1, default)
+    it must be bit-identical and finite; inval=0 (the old kernel) is reported, not asserted."""
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    core.load_torch_state_dict({
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    })  # fmt: skip
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    devs = lambda t: [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    wl = layout.replicated(_zipf_routing(hl, n, e, ec, core.top_k, 1.2, gen))
+    assert expert_kernel.index_supported(wl)
+    x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
+    xri, counts, tables = expert_kernel.routing_index(wl)
+    slots = min(core.top_k, ec)
+    saved = dict(expert_kernel.CFG)
+    res = {}
+    try:
+        # the row tiles each device's plan ran (stamps): stale counts change them; y's unwritten rows could still
+        # hold the previous call's values, so the plan is checked as well as the output
+        tiles = lambda: [int((s.to(torch.int64) & 0xFFFFFFFF).reshape(-1, expert_kernel.STAMP_WORDS)[:, 2].sum())
+                         for s in (ttnn.to_torch(t) for t in ttnn.get_device_tensors(expert_kernel.LAST_STAMP[0]))]  # noqa: E731
+        for inval in (1, 0):
+            expert_kernel.CFG.update(inval=inval, diag=0, stamp=1)
+            ref = devs(expert_kernel.combine_idx(core._routed_rows(x_rm, xri, counts, n), wl, tables, slots))
+            ref_tiles = tiles()
+            bad, bad_plan, nonfinite = 0, 0, 0
+            for _ in range(5):
+                expert_kernel.CFG["diag"] = 8
+                core._routed_rows(x_rm, xri, counts, n)
+                expert_kernel.CFG["diag"] = 0
+                out = devs(expert_kernel.combine_idx(core._routed_rows(x_rm, xri, counts, n), wl, tables, slots))
+                bad_plan += sum(int(a != b) for a, b in zip(tiles(), ref_tiles))
+                bad += sum(int(not torch.equal(a, b)) for a, b in zip(out, ref))
+                nonfinite += sum(int((~torch.isfinite(a)).sum()) for a in out)
+            res[f"inval={inval}"] = {"devices_differing": bad, "plans_differing": bad_plan, "nonfinite": nonfinite,
+                                     "calls": 5, "ref_tiles_dev0": ref_tiles[0],
+                                     "ref_finite": all(bool(torch.isfinite(a).all()) for a in ref)}  # fmt: skip
+            logger.info(f"EXPERT KERNEL L1 CACHE {res}")
+    finally:
+        expert_kernel.CFG.clear()
+        expert_kernel.CFG.update(saved)
+    r1 = res["inval=1"]
+    assert r1["devices_differing"] == 0 and r1["plans_differing"] == 0 and r1["nonfinite"] == 0, res
+
+
+@GALAXY
+@pytest.mark.timeout(1200)
 def test_expert_index_kernel(mesh_device):
     """Routing index as kernels (expert_kernel.routing_index / combine_idx, MAGI2_EXPIDX) vs the index ops
     (_fused_inputs + the combine row index) at the pass test's rows (n = 14,848 per head group and device), Zipf 1.2

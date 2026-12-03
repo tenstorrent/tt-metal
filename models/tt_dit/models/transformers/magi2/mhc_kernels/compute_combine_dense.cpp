@@ -35,6 +35,7 @@ void kernel_main() {
         cbm.wait_front(1);
         uint32_t kt = 0;
         UNPACK(({
+            asm volatile("fence" ::: "memory");  // Blackhole L1 cache invalidate: the meta page was written by the reader (another RISC)
             kt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_local_cb_interface(cb_meta).fifo_rd_ptr << 4)[0];
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, kt);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, kt);
