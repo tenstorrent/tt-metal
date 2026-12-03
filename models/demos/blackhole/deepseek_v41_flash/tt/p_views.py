@@ -54,27 +54,29 @@ def key_natural_ids(nb: int, nl: int, cols: int) -> torch.Tensor:
     return ((e % cols) * nl + e // cols).to(torch.int32).reshape(1, -1)
 
 
-def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8):
+def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8, n_max=None):
     """out[c0 + i] = pool[ids[c0 + i] + base_row] for i < n (512 B rows as they are; SKIP ids leave the row). ids uint32 [1, NT]
-    per device (c0 % 16 == 0), out ROW_MAJOR with 512 B rows. Program per (n, NT, cores): c0 / base_row are runtime values."""
+    per device (c0 % 16 == 0), out ROW_MAJOR with 512 B rows. One program per (n_max, NT, cores, g): n, c0 and base_row are
+    runtime values (F-S10: no program per view length). ``n_max`` (default min(NT, CALL_ROWS)): the most rows a call takes
+    (its ids staged in each core's L1: 4 n_max bytes)."""
     import ttnn
-
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
 
     md = pool.device()
     NT = int(ids.shape[-1])
-    assert int(c0) % 16 == 0 and int(c0) + int(n) <= NT, (c0, n, NT)
-    n_cores = max(1, min(int(n_cores), int(n)))
+    n_max = min(NT, CALL_ROWS) if n_max is None else int(n_max)
+    assert int(c0) % 16 == 0 and int(c0) + int(n) <= NT and 0 < int(n) <= n_max, (c0, n, NT, n_max)
+    n_cores = max(1, int(n_cores))  # (cores past n return at once: the core count is not tied to n)
     gx = 8 if n_cores <= 64 else int(md.compute_with_storage_grid_size().x)
     cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-    total = ((int(n) * 4 + 63) // 64) * 64 + g * ROW_B
+    total = ((n_max * 4 + 63) // 64) * 64 + g * ROW_B
     cb = ttnn.CBDescriptor(
         total_size=total,
         core_ranges=core_set,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
     )
-    ct = [int(n), n_cores, 0, ROW_B, g, NT] + _acc(ids) + _acc(pool) + _acc(out)
+    ct = [n_max, n_cores, 0, ROW_B, g, NT] + _acc(ids) + _acc(pool) + _acc(out)
     rt = ttnn.RuntimeArgs()
     for i, c in enumerate(cores):
         rt[c.x][c.y] = [i]
@@ -84,7 +86,14 @@ def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8):
         core_ranges=core_set,
         compile_time_args=ct,
         runtime_args=rt,
-        common_runtime_args=[ids.buffer_address(), pool.buffer_address(), out.buffer_address(), int(base_row), int(c0)],
+        common_runtime_args=[
+            ids.buffer_address(),
+            pool.buffer_address(),
+            out.buffer_address(),
+            int(base_row),
+            int(c0),
+            int(n),
+        ],
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
@@ -95,7 +104,8 @@ def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8):
 class KVView:
     """Natural-order raw fp8 views of a PagedPStore's KV sources (see the module docstring). ``max_rows``: {ratio: rows} of the
     persistent outputs (default: the pool's max context / r); ``step``: views are built in multiples of it (programs: one per
-    piece size). TODO(D1): ``place`` (row-local as built; spread: broadcast to every mesh row; a cache across chunks)."""
+    piece size). TODO(D1): ``place`` (row-local as built; spread: broadcast to every mesh row; a cache across chunks).
+    """
 
     def __init__(self, store, max_rows=None, step=4096, n_cores=64):
         ttnn = store.ttnn
@@ -106,7 +116,11 @@ class KVView:
         self.out, self.ids, self._cur = {}, {}, {}
         for r, m in self.max_rows.items():
             self.out[r] = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, m, ROW_B]), store.pool.pool.dtype, ttnn.ROW_MAJOR_LAYOUT, store.md, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([1, 1, m, ROW_B]),
+                store.pool.pool.dtype,
+                ttnn.ROW_MAJOR_LAYOUT,
+                store.md,
+                ttnn.DRAM_MEMORY_CONFIG,
             )
             self.ids[r] = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, m]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, store.md, ttnn.DRAM_MEMORY_CONFIG
@@ -184,7 +198,9 @@ class KeyView:
         tab = ttnn.reshape(rm, [self.cols * nl, int(ix.k_cache.shape[-1])])
         tmp += [loc, g, tb, rm, tab]
         emb = ttnn.embedding(self._ids[nb], tab, layout=ttnn.TILE_LAYOUT)  # [1, nb, 128] natural order
-        out = ttnn.typecast(ttnn.reshape(emb, [1, 1, nb, int(ix.k_cache.shape[-1])]), ttnn.bfloat8_b)  # (exact: bfp8 values)
+        out = ttnn.typecast(
+            ttnn.reshape(emb, [1, 1, nb, int(ix.k_cache.shape[-1])]), ttnn.bfloat8_b
+        )  # (exact: bfp8 values)
         tmp.append(emb)
         st._free(tmp, keep=(ix.k_cache, ix.k_head, out))
         return out

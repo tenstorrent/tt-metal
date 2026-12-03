@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // pone ST-2 (tt/p_views.py KVView): DMA-only row gather out of the paged KV pool, bytes as they are:
-//   out[c0 + i] = pool[ids[c0 + i] + base]  for i in [0, N), ROW_B bytes a row (fp8 pool: 512 B), no conversion on the RISC
+//   out[c0 + i] = pool[ids[c0 + i] + base]  for i in [0, N), ROW_B bytes a row (fp8 pool: 512 B), no conversion on the
+//   RISC
 // (D2: P's sparse_sdpa reads the fp8 rows as they are). From audit-p's G4 kernel (wt/pone_auditp pf_two_node/kernels/
-// row_gather_raw.cpp: 0.0094 us a row on 64 cores [M audit-p]) + a runtime start c0 (one program serves every piece of a view
-// longer than one call's id list in L1; c0 % 16 == 0: the ids read starts 64-byte aligned) and a runtime base row.
-// ids uint32 [1, NT] (0xFFFFFFFF = leave out[c0 + i]); rows i with i % NCORES == core go to core ``core`` (runtime arg 0),
-// G rows in flight, read straight into the staging and written back.
+// row_gather_raw.cpp: 0.0094 us a row on 64 cores [M audit-p]) + a runtime start c0 (one program serves every piece of
+// a view longer than one call's id list in L1; c0 % 16 == 0: the ids read starts 64-byte aligned) and a runtime base
+// row. ids uint32 [1, NT] (0xFFFFFFFF = leave out[c0 + i]); rows i with i % NCORES == core go to core ``core`` (runtime
+// arg 0), G rows in flight, read straight into the staging and written back. N (the call's rows, <= NMAX) is a runtime
+// value (F-S10: one program per id-list size and core count, not one per view length: nothing is built after rel7's
+// trace capture).
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 void kernel_main() {
-    constexpr uint32_t N = get_compile_time_arg_val(0);
+    constexpr uint32_t NMAX = get_compile_time_arg_val(0);  // the most rows a call takes (the L1 staging of its ids)
     constexpr uint32_t NCORES = get_compile_time_arg_val(1);
     constexpr uint32_t cb_id = get_compile_time_arg_val(2);
     constexpr uint32_t ROW_B = get_compile_time_arg_val(3);
@@ -23,13 +26,13 @@ void kernel_main() {
     constexpr auto ids_args = TensorAccessorArgs<6>();
     constexpr auto pool_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<pool_args.next_compile_time_args_offset()>();
-    constexpr uint32_t IDS_B = ((N * 4 + 63) / 64) * 64;
+    constexpr uint32_t IDS_B = ((NMAX * 4 + 63) / 64) * 64;
 
     const uint32_t core = get_arg_val<uint32_t>(0);
     const uint32_t a_ids = get_common_arg_val<uint32_t>(0), a_pool = get_common_arg_val<uint32_t>(1),
                    a_out = get_common_arg_val<uint32_t>(2), base_row = get_common_arg_val<uint32_t>(3),
-                   c0 = get_common_arg_val<uint32_t>(4);
-    if (core >= N) {
+                   c0 = get_common_arg_val<uint32_t>(4), N = get_common_arg_val<uint32_t>(5);
+    if (core >= N || N > NMAX) {
         return;
     }
     Noc noc;
