@@ -40,8 +40,8 @@ class _Buf:
 
 
 class _T:
-    def __init__(self, d, dtype, layout, buf=None, host=False, fake=None):
-        self.d, self.dtype, self.layout, self.host = d, dtype, layout, host
+    def __init__(self, d, dtype, layout, buf=None, host=False, fake=None, mc="dram"):
+        self.d, self.dtype, self.layout, self.host, self.mc = d, dtype, layout, host, mc
         self.buf = buf or _Buf()
         if fake is not None and not host:
             fake.live[self.buf.uid] = self
@@ -56,6 +56,9 @@ class _T:
     def buffer_address(self):
         return self.buf.uid
 
+    def memory_config(self):
+        return self.mc
+
 
 def _bf(x):
     return x.to(torch.bfloat16).to(torch.float32)
@@ -68,12 +71,22 @@ class FakeTT(types.ModuleType):
     def __init__(self):
         super().__init__("ttnn")
         self.live = {}
+        self.sig = (
+            []
+        )  # (op, static args): what a device program would be keyed on (page-copy offsets are runtime: not in it)
+
+    def Shape(self, s):
+        return list(s)
+
+    def allocate_tensor_on_device(self, shape, dtype, layout, md, mc):
+        self.sig.append(("alloc", tuple(shape), dtype, layout))
+        return self._new({k: torch.zeros(list(shape)) for k in self._keys()}, dtype, layout)
 
     def _keys(self):
         return [(r, c) for r in range(ROWS) for c in range(COLS)]
 
-    def _new(self, d, dtype, layout, buf=None):
-        return _T(d, dtype, layout, buf=buf, fake=self)
+    def _new(self, d, dtype, layout, buf=None, mc="dram"):
+        return _T(d, dtype, layout, buf=buf, fake=self, mc=mc)
 
     def _need(self, *ts):
         for t in ts:
@@ -106,7 +119,11 @@ class FakeTT(types.ModuleType):
             d[(r, c)] = self._round(v.clone(), dtype)
         if device is None:
             return _T(d, dtype, layout, host=True)
-        return self._new(d, dtype, layout)
+        return self._new(d, dtype, layout, mc=memory_config if memory_config is not None else "dram")
+
+    def zeros(self, shape, dtype=None, layout=None, device=None, memory_config=None):
+        self.sig.append(("zeros", tuple(shape), dtype, layout, memory_config))
+        return self._new({k: torch.zeros(list(shape)) for k in self._keys()}, dtype, layout, mc=memory_config or "dram")
 
     def copy_host_to_device_tensor(self, host, dev):
         self._need(dev)
@@ -117,6 +134,7 @@ class FakeTT(types.ModuleType):
     # ---- data ops
     def slice(self, t, a, b):
         self._need(t)
+        self.sig.append(("slice", t.shape, t.dtype, t.mc, tuple(a), tuple(b)))
         full = all(x == 0 for x in a) and tuple(b) == t.shape
         idx = tuple(slice(x, y) for x, y in zip(a, b))
         if full:  # (a view of its input, as ttnn's full-range slice)
@@ -150,6 +168,7 @@ class FakeTT(types.ModuleType):
 
     def to_layout(self, t, layout):
         self._need(t)
+        self.sig.append(("to_layout", t.shape, t.dtype, t.mc, layout))
         return self._new({k: v.clone() for k, v in t.d.items()}, t.dtype, layout)
 
     def reshape(self, t, shape):
@@ -192,6 +211,36 @@ class FakeTT(types.ModuleType):
         return t.d[(0, 0)]
 
 
+def _pages(t, k):
+    """the pages of device k's data of a [1, 1, R, W] tensor: TILE = 32 x 32 tiles in row-major tile order, ROW_MAJOR = rows"""
+    v = t.d[k]
+    R, W = v.shape[-2], v.shape[-1]
+    if t.layout == "tile":
+        wt = -(-W // 32)
+        return [
+            (slice(32 * (p // wt), 32 * (p // wt) + 32), slice(32 * (p % wt), 32 * (p % wt) + 32))
+            for p in range(-(-R // 32) * wt)
+        ]
+    return [(slice(r, r + 1), slice(0, W)) for r in range(R)]
+
+
+def fake_page_copy(tt):
+    def pc(src, dst, s0, d0, n):
+        tt._need(src, dst)
+        assert src.layout == dst.layout and src.dtype == dst.dtype, (src.layout, dst.layout, src.dtype, dst.dtype)
+        tt.sig.append(
+            ("page_copy", src.dtype, src.layout, src.mc, dst.mc, n)
+        )  # (s0 / d0: runtime; shapes: interleaved geometry is shape-free)
+        for k in src.d:
+            sp, dp = _pages(src, k), _pages(dst, k)
+            for i in range(n):
+                (sr, sc), (dr, dc) = sp[s0 + i], dp[d0 + i]
+                blk = src.d[k][0, 0, sr, sc]
+                dst.d[k][0, 0, dr, dc][: blk.shape[0], : blk.shape[1]] = blk
+
+    return pc
+
+
 class FakeCC:
     """the mesh collectives on the fake: gather over an axis (concat in axis order), allsum over every chip"""
 
@@ -202,6 +251,7 @@ class FakeCC:
 
     def gather(self, t, dim, axis):
         self.tt._need(t)
+        self.tt.sig.append(("gather", t.shape, dim, axis))
         out = {}
         for r, c in t.d:
             src = [t.d[(r, cc)] for cc in range(COLS)] if axis == self.TP else [t.d[(rr, c)] for rr in range(ROWS)]
@@ -450,6 +500,7 @@ def test_ptail_end_to_end(chunk, n):
                     stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
 
     tail.scatter = scatter
+    tail.page_copy = fake_page_copy(tt)
     persistent = set(tt.live)
     # the request's natural-order data
     streams = {L: _bf(torch.randn(-(-n // chunk) * chunk, 4 * D)) for L in PT.TAP_LAYERS}
@@ -533,6 +584,7 @@ def test_ptail_refuses_missing_prev_cs_row():
     }
     m.head = _Head(tt, 1024)
     tail = PT.PTail(m, 1024, tt=tt, cc=FakeCC(tt), d_model=1024)
+    tail.page_copy = fake_page_copy(tt)
     assert tail.tap_buf == [] and tail.cs_layers == (2,)
     tail.bind(0, 1000)
     out = _H(_own(tt, _bf(torch.randn(1024, 4096)), 1024, "bf16"), _own(tt, torch.randn(1024, 24), 1024, "f32"))
@@ -585,7 +637,7 @@ class _Sink:
     def __init__(self):
         self.calls = []
 
-    def bind(self, user, n, want_logits):
+    def bind(self, user, n, want_logits, dry=False):
         self.calls.append(("bind", user, n, want_logits))
 
     def layer_in(self, i, h, lo, end):
@@ -716,3 +768,226 @@ def test_stair_tip_anchored(d):
     # the n-anchored staircase misses the tip's halo once d > 134 + its last step's 32-alignment slack (apc: ~74 % of prompts)
     st = PT.layer_starts(n, mode="stair")
     assert PT.halo_exact(n, st, PT.tip_of(n)) == (d <= 134 + (n - 1024) % 32)
+
+
+# ==================================================================================================== position-independent row select (wire F-W2)
+def _tail_for_rows(chunk=5120, D=256):
+    tt = FakeTT()
+    m = types.SimpleNamespace(
+        md=types.SimpleNamespace(shape=(ROWS, COLS)), U=2, tap_n={}, mc=None, ccl=None, sink=None, attns={}
+    )
+    m.head = _Head(tt, D)
+    tail = PT.PTail(m, chunk, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.page_copy = fake_page_copy(tt)
+    return tt, tail
+
+
+@pytest.mark.parametrize("chunk", [1024, 5120])
+def test_row_select_position_independent(chunk):
+    """_row issues the same ops with the same static arguments for every position (the offsets are page-copy runtime values): no program
+    is built for a new position after rel7's capture; and it returns the right row, exactly, for bf16 and fp32 (any dtype: data moves)
+    """
+    tt, tail = _tail_for_rows(chunk)
+    torch.manual_seed(3)
+    for own, dtype, W in ((True, "bf16", 4 * 256), (True, "f32", 24), (False, "f32", 1024)):
+        rows = chunk if own else chunk
+        X = torch.randn(rows, W)
+        sigs = []
+        for start, pos in ((0, 5), (0, chunk - 1), (chunk, chunk + 37), (2 * chunk, 2 * chunk + chunk // 2 + 3)):
+            t = _own(tt, X, chunk, dtype) if own else _sp_rows(tt, X, chunk)
+            tt.sig = []
+            out = tail._row(t, pos, start, own)
+            sigs.append(list(tt.sig))
+            want = FakeTT._round(X[pos - start].clone(), dtype)
+            for k, v in out.d.items():
+                assert torch.equal(v.reshape(-1)[:W], want), (own, dtype, pos, k)
+            assert t.is_allocated()
+            tt.deallocate(out)
+            tt.deallocate(t)
+        assert all(sg == sigs[0] for sg in sigs), (own, dtype)
+
+
+def test_warm_writes_nothing():
+    tt = FakeTT()
+    D, U = 1024, 2
+    S10 = U * 128 * (D // PT.ROW_W)
+    m = types.SimpleNamespace(md=types.SimpleNamespace(shape=(ROWS, COLS)), U=U, tap_n={}, mc=None, ccl=None)
+    stash0 = torch.randn(ROWS, 1, 3 * S10, PT.ROW_W)
+    m.sink = types.SimpleNamespace(
+        taps=types.SimpleNamespace(
+            Ud=U,
+            S10=S10,
+            stash=tt.from_torch(stash0.clone(), dtype="bf16", layout="rm", device=1, mesh_mapper=("shard", (0, None))),
+        )
+    )
+    cs0 = torch.randn(1, 1, ROWS * U, 1024)
+    m.attns = {
+        L: types.SimpleNamespace(
+            prev_cs=tt.from_torch(cs0.clone(), dtype="f32", layout="tile", device=1, mesh_mapper=("shard", (2, None)))
+        )
+        for L in (2, 8, 14)
+    }
+    m.head = _Head(tt, D)
+    tail = PT.PTail(m, 5120, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.page_copy = fake_page_copy(tt)
+
+    def scatter(stash, src, ids, base_offset=0):
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail.scatter = scatter
+    persistent = set(tt.live)
+    tail.warm()
+    assert set(tt.live) == persistent  # (no temporary left)
+    assert m.tap_n == {}
+    for k, v in m.sink.taps.stash.d.items():
+        assert torch.equal(v, FakeTT._round(stash0.chunk(ROWS, 0)[k[0]].clone(), "bf16")), k
+    for L in (2, 8, 14):
+        for k, v in m.attns[L].prev_cs.d.items():
+            assert torch.equal(v, cs0.chunk(ROWS, 2)[k[0]]), (L, k)
+    assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf)
+
+
+# ==================================================================================================== warm covers a request's programs (G2a tracker miss, 12-03)
+def _sink_for_warm(chunk=1024, D=1024):
+    tt = FakeTT()
+    U = 2
+    S10 = U * 128 * (D // PT.ROW_W)
+    m = types.SimpleNamespace(md=types.SimpleNamespace(shape=(ROWS, COLS)), U=U, tap_n={}, mc=None, ccl=None)
+    m.sink = types.SimpleNamespace(
+        taps=types.SimpleNamespace(
+            Ud=U,
+            S10=S10,
+            stash=tt.from_torch(
+                torch.zeros(ROWS, 1, 3 * S10, PT.ROW_W),
+                dtype="bf16",
+                layout="rm",
+                device=1,
+                mesh_mapper=("shard", (0, None)),
+            ),
+        )
+    )
+    m.attns = {
+        L: types.SimpleNamespace(
+            prev_cs=tt.from_torch(
+                torch.randn(1, 1, ROWS * U, 1024),
+                dtype="f32",
+                layout="tile",
+                device=1,
+                mesh_mapper=("shard", (2, None)),
+            )
+        )
+        for L in (2, 8, 14)
+    }
+    m.head = _Head(tt, D)
+    tail = PT.PTail(m, chunk, tt=tt, cc=FakeCC(tt), d_model=D)
+    tail.page_copy = fake_page_copy(tt)
+
+    def scatter(stash, src, ids, base_offset=0):
+        tt.sig.append(("scatter", src.shape))
+        for k in stash.d:
+            for i, v in enumerate(ids.d[k].reshape(-1).tolist()):
+                if v != PT.SKIP:
+                    stash.d[k][0, 0, v + base_offset] = src.d[k][0, 0, i]
+
+    tail.scatter = scatter
+    return tt, tail, m
+
+
+def _request_sigs(tt, tail, chunk, n, pre_mc, dry=False):
+    """one request's sink calls on P-like tensors (``pre`` in memory config ``pre_mc``) -> the op signatures the sink issued"""
+    D = tail.D
+    plan = PT.zone_plan(n, chunk, R=3072)
+    X = _bf(torch.randn(-(-n // chunk) * chunk, 4 * D))
+    pre = torch.randn(-(-n // chunk) * chunk, 24)
+    proj = torch.randn(-(-n // chunk) * chunk, 1024)
+    tt.sig = []
+    tail.bind(5, n, dry=dry)
+    for lo, hi, last in plan:
+        for L in (2, 8, 14):
+            pt = _sp_rows(tt, proj[lo : lo + chunk], chunk)
+            tail.proj_rows(L, pt, lo)
+            tt.deallocate(pt)
+        if last is None:
+            for L in PT.TAP_LAYERS:
+                h = _H(_own(tt, X[lo : lo + chunk], chunk, "bf16"), None)
+                tail.layer_in(L, h, lo, hi)
+                tt.deallocate(h.streams)
+    lo = plan[-1][0]
+    out = _H(_own(tt, X[lo : lo + chunk], chunk, "bf16"), _own(tt, pre[lo : lo + chunk], chunk, "f32"))
+    out.pre.mc = pre_mc
+    tail.finish(out, lo)
+    tt.deallocate(out.streams)
+    tt.deallocate(out.pre)
+    return set(tt.sig), out
+
+
+def test_warm_covers_request_programs():
+    """every op signature a real request issues (incl. the memory config of the caller tensors the sink reads) was issued by warm(like=...):
+    nothing is built after rel7's first capture; plain warm() (DRAM dummies) MISSES a request whose pre sits elsewhere (the G2a tracker's
+    one late program, 12-03, was of this class: a caller tensor spec warm() did not copy)"""
+    chunk = 1024
+    tt, tail, m = _sink_for_warm(chunk)
+    req, _ = _request_sigs(tt, tail, chunk, 2 * chunk + 300, pre_mc="l1")
+    # plain warm (DRAM dummies): misses
+    tt.sig = []
+    tail.warm()
+    plain = set(tt.sig)
+    assert req - plain, "expected a miss: the L1 pre's page copy"
+    # warm with the real tensors' specs: covers
+    like = {
+        "streams": _own(tt, torch.zeros(chunk, 4 * tail.D), chunk, "bf16"),
+        "pre": _own(tt, torch.zeros(chunk, 24), chunk, "f32"),
+        "p": _sp_rows(tt, torch.zeros(chunk, 1024), chunk),
+    }
+    like["pre"].mc = "l1"
+    tt.sig = []
+    tail.warm(like=like)
+    covered = set(tt.sig)
+    missing = {x for x in req - covered if x[0] not in ("zeros",)}
+    assert not missing, missing
+
+
+def test_dry_request_writes_nothing():
+    chunk = 1024
+    tt, tail, m = _sink_for_warm(chunk)
+    stash0 = {k: v.clone() for k, v in m.sink.taps.stash.d.items()}
+    cs0 = {L: {k: v.clone() for k, v in a.prev_cs.d.items()} for L, a in m.attns.items()}
+    _request_sigs(tt, tail, chunk, 2 * chunk + 300, pre_mc="dram", dry=True)
+    assert m.tap_n == {}
+    assert all(torch.equal(v, stash0[k]) for k, v in m.sink.taps.stash.d.items())
+    assert all(torch.equal(v, cs0[L][k]) for L, a in m.attns.items() for k, v in a.prev_cs.d.items())
+    assert all(float(b.d[(0, 0)].abs().sum()) == 0 for b in tail.tap_buf)
+    # and a real request right after still writes (the dry flag is per binding)
+    _request_sigs(tt, tail, chunk, 2 * chunk + 300, pre_mc="dram")
+    assert m.tap_n == {5: 2 * chunk + 300}
+
+
+# ==================================================================================================== wo_a grouped_matmul CBs fit the free L1 (wire r3, 12-03)
+def test_gmm_fit_tp_path():
+    from models.demos.deepseek_v41_flash_d_p.tt import gmm_fit as GF
+
+    a = b = o = 1088  # (bfloat8_b tiles: x, the weight, the output under GEMM_INPUTS=bfp8)
+    m, k, n, gx = (
+        1280,
+        4608,
+        1024,
+        11,
+    )  # (the TP path's wo_a at chunk 5120 on 4x8: M = the SP block, K = the zero head + 8 heads)
+    need4 = GF.cb_bytes(40, 4, 3, 4, a, b, o)
+    need2 = GF.cb_bytes(40, 4, 3, 2, a, b, o)
+    assert (
+        need4 == 4 * 40 * 4 * 1088 + 4 * 4 * 3 * 1088 + 40 * 3 * 4096 + 40 * 3 * 1088 == 1370624
+    )  # (~1.31 MiB: wire's clash)
+    # P alone (~1.4 MiB of CB room): the configured knobs
+    assert GF.choose(m, k, n, gx, a, b, o, 1_420_000, 4, 4) == (4, 4)
+    # rel7's top-of-L1 buffers in the process: depth 2 fits, depth 4 does not
+    assert GF.choose(m, k, n, gx, a, b, o, need4 - 1, 4, 4) == (4, 2)
+    # less room: narrower blocks; nothing fits -> None (the stock matmul)
+    r = GF.choose(m, k, n, gx, a, b, o, need2 - 1, 4, 4)
+    assert r is not None and r[1] == 2 and r[0] < 4 and GF.cb_bytes(40, r[0], 3, 2, a, b, o) <= need2 - 1
+    assert GF.choose(m, k, n, gx, a, b, o, 100_000, 4, 4) is None
+    # the sp32 shape (M = 160 own rows, 8 groups: per-group M 160) keeps its knobs at the old 1 MiB
+    assert GF.choose(160, 4096, 1024, gx, a, b, o, 1024 * 1024, 4, 4) == (4, 4)

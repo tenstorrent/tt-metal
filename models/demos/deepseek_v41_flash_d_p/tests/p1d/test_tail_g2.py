@@ -129,6 +129,10 @@ def test_tail_g2(mesh_device, monkeypatch):
                 ck.weight(p + "wo_b.weight", torch.float32),
             ),
         )
+    # rel7's top-of-L1 floor simulated (wire r3, 12-03): TAILG2_L1_FLOOR bytes a core held at the top of L1 for the whole test (default
+    # 131072 > the ~91 KiB rel7 + P held at wire's crash [C]; 0 = off)
+    floor = PT.l1_floor(mesh_device, int(os.environ.get("TAILG2_L1_FLOOR", "131072")))
+    res["l1_floor_bytes"] = int(os.environ.get("TAILG2_L1_FLOOR", "131072"))
     prev = WS.install(PT.Rel7Weights(standalone=shards))
     try:
         settings.thaw()
@@ -137,6 +141,32 @@ def test_tail_g2(mesh_device, monkeypatch):
         WS.install(prev)
     assert model.skip_mode == "exact" and model.decoder == list(range(20, 40)), (model.skip_mode, model.decoder)
     tail = PT.PTail(m, chunk)  # (load-time buffers: before any request)
+    tail.warm()  # (every sink program built now, as before rel7's first capture: store F-S10 / wire F-W2)
+    # tracker (coordinator 12-03): programs the sink builds after warm(), counted around its own calls; must stay 0 for every request
+    sink_new = {"n": 0, "calls": 0, "steps": [], "last": None}
+
+    def probe(
+        label, specs
+    ):  # (PTail.probe: after each sink step; the program-cache delta since the previous step of the same call)
+        c = mesh_device.num_program_cache_entries()
+        if sink_new["last"] is not None and c > sink_new["last"]:
+            sink_new["steps"].append((label, c - sink_new["last"], specs))
+        sink_new["last"] = c
+
+    tail.probe = probe
+
+    def counted(fn):
+        def run(*a, **k):
+            n0 = mesh_device.num_program_cache_entries()
+            sink_new["last"] = n0
+            out = fn(*a, **k)
+            sink_new["n"] += mesh_device.num_program_cache_entries() - n0
+            sink_new["calls"] += 1
+            return out
+
+        return run
+
+    tail.layer_in, tail.proj_rows = counted(tail.layer_in), counted(tail.proj_rows)
     rel_att = {L: model.blocks[L].attention for L in REL}
     own_att = {}
     if MODE != "mock":
@@ -182,7 +212,7 @@ def test_tail_g2(mesh_device, monkeypatch):
             for L, a in attns.items()
         }
 
-    def request(which, n, tokens, timed=False):
+    def request(which, n, tokens, timed=False, want_logits=True, dry=False):
         use(which)
         for a in attns.values():  # (prev_cs re-initialised: the request writes the user's row)
             ttnn.copy(cs_tensor(), a.prev_cs)
@@ -211,9 +241,11 @@ def test_tail_g2(mesh_device, monkeypatch):
             fin["ms"] = (time.perf_counter() - tf) * 1e3
             return r_
 
-        tail.finish = finish
+        tail.finish = counted(finish)
         try:
-            tok, row, plan = PT.run_request(model, st, tokens, n, tail, user=USER, want_logits=True, on_chunk=on_chunk)
+            tok, row, plan = PT.run_request(
+                model, st, tokens, n, tail, user=USER, want_logits=want_logits, on_chunk=on_chunk, dry=dry
+            )
         finally:
             tail.finish = orig
         model.sync()
@@ -222,13 +254,24 @@ def test_tail_g2(mesh_device, monkeypatch):
         return dict(tok=tok, row=row, plan=plan, wall=wall, fin=fin.get("ms"), times=times)
 
     g = torch.Generator().manual_seed(1357)
-    if MODE == "mock":
+    if MODE == "mock":  # (a mock device holds no data: the first token's read-back returns zeros, no host logits)
+        monkeypatch.setattr(ttnn, "to_torch", lambda t, *a, **k: torch.zeros([int(x) for x in t.shape]))
         for n in NS:
-            request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64))
+            request("rel7", n, torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64), want_logits=False)
         res["result"] = "BUILD_OK"
         logger.info(f"TAILG2_RESULT {rid}: BUILD_OK (mock)")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
         return
+    # ---- a DRY real request (writes nothing) after warm(): the programs warm() missed, per step, with the real tensors' specs; the
+    # tracker gate starts after it (the integration warms the same way: its junk request before rel7's first capture)
+    request("rel7", NS[0], torch.randint(100, 120000, (NS[0],), generator=g, dtype=torch.int64), dry=True)
+    res["missed_by_warm"] = [(lb, d, sp) for lb, d, sp in sink_new["steps"]]
+    res["dry_request_new_programs"] = sink_new["n"]
+    logger.info(
+        f"TAILG2 {rid}: programs warm() missed (built by the dry request): {sink_new['n']}: {res['missed_by_warm']}"
+    )
+    sink_new.update(n=0, calls=0, steps=[])
+    assert m.tap_n.get(USER) is None, "a dry request wrote tap_n"
     ok, per = True, {}
     for n in NS:
         tokens = torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64)
@@ -274,6 +317,11 @@ def test_tail_g2(mesh_device, monkeypatch):
         ok &= good
         per[str(n)] = rec
         logger.info(f"TAILG2 {rid} n={n}: {json.dumps(rec, default=str)}")
+    res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+    ok &= sink_new["n"] == 0
+    logger.info(
+        f"TAILG2 {rid}: sink programs built after warm(): {sink_new['n']} over {sink_new['calls']} sink calls (must be 0)"
+    )
     res.update(per=per, ok=ok, result="PASS" if ok else "FAIL")
     logger.info(f"TAILG2_RESULT {rid}: {res['result']}")
     json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)

@@ -1475,6 +1475,48 @@ class TtWindowCache:
         self.slab.free()
 
 
+_TP_GMM_FIT = {}  # pone Ph3: (id(mesh), x shape, w shape, dtypes, grid, bw, depth) -> (mesh, (bw, depth) | None)
+
+
+def _tp_gmm_fit(mesh, x, w, ydt, grid, bw: int, depth: int):
+    """pone Ph3 (DENSE_SRC=rel7's TP path, tt/gmm_fit.py): the (block_w, depth) of the wo_a grouped_matmul whose CBs fit the allocator's
+    free CB room (P's mm_configs._l1_view l1_cb_free: up to the lowest occupied L1 address, rel7's top-of-L1 buffers included) less
+    TP_GMM_L1_MARGIN; None -> the stock matmul. Decided at the first call (every persistent L1 buffer exists by then: allocation rule)
+    and kept per mesh / shape; PONE_TP_GMM_L1_BUDGET (bytes) overrides the measured room."""
+    import os
+
+    from . import gmm_fit
+
+    gx = (
+        grid.x
+        if hasattr(grid, "x")
+        else (tuple(grid)[0] if grid is not None else mesh.compute_with_storage_grid_size().x)
+    )
+    key = (id(mesh), tuple(x.shape), tuple(w.shape), str(x.dtype), str(w.dtype), str(ydt), int(gx), int(bw), int(depth))
+    hit = _TP_GMM_FIT.get(key)
+    if hit is not None and hit[0] is mesh:
+        return hit[1]
+    env = os.environ.get("PONE_TP_GMM_L1_BUDGET")
+    budget = int(env) if env else int(mm._l1_view(mesh)["l1_cb_free"]) - TP_GMM_L1_MARGIN
+    fit = gmm_fit.choose(
+        int(x.shape[-2]),
+        int(x.shape[-1]),
+        int(w.shape[-1]),
+        gx,
+        ttnn.tile_size(x.dtype),
+        ttnn.tile_size(w.dtype),
+        ttnn.tile_size(ydt),
+        budget,
+        bw,
+        depth,
+    )
+    _TP_GMM_FIT[key] = (mesh, fit)
+    return fit
+
+
+TP_GMM_L1_MARGIN = 64 * 1024  # (the CB room left to other per-call L1: semaphores, the op's own small buffers)
+
+
 class TtWindowAttention:
     """attention of one window-only layer. ``__call__(q_resid, kv, start, end, cache)``: q_resid [1, 1, S/SP, 1280]
     fp32 and kv [1, 1, S/SP, 512] bf16 (row-split, TP-replicated, natural blocks of positions [start, start + S)),
@@ -2339,8 +2381,20 @@ class TtWindowAttention:
         out = host_alloc.mm_out(self.mesh, "attn.wo_a", oa, self.wo_a, ydt)
         grid = max_grid()
         bw, depth, rt = mm.gmm_knobs(oa.shape, self.wo_a.shape)  # (MB.9: GMM160 under MM_TUNED160=on)
-        if settings.get("ATTN_ROOFLINE") and gmm_supported(
-            tuple(oa.shape), tuple(self.wo_a.shape), oa.dtype, self.wo_a.dtype, ydt, self.mesh, grid, bw
+        use_gmm = True
+        if (
+            self.ext is not None
+        ):  # pone Ph3 (DENSE_SRC=rel7): M = the SP block -> fit the CBs into the L1 the allocator leaves
+            fit = _tp_gmm_fit(self.mesh, oa, self.wo_a, ydt, grid, bw, depth)
+            use_gmm = fit is not None
+            if fit is not None:
+                bw, depth = fit
+        if (
+            use_gmm
+            and settings.get("ATTN_ROOFLINE")
+            and gmm_supported(
+                tuple(oa.shape), tuple(self.wo_a.shape), oa.dtype, self.wo_a.dtype, ydt, self.mesh, grid, bw
+            )
         ):
             # ATTN_ROOFLINE (P.81): one grid row a group, each core its own weight columns (ttnn.bringup.grouped_matmul)
             y = ttnn.bringup.grouped_matmul(
