@@ -67,9 +67,11 @@ DEPTH_ADDCMUL = 2
 # streaming inputs). Upper bound only.
 EPILOGUE_BLOCK_TILES = 4
 # Split-ranking price of the fused epilogue per output tile (one FPU bias add / copy, the gate and residual unpacks,
-# one SFPU Addcmul, one pack, at one DEST lane under fp32 half-sync). Calibrated from an epilogue-only ablation
-# (CKL_ELTWISE_CHAIN_SKIP_COMPUTE on vs off).
-EPILOGUE_CYCLES_PER_TILE = 300
+# one SFPU Addcmul, one pack, at one DEST lane under fp32 half-sync). Calibrated from the epilogue-only ablation
+# (CKL_ELTWISE_CHAIN_SKIP_COMPUTE on vs off, whole op): Qwen wo -10 us over 192 tiles per core (~70 cycles / tile, mostly
+# hidden), FLUX to_out -9 us / 60 tiles (~200), Wan 480p -47 us / 376 tiles (~170). 180; no model plan moves between
+# 180 and 300.
+EPILOGUE_CYCLES_PER_TILE = 180
 # Split ranking: price the trailing epilogue traffic (the last block's output + its residual rows not prefetched during
 # the walk) on every call (op_design.md, Work-split rule: True). False (measured, the default): only where the seed
 # priced its trailing output (prices_trailing_output: output-heavy, R1g-walkable shapes). Priced everywhere, the term
@@ -119,6 +121,11 @@ MIN_K_BLOCKS = 8
 R1A_INJECTOR_AHEAD = 2
 R1A_PREFETCH_DEPTH = 3
 R1A_PREFETCH_MIN_RATIO = 2.0
+# ... and, on a fixed-lines walk (one the split lines do not take: _r1a_split_shape false or no staging room), from this
+# ratio on (gen_dit_minimal_matmul_addcmul_fused, measured on the model calls with the residual stream: 0.5 -- klein
+# M = 2048 144.5 -> 137.7 us, FLUX.2-dev to_out 386 -> 378, Qwen w_down 1566 -> 1544, the rest within 0.5%). The split
+# lines keep their window [R1A_SPLIT_MIN_RATIO, R1A_PREFETCH_MIN_RATIO).
+R1A_PREFETCH_FALLBACK_RATIO = 0.5
 # R1a split lines (Refinement 16, kernels/line_stream.hpp). The R1a reader ran both lines: per K-block it received
 # (or read + multicast) A, then B, so a core acked B(kb) only after A(kb) landed, and ONE fixed core per line issued
 # every tile read of its line (text encoder / Qwen3.8 M = 512: a B line is 1920 bfp4 tile reads at ~35 RISC cycles
@@ -1621,7 +1628,7 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     if (
         R1A_INJECTOR_AHEAD > 1
         and not blk.line_staging
-        and core_read >= R1A_PREFETCH_MIN_RATIO * walk
+        and core_read >= min(R1A_PREFETCH_MIN_RATIO, R1A_PREFETCH_FALLBACK_RATIO) * walk
         and r1a_prefetch(geom, grid, deeper)
     ):
         bm, bn = blk.block_m_tiles, blk.block_n_tiles
