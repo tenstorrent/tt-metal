@@ -120,3 +120,25 @@ embedder's share is taken out, op by op. CPU only, from the rows task 1161 saved
   (copy for reading: `/home/smarton/fasth3/data/t1190/work/port_attention_3159993.py`).
 - Authors' attention: `MiniMaxH3AttnProcessor` (line 160) and `MiniMaxH3Attention` (212) in the venv's
   `diffusers/models/transformers/transformer_minimax_h3.py`.
+
+## Read of the port's attention at the job's commit (19:40 PST 12-02; a reading, no run)
+
+- Job 274's switches (`tt-project/t1161/run1161.sh` lines 36-38): `MINIMAX_H3_AGMM_MODE=accurate` (fp32 dest
+  accumulation on the pinned matmuls), `MINIMAX_H3_QKV_MM_FIDELITY=hifi4`, `MINIMAX_H3_SDPA_MM_FIDELITY=hifi4`,
+  `MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4`, `H3_SOL_ATTN=0`, `MINIMAX_H3_DYNAMIC_LENGTH=0`.
+- What the port's attention still does differently from the authors' bf16 attention with those switches
+  (`attention_minimax_h3.py` at 3159993419c8; none of these is measured, they are candidates for the proposal):
+  1. the ring attention op's own kernel config is HiFi2 with `fp32_dest_acc_en=False` (lines 297-301): its sums
+     over the keys are kept in bf16, in chunks around the ring; torch's bf16 attention sums in fp32 and rounds once.
+  2. `to_out` runs with `mm_compute_kernel_config`: HiFi2, `math_approx_mode=True` (lines 228-234); no switch of
+     job 274 raised it (the qkv and SDPA matmuls were raised to HiFi4).
+  3. q/k RMS norm and RoPE are one fused device op (`DistributedRMSNorm` with `rope_cos`, `rope_sin`,
+     `trans_mat`), RoPE tables in bf16.
+- Blocks 1 and 2 (partial table, 19:36 PST): attention video rows D 0.0368 and 0.0379 against A 0.0073 and 0.0073.
+- The reader was tried on the real partial left.json (6 blocks): rc 0, layout as planned
+  (`/home/smarton/fasth3/data/t1190/work/BLOCKS-2.partial.txt`).
+- Proposal sketch if attention is named: one device job (forward 1, block 1 only, same clip and switches) that
+  saves q and k after norm + RoPE, v, the attention op's output before `to_out`, and `to_out`'s output before the
+  gate, with two extra arms: fp32 accumulation in the attention op, `to_out` at HiFi4. Unit test: block 1's
+  attention on job 274's saved norm1 rows against the authors' fp32 attention must be within 2.0 x the authors'
+  bf16 figure (video rows 0.0073); today it is 0.0368.
