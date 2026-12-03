@@ -275,12 +275,15 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         y_tr = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
         ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-        guard = TraceGuard(mesh_device, [tid], strict=True)
-        n_replays = [0]
+        guard = TraceGuard(mesh_device, [tid], strict=False)  # (every leak listed: the gate fails at the end)
+        n_replays, replay_errors = [0], []
 
         def replay():
-            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)  # (the tracker's wrapper raises on a live unsafe buffer)
-            n_replays[0] += 1
+            try:  # (the tracker's execute_trace wrapper raises on a live unsafe buffer: recorded, the run goes on)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+                n_replays[0] += 1
+            except RuntimeError as e:
+                replay_errors.append(str(e)[:2000])
 
     store.bind(USER, None, 0, NTOK)
     t1 = time.time()
@@ -299,7 +302,14 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         guard.check("carries")
         replay()
         model.sync()
-        res["trace"] = dict(tracker_checks=guard.checks, leaks=len(guard.leaks), replays=n_replays[0], trace_safe="on")
+        res["trace"] = dict(
+            tracker_checks=guard.checks,
+            leaks=sum(len(x[2]) for x in guard.leaks),
+            leak_detail=[(lab, {str(k): v for k, v in ids.items()}) for lab, _t, ids in guard.leaks][:20],
+            replays=n_replays[0],
+            replay_errors=replay_errors[:3],
+            trace_safe="on",
+        )
         logger.info(f"PSTORE {ID}: trace guard {res['trace']}")
     model.sync()
     res["run_b_s"] = round(time.time() - t1, 2)
@@ -415,7 +425,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
     if TRACE:
-        ok &= res["trace"]["leaks"] == 0
+        ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
     res["ok"] = bool(ok)
     json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
