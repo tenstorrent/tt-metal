@@ -50,6 +50,10 @@ inline constexpr rwc::Src CLR_SRC_FLIP = (bcast_type == BroadcastType::COL || bc
 
 /**
  * @brief Program the four address-mod slots used by eltwise binary MOPs (per-row, no-op, fidelity-step, face-step).
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, MathFidelity math_fidelity>
 inline void eltwise_binary_configure_addrmod()
@@ -83,9 +87,12 @@ inline void eltwise_binary_configure_addrmod()
 /**
  * @brief Build the encoded FPU instruction (ELWADD/ELWSUB/ELWMUL) for the given binary op type.
  *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>; selects the instruction's SrcB broadcast mode.
  * @param clr_src: Source release (p_setrwc::CLR_* as SourceRelease).
  * @param acc_to_dest: Accumulate result into dest instead of overwriting.
  * @param addr_mod: Address-mod slot the instruction uses.
+ * @return The encoded instruction word.
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type>
 inline std::uint32_t eltwise_binary_func(const hal::fpu::SourceRelease clr_src, const std::uint8_t acc_to_dest, const hal::AddressModifier addr_mod)
@@ -133,8 +140,9 @@ inline void program_eltwise_binary_mop(
     constexpr std::uint32_t end_op =
         rwc::MathCounter {.src_a = rwc::AdvanceAndReset(0), .src_b = rwc::AdvanceAndReset(0), .flip = CLR_SRC_FLIP<bcast_type>}.operation();
 
-    // Partial faces: INCRWC as the second body op keeps 16-row face spacing. As the body's last op it is also both
-    // last-iteration ops, which is what production sets explicitly (or what its two-arg constructor defaults to).
+    // Partial faces: INCRWC moves the counters 8 more rows, keeping 16-row face spacing. As the body's last op it is
+    // also both last-iteration ops; with one inner iteration every iteration is the last, so an ELW op there would
+    // run a second time on the stale rows 8-15.
     const std::uint32_t second_op = (tensor_shape.face_r_dim <= MAX_FPU_ROWS) ? PARTIAL_FACE_INCRWC : hal::nop::thread_operation();
 
     if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
@@ -174,6 +182,12 @@ inline void program_eltwise_binary_mop(
 
 /**
  * @brief Configure MOP for standard eltwise binary operations (no dest reuse).
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param acc_to_dest: Accumulate result to destination register instead of overwriting
+ * @param tensor_shape: Tensor shape describing tile dimensions
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi>
 inline void eltwise_binary_configure_mop_standard(const std::uint32_t acc_to_dest, const ckernel::TensorShape tensor_shape)
@@ -195,6 +209,13 @@ inline void eltwise_binary_configure_mop_standard(const std::uint32_t acc_to_des
 
 /**
  * @brief Initialize FPU for standard elementwise binary operations (no dest reuse).
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param tensor_shape: Tensor shape describing tile dimensions
+ * @param acc_to_dest: Accumulate result to destination register instead of overwriting
+ * @note @ref _llk_math_eltwise_binary_standard_ runs the configured op with matching template args.
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType src_b_bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi>
 inline void _llk_math_eltwise_binary_standard_init_(const ckernel::TensorShape tensor_shape, const std::uint32_t acc_to_dest)
@@ -204,14 +225,22 @@ inline void _llk_math_eltwise_binary_standard_init_(const ckernel::TensorShape t
     eltwise_binary_configure_addrmod<eltwise_binary_type, src_b_bcast_type, math_fidelity>();
     eltwise_binary_configure_mop_standard<eltwise_binary_type, src_b_bcast_type, math_fidelity>(acc_to_dest, tensor_shape);
 
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    enable_src_dvalid_clear();
 
     reset_counters_abd_f();
 }
 
 /**
  * @brief Perform standard elementwise binary operation (no dest reuse): Output = SrcA [+, -, *] SrcB.
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: Enable FP32 mode in destination register
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param tensor_shape: Tensor shape describing tile dimensions
+ * @param dst_index: Tile index into the destination register
+ * @note Call @ref _llk_math_eltwise_binary_standard_init_ with matching template args before this function.
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
@@ -316,6 +345,8 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
 
 /**
  * @brief Move one face of the destination register into a source register (SrcA or SrcB) for dest-reuse ops.
+ *
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <DEST_TO_SRCA/DEST_TO_SRCB>
  */
 template <EltwiseBinaryReuseDestType binary_reuse_dest>
 inline void eltwise_binary_reuse_dest_as_src()
@@ -332,7 +363,7 @@ inline void eltwise_binary_reuse_dest_as_src()
 
 namespace detail
 {
-// ZEROACC one-row mode for rows Rows..., spelled out at compile time like production's unrolled TTI_ZEROACC lines.
+// ZEROACC one-row mode for rows Rows..., spelled out at compile time so every row index is a constant operand.
 template <std::size_t... Rows>
 inline void zeroacc_rows(std::index_sequence<Rows...>)
 {
@@ -347,14 +378,20 @@ inline void zeroacc_rows(std::index_sequence<Rows...>)
 
 /**
  * @brief Clear one 16-row DEST face using ZEROACC's one-row mode.
+ *
+ * Rows are spelled out at compile time (an index-sequence fold) instead of looped because each ZEROACC's row operand
+ * must constant-fold; a loop would only assemble when the unroll hint is honoured, making legality depend on the
+ * optimiser.
+ * See tenstorrent/tt-metal#67150.
  */
 inline void zeroacc_face_by_row()
 {
     detail::zeroacc_rows(std::make_index_sequence<16> {});
 }
 
-// Replay slots holding one face's dest-to-source move: its STALLWAIT and four MOVD2A/MOVD2B.
-inline constexpr hal::replay::BufferRange REUSE_DEST_MOVE_REPLAY {0 /*start*/, 5 /*count*/};
+// Replay slots holding one face's dest-to-source move: its STALLWAIT and four MOVD2A/MOVD2B. The math thread's slots
+// below replay_buf_offset belong to SFPU ops, so the FPU's recordings start there.
+inline constexpr hal::replay::BufferRange REUSE_DEST_MOVE_REPLAY {ckernel::math::replay_buf_offset /*start*/, 5 /*count*/};
 
 /**
  * @brief Configure MOP for eltwise binary operations with dest reuse.
@@ -362,7 +399,15 @@ inline constexpr hal::replay::BufferRange REUSE_DEST_MOVE_REPLAY {0 /*start*/, 5
  * ELWADD/ELWSUB: the face's dest-to-source move is recorded in the replay buffer and is the MOP's start op, so one MOP
  * covers every face (a row of faces for COL broadcast). A REPLAY inside the MOP also hides the MOP expander's one-cycle
  * penalty after a MOP that is not followed by another MOP (MOPExpander.md).
- * ELWMUL: MOP outer loop = 1 face, called once per face with the move and ZEROACC between calls.
+ * ELWMUL: MOP outer loop = 1 face, called once per face with the move and ZEROACC between calls, because dest must be
+ * cleared before each face computation.
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <DEST_TO_SRCA/DEST_TO_SRCB>
+ * @param acc_to_dest: Accumulate result to destination register
+ * @param tensor_shape: Tensor shape describing tile dimensions
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, MathFidelity math_fidelity, EltwiseBinaryReuseDestType binary_reuse_dest>
 inline void eltwise_binary_configure_mop_with_dest_reuse(const std::uint32_t acc_to_dest, const ckernel::TensorShape tensor_shape)
@@ -388,6 +433,14 @@ inline void eltwise_binary_configure_mop_with_dest_reuse(const std::uint32_t acc
 
 /**
  * @brief Initialize FPU for elementwise binary operations with dest reuse.
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <DEST_TO_SRCA/DEST_TO_SRCB> (NONE is rejected)
+ * @param tensor_shape: Tensor shape describing tile dimensions
+ * @param acc_to_dest: Accumulate result to destination register
+ * @note @ref _llk_math_eltwise_binary_with_dest_reuse_ runs the configured op with matching template args.
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
@@ -402,14 +455,22 @@ inline void _llk_math_eltwise_binary_with_dest_reuse_init_(const ckernel::Tensor
     eltwise_binary_configure_addrmod<eltwise_binary_type, src_b_bcast_type, math_fidelity>();
     eltwise_binary_configure_mop_with_dest_reuse<eltwise_binary_type, src_b_bcast_type, math_fidelity, binary_reuse_dest>(acc_to_dest, tensor_shape);
 
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    enable_src_dvalid_clear();
 
     reset_counters_abd_f();
 }
 
 /**
  * @brief Run the dest-reuse MOP once per face, moving dest into a source register and zeroing the dest face first.
+ *
+ * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register (halves tiles per bank and gates the zero-flag clear).
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <DEST_TO_SRCA/DEST_TO_SRCB>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param loop_count: Number of faces to process.
+ * @param face_offset: Index of the first face within the tile.
+ * @param clear_fp32_dst_acc: Clear the FP32 dest accumulator face when FP32 mode is enabled.
+ * @param dst_index: Tile index into the destination register.
+ * @param face_r_dim: Face row dimension; used for HiFi partial-face dest spacing.
  */
 template <bool is_fp32_dest_acc_en, EltwiseBinaryReuseDestType binary_reuse_dest, MathFidelity math_fidelity = MathFidelity::LoFi>
 inline void eltwise_binary_run_with_dest_reuse(
@@ -423,7 +484,11 @@ inline void eltwise_binary_run_with_dest_reuse(
     static_assert(ZERO_ACC_MODE == static_cast<std::uint32_t>(hal::tensix_registers::ZeroScope::Face), "CLR_16 is the Face scope");
     // DEST rows one face spans -- what ZEROACC's 16-row mode clears in a single instruction.
     constexpr std::uint32_t DEST_ROWS_PER_FACE = FACE_R_DIM;
-    // DEST rows one tile slot spans (set_dst_write_addr<Tile32x32> stride; see production for the full rationale).
+    // DEST rows one tile slot spans. This is DEST geometry, not the tile's logical face count: every tile gets
+    // the same slot whatever its shape, because set_dst_write_addr<Tile32x32> places tiles at exactly this stride
+    // and the MOP pads partial faces to 16-row spacing (eltwise_binary_configure_mop_with_dest_reuse). A tile with
+    // fewer faces uses the low faces of its slot and leaves the rest unused. Derived from the same shift
+    // set_dst_write_addr uses so the two cannot drift apart.
     constexpr std::uint32_t DEST_ROWS_PER_TILE = 1u << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     static_assert(DEST_ROWS_PER_TILE == TILE_NUM_FACES * DEST_ROWS_PER_FACE, "DEST slot must hold a full tile");
     static_assert(MAX_TILES_IN_HALF_DEST * DEST_ROWS_PER_TILE == DEST_REGISTER_HALF_SIZE, "DEST slots tile the bank");
@@ -441,10 +506,26 @@ inline void eltwise_binary_run_with_dest_reuse(
         const std::uint32_t local_tile     = dst_index & (tiles_per_bank - 1);
         const std::uint32_t face_index     = get_dest_index_in_faces(local_tile, face_offset + n);
 
-        // ZEROACC's 16-row mode takes an absolute 16-row block index within the DEST bank, but Blackhole derives that
-        // instruction's bank-select from (dest row offset + block index). Once the sum reaches the bank size the clear
-        // lands in the other DEST half; that only happens on the very last face of the last tile of a 16-bit bank,
-        // which is cleared with ZEROACC's one-row mode instead (tt-metal#53693; see production for the measurements).
+        // ZEROACC's 16-row mode takes an absolute 16-row block index within the DEST bank, but Blackhole
+        // derives that instruction's bank-select from (dest row offset + block index) -- a row offset and a
+        // block index added together. Once the sum reaches the bank size the select flips and the clear
+        // lands 512 rows away in the other DEST half: the face meant to be cleared keeps the previous
+        // accumulation step, and 16 unrelated rows of the other half are zeroed instead. ELWMUL accumulates
+        // into DEST, so the stale face surfaces as (previous step + product); ELWADD/ELWSUB overwrite DEST
+        // and issue no ZEROACC at all, which is why only ELWMUL shows it.
+        //   Measured on p150 with a fixed block index of 31: dest row offset 480 -> clears block 31 (right),
+        //   offset 488 or 496 -> clears block 63 (wrong half). At offset 496, indices 0..15 still land
+        //   correctly and 16..31 do not -- matching the (offset + index) >= 512 boundary exactly.
+        // Here the dest pointer is 64*local_tile + 16*face while the index is 4*local_tile + face, so the
+        // sum only reaches 512 on the very last face of the last tile of a 16-bit bank (496 + 31 = 527).
+        // A 32-bit bank tops out at 240 + 15 and never trips it. ZEROACC's one-row mode addresses purely
+        // in rows (dest offset + RWC + index) and has no such mismatch, so use it for that one face.
+        // tt-metal#53693.
+        // The fallback is restricted to a 16-bit DEST at compile time. A 32-bit CLR_16 block is not 16
+        // consecutive DEST rows, so the row-by-row clear would not be equivalent there -- and a 32-bit
+        // bank cannot reach the boundary anyway (its offset tops out at 240 and its index at 15).
+        // Note this keys off is_fp32_dest_acc_en, not clear_fp32: with clear_fp32_dst_acc false (the
+        // LLK-level default) clear_fp32 is 0 even in FP32 mode, so it says nothing about DEST geometry.
         constexpr bool bank_is_16bit        = !is_fp32_dest_acc_en;
         const std::uint32_t dest_row_offset = (local_tile * DEST_ROWS_PER_TILE) + ((face_offset + n) * DEST_ROWS_PER_FACE);
         const bool crosses_bank             = bank_is_16bit && (dest_row_offset + face_index >= DEST_ROWS_PER_BANK);
@@ -477,6 +558,17 @@ inline void eltwise_binary_run_with_dest_reuse(
 
 /**
  * @brief Perform elementwise binary operation with dest reuse: Output = SrcA [+, -, *] SrcB, where one src comes from the dest register.
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: Enable FP32 mode in destination register
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <DEST_TO_SRCA/DEST_TO_SRCB> (NONE is rejected)
+ * @param tensor_shape: Tensor shape describing tile dimensions
+ * @param dst_index: Tile index into the destination register
+ * @param clear_fp32_dst_acc: Clears index in destination register when float32 mode is enabled
+ * @note Call @ref _llk_math_eltwise_binary_with_dest_reuse_init_ with matching template args before this function.
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
@@ -564,6 +656,17 @@ inline void _llk_math_eltwise_binary_with_dest_reuse_(const ckernel::TensorShape
 
 /**
  * @brief Initialize FPU to perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB.
+ *
+ * Dispatches to the standard or dest-reuse implementation based on the binary_reuse_dest template parameter.
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @param tensor_shape: Tensor shape describing tile dimensions
+ * @param acc_to_dest: Accumulate result to destination register instead of overwriting
+ * @note On the unpack thread, pair with @ref _llk_unpack_AB_init_ which feeds SrcA/SrcB.
+ * @note @ref _llk_math_eltwise_binary_ runs the configured op with matching template args.
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
@@ -582,12 +685,30 @@ inline void _llk_math_eltwise_binary_init_(const ckernel::TensorShape tensor_sha
             tensor_shape, acc_to_dest);
     }
 
-    // Re-establish the operand-driven DEFAULT Src zero-substitution flag (a preceding copy_init/datacopy may have left PRESERVE).
+    // ELWADD/ELWMUL/ELWSUB read the Src zero-substitution flag but
+    // eltwise-binary init never sets it, so re-establish the operand-driven DEFAULT here — otherwise a preceding
+    // copy_init/datacopy op that left PRESERVE leaks into the MOP (denormal Src results differ). Also
+    // covers bcast add/sub/mul, which route through this init. Mirrors reduce/transpose/datacopy.
     ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
  * @brief Perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB.
+ *
+ * Dispatches to the standard or dest-reuse implementation based on the binary_reuse_dest template parameter.
+ *
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: Enable FP32 mode in destination register
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam binary_reuse_dest: Reuse destination as source type, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @param tensor_shape: Tensor shape describing tile dimensions
+ * @param dst_index: Tile index into the destination register
+ * @param clear_fp32_dst_acc: Clears index in destination register when float32 mode is enabled
+ * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args before this
+ *       function, and @ref _llk_math_eltwise_binary_uninit_ after it to restore modified state.
+ * @note On the unpack thread, @ref _llk_unpack_AB_ must feed the operand tiles into SrcA/SrcB.
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
@@ -598,7 +719,9 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void _llk_math_eltwise_binary_(const ckernel::TensorShape tensor_shape, std::uint32_t dst_index, const bool clear_fp32_dst_acc = false)
 {
-    // Zero-flag leak guard (fires only under LLK asserts); see production.
+    // Zero-flag leak guard. ELWADD/ELWMUL/ELWSUB honor ALU_ACC_CTRL_Zero_Flag_disabled_src; a prior
+    // copy_init/datacopy op leaking PRESERVE here changes denormal Src results. eltwise_binary_init
+    // must have re-established the format-driven DEFAULT (fires only under LLK asserts).
     LLK_ASSERT(
         math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
         "eltwise_binary: Src zero-substitution flag is not in DEFAULT state — a prior op (copy_init/datacopy) leaked "
@@ -616,7 +739,9 @@ inline void _llk_math_eltwise_binary_(const ckernel::TensorShape tensor_shape, s
 }
 
 /**
- * @brief Uninitialize/cleanup after elementwise binary operations; currently a no-op since all state is transient.
+ * @brief Uninitialize/cleanup after elementwise binary operations, restoring any modified state to defaults.
+ *
+ * @note Reverses @ref _llk_math_eltwise_binary_init_; currently a no-op since all state is transient.
  */
 inline void _llk_math_eltwise_binary_uninit_()
 {
