@@ -218,7 +218,9 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
     import numpy as np
 
     assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
-    assert indices.dtype == ttnn.uint16 and indices.layout == ttnn.TILE_LAYOUT and not indices.memory_config().is_sharded()
+    idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
+    assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
+        not indices.memory_config().is_sharded(), (indices.dtype, indices.layout, indices.memory_config())
     E = scores.padded_shape[-1]
     assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and 1 <= k <= TILE
     assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (indices.padded_shape, scores.padded_shape)
@@ -226,7 +228,8 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
     device = scores.device()
     out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
     io = [scores, indices, out]
-    key = ("route", id(device), units, et, k, f32_bits(scale)) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("route", id(device), units, et, k, f32_bits(scale), idx32) + tuple(
+        t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -234,7 +237,7 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
         wd = _work_defines(units, grid)
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [f(RT_S, 2 * et), f(RT_M, 2 * et), f(RT_RAW, 2), f(RT_D, 1), f(RT_OUT, 2 * et)]
-        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * 2]
+        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 else 2)]
         reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
         reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
         writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
@@ -249,7 +252,8 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_route.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + [("RT_IDX32", str(int(idx32)))]),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),

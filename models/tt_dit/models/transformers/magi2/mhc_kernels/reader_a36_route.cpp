@@ -50,7 +50,11 @@ void kernel_main() {
         zero[w] = 0;
     }
     const uint64_t zero_noc = get_noc_addr(raw);
+#if RT_IDX32
+    volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw + i_page);
+#else
     volatile tt_l1_ptr uint16_t* idx = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw + i_page);
+#endif
 
     for (uint32_t u = start; u < start + count; ++u) {
         noc.async_read(s_i, cbraw, I_PAGE, {.page_id = u}, {.offset_bytes = i_page});
