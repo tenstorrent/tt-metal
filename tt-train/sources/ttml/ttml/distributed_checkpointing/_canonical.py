@@ -13,6 +13,8 @@ parallelised.
 replica group, and maps it through its declared layout. ``iter_canonical`` reads the same arrays from a saved
 checkpoint without a device: every chunk of a key is read from its data file into the global device-layout array, and
 the transform the index recorded for the key maps that to the canonical array. Both hold one tensor at a time.
+``assign_canonical`` goes the other way: it writes canonical arrays (an adapter read from a PEFT file, say) into a live
+model of any parallelism, through ``from_canonical``, the inverse of ``to_canonical``.
 
 Arrays keep the rank and dtype the tensor has in ttml (a linear weight is ``[1, 1, out, in]``; bfloat16 comes back as
 ``ml_dtypes.bfloat16``).
@@ -28,6 +30,8 @@ from typing import Iterable, Iterator
 import ml_dtypes
 import numpy as np
 import ttnn
+
+import ttml
 
 from ._boxes import Box
 from ._errors import CheckpointError, LayoutError, MissingKeyError
@@ -127,6 +131,44 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
         )
 
 
+def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
+    """The global device-layout array that holds ``canonical`` under ``transform``: the inverse of ``to_canonical``.
+    Rows the transform pads with (a vocab rounded up for TP) are zeros. A transform that does not place every element
+    of ``canonical`` is a ``LayoutError``."""
+    out = np.zeros(tuple(int(n) for n in global_shape), dtype=canonical.dtype)
+    written = 0
+    for can, dev in transform.from_canonical(Box.whole(canonical.shape)):
+        out[dev.slices()] = canonical[can.slices()]
+        written += can.volume
+    if written != canonical.size:
+        raise LayoutError(
+            f"{type(transform).__name__} places {written} of the {canonical.size} elements of a canonical "
+            f"{list(canonical.shape)} array"
+        )
+    return out
+
+
+def assign_canonical(model, arrays) -> None:
+    """Write canonical ``arrays`` (``{name: array}``, names as ``model.parameters()`` gives them) into the live
+    ``model``: the inverse of ``canonical_parameters``. Each array is laid out for its parameter's parallelism (a fused
+    weight's segments interleaved per TP shard, a padded vocab with zero padding rows) and distributed as the
+    parameter is, every device getting its own piece. Every array is checked before any parameter is written."""
+    live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in collect_model(model) if lt.info.role == "param"}
+    if missing := sorted(set(arrays) - set(live)):
+        raise MissingKeyError(f"the model has no parameters named {missing}")
+    canonical = {}
+    for name, array in arrays.items():
+        info = live[name].info
+        array = np.asarray(array)
+        if array.size != prod(info.canonical_shape):
+            raise LayoutError(f"{name}: a {list(array.shape)} array for a canonical {list(info.canonical_shape)}")
+        canonical[name] = array.reshape(info.canonical_shape)
+    for name, array in canonical.items():
+        tensor, info = live[name].tensor, live[name].info
+        device = from_canonical(array, info.transform, info.global_shape)
+        ttml.autograd.assign_numpy(tensor, device, mapper=ttml.Sharding.from_tensor(tensor).derive_mapper())
+
+
 def _read_chunks(ckpt_dir: str, index: Index, entry: Entry) -> np.ndarray:
     """The global device-layout array of ``entry``, assembled on the host from its chunks."""
     carrier = _carrier(entry.key, entry.dtype)
@@ -155,17 +197,26 @@ def _read_chunks(ckpt_dir: str, index: Index, entry: Entry) -> np.ndarray:
 
 
 def iter_canonical(
-    ckpt_dir: str, prefix: str = MODEL_PREFIX, role: str | None = "param"
+    ckpt_dir: str, prefix: str = MODEL_PREFIX, role: str | None = "param", names: Iterable[str] | None = None
 ) -> Iterator[tuple[str, np.ndarray]]:
     """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and, unless ``role``
     is None, whose role is ``role`` ("param", "buffer" or "optimizer_state"), in sorted key order, read on the host
-    with no device. The index is read once; each entry's bytes are read only when it is reached, and entries left out
-    (the optimizer state, by default) are never read. One array is held at a time."""
+    with no device. ``names`` (keys without the prefix) keeps only those, and names one the checkpoint lacks is a
+    ``MissingKeyError`` before anything is read. The index is read once; each entry's bytes are read only when it is
+    reached, and entries left out (the optimizer state, by default) are never read. One array is held at a time."""
     index = read_index(ckpt_dir)
-    for key in sorted(index.entries):
+    keys = [
+        key
+        for key in sorted(index.entries)
+        if key.startswith(prefix) and (role is None or index.entries[key].role == role)
+    ]
+    if names is not None:
+        wanted = set(names)
+        if missing := sorted(wanted - {key[len(prefix) :] for key in keys}):
+            raise MissingKeyError(f"the checkpoint has no {prefix!r} entries named {missing}")
+        keys = [key for key in keys if key[len(prefix) :] in wanted]
+    for key in keys:
         entry = index.entries[key]
-        if not key.startswith(prefix) or (role is not None and entry.role != role):
-            continue
         yield key[len(prefix) :], to_canonical(
             _read_chunks(ckpt_dir, index, entry), entry.transform, entry.canonical_shape
         )

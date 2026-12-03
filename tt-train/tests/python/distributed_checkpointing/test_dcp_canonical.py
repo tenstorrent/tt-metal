@@ -16,7 +16,7 @@ import pytest
 from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, world
 
 import ttml.distributed_checkpointing as dcp
-from ttml.distributed_checkpointing._canonical import to_canonical
+from ttml.distributed_checkpointing._canonical import from_canonical, to_canonical
 from ttml.distributed_checkpointing._errors import CheckpointError, LayoutError
 from ttml.distributed_checkpointing._layouts import Identity, Pad, fused_segments
 from ttml.distributed_checkpointing._state_dict import only_trainable
@@ -81,6 +81,18 @@ def test_iter_canonical_yields_the_prefix_in_key_order(tmp_path):
     np.testing.assert_array_equal(out[1][1], b)
 
 
+def test_iter_canonical_reads_the_names_asked_for(tmp_path, expect_error):
+    a, b = arange((1, 1, 32, 32)), arange((1, 1, 32, 64)) + 1
+    path = _write(
+        tmp_path, {"model/a": (a, TP2_ROWS, Identity(), a.shape), "model/b": (b, TP2_ROWS, Identity(), b.shape)}
+    )
+    ((name, got),) = dcp.iter_canonical(path, names=["b"])
+    assert name == "b"
+    np.testing.assert_array_equal(got, b)
+    with expect_error(dcp.MissingKeyError, "nope"):
+        list(dcp.iter_canonical(path, names=["b", "nope"]))
+
+
 def test_a_damaged_chunk_fails_its_checksum(tmp_path, expect_error):
     canonical = arange((1, 1, 64, 32))
     path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
@@ -102,6 +114,31 @@ def test_a_canonical_shape_the_transform_does_not_fill_is_refused(expect_error):
         to_canonical(arange((1, 1, 32, 32)), Identity(), (1, 1, 64, 32))
     with expect_error(LayoutError, "canonical"):
         to_canonical(arange((1, 1, 64, 32)), Pad(2, 50, 64), (1, 1, 60, 32))
+
+
+def test_from_canonical_lays_a_fused_weight_out_per_shard():
+    """Each of two shards holds its piece of q, of k and of v, in that order: built here by slicing, not through the
+    transform under test."""
+    q, k, v = 64, 32, 32
+    canonical = arange((1, 1, q + k + v, 32))
+    segments = (canonical[:, :, :q], canonical[:, :, q : q + k], canonical[:, :, q + k :])
+
+    def shard(d):
+        return np.concatenate([s[:, :, d * (s.shape[2] // 2) : (d + 1) * (s.shape[2] // 2)] for s in segments], axis=2)
+
+    transform = fused_segments(2, (q, k, v), 2)
+    device = from_canonical(canonical, transform, canonical.shape)
+    np.testing.assert_array_equal(device, np.concatenate([shard(0), shard(1)], axis=2))
+    np.testing.assert_array_equal(to_canonical(device, transform, canonical.shape), canonical)
+
+
+def test_from_canonical_fills_the_padding_rows_with_zeros(expect_error):
+    canonical = arange((1, 1, 50, 32)) + 1  # no zeros of its own
+    device = from_canonical(canonical, Pad(2, 50, 64), (1, 1, 64, 32))
+    np.testing.assert_array_equal(device[:, :, :50], canonical)
+    assert not device[:, :, 50:].any()
+    with expect_error(LayoutError, "logical extent"):  # more rows than the logical extent
+        from_canonical(arange((1, 1, 60, 32)), Pad(2, 50, 64), (1, 1, 64, 32))
 
 
 def _live(role, requires_grad=False):

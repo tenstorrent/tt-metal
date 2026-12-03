@@ -9,6 +9,7 @@ not go through the layout transforms they check: a fused weight's segments are t
 padded weight is cut at its logical row count.
 """
 
+import ml_dtypes
 import numpy as np
 import pytest
 import ttnn
@@ -129,3 +130,37 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
     for name, array in dcp.canonical_parameters(model, names=frozen):
         np.testing.assert_array_equal(_as_float(array), frozen_before[name], err_msg=name)
+
+
+def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
+    model = _Fused()
+    params = model.parameters()
+    qkv, head, inp = (next(n for n in params if n.endswith(f"{module}/weight")) for module in ("qkv", "head", "inp"))
+    shapes = {name: array.shape for name, array in dcp.canonical_parameters(model, names=[qkv, head, inp])}
+    rng = np.random.default_rng(0)
+    # bf16 values, so they come back bit for bit.
+    arrays = {
+        name: rng.standard_normal(shape).astype(ml_dtypes.bfloat16).astype(np.float32) for name, shape in shapes.items()
+    }
+    dcp.assign_canonical(model, arrays)
+    for name, got in dcp.canonical_parameters(model, names=list(arrays)):
+        np.testing.assert_array_equal(_as_float(got), arrays[name], err_msg=name)
+
+    # Each device holds its own piece, built here by slicing: shard d of the fused weight is [Q_d; K_d; V_d] ...
+    starts = np.cumsum((0, *SEGMENTS))
+    for d, shard in enumerate(_shards(params[qkv])):
+        pieces = [arrays[qkv][:, :, s + d * n // 2 : s + (d + 1) * n // 2] for s, n in zip(starts, SEGMENTS)]
+        np.testing.assert_array_equal(shard, np.concatenate(pieces, axis=2))
+    # ... the padded weight's padding rows are zeros, and the replicated weight is whole on both devices.
+    head_rows = np.concatenate(_shards(params[head]), axis=2)
+    np.testing.assert_array_equal(head_rows[:, :, :LOGICAL_ROWS], arrays[head])
+    assert not head_rows[:, :, LOGICAL_ROWS:].any()
+    for shard in _shards(params[inp]):
+        np.testing.assert_array_equal(shard, arrays[inp])
+
+    # A bad array is refused before any parameter is written.
+    with expect_error(dcp.LayoutError, "canonical"):
+        dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: np.zeros((1, 1, 3, 3), np.float32)})
+    np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
+    with expect_error(dcp.MissingKeyError, "nope"):
+        dcp.assign_canonical(model, {"nope": arrays[inp]})
