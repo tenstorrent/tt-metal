@@ -613,6 +613,8 @@ def test_cold_then_resume_equals_cold(fk):
         got = p.halos[L].d[(user // U, 3)][user % U, 0]
         assert torch.equal(got, carry_val(L, hit, t2)), L
     assert not fk.heads  # (prompt 8500 is past every owner's head range: no k_head rebuild)
+    # the restore unpinned the hit's halo record (``restored``): it may be evicted while the request runs
+    assert all(blk.halo_pins == 0 for row in pa.idx._rows for blk in row.lru.values())
     _abort(be, m, user)
     _abort(be, m, cold)
     _all_refs_zero(pa)
@@ -659,6 +661,28 @@ def test_halo_budget_thins_records(fk, monkeypatch):
     # chunk ends 5120 .. 40960: records at 10240, 20480, 30720 (+ the tip 39936 inside the last chunk)
     assert pa.stats["halo_records"] == 4, pa.stats
     _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+def test_zone_without_part_b(fk, monkeypatch):
+    """a zone R (part B runs only in the last R tokens) with no part B yet (tail track): no halo B slot is ever taken, and a hit must lie
+    at or before the new prompt's zone start (it cannot restore layers 21-39 there)"""
+    monkeypatch.setenv("PONE_APC_ZONE", "2560")
+    m, pa, p, be = _mk(fk)
+    assert pa.zone == 2560 and not pa.halo_b_on()
+    t1 = _toks(40, 9000)
+    _request(be, m, 0, "z1", t1, 0)
+    st = pa.idx.stats()
+    assert all(r["halo_b_free"] == pa.idx.caps["b"] for r in st["rows"])
+    _abort(be, m, 0)
+    # a short follow-up: the tip 8704 is past its zone start (9800 - 2560 -> 7168): the deepest record at or before it is the chunk end 5120
+    t2 = np.concatenate([t1, _toks(41, 800)])
+    assert pa.hook.plan_hit("z2", t2, len(t2))[0] == 5120
+    pa.hook.cancel("z2")
+    # a long follow-up: the tip is inside its prefix before the zone: resumes there
+    t3 = np.concatenate([t1, _toks(42, 4000)])
+    assert pa.hook.plan_hit("z3", t3, len(t3))[0] == 8704
+    pa.hook.cancel("z3")
     _all_refs_zero(pa)
 
 
