@@ -1,1 +1,1 @@
-sdpa_q128k256w8+sdpa_q96k256w10
+sdpa_q96k256w10+sdpa_auto+sdpa_auto512

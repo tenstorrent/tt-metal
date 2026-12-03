@@ -414,6 +414,19 @@ def test_preview_pass_time(mesh_device):
 
                 switches[n] = (_set_sdpa, lambda: (str(attns[0].program_config),
                                                    getattr(getattr(attns[0], "ring_ccl", None), "num_links", None)))  # fmt: skip
+        # "sdpa_auto[<k chunk>]": Q chunk / worker width per call from the local rows (MAGI2_SDPA=auto[,k]) vs the
+        # fixed config
+        for n in ab_names.replace("+", ",").split(","):
+            m_auto = re.fullmatch(r"sdpa_auto(\d*)", n)
+            if m_auto:
+
+                def _set_auto(on, k=int(m_auto[1] or 256)):
+                    for a in attns:
+                        a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = on, k, {}
+
+                switches[n] = (_set_auto, lambda: {r: (pc.q_chunk_size, pc.k_chunk_size,
+                                                       str(pc.compute_with_storage_grid_size))
+                                                   for r, (pc, _) in attns[0]._sdpa_configs.items()})  # fmt: skip
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -447,6 +460,7 @@ def test_preview_pass_time(mesh_device):
         for a in attns:  # the SDPA sweep ends on the default config
             a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
             a.ring_ccl = None
+            a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = tm_mod.SDPA_CHUNKS.startswith("auto"), a.sdpa_auto_k, {}
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False

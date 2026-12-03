@@ -45,6 +45,7 @@ from .layers_magi2 import (
     modality_masks,
     padded_len,
     rope_head_perm,
+    sdpa_auto_chunks,
     sdpa_setup,
     select_rows,
     split_heads,
@@ -196,7 +197,11 @@ class PreviewAttention(Module):
         self.gate_expand = head_gate_expand(self.linear_g.local_out, HEAD_DIM, layout)
         self.gate_expand = ttnn.slice(self.gate_expand, [0, 0, 0, 0], [1, 1, self.linear_g.local_out,
                                                                         self.local_heads * HEAD_DIM])  # fmt: skip
-        sdpa_env = [int(v) for v in SDPA_CHUNKS.split(",") if v]
+        # "auto[,<k chunk>]": Q chunk and worker width per call from the local rows (sdpa_auto_chunks), k chunk 256
+        self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
+        self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 256
+        self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
+        sdpa_env = [] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
         if sdpa_env:
             q_chunk, k_chunk = sdpa_env[0], sdpa_env[1]
         g = dev.compute_with_storage_grid_size()
@@ -273,6 +278,20 @@ class PreviewAttention(Module):
         out = to_bf16(ttnn.multiply(to_f32(merge_heads(out)), ttnn.sigmoid(gate)))
         return to_bf16(self.layout.all_reduce(self.linear_proj(out, m)))
 
+    def _sdpa_config(self, rows: int, heads: int):
+        """(program config, ccl offset) of a ring call over `rows` local rows: the fixed one, or with MAGI2_SDPA=auto
+        the Q chunk / worker width sdpa_auto_chunks picks for these rows (cached per row count)."""
+        if not self.sdpa_auto:
+            return self.program_config, self.ccl_offset
+        if rows not in self._sdpa_configs:
+            dev = self.layout.mesh_device
+            g = dev.compute_with_storage_grid_size()
+            q_chunk, width = sdpa_auto_chunks(rows, heads, g.x, g.y - 1)
+            pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=self.sdpa_auto_k, reserve="row",
+                                       worker=(width, g.y - 1) if width else None)  # fmt: skip
+            self._sdpa_configs[rows] = (pc, offset)
+        return self._sdpa_configs[rows]
+
     def _attend(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, logical_n) -> ttnn.Tensor:
         """Ring attention of q / k / v [1, H, R, D] bf16 -> [1, H, R, D] bf16."""
         hl, r = q.shape[1], q.shape[2]
@@ -283,10 +302,11 @@ class PreviewAttention(Module):
         ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager  # ring_ccl: another link count (A/B)
         for a, b, n_tokens in segments:
             part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
+            program_config, offset = self._sdpa_config(b - a, hl)
             outs.append(ring_attention_with_sink(
                 part(q), part(k), part(v), self.sink, ccl_manager=ccl,
-                sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=self.program_config,
-                compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset,
+                sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
+                compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
             ))  # fmt: skip
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
