@@ -1052,6 +1052,19 @@ def test_a_multiply_runs_this_many_phases_at_each_fidelity(
     assert list(blocks.fpu_phases(math_fidelity)) == list(range(phases))
 
 
+def test_an_accumulated_dest_write_rounds_once():
+    """``sum_of_products`` accumulates wider than Dest so that the write is the
+    only rounding. Narrowing the product to fp32 first rounds twice, and a
+    Float32 Dest is where the two differ: ``2**-24 + 2**-50`` is just over half
+    an ulp of 1.0, but on its own it rounds to ``2**-24``, which then ties to
+    even and leaves Dest at 1.0 instead of ``1 + 2**-23``.
+    """
+    current = torch.tensor([1.0], dtype=torch.float32)
+    product = torch.tensor([2.0**-24 + 2.0**-50], dtype=torch.float64)
+    written = QUASAR.src_to_dest(product, DataFormat.Float32, current)
+    assert written.item() == 1.0 + 2**-23
+
+
 @pytest.mark.parametrize(
     "srcA_format, srcB_format, expected",
     [

@@ -259,10 +259,16 @@ class Fpu:
     def _accumulate(values: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
         """Add a new result to what Dest holds, in a type exact for both.
 
-        The width follows the values, not `dest_format`. Narrowing happens
-        afterwards in :func:`..storage.to_dest_storage`.
+        The width follows the values, not `dest_format`, so a result carried in
+        more than fp32 keeps it here. Narrowing to fp32 first would round the
+        result and then round the sum, where the hardware rounds once, on the
+        way out through :func:`..storage.to_dest_storage`.
         """
-        wide = torch.float32 if values.dtype.is_floating_point else torch.int64
+        wide = (
+            torch.promote_types(values.dtype, torch.float32)
+            if values.dtype.is_floating_point
+            else torch.int64
+        )
         return current.to(wide) + values.to(wide)
 
     def dest_to_src(
