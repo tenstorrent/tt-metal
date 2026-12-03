@@ -429,11 +429,25 @@ def test_preview_pass_time(mesh_device):
             setter, engaged = switches[name]
             res = {"engaged_before": engaged()}
             outs = {}
-            for on in (False, True):
-                setter(on)
-                batched_pass()
-                res["on" if on else "off"] = [batched_pass()[0] for _ in range(3)]
-                outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+            reps = int(os.environ.get("MAGI2_AB_REPS", "3"))
+            if os.environ.get("MAGI2_AB_ALT") == "1":
+                # a36: off / on alternated pass by pass (drift hits both), after a warm-up of each
+                for on in (False, True):
+                    setter(on)
+                    batched_pass()
+                    outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
+                res["off"], res["on"] = [], []
+                for _ in range(reps):
+                    for on in (False, True):
+                        setter(on)
+                        res["on" if on else "off"].append(batched_pass()[0])
+                res["median_off_on"] = [sorted(res["off"])[reps // 2], sorted(res["on"])[reps // 2]]
+            else:
+                for on in (False, True):
+                    setter(on)
+                    batched_pass()
+                    res["on" if on else "off"] = [batched_pass()[0] for _ in range(reps)]
+                    outs[on] = [tuple(t.clone() for t in o) for o in batched_pass()[1]]
             # outputs with the kernel on vs off, same input (cond v, a, uncond v, a): bit-identical means 0
             res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
                                          for a, b in zip(o1, o2)]  # fmt: skip
