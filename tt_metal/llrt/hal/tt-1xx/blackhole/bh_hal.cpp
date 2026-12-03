@@ -186,7 +186,8 @@ public:
             }
             defines.push_back(
                 "PHYSICAL_AERISC_ID=" + std::to_string(hal_.get_active_eth_physical_erisc(params.processor_id)));
-            if (enable_aerisc_ptp_trace_) {
+            // ttsim doesn't model the PTP timer (ETH_CTRL_A_PTP_TIMER_A_CFR_TIMER_LO) the trace stamps with.
+            if (enable_aerisc_ptp_trace_ && !params.rtoptions.is_ttsim_simulator()) {
                 defines.push_back("AERISC_PTP_TRACE_SUPPORTED");
             }
         }
