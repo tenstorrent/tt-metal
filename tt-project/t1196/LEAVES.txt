@@ -1,0 +1,29 @@
+Task #1196: paths read in place (never written), by step. Written before the first job, 2026-12-02 PST.
+
+Device job (run1196.sh, drive_t1196.py):
+  /home/smarton/fasth3/data/t1124/tree-3159993419c8/COMMIT             the tree's commit (the tree itself is copied to data/t1196)
+  /home/smarton/fasth3/data/t1124/c4-prompt.txt                        the text clip's prompt
+  /home/smarton/fasth3/data/t1124/ref-r3/text-state.pt                 the authors' prompt_embeds (reference r3)
+  /home/smarton/fasth3/data/t1124/ref-r3/noise-video.pt, noise-audio.pt the start noise of reference r3
+  /home/smarton/fasth3/data/t1124/dit_cache/                           the model's tensor cache (TT_DIT_CACHE_DIR)
+  /home/smarton/fasth3/tt-metal/tt-project/worktrees/t889/             the build job 274 ran (build_Release/lib, ttnn, tools)
+  /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml            the broker job's ENV
+  the base H3 model folder and the LightX2V adapter file run1196.sh names (M, ADAPTER)
+  /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh, device-lint.sh; harness/bin/fasth3-box-health
+
+CPU reader (step 3):
+  /home/smarton/fasth3/data/t1124/venv-ref/                            the authors' code's environment (read only)
+  /home/smarton/fasth3/data/t1161/out/lx.d/lx.d-c4-s42-blk.*           job 274's rows, forward tensors and record
+  /home/smarton/fasth3/data/t1161/out/lx.d/lx.d-embedder-t0.pt         the device's time embedding read-back (key linear_2)
+  /home/smarton/fasth3/tt-metal/tt-project/t1190/                      task #1190's reader (copied into tt-project/t1196/ before it is changed)
+  /home/smarton/fasth3/data/t1190/cpu-left/left.json                   task #1190's figures for job 274's rows
+  /home/smarton/fasth3/tt-metal/tt-project/t1161/post1161.py           forward1(stem), the whole-forward figure of rule (c)
+  /home/smarton/fasth3/private/lightx2v-text-fwd1/blocks-left/         BLOCKS-2.txt, PROPOSAL-attention.txt, CONCLUSION.txt, RULE.txt of task #1190
+  /home/smarton/fasth3/private/lightx2v-text-fwd1/PASS-RULE.txt, fix/FIX.txt
+
+The look (step 5, only if an arm passes):
+  /home/smarton/chat-run/method.py                                     run with python -I, read only
+  /home/smarton/fasth3/tt-metal/tt-project/t1124/method1124.py
+
+Written by this task only: tt-project/t1196/, its worktree, /home/smarton/fasth3/data/t1196/ (ledger #7106),
+/home/smarton/fasth3/private/lightx2v-text-fwd1/attention-arms/ (ledger #7107).
