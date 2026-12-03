@@ -367,6 +367,19 @@ def pack_own(ckv_cache, n: int) -> tuple[ttnn.Tensor, int]:
     return out, m
 
 
+def full_capacity() -> bool:
+    """pone perf-trace, BRING-UP ONLY (PONE_P_TRACE_HIST=full, default off): the rows_axes history gather always moves
+    every owner's WHOLE slab (m = the slab's rows): buffers, pack band count, gather extents and the table stride are
+    then the same at every start, so a captured chunk replays at any start (the rows a query reads are the same bytes at
+    stride R instead of m: the attention output is unchanged). Cost O(capacity) a chunk a source: for the G1 replay
+    gate at small max_seq only. The production history read is the store's KVView (ST-2: row_gather_raw, the row count
+    from a chunk-scalar word), not this. (The stock gather's prefix extent cannot express the second-axis gather's
+    valid rows, owner blocks q R + [0, m), as a prefix: relpf/pone/audit_trace.md section 9.)"""
+    import os
+
+    return os.environ.get("PONE_P_TRACE_HIST", "") == "full"
+
+
 _AXES: dict = {}  # P1D ROWS_AXES_BUFFERS=persistent: id(mesh) -> (mesh, {m, dedup, rec, tp, sp, owner})
 
 
@@ -390,6 +403,8 @@ def gather_axes(ckv_cache, n: int, start: int) -> tuple["Held", int]:
     R = slab.rows
     m = -(-int(n) // 32) * 32
     assert 0 < n <= m <= R, (n, m, R)
+    if full_capacity():  # pone perf-trace bring-up (PONE_P_TRACE_HIST=full): every owner's whole slab, one shape a chunk
+        m = R
     dedup = ckv_cache.tp_axis is not None and mesh.shape[TP_AXIS] > 1
     hit = _AXES.get(id(mesh))
     if hit is None or hit[0] is not mesh:

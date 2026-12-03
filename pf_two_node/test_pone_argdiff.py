@@ -66,7 +66,7 @@ def test_pone_argdiff(mesh_device, device_params):
     try:
         for rnd in range(2):  # round 0 warms (first-build programs, memos), round 1 is recorded
             for start in starts:
-                state = model.new_state(start + chunk)
+                state = model.new_state(max(starts) + chunk)  # (one size for every start: no shape diff from it)
                 tokens = torch.randint(100, 120000, (chunk,), generator=g, dtype=torch.int64)
                 model.steady_state(start)
                 begin_chunk(model, tokens, start, last=False)
