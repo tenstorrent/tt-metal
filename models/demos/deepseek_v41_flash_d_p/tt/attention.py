@@ -522,8 +522,8 @@ def _ring_pieces_ind(mesh, g, pieces):
     vals = [int(v) for p in pieces for v in p]
     vals += [0] * (3 * chunk_scalars.RING_PIECES - len(vals))
     iv = chunk_scalars.indirect_values(
-        mesh, "ring_pieces", lambda c, q=g.q_rows, n=g.n: chunk_scalars.ring_pieces(c, q, n), vals
-    )
+        mesh, f"ring_pieces@{g.q_rows}", lambda c, q=g.q_rows, n=g.n: chunk_scalars.ring_pieces(c, q, n), vals
+    )  # (named per q_rows: each chunk size of a multi-size P, PONE_P_SIZES, has its own words in the one table)
     return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
 
 
@@ -570,7 +570,7 @@ def _snap_codes_ind(mesh, g, send, blocks):
     own = g.q_rows >= WINDOW  # (below it the window is the replicated "bf16" format: every chip's ring holds the rows)
     return chunk_scalars.indirect_values(
         mesh,
-        "snap_codes",
+        f"snap_codes@{g.q_rows}",  # (per q_rows, as ring_pieces)
         lambda c, q=g.q_rows, b=kv, o=own: chunk_scalars.snap_codes(c, q, b, o),
         list(send.packed(blocks)),
     )
