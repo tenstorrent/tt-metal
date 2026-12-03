@@ -324,6 +324,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 n_replays[0] += 1
             except RuntimeError as e:
                 replay_errors.append(str(e)[:2000])
+                with open(os.path.join(OUT, f"pstore_replay_refused_{len(replay_errors)}.txt"), "w") as fh:
+                    fh.write(
+                        str(e)
+                    )  # (TRACEBACKS=1: allocation stacks + the tracker's Python referrer analysis, in full)
                 logger.info(f"PSTORE {ID}: replay refused (full message follows)\n{e}")
 
     store.bind(USER, None, 0, NTOK)
