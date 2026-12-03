@@ -1,0 +1,390 @@
+"""drive_t1227.py: task #1227's arms in one blx04 job, one model load, lossless frames out (run1227.sh starts it).
+
+Every clip is job 411's request (task 1205's lxhr-r-s44: serving's model h3-fast-r2v = base MiniMax H3, task ref2va,
+transformer_ref, with the LightX2V ref2v 4-step adapter; seed 44, 6 s = 158 frames, 1344x768, sound, 4 forwards =
+num_inference_steps 5, shifts 12.0 / 3.0, strength 1.0) with one thing changed, named <label>-<token>-s44:
+  a-d    job 411 again: case ex4, its first and last pictures as anchored picture references, every forward dense
+  a-s    the same with Sol attention on the last two forwards (pattern ddss)
+  pa-d   a plain reference picture (chat-int's ex4 sheet) ahead of the two anchors (task 1115's a2 layout), dense
+  pa-s   the same, ddss (task 1115's a2 layout and pattern)
+  fa-d   the first picture itself as the plain reference ahead of the two anchors, dense
+  x2a-d  anchors only, dense, on task 1115's ex2 case (its prompt, its two anchor pictures)
+The process runs with H3_SOL_ATTN=1 (LightX2V's reference jobs are dense by default at 51a4e808fa4c); a dense clip
+sets H3_SOL_DENSE_JOB=1 for its own request, which the pipeline reads per request.
+Noise: an anchors-only clip draws job 411's noise by itself (same seed, same shapes). A clip with a plain picture
+would draw that picture's conditioning noise first and shift every later draw, so its draw is held: the anchors',
+video and audio noise are job 411's (drawn as an anchors-only request draws them), the plain picture's own noise
+comes from a generator seeded SEED + 1000003. Both the native and the held hashes are recorded.
+Kept per clip: <name>.yuv (yuv420p frames as the pipeline returns them), <name>.aud.npy, <name>.rows.npy (the final
+latent rows the decode got, condition rows first) and <name>.json (written last, temp file + rename). A kept clip is
+not rendered again. The transformer's converted weights are read from the cache, never written.
+The helpers are task 1205's (drive_ref1205.py).
+"""
+# READY1227
+import hashlib
+import json
+import os
+import re
+import signal
+import time
+import zlib
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from loguru import logger
+from PIL import Image
+
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from models.tt_dit.pipelines.minimax_h3 import policy
+from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
+from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
+from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
+
+ROOT = Path(os.environ["T1227_ROOT"])
+DEADLINE = float(os.environ["T1227_DEADLINE"])
+LABEL = os.environ.get("T1227_LABEL", "")
+JOB = os.environ.get("T1227_JOB", "")
+COMMIT = os.environ.get("T1227_COMMIT", "")  # the tree copy's commit, as run1227.sh checked it
+ADAPTER = os.environ.get("T1227_ADAPTER", "")
+SET = [x for x in os.environ.get("T1227_SET", "").split(",") if x]  # the switches the runner sets, by name
+PLAN = [x for x in os.environ.get("T1227_PLAN", "").split(",") if x]
+OPT = [x for x in os.environ.get("T1227_OPT", "").split(",") if x]  # rendered only if time is left
+CLIPS = {  # token -> (case, the plain reference picture ahead of the anchors or None, every forward dense)
+    "a-d": ("ex4", None, True), "a-s": ("ex4", None, False), "pa-d": ("ex4", "sheet", True), "pa-s": ("ex4", "sheet", False),
+    "fa-d": ("ex4", "first", True), "x2a-d": ("ex2", None, True),
+}
+SEED, SECONDS, FRAMES, FORWARDS = 44, 6, 158, 4
+JOB411 = {"condition": "bb5ae374fa281492", "video": "3a79a1344335e8ff", "audio": "8ec790e85d6999d8"}  # lxhr-r-s44.json
+WIDTH, HEIGHT = 1344, 768
+VIDEO_SHIFT, AUDIO_SHIFT, DIGEST = 12.0, 3.0, "e470d3043fb3"  # the adapter file's sha256 starts with DIGEST
+RAW = (FRAMES, HEIGHT * 3 // 2, WIDTH)  # the yuv420p frames of the whole clip
+SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", "H3_SOL_DENSE_JOB", "H3_SOL_COUNT_LOWRES",
+            "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_STEP_CACHE",
+            "MINIMAX_H3_ADALN_PRECOMPUTE", "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_FIRST_LATENT_HOLD")
+KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",
+        "anchors=", "references=", "keyframe", "prompt encode", "ignored", "T1227", "low-res", "lowres", "LoFi", "fidelity",
+        "turbo adapter", "step cache", "skipped")
+
+
+def _term(signum, frame):
+    raise KeyboardInterrupt("SIGTERM")
+
+
+def _append(name, rec):
+    with open(ROOT / name, "a") as f:
+        f.write(json.dumps({"job": JOB, "label": LABEL, "commit": COMMIT, **rec}) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _write(name, rec):
+    tmp = ROOT / f"{name}.tmp"
+    tmp.write_text(json.dumps({"job": JOB, "label": LABEL, "commit": COMMIT, **rec}, indent=1))
+    os.replace(tmp, ROOT / name)
+
+
+def _host():
+    mem = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            if k in ("MemFree", "MemAvailable"):
+                mem[k] = round(int(v.split()[0]) / 1048576, 1)
+    return {"load1": round(os.getloadavg()[0], 1), **mem}
+
+
+def _sha(a):
+    return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()[:16]
+
+
+def _noise(x):
+    return None if x is None else hashlib.sha256(x.float().numpy().tobytes()).hexdigest()[:16]
+
+
+def _numbers(profile):
+    if not isinstance(profile, dict):
+        return None
+    return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in profile.items() if isinstance(v, (int, float, str))}
+
+
+def _try(read):
+    try:
+        return read()
+    except Exception as e:
+        return f"unknown: {type(e).__name__}"
+
+
+def _applied(pipeline):  # what the loaded transformer's first block holds
+    try:
+        b = pipeline._transformer.transformer_blocks[0]
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+    return {key: str(_try(read))[:80] for key, read in (
+        ("agmm_pins", lambda: b._ff1_pins is not None),
+        ("use_fused_agmm", lambda: b.use_fused_agmm),
+        ("ff1_fidelity", lambda: b.ff1_compute_kernel_config.math_fidelity),
+        ("qkv_fidelity", lambda: b.attn.qkv_compute_kernel_config.math_fidelity),
+        ("sdpa_fidelity", lambda: b.attn.sdpa_matmul_fidelity),
+    )}
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+def test_t1227(mesh_device):
+    signal.signal(signal.SIGTERM, _term)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    cases = json.load(open(os.environ["T1227_CASES"]))
+    assert PLAN and ADAPTER and all(t in CLIPS for t in PLAN + OPT), (PLAN, OPT, ADAPTER)
+    for k in (*SOL_KEYS, "H3_TRANSFORMER_FILE", "H3_TRANSFORMER_LAYOUT", "MINIMAX_H3_LORA_PATH", "MINIMAX_H3_LORA_STRENGTH",
+              "MINIMAX_H3_VIDEO_SHIFT", "MINIMAX_H3_AUDIO_SHIFT"):
+        assert k in SET or k not in os.environ, f"{k}={os.environ[k]!r}: a switch the runner (T1227_SET) does not name"
+
+    def name_of(token):
+        return f"{LABEL}-{token}-s{SEED}"
+
+    def kept(token):
+        yuv, meta = ROOT / f"{name_of(token)}.yuv", ROOT / f"{name_of(token)}.json"
+        return meta.exists() and yuv.exists() and yuv.stat().st_size == int(np.prod(RAW))
+
+    if all(kept(t) for t in PLAN):
+        (ROOT / "done").write_text(f"{JOB}\n")
+        logger.info(f"T1227 {PLAN} are kept already: nothing rendered")
+        return
+    switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1227_", "TT_DIT_"))}
+
+    cached = []
+    load0 = pm.cache.load_model
+
+    def load(tt_model, **kw):  # the transformer's leaf is links into another owner's cache: read it, never write there
+        sub, get0 = str(kw.get("subfolder", "")), kw.get("get_torch_state_dict")
+        if not sub.startswith("transformer") or get0 is None or tt_model.is_loaded():
+            return load0(tt_model, **kw)
+        entry = {"subfolder": sub, "cache": "read"}
+
+        def get():  # a miss: converting takes 280-450 s and would write a 63 G leaf
+            entry["cache"] = "miss"
+            _append("setup.jsonl", {"kind": "transformer cache miss", **entry})
+            raise RuntimeError(f"T1227 the cached weights of {sub} did not load as a cache hit: nothing converted, nothing written")
+
+        kw["get_torch_state_dict"], kw["create_cache"] = get, False
+        t1 = time.time()
+        out = load0(tt_model, **kw)
+        entry["load_s"] = round(time.time() - t1, 1)
+        cached.append(entry)
+        logger.info("T1227 transformer weights " + json.dumps(entry))
+        return out
+
+    pm.cache.load_model = load  # stays for the whole process: a later reload must not write either
+
+    t0 = time.perf_counter()
+    pipeline = MiniMaxH3TurboPipeline.create_pipeline(
+        mesh_device=mesh_device, weights_dir=weights_dir("transformer_ref", "text_encoder", "vae", "audio_vae"), task="ref2va",
+        vae_output_type="yuv420", warmup=False, lora_path=ADAPTER, lora_strength=1.0, video_shift=VIDEO_SHIFT, audio_shift=AUDIO_SHIFT)
+    pipeline.trace_audio, pipeline._warming_audio_trace = False, True  # as task 1115's ref2va jobs: the audio decode runs eagerly
+    load_s = round(time.perf_counter() - t0, 1)
+    weights, vae = pipeline._lowres_weights(), pipeline._vae
+    loaded = {
+        "load_s": load_s, "weights": weights, "transformer_file": str(getattr(pipeline, "transformer_file", None)),
+        "transformer_cache": cached or None, "dit_weight_mode": _try(pipeline._dit_weight_mode), "task": _try(lambda: pipeline.task),
+        "trace_denoise": pipeline.trace_denoise, "requested_sol": str(pipeline._requested_sol_schedule()),
+        "sol_preset": _try(pipeline._sol_preset), "keyframe_noise_aug": str(getattr(pm, "MINIMAX_H3_KEYFRAME_NOISE_AUG", None)),
+        "vae_encoder_dtype": str(vae.dtype), "video_shift": pipeline.video_shift, "audio_shift": pipeline.audio_shift,
+        "applied": _applied(pipeline), "adaln_curve": _try(lambda: bool(getattr(pipeline._transformer, "adaln_curve", False))),
+        "step_cache_serves": _try(lambda: bool(pipeline._step_cache_serves())), "dynamic_length": _try(lambda: bool(pipeline.dynamic_length)),
+    }
+    _append("setup.jsonl", {"kind": "load", **loaded, "adapter": ADAPTER, "switches": switches, "host": _host()})
+    logger.info(f"T1227 load {load_s} s, weights {str(weights)[:12]}, preset {loaded['sol_preset']}, requested sol {loaded['requested_sol']}")
+    assert str(weights).startswith(DIGEST) and getattr(pipeline, "transformer_file", None) is None, (weights, DIGEST)
+    assert (pipeline.video_shift, pipeline.audio_shift) == (VIDEO_SHIFT, AUDIO_SHIFT), (pipeline.video_shift, pipeline.audio_shift)
+
+    build0, draw0, dense0 = pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step
+    pack0, decode0 = pm.build_ref2va_packed_sequence, pipeline._decode_video
+    stopped, asked = [], FORWARDS + 1  # serving: an adapter's forwards plus one (h3.turbo_steps)
+    need = 90.0  # one clip with its first-request compiles (job 411: 52 s)
+
+    def render(token):
+        NAME, (CASE, plain, dense) = name_of(token), CLIPS[token]
+        case = cases[CASE]
+        files = [(None, case[plain])] if plain else []
+        files += [(a, case[a]) for a in ("first", "last")]
+        pictures = []
+        for anchor, path in files:
+            with Image.open(path) as im:
+                # an anchor at the clip's size: the pipeline does not resample it
+                assert anchor is None or im.size == (WIDTH, HEIGHT), f"{path}: {im.size}"
+                pictures.append(im.convert("RGB"))
+        n_plain = 1 if plain else 0
+        req, held, steps, marks, lines = {}, {}, [], {}, []
+
+        def build(num_inference_steps):
+            scheduler, audio_scheduler = build0(num_inference_steps)
+            req["video_sigmas"] = [round(float(x), 5) for x in scheduler.sigmas]
+            req["audio_sigmas"] = [round(float(x), 5) for x in audio_scheduler.sigmas]
+            return scheduler, audio_scheduler
+
+        def draw(generator, **kw):  # native order: every picture's conditioning noise first, then video, then audio
+            shapes = [tuple(s) for s in kw.get("condition_latent_shapes", ())]
+            out = draw0(generator, **kw)
+            note = {"condition": _try(lambda: _noise(out[0])), "video": _noise(out[1]), "audio": _noise(out[2]),
+                    "condition_shapes": [list(s) for s in shapes]}
+            if n_plain:  # held: job 411's draw for the anchors, video and audio; the plain picture's noise of its own
+                base = draw0(torch.Generator().manual_seed(SEED), **{**kw, "condition_latent_shapes": tuple(shapes[n_plain:])})
+                extra = pm.keyframe_condition_noise(shapes[:n_plain], kw["latent_channels"], kw["patch_size"],
+                                                    generator=torch.Generator().manual_seed(SEED + 1000003))
+                held_out = (torch.cat([extra, base[0]]), base[1], base[2])
+                assert all(a.shape == b.shape and a.dtype == b.dtype for a, b in zip(held_out, out)), "held noise shapes"
+                note = {"native": note, "held": True, "plain": _noise(extra), "condition": _noise(base[0]), "video": _noise(base[1]),
+                        "audio": _noise(base[2]), "condition_shapes": note["condition_shapes"]}
+                out = held_out
+            req.setdefault("noise_sha256", []).append(note)
+            return out
+
+        def dense_step(step, first_stage=False, **kw):
+            out = dense0(step, first_stage, **kw)
+            req.setdefault("dense_steps", []).append(bool(out))
+            req.setdefault("first_stage", []).append(bool(first_stage))
+            return out
+
+        def pack(text_token_tags, references, *args, **kw):  # where each picture's rows sit: time, and the grid's corners
+            layout = pack0(text_token_tags, references, *args, **kw)
+            try:
+                pos, cursor, blocks = layout.position_ids, int(text_token_tags.shape[0]), []
+                for r in references:
+                    rows = pos[cursor : cursor + r.num_video_rows]
+                    blocks.append({"anchor": getattr(r, "anchor", None), "latent": [r.latent_height, r.latent_width], "rows": r.num_video_rows,
+                                   "time": sorted({round(float(x), 4) for x in rows[:, 0]}),
+                                   "hw": [round(float(x), 4) for x in (rows[0, 1], rows[0, 2], rows[-1, 1], rows[-1, 2])]})
+                    cursor += r.num_video_rows
+                video = pos[layout.video_indices[layout.num_condition_video_rows :]]  # the generated video rows
+                req["packed"] = {"text_tokens": int(text_token_tags.shape[0]), "sequence_length": int(layout.sequence_length), "pictures": blocks,
+                                 "target_time": [round(float(video[0, 0]), 4), round(float(video[-1, 0]), 4)],
+                                 "target_hw": [round(float(x), 4) for x in (video[0, 1], video[0, 2], video[-1, 1], video[-1, 2])]}
+            except Exception as e:
+                req["packed_error"] = f"{type(e).__name__}: {e}"[:300]
+            return layout
+
+        def decode(vae_, rows, *args, **kw):
+            held["rows"] = rows
+            req["decode_geometry"] = _try(lambda: [int(x) for x in args[:4]])  # latent frames, height, width, condition rows
+            return decode0(vae_, rows, *args, **kw)
+
+        def on_event(event):
+            now, kind = time.perf_counter(), type(event).__name__
+            if kind == "DenoiseStep":
+                last_t = steps[-1] if steps else marks.get("denoising", [t])[0]
+                steps.append(now)
+                _append("progress.jsonl", {"name": NAME, "step": len(steps), "step_s": round(now - last_t, 3)})
+            elif kind in ("SectionStart", "SectionEnd"):
+                marks.setdefault(event.name, []).append(now)
+
+        pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build, draw, dense_step
+        pm.build_ref2va_packed_sequence, pipeline._decode_video = pack, decode
+        sink = logger.add(lambda m: lines.append(m.record["message"][:300]) if any(k in m.record["message"] for k in KEEP) else None, level="INFO")
+        vae.last_decode_profile = None
+        host, asked_schedule = _host(), pipeline._requested_sol_schedule()
+        references = [MiniMaxH3Reference(image=p) for p in pictures[:n_plain]]
+        references += [MiniMaxH3Reference(image=p, anchor=a) for p, a in zip(pictures[n_plain:], ("first", "last"))]
+        error = out = None
+        if dense:
+            os.environ[policy.SOL_DENSE_JOB_ENV] = "1"  # read per request (pipeline._is_sol_dense_step)
+        t = time.perf_counter()
+        try:
+            out = pipeline(case["video_prompt"], seed=SEED, on_event=on_event, num_inference_steps=asked,
+                           num_frames=FRAMES, height=HEIGHT, width=WIDTH, references=references)
+        except Exception as e:
+            error = e
+        finally:
+            end = time.perf_counter()
+            os.environ.pop(policy.SOL_DENSE_JOB_ENV, None)
+            logger.remove(sink)
+            schedule = getattr(pipeline, "_sol_schedule", None)
+            pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build0, draw0, dense0
+            pm.build_ref2va_packed_sequence, pipeline._decode_video = pack0, decode0
+        start = marks.get("denoising", [t])[0]
+        flags, first = req.get("dense_steps", []), req.get("first_stage", [])
+        low = next((re.search(r"low-res first stage: (\d+) of (\d+) forwards at latent (\d+x\d+)", x) for x in lines if "low-res first stage" in x), None)
+        n_low = int(low.group(1)) if low else 0
+        if schedule is None:
+            pattern = "L" * n_low + "d" * (FORWARDS - n_low)
+        else:
+            pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-FORWARDS:], first[-FORWARDS:]))
+        rec = {
+            "name": NAME, "token": token, "case": CASE, "seconds": SECONDS, "seed": SEED, "forwards": FORWARDS, "num_inference_steps": asked,
+            "kind": ("reference mode: " + (f"a plain reference picture ({plain}), then " if plain else "") + "two anchored picture references (first, last), no image= / last_image="),
+            "model": "h3-fast-r2v: MiniMax H3 transformer_ref (task ref2va) + LightX2V ref2v 4-step adapter", "size": f"{WIDTH}x{HEIGHT}",
+            "frames": FRAMES, "prompt_sha256": case["sha256"][:12], "prompt_chars": case["chars"],
+            "adapter": ADAPTER, "adapter_sha256": str(weights)[:12], "adapter_strength": pipeline.lora_strength,
+            "references": [{"anchor": a, "file": f, "size": list(p.size), "sha256": _sha(np.asarray(p))} for (a, f), p in zip(files, pictures)],
+            "dense_job": dense, "arm_env": {**{k: os.environ.get(k) for k in SET}, **({policy.SOL_DENSE_JOB_ENV: "1 (this request)"} if dense else {})},
+            "switches": switches, **loaded,
+            "pattern_ran": pattern, "lowres_forwards": n_low, "lowres_latent": low.group(3) if low else None,
+            "sol_schedule": str(schedule), "sol_asked": str(asked_schedule), "sol_key": str(getattr(pipeline, "_sol_key", None)),
+            **req,
+            "step_cache_log": [x for x in lines if "step cache" in x][:4],
+            "render_s": round(end - t, 3), "to_denoise_s": round(start - t, 3),
+            "step_s": [round(y - x, 3) for x, y in zip([start, *steps], steps)],
+            "sections_s": {n: round(sum(m[1::2]) - sum(m[0::2]), 3) for n, m in marks.items() if len(m) % 2 == 0},
+            "decode_profile": _numbers(getattr(vae, "last_decode_profile", None)), "host": host,
+            "first_frame_pin": "none: serving pins and fades only a job with image= (ltx_server/h3.py:1466, 1532-1533)",
+            "log": lines[:80],
+        }
+        anchors = [b.get("anchor") for b in (req.get("packed") or {}).get("pictures", [])]
+        noise = (req.get("noise_sha256") or [{}])[0]
+        checks = [
+            (len(steps) == FORWARDS, f"{len(steps)} forwards ran, not {FORWARDS}"),
+            (len(req.get("noise_sha256", [])) == 1, f"noise draws {req.get('noise_sha256')}"),
+            (pattern == ("dddd" if dense else "ddss"), f"pattern {pattern!r}, wanted {'dddd' if dense else 'ddss'}"),
+            (list(map(str, anchors)) == ["None"] * n_plain + ["first", "last"], f"packed pictures' anchors {anchors} ({req.get('packed_error')})"),
+            (all(noise.get(k) == v for k, v in JOB411.items()), f"noise {noise} is not job 411's {JOB411}"),
+        ]
+        rec["warnings"] = [why for ok, why in checks if not ok]
+        if error is not None:
+            rec["error"] = f"{type(error).__name__}: {error}"[:800]
+            _append("renders.jsonl", rec)
+            raise error
+        if "rows" in held:
+            rows = held["rows"].detach().cpu().float().numpy()
+            np.save(ROOT / f"{NAME}.rows.npy", rows)
+            rec["latent_sha256"], rec["latent_shape"] = hashlib.sha256(rows.tobytes()).hexdigest()[:16], list(rows.shape)
+        rec.update(sampling_rate=int(out.sampling_rate), fps=float(out.fps))
+        frames = out.video.numpy() if hasattr(out.video, "numpy") else np.asarray(out.video)
+        assert frames.shape == RAW and frames.dtype == np.uint8, (frames.shape, frames.dtype)
+        frames.tofile(ROOT / f"{NAME}.yuv.tmp")
+        os.replace(ROOT / f"{NAME}.yuv.tmp", ROOT / f"{NAME}.yuv")
+        rec["raw"] = {"shape": list(frames.shape), "dtype": str(frames.dtype), "pix_fmt": "yuv420p"}
+        rec["crc32"] = f"{zlib.crc32(memoryview(np.ascontiguousarray(frames)).cast('B')):08x}"
+        luma = frames[:, :HEIGHT].reshape(FRAMES, -1).mean(axis=1)  # a first look only: the measure is luma1227.py's
+        rec["luma_first_look"] = {"frame0": round(float(luma[0]), 2), "min": round(float(luma.min()), 2), "at": int(luma.argmin()),
+                                  "last": round(float(luma[-1]), 2), "under_0.85": int((luma < 0.85 * luma[0]).sum())}
+        wave = out.audio[0].detach().cpu().float().numpy()
+        np.save(ROOT / f"{NAME}.aud.npy", wave)
+        rec["audio_sha256"] = hashlib.sha256(wave.tobytes()).hexdigest()[:16]
+        rec["save_s"] = round(time.perf_counter() - end, 2)
+        _append("renders.jsonl", rec)
+        keep = {k: v for k, v in rec.items() if k != "log"}
+        keep["attention_log"] = [x for x in lines if "attention: " in x or "low-res" in x or "LoFi" in x][:8]
+        _write(f"{NAME}.json", keep)
+        logger.info(f"T1227 kept {NAME}: {rec['render_s']} s, steps {rec['step_s']}, pattern {pattern}, schedule {schedule}, "
+                    f"noise {noise}, latent {rec.get('latent_sha256')}, luma {rec['luma_first_look']}, warnings {rec['warnings'] or 'none'}")
+
+    try:
+        for token in PLAN + OPT:
+            if kept(token):
+                continue
+            if time.time() + need > DEADLINE:
+                if token in PLAN:
+                    stopped.append(f"{name_of(token)}: needs about {need:.0f} s, {DEADLINE - time.time():.0f} s left before the job's limit (load took {load_s} s)")
+                    logger.warning(f"T1227 out of time: {stopped[-1]}")
+                break
+            render(token)
+    except KeyboardInterrupt as e:
+        stopped.append(f"stopped by a signal ({e})")
+        logger.warning("T1227 stopped by a signal: what is kept stays")
+    missing = [name_of(t) for t in PLAN if not kept(t)]
+    if not missing:
+        (ROOT / "done").write_text(f"{JOB}\n")
+    else:
+        (ROOT / "stopped").write_text((stopped[0] if stopped else "not rendered") + f"; missing {' '.join(missing)}\n")
+    logger.info(f"T1227 job over: missing {missing or 'none'}, stopped {stopped or 'no'}")

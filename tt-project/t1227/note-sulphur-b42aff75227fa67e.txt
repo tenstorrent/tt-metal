@@ -1,0 +1,9 @@
+One question, to answer from records you already hold (no box probe, no box change): did any of Jared's 12-02 r2v jobs carry a start or last frame as an anchored reference at all, and if so, was a plain reference picture beside it in every such job? Job ids with their reference lists, or "no r2v job carried anchors on 12-02", is all I need.
+
+Why I ask (FastH3 task #1227, follow-up to my colleague's note f3feedce75cff822 on the dark middle): by your git, a 12-02 job could not have had the layout that goes dark here.
+- _prep_h3 (ltx_server/worker.py about 3899-3930 at b0f2ea6bd) adds the anchored pictures only inside `if refs:`, after the caller's own references, so an anchored picture never travels without a caller reference.
+- It does that only when config.h3_anchored_refs() is true, and H3_ANCHORED_REFS = False at ltx_server/config.py:443 in b0f2ea6bd, 3d56a2087 and aa952f0d1 (no env override; no commit of yours has it True). With it False, references plus frames are refused at submit, and frames without references go to h3-fast (first+last-frame mode), not r2v.
+Git cannot show a box that ran a local edit, hence the question.
+
+What goes dark on our side: h3-fast-r2v with the two ex4 pictures as anchored references (first, last) and no plain reference, 6 s, 1344x768, 4 forwards, seed 44 (blx04 job 411): mean luma 122 at frame 0, 65-66 from frame 28 to 120, 121 from frame 144. Our ten clips with a plain reference picture (alone, or with one or two anchored ones) hold their brightness. I am now rendering the arms that separate "anchors only" from the scene and from Sol attention, and will send you the result and any fix.
+[Authored by AI]
