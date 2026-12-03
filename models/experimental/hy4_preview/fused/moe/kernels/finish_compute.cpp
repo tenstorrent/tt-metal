@@ -136,7 +136,7 @@ void kernel_main() {
             scale_rows(0, k_in);
             scale_rows(1, k_in);
         }
-        if (f + (n / P) * NF < first_plain) {  // unit n is pair n % P of slot f + (n / P) * NF
+        if (!HY4_IS_PLAIN(f + (n / P) * NF, first_plain)) {  // unit n is pair n % P of slot f + (n / P) * NF
             clamp_tile_init();
             clamp_rows(0, neg_big, limit);
             clamp_rows(1, neg_limit, limit);

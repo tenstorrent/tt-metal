@@ -41,6 +41,7 @@ void kernel_main() {
     if constexpr (return_at_once) {
         return;
     }
+    HY4_SEL_STAMP(2);
     const uint32_t num_receives = get_arg_val<uint32_t>(0);
     const bool sends = get_arg_val<uint32_t>(1) != 0;
     // args 2..7: (noc x, noc y) of the partner whose survivor lands here at level 0, 1, 2
@@ -74,16 +75,33 @@ void kernel_main() {
         cb_push_back(cb_landing, survivor_tiles);
     }
 
+    HY4_SEL_STAMP(3);
     if (sends) {
         noc_semaphore_wait_min(credit, 1);
         cb_wait_front(cb_send, survivor_tiles);
         noc_async_write(get_read_ptr(cb_send), get_noc_addr(send_x, send_y, landing_address), survivor_bytes);
         noc_async_write_barrier();
+        HY4_SEL_STAMP(4);
         cb_pop_front(cb_send, survivor_tiles);
         noc_semaphore_inc(get_noc_addr(send_x, send_y, get_semaphore(data_id)), 1);
     } else {
         cb_wait_front(cb_out, survivor_tiles);
+        HY4_SEL_STAMP(5);
         const uint32_t out_ptr = get_read_ptr(cb_out);
+#ifdef HY4_SEL_ONE
+        // (fused/model Stack(sel_one): the scan, the cross-chip merge and the cut as ONE program) The user's root
+        // core hands the survivor straight to the merge's user core of this user: it counts THE ADDRESS of the
+        // survivor in this core's L1 into a word of that core's state tile (zero at rest); topk_user.cpp waits for
+        // it (bounded), takes it off and reads the two tiles from here. The buffer keeps them until the program
+        // ends (nothing is pushed behind the survivor). The write to DRAM below stays (the host's readers of the
+        // survivor), behind the hand-over.
+        {
+            const uint32_t user_xy = get_arg_val<uint32_t>(6 + 2 * max_levels);
+            const uint32_t counter = get_arg_val<uint32_t>(7 + 2 * max_levels);
+            noc_semaphore_inc(get_noc_addr(user_xy & 0xFFFF, user_xy >> 16, counter), out_ptr);
+            noc_async_atomic_barrier();
+        }
+#endif
         for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
             noc_async_write(
                 out_ptr + tile * word_tile_bytes,
@@ -91,6 +109,7 @@ void kernel_main() {
                 word_tile_bytes);
         }
         noc_async_write_barrier();
+        HY4_SEL_STAMP(6);
         cb_pop_front(cb_out, survivor_tiles);
     }
     noc_async_atomic_barrier();

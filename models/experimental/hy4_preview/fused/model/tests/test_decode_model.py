@@ -73,6 +73,8 @@ TRACE_REGION = 64 << 20
 # expert formats): the logits of the golden's steps per variant
 CONTROL = os.environ.get("HY4_DM_CONTROL") or f"generated/hy4_preview/logs/mf_own_rows_L{LAYERS}_P{PROMPT}.pt"
 CONTROL_VARIANT = os.environ.get("HY4_DM_CONTROL_VARIANT", "near.bfp4")
+KEEP = os.environ.get("HY4_DM_KEEP", "")  # test_golden: a file for the run's tokens of every step and logits of some
+KEEP_EVERY = int(os.environ.get("HY4_DM_KEEP_EVERY", "4"))
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
     [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)],
@@ -126,13 +128,14 @@ class Probe:
         st = self.st
         kind = name.split("[")[0]
         layer = int(name.split("[")[1][:-1]) if "[" in name else None
-        if kind == "merge":
+        # ("sel": the scan, the merge and the cut as one program, HY4_SEL_ONE=1: the merge's and the cut's checks)
+        if kind in ("merge", "sel"):
             flags = st.merge.read()["flags"]
             if bool((flags & 2).any()):
                 self.failed.append(
                     f"{name}: the merge reports a wait that ran out, flags {sorted(set(flags.flatten().tolist()))}"
                 )
-        elif kind == "cut":
+        if kind in ("cut", "sel"):
             picked = self.model.read_selection()
             for r in range(8):
                 p = self.positions[r]
@@ -352,6 +355,7 @@ def test_golden(mesh_device):
     # (steps launched program by program whatever the form: the positions at which a row's stripe moves to the next chip)
     probe_at = {int(v) for v in os.environ.get("HY4_DM_PROBE_AT", "").split(",") if v}
     table, t0, times, kept_logits = [], time.perf_counter(), [], []
+    keep = dict(tokens=[], steps=[], logits=[])
     control = control_logits()
     for s in range(total):
         j = s - (N - 1)
@@ -390,8 +394,23 @@ def test_golden(mesh_device):
                     )
             compare_step(model, g, j, got, ROWS_ON, table, control)
             kept_logits.append(model.read_logits()[ROWS_ON[0]].clone())
+        if KEEP:
+            # (HY4_DM_KEEP=<file>) the first running row's token at EVERY step, prompt steps included, and its logits
+            # (float16) at every HY4_DM_KEEP_EVERY-th step and at the golden's steps: two jobs' files are compared
+            # position by position on the host (goal50/mlp3/cmp_keep.py)
+            keep["tokens"].append(int(got[ROWS_ON[0]]))
+            if s % KEEP_EVERY == 0 or j >= 0:
+                keep["steps"].append(s)
+                keep["logits"].append(model.read_logits()[ROWS_ON[0]].to(torch.float16).clone())
         if s % 256 == 255:
             logger.info(f"HY4_MF {label}: {s + 1} of {total} steps, {time.perf_counter() - t0:.0f} s")
+    if KEEP:
+        torch.save(
+            dict(tokens=keep["tokens"], steps=keep["steps"], logits=torch.stack(keep["logits"]), prompt_len=N,
+                 input_ids=[int(v) for v in ids[: total + 1]], layers=LAYERS, prompt=PROMPT),
+            KEEP,
+        )  # fmt: skip
+        logger.info(f"HY4_MF {label}: kept {len(keep['tokens'])} tokens and {len(keep['steps'])} logit rows in {KEEP}")
     status = model.status()
     if not table:
         logger.info(

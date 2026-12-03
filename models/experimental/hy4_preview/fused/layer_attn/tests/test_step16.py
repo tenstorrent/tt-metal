@@ -169,6 +169,44 @@ def test_rung(mesh_device, rung, mask):
 
 @galaxy
 @pytest.mark.parametrize("rung", ["solo", "galaxy"])
+def test_post_chain(mesh_device, rung):
+    """P1 | P2 | P1(post=True) at 16 rows, every row live: the F that P2's reduce left on the root's two sites (rows
+    0..7 in the first site's F tensor, rows 8..15 in the second site's range of the arena) is what the next P1's
+    leading post-mix adds to each site's streams. Checked: P2's checks on the step, then the root's y of all 16 rows
+    after P1(post=True) against the reference pre-mix of the reference post-mix of the streams with the DEVICE's F."""
+    from models.experimental.hy4_preview.fused.ihc_site.op import golden_post
+
+    case = StepCase(mesh_device, chips=RUNGS[rung], rows=16, mask=0xFFFF, wait_limit=FIRST_WAIT)
+    a = case.a
+    case.inputs()
+    case.step()
+    if A.is_mock():
+        a.run_p1(post=True)
+        return
+    ttnn.synchronize_device(mesh_device)
+    check_p2(case, "all", f"step16 post chain {rung}")
+    f = a.read_root()["f"].clone()
+    a.run_p1(post=True)
+    ttnn.synchronize_device(mesh_device)
+    site = site_params(1)
+    _, _, post, _ = golden_pre(a.cfg, *site, case.streams)
+    mixed = golden_post(a.cfg, case.streams, f, post)
+    want, _, _, _ = golden_pre(a.cfg, *site, mixed)
+    plain, _, _, _ = golden_pre(a.cfg, *site, case.streams)
+    got = a.read_root(a.read_arena(a.topo.root))["y"]
+    err = [(got[rows] - want[rows]).abs().max().item() for rows in (slice(0, 8), slice(8, 16))]
+    moved = [(want[rows] - plain[rows]).abs().max().item() for rows in (slice(0, 8), slice(8, 16))]
+    logger.info(
+        f"HY4_MK8A step16 post chain {rung}: F of the step max_abs {f.abs().max():.3e} (rows 8..15 "
+        f"{f[8:].abs().max():.3e}); y after P1(post=True) against the reference on the device's F: max_abs "
+        f"{err[0]:.3e} (rows 0..7), {err[1]:.3e} (rows 8..15); the post-mix moves y by {moved[0]:.3e} / {moved[1]:.3e}"
+    )
+    assert max(err) < 1e-4 * max(1.0, want.abs().max().item()) and min(moved) > 100 * max(err), (err, moved)
+    a.reset_words()
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "galaxy"])
 def test_scribble(mesh_device, rung):
     """The second site's rows are ranges of the root's ARENA, which the model keeps out of its restore image as
     scratch: "every range is written by a step before the step reads it" (PLAN.md 19.15). The proof for those
@@ -262,37 +300,47 @@ def test_alternation(mesh_device, rung):
         f"(again, turn 0, turn 1) {d16} of {f16[0].numel()}; 8-row steps (turns 1, 2) {d8} of {f8[0].numel()}"
     )
 
-    def pair():
-        a8.run_p1()
-        a8.run_p2()
-        a16.run_p1()
-        a16.run_p2()
+    def pair(first, second):
+        def run_pair():
+            for a in (first, second):
+                a.run_p1()
+                a.run_p2()
 
+        return run_pair
+
+    # The two sets share the first site's F tensor (F at 16 rows is two 8-row payloads, rows 0..7 where the 8-row
+    # set's F is), so after a trace the first site holds the F of the step that ran LAST: the trace is run in both
+    # orders, and each order's last step is the one whose F is compared whole (of the 16-row step that ran first,
+    # rows 8..15, which the 8-row step does not write).
     replays = int(os.environ.get("HY4_ATTN_REPLAYS", "20")) if chips is None else 0
-    t8, t16 = [], []
-    trace_id = None
-    if replays:
+    t8, t16, t16_high = [], [], []
+    for order in ((a8, a16), (a16, a8)) if replays else ():
         # (a capture records the programs and launches nothing: the senders' counts of closed hand-overs say so)
-        trace_id, _ = tracing.capture(mesh_device, pair)
-    try:
-        for _ in range(replays):
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-            ttnn.synchronize_device(mesh_device)
-            case8.launches += 1
-            case16.launches += 1
-            t8.append(differ(read_f(case8), f8[0]))
-            t16.append(differ(read_f(case16), f16[0]))
-    finally:
-        if trace_id is not None:
+        trace_id, _ = tracing.capture(mesh_device, pair(*order))
+        try:
+            for _ in range(replays):
+                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+                ttnn.synchronize_device(mesh_device)
+                case8.launches += 1
+                case16.launches += 1
+                if order[1] is a16:
+                    t16.append(differ(read_f(case16), f16[0]))
+                else:
+                    t8.append(differ(read_f(case8), f8[0]))
+                    t16_high.append(differ(read_f(case16)[8:], f16[0][8:]))
+        finally:
             ttnn.release_trace(mesh_device, trace_id)
+        # (the checks of the step that ran last, on what the last replay left)
+        last = case16 if order[1] is a16 else case8
+        check_p2(last, "all", f"alternation {rung} after the traced replays ending in {last.a.rows} rows")
     status = {**a8.status(), **a16.status()}
     logger.info(
-        f"HY4_MK8A alternation {rung}: [8-row step, 16-row step] as one trace, {replays} replays: replays whose 8-row F "
-        f"differs from the untraced one {sum(1 for d in t8 if d)}, whose 16-row F differs {sum(1 for d in t16 if d)}; "
-        f"words after the replays: {status or 'at rest'}"
+        f"HY4_MK8A alternation {rung}: [8-row step, 16-row step] and [16-row step, 8-row step] as one trace each, "
+        f"{replays} replays: replays whose 16-row F (it ran last) differs from the untraced one "
+        f"{sum(1 for d in t16 if d)}; whose 8-row F (it ran last) differs {sum(1 for d in t8 if d)}, whose 16-row "
+        f"rows 8..15 before it differ {sum(1 for d in t16_high if d)}; words after the replays: {status or 'at rest'}"
     )
-    if replays:
-        check_p2(case16, "all", f"alternation {rung} after the traced replays: 16 rows")
+    t16 = t16 + t16_high
     for case in (case8, case16):
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
