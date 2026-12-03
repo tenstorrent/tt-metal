@@ -73,6 +73,22 @@ def _model_tt():
     return ccl, cores
 
 
+def _log_dram(mesh) -> None:
+    """One log line: the mesh's DRAM per bank (total / allocated / free / largest free block), read-only. CPU stub: nothing."""
+    if _model_tt() is None:
+        return
+    try:
+        v = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+        fields = {k: getattr(v, k) for k in dir(v) if not k.startswith("_") and isinstance(getattr(v, k), (int, float))}
+        from loguru import logger
+
+        logger.info(f"[dnij host-prefix] DRAM memory view: {fields}")
+    except Exception as e:  # (diagnosis only: never fail the runtime on it)
+        from loguru import logger
+
+        logger.warning(f"[dnij host-prefix] DRAM memory view unavailable: {type(e).__name__}: {e}")
+
+
 def _replicated(mesh, hosts: list, width: int, prof=None):
     """Host row blocks [n_i, width] -> ONE device tensor [1, 1, R, width] bf16 ROW_MAJOR, the same rows on every chip,
     and each block's first row. On a mesh with the fabric collectives: a sharded upload (chip (r, c) gets rows
@@ -179,6 +195,9 @@ class HostPrefix:
             self.active_end.clear()
             self.pending.clear()
             self.store = ChunkStore(self.budget, tip_budget_bytes=0, tag="dnij-host-prefix")
+            _log_dram(
+                self.rt.mesh_device
+            )  # (sizing a device-resident record cache: one read-only query a new allocation)
 
     def flush(self, slot) -> None:
         """Materialize the slot's deferred window work, if any (before anything but a contiguous restore touches it)."""
