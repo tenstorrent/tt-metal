@@ -298,6 +298,10 @@ def test_refusals(mesh_device, expect_error):
         ttnn.bringup.run_prepared(pi, io, [0] * 6, affine=[(1, 0)])
 
 
+@pytest.mark.skipif(
+    MODE != "mock" and os.environ.get("KERN_PP_TOY_COMPUTE", "0") != "1",
+    reason="the toy compute kernel's raw PACK output (cb_reserve_back with no pack init) hangs the device [M .32 G1 attempts 2-3, DPRINT: the indirect resolve itself completes on all 3 TRISCs]; the TRISC values are checked by ckv_bfp4_rows_indirect / unpack_fp8_rows_indirect, which pack normally",
+)
 @pytest.mark.parametrize("device_params", [_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 def test_compute_kernel_values(mesh_device):
