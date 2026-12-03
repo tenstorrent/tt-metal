@@ -25,6 +25,7 @@ PYTHON_OPS = {
     # a ROW_MAJOR bf16 row tensor's rows (a served cache slab) -> bfloat4_b row records, tilized on the core, source row /
     # record row / row count runtime values (deepseek_v41_flash_d_p MB.4, the history pack)
     "ckv_bfp4_rows": ("ckv_bfp4_ttnn", "ckv_bfp4_rows"),
+    "ckv_bfp4_rows_indirect": ("ckv_bfp4_ttnn", "ckv_bfp4_rows_indirect"),
     # [kv | gate] row pairs -> softmax-gated pair pool, fp32 (deepseek_v41_flash_d_p compressor, P.24 TINY_KERNELS)
     "pair_pool": ("pair_pool_ttnn", "pair_pool"),
     # per_token_cast_to_fp8's e4m3 rows + fp32 scales -> Blaze decode's 192 B indexer key cache rows (deepseek_v41_flash_d_p
@@ -33,6 +34,7 @@ PYTHON_OPS = {
     # Blaze's 192 B indexer key rows -> bfloat8_b tiles (e4m3 x scale, nearest even), in place at a tile row
     # (deepseek_v41_flash_d_p P.76, INDEX_K_SOURCE=served)
     "unpack_fp8_rows": ("fp8_rows_ttnn", "unpack_fp8_rows"),
+    "unpack_fp8_rows_indirect": ("fp8_rows_ttnn", "unpack_fp8_rows_indirect"),
     # batched matmul with one weight per group, one grid row a group (deepseek_v41_flash_d_p P.81: the attention's
     # grouped wo_a, ATTN_ROOFLINE)
     "grouped_matmul": ("grouped_matmul_ttnn", "grouped_matmul"),

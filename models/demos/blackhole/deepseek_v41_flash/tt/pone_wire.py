@@ -104,6 +104,28 @@ def composed_flags(environ=None):
         ),
         ("DSV41_PONE_SIZES", "5120", "Phase A: P runs its 5120 geometry only (pad rows masked)"),
         ("BRINGUP_CHUNK", "5120", "P's chunk"),
+        (
+            "PONE_P_TRACE_RUN",
+            "1",
+            "P's non-zone 5120 chunks replay traces (perf-trace; captured after rel7's last capture)",
+        ),
+        ("PONE_P_TRACE", "1", "the traced chunk's inputs: chunk scalars, the Engram share (perf-trace)"),
+        (
+            "PONE_P_TRACE_HIST",
+            "full",
+            "a traced chunk's history: bring-up history (+4 % device) until store's D1 views land",
+        ),
+        (
+            "PONE_P_IND_FABRIC",
+            "1",
+            "one 5120 trace for every start: the fabric programs' positions indirect (perf-trace)",
+        ),
+        ("PONE_P_IND_CARRY", "1", "one 5120 trace for every start: the ring carry's positions indirect (perf-trace)"),
+        (
+            "PONE_STORE_KEY_IDS",
+            "refresh",
+            "the store's key ids written per chunk into persistent tables (read by address in a replay)",
+        ),
     ]
     if env.get("DSV41_APC_PAGED", "0") == "1":
         out.append(
@@ -572,6 +594,39 @@ class PoneBackend:
         6000,  # a cold full zone chunk, then a continued partial one
     )
 
+    # ---- P's chunk traces (perf-trace, ssinghal/pone-trace; PONE_P_TRACE_RUN=1, composed) ----------------------------------------------
+    TRACE_REQUEST = None  # (None: 3 full chunks + half of one = cold [0, c) and continued [c, 2c) non-zone chunks; the zone / final eager)
+
+    def capture_traces(self, user):
+        """once, AFTER rel7's last capture (generator_vllm: after the vision tower's): a junk request through ``warm`` while P's runtime
+        captures the chunks its trace set keys (the non-final, non-zone 5120 chunks: cold at 0, continued at a multiple), then the set is
+        frozen. Every program was built by ``warm`` before rel7's first capture: the capture pass must build none (F-S10), counted with the
+        device program cache (P's prepared programs live in Python dicts: perf-trace asserts those). -> dict(traces, why, new_programs, s)
+        """
+        rt = self.p.runtime
+        pt = getattr(rt, "ptraces", None)
+        if pt is None or getattr(pt, "frozen", False):
+            return None
+        t0 = time.perf_counter()
+        c0 = int(self.md.num_program_cache_entries()) if hasattr(self.md, "num_program_cache_entries") else None
+        n = self.TRACE_REQUEST or 3 * self.csize + self.csize // 2
+        rt.ptrace_capture = True
+        try:
+            self.warm(user, sizes=(n,))
+        finally:
+            rt.ptrace_capture = False
+            pt.freeze()
+        c1 = int(self.md.num_program_cache_entries()) if c0 is not None else None
+        out = dict(traces=[str(k) for k in getattr(pt, "traces", {})], why=dict(getattr(rt, "ptrace_why", {}) or {}),
+                   new_programs=None if c0 is None else c1 - c0, s=round(time.perf_counter() - t0, 2))  # fmt: skip
+        self.stats["trace_capture"] = out
+        self.log(f"pone wire: P traces captured {out}")
+        if out["new_programs"]:
+            self.log(
+                f"pone wire: WARNING: the trace capture built {out['new_programs']} device programs after rel7's captures (F-S10)"
+            )
+        return out
+
     def _new_scratch(self):
         from models.demos.deepseek_v41_flash_d_p.tt.served import alloc_served
 
@@ -750,6 +805,10 @@ def build_backend(m, vision_install=None, log=print):
     Cls = _pinproc_cls()
     Cls.vision_install = vision_install
     p = Cls(m.md, nslot=slots, max_seq=max_seq, log=log, n_layers=nl)
+    if os.environ.get("PONE_P_TRACE_RUN", "0") == "1":
+        # (perf-trace: the trace set + the pinned persistent ids input: a persistent allocation, before the warm and rel7's captures;
+        # PoneBackend.capture_traces captures after rel7's LAST capture)
+        p.runtime.enable_ptraces()
     t_p = time.perf_counter()
     V = getattr(p.runtime, "vision", None)
     if (

@@ -463,6 +463,12 @@ def test_compose_env_off_and_on(env):
         and e["PONE_STORE_CARRY_SRC"] == "auto"
         and "PONE_STORE_SNAP_AT" not in e  # (not composed until a device ring gate passes, g3c 12:21Z)
         and e["DS41_TP_Q_CHAIN"] == "on"
+        and e["PONE_P_TRACE_RUN"] == "1"
+        and e["PONE_P_TRACE"] == "1"
+        and e["PONE_P_TRACE_HIST"] == "full"
+        and e["PONE_P_IND_FABRIC"] == "1"
+        and e["PONE_P_IND_CARRY"] == "1"
+        and e["PONE_STORE_KEY_IDS"] == "refresh"
         and e["DS41_TP_WO_A_K0"] == "on"
         and "DS41_TP_OUT_CHAIN" not in e
         and "PONE_TAIL_STAIR" not in e
@@ -740,6 +746,43 @@ def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
     assert [(lo, last) for lo, last, _ in seen] == [(lo, last) for lo, _, last in PT.zone_plan(n, CH)]
     assert [x for _, _, x in seen] == [False, True, False]  # (only the non-final zone chunk skips the snapshots)
     assert p.model._snapshot() == "p" and got == [True] * NL and be.stats["snap_skipped_chunks"] == 1
+
+
+class FakeTraceSet:
+    def __init__(self):
+        self.frozen, self.traces = False, {}
+
+    def freeze(self):
+        assert not self.frozen
+        self.frozen = True
+
+
+def test_capture_traces_runs_one_junk_request_while_capturing_then_freezes(env):
+    """perf-trace's hook (PONE_P_TRACE_RUN): after rel7's last capture, one junk request through ``warm`` with the runtime capturing
+    (3 full chunks + half of one: cold [0, c) and continued non-zone chunks keyed; the zone / final chunks eager), then the set frozen;
+    a second call does nothing; nothing stays allocated"""
+    ft, m, p, st, tl, be = mk()
+    base = set(ft.live)
+    rt = p.runtime
+    rt.ptraces, rt.ptrace_capture, rt.ptrace_why = FakeTraceSet(), False, {"zone": 2}
+    seen = []
+    orig = rt.prefill_chunk
+
+    def chunk(*a, **k):
+        seen.append((k["actual_start"], k["actual_end"], rt.ptrace_capture))
+        rt.ptraces.traces[("cold" if k["actual_start"] == 0 else "cont", 5120)] = True
+        return orig(*a, **k)
+
+    rt.prefill_chunk = chunk
+    out = be.capture_traces(7)
+    n = 3 * CH + CH // 2
+    assert [(lo, hi) for lo, hi, _ in seen] == [(lo, min(lo + CH, n)) for lo in range(0, n, CH)]
+    assert all(cap for _, _, cap in seen) and rt.ptrace_capture is False and rt.ptraces.frozen
+    assert (
+        out["traces"] and out["why"] == {"zone": 2} and out["new_programs"] is None and be.stats["trace_capture"] is out
+    )
+    assert be.capture_traces(7) is None  # (frozen: once a process)
+    assert set(ft.live) == base and m.released == [7]
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):

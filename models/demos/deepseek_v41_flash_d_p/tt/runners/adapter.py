@@ -157,6 +157,111 @@ class DS41KvCaches(KvCaches):
     by_config: dict = field(default_factory=dict)  # {config name: ttnn.Tensor}, table order
 
 
+class _HostBook:
+    """pone perf-trace: the HOST bookkeeping of one traced chunk, recorded while its capture runs the Python and replayed
+    after every replay of that key with the replay's own start / end (a replay runs no Python; later eager work, the
+    zone / final chunk or a carry hand-off, reads this state). Recorded per layer's window cache: the host-only calls
+    WindowRing.plan (ring and pin: the blocks' positions / owners), TtWindowCache.skip / computed / _after_ring_write,
+    with every position argument made relative to the chunk; the positional assignments rtail_end / snap_cap (their
+    values relative to the chunk); the compress caches' version bumps (deltas). Positions shift by the replay's start
+    minus the capture's: exact for whole chunks (every position the chunk writes moves with it)."""
+
+    def __init__(self, st, layers, start: int, end: int):
+        self.s0, self.e0 = int(start), int(end)
+        self.calls = []  # (layer, ring attr or None, method, args)
+        self.assign = {}  # (layer, attr) -> value relative to s0, or None
+        self.versions = {}  # (src, cache attr) -> delta
+        self._wrapped = []
+        self._before = {}
+        for i in layers:
+            c = st.window.get(i) if hasattr(st, "window") else None
+            if c is None:
+                continue
+            for name in ("skip", "computed", "_after_ring_write"):
+                self._wrap(c, name, i, None)
+            for rn in ("ring", "pin"):
+                r = getattr(c, rn, None)
+                if r is not None:
+                    self._wrap(r, "plan", i, rn)
+            for a in ("rtail_end", "snap_cap"):
+                self._before[(i, a)] = getattr(c, a, None)
+        self._vbefore = {}
+        for src, cc in getattr(st, "compress", {}).items():
+            for a in ("ckv", "index_k"):
+                x = getattr(cc, a, None)
+                if x is not None and hasattr(x, "version"):
+                    self._vbefore[(src, a)] = int(x.version)
+        self._st, self._layers = st, list(layers)
+
+    def _wrap(self, obj, name, layer, rn):
+        orig = getattr(obj, name)
+        calls = self.calls
+
+        def rec(*args):
+            calls.append((layer, rn, name, tuple(args)))
+            return orig(*args)
+
+        setattr(obj, name, rec)
+        self._wrapped.append((obj, name))
+
+    def stop(self) -> None:
+        for obj, name in self._wrapped:
+            try:
+                delattr(obj, name)  # (back to the class method)
+            except AttributeError:
+                pass
+        self._wrapped = []
+        st = self._st
+        for (i, a), v0 in self._before.items():
+            v = getattr(st.window[i], a, None)
+            if v != v0:
+                self.assign[(i, a)] = None if v is None else int(v) - self.s0
+        for (src, a), v0 in self._vbefore.items():
+            d = int(getattr(getattr(st.compress[src], a), "version")) - v0
+            if d:
+                self.versions[(src, a)] = d
+        self._st = None
+
+    _POS = {"plan": (1, 3), "skip": (0, 1), "computed": (0, 1), "_after_ring_write": (0,)}
+
+    def apply(self, model, st, start: int, end: int) -> None:
+        d = int(start) - self.s0
+        for i, rn, name, args in self.calls:
+            c = st.window[i]
+            obj = getattr(c, rn) if rn else c
+            a = list(args)
+            for k in self._POS[name]:
+                if k < len(a) and a[k] is not None:
+                    a[k] = int(a[k]) + d
+            getattr(obj, name)(*a)
+        for (i, a), v in self.assign.items():
+            setattr(st.window[i], a, None if v is None else v + int(start))
+        for (src, a), dv in self.versions.items():
+            x = getattr(st.compress[src], a)
+            x.version += dv
+        model._kpf_start = None  # (P.76: consumed at the chunk's first engram wait)
+        eng = getattr(model, "_engram_dev", None)
+        share = getattr(model, "_engram_share", None) or {}
+        if eng:
+            for i in [i for i, t in eng.items() if t is share.get(i)]:
+                eng.pop(i)  # (take_engram_rows hands the share buffers out: nothing to free)
+
+
+def _bsel_at(model, st, start: int) -> bool:
+    """pone perf-trace: whether any index-source layer's indexer takes the block-select path for a chunk at ``start`` (a
+    graph change: part of the trace key), decided as TtIndexer.__call__ decides it (tt/indexer.use_block_select)."""
+    from ..indexer import use_block_select
+
+    for b in model.blocks.values():
+        ix = getattr(b, "indexer", None)
+        if ix is None or not hasattr(ix, "kv_len_of"):
+            continue
+        t = ix._capacity(st.compress[b.kv_src].index_k)
+        if use_block_select(ix, ix.kv_len_of(start, t), t):
+            return True
+    return False
+
+
 class DS41PrefillRuntime:
     """Runtime contract of ADDING_A_PREFILL_MODEL.md section 2 and bringup/serving_contract.md (stateless w.r.t. the
     KV cache: each slot's state is bound to its slabs of the engine's caches)."""
@@ -193,6 +298,111 @@ class DS41PrefillRuntime:
         self._sink = None
         self._d2h = None
         self._states = {}  # (id of the KvCaches, slot) -> DS41DeviceState bound to the slot's slabs
+        # pone perf-trace (relpf/pone/audit_trace.md §9.5): P's chunk traces, off unless enable_ptraces() is called
+        self.ptraces = None  # tt/p_trace_set.PTraceSet
+        self.ptrace_capture = False  # True: an eligible chunk whose key has no trace yet is captured (then replayed)
+        self._ptrace_ids = None  # the persistent embedding ids input [SP, chunk / SP] uint32 (pinned)
+        self._ptrace_books = {}  # key -> _HostBook: the host bookkeeping a chunk of that key does (recorded at capture)
+        self.ptrace_why = {}  # reason -> count of chunks that ran eager (host bookkeeping)
+
+    # ------------------------------------------------------------------ pone perf-trace: P chunk traces
+    def enable_ptraces(self, graph_check: bool = False) -> None:
+        """Allocate what the traced path needs (load / boot time, before any capture and before rel7's captures: a
+        persistent allocation): the trace set and the persistent embedding ids input. Then ``ptrace_capture = True``
+        while the boot's capture pass runs (after rel7's last capture), ``ptraces.freeze()`` after it."""
+        import torch
+
+        from .. import ccl, chunk_scalars
+        from ..p_trace_set import PTraceSet
+
+        ttnn, model = self._ttnn, self.model
+        if self.ptraces is not None:
+            return
+        self.ptraces = PTraceSet(self.mesh_device, cs=chunk_scalars.instance(self.mesh_device))
+        self.ptraces.graph_check = bool(graph_check)
+        self._ptrace_ids = model._host_emb_ids(torch.zeros(model.chunk, dtype=torch.int64))
+        ccl.pin(self.mesh_device, self._ptrace_ids)  # (embed's dealloc leaves it alone)
+
+    def _ptrace_key(self, st, start, run_end, last, sink, d2h, V, ids, dev_ids):
+        """The chunk's trace key, or None (eager; the reason counted in ``ptrace_why``)."""
+        from ..p_trace_set import chunk_key
+        from ..settings import settings
+
+        model = self.model
+        try:
+            bsel = _bsel_at(model, st, start)
+        except Exception:  # noqa: BLE001 (a cache layout the helper does not know: eager)
+            bsel = None
+        key, why = chunk_key(
+            self.config.chunk_size,
+            self.geo.n,
+            start,
+            run_end,
+            last,
+            bsel,
+            acks=sink is not None or d2h is not None,
+            vis=V is not None,
+            gap_feed=self.gap_feed is not None,
+            keep_last_out=bool(getattr(self, "keep_last_out", False)),
+            first_layer=int(self.layer_ids[0]) if self.layer_ids else -1,
+            host_ids=ids is not None,
+            dev_ids=dev_ids is not None,
+            trace_safe=settings.get("TRACE_SAFE") == "on",
+            engram_ok=(not model.engram_on())
+            and (
+                not any(getattr(b, "engram_kv", None) is not None for b in model.blocks.values())
+                or bool(getattr(model, "_engram_share", None))
+            ),
+        )
+        if key is None:
+            self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1
+        return key
+
+    def _ptrace_chunk(self, key, st, start, run_end, ids) -> bool:
+        """A traced chunk: the ids into the persistent input (the rest of the host half, begin_chunk, ran already),
+        then the replay; a missing trace is captured first when ``ptrace_capture`` (and the capture then replayed: a
+        capture records, it does not compute). False: no trace and no capture (the caller runs the chunk eager)."""
+        import torch
+
+        ttnn, model, ts = self._ttnn, self.model, self.ptraces
+        if key not in ts.traces and not (self.ptrace_capture and not ts.frozen):
+            self.ptrace_why["no trace"] = self.ptrace_why.get("no trace", 0) + 1
+            return False
+        host = ttnn.from_torch(
+            ids.reshape(-1).long().clamp(0, model.vocab - 1).to(torch.int32).reshape(model.sp, model.chunk // model.sp),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, mesh_shape=tuple(self.mesh_device.shape), dims=(0, None)
+            ),
+        )
+        ttnn.copy_host_to_device_tensor(host, self._ptrace_ids)
+        if hasattr(model, "wait_engram"):  # (ENGRAM_ASYNC: the rows' h2d copy runs on a worker thread; it must land
+            model.wait_engram()  # before the capture / replay: no write may happen during a capture)
+        buf, layers = self._ptrace_ids, list(self.layer_ids)
+
+        def device_half():
+            h = model.embed(None, start, dev_ids=buf)
+            for i in layers:
+                h2 = model.layer(i, h, start, st, end=run_end)
+                model.free(h)
+                h = h2
+            model.free(h)
+            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it, inside the trace)
+            return None
+
+        if key not in ts.traces:  # (the capture runs the chunk's Python: its host bookkeeping is done AND recorded)
+            book = _HostBook(st, layers, start, run_end)
+            try:
+                ts.capture(key, lambda: None, device_half, graph_check=getattr(ts, "graph_check", False))
+            finally:
+                book.stop()
+            self._ptrace_books[key] = book
+            return ts.run(key, lambda: None)
+        ok = ts.run(key, lambda: None)
+        if ok:  # (a replay runs no Python: the chunk's host bookkeeping, as its capture recorded it, at this start)
+            self._ptrace_books[key].apply(model, st, start, run_end)
+        return ok
 
     # ------------------------------------------------------------------ engine hooks
     def set_layer_completion_sink(self, sink) -> None:
@@ -304,6 +514,13 @@ class DS41PrefillRuntime:
             model.begin_chunk(ids, start, last=last, write_start=write_start)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
         # upload; the readback above stays for the engram hash and the slot's id history)
+        if (
+            self.ptraces is not None
+        ):  # pone perf-trace (§9.5): a keyed chunk replays its trace (end_chunk inside it); its
+            # embedding ids come from the host ids into the persistent input (POS_DYNAMIC's device reorder is not used)
+            key = self._ptrace_key(st, start, run_end, last, sink, d2h, V, ids, None)
+            if key is not None and self._ptrace_chunk(key, st, start, run_end, ids):
+                return
         dev_ids = None
         if ids is not None and pos_dynamic() and self.layer_ids and self.layer_ids[0] == 0:
             dev_ids = model.reorder_ids(inp, start, run_end - start)
@@ -338,7 +555,9 @@ class DS41PrefillRuntime:
             V.end()
         from ..settings import settings
 
-        if settings.get("TRACE_SAFE") == "on":  # pone D1/D2/D4/D5: nothing of the chunk outlives it (rel7 replays in between)
+        if (
+            settings.get("TRACE_SAFE") == "on"
+        ):  # pone D1/D2/D4/D5: nothing of the chunk outlives it (rel7 replays in between)
             model.end_chunk(st)
 
     def _acks_only(self, st, slot, start, end, cap, sink, d2h, metadata_msg) -> None:

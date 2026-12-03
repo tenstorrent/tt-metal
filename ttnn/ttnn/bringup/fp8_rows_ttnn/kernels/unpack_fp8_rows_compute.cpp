@@ -19,19 +19,21 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "../../ckv_bfp4_ttnn/kernels/ckv_round_bfp4.hpp"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #endif
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: nbands from the page the reader stages; empty otherwise)
     constexpr uint32_t cb_e = get_compile_time_arg_val(0);
     constexpr uint32_t cb_s = get_compile_time_arg_val(1);
     constexpr uint32_t cb_out = get_compile_time_arg_val(2);
     constexpr uint32_t GX = get_compile_time_arg_val(3);
     constexpr uint32_t NCORES = get_compile_time_arg_val(4);
     constexpr uint32_t SC = 4;  // the scale's DEST tile
-    const uint32_t nbands = get_arg_val<uint32_t>(0);
+    const uint32_t nbands = PP_ARG(0);  // (= get_arg_val(0) unless indirect)
     const uint32_t c = static_cast<uint32_t>(get_absolute_logical_y()) * GX + get_absolute_logical_x();
     const uint32_t count = nbands / NCORES + (c < nbands % NCORES ? 1u : 0u);
     if (count == 0) {

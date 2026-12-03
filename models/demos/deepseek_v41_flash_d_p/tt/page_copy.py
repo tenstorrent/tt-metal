@@ -38,6 +38,7 @@ def on() -> bool:
 _KERNEL = r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes a page
 constexpr uint32_t B = get_compile_time_arg_val(1);     // pages a NoC barrier
@@ -47,6 +48,7 @@ constexpr auto s_args = TensorAccessorArgs<3>();
 constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: args 3-8 from the chunk scalar table; empty in direct mode)
     const uint32_t src = get_arg_val<uint32_t>(0);
     const uint32_t dst = get_arg_val<uint32_t>(1);
     const uint32_t k = get_arg_val<uint32_t>(2);    // this core's index of NC
@@ -96,12 +98,14 @@ def _core_range():
 class PageCopy:
     """One (source geometry, destination geometry, sp_stride) triple's prepared program (``page_copy``)."""
 
-    def __init__(self, mesh, src: ttnn.Tensor, dst: ttnn.Tensor, sp_stride: int = 0):
+    def __init__(self, mesh, src: ttnn.Tensor, dst: ttnn.Tensor, sp_stride: int = 0, table: ttnn.Tensor | None = None):
         self.mesh = mesh
         self.page = _page_bytes(src)
         assert self.page == _page_bytes(dst), (src.shape, dst.shape, src.dtype, dst.dtype)
         self.batch = max(1, BATCH_BYTES // (-(-self.page // 64) * 64))
         self.sp_stride = int(sp_stride)
+        # pone perf-trace (tt/indirect.py): with the chunk scalar table the six values are indirect (Ind or int -> const)
+        self.table = table
         self._pp = None
 
     def _build(self, src, dst):
@@ -144,6 +148,21 @@ class PageCopy:
     def __call__(
         self, src: ttnn.Tensor, dst: ttnn.Tensor, s0: int, d0: int, n: int, nb: int = 1, ss: int = 0, ds: int = 0
     ) -> None:
+        if self.table is not None:  # (indirect: every value an Ind (an int is a constant), read by the kernel)
+            from .indirect import split
+
+            io = [src, dst, self.table]
+            if self._pp is None:
+                md, progs = self._build(src, dst)
+                self._pp = ttnn.bringup.prepare_program(
+                    md, io, [(0, 3 + i) for i in range(6)], indirect=list(range(6)), scalar_table=2
+                )
+                # (src, dst, the 6 specs a core; the table address + 6 (mul, add) pairs a program, common)
+                want = progs * (NCORES * 8 + 1 + 12)
+                assert self._pp.patch_count == want, f"PageCopy: {self._pp.patch_count} patched slots, {want} expected"
+            specs, affine = split([s0, d0, n, nb, ss, ds])
+            ttnn.bringup.run_prepared(self._pp, io, specs, affine=affine)
+            return
         io = [src, dst]
         if self._pp is None:
             md, progs = self._build(src, dst)
@@ -181,12 +200,17 @@ def page_copy(
 ) -> None:
     """dst's pages [d0 + b ds, d0 + b ds + n) <- src's pages [o + s0 + b ss, o + s0 + b ss + n) for blocks b < nb
     (one page size), every chip; o = r x ``sp_stride`` on mesh row r (0 by default)."""
+    from .indirect import any_ind, table
+
     mesh = src.device()
-    key = (id(mesh), _geo(src), _geo(dst), int(sp_stride))
+    ind = any_ind((s0, d0, n, nb, ss, ds))  # (pone perf-trace: an Ind value -> the indirect program, tt/indirect.py)
+    key = (id(mesh), _geo(src), _geo(dst), int(sp_stride), ind)
     hit = _BY.get(key)
     if hit is None or hit[0] is not mesh:
-        hit = _BY[key] = (mesh, PageCopy(mesh, src, dst, sp_stride))
-    if n > 0 and nb > 0:
+        hit = _BY[key] = (mesh, PageCopy(mesh, src, dst, sp_stride, table=table(mesh) if ind else None))
+    if ind:  # (the counts are device values: no host skip; n = 0 or nb = 0 moves nothing in the kernel)
+        hit[1](src, dst, s0, d0, n, nb, ss, ds)
+    elif n > 0 and nb > 0:
         hit[1](src, dst, s0, d0, n, nb, ss, ds)
 
 
@@ -202,6 +226,7 @@ def pages_of(src: ttnn.Tensor, s0: int, n: int, shape: list, sp_stride: int = 0)
 _IDS_KERNEL = r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 constexpr uint32_t WU = get_compile_time_arg_val(0);    // 32-id units a mesh row (W / 32)
 constexpr uint32_t SP = get_compile_time_arg_val(1);    // mesh rows
@@ -211,6 +236,7 @@ constexpr auto s_args = TensorAccessorArgs<3>();
 constexpr auto d_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: iu / cs / valid from the chunk scalar table; empty in direct mode)
     const uint32_t src = get_arg_val<uint32_t>(0);  // [SP, 1, W] the server's order (every mesh row's), a page a row
     const uint32_t dst = get_arg_val<uint32_t>(1);  // [1, W] this chip's natural-order ids
     const uint32_t iu = get_arg_val<uint32_t>(2);   // (start mod W) / 32 (per-run value)
@@ -263,6 +289,7 @@ class IdsReorder:
         self.vmax = int(vocab) - 1
         self._gat = None
         self._pp = None
+        self._ipp = None  # (pone perf-trace: the indirect program, tt/indirect.py; built on the first ind() call)
 
     def _gather(self, inp: ttnn.Tensor) -> ttnn.Tensor:
         from . import ccl
@@ -328,6 +355,34 @@ class IdsReorder:
         s = int(start)
         iu, cs = (s % self.w) // 32, (s // self.w) % self.sp
         ttnn.bringup.run_prepared(self._pp, io, [iu, cs, max(0, min(int(valid), self.chunk))])
+        if src is not self._gat and src is not inp:
+            ttnn.deallocate(src)
+        return out
+
+    def ind(self, inp: ttnn.Tensor, iu, cs, valid, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
+        """__call__ with iu = (start mod W) / 32, cs = (start / W) mod SP and valid (clamped to [0, chunk]) read on the
+        device from the chunk scalar table (pone perf-trace Blocker 1, tt/indirect.py: each an Ind, or an int constant).
+        ``out`` (optional): a persistent [1, W] uint32 DRAM tensor to write into (a trace may not allocate one per call);
+        default a new one, as __call__."""
+        from .indirect import split, table
+
+        assert int(inp.shape[-1]) == self.w and inp.dtype == ttnn.uint32, (inp.shape, inp.dtype)
+        src = self._gather(inp)
+        if out is None:
+            out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, self.w]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
+            )
+        io = [src, out, table(self.mesh)]
+        if self._ipp is None:
+            self._ipp = ttnn.bringup.prepare_program(
+                self._build(src, out), io, [(0, 2), (0, 3), (0, 4)], indirect=[0, 1, 2], scalar_table=2
+            )
+            want = self.sp * (5 + 1 + 6)  # (src, dst, 3 specs; the table address + 3 (mul, add), a mesh row)
+            assert (
+                self._ipp.patch_count == want
+            ), f"IdsReorder.ind: {self._ipp.patch_count} patched slots, {want} expected"
+        specs, affine = split([iu, cs, valid])
+        ttnn.bringup.run_prepared(self._ipp, io, specs, affine=affine)
         if src is not self._gat and src is not inp:
             ttnn.deallocate(src)
         return out

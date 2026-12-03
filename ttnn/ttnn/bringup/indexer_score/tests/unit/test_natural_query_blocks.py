@@ -13,7 +13,8 @@ Per device, against a float32 reference on the same bf16 inputs (reference.dsa_s
 [0, kv_len), kv_len = ceil32((start + S) / 2): every future column -inf, every visible column finite (exact), PCC and
 relative L2 on the visible columns. Starts cover the slab-aligned case (where natural == the source's rotation-exact
 geometry, also checked with the option off), a mid-W start, a mid-slab start and the last window of the cache.
-Refusals: natural_query_blocks without a block-cyclic layout; with the metadata (chunk_start_idx_tensor) path.
+Refusals: natural_query_blocks without a block-cyclic layout; with the metadata (chunk_start_idx_tensor) path but no
+valid_end_tensor (test_natural_metadata.py: the metadata path itself).
 """
 
 import importlib.util
@@ -202,7 +203,9 @@ def test_ratio2_natural_query_blocks(mesh_device, device_params, expect_error):
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
-    with expect_error(RuntimeError, "natural_query_blocks needs the host-scalar chunk_start_idx"):
+    # (pone perf-trace: the metadata path is legal with natural_query_blocks now, but only with valid_end_tensor:
+    # test_natural_metadata.py covers it)
+    with expect_error(RuntimeError, "natural_query_blocks with chunk_start_idx_tensor needs valid_end_tensor"):
         _call(
             mesh_device,
             tt_q,

@@ -62,6 +62,7 @@ _HEAD = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 constexpr uint32_t TIMEOUT = %d;
 inline bool wait_min(uint32_t addr, uint32_t v) {
     volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
@@ -115,6 +116,7 @@ inline uint32_t server_index(uint32_t d, uint32_t start) {
 }
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: start / valid from the chunk scalar table; empty otherwise)
     size_t a = 0;
     const uint32_t start = get_arg_val<uint32_t>(a++);
     const uint32_t valid = get_arg_val<uint32_t>(a++);
@@ -320,6 +322,7 @@ inline uint32_t floormod(uint64_t x, uint32_t p, uint64_t m) {
 }
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: start / valid from the chunk scalar table; empty otherwise)
     size_t a = 0;
     const uint32_t start = get_arg_val<uint32_t>(a++);
     const uint32_t valid = get_arg_val<uint32_t>(a++);
@@ -726,6 +729,7 @@ constexpr auto o1_args = TensorAccessorArgs<o0_args.next_compile_time_args_offse
 constexpr uint32_t TCOLS = SLOTS * 8;  // tiles across a tile row (6144 / 32)
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: start / valid from the chunk scalar table; empty otherwise)
     size_t a = 0;
     const uint32_t start = get_arg_val<uint32_t>(a++);
     const uint32_t valid = get_arg_val<uint32_t>(a++);
@@ -1390,6 +1394,27 @@ class EngramLookup:
             )
         s, v = int(start), int(valid)
         ttnn.bringup.run_prepared(self._pp, io, [s, v, s, v, s, v])
+        return {i: self.out[i] for i in L}, self.emb_ids
+
+    def ind(self, ids_in, hist, start, valid, tail=None):
+        """__call__ with start / valid read on the device from the chunk scalar table (pone perf-trace Blocker 1,
+        tt/indirect.py: Ind values or int constants; the hub, hash and convert kernels resolve them at their start).
+        Its own prepared program (the table appended to the io tensors)."""
+        from .indirect import split, table
+
+        L = self.layers
+        io = self._io(ids_in, hist, tail if tail is not None else self.no_tail) + [table(self.mesh)]
+        if getattr(self, "_ipp", None) is None:
+            md = self._build(io[:-1])
+            self._ipp = ttnn.bringup.prepare_program(
+                md,
+                io,
+                value_slots=[(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)],
+                indirect=list(range(6)),
+                scalar_table=len(io) - 1,
+            )
+        specs, affine = split([start, valid] * 3)
+        ttnn.bringup.run_prepared(self._ipp, io, specs, affine=affine)
         return {i: self.out[i] for i in L}, self.emb_ids
 
     def read_status(self) -> list:

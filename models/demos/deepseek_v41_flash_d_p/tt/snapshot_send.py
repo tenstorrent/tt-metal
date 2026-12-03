@@ -262,6 +262,7 @@ _HOME_KERNEL_DYN = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 """
     + _TREE_CODE
     + r"""
@@ -272,6 +273,7 @@ constexpr auto g_args = TensorAccessorArgs<1>();
 constexpr auto s_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: page0 / rr / codes from the chunk scalar table; empty otherwise)
     // [ring, slab, page0, rr (4 x 8 bits), codes (4 x 8 bits) | mr, mc, R, C, wx, wy, sem0..3, nports,
     //  (px, py, nr, nc) x nports]
     const uint32_t ring = get_arg_val<uint32_t>(0);
@@ -349,6 +351,7 @@ _PORT_KERNEL_DYN = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -365,6 +368,7 @@ constexpr auto g_args = TensorAccessorArgs<2>();
 constexpr auto s_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: page0 / rr / codes from the chunk scalar table; empty otherwise)
     // [ring, slab, page0, rr (4 x 8 bits), codes (4 x 8 bits) | mr, mc, R, C, wx, wy, nr, nc, sem0..3, hx, hy,
     //  mesh_id, chip_id, conn..]
     size_t a = 0;
@@ -735,14 +739,43 @@ class SnapshotSend:
             assert pp.patch_count == want, f"snapshot send (dynamic): {pp.patch_count} patched slots, {want} expected"
             hit = self._pp[key] = (pp, 2)
         pp, _ = hit
+        rrp, cp = self.packed(blocks)
+        vals = [int(page0), rrp, cp]
+        ttnn.bringup.run_prepared(pp, io, vals * 2)
+
+    def packed(self, blocks) -> tuple[int, int]:
+        """the dynamic program's two packed words of ``blocks``: (ring rows, codes), 8 bits a block (the host words
+        an indirect caller writes into the chunk scalar table: call_ind)"""
         rrp, cp = 0, 0
         for b, (k, rr) in enumerate(blocks):
             c = 0xFF if k == "zero" else 0xFE if k == "local" else int(k)
             assert 0 <= c <= 0xFF and (c >= 0xFE or c < self.n) and 0 <= int(rr) < 256, (k, rr)
             rrp |= int(rr) << (8 * b)
             cp |= c << (8 * b)
-        vals = [int(page0), rrp, cp]
-        ttnn.bringup.run_prepared(pp, io, vals * 2)
+        return rrp, cp
+
+    def call_ind(self, ring: ttnn.Tensor, slab: ttnn.Tensor, page0, rrp, cp) -> None:
+        """_call_dyn with page0 / rrp / cp read on the device from the chunk scalar table (pone perf-trace Blocker 1,
+        tt/indirect.py: each an Ind, or an int constant). page0 = (slot layers + row) 128: e.g. Ind(slot word, mul=layers
+        128, add=row 128); rrp / cp: the 4 ring rows and the 4 block codes packed 8 bits each, as _call_dyn packs them
+        (host-precomputed words). Its own prepared program per geometry."""
+        from .indirect import split, table
+
+        assert int(ring.shape[-1]) == 512 and ring.dtype == ttnn.bfloat16, (ring.shape, ring.dtype)
+        assert int(slab.shape[-1]) == 512 and int(slab.shape[-2]) == BLOCKS * BROWS, slab.shape
+        io = [ring, slab, table(self.mesh)]
+        key = ("dyn_ind", _geom(ring), _geom(slab))
+        hit = self._pp.get(key)
+        if hit is None:
+            md, n_ports = self._build_dyn(ring, slab)
+            pp = ttnn.bringup.prepare_program(
+                md, io, [(k, i) for k in (0, 1) for i in range(2, 5)], indirect=list(range(6)), scalar_table=2
+            )
+            # (ring, slab and the 3 specs a core, as _call_dyn; + the table address and (mul, add) pairs a program)
+            assert pp.patch_count > 5 * (self.n + n_ports), f"snapshot send (indirect): {pp.patch_count} patched slots"
+            hit = self._pp[key] = (pp, 2)
+        specs, affine = split([page0, rrp, cp] * 2)
+        ttnn.bringup.run_prepared(hit[0], io, specs, affine=affine)
 
     def __call__(self, ring: ttnn.Tensor, slab: ttnn.Tensor, page0: int, blocks) -> None:
         assert len(blocks) == BLOCKS, blocks

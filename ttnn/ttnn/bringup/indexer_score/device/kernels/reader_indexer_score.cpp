@@ -133,6 +133,13 @@ constexpr auto slot_meta_args = TensorAccessorArgs<slot_ct_base + 4>();
 constexpr uint32_t vend_ct_base = slot_meta_args.next_compile_time_args_offset();
 constexpr uint32_t vend_rt_base = get_compile_time_arg_val(vend_ct_base);
 constexpr auto vend_args = TensorAccessorArgs<vend_ct_base + 1>();
+// Bring-up fork (pone perf-trace): natural query blocks on the metadata path. Same fixed-width discipline (both
+// factories push it). On: the metadata is in KEY ROWS (chunk_start_idx_tensor = the chunk's first token / ratio,
+// which is the fused all-gather's kv_actual_isl as it is; valid_end_tensor = the scored key rows), the queries of
+// device (d, c) are tokens start + d * qrows + c * Sq + [0, Sq) (the host's device_causal_geometry natural branch).
+constexpr uint32_t nat_ct_base = vend_args.next_compile_time_args_offset();
+constexpr bool meta_natural = get_compile_time_arg_val(nat_ct_base) != 0;
+constexpr uint32_t meta_natural_qrows = get_compile_time_arg_val(nat_ct_base + 1);  // query tokens per SP rank
 
 // Thin alias over the shared block-cyclic invP map (tt::block_cyclic, block_cyclic_remap.hpp): identity for
 // contiguous K, invP for the per-SP-shard block-cyclic layout. One name shared between the non-fused reader and
@@ -695,6 +702,10 @@ void kernel_main() {
         indexer_common::reader::BatchOffset);  // indexed-cache page offset; 0 when not indexed
     uint32_t kv_len_tiles =
         get_common_arg_val<uint32_t>(indexer_common::reader::KvLength);  // valid KV length in tiles (full when unset)
+    // Bring-up fork (pone perf-trace): the fused all-gather's extent in key tiles when it differs from the scored
+    // kv_len (natural metadata: the gather derives its extent from chunk_start alone, the score is capped by
+    // valid_end), so the midpoint below matches the gather's exactly. 0 = kv_len_tiles (every other path).
+    uint32_t gather_kv_len_tiles = 0;
 
     const auto q_acc = TensorAccessor(q_args, q_addr, q_tile_bytes);
     const auto k_acc = TensorAccessor(k_args, k_addr, k_tile_bytes);
@@ -777,7 +788,8 @@ void kernel_main() {
                         // shard, so its midpoint must stay at half that shard as well.
                         if (bc_sp == gate->ring_size) {
                             const uint32_t global_slab_tiles = bc_chunk_local * bc_sp;
-                            const uint32_t valid_slabs = (kv_len_tiles + global_slab_tiles - 1) / global_slab_tiles;
+                            const uint32_t gather_tiles = gather_kv_len_tiles != 0 ? gather_kv_len_tiles : kv_len_tiles;
+                            const uint32_t valid_slabs = (gather_tiles + global_slab_tiles - 1) / global_slab_tiles;
                             gathered_shard_tiles = std::min(valid_slabs * bc_chunk_local, gate->tiles_per_shard);
                         }
                     }
@@ -835,8 +847,11 @@ void kernel_main() {
         const uint32_t derived_l1 = cb_derived.get_write_ptr();
         // Lands at the page base, is consumed immediately, then the four derived words overwrite it -- so the
         // one CB serves as both the NoC landing slot and the reader->compute mailbox.
-        const uint32_t chunk_start_idx = trace_metadata::read_metadata_scalar_u32(
+        const uint32_t meta_start = trace_metadata::read_metadata_scalar_u32(
             noc, meta_args, get_common_arg_val<uint32_t>(meta_rt_base + 0), derived_l1);
+        // Bring-up fork (pone perf-trace): natural metadata carries the start in key rows (tile-aligned: the
+        // fused all-gather reads the same word as its kv_actual_isl); the causal geometry below wants tokens.
+        const uint32_t chunk_start_idx = meta_natural ? meta_start * key_compression_ratio : meta_start;
         // Match the SCALAR host contract, which validate_chunk_start states explicitly: the chunk must
         // START inside the cache, but its causal window MAY end past the valid prefix and past T -- a
         // chunked prefill runs a fixed chunk size, so a final chunk pads its query window beyond what the
@@ -855,19 +870,34 @@ void kernel_main() {
         constexpr uint32_t geom_split = meta_key_stripe_split != 0 ? meta_key_stripe_split : 1;
         constexpr uint32_t geom_sp = bc_sp / geom_split;
         constexpr uint32_t geom_chunk_local_elems = bc_chunk_local * 32 * geom_split * key_compression_ratio;
-        const auto geom = ttnn::operations::bringup::indexer_score::causal_geometry_tiles(
-            chunk_start_idx,
-            block_cyclic,
-            meta_rotation_exact != 0,
-            geom_sp,
-            geom_chunk_local_elems,
-            get_common_arg_val<uint32_t>(meta_rt_base + 1),  // device_index
-            get_common_arg_val<uint32_t>(meta_rt_base + 2),  // tp_index
-            meta_Sq);
+        // Bring-up fork (pone perf-trace): natural query blocks = a linear diagonal with no straddle (the host's
+        // device_causal_geometry natural branch, exactly).
+        const auto geom =
+            meta_natural
+                ? ttnn::operations::bringup::indexer_score::CausalGeometryTiles{
+                      (chunk_start_idx + get_common_arg_val<uint32_t>(meta_rt_base + 1) * meta_natural_qrows +
+                       get_common_arg_val<uint32_t>(meta_rt_base + 2) * meta_Sq) /
+                          iscore::kCausalTileWidth,
+                      0u,
+                      0u}
+                : ttnn::operations::bringup::indexer_score::causal_geometry_tiles(
+                      chunk_start_idx,
+                      block_cyclic,
+                      meta_rotation_exact != 0,
+                      geom_sp,
+                      geom_chunk_local_elems,
+                      get_common_arg_val<uint32_t>(meta_rt_base + 1),  // device_index
+                      get_common_arg_val<uint32_t>(meta_rt_base + 2),  // tp_index
+                      meta_Sq);
         // Derive kv_len from the same position used for causal geometry. Round compressed history up to a
         // whole K tile; any padded rows in that boundary tile remain future-masked by the exact causal mask.
         uint32_t derived_kv_len_tiles =
             (chunk_start_idx + 32 * key_compression_ratio - 1) / (32 * key_compression_ratio) + chunk_global_tiles;
+        if constexpr (meta_natural) {
+            // the fused all-gather's own extent (compute_gather_valid_Ht: start + the key chunk, clamped to the
+            // cache), before the valid_end cap narrows the scored columns
+            gather_kv_len_tiles = derived_kv_len_tiles < k_len_tiles ? derived_kv_len_tiles : k_len_tiles;
+        }
         // Cap at the REAL token end when the host supplied it. Uncapped, this is the padded-window end, so
         // on a partial chunk the score covers columns this request never wrote: harmless for real query
         // rows (those keys sit at s > t and the causal edge masks them) but NOT for pad rows, whose top-k

@@ -314,6 +314,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // This path rejects metadata mode, so 0 is inert -- but the WIDTH must match the reader.
     reader_ct.push_back(0u);
     tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    // Bring-up fork (pone perf-trace): the natural-metadata block (flag, query rows per SP rank); metadata mode is
+    // rejected here, so zeros are inert -- but the WIDTH must match the reader.
+    reader_ct.insert(reader_ct.end(), 2, 0u);
 
     std::vector<uint32_t> writer_ct = common_ct;
     writer_ct.push_back(0u);                             // fused_ring off

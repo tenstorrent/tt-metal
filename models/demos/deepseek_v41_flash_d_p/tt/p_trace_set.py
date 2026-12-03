@@ -1,0 +1,196 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""pone perf-trace (relpf/pone/audit_trace.md sections 2, 9): P's CHUNK TRACE SET (PONE_P_TRACE=1).
+
+One device trace per key (chunk size, position class, block-select bucket, ring class), captured at boot and replayed
+for every chunk of that key at ANY start: everything per-chunk is device data (tt/chunk_scalars.py words / scalars, the
+load-time inputs), so the host half of a chunk is only h2d writes (``prepare``) and ``execute_trace``.
+
+Keys (``key_of``):
+  * chunk   the chunk size (each size has its own programs and buffers);
+  * kind    "cold" (start 0: no history, no carry) or "cont" (a continued full chunk: start a multiple of the chunk);
+            anything else (a partial last chunk, an APC resume at a non-chunk start) runs eager;
+  * bsel    the indexers' block-select path (kv_len >= INDEXER_BLOCK_SELECT_MIN: a graph change, 2 buckets);
+  * ring    start mod 192 for sizes whose window ring write is the legacy slice path (q_rows < 128 rows a chip: 1024,
+            2048, 3072 on 4x8; relpf/pone/audit_trace.md section 9.2), else -1. Chunk-aligned starts give 3 classes at
+            1024 / 2048 and one at 3072 (a multiple of 192).
+
+Order (section 9): P's warm-up (every key eager, SETTLE runs) before rel7's first capture (F-S10: no P program built after
+it); P's captures after rel7's last capture; ``freeze`` after them (no ChunkScalars allocation afterwards). A capture must
+keep nothing allocated from inside it but the persistent outputs: ``capture`` graph-captures the span and reports
+``kept`` (allocated, not freed). Default off: nothing here runs unless the driver calls it."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+RING = 192
+RING_ROWS_MIN = (
+    128  # the fused window write's q_rows floor (attention.WindowTables: region format needs q_rows >= WINDOW)
+)
+
+
+@dataclass(frozen=True)
+class TraceKey:
+    chunk: int
+    kind: str
+    bsel: bool
+    ring: int
+
+
+def ring_bucketed(chunk: int, n_chips: int) -> bool:
+    """the window ring write is a graph bucket by start mod 192 (the legacy slice path, q_rows < 128)"""
+    return int(chunk) // int(n_chips) < RING_ROWS_MIN
+
+
+def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: bool | None = False) -> TraceKey | None:
+    """the trace key of a chunk, or None (eager): a full chunk at 0 or at a multiple of the chunk, not the request's last
+    (trace A: the decode-skip body; the tail zone is trace B, not keyed here yet)"""
+    start, end, chunk = int(start), int(end), int(chunk)
+    if last is not False or end != start + chunk or start % chunk:
+        return None
+    ring = start % RING if ring_bucketed(chunk, n_chips) else -1
+    return TraceKey(chunk, "cold" if start == 0 else "cont", bool(bsel), ring)
+
+
+def chunk_key(
+    chunk: int,
+    n_chips: int,
+    start: int,
+    run_end: int,
+    last,
+    bsel,
+    *,
+    acks: bool,
+    vis: bool,
+    gap_feed: bool,
+    keep_last_out: bool,
+    first_layer: int,
+    host_ids: bool,
+    dev_ids: bool,
+    trace_safe: bool,
+    engram_ok: bool,
+):
+    """(key, None) for a chunk the runtime replays from a trace (tt/runners/adapter.py ``_run``), else (None, reason):
+    every per-chunk input of the traced path must be device data written by the host half (ChunkScalars, the load-time
+    Engram inputs, the persistent ids input), and nothing of the chunk may outlive it (TRACE_SAFE's end_chunk inside).
+    """
+    for bad, why in (
+        (acks, "acks (per-layer sink / d2h)"),
+        (vis, "vision chunk"),
+        (gap_feed, "gapped bring-up subset"),
+        (keep_last_out, "keep_last_out (the caller takes the last output)"),
+        (first_layer != 0, "not from layer 0"),
+        (not host_ids, "no host ids (ENGRAM_DEVICE)"),
+        (dev_ids, "POS_DYNAMIC device ids"),
+        (not trace_safe, "TRACE_SAFE off"),
+        (not engram_ok, "Engram rows not in load-time inputs"),
+        (bsel is None, "block-select undecided"),
+    ):
+        if bad:
+            return None, why
+    key = key_of(start, run_end, chunk, n_chips, bool(bsel), last=last)
+    if key is None:
+        return None, "not a full continued / cold chunk, or the tail zone"
+    return key, None
+
+
+def kept(graph) -> list:
+    """graph-capture nodes -> [(type, address, size)] allocated inside the span and not freed in it"""
+    live = {}
+    for node in graph or ():
+        kind = node.get("node_type") if isinstance(node, dict) else None
+        if kind not in ("buffer_allocate", "buffer_deallocate"):
+            continue
+        p = node.get("params", {})
+        k = (p.get("device_id"), int(p.get("address", 0)), p.get("type"))
+        if kind == "buffer_allocate":
+            live[k] = int(p.get("size", 0))
+        else:
+            live.pop(k, None)
+    return sorted({(t, a, n) for (_, a, t), n in live.items()}, key=lambda x: (str(x[0]), x[1]))
+
+
+class Rec:
+    __slots__ = ("tid", "out", "kept", "capture_ms", "replays")
+
+    def __init__(self, tid, out, kept_bufs, capture_ms):
+        self.tid, self.out, self.kept, self.capture_ms, self.replays = tid, out, kept_bufs, capture_ms, 0
+
+
+class PTraceSet:
+    """The captured P traces of one mesh. ``capture(key, prepare, device_half)``: ``prepare()`` = the chunk's host half
+    at a representative start of ``key`` (begin_chunk: Engram upload, ChunkScalars; the ids into the load-time input),
+    ``device_half()`` = the device work (returns the output to keep, or None). ``run(key, prepare)``: the host half,
+    then the replay (non-blocking). ``allowed_kept``: buffer addresses a capture may leave allocated (its outputs)."""
+
+    def __init__(self, mesh, ttnn=None, cs=None, log=print):
+        if ttnn is None:
+            import ttnn as _t
+
+            ttnn = _t
+        self.mesh, self.ttnn, self.cs, self.log = mesh, ttnn, cs, log
+        self.traces: dict = {}
+        self.frozen = False
+        self.stats = {"captured": 0, "replayed": 0, "eager": 0}
+
+    def capture(self, key: TraceKey, prepare, device_half, graph_check: bool = True) -> Rec:
+        if self.frozen:
+            raise RuntimeError(f"P trace {key}: captured after freeze (no capture may follow rel7's / P's boot order)")
+        if key in self.traces:
+            raise ValueError(f"P trace {key}: captured twice")
+        ttnn = self.ttnn
+        prepare()
+        g = getattr(ttnn, "graph", None) if graph_check else None
+        t0 = time.perf_counter()
+        if g is not None:
+            g.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            out = device_half()
+        finally:
+            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+            graph = g.end_graph_capture() if g is not None else None
+        kb = kept(graph) if graph is not None else None
+        outs = set()
+        for t in out if isinstance(out, (list, tuple)) else ([out] if out is not None else []):
+            try:
+                outs.add(int(t.buffer_address()))
+            except Exception:  # noqa: BLE001 (not a device tensor)
+                pass
+        extra = [b for b in (kb or []) if b[1] not in outs]
+        rec = self.traces[key] = Rec(tid, out, extra, (time.perf_counter() - t0) * 1e3)
+        self.stats["captured"] += 1
+        self.log(
+            f"PONE_PTRACE captured {key} in {rec.capture_ms:.1f} ms; kept beyond the outputs: "
+            f"{'unchecked' if kb is None else len(extra)}"
+        )
+        return rec
+
+    def run(self, key: TraceKey | None, prepare) -> bool:
+        """True: the chunk was replayed here (host half + execute_trace); False: the caller runs it eager"""
+        rec = self.traces.get(key) if key is not None else None
+        if rec is None:
+            self.stats["eager"] += 1
+            return False
+        prepare()
+        self.ttnn.execute_trace(self.mesh, rec.tid, cq_id=0, blocking=False)
+        rec.replays += 1
+        self.stats["replayed"] += 1
+        return True
+
+    def freeze(self) -> None:
+        """after the boot captures: no capture, no ChunkScalars allocation from here on"""
+        self.frozen = True
+        if self.cs is not None:
+            self.cs.frozen = True
+
+    def release_all(self) -> None:
+        for rec in self.traces.values():
+            try:
+                self.ttnn.release_trace(self.mesh, rec.tid)
+            except Exception:  # noqa: BLE001
+                pass
+        self.traces.clear()

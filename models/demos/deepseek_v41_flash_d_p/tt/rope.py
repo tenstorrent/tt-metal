@@ -360,6 +360,7 @@ class RopeTable:
         if pos_dynamic():  # MB.2: each mesh row its natural block's tile rows, one prepared copy (start a value)
             wt, rows = self.width // 32, length // sp
             s0 = start // 32 * wt
+            s0 = _indirect_start(self.mesh, start, wt, s0)  # pone perf-trace: from the chunk scalar table when on
             return tuple(
                 pages_of(t, s0, rows // 32 * wt, [1, 1, rows, self.width], sp_stride=rows // 32 * wt)
                 for t in (self.cos, self.sin)
@@ -375,6 +376,16 @@ class RopeTable:
                 sl = part
             out.append(sl)
         return out[0], out[1]
+
+
+def _indirect_start(mesh, start: int, mul: int, s0: int):
+    """pone perf-trace (PONE_P_INDIRECT / PONE_P_TRACE, kern's tt/indirect.py): the RoPE rows' first page
+    s0 = (start // 32) x mul as an indirect value of chunk-scalar word 0 (the chunk's start S; ``start`` = S / 2^k, k >= 0:
+    the token or a compressed position), checked against the table's words; else the int (the direct path)."""
+    from . import chunk_scalars
+
+    v = chunk_scalars.start_ind(mesh, start, 5, mul, s0)
+    return s0 if v is None else v
 
 
 class SharedRopeTable(RopeTable):
@@ -409,9 +420,12 @@ class SharedRopeTable(RopeTable):
 
         rows = length // sp
         out = []
+        from . import chunk_scalars
+
+        sv = chunk_scalars.start_ind(self.mesh, start, 0, 1, start)  # pone perf-trace: the table's start (None: direct)
         for t in (self.cos, self.sin):
             if pos_dynamic():  # (one page a position: mesh row r takes [start + r rows, ..))
-                rm = pages_of(t, start, rows, [1, 1, rows, self.width], sp_stride=rows)
+                rm = pages_of(t, start if sv is None else sv, rows, [1, 1, rows, self.width], sp_stride=rows)
             else:
                 sl = ttnn.slice(t, [start, 0], [start + length, self.width], memory_config=DRAM)
                 s4 = ttnn.reshape(sl, [1, 1, length, self.width])

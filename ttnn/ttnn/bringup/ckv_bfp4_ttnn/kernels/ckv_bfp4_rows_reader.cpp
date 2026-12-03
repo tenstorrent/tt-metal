@@ -13,8 +13,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ckv_share.hpp"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: src_row0 / nb from the chunk scalar table; empty otherwise)
     const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t src_row0 = get_common_arg_val<uint32_t>(1);
     const uint32_t nb = get_common_arg_val<uint32_t>(2);

@@ -9,8 +9,10 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: out_page0 / nbands from the chunk scalar table; empty otherwise)
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t GX = get_compile_time_arg_val(1);
     constexpr uint32_t NCORES = get_compile_time_arg_val(2);

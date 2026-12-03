@@ -4,6 +4,8 @@ Per start: begin_chunk once (host: engram rows, ids) outside the trace; the engr
 layer 0's embedding made once (a fixed input); WARM untraced runs; SETTLE runs until WeightedCombine sees no new address-keyed
 descriptor; capture; RUNS replays. Measures [M]: untraced vs traced wall (synced, median), replay == untraced (torch.equal of the
 last layer's streams), trace region MiB/bank (ttnn BufferType.TRACE) and the DRAM held after the capture.
+TR_SAVE / TR_CMP (dirs): save the eager output per (chunk, start, layers) / compare against a saved one (bit-equal, max abs).
+TR_LAYERS: an explicit layer list (one layer per kind, e.g. 0,1,2,3,14,20) instead of 0..TR_NLAYERS-1.
 Env: TR_NLAYERS (3: layers 0..2 = window-only 0, engram 1, the first KV / index source 2), TR_STARTS (chunk,131072-ish), TR_WARM (6),
 TR_RUNS (8), TR_REGION (bytes, 400 MiB a device), PT_ART, BRINGUP_CHUNK. -> 'PONE_TRACE {json}' lines + PT_OUT/pone_trace.jsonl."""
 
@@ -28,6 +30,7 @@ SUBSETS = [
 WARM = int(os.environ.get("TR_WARM", "6"))
 RUNS = int(os.environ.get("TR_RUNS", "8"))
 SETTLE = 2
+PROF = os.environ.get("TR_PROF", "0") == "1"  # (tracy: drain the device profiler after every synced run / replay; op-id marks)
 REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
 OUT = os.environ.get("PT_OUT", "/tmp")
 MESH = (4, 8)
@@ -66,12 +69,12 @@ def test_pone_trace1(mesh_device, device_params):
     if os.environ.get("PT_ART"):
         paths["art"] = os.environ["PT_ART"]
     S.data["target"]["seq"] = max(int(S.data["target"]["seq"]), max(starts) + 2 * chunk)
-    layers = list(range(NL))
+    layers = [int(v) for v in os.environ["TR_LAYERS"].split(",")] if os.environ.get("TR_LAYERS") else list(range(NL))
     t0 = time.time()
     model = S.hooks().device_model(md, S, layers, lm_head=False)
     hdr = dict(
         chunk=chunk,
-        layers=f"0..{NL - 1}",
+        layers=",".join(str(i) for i in layers),
         skip=settings.get("DECODER_SKIP"),
         load_s=round(time.time() - t0, 1),
         dram_after_load=_mib(md, ttnn.BufferType.DRAM),
@@ -87,7 +90,7 @@ def test_pone_trace1(mesh_device, device_params):
 
     g = torch.Generator().manual_seed(77)
     for start, nsub in [(a, b) for a in starts for b in SUBSETS]:
-        rec = dict(hdr, start=start, captured_layers=f"0..{nsub - 1}")
+        rec = dict(hdr, start=start, captured_layers=",".join(str(i) for i in layers[:nsub]))
         sub = layers[:nsub]
         try:
             state = model.new_state(start + chunk)
@@ -122,7 +125,11 @@ def test_pone_trace1(mesh_device, device_params):
                 model.take_engram_rows = take
             h0 = model.embed(tokens)
 
-            def fwd():
+            marks = []
+
+            def fwd(mark=False):
+                from ttnn import _ttnn
+
                 if getattr(state, "memo", None) is not None:
                     state.memo.clear()
                 model.steady_state(
@@ -130,6 +137,8 @@ def test_pone_trace1(mesh_device, device_params):
                 )  # (host only: every run takes the kept-tail carry path, as test_pone_time's runs)
                 h = h0
                 for i in sub:
+                    if mark:  # (tracy: capture-time device-op ids at each layer start; replays keep them)
+                        marks.append((f"L{i}", int(_ttnn.get_device_operation_id())))
                     h2 = model.layer(i, h, start, state)
                     if not isinstance(getattr(h2, "streams", h2), ttnn.Tensor):  # decode skip: layer 20 = KV head only
                         model.free(h2) if hasattr(h2, "tensors") else None
@@ -151,25 +160,43 @@ def test_pone_trace1(mesh_device, device_params):
                 ttnn.synchronize_device(md)
                 if k >= WARM:
                     walls.append((time.time() - tw) * 1e3)
+                if PROF:
+                    ttnn.ReadDeviceProfiler(md)
                 if k < WARM + RUNS - 1:
                     model.free(out)
             ref = host(out)
             model.free(out)
+            if os.environ.get("TR_SAVE"):  # (the reference of another run's TR_CMP: a flag-off vs flag-on check)
+                torch.save(ref, os.path.join(os.environ["TR_SAVE"], f"ref_{chunk}_{start}_{nsub}.pt"))
+            if os.environ.get("TR_CMP"):
+                other = torch.load(os.path.join(os.environ["TR_CMP"], f"ref_{chunk}_{start}_{nsub}.pt"))
+                rec["eager_bit_equal_vs_cmp"] = bool(torch.equal(other, ref))
+                rec["eager_maxabs_vs_cmp"] = float((other - ref).abs().max())
             settle, quiet = 0, 0
             while quiet < SETTLE and settle < 40:
                 before = n_seen()
                 model.free(fwd())
                 settle += 1
+                if PROF:
+                    ttnn.synchronize_device(md)
+                    ttnn.ReadDeviceProfiler(md)
                 quiet = quiet + 1 if n_seen() == before else 0
             ttnn.synchronize_device(md)
             d0, t0_ = _mib(md, ttnn.BufferType.DRAM), _mib(md, ttnn.BufferType.TRACE)
             if getattr(state, "memo", None) is not None:
                 state.memo.clear()
+            if PROF:
+                ttnn.ReadDeviceProfiler(md)
             tid = ttnn.begin_trace_capture(md, cq_id=0)
             try:
-                tout = fwd()
+                tout = fwd(mark=PROF)
             finally:
                 ttnn.end_trace_capture(md, tid, cq_id=0)
+            if PROF:
+                from ttnn import _ttnn
+
+                marks.append(("END", int(_ttnn.get_device_operation_id())))
+                json.dump(marks, open(os.path.join(OUT, f"opmarks_{chunk}_{start}_{nsub}.json"), "w"))
             ttnn.synchronize_device(md)
             d1, t1_ = _mib(md, ttnn.BufferType.DRAM), _mib(md, ttnn.BufferType.TRACE)
             tw_ = []
@@ -179,6 +206,8 @@ def test_pone_trace1(mesh_device, device_params):
                 ttnn.synchronize_device(md)
                 if k >= 2:
                     tw_.append((time.time() - tw) * 1e3)
+                if PROF:
+                    ttnn.ReadDeviceProfiler(md)
             got = host(tout)
             ttnn.release_trace(md, tid)
             rec.update(

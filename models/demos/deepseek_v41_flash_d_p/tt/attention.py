@@ -514,6 +514,68 @@ def cheap_snapshot() -> bool:
     return settings.get("CHEAP_CCL") == "on"
 
 
+def _ring_pieces_ind(mesh, g, pieces):
+    """pone perf-trace: the fused window write's ring pieces as kern's Ind values of P's words "ring_pieces"
+    (tt/chunk_scalars.ring_pieces of the chunk context), or None (direct)"""
+    from . import chunk_scalars
+
+    vals = [int(v) for p in pieces for v in p]
+    vals += [0] * (3 * chunk_scalars.RING_PIECES - len(vals))
+    iv = chunk_scalars.indirect_values(
+        mesh, "ring_pieces", lambda c, q=g.q_rows, n=g.n: chunk_scalars.ring_pieces(c, q, n), vals
+    )
+    return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
+
+
+def _ring_carry_ind(mesh, ring, start: int, n: int, width: int):
+    """pone perf-trace (PONE_P_IND_FABRIC): the carry's ring rows [start - 128, start) as two 64-row page copies whose
+    ring rows are P's words "carry_slots" (tt/chunk_scalars.carry_slots), into a new [1, 1, 128, width] bf16 ROW_MAJOR
+    tensor (the caller's ``local``); the direct path's slices depend on start mod 192 (one or two slices, their offsets:
+    a graph bucket). None (direct): off, a partial carry, a start not 64-aligned, no chunk context at ``start``.
+    Its own bring-up switch, PONE_P_IND_CARRY=1 (with PONE_P_IND_FABRIC=1), until its device gate."""
+    import os
+
+    from . import chunk_scalars
+
+    if (
+        os.environ.get("PONE_P_IND_CARRY", "0") != "1"
+        or int(n) != WINDOW
+        or int(start) % 64
+        or tuple(ring.t.shape)[-2:] != (RING, width)
+    ):
+        return None
+    iv = chunk_scalars.indirect_values(
+        mesh, "carry_slots", chunk_scalars.carry_slots, chunk_scalars.carry_slots({"start": start})
+    )
+    if iv is None:
+        return None
+    from .page_copy import page_copy
+
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, WINDOW, width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
+    )
+    page_copy(ring.t, out, iv[0], 0, WINDOW // 2)
+    page_copy(ring.t, out, iv[1], WINDOW // 2, WINDOW // 2)
+    return out
+
+
+def _snap_codes_ind(mesh, g, send, blocks):
+    """pone perf-trace: the snapshot send's (rrp, cp) as kern's Ind values of P's words "snap_codes"
+    (tt/chunk_scalars.snap_codes), or None (direct)"""
+    from . import chunk_scalars
+
+    if not hasattr(send, "call_ind"):
+        return None
+    kv = int(settings.get("KV_BLOCK_SIZE"))
+    own = g.q_rows >= WINDOW  # (below it the window is the replicated "bf16" format: every chip's ring holds the rows)
+    return chunk_scalars.indirect_values(
+        mesh,
+        "snap_codes",
+        lambda c, q=g.q_rows, b=kv, o=own: chunk_scalars.snap_codes(c, q, b, o),
+        list(send.packed(blocks)),
+    )
+
+
 def window_keep() -> str:
     """WINDOW_KV_KEEP (P.32, P.42): snapshot128 | full | ring | none."""
     return settings.get("WINDOW_KV_KEEP")
@@ -1074,7 +1136,10 @@ class TtWindowCache:
                 f"{[p for p in ring.pos if p is not None]}, last write ending at {ring.end}); begin_chunk truncates the "
                 "window at such a start under DECODER_SKIP=exact / replay128 and refuses it under off"
             )
-        pieces, p = [], p0
+        local = _ring_carry_ind(
+            self.mesh, ring, start, n, self.WIDTH
+        )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+        pieces, p = [], (start if local is not None else p0)
         while p < start:  # (the ring rows in position order: one or two slices, the wrap)
             slot = p % RING
             take = min(RING - slot, start - p)
@@ -1088,11 +1153,12 @@ class TtWindowCache:
                 )
             )
             p += take
-        local = (
-            pieces[0]
-            if len(pieces) == 1
-            else ttnn.concat(pieces, dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
-        )
+        if local is None:
+            local = (
+                pieces[0]
+                if len(pieces) == 1
+                else ttnn.concat(pieces, dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
+            )
         if len(pieces) > 1:
             for t in pieces:
                 dealloc(t)
@@ -1183,7 +1249,13 @@ class TtWindowCache:
                     o = ring.own[(p // 32) % ring.BLOCKS]
                     blocks.append(("local" if o is None else int(o), p % RING))
             snap = self.snap
-            send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
+            iv = _snap_codes_ind(
+                self.mesh, self.geo, send, blocks
+            )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+            if iv is not None:
+                send.call_ind(ring.t, snap.tensor, snap.batch * snap.rows, iv[0], iv[1])
+            else:
+                send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
             self.snap_cap = cap
             return
         rows = self._snapshot_rows(cap, lo, src.ring) if lo < cap else self.tables.zero_carry
@@ -1957,7 +2029,11 @@ class TtWindowAttention:
         # 4. the neighbour send; the last chip keeps its own last rows: the next chunk's carry when this one is whole
         if fused is not None:  # ATTN_FUSE=on (P.64): + the region rows and the ring pieces, from the untilized rows
             orm, pieces = fused
-            tables.send.fused(self.region, cache.rtail, orm, cache.ring.t, pieces)
+            iv = _ring_pieces_ind(self.mesh, g, pieces)  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+            if iv is not None:
+                tables.send.fused_ind(self.region, cache.rtail, orm, cache.ring.t, iv)
+            else:
+                tables.send.fused(self.region, cache.rtail, orm, cache.ring.t, pieces)
             dealloc(orm)
         else:
             tables.send(self.region, cache.rtail)

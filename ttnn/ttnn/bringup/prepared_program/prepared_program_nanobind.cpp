@@ -35,6 +35,22 @@ void bind_prepared_program(nb::module_& mod) {
         .def_prop_ro("patch_count", &Prepared::patch_count)
         .def_prop_ro("n_io", [](const Prepared& p) { return p.n_io; })
         .def_prop_ro("n_values", [](const Prepared& p) { return p.n_values; })
+        // (indirect option) the indirect slots, the scalar table's io position, and per kernel of the first mesh
+        // program its defines and common runtime args (the appended [table, (mul, add)...] block), for tests
+        .def_prop_ro("indirect", [](const Prepared& p) { return p.indirect; })
+        .def_prop_ro("table_io", [](const Prepared& p) { return p.table_io; })
+        .def_prop_ro(
+            "kernel_setup",
+            [](const Prepared& p) {
+                const auto& pd = p.desc.mesh_programs.at(0).second;
+                std::vector<std::tuple<std::vector<std::pair<std::string, std::string>>, std::vector<uint32_t>>> out;
+                for (const auto& k : pd.kernels) {
+                    out.emplace_back(
+                        k.defines, std::vector<uint32_t>(k.common_runtime_args.begin(), k.common_runtime_args.end()));
+                }
+                return out;
+            })
+        .def_prop_ro("n_cbs", [](const Prepared& p) { return p.desc.mesh_programs.at(0).second.cbs.size(); })
         .def_prop_ro("hash", [](const Prepared& p) { return static_cast<uint64_t>(p.hash); })
         // (the launch payload of the first mesh program: runtime-arg words over its cores, kernel-cores with args,
         // common runtime-arg words, CBs)
@@ -148,31 +164,47 @@ void bind_prepared_program(nb::module_& mod) {
         "prepare_program",
         [](const tt::tt_metal::experimental::MeshProgramDescriptor& desc,
            const std::vector<Tensor>& io_tensors,
-           const std::vector<std::tuple<uint32_t, uint32_t>>& value_slots) {
+           const std::vector<std::tuple<uint32_t, uint32_t>>& value_slots,
+           const std::vector<uint32_t>& indirect,
+           int scalar_table) {
             std::vector<ValueSlot> vs;
             for (uint32_t s = 0; s < value_slots.size(); ++s) {
                 vs.push_back(
                     ValueSlot{.kernel = std::get<0>(value_slots[s]), .arg = std::get<1>(value_slots[s]), .slot = s});
             }
-            return std::const_pointer_cast<Prepared>(prepare(desc, io_tensors, vs));
+            return std::const_pointer_cast<Prepared>(prepare(desc, io_tensors, vs, indirect, scalar_table));
         },
         nb::arg("mesh_program_descriptor"),
         nb::arg("io_tensors"),
         nb::arg("value_slots") = std::vector<std::tuple<uint32_t, uint32_t>>{},
+        nb::arg("indirect") = std::vector<uint32_t>{},
+        nb::arg("scalar_table") = -1,
         "Prepare a MeshProgramDescriptor for patched dispatch (copies it once; records the patch slots). "
         "value_slots: [(kernel index, runtime-arg index)], one per-run value each (run_prepared values=, in this "
         "order), patched on every core of that kernel, left out of the cache key; default none. A runtime-arg index "
-        "with bit 31 set (0x80000000 | i) names common runtime arg i of the kernel instead (written once a chip).");
+        "with bit 31 set (0x80000000 | i) names common runtime arg i of the kernel instead (written once a chip). "
+        "indirect: value slots (positions in value_slots) whose run value is a word spec (word | shift << 16) of the "
+        "scalar table io_tensors[scalar_table] (uint32 [1, 64] DRAM interleaved), read by the kernel "
+        "(kernels/pp_scalars.hpp: PP_RESOLVE_SCALARS(); PP_ARG / PP_CARG in compute kernels); default none.");
     mod.def(
         "run_prepared",
         [](const std::shared_ptr<Prepared>& p,
            const std::vector<Tensor>& io_tensors,
-           const std::vector<uint32_t>& values) { return run(p, io_tensors, values); },
+           const std::vector<uint32_t>& values,
+           const std::vector<std::tuple<uint32_t, uint32_t>>& affine) {
+            std::vector<std::pair<uint32_t, uint32_t>> a;
+            for (const auto& [mul, add] : affine) {
+                a.emplace_back(mul, add);
+            }
+            return run(p, io_tensors, values, a);
+        },
         nb::arg("prepared"),
         nb::arg("io_tensors"),
         nb::arg("values") = std::vector<uint32_t>{},
+        nb::arg("affine") = std::vector<std::tuple<uint32_t, uint32_t>>{},
         "Dispatch a prepared program on these io tensors (the output last); returns the output. values: one per "
-        "value slot of the prepare (default none).");
+        "value slot of the prepare (default none); an indirect slot's value is a word spec (word | shift << 16). "
+        "affine: one (mul, add) per indirect slot (value = ((table[word] >> shift) * mul) + add), default (1, 0).");
 }
 
 }  // namespace ttnn::operations::bringup::prepared_program::detail
