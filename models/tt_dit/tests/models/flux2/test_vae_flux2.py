@@ -116,18 +116,23 @@ def prep_data(
     [(1, 1024, 1024)],
     ids=["1024"],
 )
+@pytest.mark.parametrize(
+    ("tp_axis", "h_axis", "w_axis", "hw_local"),
+    [(0, 1, None, False), (None, 1, 0, False), (None, 1, 0, True)],
+    ids=["h_tp", "hw", "hw_local"],
+)
 def test_vae_flux2_decoder(
     *,
     mesh_device: ttnn.Device,
     batch_size: int,
     height: int,
     width: int,
+    tp_axis: int | None,
+    h_axis: int,
+    w_axis: int | None,
+    hw_local: bool,
 ) -> None:
     torch.manual_seed(0)
-
-    tp_axis = 0
-    h_axis = 1 - tp_axis
-    w_axis = None
 
     torch_model = _load_pruned_torch_model()
 
@@ -147,6 +152,7 @@ def test_vae_flux2_decoder(
         parallel_config=vae_parallel_config,
         ccl_manager=ccl_manager,
         use_conv3d=False,
+        hw_local=hw_local,
     )
     tt_model.load_torch_state_dict(torch_model.state_dict())
 
@@ -161,6 +167,43 @@ def test_vae_flux2_decoder(
 
     tt_out_torch = tensor.to_torch(tt_out).permute(0, 3, 1, 2)  # [B, 3, H, W]
     assert_quality(torch_output, tt_out_torch, pcc=0.9978, relative_rmse=0.034)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [[(2, 2), line_params_flux2], [(4, 8), line_params_flux2]],
+    ids=["2x2", "4x8"],
+    indirect=True,
+)
+@pytest.mark.parametrize("hw_local", [False, True], ids=["hw", "hw_local"])
+def test_vae_flux2_decoder_sharded_output(*, mesh_device: ttnn.MeshDevice, hw_local: bool) -> None:
+    """forward(gather_hw=False) leaves each device its H x W shard of the image forward(gather_hw=True) gathers."""
+    torch.manual_seed(0)
+    torch_model = _load_pruned_torch_model()
+    h_axis, w_axis = 1, 0
+    vae_parallel_config = Flux2VaeParallelConfig.from_axes(mesh_device, tp_axis=None, h_axis=h_axis, w_axis=w_axis)
+    tt_model = Flux2VaeDecoder(
+        out_channels=torch_model.config.out_channels,
+        block_out_channels=list(torch_model.config.block_out_channels),
+        layers_per_block=_LAYERS_PER_BLOCK,
+        z_channels=torch_model.config.latent_channels,
+        device=mesh_device,
+        parallel_config=vae_parallel_config,
+        ccl_manager=CCLManager(mesh_device, topology=ttnn.Topology.Linear),
+        use_conv3d=False,
+        hw_local=hw_local,
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    inp = torch.randn(1, torch_model.config.latent_channels * 4, 1024 // 16, 1024 // 16)
+
+    gathered = tensor.to_torch(
+        tt_model.forward(prep_data(vae_parallel_config, inp, mesh_device, tt_model), traced=False)
+    )
+    sharded = tt_model.forward(
+        prep_data(vae_parallel_config, inp, mesh_device, tt_model), traced=False, gather_hw=False
+    )
+
+    assert torch.equal(tensor.to_torch(sharded, mesh_axes=[None, h_axis, w_axis, None]), gathered)
 
 
 @pytest.mark.parametrize(
