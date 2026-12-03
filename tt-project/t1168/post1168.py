@@ -444,6 +444,36 @@ def proof():
     return out
 
 
+def short_tell(t, name, full, limit=1950):
+    """The chat text of a pair when the whole text is over what ttp notify sends (it cuts at 2,000 characters): the verdict,
+    the numbers, the cost, the proof and where the rest is. Lines are the whole text's own, less brackets and paths; the
+    least needed are left out, in the order of the numbers below, until it fits."""
+    first = lambda pre: next((x for x in t if x.startswith(pre)), None)
+    arms, secs, also, cost, video = first("Arms by script"), first("Device seconds"), first("Also pair"), first("Cost of"), first("Pair video")
+    against = next((x for x in t if " against the four on: " in x), None)
+    lines = [  # (0 = always kept; else the highest number is left out first), line
+        (0, t[0].split(". Both clips")[0] + "."),
+        (0, first("By the numbers of RULE.txt")),
+        (3 if against else 0, first("method.py")),
+        (4, first("PSNR of luma")),
+        (6, first("The ends")),
+        (0, against),
+        *((5 if "for information" in x else 0, x) for x in t if x.startswith("Measure ")),
+        (0, cost),
+        (0, None if cost or not secs else "A forward" + secs.split("; a forward", 1)[-1].split(". No timing run")[0] + ", from the job records (no timing run)."),
+        (0, (arms if "PROOF FAILED" in arms else re.sub(r" \([^()]*\)", "", arms)) if arms else first("PROOF NOT MADE")),
+        (7, re.sub(r"\): /\S+\.mp4; PSNR at frames \S+ \{[^}]*\} dB; ", "): ", also) if also else None),
+        (2, "Pair video: " + video.rsplit(": ", 1)[-1] if video else None),
+        (0, "By script, numbers only: the stills are not read yet, the read follows. Nobody watched motion."),
+        (0, f"Whole text {full}; page {OUT}/pages/index.html#{name}"),
+    ]
+    lines = [(k, x) for k, x in lines if x]
+    while len("\n".join(x for _, x in lines)) > limit and any(k for k, _ in lines):
+        worst = max(k for k, _ in lines)
+        lines = [(k, x) for k, x in lines if k != worst]
+    return [x for _, x in lines]
+
+
 def tell(names):
     """pairs/tell-<name>.txt: the chat text of each named pair from the files the other steps wrote. Numbers and verdicts by
     script only: no still is read here, and the text says so."""
@@ -505,6 +535,15 @@ def tell(names):
             t[-1] = "This text is by script: numbers only. The by-eye half of RULE.txt (the 4x crops) is not read yet; the read follows. Nobody watched motion."
         t.append(f"Page {OUT}/pages/index.html#{name}; table {OUT}/TABLE.txt")
         dst = OUT / "pairs" / f"tell-{name}.txt"
+        if p.get("task") and len("\n".join(t)) > 1950:
+            full = OUT / "pairs" / f"tell-{name}.full.txt"
+            tmp = full.with_suffix(".tmp")
+            tmp.write_text("\n".join(t) + "\n")
+            os.replace(tmp, full)
+            try:
+                t = short_tell(t, name, full)
+            except Exception as e:  # then the whole text is sent (and cut) rather than none
+                print(f"POST1168 tell {name}: short text failed ({e!r}); the whole text stays", flush=True)
         tmp = dst.with_suffix(".tmp")
         tmp.write_text("\n".join(t) + "\n")
         os.replace(tmp, dst)

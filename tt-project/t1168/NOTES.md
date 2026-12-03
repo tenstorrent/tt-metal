@@ -49,6 +49,20 @@ change (no_push).
   17:15, d about 17:55, e about 18:35; likely end of the task 19:15, conservative 21:00.
 - Not sent yet: the note to sulphur (one note, once seed 42 is read). `seq` and `own` of run 4259 are alive.
 
+## State (17:40, run 4323: chain b rendered, the chat text shortened)
+
+- Chain b ran as blx04 job 288 (exit 0, 118.1 s, ended 16:29): cell mystic8-on-s42 has its clip,
+  `/home/smarton/fasth3/private/four-defaults/clips/v1tm025-ex4s-10-f8-a-s42.mp4`. Its `load_switches=` line names
+  none of the four (`H3_SOL_ATTN=0 H3_SOL_DENSE_STEPS=3 H3_SOL_TAU=1.13 MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160
+  MINIMAX_H3_LOWRES_STEPS=0`), so the four ran on. No pair until chain c's clip exists.
+- Chain c is blx04 job 300 (submitted 16:30), first in line at 17:34 behind FastH3's running job 299 (task 1123).
+  Chains d and e are not submitted yet (one at a time; each waits behind a line of 6 or more jobs).
+- `ttp notify` cuts a text over 2,000 characters, and pair m8-qkv-s44's was 3,665. `patch_post1168.py` step 9 now
+  makes `tell` write the whole text to `pairs/tell-<pair>.full.txt` and a short one (`short_tell`, at most 1,950
+  characters: verdict, numbers, cost, proof, where the rest is) to `pairs/tell-<pair>.txt`, which the watcher posts.
+  Tested on m8-qkv-s44 (1,926 characters; that pair's short text was not posted again).
+- Likely times: c's pair in the chat about 17:55, d about 18:50, e about 20:00; conservative end 21:30.
+
 ## Arms, jobs and pairs
 
 | chain | label | token | arm | cell |
