@@ -196,3 +196,18 @@ ablation: DRAM. Reads alone take 32.9 µs (382 GB/s), writes alone 43.6 µs (289
 (61.5 > 57.3 µs), but what is left is the DRAM write stream, not the transaction shape. Next to try: writer-side
 DRAM efficiency (NoC1 write-run size / write-ack batching, read vs write bank phase ordering); not done because
 neither lever in scope touched the binding write half.
+
+### [ ] Refinement 4 — g6_copy answers every ttnn.copy call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_copy` must take every call that ttnn's own unit tests make to `ttnn.copy` and return what `ttnn.copy` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.copy` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 27 of 38 calls refused, in 8 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_copy` entry point only looks complete because it falls back to `ttnn.copy` when its strict entry point (`_g6_copy_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*copy*.py` and every other test that calls `ttnn.copy`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_copy` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.copy` call).
+
+**Done when**:
+- A new unit test `test_g6_copy_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.copy` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_copy` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.copy(" ttnn/ttnn/operations/g6_copy/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.copy` pass with the shim that switches `ttnn.copy` to `g6_copy` and every call is answered by `g6_copy` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
