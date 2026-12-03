@@ -48,6 +48,13 @@ void kernel_main() {
 
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
+#if MHC_ROT
+    // a42 "postrot": the unit's columns in an order rotated per core ((cl + q / 2) % CC), so the cores that run in
+    // step (same rows) hit different DRAM banks (pages of one column differ by multiples of CT); data order only
+#define MHC_ROTC(cl) (((cl) + (q >> 1)) % CC)
+#else
+#define MHC_ROTC(cl) (cl)
+#endif
 
     const uint32_t x_page = get_local_cb_interface(cb_x).fifo_page_size;
     const uint32_t y_page = get_local_cb_interface(cb_y).fifo_page_size;
@@ -243,7 +250,7 @@ void kernel_main() {
         cbx.reserve_back(CC * N);
         cby.reserve_back(CC);
         for (uint32_t cl = 0; cl < CC; ++cl) {
-            const uint32_t c = q * CC + cl;
+            const uint32_t c = q * CC + MHC_ROTC(cl);
             for (uint32_t i = 0; i < N; ++i) {
                 noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c},
                                {.offset_bytes = (cl * N + i) * x_page});
@@ -256,7 +263,7 @@ void kernel_main() {
         if (false)
 #endif
         for (uint32_t cl = 0; cl < CC; ++cl) {
-            const uint32_t c = q * CC + cl;
+            const uint32_t c = q * CC + MHC_ROTC(cl);
             cbx.reserve_back(N);
             for (uint32_t i = 0; i < N; ++i) {
                 noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c}, {.offset_bytes = i * x_page});

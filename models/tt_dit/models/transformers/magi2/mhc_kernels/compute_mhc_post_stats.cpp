@@ -303,7 +303,12 @@ void kernel_main() {
                 cbo.reserve_back(1);
                 pack_tile(D_ACC, CB_OUT);
                 cbo.push_back(1);
+#if MHC_ROT
+                // a42 "postrot": position cl of this unit is column (cl + q / 2) % CC (reader_mhc_post_stats.cpp)
+                pack_tile<true>(D_ACC, CB_SN, o * CC + (cl + ((core_i / J) >> 1)) % CC);
+#else
                 pack_tile<true>(D_ACC, CB_SN, o * CC + cl);
+#endif
                 tile_regs_release();
             }
 #endif

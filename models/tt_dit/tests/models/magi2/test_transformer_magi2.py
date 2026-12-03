@@ -2864,9 +2864,11 @@ def test_a42_dm(mesh_device):
             t["rb"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True)[0])
             t["rb_diag3"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True, diag=3)[0])
             logger.info(f"A42 post_diag[{rows},w{wcols}]: {t}")
-            cmp(f"postpl[{rows},w{wcols}]", lambda: post(philate=True), lambda: post(), time_ref=True)
-            cmp(f"postplrb[{rows},w{wcols}]", lambda: post(philate=True, rbatch=True), lambda: post())
-            cmp(f"postplrb_defer[{rows},w{wcols}]", lambda: post(philate=True, rbatch=True, defer=True)[1].part,
+            # (postpl rejected, a42pl1: no gain)
+            cmp(f"postrot[{rows},w{wcols}]", lambda: post(rot=True), lambda: post(), time_ref=True)
+            cmp(f"postrotrb[{rows},w{wcols}]", lambda: post(rot=True, rbatch=True), lambda: post(rbatch=True),
+                time_ref=True)  # fmt: skip
+            cmp(f"postrotrb_defer[{rows},w{wcols}]", lambda: post(rot=True, rbatch=True, defer=True)[1].part,
                 lambda: post(defer=True)[1].part)
     # skmx: the Sinkhorn kernel making its row maxima (vs ttnn.max + the kernel), whole / half tiles, and in presk
     from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
