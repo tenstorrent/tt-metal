@@ -66,8 +66,13 @@ void kernel_main() {
     DataflowBuffer cb_out0_i(dfb::out0_i);
     DataflowBuffer cb_out1_r(dfb::out1_r);
     DataflowBuffer cb_out1_i(dfb::out1_i);
-    DataflowBuffer cb_tw_r(dfb::twiddle_r);
-    DataflowBuffer cb_tw_i(dfb::twiddle_i);
+    // Reader binds the twiddle CB under accessor_name "tw_r"/"tw_i"
+    // (see spl_program_spec.hpp reader_bindings()).  Compute binds the
+    // same CBs under "twiddle_r"/"twiddle_i".  Both views alias the
+    // same DataflowBufferSpec on the host; only the kernel-local name
+    // differs.
+    DataflowBuffer cb_tw_r(dfb::tw_r);
+    DataflowBuffer cb_tw_i(dfb::tw_i);
     DataflowBuffer cb_sync(dfb::sync);
 
     for (uint32_t b = 0; b < batch_per_core; ++b) {
