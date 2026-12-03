@@ -1,0 +1,40 @@
+Thu Dec  3 11:27:29 AM UTC 2026
+DC16-2-BG-0102-u20-34
+2026-12-03T08:30:00Z sdawle/Cursor: RELEASE host .34 -- isolated dnij prefix restore checks complete, no reset, 0 open device handles. No change to claims on .29/.30/.31/.48.
+2026-12-03T11:23:47Z sdawle/Cursor: CLAIM host .34 only for isolated prefix-integration correctness and paired timings; no resets. Will RELEASE.
+2026-12-03T11:23:55Z sdawle/Cursor: RELEASE host .34 -- existing PID 3588545 holds all 32 devices. No device use or reset; CPU-only integration.
+ 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728 3639728                     USER        PID ACCESS COMMAND
+/dev/tenstorrent/0:  ttuser    F...m python3
+/dev/tenstorrent/1:  ttuser    F...m python3
+/dev/tenstorrent/10: ttuser    F...m python3
+/dev/tenstorrent/11: ttuser    F...m python3
+/dev/tenstorrent/12: ttuser    F...m python3
+/dev/tenstorrent/13: ttuser    F...m python3
+/dev/tenstorrent/14: ttuser    F...m python3
+/dev/tenstorrent/15: ttuser    F...m python3
+/dev/tenstorrent/16: ttuser    F...m python3
+/dev/tenstorrent/17: ttuser    F...m python3
+/dev/tenstorrent/18: ttuser    F...m python3
+/dev/tenstorrent/19: ttuser    F...m python3
+/dev/tenstorrent/2:  ttuser    F...m python3
+/dev/tenstorrent/20: ttuser    F...m python3
+/dev/tenstorrent/21: ttuser    F...m python3
+/dev/tenstorrent/22: ttuser    F...m python3
+/dev/tenstorrent/23: ttuser    F...m python3
+/dev/tenstorrent/24: ttuser    F...m python3
+/dev/tenstorrent/25: ttuser    F...m python3
+/dev/tenstorrent/26: ttuser    F...m python3
+/dev/tenstorrent/27: ttuser    F...m python3
+/dev/tenstorrent/28: ttuser    F...m python3
+/dev/tenstorrent/29: ttuser    F...m python3
+/dev/tenstorrent/3:  ttuser    F...m python3
+/dev/tenstorrent/30: ttuser    F...m python3
+/dev/tenstorrent/31: ttuser    F...m python3
+/dev/tenstorrent/4:  ttuser    F...m python3
+/dev/tenstorrent/5:  ttuser    F...m python3
+/dev/tenstorrent/6:  ttuser    F...m python3
+/dev/tenstorrent/7:  ttuser    F...m python3
+/dev/tenstorrent/8:  ttuser    F...m python3
+/dev/tenstorrent/9:  ttuser    F...m python3
+    PID    PPID     ELAPSED COMMAND
+3624540 3624538       03:40 bash /home/ttuser/ashai/glm53/_r32m/chain_r32m.sh

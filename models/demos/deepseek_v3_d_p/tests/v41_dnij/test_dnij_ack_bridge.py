@@ -376,7 +376,8 @@ def test_no_loss_when_the_bridge_falls_behind(names):
     prod = CountingProducer(ab.LcqrRing.connect(ring.name))
     writer = LayerCompletionRingWriter(prod)
     n_chunks = 150
-    keys = [(k % 3, (k // 3) * 5120, (k // 3 + 1) * 5120) for k in range(n_chunks)]
+    # Repeat the same declined key on a saturated queue; a coordinate is not a request identity.
+    keys = [(1, 0, 0) if k % 5 in (1, 2) else (k % 3, (k // 3) * 5120, (k // 3 + 1) * 5120) for k in range(n_chunks)]
     for k in keys:
         dgen.submit(*k)
     lock = threading.Lock()
@@ -467,13 +468,14 @@ def test_flush_drains_on_the_callers_thread(names):
 
 
 def test_flush_times_out_instead_of_hanging(names):
-    """A record that never comes: flush logs and returns after its timeout (the runner keeps serving; tt-d-gen's
-    health_stall_ms fails the request); the records that do come later are still acked."""
+    """Missing records cannot retire a call successfully. Genuine late records remain drainable."""
     rig = Rig(names)
     try:
         a = rig.dgen.submit(3, 0, 5120)
-        t = rig.bridge.flush(L, timeout_s=0.05)
-        assert 0.05 <= t < 2 and rig.bridge.counter.injected == 0
+        t = time.monotonic()
+        with pytest.raises(TimeoutError, match="0 of 40"):  # allow-pytest.raises: --noconftest
+            rig.bridge.flush(L, timeout_s=0.05)
+        assert 0.05 <= time.monotonic() - t < 2 and rig.bridge.counter.injected == 0
         for layer in range(L):
             rig.emit(a, layer, layer + 1)
         rig.bridge.flush(L, timeout_s=0.05)
@@ -677,6 +679,31 @@ def test_shim_acks_land_before_the_next_read_without_the_thread(plain, names, mo
             top.dgen.poll()  # no waiting: the acks are in before the runner would read the next chunk
             assert top.dgen.acked == (j + 1) * L, f"chunk {j} {(w, s, e)}: {top.dgen.acked} acks"
         assert shim.chunks == {"computed": len(words) - 2, "empty": 2}
+    finally:
+        top.close()
+
+
+def test_host_prefix_flushes_each_path_before_return(plain, names, monkeypatch):
+    """Real bridge with its worker paused: no delayed poll or wait can hide a missing caller-thread drain."""
+    from test_dnij_host_prefix import CHUNK, L30, M29, build, send
+
+    rt, kv, _, reports = build(monkeypatch)
+    top = TheirTopology(rt, names, monkeypatch)
+    try:
+        rt.ack_bridge._stop.set()
+        rt.ack_bridge._thread.join(5)
+        assert not rt.ack_bridge._thread.is_alive()
+        ids = list(range(CHUNK))
+        for start, end, reused in [(0, CHUNK, 0), (0, CHUNK, CHUNK), (CHUNK, CHUNK, CHUNK), (CHUNK, CHUNK, 0)]:
+            top.dgen.submit(0, start, end)
+            if end > start:
+                send(rt, kv, ids, start, 0)
+            else:
+                rt.prefill_chunk(None, kv, slot_id=M29 | L30, actual_start=start, actual_end=end)
+            assert reports[-1] == (0, reused)
+            assert top.dgen.poll() == L
+            assert top.dgen.head == len(top.dgen.fifo) and rt.ack_bridge.seq.open_chunks == 0
+        assert rt.chunks == {"computed": 1, "restored": 1, "empty": 2}
     finally:
         top.close()
 

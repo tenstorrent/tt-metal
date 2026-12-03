@@ -34,7 +34,7 @@ them every chunk. What the runner publishes (stages, KV chunk table) is OUR ``V4
    snapshot of every layer whose window ring the chunk wrote (0..19 on an encoder chunk: ``write_snapshot`` from the ring, as
    their ``_acks_only`` does), so the export is complete at every chunk boundary, as our runtime's; ``snap`` exports only
    what the model wrote itself. Layers the chunk skipped (20..39 on an encoder chunk) keep their rows (zero after chunk 0).
-6. ONE ``ttnn.synchronize_device``, then the reuse table (0 tokens reused: prefix reuse is not ported) and one ack per
+6. ONE ``ttnn.synchronize_device``, then the reuse table (0 tokens by default) and one ack per
    contract layer (40), through the runner's sink: OUR runner's ``on_layer_complete(layer, request_id)`` callable, or THEIR
    runner's ``LayerCompletionSink.layers_completed(l, l + 1, slot, start, end)`` object (``AckSink``). THEIR runner routes
    those into its scheduler ring, which OUR tt-d-gen does not read: under ``DNIJ_ACK_BRIDGE=1`` the shim starts
@@ -73,6 +73,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.kv_export import (
 )
 
 from . import ack_bridge
+from .host_prefix import HostPrefix
 from .rm_writer import RmWriter
 
 SNAP = 128  # their snapshot rows a layer (tt/attention.SNAP = the window) == the export's carry block
@@ -275,6 +276,9 @@ class DnijPortRuntime:
         self.cone_checks: list = []  # (slot, end, decoder start, exact) per burst-last chunk under exact
         self.chunks = {"computed": 0, "empty": 0}
         self.export = export_mode()
+        self.host_prefix = HostPrefix.configured(self)
+        if self.host_prefix is not None:
+            self.chunks["restored"] = 0
         if self.export == "off":
             logger.warning(
                 "[dnij port] DNIJ_EXPORT=off: OUR V41KvExport is NOT written (benchmark baseline; never serve)"
@@ -302,6 +306,14 @@ class DnijPortRuntime:
     # ---- runner hooks ---------------------------------------------------------------------------------------------------
     def set_layer_completion_sink(self, sink) -> None:
         self.acks.set_sink(sink)
+        if self.host_prefix is not None and hasattr(sink, "layers_completed") and self._reuse_table is None:
+            # Their single-rank runner has no set_reuse_table call. Our callable-sink runner supplies its own table.
+            from models.demos.common.prefill.runners.reuse_table import ReuseTable, shm_name
+
+            self._reuse_table = ReuseTable(
+                shm_name(os.environ.get("PREFILL_H2D_SERVICE_ID", "ds_prefill")), self.num_users
+            )
+            atexit.register(self._reuse_table.close)
         if ack_bridge.enabled() and self.ack_bridge is None:
             if not hasattr(sink, "layers_completed"):
                 raise ValueError(
@@ -330,12 +342,12 @@ class DnijPortRuntime:
         raise NotImplementedError("dnij port: layer acks go through the host sink only (PREFILL_LAYER_ACK_D2H unset)")
 
     def set_reuse_table(self, table) -> None:
-        """tt-blaze DS41F-0152's per-slot reuse table: always 0 tokens reused (prefix reuse is not ported, STUDY S7)."""
+        """DS41F-0152: cumulative actually restored leading tokens, published before acks."""
         self._reuse_table = table
 
     def _publish_reuse(self, slot: int) -> None:
         if self._reuse_table is not None:
-            self._reuse_table.set(int(slot), 0)
+            self._reuse_table.set(int(slot), self.host_prefix.reused.get(slot, 0) if self.host_prefix else 0)
 
     def flush_acks(self) -> None:
         return None
@@ -416,21 +428,35 @@ class DnijPortRuntime:
             if not 0 <= slot < self.num_users:
                 raise ValueError(f"slot word {int(slot_id):#x} -> slot {slot}, not in [0, {self.num_users})")
             if end <= start:
+                if self.host_prefix is not None:
+                    self.host_prefix.chain.pop(slot, None)
+                    prior = self.host_prefix.active_end.pop(slot, None)
+                    if start == 0 or prior != start:
+                        self.host_prefix.reused.pop(slot, None)
+                    self._publish_reuse(slot)
                 return self._empty_chunk(input_tensor, slot, start, int(request_id))
             t0 = time.time()
-            self._compute(input_tensor, kv, slot, start, end, last, burst_last)
+            restored = False
+            if self.host_prefix is None:
+                self._compute(input_tensor, kv, slot, start, end, last, burst_last)
+            else:
+                restored = self.host_prefix.run(input_tensor, kv, slot, start, end, last, burst_last)
             t1 = time.time()
             ttnn.synchronize_device(self.mesh_device)
             t2 = time.time()
             self._publish_reuse(slot)  # before the acks: tt-d-gen reads it once the last chunk's acks are in
             n = self.acks.chunk_done(self._ack_layers(), slot, start, end, int(request_id))
             self._flush_ack_bridge()
-            self.chunks["computed"] += 1
+            self.chunks["restored" if restored else "computed"] += 1
             logger.info(
                 f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} in "
                 f"{time.time() - t0:.3f} s (issue {t1 - t0:.3f} + sync {t2 - t1:.3f} + {n} acks {time.time() - t2:.3f})"
             )
             return None
+        except Exception:
+            if self.host_prefix is not None and "slot" in locals():
+                self.host_prefix.abort(slot)
+            raise
         finally:
             if metadata_msg is not None:  # (single rank: never forwarded; the runner hands it over, ours frees it)
                 ttnn.deallocate(metadata_msg)
@@ -526,6 +552,8 @@ class DnijPortRuntime:
             raise RuntimeError("dnij port: a packed chunk's lane write (PACKED=on) is not exported")
         if not table:
             raise RuntimeError("dnij port: rows already in the attention table (CKV_FORMAT=bfp4_rows) are not exported")
+        if self.host_prefix is not None:
+            self.host_prefix.source(layer, kind, rows_rm)
         if int(slot) != ctx.slot or int(start) != ctx.start:
             raise RuntimeError(
                 f"dnij port: a write of slot {slot} at {start} inside chunk slot {ctx.slot} at {ctx.start}"

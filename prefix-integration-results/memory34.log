@@ -1,0 +1,5 @@
+baseline {'VmHWM': 234119168, 'VmRSS': 234119168, 'RssAnon': 150978560}
+[prefix-store] chunk arena: 13 slot(s) x 19.375 MiB = 0.25 GiB (one fixed anonymous mapping, pages committed on first write)
+{"records": 1, "tokens": 5120, "rows": 20316160, "resident_arena": 20316160, "mapped_arena": 264110080, "token_bytes": 20480, "rss_with_source": {"VmHWM": 276271104, "VmRSS": 276271104, "RssAnon": 190283776}, "rss_after": {"VmHWM": 274866176, "VmRSS": 260718592, "RssAnon": 174731264}}
+{"records": 2, "tokens": 10240, "rows": 40632320, "resident_arena": 40632320, "mapped_arena": 264110080, "token_bytes": 40960, "rss_with_source": {"VmHWM": 296898560, "VmRSS": 296898560, "RssAnon": 210911232}, "rss_after": {"VmHWM": 296898560, "VmRSS": 296898560, "RssAnon": 210911232}}
+{"records": 13, "tokens": 66560, "rows": 264110080, "resident_arena": 264110080, "mapped_arena": 264110080, "token_bytes": 266240, "rss_with_source": {"VmHWM": 522932224, "VmRSS": 522932224, "RssAnon": 436944896}, "rss_after": {"VmHWM": 522932224, "VmRSS": 522932224, "RssAnon": 436944896}}

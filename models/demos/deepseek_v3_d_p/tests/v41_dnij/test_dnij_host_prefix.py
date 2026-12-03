@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only control, writer and restore tests (run with --noconftest)."""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pytest
+import torch
+from dnij_t0_common import CHUNK, D28, L30, M29, WIN, golden, stub, ttnn
+from dnij_two_turn import two_turn
+from test_dnij_port_t0 import FakeWindow, make_shim
+
+
+def build(monkeypatch, budget=64):
+    monkeypatch.setenv("DNIJ_HOST_PREFIX_MIB", str(budget))
+    shim, inner, kv, acks = make_shim(users=1)
+    inner._host_ids = lambda inp, start, end: inp.t.flatten().long()
+
+    # FakeWindow's cold model generates deterministic rows. Validate the *values and positions* restored into
+    # the private ring; the base stub's exported golden does not by itself depend on those restored rows.
+    def ring(self, lo, hi):
+        assert self.held[lo:hi].all()
+        return golden(WIN, self.layer, torch.arange(lo, hi), 512)
+
+    def load(self, rows, lo):
+        assert torch.equal(rows, golden(WIN, self.layer, torch.arange(lo, lo + 192), 512))
+        self.held.zero_()
+        self.write_rows(lo, lo + 192)
+
+    monkeypatch.setattr(FakeWindow, "_ring_natural", ring, raising=False)
+    monkeypatch.setattr(FakeWindow, "load_host", load, raising=False)
+    monkeypatch.setattr(FakeWindow, "truncate", lambda self, pos: None, raising=False)
+    st = inner.state(kv.their, 0)
+    for c in st.window.values():
+        c.ring = SimpleNamespace(holds=lambda a, b, c=c: bool(c.held[a:b].all()))
+    st.load_tokens = lambda ids: setattr(st, "history", ids.clone())
+    reports = []
+    shim.set_reuse_table(SimpleNamespace(set=lambda slot, n: reports.append((slot, n))))
+    return shim, kv, acks, reports
+
+
+def send(shim, kv, ids, start, flags):
+    inp = stub.FakeTensor(torch.tensor(ids).reshape(1, 1, -1))  # keep all 32 token bits
+    shim.prefill_chunk(inp, kv, slot_id=M29 | flags, actual_start=start, actual_end=start + len(ids))
+    ttnn.deallocate(inp)
+
+
+def test_full_two_turn_host_replay(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.v41.decoder_cone import is_decoder_chunk
+
+    rt, kv, acks, reports = build(monkeypatch, budget=128)
+    a, b = two_turn()
+    for ids in (a, [v ^ 1 for v in a], b):
+        for start in range(0, len(ids), CHUNK):
+            end = min(start + CHUNK, len(ids))
+            flags = (D28 if is_decoder_chunk(end, len(ids)) else 0) | (L30 if end == len(ids) else 0)
+            send(rt, kv, ids[start:end], start, flags)
+    assert [n for _, n in reports] == [0] * 6 + [CHUNK, 2 * CHUNK, 2 * CHUNK, 2 * CHUNK]
+    assert rt.inner.state(kv.their, 0).history.tolist() == b[: 2 * CHUNK]
+    assert rt.chunks == {"computed": 8, "restored": 2, "empty": 0}
+    assert len(acks) == 10 * 40 and all(v[-1] for v in rt.cone_checks)
+
+
+def test_cross_5120_partial_match_and_engram(monkeypatch):
+    rt, kv, acks, reports = build(monkeypatch)
+    a, b = two_turn()
+    # Cache two full encoder boundaries. Turn B agrees through the first and all but one ID in the second.
+    for start in (0, CHUNK):
+        send(rt, kv, a[start : start + CHUNK], start, 0)
+    b[2 * CHUNK - 1] ^= 1
+    send(rt, kv, b[:CHUNK], 0, 0)
+    assert rt.chunks["restored"] == 1
+    assert rt.inner.state(kv.their, 0).history.tolist() == b[:CHUNK]
+    send(rt, kv, b[CHUNK : 2 * CHUNK], CHUNK, 0)
+    send(rt, kv, b[2 * CHUNK : 2 * CHUNK + 2688], 2 * CHUNK, D28 | L30)
+    assert len(rt.inner.chunks) == 4 and len(acks) == 5 * 40
+    assert [n for _, n in reports] == [0, 0, CHUNK, CHUNK, CHUNK]
+    assert rt.cone_checks[-1][-1]
+
+
+def test_chain_identity_eviction_allocation_miss(monkeypatch):
+    rt, kv, _, reports = build(monkeypatch, budget=24)  # one ~20 MiB record, no room for a second
+    a, _ = two_turn()
+    b = a[:CHUNK]
+    b[-1] += 1
+    for ids in (a[:CHUNK], b, a[:CHUNK], a[:CHUNK]):
+        send(rt, kv, ids, 0, 0)
+    assert rt.host_prefix.store.stats.evicted == 2
+    assert [n for _, n in reports] == [0, 0, 0, CHUNK]
+    # Different allocation (same runtime and token IDs) must not inherit the previous address-space identity.
+    from dataclasses import replace
+
+    send(rt, replace(kv), a[:CHUNK], 0, 0)
+    assert reports[-1] == (0, 0)
+    send(rt, kv, a[:CHUNK], 0, D28 | L30)
+    assert reports[-1] == (0, 0)
+
+
+def test_failed_restore_no_ack(monkeypatch):
+    rt, kv, acks, reports = build(monkeypatch)
+    a, _ = two_turn()
+    send(rt, kv, a[:CHUNK], 0, 0)
+
+    def fail(*_):
+        raise RuntimeError("H2D failure")
+
+    cache = rt.inner.state(kv.their, 0).compress[8].ckv
+    writer = cache.write
+    monkeypatch.setattr(cache, "write", fail)
+    with pytest.raises(RuntimeError, match="H2D failure"):  # allow-pytest.raises: CPU stub uses --noconftest
+        send(rt, kv, a[:CHUNK], 0, 0)
+    assert len(acks) == 40 and reports == [(0, 0)]
+    with pytest.raises(RuntimeError, match="restart request"):  # allow-pytest.raises: CPU stub uses --noconftest
+        send(rt, kv, a[CHUNK : 2 * CHUNK], CHUNK, 0)
+    monkeypatch.setattr(cache, "write", writer)
+    send(rt, kv, a[:CHUNK], 0, 0)
+    assert len(acks) == 80 and reports[-1] == (0, 0)  # cache flushed: retry starts cold
+    send(rt, kv, a[:CHUNK], 0, 0)
+    assert len(acks) == 120 and reports[-1] == (0, CHUNK)
+
+
+def test_under_budget_computes_without_reporting_reuse(monkeypatch):
+    rt, kv, acks, reports = build(monkeypatch, budget=1)
+    a, _ = two_turn()
+    for _ in range(2):
+        send(rt, kv, a[:CHUNK], 0, 0)
+    assert rt.host_prefix.store.no_chunks
+    assert rt.chunks == {"computed": 2, "restored": 0, "empty": 0}
+    assert reports == [(0, 0), (0, 0)] and len(acks) == 80

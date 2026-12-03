@@ -461,9 +461,7 @@ class AckBridge:
         counter at 40280; py-spy: MainThread active+gil in to_torch, dnij-ack-bridge waiting for the GIL after its sleep).
         The router that forwards the records is a C++ thread, so they arrive while the caller holds the GIL.
 
-        ``timeout_s`` (default ``stall_warn_s``): a record that never comes is logged and the call returns (the thread
-        keeps trying; tt-d-gen's health_stall_ms fails the request) -- it does not hang the runner. A bridge failure is
-        re-raised as ``check()`` does."""
+        A timeout is a failed chunk, never a successful flush. Late genuine records can still drain."""
         t0 = time.monotonic()
         deadline = t0 + (self.stall_warn_s if timeout_s is None else float(timeout_s))
         while True:
@@ -473,15 +471,17 @@ class AckBridge:
             except AckProtocolError:
                 self.check()  # the runner's RuntimeError
                 raise
-            if self.seq.records >= records and not self.seq.open_chunks:
-                return time.monotonic() - t0
-            if time.monotonic() >= deadline:
-                logger.error(
-                    f"[ack-bridge] flush: {self.seq.records} of {records} records after {time.monotonic() - t0:.1f} s, "
-                    f"open {self.seq.snapshot()}, ring (enqueue, dequeue) {self.ring.positions()}; returning (the thread "
-                    "keeps polling)"
-                )
-                return time.monotonic() - t0
+            # The daemon can advance the sequencer BEFORE injecting the corresponding counter delta.
+            # Observe completion under the same lock as injection.
+            with self._lock:
+                self.check()
+                if self.seq.records >= records and not self.seq.open_chunks:
+                    return time.monotonic() - t0
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"ack bridge flush: {self.seq.records} of {records} records; "
+                        f"open {self.seq.snapshot()}, ring (enqueue, dequeue) {self.ring.positions()}"
+                    )
             time.sleep(self.poll_s)
 
     def _watch_stall(self) -> None:

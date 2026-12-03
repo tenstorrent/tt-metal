@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in real-mesh raw-table cold/restore differential. Never import hardware packages for host collection."""
+
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+if os.environ.get("DNIJ_TEST_HOST_PREFIX_DEVICE") != "1":
+    pytest.skip("explicit real-device prefix gate only", allow_module_level=True)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dnij_two_turn import CHUNK, two_turn
+from test_dnij_port_device import (
+    GROUPS,
+    SPEC,
+    PrefillRunParams,
+    _resolve_unique_id,
+    burst,
+    device_timeout,
+    get_adapter,
+    mesh_parametrize,
+    serialize_device_map,
+    table_rows,
+    ttnn,
+)
+
+pytestmark = device_timeout(SPEC)
+
+
+@mesh_parametrize
+def test_cold_vs_restored(mesh_device, tmp_path):
+    assert mesh_device is not None
+    mesh = tuple(mesh_device.shape)
+    adapter = get_adapter("deepseek_v41_flash_dnij")
+    hf = adapter.load_hf_config()
+    hf.max_seq_len = 4 * CHUNK
+    params = PrefillRunParams(
+        mesh_shape=mesh,
+        num_layers=40,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        max_seq_len=hf.max_seq_len,
+        chunk_size=CHUNK,
+        num_users=1,
+        capacity_factor=8,
+        num_links=2,
+        gate_mode_name=adapter.default_gate_mode,
+        kv_only_last_layer=True,
+        weight_cache_path=adapter.weight_cache_path(mesh),
+    )
+    kw = dict(mesh_device=mesh_device, hf_config=hf, params=params)
+    rt, kv = adapter.build_runtime(**kw), adapter.allocate_kv_cache(**kw)
+    assert rt.windows == "every" and rt.export == "on" and rt.host_prefix
+    path = rt.build_kv_chunk_table(kv, str(tmp_path / "table.pb"))
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
+    names = json.loads(Path(serialize_device_map(mesh_device, str(tmp_path / "map.json"))).read_text())
+    devs = {tuple(map(int, k.split(":"))): int(v) for k, v in names.items()}
+    acks, reports = [], []
+    rt.set_reuse_table(SimpleNamespace(set=lambda s, n: reports.append((s, n))))
+    rt.set_layer_completion_sink(lambda layer, rid: acks.append((layer, rid)))
+
+    def layout():
+        blocks, chips, groups = {}, {}, set()
+        for g, layer, pos, _, _, _ in table_rows(kv.export, kv.cfg, slot=0):
+            loc = table.lookup(layer, pos, 0, GROUPS.index(g))
+            assert loc.size_bytes
+            groups.add(g)
+            ix = int(loc.device_group_index)
+            if ix not in chips:
+                nodes = table.get_device_group(loc.device_group_index).fabric_node_ids
+                chips[ix] = [_resolve_unique_id([node], devs) for node in nodes]
+                assert chips[ix]
+            for chip in chips[ix]:
+                blocks.setdefault(chip, set()).add((loc.noc_addr, loc.size_bytes))
+        # Coalesce adjacent mapped bytes, deduplicating the same source exported through many layers.
+        by_chip = {}
+        for chip, spans in blocks.items():
+            ranges = []
+            for addr, size in sorted(spans):
+                if ranges and addr == ranges[-1][1] and addr + size - ranges[-1][0] <= 1 << 20:
+                    ranges[-1][1] += size
+                else:
+                    ranges.append([addr, addr + size])
+            by_chip[chip] = ranges
+        assert groups == set(GROUPS) and set(by_chip) == set(devs.values())
+        return by_chip
+
+    by_chip = layout()
+
+    def digest(end):
+        hashes = {}
+        # Batch across chips; bounded to at most one MiB per chip at a time.
+        for n in range(max(map(len, by_chip.values()))):
+            batch = [(chip, *ranges[n]) for chip, ranges in by_chip.items() if n < len(ranges)]
+            raw = memoryview(
+                ttnn.experimental.disaggregation.read_dram_umd_batch(
+                    [c for c, _, _ in batch],
+                    [lo for _, lo, _ in batch],
+                    [hi - lo for _, lo, hi in batch],
+                )
+            )
+            offset = 0
+            for chip, lo, hi in batch:
+                nxt = offset + hi - lo
+                hashes[chip, lo, hi] = hashlib.sha256(raw[offset:nxt]).digest()
+                offset = nxt
+            assert offset == len(raw)
+        assert hashes
+        print(
+            f"KV digest end={end} configs={len(GROUPS)} chips={len(by_chip)} "
+            f"mapped_bytes={sum(hi-lo for _, lo, hi in hashes)}",
+            flush=True,
+        )
+        return hashes
+
+    def run(ids, check):
+        out = []
+        for rid, (word, start, end) in enumerate(burst(len(ids), CHUNK)):
+            inp = rt.make_chunk_input(ids[start:end], start)
+            acks.clear()
+            try:
+                rt.prefill_chunk(inp, kv, slot_id=word, actual_start=start, actual_end=end, request_id=rid)
+            finally:
+                ttnn.deallocate(inp)
+            assert acks == [(i, rid) for i in range(40)]
+            if check:
+                state = rt.inner.state(kv.their, 0)
+                if state.engram_where == "device":
+                    history = ttnn.to_torch(ttnn.get_device_tensors(state.ids_dev)[0]).reshape(-1)
+                else:
+                    history = state.history
+                    for layer, engram in rt.model.engram.items():
+                        tail = state.tail[layer].reshape(-1)
+                        assert tail.tolist() == engram.hasher.token_map[history[end - tail.numel() : end]].tolist()
+                assert history[:end].tolist() == ids[:end]
+                out.append(digest(end))
+        assert rt.cone_checks[-1][-1]
+        return out
+
+    a, b = two_turn()
+    cache, rt.host_prefix = rt.host_prefix, None
+    cold = run(b, True)
+    rt.host_prefix = cache
+    run(a, False)
+    run([v ^ 1 for v in a], False)  # displace the slot: no accidental success via untouched private rows
+    reports.clear()
+    before = rt.chunks.copy()
+    warm = run(b, True)
+    assert [n for _, n in reports] == [CHUNK, 2 * CHUNK, 2 * CHUNK, 2 * CHUNK]
+    assert rt.chunks["computed"] - before["computed"] == 2
+    assert rt.chunks["restored"] - before["restored"] == 2
+    for boundary, (want, got) in enumerate(zip(cold, warm), 1):
+        assert got.keys() == want.keys()
+        for key in want:
+            assert got[key] == want[key], (boundary, key)
+    if os.environ.get("DNIJ_TEST_PREFIX_PAIRS") == "1":
+        from dnij_prefix_pairs import benchmark
+
+        assert os.environ["DS41_ENGRAM_TABLE"] == "resident" and os.environ["V41_EXPORT_CP2"] == "1"
+        benchmark(rt, kv, b, burst(len(b), CHUNK))
