@@ -102,3 +102,19 @@ def test_weight_cache_dir(tmp_path):
     assert (tmp_path / "tp4").is_dir()
     assert a.cache_file("wqkvg", ttnn.bfloat8_b, tag="v1") == str(tmp_path / "tp4" / "wqkvg_v1_bfp8")
     assert a.cache_file("embed", ttnn.bfloat16) == str(tmp_path / "tp4" / "embed_bf16")
+
+
+def test_weight_cache_fallback_keeps_target_and_drafter_apart(tmp_path, monkeypatch):
+    """Unwritable roots must not collapse into one fallback dir: the drafter reuses the target's cache file names."""
+    import ttnn
+
+    blocker = tmp_path / "file"
+    blocker.write_text("x")  # mkdir below a regular file raises NotADirectoryError (an OSError)
+    monkeypatch.setenv("TT_METAL_HOME", str(tmp_path / "home"))
+    target = _args(4, cache_dir=str(blocker / "tt_cache"))
+    drafter = _args(4, cache_dir=str(blocker / "tt_cache" / "dflash2"))
+    t, d = target.weight_cache_dir(), drafter.weight_cache_dir()
+    assert t != d
+    assert t.is_dir() and d.is_dir() and str(t).startswith(str(tmp_path / "home"))
+    assert target.cache_file("w1", ttnn.bfloat8_b) != drafter.cache_file("w1", ttnn.bfloat8_b)
+    assert target.weight_cache_dir() == t  # stable across calls
