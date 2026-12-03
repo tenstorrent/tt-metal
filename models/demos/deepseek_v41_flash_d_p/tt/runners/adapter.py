@@ -412,13 +412,16 @@ class DS41PrefillRuntime:
             model.begin_chunk(ids, start, last=last, write_start=write_start)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
         # upload; the readback above stays for the engram hash and the slot's id history)
+        if (
+            self.ptraces is not None
+        ):  # pone perf-trace (§9.5): a keyed chunk replays its trace (end_chunk inside it); its
+            # embedding ids come from the host ids into the persistent input (POS_DYNAMIC's device reorder is not used)
+            key = self._ptrace_key(st, start, run_end, last, sink, d2h, V, ids, None)
+            if key is not None and self._ptrace_chunk(key, st, start, run_end, ids):
+                return
         dev_ids = None
         if ids is not None and pos_dynamic() and self.layer_ids and self.layer_ids[0] == 0:
             dev_ids = model.reorder_ids(inp, start, run_end - start)
-        if self.ptraces is not None:  # pone perf-trace (§9.5): a keyed chunk replays its trace (end_chunk inside it)
-            key = self._ptrace_key(st, start, run_end, last, sink, d2h, V, ids, dev_ids)
-            if key is not None and self._ptrace_chunk(key, st, start, run_end, ids):
-                return
         h = None
         for k, i in enumerate(self.layer_ids):
             if k == 0 or (self.gap_feed is not None and i in self.gap_feed.starts):
