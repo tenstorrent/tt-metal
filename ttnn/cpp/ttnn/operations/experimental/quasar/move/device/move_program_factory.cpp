@@ -33,10 +33,16 @@ const m2::DFBSpecName STAGING{"staging"};
 const m2::TensorParamName INPUT{"input"};
 const m2::TensorParamName OUTPUT{"output"};
 
-constexpr uint32_t NUM_STAGING_ENTRIES = 2;  // double-buffered, like the legacy copy program's input CB
-
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
+
+uint32_t MoveProgramFactory::staging_entry_size(const Tensor& input, const Tensor& output) {
+    // Each staging entry is the target of a src read and the source of a dst write, so keep the stricter of the
+    // src/dst alignments (64 B for DRAM on Blackhole), not just the L1 alignment.
+    const uint32_t page_alignment =
+        std::max({tt::tt_metal::hal::get_l1_alignment(), input.buffer()->alignment(), output.buffer()->alignment()});
+    return tt::align(input.mesh_buffer().page_size(), page_alignment);
+}
 
 ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_artifacts(
     const MoveOperationAttributes& operation_attributes,
@@ -77,11 +83,7 @@ ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_arti
         [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
             tt::tt_metal::split_work_to_cores(grid, num_pages);
 
-    // Each staging entry is the target of a src read and the source of a dst write, so keep the stricter of
-    // the src/dst alignments (64 B for DRAM on Blackhole), not just the L1 alignment.
-    const uint32_t page_alignment =
-        std::max({tt::tt_metal::hal::get_l1_alignment(), input.buffer()->alignment(), output.buffer()->alignment()});
-    const uint32_t aligned_page_size = tt::align(page_size, page_alignment);
+    const uint32_t aligned_page_size = staging_entry_size(input, output);
 
     //
     // -------- Build the ProgramSpec --------
@@ -95,7 +97,7 @@ ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_arti
     spec.dataflow_buffers.push_back(m2::DataflowBufferSpec{
         .unique_id = STAGING,
         .entry_size = aligned_page_size,
-        .num_entries = NUM_STAGING_ENTRIES,
+        .num_entries = num_staging_entries,
         .data_format_metadata = data_format,
     });
 

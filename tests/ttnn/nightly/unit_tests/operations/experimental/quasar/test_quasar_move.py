@@ -88,3 +88,35 @@ def test_quasar_move_interleaved_program_cache(device, layout):
     second = _run_move(device, [1, 1, 64, 64], layout, ttnn.bfloat16, DRAM, DRAM, overlap=False)
     assert second.buffer_address() != first.buffer_address()
     assert device.num_program_cache_entries() == 1
+
+
+def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
+    # The input is freed before the move's program is built, so the staging buffer at the bottom of L1 is allowed to
+    # land on it. An input that starts within the staging range must be rejected, not silently corrupted.
+    page_width = 2048  # bf16 row-major: 4 KB pages, so the staging buffer is 2 x 4 KB
+    grid = device.compute_with_storage_grid_size()
+    rows = grid.x * grid.y  # about one page per L1 bank
+
+    def l1_tensor():
+        return ttnn.from_torch(
+            torch.zeros((1, 1, rows, page_width), dtype=torch.bfloat16),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=L1,
+        )
+
+    # L1 buffers are allocated top-down: fill L1, then free the lowest filler and put the input there.
+    fillers = []
+    while True:
+        try:
+            fillers.append(l1_tensor())
+        except RuntimeError:
+            break
+    assert fillers, "could not allocate any L1"
+    ttnn.deallocate(fillers.pop())
+    tt_input = l1_tensor()
+    for t in fillers:
+        ttnn.deallocate(t)
+
+    with expect_error(RuntimeError, "too low in L1 to move"):
+        ttnn.experimental.quasar.move(tt_input, memory_config=DRAM)
