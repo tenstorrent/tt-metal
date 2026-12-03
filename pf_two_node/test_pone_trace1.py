@@ -102,7 +102,24 @@ def test_pone_trace1(mesh_device, device_params):
             rows = dict(getattr(model, "_engram_dev", {}) or {})
             if rows:
                 model._engram_dev.clear()
-                model.take_engram_rows = lambda layer, _r=rows: ttnn.clone(_r[layer], memory_config=DRAM)
+                from models.demos.deepseek_v41_flash_d_p.tt import model as _M
+
+                def take(
+                    layer, _r=rows
+                ):  # model.take_engram_rows without the host wait: the kept share, gathered over TP
+                    t = ttnn.clone(_r[layer], memory_config=DRAM)  # into the layer's load-time buffer (HOST_HIDE, P.78)
+                    full = model._engram_full.get(layer)
+                    if full is None or t.shape[-2] == full.shape[-2]:
+                        return t
+                    if _M.ccl.fabric() and _M.ccl._fits(t, 2):
+                        _M.ccl.all_gather(t, 2, _M.TP_AXIS, out=full)
+                        ttnn.deallocate(t)
+                        return full
+                    out = _M.ccl.all_gather(t, 2, _M.TP_AXIS)
+                    ttnn.deallocate(t)
+                    return out
+
+                model.take_engram_rows = take
             h0 = model.embed(tokens)
 
             def fwd():
