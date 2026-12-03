@@ -327,6 +327,100 @@ def test_vis_head(mesh_device, device_params):
     V.end()
     V.begin(None, 0)
     lat["upload_cq"] = V.cq_up
+
+    # ---- the device path (override rows from the tower's output on the mesh, VisionP.wave_sink): the mixed mask's spans as
+    # images (start, aligner rows, end), in tower waves of R images (image i of a wave on mesh row i, every column the
+    # whole dim, as DSV41Vision's aligner output); override from the waves == the host rule == the host path, bit for bit
+    gd = torch.Generator().manual_seed(21)
+    delim = {k: torch.randn(H, generator=gd).to(torch.bfloat16) for k in ("image_start", "image_end", "image_newline")}
+    V.delim4 = V._dev(
+        torch.stack(
+            [torch.zeros(H, dtype=torch.bfloat16), delim["image_start"], delim["image_end"], delim["image_newline"]]
+        ),
+        ttnn.bfloat16,
+        ttnn.ROW_MAJOR_LAYOUT,
+        (None, 1),
+    )
+    spans_ = []
+    pos = m.nonzero().reshape(-1).tolist()
+    for p_ in pos:
+        if spans_ and spans_[-1][1] == p_:
+            spans_[-1][1] += 1
+        else:
+            spans_.append([p_, p_ + 1])
+    host_rows = torch.zeros(int(m.sum()), H, dtype=torch.bfloat16)
+    dkeys, drel, images = [], [], []
+    for j, (a, b) in enumerate(spans_):
+        k = b - a
+        types = (
+            [VP.DELIM_START] + list(range(k - 2)) + [VP.DELIM_END]
+            if k >= 3
+            else ([VP.DELIM_START, VP.DELIM_END] if k == 2 else [0])
+        )
+        nal = sum(1 for t in types if t >= 0)
+        al = torch.randn(max(nal, 1), H, generator=gd).to(torch.bfloat16)
+        images.append((f"img{j}", al, nal))
+        for t in types:
+            dkeys.append(f"img{j}")
+            drel.append(t)
+    al_of = {k_: a_ for k_, a_, _ in images}
+    for i_, (key, rel) in enumerate(zip(dkeys, drel)):
+        al = al_of[key]
+        host_rows[i_] = (
+            al[rel]
+            if rel >= 0
+            else delim[
+                {VP.DELIM_START: "image_start", VP.DELIM_END: "image_end", VP.DELIM_NEWLINE: "image_newline"}[rel]
+            ]
+        )
+    vc_dev = VP.VisChunk(0, CHUNK, m, host_rows, dkeys, torch.tensor(drel))
+    nt_pad = 768  # (the AL bucket of the largest span's aligner rows)
+    for w0 in range(0, len(images), R):
+        wave = images[w0 : w0 + R]
+        out = torch.zeros(R, 1, nt_pad, H, dtype=torch.bfloat16)
+        for i_, (key, al, nal) in enumerate(wave):
+            out[i_, 0, :nal] = al[:nal]
+        out_tt = ttnn.from_torch(
+            out,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(R, C), dims=(0, None)),
+        )
+        t0 = time.perf_counter()
+        V.wave_sink(out_tt, [(i_, key, nal) for i_, (key, al, nal) in enumerate(wave)], nt_pad)
+        ttnn.synchronize_device(mesh)
+        lat["wave_sink_ms"] = round((time.perf_counter() - t0) * 1e3, 3)
+        ttnn.deallocate(out_tt)
+    assert V._dev_index(vc_dev) is not None
+
+    def ov_of(vc_):
+        e = e_dev()
+        V.begin(vc_, 0)
+        path = V.path
+        o = V.override(e)
+        V.end()
+        got = ttnn.to_torch(o, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(R, C), dims=(2, 3))).reshape(
+            CHUNK, H
+        )
+        ttnn.deallocate(o)
+        return got.to(torch.bfloat16), path
+
+    dev_out, dev_path = ov_of(vc_dev)
+    want = emb * (~m).reshape(CHUNK, 1).to(torch.bfloat16)
+    want[m] += host_rows
+    f_ok = dev_path == "device" and torch.equal(dev_out, want)
+    for mode, prev in (("cold", 0), ("pipelined", PREV)):
+        text_ms = med_start(None, prev)[0]
+        img_ms, main_ms, _ = med_start(vc_dev, prev)
+        lat[f"device_path_{mode}_visible_ms"] = round(img_ms - text_ms, 3)
+        lat[f"device_path_{mode}_main_thread_ms"] = main_ms
+    V.new_step(keep=0)
+    host_out, host_path = ov_of(VP.VisChunk(0, CHUNK, m, host_rows))
+    f_ok = f_ok and host_path == "host" and torch.equal(host_out, dev_out)
+    res["f_device_path"] = f_ok
+    V.begin(None, 0)
     lat["reps"] = REPS
     res.update(lat)
     os.makedirs(OUT, exist_ok=True)
@@ -334,5 +428,5 @@ def test_vis_head(mesh_device, device_params):
         dict(rows_text=rows_text, rows_vl=rows_vl, rows_c=rows_c, mask=m, res=res), os.path.join(OUT, f"{ID}.pt")
     )
     logger.info(f"PFAB_RESULT {ID}: {res}")
-    assert a_ok and b_ok and c_ok and d_ok and e_ok, res
+    assert a_ok and b_ok and c_ok and d_ok and e_ok and res.get("f_device_path"), res
     assert img_agree >= text_agree - 0.01 and wrong_agree < img_agree - 0.05, res
