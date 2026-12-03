@@ -1,7 +1,26 @@
 # rfft Design — Phase 2+3 fused into SPL
 
-Status: **draft for review**.  No code written yet.  Approve or edit the
-decisions below before Phase 2 begins.
+Status: **Phase 2a → 2b-E implemented; correctness ✅; perf blocked on
+NCRISC software-FP bottleneck**.  Next step: see
+[`07-rfft-phase2c-sfpu-unscramble.md`](07-rfft-phase2c-sfpu-unscramble.md)
+for the 2× fix (SFPU vector unscramble in the compute kernel).
+
+### Phase progress
+
+- ✅ Phase 1 — Python prototype (host pack + host unscramble), proved math.
+- ✅ Phase 2a — scaffolding, reader-rfft kernel, factory stub.
+- ✅ Phase 2b-A — outer twiddle host helper.
+- ✅ Phase 2b-B — writer kernel with in-place scalar unscramble.
+- ✅ Phase 2b-C — `RfftDeviceOperation` + public `ttnn.experimental.rfft` API.
+- ✅ Phase 2b-E — device-resident correctness tests, `rel_err = 1.7e-7`.
+- 🔴 Phase 2b-Perf — measured 51 ns/pt (2.2× slower than two-pass).  Skip
+  diagnostic proved the gap is entirely NCRISC software-FP (~2600 us of
+  pair-loop FP math per call).  With unscramble skipped: **11.5 ns/pt =
+  1.98× speedup over two-pass — proven achievable.**
+- ⏳ Phase 2c — move unscramble to compute kernel (SFPU).  Design doc at
+  `07-rfft-phase2c-sfpu-unscramble.md`.
+
+## Original draft (below)
 
 ## Goal
 
