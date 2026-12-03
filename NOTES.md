@@ -56,13 +56,19 @@ and 0.859 x + 14.9).
    rendered, jobs, numbers, what the stem key catches, the flags that give the old defaults back
    `MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_QKV_MM_FIDELITY=lofi MINIMAX_H3_FF_UP_MM_FIDELITY=lofi
    MINIMAX_H3_SDPA_MM_FIDELITY=lofi`, seconds a forward copied from the jobs, "no timing run was made").
-   Test evidence so far: `/home/smarton/fasth3/data/t1187/tmp/cpu_test.sh $PWD
-   models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py -k sulphur_3s_published`: head 2 passed, base policy
-   2 failed (`assert {'s3': True, 's3-copy': True} == {'s3': False, 's3-copy': True}`).
+   The patch is now the smaller one (run 4360, root commit e3f0af790e4b): the policy.py line and comment plus two
+   rows in the list's existing test, `test_sol_schedule_minimax_h3.py`
+   `test_the_turbo_file_and_the_50_step_builds_are_built_without_the_pruned_speed_defaults` (where 4e1ea29b1714 put
+   its rows; a new test in test_policy_minimax_h3.py would repeat it). Evidence: `/home/smarton/fasth3/data/t1187/tmp/
+   cpu_test.sh $PWD models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py -k
+   test_the_turbo_file_and_the_50_step_builds`: head 9 passed; base policy.py with the new rows 1 failed, 8 passed
+   (`[/models/sulphur-3/s3.safetensors-False]`, `assert True is False`).
+   Order after a change verdict: commit, ponytail lane (opus subagent), `ttp checks --target origin/ltx-rt`, and only
+   then arm t: a block finding or a check fix moves the landing head, and the job cap leaves one job for arm t.
    Then `ttp checks --target origin/ltx-rt`; `prep1187.sh <landing sha>`;
    `T1187_SHA=<sha> T1187_TREE=<branch> ttp detach c1187t --idle-ok "waits on the blx04 broker" -- bash
    tt-project/t1187/chain1187.sh c1187t s3.t ex4s-10-f49-t-s44 - 2`; `after1187.sh measure c1187t`; arm t's `applied`
-   must show the defaults off with no switch set, and t the same as d by the rule. Ponytail lane (opus subagent),
+   must show the defaults off with no switch set, and t the same as d by the rule. Then
    land from a `-land` branch off origin/ltx-rt with only the code commit: `ttp push --detach`;
    `ttp note "landed: <sha> ..."`; one `ttp note --to sulphur`.
    Rule says no change: no landing; proposal with the pairs and the table line that missed.
@@ -78,3 +84,8 @@ and 0.859 x + 14.9).
 - An AI reads numbers, stills and crops; nobody watches motion unless the user plays the pairs. Say so.
 - Not checked so far: no tt-metal main clip for seed 42; a LightX2V merge over `s3.safetensors` (the stem key catches
   it) is not rendered; whether sulphur serves a Sulphur 3 build was not established.
+- Arm t is rendered only if the rule says change (RULE.txt): never ahead of the verdict.
+- Run 4360 (12-02 19:55 to 20:10 PST) was an early wake: jobs 330 (b), 331 (d), 332 (a) were still pending behind
+  other tenants' jobs 324 and 329; nothing had rendered. It read the Sulphur 3 card (page and raw README): no
+  steps, sampler, shift, guidance, resolution or prompt format; only "run it like any regular MiniMax H3 model";
+  no low-step file. So the base H3 full-steps recipe we run has no card setting to differ from.
