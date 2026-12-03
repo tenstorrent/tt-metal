@@ -337,6 +337,7 @@ class PagedPStore(Store):
         self._ids = {}  # (kind, ratio, S) -> persistent uint32 [1, N] per chip
         self._cur = {}  # (kind, ratio, S) -> the (user, lo, hi) its content is for
         self._plans = {}  # (ratio, S) -> ((user, lo, hi), key_plan)
+        self._sig = None  # (lo, the chunk's write plan signature): trace_plan
         self._pages = None
         self._emb = {}  # n -> static column-sharded deinterleave ids
         for S in self.sizes:
@@ -466,6 +467,7 @@ class PagedPStore(Store):
         self.pool.sync_page_table()
         self._pages = user_page_row(self.pool, user)
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
+        self._sig = None
         return b
 
     def _chunk_body(self, lo, hi, chunk_size):
@@ -473,9 +475,36 @@ class PagedPStore(Store):
         Store.chunk(self, lo, hi, chunk_size)
         S = int(chunk_size)
         assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
+        sig = [S]
         for r in (2, 1):
             self._lat_ids(r, S, lo, hi)
-            self._key_ids(r, S, lo, hi)
+            sig.append((r, self._tabs_sig(self._key_ids(r, S, lo, hi))))
+        self._sig = None if any(x is False for _, x in sig[1:]) else (int(lo), tuple(sig))
+
+    @staticmethod
+    def _tabs_sig(tabs):
+        """The structure of one ratio's key write (which copies run, into which slab), or False when a copy's base offset
+        is a host value (PONE_STORE_KEY_IDS=static: a capture would bake this chunk's position)."""
+        if tabs is None:
+            return None
+        if any(tabs[k] is not None and int(tabs[k][1]) != 0 for k in ("cs", "nat")):
+            return False
+        return (
+            tabs["cs"] is not None,
+            tabs["nat"] is not None,
+            tabs["target_nat"] if tabs["nat"] is not None else None,
+        )
+
+    def trace_plan(self, start=None):
+        """pone perf-trace (relpf/pone/audit_trace.md §11): the current chunk's write plan (after ``chunk``) as a hashable
+        signature P's chunk trace key carries, so no replay crosses a plan change (wire g3e: without PONE_STORE_IDS_DATA=1 a
+        chunk past the head slab issues no head write, a replay of a head chunk's trace does). None: a copy takes a host
+        base offset (static key ids: a capture would bake it), or ``chunk`` did not run for ``start`` (its tables are not
+        current); the chunk then runs eager. Every other per-chunk input of the writes is device data (id tables, h2d in
+        ``chunk``)."""
+        if self.binding is None or self._sig is None or (start is not None and int(start) != self._sig[0]):
+            return None
+        return self._sig[1]
 
     def _lat_ids(self, r, S, lo, hi):
         b = self._bound()
@@ -521,6 +550,10 @@ class PagedPStore(Store):
 
     @staticmethod
     def _key_ids_static():
+        # (PONE_STORE_IDS_DATA=1, trace-ready: exact key ids as data, base 0; KC-1's static ids put the start in a runtime arg)
+        # (as in store's branch ssinghal/pone-store)
+        if os.environ.get("PONE_STORE_IDS_DATA", "0") == "1":
+            return False
         return os.environ.get("PONE_STORE_KEY_IDS", "static") == "static"
 
     @staticmethod
@@ -730,6 +763,7 @@ class PagedPStore(Store):
     def finish(self):
         out = super().finish()
         self._pages = None
+        self._sig = None
         for k in ("host_ms_chunk", "host_ms_latents", "host_ms_keys", "host_ms_carry"):
             out[k] = round(out[k], 2)
         return out
