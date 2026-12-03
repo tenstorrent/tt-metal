@@ -883,6 +883,10 @@ class VisionP:
         from . import ccl
         from .common import SP_AXIS, TP_AXIS
 
+        if (
+            os.environ.get("P_VIS_REPLICA_CHECK", "0") == "1"
+        ):  # V1 (vision bug 1): every column's copy of the all-reduced
+            self.replica_check(out, metas)  # tower output of a mesh row must be bit-identical (a host read: debug only)
         free = [i for i, ks in enumerate(self._slot_keys) if not ks]
         if not free:
             self.stats["wave_fallback"] += 1
@@ -914,6 +918,26 @@ class VisionP:
             self._slot_keys[sl].add(key)
         self.stats["wave_slot_used"] += 1
         self._rows_ver += 1
+
+    def replica_check(self, out, metas):
+        """V1: the tower's aligner output is all-reduced over the columns, so the 8 column copies of each mesh row are
+        bit-identical; a second CCLManager created after the model's persistent L1 (vision bug 1) made them differ. ->
+        mismatching (mesh row, column) pairs; logged as 'P_VIS replica check'."""
+        ttnn = self.ttnn
+        devs = ttnn.get_device_tensors(out)
+        bad = []
+        for i, key, nt in metas:
+            ref = ttnn.to_torch(devs[int(i) * self.tp]).reshape(-1, self.dim)[: int(nt)]
+            for c in range(1, self.tp):
+                t = ttnn.to_torch(devs[int(i) * self.tp + c]).reshape(-1, self.dim)[: int(nt)]
+                if not torch.equal(t.view(torch.int16), ref.view(torch.int16)):
+                    bad.append((int(i), c))
+        self.stats["replica_checks"] = self.stats.get("replica_checks", 0) + 1
+        self.stats["replica_mismatch"] = self.stats.get("replica_mismatch", 0) + len(bad)
+        self.log(
+            f"P_VIS replica check: {len(metas)} images, {'ok' if not bad else f'MISMATCH at (mesh row, column) {bad}'}"
+        )
+        return bad
 
     def new_step(self, live_keys=None):
         """a new prefill step: the slots whose images no live request holds any more are free again (``live_keys``: the

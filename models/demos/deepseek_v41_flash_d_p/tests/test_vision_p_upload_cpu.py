@@ -314,3 +314,18 @@ def test_wave_slots_live_for_their_requests_and_fall_back_when_full(vp, monkeypa
     assert V._rows_of["d"][0] == 0 and V.stats["wave_slot_used"] == 3
     V.new_step(live_keys=None)  # (no live set given: nothing freed)
     assert set(V._rows_of) == {"b", "d"}
+
+
+def test_replica_check_flags_a_column_that_differs(vp, monkeypatch):
+    """V1 (vision bug 1): the column copies of a mesh row's all-reduced tower output must be bit-identical"""
+    fake, VP = vp
+    V = _vp(VP)
+    rows = torch.randn(4 * 8, 16, 64).to(torch.bfloat16)  # (chip r * 8 + c: rows of mesh row r)
+    for r in range(4):
+        rows[r * 8 : r * 8 + 8] = rows[r * 8]
+    rows[2 * 8 + 5, 3, 7] += 1  # (mesh row 2, column 5 differs in one value)
+    fake.get_device_tensors = lambda t: list(range(32))
+    fake.to_torch = lambda d: rows[d]
+    bad = V.replica_check(_T("out"), [(0, "a", 16), (2, "b", 16)])
+    assert bad == [(2, 5)] and V.stats["replica_mismatch"] == 1
+    assert V.replica_check(_T("out"), [(0, "a", 16), (2, "b", 3)]) == []  # (only the real rows are compared)
