@@ -672,7 +672,8 @@ def _lookup_nearest_blocking(M: int, K: int, N: int, grid_x: int, grid_y: int, t
 # results of the config searches of its presets (`matmul_config_search.py` with
 # `matmul_search_specs/spec_flux2_klein_4b_<arch>_<mesh>.json`), which chose
 # them for one denoising step over the preset's row range, below the L1 the
-# pipeline leaves free.
+# pipeline leaves free. A mesh's table assumes its preset's parallel layout; with
+# other axes a (K, N) can be another op, which its config may not fit.
 # Values are (M_block, K_block, N_block, subblock_h, subblock_w,
 # transpose_core_grid); True is the M > N layout. A BH Galaxy's matmul grid is
 # clamped to 11x10.
