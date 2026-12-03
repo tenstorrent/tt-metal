@@ -27,3 +27,28 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
   apply to this request: all at full resolution"). Log: state/runs/4590/out/clip-3.log and the next clip log.
 - [ ] device job stage 1 (copies of t1236 scripts in tt-project/t1253/), LINE: note
 - [ ] measure, TABLE-SHAPES.txt, review, land, notes
+
+## Device jobs (stage 1), written 13:10 PST 12-03
+- Landing head = 68ead95632ea991d7e87469b3d2626ac0a3eed53 (parent 51a4e808fa4c = ltx-rt tip at 12:53 PST; re-fetch before landing).
+- Task folder /home/smarton/fasth3/tt-metal/tt-project/t1253/: prep1253.sh (ran), run1253.sh, drive_t1253.py, blx04-submit.sh
+  (own copy, direct broker submit), chain1253.sh; committed in the root as d51ee529217b (tp-commit).
+- Data: /home/smarton/fasth3/data/t1253/{tree-68ead95632ea,jit (reflink of t1230's),dit_cache,frames,out,tmp}.
+- Job A = chain "a", label v1t, blx04 job 495 (submitted 13:05 PST, place 2): 5 s eu-w, eu, 2p-w, 2p; 6 s the same four;
+  ex4s-5-1536x672-f8-fb-s44 (21:9 fallback); ex4s-10-1344x768-f8-2p-s44. Exit 7 = budget ran out, the chain submits one more
+  job that renders the rest (max 2 jobs). Detach rc: tt-project/state/runs/4590/chain1253a.rc; marker t1253/a.done; t1253/a.results.
+- Job B = chain "b", label v1tm025, blx04 job 496 (13:06 PST, place 3): 5 s eu-w, eu, 2p-w, 2p at 8 forwards.
+  Detach rc: tt-project/state/runs/4590/chain1253b.rc; marker t1253/b.done.
+- LINE: notes sent by hand for both (13:07, 13:08 PST). Jobs used: 2 of 8.
+- Outputs per clip: /home/smarton/fasth3/data/t1253/out/<label>/<label>-<token>.{yuv,aud.npy,json}; renders.jsonl; run.log.
+- Token: ex4s-<s>-<W>x<H>-f<forwards>-<eu|2p|fb>-s44[-w]. Pixel frames: 4 s 107, 5 s 124, 6 s 158, 8 s 192, 10 s 243, 15 s 362.
+
+## Next steps
+1. When a.done / b.done exist: read a.results, run.last.log tail (<= 60 lines), each <name>.json's kept log lines and render_s.
+2. Measure: own copies of t1236's post1236.sh + pair1236.py (export x264 veryfast crf 17, detail/luma at 0/8/24/120-or-last,
+   flicker via /home/smarton/chat-run/first.py -I, crops, last frames + bottom rows for seams, sound present/not clipped),
+   through fasth3-cpu. Write TABLE-SHAPES.txt, copy clips/crops to /home/smarton/fasth3/private/two-pass-shapes/.
+3. Review lane (opus subagent on git diff 51a4e808fa4c..68ead95632ea), ttp slop, ttp checks --target origin/ltx-rt.
+4. Land: git switch -c <branch>-land 68ead95632ea (if ltx-rt still 51a4e808fa4c), ttp push --detach; landed: note; note to
+   sulphur; ttp notify normal; ttp obligation receipt o479.
+5. Stage 2 (4, 8, 15 s) and stage 3 (768x768, 768x1344, fallbacks 1024x768, 768x1024) by device jobs, <= 6 more jobs.
+- Progress note + `ttp obligation progress o479` due by 14:35 PST; `late:` note at 15:30 PST if job 495 is not through.
