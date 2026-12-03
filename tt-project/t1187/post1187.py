@@ -25,7 +25,7 @@ W, H, FPS = 1344, 768, 24
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
 EXPORT = f"-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params {X264}"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
-NAME = re.compile(r"^s3-ex4s-10-f49-(a|b|bs|bp|bv|d|t)-s(\d+)$")
+NAME = re.compile(r"^s3-ex4s-10-f49-(a|b|bs|bp|bv|bh|bq|bf|bx|d|t)-s(\d+)$")
 KEEP = ("name", "label", "job", "case", "kind", "seconds", "seed", "forwards", "mode", "arm_env", "size", "frames", "prompt_sha256",
         "weights", "pattern_ran", "lowres_forwards", "sol_schedule", "noise_sha256", "latent_sha256", "crc32", "audio_sha256",
         "render_s", "to_denoise_s", "step_s", "sections_s", "warnings", "tree", "num_inference_steps", "video_shift", "audio_shift",

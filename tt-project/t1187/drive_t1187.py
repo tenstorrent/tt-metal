@@ -12,7 +12,8 @@ A clip is a plan token <case>-<seconds>-f<forwards>-<arm>-s<seed>, its name <mod
            a  nothing: the tree's defaults for the loaded weights (label s3)
            b  nothing at the request, in a job loaded with the four matmul defaults off as the tree's own off path
               builds them (label s3.b); bs, bp, bv: b with the step cache, AdaLN precompute or the VAE decoder's LoFi
-              off as well (labels s3.bs, s3.bp, s3.bv)
+              off as well (labels s3.bs, s3.bp, s3.bv); bh: b with the QKV, feed-forward and attention matmuls at HiFi4
+              as arm d has them, bq, bf, bx: b with one of the three at HiFi4 (labels s3.bh, s3.bq, s3.bf, s3.bx)
            d  H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0, in a job loaded with all seven off as blx04 job 142 was
               (label s3.d)
            t  nothing: the default path of the landing head (label s3.t, on that head's tree copy)
@@ -82,11 +83,11 @@ SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", 
             "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_STEP_CACHE",
             "MINIMAX_H3_ADALN_PRECOMPUTE", "MINIMAX_H3_PROMPT_REUSE")
 ARMS = {
-    **{arm: {"env": {}, "sinks": None} for arm in ("a", "b", "bs", "bp", "bv", "t")},
+    **{arm: {"env": {}, "sinks": None} for arm in ("a", "b", "bs", "bp", "bv", "bh", "bq", "bf", "bx", "t")},
     "d": {"env": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "sinks": None},
 }
 # seconds a forward for job sizing only (copied from blx04 jobs 142 and 156 and base H3's 49-forward clips)
-FORWARD_S = {"": 2.0, "t": 2.6, "b": 2.6, "bs": 2.9, "bp": 2.9, "bv": 2.6, "d": 3.7}
+FORWARD_S = {"": 2.0, "t": 2.6, "b": 2.6, "bs": 2.9, "bp": 2.9, "bv": 2.6, "bh": 3.7, "bq": 3.7, "bf": 3.7, "bx": 3.7, "d": 3.7}
 
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",

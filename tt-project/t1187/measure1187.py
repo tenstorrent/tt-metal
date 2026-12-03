@@ -2,7 +2,8 @@
 """measure1187.py <seed> [numbers|stills|crops|pairs ...]: what RULE.txt names, for one seed (task #1187; host CPU).
 
 Written before any clip of the task existed. The arms are this task's own renders (clips/index.jsonl of the result
-folder: a, b, bs, bp, bv, d, t) and, read only, the clips of earlier tasks named in EARLIER (seed 44: tt-metal main of
+folder: a, b, bs, bp, bv, d, t; bh, bq, bf, bx were added as arms on 12-02 after the first tables, with RULE.txt's
+lines and limits as they were) and, read only, the clips of earlier tasks named in EARLIER (seed 44: tt-metal main of
 job 163, the seven off of job 142 and the tree defaults of job 156; seed 42: the seven off of job 175).
 
 numbers  measure/s<seed>.json and TABLE-s<seed>.txt. For every arm, on the crf 17 export, with task #1140's
@@ -48,13 +49,15 @@ EARLIER = {
     42: {"d175": (OLD / "s3-ex4s-10-f49-d-s42.mp4", "the seven off, the earlier tree (job 175)")},
 }
 DESC = {"a": "tree defaults", "b": "the four off", "bs": "the four and the step cache off", "bp": "the four and AdaLN precompute off",
-        "bv": "the four off, VAE decoder HiFi4", "d": "the seven off", "t": "the default path on the landing head"}
-ORDER = ("main", "d142", "d175", "d", "b", "bs", "bp", "bv", "t", "a", "a156")
+        "bv": "the four off, VAE decoder HiFi4", "bh": "the four off, their three fidelities at HiFi4",
+        "bq": "the four off, QKV at HiFi4", "bf": "the four off, feed-forward at HiFi4", "bx": "the four off, attention at HiFi4", "d": "the seven off", "t": "the default path on the landing head"}
+ORDER = ("main", "d142", "d175", "d", "bh", "bq", "bf", "bx", "b", "bs", "bp", "bv", "t", "a", "a156")
 # (reference, arm, the rule's condition it decides or 'reported')
-PAIRS = {44: [("d", "b", "A"), ("d", "bs", "A (b missed)"), ("d", "bp", "A (b missed)"), ("d", "bv", "A (b missed)"), ("main", "d", "C"),
+PAIRS = {44: [("d", "b", "A"), ("d", "bs", "A (b missed)"), ("d", "bp", "A (b missed)"), ("d", "bv", "A (b missed)"), ("d", "bh", "A (b missed)"),
+              ("d", "bq", "A (b missed)"), ("d", "bf", "A (b missed)"), ("d", "bx", "A (b missed)"), ("main", "bh", "reported"), ("main", "d", "C"),
               ("d", "t", "landing"), ("d", "a", "reported"), ("main", "b", "reported"), ("main", "a", "reported"),
               ("main", "d142", "reported"), ("d142", "d", "reported"), ("a156", "a", "reported")],
-         42: [("d", "b", "B"), ("d", "bs", "B"), ("d", "bp", "B"), ("d", "bv", "B"), ("d", "a", "reported"), ("d175", "d", "reported")]}
+         42: [("d", "b", "B"), ("d", "bs", "B"), ("d", "bp", "B"), ("d", "bv", "B"), ("d", "bh", "B"), ("d", "a", "reported"), ("d175", "d", "reported")]}
 REGIONS = [("sign", 1118, 268, 60), ("hedgehog", 190, 290, 60), ("late", 120, 330, 200)]  # task #1177's three
 
 
