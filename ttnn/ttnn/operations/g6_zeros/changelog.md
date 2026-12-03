@@ -1,0 +1,96 @@
+# Changelog: g6_zeros
+
+## Phase 0 — Core Implementation
+- **Date**: 2026-11-28
+- **What was done**: initial implementation via the incremental pipeline (planner → implementer → verifier). Regime R1, bank-affine coalesced zero runs:
+  - one writer kernel (BRISC, NoC1);
+  - 104 cores = 8 banks × `cores_per_bank` 13;
+  - each core writes one contiguous run of bank-rows of one DRAM bank, from a ≤16 KiB core-local zero source, ending with one write barrier.
+- **SUPPORTED at Phase 0**: dtype=[float32], layout=[TILE]. No op-specific axes.
+- **Accuracy achieved**: exact. PCC=1.0, max_abs_err=0.0, rms_err=0.0, max ULP 0, no -0.0, measured on 2 supported shapes via test_g6_zeros_precision_baseline.py. bf16 p4 and bf8b p1 are also bit-exact past `validate()` (probe_031).
+- **Golden suite at Phase 0**: 13 / 19 cells passing (per `verifier_report.json`). The other 6 are `xfail_expected` (bf16 / bf8b, which go to Refinement 1). 0 supported_fail, 0 xpass_drift, 0 xfail_wrong_mode.
+- **Device kernel time** (default plan): p1 1,092,860 ns (target ≤ 837,190 ns, Refinement 2), p2 47,114 ns, p3 24,271 ns, p4 1,807 ns.
+- **Issues encountered (verifier fixes)**:
+  - `g6_zeros_plan()` no longer allocates a device tensor. A shared host derivation, `_plan_inputs`, now feeds both the plan report and dispatch, and is cross-checked against the buffer on a cache miss.
+  - The descriptor-cache key is now the plan input `(dtype, N, aps, grid, B)` and no longer uses `id(device)`.
+  - The stale perf harness was rewritten as a `cores_per_bank` sweep.
+- **Tests added**: test_g6_zeros.py (acceptance, planner), test_g6_zeros_precision_baseline.py, test_g6_zeros_perf.py (knob sweep harness).
+
+## Refinement 1 — Numerical formats: bfloat16 and bfloat8_b
+- Date: 2026-11-28
+- What was done: `SUPPORTED["dtype"]` widened to `[float32, bfloat16, bfloat8_b]`. No kernel or descriptor change was needed. The writer kernel is dtype-agnostic: the dtype reaches it only through `aps` (CT arg) and the `burst_pages` that `make_plan` derives from it (bf16 2048 B / 8 pages, bf8b 1088 B / 15 pages). There is no compute kernel, so no `compute_kernel_config` is exposed, as the spec requires. No EXCLUSIONS were added; every INPUTS shape is tile-aligned.
+  - Reused: the whole R1 writer path, the plan, and the descriptor cache, which is already keyed on dtype. Added: the two SUPPORTED entries.
+- Accuracy achieved: exact. PCC=1.0, relative RMS=0, max ULP 0, no -0.0 on p1 (32831,1,32,256) bf8b, p4 (1,4,256,128) bf16, p2/p3 fp32, from test_g6_zeros_precision_baseline.py.
+- Golden test progress: 19/19 expected. The 6 previously-xfail bf16/bf8b cells were run as a golden slice and all 6 pass (plain + loose ×2 each). The 13 fp32 cells use the same untouched path.
+- Issues encountered: None.
+- Tests added: none. The existing acceptance and precision-baseline cases for bf16/bf8b now run instead of xfailing (21/21 pass).
+
+## Refinement 2 — Speed up the perf-flagged p1 profile (writer count and bank-near placement)
+- Date: 2026-11-28
+- What was done: added the core-placement knob to the plan, and changed the defaults of it and of the writer-count knob.
+  - `make_plan(..., placement=)` accepts `"row_major"` (the old map) or `"bank_near"`. `G6ZerosPlan.cores` is now the single source of truth for which core serves which (bank, slot).
+  - `bank_near` anchors bank b on `ttnn.get_optimal_dram_bank_to_logical_worker_assignment(device, NOC_1)[b]`, because the writer uses BRISC / NoC1. Extra slots take the nearest free cores, preferring the anchor's row.
+  - `core_range_set()` merges the used cores into horizontal runs per row.
+  - Defaults: `placement="bank_near"` and `cores_per_bank=1` (8 writers); previously `cores_per_bank` was 13 at row-major placement. The plan report (`g6_zeros_plan`) now includes `placement`. The descriptor-cache key is unchanged, because the plan is a deterministic function of it.
+  - Reused: the writer kernel (unchanged), the run split, and the descriptor. Added: the placement function and knob, and the perf sweep axis.
+- Device kernel time (ns, Blackhole), Phase 0 default → new default: p1 1,092,860 → 559,495; p2 47,114 → 25,492; p3 24,271 → 13,139; p4 1,807 → 1,439. Full sweep, p1 (row_major / bank_near): cpb1 906,910 / 559,495; cpb2 972,962 / 749,901; cpb4 941,513 / 813,387; cpb13 1,102,287 / 814,536. p1 now writes at ≈511 GB/s, which is the DRAM write ceiling, so `burst_pages` was not co-tuned.
+- Accuracy achieved: exact. PCC=1.0, relative RMS=0 on p1, p2, p3, p4 (precision baseline, 4/4).
+- Golden test progress: 19/19 passing.
+- Issues encountered: None.
+- Tests added: `test_g6_zeros_perf.py` now sweeps `placement` × `cores_per_bank` ∈ {default, 1, 2, 3, 4, 8, 13}.
+
+## Refinement 3 — Accept every zeros call form of FLUX.2-dev and Qwen3.8-27B
+- Date: 2026-12-02
+- What was done:
+  - `memory_config` is optional. When omitted, it defaults to native's DRAM interleaved; that is the FLUX call form, refused 56 times per pass.
+  - Ranks 1..4 are accepted. TILE pads H and W up to whole tiles exactly as the allocator does; rank 1 counts as H = 1.
+  - ROW_MAJOR is in `SUPPORTED["layout"]`. That covers the Qwen `(1|8|16, 3, 2560)` bf16 calls; one was refused per pass.
+  - Zero dims and non-tile-aligned dims are accepted. bf8b + ROW_MAJOR stays a `ValueError`, because bf8b exists only in tiles. L1 and sharded output stay refused, since no model call uses them.
+  - Kernel: `store_zero_run` counts bytes, not pages (CT arg 1 is now `burst_bytes`). A page wider than the 16 KiB cap (a wide RM row) is written in cap-sized bursts from the same ≤16 KiB zero source. For every page ≤16 KiB, `burst_bytes = burst_pages · aps`, so the NoC writes are byte-identical to before.
+  - Plan/key: `_pages()` derives `(N, aps)` for both layouts. RM pages are rows aligned to `ttnn.get_dram_alignment()`. The descriptor cache key gains the layout, and the existing cache-miss cross-check against the buffer still holds. `g6_zeros_plan(..., layout=)` reports `burst_bytes`.
+  - Native equality: tested against `ttnn.zeros` for values, shape, padded shape, dtype, layout, memory config and topology.
+    - Native fills with a device program only for TILE output of bf8b, or of ≥128 KiB of padded tile bytes. Every other form it writes from the host, and that tensor carries a 1-D replicate topology.
+    - The probe `test_g6_zeros_native_probe.py` pins the threshold: bf16 60 tiles → host, 64 → program; fp32 28 → host, 32 → program.
+    - Our op still fills those forms with its one program, then stamps the same 1-D topology on the output (`update_tensor_topology`, host metadata only).
+  - Native forms with no program, where ours ties stock by launching none either: zero-volume shapes, e.g. FLUX `(1, 24, 0, 128)` bf16 TILE. Nothing is written, so the tensor is allocated and returned. `g6_zeros_plan` reports `regime="empty_no_program"`.
+  - Native forms served by a host write (no device program): the Qwen rank-3 RM calls, and small or RM generic forms. We dispatch exactly one program (1.06–1.36 µs device time) rather than a host transfer, because the one-native-dispatch rule requires all of the op's work to run inside its own device program.
+  - Reused: the whole R1 writer path, plan, placement and descriptor cache. Added: optional memory_config, the rank/layout page derivation, byte bursts, and the topology stamp.
+- Device kernel ns (BH, 110-core grid, same profiler session, stock `ttnn.zeros` → ours):
+  - p1 `(32831,1,32,256)` bf8b: 1,373,454 → 559,460
+  - p2 fp32: 67,361 → 25,444
+  - p3 fp32: 32,514 → 13,158
+  - p4 `(1,4,256,128)` bf16, with or without memory_config: 1,946 → 1,442
+  - Qwen RM `(1|8|16,3,2560)`: stock launches no program (host write); ours 1,055 / 1,176 / 1,364
+  - FLUX `(1,24,0,128)`: no program on either side
+- Accuracy achieved: exact, bit-identical to native on every form (max ULP 0, no -0.0), including dirty-destination runs on every non-empty form.
+- Golden test progress: 19/19 expected. Nothing was xfail before this refinement. A slice was run (4 test_op cells + 2 dirty-destination loose cells), and all of it passed.
+- Issues encountered: the acceptance test's validation cases asserted that rank-3, zero-dim, non-aligned and ROW_MAJOR calls are refused. This refinement makes those legal, so they were replaced by forms that remain invalid: rank 5, rank 0, a negative dim, and bf8b + ROW_MAJOR.
+- Tests added: `test_g6_zeros_forms.py`, covering 11 forms (every model form plus generic rank 1..4 / TILE pad / wide RM row / bf8b rank 3). Each form is checked for native equality, dirty destination and program count. `test_g6_zeros_native_probe.py` is the native-threshold probe. `test_g6_zeros_perf.py::test_g6_zeros_vs_stock` measures every model form against stock.
+
+## Refinement 4 — Launch no program where native zeros writes the tensor from the host (Qwen 2237, 2239, 2240)
+- Date: 2026-12-02
+- What was done:
+  - `g6_zeros()` now checks `_native_writes_from_host(dtype, layout, N, aps)` before it allocates. This is the existing Refinement 3 gate, which mirrors native `full_impl`: a device fill only for TILE bf8b with non-zero volume, or for TILE with at least 128 KiB of padded bytes.
+  - For those host-written forms the op returns `ttnn.full(shape, 0.0, dtype, layout, device, memory_config)`, which is native's own host fill + upload. It is the API `ttnn.zeros` is built on; the op does not call `ttnn.zeros`, so a model shim on that name cannot recurse. These forms launch no device program, so the output equals native's by construction, topology included.
+  - Removed: the Refinement 3 path that ran our program for host-written forms and then stamped native's 1-D topology (`_native_topology`). Device-filled forms keep the allocated topology, as native does.
+  - `g6_zeros_plan` now reports `regime="host_write_no_program"`, `cores_used=0` for those forms.
+  - Forms where both sides launch 0 programs (a tie by design): Qwen 2237 `(1,3,2560)`, 2239 `(8,3,2560)` and 2240 `(16,3,2560)` bf16 ROW_MAJOR; every ROW_MAJOR form; TILE fp32/bf16 under 128 KiB, e.g. `(3,50)`, `(128,)`, `(1,1,480,128)` bf16; and zero-volume forms such as FLUX 370 `(1,24,0,128)`.
+  - Reused: the native-gate function, validate(), and the whole device path. Added: the host-write branch and the plan regime.
+- Device kernel ns (BH, same profiler session, stock → ours):
+  - p1 1,375,882 → 558,969
+  - p2 67,889 → 25,484
+  - p3 32,937 → 13,186
+  - p4/F369 2,021 → 1,440
+  - Qwen 2237/2239/2240: 0 programs on both sides (ours was 1,034 / 1,154 / 1,353 ns)
+  - F370: 0 / 0
+- Accuracy achieved: exact (bit-identical to native on all 11 forms: values, shape, padded shape, dtype, layout, memory config, topology); golden PCC=1.0, relative RMS=0.
+- Golden test progress: 19/19 passing.
+- Issues encountered: none. The cluster A/B harness `zeros_r9/run.sh` is hard-wired to the base checkout and chip 2, so the in-tree `test_g6_zeros_vs_stock` A/B was run under --profile instead.
+- Tests added: `test_g6_zeros_form_program_count` now covers 8 forms and asserts that ours and native launch the same number of programs. It expects 0 for the three Qwen RM forms, a TILE form below the gate and the empty form, and 1 for a TILE form at the gate, FLUX 369 and small bf8b.
+
+## ttnn call signature and native fallback (2026-12-03)
+- **Date**: 2026-12-03
+- **What was done**: `g6_zeros` now takes every call form ttnn.zeros takes (same positional and keyword arguments). The generated entry point is kept as `_g6_zeros_strict`; the public `g6_zeros` wraps it.
+  - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `zeros` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
+  - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
+- **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
