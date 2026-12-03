@@ -38,7 +38,7 @@ import numpy as np
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-from ttml.trainers import TrainerCallback
+from ttml.trainers import DcpCheckpointing, TrainerCallback
 
 from .config import SFTJobConfig
 from .datasets import DatasetProvider, build_provider
@@ -323,15 +323,7 @@ class TrainingJob:
         else:  # "tt": the dcp state below is the whole checkpoint
             directory.mkdir(parents=True, exist_ok=True)
         if ckpt.saves_state:
-            dcp.save(
-                str(directory / STATE_DIR),
-                model=self.built.model,
-                optimizer=trainer.optimizer,
-                dataloader=trainer.train_dataloader,
-                header={"step": step, "tt_metal_version": tt_metal_version()},
-                overwrite=True,
-                trainable_only=config.model.lora is not None,
-            )
+            self._state_io().save(trainer, directory / STATE_DIR)
         evaluated = self._state.eval_step == step
         state = {
             "step": step,
@@ -371,17 +363,14 @@ class TrainingJob:
                 return str(path)
         return None
 
+    def _state_io(self) -> DcpCheckpointing:
+        """Saves and restores a checkpoint's ``state``: what the run trains (a LoRA run's adapters, or every weight), the
+        optimizer state, the data position and the generators."""
+        return DcpCheckpointing(trainable_only=self.config.model.lora is not None)
+
     def _load_state(self, trainer: Any, path: str) -> int:
         """Restore the run from ``<path>/state``; returns its step."""
-        state = os.path.join(path, STATE_DIR)
-        dcp.load(
-            state,
-            model=self.built.model,
-            optimizer=trainer.optimizer,
-            dataloader=trainer.train_dataloader,
-            trainable_only=self.config.model.lora is not None,
-        )
-        step = int(dcp.read_header(state)["step"])
+        step = self._state_io().load(trainer, os.path.join(path, STATE_DIR))
         self._state.last_saved = step
         return step
 
