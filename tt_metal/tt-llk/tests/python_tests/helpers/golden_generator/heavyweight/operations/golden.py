@@ -673,9 +673,12 @@ class Golden:
         # bytes that packing its tiles one at a time would.
         images = [
             (
-                values
-                if is_l1_image(values)
-                else self.blocks.pack_to_l1(values, fmt, **cfg.geometry)
+                (
+                    values
+                    if is_l1_image(values)
+                    else self.blocks.pack_to_l1(values, fmt, **cfg.geometry)
+                ),
+                tile_bytes_for(fmt, **cfg.geometry),
             )
             for values, fmt in zip(stimuli, in_formats)
         ]
@@ -684,12 +687,13 @@ class Golden:
             regs = Registers()
             for tile in range(depth):
                 index = block * depth + tile
-                for operand, image in enumerate(images):
-                    tile_bytes = len(image) // total_tiles
+                for operand, (image, tile_bytes) in enumerate(images):
                     regs[self.source(operand, tile)] = image[
                         index * tile_bytes : (index + 1) * tile_bytes
                     ]
-            packed_blocks.extend(chain.run(regs, result=Reg.OUT, trace=trace))
+            packed_blocks.extend(
+                chain.run(regs, result=Reg.OUT, trace=trace, block=block)
+            )
         return self.blocks.unpack_from_l1(packed_blocks, cfg.out_format, **cfg.geometry)
 
     def run_l1(

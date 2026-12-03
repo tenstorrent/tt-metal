@@ -200,7 +200,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 regs[self.source(1, tile)] = self._operand_tile(
                     src_b, index, in_formats[1], geometry, tile_count_in
                 )
-            finished = chain.run(regs, trace=trace)
+            finished = chain.run(regs, trace=trace, block=out_tile)
             packed.extend(finished[Reg.OUT])
             if dest_out is not None:
                 dest_out.append(finished[Reg.DEST].flatten().float())

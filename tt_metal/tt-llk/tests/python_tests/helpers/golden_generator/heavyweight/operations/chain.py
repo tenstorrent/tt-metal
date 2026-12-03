@@ -141,16 +141,22 @@ class StageRecord:
     name: str
     writes: Sequence[Slot]
     summary: str
+    #: Which block of a blocked run this step belongs to, where there is one.
+    #: The index restarts at every block, so without this the records of two
+    #: blocks read as one chain that ran its first step twice.
+    block: Optional[int] = None
 
     def __str__(self) -> str:
         wrote = ",".join(str(w) for w in self.writes) or "-"
-        return f"{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
+        where = "    " if self.block is None else f"b{self.block:<3}"
+        return f"{where}{self.index:>2}. {self.name:24} -> {wrote:10} {self.summary}"
 
 
 def summarise(value: Any) -> str:
     """One-line description of a register's contents, for traces."""
     if isinstance(value, torch.Tensor):
-        finite = value.float()[torch.isfinite(value.float())]
+        values = value.float()
+        finite = values[torch.isfinite(values)]
         rng = f"[{finite.min():.4g}, {finite.max():.4g}]" if finite.numel() else "[]"
         return f"{tuple(value.shape)} {value.dtype} {rng}"
     if isinstance(value, (list, bytes, bytearray)):
@@ -202,11 +208,14 @@ class Chain:
         *,
         result: Optional[Slot] = None,
         trace: Optional[List[StageRecord]] = None,
+        block: Optional[int] = None,
     ) -> Any:
         """Run every step in order.
 
         Returns the whole :class:`Registers` namespace, or just one slot when
         `result` names it. Pass a list as `trace` to collect a per-step record.
+        A caller running one chain per block passes `block` so the records say
+        which one they came from.
         """
         regs = registers if registers is not None else Registers()
         for index, step in enumerate(self.steps):
@@ -219,6 +228,7 @@ class Chain:
                         tuple(step.writes),
                         " | ".join(summarise(regs.get(w)) for w in step.writes)
                         or summarise(None),
+                        block,
                     )
                 )
         return regs[result] if result is not None else regs
