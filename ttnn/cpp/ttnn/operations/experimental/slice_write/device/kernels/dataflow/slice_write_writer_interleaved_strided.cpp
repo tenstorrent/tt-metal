@@ -5,10 +5,16 @@
 #include <stdint.h>
 #include <algorithm>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 template <uint32_t element_size>
 FORCE_INLINE void copy_strided_row(uint32_t out_addr, uint32_t in_addr, uint32_t num_elements, uint32_t out_step) {
+    // The typed stores below need both base addresses to be multiples of element_size. The host guarantees it:
+    // CB read pointers are L1 aligned, and the output, page-begin, source and alignment offsets are all whole
+    // elements: begins_bytes and page_alignment_offset in slice_write_rm_interleaved_program_factory.cpp. Any change
+    // there must keep it true.
+    ASSERT(((out_addr | in_addr) % element_size) == 0);
     if constexpr (element_size == 2) {
         volatile tt_l1_ptr uint16_t* out_stick = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_addr);
         const volatile tt_l1_ptr uint16_t* in_stick = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(in_addr);
