@@ -6,10 +6,10 @@
 T=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp
 R=/home/smarton/fasth3/tt-metal/tt-project/state/runs/4394
 O=/home/smarton/fasth3/data/t1188/ref/ex4-s44-f22
-# A reference still not started 3 h after the driver's launch (22:20 PST 12-02, epoch 1796278800) also wakes: the
+# A reference still not started 5 h after the driver's launch (22:20 PST 12-02, epoch 1796278800) also wakes: the
 # host never showed 240 GB, a model decides what then.
-if ! grep -aq 'resume1188 .* start [0-9]' "$R/ref1188.log" 2>/dev/null && [ "$(date +%s)" -ge $(( 1796278800 + 3 * 3600 )) ]; then
-  echo "t1188: 3 h without 240 GB of host memory, the reference has not resumed (now $(awk '/^MemAvailable/ {print int($2/1048576)}' /proc/meminfo) GB)"; exit 0
+if ! grep -aq 'resume1188 .* start [0-9]' "$R/ref1188.log" 2>/dev/null && [ "$(date +%s)" -ge $(( 1796278800 + 5 * 3600 )) ]; then
+  echo "t1188: 5 h without 240 GB of host memory, the reference has not resumed (now $(awk '/^MemAvailable/ {print int($2/1048576)}' /proc/meminfo) GB)"; exit 0
 fi
 "$T" detach --check "$R/after1188.rc" > /dev/null 2>&1; rc=$?
 case $rc in

@@ -91,7 +91,7 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
   stop (at most 6 starts, 10 h), reports the forward count every 60 min (ttp progress, o426). At 22:21 PST it was
   waiting: MemAvailable 233-246 GB with both other runs loaded, so it most likely starts when 1196's read ends.
 - `after1188.sh` runs again, detached in run 4394 (`.../4394/after1188.log`, `.rc`), on that job's rc and log.
-- The wait's probe is now `wake1188b.sh` (exit 0 once after1188 of run 4394 ended, or after 3 h without a start).
+- The wait's probe is now `wake1188b.sh` (exit 0 once after1188 of run 4394 ended, or after 5 h without a start, at 03:20 PST 12-03: task #1196's CPU read, which holds the memory, has its likely end at 02:13 PST).
   `wake1188.sh` is the old one (it wakes on `floor.stopped`, which stays as the record): do not use it.
 - Twin: blx04 job 345 completed, exit 0, 127 s of box time (2.1 box-minutes; job 1 of at most 2). Log
   `/var/log/tt-device-broker/2026-12-03_044831_345.log`: line 29 `load_switches=` with the seven switches, line 30
