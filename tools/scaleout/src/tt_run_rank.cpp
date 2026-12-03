@@ -712,10 +712,15 @@ std::string first_line(const std::string& path) {
     return line;
 }
 
-// Why this host cannot run a RoCE rank (empty when it can, or when the rank is not on RDMA). tt-run checks only the
-// launch host; this runs on every host before the program starts, so a host without RDMA or UCX stops the job with its
-// name instead of failing in MPI_Init. The checks are tt-run's RoceTransport.detect_nic plus loading UCX.
+// Why this host cannot run a RoCE rank (empty when it can, or when the rank is not on the UCX PML over RDMA). tt-run
+// checks only the launch host; this runs on every host before the program starts, so a host without RDMA or UCX stops
+// the job with its name instead of failing in MPI_Init. The checks are tt-run's RoceTransport.detect_nic plus loading
+// UCX.
 std::string roce_unavailable() {
+    const char* pml = std::getenv("OMPI_MCA_pml");  // the launch line's --mca pml, which mpirun hands every rank
+    if (pml == nullptr || std::strcmp(pml, "ucx") != 0) {
+        return "";  // not a UCX job (tt-run --transport tcp runs ob1): an inherited UCX_TLS means nothing here
+    }
     const char* tls = std::getenv("UCX_TLS");
     bool rdma = false;
     for (std::string rest = tls != nullptr ? tls : ""; !rest.empty() && rest[0] != '^';) {

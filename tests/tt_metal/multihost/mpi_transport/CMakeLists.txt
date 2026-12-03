@@ -1,6 +1,7 @@
 # MPI transport tests (README.md): layer 1 is MPI alone, layer 2 is tt-metal's DistributedContext under tt-run.
 if(ENABLE_DISTRIBUTED)
     add_executable(mpi_transport_raw_tests test_mpi_transport_raw.cpp)
+    target_include_directories(mpi_transport_raw_tests PRIVATE ${PROJECT_SOURCE_DIR})
     target_link_libraries(
         mpi_transport_raw_tests
         PRIVATE

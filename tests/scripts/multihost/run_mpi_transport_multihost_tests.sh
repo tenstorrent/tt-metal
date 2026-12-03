@@ -68,7 +68,7 @@ roce_unavailable() {
   # an ACTIVE port whose own verbs device is in /dev/infiniband (as tt-run's RoceTransport.detect_nic)
   local check='for s in /sys/class/infiniband/*/ports/*/state; do grep -q ACTIVE "$s" 2>/dev/null || continue
     d=${s#/sys/class/infiniband/}; d=${d%%/*}
-    for u in /dev/infiniband/uverbs*; do [ "$(cat /sys/class/infiniband_verbs/${u##*/}/ibdev 2>/dev/null)" = "$d" ] && exit 0; done
+    for u in /dev/infiniband/uverbs*; do [ -e "$u" ] && [ "$(cat "/sys/class/infiniband_verbs/${u##*/}/ibdev" 2>/dev/null)" = "$d" ] && exit 0; done
   done; exit 1'
   for h in $HOST_LIST; do
     if [ "${MPI_TRANSPORT_REMOTE:-ssh}" = srun ]; then srun --overlap -N1 -n1 -w "$h" bash -c "$check" 2>/dev/null
