@@ -8,12 +8,11 @@ sequence of data-transfer blocks and maths the hardware runs.
 :meth:`Golden.run` executes it.
 
 The block methods here return a :class:`~.chain.Step` rather than doing the
-work, so an op composes them into a chain and the chain runs it later. They live
-here rather than in :mod:`.chain` because they need the architecture's blocks,
-and a chain deliberately knows nothing about hardware.
+work, so an op composes them into a chain that runs later. They live here rather
+than in :mod:`.chain`, which knows nothing about hardware.
 
-Writing a test never involves the data-transfer blocks: name the operation and
-the architecture, then call it with tensors.
+Writing a test never involves the blocks: name the operation and the
+architecture, then call it with tensors.
 
     golden = get_golden(Op.DataCopy, QUASAR)
     result = golden.run(stimuli, in_format, out_format)
@@ -77,17 +76,10 @@ def check_source_layout(
 ) -> None:
     """Refuse a stimuli layout this model cannot infer.
 
-    ``pack_to_l1`` lays tiles out back to back, ``datums_per_tile`` apart. The
-    harness has two writers and only one of them matches that:
-
-    * ``write_matrix_w_tile_dimensions`` (``use_dense_tile_dimensions=True``)
-      strides the source by the tile's own datum count, same as here.
-    * ``write_matrix``, the default, always strides the source by
-      ``MAX_TILE_ELEMENTS`` regardless of tile size, writing only
-      ``num_faces * face_r_dim * 16`` of each stride.
-
-    They coincide only when a tile *is* ``MAX_TILE_ELEMENTS`` datums, or when
-    there is a single tile and the stride never applies.
+    ``pack_to_l1`` strides by the tile's own datum count, which matches the
+    harness's ``write_matrix_w_tile_dimensions`` but not its default
+    ``write_matrix``, which always strides by ``MAX_TILE_ELEMENTS``. The two
+    agree only at a full tile or a single tile.
     """
     per_tile = datums_per_tile(**geometry)
     if not dense_layout and tile_count > 1 and per_tile != MAX_TILE_ELEMENTS:
@@ -116,9 +108,8 @@ PACK_EFFECT_KEYWORDS = frozenset(
 def check_pack_effects(pack_effects: Dict) -> Dict:
     """Reject a keyword that would otherwise fail later, inside OpConfig.
 
-    ``run`` funnels its surplus keywords into :class:`OpConfig`, so a misspelled
-    argument surfaces as an OpConfig error naming a class the caller never
-    mentioned. Checking here names the caller's own options instead.
+    ``run`` funnels surplus keywords into :class:`OpConfig`, so a misspelling
+    would be reported against a class the caller never named.
     """
     unknown = sorted(set(pack_effects) - PACK_EFFECT_KEYWORDS)
     if unknown:
@@ -142,10 +133,9 @@ class Golden:
     ):
         """Bind the architecture this golden runs on.
 
-        `arch` says which blocks to use, as either a ``ChipArchitecture`` or
-        one of :mod:`.arch`'s profiles. Use the factories there rather than
-        passing it by hand. `blocks` overrides the profile's blocks, which a
-        test uses to drive one architecture's op through another's blocks.
+        `arch` is a ``ChipArchitecture`` or one of :mod:`.arch`'s profiles, and
+        normally comes from ``get_golden``. `blocks` overrides the profile's
+        blocks, for a test driving one architecture's op through another's.
         """
         if arch is None and blocks is None:
             raise TypeError(
@@ -153,18 +143,15 @@ class Golden:
                 f"get_golden(op, arch, ...), or pass arch= / blocks= explicitly."
             )
         if arch is not None:
-            # Imported here rather than at the top: arch imports this module to
-            # build its table of pipelines, so the dependency only runs one way
-            # until a golden is actually constructed.
+            # Imported here because arch imports this module for its table of
+            # pipelines, so the dependency only runs one way until construction.
             from .arch import profile_for
 
             arch = profile_for(arch)
         self.arch = arch
         self.blocks = blocks if blocks is not None else arch.blocks()
-        #: The chain the most recent run built, and the format its Dest was
-        #: held in. Both are rewritten by every run and are there for a failing
-        #: test to print, so read them straight after the run that interests
-        #: you. A golden shared between two runs only remembers the second.
+        #: What the most recent run built, for a failing test to print. Every
+        #: run overwrites both, so read them straight after the run you want.
         self.last_chain: Optional[Chain] = None
         self.last_dest_format: Optional[DataFormat] = None
 
@@ -175,10 +162,8 @@ class Golden:
     def chain_for(self, cfg: OpConfig) -> Chain:
         """The chain a run goes through, recorded and warned about once.
 
-        :meth:`build_chain` is left free of side effects so that anything
-        wanting to look at a chain, which `last_chain` invites, can build one
-        without warning the caller again. Everything that runs a chain comes
-        through here instead.
+        :meth:`build_chain` stays free of side effects, so looking at a chain
+        does not warn the caller again. Everything that runs one comes here.
         """
         chain = self.build_chain(cfg)
         self.last_chain = chain
@@ -188,9 +173,8 @@ class Golden:
     def warn_unmodelled(self, cfg: OpConfig) -> None:
         """Say what this operation cannot model on this architecture.
 
-        Called once per run. The base operation models everything it claims to,
-        so this is where a pipeline with a gap puts the warning rather than in
-        the middle of building its chain.
+        Called once per run, so a pipeline with a gap warns here rather than
+        in the middle of building its chain.
         """
 
     def build_chain(self, cfg: OpConfig) -> Chain:
@@ -210,16 +194,9 @@ class Golden:
         """The src format the kernel unpacks input `index` into, when none is named.
 
         A Float32 input does not name its own src family, which is the guess
-        `Unpack.l1_to_src` refuses to make. The harness picks from the output
-        format in `infer_unpack_out`, this picks from Dest, and on the derived
-        path the two land in the same place for every output format, because
-        Dest comes from the same input and the same `dest_acc`.
-        `test_the_float32_src_family_matches_the_harness` pins that.
-
-        It does not call `infer_unpack_out`, which answers a different
-        question. That one gives the value for the unpacker's config field,
-        where a block-float or fp8 input keeps its L1 name instead of naming
-        what the register ends up holding.
+        `Unpack.l1_to_src` refuses to make, so this picks from Dest. The
+        harness picks from the output format and lands in the same place,
+        pinned by `test_the_float32_src_family_matches_the_harness`.
         """
         l1_format = cfg.in_formats[index]
         if l1_format in (DataFormat.Float32, DataFormat.Tf32) and cfg.dest_format in (
@@ -241,9 +218,8 @@ class Golden:
         """One unpack step, L1 -> `register`."""
         l1_format = cfg.in_formats[index]
         fmt = src_format or self._default_src_format(cfg, index)
-        # A real attribute reference rather than a name built from a string:
-        # a rename now breaks where grep and the linter can see it, instead of
-        # at run time on whichever path happens to use that register.
+        # Real attribute references rather than names built from strings, so a
+        # rename breaks where the linter sees it.
         unpack = {
             Reg.SRC_A: self.blocks.l1_to_srcA,
             Reg.SRC_B: self.blocks.l1_to_srcB,
@@ -332,9 +308,8 @@ class Golden:
         format where this one takes the Dest format.
         """
         l1_format = cfg.in_formats[index]
-        # Read off the Dest format, the way l1_to_srcS does. Left at the
-        # default, a 32-bit Dest is refused as a 16-bit one the caller asked
-        # to widen.
+        # Read off the Dest format, as l1_to_srcS does. At the default, a
+        # 32-bit Dest is refused as a 16-bit one the caller asked to widen.
         dest_acc = cfg.dest_format in DEST_32_BIT_FORMATS
 
         def run(regs: Registers) -> None:
@@ -399,27 +374,25 @@ class Golden:
     ) -> Step:
         """The maths between the src registers and Dest.
 
-        `fn` supplies the arithmetic, which is the operation's business, and the
-        block decides how the result lands in a Dest slot.
+        `fn` supplies the arithmetic and the block decides how the result
+        lands in Dest.
 
-        `name` labels the step in a trace. It defaults to the operation's name,
-        which is right for the step that *is* the operation. Pass it when a
-        chain has a second src-to-Dest step that is something else, such as the
-        datacopy that seeds Dest in a reuse-dest chain.
+        `name` labels the step in a trace, defaulting to the operation's own
+        name. Pass it for a second src-to-Dest step that is something else,
+        such as the datacopy seeding Dest in a reuse-dest chain.
 
-        With `accumulate`, the result is added to what Dest already holds rather
-        than replacing it, and each pass rounds to Dest precision which is what
-        lets a multi-pass op be written as a loop.
+        With `accumulate` the result is added to what Dest already holds, and
+        each pass rounds to Dest precision.
         """
 
-        # Accumulating reads Dest as well as the src registers, so declare it:
-        # otherwise dry_run calls an accumulate-before-any-write chain sound.
+        # Accumulating reads Dest too, so declare it. Otherwise dry_run calls
+        # an accumulate-before-any-write chain sound.
         declared_reads = tuple(reads)
         if accumulate and into not in declared_reads:
             declared_reads += (into,)
 
         def run(regs: Registers) -> None:
-            # Subscript, not .get, since a missing Dest here means the chain put an
+            # Subscript, not .get: a missing Dest means the chain put an
             # accumulating step before anything wrote the slot.
             current = regs[into] if accumulate else None
             regs[into] = self.blocks.src_to_dest(fn(regs), cfg.dest_format, current)
@@ -443,9 +416,8 @@ class Golden:
         """`dest_acc` as the device ran it, not as the caller asked for it.
 
         The harness's own rule, so the golden promotes exactly where
-        ``TestConfig`` does rather than restating when. The architecture is
-        passed rather than left to default: without it the rule reads the chip
-        this session targets, which is the wrong answer for a host test
+        ``TestConfig`` does. The architecture is passed rather than defaulted,
+        which would read the session's chip and be wrong for a host test
         driving another architecture's blocks.
         """
         if not isinstance(dest_acc, DestAccumulation):
@@ -495,18 +467,15 @@ class Golden:
         Returns the expanded `in_formats` alongside the config, since a single
         format given for several operands has to be broadcast before use.
 
-        Also applies the architecture's `dest_acc` promotion, so a caller may
-        pass the `dest_acc` its test asked for rather than the one
-        ``TestConfig`` quietly substituted. See :meth:`_promote_dest_acc`.
+        Also applies the `dest_acc` promotion, so a caller passes what its
+        test asked for rather than what ``TestConfig`` substituted.
         """
         if isinstance(in_formats, DataFormat):
             in_formats = [in_formats] * operands
         in_formats = list(in_formats)
         asked_for = as_dest_acc(dest_acc)
-        # Operand 0 alone, matching the harness: param_config applies the rule
-        # as effective_dest_acc(formats.input_format, ...), so a binary op with
-        # a distinct input_format_B is promoted on A's format on the device too.
-        # models_fidelity reads in_formats[0] for the same reason.
+        # Operand 0 alone, matching param_config: a binary op with a distinct
+        # input_format_B is promoted on A's format on the device too.
         dest_acc = self._promote_dest_acc(in_formats[0], out_format, dest_acc)
         if dest_acc and not asked_for and dest_format is not None:
             self._check_promoted_dest_format(in_formats[0], out_format, dest_format)
@@ -551,8 +520,8 @@ class Golden:
     ):
         """One tile of an operand as L1 bytes, packing only if it is a tensor.
 
-        An image is sliced rather than repacked, which is the point of handing
-        one over: the golden reads the bytes the device read.
+        An image is sliced rather than repacked, so the golden reads the bytes
+        the device read.
         """
         if is_l1_image(values):
             tile_bytes = len(values) // tiles
@@ -569,13 +538,10 @@ class Golden:
     ) -> List[bytes]:
         """Each operand's L1 image: the bytes :meth:`run` would lay out for it.
 
-        For packing the stimuli once per test. Hand the images to :meth:`run`
-        in place of the tensors, and to ``StimuliConfig`` as its buffers, which
-        writes bytes to L1 verbatim. The device then reads the very bytes the
-        golden read, and neither side packs them a second time.
-
-        Tiles sit back to back, ``datums_per_tile`` apart in the tensor, which
-        is the ``use_dense_tile_dimensions=True`` layout.
+        Packs the stimuli once per test. Hand the images to :meth:`run` and to
+        ``StimuliConfig``, and both sides read the same bytes without packing
+        twice. Tiles sit back to back, the
+        ``use_dense_tile_dimensions=True`` layout.
         """
         if isinstance(stimuli, torch.Tensor):
             stimuli = [stimuli]
@@ -617,11 +583,9 @@ class Golden:
     ) -> torch.Tensor:
         """Run the operation on stimuli tensors and return the result values.
 
-        Takes and returns what a test has: tensors. The blocks only ever handle
-        L1 bytes, so this is the adapter on either side of the chain.
-
-        An operand may also be an L1 image from :meth:`pack_stimuli`, which is
-        used as it is and not packed again.
+        The blocks only handle L1 bytes, so this is the adapter on either side
+        of the chain. An operand may also be an L1 image from
+        :meth:`pack_stimuli`, which is used as it is.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
@@ -666,8 +630,7 @@ class Golden:
             return self._run_blocked(
                 stimuli, in_formats, cfg, trace, tile_counts[0], dense_layout
             )
-        # Lay the stimuli out in L1 the way the harness does, so the chain
-        # reads the bytes the hardware read.
+        # Lay the stimuli out in L1 the way the harness does.
         check_source_layout(tile_counts[0], geometry, dense_layout)
         regs = Registers(
             {
@@ -729,9 +692,8 @@ class Golden:
                 f"num_tiles_per_output=1, or give it a chain that consumes "
                 f"every staged tile."
             )
-        # Every operand's whole L1 image, packed once. A tile's bytes do not
-        # depend on its neighbours, so slicing the image gives each block the
-        # bytes that packing its tiles one at a time would.
+        # Packed once per operand. A tile's bytes do not depend on its
+        # neighbours, so slicing is the same as packing tile by tile.
         images = [
             (
                 (

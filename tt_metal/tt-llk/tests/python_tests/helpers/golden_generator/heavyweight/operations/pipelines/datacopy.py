@@ -11,7 +11,7 @@ class DataCopyGolden(Golden):
     """A copy is the dataflow with nothing in the middle.
 
     Because dest_to_l1 really packs, a format-converting copy is requantized
-    onto the output lattice, which a golden that only casts dtypes is not.
+    onto the output lattice, unlike a golden that only casts dtypes.
     """
 
     op_name = "datacopy"

@@ -14,17 +14,15 @@ from ..chain import Chain, Reg, Registers
 from ..golden import Golden, OpConfig
 
 if TYPE_CHECKING:
-    # arch imports this module to build its table of pipelines, so the name is
-    # only borrowed for the annotation and never at run time.
+    # Borrowed for the annotation only, since arch imports this module.
     from ..arch import Arch
 
 
 class EltwiseBinaryGolden(Golden):
     """L1 -> SrcA, L1 -> SrcB -> op -> Dest -> L1.
 
-    Add and subtract are exact: the FPU splits only *multiplies* into fidelity
-    phases. A multiply runs one accumulate step per phase, so the chain for
-    HiFi4 has four of them.
+    Add and subtract are exact, since the FPU splits only multiplies into
+    fidelity phases. A multiply runs one step per phase, so HiFi4 has four.
     """
 
     def __init__(
@@ -44,12 +42,10 @@ class EltwiseBinaryGolden(Golden):
     def models_fidelity(self, cfg: OpConfig) -> bool:
         """Whether this op runs the multiply as accumulated partial products.
 
-        Two questions, each answered where it belongs. Whether the operation is
-        a multiply at all is this op's: add and subtract are exact, because the
-        FPU splits only multiplies into phases. Whether a multiply on *these*
-        datums decomposes is the FPU's, and it needs the input format to say
-        so, since the decomposition slices a mantissa, which an integer datum does
-        not have.
+        Two questions. Whether the operation is a multiply at all is this
+        op's, since add and subtract are exact. Whether a multiply on these
+        datums decomposes is the FPU's, which needs the input format because
+        an integer datum has no mantissa to slice.
         """
         return (
             self.operation is MathOperation.Elwmul
@@ -109,11 +105,10 @@ class EltwiseBinaryGolden(Golden):
     ) -> torch.Tensor:
         """One fidelity phase, which the FPU computes whole.
 
-        All this op contributes is `dest_format`: each product here *is* a lane
-        result written to Dest, which is why the pre-carry flush applies at
-        all. A matmul, whose products never become lane results, passes
-        ``None``, and in fact needs the halves unmultiplied, so it arranges
-        them itself rather than calling this.
+        All this op contributes is `dest_format`: each product here is a lane
+        result written to Dest, which is why the pre-carry flush applies. A
+        matmul's products never become lane results, so it arranges the halves
+        itself rather than calling this.
         """
         return self.blocks.fpu_partial_product(
             regs[Reg.SRC_A], regs[Reg.SRC_B], phase, dest_format
@@ -122,9 +117,8 @@ class EltwiseBinaryGolden(Golden):
     def apply(self, regs: Registers) -> torch.Tensor:
         """The whole operation in one FPU step, the step that does not split.
 
-        Add and subtract always come here, and so does any multiply the FPU
-        does not decompose, which today means an integer one. A float multiply
-        goes through :meth:`partial_product` on all three architectures.
+        Add and subtract always come here, as does a multiply the FPU does not
+        decompose, which today means an integer one.
         """
         return self.blocks.fpu_elementwise(
             self.operation, regs[Reg.SRC_A], regs[Reg.SRC_B]

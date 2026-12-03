@@ -20,8 +20,7 @@ from ..golden import OpConfig, check_source_layout, is_l1_image
 from .eltwise import EltwiseBinaryGolden
 
 if TYPE_CHECKING:
-    # arch imports this module to build its table of pipelines, so the name is
-    # only borrowed for the annotation and never at run time.
+    # Borrowed for the annotation only, since arch imports this module.
     from ..arch import Arch
 
 
@@ -37,8 +36,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         dest_to_l1
 
     The round trip is lossy on purpose: Dest is wider than a src register, so
-    feeding it back re-quantizes, and the chain models that where the hardware
-    does it rather than carrying full precision through the loop.
+    feeding it back re-quantizes where the hardware does.
     """
 
     def __init__(
@@ -59,11 +57,9 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
     SEED = Reg.SEED
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        # The seed reaches Dest through SrcA, not straight from L1: the kernel
-        # unpacks into SrcA and moves it over with an A2D datacopy, so the seed
-        # sees src-register storage on the way. l1_to_dest would model the
-        # unpack_to_dest path this test does not configure, which only changes
-        # the numbers for an input wider than a src datum.
+        # The seed reaches Dest through SrcA, not straight from L1: the
+        # kernel unpacks into SrcA and moves it over with an A2D datacopy, so
+        # the seed sees src-register storage on the way.
         chain = Chain(
             [
                 self.l1_to_srcA(cfg, source=self.SEED),
@@ -87,18 +83,16 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                     self.dest_to_srcB(cfg),
                 )
             else:
-                # Named rather than caught by an else: the enum also has NONE,
-                # which an else would quietly build as the SrcB chain, a
-                # different operation that still returns a plausible tile, with
-                # one stimulus never read.
+                # Named rather than caught by an else, since the enum also
+                # has NONE, which would quietly build the SrcB chain instead.
                 raise ValueError(
                     f"{self.reuse_dest_type} does not feed Dest back into an "
                     f"operand, so there is no reuse-dest chain to build. This "
                     f"golden models DEST_TO_SRCA and DEST_TO_SRCB; for NONE use "
                     f"the plain element-wise binary golden."
                 )
-            # Replaces Dest rather than accumulating: the feedback is the
-            # operand, not an accumulator.
+            # Replaces Dest rather than accumulating, since the feedback is
+            # the operand.
             self._math_steps(chain, cfg, accumulate=False)
         return chain.then(self.dest_to_l1(cfg, into=Reg.OUT))
 
@@ -125,12 +119,10 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         given output tile consumes are strided by `output_tiles_in_block`, not
         contiguous, because the kernel walks a block at a time.
 
-        Pass a list as `dest_out` to also collect each output tile's Dest
-        contents as they stood *before* the pack: the intermediate value the
-        golden expects, to show beside a packed-output mismatch. It narrows
-        whether the math or the packer disagreed, but deciding that needs the
-        device's own Dest too, most simply a Float16-output run, where the
-        device's packed result is its Dest.
+        Pass a list as `dest_out` to collect each output tile's Dest as it
+        stood before the pack, to show beside a packed-output mismatch.
+        Deciding whether the math or the packer disagreed needs the device's
+        Dest too, most simply a Float16-output run where the two coincide.
         """
         src_a, src_b = stimuli
         geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
@@ -174,9 +166,8 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         check_source_layout(tile_count_in, geometry, dense_layout)
         tile_count_out = tile_count_in // inner_dim
 
-        # Only one operand per tile is streamed: the other register is fed by
-        # the Dest feedback, so staging both would pack half the tiles for
-        # nothing. Which one it is comes from the chain rather than from the
+        # Only one operand per tile is streamed, the other register being fed
+        # by the Dest feedback. Which one comes from the chain rather than the
         # mode, so the two cannot drift apart.
         operands = (src_a, src_b)
         staged = {
@@ -195,14 +186,11 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 f"tile, the other side of the multiply being Dest itself."
             )
 
-        # bytearray, not a list: extending a list with one of these buffers
-        # would build a Python int per output byte.
+        # bytearray, not a list, which would build a Python int per byte.
         packed = bytearray()
-        # Two index schemes over one tensor: the seed sits at the output tile's
-        # own position, the streamed operands walk the block. They coincide
-        # within a single block and diverge only across blocks, which the
-        # device test excludes in valid_output_dimensions because the kernel
-        # indexes relative to the block there.
+        # Two index schemes over one tensor: the seed sits at the output
+        # tile's own position, the streamed operands walk the block. They
+        # diverge only across blocks, which valid_output_dimensions excludes.
         for out_tile in range(tile_count_out):
             block = out_tile // output_tiles_in_block
             in_block = out_tile % output_tiles_in_block

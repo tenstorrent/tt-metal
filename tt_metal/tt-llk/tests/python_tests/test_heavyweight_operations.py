@@ -250,9 +250,8 @@ def test_get_golden_takes_the_run_time_architecture_handle():
     at_run_time = get_chip_architecture()
     assert isinstance(at_run_time, ChipArchitecture)
     by_handle = get_golden(Op.Matmul, at_run_time, math_fidelity=MathFidelity.LoFi)
-    # profile_for(at_run_time), not a hardcoded QUASAR: with one spelled out
-    # the identity below holds only when the runner happens to be that chip,
-    # and this test is the guard for exactly that mistake.
+    # profile_for(at_run_time), not a hardcoded QUASAR, which would hold only
+    # when the runner happens to be that chip.
     by_name = get_golden(
         Op.Matmul, profile_for(at_run_time), math_fidelity=MathFidelity.LoFi
     )
@@ -375,9 +374,8 @@ def test_reuse_dest_stages_only_the_operand_its_chain_reads(monkeypatch):
 def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
     """A 32-bit Dest is the only Dest this step is for, so it has to ask for one.
 
-    Left at the default, `dest_acc` is False and the unpacker reads the pair as a
-    caller asking to widen a 16-bit Dest, which it refuses. Reading it off the Dest
-    format is what `l1_to_srcS` next door already does.
+    Left at the default, `dest_acc` is False and the unpacker refuses the pair
+    as a caller widening a 16-bit Dest.
     """
     geometry = dict(num_faces=4, face_r_dim=16)
     golden = DataCopyGolden(arch=arch)
@@ -511,12 +509,11 @@ def test_matmul_computes_arg0_at_arg1_not_its_transpose():
     """Operand routing and product order have to agree, and both are load-bearing.
 
     `OPERAND_REGISTERS` puts arg0 in SrcB and `_product` computes SrcB @ SrcA.
-    Flipping one without the other transposes the result, wrong everywhere but
-    still plausible, which is how it was last caught. A non-symmetric operand is
-    what makes the two distinguishable at all.
+    Flipping one without the other transposes the result into something wrong
+    but still plausible. A non-symmetric operand is what tells the two apart.
     """
-    # Small integers and a one-hot shift: every product is exact, so this
-    # tests operand order rather than the fidelity split's accuracy.
+    # Small integers and a one-hot shift, so every product is exact and this
+    # tests operand order rather than the fidelity split.
     a = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 7 - 3
     b = torch.eye(32).roll(1, dims=1)
     out = MatmulGolden(MathFidelity.HiFi4, arch=QUASAR).run(
@@ -629,8 +626,7 @@ def test_wormhole_promotes_the_outlier_combination_to_a_32_bit_dest():
     b = torch.ones(TILE)
     wh = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.HiFi4, arch=WORMHOLE)
     qs = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.HiFi4, arch=QUASAR)
-    # Elwadd, so no unmodelled-split warning: the mantissa split applies to a
-    # multiply, and eltwise only warns for Elwmul.
+    # Elwadd, so no unmodelled-split warning: eltwise only warns for Elwmul.
     out_wh = wh.run([a, b], DataFormat.Float16_b, DataFormat.Float16)
     out_qs = qs.run([a, b], DataFormat.Float16_b, DataFormat.Float16)
     assert wh.last_dest_format is DataFormat.Float32

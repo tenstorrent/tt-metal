@@ -3,18 +3,16 @@
 
 """Running blocks in series.
 
-A :class:`Chain` is an ordered list of :class:`Step`, run one after another over
-a shared :class:`Registers` namespace. That is the whole model. It knows nothing
-about the hardware. The data-transfer blocks are turned into steps by
-:class:`~.golden.Golden` so a chain is free to be any shape:
+A :class:`Chain` is an ordered list of :class:`Step`, run over a shared
+:class:`Registers` namespace. It knows nothing about the hardware, so a chain
+is free to be any shape:
 
     unpack, unpack, math, pack                  a binary op
     unpack, math, pack, unpack, math, pack      two passes
     unpack, math, pack, pack                    one result to two buffers
 
-Steps declare what they read and write, so a chain can be traced stage by stage
-and a mistyped register name fails where it is used rather than silently reading
-something stale.
+Steps declare what they read and write, so a chain can be traced stage by
+stage and a mistyped register name fails where it is used.
 """
 
 from dataclasses import dataclass
@@ -38,9 +36,8 @@ import torch
 class Reg(Enum):
     """The fixed slots a chain names.
 
-    Members rather than strings, so a mistyped name is an ``AttributeError``
-    where it is written instead of a ``KeyError`` on whichever path happens to
-    run that step.
+    Members rather than strings, so a mistyped name fails where it is written
+    rather than on whichever path happens to run that step.
     """
 
     SRC_A = "srcA"
@@ -58,10 +55,8 @@ class Reg(Enum):
 class In:
     """An input slot: one operand's L1 buffer for one tile of a block.
 
-    The one slot name a chain computes rather than spells, since an operation
-    takes as many operands and tiles as its block needs. Tile 0 keeps the plain
-    name, so an op that does not accumulate reads ``in0``/``in1`` and its trace
-    stays uncluttered.
+    The one slot name a chain computes rather than spells. Tile 0 keeps the
+    plain name, so an op that does not accumulate reads ``in0``/``in1``.
     """
 
     operand: int
@@ -80,8 +75,8 @@ Slot = Union[Reg, In]
 class Registers:
     """The named slots a chain passes between steps.
 
-    Holds whatever a step wants to put there: L1 byte buffers, src-register
-    tensors, Dest, loop counters. No slot is special.
+    Holds whatever a step puts there: L1 byte buffers, src-register tensors,
+    Dest, loop counters.
     """
 
     def __init__(self, slots: Optional[Mapping[Slot, Any]] = None):
@@ -140,9 +135,8 @@ class StageRecord:
     name: str
     writes: Sequence[Slot]
     summary: str
-    #: Which block of a blocked run this step belongs to, where there is one.
-    #: The index restarts at every block, so without this the records of two
-    #: blocks read as one chain that ran its first step twice.
+    #: Which block of a blocked run this step came from. The index restarts
+    #: each block, so without this two blocks read as one repeating chain.
     block: Optional[int] = None
 
     def __str__(self) -> str:
@@ -200,10 +194,9 @@ class Chain:
     ) -> Any:
         """Run every step in order.
 
-        Returns the whole :class:`Registers` namespace, or just one slot when
-        `result` names it. Pass a list as `trace` to collect a per-step record.
-        A caller running one chain per block passes `block` so the records say
-        which one they came from.
+        Returns the whole :class:`Registers` namespace, or one slot when
+        `result` names it. Pass a list as `trace` to collect a per-step record,
+        and `block` to tag those records with the block they came from.
         """
         regs = registers if registers is not None else Registers()
         for index, step in enumerate(self.steps):
@@ -224,8 +217,7 @@ class Chain:
     def inputs(self) -> List[Slot]:
         """Slots read before anything in the chain writes them, in read order.
 
-        What the chain has to be handed to run at all. One of the two halves
-        every caller that validates a chain is asking about.
+        What the chain has to be handed to run at all.
         """
         written, inputs = set(), []
         for step in self.steps:
@@ -238,9 +230,9 @@ class Chain:
     def unread(self, available: Iterable[Slot]) -> List[Slot]:
         """Names in `available` that no step in the chain ever reads.
 
-        The other half, and the quieter one. A missing input fails the moment
-        the chain runs. A staged value nothing reads is simply dropped, and the
-        result comes out of the rest looking plausible.
+        The quiet half: a missing input fails as soon as the chain runs, while
+        a staged value nothing reads is dropped and the result still looks
+        plausible.
         """
         consumed = {name for step in self.steps for name in step.reads}
         return [name for name in available if name not in consumed]
@@ -250,8 +242,6 @@ class Chain:
 
         Catches a mistyped or out-of-order register name without running any
         arithmetic. Returns the problems found, empty if the chain is sound.
-        Callers that want to raise their own wording use :meth:`inputs` and
-        :meth:`unread` directly rather than parsing this.
         """
         available = list(available)
         known = set(available)
