@@ -258,3 +258,23 @@ R4. Then the 'Next step' list below (step 0 first).
 9. result.json: `message` (the answer for the chat, no AI tag), table path, page path, the note's id, cells
    erosmax-mystic-8-ex4, erosmax-mystic-4-ex4, erosmax-mystic-8-text, erosmax-mystic-4-text, both-on-s3,
    sulphur-note, `no_push`, and `tp-commit --check` clean.
+
+## RUN 4538 (08:10 PST 12-03): woken for the spec's updates of 07:28 and 07:45 PST; still waiting on the lx render
+
+- State read: `seq1197d` (pid 2106703) and `look1197d` (pid 2107663) of run 4512 both run (`ttp detach --check` 1).
+  blx04 job 440 (lx, converts the stack and writes the leaf) ran 07:45-07:55 PST and ended `failed 7` as designed;
+  the leaf is on disk (63 G). The broker then held the device 07:55-07:58 PST for its own health gate (not ours).
+  blx04 job 450 (lx, the render of both clips) was submitted 07:58:58 PST and is place 3 in line behind jobs
+  443 (task 1227) and 444, 445 (task 1236). 16 of 19 jobs ran; 450 is the 17th, hf needs the last two.
+- Probe hardened as the 07:28 PST update asked: `wait1197.sh <deadline> [lx|hf ...]` now wakes when the look of
+  the rows named is made or skipped, when neither detached job runs any more by `ttp detach --check` (ended,
+  failed or gone: a dead driver no longer reads as running until the deadline), or at the deadline.
+- Room: /home 299 G free at 08:06 PST with the lx leaf on disk (the 372 G line foresaw about 309; other tasks
+  wrote about 10 G since). The floor refuses new submits under 300 G; job 450 was already in line. After the
+  sequence removes the lx leaf (about 362 G) the hf rebuild waits for 372 G: a wait, not a failure. The line and
+  the floor are not lowered. Nothing of this task is deletable now: the leaf and `jit` are read by job 450, the
+  base folder `h3-layout/v1nm025` by the hf rebuild.
+- 07:45 PST update (own first leaf may be deleted once its row is rendered, measured and exported): the sequence
+  does this itself after lx's clips are exported; nothing to do by hand unless it stops before that.
+- Next wake: `retry_when` is `bash tt-project/t1197/wait1197.sh <deadline> lx`; then 'Next step' 3-6 above for row
+  v1nm025lx (noise check, sheets, numbers, verdict, TABLE.txt, page, one notify), and hand off again with rows `hf`.
