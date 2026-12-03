@@ -157,7 +157,25 @@ void kernel_main() {
 #if RT_XB16
                 reconfig_data_format_srca(CB_XB);  // bf16 x sources (widened exactly into the fp32 dest)
 #endif
-#if RT_GC2
+#if RT_GC4
+                // a42: one row tile, the chunk's 4 steps in one SFPI pass (x of step s in slot 1 + s, accumulators in
+                // slots 5 / 6, held in LREGs across the steps: magi_router_gc4_t)
+                cbx.wait_front(4);
+                unary_bcast_init<BroadcastType::COL>(CB_XB);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    unary_bcast<BroadcastType::COL>(CB_XB, s, 1 + s);
+                }
+                cbx.pop_front(4);
+                MATH((SFPU_UNARY_INIT(unused)));
+                if (ch == 0) {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc4_first, 0, VectorMode::RC_custom)));
+                } else {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc4, 0, VectorMode::RC_custom)));
+                }
+                if (false)
+#elif RT_GC2
                 // one row tile: two steps per SFPI pass (x of step s in slot 1, s + 1 in slot 2)
                 for (uint32_t s = 0; s < 4; s += 2) {
                     cbx.wait_front(2);
@@ -256,7 +274,11 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < NT; ++i) {
+#if RT_GC4
+                pack_tile<true>(5 + i, CB_LANE, NT * lane + i);  // a42 RT_GC4: accumulators in slots 5 / 6
+#else
                 pack_tile<true>(D_A + i, CB_LANE, NT * lane + i);
+#endif
             }
             tile_regs_release();
         }

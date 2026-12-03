@@ -2856,6 +2856,28 @@ def test_a42_dm(mesh_device):
             phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
             post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731
             cmp(f"postrb[{rows},w{wcols}]", lambda: post(rbatch=True), lambda: post(), time_ref=True)
+    # rgc4: router2 with 4 steps per SFPI pass (accumulators in LREGs), alone and with rgres
+    from models.tt_dit.models.transformers.magi2 import router_kernel as rk
+
+    def raw(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    gate = raw(torch.randn(3, 256, 256, generator=gen) * 0.05, ttnn.float32)
+    bias = raw((torch.randn(1, 3, 1, 256, generator=gen) * 0.1).expand(1, 3, 32, 256).contiguous(), ttnn.float32)
+    for rows in (928, 1888):
+        xh = raw(torch.randn(1, 3, rows, 256, generator=gen).bfloat16(), ttnn.bfloat16)
+
+        def run(gc4, gres, xh=xh):
+            old = dict(rk.SFPI)
+            rk.SFPI.update(gc4=gc4, gres=gres)
+            try:
+                return rk.router_logits(xh, gate, 16, pair=True, bias=bias)
+            finally:
+                rk.SFPI.update(old)
+
+        cmp(f"rgc4[{rows}]", lambda: run(True, False), lambda: run(False, False), time_ref=True)
+        cmp(f"rgc4gres[{rows}]", lambda: run(True, True), lambda: run(False, False))
     for name, r in results.items():
         assert r["bitwise"], (name, r)
 
