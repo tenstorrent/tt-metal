@@ -53,7 +53,15 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
         # steps per tile, one unpack instead of 8 ROW-broadcast unpacks), x by COLUMN broadcast per step. A/B "rgc".
         "gc": os.environ.get("MAGI2_ROUTER_GC", "1") == "1",
         # "xb16" (MAGI2_ROUTER_XB16=1, with "gc"): the x broadcast sources as bf16 tiles (exact widening in the dest)
-        "xb16": os.environ.get("MAGI2_ROUTER_XB16", "1") == "1"}  # fmt: skip
+        "xb16": os.environ.get("MAGI2_ROUTER_XB16", "1") == "1",
+        # "gres" (a42, MAGI2_ROUTER_GRES=1, with "gc"): units (head, expert pair)-major and the pair's 64 compact g
+        # pages read once per (head, pair) into a resident CB (256 KB) with one barrier, instead of 64 barriered 4 KB
+        # reads per unit (348 units x 256 KB = 89 MB per call at 928 rows); data movement only. A/B "rgres".
+        # router2 only (gr = 1): with router4 it was slower (a42k2: 928 rows router2 0.386 -> 0.345 ms, router4
+        # 0.409 -> 0.426; 1888 rows router2 0.776 -> 0.605, router4 0.567 -> 0.603). On with MAGI2_A42=1.
+        "gres": os.environ.get("MAGI2_ROUTER_GRES", os.environ.get("MAGI2_A42", "0")) == "1",
+        # "gc4" (a42, MAGI2_ROUTER_GC4=1, router2 with gc): 4 steps per SFPI pass, accumulators in LREGs
+        "gc4": os.environ.get("MAGI2_ROUTER_GC4", "0") == "1"}  # fmt: skip
 _GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
 
 
@@ -132,7 +140,9 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         io = io[:2] + [gc] + io[2:]
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
         (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
-        (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ())
+        (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ()) + (
+        (("gres",),) if gc is not None and SFPI["gres"] and gr == 1 else ()) + (
+        (("gc4",),) if gc is not None and SFPI["gc4"] and gr == 1 else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi, gc=gc)  # fmt: skip
@@ -221,6 +231,11 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         wd.append(("RT_B4", "1"))
         dmb = (dmb, "b4")  # (in the program hash)
     pages = 16 if b4 else SOURCE_PAGES
+    gres = ("gres",) in key and gc is not None
+    if gres:  # a42: the (head, pair) compact g pages resident (d / 4 pages of 4 KB)
+        wd.append(("RT_GRES", "1"))
+        pages = d // 4
+        dmb = (dmb, "gres")  # (in the program hash)
     xb16 = sfpi == "gc16"
     if xb16:
         wd.append(("RT_XB16", "1"))
@@ -254,6 +269,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         # two steps per SFPI pass with one row tile (magi_router_gc2_t): no clear gain (a38rt9), opt-in
         if gr == 1 and os.environ.get("MAGI2_ROUTER_GC2", "0") == "1":
             wd.append(("RT_GC2", "1"))
+        # a42 "rgc4" (one row tile): the 4 steps of a g tile in one SFPI pass, accumulators kept in LREGs
+        if gr == 1 and ("gc4",) in key:
+            wd.append(("RT_GC4", "1"))
         reader_ct += ttnn.TensorAccessorArgs(gc).get_compile_time_args()
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes, CB_LANE, log_lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)

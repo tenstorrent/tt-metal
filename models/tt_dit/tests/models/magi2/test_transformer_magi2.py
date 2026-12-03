@@ -2814,3 +2814,187 @@ def test_a36_kernels(mesh_device):
         cmp(f"dm_sumsq12k[{rows}]", with_dm(True, lambda: lm.sumsq(xs)), with_dm(False, lambda: lm.sumsq(xs)))
     for name, r in results.items():
         assert r["bitwise"], (name, r)
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(900)
+def test_a42_dm(mesh_device):
+    """a42 data-movement batching, bitwise with traced times: mhc_post_stats(rbatch=True) (a unit's reads / writes
+    per barrier) at 928 / 1888 rows per device."""
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+
+    gen = torch.Generator().manual_seed(43)
+    results = {}
+    n4, c = 4, tm.HIDDEN
+
+    def dev(a, dtype=ttnn.bfloat16):
+        a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
+        return ttnn.from_torch(a.reshape([1, 1] + list(a.shape)), dtype=dtype, layout=ttnn.TILE_LAYOUT,
+                               device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def cmp(name, fast, ref, time_ref=False):
+        try:
+            got, want = fast(), ref()
+            pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
+            r = dict(bitwise=all(a36k.bitwise(a, b) for a, b in pairs), ms_new=_traced_ms(mesh_device, fast))
+            if time_ref:
+                r["ms_ref"] = _traced_ms(mesh_device, ref)
+        except Exception as e:  # noqa: BLE001 - record and go on
+            r = dict(bitwise=False, error=f"{type(e).__name__}: {str(e)[:400]}")
+        results[name] = r
+        logger.info(f"A42 {name}: {r}")
+
+    for rows in (928, 1888):
+        xs = dev(torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2))
+        ys = dev(torch.randn(rows, c, generator=gen) * 4)
+        res4 = dev(torch.rand(rows, 16, generator=gen) ** 3 - 0.1)
+        hps = dev(torch.rand(rows, 24, generator=gen) * 2)
+        hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+        # (mixrb, the mixes' reads batched per barrier, was dropped: a42dm1 no gain, 0.088 -> 0.086-0.095 ms)
+        for wcols in (24, 96):
+            phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
+            post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731
+            cmp(f"postrb[{rows},w{wcols}]", lambda: post(rbatch=True), lambda: post(), time_ref=True)
+            # (postrm, the row-major deal, was rejected: a42dm4 0.263 -> 0.388 ms, every core reads 6 phi chunks)
+            # timing diagnostics of the deferred post (no finish op): which part of the stats costs
+            t = {"base": _traced_ms(mesh_device, lambda: post(defer=True)[0])}
+            for dg in (1, 2, 3):
+                t[f"diag{dg}"] = _traced_ms(mesh_device, lambda dg=dg: post(defer=True, diag=dg)[0])
+            t["rb"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True)[0])
+            t["rb_diag3"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True, diag=3)[0])
+            logger.info(f"A42 post_diag[{rows},w{wcols}]: {t}")
+    # rgc4: router2 with 4 steps per SFPI pass (accumulators in LREGs), alone and with rgres
+    from models.tt_dit.models.transformers.magi2 import router_kernel as rk
+
+    def raw(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    gate = raw(torch.randn(3, 256, 256, generator=gen) * 0.05, ttnn.float32)
+    bias = raw((torch.randn(1, 3, 1, 256, generator=gen) * 0.1).expand(1, 3, 32, 256).contiguous(), ttnn.float32)
+    for rows in (928, 1888):
+        xh = raw(torch.randn(1, 3, rows, 256, generator=gen).bfloat16(), ttnn.bfloat16)
+
+        def run(gc4, gres, xh=xh):
+            old = dict(rk.SFPI)
+            rk.SFPI.update(gc4=gc4, gres=gres)
+            try:
+                return rk.router_logits(xh, gate, 16, pair=True, bias=bias)
+            finally:
+                rk.SFPI.update(old)
+
+        if rows == 928:  # (a42dm2-4: rgc4 bitwise, 0.385 -> 0.381 ms; with rgres 0.335)
+            cmp(f"rgc4gres[{rows}]", lambda: run(True, True), lambda: run(False, False))
+    for name, r in results.items():
+        assert r["bitwise"], (name, r)
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(900)
+def test_a42_kernels(mesh_device):
+    """a42 layer-chain kernels against the current ones, same inputs, bitwise, with traced device times (ms per call):
+    mhc_post_stats postv3 / postdeep vs the default (mode 0) at 928 / 1888 rows per device, 24 / 96 projection
+    columns; inputs with zero rows (padding) and zero coefficients."""
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+    from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(42)
+    results = {}
+    n4, c = 4, tm.HIDDEN
+
+    def dev(a, dtype=ttnn.bfloat16):
+        a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
+        return ttnn.from_torch(a.reshape([1, 1] + list(a.shape)), dtype=dtype, layout=ttnn.TILE_LAYOUT,
+                               device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def cmp(name, fast, ref, time_ref=True):
+        try:
+            _cmp(name, fast, ref, time_ref)
+        except Exception as e:  # noqa: BLE001 - record and go on with the others
+            results[name] = dict(bitwise=False, error=f"{type(e).__name__}: {str(e)[:400]}")
+            logger.info(f"A42 {name}: {results[name]}")
+
+    def _cmp(name, fast, ref, time_ref):
+        got, want = fast(), ref()
+        pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
+        same = [a36k.bitwise(a, b) for a, b in pairs]
+        r = dict(bitwise=all(same), each=same, ms_new=_traced_ms(mesh_device, fast))
+        if time_ref:
+            r["ms_ref"] = _traced_ms(mesh_device, ref)
+        results[name] = r
+        logger.info(f"A42 {name}: {r}")
+
+    for rows in (928, 1888):
+        xh = torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen) * 2)
+        yh = torch.randn(rows, c, generator=gen) * 4
+        xh[-21:], yh[-21:] = 0.0, 0.0  # padding rows
+        xh[5, :100] = 0.0
+        res_h = torch.rand(rows, 16, generator=gen) ** 3 - 0.1
+        res_h[::7, 3] = 0.0
+        hps_h = torch.rand(rows, 24, generator=gen) * 2
+        hps_h[::11, 5] = 0.0
+        xs, ys, res4, hps = dev(xh), dev(yh), dev(res_h), dev(hps_h)
+        for wcols in (24, 96):
+            phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
+            post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731
+            cmp(f"postv3[{rows},w{wcols}]", lambda: post(pair="v3"), lambda: post())
+            cmp(f"postdeep[{rows},w{wcols}]", lambda: post(deep=True), lambda: post(), time_ref=False)
+            cmp(f"postv3deep[{rows},w{wcols}]", lambda: post(pair="v3", deep=True), lambda: post(), time_ref=False)
+            cmp(f"postv3ss[{rows},w{wcols}]", lambda: post(pair="v3", v3ss=True), lambda: post(), time_ref=False)
+            cmp(f"postss[{rows},w{wcols}]", lambda: post(v3ss=True), lambda: post(), time_ref=False)
+            cmp(f"postv3ssdeep[{rows},w{wcols}]", lambda: post(pair="v3", v3ss=True, deep=True), lambda: post(),
+                time_ref=False)  # fmt: skip
+            if wcols == 24:  # the mix alone (reference timings: the pre mix, the post mix without stats)
+                hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+                results[f"premix_ms[{rows}]"] = _traced_ms(mesh_device, lambda: mix_mod.mhc_mix(xs, hpre, n4, n_out=1))
+                results[f"postmix_ms[{rows}]"] = _traced_ms(mesh_device, lambda: mix_mod.mhc_mix(
+                    xs, res4, n4, y=ys, post=hps, n_out=n4, post_off=n4))  # fmt: skip
+                logger.info(f"A42 mix times [{rows}]: pre {results[f'premix_ms[{rows}]']} ms, "
+                            f"post (no stats) {results[f'postmix_ms[{rows}]']} ms")  # fmt: skip
+                # presk: the pre mix + the Sinkhorn from the logits in one op vs the two ops (same max op first)
+                sk = MHCSinkhorn(mesh_device, 1.3, torch.randn(16, generator=gen) * 0.5, 1.0 / math.sqrt(n4 * c))
+                hr_h = torch.zeros(rows, 32)
+                hr_h[:, :16] = torch.randn(rows, 16, generator=gen) * 3
+                hr = dev(hr_h, ttnn.float32)
+                cmp(f"prev3[{rows}]", lambda: mix_mod.mhc_mix(xs, hpre, n4, mode=4, n_out=1),
+                    lambda: mix_mod.mhc_mix(xs, hpre, n4, mode=0, n_out=1))  # fmt: skip
+                for skc, md in ((58, 0), (40, 0), (29, 0), (58, 4), (40, 4)):
+                    def presk_new(skc=skc, md=md):
+                        mx = ttnn.max(hr, dim=-1, keepdim=True)
+                        return mix_mod.mhc_mix_sk(xs, hpre, n4, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps,
+                                                  16, skc, half=True, mode=md)  # fmt: skip
+
+                    def presk_ref():
+                        mx = ttnn.max(hr, dim=-1, keepdim=True)
+                        return (mix_mod.mhc_mix(xs, hpre, n4, n_out=1),
+                                mix_mod.mhc_sinkhorn_steps(hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, mx=mx,
+                                                           nn=16, half=True))  # fmt: skip
+
+                    cmp(f"presk[{rows},sk{skc},m{md}]", presk_new, presk_ref, time_ref=(skc, md) == (58, 0))
+    # rgres: the router kernel with the (head, pair) gate pages resident vs re-read per unit (3 heads per device)
+    from models.tt_dit.models.transformers.magi2 import router_kernel as rk
+
+    def raw(a, dtype):
+        return ttnn.from_torch(a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    gate = raw(torch.randn(3, 256, 256, generator=gen) * 0.05, ttnn.float32)
+    bias = raw((torch.randn(1, 3, 1, 256, generator=gen) * 0.1).expand(1, 3, 32, 256).contiguous(), ttnn.float32)
+    for rows in (928, 1888):
+        xh = raw(torch.randn(1, 3, rows, 256, generator=gen).bfloat16(), ttnn.bfloat16)
+        for mode in (True, 4):
+            def run(gres, mode=mode, xh=xh):
+                old = rk.SFPI["gres"]
+                rk.SFPI["gres"] = gres
+                try:
+                    return rk.router_logits(xh, gate, 16, pair=mode, bias=bias)
+                finally:
+                    rk.SFPI["gres"] = old
+
+            cmp(f"rgres[{rows},{'r4' if mode == 4 else 'r2'}]", lambda: run(True), lambda: run(False))
+    for name, r in results.items():  # postv3* (rejected, off): reported only
+        if isinstance(r, dict) and not name.startswith("postv3"):
+            assert r["bitwise"], (name, r)

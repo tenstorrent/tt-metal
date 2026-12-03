@@ -44,8 +44,25 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "router4")
 # fincoef: the post-stats finish op and the coefficient pass (mhc_coef) as one op (mhc_stats.mhc_fincoef)
 # coef3: the coefficient pass (and coefres) on the multi-modality layers too (select_rows in the kernel)
 NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
-A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET + NEW_SET else "0") == "1"
-       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss")}  # fmt: skip
+# a42 (stage 4, layer-chain rewrite), opt-in until measured (MAGI2_A42=1 or MAGI2_A36_<NAME>=1 each):
+# postv3: mhc_post_stats' mix as two SFPI passes of two outputs per column tile from compact coefficient tiles (no
+# per-tile coefficient broadcasts or operand copies per term; mode 0's arithmetic, bit-identical, self-checked)
+# postdeep: mhc_post_stats' stream / y CBs two units deep (reads overlap the stats phase; data movement only)
+# presk: the pre mix and the Sinkhorn kernel (hsk) as one op on disjoint cores (mhc_mix.mhc_mix_sk); bit-identical
+# prev3: the pre mix as one SFPI pass per column tile from a compact coefficient tile (mhc_mix mode 4); bit-identical
+# postv3ss: with postv3, the stats' sum of squares as SFPI passes over 7 + 7 + 2 tiles (same order; bit-identical)
+# Shared host a42k1: presk bitwise and faster (0.143 -> 0.098 ms at 928 rows); prev3 bitwise, ~no gain (the pre mix
+# is DRAM bound: 0.088 -> 0.086 ms); postv3 / postv3ss NOT bitwise and no faster (0.262 -> 0.281 ms: the post mix
+# is DRAM bound too, 0.185 ms without the stats), postdeep bitwise but slower (0.334 ms): those three stay out.
+# postrb: mhc_post_stats' unit reads / writes under one barrier each (a42dm1: bitwise, 0.266 -> 0.253 ms at 928 rows,
+# 0.474 -> 0.453 at 1888)
+A42_SET = ("presk", "prev3", "postrb")
+# postrm (opt-in until measured): mhc_post_stats' units dealt row-major (coefficient setup once per row tile per core)
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm")
+_A42 = os.environ.get("MAGI2_A42", "0") == "1"
+A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
+                         "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"
+       for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
 # compile and a device-to-host read of device 0's shards; the kernels are bit-identical in test_a36_kernels)

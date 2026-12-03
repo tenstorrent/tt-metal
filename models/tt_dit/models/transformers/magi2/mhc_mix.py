@@ -254,14 +254,53 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
             if got is not None:
                 return got
         half = False
+    kernels, cbs, phash = _sk_build(device, T, io, iters, eps, logits, half)
+    kernels[0].common_runtime_args = [m.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address()] + (
+        [mx.buffer_address()] if logits else [])
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
+def _cores_range(off: int, count: int, grid) -> ttnn.CoreRangeSet:
+    """Cores off ... off + count - 1 of the column-major order (core i = (i // grid.y, i % grid.y)) as rectangles."""
+    gy, ranges, i, end = grid.y, [], off, off + count
+    while i < end:
+        x, y = divmod(i, gy)
+        if y == 0 and end - i >= gy:
+            ncol = (end - i) // gy
+            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x, 0), ttnn.CoreCoord(x + ncol - 1, gy - 1)))
+            i += ncol * gy
+            continue
+        y_end = min(gy, y + (end - i))
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y_end - 1)))
+        i += y_end - y
+    return ttnn.CoreRangeSet(ranges)
+
+
+def _split_defines(units: int, ncores: int, off: int, grid) -> tuple[ttnn.CoreRangeSet, list[tuple[str, str]]]:
+    """(cores, work defines) of a deal of `units` over at most `ncores` cores starting at core `off` (a42: two
+    programs' kernels side by side in one op)."""
+    nc = min(units, ncores)
+    return _cores_range(off, nc, grid), [("MHC_TOTAL", str(units)), ("MHC_NCORES", str(nc)),
+                                          ("MHC_GRID_Y", str(grid.y)), ("MHC_CORE_OFF", str(off))]  # fmt: skip
+
+
+def _sk_build(device, T, io, iters, eps, logits, half, split=None):
+    """mhc_sinkhorn_steps' kernel and CB descriptors (cached); split = (ncores, first core) or None (whole grid)."""
+    m, col_sum, row_sum, out = io[0], io[-3], io[-2], io[-1]
     key =("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
-        ("logits",) if logits else ()) + (("half",) if half else ())
+        ("logits",) if logits else ()) + (("half",) if half else ()) + ((("split",) + tuple(split)) if split else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         units = (2 if half else 1) * (T // TILE)
-        _, cores = _plan(units, grid)
-        wd = _work_defines(units, grid)
+        if split:
+            cores, wd = _split_defines(units, split[0], split[1], grid)
+        else:
+            _, cores = _plan(units, grid)
+            wd = _work_defines(units, grid)
 
         def cb(index, tiles):
             return ttnn.CBDescriptor(
@@ -304,30 +343,71 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686301 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
-    kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [m.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address()] + (
-        [mx.buffer_address()] if logits else [])
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    return hit
+
+
+def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: ttnn.Tensor, col_sum: ttnn.Tensor,
+               row_sum: ttnn.Tensor, iters: int, eps: float, nn: int, sk_cores: int,
+               half: bool = True, mode: int = 0) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+    """a42 "presk": the pre mix mhc_mix(x, comb, n, n_out=1) (mode 0) and the Sinkhorn kernel
+    mhc_sinkhorn_steps(h, col_sum, row_sum, iters, eps, mx=mx, nn=nn, half=half) as ONE op: the same kernels side by
+    side on disjoint cores (the Sinkhorn's on the last `sk_cores` cores, the mix on the others). Returns (mix output,
+    h_res bf16 [.., T, nn]); both bit-identical to the separate ops (per-element work, no reduction across cores)."""
+    _check("x", x)
+    _check("comb", comb)
+    for name, t in (("h", h), ("mx", mx), ("col_sum", col_sum), ("row_sum", row_sum)):
+        assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), name
+    T, Cn = x.padded_shape[-2], x.padded_shape[-1]
+    C = Cn // n
+    assert T % TILE == 0 and C % TILE == 0 and Cn == n * C, x.padded_shape
+    assert comb.padded_shape[-2] == T and comb.padded_shape[-1] == TILE and comb.shape[-1] >= n, comb.shape
+    assert h.padded_shape[-1] == TILE and h.padded_shape[-2] == T and list(mx.padded_shape) == list(h.padded_shape)
+    assert mx.memory_config().buffer_type == h.memory_config().buffer_type
+    device = x.device()
+    grid = device.compute_with_storage_grid_size()
+    n_mix = grid.x * grid.y - sk_cores
+    assert 0 < n_mix and sk_cores > 0, (sk_cores, grid)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, x.shape[-2], C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         x.memory_config())  # fmt: skip
+    sk_out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(h.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                            device, h.memory_config())  # fmt: skip
+    mio = [x, comb, out]
+    assert mode in (0, 4), mode  # 4: a42 prev3 (bit-identical to 0)
+    mkey = (id(device), T, C, n, 1, False, mode) + tuple(t.memory_config().buffer_type for t in mio) + (
+        ("split", n_mix),)
+    mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, mode, split=(n_mix, 0))
+    sio = [h, mx, col_sum, row_sum, sk_out]
+    sk, scbs, shash = _sk_build(device, T, sio, iters, eps, True, half, split=(sk_cores, n_mix))
+    mk[0].common_runtime_args = [x.buffer_address(), x.buffer_address(), comb.buffer_address(), comb.buffer_address()]
+    mk[1].common_runtime_args = [out.buffer_address()]
+    sk[0].common_runtime_args = [h.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address(),
+                                 mx.buffer_address()]  # fmt: skip
+    sk[1].common_runtime_args = [sk_out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=list(mk) + list(sk), semaphores=[], cbs=list(mcbs) + list(scbs))
+    program.custom_program_hash = (zlib.crc32(repr((mhash, shash)).encode()) | (0x6D686342 << 32)) & ((1 << 64) - 1)
+    ttnn.generic_op([x, comb, h, mx, col_sum, row_sum, sk_out, out], program)
+    return out, sk_out
 
 
 def f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), ss_parts=0, parts=None):
+def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), ss_parts=0, parts=None, split=None):
     """The kernel and CB descriptors of one configuration (everything but the buffer addresses), cached.
-    ss_parts = q (a36 "pmss", mhc_mix_ss): quarter row-tile work units, partial square sums to `parts`."""
+    ss_parts = q (a36 "pmss", mhc_mix_ss): quarter row-tile work units, partial square sums to `parts`.
+    split = (ncores, first core) (a42 mhc_mix_sk): the deal over those cores only."""
     device = x.device()
     T, C = x.padded_shape[-2], x.padded_shape[-1] // n
     Ct = C // TILE
     n_coef = n_out * n + (n_out if has_y else 0)
     grid = device.compute_with_storage_grid_size()
     units = (T // TILE) * (ss_parts if ss_parts else Ct)
-    _, cores = _plan(units, grid)
-    wd = _work_defines(units, grid)
+    if split:
+        cores, wd = _split_defines(units, split[0], split[1], grid)
+    else:
+        _, cores = _plan(units, grid)
+        wd = _work_defines(units, grid)
     if ss_parts:
         assert n_out == 1 and not has_y and mode in (0, 3) and Ct % ss_parts == 0
         wd = wd + [("MHC_UNIT", str(Ct // ss_parts)), ("MHC_CB_SS", str(CB_SS)), ("MHC_CB_PART", str(CB_PART))]
@@ -359,6 +439,10 @@ def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), s
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
 
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    if mode == 4:  # a42 prev3: the 4-stream pre mix, one SFPI pass (5 fp32 dest slots: full sync)
+        assert n == 4 and n_out == 1 and not has_y and not ss_parts, (n, n_out, has_y, ss_parts)
+        compute_cfg.dst_full_sync_en = True
+        reader_defines = reader_defines + [("MHC_PRE_V3", "1")]
     if ss_parts:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[CB_SS] = ttnn.UnpackToDestMode.UnpackToDestFp32
