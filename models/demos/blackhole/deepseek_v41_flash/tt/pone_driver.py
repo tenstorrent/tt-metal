@@ -801,6 +801,7 @@ def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
     pp = gen.pp
     avoid = gen.paged.idx.reserved_all() if getattr(gen, "paged", None) is not None else set()
     phys, eff, hits = [None] * N, list(starts), set()
+    ctx = None  # (DSV41_PONE_PLACEMENT=ctx: the live context per user, read once a call, updated by each new claim)
     for i in range(N):
         st, slot = int(starts[i]), int(empty_slots[i])
         rid = request_ids[i] if request_ids is not None and i < len(request_ids) else None
@@ -838,16 +839,59 @@ def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
                 f"pone: piece at {st} of request {rid} has no P state and no cached prefix: computed from position 0"
             )
             eff[i] = 0
-        phys[i] = _claim_new(gen, slot, set(avoid) | {x for x in phys if x is not None})
+        new_len = int(totals[i]) if totals is not None else int(ends[i])
+        if ctx is None and placement() != "count":
+            ctx = live_context(gen)
+        phys[i] = _claim_new(gen, slot, set(avoid) | {x for x in phys if x is not None}, new_len, ctx)
     if len(set(phys)) != N:
         raise ValueError(f"pone: duplicate users {phys} for slots {empty_slots}")
     return phys, eff, hits
 
 
-def _claim_new(gen, slot, avoid):
+PLACEMENTS = ("count", "ctx", "fit")
+
+
+def placement():
+    """DSV41_PONE_PLACEMENT (read per call): ``count`` (default) = the rel7 adapter's choice below (claim_balanced counts the PREFILLS in progress per row;
+    decoding users do not count, so a new prompt can land next to a long decoder while another row is empty); ``ctx`` = audit-base's PLACEMENT rule
+    (state/pone_audit-base_to_sched.md 12-03 20:28Z): the row with the smallest total live context among rows with a free user (SlotTable.claim_least_context);
+    ``fit``: the row that gives the smallest busiest row after the admission, ties to the heaviest such row (best fit). APC hits keep their reserved user in
+    every mode (no cross-row copy at B=8)."""
+    v = os.environ.get("DSV41_PONE_PLACEMENT", "count").strip().lower()
+    if v not in PLACEMENTS:
+        raise ValueError(f"DSV41_PONE_PLACEMENT={v!r}: one of {PLACEMENTS}")
+    return v
+
+
+def live_context(gen):
+    """{physical user: tokens it holds or will hold} over the live users: the token book (prompt + every token fed in decode) or, for a prompt still in
+    prefill on P, its whole length (the life's total)"""
+    out = {}
+    book = getattr(gen, "book", None)
+    lives = gen.pp.lc.lives if getattr(gen, "pp", None) is not None else {}
+    for q in gen.slots.live:
+        n = int(book.n[q]) if book is not None else 0
+        life = lives.get(int(q))
+        out[int(q)] = max(n, int(life.total)) if life is not None else n
+    return out
+
+
+def _claim_new(gen, slot, avoid, new_len=0, ctx=None):
     """a free user for a new request: the rel7 adapter's choice (lowest in-row index when decode / slot buckets are on, else balanced over the rows when the rows have few prefill slots, else
-    the slot's own user), minus the users reserved for APC hits"""
+    the slot's own user), minus the users reserved for APC hits; DSV41_PONE_PLACEMENT=ctx: the least-context row (``placement``)
+    """
     U = getattr(gen, "U", None)
+    if U and ctx is not None:
+        rows = {}
+        for q, n in ctx.items():
+            if q in gen.slots.live:
+                rows[q // U] = rows.get(q // U, 0) + int(n)
+        mode = placement()
+        p = gen.slots.claim_least_context(slot, ctx, U, avoid, new_len=new_len, fit=mode == "fit")
+        gen_log(
+            f"pone placement {mode}: a new request of {int(new_len)} tokens -> user {p} (row {p // U}); live context per row before {dict(sorted(rows.items()))}"
+        )
+        return p
     load = {}
     for p_ in gen.inprog.users:
         load[p_ // U if U else 0] = load.get(p_ // U if U else 0, 0) + 1

@@ -242,6 +242,48 @@ class SlotTable:
         load[p // U] = load.get(p // U, 0) + 1
         return p
 
+    def claim_least_context(
+        self, logical: int, ctx: dict, users_per_row: int, avoid=(), full_rows=(), new_len: int = 0, fit: bool = False
+    ) -> int:
+        """Prefill of a NEW request (pone, DSV41_PONE_PLACEMENT=ctx; audit-base's PLACEMENT rule 12-03): the free model user of the mesh row with the SMALLEST
+        total live context (``ctx`` {physical user: tokens it holds or will hold}; a decode round runs at the busiest row: every row's users scan their whole
+        context and the rows meet at each layer's CCL), among rows with a free user; ties: fewer live users, then the lower row, then the logical slot's own
+        user, then the lowest user. ``fit`` (DSV41_PONE_PLACEMENT=fit): the row whose choice gives the smallest busiest row after the admission, ties to
+        the HEAVIEST such row (best fit: a short prompt pairs with a long decoder and the light rows keep their free users for the next long prompt).
+        The new user enters ``ctx`` with ``new_len`` (a later new prompt of the same call sees it). Free logical slots hold no state: the swap is
+        invisible to the plugin. Returns the physical user.
+        """
+        if not 0 <= logical < self.n_logical:
+            raise ValueError(f"empty slot {logical} outside 0..{self.n_logical - 1}")
+        U = users_per_row
+        row_ctx, live_row = {}, {}
+        for q in self.live:
+            row_ctx[q // U] = row_ctx.get(q // U, 0) + int(ctx.get(q, 0))
+            live_row[q // U] = live_row.get(q // U, 0) + 1
+        self.dodge(logical, avoid)
+        free = [
+            j
+            for j in range(self.n_logical)
+            if j == logical or (self.phys[j] not in self.live and self.phys[j] not in avoid)
+        ]
+        n_rows = -(-self.n_phys // U)
+
+        def after(r):  # the busiest row once the new prompt sits on row r
+            return max([row_ctx.get(x, 0) for x in range(n_rows) if x != r] + [row_ctx.get(r, 0) + int(new_len)])
+
+        def key(j):
+            r = self.phys[j] // U
+            lead = (after(r), -row_ctx.get(r, 0)) if fit else (row_ctx.get(r, 0),)
+            return (r in full_rows, *lead, live_row.get(r, 0), r, j != logical, self.phys[j])
+
+        best = min(free, key=key)
+        if best != logical:
+            self.phys[logical], self.phys[best] = self.phys[best], self.phys[logical]
+        p = self.phys[logical]
+        self.live.add(p)
+        ctx[p] = int(new_len)
+        return p
+
     def users_needed(self, users_per_row: int, extra=()) -> int:
         """1 + the highest in-row index of the live users (and ``extra`` physical users, e.g. parked ones): the decode bucket must cover them. 1 when nothing is live."""
         U = users_per_row

@@ -1,0 +1,269 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone G0 (CPU, no device): the placement of a new request's model user (DSV41_PONE_PLACEMENT; audit-base's PLACEMENT rule 12-03).
+
+A decode round runs at the BUSIEST mesh row (each row's users scan their whole context; the rows meet at every layer's CCL), so a new request goes to the
+row with the smallest total live context among rows with a free user (``ctx``). The default (``count``) is the rel7 adapter's choice: claim_balanced counts
+only the prefills in progress per row, so a new prompt can land next to a long decoder while another row is empty.
+
+* SlotTable.claim_least_context: the row choice, its ties, APC-reserved users avoided, the context book updated for the next claim of the same call;
+* pone_driver.place on the FakeAdapter of test_pone_sched_cpu: ``count`` unchanged; ``ctx`` puts the second long prompt on another row;
+* the plugin's REAL TTScheduler (vllm_tt_plugin.scheduler, pone's own capabilities from pone_driver.plugin_capabilities; skipped without the plugin): seeded
+  arrival traces with AgentX-like lengths driven through schedule() / update_from_output(); new requests get the first free state slot (the runner's
+  _alloc_prefill_state_slots), their users come from pone_driver.prefill_forward; the busiest row's live context is tracked at every step for both modes.
+
+Run: python -m pytest --noconftest models/demos/blackhole/deepseek_v41_flash/tests/test_pone_placement_cpu.py (torch; the scheduler part needs vllm + vllm_tt_plugin).
+"""
+
+import random
+from pathlib import Path
+
+import pytest
+
+from models.demos.blackhole.deepseek_v41_flash.tests import test_pone_sched_cpu as TS
+from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
+
+U = 2  # B=8 over 4 mesh rows
+
+
+def _rows(slots, ctx, users_per_row=U):
+    out = {}
+    for q in slots.live:
+        out[q // users_per_row] = out.get(q // users_per_row, 0) + ctx.get(q, 0)
+    return out
+
+
+# ---- SlotTable.claim_least_context ----------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_least_context_row_wins_over_fewer_users():
+    t = VS.SlotTable(8, 8)
+    t.live.update({0, 2, 3})  # row 0: one long user; row 1: two short users
+    ctx = {0: 40000, 2: 1000, 3: 1000}
+    p = t.claim_least_context(4, ctx, U, new_len=30000)
+    assert p // U == 2  # rows 2 / 3 are empty: the lowest of them
+    q = t.claim_least_context(5, ctx, U, new_len=30000)
+    assert q // U == 3  # row 2 now holds 30000: row 3 (empty) next
+    r = t.claim_least_context(6, ctx, U, new_len=500)
+    # row 1 is full (users 2, 3); rows 0 / 2 / 3 hold 40000 / 30000 / 30000: rows 2 and 3 tie (one live user each), the lower row wins
+    assert r // U == 2 and ctx[r] == 500 and len(t.live) == 6 and sorted(t.phys) == list(range(8))
+
+
+def test_ties_fewer_live_users_then_lower_row():
+    t = VS.SlotTable(8, 8)
+    t.live.update({0, 1, 2})
+    ctx = {0: 500, 1: 500, 2: 1000}  # rows 0 and 1 both 1000 tokens; row 0 has 2 users (full), row 1 has 1
+    p = t.claim_least_context(7, ctx, U, new_len=10)
+    assert p // U == 2  # empty rows 2 and 3 tie at 0: the lower row
+    t2 = VS.SlotTable(8, 8)
+    t2.live.update({0, 2, 4, 6})
+    ctx2 = {0: 100, 2: 100, 4: 100, 6: 100}
+    assert t2.claim_least_context(1, ctx2, U) // U == 0  # all rows equal: the lower row, its free user
+
+
+def test_reserved_users_are_avoided_and_slot_map_stays_a_permutation():
+    t = VS.SlotTable(8, 8)
+    t.live.update({0})
+    ctx = {0: 9000}
+    p = t.claim_least_context(1, ctx, U, avoid={2, 3}, new_len=100)  # row 1's users are reserved for APC hits
+    assert p not in {2, 3} and p // U == 2
+    assert sorted(t.phys) == list(range(8)) and t.physical(1) == p
+
+
+# ---- pone_driver.place on the fake adapter -------------------------------------------------------------------------------------------------------------------------------
+
+
+def _two_long_then_short(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("DSV41_PONE_PLACEMENT", raising=False)
+    else:
+        monkeypatch.setenv("DSV41_PONE_PLACEMENT", mode)
+    monkeypatch.setattr(PD, "gen_log", lambda *_: None)
+    a = TS.FakeAdapter(n=8, B=8)
+    TS._call(a, [(0, "A", TS._tok(4000, 1), 0, 4000)])  # A decodes on its user (4000 tokens)
+    TS._call(a, [(1, "B", TS._tok(500, 2), 0, 500)])  # B short
+    TS._call(a, [(2, "C", TS._tok(4500, 3), 0, 4500)])  # C long: where does it go?
+    return a, {r: a.slots.physical(s) // U for r, s in (("A", 0), ("B", 1), ("C", 2))}
+
+
+def test_count_mode_is_the_default_and_unchanged(monkeypatch):
+    _, rows_default = _two_long_then_short(monkeypatch, None)
+    _, rows_count = _two_long_then_short(monkeypatch, "count")
+    assert rows_default == rows_count
+
+
+def test_ctx_mode_never_stacks_two_long_prompts_while_a_row_is_free(monkeypatch):
+    a, rows = _two_long_then_short(monkeypatch, "ctx")
+    assert rows["C"] != rows["A"]
+    ctx = PD.live_context(a)
+    per_row = _rows(a.slots, ctx)
+    assert max(per_row.values()) == 4500 and ctx[a.slots.physical(0)] == 4000
+
+
+def test_bad_mode_fails_loudly(monkeypatch):
+    monkeypatch.setenv("DSV41_PONE_PLACEMENT", "fewest")
+    try:
+        PD.placement()
+    except ValueError as e:
+        assert "fewest" in str(e)
+    else:
+        raise AssertionError("an unknown DSV41_PONE_PLACEMENT must raise")
+
+
+# ---- the plugin's real scheduler -----------------------------------------------------------------------------------------------------------------------------------
+
+
+def _plugin():
+    try:
+        import vllm_tt_plugin
+        from vllm_tt_plugin.scheduler import TTScheduler  # noqa: F401
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"vllm_tt_plugin not importable: {e!r}")
+    root = Path(vllm_tt_plugin.__file__).resolve().parents[2]
+    helper = root / "tests" / "test_prefill_step_unit.py"
+    if not helper.exists():
+        pytest.skip(f"the plugin's scheduler test helper is not at {helper}")
+    import importlib.util
+    import sys
+
+    sys.path.insert(0, str(root))
+    spec = importlib.util.spec_from_file_location("tests.test_prefill_step_unit", helper)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["tests.test_prefill_step_unit"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _simulate(monkeypatch, mode, seed, n_req=24, B=8, closed=False, check=None):
+    """one seeded trace through the REAL TTScheduler -> per-step live context of the busiest row. closed: AgentX-like closed loop (B conversations, the
+    next turn of a conversation arrives 0..3 steps after its previous one finished, its prompt = the previous context + a new suffix); else open arrivals.
+    check(slots, ctx, chosen_user, new_len, avoid) runs at every new claim (the rule's own property)."""
+    H = _plugin()
+    monkeypatch.setenv("DSV41_PONE_PLACEMENT", mode)
+    monkeypatch.setenv("DSV41_PONE_MAX_PARTIAL", "1")
+    monkeypatch.setattr(PD, "gen_log", lambda *_: None)
+    monkeypatch.setattr(
+        PD, "fabric_capability", lambda: {}
+    )  # (the mesh's fabric payload: device only, not a scheduler input)
+    if check is not None:
+        orig = VS.SlotTable.claim_least_context
+
+        def wrapped(self, logical, ctx, users_per_row, avoid=(), full_rows=(), new_len=0, fit=False):
+            before = (set(self.live), dict(ctx), list(self.phys))
+            p = orig(self, logical, ctx, users_per_row, avoid, full_rows, new_len, fit)
+            check(before, p, new_len, set(avoid), users_per_row)
+            return p
+
+        monkeypatch.setattr(VS.SlotTable, "claim_least_context", wrapped)
+    caps = PD.plugin_capabilities(512, TS._cap())
+    s = H._sched(max_num_seqs=B, max_model_len=40960, budget=8192, **caps)
+    a = TS.FakeAdapter(n=B, B=B)
+    a.m.Up = 1  # (the server: DSV41_PREFILL_UP=1 < U, so count is claim_balanced)
+    rng = random.Random(seed)
+    sizes = [600, 1500, 2500, 4000, 9000, 16000, 24000, 32000]
+    queue, step, slot_of, worst, done = [], 0, {}, [], 0
+    if closed:
+        conv = {c: dict(ctx=0, turns=rng.randrange(2, 6)) for c in range(B)}
+        for c in conv:
+            queue.append((rng.randrange(0, 4), c))
+        total = sum(v["turns"] for v in conv.values())
+    else:
+        lens = [rng.choice(sizes) + rng.randrange(0, 400) for _ in range(n_req)]
+        queue = [(t, i) for t, i in zip(sorted(rng.sample(range(0, 6 * n_req), n_req)), range(n_req))]
+        total = n_req
+    toks, owner, sent = {}, {}, 0
+    while (queue or s.requests) and step < 6000:
+        queue.sort()
+        while queue and queue[0][0] <= step:
+            _, k = queue.pop(0)
+            rid = f"r{sent}"
+            if closed:
+                c = conv[k]
+                n = min(
+                    36000, c["ctx"] + rng.choice([600, 1500, 3000, 5000]) + (rng.choice(sizes) if c["ctx"] == 0 else 0)
+                )
+                owner[rid] = k
+            else:
+                n = lens[k]
+            out_n = rng.randrange(8, 64)
+            toks[rid] = TS._tok(n, 10 + sent)
+            s.add_request(H._req(rid, n, max_tokens=out_n, tok=10 + sent % 4000))
+            sent += 1
+        out = s.schedule()
+        sched = dict(out.num_scheduled_tokens)
+        ids = list(sched)
+        for rid in ids:
+            r = s.requests[rid]
+            done_before = r.num_computed_tokens - sched[rid]  # (schedule() already advanced num_computed_tokens)
+            if done_before < r.num_prompt_tokens:  # a prefill piece
+                if rid not in slot_of:
+                    used = set(slot_of.values())
+                    slot_of[rid] = min(sl for sl in range(B) if sl not in used)  # (the runner: first free state slot)
+                TS._call(a, [(slot_of[rid], rid, toks[rid], done_before, done_before + sched[rid])])
+            else:  # a decode step: the user's context grows by one
+                p = a.slots.physical(slot_of[rid])
+                a.book.note_fed(p, int(a.book.n[p]), 7)
+        tk = [[] if s.requests[r].num_computed_tokens < s.requests[r].num_tokens else [7] for r in ids]
+        mro = H.ModelRunnerOutput(
+            req_ids=ids,
+            req_id_to_index={r: i for i, r in enumerate(ids)},
+            sampled_token_ids=tk,
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
+        s.update_from_output(out, mro)
+        for rid in [r for r in ids if r not in s.requests]:  # finished
+            p = a.slots.physical(slot_of[rid])
+            n_ctx = int(a.book.n[p])
+            a.release_request(slot_of.pop(rid))
+            done += 1
+            if closed:
+                c = conv[owner[rid]]
+                c["ctx"], c["turns"] = n_ctx, c["turns"] - 1
+                if c["turns"] > 0:
+                    queue.append((step + 1 + rng.randrange(0, 4), owner[rid]))
+        rows = _rows(a.slots, PD.live_context(a), a.U)
+        worst.append(max(rows.values(), default=0))
+        step += 1
+    assert not queue and not s.requests and done == total, f"trace {seed} did not drain in {step} steps"
+    assert not a.slots.live and sorted(a.slots.phys) == list(range(B)) and all(int(x) == 0 for x in a.book.n)
+    return worst
+
+
+def _rule_check(fit):
+    """the admission picked a row of minimal live context (ctx) / minimal busiest-row-after (fit) among the rows with a free user"""
+
+    def check(before, p, new_len, avoid, U):
+        live, ctx, phys = before
+        load = {}
+        for q in live:
+            load[q // U] = load.get(q // U, 0) + ctx.get(q, 0)
+        rows = {q // U for q in phys if q not in live and q not in avoid}
+        if not rows:
+            return
+        n_rows = 4
+        if fit:
+            after = lambda r: max(
+                [load.get(x, 0) for x in range(n_rows) if x != r] + [load.get(r, 0) + new_len]
+            )  # noqa: E731
+            assert after(p // U) == min(after(r) for r in rows)
+        else:
+            assert load.get(p // U, 0) == min(load.get(r, 0) for r in rows)
+
+    return check
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("mode", ["ctx", "fit"])
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_real_scheduler_drains_and_every_admission_follows_the_rule(monkeypatch, seed, mode, closed):
+    w = _simulate(monkeypatch, mode, seed, closed=closed, check=_rule_check(mode == "fit"))
+    assert len(w) > 0 and max(w) > 0
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_real_scheduler_count_mode_unchanged_and_drains(monkeypatch, closed):
+    w = _simulate(monkeypatch, "count", 1, closed=closed)
+    assert len(w) > 0
