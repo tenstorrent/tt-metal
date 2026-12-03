@@ -2416,3 +2416,34 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
   both gate kinds, bfp8 full gate, bfp4 broadcast gate); `test_regime_gate_dtype` (12 cases: the R1e B-tail row with
   the bias and gate in different dtypes incl. bfp8 B / bias + fp32 or bfp4 gate, R1e full gate, R1b-bank, R1g, R1a
   split lines, R1a multi-K-block, each asserting its regime).
+
+## Refinement 2 — Sharded residual / gate (`addcmul_memory = sharded`)
+- Date: 2026-12-03
+- What was done: `SUPPORTED["addcmul_memory"]` widened to `["interleaved", "sharded"]`. No kernel or descriptor change
+  was needed. The reader already builds the residual and gate `TensorAccessor`s from the tensors (`TensorAccessorArgs`
+  CT args + address RT), and `out_rows::read_row` addresses a folded tile row by page id (`trow · n_tiles + col`), so a
+  sharded page resolves to its owning core: a real cross-core gather. That is the accepted mechanism, because the op's
+  split is independent of the caller's shard grid. Confirmed on device under every regime path that maps residual /
+  gate columns differently: R1a multi-K-block (residual_rows < block_m), R1a full gate deep K, R1a split lines,
+  R1b-bank (strided column map + bank_perm slot order, broadcast and full gate), R1e (the B-tail gate row, broadcast
+  and full gate), R1g. Each plan asserts its regime tag.
+  - L1 budget: `_l1_tensor_bytes_per_core` already counts a sharded L1 tensor's largest shard. `all_l1_block` (A,
+    residual, gate, output block-sharded in L1, B / bias L1 interleaved) passes, and model-sized sharded residuals
+    (4096 × 4096 bf16 block-sharded over 64 cores, 512 KB per core) still solve and keep their regime.
+  - DRAM-only choices: bank runs / bank-local placement (`_bank_run_banks(b)`, `_bank_homes(b)`) key on B only, and
+    the tail-write policy (`bank_tail_policy`) keys on the output only. None of them looks at the residual / gate
+    placement, so a sharded residual / gate cannot turn one on. The split ranking prices an L1 residual / gate at
+    `L1_READ_COST` (`r_in_l1` / `g_in_l1`), which is right for an L1 shard.
+  - Zero-copy shard-backed CBs stay the design's deferred regime row, as the refinement directs.
+  - Reused: the whole accessor path (reader rows code, the CBs, the L1 budget). Added: the SUPPORTED value and a
+    regime-pinned test.
+- Accuracy achieved (HiFi4, fp32 DEST, bf16, 256×512×384, scalar −0.75): PCC 0.999998–1.000000, relative RMS
+  1.68e-3–1.70e-3 on residual_l1_{height,width,block}, gate_l1_{height,width}, gate_full_l1_{height,width,block},
+  all_l1_block. These match the interleaved baseline (~1.7e-3).
+- Golden test progress: 9/9 sharded `test_op_feature` cells pass (`residual_l1_*`, `gate_l1_*`, `gate_full_l1_*`,
+  `all_l1_block`). The interleaved paths are byte-identical (only a SUPPORTED list changed), so the prior golden
+  baseline and the perf-focus device time are unchanged by construction.
+- Issues encountered: None.
+- Tests added: `test_regime_sharded_addcmul` in `test_gen_dit_minimal_matmul_addcmul_fused_regimes.py`: 8 cases, with
+  the residual and / or the gate height / width / block sharded over up to the whole grid, on R1a multi-K-block, R1a
+  full gate, R1a split lines, R1b-bank (2), R1e (2) and R1g.

@@ -95,7 +95,7 @@ Every `ValueError` and refusal message starts with `gen_dit_minimal_matmul_addcm
 | Shape | `(..., M, K)`, rank ≥ 2 | `(..., K, N)`, leading 1s | `(..., M, N)`, folded rows = A's | broadcast `(N,)` / `[1.., 1, N]`; full `(..., M, N)`, folded rows = A's | `(..., N)`, leading 1s |
 | Dtype | bf16 / bfp8 / bfp4 / fp32 | same four | B's dtype | four (Phase 0: bf16) | four |
 | Layout | TILE | TILE | TILE | TILE | TILE |
-| Memory | DRAM / L1, interleaved / sharded | same (+ DRAM width-sharded) | same (Phase 0: interleaved) | same (Phase 0: interleaved) | same |
+| Memory | DRAM / L1, interleaved / sharded | same (+ DRAM width-sharded) | same (+ L1 height / width / block sharded, Refinement 2) | same (+ L1 sharded, Refinement 2) | same |
 | Padding | zero (relied on: padded K contributes 0) | zero | zero; padded rows / columns feed only discarded output tiles | zero | zero |
 
 ### Output

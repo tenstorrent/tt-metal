@@ -155,7 +155,55 @@ def test_regime_gate_dtype(device, case, gate_dtype, wdt):
     _run_regime(device, case, gate_dtype=gate_dtype, wdt_override=wdt)
 
 
-def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None):
+# Refinement 2: the residual and / or the gate sharded in L1 (addcmul_memory = sharded) on every regime path. The op
+# picks its split independently of the caller's shard grid, so each core's residual / gate tiles are gathered from the
+# owning cores through the TensorAccessor page map (trow * n_tiles + col) -- under R1b-bank's strided column map and
+# bank_perm slot order, R1e's B-tail gate row, R1g's M-block walk, the R1a split lines and the multi-K-block walk.
+SHARD_CASES = [
+    # case, residual strategy, gate strategy (None: DRAM interleaved)
+    ("r1a_multi_kblock_rows_lt_block", "block", "width"),
+    ("r1a_full_gate_deep_k", "height", "block"),
+    ("r1a_split_lines", "width", None),
+    ("r1b_bank_prompt", "block", "width"),
+    ("r1b_bank_full_gate", "width", "height"),
+    ("r1e_tall_bias_gate_tail", "height", "width"),
+    ("r1e_tall_full_gate", "block", "height"),
+    ("r1g_output_heavy", "height", "width"),
+]
+
+
+def _shard_mc(shape, strategy, grid):
+    """L1 sharded config over `shape`'s tiles on up to the device grid (whole tiles per shard, as many cores as divide
+    the tiles), so model-sized residuals fit."""
+    rows, cols = shape[-2] if len(shape) > 1 else 1, shape[-1]
+    rows = -(-rows // 32) * 32
+    tr, tc = rows // 32, cols // 32
+    ml = {"height": ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "width": ttnn.TensorMemoryLayout.WIDTH_SHARDED}
+    if strategy == "block":
+        gy = next(d for d in range(min(grid.y, tr), 0, -1) if tr % d == 0)
+        gx = next(d for d in range(min(grid.x, tc), 0, -1) if tc % d == 0)
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+        spec = ttnn.ShardSpec(cores, [rows // gy, cols // gx], ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, spec)
+    units = tr if strategy == "height" else tc
+    n = next(d for d in range(min(grid.x * grid.y, units), 0, -1) if units % d == 0)
+    cores = ttnn.num_cores_to_corerangeset(n, grid, True)
+    shard = [rows // n, cols] if strategy == "height" else [rows, cols // n]
+    return ttnn.MemoryConfig(
+        ml[strategy], ttnn.BufferType.L1, ttnn.ShardSpec(cores, shard, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+@pytest.mark.parametrize(
+    "case,r_strategy,g_strategy",
+    SHARD_CASES,
+    ids=[f"{c}-r_{r}-g_{g}" for c, r, g in SHARD_CASES],
+)
+def test_regime_sharded_addcmul(device, case, r_strategy, g_strategy):
+    _run_regime(device, case, r_shard=r_strategy, g_shard=g_strategy)
+
+
+def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_shard=None, g_shard=None):
     a_shape, b_shape, g_shape, has_bias, wdt, fid, want, rows_check = CASES[case]
     wdt = wdt_override or wdt
     grid = device.compute_with_storage_grid_size()
@@ -169,8 +217,10 @@ def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None):
     G = torch.randn(g_shape) * 0.5 + 1.0
     Z = torch.randn(1, n) * 0.5 if has_bias else None
     scalar = -0.75
-    to = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
-    tA, tB, tR, tG = to(A, ttnn.bfloat16), to(W, wdt), to(R, wdt), to(G, gate_dtype)
+    to = lambda t, dt, mc=None: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    r_mc = _shard_mc(list(R.shape), r_shard, grid) if r_shard else None
+    g_mc = _shard_mc(list(G.shape), g_shard, grid) if g_shard else None
+    tA, tB, tR, tG = to(A, ttnn.bfloat16), to(W, wdt), to(R, wdt, r_mc), to(G, gate_dtype, g_mc)
     tZ = to(Z, wdt) if has_bias else None
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True, math_approx_mode=False)
 

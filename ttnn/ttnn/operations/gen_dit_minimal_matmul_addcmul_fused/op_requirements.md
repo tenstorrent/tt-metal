@@ -89,7 +89,7 @@ built once per block (not per tile row), and the bf16 broadcast path, which is t
 fp32-gate tests pass; `verify_supported` shows 0 supported_fail / xpass_drift / xfail_wrong_mode; acceptance and
 precision-baseline tests stay green; Qwen wo and FLUX to_out device time does not regress (> 2 %).
 
-### [ ] Refinement 2 — Sharded residual / gate (`addcmul_memory = sharded`)
+### [x] Refinement 2 — Sharded residual / gate (`addcmul_memory = sharded`)
 
 **Goal**: add `"sharded"` to `SUPPORTED["addcmul_memory"]`, so the residual and / or the gate may be height-, width- or
 block-sharded in L1. This moves the 9 sharded `test_op_feature` cells (`residual_l1_{height,width,block}`,

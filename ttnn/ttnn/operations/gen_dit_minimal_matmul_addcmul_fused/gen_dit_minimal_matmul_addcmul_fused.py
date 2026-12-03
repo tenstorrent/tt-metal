@@ -120,8 +120,10 @@ SUPPORTED = {
     "fp32_dest_acc_en": [True, False],
     # bias: FPU row-broadcast add inside the epilogue chain (Realization #5).
     "bias": ["none", "bias"],
-    # Phase 0: the residual and the gate interleaved (DRAM or L1), read through TensorAccessor.
-    "addcmul_memory": ["interleaved"],
+    # The residual and the gate interleaved (DRAM or L1) or sharded in L1 (height / width / block): read through
+    # TensorAccessor by folded tile row (trow * n_tiles + col), so a sharded page resolves to its owning core -- a
+    # cross-core gather, since the op picks its own split independently of the caller's shard grid (Refinement 2).
+    "addcmul_memory": ["interleaved", "sharded"],
     # broadcast: one gate row in cb_gate_row (UnaryBcast<Row>); full: the gate streamed with the residual.
     "gate": ["broadcast", "full"],
     # ceil per image along M, ceil(K/32) / ceil(N/32); zero tile padding makes padded K contribute 0 and padded
