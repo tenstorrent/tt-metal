@@ -79,7 +79,8 @@ MASK_CORE_MAX_ROW = 2048  # the batched (key-mask) core is used up to this S_pad
 
 Q_CHUNK = 256  # windowed core
 QKV_FUSE_FIDELITY = "hifi2"  # epilogue fidelity of the fused qkv + norm + RoPE kernel
-GATE_FUSE_MIN_ROWS_PER_CORE = 4  # tile rows per core below which the per-panel weight multicast dominates
+GATE_FUSE_MIN_ROWS_PER_CORE = 2  # tile rows per core below which the per-panel weight multicast dominates (B8 is at 1)
+GATE_CREDIT = 3  # alternating weight-sender cores of gated_proj (credit protocol)
 PAD_MAX_ROW = 1024  # largest S_pad that carries key padding as a bias-channel tile
 PAD_CHUNKS = (256, 256)  # (q, k) SDPA chunks of the bias route for S_pad > 512
 PAD_ATTN_WRITER_DEPTH = 16  # gated_proj: attn panels read ahead by the writer on the bias route
@@ -480,7 +481,7 @@ class GatedAttention(LightweightModule):
             ) is not None:
                 out = gated_proj(
                     x, self.w_gate, attn, out_dtype=gdt, mm_fid=_FID_NAME[str(self.mm_fid)], fp32=False,
-                    accurate=False, attn_head_tiles=ahd, attn_writer=aw, w_o=self.w_o, o_dtype=odt,
+                    accurate=False, attn_head_tiles=ahd, attn_writer=aw, w_o=self.w_o, o_dtype=odt, credit=GATE_CREDIT,
                 )
                 ttnn.deallocate(attn)
                 return out
@@ -488,9 +489,10 @@ class GatedAttention(LightweightModule):
             gated = gated_proj(
                 x, self.w_gate, attn, out_dtype=gdt, mm_fid=_FID_NAME[str(self.mm_fid)], fp32=False, accurate=False,
                 attn_head_tiles=ahd, attn_writer=min(PAD_ATTN_WRITER_DEPTH, self.w_gate.shape[-1] // TILE // pw) if ahd else 0,
+                credit=GATE_CREDIT,
             )
             ttnn.deallocate(attn)
-            out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype)
+            out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype, o_delta=True)
             ttnn.deallocate(gated)
             return out
         sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
@@ -513,13 +515,18 @@ class GatedAttention(LightweightModule):
         gated = ttnn.multiply(attn, gate, memory_config=dram, dtype=gdt, input_tensor_b_activations=[sig])
         ttnn.deallocate(attn)
         ttnn.deallocate(gate)
-        out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype)
+        out = self._linear(gated, self.w_o, out_dtype or p.residual_dtype, o_delta=True)
         ttnn.deallocate(gated)
         return out
 
-    def _linear(self, x, w, out_dtype):
-        """x [1, 1, M, K] @ w [K, N] with explicit tuned configs: row-owning matmul, minimal_matmul, 2D multicast."""
+    def _linear(self, x, w, out_dtype, o_delta=False):
+        """x [1, 1, M, K] @ w [K, N] with explicit tuned configs: row-owning matmul, minimal_matmul, 2D multicast.
+        o_delta: the output is a residual delta, placed in L1 when it fits (mlp.attn_o_l1_config)."""
         dram = ttnn.DRAM_MEMORY_CONFIG
+        if o_delta:
+            from models.demos.pplx_embed_v2_context.tt import mlp as _mlp
+
+            dram = _mlp.attn_o_l1_config(x.device(), x.shape[-2], w.shape[-1], out_dtype) or dram
         m, k, n = x.shape[-2], x.shape[-1], w.shape[-1]
         if mc.mm_row.use_row(x.device(), m, k, n, x.dtype, w.dtype, True):
             return mc.mm_row.row_matmul(x, w, out_dtype=out_dtype, fidelity=self.mm_fid, fp32_acc=True)

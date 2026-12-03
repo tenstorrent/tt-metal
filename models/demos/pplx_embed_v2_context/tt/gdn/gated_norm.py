@@ -22,7 +22,10 @@ import ttnn
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TILE = 32
 TB = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
-FID = ttnn.MathFidelity.HiFi3  # HiFi2 drops the per-chunk cosine of very short rows below 0.99
+FID = ttnn.MathFidelity.HiFi2  # very short rows run on the precise twin
+# DRAM hot spot: every core read the same Vt weight tiles and the same 1/V tile at kernel start. The weight and 1/V
+# tensors hold REP identical copies and core i reads copy i % REP.
+REP = 16
 
 
 class GatedNorm:
@@ -32,11 +35,11 @@ class GatedNorm:
         self.device, self.eps, self.H, self.V, self.Vt = device, float(eps), num_heads, v, v // TILE
         dram = ttnn.DRAM_MEMORY_CONFIG
         self.w_full = ttnn.from_torch(
-            weight.float().reshape(1, v).expand(TILE, v).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            weight.float().reshape(1, v).expand(TILE * REP, v).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
             device=device, memory_config=dram,
-        )  # every row = the norm weight
+        )  # every row = the norm weight; REP tile rows (copy r = pages r*Vt .. r*Vt + Vt-1)
         self.inv_v = ttnn.from_torch(
-            torch.full((TILE, TILE), 1.0 / v), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+            torch.full((TILE * REP, TILE), 1.0 / v), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
             memory_config=dram,
         )
         g = device.compute_with_storage_grid_size()
@@ -63,7 +66,7 @@ class GatedNorm:
                 break
             x, y = i % self.gx, i // self.gx
             rd_rt[x][y] = [o.buffer_address(), z.buffer_address(), self.w_full.buffer_address(),
-                           self.inv_v.buffer_address(), start, cnt]  # fmt: skip
+                           self.inv_v.buffer_address(), start, cnt, i % REP]  # fmt: skip
             wr_rt[x][y] = [out.buffer_address(), start, cnt]
             cp_rt[x][y] = [cnt]
             ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)))

@@ -30,6 +30,9 @@ _FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3
 _FID_INT = {"lofi": 0, "hifi2": 2, "hifi3": 3, "hifi4": 4}
 CB_BUDGET = 1100 * 1024  # as mm_config.MM_CB_BUDGET (the L1 residual stream shares L1)
 PW = 4
+# The weight sender's writer (NOC1) reads the panels from DRAM while its reader multicasts on NOC0, with a single-sender
+# credit handshake (3-panel weight CB; kernels/qkv_nr reader.cpp / writer.cpp WREAD): 8x512 259 -> 187 us, 16x512
+# 302 -> 264, 32x512 470 -> 450 (op alone, trace replay). Bit-identical.
 
 
 def _f32_bits(x: float) -> int:
@@ -40,11 +43,11 @@ def _acc(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-def _cb_list(rmax, kt, dt, x_dtype, w_dtype, cs_dtype, out_dtype):
+def _cb_list(rmax, kt, dt, x_dtype, w_dtype, cs_dtype, out_dtype, wd=2):
     """(cb index, pages, dtype) of the program."""
     return [
         (0, max(1, rmax) * kt, x_dtype),
-        (1, 2 * kt * PW, w_dtype),
+        (1, wd * kt * PW, w_dtype),
         (2, max(1, rmax) * dt, cs_dtype),
         (3, max(1, rmax) * dt, cs_dtype),
         (4, 1, ttnn.bfloat16),
@@ -75,13 +78,13 @@ def _units(mt, hpr, num_cores):
     return out
 
 
-def plan(device, m_rows, k, d, x_dtype, w_dtype, cs_dtype, out_dtype, hpr=12):
+def plan(device, m_rows, k, d, x_dtype, w_dtype, cs_dtype, out_dtype, hpr=12, wd=2):
     """rows per core max, or None when the resident rows exceed the CB budget."""
     if any(t not in _TB for t in (x_dtype, w_dtype, cs_dtype, out_dtype)) or k % TILE or d != 2 * PW * TILE:
         return None
     g = device.compute_with_storage_grid_size()
     rmax = max(1, max(nr for _, nr, _, _ in _units(m_rows // TILE, hpr, g.x * g.y)))
-    total = sum(p * _TB[t] for _, p, t in _cb_list(rmax, k // TILE, d // TILE, x_dtype, w_dtype, cs_dtype, out_dtype))
+    total = sum(p * _TB[t] for _, p, t in _cb_list(rmax, k // TILE, d // TILE, x_dtype, w_dtype, cs_dtype, out_dtype, wd))
     total += (2 + rmax) * _TB[out_dtype]  # bias-channel pad tiles (cb 27)
     return rmax if total <= CB_BUDGET else None
 
@@ -101,6 +104,8 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
     if plan(device, m_rows, k, d, x.dtype, w.dtype, cos.dtype, out_dtype, hpr) is None:
         raise ValueError("qkv_norm_rope: no plan (CB budget)")
     mt, kt, nt, dt = m_rows // TILE, k // TILE, n // TILE, d // TILE
+    wr = plan(device, m_rows, k, d, x.dtype, w.dtype, cos.dtype, out_dtype, hpr, wd=3) is not None  # else reader-side reads
+    wd = 3 if wr else 2
     s_rows = rows_per_batch or m_rows
     if m_rows % s_rows or s_rows % TILE:
         raise ValueError(f"qkv_norm_rope: rows_per_batch {s_rows} must divide {m_rows}")
@@ -133,7 +138,7 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
         is_sender = int(c.x == 0 and c.y == 0)
         rd_rt.append(((c.x, c.y), [*in_addrs, r0, nr, is_sender, lo.x, lo.y, lo.x, lo.y, hi.x, hi.y]))
         wr_rt.append(((c.x, c.y), [*out_addrs, r0, nr, hf, hl, *([pad[0].buffer_address(), pad[1].buffer_address()]
-                                                               if padt else [0, 0])]))
+                                                               if padt else [0, 0]), w.buffer_address(), is_sender]))
         cp_rt.append(((c.x, c.y), [nr, hf, hl]))
     kernels = [
         ttnn.KernelDescriptor(
@@ -144,7 +149,8 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
                                *_acc(gamma_q), *_acc(gamma_k),
                                # gammas ([32, D], equal rows) are read as row 0 per face + local replication
                                int(all(t.dtype == ttnn.float32 and tuple(t.padded_shape)[-2] == TILE
-                                       for t in (gamma_q, gamma_k)))],
+                                       for t in (gamma_q, gamma_k))),
+                               int(wr)],
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -153,7 +159,8 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=[dt, PW, num_heads, num_kv_heads, mt, rs, *_acc(q), *_acc(kk), *_acc(v), padt,
-                               *_acc(pad[0] if padt else q), *_acc(pad[1] if padt else q)],
+                               *_acc(pad[0] if padt else q), *_acc(pad[1] if padt else q), int(wr), kt, nt, nt // PW, wd,
+                               *_acc(w)],
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -174,10 +181,12 @@ def qkv_norm_rope(x, w, cos, sin_signed, gamma_q, gamma_k, *, num_heads, num_kv_
             core_ranges=cores,
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=t, page_size=_TB[t])],
         )
-        for i, p, t in _cb_list(rmax, kt, dt, x.dtype, w.dtype, cos.dtype, out_dtype) + ([(27, 2 + rmax, out_dtype)] if padt else [])
+        for i, p, t in _cb_list(rmax, kt, dt, x.dtype, w.dtype, cos.dtype, out_dtype, wd) + ([(27, 2 + rmax, out_dtype)] if padt else [])
     ]
     sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=cores, initial_value=0),
             ttnn.SemaphoreDescriptor(id=1, core_ranges=cores, initial_value=0)]
+    if wr:  # sender-local reader <-> writer weight-slot handshake (2, 3) and the credit counters (4, 5, 6)
+        sems += [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (2, 3, 4, 5, 6)]
     ttnn.generic_op([x, w, cos, sin_signed, gamma_q, gamma_k, q, kk, v, *(pad if padt else ())],
                     ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
     return q, kk, v

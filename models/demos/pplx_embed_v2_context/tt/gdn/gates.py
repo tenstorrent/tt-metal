@@ -6,7 +6,7 @@
 
 x: [1, 1, N, hidden] bf16 or bfp8_b TILE (N = B*S, S % 32 == 0); token_mask: [1, 1, N, 1] bf16 TILE or None. beta / g:
 [B, S, HV] fp32 TILE (the chunk_gated_delta_rule layout); xm: like x. [W_a | W_b] is one bf16 [hidden, 32] tile column (a in
-columns 0..HV-1, b in 16..16+HV-1, zero padded), products exact in fp32 dest (HiFi4). Replaces the mask multiply, the ba linear, two
+columns 0..HV-1, b in 16..16+HV-1, zero padded), HiFi2 with fp32 dest. Replaces the mask multiply, the ba linear, two
 slices, sigmoid, add and the softplus multiply. One work item = one 32-token row tile, spread evenly over the grid.
 """
 
@@ -22,11 +22,14 @@ import ttnn
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TILE = 32
 TB = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}  # page sizes by format
-GATES_FID = ttnn.MathFidelity.HiFi4  # exact products in the fp32 dest
-GATES_FID_BF8 = ttnn.MathFidelity.HiFi2  # bit-exact with HiFi4 for bfp8 x times bf16 W
+GATES_FID = ttnn.MathFidelity.HiFi2  # bit-exact with HiFi4 for bfp8 x times bf16 W
 # added to g at the first token of a sequence folded behind another one (gdn_fold): exp(-20) ~ 2e-9 resets the
 # recurrence state there; -20 rather than -60 keeps the rounding of the chunk's cumulative g small
 G_RESET = -20.0
+# DRAM hot spot: all cores read the same 64 KB weight column in the same page order and the same dt / -exp(A) / reset
+# tiles at kernel start, so their reads convoy on one bank at a time. Core i reads the weight pages starting at page
+# i % Kt (same CB placement) and its own replica (page i % CONST_REP) of the constant tiles.
+CONST_REP = 16
 _bits = lambda f: struct.unpack("<I", struct.pack("<f", float(f)))[0]
 
 
@@ -42,6 +45,7 @@ class GdnGates:
         def rowtile(vec):
             t = torch.zeros(TILE, TILE)
             t[:, :hv] = vec.float().reshape(1, hv)
+            t = t.repeat(CONST_REP, 1)  # CONST_REP identical tiles, one page per replica
             return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
 
         # ONE weight tile column [W_a | W_b] (a in columns 0..HV-1, b in 16..16+HV-1): every core reads 64 KB of weights
@@ -54,6 +58,7 @@ class GdnGates:
         self.dt, self.na = rowtile(dt_bias), rowtile(neg_exp_a)
         rs = torch.zeros(TILE, TILE)
         rs[0, :hv] = G_RESET
+        rs = rs.repeat(CONST_REP, 1)
         self.rs = ttnn.from_torch(rs, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
         g = device.compute_with_storage_grid_size()
         self.gx, self.gy = g.x, g.y
@@ -88,7 +93,7 @@ class GdnGates:
                 break
             cx, cy = i % self.gx, i // self.gx
             rd_rt[cx][cy] = [x.buffer_address(), msrc.buffer_address(), self.w_ab.buffer_address(), self.dt.buffer_address(), self.na.buffer_address(), start, cnt,
-                             self.rs.buffer_address()]  # fmt: skip
+                             self.rs.buffer_address(), i % Kt, i % CONST_REP]  # fmt: skip
             wr_rt[cx][cy] = [beta.buffer_address(), g.buffer_address(), xmdst.buffer_address(), start, cnt,
                              msrc.buffer_address()]  # fmt: skip
             cp_rt[cx][cy] = [cnt, start]
@@ -113,8 +118,7 @@ class GdnGates:
             runtime_args=wr_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
-        fid = GATES_FID_BF8 if x.dtype == ttnn.bfloat8_b else GATES_FID
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=GATES_FID, math_approx_mode=False, fp32_dest_acc_en=True)
         compute = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "gates_compute.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,

@@ -44,6 +44,44 @@ RESID_L1_MAX_SPAD = 2048
 FUSED_ADD_NORM = pick(True, False)
 
 
+# Core-local residual (tt/fused_norm.py local_tensor): at small row counts the residual between the fused add+norm
+# programs lives in each core's own L1 slice (in the row assignment of the add+norm op), so the add+norm reads h and
+# writes y without crossing the NOC mesh. Only the fused add+norm chain touches it: text_model.forward turns it on per
+# forward (local_begin) only when every layer takes that chain; any other consumer raises.
+RESID_LOCAL = pick(True, False)
+RESID_LOCAL_MAX_M = 8192
+# The normed output n of the core-local add+norm (the next projection's input) goes to L1 when its per-core share fits
+# the budget (the add+norm is DRAM-bound at B8 / B16: n is its only DRAM write left). Budgets (KB per core): 40 for
+# the attention layers' input norm (more clashes with the attention programs' circular buffers at 16x512), 80 for the
+# post-mixer norm (the SwiGLU input) and for the input norm of a GDN layer.
+NORM_N_L1_KB = 40
+NORM_N_L1_WIDE_KB = 80
+
+
+def _n_memory_config(device, delta, out_dtype, ffn=False, gdn=False):
+    kb = NORM_N_L1_WIDE_KB if ffn or gdn else NORM_N_L1_KB
+    g = device.compute_with_storage_grid_size()
+    bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(out_dtype, 1.0625)
+    M, W = delta.padded_shape[-2], delta.padded_shape[-1]
+    return ttnn.L1_MEMORY_CONFIG if M * W * bpe / (g.x * g.y) <= kb * 1024 else None
+
+
+_LOCAL = {"on": False, "t": None}
+
+
+def local_begin(active: bool) -> None:
+    _LOCAL["on"], _LOCAL["t"] = bool(active), None
+
+
+def is_local(t) -> bool:
+    return _LOCAL["t"] is not None and t is _LOCAL["t"]
+
+
+def _no_local(t, where: str) -> None:
+    if is_local(t):
+        raise RuntimeError(f"core-local residual reached {where}")
+
+
 class PendingAddNorm:
     """Residual delta not yet added + the norm to apply (consumed by the next GDN layer's dual-matmul prologue)."""
 
@@ -56,6 +94,7 @@ class DecoderLayer(LightweightModule):
         super().__init__()
         self.layer_type = layer_type
         self.input_norm = input_norm
+        input_norm._feeds_gdn = layer_type == "linear_attention"  # n-in-L1 budget by consumer (NORM_N_L1_WIDE_KB)
         self.mixer = mixer
         self.post_norm = post_norm
         self.mlp = mlp
@@ -183,6 +222,7 @@ class DecoderLayer(LightweightModule):
         runs in place (ttnn.add_), so only one L1 copy of the stream is ever live (two copies clash with the
         larger ops' circular buffers). Returns the sum (h itself when in place)."""
         p = self.precision
+        _no_local(h, "_residual_add")
         # Only an owned stream may move to / stay in L1: a non-owned add (the per-row-block FFN of the token_chunk
         # path, whose blocks are then concatenated) would leave several L1 copies live.
         mc = self.residual_memory_config(h) if own_h else ttnn.DRAM_MEMORY_CONFIG
@@ -201,6 +241,7 @@ class DecoderLayer(LightweightModule):
     def _ffn_block(self, h2: ttnn.Tensor, own: bool = False) -> ttnn.Tensor:
         """h2 + mlp(post_norm(h2)) on a block of rows (token-wise); in place into h2 when own (see _residual_add)."""
         p = self.precision
+        _no_local(h2, "_ffn_block")
         x = self.post_norm(h2, out_dtype=p.activation_dtype)
         f = self.mlp(x)
         ttnn.deallocate(x)
@@ -212,6 +253,20 @@ class DecoderLayer(LightweightModule):
         """(h + delta, norm(h + delta)) in one generic_op (RMSNorm.add_forward / tt/fused_norm.py), with
         _residual_add's placement: the sum goes in place into h when h is ours and in L1, else to
         residual_memory_config (L1 or DRAM). The normed output goes to DRAM."""
+        if _LOCAL["on"] and own_h and h.dtype == delta.dtype:
+            from models.demos.pplx_embed_v2_context.tt import fused_norm
+
+            a_loc = is_local(h)
+            if a_loc or fused_norm.local_tensor_bytes_per_core(h.device(), tuple(delta.padded_shape), h.dtype) <= (
+                RESID_L1_KB * 1024
+            ):
+                y, n = norm.add_forward(h, delta, out_dtype=out_dtype, y_inplace=a_loc, a_local=a_loc, y_local=True,
+                                        n_memory_config=_n_memory_config(h.device(), delta, out_dtype or h.dtype,
+                                                                         ffn=norm is self.post_norm,
+                                                                         gdn=getattr(norm, "_feeds_gdn", False)))
+                _LOCAL["t"] = y
+                return y, n
+        _no_local(h, "a non-local add+norm")
         mc = self.residual_memory_config(h) if own_h else ttnn.DRAM_MEMORY_CONFIG
         inplace = (
             own_h and mc.buffer_type == ttnn.BufferType.L1 and h.memory_config().buffer_type == ttnn.BufferType.L1
@@ -220,12 +275,13 @@ class DecoderLayer(LightweightModule):
 
     def _fusable(self, h: ttnn.Tensor, delta: ttnn.Tensor, inputs) -> bool:
         p = self.precision
+        hs = tuple(delta.shape) if is_local(h) else tuple(h.shape)  # a local h has its slab shape
         return (
             FUSED_ADD_NORM
             and h.dtype == p.residual_dtype
             and delta.dtype == p.residual_dtype
-            and tuple(delta.shape) == tuple(h.shape)
-            and (inputs.token_chunk is None or h.shape[-2] <= inputs.token_chunk)
+            and tuple(delta.shape) == hs
+            and (inputs.token_chunk is None or hs[-2] <= inputs.token_chunk)
         )
 
     def forward(
@@ -239,16 +295,18 @@ class DecoderLayer(LightweightModule):
         self._resid_l1_ok = getattr(inputs, "s_pad", 0) <= RESID_L1_MAX_SPAD
         pre = None
         if isinstance(x, PendingAddNorm):
+            _no_local(h, "the GDN dual-matmul prologue")
             # the previous layer's residual add + this layer's input norm inside the dual matmul's prologue
             h, x, pre = self._gdn_addnorm(h, x, inputs, free_input)
             free_input = True
         if x is None:
+            _no_local(h, "input_norm")
             x = self.input_norm(h, out_dtype=p.activation_dtype)
         m = self.mix(x, inputs, pre=pre)
         ttnn.deallocate(x)
         if self._fusable(h, m, inputs):
             x_dt = pick(ttnn.bfloat8_b, p.activation_dtype)  # MLP input (post_attention_layernorm output)
-            if self.mlp.can_addnorm(h, m, x_dt):
+            if not is_local(h) and self.mlp.can_addnorm(h, m, x_dt):
                 # post_attention add+RMSNorm inside the SwiGLU row_matmul's prologue (no normed-x round trip,
                 # no separate add+norm program); the sum goes where _fused_add_norm would put it
                 mc = self.residual_memory_config(h) if free_input else ttnn.DRAM_MEMORY_CONFIG
@@ -266,7 +324,8 @@ class DecoderLayer(LightweightModule):
                 f = self.mlp(xn)
                 ttnn.deallocate(xn)
             nxt = getattr(next_norm, "_gdn_layer", None) if next_norm is not None else None
-            if nxt is not None and self._fusable(h2, f, inputs) and nxt.can_take_addnorm(h2, f, next_dtype, inputs):
+            if (nxt is not None and not is_local(h2) and self._fusable(h2, f, inputs)
+                    and nxt.can_take_addnorm(h2, f, next_dtype, inputs)):
                 # hand the add + norm to the next GDN layer's dual-matmul prologue
                 return (h2, PendingAddNorm(f, next_norm, next_dtype))
             if next_norm is not None and self._fusable(h2, f, inputs):

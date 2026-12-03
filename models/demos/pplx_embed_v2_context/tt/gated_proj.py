@@ -42,7 +42,7 @@ def _acc(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-def plan(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype, pw=PW, na_depth=2, o_dtype=None, n2=0):
+def plan(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype, pw=PW, na_depth=2, o_dtype=None, n2=0, wdepth=2):
     """rmax (tile rows per core) or None when the CBs do not fit / the shape is not tile aligned.
     o_dtype / n2: o projection fused -> + resident gated rows (rmax x N, out_dtype) + y CB (o_dtype)."""
     if M % TILE or K % TILE or N % (TILE * pw):
@@ -51,7 +51,7 @@ def plan(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype, pw=PW, na_depth=
     G = g.x * g.y
     Mt, Kt = M // TILE, K // TILE
     rmax = math.ceil(Mt / G)
-    cb = (rmax * Kt * _tb(x_dtype) + 2 * Kt * pw * _tb(w_dtype) + na_depth * rmax * pw * _tb(a_dtype)
+    cb = (rmax * Kt * _tb(x_dtype) + wdepth * Kt * pw * _tb(w_dtype) + na_depth * rmax * pw * _tb(a_dtype)
           + 2 * pw * _tb(out_dtype))
     if o_dtype is not None:
         pw2 = Kt * pw // (N // TILE)
@@ -62,13 +62,16 @@ def plan(device, M, K, N, x_dtype, w_dtype, a_dtype, out_dtype, pw=PW, na_depth=
 
 
 def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=True, fp32=True,
-               attn_head_tiles=0, attn_writer=0, w_o=None, o_dtype=None):
+               attn_head_tiles=0, attn_writer=0, w_o=None, o_dtype=None, credit=0):
     """fp32: fp32 DST (pw = 2); else bf16 DST (pw = 4).
     attn_head_tiles (bias channel): attn has one pad tile after every attn_head_tiles data tiles (SDPA output
     over D + 32 per head); the reader skips them. 0 = dense attn [M, N].
     attn_writer: > 0 -> the writer reads attn, attn_writer panels deep (cb 2); 0 -> the reader (2 deep).
     w_o: [1, 1, N, N2] -> returns y = gated @ w_o (o_dtype) instead of gated: the gated rows stay in L1 and the
-    w_o panels (N x pw2, pw2 = Kt * pw / Nt: same weight-CB pages) stream after the gate panels (o_proj fused)."""
+    w_o panels (N x pw2, pw2 = Kt * pw / Nt: same weight-CB pages) stream after the gate panels (o_proj fused).
+    credit: > 0 -> that many alternating weight-sender cores with the credit protocol (reader.cpp): every core credits
+    panel P + 1 before it waits for P and each sender prefetches its next panel from DRAM during P's multicast, with a
+    weight CB of max(3, credit + 1) panels when that fits (else the one-sender ready / valid handshake)."""
     PW = 2 if fp32 else 4
     device = x.device()
     M, K, N = x.shape[-2], x.shape[-1], w.shape[-1]
@@ -82,6 +85,12 @@ def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=
                 o_dtype=o_dtype if fo else None, n2=n2)
     if rmax is None:
         raise ValueError(f"gated_proj: no plan for M={M} K={K} N={N}")
+    wd = 2
+    if credit:
+        wd = max(3, credit + 1)
+        if plan(device, M, K, N, x.dtype, w.dtype, a_dtype=attn.dtype, out_dtype=out_dtype, pw=PW, na_depth=max(2, na),
+                o_dtype=o_dtype if fo else None, n2=n2, wdepth=wd) is None:
+            credit, wd = 0, 2
     Mt, Kt, Nt = M // TILE, K // TILE, N // TILE
     nt2 = n2 // TILE
     pw2 = Kt * PW // Nt if fo else 1
@@ -98,7 +107,7 @@ def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=
     lo = device.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
     hi = device.worker_core_from_logical_core(ttnn.CoreCoord(g.x - 1, g.y - 1))
     base, extra = divmod(Mt, G)
-    S = 1  # weight-panel sender cores
+    S = max(1, min(credit, n_panels, G)) if credit else 1  # weight-panel sender cores
     snd = [device.worker_core_from_logical_core(c) for c in list(ttnn.corerange_to_cores(cores, row_wise=True))[:S]]
     snd_rt = [v for c in snd for v in (c.x, c.y)]
     rd_rt, wr_rt, cp_rt = [], [], []
@@ -115,7 +124,8 @@ def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
                               compile_time_args=[Kt, Nt, PW, n_panels, G, rmax, S, *_acc(x), *_acc(w), *_acc(attn),
-                                                 ahd, int(na > 0), int(fo), nt2, pw2, Nt, *_acc(w_o if fo else w)],
+                                                 ahd, int(na > 0), int(fo), nt2, pw2, Nt, *_acc(w_o if fo else w),
+                                                 S if credit else 0, wd],
                               runtime_args=rd_rt, config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"),
                               source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
@@ -131,7 +141,7 @@ def gated_proj(x, w, attn, *, out_dtype=ttnn.bfloat8_b, mm_fid="lofi", accurate=
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
                                                                   fp32_dest_acc_en=fp32)),
     ]
-    cbs = [_cb(0, max(1, rmax) * Kt, x.dtype, cores), _cb(1, 2 * Kt * PW, w.dtype, cores),
+    cbs = [_cb(0, max(1, rmax) * Kt, x.dtype, cores), _cb(1, wd * Kt * PW, w.dtype, cores),
            _cb(2, max(2, na) * max(1, rmax) * PW, attn.dtype, cores), _cb(16, 1 if fo else 2 * PW, out_dtype, cores)]
     if fo:
         cbs += [_cb(3, max(1, rmax) * Nt, out_dtype, cores), _cb(17, 2 * pw2, o_dtype, cores)]

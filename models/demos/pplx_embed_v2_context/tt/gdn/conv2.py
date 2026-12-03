@@ -59,7 +59,7 @@ class GdnConv2:
         g = device.compute_with_storage_grid_size()
         self.gx, self.gy = g.x, g.y
 
-    def __call__(self, x: ttnn.Tensor, b: int, s: int, fold: int = 1):
+    def __call__(self, x: ttnn.Tensor, b: int, s: int, fold: int = 1, out_dtype=ttnn.bfloat16):
         assert s % TILE == 0 and x.dtype == ttnn.bfloat8_b and b % fold == 0
         n = b * s
         assert x.padded_shape[-2] == n and x.padded_shape[-1] >= self.ch
@@ -68,9 +68,10 @@ class GdnConv2:
         Rr = sr // TILE
         nh, hd = self.nh, self.hd
         dram = ttnn.DRAM_MEMORY_CONFIG
-        q = ttnn.empty((br * nh, Rr, TILE, hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, dram)
-        k = ttnn.empty((br * nh, Rr, TILE, hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, dram)
-        v = ttnn.empty((br, sr, nh * hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, dram)
+        assert out_dtype in (ttnn.bfloat16, ttnn.bfloat8_b)  # q / k / v dtype (bfp8_b halves the write and the recurrence's read)
+        q = ttnn.empty((br * nh, Rr, TILE, hd), out_dtype, ttnn.TILE_LAYOUT, self.device, dram)
+        k = ttnn.empty((br * nh, Rr, TILE, hd), out_dtype, ttnn.TILE_LAYOUT, self.device, dram)
+        v = ttnn.empty((br, sr, nh * hd), out_dtype, ttnn.TILE_LAYOUT, self.device, dram)
         # every core takes an equal slice of the q, the k and the v units (k units carry the norm: hb-major slicing
         # would leave a third of the cores with all of it)
         G = nh * R  # units per group (q | k | v)
@@ -127,7 +128,7 @@ class GdnConv2:
         # staging, zeros: 43136 B + align) | 4 y (3 units: pipelined) | 6 inv (diagonal scaling tile) | 16 out
         cbs = [
             cb(0, 32, ttnn.bfloat8_b, 1088), cb(1, 32), cb(2, 3), cb(3, 22), cb(4, 12),
-            cb(6, 2), cb(16, 8),
+            cb(6, 2), cb(16, 8, out_dtype, 1088 if out_dtype == ttnn.bfloat8_b else 2048),
         ]
         io = [x, self.w_diag, self.cconst, q, k, v]
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs))

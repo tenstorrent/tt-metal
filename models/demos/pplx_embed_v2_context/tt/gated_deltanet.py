@@ -81,14 +81,6 @@ def gdn_fold(b: int, s: int, hv: int = 16) -> int:
     return min(one_wave) if one_wave else max(fits)
 
 
-def _proj_fid(name, p):
-    """Projection fidelity: the policy's (p.matmul_fidelity), except the out projection, which is at least HiFi2:
-    it writes straight into the residual stream."""
-    if name == "out" and p.matmul_fidelity == ttnn.MathFidelity.LoFi:
-        return ttnn.MathFidelity.HiFi2
-    return p.matmul_fidelity
-
-
 def gdn_const_tiles(device, c: int) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
     """(eye, tril, ones, quadrant masks) fp32 TILE constants of chunk_gated_delta_rule for chunk c,
     uploaded once at setup. Without them the op builds and uploads them from the host on every call
@@ -291,8 +283,7 @@ class GatedDeltaNet(LightweightModule):
         p = self.config.precision
         if not (token_chunk is None or token_chunk >= s) or not self._fused_ok(x_dtype, s):
             return None
-        fq = _proj_fid("qkv", p)
-        fz = _proj_fid("z", p)
+        fq = fz = p.matmul_fidelity
         if fq != fz or self.w_z_only.dtype != self.w_qkv_only.dtype:
             return None
         return dict(w=self.w_qkv_only, w2=self.w_z_only, out_dtype=ttnn.bfloat8_b, fidelity=fq)
@@ -365,8 +356,10 @@ class GatedDeltaNet(LightweightModule):
         # the padded rows of x are zeroed in x itself (only row tiles with padding are rewritten); x is the decoder's
         # normed input, deallocated right after the mixer (tt/decoder_layer.py), so nobody else reads it
         fold = gdn_fold(b, s, self.config.num_v_heads)
-        beta, g, _ = self.gates(x, b, s, token_mask, inplace=True, fold=fold)
-        fq, fz = _proj_fid("qkv", p), _proj_fid("z", p)
+        # when the recurrence port resets the state exactly at folded-in row starts (reset_chunks), the gates add no g
+        # reset (fold 1 to the gates), so a folded row is computed exactly like an unfolded one
+        beta, g, _ = self.gates(x, b, s, token_mask, inplace=True, fold=1 if self._hard_reset(b, s, fold) else fold)
+        fq = fz = p.matmul_fidelity
         if pre is not None:
             # qkv, z already computed by DUAL with the add+norm prologue (tt/decoder_layer.py); x here is that op's
             # normed (and pad-masked) output, read only by the gates kernel
@@ -380,8 +373,29 @@ class GatedDeltaNet(LightweightModule):
             # bfp8 qkv halves the write-bound projection's bytes and conv2's read; z only feeds the gated norm's gate
             qkvz = mc.prefill_matmul(x, self.w_qkv_only, out_dtype=ttnn.bfloat8_b, fidelity=fq)
             zt = mc.prefill_matmul(x, self.w_z_only, out_dtype=ttnn.bfloat8_b, fidelity=fz)
-        q, k, v = self.conv2(qkvz, b, s, fold)  # q/k head-major [b/f*nv, f*s/32, 32, dk] (normed), v [b/f, f*s, vd]
+        # q/k head-major [b/f*nv, f*s/32, 32, dk] (normed), v [b/f, f*s, vd]; bfp8_b for the recurrence port (halves
+        # conv2's write and the port's q/k/v read; the generic prim reads bf16)
+        q, k, v = self.conv2(qkvz, b, s, fold,
+                             out_dtype=ttnn.bfloat8_b if self._port_ok(b, s, fold) else ttnn.bfloat16)
         return self._fused_tail(q, k, v, beta, g, qkvz, zt, b, s, fold, out_dtype)
+
+    def _rec_waves(self, bh, sr):
+        """(wave heads, producer pool, heads per wave) of the recurrence launch."""
+        wave, pool = V2_WAVE_HEADS, None
+        if sr <= 512:  # few chunks per head: per-wave fill dominates -> bigger waves + a producer pool
+            wave, pool = 40, True
+        nw = -(-bh // wave)
+        return wave, pool, [bh // nw + (1 if i < bh % nw else 0) for i in range(nw)]
+
+    def _port_ok(self, b, s, fold):
+        """True when _fused_tail runs the recurrence through the generic_op port (one wave, at most 32 heads)."""
+        bh, sr = (b // fold) * self.config.num_v_heads, s * fold
+        return (len(self._rec_waves(bh, sr)[2]) == 1 and bh <= 32 and self.rec is not None
+                and self.rec.fits(bh, sr // 32))
+
+    def _hard_reset(self, b, s, fold):
+        """The port zeroes the state at folded-in row starts (GdnRec reset_chunks)."""
+        return fold > 1 and self._port_ok(b, s, fold)
 
     def _fused_tail(self, q, k, v, beta, g, qkvz, zt, b, s, fold, out_dtype):
         """After conv2: recurrence (qk_norm off; waves as the public op splits them with the same program config),
@@ -392,20 +406,22 @@ class GatedDeltaNet(LightweightModule):
         g, beta = (ttnn.reshape(t, (br, sr, nv)) for t in (g, beta))
         bh, nc = br * nv, sr // 32
         eye, tril, ones, masks = self.const_tiles32
-        wave, pool = V2_WAVE_HEADS, None
-        if sr <= 512:  # few chunks per head: per-wave fill dominates -> bigger waves + a producer pool
-            wave, pool = 40, True
+        wave, pool, waves = self._rec_waves(bh, sr)
         cfg = ttnn.ChunkGdnFusedProgramConfig(wave_heads=wave, producer_pool=pool)
-        nw = -(-bh // wave)
-        waves = [bh // nw + (1 if i < bh % nw else 0) for i in range(nw)]
         dram = ttnn.DRAM_MEMORY_CONFIG
-        s0 = ttnn.zeros((bh, dk, dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=q.device(), memory_config=dram)
+        port = self._port_ok(b, s, fold)
+        # the port forms its zero initial state in the scan compute (no ttnn.zeros program per layer, no s0 read)
+        s0 = None if port else ttnn.zeros((bh, dk, dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                          device=q.device(), memory_config=dram)
         kw = dict(
             chunk_size=32, output_final_state=False, program_config=cfg, v_flat=True, HV=nv, qk_norm=False, scale=1.0,
             qk_flat=False, Hk=0,
         )
-        if len(waves) == 1 and bh <= 32 and self.rec is not None and self.rec.fits(bh, nc):
-            o, fs = self.rec(q, k, v, g, beta, eye, tril, ones, masks, s0, nv)  # o in bf16
+        if port:
+            # o in bf16; rows of at most 2048 tokens run prep + scan at HiFi2 (the fold keeps each row's state
+            # separate, so a row's recurrence length is its S_pad)
+            o, fs = self.rec(q, k, v, g, beta, eye, tril, ones, masks, s0, nv,
+                             reset_chunks=(s // 32) if self._hard_reset(b, s, fold) else 0, short=s <= 2048)
         elif len(waves) == 1:
             o, fs = _PRIM.chunk_gdn_fused(q, k, v, g, beta, eye, tril, ones, masks, s0, **kw)
         else:
@@ -419,22 +435,26 @@ class GatedDeltaNet(LightweightModule):
                 )
                 off += w
         ttnn.deallocate(fs)
-        ttnn.deallocate(s0)
+        if s0 is not None:
+            ttnn.deallocate(s0)
         for t in (q, k, v, g, beta):
             ttnn.deallocate(t)
         o = ttnn.reshape(o, (bh, sr, dv))
-        gated = self.gnorm(o, zt, b, s, 0, ttnn.bfloat16, fold=fold)
+        gated = self.gnorm(o, zt, b, s, 0, ttnn.bfloat8_b, fold=fold)
         ttnn.deallocate(o)
         ttnn.deallocate(qkvz)
         ttnn.deallocate(zt)
-        p = c.precision
-        if gated.dtype != p.activation_dtype:
-            gated = ttnn.typecast(gated, p.activation_dtype)
         return self._out_proj(gated, out_dtype)
 
     def _out_proj(self, gated, out_dtype):
         p = self.config.precision
-        out = mc.prefill_matmul(gated, self.w_out, out_dtype=out_dtype or p.residual_dtype, fidelity=_proj_fid("out", p))
+        from models.demos.pplx_embed_v2_context.tt import mlp as _mlp
+
+        odt = out_dtype or p.residual_dtype
+        out = mc.prefill_matmul(
+            gated, self.w_out, out_dtype=odt, fidelity=p.matmul_fidelity,
+            memory_config=_mlp.delta_l1_config(gated.device(), gated.shape[-2], self.w_out.shape[-1], odt),
+        )
         ttnn.deallocate(gated)
         return out
 

@@ -8,8 +8,11 @@
 // Adapted from models/experimental/chronos_forecast/ops/add_rms_norm: also reads the
 // gamma row (Wt tiles, rows replicated) once.
 // Compile-time args: Wt, blk, fuse_add, rblk, TensorAccessorArgs(a), TensorAccessorArgs(b), TensorAccessorArgs(gamma),
-//                    gamma_row0 (fp32 gamma with equal rows: read row 0 only, replicate in L1)
-// Runtime args: a_addr, b_addr, num_rows, start_row, gamma_addr
+//                    gamma_row0 (fp32 gamma with equal rows: read row 0 only, replicate in L1),
+//                    a_local (a is a core-local residual: this core's rows live in its own L1 slice of the
+//                    L1-interleaved buffer, tile (local row i, col j) at a_addr + (i * Wt + j) * tile bytes),
+//                    gamma_in_writer (gamma is read by the writer kernel)
+// Runtime args: a_addr, b_addr, num_rows, start_row, gamma_addr, gamma_page
 
 #include <stdint.h>
 
@@ -34,6 +37,10 @@ void kernel_main() {
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr bool gamma_row0 = get_compile_time_arg_val(g_args.next_compile_time_args_offset()) != 0;
+    constexpr bool a_local = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 1) != 0;
+    // gamma_in_writer: gamma comes as row-major fp32 replicas [copies, W]; the writer kernel loads this core's
+    // replica (it is idle until compute's first y tiles), so the reader skips the gamma load.
+    constexpr bool gamma_in_writer = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 2) != 0;
     constexpr uint32_t gamma_cb_id = tt::CBIndex::c_3;
 
     constexpr uint32_t a_cb_id = tt::CBIndex::c_0;
@@ -65,6 +72,7 @@ void kernel_main() {
     CircularBuffer cb_gamma(gamma_cb_id);
     const uint32_t g_tile_bytes = get_tile_size(gamma_cb_id);
     const auto g = TensorAccessor(g_args, gamma_addr);
+    if constexpr (!gamma_in_writer) {
     cb_gamma.reserve_back(Wt);
     if constexpr (gamma_row0) {
         // gamma is [32, W] fp32 with all 32 rows equal. Reading all Wt full tiles on every core makes the op
@@ -100,6 +108,7 @@ void kernel_main() {
         noc.async_read_barrier();
     }
     cb_gamma.push_back(Wt);
+    }  // !gamma_in_writer
 
     // Chunks of rblk tiles of a (and b) per barrier (CBs hold 2 chunks: the next chunk streams in while compute
     // consumes the current one).
@@ -111,7 +120,14 @@ void kernel_main() {
             }
             for (uint32_t d = 0; d < rblk; ++d) {
                 const uint32_t page = row * Wt + j0 + d;
-                noc.async_read(a, cb_a, a_tile_bytes, {.page_id = page}, {.offset_bytes = d * a_tile_bytes});
+                if constexpr (a_local) {
+                    // own L1 (a NOC self-read: no mesh links), slot (row - start_row) * Wt + j
+                    const uint32_t slot = (row - start_row) * Wt + j0 + d;
+                    noc_async_read(
+                        get_noc_addr(a_addr + slot * a_tile_bytes), cb_a.get_write_ptr() + d * a_tile_bytes, a_tile_bytes);
+                } else {
+                    noc.async_read(a, cb_a, a_tile_bytes, {.page_id = page}, {.offset_bytes = d * a_tile_bytes});
+                }
                 if constexpr (fuse_add) {
                     noc.async_read(b, cb_b, b_tile_bytes, {.page_id = page}, {.offset_bytes = d * b_tile_bytes});
                 }

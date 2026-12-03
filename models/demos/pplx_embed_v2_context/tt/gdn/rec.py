@@ -74,7 +74,11 @@ class GdnRec:
         self._plans[key] = plan
         return plan
 
-    def __call__(self, q, k, v, g, beta, eye, tril, ones, masks, s0, HV):
+    def __call__(self, q, k, v, g, beta, eye, tril, ones, masks, s0, HV, reset_chunks=0, short=False):
+        """q / k / v: bf16 or bfp8_b (one format). s0: initial state, or None for zeros formed in the scan compute (no
+        s0 tensor, no s0 read). reset_chunks: chunks per original row when rows are folded; the receivers replace the
+        state entering every chunk c > 0 with c % reset_chunks == 0 by exact zeros (0 = off). short: prep and scan at
+        HiFi2 (rows of at most 2048 tokens) instead of HiFi3."""
         o_dtype = ttnn.bfloat16  # halves the gated norm's o read
         dev = self.device
         BH, NC = q.padded_shape[0], q.padded_shape[1]
@@ -91,6 +95,7 @@ class GdnRec:
         dram = ttnn.DRAM_MEMORY_CONFIG
         o = ttnn.empty((BH, NC, 32, Vt * 32), o_dtype, ttnn.TILE_LAYOUT, dev, dram)
         fs = ttnn.empty((BH, Kt * 32, Vt * 32), ttnn.float32, ttnn.TILE_LAYOUT, dev, dram)
+        s0_t = fs if s0 is None else s0  # stands in for the s0 accessor (same shape and format; never read then)
 
         cbs = []
 
@@ -103,9 +108,12 @@ class GdnRec:
             add_cb(union_set, CB[name], n, nbuf)
         add_cb(union_set, CB["u"], MASK_TILES + 1)
         b16 = ttnn.bfloat16
-        add_cb(prod_set, CB["q"], ck, 2, b16)
-        add_cb(prod_set, CB["k"], ck, 2, b16)
-        add_cb(prod_set, CB["v"], cv, 2, b16)
+        # q / k / v CBs in the inputs' format (the reader pages at the CB's tile size and every prep consumer
+        # reconfigures its unpacker from the CB format)
+        add_cb(prod_set, CB["q"], ck, 2, q.dtype)
+        add_cb(prod_set, CB["k"], ck, 2, k.dtype)
+        add_cb(prod_set, CB["v"], cv, 2, v.dtype)
+        assert q.dtype == k.dtype == v.dtype and q.dtype in (b16, ttnn.bfloat8_b)
         add_cb(prod_set, CB["g"], Ct, 2)
         add_cb(prod_set, CB["beta"], Ct, 2)
         for name, n in (("eye", cc), ("tril", cc), ("ones", cc), ("S", 1), ("decay", Ct), ("decay_exp", Ct),
@@ -126,7 +134,7 @@ class GdnRec:
         credit_off = MASK_TILES * F32
         fused_writer_ct = [Ct, Kt, Vt, SEM_VALID, SEM_INIT, nbuf, NV, CB["u"], credit_off, 1, 0, TAG]
         ct_scan = [Ct, Kt, Vtl, Vt]
-        receiver_ct = ct_scan + acc(s0) + [SEM_READY, SEM_VALID, SEM_INIT, CB["u"], credit_off, nbuf, TAG]
+        receiver_ct = ct_scan + acc(s0_t) + [SEM_READY, SEM_VALID, SEM_INIT, CB["u"], credit_off, nbuf, TAG]
         scan_writer_ct = ct_scan + acc(o) + acc(fs)
 
         def vxy(c):
@@ -149,8 +157,9 @@ class GdnRec:
             for vi in range(NV):
                 c = cs[vi]
                 head_table[h * head_words + 1 + vi // 2] |= vxy(c) << (16 * (vi % 2))
-                rr_rt[c.x][c.y] = [h, vi, NC, s0.buffer_address(), pl["n_init"][h], RCV_WAIT, BH, nph, nx, num, den, 0]
-                sc_rt[c.x][c.y] = [NC]
+                rr_rt[c.x][c.y] = [h, vi, NC, s0_t.buffer_address(), pl["n_init"][h], RCV_WAIT, BH, nph, nx, num, den, 0,
+                                   int(s0 is None)]
+                sc_rt[c.x][c.y] = [NC, int(reset_chunks), int(s0 is None)]
                 sw_rt[c.x][c.y] = [h, vi, NC, o.buffer_address(), fs.buffer_address()]
         pr_rt, pc_rt, fw_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         T = g.padded_shape[1]
@@ -164,6 +173,7 @@ class GdnRec:
             pc_rt[c.x][c.y] = [n_items]
             fw_rt[c.x][c.y] = [p, n_items, BH, NC, nph, nx, num, den] + pl["head_mask"][p]
 
+        fast_fid = ttnn.MathFidelity.HiFi2 if short else None
         cc_cfg = lambda fid: ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True, math_approx_mode=False)
         K = lambda name, src, cores, ct, rt, cfg, **kw: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -175,19 +185,19 @@ class GdnRec:
         kernels = [
             K("prep_reader", "dataflow/reader_chunk_gdn_prep.cpp", prod_set, prep_reader_ct, pr_rt,
               ttnn.ReaderConfigDescriptor(), defines=[("GDN_FUSED_PRODUCER", "1")], opt_level=os_level.Os),
-            K("prep_compute", "compute/chunk_gdn_prep.cpp", prod_set, prep_compute_ct, pc_rt, cc_cfg(self.prep_fid),
+            K("prep_compute", "compute/chunk_gdn_prep.cpp", prod_set, prep_compute_ct, pc_rt, cc_cfg(fast_fid or self.prep_fid),
               defines=[("GDN_HOIST_RECONFIG", "1"), ("GDN_TINV_SFPU", "1")]),
             K("fused_writer", "dataflow/writer_chunk_gdn_fused.cpp", prod_set, fused_writer_ct, fw_rt,
               ttnn.WriterConfigDescriptor(), common_runtime_args=head_table),
             K("receiver_reader", "dataflow/reader_chunk_gdn_scan.cpp", rcv_set, receiver_ct, rr_rt,
               ttnn.ReaderConfigDescriptor(), defines=[("GDN_FUSED_RECEIVER", "1")], common_runtime_args=producer_table),
-            K("scan_compute", "compute/chunk_gdn_scan.cpp", rcv_set, ct_scan, sc_rt, cc_cfg(self.scan_fid),
+            K("scan_compute", "compute/chunk_gdn_scan.cpp", rcv_set, ct_scan, sc_rt, cc_cfg(fast_fid or self.scan_fid),
               defines=[("GDN_O_BF16", "1")]),  # packer switch to bf16 at st_o
             K("scan_writer", "dataflow/writer_chunk_gdn_scan.cpp", rcv_set, scan_writer_ct, sw_rt,
               ttnn.WriterConfigDescriptor()),
         ]  # fmt: skip
         ttnn.generic_op(
-            [q, k, v, g, beta, eye, tril, ones, masks, s0, o, fs],
+            [q, k, v, g, beta, eye, tril, ones, masks] + ([] if s0 is None else [s0]) + [o, fs],
             ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs),
         )
         return o, fs

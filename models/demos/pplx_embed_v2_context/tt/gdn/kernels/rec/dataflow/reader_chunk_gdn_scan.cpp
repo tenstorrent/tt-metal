@@ -517,10 +517,12 @@ void kernel_main() {
     }
     // Initial state, after the first credits are out and, if asked, after a hold that keeps this read out of the
     // kickoff burst of chunk 0's input reads (the state is needed one prep item from now).
-    if (kickoff_wait_cycles != 0) {
+    // runtime arg 12 = 1 -> zero initial state, formed by the scan compute itself (no s0 read)
+    const bool zero_s0 = get_arg_val<uint32_t>(fused_rt::kReceiverHeadOffsetArg + 1) != 0;
+    if (kickoff_wait_cycles != 0 && !zero_s0) {
         riscv_wait(kickoff_wait_cycles);
     }
-    {
+    if (!zero_s0) {
         DeviceZoneScopedN("rx_s0");
         read_vslice(s0_acc, cb_S, s0_row * Kt * Vt_full, Kt);
     }

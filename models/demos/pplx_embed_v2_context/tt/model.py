@@ -85,6 +85,10 @@ def _walk_inputs(obj, prefix=""):
             t2, s2 = _walk_inputs(v, path + ".")
             tensors += t2
             sig += s2
+        elif isinstance(v, torch.Tensor):
+            # host tensors (chunk_mask) by content: torch hashes tensors by id, so a caller preparing fresh features
+            # per call would never match a captured trace.
+            sig.append((path, "H", tuple(v.shape), str(v.dtype), hash(v.detach().cpu().contiguous().numpy().tobytes())))
         else:
             try:
                 hash(v)
@@ -232,15 +236,18 @@ class SplitInputs:
     (tt/precise.py precise_rows). Output row k is input row order[k]; to_torch maps them back."""
 
     task: str
-    fast: ModelInputs
-    precise: ModelInputs
+    fast: ModelInputs | None
+    precise: ModelInputs | None
     order: tuple[int, ...]
     chunk_mask: torch.Tensor  # [B, C] of the original batch
     vision = None
 
+    def parts(self):
+        return [(r, x) for r, x in (("fast", self.fast), ("twin", self.precise)) if x is not None]
+
     def deallocate(self) -> None:
-        self.fast.deallocate()
-        self.precise.deallocate()
+        for _, x in self.parts():
+            x.deallocate()
 
 
 class PplxContextualModelTT(LightweightModule):
@@ -448,7 +455,7 @@ class PplxContextualModelTT(LightweightModule):
         pin_tensors, _ = _walk_inputs(pin_inputs)
         tid = ttnn.begin_trace_capture(self.device, cq_id=0)
         try:
-            out = self._forward_impl(pin_inputs, normalize, return_projected)
+            out = self._impl(pin_inputs, normalize, return_projected)
         except Exception:
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
             ttnn.release_trace(self.device, tid)
@@ -469,19 +476,24 @@ class PplxContextualModelTT(LightweightModule):
         host-side fields of ModelInputs) runs eagerly (compile + lazily created constants) and then captures a
         trace on persistent copies of its inputs; later calls with that signature copy their inputs into those
         buffers on device, replay the trace and return fresh copies of its outputs (nothing is reused across
-        calls: every replay recomputes everything from the copied inputs)."""
-        if isinstance(inputs, SplitInputs):  # fast rows + twin rows, outputs concatenated on device
-            return self._forward_split(inputs, normalize, return_projected)
-        if getattr(inputs, "precise", False) and not self.is_precise_twin:
+        calls: every replay recomputes everything from the copied inputs). Split and twin batches (see prepare) run
+        inside one trace of this model: fast rows, twin rows and the concat."""
+        route = self._route(inputs)  # "fast" | "split" (fast rows + twin rows) | "twin" (all rows precise)
+        if route != "fast" and not self.use_trace:
+            if route == "split":
+                return self._forward_split(inputs, normalize, return_projected)
             return self._run_twin(inputs, normalize, return_projected)
         if not self.use_trace or inputs.task == "image" or inputs.vision is not None:
             return self._forward_impl(inputs, normalize, return_projected)
         tensors, sig = _walk_inputs(inputs)
         key = (sig, normalize, return_projected)
-        shape_key = tuple(x for x in sig if len(x) > 2 and x[1] == "T")
+        # The route is part of the shape key, so capturing a split / twin trace releases every plain fast
+        # trace (and vice versa): the twin's lazily allocated tensors (weights, per-shape constants) are created in the
+        # eager first call of that signature and must not sit in a live trace's freed intermediates.
+        shape_key = tuple(x for x in sig if len(x) > 2 and x[1] == "T") + ((("route", route),) if route != "fast" else ())
         tr = self._traces.get(key)
         if tr is None:
-            out = self._forward_impl(inputs, normalize, return_projected)
+            out = self._impl(inputs, normalize, return_projected)
             if key not in self._untraceable:
                 try:
                     self._capture(key, shape_key, inputs, normalize, return_projected)
@@ -502,8 +514,44 @@ class PplxContextualModelTT(LightweightModule):
         outs = tuple(ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in tr.outputs)
         return outs if return_projected else outs[0]
 
+    def _route(self, inputs) -> str:
+        if isinstance(inputs, SplitInputs):
+            return "split"
+        if getattr(inputs, "precise", False) and not self.is_precise_twin:
+            return "twin"
+        return "fast"
+
+    def _impl(self, inputs, normalize: bool, return_projected: bool):
+        """Forward body of every route (what the trace captures)."""
+        route = self._route(inputs)
+        if route == "fast":
+            return self._forward_impl(inputs, normalize, return_projected)
+        if route == "twin":
+            return self.precise_twin()._forward_impl(inputs, normalize, return_projected)
+        out = None
+        for r, x in inputs.parts():
+            o = (self._forward_impl(x, normalize, return_projected) if r == "fast"
+                 else self.precise_twin()._forward_impl(x, normalize, return_projected))
+            out = o if out is None else self._concat_outs(out, o, return_projected)
+        return out
+
+    @staticmethod
+    def _concat_outs(a, b, return_projected: bool):
+        a = a if isinstance(a, tuple) else (a,)
+        b = b if isinstance(b, tuple) else (b,)
+        outs = []
+        for x, y in zip(a, b):
+            if y.dtype != x.dtype:
+                y2 = ttnn.typecast(y, x.dtype)
+                ttnn.deallocate(y)
+                y = y2
+            outs.append(ttnn.concat([x, y], dim=1))
+            ttnn.deallocate(x)
+            ttnn.deallocate(y)
+        return tuple(outs) if return_projected else outs[0]
+
     def _run_twin(self, inputs, normalize: bool, return_projected: bool):
-        """The precise twin runs EAGERLY (no twin traces), and the first time it sees an input shape the
+        """The precise twin runs eagerly (used with traces off), and the first time it sees an input shape the
         fast model's traces are released first: the twin allocates persistent tensors lazily (weights on first use,
         per-shape constants), and a tensor allocated after a fast-model capture could sit in that trace's freed
         intermediates and be overwritten by its next replay (see _capture). Re-capturing the fast trace afterwards is
@@ -519,20 +567,12 @@ class PplxContextualModelTT(LightweightModule):
         return twin(inputs, normalize=normalize, return_projected=return_projected)
 
     def _forward_split(self, inputs: "SplitInputs", normalize: bool, return_projected: bool):
-        a = self.forward(inputs.fast, normalize=normalize, return_projected=return_projected)
-        b = self._run_twin(inputs.precise, normalize, return_projected)
-        a = a if isinstance(a, tuple) else (a,)
-        b = b if isinstance(b, tuple) else (b,)
-        outs = []
-        for x, y in zip(a, b):
-            if y.dtype != x.dtype:
-                y2 = ttnn.typecast(y, x.dtype)
-                ttnn.deallocate(y)
-                y = y2
-            outs.append(ttnn.concat([x, y], dim=1))
-            ttnn.deallocate(x)
-            ttnn.deallocate(y)
-        return tuple(outs) if return_projected else outs[0]
+        out = None
+        for r, x in inputs.parts():
+            o = (self.forward(x, normalize=normalize, return_projected=return_projected) if r == "fast"
+                 else self._run_twin(x, normalize, return_projected))
+            out = o if out is None else self._concat_outs(out, o, return_projected)
+        return out
 
     def _forward_impl(
         self, inputs: ModelInputs, normalize: bool = False, return_projected: bool = False

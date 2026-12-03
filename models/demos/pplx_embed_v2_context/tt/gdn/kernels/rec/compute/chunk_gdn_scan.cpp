@@ -60,6 +60,12 @@ void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t Vt = get_compile_time_arg_val(2);
     const uint32_t NC = get_arg_val<uint32_t>(0);
+    // Hard state reset for row folding. RC = chunks per ORIGINAL row (0 = off): chunk c > 0 with c % RC == 0
+    // starts a row folded behind another one, so the state entering it is replaced by exact zeros (the previous row's
+    // state, padding included, cannot reach it; the old g reset G_RESET = -20 only scaled it by ~2e-9).
+    const uint32_t RC = get_arg_val<uint32_t>(1);
+    // Z0 = 1 -> the initial state is zero and formed here (the reader skips its s0 read; no s0 tensor needed)
+    const uint32_t Z0 = get_arg_val<uint32_t>(2);
 
 #ifdef GDN_O_BF16
     compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_S);  // packer starts fp32; st_o switches to bf16 o and back
@@ -77,6 +83,28 @@ void kernel_main() {
         const uint32_t nxt_S = (c & 1u) ? cb_s3 : cb_s2;
         const bool last = (c == NC - 1);
         const uint32_t dst = last ? cb_final : nxt_S;
+        if ((RC != 0 && c != 0 && (c % RC) == 0) || (c == 0 && Z0 != 0)) {
+            // drop the carried state and re-push zeros in its place: DST is zero after acquire (the packer zeroes it at
+            // release; the matmul accumulations below rely on the same), so packing untouched DST tiles writes 0.0f.
+            // Chunk 0 with Z0: cb_S gets zeros from here instead of the reader's s0 read.
+            constexpr uint32_t kv = Kt * Vt;
+            if (c != 0) {
+                WAIT(cur_S, kv);
+                POP(cur_S, kv);
+            }
+            CircularBuffer(cur_S).reserve_back(kv);
+            for (uint32_t t0 = 0; t0 < kv; t0 += kDstTiles) {
+                const uint32_t nb = (kv - t0 < kDstTiles) ? (kv - t0) : kDstTiles;
+                tile_regs_acquire();
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < nb; j++) {
+                    pack_tile(j, cur_S, t0 + j);
+                }
+                tile_regs_release();
+            }
+            CircularBuffer(cur_S).push_back(kv);
+        }
 
 #if defined(PROFILE_KERNEL)
         {

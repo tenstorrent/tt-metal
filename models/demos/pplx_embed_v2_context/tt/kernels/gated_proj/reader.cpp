@@ -5,9 +5,12 @@
 // handshake), full-K w panels (Kt x pw) read by sender core 0 and multicast to every core (ready / valid semaphores).
 // Added: per panel, the owned rows' pw attn tiles (cb 2, nrows * pw pages, double-buffered).
 // cb 2 always cycles RMAX * pw pages per panel (a short push would wrap the CB mid-reservation).
-// CTAs: Kt, Nt, pw, n_panels, num_cores, RMAX, S, TensorAccessorArgs(x), (w), (attn)
+// CTAs: Kt, Nt, pw, n_panels, num_cores, RMAX, S, TensorAccessorArgs(x), (w), (attn), ..., (w_o), CREDIT, WD
 // S senders take alternate panels (panel p from sender p % S: one sender's DRAM read overlaps another's multicast);
 // semaphore s = sender s's ready count, S + s = sender s's valid flag.
+// CREDIT > 0 (= S): credit protocol with monotonic counters (as tt/kernels/qkv_nr/reader.cpp): every core credits
+// panel P + 1 to its sender before it waits for panel P, and sender s reads its next panel P + S from DRAM right
+// after multicasting P (weight CB of WD >= S + 1 panels). CREDIT = 0: ready / valid handshake per panel.
 // RTAs: x_addr, w_addr, a_addr, row0, nrows, me (sender index, S = receiver only), mc_x0, mc_y0, mc_x1, mc_y1,
 //       sender NOC coords x0, y0, ..., x_{S-1}, y_{S-1}
 #include <stdint.h>
@@ -53,6 +56,8 @@ void kernel_main() {
     constexpr uint32_t Kt2 = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 5);
     constexpr auto o_args = TensorAccessorArgs<a_args.next_compile_time_args_offset() + 6>();
     constexpr uint32_t n_panels2 = FO ? Nt2 / pw2 : 0;
+    constexpr uint32_t CREDIT = get_compile_time_arg_val(o_args.next_compile_time_args_offset());
+    constexpr uint32_t WD = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 1);
 
     Noc noc;
     CircularBuffer cb_x(tt::CBIndex::c_0);
@@ -86,64 +91,146 @@ void kernel_main() {
     };
 
     const auto oa = TensorAccessor(o_args, FO ? get_arg_val<uint32_t>(10 + 2 * S) : 0);
-    for (uint32_t P = 0; P < n_panels + n_panels2; ++P) {
-        const bool is_o = P >= n_panels;
-        const uint32_t p = P;
-        cb_w.reserve_back(PT);
-        const uint32_t wp = cb_w.get_write_ptr();
-        const uint32_t s = p % S;
-        const uint32_t valid_addr = get_semaphore(S + s);
-        volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
-        const bool sender = s == me;
-        if (!sender) {
-            noc_semaphore_set(valid, 0);
-            noc_semaphore_inc(sender_ready[s], 1);
-        } else {
-            volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(s));
-            if (!is_o) {
+    auto read_x = [&]() {
+        // x rows: all of K, once (resident for every panel); pushed one row at a time so panel 0's compute starts
+        // on row 0 while the other rows stream in
+        for (uint32_t r = 0; r < nrows; ++r) {
+            cb_x.reserve_back(Kt);
+            for (uint32_t k = 0; k < Kt; ++k) {
+                noc.async_read(xa, cb_x, xb, {.page_id = (row0 + r) * Kt + k}, {.offset_bytes = k * xb});
+            }
+            noc.async_read_barrier();
+            cb_x.push_back(Kt);
+        }
+    };
+    if constexpr (CREDIT > 0) {
+        constexpr uint32_t NP = n_panels + n_panels2;
+        const uint32_t slot0 = cb_w.get_write_ptr();
+        const uint32_t slot_bytes = PT * wb;
+        auto slot_addr = [&](uint32_t P) { return slot0 + (P % WD) * slot_bytes; };
+        auto load = [&](uint32_t P, uint32_t dst) {
+            if (P < n_panels) {
                 for (uint32_t k = 0; k < Kt; ++k) {
                     for (uint32_t c = 0; c < pw; ++c) {
-                        noc.async_read(wa, cb_w, wb, {.page_id = k * Nt + p * pw + c}, {.offset_bytes = (k * pw + c) * wb});
+                        noc_async_read(wa.get_noc_addr(k * Nt + P * pw + c), dst + (k * pw + c) * wb, wb);
                     }
                 }
             } else {
                 const uint32_t q = P - n_panels;
                 for (uint32_t k = 0; k < Kt2; ++k) {
                     for (uint32_t c = 0; c < pw2; ++c) {
-                        noc.async_read(oa, cb_w, wb, {.page_id = k * Nt2 + q * pw2 + c},
-                                       {.offset_bytes = (k * pw2 + c) * wb});
+                        noc_async_read(oa.get_noc_addr(k * Nt2 + q * pw2 + c), dst + (k * pw2 + c) * wb, wb);
                     }
                 }
             }
-            noc.async_read_barrier();
-            if constexpr (num_cores > 1) {
-                noc_semaphore_wait(ready, num_cores - 1);
-                noc_semaphore_set(ready, 0);
-                noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb,
-                                          num_cores - 1);
-                *valid = 1;
-                noc_semaphore_set_multicast(valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr),
-                                            num_cores - 1);
-                noc_async_writes_flushed();
+        };
+        auto sem = [&](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+        auto credit = [&](uint32_t P) {
+            const uint32_t s = P % S;
+            if (s != me && num_cores > 1) {
+                noc_semaphore_inc(sender_ready[s], 1);
+            }
+        };
+        if (me < S && me < NP) {
+            cb_w.reserve_back((me + 1) * PT);
+            load(me, slot_addr(me));
+        }
+        if (NP > 0) {
+            cb_w.reserve_back(PT);
+            credit(0);
+        }
+        for (uint32_t P = 0; P < NP; ++P) {
+            if (P + 1 < NP) {
+                cb_w.reserve_back(2 * PT);
+                credit(P + 1);
+            }
+            const uint32_t s = P % S;
+            const uint32_t round = P / S + 1;
+            if (s == me) {
+                const uint32_t wp = slot_addr(P);
+                noc_async_read_barrier();
+                if constexpr (num_cores > 1) {
+                    noc_semaphore_wait_min(sem(s), (num_cores - 1) * round);
+                    noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), slot_bytes,
+                                              num_cores - 1);
+                    *sem(S + s) = round;
+                    noc_semaphore_set_multicast(get_semaphore(S + s),
+                                                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(S + s)),
+                                                num_cores - 1);
+                }
+                if (P + S < NP) {
+                    cb_w.reserve_back((S + 1) * PT);
+                    load(P + S, slot_addr(P + S));
+                }
+                if constexpr (num_cores > 1) {
+                    noc_async_writes_flushed();
+                }
+            }
+            if (P < n_panels) {
+                read_attn(P);
+            }
+            if (s != me) {
+                noc_semaphore_wait_min(sem(S + s), round);
+            }
+            cb_w.push_back(PT);
+            if (P == 0) {
+                read_x();
             }
         }
-        if (!is_o) {
-            read_attn(p);
+        for (uint32_t i = 0; i < 2 * S; ++i) {
+            noc_semaphore_set(sem(i), 0);
         }
-        if (!sender) {
-            noc_semaphore_wait(valid, 1);
-        }
-        cb_w.push_back(PT);
-        if (p == 0) {
-            // x rows: all of K, once (resident for every panel); pushed one row at a time so panel 0's compute starts
-            // on row 0 while the other rows stream in
-            for (uint32_t r = 0; r < nrows; ++r) {
-                cb_x.reserve_back(Kt);
-                for (uint32_t k = 0; k < Kt; ++k) {
-                    noc.async_read(xa, cb_x, xb, {.page_id = (row0 + r) * Kt + k}, {.offset_bytes = k * xb});
+    } else {
+        for (uint32_t P = 0; P < n_panels + n_panels2; ++P) {
+            const bool is_o = P >= n_panels;
+            const uint32_t p = P;
+            cb_w.reserve_back(PT);
+            const uint32_t wp = cb_w.get_write_ptr();
+            const uint32_t s = p % S;
+            const uint32_t valid_addr = get_semaphore(S + s);
+            volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
+            const bool sender = s == me;
+            if (!sender) {
+                noc_semaphore_set(valid, 0);
+                noc_semaphore_inc(sender_ready[s], 1);
+            } else {
+                volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(s));
+                if (!is_o) {
+                    for (uint32_t k = 0; k < Kt; ++k) {
+                        for (uint32_t c = 0; c < pw; ++c) {
+                            noc.async_read(wa, cb_w, wb, {.page_id = k * Nt + p * pw + c}, {.offset_bytes = (k * pw + c) * wb});
+                        }
+                    }
+                } else {
+                    const uint32_t q = P - n_panels;
+                    for (uint32_t k = 0; k < Kt2; ++k) {
+                        for (uint32_t c = 0; c < pw2; ++c) {
+                            noc.async_read(oa, cb_w, wb, {.page_id = k * Nt2 + q * pw2 + c},
+                                           {.offset_bytes = (k * pw2 + c) * wb});
+                        }
+                    }
                 }
                 noc.async_read_barrier();
-                cb_x.push_back(Kt);
+                if constexpr (num_cores > 1) {
+                    noc_semaphore_wait(ready, num_cores - 1);
+                    noc_semaphore_set(ready, 0);
+                    noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb,
+                                              num_cores - 1);
+                    *valid = 1;
+                    noc_semaphore_set_multicast(valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr),
+                                                num_cores - 1);
+                    noc_async_writes_flushed();
+                }
+            }
+            if (!is_o) {
+                read_attn(p);
+            }
+            if (!sender) {
+                noc_semaphore_wait(valid, 1);
+            }
+            cb_w.push_back(PT);
+            if (p == 0) {
+                read_x();
             }
         }
     }

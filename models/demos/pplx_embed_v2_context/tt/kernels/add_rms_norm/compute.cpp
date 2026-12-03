@@ -58,7 +58,7 @@ void kernel_main() {
         compute_kernel_hw_startup(a_cb, a_cb, sq_cb);
     }
     cb_scaler.wait_front(1);
-    cb_gamma.wait_front(Wt);
+    // gamma is first needed in phase 3 of row 0 (waited there): the add / y^2 of row 0 overlap its load
 
     for (uint32_t row = 0; row < num_rows; ++row) {
         if constexpr (fuse_add) {
@@ -167,6 +167,9 @@ void kernel_main() {
         cb_rstd.push_back(1);
 
         // n = (y * rstd) * gamma
+        if (row == 0) {
+            cb_gamma.wait_front(Wt);
+        }
         cb_rstd.wait_front(1);
         pack_reconfig_data_format(n_out_cb);
         for (uint32_t j0 = 0; j0 < Wt; j0 += blk) {

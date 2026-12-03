@@ -26,6 +26,7 @@ void kernel_main() {
     const uint32_t c_addr = get_arg_val<uint32_t>(3);
     const uint32_t wi_start = get_arg_val<uint32_t>(4);
     const uint32_t wi_count = get_arg_val<uint32_t>(5);
+    const uint32_t rep = get_arg_val<uint32_t>(6);  // this core's copy of w / 1/V
 
     constexpr uint32_t cb_o = 0, cb_z = 1, cb_w = 2, cb_c = 3;
     const auto o_acc = TensorAccessor(o_args, o_addr);
@@ -41,10 +42,10 @@ void kernel_main() {
 
     w.reserve_back(Vt);
     for (uint32_t vt = 0; vt < Vt; vt++) {
-        noc.async_read(w_acc, w, wb, {.page_id = vt}, {.offset_bytes = vt * wb});
+        noc.async_read(w_acc, w, wb, {.page_id = rep * Vt + vt}, {.offset_bytes = vt * wb});
     }
     c.reserve_back(1);
-    noc.async_read(c_acc, c, c.get_entry_size(), {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(c_acc, c, c.get_entry_size(), {.page_id = rep}, {.offset_bytes = 0});
     noc.async_read_barrier();
     w.push_back(Vt);
     c.push_back(1);

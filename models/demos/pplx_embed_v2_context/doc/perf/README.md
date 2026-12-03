@@ -17,15 +17,18 @@ precise one described at the end of this section.
 - Residual stream: bf16 (halves the bytes of every residual read, write and norm).
 - Projection weights: bfp8 (MLP gate/up, GDN and attention projections). Projection inputs of the token mixers
   and of the MLP are bfp8 too, which halves the unpack bytes of the matmuls that read them.
-- Matmul fidelity: LoFi for the GDN and attention projections and the MLP down projection; HiFi2 for the MLP
-  gate/up and the GDN output projection. FP32 DST accumulation everywhere, with packer L1 accumulation for the ttnn
+- Matmul fidelity: LoFi for the GDN and attention projections (the GDN output projection included) and the MLP down
+  projection; HiFi2 for the MLP gate/up. FP32 DST accumulation everywhere, with packer L1 accumulation for the ttnn
   projection matmuls.
 - MLP hidden activations (after SwiGLU) are bfp8.
 - Norm statistics, the GDN recurrence state and the recurrence math are fp32. Norm gamma in the fused add +
   RMSNorm is bf16 for the row-owning matmul's norm prologue (fp32 elsewhere), whose multiplies run at HiFi2.
 - Attention: q, k, v and the sigmoid gate in bfp8, SDPA at HiFi2 (LoFi at S_pad <= 1024 on the batched core),
   key-padding mask in bfp4.
-- The recurrence output `o` is bf16 and the gated norm runs at HiFi3 (the recurrence prep also at HiFi3).
+- GDN intermediates: the conv writes q, k and v in bfp8 when the recurrence runs through the generic_op port, `o` is
+  bf16, and the gated norm writes bfp8 (its input to the output projection). The gates and the gated norm run at
+  HiFi2; the recurrence prep and scan run at HiFi3, and at HiFi2 for rows of at most 2048 tokens (each row's state
+  is separate, so a row's recurrence is as long as its padded length).
 - Short spans: pooling over a span of a few tokens exposes the per-token error that long spans average away, and some
   tokens are ill-conditioned (a small error anywhere flips their final state), so on them every cut above adds up.
   Spans of 17 tokens or more hold a cosine of at least 0.9956 on the fast policy; a multi-chunk document set with
@@ -41,16 +44,17 @@ precise one described at the end of this section.
   tokens. Chunks of 9-16 tokens in longer rows stay on the fast path. Routing per row rather than per batch keeps
   ordinary document batches that merely have one short final chunk on the fast path.
 - Mixed batches: the rows are split into a fast sub-batch and a twin sub-batch (`SplitInputs` in `tt/model.py`), each
-  trimmed to its own longest row, and the two outputs are concatenated on device. The fast sub-batch runs through the
-  trace. The twin runs eagerly; the first time it sees an input shape the fast traces are released, because the twin
-  allocates persistent tensors lazily and one allocated after a capture could land in a trace's freed intermediates.
-  The fast path re-captures afterwards. Twin rows are several times slower per token than fast rows, so only rows that
-  need the precision take them.
+  trimmed to its own longest row, and the two outputs are concatenated on device. Fast rows, twin rows and the concat
+  are captured in one trace per input signature. The route (plain, split or all-twin) is part of the trace's shape
+  key: capturing a split or twin trace releases the plain fast traces, and the reverse, because the twin allocates
+  persistent tensors (weights, per-shape constants) in the eager first call of a signature and one allocated after a
+  capture could land in a trace's freed intermediates. With traces off the twin runs eagerly. Twin rows are several
+  times slower per token than fast rows, so only rows that need the precision take them.
 
 ## Trace
 
-`tt/model.py` captures one metal trace per input signature (batch, padded length, chunk layout) on first use and
-replays it afterwards. The per-call device tensors (token ids, cos/sin tables, masks, pooling spans) live in
+`tt/model.py` captures one metal trace per input signature (batch, padded length, chunk layout; host-side tensors such
+as the chunk mask by content) on first use and replays it afterwards. The per-call device tensors (token ids, cos/sin tables, masks, pooling spans) live in
 persistent buffers that `prepare` refills, so a replay is a buffer copy plus one `execute_trace`. This removes
 host dispatch time between the programs; the forward is device-bound. `PPLX_TRACE=0` runs the same forward
 eagerly, which per-op profiling needs. The trace region size is set in `demo/embedding_model.py`
@@ -63,20 +67,28 @@ Layers 0, 2, ..., 10. Everything between the input projections and the output pr
 
 - Gates (`tt/gdn/gates.py`): one pass over x computes `beta = sigmoid(x W_b)` and
   `g = -exp(A_log) softplus(x W_a + dt_bias)` in fp32 dest (and the padding mask multiply when a batch has padded
-  rows). Replaces the mask multiply, the linear, two slices and the elementwise ops. Sequences folded behind each
-  other for the recurrence get a large negative `g` at their first token, which resets the state exactly.
+  rows). Replaces the mask multiply, the linear, two slices and the elementwise ops. When the recurrence port runs,
+  the receivers zero the state at every folded-in row start (see Recurrence), so the gates add nothing there;
+  otherwise sequences folded behind each other get a large negative `g` at their first token, which scales the
+  previous state by about 2e-9. Core i reads the weight pages starting at page i % Kt and its own replica of the
+  constant tiles, so the cores do not convoy on one DRAM bank at kernel start.
 - Conv (`tt/gdn/conv2.py`): the 4-tap causal depthwise convolution, SiLU and the q/k L2 norm (with the q scale
   folded in) in one program. The history resets in-kernel at every sequence start, so packed rows are exact
-  whatever the padding holds. q and k are written head-major for the recurrence and v token-major; the qkv
-  projection writes bfp8, which halves the bytes of that write-bound projection and of the conv's read. The q/k
-  norm is taken from the Gram diagonal to cut pack-thread work.
+  whatever the padding holds. q and k are written head-major for the recurrence and v token-major, in bfp8 when the
+  recurrence port consumes them (it reads the CB format, which halves the conv's write and the port's read); the
+  qkv projection writes bfp8 too, which halves the bytes of that write-bound projection and of the conv's read. The
+  q/k norm is taken from the Gram diagonal to cut pack-thread work.
 - Recurrence (`tt/gdn/rec.py`, `tt/gdn/kernels/rec`): the chunked delta rule (chunk 32) as a `generic_op` that
   reuses the geometry, core placement and producer map of ttnn's `chunk_gated_delta_rule` fused program, with
   kernels that consume the pre-normed head-major q/k (the in-kernel q/k norm, a bottleneck of the producer cores, is
-  skipped) and write `o` in bf16 head-major.
+  skipped) and write `o` in bf16 head-major. For folded rows the receivers replace the state entering every chunk
+  that starts a row by exact zeros, so a folded row is computed exactly like an unfolded one whatever the previous
+  row, padding included, held. The zero initial state is formed by the scan compute itself, with no zeros program per
+  layer and no state read.
 - Gated norm (`tt/gdn/gated_norm.py`): `rmsnorm(o) * w * silu(z)` per 128-wide value head in one program that
   reads z in place from the fused projection output. One DRAM pass fewer than a norm followed by a multiply; the
-  compute is arranged so SFPU work runs on the pack thread and the FPU multiplies reuse dest.
+  compute is arranged so SFPU work runs on the pack thread and the FPU multiplies reuse dest. The weight and the 1/V
+  tile are held in 16 copies and core i reads copy i % 16.
 - The end-of-layer add + RMSNorm that feeds the next GDN layer is deferred into the projection matmul that
   consumes it (see Row-owning matmuls), so the normed input is produced without a separate pass.
 
@@ -85,7 +97,9 @@ Layers 0, 2, ..., 10. Everything between the input projections and the output pr
 Full-attention layers 1, 3, ..., 11 (`tt/qkv_nr.py`, `tt/qk_norm_rope.py`). The qkv projection is a row-owning
 matmul whose epilogue runs the zero-centered RMSNorm and the rotate-half RoPE on each q/k head while it is still in
 L1, writes q/k head-major and packs v directly. The qkv tensor never reaches DRAM (it would be written and read
-back once per layer: 107 MB at 32x512). The RoPE rotation is a tile swap on the permuted head channels
+back once per layer: 107 MB at 32x512). On the weight sender the writer kernel (NOC1) reads the weight panels from
+DRAM into a 3-panel weight buffer while the reader multicasts on NOC0, and every receiver credits panel p + 1 before
+it waits for panel p, so the sender never waits a round trip between panels. The RoPE rotation is a tile swap on the permuted head channels
 (`tt/rope.py`). The softmax scale (a power of two) is folded into the q-norm gamma on the batched SDPA core, which
 avoids ttnn's per-layer pre-scaling of the whole mask. When the resident rows do not fit L1 the separate
 `qk_norm_rope` program is used.
@@ -97,6 +111,17 @@ unpacked straight to dest (exact), the sum of squares is fp32, the multiplies ru
 rounded to the requested dtype (bfp8 when the consumer is a matmul). It is used at both residual joins of a layer
 and carries across layer boundaries: the end-of-layer add of layer `i` is fused with the input norm of layer
 `i + 1` (or the final norm).
+
+Rows are split over the grid with the cores that get one more row last in row order, so the extra rows start while the
+first rows of the other cores are still finishing their DRAM-bound first read. Each core loads its own row-major gamma
+replica (one page per core) in the writer kernel, which is idle until the first y tiles, and replicates it in L1.
+
+At small row counts (at most 8192 rows) the residual between the add + norm programs is core-local: each core's
+rows, in the row assignment of the op, live in the core's own L1 slice of an L1-interleaved buffer (`local_tensor`),
+so the op reads and writes them without crossing the NoC mesh. Only the fused add + norm chain touches such a tensor;
+`text_model.forward` enables it per forward when every layer takes that chain, and any other consumer raises. The
+normed output n goes to L1 when its per-core share is at most 40 KB (80 KB for the post-mixer norm and the input norm
+of a GDN layer).
 
 ## Row-owning matmuls
 
@@ -112,7 +137,9 @@ output tile is accumulated once in dest. The row count is balanced over the grid
   (post-attention norm in front of the SwiGLU matmul; end-of-layer add plus the next input norm in front of the
   GDN projections). Used up to 16384 rows; larger row counts take the separate fused add + norm program.
 - Attention gate (`tt/gated_proj.py`): the gate projection with `attn * sigmoid(gate)`, and the output
-  projection, so the gate never goes to DRAM and attn is read once.
+  projection, so the gate never goes to DRAM and attn is read once. Three cores alternate as weight senders with the
+  credit protocol of the fused qkv program (each sender prefetches its next panel during the multicast of the current
+  one, in a 4-panel weight buffer when that fits). Used from 2 tile rows per core.
 - Dual projection: the two GDN input projections (qkv and z) share input, dtype and fidelity and run as one
   program with one weight stream.
 
@@ -135,6 +162,9 @@ SDPA over `[B, heads, S_pad, D]` with key padding handled by a mask:
 
 ## L1 placement
 
+- Residual deltas that the next add + norm reads once go to L1 when their per-core share fits: the MLP down
+  projection output (160 KB per core), the GDN out projection output and the attention o projection output (80 KB
+  each). A larger budget makes document-shape programs clash with these buffers.
 - The residual stream lives in L1 (interleaved) when one copy fits in about 280 KB per core and the padded length is
   at most 2048. Larger copies would overlap the largest static CB region (matmul CBs are capped to about 1.1 MB for
   the same reason); on an 11x10 grid a 16384-row stream is already too large and stays in DRAM.
@@ -154,7 +184,12 @@ with the large-batch configurations, so the following differ from the 32-row cas
   replicates it in L1 instead of reading 128 KB of full gamma tiles per core, which made the op DRAM-bound at small
   row counts. The result is bit-identical.
 - Small-M matmul configs (`tt/mm_config.py`, `tt/mlp.py`): block sizes tuned for at most 4096 rows (for example a
-  wider N block for the LoFi SwiGLU matmul), and an additional tuned-block check before the attention gate matmul falls
-  back to a 2D multicast linear.
+  wider N block for the LoFi SwiGLU matmul, and M blocks of 16 or 8 with K blocks of 8 for the LoFi down projection at
+  up to 8192 rows), and an additional tuned-block check before the attention gate matmul falls back to a 2D multicast
+  linear.
+- Core-local residual and L1 deltas, the gamma replicas and the row order of the add + norm (see Fused add + RMSNorm):
+  at 1-3 rows per core that op is NoC- and DRAM-latency-bound rather than bandwidth-bound.
+- Every constant tile or weight column that all cores read at kernel start (GDN gates, gated norm) is replicated and
+  read from a per-core copy or page order.
 - The row-owning matmul's norm prologue (`tt/mm_row.py`) and the fused qkv + q/k norm + RoPE reader (`tt/qkv_nr.py`)
   read their gamma rows the same way.

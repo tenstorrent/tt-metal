@@ -66,9 +66,9 @@ traced output checked equal to the eager output). This model traces its own forw
 
 | ISL 512 | perf.py avg latency | tok/s (B x 512) | Bring-up, same script and device |
 |---|---|---|---|
-| B8 | 16.09 ms | 254,528 | 221.4 ms |
-| B16 | 27.77 ms | 295,044 | 434.1 ms |
-| B32 | 43.87 ms | 373,446 | 1036.5 ms |
+| B8 | 13.77 ms | 297,363 | 221.4 ms |
+| B16 | 24.00 ms | 341,290 | 434.1 ms |
+| B32 | 41.98 ms | 390,323 | 1036.5 ms |
 
 ```bash
 PPLX_TRACE=0 pytest models/demos/pplx_embed_v2_context/tests/perf/perf.py::test_perf -s   # perf.py from the bring-up branch
@@ -78,27 +78,27 @@ Measured with `tests/perf/bench.py` (real-text contextual documents, every shape
 
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|
-| 512 | 8 | 16.64 | 235,085 | 389,000 | 0.604 | 0.99680 | 0.99763 |
-| 512 | 16 | 28.78 | 271,971 | 380,000 | 0.716 | 0.99680 | 0.99756 |
-| 512 | 32 | 44.96 | 348,155 | 378,000 | 0.921 | 0.99581 | 0.99697 |
-| 1024 | 8 | 29.53 | 271,387 | 375,000 | 0.724 | 0.99605 | 0.99667 |
-| 1024 | 16 | 46.77 | 342,766 | 365,000 | 0.939 | 0.99453 | 0.99667 |
-| 1024 | 32 | 130.94 | 244,844 | 364,000 | 0.673 | 0.99719 | 0.99788 |
-| 2048 | 8 | 51.42 | 315,060 | 349,000 | 0.903 | 0.99620 | 0.99728 |
-| 2048 | 16 | 141.38 | 229,139 | 339,000 | 0.676 | 0.99720 | 0.99788 |
-| 2048 | 32 | 296.82 | 218,298 | 337,000 | 0.648 | 0.99694 | 0.99785 |
+| 512 | 8 | 14.28 | 273,914 | 389,000 | 0.704 | 0.99623 | 0.99745 |
+| 512 | 16 | 24.64 | 317,683 | 380,000 | 0.836 | 0.99592 | 0.99725 |
+| 512 | 32 | 42.83 | 365,522 | 378,000 | 0.967 | 0.99498 | 0.99656 |
+| 1024 | 8 | 24.95 | 321,255 | 375,000 | 0.857 | 0.99518 | 0.99650 |
+| 1024 | 16 | 44.77 | 358,076 | 365,000 | 0.981 | 0.99438 | 0.99614 |
+| 1024 | 32 | 129.51 | 247,555 | 364,000 | 0.680 | 0.99663 | 0.99779 |
+| 2048 | 8 | 49.42 | 327,769 | 349,000 | 0.939 | 0.99579 | 0.99689 |
+| 2048 | 16 | 139.68 | 231,934 | 339,000 | 0.684 | 0.99660 | 0.99750 |
+| 2048 | 32 | 296.58 | 218,475 | 337,000 | 0.648 | 0.99700 | 0.99777 |
 
 tok/s counts valid (unpadded) tokens; the documents are about 4 % shorter than the nominal ISL. Cosine is vs HF fp32
 CPU, the worse of the projected float vectors and the int8 output, per chunk (min) and over all chunks (mean). On top
-of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99733, 32 documents of about 16 tokens
-in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99703, and 32 documents of 3-6
+of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99660, 32 documents of about 16 tokens
+in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99660, and 32 documents of 3-6
 chunks of 1-5 tokens give min 0.99788 (0.953 with the fast path alone).
 
 Short spans take a more precise path, chosen per row (see the precision policy below). A row runs on it if one of its
 chunks is shorter than 9 tokens, or shorter than 32 tokens in a row of fewer than 64 tokens. A batch with such rows and
-ordinary rows is split in two: the ordinary rows run the fast traced path and the short rows run the precise path
-eagerly, and their outputs are joined on device. The precise path is several times slower per token, so the rows that
-take it are the cost of the accuracy: the document shapes above have no such row, and their cosines are 0.9945 or
+ordinary rows is split in two: the ordinary rows run the fast path and the short rows run the precise path, both
+inside one trace, and their outputs are joined on device. The precise path is several times slower per token, so the rows that
+take it are the cost of the accuracy: the document shapes above have no such row, and their cosines are 0.9943 or
 better. Between 9 and 16 tokens, chunks in long rows still run on the fast path, where a few chunks have been seen
 below 0.99 in stress sets of random short chunks (worst 0.948).
 The fastest fast-path shapes are those with 16,384 rows (batch x padded length): above that the residual stream no
@@ -137,13 +137,17 @@ What makes it fast (design: [doc/perf](doc/perf/README.md)):
   long spans average out.
 - Metal trace: one captured program sequence per input shape, replayed with persistent input buffers.
 - Gated DeltaNet on `ttnn.generic_op` kernels: fused causal conv + SiLU + q/k L2 norm, a fused chunked
-  recurrence, and a fused gated RMSNorm; gates computed in one pass over the input.
-- Fused qkv projection + q/k RMSNorm + RoPE in one program for the full-attention layers.
-- Fused residual add + RMSNorm, carried across layer boundaries.
+  recurrence, and a fused gated RMSNorm; gates computed in one pass over the input. Folded rows reset the recurrence
+  state exactly, q/k/v and the gated output are block float, and the recurrence forms its zero initial state itself.
+- Fused qkv projection + q/k RMSNorm + RoPE in one program for the full-attention layers, with the weight panels
+  read by the sender's writer kernel; the attention gate projection streams its weights from alternating sender cores.
+- Fused residual add + RMSNorm, carried across layer boundaries; at small row counts the residual lives in each
+  core's own L1 slice between the norm programs.
 - Row-owning matmuls: each core owns whole tile rows of the activations and streams weight panels once, with
   SwiGLU, add + RMSNorm and the attention sigmoid gate fused as epilogues.
 - Batched key-masked SDPA for the attention core at bench lengths, with padded lengths aligned to its chunking.
-- L1 placement of the residual stream and the embedding output where they fit.
+- L1 placement of the residual stream, the embedding output and the residual deltas of the out projections where they
+  fit.
 
 ## Status
 

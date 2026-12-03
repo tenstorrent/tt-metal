@@ -46,9 +46,45 @@ def _layer_of(prefix: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+# The down-projection output (the residual delta d, read once by the next add+norm) goes to L1 when its per-core share
+# fits the budget (saves the d DRAM write and read). 160 KB covers B8 / B16 at 512 tokens; a larger budget makes
+# document-shape programs (CB region up to 1157056 B at 512x16 docs) clash with the L1 buffers.
+DOWN_L1_KB = 160
+
+
+def down_memory_config(device, M: int, N: int, dtype) -> ttnn.MemoryConfig:
+    g = device.compute_with_storage_grid_size()
+    bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(dtype, 1.0625)
+    if M * N * bpe / (g.x * g.y) <= DOWN_L1_KB * 1024:
+        return ttnn.L1_MEMORY_CONFIG
+    return ttnn.DRAM_MEMORY_CONFIG
+
+
+# The same for the output of the GDN out projection (the mixer's residual delta). Returns None when it does not apply
+# (callers keep their default path, e.g. prefill_matmul's mm_row choice needs memory_config None); 80 KB: B8 only.
+DELTA_L1_KB = 80
+
+
+def delta_l1_config(device, M: int, N: int, dtype):
+    g = device.compute_with_storage_grid_size()
+    bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(dtype, 1.0625)
+    return ttnn.L1_MEMORY_CONFIG if M * N * bpe / (g.x * g.y) <= DELTA_L1_KB * 1024 else None
+
+
+# The same for the attention o-projection output (attention._linear(o_delta=True)).
+ATTN_O_L1_KB = 80
+
+
+def attn_o_l1_config(device, M: int, N: int, dtype):
+    g = device.compute_with_storage_grid_size()
+    bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(dtype, 1.0625)
+    return ttnn.L1_MEMORY_CONFIG if M * N * bpe / (g.x * g.y) <= ATTN_O_L1_KB * 1024 else None
+
+
 def minimal_config(device, M: int, which: str, swiglu_fid: str | None = None):
     """Tuned ttnn.experimental.minimal_matmul blocks: swiglu (K 1024, N 7168) and down (K 3584, N 1024). LoFi takes
-    larger M blocks (8, 16, 4); small M (at most 4096 rows) takes a wider N block."""
+    larger M blocks (8, 16, 4); small M (at most 4096 rows) takes a wider N block. LoFi down at up to 8192 rows takes
+    M blocks of 16 (4096 rows) or 8 (8192 rows) with K blocks of 8."""
     grid = device.compute_with_storage_grid_size()
     if which == "swiglu":
         if (swiglu_fid or GATE_UP_FIDELITY) == "lofi":
@@ -57,6 +93,8 @@ def minimal_config(device, M: int, which: str, swiglu_fid: str | None = None):
             mb, kb, nb, sh, sw = 4, 16, 4, 1, 4
     elif WEIGHT_DTYPE == ttnn.bfloat16:
         mb, kb, nb, sh, sw = 8, 8, 4, 4, 1
+    elif which == "down" and DOWN_FIDELITY == "lofi" and M <= 8192:
+        mb, kb, nb, sh, sw = (16, 8, 4, 1, 4) if M <= 4096 else (8, 8, 4, 1, 4)
     elif DOWN_FIDELITY == "lofi":
         mb, kb, nb, sh, sw = 8, 16, 4, 1, 4
     else:
@@ -134,7 +172,7 @@ class MLP(LightweightModule):
             self.w_down,
             config=minimal_config(dev, M, "down"),
             compute_kernel_config=mc.ckc(DOWN_FIDELITY, True, True),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=down_memory_config(dev, M, self.config.hidden_size, out_dtype),
             dtype=out_dtype,
         )
 

@@ -39,6 +39,16 @@ void kernel_main() {
     constexpr uint32_t PADT = get_compile_time_arg_val(v_args.next_compile_time_args_offset());
     constexpr auto c_args = TensorAccessorArgs<v_args.next_compile_time_args_offset() + 1>();
     constexpr auto kb_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
+    // WREAD (reader.cpp): on the weight sender this writer reads the weight panels from DRAM (NOC1) into the
+    // weight CB slots (slot p % WD) as the reader grants them (sem 2 = go) and reports them landed (sem 3), polled while
+    // it waits for output tiles.
+    constexpr uint32_t WOFF = kb_args.next_compile_time_args_offset();
+    constexpr bool WREAD = get_compile_time_arg_val(WOFF) != 0;
+    constexpr uint32_t Kt = get_compile_time_arg_val(WOFF + 1);
+    constexpr uint32_t Nt = get_compile_time_arg_val(WOFF + 2);
+    constexpr uint32_t NPAN = get_compile_time_arg_val(WOFF + 3);
+    constexpr uint32_t WD = get_compile_time_arg_val(WOFF + 4);
+    constexpr auto w_args = TensorAccessorArgs<WOFF + 5>();
     constexpr uint32_t HPR = NQ + 2 * NKV;
     constexpr uint32_t Do = Dt + PADT;  // output tiles per head row
 
@@ -64,6 +74,35 @@ void kernel_main() {
         noc_async_read_barrier();
     }
 
+    const bool wsend = WREAD && get_arg_val<uint32_t>(10) != 0;
+    const auto wa = TensorAccessor(w_args, get_arg_val<uint32_t>(9));
+    const uint32_t wb = get_tile_size(tt::CBIndex::c_1);
+    const uint32_t wslot0 = CircularBuffer(tt::CBIndex::c_1).get_write_ptr();
+    volatile tt_l1_ptr uint32_t* wgo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    volatile tt_l1_ptr uint32_t* wlanded = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+    uint32_t wnext = 0;
+    auto pump = [&]() {
+        if (!wsend) {
+            return;
+        }
+        while (wnext < NPAN) {
+            invalidate_l1_cache();
+            if (*wgo <= wnext) {
+                return;
+            }
+            const uint32_t dst = wslot0 + (wnext % WD) * (Kt * pw) * wb;
+            for (uint32_t k = 0; k < Kt; ++k) {
+                for (uint32_t c = 0; c < pw; ++c) {
+                    noc_async_read(wa.get_noc_addr(k * Nt + wnext * pw + c), dst + (k * pw + c) * wb, wb);
+                }
+            }
+            noc_async_read_barrier();
+            ++wnext;
+            noc_semaphore_set(wlanded, wnext);
+        }
+    };
+    pump();
+
     for (uint32_t h = 0; h < HPR; ++h) {
         const uint32_t nhalf = h < NQ + NKV ? 1 : Dt / pw;
         const uint32_t ntiles = h < NQ + NKV ? Dt : pw;
@@ -78,6 +117,11 @@ void kernel_main() {
                     b = row / rs;
                     rr = row % rs;
                     rows = rs;
+                }
+                if (wsend) {
+                    while (!cb_o.pages_available_at_front(ntiles)) {
+                        pump();
+                    }
                 }
                 cb_o.wait_front(ntiles);
                 for (uint32_t d = 0; d < ntiles; ++d) {
@@ -109,6 +153,9 @@ void kernel_main() {
                 cb_o.pop_front(ntiles);
             }
         }
+    }
+    while (wsend && wnext < NPAN) {
+        pump();
     }
     noc.async_write_barrier();
 }

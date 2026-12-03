@@ -24,6 +24,8 @@ void kernel_main() {
     const uint32_t r_start = get_arg_val<uint32_t>(5);
     const uint32_t r_count = get_arg_val<uint32_t>(6);
     const uint32_t rs_addr = get_arg_val<uint32_t>(7);
+    const uint32_t w_rot = get_arg_val<uint32_t>(8);   // first weight page of this core (< Kt)
+    const uint32_t c_page = get_arg_val<uint32_t>(9);  // this core's replica of dt / na / rs
     constexpr uint32_t cb_x = 0, cb_m = 1, cb_w = 2, cb_dt = 4, cb_na = 5;
     const auto x_acc = TensorAccessor(x_args, x_addr);
     const auto m_acc = TensorAccessor(m_args, m_addr);
@@ -36,15 +38,16 @@ void kernel_main() {
     const uint32_t xb = x.get_entry_size(), wb = w.get_entry_size();
 
     w.reserve_back(Kt);
-    for (uint32_t k = 0; k < Kt; k++) {
+    for (uint32_t kk = 0; kk < Kt; kk++) {
+        const uint32_t k = (kk + w_rot) % Kt;  // same CB slot per page, only the request order rotates
         noc.async_read(w_acc, w, wb, {.page_id = k}, {.offset_bytes = k * wb});
     }
     dt.reserve_back(1);
     na.reserve_back(1);
-    noc.async_read(dt_acc, dt, dt.get_entry_size(), {.page_id = 0}, {.offset_bytes = 0});
-    noc.async_read(na_acc, na, na.get_entry_size(), {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(dt_acc, dt, dt.get_entry_size(), {.page_id = c_page}, {.offset_bytes = 0});
+    noc.async_read(na_acc, na, na.get_entry_size(), {.page_id = c_page}, {.offset_bytes = 0});
     rs.reserve_back(1);
-    noc.async_read(rs_acc, rs, rs.get_entry_size(), {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(rs_acc, rs, rs.get_entry_size(), {.page_id = c_page}, {.offset_bytes = 0});
     noc.async_read_barrier();
     rs.push_back(1);
     w.push_back(Kt);

@@ -16,7 +16,7 @@ void kernel_main() {
     constexpr auto q_args = TensorAccessorArgs<4>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
-    constexpr uint32_t Dt = 4, TB = 2048;
+    constexpr uint32_t Dt = 4;
     const uint32_t q_addr = get_arg_val<uint32_t>(0);
     const uint32_t k_addr = get_arg_val<uint32_t>(1);
     const uint32_t v_addr = get_arg_val<uint32_t>(2);
@@ -26,6 +26,7 @@ void kernel_main() {
     const uint32_t u_count = n0 + n1 + n2;
     auto unit_of = [&](uint32_t j) { return j < n0 ? s0 + j : (j < n0 + n1 ? s1 + (j - n0) : s2 + (j - n0 - n1)); };
     constexpr uint32_t cb_out = 16;
+    const uint32_t TB = get_tile_size(cb_out);  // bf16 (2048) or bfp8_b (1088) q / k / v
     const auto q_acc = TensorAccessor(q_args, q_addr, TB);
     const auto k_acc = TensorAccessor(k_args, k_addr, TB);
     const auto v_acc = TensorAccessor(v_args, v_addr, TB);

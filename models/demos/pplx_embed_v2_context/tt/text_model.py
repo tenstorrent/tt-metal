@@ -30,6 +30,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig, round_up
+from models.demos.pplx_embed_v2_context.tt import decoder_layer as _dl
 from models.demos.pplx_embed_v2_context.tt.decoder_layer import DecoderLayer
 from models.demos.pplx_embed_v2_context.tt.embedding import Embedding
 from models.demos.pplx_embed_v2_context.tt.policy import pick
@@ -372,6 +373,18 @@ class TextModel(LightweightModule):
             h = self.embedding(call.input_ids, out_dtype=p.residual_dtype, memory_config=mc)
         # each layer's last residual add is fused with the next layer's input_norm (or the final norm)
         # when the layer runs its fused add+norm path (decoder_layer next_norm / x; tt/fused_norm.py).
+        # Core-local residual between the fused add+norm programs (decoder_layer RESID_LOCAL) when the whole
+        # forward runs that chain: no external embeddings, residual in L1, one row block, rows <= RESID_LOCAL_MAX_M
+        # (below every row_matmul prologue threshold: those read the residual in its interleaved layout).
+        rows = h.shape[-2] if len(h.shape) >= 2 else 0
+        _dl.local_begin(
+            _dl.RESID_LOCAL
+            and hidden_states is None
+            and rows <= _dl.RESID_LOCAL_MAX_M
+            and h.memory_config().buffer_type == ttnn.BufferType.L1
+            and h.dtype == p.residual_dtype == ttnn.bfloat16
+            and (call.token_chunk is None or rows <= call.token_chunk)
+        )
         x = None
         n_layers = len(self.layers)
         for i, layer in enumerate(self.layers):
@@ -385,8 +398,11 @@ class TextModel(LightweightModule):
                 next_dtype=None if last else MIXER_X_DTYPE,
             )
             h, x = res if isinstance(res, tuple) else (res, None)
+        if x is None:
+            _dl._no_local(h, "the final norm")
         out = x if x is not None else self.norm(h)
         ttnn.deallocate(h)
+        _dl.local_begin(False)
         if own_mask is not None:
             ttnn.deallocate(own_mask)
         if call.cos is not inputs.cos:
