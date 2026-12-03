@@ -433,15 +433,7 @@ def test_preview_pass_time(mesh_device):
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])
         # a41: MoE expert placement balanced over SP from MAGI2_MOE_BALANCE_FILE (off: experts in id order); engaged =
         # the number of MoE layers with a placement in effect
-        def _set_balance(on):  # the weights permuted and the expert weights rebuilt here, outside the timed passes
-            tm_mod.MOE_BALANCE.update(on=on)
-            for m in _moes(model):
-                m._balance_sync()
-                if m.fused_experts:
-                    m._expk_weights() if m._use_expk() else m._fused_weights()
-            ttnn.synchronize_device(mesh_device)
-
-        switches["balance"] = (_set_balance, lambda: [
+        switches["balance"] = (lambda on: _set_moe_balance(model, mesh_device, on), lambda: [
             tm_mod.MOE_BALANCE["on"], tm_mod.MOE_BALANCE["file"], sum(m.slot_expert is not None for m in _moes(model))])  # fmt: skip
         group23 = [switches[k] for k in ("a2a", "moekcat", "roperot", "moeheads")]
         switches["a23"] = (lambda on: [s(on) for s, _ in group23], lambda: [e() for _, e in group23])
@@ -1059,6 +1051,53 @@ def test_pipeline_magi2_low_precision(mesh_device, prompt_name, lp_name, lp_spec
     _pipeline(mesh_device, prompt, core[0].strip() if core else prompt, out_dir)
 
 
+def _set_moe_balance(model, mesh_device, on: bool) -> None:
+    """a41: MoE expert placement on / off (tm.MOE_BALANCE), the weights permuted and the routed-expert weights rebuilt
+    now, outside any timed pass."""
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
+
+    tm_mod.MOE_BALANCE.update(on=on)
+    for m in _moes(model):
+        m._balance_sync()
+        if m.fused_experts:
+            m._expk_weights() if m._use_expk() else m._fused_weights()
+    ttnn.synchronize_device(mesh_device)
+
+
+def _pipe_ab(pipe, mesh_device, text, null_text, seconds, steps, latent, out_dir) -> None:
+    """a41: MAGI2_PIPE_AB=balance: the denoising loop again with the MoE placement off / on alternated
+    (MAGI2_PIPE_AB_REPS, default 3, of MAGI2_PIPE_AB_STEPS steps, default all), wall time per sample; the video latent
+    of each against the first sample's (PCC). Written to <out_dir>/pipe_ab.json."""
+    if os.environ.get("MAGI2_PIPE_AB") != "balance":
+        return
+    from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
+
+    reps = int(os.environ.get("MAGI2_PIPE_AB_REPS", "3"))
+    ab_steps = int(os.environ.get("MAGI2_PIPE_AB_STEPS", str(steps)))
+    default = tm_mod.MOE_BALANCE["on"]
+    res: dict = {"steps": ab_steps, "off": [], "on": [], "pcc_vs_first_sample": {"off": [], "on": []}}
+    try:
+        for _ in range(reps):
+            for on in (False, True):
+                _set_moe_balance(pipe.transformer, mesh_device, on)
+                t0 = time.time()
+                lv, _ = pipe.sample(text, null_text, seconds=seconds, width=WIDTH, height=HEIGHT,
+                                    num_inference_steps=ab_steps, seed=SEED)  # fmt: skip
+                tag = "on" if on else "off"
+                res[tag].append(round(time.time() - t0, 3))
+                if ab_steps == steps:
+                    res["pcc_vs_first_sample"][tag].append(round(_pcc(lv, latent), 6))
+        res["median_off_on"] = [sorted(res[k])[reps // 2] for k in ("off", "on")]
+        res["placed_layers"] = sum(m.slot_expert is not None for m in _moes(pipe.transformer))
+    except Exception as e:  # noqa: BLE001 - recorded
+        res["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        _set_moe_balance(pipe.transformer, mesh_device, default)
+    logger.info(f"PIPE AB balance {json.dumps(res)}")
+    with open(os.path.join(out_dir, "pipe_ab.json"), "w") as f:
+        json.dump(res, f, indent=1)
+
+
 def _pipeline(mesh_device, prompt: str, clip_text: str, out_dir: str) -> None:
     PROMPT, CLIP_TEXT = prompt, clip_text  # noqa: N806 - the module-level names, per call
     ckpt = _ckpt()
@@ -1081,6 +1120,7 @@ def _pipeline(mesh_device, prompt: str, clip_text: str, out_dir: str) -> None:
                                            num_inference_steps=steps, seed=SEED)  # fmt: skip
         torch.save({"video_latent": latent, "audio_latent": audio_latent, "steps": steps},
                    os.path.join(out_dir, "latents.pt"))  # fmt: skip
+        _pipe_ab(pipe, mesh_device, text, null_text, seconds, steps, latent, out_dir)
         moe_stats = [m.stats[-1] for m in _moes(pipe.transformer) if m.stats]  # none on the fused path
         logger.info(f"MoE (rows, max expert load, rows run, pairs), last call per layer: {moe_stats}")
         regathers = [m.regathers for m in _moes(pipe.transformer)]
