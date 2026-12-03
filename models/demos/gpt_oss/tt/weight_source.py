@@ -11,10 +11,17 @@ a local path or a Hugging Face Hub location at a pinned revision:
 A Hub location is downloaded once into the Hub cache (huggingface_hub; HF_TOKEN for private repos) and its local path
 returned: the directory's files for a directory, the file for a path ending in a file suffix. The revision is required,
 so a later upload cannot change what a run loads.
+
+With HF_HUB_OFFLINE=1 (as a tt-model container serves) a location not yet in the cache is downloaded by a child process
+with HF_HUB_OFFLINE cleared, into the same cache; huggingface_hub reads that switch once at import, so this process
+cannot clear it for itself. Later runs find the files in the cache and download nothing.
 """
 
 import functools
+import json
 import os
+import subprocess
+import sys
 
 HUB_PREFIX = "hf://"
 
@@ -29,6 +36,56 @@ def _parse(value):
     return f"{owner}/{name}", revision, path.strip("/")
 
 
+def _fetch(repo, revision, path):
+    """The local path of one Hub location, downloading it unless huggingface_hub runs offline."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    if path and os.path.splitext(path)[1]:  # one file
+        return hf_hub_download(repo, path, revision=revision)
+    root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
+    return os.path.join(root, path) if path else root
+
+
+def _hf_offline():
+    from huggingface_hub import constants
+
+    return bool(constants.HF_HUB_OFFLINE)
+
+
+def _download_command(repo, revision, path):
+    if path and os.path.splitext(path)[1]:
+        return f"hf download {repo} {path} --revision {revision}"
+    include = f" --include '{path}/*'" if path else ""
+    return f"hf download {repo} --revision {revision}{include}"
+
+
+# The child loads this file by path (stdlib and huggingface_hub only), not through the models package.
+_CHILD = (
+    "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('weight_source', sys.argv[1]); "
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(m._fetch(*json.loads(sys.argv[2])))"
+)
+
+
+def _download_online(repo, revision, path):
+    """Download one Hub location into the cache from a child process with HF_HUB_OFFLINE cleared."""
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
+    proc = subprocess.run(
+        [sys.executable, "-c", _CHILD, os.path.abspath(__file__), json.dumps([repo, revision, path])],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-5:])
+        where = f"{repo}@{revision}" + (f"/{path}" if path else "")
+        raise RuntimeError(
+            f"gpt-oss rounded weights {where} are not in the Hugging Face cache "
+            f"({os.environ.get('HF_HOME') or '~/.cache/huggingface'}) and HF_HUB_OFFLINE=1 is set; downloading them "
+            f"with HF_HUB_OFFLINE cleared failed:\n{tail}\n"
+            f"Fetch them into that cache with: {_download_command(repo, revision, path)}"
+        )
+
+
 @functools.lru_cache(maxsize=None)
 def resolve(value):
     """The local path of a weight location (see the module docstring); "" and local paths are returned as given."""
@@ -36,12 +93,13 @@ def resolve(value):
     if not value.startswith(HUB_PREFIX):
         return value
     repo, revision, path = _parse(value)
-    from huggingface_hub import hf_hub_download, snapshot_download
-
-    if path and os.path.splitext(path)[1]:  # one file
-        return hf_hub_download(repo, path, revision=revision)
-    root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
-    return os.path.join(root, path) if path else root
+    try:
+        return _fetch(repo, revision, path)
+    except Exception:
+        if not _hf_offline():
+            raise
+    _download_online(repo, revision, path)
+    return _fetch(repo, revision, path)  # now a cache hit, still offline
 
 
 def env_path(name):
