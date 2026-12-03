@@ -124,7 +124,7 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
     come from one last fetch_batch, or are copied out of single reads: another host's value is a view the next fetch
     overwrites."""
     keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
-    errors, retried = {}, False
+    errors, retried, probed = {}, False, False
     for _ in range(len(keys) + 2):  # one retry, then each round drops at least one key; the last fetches none
         try:
             bufs = reader.fetch_batch([FetchRequest(k) for k in keys]) if keys else []
@@ -136,8 +136,10 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
                 logger.warning(f"prefill: fetching {len(keys)} media value(s) failed: {batch_error!r}")
             if isinstance(batch_error, StoreUnreachable):  # retried once, never probed key by key
                 bad = {} if not retried else dict.fromkeys(keys, batch_error)
-            else:  # after the retry the single reads below isolate the bad keys, so probing again finds nothing new
-                bad = {} if retried else _probe(reader, keys)
+            elif not probed:  # the keys left after a probe all read their first byte, so it runs once
+                bad, probed = _probe(reader, keys), True
+            else:
+                bad = {}
             if not bad and not retried:
                 retried = True
                 continue

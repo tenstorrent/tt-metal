@@ -318,26 +318,35 @@ class MooncakeEmbeddingReader:
 
     def _grow_read_buffer(self, nbytes: int) -> None:
         """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
-        registered; it never shrinks, so a long run registers a new buffer only a handful of times."""
-        if nbytes <= self._read_buffer.nbytes:
+        registered, so a long run registers a new buffer only a handful of times. When neither registers, a buffer of
+        the previous size is registered again, so reads that fit it still need no registration of their own."""
+        old_nbytes = self._read_buffer.nbytes
+        if nbytes <= old_nbytes:
             return
-        doubled = max(nbytes, 2 * self._read_buffer.nbytes)
-        old = self._read_buffer
-        if old.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
+        if old_nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
             rc = self._client.unregister_buffer(self._read_buffer.ctypes.data)
             if rc != 0:  # Mooncake may still hold the registration, so keep the buffer it points at
-                raise StoreUnavailable(f"unregistering the {self._read_buffer.nbytes} B read buffer failed: {rc}")
+                raise StoreUnavailable(f"unregistering the {old_nbytes} B read buffer failed: {rc}")
             self._read_buffer = np.empty(0, dtype=np.uint8)
             self.stats.read_buffer_bytes = 0
-        for size in dict.fromkeys((doubled, nbytes)):
+        try:
+            self._register_read_buffer(dict.fromkeys((max(nbytes, 2 * old_nbytes), nbytes)))
+        except Exception:
+            if old_nbytes:
+                try:
+                    self._register_read_buffer([old_nbytes])
+                except Exception:
+                    logger.exception(f"[media_embedding_reader] registering the {old_nbytes} B read buffer again")
+            raise
+
+    def _register_read_buffer(self, sizes) -> None:
+        """Register a new read buffer of the first of sizes that registers."""
+        for size in sizes:
             buffer = np.empty(size, dtype=np.uint8)
             rc = self._client.register_buffer(buffer.ctypes.data, size)
             if rc == 0:
                 break
         else:
-            # Registering the old buffer again keeps reads that fit it from registering one per read.
-            if old.nbytes and self._client.register_buffer(old.ctypes.data, old.nbytes) == 0:
-                self._read_buffer, self.stats.read_buffer_bytes = old, old.nbytes
             raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size

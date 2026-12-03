@@ -615,6 +615,20 @@ def test_a_batch_too_large_fails_only_the_image_too_large_alone():
     assert len(got) == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
 
 
+def test_keys_that_probed_clean_are_not_probed_again():
+    """After a probe drops a missing image, a batch of the rest that fails only for its size is retried, then read
+    image by image, without probing the rest again."""
+    keys = [bytes([i]) * 32 for i in range(1, 4)]
+    embs = {k: torch.randn(20, HIDDEN).to(torch.bfloat16) for k in keys[1:]}
+    store = SizeCappedStore(embs, cap=media_format.stored_nbytes(20, HIDDEN))
+    refs = [MediaRef(i, 10, 30, k) for i, k in enumerate(keys)]
+
+    values, errors = tt_prefill_runtime._fetch_media(store, HIDDEN, refs, isolate=True)
+
+    assert store.batch_sizes == [3, 1, 1, 1, 2, 2, 1, 1], "batch, a probe per key, batch, retry, a read per key"
+    assert list(values) == keys[1:] and type(errors[keys[0]]) is Missing
+
+
 class DownStore(SizeCappedStore):
     """Unreachable from fetch_batch call number `down_at` on, as when the master goes down."""
 
