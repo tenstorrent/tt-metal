@@ -48,6 +48,29 @@
   lines). Qwen wo (1.63x roofline) is DM bound (608 us with compute stubbed). The remote JIT farm fails to LTO-link
   these compute kernels (lltt replay range), as it does the seed-family g1_* ops; the local compile is used.
 
+## gen_dit_minimal_matmul_addcmul_fused Phase 0 — Verification (this run)
+- **Date**: 2026-12-03
+- **What was done**: verifier pass (code review against op_design.md + the prompt's Rules, golden suite +
+  `eval.verify_supported`, L1 ledger audit, precision baseline, device-time baseline, refinement queue). **No code
+  changes**: helpers, DRY block knobs, CB sizing, ledger currency, multi-core fill and the prompt's MUST rules all held.
+- **SUPPORTED at Phase 0**: dtype / weight_dtype = [bf16, bfp8, bfp4, fp32], gate_dtype = [bf16], layout = [TILE],
+  fp32_dest_acc_en = [True, False], bias = [none, bias], addcmul_memory = [interleaved], gate = [broadcast, full],
+  alignment = all four, a_batch = [single, folded]. EXCLUSIONS: none.
+- **Accuracy achieved**: PCC 0.999981–0.9999998, max_abs_err 0.007–0.104, rel-RMS 0.0008–0.0065, bf16 ULP p99
+  2.7–59, got/true ratio median 0.9986–1.0011, measured on 8 shapes / configs via
+  `test_gen_dit_minimal_matmul_addcmul_fused_precision_baseline.py`. fp32 operands show a −5e-4 ratio bias (tf32
+  srcA path; lever in Refinement 1).
+- **Golden suite at Phase 0**: 617 supported_pass; 0 supported_fail / xpass_drift / xfail_wrong_mode; 1549
+  xfail_expected (gate dtypes 1540, sharded residual / gate 9); 1 invalid_unexpected (the translated per-batch-gate
+  refusal test: the op refuses correctly, the graded L1 profiler raises on its zero allocation); 12 no_axes
+  (regression tests). `verifier_report.json` in this directory.
+- **Device time (µs)**: Qwen wo 523.6 (roofline 322.8, stock 719.8); FLUX.2-dev to_out 377.8 (363.1 / 570.8); FLUX
+  prompt 101.4; klein to_out 137.2 (stock 130.0); klein prompt 47.5.
+- **Issues encountered**: none in the op. Harness: the graded L1 capture fails expected-refusal tests (reported).
+- **Tests added**: `test_gen_dit_minimal_matmul_addcmul_fused_precision_baseline.py`.
+- **Queue** (`op_requirements.md`): R1 gate dtypes (/numeric-formats-metal), R2 sharded residual / gate, R3 perf
+  Qwen wo, R4 perf FLUX.2-dev to_out, R5 perf Qwen wo round 2.
+
 ## gen_dit_minimal_matmul_addcmul_fused Phase 0 — the stock minimal_matmul API on the seed's interleaved regimes
 - **Date**: 2026-11-27
 - **What was done** (op_design.md, Seed port map):

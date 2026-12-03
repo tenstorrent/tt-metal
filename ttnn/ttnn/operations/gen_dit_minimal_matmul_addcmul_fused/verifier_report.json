@@ -1,0 +1,111 @@
+{
+ "note": "Compact copy of generated/verifier/merged/verifier_report.json (full report 1.5 MB, over the repo's 500 KB limit). Golden suite run in 4 chunks via eval/eval_test_runner.sh, merged, then python3 -m eval.verify_supported.",
+ "summary": {
+  "total": 2179,
+  "supported_pass": 617,
+  "supported_fail": 0,
+  "supported_marked_xfail": 0,
+  "supported_skipped": 0,
+  "supported_other": 0,
+  "xfail_expected": 1549,
+  "xpass_drift": 0,
+  "xfail_wrong_mode": 0,
+  "xfail_other": 0,
+  "invalid_skipped": 0,
+  "invalid_unexpected": 1,
+  "infeasible_skipped": 0,
+  "no_axes_found": 12
+ },
+ "by_category": {
+  "supported_pass_count": 617,
+  "xfail_expected_groups": {
+   "test_op gate_dtype=BFLOAT8_B addcmul_memory=interleaved": 512,
+   "test_op gate_dtype=BFLOAT4_B addcmul_memory=interleaved": 512,
+   "test_op gate_dtype=FLOAT32 addcmul_memory=interleaved": 512,
+   "test_op_feature gate_dtype=BFLOAT16 addcmul_memory=sharded": 9,
+   "test_dit_minimal_matmul_addcmul_fused_fp32_gate gate_dtype=FLOAT32 addcmul_memory=interleaved": 2,
+   "test_dit_minimal_matmul_addcmul_fused_full_gate_fp32 gate_dtype=FLOAT32 addcmul_memory=interleaved": 2
+  },
+  "no_axes_found": [
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_magnitude[small-A1x384x1536_B1536x1024]",
+    "test_name": "test_magnitude[small-A1x384x1536_B1536x1024]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_magnitude[small-A1x64x16384_B16384x512]",
+    "test_name": "test_magnitude[small-A1x64x16384_B16384x512]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_magnitude[small-A1x32x2048_B2048x1536]",
+    "test_name": "test_magnitude[small-A1x32x2048_B2048x1536]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_magnitude[large-A1x384x1536_B1536x1024]",
+    "test_name": "test_magnitude[large-A1x384x1536_B1536x1024]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_magnitude[large-A1x64x16384_B16384x512]",
+    "test_name": "test_magnitude[large-A1x64x16384_B16384x512]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_magnitude[large-A1x32x2048_B2048x1536]",
+    "test_name": "test_magnitude[large-A1x32x2048_B2048x1536]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_all_positive[A1x384x1536_B1536x1024]",
+    "test_name": "test_all_positive[A1x384x1536_B1536x1024]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_all_positive[A1x64x16384_B16384x512]",
+    "test_name": "test_all_positive[A1x64x16384_B16384x512]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_all_positive[A1x32x2048_B2048x1536]",
+    "test_name": "test_all_positive[A1x32x2048_B2048x1536]",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_default_compute_config",
+    "test_name": "test_default_compute_config",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_zero_scalar_returns_residual",
+    "test_name": "test_zero_scalar_returns_residual",
+    "status": "passed"
+   },
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_regression.py::test_repeated_calls_bit_identical",
+    "test_name": "test_repeated_calls_bit_identical",
+    "status": "passed"
+   }
+  ],
+  "invalid_unexpected": [
+   {
+    "nodeid": "eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/test_translated.py::test_fused_ternary_per_batch_gate_refused",
+    "axes": {
+     "dtype": "BFLOAT16",
+     "weight_dtype": "BFLOAT16",
+     "gate_dtype": "BFLOAT16",
+     "layout": "TILE",
+     "fp32_dest_acc_en": true,
+     "bias": "none",
+     "addcmul_memory": "interleaved",
+     "gate": "per_batch",
+     "alignment": "tile_aligned",
+     "a_batch": "folded"
+    },
+    "status": "failed",
+    "failure_category": "other"
+   }
+  ]
+ }
+}
