@@ -54,6 +54,9 @@ CFG = {
     "fence": int(os.environ.get("MAGI2_EXPK_FENCE", "1")),
     # 1 (default): the combine re-zeroes its zero row for every token tile; 0: once per kernel (old)
     "czero": int(os.environ.get("MAGI2_EXPK_CZERO", "1")),
+    # 1 (default): the compute kernels clear dest at start (dest_zero.hpp: dest is not cleared between kernels, and
+    # matmul / the combine's multiply accumulate into it from the first acquire); 0: the old kernels
+    "dzero": int(os.environ.get("MAGI2_EXPK_DZERO", "1")),
     "iscan": int(os.environ.get("MAGI2_EXPK_ISCAN", "0")),  # 1: routing index scan / gather with less work
     "cmask": int(os.environ.get("MAGI2_EXPK_CMASK", "0")),  # 1 (with cdense): combine reads the index scan's masks
     "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
@@ -132,7 +135,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + [y]
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
-           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], _layouts(io))  # fmt: skip
+           c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c)
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
@@ -160,13 +163,13 @@ def combine(y: ttnn.Tensor, row_index: ttnn.Tensor, weights: ttnn.Tensor, skip_r
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, row_index, weights, out]
-    key = ("combine", id(device), y.shape[0], d, t_rows, e, skip_row, slots, _layouts(io))
+    key = ("combine", id(device), y.shape[0], d, t_rows, e, skip_row, slots, cfg()["dzero"], _layouts(io))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total, dt = t_rows // TILE, d // TILE
         _, cores = _plan(total, grid)
-        defines = _work_defines(total, grid) + [("EX_SLOTS", str(slots))]
+        defines = _work_defines(total, grid) + [("EX_SLOTS", str(slots)), ("EX_DZERO", str(cfg()["dzero"]))]
 
         def cb(index, pages, dtype, page):
             return ttnn.CBDescriptor(
@@ -331,7 +334,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     dense = cfg()["cdense"] or mtab is not None  # the mask rows: dense reader only
     pipe = pipe or dense
     cdiag = cfg()["cdiag"] if dense else 0
-    fz = (cfg()["fence"], cfg()["czero"])
+    fz = (cfg()["fence"], cfg()["czero"], cfg()["dzero"])
     key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, cdiag, fz, _layouts(io))
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -340,7 +343,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         _, cores = _plan(total, grid)
         defines = _work_defines(total, grid) + [("EX_SLOTS", str(slots)), ("IX_T", str(n // TILE)),
                                                 ("IX_P", str(p)), ("IX_N", str(n))]  # fmt: skip
-        defines += [("EX_FENCE", str(fz[0])), ("CZERO_REFRESH", str(fz[1]))]
+        defines += [("EX_FENCE", str(fz[0])), ("CZERO_REFRESH", str(fz[1])), ("EX_DZERO", str(fz[2]))]
         reader_src = "reader_combine_idx2.cpp" if pipe else "reader_combine_idx.cpp"
         compute_src = "compute_combine.cpp"
         if dense:  # routed rows packed densely, out = W @ Y (reader_combine_dense.cpp)
@@ -413,6 +416,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c):
         ("EX_XN", str(x_rm.shape[0])), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
+        ("EX_DZERO", str(c["dzero"])),
     ]  # fmt: skip
     if c["scatter"]:
         import math
@@ -471,3 +475,21 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c):
     phash = zlib.crc32(repr(("magi2_experts",) + key[1:]).encode()) | (0x6D686322 << 32)
     _PROGRAMS[key] = (kernels, cbs, phash)
     return _PROGRAMS[key]
+
+
+def poison_dest(device) -> None:
+    """Test only (a35): every core's dest register file left full of NaN (mhc_kernels/compute_dest_poison.cpp), as
+    after a kernel that does not clear it; the next kernel on each core starts with that dest."""
+    grid = device.compute_with_storage_grid_size()
+    cores = _all_cores(grid)
+    t = _u32(device, [32, 32])
+    cbs = [ttnn.CBDescriptor(total_size=F32_TILE, core_ranges=cores, format_descriptors=[
+        ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=F32_TILE)])]  # fmt: skip
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=os.path.join(KERNEL_DIR, "compute_dest_poison.cpp"), core_ranges=cores, compile_time_args=[0],
+        runtime_args=ttnn.RuntimeArgs(),
+        config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True))  # fmt: skip
+    program = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+    program.custom_program_hash = 0x6D686399 << 32
+    ttnn.generic_op([t], program)
+    ttnn.deallocate(t)

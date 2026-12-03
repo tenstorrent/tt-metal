@@ -21,6 +21,7 @@
 #include "api/compute/tilize.h"
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "dest_zero.hpp"
 #if defined(TRISC_PACK) || defined(TRISC_MATH)
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
 
@@ -119,6 +120,7 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gu, cb_h);
+    dest_zero_all();  // dest accumulates from the first acquire: no earlier kernel's values (dest_zero.hpp)
 #if EX_ACTMATH  // the activation on the math thread (after each gate / up matmul) instead of the pack thread
     MATH((swiglu_act_init()));
 #else

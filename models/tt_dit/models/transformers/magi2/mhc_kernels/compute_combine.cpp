@@ -13,6 +13,7 @@
 #include "api/compute/bcast.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "dest_zero.hpp"
 
 namespace {
 constexpr uint32_t cb_xrm = get_compile_time_arg_val(0);
@@ -27,6 +28,7 @@ constexpr uint32_t X_PAGES = EX_SLOTS * DT;
 
 void kernel_main() {
     compute_kernel_hw_startup(cb_x, cb_w, cb_out);
+    dest_zero_all();  // dest accumulates from the first acquire: no earlier kernel's values (dest_zero.hpp)
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbxrm(cb_xrm), cbw(cb_w), cbm(cb_meta), cbx(cb_x), cbo(cb_out);

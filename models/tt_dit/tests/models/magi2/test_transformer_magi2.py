@@ -645,6 +645,84 @@ def test_expert_kernel_l1_cache(mesh_device):
 
 
 @GALAXY
+@pytest.mark.timeout(900)
+def test_expert_dest_poison(mesh_device):
+    """a35, step-1 NaN: dest is not cleared between kernels, and the expert kernel's matmuls / the combine's
+    multiply-accumulate add into it from their first acquire. expert_kernel.poison_dest leaves NaN in every core's
+    dest (as a kernel that does not clear it would); the routed part run right after it must give the same output as
+    without (bit-identical, finite). Cases: poison before the routed part (index kernels, combine_idx), before the
+    combine_idx only, before the routed part with the row-index combine (EXPIDX off), and the low-precision path
+    (bf8 experts: unified_routed_expert_moe + combine). Asserted with CFG dzero=1 (default); dzero=0 reported."""
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    core.load_torch_state_dict({
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    })  # fmt: skip
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    devs = lambda t: [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    wl = layout.replicated(_zipf_routing(hl, n, e, ec, core.top_k, 1.2, gen))
+    mask = ttnn.gtz(wl)
+    slots = min(core.top_k, ec)
+    saved = (dict(expert_kernel.CFG), tm.EXPIDX["on"], core.bf8_experts)
+
+    def combine_only(poison):
+        xri, counts, tables = expert_kernel.routing_index(wl)
+        x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
+        y = core._routed_rows(x_rm, xri, counts, n)
+        if poison:
+            expert_kernel.poison_dest(mesh_device)
+        return expert_kernel.combine_idx(y, wl, tables, slots)
+
+    cases = {
+        "idx_all": (True, False, lambda p: core._fused_experts(x_all, wl, mask)),
+        "idx_combine": (True, False, combine_only),
+        "rowidx_all": (False, False, lambda p: core._fused_experts(x_all, wl, mask)),
+        "lowprec_all": (False, True, lambda p: core._fused_experts(x_all, wl, mask)),
+    }
+    res = {}
+    try:
+        for dzero in (1, 0):
+            expert_kernel.CFG["dzero"] = dzero
+            for name, (expidx, bf8, fn) in cases.items():
+                tm.EXPIDX["on"] = expidx
+                if core.bf8_experts != bf8:
+                    core._drop_fused()
+                    core.bf8_experts = bf8
+                ref = devs(fn(False) if name == "idx_combine" else fn(None))
+                bad, nonfinite, maxdiff = 0, 0, 0.0
+                for _ in range(3):
+                    if name != "idx_combine":
+                        expert_kernel.poison_dest(mesh_device)
+                    out = devs(fn(True) if name == "idx_combine" else fn(None))
+                    bad += sum(int(not torch.equal(a, b)) for a, b in zip(out, ref))
+                    nonfinite += sum(int((~torch.isfinite(a)).any(-1).sum()) for a in out)
+                    fin = [torch.isfinite(a) & torch.isfinite(b) for a, b in zip(out, ref)]
+                    maxdiff = max([maxdiff] + [float((a - b)[f].abs().max()) for a, b, f in zip(out, ref, fin)])
+                res[f"dzero={dzero} {name}"] = {"devices_differing": bad, "nonfinite_rows": nonfinite, "calls": 3,
+                                                "max_diff_finite": maxdiff,
+                                                "ref_finite": all(bool(torch.isfinite(a).all()) for a in ref)}  # fmt: skip
+                logger.info(f"EXPERT DEST POISON dzero={dzero} {name}: {res[f'dzero={dzero} {name}']}")
+    finally:
+        expert_kernel.CFG.clear()
+        expert_kernel.CFG.update(saved[0])
+        tm.EXPIDX["on"] = saved[1]
+        if core.bf8_experts != saved[2]:
+            core._drop_fused()
+            core.bf8_experts = saved[2]
+    logger.info(f"EXPERT DEST POISON {res}")
+    for k, r in res.items():
+        if k.startswith("dzero=1") and not k.endswith("lowprec_all"):  # the unified op's kernel is not ours
+            assert r["devices_differing"] == 0 and r["nonfinite_rows"] == 0 and r["ref_finite"], (k, res)
+
+
+@GALAXY
 @pytest.mark.timeout(1200)
 def test_expert_index_kernel(mesh_device):
     """Routing index as kernels (expert_kernel.routing_index / combine_idx, MAGI2_EXPIDX) vs the index ops
