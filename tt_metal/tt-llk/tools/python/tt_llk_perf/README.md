@@ -37,3 +37,8 @@ change.
 - `dram_counters.py` decodes `dram_traffic.csv` and `dram_idle.csv` of `TT_METAL_PROFILE_DRAM_COUNTERS` into bytes per DRAM tile
   and per program (`per_program`), subtracting the idle drift model; `headers.dram_counter_table(arch)`,
   `headers.dram_layout(arch)` and `headers.dram_capture_constants()` parse `dram_counters_*.h`. Reference: `docs/performance_counters/dram_counters.md`.
+
+NoC router counters: `router_counters.py` decodes the profiler markers into counts per port, or per port and virtual
+channel, and `router_metrics.py` derives the output and input totals; the tables and marker ids come through
+`headers.router_*`. `tile_launch.py` has the launch grouping and pair unpacking common to the tile-wide counter decoders.
+Reference: `docs/performance_counters/router_counters.md`.

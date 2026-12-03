@@ -33,7 +33,7 @@ constexpr uint16_t NOC_COUNTERS_MAX_PAIRS = llk::perf::noc::MARKER_MAX_PAIRS;
 
 #include <array>
 
-#include "internal/profiler/ts_data_marker.hpp"
+#include "internal/profiler/tile_counter_markers.hpp"
 #include "perf_counters/noc_counters_inventory.h"
 
 namespace kernel_profiler {
@@ -122,29 +122,16 @@ __attribute__((noinline)) void begin() {
 // Holds back room for the markers so a kernel that fills the buffer does not drop them.
 inline __attribute__((always_inline)) void reserve() { stackSize += kReservedWords; }
 
-// One header marker and kPairs pair markers behind one room check and one timestamp; the counters are read as the
-// pairs are written.
 __attribute__((noinline)) void end() {
-#if !defined(ARCH_QUASAR)
-    // The window spans the launch, so the BRISC kernel waits for NCRISC and the TRISCs as the firmware does after it.
-    wait_subordinates_done(
-        reinterpret_cast<volatile tt_l1_ptr subordinate_map_t*>(GET_MAILBOX_ADDRESS_DEV(subordinate_sync.map)));
-#endif
     stackSize -= kReservedWords;
-    // Skip when the profiler marked this iteration done (invalid launch or already finished). Accumulate mode never
-    // clears that mark after the first launch.
-    if ((!DO_ACCUMULATE && get_profiler_zone_invalid()) || !bufferHasRoom(kReservedWords - 1)) {
-        return;
-    }
-    const TsDataStamp stamp = ts_data_stamp();
-    uint32_t w = wIndex;
-    put_ts_data(w, stamp, NOC_COUNTERS_HEADER_PROFILER_ID, llk::perf::noc::NIU_NOCS, kGroups);
-    for (uint32_t k = 0; k < kPairs; k++) {
-        const uint32_t lo = read_counter(2 * k) - noc_counters_begin_values[2 * k];
-        const uint32_t hi = read_counter(2 * k + 1) - noc_counters_begin_values[2 * k + 1];
-        put_ts_data(w, stamp, NOC_COUNTERS_PAIR_PROFILER_ID_BASE + k, hi, lo);
-    }
-    wIndex = w;
+    emit_tile_counter_markers(
+        kReservedWords,
+        NOC_COUNTERS_HEADER_PROFILER_ID,
+        NOC_COUNTERS_PAIR_PROFILER_ID_BASE,
+        llk::perf::noc::NIU_NOCS,
+        kGroups,
+        kTotal,
+        [](uint32_t i) { return read_counter(i) - noc_counters_begin_values[i]; });
 }
 #endif
 

@@ -43,6 +43,19 @@ DRAM channel tile counters (read by the host, not by a core), namespace `llk::pe
 
 Reference: `docs/performance_counters/dram_counters.md`.
 
+NoC router counters (per output or input port and virtual channel), namespace `llk::perf::router`:
+
+- `router_counters_types.h`: `RouterPort` (names), `CountKind`, `Bank` = `{port, offset}`, `NUM_VCS` and the layout of the
+  profiler option mask.
+- `router_counters_blackhole.h`, `router_counters_wormhole.h`, `router_counters_quasar.h`: the `router_banks` table in
+  capture order plus `ROUTER_REGS_BASE`, `ROUTER_NOC_STRIDE`, `ROUTER_NOCS`, `ROUTER_VC_STRIDE`, `COUNTER_BITS` and
+  `COUNT_KIND`. Wormhole's table is empty.
+- `router_counters_inventory.h`: picks the arch table from `ARCH_*`, `selected_bank_offsets<Option>()`,
+  `selected_vcs<Option>()`, `value_count(option)`; the capture loop reads through `read()`.
+- `router_counters_hw.h`: `read(noc, bank_offset, vc)`.
+
+Reference: `docs/performance_counters/router_counters.md`.
+
 A profiler record carries the raw mhpmevent select, not an ordinal, so `PmcEvent` is only for names: append new
 names, the host decodes a select by looking it up in the arch table. Reference: `docs/performance_counters/riscv_pmc.md`.
 
@@ -66,4 +79,4 @@ primitive takes the window as its last argument. There is no L1 counter bank (`t
 empty, `L1_MUX_POSITIONS` is 0); instead one clear-on-read l1_client CSR counts one `subport*8 + event`
 selection (`l1_client_regs`, `l1_client_start/stop/read`, validity in `l1_client_selection_is_valid`).
 Metal defines `LLK_PERF_TABLES_IN_TEXT` before including the headers so the DM firmware keeps the
-tables out of its 2 KB data region.
+tables out of its 4 KB data region.
