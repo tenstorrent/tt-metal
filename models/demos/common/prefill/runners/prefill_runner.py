@@ -1500,7 +1500,10 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
 def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank: int, is_first_rank: bool) -> None:
     """Serve requests, then call the runtime's release_trace hook, also when serving raises. After a failed serve, a
     failing hook is logged, so the serve error is the one raised."""
-    release_trace = getattr(runtime, "release_trace", lambda: None)
+
+    def release_trace():
+        getattr(runtime, "release_trace", lambda: None)()
+
     try:
         _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
     except BaseException:
