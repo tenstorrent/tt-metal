@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The mock-warm plugin (tests/plugins/mock_warm.py), run in a pytest process of its own on one failing test: on a
-mock the failure is caught and the test's kernels end up in the kernel cache; without a mock the plugin is inert and
-the same test still fails."""
+mock the failure is caught and the test's kernels end up in the kernel cache; without a mock the plugin is inert and a
+failing test still fails. Without a mock the test opens no device: on a board the outer pytest may hold it, and the
+inner one then waits out the timeout (300 s on CI)."""
 
 import os
 import subprocess
@@ -29,10 +30,15 @@ def test_fails_after_an_op():
     assert False, "a deliberately failing test"
 """
 
+FAILING_TEST_WITHOUT_A_DEVICE = """
+def test_fails():
+    assert False, "a deliberately failing test"
+"""
+
 
 def _run(tmp_path, mock):
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
-    (tmp_path / "test_failing.py").write_text(FAILING_TEST)
+    (tmp_path / "test_failing.py").write_text(FAILING_TEST if mock else FAILING_TEST_WITHOUT_A_DEVICE)
     env = dict(os.environ, TT_METAL_CACHE=str(tmp_path / "cache"))
     env.pop("TT_METAL_MOCK_WARM", None)
     if mock:
