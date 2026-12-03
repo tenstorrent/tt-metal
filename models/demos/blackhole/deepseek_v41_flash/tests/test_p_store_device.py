@@ -284,6 +284,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    g = torch.Generator().manual_seed(4321)
+    tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
     outs_a0 = None
     if (
         REBUILD and MODE != "mock"
@@ -331,8 +333,6 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kcache = PV0.KeyCache(store, lambda t, dim, axis: pccl0.all_gather(t, dim, TP0 if axis == 1 else SP0))
         kcache.warm()
-    g = torch.Generator().manual_seed(4321)
-    tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
     mrow, u = USER // U, USER % U
     ref = None
     if MODE != "mock":  # ---- run A: P's own slabs only
