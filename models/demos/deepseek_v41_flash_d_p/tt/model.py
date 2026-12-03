@@ -1189,6 +1189,14 @@ class TtDS41Model:
                     )
                     ccl.pin(mesh, t)  # (persistent: the block's freeing skips it)
                     self._engram_full[i] = t
+        # pone perf-trace (PONE_P_TRACE=1): each chip's share of the chunk's rows in a load-time buffer per layer (what
+        # begin_chunk's upload fills and the TP gather reads), so a captured chunk's input stays at one address
+        self._engram_share = {}
+        if chunk_scalars.on():
+            for i, r in self.engram.items():
+                if i in self._engram_full:
+                    self._engram_share[i] = r.allocate_tp(self.chunk)
+                    ccl.pin(mesh, self._engram_share[i])
         # ENGRAM_DEVICE (P.87): the device tables (uploaded once a process when wanted at load and they fit: the
         # switch is read per chunk) and the lookup program; its outputs are load-time buffers (pinned), gathered over TP into the
         # same per-layer buffers as HOST_HIDE's rows
@@ -1783,7 +1791,9 @@ class TtDS41Model:
             new_tail = rows.next_tail(ids, tail)
             if st is not None:
                 st.tail[i] = new_tail
-            _free(self._engram_dev.pop(i, None))
+            old = self._engram_dev.pop(i, None)
+            if old is not None and old is not self._engram_share.get(i):
+                _free(old)
             if not self._host_hide:
                 dev = rows.allocate(ids.numel())
                 self._engram_dev[i] = dev
@@ -1793,7 +1803,8 @@ class TtDS41Model:
             # (likewise) once the main thread leads the device (_submit_pending)
             th = self._hide_threads
             if i in self._engram_full:  # (the TP-sharded rows, gathered in take_engram_rows)
-                dev = rows.allocate_tp(ids.numel())
+                dev = self._engram_share.get(i) if ids.numel() == self.chunk else None  # (PONE_P_TRACE=1: load-time)
+                dev = rows.allocate_tp(ids.numel()) if dev is None else dev
                 job = (rows.fill_tp, dev, ids, tail, None, new_tail, th)
             else:
                 dev = rows.allocate(ids.numel())
@@ -1879,10 +1890,12 @@ class TtDS41Model:
         # HOST_HIDE=on (P.78): each chip's 1 / TP share gathered over TP (rows, dim 2) into the layer's load-time buffer
         if ccl.fabric() and ccl._fits(t, 2):
             ccl.all_gather(t, 2, TP_AXIS, out=full)  # (high_bw_all_gather into ``full``: hand back that very object)
-            dealloc(t)
+            if t is not self._engram_share.get(layer):  # (PONE_P_TRACE=1: the load-time share stays)
+                dealloc(t)
             return full
         out = ccl.all_gather(t, 2, TP_AXIS)  # (no fabric gather here: a fresh tensor, freed by the block)
-        dealloc(t)
+        if t is not self._engram_share.get(layer):
+            dealloc(t)
         return out
 
     def embed(self, tokens: torch.Tensor, start: int = 0, dev_ids=None) -> DevH:
