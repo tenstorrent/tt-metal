@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cstdlib>
+#include <exception>
+#include <string>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -43,6 +47,38 @@ TEST(ExecutorTest, ForkSafety) {
     ASSERT_EQ(waitpid(pid, &status, 0), pid);
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0) << "Child failed: detail::async did not work after fork";
+}
+
+// TT_METAL_EXECUTOR_THREADS is parsed once per process, so every case runs in a fresh process (threadsafe death
+// tests re-run the binary).
+TEST(ExecutorTest, ThreadsEnvVar) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto exit_with_threads = [](const char* value, size_t want) {
+        if (value == nullptr) {
+            unsetenv("TT_METAL_EXECUTOR_THREADS");
+        } else {
+            setenv("TT_METAL_EXECUTOR_THREADS", value, 1);
+        }
+        std::exit(detail::executor_threads() == want ? 0 : 1);
+    };
+    EXPECT_EXIT(
+        exit_with_threads(nullptr, std::max<size_t>(1, std::thread::hardware_concurrency())),
+        testing::ExitedWithCode(0),
+        "");
+    EXPECT_EXIT(exit_with_threads("8", 8), testing::ExitedWithCode(0), "");
+
+    const auto exit_on_rejected = [](const char* value) {
+        setenv("TT_METAL_EXECUTOR_THREADS", value, 1);
+        try {
+            (void)detail::executor_threads();
+        } catch (const std::exception& e) {
+            std::exit(std::string(e.what()).find("must be a positive integer") != std::string::npos ? 3 : 4);
+        }
+        std::exit(0);
+    };
+    for (const char* value : {"0", "8x", "", "-1"}) {
+        EXPECT_EXIT(exit_on_rejected(value), testing::ExitedWithCode(3), "") << "value \"" << value << "\"";
+    }
 }
 
 }  // namespace tt::tt_metal
