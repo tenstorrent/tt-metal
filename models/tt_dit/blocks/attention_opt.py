@@ -523,7 +523,7 @@ class Attention(Module):
         """Forward with optional fused to_out + addcmul.
 
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
-        Linear callers must all-gather first. addcmul_*_residual+gate fuse the
+        on Linear the projections gather fractured input. addcmul_*_residual+gate fuse the
         out projection's residual+gate when both are provided.
         """
 
