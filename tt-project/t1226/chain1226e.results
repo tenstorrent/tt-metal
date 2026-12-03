@@ -1,1 +1,3 @@
 chain1226e.1 job=429 cancelled in the queue (no try); waits for job 432 to end 06:46 PST
+chain1226e.2 job=438 status=completed exit=0 rc=0 box=blx04: 33 clips kept under lxhc 07:19 PST
+chain done fail=0 jobs=1: 33 clips kept under lxhc 07:19 PST

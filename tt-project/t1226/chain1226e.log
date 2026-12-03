@@ -8,3 +8,4 @@ T1226 check ok: lxhc on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2
 [chain] 2026-12-03 15:02:49 chain1226e.2: submit refused (try 2): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
 [chain] 2026-12-03 15:03:49 chain1226e.2: submit refused (try 3): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
 [chain] 2026-12-03 15:05:09 chain1226e.2: submitted job 438
+[chain] 2026-12-03 15:19:47 chain1226e.2: job 438 ended: status completed exit 0
