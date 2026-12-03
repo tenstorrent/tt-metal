@@ -885,6 +885,25 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     if (k_uses_batch_chain) {
         batch_sems = ChainSemaphores::create(desc, core_grid_set);  // shared-K chain
     }
+    // Group delivery split across the producer's two data movement cores: the reader streams the pieces from DRAM
+    // (its NoC) and the writer multicasts them (the other NoC), so a piece's multicast overlaps the next one's read.
+    // posted = pieces the reader has pushed, done = pieces the writer has multicast (the reader reuses a piece's pages
+    // only after that). Every K/V push of a producer is then a group piece, so piece p sits in K/V page p % kv_cb_pages
+    // and the writer derives its address: not with the pooled route, whose own pages interleave.
+    const bool writer_mcast = use_head_chain && !pooled_route;
+    uint32_t group_posted_sem = 0;
+    uint32_t group_done_sem = 0;
+    if (writer_mcast) {
+        group_posted_sem = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = group_posted_sem,
+            .core_type = tt::CoreType::WORKER,
+            .core_ranges = core_grid_set,
+            .initial_value = 0});
+        group_done_sem = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = group_done_sem, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid_set, .initial_value = 0});
+    }
     // SDPA cores: unit table ready, imports arrived. Balance core: cores that wrote costs, swapped-in outputs written.
     struct BalanceSemaphores {
         uint32_t table = 0, import = 0, costs = 0, outputs = 0;
@@ -1582,6 +1601,15 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"balance_sem_outputs", balance_sems.outputs},
         {"cb_balance", balance ? cbs.balance : cbs.q_in},
         {"q_perm_stride", q_perm_stride},
+        // Group delivery's multicast on the producer's writer (see writer_mcast above).
+        {"writer_mcast", writer_mcast ? 1u : 0u},
+        {"group_posted_sem", group_posted_sem},
+        {"group_done_sem", group_done_sem},
+        {"head_sender_sem", head_sems.has_value() ? head_sems->sender_id : 0u},
+        {"head_receiver_sem", head_sems.has_value() ? head_sems->receiver_id : 0u},
+        {"head_valid_sem", head_sems.has_value() ? head_sems->valid_id : 0u},
+        {"cb_k_in", cbs.k_in},
+        {"cb_v_in", cbs.v_in},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;
@@ -1660,6 +1688,25 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
                     if (k == xs.size() || xs[k] != xs[k - 1] + 1) {
                         rects.push_back({xs[run_start], y, xs[k - 1], y, static_cast<uint32_t>(k - run_start)});
                         run_start = k;
+                    }
+                }
+            }
+            // A run with the same NoC x span as a run on the next NoC row merges with it into one 2D rectangle (never
+            // one around the producer): each rectangle sends the piece again.
+            for (bool merged = true; merged;) {
+                merged = false;
+                for (size_t a = 0; a < rects.size() && !merged; ++a) {
+                    for (size_t b = 0; b < rects.size() && !merged; ++b) {
+                        auto& r = rects[a];
+                        const auto& q = rects[b];
+                        const bool holds_producer =
+                            r[0] <= prod_phys.x && prod_phys.x <= r[2] && r[1] <= prod_phys.y && prod_phys.y <= q[3];
+                        if (a != b && q[0] == r[0] && q[2] == r[2] && q[1] == r[3] + 1 && !holds_producer) {
+                            r[3] = q[3];
+                            r[4] += q[4];
+                            rects.erase(rects.begin() + b);
+                            merged = true;
+                        }
                     }
                 }
             }
@@ -1794,6 +1841,11 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             writer_args.push_back(balance_res->export_out->buffer());
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.x));
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.y));
+        }
+        if (writer_mcast) {
+            for (const uint32_t w : group_args[i]) {
+                writer_args.push_back(w);
+            }
         }
         writer_kernel.emplace_runtime_args(core, writer_args.args);
 
