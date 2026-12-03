@@ -39,7 +39,12 @@
 constexpr uint32_t kTileBytes = 4096u;
 constexpr uint32_t kTileElems = 1024u;
 constexpr uint32_t kMaxInTileStages = 10u;
-constexpr uint32_t kScalarCutoff = 64u;  // bytes
+// kScalarCutoff: block_bytes below this threshold use the scalar scatter/gather
+// loop; at or above, L1↔L1 DMA via NoC loopback.  Sweep (B=16, N=4096):
+//   64 -> 28 ns/pt | 32 -> 25 ns/pt | 16 -> 23 ns/pt | 8 -> BROKEN (NoC
+// requires 16 B alignment for L1 writes; 8-byte blocks produce garbage).
+// 16 B is the floor; stay there.
+constexpr uint32_t kScalarCutoff = 16u;  // bytes
 
 constexpr uint32_t N = get_arg(args::N);
 constexpr uint32_t NUM_TILES = get_arg(args::num_tiles_per_row);
