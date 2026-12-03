@@ -74,7 +74,7 @@ over 49 forwards, or a fault in one forward or a range of them.
   reference's forward outputs but its twins kept only the final latent, and its base H3 run (Y) was a device run with
   no ComfyUI reference: no per-forward error is on record for base H3 or ErosMax full. Say so if the answer is growth.
 
-## Run 4499 (05:55-06:20 PST 12-03): job 425 ran, the answer is written. TASK FINISHED: nothing is left to do.
+## Run 4499 (05:55-06:15 PST 12-03): job 425 ran, the answer is written. TASK FINISHED: nothing is left to do.
 
 - Job 425 was already running (from 05:57:02 PST) when the order to cancel a job that had not started arrived, so it
   was left to finish, as the update says. It ended 06:00:34 PST, exit 0, 212 s on the box: 1 of 2 jobs, 3.5 of 10
