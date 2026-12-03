@@ -98,14 +98,20 @@ K note posted 14:55 PST (numbers and look pass; VBench under way); o379 progress
   at the joins; one seed (44), one scene (ex4), two clips per arm; VBench fast dimensions only; seconds per clip not
   measured (optimization pause).
 
-## Left
-- dip/TABLE-DIP.txt is written with P, C, the card's recipe beside the arms and D's T and G; K section and D's V, R
-  are to fill in.
-- F; the note to sulphur (P, K, D in plain words, ends '[Authored by AI]', at most 4000 chars; its id = N; include the
-  hint that a plain-flag ffmpeg grab of a last frame is 1.2 grey levels darker than an accurate one).
-- Obligation o379: progress recorded 13:48, 14:08 and about 14:47 PST (next by 16:45 PST); receipt only once the
-  deliverable is checked.
-- Commits so far: 36cbcdb90720 (scripts and drivers), 855b7f244ceb (notes). tp-commit --check must list none of
-  t1271 at the hand-off.
-- result.json in the wake's own $TTP_RUN_DIR: message lines P, C, K, D, F, N, W; cells rule, p-saved, code-read,
-  candidate, join-dark, note; no_push.
+## Final state (run 4649, 16:00 PST 12-03): the task is finished
+- VBench fast dims (dip/k/rows/vbench), [4+2 LCM, 4+2 Euler]: c1 subject 0.9785/0.9789, background 0.9868/0.9866,
+  imaging 0.7836/0.7828; c2 0.9785/0.9788, 0.9897/0.9900, 0.7796/0.7824. Four of six cells higher, two lower by
+  0.0001 and 0.0008. K holds by the rule ("gone"); by the post-hoc sink it is reduced (14, 21 -> 6 px), not removed.
+- D (dip/joinwin.txt): clip 1 whole frame 4+2 T -6.01 = G 0 + V -2.96 + R -3.04; one pass 4 T -7.97 = V -2.96 +
+  R -5.00. Joins 2-4 on the window: 4+2 T -5.10 = G -0.01 + V -2.25 + R -2.84; one pass 4 T -7.32 = G -0.08 +
+  V -2.29 + R -4.96. The window run under-reads V by about 0.25 (first picture: -2.17 against -2.42).
+- F: the stream's 4+2 split with the Euler step in both passes (MINIMAX_H3_SAMPLER=euler, or the lcm key left out:
+  policy.sampler, policy.py:319-329, picks Euler when unset); 0 code lines; 6-8 px of sink left.
+- dip/TABLE-DIP.txt has P, C, the card's recipe, D, K and F filled in.
+- Notes posted: K final and D (15:55 PST). Note to sulphur: 72d7dc9a5a4d5c90 (text: note-sulphur.txt in this folder,
+  untracked; stored whole, 2805 characters after whitespace folding, sha256 c4277800eed1).
+- o379: progress recorded 15:57 PST. No receipt: the order (fix the shimmer on the stream page) is not met by a
+  cause read and a proposal; nothing is served yet.
+- Data: /home/smarton/fasth3/data/t1271/jit and tmp removed 15:58 PST (the kernel cache copy; job 518 was the only
+  job); out (job records, 35 MB) and src kept under change #7223 until 12-10.
+- Hand-off: result.json of run 4649, status done, no_push, with the proposal as a followups entry.
