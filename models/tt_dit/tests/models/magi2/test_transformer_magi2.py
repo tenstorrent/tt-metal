@@ -653,6 +653,66 @@ def test_expert_kernel_l1_cache(mesh_device):
     assert r1["devices_differing"] == 0 and r1["plans_differing"] == 0 and r1["nonfinite"] == 0, res
 
 
+@GALAXY
+@pytest.mark.timeout(900)
+def test_moe_a2a_poison(mesh_device):
+    """a35, step-1 NaN hypothesis: the MoE routing weights' all-to-all (CoreMultiHeadMoE._local_weights:
+    all_to_all_async_generic + typecast) signals completion with fused write + semaphore increments that do not flush
+    (all_to_all_sender_writer.cpp, flush=false), so the next op could read the output before the remote data landed.
+    Each iteration: a NaN-filled tensor of the output's size allocated and freed (the output then lands on NaN
+    memory), then _local_weights, no host sync; all outputs checked afterwards against the host's expected values.
+    Reports mismatching / non-finite entries per iteration (any = the all-to-all output was read incomplete)."""
+    from models.tt_dit.utils import tensor
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, hl, ec = core.num_heads, core.num_experts, core.local_heads, core.local_experts
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    gen = torch.Generator().manual_seed(3)
+    w = torch.rand(1, h, n, e, generator=gen)
+    w = torch.where(torch.rand(1, h, n, e, generator=gen) < 0.03, w, torch.zeros_like(w)).bfloat16()
+    mesh_axes = [None, None, None, None]
+    mesh_axes[1], mesh_axes[2] = layout.tp_axis, layout.sp_axis
+    w_dev = tensor.from_torch(w, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=mesh_axes)
+    shape = list(mesh_device.shape)
+    # expected per device (row-major over the mesh): heads of its TP index, experts of its SP index, all rows
+    exp = []
+    for r in range(shape[0]):
+        for c in range(shape[1]):
+            ti = r if layout.tp_axis == 0 else c
+            si = c if layout.sp_axis == 1 else r
+            exp.append(w[:, ti * hl : (ti + 1) * hl, :, si * ec : (si + 1) * ec].float())
+    iters = int(os.environ.get("MAGI2_A2A_ITERS", "60"))
+    outs = []
+    big = int(os.environ.get("MAGI2_A2A_BIG", "1"))
+    ttnn.synchronize_device(mesh_device)
+    wl0 = core._local_weights(w_dev)  # reference: run alone, then synchronized
+    ttnn.synchronize_device(mesh_device)
+    ref = [ttnn.to_torch(s_).float() for s_ in ttnn.get_device_tensors(wl0)]
+    ref_vs_host = sum(int((~torch.eq(g.reshape(x.shape), x)).sum()) for g, x in zip(ref, exp))
+    logger.info(f"MOE A2A POISON: synchronized call vs host expectation: {ref_vs_host} mismatching entries")
+    ttnn.synchronize_device(mesh_device)
+    for it in range(iters):
+        p = ttnn.full([1, hl, n, ec], float("nan"), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        ttnn.deallocate(p)
+        if big and it % 2:  # DRAM traffic around the all-to-all (another op's reads / writes in flight)
+            q = ttnn.multiply(w_dev, 2.0)
+            ttnn.deallocate(q)
+        wl = core._local_weights(w_dev)
+        assert wl is not None, "all-to-all rejected"
+        outs.append(ttnn.clone(wl))  # one more early reader
+        ttnn.deallocate(wl)
+    bad = []
+    for it, o in enumerate(outs):
+        got = [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(o)]
+        mism = sum(int((~torch.eq(g, x)).sum()) for g, x in zip(got, ref))
+        nonfin = sum(int((~torch.isfinite(g)).sum()) for g in got)
+        if mism or nonfin:
+            bad.append((it, mism, nonfin))
+    logger.info(f"MOE A2A POISON: {iters} calls, bad (iteration, mismatching, non-finite): {bad[:20]}")
+    assert not bad, bad[:20]
+
+
 @GALAXY_TRACE
 @pytest.mark.timeout(900)
 def test_moe_x_rm_gather(mesh_device):
