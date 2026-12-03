@@ -219,12 +219,15 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     ref = None
     if MODE != "mock":  # ---- run A: P's own slabs only
         monkeypatch.setenv("DS41_STORE", "slab")
+        settings.refresh()  # (P's load froze the settings: HOST_GLUE snapshot)
         sa = model.new_state(MAXSEQ)
         _run(model, tokens, sa)
         ref = _slab_bytes(sa)
         sa.free()
     # ---- run B: the store
     monkeypatch.setenv("DS41_STORE", "paged")
+    settings.refresh()
+    assert store_api.mode() == "paged", store_api.mode()
     keys_bf16 = {}
     if MODE != "mock":
         orig = store.write_keys
@@ -250,6 +253,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     res["run_b_s"] = round(time.time() - t1, 2)
     res["store"] = store.finish()
     store_api.install(prev)
+    srcs = [L for L in (2, 8, 14, 20) if L in LAYERS]
+    nch = len(_chunks())
+    assert res["store"]["latent_writes"] == len(srcs) * nch and res["store"]["key_writes"] == len(srcs) * nch, res["store"]
     logger.info(f"PSTORE {ID}: run B done ({res['run_b_s']} s), store {res['store']}")
     if MODE == "mock":
         logger.info(f"PSTORE_RESULT {ID}: BUILD_OK (mock: every program of P + the store built and enqueued)")
