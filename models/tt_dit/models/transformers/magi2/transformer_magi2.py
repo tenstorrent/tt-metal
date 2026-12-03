@@ -1869,6 +1869,10 @@ class PreviewLayer(Module):
                 if h_res is None:
                     h_res = a36k.checked("coefres", tuple(h.padded_shape),
                                          lambda: to_bf16(sk.from_affine(hr_hit[2])), ref)  # fmt: skip
+            if h_res is None and a36k.A36["hsk"]:  # multi-modality layers (no coefres): the Sinkhorn from the logits
+                sk = self.affine[where]["res"]
+                h_res = a36k.checked("hsk", ("call",) + tuple(h.padded_shape), lambda: sk.call_bf16(
+                    ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n])), ref)  # fmt: skip
             if h_res is None:
                 h_res = ref()
             if out.memory_config().is_sharded():

@@ -117,6 +117,14 @@ class MHCSinkhorn:
         m = mhc_sinkhorn_steps(m, self.col_sum, self.row_sum, self.num_iters, self.eps)
         return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
 
+    def call_bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """bf16(`__call__(x, fused=True)`) with a36 "hsk": pad, affine, then from_affine_bf16 (no subtract, exp,
+        slice, typecast ops)."""
+        shape = list(x.shape)
+        if shape[-1] != TILE:
+            x = ttnn.pad(x, [(0, 0)] * (len(shape) - 1) + [(0, TILE - shape[-1])], 0.0)
+        return self.from_affine_bf16(ttnn.add(ttnn.multiply(x, self.scale), self.bias))
+
     def from_affine_bf16(self, h: ttnn.Tensor) -> ttnn.Tensor:
         """bf16(`from_affine(h)`) in two ops (a36 "hsk"): the row max, then subtract, exp, the steps, the column
         slice and the bf16 rounding in the Sinkhorn kernel."""
