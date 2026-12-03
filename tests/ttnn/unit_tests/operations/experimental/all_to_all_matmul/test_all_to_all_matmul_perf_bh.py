@@ -18,8 +18,8 @@ q_b_proj output and sparse_sdpa's row-major output, both under its 16 MiB cap at
 model's call.
 Each case: an eager call (compile; output checked), one traced call, one discarded replay, then REPLAYS back-to-back
 replays in one real-time profiler window; the gate is the median device time of the op's program (the slowest device
-per replay) at most MARGIN above the case's expected time. It fails only on a regression: a box faster than the one
-the numbers come from passes, and a case more than MARGIN faster is logged so its number can be tightened.
+per replay) at most MARGIN[pass] above the case's expected time. It fails only on a regression: a box faster than the
+one the numbers come from passes, and a case more than its margin faster is logged so its number can be tightened.
 """
 
 import statistics
@@ -51,7 +51,9 @@ from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 
 REPLAYS = 10
-MARGIN = 0.05
+# The ring q-stem's median moves by up to ~10% between replays and CI boxes (three QB2s, Dec 2-3); the converse and
+# the 512-token cases stay within ~1-2%. The cause of the q-stem spread is not yet understood.
+MARGIN = {"qstem": 0.15, "converse": 0.05}
 TRACE_REGION_BYTES = 1 << 20
 QSTEM_KERNEL = "all_to_all_matmul/device/kernels/all_to_all_matmul_reader.cpp"
 CONVERSE_KERNEL = "all_to_all_matmul/device/kernels/converse_reader.cpp"
@@ -196,7 +198,7 @@ def traced_device_ns(mesh_device, run_once, kernel, label):
     return statistics.median(durations), durations, traced
 
 
-def gate(label, median_ns, durations, expected_ns):
+def gate(label, median_ns, durations, expected_ns, margin):
     logger.info(
         f"A2AMM-PERF {label}: median {median_ns / 1e3:.2f} us over {REPLAYS} replays "
         f"(min {min(durations) / 1e3:.2f}, max {max(durations) / 1e3:.2f}), expected "
@@ -204,14 +206,14 @@ def gate(label, median_ns, durations, expected_ns):
     )
     if expected_ns is None:
         pytest.skip(f"{label}: no expected device time yet; measured {median_ns:.0f} ns")
-    upper = expected_ns * (1 + MARGIN)
+    upper = expected_ns * (1 + margin)
     assert median_ns <= upper, (
-        f"{label}: device time {median_ns:.0f} ns above {upper:.0f} ns (expected {expected_ns} ns + {MARGIN:.0%}): "
+        f"{label}: device time {median_ns:.0f} ns above {upper:.0f} ns (expected {expected_ns} ns + {margin:.0%}): "
         "a regression"
     )
-    if median_ns < expected_ns * (1 - MARGIN):
+    if median_ns < expected_ns * (1 - margin):
         logger.warning(
-            f"{label}: device time {median_ns:.0f} ns is more than {MARGIN:.0%} below the expected {expected_ns} ns; "
+            f"{label}: device time {median_ns:.0f} ns is more than {margin:.0%} below the expected {expected_ns} ns; "
             "update the expected time if this box is the reference"
         )
 
@@ -264,7 +266,7 @@ def test_qstem_perf(mesh_device, case_name, input_buffer, topology):
     check(*traced, "traced")
     for t in traced:
         ttnn.deallocate(t)
-    gate(label, median_ns, durations, EXPECTED_NS.get((topology, "qstem", case_name, input_buffer)))
+    gate(label, median_ns, durations, EXPECTED_NS.get((topology, "qstem", case_name, input_buffer)), MARGIN["qstem"])
 
 
 @run_for_blackhole("all_to_all_matmul perf gates are Blackhole numbers")
@@ -326,4 +328,10 @@ def test_converse_perf(mesh_device, case_name, input_buffer, topology):
     median_ns, durations, traced = traced_device_ns(mesh_device, run_once, CONVERSE_KERNEL, label)
     check(traced, "traced")
     ttnn.deallocate(traced)
-    gate(label, median_ns, durations, EXPECTED_NS.get((topology, "converse", case_name, input_buffer)))
+    gate(
+        label,
+        median_ns,
+        durations,
+        EXPECTED_NS.get((topology, "converse", case_name, input_buffer)),
+        MARGIN["converse"],
+    )
