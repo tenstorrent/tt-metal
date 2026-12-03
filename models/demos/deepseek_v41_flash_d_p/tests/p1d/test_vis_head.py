@@ -187,10 +187,51 @@ def test_vis_head(mesh_device, device_params):
     V.begin(None, 0)
     rows_d = call()
     V.warm()  # (every bucket's override programs)
-    if MODE == "mock":
+    if (
+        MODE == "mock"
+    ):  # (the device path's ops built + enqueued too: the mock validates them - G1 04:27Z found concat's
+        # output_tensor unsupported only on the device because the mock returned before this path)
+        V.delim4 = V._dev(torch.zeros(4, H, dtype=torch.bfloat16), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (None, 1))
+        V.alloc_slots(1, 1024)
+        tower = ttnn.from_torch(
+            torch.zeros(R, 1, 768, H, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(R, C), dims=(0, None)),
+        )
+        V.wave_sink(tower, [(0, "mock_img", 40)], 768)
+        mm = torch.zeros(CHUNK, dtype=torch.bool)
+        mm[100:142] = True
+        vcm = VP.VisChunk(
+            0,
+            CHUNK,
+            mm,
+            torch.zeros(42, H, dtype=torch.bfloat16),
+            ["mock_img"] * 42,
+            torch.tensor([VP.DELIM_START] + list(range(40)) + [VP.DELIM_END]),
+        )
+        V.begin(vcm, 0)
+        assert V.path == "device"
+        ttnn.deallocate(
+            V.override(
+                e_tt
+                if e_tt.is_allocated()
+                else ttnn.from_torch(
+                    emb.reshape(1, 1, CHUNK, H),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(R, C), dims=(2, 3)),
+                )
+            )
+        )
+        V.end()
         ttnn.synchronize_device(mesh)
         logger.info(
-            f"PFAB_RESULT {ID}: BUILD_OK (mock: head calls stock / bias_vl / extended text-image-mixed-reset + override built and enqueued)"
+            f"PFAB_RESULT {ID}: BUILD_OK (mock: head calls stock / bias_vl / extended text-image-mixed-reset + override + device path (slot, wave_sink, pad, copy) built and enqueued)"
         )
         return
     # ---- device checks
