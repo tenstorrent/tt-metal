@@ -121,3 +121,7 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
 3. One short line to sulphur (`ttp note --reply 1162c6873c651d75`) with E's row, since the note said it was not run.
 4. Commit `chain1226e.*` with tp-commit, `tp-commit --check`, result.json done (first lines P, Q, T, L, S, X).
 5. rc 8 (the file never came) or 3-7: say so; arm E goes to a follow-up, the answer stands without it.
+6. Keep in the final result.json the follow-up filed in run 4501's hand-off: a remedy that survives a change of scene
+   (a cap on the match: mean within about 5 levels, gains within 0.9-1.1, the ex4 range; or a reference that follows the
+   scene), ex6 re-rendered from the same noise and ex4 re-checked. `commit-e.sh` (result.json's on_pass_cmd) commits
+   `chain1226e.*` model-free once the waiter has ended.
