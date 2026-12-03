@@ -497,11 +497,7 @@ class TestLinks(unittest.TestCase):
             phase = Phase(name="links")
             with mock.patch.object(links, "GALAXY_DIR", Path(d)), mock.patch.object(
                 links, "OP_TIMEOUT_S", 0
-            ), mock.patch.object(links, "COMPILE_S", 0), mock.patch.object(
-                links, "resolve_triage_python", return_value=sys.executable
-            ), contextlib.redirect_stdout(
-                io.StringIO()
-            ):
+            ), mock.patch.object(links, "COMPILE_S", 0), contextlib.redirect_stdout(io.StringIO()):
                 t0 = time.monotonic()
                 self.assertTrue(links.pair_test(phase, Path(d), "pair", 1, disc, Path(d), sys_root=Path(d)))
                 took = time.monotonic() - t0
