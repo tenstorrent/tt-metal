@@ -169,7 +169,7 @@
   skus:
     bh_quietbox_2:
       timeout: 50
-      tier: 3
+      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
   budget_type: vllm
@@ -193,7 +193,7 @@
   skus:
     bh_quietbox_2:
       timeout: 50
-      tier: 3
+      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
   budget_type: vllm
