@@ -125,7 +125,7 @@ EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6e
 #: listed under both names it may be served by.
 #: The low-step ErosMax file (`v1t`) lists no weights, so on a t2va pipeline it runs dense with `H3_SOL_ATTN` unset:
 #: on the one start-frame clip it was judged on, Sol-Attn made the still background flicker more than dense did. Its
-#: reference jobs keep their `SOL_DEFAULT_ON_REF` entry.
+#: reference jobs run dense too: it has no `SOL_DEFAULT_ON_REF` entry.
 _MYSTIC_FUSES = (EROS_MAX_V1_TURBO_MYSTIC, EROS_MAX_V1_TURBO_MYSTIC_025)
 SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_FUSES}
 
@@ -165,8 +165,9 @@ SOL_DEFAULT_ON_REF = {
         ("text", 8): get_num_frames(6),
         ("image", 4): get_num_frames(10),
     },
-    # Turbo's reference jobs at 4 steps, 6 s and 10 s: VBench not under dense on 4 of 4 dimensions, the look level.
-    EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},
+    # The low-step ErosMax file (`v1t`) has no entry: on the one same-noise pair its reference jobs at 4 steps were
+    # judged on (10 s, a still camera, 2 seeds), Sol-Attn on the last step made the still background change about
+    # 1.2 times as much from frame to frame as dense did.
 }
 
 #: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`): per weights,

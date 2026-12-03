@@ -857,7 +857,7 @@ _TRANSFORMER_FILE_ENV = "H3_TRANSFORMER_FILE"
 _TRANSFORMER_LAYOUT_ENV = "H3_TRANSFORMER_LAYOUT"
 #: The 10Eros-Max v1.0 Turbo builds (8 forwards; Mystic is `v1tm`, or `v1tm025` for its 0.25 fuse), by the file stems
 #: their server loads them under: `policy.SOL_DEFAULT_ON` covers Mystic with the weights in
-#: `policy.SOL_DEFAULT_ON_WEIGHTS`, and Turbo itself (`v1t`) runs dense on a t2va pipeline unless `H3_SOL_ATTN=1` asks.
+#: `policy.SOL_DEFAULT_ON_WEIGHTS`, and Turbo itself (`v1t`) runs dense unless `H3_SOL_ATTN=1` asks.
 EROS_MAX_TURBO_STEMS = ("v1t", "v1tm", "v1tm025")
 
 
