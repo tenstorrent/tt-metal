@@ -106,6 +106,22 @@ RESIDUAL_FIRST_K_FLOOR = 0
 # in at least this many M-blocks, so every block but the last writes its output (and reads its residual) under the next
 # block's walk, at the cost of B re-delivered once per extra M-block. 1: the whole region in one block.
 MIN_M_BLOCKS = 1
+# Refinement 7 (Wan2.2 self-attention to_out, op_design.md stall-shadow "the output write of block b overlaps the K-walk
+# of block b + 1"): a K-walk region walked in more than one M-block per core is re-blocked so that every block's whole
+# residual (+ full gate) is prefetched during its walk (residual_rows = block_m) and cb_output_tiles holds the whole
+# block's output (Blocking.out_depth = block_m / sb_h row groups). The block's epilogue then never waits on DRAM: its
+# output drains under the next block's walk. Without it the 110 cores finish a block together and the epilogue of a
+# 2-row-group output CB paces a chip-wide burst of output writes plus the residual rows S5 could not prefetch: Wan2.2
+# 480p 1888 -> 1718 us (two 24-row blocks, 5 rows prefetched -> four 12-row blocks, block_k 7), 720p 4207 -> 3851.
+# block_m: among the M-block counts whose overlapped footprint fits L1 at block_k >= OVERLAP_BLOCK_K_MIN, the cheapest
+# _overlap_estimate (padded walk + one B column line ingested per M-block + the epilogue traffic all cores wait on), and
+# only when it beats the solved blocking's own estimate. On 480p (47 rows per core) it ranks 12-row blocks (48 rows)
+# 1718 us ahead of 8-row (48 rows, 6 B deliveries) 1905 us and 10-row (50 rows) 1832 us, as measured; 16-row blocks
+# only fit at block_k 4 (1979 us). It keeps FLUX.2-dev M = 8192 and Qwen w_down as solved (their whole residual is
+# already prefetched; re-blocked they measured 1274 vs 1255 and 1393 vs 1221 us). Applied to the chosen split only
+# (_split_and_overlap). False: S1-S5 as solved (a DEPTH_OUT-row-group output CB).
+OVERLAP_EPILOGUE = True
+OVERLAP_BLOCK_K_MIN = 6
 # Refinement 5 (op_design.md perf lamp "Overlap (epilogue tail)"): on a split-lines walk of ONE block per core, the
 # reader's B-line staging buffer lives inside cb_output_tiles (sized to the larger of the two) instead of its own CB.
 # Staging is dead after the reader's last B turn, and compute packs the first output tile only after the last round
@@ -654,6 +670,8 @@ class Blocking:
     # Split lines' chunked staging (LINE_CHUNKS, kernels/line_stream.hpp): 1 = one K-block staging per line; > 1 =
     # each turn multicast in that many chunks through one chunk-sized slot. Chosen by S5 (_chunk_line_staging).
     line_chunks: int = 1
+    # cb_output_tiles' depth in write batches (DEPTH_OUT, or the whole block's row groups under OVERLAP_EPILOGUE).
+    out_depth: int = DEPTH_OUT
 
     # One K-block of each operand and one output block, in tiles: the single source for every CB page count, the
     # staging price and the kernels' per-K-block push / pop counts derived from the extents above.
@@ -1062,10 +1080,10 @@ def stage_in_output(grid: GridChoice, blk: "Blocking"):
 
 
 def output_cb_pages(geom: Geometry, grid: GridChoice, blk: "Blocking"):
-    """cb_output_tiles' pages: DEPTH_OUT write batches, or (stage_in_output) enough whole batches to hold the B line's
+    """cb_output_tiles' pages: out_depth write batches, or (stage_in_output) enough whole batches to hold the B line's
     staging buffer (the CB wraps on a push quantum)."""
     quantum = blk.write_batch * blk.sb_h * blk.block_n_tiles
-    pages = DEPTH_OUT * quantum
+    pages = blk.out_depth * quantum
     if stage_in_output(grid, blk):
         stage = b_stage_tiles(blk) * geom.b_tile_bytes
         pages = max(pages, _cdiv(stage, quantum * geom.o_tile_bytes) * quantum)
@@ -1077,7 +1095,7 @@ def staging_bytes(geom: Geometry, blk: "Blocking", grid: GridChoice = None):
     costs only what it grows cb_output_tiles past its nominal DEPTH_OUT batches."""
     a_stage = a_stage_tiles(blk) * geom.a_tile_bytes
     if grid is not None and stage_in_output(grid, blk):
-        nominal = DEPTH_OUT * blk.write_batch * blk.sb_h * blk.block_n_tiles
+        nominal = blk.out_depth * blk.write_batch * blk.sb_h * blk.block_n_tiles
         return a_stage + (output_cb_pages(geom, grid, blk) - nominal) * geom.o_tile_bytes
     return a_stage + b_stage_tiles(blk) * geom.b_tile_bytes
 
@@ -1421,17 +1439,27 @@ def _search_split(geom: Geometry, gx: int, gy: int, budget: int):
     return best
 
 
+def _split_and_overlap(geom: Geometry, gx: int, gy: int, budget: int):
+    """_search_split's (grid, blocking), then OVERLAP_EPILOGUE's re-blocking of the chosen split only: the ranking does
+    not price the overlap, so re-blocking every candidate inside the search only moved the ranking by noise-level terms
+    (measured: Wan2.2 480p took a 10 x 10 split, 1874 us; Qwen w_down two N-blocks, 1221 -> 1252 us)."""
+    grid, blk = _search_split(geom, gx, gy, budget)
+    if grid.placement != "zones":
+        blk = _overlap_epilogue(geom, grid, blk, budget)
+    return grid, blk
+
+
 def choose_split(geom: Geometry, gx: int, gy: int, budget: int):
-    """_search_split's (grid, blocking), searched once per (geometry, grid size, L1 budget, knob values)."""
+    """_split_and_overlap's (grid, blocking), searched once per (geometry, grid size, L1 budget, knob values)."""
     key = (geom, gx, gy, budget, _knob_values())
     try:
         held = _split_memo.get(key)
     except TypeError:  # a value that cannot be hashed: search as before
-        return _search_split(geom, gx, gy, budget)
+        return _split_and_overlap(geom, gx, gy, budget)
     if held is None:
         if len(_split_memo) >= _split_memo_limit:
             _split_memo.clear()
-        held = _split_memo[key] = _search_split(geom, gx, gy, budget)
+        held = _split_memo[key] = _split_and_overlap(geom, gx, gy, budget)
     return held
 
 
@@ -1595,11 +1623,12 @@ def choose_subblock(block_m, block_n, dest_limit, geom=None, ragged=True):
     return best
 
 
-def _footprint(geom, bm, bn, bk, partials=True, depth_weight=None, depth_act=None, residual_rows=None):
+def _footprint(geom, bm, bn, bk, partials=True, depth_weight=None, depth_act=None, residual_rows=None, out_rows=None):
     """F(block_m, block_n, block_k, residual_rows) of l1_ledger.md (the staging term is added by the caller under the
     split lines; the R1e row tail by its caller). `partials` is kept for the call sites' readability: every call has
     the epilogue pass, so cb_partials always holds one block. `residual_rows` None: the ADDCMUL_MIN_ROWS minimum
-    (S1-S4 price the residual stream at its minimum; S5 spends the leftover)."""
+    (S1-S4 price the residual stream at its minimum; S5 spends the leftover). `out_rows` None: cb_output_tiles at
+    DEPTH_OUT row groups; else that many output tile rows (OVERLAP_EPILOGUE: the whole block)."""
     depth_act = DEPTH_ACT if depth_act is None else depth_act
     depth_weight = DEPTH_WEIGHT if depth_weight is None else depth_weight
     # The output row group's height: the operand-aware subblock or the area-first one, whichever is taller (a
@@ -1610,7 +1639,7 @@ def _footprint(geom, bm, bn, bk, partials=True, depth_weight=None, depth_act=Non
         depth_act * bm * bk * geom.a_tile_bytes
         + depth_weight * bk * bn * geom.b_tile_bytes
         + bm * bn * geom.p_tile_bytes  # cb_partials, always
-        + DEPTH_OUT * sb_h * bn * geom.o_tile_bytes
+        + (DEPTH_OUT * sb_h if out_rows is None else out_rows) * bn * geom.o_tile_bytes
         + bn * geom.rows_tile_bytes  # cb_bias_row + cb_gate_row (broadcast): one N-block row each
         + rows * bn * geom.row_bytes_per_col  # cb_residual_tiles (+ cb_gate_tiles)
     )
@@ -1799,6 +1828,84 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     return _chunk_line_staging(geom, grid, blk, base, budget)
 
 
+def _overlap_estimate(geom: Geometry, grid: GridChoice, blk: Blocking, overlapped: bool):
+    """OVERLAP_EPILOGUE's ranking, in cycles per core: the padded walk, one B column line ingested per M-block
+    (LINE_INGEST_BYTES_PER_CYCLE), and the epilogue traffic every core waits on together at the DRAM rate -- per block
+    the output plus the residual (+ full gate) rows not prefetched (`overlapped` False: the DEPTH_OUT-row-group output
+    CB paces the epilogue), or only the last block's output (`overlapped`: the rest drains under the next walk).
+    Measured orderings it reproduces: Wan2.2 480p / 720p re-blocked (1888 -> 1727, 4207 -> 3838 us); FLUX.2-dev
+    M = 8192 (13-row blocks, whole residual: 1255 us vs 1274 re-blocked) and Qwen w_down (1221 vs 1393) kept."""
+    cm, bm, bn, tk = grid.core_m_tiles, blk.block_m_tiles, blk.block_n_tiles, geom.tensor_k_tiles
+    blocks = _cdiv(cm, bm) * _cdiv(grid.core_n_tiles, bn)
+    walk = blocks * bm * bn * tk * blk_tile_k_cycles(geom, blk)
+    b_lines = blocks * tk * bn * geom.b_tile_bytes / LINE_INGEST_BYTES_PER_CYCLE
+    out_bytes = bm * bn * geom.o_tile_bytes * (L1_READ_COST if geom.out_in_l1 else 1.0)
+    res_bytes = max(0, bm - blk.rows_resident) * bn * geom.row_bytes_per_col * (L1_READ_COST if geom.r_in_l1 else 1.0)
+    per_block = out_bytes if overlapped else out_bytes + res_bytes
+    trailing = (1 if overlapped else blocks) * per_block * grid.grid_m * grid.grid_n / DRAM_BYTES_PER_CYCLE
+    return walk + b_lines + trailing
+
+
+def _overlap_epilogue(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int) -> Blocking:
+    """OVERLAP_EPILOGUE: a raw K-walk of more than one block per core, re-blocked along M so that each block's whole
+    residual (+ full gate) and whole output fit L1 next to the walk (residual_rows = block_m, out_depth = all of the
+    block's row groups) at block_k >= OVERLAP_BLOCK_K_MIN. The
+    depths, staging, chunking and the walk's regime (operand mode, split lines, injector prefetch, head ramp) are kept;
+    `blk` when off, when it is one block per core, or when no M-block count fits. block_m: the cheapest
+    _overlap_estimate, kept only when it beats `blk`'s own (non-overlapped) estimate."""
+    cm, bn = grid.core_m_tiles, blk.block_n_tiles
+    if not OVERLAP_EPILOGUE or _one_block_per_core(grid, blk) or blk.num_k_blocks <= 1:
+        return blk
+    if blk.weight_resident or blk.act_resident or blk.r1g or not blk.kwalk_expressible:
+        return blk
+    tk = geom.tensor_k_tiles
+    k_floor = min(tk, OVERLAP_BLOCK_K_MIN, geom.block_k_cap)
+    mode = operand_mode(geom, grid, blk)
+
+    def candidate(bm, bk):
+        sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit, geom)
+        bk, nkb, last = _k_split(tk, bk)
+        c = replace(
+            blk,
+            block_m_tiles=bm,
+            block_k_tiles=bk,
+            num_k_blocks=nkb,
+            last_block_k_tiles=last,
+            sb_h=sb_h,
+            sb_w=sb_w,
+            write_batch=1,
+            residual_rows=bm,
+            out_depth=bm // sb_h,
+        )
+        fp = _footprint(
+            geom, bm, bn, bk, True, depth_weight=c.depth_weight, depth_act=c.depth_act, residual_rows=bm, out_rows=bm
+        )
+        fp += staging_bytes(geom, c, grid) if c.line_staging else 0
+        return c, fp <= budget
+
+    best = None
+    for nb_m in range(_cdiv(cm, blk.block_m_tiles), cm + 1):
+        bm = _cdiv(cm, nb_m)
+        c, fits = candidate(bm, k_floor)
+        if not fits or not c.kwalk_expressible:
+            continue
+        est = _overlap_estimate(geom, grid, c, overlapped=True)
+        if best is None or (est, -bm) < best[0]:
+            best = ((est, -bm), bm)
+    if best is None or best[0][0] >= _overlap_estimate(geom, grid, blk, overlapped=False):
+        return blk
+    bm = best[1]
+    bk = max(b for b in range(k_floor, min(tk, geom.block_k_cap) + 1) if candidate(bm, b)[1])
+    cand = candidate(bm, bk)[0]
+    same = (
+        operand_mode(geom, grid, cand) == mode
+        and r1a_split(geom, grid, cand) == r1a_split(geom, grid, blk)
+        and r1a_prefetch(geom, grid, cand) == r1a_prefetch(geom, grid, blk)
+        and k_head_ramp(cand, mode, blk.line_staging) == k_head_ramp(blk, mode, blk.line_staging)
+    )
+    return cand if same else blk
+
+
 def _chunk_line_staging(geom: Geometry, grid: GridChoice, blk: Blocking, base: int, budget: int) -> Blocking:
     """Perf 1 (LINE_CHUNKS): a split-lines walk whose residual is not whole in L1 re-runs S5 with the lines' staging
     chunked; kept only when that buys residual rows (else chunking only adds per-turn handshakes to the walk).
@@ -1824,7 +1931,7 @@ def _residual_first(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int
         return blk
     da, dw = blk.depth_act, blk.depth_weight
     # Everything but the K-proportional rings (and the split lines' staging) and the residual rows above the minimum.
-    extra = DEPTH_OUT * (blk.write_batch - 1) * blk.sb_h * bn * geom.o_tile_bytes
+    extra = blk.out_depth * (blk.write_batch - 1) * blk.sb_h * bn * geom.o_tile_bytes
 
     def walk_bytes(bk):  # F at block_k = bk with the minimum residual rows (+ the split lines' staging)
         c = replace(blk, block_k_tiles=bk)

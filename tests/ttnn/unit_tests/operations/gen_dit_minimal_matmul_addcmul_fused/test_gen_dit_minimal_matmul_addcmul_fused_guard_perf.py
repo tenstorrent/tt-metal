@@ -34,6 +34,9 @@ GUARD = [
     ("r1b_bank", 256, 6144, 3072, _HIFI2, True, "broadcast", False, None),  # R1b bank-local (FLUX prompt)
     ("r1e_tall", 16384, 512, 128, _HIFI2, True, "broadcast", True, None),  # R1e tall, N <= 4 tiles
     ("r1g_shortk", 4096, 256, 4096, _HIFI2, True, "broadcast", False, None),  # R1g short K, output-heavy
+    # Refinement 7 (OVERLAP_EPILOGUE): multi-M-block walks re-blocked so each block's residual and output fit L1
+    ("overlap_fixed", 16384, 2560, 2560, _HIFI2, True, "broadcast", True, None),  # fixed lines, 4 x 12-row blocks
+    ("overlap_split", 12288, 5120, 2560, _HIFI2, True, "broadcast", True, None),  # split lines, 5 x 7-row blocks
 ]
 
 
@@ -73,7 +76,7 @@ def test_guard_perf(device, knobs, case):
         f"GUARDCASE {cid} grid={grid.grid_m}x{grid.grid_n}/{grid.placement} "
         f"blk={blk.block_m_tiles}x{blk.block_n_tiles}x{blk.block_k_tiles} nkb={blk.num_k_blocks} "
         f"sb={blk.sb_h}x{blk.sb_w} rows={blk.rows_resident} mode={pd.operand_mode(geom, grid, blk)} r1g={blk.r1g} "
-        f"split={pd.r1a_split(geom, grid, blk)} prefetch={pd.r1a_prefetch(geom, grid, blk)}"
+        f"split={pd.r1a_split(geom, grid, blk)} prefetch={pd.r1a_prefetch(geom, grid, blk)} out_depth={blk.out_depth}"
     )
     y = a.float() @ b.float()
     if has_bias:
