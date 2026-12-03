@@ -149,11 +149,16 @@ void kernel_main() {
                 reconfig_data_format_srca(CB_GB);  // fp32 (unpack to dest) after the bf16 x sources
 #endif
                 copy_init(CB_GB);
-#if RT_GRES
-                copy_tile(CB_GB, lane * (STEPS / 4) + ch, 0);
-#else
-                copy_tile(CB_GB, 0, 0);
+#ifndef RT_DIAGB
+#define RT_DIAGB 0
 #endif
+                if (!(RT_DIAGB & 16)) {  // (a42 timing diagnostic 16: no g tile copies)
+#if RT_GRES
+                    copy_tile(CB_GB, lane * (STEPS / 4) + ch, 0);
+#else
+                    copy_tile(CB_GB, 0, 0);
+#endif
+                }
 #if RT_XB16
                 reconfig_data_format_srca(CB_XB);  // bf16 x sources (widened exactly into the fp32 dest)
 #endif
@@ -300,7 +305,11 @@ void kernel_main() {
             tile_regs_acquire();
             uint32_t depth = 0;
             uint32_t level[6];
-            for (uint32_t i = 0; i < LANES; ++i) {
+#ifndef RT_DIAGB
+#define RT_DIAGB 0
+#endif
+            // (RT_DIAGB & 8, a42 timing diagnostic: no lane tree, lane 0 only)
+            for (uint32_t i = 0; i < ((RT_DIAGB & 8) ? 1u : LANES); ++i) {
                 uint32_t lane = 0;
                 for (uint32_t b = 0; b < LOG_LANES; ++b) {
                     lane |= ((i >> b) & 1u) << (LOG_LANES - 1 - b);

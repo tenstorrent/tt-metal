@@ -2948,7 +2948,7 @@ def test_a42_dm(mesh_device):
         if rows == 928:  # (a42dm2-4: rgc4 bitwise, 0.385 -> 0.381 ms; with rgres 0.335)
             # router timing diagnostics (rgres on; wrong results): which part bounds the kernel
             t = {}
-            for dg in (0, 1, 2, 4, 3, 5, 6, 7):
+            for dg in (0, 1, 7, 8, 16, 15, 23, 31):
                 old = dict(rk.SFPI)
                 rk.SFPI.update(gres=True, diagb=dg)
                 try:
