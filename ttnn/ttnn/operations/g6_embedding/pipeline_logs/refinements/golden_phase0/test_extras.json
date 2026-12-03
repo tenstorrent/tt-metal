@@ -1,0 +1,34 @@
+{
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx16x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx8x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx16x1024-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x3844-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x256-w131072x2560-tile-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-output_layout=TILE-runtime_rows=False]": {
+    "poison_index_padding": 2147483520
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1-w131072x2560-tile-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-output_layout=TILE-runtime_rows=False]": {
+    "poison_index_padding": 2147483520
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x128-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "special_rows": true
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x128-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "special_rows": true
+  },
+  "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x4096-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]": {
+    "reuse_program": true,
+    "trace": true
+  }
+}
