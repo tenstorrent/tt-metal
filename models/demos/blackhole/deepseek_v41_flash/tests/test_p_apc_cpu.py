@@ -931,23 +931,43 @@ def test_unkeyed_image_request_never_commits(fk):
 
 
 # ==================================================================================================== the real sched driver, when its tree is here
-def _load_driver():
-    path = os.path.join(
-        os.path.dirname(_TREE),
-        "pone_sched",
-        "models",
-        "demos",
-        "blackhole",
-        "deepseek_v41_flash",
-        "tt",
-        "pone_driver.py",
-    )
-    if not os.path.exists(path):
+def _load_driver(need_a10=False):
+    """sched's tt/pone_driver.py from a sibling worktree (wt/pone_sched_a10 first: A-10, then wt/pone_sched); None when absent"""
+    for tree in ("pone_sched_a10", "pone_sched"):
+        path = os.path.join(os.path.dirname(_TREE), tree, "models/demos/blackhole/deepseek_v41_flash/tt/pone_driver.py")
+        if os.path.exists(path):
+            break
+    else:
         return None
     spec = importlib.util.spec_from_file_location("_pone_driver_sched", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if need_a10 and not hasattr(mod.PLifecycle, "rebase"):
+        return None
     return mod
+
+
+def test_sched_a10_lost_hit_replanned_through_pprefill(fk):
+    """sched A-10 + the real PoneApc: a reservation lost before the bind -> begin returns 0 -> PPrefill re-plans from 0"""
+    D = _load_driver(need_a10=True)
+    if D is None:
+        pytest.skip("no A-10 PPrefill (ssinghal/pone-sched-a10) checked out next to this tree")
+    m, pa, p, be = _mk(fk)
+    cap = D.PCapacity(step_tokens=5120, sizes=(1024, 2048, 3072, 4096, 5120), step_users=1, inflight=2)
+    pp = D.PPrefill(be, cap, release_user=m.release_user, log=lambda s: None)
+    t0 = _toks(32, 6000)
+    pp.run([(0, t0, 0, 6000)], {0: 6000}, {0: True}, {0: "base"})
+    pp.abort(0)
+    t = np.concatenate([t0, _toks(33, 3000)])
+    hit, _ = pa.hook.plan_hit("y", t, len(t))
+    user = pa.idx.reservation("y").user
+    pa.idx.cancel_user(user)  # (lost between place() and the bind)
+    p.calls.clear()
+    pp.run([(user, t, hit, len(t))], {user: len(t)}, {user: True}, {user: "y"})
+    assert pp.lc.life(user).start == 0 and pp.stats["lost_starts"] == 1
+    assert [(c[2], c[3]) for c in p.calls if c[0] == "chunk"] == [(0, 5120), (5120, 9000)]
+    pp.abort(user)
+    _all_refs_zero(pa)
 
 
 @pytest.mark.parametrize("stop", ["BOUND", "PREFILL", "FINAL", "DECODE"])
