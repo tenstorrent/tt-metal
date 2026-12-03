@@ -209,7 +209,13 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     os.makedirs(OUT, exist_ok=True)
     res = dict(id=ID, layers=LAYERS, chunk=CHUNK, ntok=NTOK, maxseq=MAXSEQ, user=USER, U=U, ring=RING, mode=MODE)
     t0 = time.time()
-    model = TtDS41Model(mesh_device, model_path(), LAYERS, max_seq=MAXSEQ, chunk=CHUNK)
+    from models.demos.deepseek_v41_flash_d_p.tt.experts import expert_cache_dir
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import bringup_spec
+
+    # (the routed experts' laid-out cache of the spec's art path, as PInProc's adapter loads them: a cold build is ~3 min a layer)
+    model = TtDS41Model(
+        mesh_device, model_path(), LAYERS, max_seq=MAXSEQ, chunk=CHUNK, weight_cache=expert_cache_dir(bringup_spec())
+    )
     logger.info(
         f"PSTORE {ID}: P loaded in {time.time() - t0:.1f} s; settings STORE default {settings.table['STORE'].default}"
     )
