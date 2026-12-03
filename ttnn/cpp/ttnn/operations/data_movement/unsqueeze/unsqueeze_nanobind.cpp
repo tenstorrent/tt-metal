@@ -17,7 +17,7 @@ void bind_unsqueeze(nb::module_& mod) {
         R"doc(
         Returns `input_tensor` with a new dimension of size 1 inserted at position `dim`.
 
-        When the new dimension comes before the last two dimensions of the output (`dim` in ``[-rank - 1, -3]`` or ``[0, rank - 2]``), or, for a ROW_MAJOR input, before the last one (`dim` also ``-2`` or ``rank - 1``), the output is a view of `input_tensor`: it shares the input's buffer and no data moves.
+        When the new dimension comes before the last two dimensions of the output (`dim` in ``[-rank - 1, -3]`` or ``[0, rank - 2]``), or right before the last one (`dim` also ``-2`` or ``rank - 1``) for a ROW_MAJOR input, a rank-1 input or an input whose second-to-last dimension is 1, the output is a view of `input_tensor`: it shares the input's buffer and no data moves.
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.

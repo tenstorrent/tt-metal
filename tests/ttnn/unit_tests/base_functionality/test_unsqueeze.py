@@ -63,7 +63,8 @@ def test_invalid_cases(device, input_shape, dim, layout, expect_error):
 
 
 # Caption of the ttnn.unsqueeze docstring table of dtypes and layouts supported only when the output is a view: the new
-# dim before the last two of the output, or before the last one for a ROW_MAJOR input.
+# dim before the last two of the output, or right before the last one for a ROW_MAJOR input, a rank-1 input or an input
+# whose second-to-last dim is 1.
 _VIEW_CAPTION = "Also supported when the output is a view"
 
 # For a rank-3 input: dims that put the new dim before the last two of the output, and dims that make it one of them.
@@ -73,8 +74,24 @@ _LAST_TWO_DIMS = (2, 3, -2, -1)
 _ROW_MAJOR_VIEW_DIMS = (2, -2)
 
 
+# Inputs whose second-to-last dim is 1, and a rank-1 input, with the dims that put the new dim right before the last
+# one: the output keeps the input's last two dims, so it is a view in either layout. 50 isn't a tile multiple.
+_SECOND_TO_LAST_ONE_INPUTS = (((3, 1, 64), (2, -2)), ((1, 1, 50), (2, -2)), ((64,), (0, -2)))
+
+
 def _view_dims(layout):
     return _VIEW_DIMS + (_ROW_MAJOR_VIEW_DIMS if layout == ttnn.ROW_MAJOR_LAYOUT else ())
+
+
+def _assert_second_to_last_one_views(dtype, layout, memory_config, device, read=ttnn.to_torch):
+    """Inserts the new dim right before the last one of inputs whose second-to-last dim is 1, and of a rank-1 input,
+    and checks each output against torch and that it shares the input's buffer."""
+    for shape, dims in _SECOND_TO_LAST_ONE_INPUTS:
+        x = full_range_input(shape, dtype)
+        input_tensor = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+        for dim in dims:
+            output = _assert_unsqueeze_like_torch(input_tensor, dim, read)
+            assert output.buffer_address() == input_tensor.buffer_address()
 
 
 def _docstring_shard_layouts(op):
@@ -126,13 +143,15 @@ def test_unsqueeze_docstring_supported_inputs(dtype, layout, buffer_type, device
         output = _assert_unsqueeze_like_torch(input_tensor, dim)
         if dim in _view_dims(layout):
             assert output.buffer_address() == input_tensor.buffer_address()
+    _assert_second_to_last_one_views(dtype, layout, memory_config, device)
 
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.unsqueeze))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.unsqueeze, caption=_VIEW_CAPTION))
 def test_unsqueeze_docstring_view_inputs(dtype, layout, buffer_type, device):
     """Runs the dtypes and layouts the ttnn.unsqueeze docstring supports when the output is a view, on each interleaved
-    buffer type it lists: the new dim before the last two of the output, or second-to-last for a ROW_MAJOR input."""
+    buffer type it lists: the new dim before the last two of the output, or second-to-last for a ROW_MAJOR input, a
+    rank-1 input or an input whose second-to-last dim is 1."""
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
     x = full_range_input((3, 50, 64), dtype)
@@ -140,6 +159,7 @@ def test_unsqueeze_docstring_view_inputs(dtype, layout, buffer_type, device):
     for dim in _view_dims(layout):
         output = _assert_unsqueeze_like_torch(input_tensor, dim)
         assert output.buffer_address() == input_tensor.buffer_address()
+    _assert_second_to_last_one_views(dtype, layout, memory_config, device)
 
 
 def _sharded_input(x, dtype, layout, memory_config, device):
@@ -157,6 +177,14 @@ _SHARDED_INPUTS = {
     ttnn.TensorMemoryLayout.BLOCK_SHARDED: ((2, 32, 64), ttnn.CoreGrid(y=2, x=2), ttnn.ShardStrategy.BLOCK),
 }
 
+# TILE inputs whose second-to-last dim is 1, sharded over their padded shape, one tile row per batch. ROW_MAJOR inputs
+# take the second-to-last dim as a view in any shape, which _SHARDED_INPUTS already covers.
+_SHARDED_SECOND_TO_LAST_ONE_INPUTS = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: ((2, 1, 64), ttnn.CoreGrid(y=1, x=2), ttnn.ShardStrategy.HEIGHT),
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: ((2, 1, 128), ttnn.CoreGrid(y=1, x=4), ttnn.ShardStrategy.WIDTH),
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: ((2, 1, 64), ttnn.CoreGrid(y=2, x=2), ttnn.ShardStrategy.BLOCK),
+}
+
 
 @pytest.mark.parametrize(
     "dtype, layout",
@@ -168,7 +196,8 @@ _SHARDED_INPUTS = {
 def test_unsqueeze_docstring_sharded_inputs(memory_layout, dtype, layout, device):
     """An L1 input of each shard layout the ttnn.unsqueeze docstring names, in each dtype and layout it lists (its two
     tables, and the Blackhole dtypes on Blackhole), gives a view with the input's memory configuration: the new dim
-    before the last two of the output, or second-to-last for a ROW_MAJOR input."""
+    before the last two of the output, or second-to-last for a ROW_MAJOR input or an input whose second-to-last dim is
+    1."""
     check_readable(memory_layout, dtype, layout)
     read = ttnn.to_torch
     if dtype == ttnn.fp8_e4m3:
@@ -185,6 +214,14 @@ def test_unsqueeze_docstring_sharded_inputs(memory_layout, dtype, layout, device
         output = _assert_unsqueeze_like_torch(input_tensor, dim, read)
         assert output.buffer_address() == input_tensor.buffer_address()
 
+    if layout == ttnn.TILE_LAYOUT:
+        shape, core_grid, strategy = _SHARDED_SECOND_TO_LAST_ONE_INPUTS[memory_layout]
+        sharded = ttnn.create_sharded_memory_config((shape[0], 32, shape[2]), core_grid, strategy)
+        input_tensor = _sharded_input(full_range_input(shape, dtype), dtype, layout, sharded, device)
+        for dim in (2, -2):
+            output = _assert_unsqueeze_like_torch(input_tensor, dim, read)
+            assert output.buffer_address() == input_tensor.buffer_address()
+
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.unsqueeze))
 @pytest.mark.parametrize("dtype, layout", docstring_blackhole_dtype_layout_params(ttnn.unsqueeze))
@@ -200,9 +237,9 @@ def test_unsqueeze_docstring_blackhole_inputs(dtype, layout, buffer_type, device
         return ttnn.to_torch(ttnn.to_dtype(tensor.cpu(), ttnn.float32))
 
     memory_config = interleaved_memory_config(buffer_type)
-    torch.manual_seed(0)
     x = full_range_input((3, 50, 64), dtype)
     input_tensor = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
     for dim in _view_dims(layout):
         output = _assert_unsqueeze_like_torch(input_tensor, dim, read)
         assert output.buffer_address() == input_tensor.buffer_address()
+    _assert_second_to_last_one_views(dtype, layout, memory_config, device, read)
