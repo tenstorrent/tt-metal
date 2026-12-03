@@ -13,6 +13,10 @@ CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
+# Order of message id 2848 (coordinator update of 10:15 PST 2026-12-03, the user: "These go ahead of your other blx04 jobs."):
+# no new blx04 job of this task until the urgent order has its jobs in the line (the file below) or 11:45 PST 12-03
+# has passed. A wait like any refused submit (chain_job retries); a job already in the line stays.
+[ -e /home/smarton/fasth3/private/urgent-2848-submitted ] || [ "$(date +%s)" -ge 1796327100 ] || { echo "order 2848 hold: no new job until /home/smarton/fasth3/private/urgent-2848-submitted exists or 11:45 PST 12-03"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
 # A blx04 window of sulphur's (its state/window<msg>/hold_window.sh) cancels every FastH3 job still queued, and the
