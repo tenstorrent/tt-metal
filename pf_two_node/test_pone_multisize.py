@@ -152,7 +152,8 @@ def test_pone_multisize(mesh_device, device_params):
             outs, rings, walls = run(models[c], c)
             r = dict(chunk=c, walls_ms=walls)
             if MODE == "save":
-                torch.save(dict(outs=outs, rings=rings), os.path.join(OUT, f"ms_ref_{c}.pt"))
+                os.makedirs(REF, exist_ok=True)
+                torch.save(dict(outs=outs, rings=rings), os.path.join(REF, f"ms_ref_{c}.pt"))
                 r["saved"] = True
             else:
                 ref = torch.load(os.path.join(REF, f"ms_ref_{c}.pt"))
