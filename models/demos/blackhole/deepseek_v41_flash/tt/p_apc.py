@@ -550,6 +550,44 @@ def xrow_on():
     return os.environ.get("DSV41_APC_PAGED_XROW", "0") == "1"
 
 
+def diag_on():
+    """``PONE_APC_DIAG`` (default 1: PoneApc exists only in the pone composition): one ``pone APC lookup:`` line per plan_hit (the miss
+    reason by tier) and one ``pone APC split:`` line per request (apc's host ms: plan / key restore / halo restore / host history / commit)
+    """
+    return os.environ.get("PONE_APC_DIAG", "1") == "1"
+
+
+def lookup_line(d, protect_live=False):
+    """the per-lookup miss-reason line from ``BlockIndex.last_diag``. Tiers, deepest first (tokens lost to each; 0 = not the limit):
+    new = never published (n - ever: the request's new tokens + anything never committed), blocks_evicted = published earlier and evicted
+    (ever - depth), halo_a = resident blocks past the deepest halo A record (depth - a_depth), halo_b = the deepest A record needs B (past the
+    zone start p0) and has none / a later zone (a_depth - any_hit), busy_row = the deepest valid hit sits on a row without a free user and no
+    cross-row copy was planned (any_hit - planned). Key blocks / Engram are no lookup tier: a published block always has its key slot (no slot
+    -> no block: counted under new), the Engram history is rebuilt from the tokens. reason = the tier that lost the most tokens.
+    """
+    n, top, ever, depth, a_depth, anyh = d["n"], d["top"], d["ever"], d["depth"], d["a_depth"], d["any_hit"]
+    planned = d["xrow"] or d["hit"]
+    lost = dict(
+        busy_row=max(anyh - planned, 0),
+        halo_b=max(a_depth - anyh, 0),
+        halo_a=max(depth - a_depth, 0),
+        blocks_evicted=max(ever - depth, 0),
+    )
+    worst = max(lost, key=lost.get)
+    reason = "hit" if not lost[worst] else worst
+    kind = (
+        "full"
+        if planned == 0 and max(lost.values()) > 0
+        else ("partial" if lost[worst] else ("hit" if planned else "cold"))
+    )
+    return (
+        f"pone APC lookup: req={d['req']} n={n} planned={planned} row={d['row']} xrow={int(bool(d['xrow']))} {kind} reason={reason} "
+        + " ".join(f"{k}={v}" for k, v in lost.items())
+        + f" new={max(top - ever, 0)} ever={ever} depth={depth} a_depth={a_depth} any_hit={anyh} p0={d['p0']} home_row={d['home']} "
+        f"row_hits={d['row_hits']} free_users={d['free']} protect_live={int(bool(protect_live))}"
+    )
+
+
 def latent_row_pairs(src_pages, dst_pages, hit):
     """(donor pool rows, receiving pool rows) of the latents of a ``hit``-token prefix, the four sources concatenated in the same order (rel7's
     kv_paged.PageLayout.phys_rows over each page list; no page table needed)"""
@@ -742,9 +780,13 @@ class PoneHook(AP.ApcPagedHook):
         if not self.apc.resume_ok():
             self.apc.stats["hits_refused"] = self.apc.stats.get("hits_refused", 0) + 1
             return 0, -1
-        return super().plan_hit(
+        out = super().plan_hit(
             request_id, tokens, num_tokens, max_hit=max_hit, mm=mm, salt=salt, finished_ids=finished_ids
         )
+        d = self.apc.idx.last_diag if self.apc.idx.diag else None
+        if d is not None and d.get("req") == request_id:
+            self.apc.log(lookup_line(d, self.apc.idx.protect_live))
+        return out
 
 
 class PoneApc(APM.PagedApc):
@@ -790,6 +832,8 @@ class PoneApc(APM.PagedApc):
             xrow_max=int(os.environ.get("DSV41_APC_PAGED_XROW_MAX", "65536")),
             loss_log=self.log if os.environ.get("DSV41_APC_LOSS_LOG", "0") == "1" else None,
         )
+        self.idx.diag = diag_on()
+        self.t_halo = 0.0  # (host s of the halo record restores: apc's split)
         self.rid, self.auto, self.noc, self.plen = {}, set(), set(), {}
         self.ks = self.hs = None
         self.d2d = None
@@ -1041,12 +1085,16 @@ class PoneApc(APM.PagedApc):
             if part not in self.hs.store or slot is None or int(slot) < 0:
                 continue
             if put_carry is not None:
+                t_h = time.perf_counter()
                 self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
+                self.t_halo += time.perf_counter() - t_h
                 for L in self.hs.layers[part]:
                     put_carry(L, self.stage[L], h)
                 rows = {L: self.stage[L] for L in self.hs.layers[part]}
             elif halo_dst is not None:
+                t_h = time.perf_counter()
                 self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
+                self.t_halo += time.perf_counter() - t_h
                 rows = None
             else:
                 continue
@@ -1070,10 +1118,15 @@ class PoneApc(APM.PagedApc):
         self.restored_done(user, t0)
         return time.perf_counter() - t0
 
-    def restored_done(self, user, t0):
+    def restored_done(self, user, t0, apc_s=None):
+        """``t0``: the bind's start; ``apc_s``: apc's own host seconds of the restore (key restore + halo restore + host history; the
+        store's bind, P's carry load and the wait for the first chunk are not apc's: wire's split). Without it, the wall since t0.
+        """
         self.idx.restored(self.rid[int(user)])
         self.stats["restores"] += 1
-        self.stats["restore_s"] += time.perf_counter() - t0
+        wall = time.perf_counter() - t0
+        self.stats["restore_wall_s"] = self.stats.get("restore_wall_s", 0.0) + wall
+        self.stats["restore_s"] += wall if apc_s is None else float(apc_s)
 
     # ---- publish (after each P chunk is enqueued) -----------------------------------------------------------------------------
     def committing(self, user):
@@ -1211,6 +1264,10 @@ class PoneApc(APM.PagedApc):
             f"pone APC: lookups {s['lookups']} hits {s['hits']} ({s['hit_tokens']} tokens) lost {s['lost']} commits {s['commits']} dup {s['dup_commits']} "
             f"evictions block/haloA/haloB {s['ev_block']}/{s['ev_halo_a']}/{s['ev_halo_b']}; restores {self.stats['restores']} ({1e3 * self.stats['restore_s']:.1f} ms) "
             f"saves {self.stats['saves']} halo records {self.stats['halo_records']} taps {self.stats['taps']} (missed {self.stats['tap_missed']}) commit {1e3 * self.stats['commit_s']:.1f} ms"
+            # (appended 12-03: the restore ms above = apc's own host time (key + halo restore + host history); the wall bind -> first chunk
+            # includes the store's bind and the driver's wait; busy-row / halo loss as rel7's line)
+            f"; restore wall {1e3 * self.stats.get('restore_wall_s', 0.0):.1f} ms; busy-row loss {s['busy_loss']} ({s['busy_loss_tokens']} tok), "
+            f"halo loss {s['halo_loss']} ({s['halo_loss_tokens']} tok)"
         )
 
 
@@ -1255,6 +1312,12 @@ class ApcBackend:
             apc.set_resume(inner.resume_ok)
         self.stats = {"catchup_chunks": 0}
         self.calls, self.hit_users = 0, set()  # (first() calls; users whose request restored a hit, for the stats line)
+        # PONE_APC_DIAG: apc's host ms per request (complementary to wire's PONE_WIRE_SPLIT_LOG: the store's bind, P's carry load / hooks and
+        # P's chunks are wire's; these are the APC's own calls): plan = index bind (+ a cross-row copy), keys = key-block restore, halo = halo
+        # record restore, host = rel7's host n-gram history [0, h), commit = publish after each chunk (index + key / halo saves; P's carry
+        # read-out through inner.halo_rows excluded), tap = the tap decision
+        self.diag = diag_on()
+        self.split = {}
 
     # PBackend
     def begin(self, user, rid, start, total, nocommit):
@@ -1263,15 +1326,24 @@ class ApcBackend:
         (``inner.put_carry``) or per-user halos (``inner.halo_dst``); (5) at the first chunk, with the tokens: P's slot id history [0, h)
         (``inner.seed_history``) and rel7's Engram history. -> h"""
         u = int(user)
+        tp = time.perf_counter()
         h, plan = self.apc.begin(user, rid, start, total, nocommit)
         t0 = time.perf_counter()
+        sp = self.split[u] = dict(rid=rid, n=int(total), start=int(start), h=int(h), plan=1e3 * (t0 - tp), keys=0.0, halo=0.0, host=0.0,
+                                  commit=0.0, tap=0.0, chunks=0) if self.diag else None  # fmt: skip
+        dk = 0.0
         if plan is not None:
+            tk = time.perf_counter()
             self.apc.restore_keys(u, plan, total)
+            dk = time.perf_counter() - tk
+            if sp is not None:
+                sp["keys"] = 1e3 * dk
         self.inner.begin(user, rid, h, total, nocommit)
         if plan is not None:
             put = getattr(self.inner, "put_carry", None)
             dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
             done = getattr(self.inner, "carry_restored", None)
+            th0 = self.apc.t_halo
             self.apc.restore_carry(
                 u,
                 plan,
@@ -1287,7 +1359,9 @@ class ApcBackend:
                     else None
                 ),
             )
-            self.pending_restore[u] = (plan, int(total), t0)
+            if sp is not None:
+                sp["halo"] = 1e3 * (self.apc.t_halo - th0)
+            self.pending_restore[u] = (plan, int(total), t0, (self.apc.t_halo - th0) + dk)
             self.hit_users.add(u)
         self.pos[u] = h
         if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
@@ -1297,13 +1371,18 @@ class ApcBackend:
     def _restore(self, user, tokens):
         got = self.pending_restore.pop(int(user), None)
         if got is not None:
-            plan, total, t0 = got
+            plan, total, t0, apc_s = got
             h = int(plan.hit_tokens)
             seed = getattr(self.inner, "seed_history", None)
             if seed is not None and h > 0:
                 seed(int(user), tokens, h)
+            th = time.perf_counter()
             self.apc.restore_host(user, plan, total, tokens)
-            self.apc.restored_done(user, t0)
+            dh = time.perf_counter() - th
+            sp = self.split.get(int(user))
+            if sp is not None:
+                sp["host"] = 1e3 * dh
+            self.apc.restored_done(user, t0, apc_s=apc_s + dh)
 
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
         u = int(user)
@@ -1326,7 +1405,12 @@ class ApcBackend:
             raise RuntimeError(
                 f"pone APC: chunk [{lo}, {hi}) of user {u}, its P state ends at {at} (a lost prefix hit: the driver must re-plan from begin()'s start, sched A-10)"
             )
+        tt = time.perf_counter()
         tap = self.apc.tap_at(u, lo, hi, final)
+        sp = self.split.get(u)
+        if sp is not None:
+            sp["tap"] += 1e3 * (time.perf_counter() - tt)
+            sp["chunks"] += 1
         armed = tap is not None and hasattr(self.inner, "tap_arm") and bool(self.inner.tap_arm(u, tap))
         if tap is not None and not armed:
             self.apc.stats["tap_missed"] += 1
@@ -1336,15 +1420,19 @@ class ApcBackend:
             if self.apc.committing(u):
                 hr = getattr(self.inner, "halo_rows", None)
                 held = []
+                inner_s = [0.0]
 
                 def rows_at(at):
                     def get(layers):
+                        ti = time.perf_counter()
                         r = hr(u, at, layers)
+                        inner_s[0] += time.perf_counter() - ti
                         held.append(r)
                         return r
 
                     return get
 
+                tc = time.perf_counter()
                 try:
                     self.apc.commit(
                         u,
@@ -1357,6 +1445,8 @@ class ApcBackend:
                     )
                     if armed:
                         self.apc.stats["taps"] += 1
+                    if sp is not None:
+                        sp["commit"] += 1e3 * (time.perf_counter() - tc - inner_s[0])
                 finally:
                     fr = getattr(self.inner, "free_rows", None)
                     for r in held:
@@ -1380,7 +1470,21 @@ class ApcBackend:
         every = int(os.environ.get("DSV41_APC_PAGED_LOG_EVERY", "10"))
         if hit or (every > 0 and self.calls % every == 0):
             self.log(self.apc.line())
+        for u in users:
+            self._log_split(int(u), "final")
         return out
+
+    def _log_split(self, u, end):
+        sp = self.split.pop(int(u), None)
+        if sp is None:
+            return
+        parts = ("plan", "keys", "halo", "host", "commit", "tap")
+        tot = sum(sp[k] for k in parts)
+        self.log(
+            f"pone APC split: user={u} req={sp['rid']} n={sp['n']} start={sp['start']} h={sp['h']} end={end} chunks={sp['chunks']} "
+            + " ".join(f"{k}_ms={sp[k]:.2f}" for k in parts)
+            + f" apc_ms={tot:.2f}"
+        )
 
     def idle_check(self):
         """the abort / release check of an idle server (smoke A1): the index invariants, no request / reservation left, every block's refs 0.
@@ -1402,6 +1506,7 @@ class ApcBackend:
 
     def drop(self, user):
         u = int(user)
+        self._log_split(u, "drop")
         self.lag.pop(u, None)
         self.pending_restore.pop(u, None)
         self.pos.pop(u, None)

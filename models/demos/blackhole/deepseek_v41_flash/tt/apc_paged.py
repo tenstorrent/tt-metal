@@ -298,6 +298,10 @@ class BlockIndex:
         # per-event loss log (DSV41_APC_LOSS_LOG=1, diagnostics only, no behaviour change): ``loss_log(line)`` is called once per plan_hit call whose deepest resident hit is lost or shortened
         # (busy row / halo / evicted blocks) and once per request bound without ever being looked up (no_lookup). The bookkeeping below is kept only when it is set; the counters are untouched.
         self.loss_log = loss_log
+        # ``diag`` (pone: PONE_APC_DIAG, default off here = rel7 unchanged): plan_hit leaves ``last_diag`` (the tiers of the lookup: chain ever
+        # published / resident / with halo A / valid hit any row / planned) for a per-lookup miss-reason line; also keeps the evicted digests
+        self.diag = False
+        self.last_diag = None
         self._evicted = OrderedDict()  # digest of an evicted block (bounded)
         self._planned = OrderedDict()  # req id -> number of plan_hit calls (bounded)
         self._bid = 0
@@ -377,7 +381,7 @@ class BlockIndex:
         blk.halo_a = blk.halo_b = -1
         row.free_pages.extend(reversed(blk.pages))
         blk.state = "gone"
-        if self.loss_log is not None:
+        if self.loss_log is not None or self.diag:
             self._evicted[blk.key] = True
             while len(self._evicted) > 1 << 19:
                 self._evicted.popitem(last=False)
@@ -471,7 +475,7 @@ class BlockIndex:
         top = max(top, 0) // self.chunk * self.chunk
         p0 = zone_start(num_tokens, self.zone, self.chunk)
         best, path, cur = 0, [], []
-        self._depth = 0
+        self._depth = self._a_depth = 0
         for i in range(1, top // self.chunk + 1):
             blk = row.blocks.get(digests[i - 1])
             if blk is None:
@@ -479,6 +483,8 @@ class BlockIndex:
             cur.append(blk)
             self._depth = len(cur)
             s = i * self.chunk
+            if blk.halo_a >= 0:
+                self._a_depth = s
             if (
                 blk.halo_a >= 0
                 and (s <= p0 or (blk.halo_b >= 0 and self._b_ok(blk, p0)))
@@ -605,6 +611,7 @@ class BlockIndex:
         self._drop(req_id)
         self._lost.pop(req_id, None)
         self.counters["lookups"] += 1
+        self.last_diag = None
         if self.loss_log is not None:
             self._planned[req_id] = self._planned.get(req_id, 0) + 1
             while len(self._planned) > 8192:
@@ -625,6 +632,7 @@ class BlockIndex:
             depth
         ) = 0  # diagnostics: the deepest hit of any row (ignoring free users) and the deepest block chain (ignoring halos)
         row_info = []
+        a_depth = 0
         for ri in range(self.rows):
             free = self._free_users(ri, fin_users)
             hit, path = self._lookup_row(ri, digests, num_tokens, max_hit, spans)
@@ -633,6 +641,7 @@ class BlockIndex:
             if hit > deep[0]:
                 deep = (hit, ri, path)
             depth = max(depth, self._depth * self.chunk)
+            a_depth = max(a_depth, self._a_depth)
             if not free:
                 continue
             if hit > best[0] or (hit == best[0] and hit > 0 and len(free) > len(best[3])):
@@ -646,9 +655,24 @@ class BlockIndex:
             self.counters["halo_loss_tokens"] += depth - any_hit
         if self.loss_log is not None:
             self._log_loss(req_id, num_tokens, top, digests, hit, ri, any_hit, depth, deep[1], row_info)
+        if self.diag:
+            ev = 0
+            for i in range(1, top // self.chunk + 1):
+                d = digests[i - 1]
+                if d in self._evicted or any(d in r.blocks for r in self._rows):
+                    ev = i
+                else:
+                    break
+            self.last_diag = dict(
+                req=req_id, n=num_tokens, top=top, ever=ev * self.chunk, depth=depth, a_depth=a_depth, any_hit=any_hit,
+                hit=hit, row=ri, home=deep[1], row_hits=[h for h, _ in row_info], free=[f for _, f in row_info], xrow=0,
+                p0=zone_start(num_tokens, self.zone, self.chunk),
+            )  # fmt: skip
         if self._xrow_on() and deep[0] - hit >= self.xrow_min and deep[0] <= self.xrow_max:
             xp = self._plan_xrow(req_id, chain, num_tokens, deep, ri, fin_users)
             if xp is not None:
+                if self.diag and self.last_diag is not None:
+                    self.last_diag.update(xrow=int(xp.hit_tokens), row=int(xp.row))
                 return xp
         if not hit:
             return HitPlan()

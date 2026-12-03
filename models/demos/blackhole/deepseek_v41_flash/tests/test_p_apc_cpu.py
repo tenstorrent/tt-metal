@@ -1419,6 +1419,120 @@ def test_all_records_live_falls_back_to_the_oldest(fk, monkeypatch):
     _all_refs_zero(pa)
 
 
+# ==================================================================================================== per-lookup miss reason + apc split (g4b 12-03)
+def _lookups(lines):
+    import re
+
+    out = []
+    for x in lines:
+        if x.startswith("pone APC lookup:"):
+            out.append({k: v for k, v in re.findall(r"(\w+)=(\S+)", x)} | {"kind": x.split()[8]})
+    return out
+
+
+@pytest.mark.parametrize("xrow", [False, True])
+def test_lookup_line_busy_row(fk, monkeypatch, xrow):
+    """g4b's three long conversations: warm on their row, both users of that row busy at the re-ask, no cross-row copy -> a FULL miss whose
+    line says busy_row (the whole resident hit); with cross-row hits the same lookup plans the copy (xrow=1, reason hit)
+    """
+    if xrow:
+        monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+        monkeypatch.setenv("DSV41_APC_PAGED_XROW_MIN", "512")
+    m, pa, p, be = _mk(fk)
+    lines = []
+    pa.log = lines.append
+    t1 = _toks(120, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    pa.begin(0, "busy0", 0, 512)
+    pa.begin(1, "busy1", 0, 512)
+    t2 = np.concatenate([t1, _toks(121, 900)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    (d,) = _lookups(lines)
+    assert d["any_hit"] == "5632" and d["home_row"] == "0", d
+    if xrow:
+        assert hit == 5632 and d["xrow"] == "1" and d["reason"] == "hit" and d["busy_row"] == "0" and d["row"] == "1", d
+        user = pa.idx.reservation("r").user
+        _request(be, m, user, "r", t2, hit)
+        _abort(be, m, user)
+    else:
+        assert hit == 0 and d["kind"] == "full" and d["reason"] == "busy_row" and d["busy_row"] == "5632", d
+        assert d["free_users"] == "[0,", d  # (row 0: no free user; the regex keeps the first token of the list)
+    for u in (0, 1):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+
+
+def test_lookup_line_tiers(fk, monkeypatch):
+    """hit / halo_a / halo_b-free / blocks_evicted / cold, one line per lookup, the lost tokens per tier"""
+    m, pa, p, be = _mk(fk)
+    lines = []
+    pa.log = lines.append
+    t1 = _toks(122, 6000)  # (records at 5120 + 5632)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(123, 900)])
+    pa.hook.plan_hit("a", t2, len(t2))
+    pa.hook.cancel("a")
+    row = pa.idx._rows[0]
+    for b in [b for b in list(row.a_lru.values()) if b.idx == 11]:
+        pa.idx._drop_halo_a(0, b)  # (the tip's record gone: the hit falls back to 5120)
+    pa.hook.plan_hit("b", t2, len(t2))
+    pa.hook.cancel("b")
+    while pa.idx._evict_lru_block(0):  # (every block of the row evicted)
+        pass
+    pa.hook.plan_hit("c", t2, len(t2))
+    pa.hook.plan_hit("d", _toks(124, 3000), 3000)
+    a, b, c, dd = _lookups(lines)
+    assert a["reason"] == "hit" and a["planned"] == "5632" and a["kind"] == "hit", a
+    assert b["reason"] == "halo_a" and b["planned"] == "5120" and b["halo_a"] == "512" and b["kind"] == "partial", b
+    assert (
+        c["reason"] == "blocks_evicted"
+        and c["planned"] == "0"
+        and c["blocks_evicted"] == "5632"
+        and c["kind"] == "full"
+    ), c
+    assert dd["reason"] == "hit" and dd["kind"] == "cold" and dd["ever"] == "0", dd
+    _all_refs_zero(pa)
+
+
+def test_split_line_per_request(fk, monkeypatch):
+    """one ``pone APC split:`` line per request (at first(), or at drop for an abort): apc's own host ms (plan / keys / halo / host / commit /
+    tap); the stats line's restore ms = apc's own restore time (keys + halo + host), the wall bind -> first chunk reported apart
+    """
+    m, pa, p, be = _mk(fk)
+    lines = []
+    be.log = lines.append
+    pa.log = lines.append
+    t1 = _toks(125, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(126, 900)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    user = pa.idx.reservation("r").user
+    _request(be, m, user, "r", t2, hit)
+    sl = [x for x in lines if x.startswith("pone APC split:")]
+    assert len(sl) == 2, sl
+    assert (
+        f"h={hit}" in sl[1]
+        and "end=final" in sl[1]
+        and "keys_ms=" in sl[1]
+        and "halo_ms=" in sl[1]
+        and "commit_ms=" in sl[1]
+    ), sl[1]
+    st = [x for x in lines if x.startswith("pone APC: lookups")]
+    assert st and "restore wall" in st[-1] and "busy-row loss" in st[-1], st
+    assert pa.stats["restore_s"] <= pa.stats["restore_wall_s"]
+    # an abort before first(): its split is logged at drop
+    hit2, _ = pa.hook.plan_hit("r2", t2, len(t2))
+    _abort(be, m, user)
+    u2 = pa.idx.reservation("r2").user
+    _request(be, m, u2, "r2", t2, hit2, stop_after=0)
+    _abort(be, m, u2)
+    assert [x for x in lines if x.startswith("pone APC split:") and "end=drop" in x]
+    _all_refs_zero(pa)
+
+
 def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
     """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
     then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
