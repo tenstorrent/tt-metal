@@ -12,6 +12,7 @@ import inspect
 import itertools
 import warnings
 
+import helpers.data_format_inference as data_format_inference
 import helpers.golden_generator.heavyweight.operations.arch as arch_module
 import pytest
 import torch
@@ -631,6 +632,30 @@ def test_wormhole_promotes_the_outlier_combination_to_a_32_bit_dest():
     assert out_wh.flatten()[0].item() == 1 + 1 + 2**-7
     assert qs.last_dest_format is DataFormat.Float16_b
     assert out_qs.flatten()[0].item() == 2.0
+
+
+def test_the_promotion_never_asks_which_chip_the_session_targets(monkeypatch):
+    """``effective_dest_acc`` defaults to the chip the session targets, and a
+    host test drives all three architectures' blocks from one session. So the
+    golden passes its own, and the default must never be reached: left to it,
+    the suite would answer correctly only for whichever chip it ran on."""
+
+    def refuse():
+        raise AssertionError("the golden must pass its own architecture")
+
+    monkeypatch.setattr(data_format_inference, "get_chip_architecture", refuse)
+    a = torch.full((TILE,), 1 + 2**-7)
+    b = torch.ones(TILE)
+    for arch, dest_format in (
+        (WORMHOLE, DataFormat.Float32),
+        (BLACKHOLE, DataFormat.Float32),
+        (QUASAR, DataFormat.Float16_b),
+    ):
+        golden = EltwiseBinaryGolden(
+            MathOperation.Elwadd, MathFidelity.HiFi4, arch=arch
+        )
+        golden.run([a, b], DataFormat.Float16_b, DataFormat.Float16)
+        assert golden.last_dest_format is dest_format
 
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=["Wormhole", "Blackhole"])

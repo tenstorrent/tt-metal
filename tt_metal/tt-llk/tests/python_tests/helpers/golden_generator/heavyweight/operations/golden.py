@@ -33,7 +33,7 @@ from typing import (
 )
 
 import torch
-from helpers.data_format_inference import is_format_combination_outlier
+from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation, PackerReluType, StochasticRounding
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES, MAX_TILE_ELEMENTS
@@ -440,19 +440,21 @@ class Golden:
         out_format: DataFormat,
         dest_acc: Union[bool, DestAccumulation],
     ) -> bool:
-        """`dest_acc` as the device ran it, not as the caller asked for it."""
+        """`dest_acc` as the device ran it, not as the caller asked for it.
+
+        The harness's own rule, so the golden promotes exactly where
+        ``TestConfig`` does rather than restating when. The architecture is
+        passed rather than left to default: without it the rule reads the chip
+        this session targets, which is the wrong answer for a host test
+        driving another architecture's blocks.
+        """
         if not isinstance(dest_acc, DestAccumulation):
             dest_acc = DestAccumulation.Yes if dest_acc else DestAccumulation.No
-        if (
-            self.blocks.promotes_outlier_to_32_bit_dest
-            and is_format_combination_outlier(
-                input_format=in_format,
-                output_format=out_format,
-                is_fp32_dest_acc_en=dest_acc,
+        return as_dest_acc(
+            effective_dest_acc(
+                in_format, out_format, dest_acc, arch=self.blocks.chip_architecture
             )
-        ):
-            return True
-        return as_dest_acc(dest_acc)
+        )
 
     def _check_promoted_dest_format(
         self,
