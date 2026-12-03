@@ -405,10 +405,9 @@ bool single_pass_large_eligible(const ttnn::Tensor& input_real, bool inverse) {
     if (!is_pow2(N) || N <= 1024u) {
         return false;
     }
-    // Arch-aware N ceiling.  Preflight already restricts us to WORMHOLE_B0,
-    // so we only gate on the WH budget here; BH entry point will relax to
-    // 16384 when added.
-    constexpr uint32_t kNMaxWH = 8192u;
+    // Phase 5b.1 restriction: factory only wired for N=2048 (cross-tile for
+    // N=4096/8192 lands in Phase 5b.2).  The theoretical WH ceiling is 8192.
+    constexpr uint32_t kNMaxWH = 2048u;
     if (N > kNMaxWH) {
         return false;
     }

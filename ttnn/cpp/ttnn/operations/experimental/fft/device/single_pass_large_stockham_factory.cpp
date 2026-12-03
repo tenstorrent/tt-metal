@@ -62,6 +62,13 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
         is_pow2_spl(N) && N > spec::kTileElems && N <= 8192u,
         "SinglePassLargeStockhamFactory: N={} must be pow-2 in (1024, 8192].",
         N);
+    // Phase 5b.1 restriction: only N=2048 wired for cross-tile stages.
+    // Phase 5b.2 will lift this to N in {4096, 8192}.
+    TT_FATAL(
+        N == 2048u,
+        "SinglePassLargeStockhamFactory (Phase 5b.1): only N=2048 supported; got N={}. "
+        "Narrow the eligibility gate in fft.cpp until cross-tile stages for N=4096/8192 land.",
+        N);
     TT_FATAL(is_pow2_spl(B) && B >= 1u, "SinglePassLargeStockhamFactory: B={} must be pow-2.", B);
     TT_FATAL(
         in_r.dtype() == DataType::FLOAT32,
@@ -141,7 +148,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
     ProgramSpec prog_spec{
         .name = "fft_single_pass_large",
         .kernels = {std::move(reader), std::move(writer), std::move(compute)},
-        .dataflow_buffers = spec::make_dataflow_buffers(),
+        .dataflow_buffers = spec::make_dataflow_buffers(num_tiles),
         .tensor_parameters =
             {{.unique_id = spec::IN_R, .spec = in_r.tensor_spec()},
              {.unique_id = spec::IN_I, .spec = in_i.tensor_spec()},

@@ -3,12 +3,15 @@
 //
 // spl_compute.cpp — TRISC compute kernel for single-pass-large Stockham FFT.
 //
-// PHASE 5a: per-tile Stockham butterfly (in-tile stages 0..9).
-//   For each of (batch_per_core * NUM_TILES) tiles, run IN_TILE_STAGES
-//   butterfly stages: out0 = even + tw * odd ; out1 = even - tw * odd.
+// PHASE 5b.1: stateless per-butterfly compute.
 //
-// Phase 5b will add cross-tile stages (same butterfly, different
-// scatter/gather pattern driven by the reader).
+//   Reader decides the scatter/gather pattern (in-tile vs cross-tile) and
+//   pushes EVEN/ODD/TWIDDLE per butterfly; compute runs exactly one
+//   Cooley-Tukey radix-2 butterfly per iteration and pushes OUT0/OUT1.
+//
+//   Total butterflies per batch row:
+//     IN_TILE_STAGES per tile × NUM_TILES tiles
+//     + CROSS_TILE_STAGES × (NUM_TILES / 2) pairs per cross-tile stage
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -25,6 +28,10 @@ constexpr uint32_t NUM_TILES = get_arg(args::num_tiles_per_row);
 constexpr uint32_t kMaxInTileStages = 10u;
 constexpr uint32_t IN_TILE_STAGES =
     (LOG2_N < kMaxInTileStages) ? LOG2_N : kMaxInTileStages;
+constexpr uint32_t CROSS_TILE_STAGES = LOG2_N - IN_TILE_STAGES;
+constexpr uint32_t CROSS_TILE_PAIRS_PER_ROW = CROSS_TILE_STAGES * (NUM_TILES / 2u);
+constexpr uint32_t BUTTERFLIES_PER_ROW =
+    NUM_TILES * IN_TILE_STAGES + CROSS_TILE_PAIRS_PER_ROW;
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };
 
@@ -95,36 +102,35 @@ void kernel_main() {
     DataflowBuffer cb_tw_odd_r(dfb::tw_odd_r);
     DataflowBuffer cb_tw_odd_i(dfb::tw_odd_i);
 
-    const uint32_t total_tiles = batch_per_core * NUM_TILES;
-    for (uint32_t k = 0; k < total_tiles; ++k) {
-        for (uint32_t s = 0; s < IN_TILE_STAGES; ++s) {
-            cb_even_r.wait_front(1);
-            cb_even_i.wait_front(1);
-            cb_odd_r.wait_front(1);
-            cb_odd_i.wait_front(1);
-            cb_tw_r.wait_front(1);
-            cb_tw_i.wait_front(1);
+    const uint32_t total_butterflies = batch_per_core * BUTTERFLIES_PER_ROW;
+    for (uint32_t k = 0; k < total_butterflies; ++k) {
+        cb_even_r.wait_front(1);
+        cb_even_i.wait_front(1);
+        cb_odd_r.wait_front(1);
+        cb_odd_i.wait_front(1);
+        cb_tw_r.wait_front(1);
+        cb_tw_i.wait_front(1);
 
-            // tw_odd = twiddle * odd  (complex)
-            cmul(dfb::odd_r, dfb::odd_i, dfb::twiddle_r, dfb::twiddle_i, dfb::tw_odd_r, dfb::tw_odd_i);
+        // tw_odd = twiddle * odd  (complex multiply)
+        cmul(dfb::odd_r, dfb::odd_i, dfb::twiddle_r, dfb::twiddle_i, dfb::tw_odd_r, dfb::tw_odd_i);
 
-            cb_odd_r.pop_front(1);
-            cb_odd_i.pop_front(1);
-            cb_tw_r.pop_front(1);
-            cb_tw_i.pop_front(1);
+        cb_odd_r.pop_front(1);
+        cb_odd_i.pop_front(1);
+        cb_tw_r.pop_front(1);
+        cb_tw_i.pop_front(1);
 
-            cb_tw_odd_r.wait_front(1);
-            cb_tw_odd_i.wait_front(1);
+        cb_tw_odd_r.wait_front(1);
+        cb_tw_odd_i.wait_front(1);
 
-            sfpu_binop_push<OP_ADD>(dfb::even_r, dfb::tw_odd_r, dfb::out0_r);
-            sfpu_binop_push<OP_ADD>(dfb::even_i, dfb::tw_odd_i, dfb::out0_i);
-            sfpu_binop_push<OP_SUB>(dfb::even_r, dfb::tw_odd_r, dfb::out1_r);
-            sfpu_binop_push<OP_SUB>(dfb::even_i, dfb::tw_odd_i, dfb::out1_i);
+        // Butterfly outputs.
+        sfpu_binop_push<OP_ADD>(dfb::even_r, dfb::tw_odd_r, dfb::out0_r);
+        sfpu_binop_push<OP_ADD>(dfb::even_i, dfb::tw_odd_i, dfb::out0_i);
+        sfpu_binop_push<OP_SUB>(dfb::even_r, dfb::tw_odd_r, dfb::out1_r);
+        sfpu_binop_push<OP_SUB>(dfb::even_i, dfb::tw_odd_i, dfb::out1_i);
 
-            cb_even_r.pop_front(1);
-            cb_even_i.pop_front(1);
-            cb_tw_odd_r.pop_front(1);
-            cb_tw_odd_i.pop_front(1);
-        }
+        cb_even_r.pop_front(1);
+        cb_even_i.pop_front(1);
+        cb_tw_odd_r.pop_front(1);
+        cb_tw_odd_i.pop_front(1);
     }
 }

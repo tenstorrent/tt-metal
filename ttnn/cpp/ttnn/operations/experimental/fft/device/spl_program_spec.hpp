@@ -67,7 +67,10 @@ inline const DFBSpecName TMP_R{"spl_tmp_r"};
 inline const DFBSpecName TMP_I{"spl_tmp_i"};
 inline const DFBSpecName SYNC{"spl_sync"};
 
-inline Group<DataflowBufferSpec> make_dataflow_buffers() {
+// STATE holds the full row (NUM_TILES tiles) in one slot so cross-tile
+// stages can access data from any tile without separate CB pops.  All
+// other CBs are tile-sized (one butterfly pair at a time).
+inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     const auto fp32 = [](const DFBSpecName& name, uint32_t entries, uint32_t bytes = kTileBytesFp32) {
         return DataflowBufferSpec{
             .unique_id = name,
@@ -75,10 +78,10 @@ inline Group<DataflowBufferSpec> make_dataflow_buffers() {
             .num_entries = entries,
             .data_format_metadata = tt::DataFormat::Float32};
     };
+    const uint32_t row_bytes = num_tiles * kTileBytesFp32;
     return Group<DataflowBufferSpec>{
-        // State is single-slot (we process one tile at a time end-to-end).
-        fp32(STATE_R, 2),  // double-buffered for reader↔writer overlap
-        fp32(STATE_I, 2),
+        fp32(STATE_R, 2, row_bytes),  // double-buffered for reader↔writer overlap
+        fp32(STATE_I, 2, row_bytes),
         fp32(EVEN_R, 2),
         fp32(EVEN_I, 2),
         fp32(ODD_R, 2),
@@ -93,7 +96,7 @@ inline Group<DataflowBufferSpec> make_dataflow_buffers() {
         fp32(TW_ODD_I, 2),
         fp32(TMP_R, 2),
         fp32(TMP_I, 2),
-        // SYNC can be tiny; we use it only as a token.
+        // SYNC retained for forward-compat but not used by Phase 5b.1 kernels.
         fp32(SYNC, 2, 16u),
     };
 }

@@ -3,11 +3,10 @@
 //
 // spl_writer.cpp — BRISC1 writer for the single-pass-large Stockham FFT.
 //
-// PHASE 5a: per-tile drain.
-//   For each batch row, for each tile t in 0..NUM_TILES:
-//     wait on SYNC (reader finished all stages for this tile)
-//     wait on STATE_R / STATE_I
-//     write the tile to output at (row, offset = t * kTileBytes)
+// PHASE 5b.1: drain the full-row STATE slot per batch row.
+//   The reader builds a full (NUM_TILES × 1024) row in one STATE slot and
+//   pushes once per row.  The writer waits once and streams NUM_TILES
+//   tile-sized writes back to the (row, offset=t*kTileBytes) positions.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -30,27 +29,26 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer cb_state_r(dfb::state_r);
     DataflowBuffer cb_state_i(dfb::state_i);
-    DataflowBuffer cb_sync(dfb::sync);
 
     for (uint32_t b = 0; b < batch_per_core; ++b) {
         const uint32_t row = base_row_idx + b;
 
+        cb_state_r.wait_front(1);
+        cb_state_i.wait_front(1);
+
         for (uint32_t t = 0; t < NUM_TILES; ++t) {
-            const uint32_t page_off = t * kTileBytes;
-
-            cb_sync.wait_front(1);
-            cb_state_r.wait_front(1);
-            cb_state_i.wait_front(1);
-
+            const uint32_t src_off = t * kTileBytes;   // inside STATE slot
+            const uint32_t dst_off = t * kTileBytes;   // inside DRAM row
             noc.async_write(
-                cb_state_r, out_r_gen, kTileBytes, {}, {.page_id = row, .offset_bytes = page_off});
+                cb_state_r, out_r_gen, kTileBytes,
+                {.offset_bytes = src_off}, {.page_id = row, .offset_bytes = dst_off});
             noc.async_write(
-                cb_state_i, out_i_gen, kTileBytes, {}, {.page_id = row, .offset_bytes = page_off});
-            noc.async_write_barrier();
-
-            cb_sync.pop_front(1);
-            cb_state_r.pop_front(1);
-            cb_state_i.pop_front(1);
+                cb_state_i, out_i_gen, kTileBytes,
+                {.offset_bytes = src_off}, {.page_id = row, .offset_bytes = dst_off});
         }
+        noc.async_write_barrier();
+
+        cb_state_r.pop_front(1);
+        cb_state_i.pop_front(1);
     }
 }
