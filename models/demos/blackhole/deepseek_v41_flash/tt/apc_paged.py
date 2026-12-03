@@ -248,6 +248,7 @@ class BlockIndex:
         halo_spacing_max=64,
         protect_fn=None,
         halo_tip=False,
+        protect_live=False,
     ):
         if chunk % page:
             raise ValueError(f"chunk {chunk} is not a multiple of the page {page}")
@@ -267,6 +268,10 @@ class BlockIndex:
             max(1, int(halo_spacing_max)),
         )
         self.protect_fn = protect_fn
+        # protect_live (pone, PONE_APC_PROTECT_LIVE; default off = rel7 unchanged): the records of every block a live binding holds (refs > 0:
+        # its plan path, its committed blocks, shared blocks it re-committed) are evicted last, after every unreferenced record (tips last
+        # among those), oldest first; a record pinned by a pending hit is never evicted (no victim -> the new block goes without a record)
+        self.protect_live = bool(protect_live)
         # DSV41_APC_PAGED_HALO_TIP=1 (default off): the halo records of a prompt's TIP block (the boundary the next turn of the conversation resumes at) are evicted last as long as no deeper block extends
         # the chain (a leaf): a short session's records can no longer push out the tip record of a finished giant (T24, .40 B=16 log: 30 halo losses = 5.6 M tokens at 80 / 32 slots)
         self.halo_tip = bool(halo_tip)
@@ -424,12 +429,13 @@ class BlockIndex:
         return self.protect_fn is not None and bool(self.protect_fn())
 
     def _halo_victim(self, lru):
-        """oldest block with a droppable halo record: not pinned by a pending hit; with the protection on, the records of prompts that are still prefilling are skipped unless nothing else is left"""
+        """oldest block with a droppable halo record: not pinned by a pending hit; with the protection on, the records of prompts that are still prefilling (``protect_live``: of every
+        block a live binding references) are skipped unless nothing else is left"""
         first = second = None
         prot = self._protect()
         for blk in lru.values():
             if blk.halo_pins == 0:
-                if prot and blk.infl:
+                if (prot and blk.infl) or (self.protect_live and blk.refs > 0):
                     if second is None:
                         second = blk
                     continue

@@ -783,6 +783,8 @@ class PoneApc(APM.PagedApc):
             halo_budget=self.budget,
             protect_fn=None,
             halo_tip=os.environ.get("DSV41_APC_PAGED_HALO_TIP", "0") == "1",
+            # (wire F-W14: a live request's own records (multi-turn, preempt-resume) are evicted last, while it holds the blocks)
+            protect_live=os.environ.get("PONE_APC_PROTECT_LIVE", "1") == "1",
             xrow=xrow_on(),  # (cross-row hits: PoneXrow, d2d rows mode)
             xrow_min=int(os.environ.get("DSV41_APC_PAGED_XROW_MIN", "2048")),
             xrow_max=int(os.environ.get("DSV41_APC_PAGED_XROW_MAX", "65536")),
