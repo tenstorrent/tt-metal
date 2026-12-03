@@ -105,12 +105,11 @@ ttsl::hash::hash_t InterleavedToShardedPartialDeviceOperation::compute_program_h
     // under match_padded_shape_only + relax_tensor_layout_alignment, which covers both: its padded shape
     // and the rest of its TensorLayout (dtype, page config, memory config) (#59915). Its logical shape and
     // Alignment are left out: the factory works only from the padded shape.
-    // The output is keyed too, on its padded shape and TensorLayout, as Metal 2.0 matches it under
-    // match_padded_shape_only. Its width is the input's logical width, which the input term leaves free.
-    // That usually rounds back to the input's padded width, but an input padded wider than its tile
-    // rounding (logical width 32 stored 64 wide) yields a narrower output. Today's program serves both,
-    // but Metal 2.0 rejects a cache hit whose output padded shape differs from the one the program was
-    // built with, so the two must not share an entry (#59915).
+    // The output is keyed on its padded shape and TensorLayout, as Metal 2.0 matches it under
+    // match_padded_shape_only. Its width is the input's logical width, which the input term above
+    // leaves free, so inputs with the same padded shape can produce outputs with different padded
+    // shapes: a plain 64-wide input gives a 64-wide output, logical width 32 stored 64 wide gives a
+    // 32-wide one. A cache hit must not cross that boundary (#59915).
     return tt::tt_metal::operation::hash_operation<InterleavedToShardedPartialDeviceOperation>(
         operation_attributes.grid_size,
         operation_attributes.shard_spec,
