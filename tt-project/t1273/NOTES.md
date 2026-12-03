@@ -31,3 +31,18 @@
 - The one render that would decide (not started): the alley prompt with its first sentence changed to a still
   camera, seed 6, 10 s 1344x768, 50 steps, per arm; t1143's job 159 made the alley clip and a second clip inside
   one 600 s job.
+- 14:25 PST: measure done for all six arms (measure1273 rc 0, 75-101 s an arm); `plants1273.py table` wrote
+  /home/smarton/fasth3/private/full-steps/plants/TABLE-NUMBERS.txt (by segment, camera, detail, clip sha256, and
+  the figures with the left-out pairs counted in: under 3% change).
+- 14:27 PST: look done, six sheets sheet-{E,D,T,SM,SD,SA}.png. Speckle inside the leaves above the null in every
+  arm; dimmest in D and T, densest in SD and SA. No sheet contradicts its numbers.
+- 14:30 PST: verdict in /home/smarton/fasth3/private/full-steps/plants/TABLE-PLANTS.txt
+  sha256 86794199068f64a5f55883f0896ca26f56df3442dd2fc4521f8cbb691e3ebfc1.
+  By the rule as first written: every arm 'undecided: no plants window' (push-in of 7-15x, no fixed box holds
+  plants). By the addition: E 'flickers beyond the camera motion' (5 segments, 6% left out, N 2.76, rho 0.65);
+  SD 'undecided' (N 4.31, rB 1.85, rF 1.56, but 18% of pairs left out, line 10%); D (3 segments), T (2), SM (0),
+  SA (4) 'undecided: no plants window'. No arm decided against base H3 full.
+  Information: plants B2 over its null 2.0-4.5 in every arm; ErosMax arms 0.56-0.77 of E's B2 (1.03-1.36 per
+  texture), Sulphur 3 1.2-2.0 (1.3-1.7); the wall is 1.5-3.0 times its own null too.
+- Nothing is left to compute. The still-camera render is named in TABLE-PLANTS.txt and handed on as a follow-up;
+  it needs a device task. ST (Sulphur 3 on the ltx-rt tip) has no 10 s alley clip on disk.

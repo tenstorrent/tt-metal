@@ -628,6 +628,21 @@ def step_table():
                      f"{fm(f['F'], 3):>7}{fm(f['nB2']):>7}{fm(f['N']):>6}{f['out'] or '-':>6}   "
                      f"{str(sg['wall'][:2]) if sg['wall'] else '-':<12}{fm(f['wA']):>6}{fm(f['wB2']):>6}"
                      f"{fm(wn['B2'] if wn else None):>7}")
+    L += ["", "WITH THE LEFT-OUT PAIRS COUNTED IN (information only; a pair is left out when its whole-frame or box-local",
+          "fit had not settled to 0.002 px in 30 rounds; here its figure is taken as the fit ended)",
+          f"{'arm':<4}{'set':<6}{'left out':>9}{'share':>7}{'B2':>7}{'nullB2':>7}{'N':>6}{'rho':>6}{'B2 kept-only':>13}"]
+    for arm, r in res.items():
+        pr = json.loads((OUT / f"pairs-{arm}.json").read_text())
+        for name in ("kept", "all9"):
+            ks = [k + "/plants" for k in r[name]["segments"]]
+            if not ks:
+                continue
+            cat = lambda which, key: np.concatenate([np.array(pr[k][which][key], np.float64) for k in ks])
+            b2, b1, nb2 = cat("clip", "B2"), cat("clip", "B1c"), cat("null", "B2")
+            x = r[name]["plants"]
+            L.append(f"{arm:<4}{name:<6}{str(x['centres_left_out']) + '/' + str(x['centres']):>9}"
+                     f"{x['centres_left_out'] / x['centres']:>7.0%}{b2.mean():>7.2f}{nb2.mean():>7.2f}"
+                     f"{b2.mean() / nb2.mean():>6.2f}{b2.mean() / b1.mean():>6.2f}{x['B2']:>13.2f}")
     L += ["", "CAMERA (whole-frame fit, frames 24-242)",
           f"{'arm':<4}{'zoom/frame':>11}{'zoom 24-242':>12}{'shift px/frame':>15}{'pairs left out':>15}"]
     for arm, r in res.items():
@@ -656,6 +671,9 @@ def step_table():
     L += ["ST: Sulphur 3 on the ltx-rt tip: no 10 s alley clip on disk; not measured.", ""]
     (OUT / "TABLE-NUMBERS.txt").write_text("\n".join(L))
     print("\n".join(L[9:9 + 2 + len(res) + 3 + len(res)]))
+    i = L.index("CAMERA (whole-frame fit, frames 24-242)")
+    j = next(k for k, v in enumerate(L) if v.startswith("WITH THE LEFT-OUT"))
+    print("\n".join(L[j:i + 2 + len(res)]))
     print("...", len(L), "lines ->", OUT / "TABLE-NUMBERS.txt")
 
 
