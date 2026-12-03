@@ -296,6 +296,52 @@ class TraceGuard:
         return found
 
 
+HDR = 16  # (copy_offs: the id table's header words; word 0 = the source start row)
+
+
+def lat_once() -> bool:
+    """PONE_STORE_LAT_ONCE=1 (fix 2, default off; needs a KVCache attached): a latent write converts the chunk's rows to fp8 ONCE (the
+    LUT scatter into the replicated view) and fills the pool by a DMA-only raw copy from the view (copy_offs), instead of a second
+    conversion."""
+    return os.environ.get("PONE_STORE_LAT_ONCE", "0") == "1"
+
+
+def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
+    """dst[ids_hdr[HDR + i] + base] = src[ids_hdr[0] + i] for i < n (paged_kernels/row_copy_offs.cpp: bytes as they are; the source
+    start is device data, so a captured call replays right). ids_hdr uint32 [1, HDR + n] per device; one program per (n, cores).
+    """
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
+
+    NT = int(ids_hdr.shape[-1])
+    assert NT == HDR + int(n), (NT, n)
+    n_cores = max(1, min(int(n_cores), int(n)))
+    cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    total = ((NT * 4 + 63) // 64) * 64 + g * int(row_b)
+    cb = ttnn.CBDescriptor(
+        total_size=total,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+    )
+    ct = [int(n), n_cores, 0, int(row_b), g, HDR] + _acc(ids_hdr) + _acc(src) + _acc(dst)
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores):
+        rt[c.x][c.y] = [i]
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/row_copy_offs.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=core_set,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=[ids_hdr.buffer_address(), src.buffer_address(), dst.buffer_address(), int(base)],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (0x9B3 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    return ttnn.generic_op([ids_hdr, src, dst], prog)
+
+
 # ---- the store ----------------------------------------------------------------------------------------------------------
 class PagedPStore(Store):
     """rel7's paged pool + decode key slabs + rings as P's store (write path, ST-1).
@@ -340,6 +386,7 @@ class PagedPStore(Store):
                 assert S % (r * 32) == 0, (S, r)
                 n = S // r
                 self._ids[("lat", r, S)] = self._alloc(n)
+                self._ids[("latx", r, S)] = self._alloc(HDR + n)  # (PONE_STORE_LAT_ONCE: [src0 | 15 x 0 | pool rows])
                 cs, nat = self._key_pages(r, n)
                 if cs:
                     self._ids[("kcs", r, S)] = self._alloc(cs)
@@ -358,6 +405,8 @@ class PagedPStore(Store):
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.kv_cache = None  # (D1 (a): attach_kv_cache)
         self.key_block = None  # (ST2-P3: attach_key_block)
+        self.ring_loader = None  # (ST-3: attach_ring_loader)
+        self.switch_halos = None  # (exact user switches: attach_switch_halos)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
@@ -469,7 +518,36 @@ class PagedPStore(Store):
         self.pool.sync_page_table()
         self._pages = user_page_row(self.pool, user)
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
+        if int(write_from) > 0:  # (a resume at h: the views of [0, h) rebuilt from the store before P's first chunk)
+            self.rebuild_views(int(write_from))
         return b
+
+    def rebuild_views(self, h):
+        """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
+        (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
+        shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
+        if self.kv_cache is not None:
+            for L in sorted(self.kv_cache.buf):
+                self.kv_cache.rebuild(L, h)
+        if self.key_block is not None:
+            for L in sorted(self.key_block.buf):
+                self.key_block.rebuild(L, h)
+        if self.key_cache is not None:
+            for L in sorted(self.key_cache.buf):
+                self.key_cache.load(L)
+        self.stats["rebuilds"] = self.stats.get("rebuilds", 0) + 1
+
+    def resume_ok(self):
+        """Can P start a request at h > 0 from this store (an APC hit)? The store's side: both read views attached with their mesh
+        gathers set (rebuild at bind). P's side still needs ST-3 (the window carry at h from rel7's rings) and the tail's carried
+        compressor state: until those land this answers True only under PONE_STORE_RESUME=1 (apc's G1 experiments)."""
+        ready = (
+            self.kv_cache is not None
+            and self.key_block is not None
+            and getattr(self.kv_cache, "_bcast", None) is not None
+            and getattr(self.key_block, "_g_sp", None) is not None
+        )
+        return bool(ready and os.environ.get("PONE_STORE_RESUME", "0") == "1")
 
     def _chunk_body(self, lo, hi, chunk_size):
         """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
@@ -479,6 +557,28 @@ class PagedPStore(Store):
         for r in (2, 1):
             self._lat_ids(r, S, lo, hi)
             self._key_ids(r, S, lo, hi)
+
+    def _latx_ids(self, r, S, lo, hi):
+        """PONE_STORE_LAT_ONCE: the persistent [1, HDR + n] table of copy_offs: header word 0 = the chunk's first entry e0 (the view
+        row the copy starts at, on every mesh row), then the pool row of every entry (the user's mesh row; SKIP elsewhere).
+        """
+        b = self._bound()
+        n = S // r
+        e0 = int(lo) // r
+        nv = int(hi) // r - e0
+
+        def make():
+            per = mesh_rows_ids(pool_row_ids(self._pages, r, e0, n, nv), self.rows, b.row)
+            hdr = torch.zeros(self.rows, HDR, dtype=torch.int32)
+            hdr[:, 0] = e0
+            return torch.cat([hdr, per], dim=1)
+
+        key, tag = ("latx", r, S), (b.user, int(lo), int(hi))
+        if self._cur.get(key) != tag:
+            self.ttnn.copy_host_to_device_tensor(self._host(make(), dims=(0, None)), self._ids[key])
+            self._cur[key] = tag
+            self.stats["h2d"] += 1
+        return self._ids[key]
 
     def _lat_ids(self, r, S, lo, hi):
         b = self._bound()
@@ -515,6 +615,9 @@ class PagedPStore(Store):
 
     @staticmethod
     def _key_ids_static():
+        # (PONE_STORE_IDS_DATA=1, trace-ready: exact key ids as data, base 0; KC-1's static ids put the start in a runtime arg)
+        if os.environ.get("PONE_STORE_IDS_DATA", "0") == "1":
+            return False
         return os.environ.get("PONE_STORE_KEY_IDS", "static") == "static"
 
     @staticmethod
@@ -537,6 +640,21 @@ class PagedPStore(Store):
         n = int(rows_dev.shape[-2])
         assert int(lo) >= b.write_from and int(hi) <= b.total, (lo, hi, b)
         assert int(rows_dev.shape[-1]) == 512, rows_dev.shape
+        if lat_once() and self.kv_cache is not None and self._lut is not None:
+            # (fix 2: ONE conversion, the LUT scatter into the replicated view (every chip, e0 .. e0 + n), then the pool from the
+            # view by a DMA-only copy whose source start is device data (copy_offs: trace-safe); the same bytes as the scatter)
+            self.kv_cache.append(int(layer), rows_dev, int(lo) // r)
+            hdr = self._latx_ids(r, n * r, lo, hi)
+            copy_offs(
+                self.pool.pool,
+                self.kv_cache.view(int(layer)),
+                hdr,
+                n,
+                base=SRC_OFF[int(layer)],
+                n_cores=self._scatter_cores(),
+            )
+            self.stats["latent_writes"] += 1
+            return
         ids = self._lat_ids(r, n * r, lo, hi)
         cast = os.environ.get("PONE_STORE_LAT_CAST", "off")
         if cast != "off" and self.pool.pool.dtype == self.ttnn.fp8_e4m3:
@@ -656,6 +774,15 @@ class PagedPStore(Store):
         """The index owner ``layer``'s natural-order bfp8 key view (KeyCache)."""
         assert self.key_cache is not None, "key_view: no KeyCache attached (attach_key_cache)"
         return self.key_cache.view(int(layer))
+
+    def attach_switch_halos(self, sh):
+        """p_views.SwitchHalos (PONE_STORE_SWITCH_HALO=1): every put_carry also keeps the bf16 rows per user, and a resume of that user at
+        that point loads P's window from them (store_api.load_window_carry). None: off."""
+        self.switch_halos = sh
+
+    def attach_ring_loader(self, ld):
+        """p_views.RingCarryLoader (ST-3): P's window carry at a resume point read from the user's rings on device. None: off."""
+        self.ring_loader = ld
 
     def attach_key_block(self, kb):
         """p_views.BlockKeyCache (ST2-P3, INDEX_K_SOURCE=store): every key write also places the chunk's tiles in P's block-cyclic
@@ -809,6 +936,12 @@ class PagedPStore(Store):
     def put_carry(self, layer, rows, end, order="natural"):
         t = time.perf_counter()
         try:
+            sh = self.switch_halos  # (PONE_STORE_SWITCH_HALO: the same bf16 rows kept for an exact switch back)
+            if sh is not None:
+                from models.demos.blackhole.deepseek_v41_flash.tt.p_views import switch_halo_on
+
+                if switch_halo_on():
+                    sh.save(self._bound().user, int(layer), rows, int(end), order)
             return self._put_carry_body(layer, rows, end, order)
         finally:
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)

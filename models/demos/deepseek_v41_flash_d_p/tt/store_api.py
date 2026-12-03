@@ -428,3 +428,33 @@ def key_block_view(role: tuple):
     kind, layer = role
     assert kind == "keys", role
     return st.key_block_view(int(layer))
+
+
+# ---- ST-3: the window carry at a resume point h, from the store's rings (device)
+def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
+    """At a resume at h (after the rings hold [h - 128, h): the APC's halo restore, or put_carry at a user switch): every listed
+    layer's P window cache loads its carry from the store's rings on the device (``store.ring_loader``: rel7's p_views.RingCarryLoader)
+    with load_host's bookkeeping (TtWindowCache.load_ring_device), so the chunk at h reads it (carry_ready) instead of truncating.
+    ``windows``: {layer: TtWindowCache} (P's slot state's window caches). ``rows`` {layer: [1, 1, 128, 512] bf16 tensor} (the APC's
+    restored bf16 halo records, valid on the user's mesh row): the EXACT carry from those rows instead of the fp8 rings (an APC hit);
+    None: from the rings (a user switch). -> layers loaded."""
+    ld = getattr(store, "ring_loader", None)
+    if ld is None:
+        raise RuntimeError(
+            "load_window_carry: the store has no ring_loader (rel7 p_views.RingCarryLoader, attach_ring_loader)"
+        )
+    n = 0
+    for L in layers:
+        wc = windows[int(L)]
+        sh = getattr(store, "switch_halos", None)
+        user = store._bound().user if store.binding is not None else None
+        if rows is not None and int(L) in rows:  # (an APC hit: the restored bf16 halo records, exact)
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
+        elif (
+            sh is not None and user is not None and sh.holds(user, int(L), int(h))
+        ):  # (a switch back: the bf16 switch halo, exact)
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): sh.load(user, L, int(h), ring_t))
+        else:
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
+        n += 1
+    return n

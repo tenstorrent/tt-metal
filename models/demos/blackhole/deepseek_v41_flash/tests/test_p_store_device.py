@@ -45,6 +45,15 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+SWITCH = (
+    os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1"
+)  # exact user switches: run B's final carries kept in bf16 switch halos
+RINGLOAD = (
+    os.environ.get("PSTORE_RINGLOAD", "0") == "1"
+)  # ST-3: P's carry at h from the rings on device vs load_host + a chunk at h
+REBUILD = (
+    os.environ.get("PSTORE_REBUILD", "0") == "1"
+)  # the views rebuilt at bind (needs PSTORE_VIEW=1 PSTORE_KEYBLOCK=1)
 KBLOCK = os.environ.get("PSTORE_KEYBLOCK", "0") == "1"  # ST2-P3: run B's indexer reads the store's block-cyclic keys
 VIEW = (
     os.environ.get("PSTORE_VIEW", "0") == "1"
@@ -231,7 +240,16 @@ def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
             h = h2
         if outs is not None:  # (the last layer's output, two chips' rows: run A vs run B, HISTORY_SRC=view)
             ht = getattr(h, "streams", h)  # (P's block boundary DevH: its mHC streams; else the tensor itself)
-            outs.append([ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float() for k in (0, R_ * C_ - 1)])
+            # (only rows of positions < hi: a partial last chunk's later rows are pad, their outputs undefined (they read view /
+            # key rows past n); a chip's rows: its mesh row's W = CHUNK / R_ positions from lo + q W, q = the chip's mesh row)
+            # (P's rows per chip m = x.shape[-2] in chip-linear position order: chip k = r TP + c holds positions lo + k m ..)
+            keep = []
+            for k in (0, R_ * C_ - 1):
+                x = ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float()
+                m = int(x.shape[-2])
+                nv = max(0, min(m, hi - (lo + k * m)))
+                keep.append(x[..., :nv, :])
+            outs.append(keep)
         model.free(h)
         if settings.get("TRACE_SAFE") == "on":
             model.end_chunk(state)
@@ -281,12 +299,32 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    g = torch.Generator().manual_seed(4321)
+    tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
+    outs_a0 = None
+    if (
+        REBUILD and MODE != "mock"
+    ):  # (coordinator 12-03: a run A BEFORE the rebuild warm-up's gathers: CCL state vs the views)
+        monkeypatch.setenv("DS41_STORE", "slab")
+        settings.refresh()
+        sa0 = model.new_state(MAXSEQ)
+        outs_a0 = []
+        _run(model, tokens, sa0, outs=outs_a0)
+        sa0.free()
     kvcache = None
     if VIEW:  # (the replicated KV view, D1 (a): persistent + warmed before any capture)
         from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PVK
 
         kvcache = PVK.KVCache(store)
         kvcache.warm()
+        if (
+            REBUILD or RINGLOAD
+        ):  # (a bind at h > 0 rebuilds the views (the RINGLOAD arm binds at h): its gathers + programs first)
+            from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl1
+            from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP1
+
+            kvcache.set_broadcast(lambda t: pccl1.all_gather(t, 2, SP1))
+            kvcache.warm_rebuild()
     kblock = None
     if (
         KBLOCK and d.index_owner
@@ -295,6 +333,13 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kblock = PVB.BlockKeyCache(store, CHUNK, MAXSEQ)
         kblock.warm()
+        if REBUILD or RINGLOAD:  # (a bind at h > 0 rebuilds the views: the chunk at h of the RINGLOAD arm binds at h)
+            from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl2
+            from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP2
+            from models.demos.deepseek_v41_flash_d_p.tt.common import TP_AXIS as TP2
+
+            kblock.set_gathers(lambda t: pccl2.all_gather(t, 2, TP2), lambda t: pccl2.all_gather(t, 2, SP2))
+            kblock.warm_rebuild()
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -305,8 +350,6 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kcache = PV0.KeyCache(store, lambda t, dim, axis: pccl0.all_gather(t, dim, TP0 if axis == 1 else SP0))
         kcache.warm()
-    g = torch.Generator().manual_seed(4321)
-    tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
     mrow, u = USER // U, USER % U
     ref = None
     if MODE != "mock":  # ---- run A: P's own slabs only
@@ -315,6 +358,21 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         sa = model.new_state(MAXSEQ)
         outs_a = []
         _run(model, tokens, sa, outs=outs_a)
+        if (
+            outs_a0 is not None
+        ):  # (run A after the rebuild warm-up vs run A before it: the same slab path, bit-equal unless CCL state broke)
+            p0 = [
+                float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1])
+                for a, bb in zip(outs_a0, outs_a)
+                for x, y in zip(a, bb)
+                if x.numel()
+            ]
+            res["run_a_after_warm_vs_before"] = dict(
+                bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a0, outs_a) for x, y in zip(a, bb)),
+                pcc_min=round(min(p0), 6),
+                per_chunk_chip=[round(x, 6) for x in p0],
+            )
+            logger.info(f"PSTORE {ID}: run A after the rebuild warm-up vs before: {res['run_a_after_warm_vs_before']}")
         ref = _slab_bytes(sa)
         sa.free()
     # ---- run B: the store
@@ -337,6 +395,31 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     store.attach_key_block(
         kblock
     )  # (run B's key writes place rel7's keys in P's block layout; INDEX_K_SOURCE=store reads it)
+    shalo = None
+    if SWITCH:  # (one slot a user: U x rows users, every layer P computes; persistent + warmed before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import SwitchHalos
+
+        shalo = SwitchHalos(store, layers=LAYERS, users=U * R_)
+        rep = ttnn.ReplicateTensorToMesh(mesh_device)
+        z128 = ttnn.from_torch(
+            torch.zeros(1, 1, 128, 512),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep,
+        )
+        z192 = ttnn.from_torch(
+            torch.zeros(1, 1, 192, 512),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep,
+        )
+        shalo.warm(z128, z192)
+        ttnn.deallocate(z128)
+        ttnn.deallocate(z192)
+        store.attach_switch_halos(shalo)
+        res["switch_halo_mib_per_chip"] = round(shalo.bytes_per_chip() / 2**20, 3)
     if KBLOCK:
         monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
         settings.refresh()
@@ -347,7 +430,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("DS41_TRACE_SAFE", "on")
         settings.refresh()
     sb = model.new_state(MAXSEQ)  # (P's slot state exists before rel7's captures, as the engine caches do)
-    guard = replay = None
+    guard = replay = keep_alive = None
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
 
@@ -366,12 +449,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         ttnn.deallocate(y_w)
         model.sync()
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        y_tr = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
+        keep_alive = [ttnn.multiply(ttnn.add(x_in, x_in), 0.5)]  # (the captured stand-in's output stays allocated)
         ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
         guard = TraceGuard(mesh_device, [tid], strict=False)  # (every leak listed: the gate fails at the end)
         n_replays, replay_errors = [0], []
 
-        def replay():
+        def _replay():
             try:  # (the tracker's execute_trace wrapper raises on a live unsafe buffer: recorded, the run goes on)
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
                 n_replays[0] += 1
@@ -383,7 +466,23 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                     )  # (TRACEBACKS=1: allocation stacks + the tracker's Python referrer analysis, in full)
                 logger.info(f"PSTORE {ID}: replay refused (full message follows)\n{e}")
 
+        replay = _replay
+
     store.bind(USER, None, 0, NTOK)
+    # (coordinator 12-03: pad positions (>= n) must never reach the store. Before run B: the user's pool rows of entries >= n
+    # (every source, up to the user's pages' end) and its key-slab entries >= n, as they are now; compared after run B)
+    pad_pre = {}
+    if MODE != "mock":
+        pool_pre = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
+        cap_tok = int(store._pages.numel()) * PS.PAGE_TOKENS
+        for L in (2, 8, 14, 20):
+            if L not in LAYERS and L not in d.index_owner:
+                continue
+            r = PS.SRC_RATIO[L]
+            e = torch.arange(NTOK // r, cap_tok // r)
+            pad_pre[("pool", L)] = (e, pool_pre[d.pool.phys_rows(USER, L, e)].clone())
+        for L, ix in d.index_owner.items():
+            pad_pre[("keys", L)] = {c: _dev(ix.k_cache, mrow, c).float().clone() for c in range(C_)}
     t1 = time.time()
     outs_b = []
     _run(model, tokens, sb, store=store, guard=guard, replay=replay, outs=outs_b)
@@ -393,11 +492,18 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         pa = []
         for a, bb in zip(outs_a, outs_b):
             for x, y in zip(a, bb):
+                if x.numel() == 0:  # (a chip whose rows are all pad in a partial last chunk)
+                    continue
                 pa.append(float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1]))
         res["p_out_b_vs_a"] = dict(
             pcc_min=round(min(pa), 6),
             bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a, outs_b) for x, y in zip(a, bb)),
         )
+        res["p_out_pcc_per_chunk_chip"] = [
+            round(x, 6) for x in pa
+        ]  # (chunk-major: chunk0 chip0, chunk0 last chip, chunk1 ..)
+        res["p_out_a_absmax"] = [round(float(x.abs().max()), 4) for a in outs_a for x in a if x.numel()]
+        res["p_out_b_absmax"] = [round(float(y.abs().max()), 4) for bb in outs_b for y in bb if y.numel()]
     carries = {}
     cdiag = (
         []
@@ -507,8 +613,148 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             res["carry_snapshot_eq_ring"] = eq2
             ok_carry_src &= all(eq2.values())
     res["run_b_s"] = round(time.time() - t1, 2)
+    res["stand_in_outputs_alive"] = keep_alive is not None and all(t.is_allocated() for t in keep_alive)
+    if (
+        pad_pre
+    ):  # (after run B: pool rows of entries >= n untouched; key-slab entries >= n: which changed (by design KC-1's static
+        # ids write a chunk's whole tiles, zeros past its complete groups; exact ids only the partial tile))
+        pool_post = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
+        padr = {}
+        for (kind, L), v in pad_pre.items():
+            if kind == "pool":
+                e, before = v
+                after = pool_post[d.pool.phys_rows(USER, L, e)]
+                padr[f"pool{L}_rows_ge_n_untouched"] = bool(torch.equal(after, before))
+                padr[f"pool{L}_rows_ge_n_changed"] = int((after != before).any(dim=1).sum())
+        for L, ix in d.index_owner.items():
+            r = int(ix.ratio)
+            En = NTOK // r
+            ch, maxe = 0, -1
+            for c in range(C_):
+                a, b = _dev(ix.k_cache, mrow, c).float()[u, 0], pad_pre[("keys", L)][c][u, 0]
+                slots = torch.arange(a.shape[0])
+                ent = slots * C_ + c  # (cs: entry e on column e % C_ at slot e // C_)
+                m = ent >= En
+                diff = (a != b).any(dim=1) & m
+                ch += int(diff.sum())
+                if bool(diff.any()):
+                    maxe = max(maxe, int(ent[diff].max()))
+            padr[f"keys{L}_entries_ge_n_changed"] = ch
+            padr[f"keys{L}_last_changed_entry"] = maxe
+            padr[f"keys{L}_n_entries"] = En
+        res["pad_writes"] = padr
+        logger.info(f"PSTORE {ID}: pad writes (positions >= n): {padr}")
     res["store"] = store.finish()
     store_api.install(prev)
+    ok_ring_all = True
+    if RINGLOAD and MODE != "mock":
+        # (ST-3 [coordinator 12-03]: after run B's final carries (rings = fp8 of positions [n - 128, n)), two fresh P states at h = n:
+        # reference = load_host of the host fp8 values of those rows; device = load_ring_device through the store's RingCarryLoader.
+        # The ring rows of [h - 128, h) and the bookkeeping must be equal, then one chunk [h, h + CHUNK) from each state (the same
+        # tokens, the slot history seeded) must give bit-equal outputs on the rows < its end)
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import RingCarryLoader
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl3
+        from models.demos.deepseek_v41_flash_d_p.tt import resume
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP3
+
+        h = NTOK
+        ld = RingCarryLoader(store, lambda t, out: pccl3.all_gather(t, 2, SP3, out=out))
+        store.attach_ring_loader(ld)
+        prev_ring = store_api.install(store)  # (the chunk at h publishes to the store)
+        store.bind(USER, None, 0, NTOK)
+        ld.warm(sb.window[LAYERS[0]].ring.t)
+        sr, sdv = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
+        rl = {}
+        t_ld = time.perf_counter()
+        for L in LAYERS:
+            sdv.window[L].load_ring_device(h, lambda rt, L=L: ld.load(L, h, rt))
+        model.sync()
+        res["ring_load_ms"] = round(1e3 * (time.perf_counter() - t_ld), 2)
+        for L in LAYERS:
+            sr.window[L].load_host(_fp8_of_bf16(carries[L]).to(torch.bfloat16), h - 128)
+            a, bb = sr.window[L].ring.host_rows(), sdv.window[L].ring.host_rows()
+            rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+            same_rows = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+            ra, rd = sr.window[L].ring, sdv.window[L].ring
+            same_book = (ra.pos, ra.vend, ra.own) == (rd.pos, rd.vend, rd.own) and sdv.window[L].carry_ready(h)
+            rl[L] = dict(rows=same_rows, bookkeeping=bool(same_book))
+        # (the exact arm, coordinator 12-03: the bf16 rows themselves (an APC hit's restored halo records) -> load_rows, vs load_host of
+        # the same bf16 rows: no fp8 anywhere; a third state)
+        sx, sxr = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
+        ex = {}
+        for L in LAYERS:
+            rows_t = ttnn.from_torch(
+                carries[L].reshape(1, 1, 128, 512),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            sx.window[L].load_ring_device(h, lambda rt, L=L, rows_t=rows_t: ld.load_rows(rows_t, h, rt))
+            model.sync()
+            ttnn.deallocate(rows_t)
+            sxr.window[L].load_host(carries[L].to(torch.bfloat16), h - 128)
+            a, bb = sxr.window[L].ring.host_rows(), sx.window[L].ring.host_rows()
+            rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+            ex[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+        res["ring_load_exact_rows"] = {str(k): v for k, v in ex.items()}
+        if (
+            shalo is not None
+        ):  # (a switch away (run B's final carries saved) and back: P's ring rows == run B's own (cold) ring rows)
+            sw = model.new_state(MAXSEQ)
+            swr = {}
+            for L in LAYERS:
+                sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt))
+                model.sync()
+                a, bb = sb.window[L].ring.host_rows(), sw.window[L].ring.host_rows()
+                rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+                swr[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+            res["switch_back_eq_cold"] = {str(k): v for k, v in swr.items()}
+            ex.update({f"switch{k}": v for k, v in swr.items()})
+            sw.free()
+        sx.free()
+        sxr.free()
+        store.finish()
+        res["ring_load"] = {str(k): v for k, v in rl.items()}
+        ok_ring = all(v["rows"] and v["bookkeeping"] for v in rl.values()) and all(ex.values())
+        # one chunk at h from each state (the store bound at h: its views rebuilt; the same writes twice)
+        ext = torch.randint(100, 120000, (CHUNK,), generator=torch.Generator().manual_seed(77), dtype=torch.int64)
+        full = torch.cat([tokens, ext])
+        outs_h = {}
+        for name, stt in (("host", sr), ("device", sdv)):
+            resume.seed_history(stt, full, h)
+            store.bind(USER, None, h, h + CHUNK)
+            store.chunk(h, h + CHUNK, CHUNK)
+            ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
+            ids[:CHUNK] = ext
+            stt.note_tokens(ids, h, h + CHUNK)
+            model.begin_chunk(ids, h)
+            hh = model.embed(ids, h)
+            for i in LAYERS:
+                h2 = model.layer(i, hh, h, stt, end=h + CHUNK)
+                model.free(hh)
+                hh = h2
+            ht = getattr(hh, "streams", hh)
+            outs_h[name] = [ttnn.to_torch(ttnn.get_device_tensors(ht)[k]).float() for k in (0, R_ * C_ - 1)]
+            model.free(hh)
+            if settings.get("TRACE_SAFE") == "on":
+                model.end_chunk(stt)
+            model.sync()
+            store.finish()
+        res["chunk_at_h_bit_equal"] = all(torch.equal(x, y) for x, y in zip(outs_h["host"], outs_h["device"]))
+        ok_ring &= res["chunk_at_h_bit_equal"]
+        res[
+            "carry_format"
+        ] = "rings fp8 (rel7 pool dtype): the restored carry is fp8(bf16 rows); cold P's carry is the bf16 rows"
+        ok_ring_all = ok_ring
+        logger.info(
+            f"PSTORE {ID}: ST-3 ring load {rl}, chunk at h bit-equal {res['chunk_at_h_bit_equal']}, {res['ring_load_ms']} ms"
+        )
+        sr.free()
+        sdv.free()
+        store.attach_ring_loader(None)
+        ld.free()
+        store_api.install(prev_ring)
     srcs = [L for L in (2, 8, 14, 20) if L in LAYERS]
     nch = len(_chunks())
     assert res["store"]["latent_writes"] == len(srcs) * nch and res["store"]["key_writes"] == len(srcs) * nch, res[
@@ -521,6 +767,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         return
     got = _slab_bytes(sb)
     ok = True
+    if "pad_writes" in res:  # (the pool rows of positions >= n untouched: a pad write would be read by a later resume)
+        ok &= all(v for k, v in res["pad_writes"].items() if k.endswith("_untouched"))
     # ---- P unchanged by the store (run A == run B, P's own served bytes)
     res["p_slab_equal"] = {
         L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
@@ -663,6 +911,72 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     kvv.free()
     kyv.free()
     res["views"] = views
+    if REBUILD and kvcache is not None and kblock is not None and MODE != "mock":
+        # (D1 (a) rebuild at bind: overwrite every view with a constant, bind at h (the store rebuilds them from the pool / the key
+        # slabs), then the rebuilt rows == rel7's bytes (host fp8 of P's rows) / rel7's keys at P's places, on the first and last
+        # mesh rows; the rebuild's latency)
+        h = (NTOK // 2) // 1024 * 1024
+        store.bind(USER, None, 0, NTOK)
+        for L in sorted(kvcache.buf):
+            r = PS.SRC_RATIO[L]
+            n = CHUNK // r
+            junk = ttnn.from_torch(
+                torch.full((1, 1, n, 512), 3.0),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            for e0 in range(0, kvcache.E[L] - n + 1, n):
+                kvcache.append(L, junk, e0)
+            ttnn.deallocate(junk)
+        for L in sorted(kblock.buf):
+            r = int(d.index_owner[L].ratio)
+            n = CHUNK // r
+            jt = ttnn.typecast(
+                ttnn.from_torch(
+                    torch.full((1, 1, n, 128), 3.0),
+                    device=mesh_device,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+                ),
+                ttnn.bfloat8_b,
+            )
+            for lo in range(0, NTOK, CHUNK):
+                kblock.append(L, jt, lo // r, n)
+            ttnn.deallocate(jt)
+        store.finish()
+        model.sync()
+        t_rb = time.perf_counter()
+        store.bind(USER, None, h, NTOK)  # (the resume: rebuild_views)
+        model.sync()
+        res["rebuild_ms"] = round(1e3 * (time.perf_counter() - t_rb), 2)
+        rb = {}
+        for L in sorted(kvcache.buf):
+            r = PS.SRC_RATIO[L]
+            E = h // r
+            want8 = _fp8_bytes_host(got[L][0][:E].to(torch.bfloat16))
+            rb[f"kv{L}"] = all(
+                bool(torch.equal(_fp8_dev_bytes(mesh_device, kvcache.view(L), rr)[: E * 512].reshape(E, 512), want8))
+                for rr in (0, R_ - 1)
+            )
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import block_rows
+
+        for L in sorted(kblock.buf):
+            r = int(d.index_owner[L].ratio)
+            E = h // r
+            q, row = block_rows(torch.arange(E), CHUNK, R_, r)
+            good = True
+            for qq in range(R_):
+                gb = _dev(kblock.view(L), qq, 0).float().reshape(-1, 128)
+                m = q == qq
+                good &= bool(torch.equal(gb[row[m]], devs[L][:E][m]))
+            rb[f"keys{L}"] = good
+        store.finish()
+        res["rebuild_equal"] = rb
+        ok &= all(rb.values())
+        logger.info(f"PSTORE {ID}: rebuild at h={h}: {rb}, {res['rebuild_ms']} ms")
     sb.free()
     # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
     # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)
@@ -694,7 +1008,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
-    ok &= ok_carry_src
+    ok &= ok_carry_src and ok_ring_all
     if (
         VIEW or KBLOCK
     ) and "p_out_b_vs_a" in res:  # (D2's fp8 history vs P's bfp4 records: no gross issue; the benchmark is the bar)
@@ -712,6 +1026,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if kblock is not None:
         store.attach_key_block(None)
         kblock.free()
+    if shalo is not None:
+        store.attach_switch_halos(None)
+        shalo.free()
     store.free()
     assert ok, res
 

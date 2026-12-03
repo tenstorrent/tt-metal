@@ -1483,6 +1483,31 @@ class TtWindowCache:
             )
             dealloc(slab)
 
+    def load_ring_device(self, h: int, write) -> None:
+        """pone ST-3: the carry of positions [h - 128, h) (h % 32 == 0) loaded on the device by ``write(ring_t)`` (rel7's
+        p_views.RingCarryLoader.load: the store's ring rows into this cache's ring, rows p % 192, every chip), with the same
+        bookkeeping as ``load_host`` of those rows (WINDOW_KV_KEEP ring / none / snapshot128): the ring holds exactly those
+        positions (every chip), the slot has history, no pulled-back carry, so ``carry_ready(h)`` and _window_policy take it.
+        """
+        assert self.ring is not None, "load_ring_device: the window cache keeps no ring (WINDOW_KV_KEEP=full)"
+        h = int(h)
+        assert h % 32 == 0, h
+        p0 = max(0, h - WINDOW)
+        self._drop_tail()
+        self.computed(p0, h)
+        self._free_pending()
+        self.origin = None  # (a loaded prefix: its rows existed before p0)
+        ring = self.ring
+        if self.pin is not None:
+            self.pin.reset()
+        lo, hi = self._ring_span(p0, h)
+        ring.reset()
+        for q in range(lo, hi, 32):
+            j = (q // 32) % ring.BLOCKS
+            ring.pos[j], ring.vend[j] = q, min(q + 32, h)
+        write(ring.t)
+        self._after_ring_write(h)
+
     def to_host(self, length: int) -> torch.Tensor:
         """Natural-order rows of positions [0, ceil32(length)) as host bf16 [ceil32(length), 512] (WINDOW_KV_KEEP=ring |
         none: the ring's rows, zeros at every position it does not hold)."""
