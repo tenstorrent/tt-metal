@@ -206,7 +206,11 @@ if passing:
 elif open_arms:
     out(f"  Not decided yet: {', '.join(open_arms)}.")
 else:
-    out("  No arm other than arm 0 passes (a): no default changes, no clip is rendered, no second round of arms (RULE.txt).")
+    out("  No arm passes (a): no default changes, no clip is rendered, no second round of arms (RULE.txt).")
+forced = [x for x in ARMS if (arms[x]["rec"] or {}).get("sdpa_chunks_forced")]
+if forced:
+    out(f"  By RULE.txt's letter {' and '.join(forced)} as defined (at the tree's SDPA chunk sizes) are not runnable: the kernel refused "
+        "them. The figures here are for the same setting at the forced chunk sizes, judged by the same rule.")
 out()
 
 f1 = rows.get("forward1") or {}
