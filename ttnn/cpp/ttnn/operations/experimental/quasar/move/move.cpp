@@ -11,6 +11,8 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 
 #include <algorithm>
+#include <utility>
+#include <vector>
 
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
@@ -37,33 +39,41 @@ Tensor create_ghost_tensor(const Tensor& input_tensor) {
 }
 
 // Whether, once the input is freed, the output would be allocated at the input's address, so move returns without
-// copying. The L1 allocator takes the fitting free block that starts highest and allocates from its top. So the
-// output reuses the input's address only if it is laid out like the input, no free block can hold it while the input
-// is alive, and there is no free space directly above the input.
+// copying. The L1 allocator takes the fitting free block that starts highest and allocates from its top. Freeing the
+// input merges its space with any free space next to it. That merged block starts at or below the input, so it is
+// chosen only if no free block above the input can hold the output, and its top is the input's top only if nothing is
+// free directly above the input. A free block below the input merges with it and does not change the answer.
 static bool output_reuses_input_address(
     const Tensor& input_tensor, const tt::tt_metal::TensorSpec& output_tensor_spec) {
     if (output_tensor_spec != input_tensor.tensor_spec()) {
         return false;
     }
     const auto& allocator = *input_tensor.device()->allocator();
-    const auto& mesh_buffer = input_tensor.mesh_buffer();
-    const auto buffer_type = mesh_buffer.device_local_config().buffer_type;
-    const DeviceAddr size_per_bank = tt::tt_metal::detail::calculate_bank_size_spread(
-        mesh_buffer.device_local_size(),
-        mesh_buffer.page_size(),
-        allocator.get_num_banks(buffer_type),
-        mesh_buffer.alignment());
-    if (allocator.get_statistics(buffer_type).largest_free_block_bytes >= size_per_bank) {
-        return false;
+    const tt::tt_metal::Buffer& input_buffer = *input_tensor.buffer();
+    const auto buffer_type = input_buffer.buffer_type();
+    const DeviceAddr size_per_bank = input_buffer.aligned_size_per_bank();
+    const DeviceAddr input_end = input_buffer.address() + size_per_bank;
+    const DeviceAddr bank_end =
+        allocator.get_base_allocator_addr(HalMemType::L1) + allocator.get_bank_size(buffer_type);
+
+    // The live allocations above the input, as [start, end) ranges per bank, in address order.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> above;
+    for (const tt::tt_metal::Buffer* buffer : allocator.get_allocated_buffers()) {
+        if (buffer->buffer_type() == buffer_type && buffer->address() >= input_end) {
+            above.emplace_back(buffer->address(), buffer->address() + buffer->aligned_size_per_bank());
+        }
     }
-    const DeviceAddr input_end = mesh_buffer.address() + size_per_bank;
-    if (input_end >= allocator.get_base_allocator_addr(HalMemType::L1) + allocator.get_bank_size(buffer_type)) {
-        return true;
+    std::sort(above.begin(), above.end());
+
+    // Walk the free gaps above the input: the first must be empty and none may hold the output.
+    DeviceAddr cursor = input_end;
+    for (const auto& [start, end] : above) {
+        if (start > cursor && (cursor == input_end || start - cursor >= size_per_bank)) {
+            return false;
+        }
+        cursor = std::max(cursor, end);
     }
-    const auto allocated = allocator.get_allocated_buffers();
-    return std::any_of(allocated.begin(), allocated.end(), [&](const tt::tt_metal::Buffer* buffer) {
-        return buffer->buffer_type() == buffer_type && buffer->address() == input_end;
-    });
+    return !(bank_end > cursor && (cursor == input_end || bank_end - cursor >= size_per_bank));
 }
 
 inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
