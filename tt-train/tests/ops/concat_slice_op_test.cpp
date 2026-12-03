@@ -353,7 +353,7 @@ TEST_F(ConcatSliceOpTest, SliceBackwardWithShardedUpstreamGradient) {
     auto sharded_memory_config =
         ttnn::MemoryConfig{tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, ttnn::BufferType::L1, shard_spec};
 
-    for (const auto [start, end] : std::vector<std::pair<int32_t, int32_t>>{{32, 64}, {0, 32}}) {
+    for (const auto& [start, end] : std::vector<std::pair<int32_t, int32_t>>{{32, 64}, {0, 32}}) {
         auto x = make_input({1, 1, 256, 32}, /*seed=*/41U, /*requires_grad=*/true);
         const auto ref_x = core::to_xtensor(x->get_value());
         auto out = slice(x, /*dim=*/2, start, end);
