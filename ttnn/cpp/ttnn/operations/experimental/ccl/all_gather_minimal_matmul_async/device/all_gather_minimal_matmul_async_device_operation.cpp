@@ -207,8 +207,8 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     // run the other orientation.
     TT_FATAL(
         !(attributes.config.has_value() && attributes.config->transpose_core_grid.has_value()),
-        "all_gather_minimal_matmul_async ignores MinimalMatmulConfig::transpose_core_grid; pass its own "
-        "transpose_core_grid argument instead");
+        "all_gather_minimal_matmul_async takes its own transpose_core_grid argument, so the config must not set "
+        "MinimalMatmulConfig::transpose_core_grid");
 
     if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()))) {
         TT_FATAL(
