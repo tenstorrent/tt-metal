@@ -65,14 +65,14 @@ void kernel_main() {
     constexpr uint32_t ring_row_bytes = 4 * tile_bytes;
     constexpr uint32_t ring_stream_bytes = flat_options::down_k_block_tiles * ring_row_bytes;
     static_assert(!ring || (block_bytes == 2 * ring_stream_bytes && y_columns == 8));
-    const uint32_t ring_base = moe_block_args::arg(0);
+    const uint32_t ring_w2_base = moe_block_args::arg(0);
     const uint32_t ring_banks = moe_block_args::arg(1), ring_slots = moe_block_args::arg(2);
     auto ring_source_of = [&](uint32_t expert_block, uint32_t stream) {
         const uint32_t expert = expert_block / blocks_per_expert, block = expert_block % blocks_per_expert;
         const uint32_t slot = (ring_slots >> (8 * stream)) & 0xFF;
         return get_noc_addr_from_bank_id<true>(
             (ring_banks >> (8 * stream)) & 0xFF,
-            ring_base + ((slot * local_experts + expert) * flat_options::ring_w2_rows +
+            ring_w2_base + ((slot * local_experts + expert) * flat_options::ring_w2_rows +
                          block * flat_options::down_k_block_tiles) *
                             ring_row_bytes);
     };
