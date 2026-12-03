@@ -411,6 +411,8 @@ class Magi2Pipeline:
         if pad:
             z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad, 1, 1)], dim=2)
         n = z.shape[2]
+        if os.environ.get("MAGI2_VAE_FAST_POST", "0") == "1":
+            return self._decode_video_fast(z, n, first, step, overlap, pad, t0)
         if n == first:
             chunks = [self.vae(z, is_first_chunk=True)]
         else:
@@ -428,6 +430,43 @@ class Magi2Pipeline:
         self.timings["vae_post_s"] = time.time() - t1
         self.timings["vae_decode_s"] = time.time() - t0
         return video
+
+    def _decode_video_fast(self, z, n, first, step, overlap, pad, t0) -> np.ndarray:
+        """decode_video with MAGI2_VAE_FAST_POST=1: the same decoder calls, each chunk's raw bf16 output turned into
+        its uint8 frames (frames_uint8, same arithmetic: bit-identical) on a host thread while the next chunk
+        decodes, written into one preallocated array (no float32 copies of the whole clip)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from ...models.vae.vae_turbo_magi2 import frames_uint8
+
+        calls = []  # (latent slice, first chunk, kept output frames lo, hi relative to the chunk output)
+        if n == first:
+            calls.append((z, True, 0, 4 * n - 3))
+        else:
+            calls.append((z[:, :, : first + 1], True, 0, 4 * (first + 1) - 3 - overlap))
+            for i in range(first, n, step):
+                last = i + step == n
+                zc = z[:, :, i - 1 : (i + step if last else i + step + 1)]
+                calls.append((zc, False, overlap, 4 * zc.shape[2] - (0 if last else overlap)))
+        total = sum(hi - lo for _, _, lo, hi in calls)
+        p = self.vae.patch_size
+        h, w = z.shape[3] * 8 * p, z.shape[4] * 8 * p
+        video = torch.empty(total, h, w, self.vae.out_channels, dtype=torch.uint8)
+        post_wait, off, futures = 0.0, 0, []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for zc, is_first, lo, hi in calls:
+                y = self.vae(zc, is_first_chunk=is_first, raw=True)
+                futures.append(pool.submit(frames_uint8, y[:, lo:hi], video[off : off + hi - lo], p))
+                off += hi - lo
+            t1 = time.time()
+            for f in futures:
+                f.result()
+            post_wait = time.time() - t1
+        if pad:
+            video = video[: -pad * 4]
+        self.timings["vae_post_s"] = post_wait
+        self.timings["vae_decode_s"] = time.time() - t0
+        return video.numpy()
 
     def load_audio_decoder(self) -> None:
         """Stable Audio Open 1.0's Oobleck decoder on one chip (`audio_decoder.SAAudioFeatureExtractor`)."""

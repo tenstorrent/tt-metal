@@ -64,13 +64,39 @@ def test_vae_decode_time(mesh_device):
     cfg = {k: v for k, v in pipe.vae_config.items() if "chunk" in k or "step" in k}
     logger.info(f"TurboVAED chunking {cfg}, load {pipe.timings['vae_load_s']:.1f} s")
     latent = torch.randn(1, 48, t_len, VAE_H, VAE_W, generator=torch.Generator().manual_seed(0))
-    runs = []
-    for r in range(reps):
-        pipe.vae.stats = {}
-        frames = pipe.decode_video(latent)
-        run = {"decode_s": pipe.timings["vae_decode_s"], "post_s": pipe.timings["vae_post_s"], **pipe.vae.stats}
-        logger.info(f"VAE decode {r}: {json.dumps(run)}, frames {frames.shape}")
-        runs.append(run)
+    # MAGI2_VAE_AB="name:KEY=v+KEY=v;name2:...": configurations in turn (env set, then restored), each decoded
+    # MAGI2_VAE_REPS times; frames compared with the first configuration's (identical pixels, PCC).
+    spec = os.environ.get("MAGI2_VAE_AB", "base:")
+    configs = [tuple(item.split(":", 1)) for item in spec.split(";") if ":" in item]
+    results, ref = {}, None
+    for name, env in configs:
+        saved = {}
+        for kv in filter(None, env.split("+")):
+            k, v = kv.split("=", 1)
+            saved[k] = os.environ.get(k)
+            os.environ[k] = v
+        runs = []
+        for r in range(reps):
+            pipe.vae.stats = {}
+            frames = pipe.decode_video(latent)
+            run = {"decode_s": pipe.timings["vae_decode_s"], "post_s": pipe.timings["vae_post_s"], **pipe.vae.stats}
+            logger.info(f"VAE decode [{name}] {r}: {json.dumps(run)}, frames {frames.shape}")
+            runs.append(run)
+        res = {"env": env, "first": runs[0], "warm": runs[1:], "frame_mean": float(frames.mean())}
+        if ref is None:
+            ref = frames
+        else:
+            a, b = torch.from_numpy(ref).float().flatten(), torch.from_numpy(frames).float().flatten()
+            res["identical_frac"] = float((a == b).float().mean())
+            res["max_abs_diff"] = float((a - b).abs().max())
+            res["pcc"] = float(torch.corrcoef(torch.stack([a[::97], b[::97]]))[0, 1])
+        results[name] = res
+        logger.info(f"AB VAE {name}: {json.dumps(res)}")
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     _record(
         "vae",
         {
@@ -78,9 +104,7 @@ def test_vae_decode_time(mesh_device):
             "frames": list(frames.shape),
             "chunking": cfg,
             "load_s": pipe.timings["vae_load_s"],
-            "first": runs[0],
-            "warm": runs[1:],
-            "frame_mean": float(frames.mean()),
+            "configs": results,
         },
     )
 

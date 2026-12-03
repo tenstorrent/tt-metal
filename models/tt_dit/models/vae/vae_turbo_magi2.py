@@ -75,6 +75,18 @@ def _unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
     return x.reshape(b, c, t, h * patch_size, w * patch_size)
 
 
+def frames_uint8(y_BTHWC: torch.Tensor, out: torch.Tensor, patch_size: int = 2) -> None:
+    """Raw decoder output (TurboVAEDDecoder.forward(raw=True): (1, T, h, w, C p p), channel c p p + p_w p + p_h) ->
+    uint8 frames (T, h p, w p, C) written into `out`, with the same float32 arithmetic as decode_video's
+    (x * 0.5 + 0.5).clamp(0, 1) * 255 then truncation, so the result is bit-identical."""
+    b, t, h, w, cpp = y_BTHWC.shape
+    p = patch_size
+    c = cpp // (p * p)
+    x = y_BTHWC[0].float().view(t, h, w, c, p, p).permute(0, 1, 5, 2, 4, 3).reshape(t, h * p, w * p, c)
+    x = x.mul(0.5).add_(0.5).clamp_(0, 1).mul_(255)
+    out.copy_(x.to(torch.uint8))
+
+
 class TurboVAEDConv3d(LTXCausalConv3d):
     """`TurboVAEDCausalConv3d` (is_causal=False): (k_t - 1) / 2 replicated edge frames on each side, zero H/W pad."""
 
@@ -431,8 +443,10 @@ class TurboVAEDDecoder(Module):
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         return self.conv_out(x, logical_h, logical_w), logical_h, logical_w
 
-    def forward(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool = True) -> torch.Tensor:
-        """One decoder call (one sliding-window chunk) on a de-normalised latent; returns float32 (B, 3, T', H, W)."""
+    def forward(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool = True, raw: bool = False) -> torch.Tensor:
+        """One decoder call (one sliding-window chunk) on a de-normalised latent; returns float32 (B, 3, T', H, W).
+        `raw`: the device output as downloaded instead, bf16 (B, T', H / 2, W / 2, 12), still patchified (for
+        frames_uint8, which turns it into frames without float32 copies of the whole clip)."""
         pc = self.parallel_config
         mesh_axes = [None, None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
         t0 = time.time()
@@ -452,8 +466,9 @@ class TurboVAEDDecoder(Module):
 
         y = tensor.to_torch(y_tt, mesh_axes=mesh_axes)
         t3 = time.time()
-        y = y[:, :, :logical_h, :logical_w, : self.out_channels * self.patch_size**2].float()
-        y = _unpatchify(y.permute(0, 4, 1, 2, 3), self.patch_size)
+        y = y[:, :, :logical_h, :logical_w, : self.out_channels * self.patch_size**2]
+        if not raw:
+            y = _unpatchify(y.float().permute(0, 4, 1, 2, 3), self.patch_size)
         t4 = time.time()
         for k, v in (("upload_s", t1 - t0), ("device_s", t2 - t1), ("download_s", t3 - t2), ("host_s", t4 - t3)):
             self.stats[k] = self.stats.get(k, 0.0) + v
