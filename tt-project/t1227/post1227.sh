@@ -20,6 +20,7 @@ mkdir -p $X/clips $X/meas $X/look
 names=
 for y in $O/lxd-*-s44.yuv; do
   n=$(basename "$y" .yuv); [ -s $O/$n.json ] || continue
+  case $n in lxd-sa-d-s44 | lxd-sl-d-s44 | lxd-ha-d-s44 | lxd-f22a-d-s44) continue ;; esac  # another size or length: postsz1227.sh
   names="$names $n"
   [ -s $X/clips/$n.mp4 ] || { ffmpeg -v error -y -threads 4 $RAW -i $y $ENC $X/clips/$n.tmp.mp4; mv $X/clips/$n.tmp.mp4 $X/clips/$n.mp4; }
 done

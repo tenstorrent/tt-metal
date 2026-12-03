@@ -62,6 +62,7 @@ CLIPS = {  # token -> (case, the plain reference picture ahead of the anchors or
     "a-d": ("ex4", None, True), "a-s": ("ex4", None, False), "pa-d": ("ex4", "sheet", True), "pa-s": ("ex4", "sheet", False),
     "fa-d": ("ex4", "first", True), "x2a-d": ("ex2", None, True), "p-d": ("ex4", "sheet", True), "p-s": ("ex4", "sheet", False),
     "da-d": ("ex4dim", None, True), "bx2a-d": ("ex2bright", None, True),
+    "sa-d": ("ex4s", None, True), "sl-d": ("ex4s", None, True), "ha-d": ("ex4h", None, True), "f22a-d": ("ex4", None, True),
 }
 PLAIN_ONLY = ("p-d", "p-s")  # no anchored picture at all
 ANCHOR_SHAPES = ((1, 48, 84), (1, 48, 84))  # job 411's two anchors' conditioning noise shapes (lxd-a-d-s44.json)
@@ -70,6 +71,21 @@ JOB411 = {"condition": "bb5ae374fa281492", "video": "3a79a1344335e8ff", "audio":
 WIDTH, HEIGHT = 1344, 768
 VIDEO_SHIFT, AUDIO_SHIFT, DIGEST = 12.0, 3.0, "e470d3043fb3"  # the adapter file's sha256 starts with DIGEST
 RAW = (FRAMES, HEIGHT * 3 // 2, WIDTH)  # the yuv420p frames of the whole clip
+# width, height, frames of the clips that are not at job 411's: sa-d is the twin of the CPU reference (ref1227.py, the
+# authors' code at 448x256, 124 frames, the same seed), sl-d its length at job 411's, ha-d a size between, f22a-d job
+# 411's size at the shortest length (17n + 5 frames)
+SIZES = {"sa-d": (448, 256, 124), "sl-d": (448, 256, 158), "ha-d": (896, 512, 124), "f22a-d": (1344, 768, 22)}
+
+
+def _size(token):
+    return SIZES.get(token, (WIDTH, HEIGHT, FRAMES))
+
+
+def _raw(token):
+    w, h, f = _size(token)
+    return (f, h * 3 // 2, w)
+
+
 SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", "H3_SOL_DENSE_JOB", "H3_SOL_COUNT_LOWRES",
             "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_STEP_CACHE",
             "MINIMAX_H3_ADALN_PRECOMPUTE", "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_FIRST_LATENT_HOLD")
@@ -155,7 +171,7 @@ def test_t1227(mesh_device):
 
     def kept(token):
         yuv, meta = ROOT / f"{name_of(token)}.yuv", ROOT / f"{name_of(token)}.json"
-        return meta.exists() and yuv.exists() and yuv.stat().st_size == int(np.prod(RAW))
+        return meta.exists() and yuv.exists() and yuv.stat().st_size == int(np.prod(_raw(token)))
 
     if all(kept(t) for t in PLAN):
         (ROOT / "done").write_text(f"{JOB}\n")
@@ -216,6 +232,7 @@ def test_t1227(mesh_device):
     def render(token):
         NAME, (CASE, plain, dense) = name_of(token), CLIPS[token]
         case = cases[CASE]
+        (WIDTH, HEIGHT, FRAMES), RAW = _size(token), _raw(token)  # this clip's, in place of job 411's
         files = [(None, case[plain])] if plain else []
         anchored = token not in PLAIN_ONLY
         files += [(a, case[a]) for a in ("first", "last")] if anchored else []
@@ -237,6 +254,8 @@ def test_t1227(mesh_device):
         def draw(generator, **kw):  # native order: every picture's conditioning noise first, then video, then audio
             shapes = [tuple(s) for s in kw.get("condition_latent_shapes", ())]
             out = draw0(generator, **kw)
+            if token in SIZES:  # the draw itself, to set beside the CPU reference's (noisecpu1227.py)
+                held["noise"] = [None if x is None else x.detach().cpu().float().numpy() for x in out[:2]]
             note = {"condition": _try(lambda: _noise(out[0])), "video": _noise(out[1]), "audio": _noise(out[2]),
                     "condition_shapes": [list(s) for s in shapes]}
             if n_plain:  # held: job 411's draw for the anchors, video and audio; the plain picture's noise of its own
@@ -322,7 +341,7 @@ def test_t1227(mesh_device):
         else:
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-FORWARDS:], first[-FORWARDS:]))
         rec = {
-            "name": NAME, "token": token, "case": CASE, "seconds": SECONDS, "seed": SEED, "forwards": FORWARDS, "num_inference_steps": asked,
+            "name": NAME, "token": token, "case": CASE, "seconds": SECONDS if token not in SIZES else round(FRAMES / 24, 2), "seed": SEED, "forwards": FORWARDS, "num_inference_steps": asked,
             "kind": ("reference mode: " + (f"a plain reference picture ({plain}), then " if plain else "") + ("two anchored picture references (first, last)" if anchored else "no anchored picture (serving's 12-02 packing)") + ", no image= / last_image="),
             "model": "h3-fast-r2v: MiniMax H3 transformer_ref (task ref2va) + LightX2V ref2v 4-step adapter", "size": f"{WIDTH}x{HEIGHT}",
             "frames": FRAMES, "prompt_sha256": case["sha256"][:12], "prompt_chars": case["chars"],
@@ -348,7 +367,7 @@ def test_t1227(mesh_device):
             (len(req.get("noise_sha256", [])) == 1, f"noise draws {req.get('noise_sha256')}"),
             (pattern == ("dddd" if dense else "ddss"), f"pattern {pattern!r}, wanted {'dddd' if dense else 'ddss'}"),
             (list(map(str, anchors)) == ["None"] * n_plain + (["first", "last"] if anchored else []), f"packed pictures' anchors {anchors} ({req.get('packed_error')})"),
-            (all(noise.get(k) == v for k, v in JOB411.items()), f"noise {noise} is not job 411's {JOB411}"),
+            (token in SIZES or all(noise.get(k) == v for k, v in JOB411.items()), f"noise {noise} is not job 411's {JOB411}"),
         ]
         rec["warnings"] = [why for ok, why in checks if not ok]
         if error is not None:
@@ -358,6 +377,9 @@ def test_t1227(mesh_device):
         if "rows" in held:
             rows = held["rows"].detach().cpu().float().numpy()
             np.save(ROOT / f"{NAME}.rows.npy", rows)
+            for part, x in zip(("condition", "video"), held.get("noise", ())):
+                if x is not None:
+                    np.save(ROOT / f"{NAME}.noise-{part}.npy", x)
             rec["latent_sha256"], rec["latent_shape"] = hashlib.sha256(rows.tobytes()).hexdigest()[:16], list(rows.shape)
         rec.update(sampling_rate=int(out.sampling_rate), fps=float(out.fps))
         frames = out.video.numpy() if hasattr(out.video, "numpy") else np.asarray(out.video)

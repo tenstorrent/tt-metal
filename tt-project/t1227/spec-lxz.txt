@@ -1,0 +1,7 @@
+ID=t1227-lxz
+TASK=t1227
+CONFIG=t1227-lxd
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1227
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.sh 51a4e808fa4cca47283d69986316456cc35e3467 lxd 570 sa-d f22a-d,ha-d,sl-d

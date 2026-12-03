@@ -19,7 +19,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1227; D
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$LABEL" = lxd ] || { echo "T1227_INPUT this runner renders label lxd (got $LABEL)"; exit 2; }
 for t in ${PLAN//,/ } ${OPT//,/ }; do
-  case $t in a-s | a-d | pa-d | pa-s | fa-d | x2a-d | p-d | p-s | da-d | bx2a-d) ;; *) echo "T1227_INPUT no clip token $t"; exit 2 ;; esac
+  case $t in a-s | a-d | pa-d | pa-s | fa-d | x2a-d | p-d | p-s | da-d | bx2a-d | sa-d | sl-d | ha-d | f22a-d) ;; *) echo "T1227_INPUT no clip token $t"; exit 2 ;; esac
 done
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1227_INPUT task 1140's build is not finished clean"; exit 3; }
 W=$R/tree-${SHA:0:12}
@@ -71,6 +71,7 @@ for f in $T1227_ADAPTER $DST/cache_dict.json $B/ttnn/ttnn/_ttnn.so $B/build_Rele
   $ENC \
   $T1227_CASES $R/frames/ex4-first.png $R/frames/ex4-last.png $R/frames/ex4-sheet.jpg $R/frames/ex2-first.png $R/frames/ex2-last.png \
   $R/frames/ex4dim-first.png $R/frames/ex4dim-last.png $R/frames/ex2bright-first.png $R/frames/ex2bright-last.png \
+  $R/frames/ex4s-first.png $R/frames/ex4s-last.png $R/frames/ex4h-first.png $R/frames/ex4h-last.png \
   $TT_METAL_CACHE; do
   [ -e "$f" ] || { echo "T1227_INPUT missing $f"; exit 3; }
 done
@@ -84,9 +85,11 @@ if [ "${T1227_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and name
   rm -f $DRV; exit $rc
 fi
 grep -q '^# READY1227' $DRIVER 2>/dev/null || { echo "T1227_INPUT the driver $DRIVER is not ready"; exit 3; }
+# a clip's lossless size in bytes: the sized clips (drive_t1227.py SIZES), else job 411's 158 frames at 1344x768
+bytes() { case $1 in sa-d) echo $((124 * 384 * 448)) ;; sl-d) echo $((158 * 384 * 448)) ;; ha-d) echo $((124 * 768 * 896)) ;; f22a-d) echo $((22 * 1152 * 1344)) ;; *) echo $((158 * 1152 * 1344)) ;; esac; }
 todo=
 for t in ${PLAN//,/ }; do
-  [ -s $O/$LABEL-$t-s44.json ] && [ "$(stat -c %s $O/$LABEL-$t-s44.yuv 2>/dev/null)" = $((158 * 1152 * 1344)) ] || todo="$todo $t"
+  [ -s $O/$LABEL-$t-s44.json ] && [ "$(stat -c %s $O/$LABEL-$t-s44.yuv 2>/dev/null)" = $(bytes $t) ] || todo="$todo $t"
 done
 [ -n "$todo" ] || { echo "T1227 $LABEL: every clip of $PLAN is kept already, nothing rendered"; exit 0; }
 left=$((START + BUDGET - $(date +%s)))
