@@ -30,13 +30,14 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # nrs: MultiModalityRMSNorm.exact's (ss / dim + eps) and rsqrt inside norm_apply; hsk: MHCSinkhorn.from_affine's max,
 # subtract, exp, Sinkhorn steps, slice and bf16 typecast as one op (mhc_mix.mhc_sinkhorn_steps(logits=True))
 # skq: hsk's Sinkhorn kernel on half token-tiles (SFPU on one face, twice the cores; mhc_mix.mhc_sinkhorn_steps)
-# pmss: the pre mix also makes its output's partial row sums of squares, the pre-norm folds them (no row_sumsq; not
-# bit-identical: another fp32 summation order, checked close)
-# rtw: route()'s tail after top-k (mask, normalisation, scale) as one op (exact fp32 row sum: checked close)
+# rtw: route()'s tail after top-k (mask, normalisation, scale) in 4 ops instead of 9 (bit-identical)
 # emb: the PreAdapter's elementwise tail (row select, text rows, time channels, bf16) as one op
-NEW_SET = ("nrs", "hsk", "skq", "pmss", "rtw", "emb")
+# pmss (not in the set: rejected, job 252232): the pre mix also makes its output's partial row sums of squares and
+# the pre-norm folds them (no row_sumsq); another fp32 order: the norm differs by 1 bf16 ulp in ~1e-5 of the values,
+# which after 40 layers' routing gave PCC 0.986 vs off in the pass, and no measurable gain
+NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
-       for k in ALL_SET + NEW_SET + ("postpair", "dm")}  # fmt: skip
+       for k in ALL_SET + NEW_SET + ("postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
@@ -209,26 +210,42 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
 RT_S, RT_M, RT_RAW, RT_D, RT_OUT = 0, 1, 2, 3, 16
 
 
-def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float) -> ttnn.Tensor:
+def route_probs(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int) -> ttnn.Tensor:
+    """a36 "rtw" part 1: scores * mask (mask: 1 at the top-k experts of `indices`) as one op instead of typecast,
+    untilize, scatter, tilize, multiply; bit-identical (the same 0/1 mask, the fp32 SFPU multiply)."""
+    return route_weights(scores, indices, k, 1.0, mode=1)
+
+
+def route_divide(probs: ttnn.Tensor, denom: ttnn.Tensor, scale: float) -> ttnn.Tensor:
+    """a36 "rtw" part 2: probs / denom * scale (denom [1, h, S, 1] fp32: ttnn.sum + clamp of probs) as one op
+    instead of divide, multiply; bit-identical (the fp32 SFPU divide with the column broadcast, scalar multiply)."""
+    return route_weights(probs, denom, 0, scale, mode=2)
+
+
+def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float, mode: int = 0) -> ttnn.Tensor:
     """a36 "rtw": MultiHeadMoE.route()'s tail after ttnn.topk as one op: scores [1, h, S, E] fp32 (sigmoid of the
-    logits), indices [1, h, S, k] uint16 TILE (top-k of scores + bias) -> fp32 [1, h, S, E] = scores * mask /
-    clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts). Replaces typecast, untilize, scatter,
+    logits), indices [1, h, S, k] uint16 / uint32 TILE (top-k of scores + bias) -> fp32 [1, h, S, E] = scores * mask
+    / clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts). Replaces typecast, untilize, scatter,
     tilize, multiply, sum, clamp, divide, multiply. The row sum is exact fp32 adds (ttnn.sum's reduce rounds the
-    terms otherwise): close, not bit-identical."""
+    terms otherwise): close, not bit-identical (and the pass's routing then diverges: use modes 1 + 2).
+    mode 1: route_probs; mode 2: route_divide (indices = the denominator)."""
     import numpy as np
 
     assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
     idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
-    assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
-        not indices.memory_config().is_sharded(), (indices.dtype, indices.layout, indices.memory_config())
+    if mode == 2:
+        assert _ok(indices, ttnn.float32) and indices.padded_shape[-1] == TILE, (indices.dtype, indices.padded_shape)
+    else:
+        assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
+            not indices.memory_config().is_sharded(), (indices.dtype, indices.layout, indices.memory_config())
     E = scores.padded_shape[-1]
-    assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and 1 <= k <= TILE
+    assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and k <= TILE
     assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (indices.padded_shape, scores.padded_shape)
     units, et = _rows(scores) // TILE, E // TILE
     device = scores.device()
     out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
     io = [scores, indices, out]
-    key = ("route", id(device), units, et, k, f32_bits(scale), idx32) + tuple(
+    key = ("route", id(device), units, et, k, f32_bits(scale), idx32, mode) + tuple(
         t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -237,7 +254,8 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
         wd = _work_defines(units, grid)
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [f(RT_S, 2 * et), f(RT_M, 2 * et), f(RT_RAW, 2), f(RT_D, 1), f(RT_OUT, 2 * et)]
-        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 else 2)]
+        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 or mode == 2 else 2)]
+        wd = wd + [("RT_MODE", str(mode))]
         reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
         reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
         writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()

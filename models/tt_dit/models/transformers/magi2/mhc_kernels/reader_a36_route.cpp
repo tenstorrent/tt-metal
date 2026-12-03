@@ -43,6 +43,21 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbs(cb_s), cbm(cb_m), cbraw(cb_raw);
+#if RT_MODE == 2
+    // divide mode: the second tensor is the denominator [1, h, S, 1] fp32 (page u) -> CB_M; the first the probs
+    for (uint32_t u = start; u < start + count; ++u) {
+        cbs.reserve_back(ET);
+        for (uint32_t c = 0; c < ET; ++c) {
+            noc.async_read(s_s, cbs, FP, {.page_id = u * ET + c}, {.offset_bytes = c * FP});
+        }
+        cbm.reserve_back(1);
+        noc.async_read(s_i, cbm, FP, {.page_id = u}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        cbs.push_back(ET);
+        cbm.push_back(1);
+    }
+    return;
+#endif
     cbraw.reserve_back(2);
     const uint32_t raw = get_write_ptr(cb_raw);
     volatile tt_l1_ptr uint32_t* zero = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw);

@@ -1223,10 +1223,13 @@ class CoreMultiHeadMoE(Module):
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
         _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
         self.last_indices = indices  # [1, h, S, top_k], read by the tests
-        if a36k.A36["rtw"]:  # a36: the tail below as one op (exact fp32 row sum: checked close, not bitwise)
-            got = a36k.checked("rtw", tuple(scores.padded_shape),
-                               lambda: a36k.route_weights(scores, indices, self.top_k, self.route_scale),
-                               lambda: self._route_tail(scores, indices), close=True)  # fmt: skip
+        if a36k.A36["rtw"]:  # a36: the tail below in 4 ops instead of 9 (the same ttnn.sum: checked bitwise)
+            def fast():
+                probs = a36k.route_probs(scores, indices, self.top_k)
+                denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)
+                return a36k.route_divide(probs, denom, self.route_scale)
+
+            got = a36k.checked("rtw", tuple(scores.padded_shape), fast, lambda: self._route_tail(scores, indices))
             if got is not None:
                 return got
         return self._route_tail(scores, indices)

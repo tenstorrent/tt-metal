@@ -2158,11 +2158,13 @@ def test_a36_kernels(mesh_device):
             den = ttnn.clamp(ttnn.sum(pr, dim=-1, keepdim=True), min=1e-12)
             return ttnn.multiply(ttnn.divide(pr, den), 4.9)
 
-        rt_fast = a36k.route_weights(sc, ti, 6, 4.9)
-        ok, st = a36k.close_enough(rt_fast, rt_ref())
-        results[f"rtw[{rows}]"] = dict(bitwise=ok, close=st, ms_ttnn=timed(rt_ref),
-                                       ms_a36=timed(lambda: a36k.route_weights(sc, ti, 6, 4.9)))  # fmt: skip
-        logger.info(f"A36 rtw[{rows}]: {results[f'rtw[{rows}]']}")
+        def rt_fast():
+            pr = a36k.route_probs(sc, ti, 6)
+            return a36k.route_divide(pr, ttnn.clamp(ttnn.sum(pr, dim=-1, keepdim=True), min=1e-12), 4.9)
+
+        cmp(f"rtw[{rows}]", rt_fast, rt_ref)
+        ok, st = a36k.close_enough(a36k.route_weights(sc, ti, 6, 4.9), rt_ref())  # the one-op variant: close only
+        logger.info(f"A36 rtw_one_op[{rows}]: close {ok} {st}")
         # post mix + stats, two outputs per dest acquire vs the default (streams, ss, p)
         from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
 

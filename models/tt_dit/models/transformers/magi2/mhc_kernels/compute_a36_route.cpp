@@ -81,6 +81,40 @@ void kernel_main() {
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
     const uint32_t count = BASE + (core_i < REM ? 1 : 0);
     CircularBuffer cbs(CB_S), cbm(CB_M), cbd(CB_D), cbo(CB_OUT);
+#if RT_MODE == 1 || RT_MODE == 2
+    // mode 1 (probs): out = scores * mask; mode 2 (weights): out = probs / bcast_col(denom) * scale (denom: CB_M,
+    // ttnn.sum + clamp of mode 1's output). Each the ttnn op's fp32 SFPU arithmetic: bit-identical.
+    for (uint32_t u = 0; u < count; ++u) {
+        cbs.wait_front(ET);
+        cbm.wait_front(RT_MODE == 1 ? ET : 1);
+        for (uint32_t c = 0; c < ET; ++c) {
+            tile_regs_acquire();
+            copy_c(CB_S, c, D_ACC);
+            if constexpr (RT_MODE == 1) {
+                copy_c(CB_M, c, D_A);
+                mul_binary_tile_init();
+                mul_binary_tile(D_ACC, D_A, D_ACC);
+            } else {
+                unary_bcast_init<BroadcastType::COL>(CB_M);
+                unary_bcast<BroadcastType::COL>(CB_M, 0, D_A);
+                unary_bcast_uninit<BroadcastType::COL>(CB_M);
+                div_binary_tile_init();
+                div_binary_tile(D_ACC, D_A, D_ACC);
+                binop_with_scalar_tile_init();
+                mul_unary_tile(D_ACC, SCALE_BITS);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cbo.reserve_back(1);
+            pack_tile(D_ACC, CB_OUT);
+            cbo.push_back(1);
+            tile_regs_release();
+        }
+        cbs.pop_front(ET);
+        cbm.pop_front(RT_MODE == 1 ? ET : 1);
+    }
+    return;
+#endif
     for (uint32_t u = 0; u < count; ++u) {
         cbs.wait_front(ET);
         cbm.wait_front(ET);
