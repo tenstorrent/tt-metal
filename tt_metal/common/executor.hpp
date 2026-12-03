@@ -24,6 +24,7 @@
 #include <taskflow/taskflow.hpp>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace tt::tt_metal::detail {
@@ -128,16 +129,16 @@ auto async(F&& func, Args&&... args) {
     auto task = std::make_shared<std::packaged_task<return_type()>>(
         std::bind(std::forward<F>(func), std::forward<Args>(args)...));
     std::shared_future<return_type> res(std::move(task->get_future()));
-    GetExecutorMutex().lock();
+    // Scoped: a rejected TT_METAL_EXECUTOR_THREADS throws from the first GetExecutor() with the lock held.
+    std::unique_lock<std::mutex> lock(GetExecutorMutex());
 
     if (GetExecutor().num_topologies() >= GetExecutor().num_workers()) {
-        GetExecutorMutex().unlock();
+        lock.unlock();
         (*task)();
         return res;
     }
 
     GetExecutor().silent_async([task] { (*task)(); });
-    GetExecutorMutex().unlock();
     return res;
 }
 }  // namespace tt::tt_metal::detail

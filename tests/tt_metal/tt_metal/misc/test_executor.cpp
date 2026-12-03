@@ -59,7 +59,7 @@ TEST(ExecutorTest, ThreadsEnvVar) {
         } else {
             setenv("TT_METAL_EXECUTOR_THREADS", value, 1);
         }
-        std::exit(detail::executor_threads() == want ? 0 : 1);
+        std::exit(detail::GetExecutor().num_workers() == want ? 0 : 1);
     };
     EXPECT_EXIT(
         exit_with_threads(nullptr, std::max<size_t>(1, std::thread::hardware_concurrency())),
@@ -67,7 +67,9 @@ TEST(ExecutorTest, ThreadsEnvVar) {
         "");
     EXPECT_EXIT(exit_with_threads("8", 8), testing::ExitedWithCode(0), "");
 
+    // TT_ASSERT_ABORT would turn the TT_FATAL into abort().
     const auto exit_on_rejected = [](const char* value) {
+        unsetenv("TT_ASSERT_ABORT");
         setenv("TT_METAL_EXECUTOR_THREADS", value, 1);
         try {
             (void)detail::executor_threads();
@@ -79,6 +81,21 @@ TEST(ExecutorTest, ThreadsEnvVar) {
     for (const char* value : {"0", "8x", "", "-1"}) {
         EXPECT_EXIT(exit_on_rejected(value), testing::ExitedWithCode(3), "") << "value \"" << value << "\"";
     }
+
+    // A rejected value leaves async() usable once the value is fixed (the submission lock is released).
+    const auto exit_after_retry = [] {
+        unsetenv("TT_ASSERT_ABORT");
+        setenv("TT_METAL_EXECUTOR_THREADS", "0", 1);
+        try {
+            detail::async([] {});
+        } catch (const std::exception&) {
+            setenv("TT_METAL_EXECUTOR_THREADS", "2", 1);
+            detail::async([] {}).get();
+            std::exit(detail::GetExecutor().num_workers() == 2 ? 0 : 1);
+        }
+        std::exit(4);
+    };
+    EXPECT_EXIT(exit_after_retry(), testing::ExitedWithCode(0), "");
 }
 
 }  // namespace tt::tt_metal
