@@ -77,6 +77,7 @@ std::vector<CoreCoord> place_unicast_cores(
         std::sort(free.begin(), free.end(), [](const CoreCoord& a, const CoreCoord& b) { return a.x < b.x; });
     }
     std::vector<CoreCoord> grouped;
+    grouped.reserve(cores.size());
     for (bool progress = true; progress && grouped.size() < cores.size();) {
         progress = false;
         for (auto& [y, free] : free_by_row) {

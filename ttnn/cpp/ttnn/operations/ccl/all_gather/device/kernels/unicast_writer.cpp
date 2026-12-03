@@ -63,7 +63,7 @@ class FabricConnection {
     using Connection = std::conditional_t<use_mux, MuxSender, tt::tt_fabric::RoutingPlaneConnectionManager>;
 
 public:
-    // Builds the connection from the runtime args at arg_idx and opens it.
+    // Builds and opens the connection from its runtime args at arg_idx; advances arg_idx past them.
     explicit FabricConnection(size_t& arg_idx) : connection_(open(arg_idx)) {}
 
     FORCE_INLINE auto* sender() {
@@ -83,6 +83,7 @@ public:
     }
 
 private:
+    // Reads the connection's runtime args at arg_idx, advancing arg_idx past them, and opens the connection.
     static FORCE_INLINE Connection open(size_t& arg_idx) {
         if constexpr (use_mux) {
             MuxSender mux = MuxSender::build_from_args(arg_idx);

@@ -498,7 +498,7 @@ private:
 // ---- sync ----
 
 // A core's L1 address for a fabric header (semaphores, mirror cores).
-FORCE_INLINE uint64_t noc0_addr(uint32_t x, uint32_t y, uint32_t l1) { return safe_get_noc_addr(x, y, l1, 0); }
+inline uint64_t noc0_addr(uint32_t x, uint32_t y, uint32_t l1) { return safe_get_noc_addr(x, y, l1, 0); }
 
 // A slot's SlotInfo and records are written by the reader's CPU and read by the writer's CPU. CB push_back and
 // wait_front are volatile accesses, which do not order ordinary loads and stores, and BH RISCs cache L1 reads. So the

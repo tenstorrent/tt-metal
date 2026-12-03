@@ -58,13 +58,13 @@ CoreRangeSet get_available_worker_cores(const AllGatherParams& args, const Tenso
 
 // Unicast cores per link: workers_per_dir workers in each direction, plus the direction's fabric mux from 2 workers
 // (one worker connects straight to the fabric router).
-inline constexpr uint32_t unicast_cores_per_link(uint32_t workers_per_dir) {
+constexpr uint32_t unicast_cores_per_link(uint32_t workers_per_dir) {
     return 2u * (workers_per_dir + (workers_per_dir > 1 ? 1u : 0u));
 }
 
 // Whether the unicast relay re-reads the output: only when a direction runs 2 or more iterations, i.e. a line of 3 or
 // more devices or a ring of 4 or more.
-inline constexpr bool unicast_relay_reads_output(bool is_ring, uint32_t num_devices) {
+constexpr bool unicast_relay_reads_output(bool is_ring, uint32_t num_devices) {
     return is_ring ? num_devices >= 4 : num_devices >= 3;
 }
 
