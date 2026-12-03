@@ -731,10 +731,18 @@ _ROW_INDEPENDENT_CONFIGS: dict[tuple[str, tuple[int, int]], tuple[tuple[int, int
 # the architecture. The VAE attention's qkv 512 -> 1536 and out 512 -> 512 keep
 # the blocks get_matmul_config picks from M = 256 up on both grids and pin the M
 # > N layout; its rows per chip cross 512 and 1536 within FLUX.2's size range on
-# a BH Galaxy, and stay above them on a T3000 and a QuietBox 2.
+# a BH Galaxy, and stay above them on a T3000 and a QuietBox 2. FLUX.2's
+# post_quant_conv 32 -> 32 keeps the blocks picked from M = 256 up on WH and
+# from M = 1152 up on BH; at 256x256 its rows per chip are 128.
 _ROW_INDEPENDENT_SHARED_CONFIGS: dict[str, tuple[tuple[int, int], dict[tuple[int, int], tuple]]] = {
-    "blackhole": ((11, 10), {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True)}),
-    "wormhole": ((8, 8), {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True)}),
+    "blackhole": (
+        (11, 10),
+        {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True), (32, 32): (8, 8, 2, 2, 2, True)},
+    ),
+    "wormhole": (
+        (8, 8),
+        {(512, 1536): (8, 8, 8, 2, 2, True), (512, 512): (8, 8, 8, 2, 2, True), (32, 32): (8, 8, 2, 2, 2, True)},
+    ),
 }
 _row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig | None] = {}
 _row_independent_warned: set[tuple] = set()
