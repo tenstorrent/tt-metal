@@ -427,6 +427,18 @@ TEST_F(UncachedWorkloadLifetimeTest, HeldWorkloadDoesNotBlockOtherSubDevice) {
     mesh_device_->remove_sub_device_manager(manager);
 }
 
+// Quiescing waits for every command queue, so it releases the held workloads, including the last one, whose
+// completion has not been recorded yet.
+TEST_F(UncachedWorkloadLifetimeTest, QuiesceReleasesHeldWorkloads) {
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, input());
+    EXPECT_EQ(num_pending(), 1u);
+    open(gate);
+    mesh_device_->quiesce_devices();
+    EXPECT_EQ(num_pending(), 0u);
+}
+
 // With the program cache enabled, the cache keeps the workload, so nothing is held for it beside the cache.
 TEST_F(UncachedWorkloadLifetimeTest, CachedWorkloadIsNotHeld) {
     const GlobalSemaphore gate = make_semaphore(mesh_device_.get());

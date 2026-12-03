@@ -560,23 +560,26 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
 }
 
 void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
-    // Mock devices run nothing.
-    if (this->get_target_device_type() != tt::TargetDevice::Mock) {
-        auto lock = lock_api_function_();
-        drain_emule_run(mesh_device_, get_target_device_type());
-        wait_for_cores_idle();
-        auto& cluster = mesh_device_->impl().metal_env().get_cluster();
-        for (auto device_id : mesh_device_->get_device_ids()) {
-            cluster.dram_barrier(device_id);
-            cluster.l1_barrier(device_id);
-        }
-
-        // Barrier across all active hosts of the mesh
-        active_distributed_context_->barrier();
-    }
-    // Takes the API lock itself.
     const std::array finished_sub_device_ids{SubDeviceId{0}};
-    mesh_device_->impl().release_completed_workloads(*this, finished_sub_device_ids);
+    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
+        // Mock devices run nothing, but the workloads held for this queue are still released here.
+        auto lock = lock_api_function_();
+        mesh_device_->impl().release_completed_workloads_nolock(*this, finished_sub_device_ids);
+        return;
+    }
+    auto lock = lock_api_function_();
+    drain_emule_run(mesh_device_, get_target_device_type());
+    wait_for_cores_idle();
+    auto& cluster = mesh_device_->impl().metal_env().get_cluster();
+    for (auto device_id : mesh_device_->get_device_ids()) {
+        cluster.dram_barrier(device_id);
+        cluster.l1_barrier(device_id);
+    }
+
+    // Barrier across all active hosts of the mesh
+    active_distributed_context_->barrier();
+
+    mesh_device_->impl().release_completed_workloads_nolock(*this, finished_sub_device_ids);
 }
 
 void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {}

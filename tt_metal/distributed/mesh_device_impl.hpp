@@ -474,6 +474,9 @@ public:
     // `finished_sub_device_ids` are the sub-devices a finish() of `mesh_cq` has just waited for.
     void release_completed_workloads(
         const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
+    // release_completed_workloads with the API lock held.
+    void release_completed_workloads_nolock(
+        const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
     std::size_t num_held_workloads(const MeshCommandQueue& mesh_cq);
     HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
     HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;

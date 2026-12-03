@@ -1403,6 +1403,11 @@ void MeshDeviceImpl::record_held_completions_nolock(MeshCommandQueueBase& mesh_c
 void MeshDeviceImpl::release_completed_workloads(
     const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
     auto lock = lock_api();
+    release_completed_workloads_nolock(mesh_cq, finished_sub_device_ids);
+}
+
+void MeshDeviceImpl::release_completed_workloads_nolock(
+    const MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
     auto& held = held_workloads_.at(mesh_cq.id());
     auto& command_queue = *mesh_command_queues_[mesh_cq.id()];
     // Releasing on completion would free, and so let later allocations reuse, at different points on different hosts.
@@ -2180,13 +2185,15 @@ void MeshDeviceImpl::quiesce_internal() {
     for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
         mesh_command_queues_[cq_id]->wait_for_completion(/*reset_launch_msg_state=*/cq_id == launch_msg_reset_cq);
     }
+    {
+        // Every queue has finished its work, and resetting its events below would invalidate the held workloads'
+        // completion events.
+        auto lock = lock_api();
+        for (auto& held : held_workloads_) {
+            held.clear();
+        }
+    }
     for (auto& command_queue : mesh_command_queues_) {
-        // Resetting the queue's events invalidates the held workloads' completion events.
-        release_completed_workloads(*command_queue);
-        TT_ASSERT(
-            num_held_workloads(*command_queue) == 0,
-            "Command queue {} still holds workloads it has not finished",
-            command_queue->id());
         command_queue->finish_and_reset_in_use();
     }
 }

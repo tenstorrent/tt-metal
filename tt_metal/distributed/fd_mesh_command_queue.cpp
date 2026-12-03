@@ -892,23 +892,19 @@ void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_
 
 void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish");
-    std::vector<SubDeviceId> finished_sub_device_ids;
+    auto lock = lock_api_function_();
+    this->finish_nolock(sub_device_ids);
+
     {
-        auto lock = lock_api_function_();
-        this->finish_nolock(sub_device_ids);
-        const auto selected = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
-        finished_sub_device_ids.assign(selected.begin(), selected.end());
-
-        {
-            TTZoneScopedDN(RT_PROFILER, "RealtimeProfilerSyncCheck");
-            mesh_device_->impl().trigger_realtime_profiler_sync_check();
-        }
-
-        // Barrier across all active hosts of the mesh
-        active_distributed_context_->barrier();
+        TTZoneScopedDN(RT_PROFILER, "RealtimeProfilerSyncCheck");
+        mesh_device_->impl().trigger_realtime_profiler_sync_check();
     }
-    // Takes the API lock itself.
-    mesh_device_->impl().release_completed_workloads(*this, finished_sub_device_ids);
+
+    // Barrier across all active hosts of the mesh
+    active_distributed_context_->barrier();
+
+    mesh_device_->impl().release_completed_workloads_nolock(
+        *this, buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids));
 }
 
 bool FDMeshCommandQueue::write_shard_to_device(
