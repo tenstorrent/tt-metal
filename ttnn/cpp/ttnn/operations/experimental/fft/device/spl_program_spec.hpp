@@ -125,6 +125,11 @@ inline Group<DFBBinding> writer_bindings() {
 }
 
 inline Group<DFBBinding> compute_bindings() {
+    // Compute both PRODUCES and CONSUMES TW_ODD and TMP within the
+    // butterfly / cmul pipeline, so both ends must be bound.  Metal 2.0
+    // ProgramSpec validation rejects any CB without at least one
+    // declared consumer (see apply_twiddles_shared.hpp for the same
+    // pattern).
     return Group<DFBBinding>{
         {.dfb_spec_name = EVEN_R, .accessor_name = "even_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = EVEN_I, .accessor_name = "even_i", .endpoint_type = DFBEndpointType::CONSUMER},
@@ -137,9 +142,13 @@ inline Group<DFBBinding> compute_bindings() {
         {.dfb_spec_name = OUT1_R, .accessor_name = "out1_r", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = OUT1_I, .accessor_name = "out1_i", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = TW_ODD_R, .accessor_name = "tw_odd_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TW_ODD_R, .accessor_name = "tw_odd_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = TW_ODD_I, .accessor_name = "tw_odd_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TW_ODD_I, .accessor_name = "tw_odd_i", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = TMP_R, .accessor_name = "tmp_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TMP_R, .accessor_name = "tmp_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = TMP_I, .accessor_name = "tmp_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TMP_I, .accessor_name = "tmp_i", .endpoint_type = DFBEndpointType::CONSUMER},
     };
 }
 
