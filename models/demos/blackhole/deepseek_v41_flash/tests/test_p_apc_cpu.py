@@ -1407,6 +1407,53 @@ def test_resume_contract_order_ring_carry_and_history(fk, monkeypatch):
     _all_refs_zero(pa)
 
 
+class FakeTailP(FakeRingP):
+    """+ tail's row-6 hook ``carry_restored(user, part, h, layers)`` (state/pone_apc_to_tail.md)"""
+
+    def carry_restored(self, user, part, h, layers):
+        self.calls.append(("carry_restored", user, part, int(h), tuple(layers)))
+
+
+@pytest.mark.parametrize("ext,want_b", [(1500, True), (6000, False)])
+def test_carry_restored_after_each_part(fk, monkeypatch, ext, want_b):
+    """row 6: the backend hears "the carry of these layers at h is complete" once per restored part, after that part's ring writes; part B only
+    when the hit needs it (h > p0) and its record exists"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.setenv("PONE_APC_PART_B", "4-5")
+    monkeypatch.setenv("PONE_APC_ZONE", "2560")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_B", "8")
+    monkeypatch.setenv("PONE_APC_B_RULE", "tip")
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeTailP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m))
+    t1 = _toks(77, 9000)
+    _request(be, m, 0, "t1", t1, 0)
+    assert not [c for c in p.calls if c[0] == "carry_restored"]  # (a miss: nothing restored)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(78, ext)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    assert hit > 0
+    user = pa.idx.reservation("r").user
+    p.calls.clear()
+    assert be.begin(user, "r", hit, len(t2), False) == hit
+    done = [c for c in p.calls if c[0] == "carry_restored"]
+    parts = [c[2] for c in done]
+    assert parts == (["A", "B"] if want_b else ["A"]), (hit, parts)
+    for c in done:
+        assert c[1] == user and c[3] == hit and c[4] == tuple(pa.parts[c[2]])
+        i = p.calls.index(c)
+        # (after every ring write of that part)
+        assert {x[2] for x in p.calls[:i] if x[0] == "put_carry"} >= set(pa.parts[c[2]])
+        assert not [x for x in p.calls[i + 1 :] if x[0] == "put_carry" and x[2] in pa.parts[c[2]]]
+    assert (user in pa.bcarry) == want_b
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
 def test_seed_history_sets_the_slot_history_and_image_sentinels():
     from types import SimpleNamespace
 

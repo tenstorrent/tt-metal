@@ -1023,11 +1023,13 @@ class PoneApc(APM.PagedApc):
                 rebuild_head(ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
                 self.stats["head_rebuilds"] += 1
 
-    def restore_carry(self, user, plan, put_carry=None, halo_dst=None):
+    def restore_carry(self, user, plan, put_carry=None, halo_dst=None, on_part=None):
         """the hit's halo records (part A; part B when the hit needs it) -> P's carry at h. ``put_carry(layer, rows, end)``: the store's ring write
         for the bound user (ST-3: P's carry at a chunk start is read from rel7's rings): each layer's record is restored into a persistent staging
         tensor (``stage``, [1, 1, 128, 512] per layer, the user's mesh row) and written to the user's ring slots of positions [h - 128, h). Else
-        ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind."""
+        ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind. ``on_part(part, h, layers)`` after each
+        part's records are written (tail's row 6: "the carry of these layers at h is complete"; state/pone_apc_to_tail.md).
+        """
         b = int(user)
         U = int(self.model.U)
         h = int(plan.hit_tokens)
@@ -1044,6 +1046,8 @@ class PoneApc(APM.PagedApc):
                 continue
             if part == "B":
                 self.bcarry[b] = h
+            if on_part is not None:
+                on_part(part, h, list(self.hs.layers[part]))
 
     def restore_host(self, user, plan, total, tokens):
         """host state of the hit: rel7's Engram history [0, h) (rel7 parity) and the halo pin release"""
@@ -1236,11 +1240,13 @@ class ApcBackend:
         if plan is not None:
             put = getattr(self.inner, "put_carry", None)
             dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
+            done = getattr(self.inner, "carry_restored", None)
             self.apc.restore_carry(
                 u,
                 plan,
                 put_carry=(lambda L, rows, end: put(u, L, rows, end)) if put is not None else None,
                 halo_dst=dst,
+                on_part=(lambda part, hh, layers: done(u, part, hh, layers)) if done is not None else None,
             )
             self.pending_restore[u] = (plan, int(total), t0)
         self.pos[u] = h
