@@ -503,26 +503,54 @@ void kernel_main() {
         }
         return (kb - pf_from + 1) * GM_PREFETCH_ROWS;
     };
-    uint32_t epi_next = 0;     // rows of the current block pushed or in flight
-    bool epi_pending = false;  // one row read in flight (GM_RES_TRID), its slots reserved, not pushed yet
+    // Refinement 5 (host RESIDUAL_STREAM_INFLIGHT -> GM_RES_INFLIGHT): the rows the stream keeps in flight. Each
+    // pending row has its slots reserved (cumulative reserve), its reads under its own trid, and is retired (barrier +
+    // push) oldest first. The trailing stream after the walk was one row (block_n tiles) per round trip: per-core
+    // latency- bound, a y-gradient over the grid. 1: one row (the Phase 0 stream). Clamped to the CB's rows.
+#ifndef GM_RES_EAGER_SERVE
+#define GM_RES_EAGER_SERVE 0
+#endif
+#ifndef GM_RES_INFLIGHT
+#define GM_RES_INFLIGHT 1
+#endif
+    constexpr uint32_t res_inflight =
+        GM_RES_INFLIGHT < 1 ? 1 : (GM_RES_INFLIGHT < residual_rows ? GM_RES_INFLIGHT : residual_rows);
+    static_assert(res_inflight <= 8, "trids GM_RES_TRID, 3 .. 9");
+    auto res_trid = [](uint32_t p) -> uint32_t { return p == 0 ? GM_RES_TRID : 2 + p; };
+    uint32_t epi_next = 0;  // rows of the current block pushed or in flight
+    uint32_t epi_pend = 0;  // rows in flight: reserved and read (trids), not pushed yet
+    uint32_t epi_head = 0;  // trid ring position of the oldest pending row
+    // Room for the pending rows plus one more.
     auto epi_room = [&]() {
-        return cb_pages_reservable_at_back(cb_residual_tiles, row_tiles) &&
-               (!gate_full || cb_pages_reservable_at_back(cb_gate_tiles, row_tiles));
+        const uint32_t pages = (epi_pend + 1) * row_tiles;
+        return cb_pages_reservable_at_back(cb_residual_tiles, pages) &&
+               (!gate_full || cb_pages_reservable_at_back(cb_gate_tiles, pages));
+    };
+    // The L1 address of pending row `p` of `cb` (the write pointer is on a row boundary: the CB holds whole rows).
+    auto epi_slot = [&](uint32_t cb, uint32_t row_bytes_cb, uint32_t p) {
+        uint32_t l1 = get_write_ptr(cb) + p * row_bytes_cb;
+        if (l1 >= get_local_cb_interface(cb).fifo_limit) {
+            l1 -= get_local_cb_interface(cb).fifo_size;
+        }
+        return l1;
     };
     // Reserve the next row's slots (the caller checked or waits for room) and issue its reads; a row past the
     // tensor (ragged edge block) is pushed unread.
     auto epi_issue = [&](uint32_t trow0, uint32_t blk_rows, uint32_t out_col, uint32_t blk_cols) {
-        cb_reserve_back(cb_residual_tiles, row_tiles);
+        const uint32_t pages = (epi_pend + 1) * row_tiles;
+        cb_reserve_back(cb_residual_tiles, pages);
         if constexpr (gate_full) {
-            cb_reserve_back(cb_gate_tiles, row_tiles);
+            cb_reserve_back(cb_gate_tiles, pages);
         }
         if (epi_next < blk_rows) {
-            dataflow_kernel_lib::set_read_trid(noc, GM_RES_TRID);
+            uint32_t ring = epi_head + epi_pend;
+            ring = ring < res_inflight ? ring : ring - res_inflight;
+            dataflow_kernel_lib::set_read_trid(noc, res_trid(ring));
             out_rows::read_row(
                 r_acc,
                 tensor_n_tiles,
                 r_tile_bytes,
-                get_write_ptr(cb_residual_tiles),
+                epi_slot(cb_residual_tiles, row_tiles * r_tile_bytes, epi_pend),
                 trow0 + epi_next,
                 out_col,
                 blk_cols,
@@ -532,7 +560,7 @@ void kernel_main() {
                     g_acc,
                     tensor_n_tiles,
                     g_tile_bytes,
-                    get_write_ptr(cb_gate_tiles),
+                    epi_slot(cb_gate_tiles, row_tiles * g_tile_bytes, epi_pend),
                     trow0 + epi_next,
                     out_col,
                     blk_cols,
@@ -541,16 +569,21 @@ void kernel_main() {
             dataflow_kernel_lib::set_read_trid(noc, 0);
         }
         ++epi_next;
-        epi_pending = true;
+        ++epi_pend;
+    };
+    // Retire the oldest pending row: its reads landed, push it.
+    auto epi_retire = [&]() {
+        dataflow_kernel_lib::async_read_barrier_with_trid(noc, res_trid(epi_head));
+        cb_push_back(cb_residual_tiles, row_tiles);
+        if constexpr (gate_full) {
+            cb_push_back(cb_gate_tiles, row_tiles);
+        }
+        epi_head = epi_head + 1 < res_inflight ? epi_head + 1 : 0;
+        --epi_pend;
     };
     auto epi_flush = [&]() {
-        if (epi_pending) {
-            dataflow_kernel_lib::async_read_barrier_with_trid(noc, GM_RES_TRID);
-            cb_push_back(cb_residual_tiles, row_tiles);
-            if constexpr (gate_full) {
-                cb_push_back(cb_gate_tiles, row_tiles);
-            }
-            epi_pending = false;
+        while (epi_pend != 0) {
+            epi_retire();
         }
     };
     // prefetch_epilogue_rows: after a K delivery, up to GM_PREFETCH_ROWS rows into FREE slots only (never blocks a
@@ -566,15 +599,20 @@ void kernel_main() {
     };
     // stream_epilogue_rows: the block's remaining rows, blocking on residual space -- serving any posted tail batch
     // while it waits (the writer may hold the output CB for this reader's share, and compute frees residual space only
-    // as it packs output).
+    // as it packs output). Up to res_inflight rows in flight: issue into every free slot, then retire the oldest.
     auto epi_stream = [&](uint32_t trow0, uint32_t blk_rows, uint32_t out_col, uint32_t blk_cols) {
-        epi_flush();
-        while (epi_next < block_m_tiles) {
-            while (!epi_room()) {
-                try_serve();
+        while (epi_next < block_m_tiles || epi_pend != 0) {
+            if constexpr (GM_RES_EAGER_SERVE != 0) {
+                try_serve();  // a posted tail batch first: the writer (and so compute's output CB) waits on it
             }
-            epi_issue(trow0, blk_rows, out_col, blk_cols);
-            epi_flush();
+            while (epi_next < block_m_tiles && epi_pend < res_inflight && epi_room()) {
+                epi_issue(trow0, blk_rows, out_col, blk_cols);
+            }
+            if (epi_pend != 0) {
+                epi_retire();
+            } else {
+                try_serve();  // no room and nothing in flight: compute frees residual space as it packs output
+            }
         }
         epi_next = 0;  // the next block's rows
     };

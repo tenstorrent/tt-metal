@@ -91,7 +91,14 @@ PREFETCH_ROWS_PER_DELIVERY = 1
 # operand rings' fill for DRAM; RESIDUAL_PREFETCH_SPREAD paces the rows evenly over the deliveries left instead of one
 # per delivery. 0 / False: one row per delivery from the first delivery.
 RESIDUAL_PREFETCH_FROM = 5
-RESIDUAL_PREFETCH_SPREAD = False
+RESIDUAL_PREFETCH_SPREAD = True
+# The residual (+ full gate) stream's rows in flight (Refinement 5; reader GM_RES_INFLIGHT, clamped to the CB's rows): the
+# rows not prefetched during the walk stream after it, each row's reads under its own trid, retired oldest first. 1 is
+# one row per round trip (latency-bound: on Qwen wo the trailing stream ran 40-128 us by core row, a y-gradient).
+RESIDUAL_STREAM_INFLIGHT = 1
+# ... and whether the trailing stream serves a posted tail-write batch on every pass (reader GM_RES_EAGER_SERVE), not
+# only while it waits for residual space. Both measured flat on Qwen wo (the trailing traffic is DRAM-bound): parked.
+RESIDUAL_STREAM_EAGER_SERVE = False
 # S5 before S2 (Refinement 3, op_design.md perf lamp "Overlap (epilogue tail)" (a)): on a multi-K-block walk whose S5
 # left part of the block's residual (+ full gate) to trail the walk, narrow block_k -- down to this many tiles, never
 # below what the whole block's residual needs, the block and the walk's regime unchanged -- and give the L1 it frees to
@@ -102,6 +109,11 @@ RESIDUAL_FIRST_K_FLOOR = 0
 # in at least this many M-blocks, so every block but the last writes its output (and reads its residual) under the next
 # block's walk, at the cost of B re-delivered once per extra M-block. 1: the whole region in one block.
 MIN_M_BLOCKS = 1
+# Refinement 5 (op_design.md perf lamp "Overlap (epilogue tail)"): on a split-lines walk of ONE block per core, the
+# reader's B-line staging buffer lives inside cb_output_tiles (sized to the larger of the two) instead of its own CB.
+# Staging is dead after the reader's last B turn, and compute packs the first output tile only after the last round
+# landed, so the two lifetimes never overlap. The L1 it frees goes to S5 (more residual rows read during the walk).
+STAGE_IN_OUTPUT_CB = True
 
 # ---- Blocking knobs ----
 # Smallest K-block the solve accepts (clamped to tensor_k_tiles). 4 (op_design.md lamp "BLOCK_K_FLOOR"): with the
@@ -308,6 +320,13 @@ TAIL_POLICY = True
 # goes on the NoC with fewer hops to its own bank (per-core bank mask, both RISCs on their own NoC's endpoints).
 # False: TAIL_NC_PCT on every core.
 TAIL_BANK_ROUTE = False
+# Tail row gradient knob (Refinement 5, row_tail_policy; R1 / R1a rect splits, DRAM interleaved output). The reader
+# (NoC0) streams the trailing residual rows AND serves its TAIL_NC_PCT share of the output after them; NoC0 read
+# responses reach the grid's top rows last (they wrap the torus southward), so on Qwen wo the top rows' readers ran
+# ~108 us of residual + ~23 us of writes while their writers idled ~95 us, the bottom rows' ~58 us in all. (first, last):
+# the reader's share in % on the grid's first / last physical row (NoC0 y order), linear in between, as per-core tail
+# tiles (GM_TAIL_POLICY 1). None: TAIL_NC_PCT on every core.
+TAIL_ROW_NC_PCT = None
 # NoC torus (columns, rows) per arch, for bank_tail_policy's hop counts (Blackhole only: measured there).
 TAIL_POLICY_TORUS = {"BLACKHOLE": (17, 12)}
 # ... and its DRAM columns (virtual x), for bank_route_policy's endpoint (the DRAM column nearest a bank's worker).
@@ -996,9 +1015,35 @@ def _prefetch_rings(blk: "Blocking"):
     return R1A_INJECTOR_AHEAD > 1 and blk.depth_act == blk.depth_weight >= R1A_PREFETCH_DEPTH
 
 
-def staging_bytes(geom: Geometry, blk: "Blocking"):
-    """The split lines' staging buffers: one K-block of each operand."""
-    return blk.act_kblock_tiles * geom.a_tile_bytes + blk.weight_kblock_tiles * geom.b_tile_bytes
+def _one_block_per_core(grid: GridChoice, blk: "Blocking"):
+    return _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles) == 1
+
+
+def stage_in_output(grid: GridChoice, blk: "Blocking"):
+    """STAGE_IN_OUTPUT_CB: the B line's staging buffer is aliased into cb_output_tiles (split lines, one block per
+    core -- a second block's walk would still stage B while the first block's output packs -- and unbatched writes)."""
+    return STAGE_IN_OUTPUT_CB and blk.line_staging and blk.write_batch == 1 and _one_block_per_core(grid, blk)
+
+
+def output_cb_pages(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+    """cb_output_tiles' pages: DEPTH_OUT write batches, or (stage_in_output) enough whole batches to hold the B line's
+    staging buffer (the CB wraps on a push quantum)."""
+    quantum = blk.write_batch * blk.sb_h * blk.block_n_tiles
+    pages = DEPTH_OUT * quantum
+    if stage_in_output(grid, blk):
+        stage = blk.weight_kblock_tiles * geom.b_tile_bytes
+        pages = max(pages, _cdiv(stage, quantum * geom.o_tile_bytes) * quantum)
+    return pages
+
+
+def staging_bytes(geom: Geometry, blk: "Blocking", grid: GridChoice = None):
+    """The split lines' staging buffers: one K-block of each operand. Under stage_in_output (needs `grid`) the B line's
+    costs only what it grows cb_output_tiles past its nominal DEPTH_OUT batches."""
+    a_stage = blk.act_kblock_tiles * geom.a_tile_bytes
+    if grid is not None and stage_in_output(grid, blk):
+        nominal = DEPTH_OUT * blk.write_batch * blk.sb_h * blk.block_n_tiles
+        return a_stage + (output_cb_pages(geom, grid, blk) - nominal) * geom.o_tile_bytes
+    return a_stage + blk.weight_kblock_tiles * geom.b_tile_bytes
 
 
 def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
@@ -1662,7 +1707,7 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
                 depth_weight=staged.depth_weight,
                 depth_act=staged.depth_act,
             )
-            + staging_bytes(geom, staged)
+            + staging_bytes(geom, staged, grid)
             <= budget
         )
         same_block = (staged.block_m_tiles, staged.block_n_tiles) == (blk.block_m_tiles, blk.block_n_tiles)
@@ -1706,8 +1751,10 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
         True,
         depth_weight=blk.depth_weight,
         depth_act=blk.depth_act,
-    ) + (staging_bytes(geom, blk) if blk.line_staging else 0)
-    for batch in sorted((d for d in _divisors(groups) if d <= OUT_WRITE_BATCH_ROW_GROUPS), reverse=True):
+    ) + (staging_bytes(geom, blk, grid) if blk.line_staging else 0)
+    # (stage_in_output prices an unbatched output CB: batching would un-alias the staging.)
+    max_batch = 1 if stage_in_output(grid, blk) else OUT_WRITE_BATCH_ROW_GROUPS
+    for batch in sorted((d for d in _divisors(groups) if d <= max_batch), reverse=True):
         if base + DEPTH_OUT * (batch - 1) * row_group_bytes <= budget:
             blk = replace(blk, write_batch=batch)
             base += DEPTH_OUT * (batch - 1) * row_group_bytes
@@ -1727,18 +1774,20 @@ def _residual_first(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int
     da, dw = blk.depth_act, blk.depth_weight
     # Everything but the K-proportional rings (and the split lines' staging) and the residual rows above the minimum.
     extra = DEPTH_OUT * (blk.write_batch - 1) * blk.sb_h * bn * geom.o_tile_bytes
-    fixed = _footprint(geom, bm, bn, 0, True, depth_weight=dw, depth_act=da) + extra
-    per_k = da * bm * geom.a_tile_bytes + dw * bn * geom.b_tile_bytes
-    if blk.line_staging:
-        per_k += bm * geom.a_tile_bytes + bn * geom.b_tile_bytes  # staging_bytes: one K-block of each operand
+
+    def walk_bytes(bk):  # F at block_k = bk with the minimum residual rows (+ the split lines' staging)
+        c = replace(blk, block_k_tiles=bk)
+        staged = staging_bytes(geom, c, grid) if blk.line_staging else 0
+        return _footprint(geom, bm, bn, bk, True, depth_weight=dw, depth_act=da) + extra + staged
+
     whole_rows = max(0, bm - blk.min_residual_rows) * bn * geom.row_bytes_per_col
-    bk_whole = (budget - fixed - whole_rows) // per_k if budget >= fixed + whole_rows else 0
+    bk_whole = max((bk for bk in range(1, blk.block_k_tiles + 1) if walk_bytes(bk) + whole_rows <= budget), default=0)
     bk_max = min(blk.block_k_tiles, max(bk_whole, min(geom.tensor_k_tiles, RESIDUAL_FIRST_K_FLOOR)))
     if bk_max >= blk.block_k_tiles:
         return blk
     bk, nkb, last = _k_split(geom.tensor_k_tiles, bk_max)
     cand = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last, residual_rows=0)
-    cand = _solve_residual_rows(geom, grid, cand, fixed + bk * per_k, budget)
+    cand = _solve_residual_rows(geom, grid, cand, walk_bytes(bk), budget)
     mode = operand_mode(geom, grid, blk)
     same = (
         operand_mode(geom, grid, cand) == mode
@@ -2108,7 +2157,7 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
     # R1_B_MCAST (Refinement 19, R1e): B's one delivery needs one slot (B is resident), plus the rows' tail pages.
     b_mcast = r1_b_mcast(dg, grid, blk)
     row_tail = r1e_row_tail(geom, bn) if b_rows_ride_tail(dg, grid, blk) else 0
-    out_pages = DEPTH_OUT * blk.write_batch * blk.sb_h * bn
+    out_pages = output_cb_pages(geom, grid, blk)  # DEPTH_OUT batches (stage_in_output: >= the B line's staging)
     rows = blk.rows_resident  # S5
 
     # ---- CBs: every page count derives from the block / depth knobs ----
@@ -2158,7 +2207,8 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
     if split:
         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
         cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.act_kblock_tiles, core_ranges))
-        cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.weight_kblock_tiles, core_ranges))
+        if not stage_in_output(grid, blk):  # else the B line stages in cb_output_tiles (dead until the epilogue)
+            cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.weight_kblock_tiles, core_ranges))
     act_offset, weight_offset = injector_offsets(grid)
     writer_ct = _writer_ct(
         blk,
@@ -2183,6 +2233,8 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
     # TAIL_BANK_ROUTE: per-core bank mask of the reader's tail tiles (GM_TAIL_POLICY 2), same runtime-arg slot.
     route_pol = bank_route_policy(dg, grid, out, cores, perm) if tail_pol is None else None
     tail_pol = tail_pol if route_pol is None else route_pol
+    if tail_pol is None:
+        tail_pol = row_tail_policy(grid, blk, out, cores)  # TAIL_ROW_NC_PCT: the same slot, GM_TAIL_POLICY 1
     for i, j, core in cores:
         row0 = i * grid.core_m_tiles
         rows_valid = min(grid.core_m_tiles, geom.tensor_m_tiles - row0)
@@ -2281,7 +2333,7 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
             k.defines = list(k.defines) + [
                 ("GM_R1A_SPLIT", "1"),
                 ("GM_R1A_DEPTH", str(blk.depth_weight)),
-                ("GM_LINE_STAGE_CB", str(CB_WEIGHT_STAGE)),
+                ("GM_LINE_STAGE_CB", str(CB_OUTPUT_TILES if stage_in_output(grid, blk) else CB_WEIGHT_STAGE)),
                 ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
                 ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
             ]
@@ -2329,7 +2381,7 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
             ttnn.attach_absent_mcast(writer, name)
     _attach_tail_split(descriptor, readers, writer, core_ranges, blk, bn, geom, out)
     if tail_pol is not None:
-        route = route_pol is not None
+        route = route_pol is not None  # (else bank_tail_policy / row_tail_policy: reader tiles, GM_TAIL_POLICY 1)
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_TAIL_POLICY", "2" if route else "1")]
             if route:
@@ -2345,6 +2397,12 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
             ]
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(U))]
     _attach_k_head_ramp(readers, compute, blk, mode, writer if split else None)
+    if RESIDUAL_STREAM_INFLIGHT > 1:
+        for k in readers:
+            k.defines = list(k.defines) + [("GM_RES_INFLIGHT", str(RESIDUAL_STREAM_INFLIGHT))]
+    if RESIDUAL_STREAM_EAGER_SERVE:
+        for k in readers:
+            k.defines = list(k.defines) + [("GM_RES_EAGER_SERVE", "1")]
     if RESIDUAL_PREFETCH_FROM or RESIDUAL_PREFETCH_SPREAD:
         for k in readers:
             k.defines = list(k.defines) + [
@@ -2433,6 +2491,25 @@ def _bank_hops(dev, banks, adjacent=False):
         return h0, h1
 
     return hops
+
+
+def row_tail_policy(grid: GridChoice, blk: "Blocking", out, cores):
+    """TAIL_ROW_NC_PCT: {(x, y): (reader tiles of every tail row,)}, the reader's share interpolated linearly from the
+    grid's first to its last physical row (NoC0 y order). None when off, on a bank / zone split, or for an output not
+    interleaved in DRAM (TAIL_NC_PCT)."""
+    if TAIL_ROW_NC_PCT is None or grid.placement in ("bank", "zones"):
+        return None
+    mc = out.memory_config()
+    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return None
+    first, last = TAIL_ROW_NC_PCT
+    ys = sorted({core.y for _, _, core in cores})
+    span = max(1, len(ys) - 1)
+    w = blk.block_n_tiles
+    return {
+        (core.x, core.y): (int(w * (first + (last - first) * ys.index(core.y) / span) + 50) // 100,)
+        for _, _, core in cores
+    }
 
 
 def bank_route_policy(geom: Geometry, grid: GridChoice, out, cores, perm):
