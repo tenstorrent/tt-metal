@@ -362,10 +362,10 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
         ASSERT(
             noc_unicast_scatter_command_header.chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS &&
             noc_unicast_scatter_command_header.chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
-    }
-    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
         packet_header->command_fields.unicast_scatter_write.chunk_count =
             noc_unicast_scatter_command_header.chunk_count;
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
         for (uint8_t i = 0; i < noc_unicast_scatter_command_header.chunk_count; ++i) {
             packet_header->command_fields.unicast_scatter_write.noc_address[i] =
                 noc_unicast_scatter_command_header.noc_address[i];
@@ -450,9 +450,9 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(
         ASSERT(
             command_header.chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS &&
             command_header.chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
+        packet_header->command_fields.unicast_scatter_write.chunk_count = command_header.chunk_count;
     }
     if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
-        packet_header->command_fields.unicast_scatter_write.chunk_count = command_header.chunk_count;
         for (uint8_t i = 0; i < command_header.chunk_count; ++i) {
             packet_header->command_fields.unicast_scatter_write.noc_address[i] = command_header.noc_address[i];
         }
