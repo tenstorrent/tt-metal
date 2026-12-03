@@ -82,7 +82,8 @@ void write_size_runtime_args(
     Program& program,
     const DitFusedDistributedGroupnormSharedVariables& shared,
     const Tensor& input,
-    uint32_t num_channels_per_group) {
+    uint32_t num_channels_per_group,
+    float padded_to_real_ratio) {
     const auto& shape = input.padded_shape();
     const uint32_t W = shape[-1];
     const uint32_t H = static_cast<uint32_t>(shape.volume() / W);
@@ -119,6 +120,7 @@ void write_size_runtime_args(
     common[gn_size_args::PAD_ROW_VALID_ROWS] = has_pad_rows ? logical_H - ((Ht - 1) * TILE_HEIGHT) : TILE_HEIGHT;
     common[gn_size_args::PAD_STATS_SCALE] =
         std::bit_cast<uint32_t>(static_cast<float>(H) / static_cast<float>(logical_H));
+    common[gn_size_args::MESH_PAD_STATS_SCALE] = std::bit_cast<uint32_t>(padded_to_real_ratio);
     const auto write_common = [&](KernelHandle kernel) {
         auto& args = GetCommonRuntimeArgs(program, kernel);
         for (uint32_t i = 0; i < gn_size_args::NUM_ARGS; ++i) {
@@ -1181,7 +1183,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         .num_actual_rows = num_actual_rows,
         .col_replication = col_replication,
     };
-    write_size_runtime_args(program, shared, input_tensor, num_channels_per_group);
+    write_size_runtime_args(
+        program, shared, input_tensor, num_channels_per_group, args.padded_to_real_ratio);
     return {std::move(program), std::move(shared)};
 }
 
@@ -1288,7 +1291,11 @@ void DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments
         // The program serves every spatial size with this grid, so the
         // size-dependent args follow the input on every call.
         write_size_runtime_args(
-            program, shared, tensor_args.input, tensor_args.input.padded_shape()[-1] / operation_attributes.num_groups);
+            program,
+            shared,
+            tensor_args.input,
+            tensor_args.input.padded_shape()[-1] / operation_attributes.num_groups,
+            operation_attributes.padded_to_real_ratio);
     }
 }
 
