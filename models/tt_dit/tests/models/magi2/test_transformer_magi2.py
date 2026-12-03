@@ -429,11 +429,19 @@ def test_expert_kernel_time(mesh_device):
             res["routing_index_ms"] = timed(lambda: expert_kernel.routing_index(wl))
             res["x_to_rm_ms"] = timed(lambda: ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm))
             _, _, tables = expert_kernel.routing_index(wl)
-            for cp in (0, 1):
-                expert_kernel.CFG["cpipe"] = cp
-                res[f"combine_idx_ms[cpipe={cp}]"] = timed(
+            ref_c = None
+            for cp, cd in ((0, 0), (1, 0), (0, 1)):
+                expert_kernel.CFG.update(cpipe=cp, cdense=cd)
+                res[f"combine_idx_ms[cpipe={cp},cdense={cd}]"] = timed(
                     lambda: expert_kernel.combine_idx(y, wl, tables, min(core.top_k, ec)))
-            expert_kernel.CFG["cpipe"] = 0
+                c_out = first(expert_kernel.combine_idx(y, wl, tables, min(core.top_k, ec))).flatten()
+                if ref_c is None:
+                    ref_c = c_out
+                else:
+                    res[f"combine_idx_maxdiff[cpipe={cp},cdense={cd}]"] = (c_out - ref_c).abs().max().item()
+                    res[f"combine_idx_pcc[cpipe={cp},cdense={cd}]"] = round(
+                        torch.corrcoef(torch.stack([c_out, ref_c]))[0, 1].item(), 8)
+            expert_kernel.CFG.update(cpipe=0, cdense=0)
         ttnn.deallocate(y)
         logger.info(f"EXPERT KERNEL zipf {s} parts: {res}")
         outs = {}
