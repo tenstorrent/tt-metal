@@ -9983,7 +9983,8 @@ def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
     """Program-cache hits whose tensors sit at new addresses with new contents. A hit rewrites only the buffer
     bindings that changed since the last call, so the calls move every tensor (A -> B), move them back (B -> A, where a
     stale record would skip the rewrite), move one tensor at a time, and finally run on reallocated tensors. Each output
-    must match torch and, byte for byte, a fresh-cache run of the same inputs."""
+    must match torch and, byte for byte, a fresh-cache run of the same inputs. Ring merges the per-chip programs into
+    one; on Linear the ends' runtime-arg counts differ, the merge declines and the hits patch per-chip programs."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology)
     mesh_device = runtime.mesh_device
     try:
