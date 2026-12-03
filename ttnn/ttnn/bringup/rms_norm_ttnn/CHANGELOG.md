@@ -336,3 +336,11 @@ Source: ai-generated (codegen, `dnijemcevic/rms_norm_replacement_run0` @ `31b0b1
 - Files: `kernels/rms_norm_reduce_local.hpp` (new), `kernels/rms_norm_sticks_local.hpp` (new),
   `kernels/rms_norm_ttnn_compute.cpp`, `kernels/rms_norm_ttnn_reader.cpp`, `kernels/rms_norm_ttnn_writer.cpp`,
   `rms_norm_ttnn_program_descriptor.py`
+
+### 2026-12-03: support-refusal types from `ttnn.bringup._contract` (deepseek_v41_flash_d_p FIX.49)
+- What: the Python op, its unit test and the nanobind exception translator take `UnsupportedAxisValue` /
+  `ExcludedCell` from the shared `ttnn/ttnn/bringup/_contract.py` instead of `ttnn.operations._op_contract`.
+- Why: `_op_contract.py` exists on llk_helper_library only; the fork must build and run on main. `_contract` re-exports
+  the `_op_contract` classes where they exist (same objects, behaviour unchanged here) and else defines the same
+  NotImplementedError hierarchy.
+- Files: the fork's Python op, `*_nanobind.cpp`, `device/*_device_operation_types.hpp` (comment), one unit test.

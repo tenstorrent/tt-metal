@@ -1952,6 +1952,59 @@ tasks:
       ladder_lanes8x1k_tok_s_p*: '> 0'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
+- id: FIX.49
+  title: 'OWNER 2026-12-02 (standalone DS4.1, follow-up): the last two llk_helper_library-only dependencies of DeepSeek''s
+    forks (up_front_compile.hpp in the rotary fork; ttnn.operations._op_contract in mhc_pre / mhc_post / rms_norm)'
+  step: overseer_fix
+  role: overseer
+  precheck: false
+  deps:
+  - MN.1
+  gate:
+    cmd: BRINGUP_TASK=MN.1 BRINGUP_CHUNK=5120 CROSS_LABEL=bt_mn1_5120 CROSS_REF_LABEL=mb_cl1_5120 scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_TASK=MN.1 BRINGUP_CHUNK=5120
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py && BRINGUP_TASK=MN.1
+      BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
+      && BRINGUP_TASK=MN.1 BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+      determinism_max_abs_diff*: == 0
+      contract_checks_failed*: == 0
+  device: true
+  paths:
+  - ttnn/ttnn/bringup/rms_norm_ttnn
+  - ttnn/ttnn/bringup/mhc_pre_ttnn
+  - ttnn/ttnn/bringup/ckv_bfp4_ttnn
+  - ttnn/cpp/ttnn/operations/ckv_bfp4_rows
+  - ttnn/ttnn/bringup
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MN.1_report.md
+  - ttnn/ttnn/bringup/rotary_embedding_indexed
+  - ttnn/ttnn/bringup/mhc_post_ttnn
+  brief:
+    details: 'MN.1 (standalone DS4.1) missed two dependencies on files that exist on origin/llk_helper_library but NOT on
+      origin/main (check: git cat-file -e origin/main:<path>): (a) ttnn/api/ttnn/up_front_compile.hpp (the up-front JIT precompile;
+      Marko Staletovic, #55962): ttnn/ttnn/bringup/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp:29
+      includes it and :877-879 uses ttnn::up_front_compile::should_defer_compile() and the 3-argument Program(..., defer_compile).
+      (b) ttnn/ttnn/operations/_op_contract.py (ExcludedCell, UnsupportedAxisValue): imported by ttnn/ttnn/bringup/mhc_pre_ttnn/mhc_pre.py:20,
+      mhc_post_ttnn/mhc_post.py:17, and looked up from C++ via nb::module_::import_("ttnn.operations._op_contract") in rms_norm_ttnn_nanobind.cpp:235
+      and mhc_pre_ttnn_nanobind.cpp:63 (also the tests under those forks). GOAL (owner): DeepSeek''s forks build and run on
+      main without these files, while behaviour on THIS branch stays identical. DO NOT edit or remove up_front_compile.hpp,
+      _op_contract.py, kernel_lib or LLK. Approach: (a) guard with #if __has_include("ttnn/up_front_compile.hpp") ... use
+      it ... #else the 2-argument Program, no deferral #endif (precompile is a compile-time-scheduling feature, output-neutral).
+      (b) a fork-local exceptions module (e.g. ttnn/ttnn/bringup/<fork>/_contract.py or one shared file under ttnn/ttnn/bringup)
+      defining ExcludedCell / UnsupportedAxisValue with the same base classes and fields as _op_contract.py, used by the forks''
+      Python and nanobind lookups (or try the _op_contract import and fall back to the local classes); keep the raised types''
+      behaviour (NotImplementedError subclass) unchanged. Then grep every DeepSeek fork / native op once more for any other
+      include or import of a file absent on origin/main but present on origin/llk_helper_library (compare git ls-tree of both
+      refs for every include / import the forks make) and fix the same way or list it in BREADCRUMBS under the MN.1 entry.
+      One rebuild. Gate: MN.1''s (5120 cross-branch bit identity, determinism, contract).'
+    gate_tasks:
+    - MN.1
 - id: FIX.48
   title: 'OWNER 2026-12-02 (approved): update the frozen contract test test_cache_starts for the 8x4 snapshot window (WINDOW_KV_KEEP=snapshot128)'
   step: overseer_fix
@@ -1959,6 +2012,7 @@ tasks:
   precheck: false
   deps:
   - MN.1P
+  - FIX.49
   gate:
     cmd: BRINGUP_TASK=VF.1 BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_cache_starts.py
     metrics:

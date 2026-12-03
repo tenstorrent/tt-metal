@@ -30,7 +30,7 @@ import ttnn
 
 from eval.sharding import auto_shard_config, shard_config
 from ttnn.bringup.rms_norm_ttnn import torch_rms_norm_ttnn
-from ttnn.operations._op_contract import UnsupportedAxisValue
+from ttnn.bringup._contract import UnsupportedAxisValue
 
 rms_norm = ttnn.bringup.rms_norm
 _ML = ttnn.TensorMemoryLayout

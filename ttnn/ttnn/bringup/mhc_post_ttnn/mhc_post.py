@@ -14,7 +14,7 @@ import math
 
 import ttnn
 
-from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
+from ttnn.bringup._contract import ExcludedCell, UnsupportedAxisValue
 
 from .mhc_post_program_descriptor import TILE_HW, create_program_descriptor
 

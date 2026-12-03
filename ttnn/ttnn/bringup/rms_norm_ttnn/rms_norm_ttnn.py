@@ -65,7 +65,7 @@ from typing import Any, Optional
 
 import ttnn
 
-from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
+from ttnn.bringup._contract import ExcludedCell, UnsupportedAxisValue
 
 from .rms_norm_ttnn_program_descriptor import (
     _div_up,

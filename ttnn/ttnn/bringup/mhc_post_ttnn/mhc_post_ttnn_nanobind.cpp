@@ -52,7 +52,7 @@ void bind_mhc_post_ttnn(nb::module_& mod) {
                 PyObject* cls = PyExc_NotImplementedError;
                 nb::object contract;
                 try {
-                    contract = nb::module_::import_("ttnn.operations._op_contract").attr("UnsupportedAxisValue");
+                    contract = nb::module_::import_("ttnn.bringup._contract").attr("UnsupportedAxisValue");
                     cls = contract.ptr();
                 } catch (...) {
                     PyErr_Clear();

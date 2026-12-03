@@ -1773,3 +1773,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 ## 00:23 UTC: hand-off pages published; follow-up fix queued
 - Agent survey of the cleaned tree. Provenance page republished (https://claude.ai/artifact/TSDay446dstciai54qXTbT, org): ckv_bfp4 default-path error fixed (ckv_bfp4_rows + the rounding header are on it; direct ckv_bfp4/bfp_round calls are switch-gated), moe_tail reachable, removed items marked, stock-code-edits table rebuilt. New mainlining hand-off page (private, owner): https://claude.ai/artifact/2fhZB3ujW48n3e7q81Rije.
 - Survey found the standalone step (MN.1) missed two llk_helper_library-only deps: ttnn/up_front_compile.hpp (rotary fork) and ttnn.operations._op_contract (mhc_pre / mhc_post / rms_norm). Verified (absent on origin/main). Queued FIX.49 (gate MN.1's, paths the four forks): guard / fork-local copies, behaviour identical here, helper lib untouched. Placed at the next task boundary, before the final verification.
+
+## 00:25 UTC: standalone step's 8192 / batching check passed
+- MN.1P PASS (16d5126dc56), including the align() header swap on the device. Next: FIX.49 (last two helper-lib deps), then FIX.48, then the final verification.

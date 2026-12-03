@@ -45,8 +45,8 @@ struct RmsNormInputs {
 
 // The refusals keep the Python op's exception TYPES.  std::invalid_argument surfaces in Python as
 // ValueError (nanobind's built-in translation); UnsupportedAxisError is translated by the binding to
-// ttnn.operations._op_contract.UnsupportedAxisValue (a NotImplementedError); NotImplementedErrorCpp
-// to a plain NotImplementedError.
+// ttnn.bringup._contract.UnsupportedAxisValue (= ttnn.operations._op_contract's where it exists; a
+// NotImplementedError); NotImplementedErrorCpp to a plain NotImplementedError.
 struct ValueErrorCpp : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };

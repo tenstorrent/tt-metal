@@ -2187,3 +2187,33 @@
 - Iteration: no op-level device run (owner: no fork suites on the 8x4); the gate's model-level checks need the full
   model because they compare the whole model's records across branches.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MN.1 --spec $BRINGUP_SPEC --check`.
+
+## FIX.49 (overseer, 2026-12-03): MN.1 follow-up, the last two llk_helper_library-only dependencies
+
+- (a) `ttnn/api/ttnn/up_front_compile.hpp` (absent on origin/main): the rotary fork
+  (`ttnn/ttnn/bringup/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp`) now includes it
+  under `#if __has_include("ttnn/up_front_compile.hpp")` and only then calls `should_defer_compile()` and the
+  3-argument `Program(mesh, spec, defer_compile)`; otherwise the 2-argument `Program(mesh, spec)` (exists on main),
+  no deferral. On this branch the header exists, so the compiled code is the same as before (deferral schedules
+  compiles only, output-neutral).
+- (b) `ttnn/ttnn/operations/_op_contract.py` (absent on origin/main): new shared `ttnn/ttnn/bringup/_contract.py`
+  re-exports `SupportRefusal` / `UnsupportedAxisValue` / `ExcludedCell` from `_op_contract` when it exists (the very
+  same class objects: checked `is` on this branch) and else defines the same hierarchy (SupportRefusal <-
+  NotImplementedError). mhc_pre.py, mhc_post.py, rms_norm_ttnn.py, their three unit tests and the three nanobind
+  exception translators (`nb::module_::import_("ttnn.bringup._contract")`) use it. Host check with `_op_contract`
+  blocked (as on main): the three fork modules import, `UnsupportedAxisValue.__mro__` = [.., SupportRefusal,
+  NotImplementedError, ..].
+- Survey (MN.1 entry addendum): `git ls-tree` of origin/main vs origin/llk_helper_library -> 425 llk-only files;
+  every `#include` / `import` / `import_module` / nanobind `import_` of every file this branch adds over main under
+  ttnn/ttnn/bringup, ttnn/cpp/ttnn/operations and models/demos/deepseek_v41_flash_d_p/tt (1347 files) matched against
+  them: only the two above were real. Left as is (no dependency): comments naming `_op_contract` in
+  pack_fp8_rows / fabric_reduce_scatter nanobind and block_gather / block_keys types (they translate to
+  AssertionError, never import it); the stock `experimental/deepseek_prefill/rotary_embedding_indexed` op includes
+  up_front_compile.hpp on this branch but is a stock op (main's version has no include), DS4.1 calls the fork;
+  `sparse_kv_push` (llk/main-shared GLM op) is only named in a comment in tt/gather_hide.py.
+- Gotcha: a bulk sed of `from ttnn.operations._op_contract import` also rewrote the new module's own try-import into a
+  self-import (circular ImportError -> silent fallback, so the classes were NOT the branch's). Fixed; check
+  `ttnn.bringup._contract.UnsupportedAxisValue is ttnn.operations._op_contract.UnsupportedAxisValue` -> True.
+- Rule 20: no per-chunk value touched. Rule 18: no core change. One rebuild (`./build_metal.sh`, rc 0).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.49 --spec $BRINGUP_SPEC --check`.
+- Gate --check: PASS FIX.49 (cross-branch 5120: 0 mismatches / 0 repeat / 91 compared; determinism 0 on every variant; contract 0 failed).

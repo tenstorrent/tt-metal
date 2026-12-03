@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import ttnn
 
-from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
+from ttnn.bringup._contract import ExcludedCell, UnsupportedAxisValue
 
 from .mhc_pre_program_descriptor import create_program_descriptor
 

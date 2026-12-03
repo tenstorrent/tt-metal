@@ -1,0 +1,73 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [
+  "how to check a fork for files that exist only on another branch (git ls-tree of both refs, match every include / import / nanobind import_ against the difference); MN.1's survey grepped kernel_lib identifiers only and missed a ttnn/api header and a Python module"
+ ],
+ "overseer": [
+  {
+   "id": "FIX.49",
+   "answer": "done",
+   "evidence": "rotary fork: #if __has_include(\"ttnn/up_front_compile.hpp\") else 2-arg Program; new ttnn/ttnn/bringup/_contract.py (re-exports _op_contract classes: `is` True on this branch; fallback hierarchy with _op_contract blocked: UnsupportedAxisValue -> SupportRefusal -> NotImplementedError, fork modules import); 3 fork .py + 3 unit tests + 3 nanobind translators switched; survey of 1347 branch-added files vs 425 llk-only files: no other real dependency (BREADCRUMBS FIX.49). Gate --check: PASS FIX.49 (cross_branch_mismatch_5120 = 0, repeat 0, compared 91; determinism 0; contract_checks_failed 0)."
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; include / import changes only"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "superseded by rule 21; no Python-built program added or touched"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suites run on the 8x4; only host import checks and the gate's model-level units"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder / A/B / perf table in this step"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder in this step"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.49",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T00:39:58",
+  "head": "16d5126dc56",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.49.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.49.overseer.1.json",
+   "ttnn/ttnn/bringup/_contract.py",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/device/mhc_post_ttnn_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/mhc_post.py",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/mhc_post_ttnn_nanobind.cpp",
+   "ttnn/ttnn/bringup/mhc_post_ttnn/tests/unit/test_mhc_post.py",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/device/mhc_pre_ttnn_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/mhc_pre.py",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/mhc_pre_ttnn_nanobind.cpp",
+   "ttnn/ttnn/bringup/mhc_pre_ttnn/tests/unit/test_mhc_pre.py",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/CHANGELOG.md",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/device/rms_norm_ttnn_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/rms_norm_ttnn.py",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/rms_norm_ttnn_nanobind.cpp",
+   "ttnn/ttnn/bringup/rms_norm_ttnn/tests/unit/test_rms_norm_ttnn_residual_output.py",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/CHANGELOG.md",
+   "ttnn/ttnn/bringup/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp"
+  ]
+ }
+}

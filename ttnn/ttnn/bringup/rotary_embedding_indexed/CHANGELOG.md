@@ -148,3 +148,10 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   bit-identical, chain mode == the unfused chains; host a cached call 40.1 us (P1.4's automatic uniform: ~52 us).
 - Files: device/rotary_embedding_indexed_device_operation.{hpp,cpp},
   device/kernels/dataflow/reader_rotary_embedding_indexed_interleaved_start_id.cpp, README.md, ../INDEX.md.
+
+### 2026-12-03: up-front precompile include guarded (deepseek_v41_flash_d_p FIX.49)
+- What: `ttnn/up_front_compile.hpp` is included under `#if __has_include(...)`; without it the program is built with
+  the 2-argument `Program(mesh, spec)` and never deferred.
+- Why: the header exists on llk_helper_library only; the fork must build on main. Deferral only schedules compiles
+  (output-neutral); on this branch the compiled code is unchanged.
+- Files: `device/rotary_embedding_indexed_device_operation.cpp`.

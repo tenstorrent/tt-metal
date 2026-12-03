@@ -316,3 +316,11 @@ two perf-tournament rounds); its golden suite is `eval/golden_tests/mhc_pre` on 
 - Behaviour: bit-identical (the MN.1 gate's cross-branch check: 0 diffs). Cores: unchanged (no new matmul cores).
 - Tests: the deepseek_v41_flash_d_p MN.1 gate on the 8x4; fork regression suites not run on the 8x4 (owner, MN.1).
 - Files: `kernels/mhc_pre_compute.cpp`
+
+### 2026-12-03: support-refusal types from `ttnn.bringup._contract` (deepseek_v41_flash_d_p FIX.49)
+- What: the Python op, its unit test and the nanobind exception translator take `UnsupportedAxisValue` /
+  `ExcludedCell` from the shared `ttnn/ttnn/bringup/_contract.py` instead of `ttnn.operations._op_contract`.
+- Why: `_op_contract.py` exists on llk_helper_library only; the fork must build and run on main. `_contract` re-exports
+  the `_op_contract` classes where they exist (same objects, behaviour unchanged here) and else defines the same
+  NotImplementedError hierarchy.
+- Files: the fork's Python op, `*_nanobind.cpp`, `device/*_device_operation_types.hpp` (comment), one unit test.

@@ -26,7 +26,14 @@
 #include "ttnn/operations/experimental/deepseek_prefill/chip_position/chip_position_table.hpp"
 #include "ttnn/operations/experimental/transformer/rotary_embedding_llama/device/rotary_embedding_llama_metal2_common.hpp"
 #include "ttnn/tensor/tensor.hpp"
+// The up-front JIT precompile (ttnn/up_front_compile.hpp) exists on llk_helper_library only; on main the program is
+// built with the 2-argument constructor and never deferred (the deferral only schedules compiles, output-neutral).
+#if __has_include("ttnn/up_front_compile.hpp")
 #include "ttnn/up_front_compile.hpp"
+#define RotaryIdx_HAS_UP_FRONT_COMPILE 1
+#else
+#define RotaryIdx_HAS_UP_FRONT_COMPILE 0
+#endif
 
 namespace ttnn::operations::bringup::rotary_embedding_indexed {
 
@@ -875,8 +882,12 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     // Defer the compile while the up-front precompile collect pass is active: the
     // workload is stashed and discarded, never dispatched, and its kernels are
     // JIT-compiled in bulk later. See ttnn/up_front_compile.hpp.
+#if RotaryIdx_HAS_UP_FRONT_COMPILE
     const bool defer_compile = ttnn::up_front_compile::should_defer_compile();
     tt::tt_metal::Program program(*mesh_device, spec, defer_compile);
+#else
+    tt::tt_metal::Program program(*mesh_device, spec);
+#endif
     program.set_program_run_args(run_args);
     return {std::move(program), SharedVariables{}};
 }

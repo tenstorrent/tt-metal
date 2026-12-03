@@ -23,7 +23,7 @@ import ttnn
 from ttnn.bringup.mhc_pre_ttnn import default_compute_kernel_config
 
 mhc_pre = ttnn.bringup.mhc_pre  # the C++ op (the Python builder is the parity reference)
-from ttnn.operations._op_contract import UnsupportedAxisValue
+from ttnn.bringup._contract import UnsupportedAxisValue
 
 N_HC = 4
 MIX = N_HC * (N_HC + 2)

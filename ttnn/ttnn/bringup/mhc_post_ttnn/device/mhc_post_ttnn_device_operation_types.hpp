@@ -51,7 +51,7 @@ struct MhcPostInputs {
 
 // The refusals keep the Python op's exception types: std::invalid_argument surfaces as ValueError (nanobind's
 // built-in translation); UnsupportedAxisError is translated by the binding to
-// ttnn.operations._op_contract.UnsupportedAxisValue.
+// ttnn.bringup._contract.UnsupportedAxisValue (= ttnn.operations._op_contract's where it exists).
 struct ValueErrorCpp : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
