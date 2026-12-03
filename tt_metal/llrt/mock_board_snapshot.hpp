@@ -24,6 +24,10 @@
 
 namespace tt::llrt::mock_board_snapshot {
 
+// Whether a snapshot was captured beside the mock's descriptor. Behaviour that makes a mock act like its board, beyond
+// the snapshot's own values, is used only then, so a mock without one keeps main's behaviour.
+bool captured();
+
 std::optional<std::string> board_name();
 
 // [major, minor, patch(, pre_release)] of a cluster-wide version: "firmware_bundle_version" or "eth_fw_version".
