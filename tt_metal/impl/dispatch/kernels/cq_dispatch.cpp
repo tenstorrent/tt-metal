@@ -1627,7 +1627,7 @@ void kernel_main() {
 #endif
     }
 
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Reset RT profiler mailbox fields on every dispatch core startup.
     // L1 is not guaranteed to be zero-initialized, and stale values here can

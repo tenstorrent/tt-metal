@@ -3099,7 +3099,7 @@ void kernel_main_h() {
     uintptr_t fence = cmddat_q_base;
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Fetch q uses read buf. Write buf for process_relay_inline_all/process_relay_linear_h_cmd can be setup once
     relay_client.init<
@@ -3164,7 +3164,7 @@ void kernel_main_d() {
 
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Cmdbuf allocation is not defined yet for fabric so we can't use stateful APIs on Dispatch D
 #if defined(FABRIC_RELAY)
@@ -3240,7 +3240,7 @@ void kernel_main_hd() {
     uintptr_t fence = cmddat_q_base;
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
     PrefetchExecBufState exec_buf_state;
 
     // Must precede any downstream traffic. Only these three qualify for the cached pool: every writer is

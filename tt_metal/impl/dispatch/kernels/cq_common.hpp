@@ -920,9 +920,30 @@ FORCE_INLINE void careful_copy_from_l1_to_local_cache(
         invalidate_l2_cache_range(start, size);
     }
 #endif
-    uint32_t n = 0;
     ASSERT(l1_to_local_cache_copy_chunk == 6);
     ASSERT(count <= l1_cache_elements_rounded);
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    static_assert(sizeof(uintptr_t) == 8);
+
+    // Same chunk as three 8-byte words. Unaligned 8-byte access is not available, so this needs both ends aligned.
+    ASSERT(((reinterpret_cast<uintptr_t>(l1_ptr)) & 7) == 0);
+    ASSERT(((reinterpret_cast<uintptr_t>(l1_cache)) & 7) == 0);
+
+    using aliasing_uint64_t = uint64_t __attribute__((may_alias));
+    auto* src = reinterpret_cast<volatile aliasing_uint64_t tt_l1_ptr*>(l1_ptr);
+    auto* dst = reinterpret_cast<aliasing_uint64_t*>(l1_cache);
+    for (uint32_t copied = 0; copied < count; copied += l1_to_local_cache_copy_chunk) {
+        uint64_t v0 = src[0];
+        uint64_t v1 = src[1];
+        uint64_t v2 = src[2];
+        dst[0] = v0;
+        dst[1] = v1;
+        dst[2] = v2;
+        src += 3;
+        dst += 3;
+    }
+#else
+    uint32_t n = 0;
     while (n < count) {
         uint32_t v0 = l1_ptr[n + 0];
         uint32_t v1 = l1_ptr[n + 1];
@@ -938,6 +959,7 @@ FORCE_INLINE void careful_copy_from_l1_to_local_cache(
         l1_cache[n + 5] = v5;
         n += 6;
     }
+#endif
 }
 
 template <bool telemetry_enabled, size_t max_num_worker_sems>
