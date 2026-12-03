@@ -134,6 +134,48 @@ def test_the_float32_src_family_matches_the_harness(arch):
     ), f"{checked} on {arch.name}, so one Dest width went unchecked"
 
 
+def test_the_wide_float_refusal_asks_for_something_run_can_take():
+    """The refusal is advice, so every way out it names has to be reachable
+    through `run`. It once named src_format, which `run` has no parameter for,
+    so following it landed in the pack-effects TypeError instead."""
+    golden = DataCopyGolden(arch=QUASAR)
+    stimuli = torch.rand(TILE)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="does not determine the register family"
+    ) as refusal:
+        golden.run(stimuli, DataFormat.Float32, DataFormat.Float16_b)
+
+    named = {
+        word
+        for word in ("dest_format", "dest_acc", "src_format")
+        if word in str(refusal.value)
+    }
+    assert named <= set(inspect.signature(golden.run).parameters), (
+        f"the refusal names {sorted(named)}, and run takes no "
+        f"{sorted(named - set(inspect.signature(golden.run).parameters))}"
+    )
+
+    # Both ways out, actually taken.
+    assert (
+        golden.run(
+            stimuli,
+            DataFormat.Float32,
+            DataFormat.Float16_b,
+            dest_format=DataFormat.Float16_b,
+        ).numel()
+        == TILE
+    )
+    assert (
+        golden.run(
+            stimuli,
+            DataFormat.Float32,
+            DataFormat.Float32,
+            dest_acc=DestAccumulation.Yes,
+        ).numel()
+        == TILE
+    )
+
+
 # ---------------------------------------------------------------------------
 # reuse_dest block geometry
 
