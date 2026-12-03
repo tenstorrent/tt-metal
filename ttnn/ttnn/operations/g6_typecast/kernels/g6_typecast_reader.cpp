@@ -139,10 +139,10 @@ void kernel_main() {
         constexpr uint32_t Ht = tensor_tile_rows;
         constexpr bool skip_r = w_tail >= 1 && w_tail <= 16;  // faces 1/3 of a last-column tile are padding
         constexpr bool skip_b = h_tail >= 1 && h_tail <= 16;  // faces 2/3 of a last-row tile are padding
-        // bf8b output only (bf16 input, 2 B values): zero the padding columns (col >= w_tail % 16) of the face pair
-        // that straddles W, so the packer's shared exponent of a straddling 16-value face row never sees padding.
-        // Whole padding faces need nothing: they are never read nor written, and bfp8 shares an exponent only
-        // within one 16-value face row.
+        // Block-float output (bf16 / fp32 / int input, 2 or 4 B values): zero the padding columns (col >= w_tail % 16)
+        // of the face pair that straddles W, so the packer's shared exponent of a straddling 16-value face row never
+        // sees padding. Whole padding faces need nothing: they are never read nor written, and bfp8 shares an exponent
+        // only within one 16-value face row.
         constexpr uint32_t col0 = w_tail % 16;
         constexpr uint32_t face_a = (w_tail != 0 && w_tail < 16) ? 0 : 1;
 
@@ -173,12 +173,15 @@ void kernel_main() {
                 for (uint32_t t = 0; t < extent; ++t) {
                     if (tpm.col == Wt - 1) {
                         const uint32_t tile = base + t * in_page_bytes;
+                        // mask_pad_columns = bytes per input value (2 or 4; Refinement 6: any 2- / 4-byte source
+                        // feeding a bfloat8_b / bfloat4_b output).
+                        constexpr uint32_t E = mask_pad_columns;
                         for (uint32_t f : {face_a, face_a + 2}) {
-                            volatile tt_l1_ptr uint16_t* p =
-                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(tile + f * face_bytes);
+                            volatile tt_l1_ptr uint8_t* p =
+                                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tile + f * face_bytes);
                             for (uint32_t r = 0; r < 16; ++r) {
-                                for (uint32_t c = col0; c < 16; ++c) {
-                                    p[r * 16 + c] = 0;
+                                for (uint32_t b = col0 * E; b < 16 * E; ++b) {
+                                    p[r * 16 * E + b] = 0;
                                 }
                             }
                         }

@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"ttnn eltwise typecast files via tests.plugins.g6_typecast_shim","detail":"1465 calls answered, 0 refused; fixed uint16->16-bit-float (16-bit DEST) and ND-sharded RM page count","ts":"2026-12-03T17:37:15+01:00"}

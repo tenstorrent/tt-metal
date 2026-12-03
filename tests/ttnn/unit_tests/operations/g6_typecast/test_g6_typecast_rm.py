@@ -101,11 +101,10 @@ def test_g6_typecast_rm_multi_block(device, cap, monkeypatch):
 
 
 def test_g6_typecast_refusals(device, expect_error):
-    x = ttnn.from_torch(
-        torch.zeros(1, 64, dtype=torch.int64).to(torch.uint32), dtype=ttnn.uint32, layout=RM, device=device
-    )
+    # Refinement 6: every integer / float pair has an arm now (uint32 -> uint8 included); fp8 <-> int has none.
+    x = ttnn.from_torch(torch.zeros(1, 64, dtype=torch.int32), dtype=ttnn.int32, layout=RM, device=device)
     with expect_error(ValueError, "no conversion arm"):
-        g6_typecast(x, ttnn.uint8)  # per-axis supported, no arm
+        g6_typecast(x, ttnn.fp8_e4m3)
     y = ttnn.from_torch(torch.zeros(1, 64, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=RM, device=device)
     with expect_error(ValueError, "ROW_MAJOR"):
         g6_typecast(y, ttnn.bfloat8_b)

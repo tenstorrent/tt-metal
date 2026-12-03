@@ -61,6 +61,8 @@ RM_WRITE_GRANULE = 0
 # R2 bank stagger (Refinement 5): core k issues its bank runs starting at run k * RM_RUN_STAGGER (0 = every core
 # starts at its block's first row). Measured null (F317 360 -> 355 us, F322 1489 -> 1493 us: within noise), so 0.
 RM_RUN_STAGGER = 0
+# R3 `rm_page_stream` (Refinement 6): pages per block (single source; clamped to the L1 grant in plan_page_blocks).
+RM_PAGE_BLOCK_PAGES = 4
 L1_OP_BUDGET_BYTES = 1347776
 L1_SLACK_BYTES = 65536
 
@@ -84,9 +86,42 @@ STAGING_ALIGN = 64
 # 32-bit DEST.
 _SRC_32BIT = (ttnn.float32, ttnn.int32, ttnn.uint32)
 # Integer sources (any width) also unpack straight to DEST: SRCA would reinterpret them as floats.
-_SRC_UNPACK_TO_DEST = _SRC_32BIT + (ttnn.uint16,)
-_DST_32BIT_DEST = (ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint8)
+_SRC_UNPACK_TO_DEST = _SRC_32BIT + (ttnn.uint16, ttnn.uint8, ttnn.int8)
+_DST_32BIT_DEST = (ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint8, ttnn.uint16, ttnn.int8)
+# Integer sources need 32-bit DEST too (typecast.h: Int8 arms static_assert it; the integer arms read 32-bit DEST).
+_SRC_32BIT_DEST = _SRC_32BIT + (ttnn.uint16, ttnn.uint8, ttnn.int8)
 _NUM_CBS = 64
+_UINT16_TO_16BIT_FLOAT = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
+# Block-float formats: 16 values of a tile face row share one exponent (no ROW_MAJOR representation).
+BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+# Bytes per value of the non-block formats (ROW_MAJOR pseudo-tiles, input-padding masks).
+ELEMENT_BYTES = {
+    ttnn.bfloat16: 2,
+    ttnn.float32: 4,
+    ttnn.int32: 4,
+    ttnn.uint32: 4,
+    ttnn.uint16: 2,
+    ttnn.uint8: 1,
+    ttnn.int8: 1,
+    ttnn.fp8_e4m3: 1,
+}
+
+
+def cb_dtype(dtype):
+    """CB data format of a tensor dtype. Wormhole / Blackhole: int8 sits in a UInt8 CB (typecast.h: the raw byte is
+    zero-extended and the Int8 SFPU arms do the sign handling); the arm format goes to compute as G6_IN_DF / G6_OUT_DF.
+    """
+    return ttnn.uint8 if dtype == ttnn.int8 else dtype
+
+
+def _compute_defines(in_dtype, out_dtype):
+    defines = []
+    if in_dtype == ttnn.int8:
+        defines.append(("G6_IN_DF", "DataFormat::Int8"))
+    if out_dtype == ttnn.int8:
+        defines.append(("G6_OUT_DF", "DataFormat::Int8"))
+    return defines
+
 
 # Regime R0 `pure_copy` (Perf 1): arms whose source and destination bytes are identical, in both layouts.
 BIT_IDENTICAL_ARMS = {(ttnn.uint32, ttnn.int32), (ttnn.int32, ttnn.uint32)}
@@ -152,7 +187,12 @@ def plan_blocks(core_tiles_max, in_page_bytes, out_page_bytes, out_l1_bytes_per_
 
 def _compute_config(in_dtype, out_dtype):
     compute_config = ttnn.ComputeConfigDescriptor()
-    compute_config.fp32_dest_acc_en = out_dtype in _DST_32BIT_DEST or in_dtype in _SRC_32BIT
+    compute_config.fp32_dest_acc_en = out_dtype in _DST_32BIT_DEST or in_dtype in _SRC_32BIT_DEST
+    if in_dtype == ttnn.uint16 and out_dtype in _UINT16_TO_16BIT_FLOAT:
+        # typecast.h uint16 -> fp16b arm loads the value as UINT16 from a 16-bit DEST (measured: 32-bit DEST is off by
+        # 2^16 on half the values; 16-bit DEST matches ttnn.typecast bit for bit). The block floats pack from it too.
+        compute_config.fp32_dest_acc_en = False
+        return compute_config
     compute_config.bfp8_pack_precise = out_dtype == ttnn.bfloat8_b
     compute_config.math_approx_mode = False
     if in_dtype in _SRC_UNPACK_TO_DEST:
@@ -167,14 +207,53 @@ def _tile_geometry(dtype, page_bytes):
     faces; every other format = 4 faces of page / 4 bytes, no header."""
     if dtype == ttnn.bfloat8_b:
         return 64, 256
+    if dtype == ttnn.bfloat4_b:
+        return 64, 128
     return 0, page_bytes // 4
 
 
-def create_program_descriptor(input_tensor, output_tensor):
-    if (input_tensor.dtype, output_tensor.dtype) in BIT_IDENTICAL_ARMS:
+def _interleaved_same(input_tensor, output_tensor):
+    """Both tensors interleaved in the same buffer type: the production placement R0 / R1-split / R2 are built for."""
+    mi, mo = input_tensor.memory_config(), output_tensor.memory_config()
+    return (
+        mi.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and mo.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and mi.buffer_type == mo.buffer_type
+    )
+
+
+def _shard_resident(input_tensor, output_tensor):
+    """R4 applies: TILE, both tensors 2D-sharded in L1 with the same shard spec (the shard is the per-core block)."""
+    mi, mo = input_tensor.memory_config(), output_tensor.memory_config()
+    if input_tensor.layout != ttnn.TILE_LAYOUT or not mi.is_sharded() or not mo.is_sharded():
+        return False
+    if mi.memory_layout == ttnn.TensorMemoryLayout.ND_SHARDED or mi.memory_layout != mo.memory_layout:
+        return False
+    if mi.buffer_type != ttnn.BufferType.L1 or mo.buffer_type != ttnn.BufferType.L1:
+        return False
+    if mi.shard_spec is None or mo.shard_spec is None or mi.shard_spec != mo.shard_spec:
+        return False
+    # int8 needs a UInt8 CB format; a tensor-backed CB carries the tensor's own format -> accessor path.
+    return ttnn.int8 not in (input_tensor.dtype, output_tensor.dtype)
+
+
+def bit_identical(in_dtype, out_dtype):
+    return in_dtype == out_dtype or (in_dtype, out_dtype) in BIT_IDENTICAL_ARMS
+
+
+def create_program_descriptor(input_tensor, output_tensor, sub_core_grids=None):
+    """Regime selection (host-checkable): R0 pure_copy, R4 shard_resident, R2 / R3 ROW_MAJOR, R1 TILE."""
+    production = sub_core_grids is None and _interleaved_same(input_tensor, output_tensor)
+    if production and bit_identical(input_tensor.dtype, output_tensor.dtype):
         return _create_copy_program_descriptor(input_tensor, output_tensor)
+    if sub_core_grids is None and _shard_resident(input_tensor, output_tensor):
+        return _create_shard_program_descriptor(input_tensor, output_tensor)
     if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
-        return _create_rm_program_descriptor(input_tensor, output_tensor)
+        if production:
+            return _create_rm_program_descriptor(input_tensor, output_tensor)
+        return _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids)
+    if not production:
+        return _create_whole_tile_program_descriptor(input_tensor, output_tensor, sub_core_grids)
     return _create_tile_program_descriptor(input_tensor, output_tensor)
 
 
@@ -186,7 +265,9 @@ PLACE_SPREAD_MAX_PER_BANK = 4
 # Bank-adjacent placement scatters the cores of a small program over the grid: one single-core range per core, and a
 # launch writes about 0.8 us per range (a 25-tile cast costs 19 us more than ttnn's to launch in a replayed trace).
 # BANK_PLACEMENT False keeps the row-major order (one or two ranges).
-BANK_PLACEMENT = False  # measured: 65 of 65 production cases still faster than stock (device time equal), launch 19 us cheaper
+BANK_PLACEMENT = (
+    False  # measured: 65 of 65 production cases still faster than stock (device time equal), launch 19 us cheaper
+)
 
 
 def _tile_core_order(device, grid, first_tiles, buffer_type):
@@ -303,11 +384,11 @@ def _create_split_program_descriptor(input_tensor, output_tensor, nf, units):
             total_size=page,
             core_ranges=all_cores,
             format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page, tile=tile_desc)
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=cb_dtype(dtype), page_size=page, tile=tile_desc)
             ],
         )
 
-    mask = out_dtype == ttnn.bfloat8_b and w % 16 != 0
+    mask = out_dtype in BLOCK_FLOATS and w % 16 != 0 and ELEMENT_BYTES.get(input_tensor.dtype) == 2
     col0 = w_tail % 16 if mask else 0
     face_a = 0 if (w_tail != 0 and w_tail < 16) else 1
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -346,7 +427,7 @@ def _create_split_program_descriptor(input_tensor, output_tensor, nf, units):
         core_ranges=all_cores,
         compile_time_args=[CB_INPUT_TILES, CB_OUTPUT_TILES, 1, nf],
         runtime_args=compute_rt,
-        defines=_defines(),
+        defines=_defines() + _compute_defines(input_tensor.dtype, out_dtype),
         config=_compute_config(input_tensor.dtype, out_dtype),
     )
     program_descriptor = ttnn.ProgramDescriptor(
@@ -358,38 +439,63 @@ def _create_split_program_descriptor(input_tensor, output_tensor, nf, units):
     return program_descriptor, plan
 
 
-def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
+def split_over_cores(pool, units):
+    """Contiguous unit ranges over an ordered core pool (split_work_to_cores semantics on an arbitrary core set):
+    -> (ordered cores, counts, all_cores CoreRangeSet). The first `units % n` cores take one unit more."""
+    n = max(1, min(len(pool), units))
+    base, rem = divmod(units, n)
+    counts = [base + (k < rem) for k in range(n)]
+    cores = list(pool[:n])
+    return cores, counts, ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+
+
+def core_pool(device, sub_core_grids):
+    """Ordered worker cores of the op: the full compute grid (row-major) or the caller's sub_core_grids."""
+    if sub_core_grids is not None:
+        return list(ttnn.corerange_to_cores(sub_core_grids, row_wise=True))
+    grid = device.compute_with_storage_grid_size()
+    return [ttnn.CoreCoord(k % grid.x, k // grid.x) for k in range(grid.x * grid.y)]
+
+
+def _create_whole_tile_program_descriptor(input_tensor, output_tensor, sub_core_grids=None):
     device = input_tensor.device()
-    shape = tuple(input_tensor.padded_shape)
     logical_shape = tuple(input_tensor.shape)
-    out_dtype = output_tensor.dtype
+    in_dtype, out_dtype = input_tensor.dtype, output_tensor.dtype
 
     in_page_bytes = input_tensor.buffer_page_size()
     out_page_bytes = output_tensor.buffer_page_size()
+    # Logical tile count (the TensorAccessor maps logical tile ids to any placement: interleaved, sharded, ND-sharded).
     tensor_tiles = _tensor_tiles(logical_shape)
-    assert tensor_tiles == input_tensor.buffer_num_pages() == output_tensor.buffer_num_pages(), (
-        tensor_tiles,
-        input_tensor.buffer_num_pages(),
-        output_tensor.buffer_num_pages(),
-    )
+    if _interleaved_same(input_tensor, output_tensor):
+        assert tensor_tiles == input_tensor.buffer_num_pages() == output_tensor.buffer_num_pages(), (
+            tensor_tiles,
+            input_tensor.buffer_num_pages(),
+            output_tensor.buffer_num_pages(),
+        )
 
-    # ---- work distribution: contiguous tile ranges over the full grid, row-wise ----
+    # ---- work distribution: contiguous tile ranges over the full grid (or sub_core_grids), row-wise ----
     grid = device.compute_with_storage_grid_size()
-    (num_cores, all_cores, core_group_1, core_group_2, tiles_g1, tiles_g2) = ttnn.split_work_to_cores(
-        grid, tensor_tiles, row_wise=True
-    )
-    core_tiles_max = tiles_g1
-    # Ordered cores, one per contiguous tile range (row-major by default; DRAM bank rows when the split leaves
-    # cores free — Perf 1 bank-adjacent placement).
-    n1 = core_group_1.num_cores() if tiles_g1 else 0
-    n2 = core_group_2.num_cores() if tiles_g2 else 0
-    first_tiles = [k * tiles_g1 for k in range(n1)] + [n1 * tiles_g1 + k * tiles_g2 for k in range(n2)]
-    ordered = _tile_core_order(device, grid, first_tiles, input_tensor.memory_config().buffer_type)
-    if ordered is None:
-        ordered = list(ttnn.corerange_to_cores(core_group_1, row_wise=True)) if n1 else []
-        ordered += list(ttnn.corerange_to_cores(core_group_2, row_wise=True)) if n2 else []
+    if sub_core_grids is None:
+        (num_cores, all_cores, core_group_1, core_group_2, tiles_g1, tiles_g2) = ttnn.split_work_to_cores(
+            grid, tensor_tiles, row_wise=True
+        )
+        core_tiles_max = tiles_g1
+        # Ordered cores, one per contiguous tile range (row-major by default; DRAM bank rows when the split leaves
+        # cores free — Perf 1 bank-adjacent placement).
+        n1 = core_group_1.num_cores() if tiles_g1 else 0
+        n2 = core_group_2.num_cores() if tiles_g2 else 0
+        first_tiles = [k * tiles_g1 for k in range(n1)] + [n1 * tiles_g1 + k * tiles_g2 for k in range(n2)]
+        ordered = _tile_core_order(device, grid, first_tiles, input_tensor.memory_config().buffer_type)
+        if ordered is None:
+            ordered = list(ttnn.corerange_to_cores(core_group_1, row_wise=True)) if n1 else []
+            ordered += list(ttnn.corerange_to_cores(core_group_2, row_wise=True)) if n2 else []
+        else:
+            all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in ordered])
+        counts = [tiles_g1 if i < n1 else tiles_g2 for i in range(len(ordered))]
     else:
-        all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in ordered])
+        ordered, counts, all_cores = split_over_cores(core_pool(device, sub_core_grids), tensor_tiles)
+        num_cores = len(ordered)
+        core_tiles_max = counts[0]
 
     # ---- block plan (L1 grant includes the op's own L1 output share) ----
     out_l1_bytes_per_bank = 0
@@ -405,7 +511,8 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
     h_tail = h % TILE_HW
     tensor_tile_cols = _div_up(w, TILE_HW)
     tensor_tile_rows = _div_up(h, TILE_HW)
-    mask_pad_columns = int(out_dtype == ttnn.bfloat8_b and w % 16 != 0)
+    # Mask element size in bytes (0 = off): block-float outputs from 2- / 4-byte inputs.
+    mask_pad_columns = ELEMENT_BYTES.get(in_dtype, 0) if (out_dtype in BLOCK_FLOATS and w % 16 != 0) else 0
     in_hdr, in_face = _tile_geometry(input_tensor.dtype, in_page_bytes)
     out_hdr, out_face = _tile_geometry(out_dtype, out_page_bytes)
 
@@ -415,7 +522,7 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
         core_ranges=all_cores,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
-                buffer_index=CB_INPUT_TILES, data_format=input_tensor.dtype, page_size=in_page_bytes
+                buffer_index=CB_INPUT_TILES, data_format=cb_dtype(in_dtype), page_size=in_page_bytes
             )
         ],
     )
@@ -423,7 +530,9 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
         total_size=cb_pages * out_page_bytes,
         core_ranges=all_cores,
         format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=CB_OUTPUT_TILES, data_format=out_dtype, page_size=out_page_bytes)
+            ttnn.CBFormatDescriptor(
+                buffer_index=CB_OUTPUT_TILES, data_format=cb_dtype(out_dtype), page_size=out_page_bytes
+            )
         ],
     )
 
@@ -432,9 +541,7 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
     start_tile = 0
-    for i, core in enumerate(ordered):
-        count = tiles_g1 if i < n1 else tiles_g2
-        assert start_tile == first_tiles[i]
+    for core, count in zip(ordered, counts):
         reader_rt[core.x][core.y] = [start_tile, count]
         writer_rt[core.x][core.y] = [start_tile, count]
         compute_rt[core.x][core.y] = [count]
@@ -477,7 +584,7 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor):
         core_ranges=all_cores,
         compile_time_args=[CB_INPUT_TILES, CB_OUTPUT_TILES, block_tiles, 4],  # 4 faces: whole tiles
         runtime_args=compute_rt,
-        defines=_defines(),
+        defines=_defines() + _compute_defines(in_dtype, out_dtype),
         config=compute_config,
     )
 
@@ -577,7 +684,9 @@ def _create_rm_program_descriptor(input_tensor, output_tensor):
         return ttnn.CBDescriptor(
             total_size=pages * page_bytes,
             core_ranges=all_cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes)],
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=cb_dtype(dtype), page_size=page_bytes)
+            ],
         )
 
     cbs = [
@@ -653,7 +762,8 @@ def _create_rm_program_descriptor(input_tensor, output_tensor):
             ("G6_RM_IN_SLOT", str(in_aligned)),
             ("G6_RM_OUT_ROW", str(out_row_bytes)),
             ("G6_RM_OUT_SLOT", str(out_aligned)),
-        ],
+        ]
+        + _compute_defines(in_dtype, out_dtype),
         config=_compute_config(in_dtype, out_dtype),
     )
     program_descriptor = ttnn.ProgramDescriptor(
@@ -747,7 +857,9 @@ def _create_copy_program_descriptor(input_tensor, output_tensor):
         total_size=slots * slot,
         core_ranges=core_set,
         format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=CB_INPUT_TILES, data_format=input_tensor.dtype, page_size=slot)
+            ttnn.CBFormatDescriptor(
+                buffer_index=CB_INPUT_TILES, data_format=cb_dtype(input_tensor.dtype), page_size=slot
+            )
         ],
     )
     rt = ttnn.RuntimeArgs()
@@ -800,6 +912,161 @@ def _create_copy_program_descriptor(input_tensor, output_tensor):
         "chunk_mode": chunk_mode,
         "units": len(units),
         "slot_bytes": slot,
+    }
+    return program_descriptor, plan
+
+
+def plan_page_blocks(core_pages_max, slot_tiles, in_tile_bytes, out_tile_bytes):
+    """R3 block plan -> (block_pages, effective_depth): pages per block capped by RM_PAGE_BLOCK_PAGES (single source),
+    clamped to the L1 grant."""
+    budget = L1_OP_BUDGET_BYTES - L1_SLACK_BYTES
+    block = max(1, min(core_pages_max, RM_PAGE_BLOCK_PAGES))
+    while True:
+        depth = min(BUFFER_DEPTH, _div_up(core_pages_max, block))
+        if depth * block * slot_tiles * (in_tile_bytes + out_tile_bytes) <= budget or block == 1:
+            return block, depth
+        block = max(1, block // 2)
+
+
+def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=None):
+    """Regime R3 `rm_page_stream` (Refinement 6): ROW_MAJOR in any placement R2 does not take (sharded / ND-sharded,
+    a placement change, sub_core_grids). One page (a row, or a shard-width piece of a row) per slot of
+    ceil(values / 1024) pseudo-tiles; contiguous page ranges over the core pool; TensorAccessor on both sides."""
+    device = input_tensor.device()
+    in_dtype, out_dtype = input_tensor.dtype, output_tensor.dtype
+    in_e, out_e = ELEMENT_BYTES[in_dtype], ELEMENT_BYTES[out_dtype]
+    in_page = input_tensor.buffer_page_size()
+    out_page = output_tensor.buffer_page_size()
+    values = in_page // in_e
+    if values * out_e != out_page:
+        raise ValueError(
+            f"g6_typecast: ROW_MAJOR output pages ({out_page} B) do not hold the input pages' {values} values"
+        )
+    # Logical pages: every row splits into ceil(W / values) pages (a sharded row's last page may hold fewer values; its
+    # tail is shard padding in both tensors, converted and stored as don't-care).
+    shape = tuple(input_tensor.shape)
+    rows = 1
+    for d in shape[:-1]:
+        rows *= d
+    num_pages = rows * _div_up(shape[-1] if shape else 1, values)
+    slot_tiles = _div_up(values, PSEUDO_TILE_VALUES)
+    in_tile = in_e * PSEUDO_TILE_VALUES
+    out_tile = out_e * PSEUDO_TILE_VALUES
+
+    cores, counts, all_cores = split_over_cores(core_pool(device, sub_core_grids), num_pages)
+    block_pages, depth = plan_page_blocks(counts[0], slot_tiles, in_tile, out_tile)
+    cb_tiles = depth * block_pages * slot_tiles
+
+    def _cb(index, dtype, tile_bytes):
+        return ttnn.CBDescriptor(
+            total_size=cb_tiles * tile_bytes,
+            core_ranges=all_cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=cb_dtype(dtype), page_size=tile_bytes)
+            ],
+        )
+
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    start = 0
+    for core, count in zip(cores, counts):
+        reader_rt[core.x][core.y] = [start, count]
+        writer_rt[core.x][core.y] = [start, count]
+        compute_rt[core.x][core.y] = [count * slot_tiles]
+        start += count
+    assert start == num_pages
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_typecast_page_reader.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=[CB_INPUT_TILES, block_pages, in_page, input_tensor.buffer_aligned_page_size(), slot_tiles]
+        + [in_tile]
+        + list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()),
+        runtime_args=reader_rt,
+        common_runtime_args=[input_tensor.buffer_address()],
+        defines=_defines(),
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_typecast_page_writer.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=[CB_OUTPUT_TILES, block_pages, out_page, output_tensor.buffer_aligned_page_size(), slot_tiles]
+        + [out_tile]
+        + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()),
+        runtime_args=writer_rt,
+        common_runtime_args=[output_tensor.buffer_address()],
+        defines=_defines(),
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_typecast_compute.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=[CB_INPUT_TILES, CB_OUTPUT_TILES, block_pages * slot_tiles, 4],
+        runtime_args=compute_rt,
+        defines=_defines() + _compute_defines(in_dtype, out_dtype),
+        config=_compute_config(in_dtype, out_dtype),
+    )
+    program_descriptor = ttnn.ProgramDescriptor(
+        kernels=[reader, writer, compute],  # order matches _READER_KERNEL_IDX / _WRITER_KERNEL_IDX
+        semaphores=[],
+        cbs=[_cb(CB_INPUT_TILES, in_dtype, in_tile), _cb(CB_OUTPUT_TILES, out_dtype, out_tile)],
+    )
+    plan = {
+        "regime": "rm_page_stream",
+        "num_cores": len(cores),
+        "num_pages": num_pages,
+        "slot_tiles": slot_tiles,
+        "block_pages": block_pages,
+        "effective_depth": depth,
+    }
+    return program_descriptor, plan
+
+
+def _create_shard_program_descriptor(input_tensor, output_tensor):
+    """Regime R4 `shard_resident` (Refinement 6): TILE, input and output 2D-sharded in L1 with one shard spec. Both CBs
+    are backed by the resident shards (zero copy); the shard is the per-core block: compute converts it in one block
+    from cb_input_tiles straight into the output shard. No NoC traffic."""
+    in_dtype, out_dtype = input_tensor.dtype, output_tensor.dtype
+    spec = input_tensor.memory_config().shard_spec
+    shard_h, shard_w = spec.shape
+    shard_tiles = _div_up(shard_h, TILE_HW) * _div_up(shard_w, TILE_HW)
+    cores = list(ttnn.corerange_to_cores(spec.grid, row_wise=spec.orientation == ttnn.ShardOrientation.ROW_MAJOR))
+    all_cores = spec.grid
+    cb_in = ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_TILES, input_tensor)
+    cb_out = ttnn.cb_descriptor_from_sharded_tensor(CB_OUTPUT_TILES, output_tensor)
+    rt = ttnn.RuntimeArgs()
+    for core in cores:
+        rt[core.x][core.y] = [shard_tiles]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_typecast_shard_signal.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=[CB_INPUT_TILES, 0],
+            runtime_args=rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_typecast_shard_signal.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=[CB_OUTPUT_TILES, 1],
+            runtime_args=rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_typecast_compute.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=[CB_INPUT_TILES, CB_OUTPUT_TILES, shard_tiles, 4],
+            runtime_args=rt,
+            defines=_defines() + _compute_defines(in_dtype, out_dtype),
+            config=_compute_config(in_dtype, out_dtype),
+        ),
+    ]
+    program_descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb_in, cb_out])
+    plan = {
+        "regime": "shard_resident",
+        "num_cores": len(cores),
+        "shard_tiles": shard_tiles,
+        "block_tiles": shard_tiles,
+        # Tensor-backed CBs carry the buffers themselves: a cached descriptor would pin stale buffers.
+        "cacheable": False,
     }
     return program_descriptor, plan
 

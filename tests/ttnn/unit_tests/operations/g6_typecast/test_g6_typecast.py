@@ -141,13 +141,14 @@ def test_g6_typecast_validation(device, expect_error):
     tt_x = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error((ValueError, RuntimeError), ""):
         g6_typecast(tt_x, "float32")
-    with expect_error((ValueError, RuntimeError), ""):
+    # Refinement 6: sub_core_grids and rank 5 are supported now; the refusals left are ttnn.typecast's own.
+    with expect_error(ValueError, "does not match the input"):
+        g6_typecast(tt_x, ttnn.float32, ttnn.int32)  # (input_dtype, output_dtype) form, wrong input_dtype
+    with expect_error(ValueError, "memory layout"):
         g6_typecast(
             tt_x,
             ttnn.float32,
-            sub_core_grids=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))]),
+            memory_config=ttnn.create_sharded_memory_config(
+                (1, 1, 32, 32), ttnn.CoreGrid(x=1, y=1), ttnn.ShardStrategy.HEIGHT
+            ),
         )
-    x5 = torch.randn(1, 1, 1, 32, 32).to(torch.bfloat16)
-    tt_x5 = ttnn.from_torch(x5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_typecast(tt_x5, ttnn.float32)

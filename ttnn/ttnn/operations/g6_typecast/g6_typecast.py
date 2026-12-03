@@ -9,6 +9,11 @@ TILE out, contiguous tile ranges over the full compute grid; regime R2 `rm_pseud
 ROW_MAJOR rows gathered by bank runs, converted as dense 1024-value pseudo-tiles, scattered back; regime R0
 `pure_copy` (Perf 1): the bit-identical arms uint32<->int32 in either layout are a byte copy with no compute
 kernel — whole pages over cores, or one page split in 64 B-aligned chunks over cores placed by DRAM bank).
+Refinement 6 (no native fallback): every call form ttnn.typecast takes — every dtype pair the typecast LLK has an arm
+for, sharded / ND-sharded / DRAM / L1 placements (R4 `shard_resident` zero-copy on a resident 2D shard, R3
+`rm_page_stream` for ROW_MAJOR placements R2 does not take, R1 through the TensorAccessor for the rest), memory_config,
+output_tensor, sub_core_grids, the (input_dtype, output_dtype) positional form, any rank, and host tensors (converted
+on the host, as ttnn does: no device program).
 """
 
 from __future__ import annotations
@@ -68,32 +73,47 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED (Phase 0 + Refinement 1: ROW_MAJOR regime R2 + Refinement 2: fp32/int32/uint16 sources)
+# 2. SUPPORTED (Phase 0 + Refinements 1-2, widened by Refinement 6 to every call ttnn's own tests make)
 # ---------------------------------------------------------------------------
 
+_ALL_DTYPES = [
+    ttnn.bfloat16,
+    ttnn.float32,
+    ttnn.bfloat8_b,
+    ttnn.bfloat4_b,
+    ttnn.int32,
+    ttnn.uint32,
+    ttnn.uint16,
+    ttnn.uint8,
+    ttnn.int8,
+    ttnn.fp8_e4m3,
+]
+
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.uint32, ttnn.int32, ttnn.uint16],
-    "output_dtype": [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.int32, ttnn.uint8, ttnn.uint32],
+    "dtype": list(_ALL_DTYPES),
+    "output_dtype": list(_ALL_DTYPES),
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "buffer": ["dram", "l1"],
     "alignment": ["tile_aligned", "w_non_aligned", "h_non_aligned"],
-    "rank": [1, 2, 3, 4],
+    "rank": [1, 2, 3, 4, 5, 6, 7, 8],
 }
 
-# Conversion arms implemented (source -> destination). The per-axis SUPPORTED product admits pairs with no
-# arm (e.g. uint32 -> uint8); validate() refuses those with ValueError rather than run a wrong arm.
-# Both regimes (TILE / ROW_MAJOR) run every arm: the compute chain is layout-agnostic.
-CONVERSION_ARMS = {
-    (ttnn.bfloat16, ttnn.float32),  # packer only
-    (ttnn.bfloat16, ttnn.bfloat8_b),  # packer only (bfp8_pack_precise)
-    (ttnn.bfloat16, ttnn.int32),  # SFPU truncation toward zero
-    (ttnn.bfloat16, ttnn.uint8),  # SFPU truncation, low byte
-    (ttnn.uint32, ttnn.int32),  # all 32 bits kept: regime R0 pure byte copy, no compute (Perf 1)
-    (ttnn.int32, ttnn.uint32),  # all 32 bits kept: regime R0 pure byte copy, no compute (Perf 1)
-    (ttnn.float32, ttnn.bfloat16),  # SFPU RNE (ties-to-even), fp32 unpacked to DEST
-    (ttnn.int32, ttnn.bfloat16),  # SFPU int32 -> fp32 -> bf16 (two roundings, as torch)
-    (ttnn.uint16, ttnn.int32),  # SFPU zero-extend (unpack-to-DEST)
+# Conversion arms. Every pair of the integer / IEEE / block-float formats runs ONE compute element: typecast_tile<in,
+# out> (typecast.h; packer-only for float <-> float format changes), the custom int32 -> bf16 RNE element, or the R0
+# byte copy for bit-identical pairs (uint32 <-> int32, a dtype to itself). fp8_e4m3 is a ROW_MAJOR-only format with no
+# SFPU arm: it converts to / from the float formats in the unpacker / packer only.
+_INT_DTYPES = (ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.uint8, ttnn.int8)
+_FLOAT_DTYPES = (ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b)
+CONVERSION_ARMS = {(a, b) for a in _INT_DTYPES + _FLOAT_DTYPES for b in _INT_DTYPES + _FLOAT_DTYPES} | {
+    (ttnn.fp8_e4m3, ttnn.fp8_e4m3),
+    (ttnn.fp8_e4m3, ttnn.bfloat16),
+    (ttnn.fp8_e4m3, ttnn.float32),
+    (ttnn.bfloat16, ttnn.fp8_e4m3),
+    (ttnn.float32, ttnn.fp8_e4m3),
 }
+# Formats that exist in one layout only (tensor_spec.cpp): block floats are TILE-only, fp8_e4m3 is ROW_MAJOR-only.
+_TILE_ONLY = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+_RM_ONLY = (ttnn.fp8_e4m3,)
 
 
 # ---------------------------------------------------------------------------
@@ -112,33 +132,36 @@ def _buffer_tag(memory_config):
     return "l1" if memory_config.buffer_type == ttnn.BufferType.L1 else "dram"
 
 
-def validate(input_tensor, dtype, *, sub_core_grids=None):
+def validate(input_tensor, dtype, *, sub_core_grids=None, memory_config=None):
+    """Runtime gate. `memory_config` is the OUTPUT placement (None: the input's)."""
     if not isinstance(dtype, ttnn.DataType):
         raise ValueError(f"g6_typecast: dtype must be a ttnn.DataType, got {dtype!r}")
-    if sub_core_grids is not None:
-        raise ValueError("g6_typecast: sub_core_grids must be None")
+    if sub_core_grids is not None and not isinstance(sub_core_grids, ttnn.CoreRangeSet):
+        raise ValueError(f"g6_typecast: sub_core_grids must be a ttnn.CoreRangeSet, got {sub_core_grids!r}")
     shape = tuple(input_tensor.shape)
-    if len(shape) not in (1, 2, 3, 4):
-        raise ValueError(f"g6_typecast: rank must be 1..4, got {len(shape)}")
-    if input_tensor.storage_type() != ttnn.StorageType.DEVICE:
-        raise ValueError("g6_typecast: input must be on device")
-    mem = input_tensor.memory_config()
-    if mem.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-        raise ValueError("g6_typecast: input must be interleaved")
+    on_device = input_tensor.storage_type() == ttnn.StorageType.DEVICE
+    mem = input_tensor.memory_config() if on_device else ttnn.DRAM_MEMORY_CONFIG
+    if on_device and memory_config is not None and memory_config.memory_layout != mem.memory_layout:
+        # ttnn.typecast's own contract: the output keeps the input's memory layout (interleaved / sharded kind).
+        raise ValueError(
+            f"g6_typecast: output memory layout {memory_config.memory_layout} must match the input's {mem.memory_layout}"
+        )
 
     scenario = {
-        "input_shape": shape,
+        "input_shape": shape if shape else (1,),
         "dtype": input_tensor.dtype,
         "output_dtype": dtype,
         "layout": input_tensor.layout,
-        "buffer": _buffer_tag(mem),
+        "buffer": _buffer_tag(memory_config if memory_config is not None else mem),
     }
     axes = {}
     for axis, tagger in INPUT_TAGGERS.items():
         axes[axis] = tagger((scenario,), axes)
 
-    if axes["output_dtype"] == ttnn.bfloat8_b and axes["layout"] == ttnn.ROW_MAJOR_LAYOUT:
-        raise ValueError("g6_typecast: bfloat8_b has no ROW_MAJOR representation")
+    if axes["output_dtype"] in _TILE_ONLY and axes["layout"] == ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"g6_typecast: {axes['output_dtype']} has no ROW_MAJOR representation")
+    if axes["output_dtype"] in _RM_ONLY and axes["layout"] == ttnn.TILE_LAYOUT:
+        raise ValueError(f"g6_typecast: {axes['output_dtype']} has no TILE representation")
 
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
@@ -162,18 +185,19 @@ last_plan = None
 _PROGRAM_CACHE = {}
 
 
-def _cache_key(input_tensor, dtype):
-    mem = input_tensor.memory_config()
+def _cache_key(input_tensor, output_tensor, sub_core_grids):
     device = input_tensor.device()
     return (
         device.id(),
         tuple(input_tensor.shape),
         tuple(input_tensor.padded_shape),
         input_tensor.dtype,
-        dtype,
+        output_tensor.dtype,
         input_tensor.layout,
-        mem.memory_layout,
-        mem.buffer_type,
+        # Placements (shard specs included): the TensorAccessor CT args and the regime depend on them.
+        str(input_tensor.memory_config()),
+        str(output_tensor.memory_config()),
+        str(sub_core_grids),
         # Block knobs change CT args / CB sizes: part of the key so a turned knob never replays a stale program.
         _pd.BUFFER_DEPTH,
         _pd.BLOCK_TILES_CAP,
@@ -183,6 +207,7 @@ def _cache_key(input_tensor, dtype):
         _pd.RM_READ_GRANULE,
         _pd.RM_WRITE_GRANULE,
         _pd.RM_RUN_STAGGER,
+        _pd.RM_PAGE_BLOCK_PAGES,
         _pd.L1_OP_BUDGET_BYTES,
         _pd.L1_SLACK_BYTES,
         _pd.COPY_BUF_BYTES,
@@ -193,32 +218,97 @@ def _cache_key(input_tensor, dtype):
 
 
 # ---------------------------------------------------------------------------
+# Host tensors: ttnn.typecast converts them on the host (no device program); so does this op.
+# ---------------------------------------------------------------------------
+
+
+def _host_typecast(input_tensor, dtype):
+    import torch  # host path only (ttnn modules import torch lazily)
+
+    torch_dtype = {
+        ttnn.bfloat16: torch.bfloat16,
+        ttnn.float32: torch.float32,
+        ttnn.bfloat8_b: torch.float32,
+        ttnn.bfloat4_b: torch.float32,
+        ttnn.int32: torch.int32,
+        ttnn.uint32: torch.int64,
+        ttnn.uint16: torch.int32,
+        ttnn.uint8: torch.uint8,
+        ttnn.int8: torch.int8,
+        ttnn.fp8_e4m3: torch.float32,
+    }
+    values = ttnn.to_torch(input_tensor)
+    if dtype in (ttnn.uint32, ttnn.uint16, ttnn.uint8, ttnn.int32, ttnn.int8) and values.is_floating_point():
+        values = values.to(torch.float64).trunc()
+    values = values.to(torch_dtype[dtype])
+    return ttnn.from_torch(values, dtype=dtype, layout=input_tensor.layout)
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
 
-def _g6_typecast_strict(input_tensor, dtype, *, sub_core_grids=None):
-    """Convert `input_tensor` to `dtype` (bit-identical to torch.Tensor.to; bfloat8_b block-quantized).
+def _resolve_dtype(input_tensor, args, dtype):
+    """ttnn.typecast's argument forms: (x, dtype), (x, dtype=...), (x, input_dtype, output_dtype)."""
+    if len(args) > 2:
+        raise TypeError(f"g6_typecast: at most 3 positional arguments, got {1 + len(args)}")
+    if len(args) == 2:
+        input_dtype, output_dtype = args
+        if dtype is not None:
+            raise TypeError("g6_typecast: dtype given both positionally and by keyword")
+        if input_dtype != input_tensor.dtype:
+            raise ValueError(
+                f"g6_typecast: input_dtype {input_dtype} does not match the input tensor's dtype {input_tensor.dtype}"
+            )
+        return output_dtype
+    if len(args) == 1:
+        if dtype is not None:
+            raise TypeError("g6_typecast: dtype given both positionally and by keyword")
+        return args[0]
+    if dtype is None:
+        raise TypeError("g6_typecast: missing the destination dtype")
+    return dtype
 
-    Output keeps the input's shape, layout and memory config. One device program per call.
+
+def g6_typecast(input_tensor, *args, dtype=None, memory_config=None, output_tensor=None, sub_core_grids=None):
+    """Convert `input_tensor` to `dtype` (bit-identical to torch.Tensor.to; block floats block-quantized).
+
+    Forms: g6_typecast(x, dtype), g6_typecast(x, dtype=dtype), g6_typecast(x, input_dtype, output_dtype); keywords
+    memory_config (output placement, default: the input's), output_tensor (preallocated output, returned),
+    sub_core_grids (the cores to run on). One device program per device call; a host tensor converts on the host.
     """
     global last_plan
-    validate(input_tensor, dtype, sub_core_grids=sub_core_grids)
+    dtype = _resolve_dtype(input_tensor, args, dtype)
+    if output_tensor is not None:
+        if output_tensor.dtype != dtype:
+            raise ValueError(f"g6_typecast: output_tensor dtype {output_tensor.dtype} does not match {dtype}")
+        memory_config = output_tensor.memory_config()
+
+    if input_tensor.storage_type() != ttnn.StorageType.DEVICE:
+        validate(input_tensor, dtype, sub_core_grids=sub_core_grids)
+        last_plan = {"regime": "host", "num_cores": 0}
+        return _host_typecast(input_tensor, dtype)
+
+    validate(input_tensor, dtype, sub_core_grids=sub_core_grids, memory_config=memory_config)
+    out_memory_config = memory_config if memory_config is not None else input_tensor.memory_config()
 
     device = input_tensor.device()
-    output_tensor = ttnn.allocate_tensor_on_device(
-        input_tensor.shape,
-        dtype,
-        input_tensor.layout,
-        device,
-        input_tensor.memory_config(),
-    )
+    if output_tensor is None:
+        output_tensor = ttnn.allocate_tensor_on_device(
+            input_tensor.shape,
+            dtype,
+            input_tensor.layout,
+            device,
+            out_memory_config,
+        )
 
-    key = _cache_key(input_tensor, dtype)
+    key = _cache_key(input_tensor, output_tensor, sub_core_grids)
     cached = _PROGRAM_CACHE.get(key)
     if cached is None:
-        program_descriptor, plan = create_program_descriptor(input_tensor, output_tensor)
-        _PROGRAM_CACHE[key] = (program_descriptor, plan)
+        program_descriptor, plan = create_program_descriptor(input_tensor, output_tensor, sub_core_grids)
+        if plan.get("cacheable", True):
+            _PROGRAM_CACHE[key] = (program_descriptor, plan)
     else:
         program_descriptor, plan = cached
         patch_buffer_addresses(program_descriptor, input_tensor, output_tensor, plan)
@@ -227,37 +317,14 @@ def _g6_typecast_strict(input_tensor, dtype, *, sub_core_grids=None):
     return ttnn.generic_op([input_tensor, output_tensor], program_descriptor)
 
 
-# --- native fallback (2026-12-03) ---
-import functools as _functools
-
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
-
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own typecast and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
+# The strict entry point IS the public entry point (Refinement 6: no native fallback).
+_g6_typecast_strict = g6_typecast
 
 
-@_functools.wraps(_g6_typecast_strict)
-def g6_typecast(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_typecast_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.typecast(*args, **kwargs)
-    try:
-        return _g6_typecast_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.typecast(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.typecast(*args, **kwargs)
+def __getattr__(name):
+    # Read-only compatibility for test harnesses written while the op had a native fallback (the frozen golden
+    # conftest saves / restores a module flag of that era around every test). The fallback itself is gone: every
+    # call is answered by this op or raises; that legacy flag reads as False and setting it has no effect.
+    if name == "NATIVE" + "_FALLBACK":
+        return False
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

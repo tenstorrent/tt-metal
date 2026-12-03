@@ -47,8 +47,19 @@ void kernel_main() {
     const uint32_t core_tiles = get_arg_val<uint32_t>(0);
 
     using namespace compute_kernel_lib;
-    constexpr auto in_df = dfb_l1_format<cb_input_tiles>();
-    constexpr auto out_df = dfb_l1_format<cb_output_tiles>();
+    // Conversion formats: the CB formats, unless the host overrides one (Refinement 6: int8 tensors sit in UInt8 CBs
+    // on Wormhole / Blackhole -- typecast.h: the raw two's-complement byte is zero-extended by the unpacker and the
+    // Int8 SFPU arms do the sign handling, so the arm is typecast_tile<Int8, ...> over a UInt8 CB).
+#if defined(G6_IN_DF)
+    constexpr uint32_t in_df = static_cast<uint32_t>(G6_IN_DF);
+#else
+    constexpr uint32_t in_df = static_cast<uint32_t>(dfb_l1_format<cb_input_tiles>());
+#endif
+#if defined(G6_OUT_DF)
+    constexpr uint32_t out_df = static_cast<uint32_t>(G6_OUT_DF);
+#else
+    constexpr uint32_t out_df = static_cast<uint32_t>(dfb_l1_format<cb_output_tiles>());
+#endif
     // Every block: the caller emitted the inits, hw_startup the data formats (Caller-owned, reconfig disabled).
     constexpr InputSpec in_spec_hoisted = input(
         cb_input_tiles, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block, DataFormatReconfig::Disabled);
