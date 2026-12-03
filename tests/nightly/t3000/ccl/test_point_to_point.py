@@ -407,3 +407,14 @@ def test_point_to_point_cache_hit_with_output_tensor(mesh_device):
 
     assert_equal(in1_torch[idx_start0:idx_end0, :, :, :], out1_torch[idx_start1:idx_end1, :, :, :])
     assert_equal(in2_torch[idx_start0:idx_end0, :, :, :], out2_torch[idx_start1:idx_end1, :, :, :])
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("row_bytes", [16, 32, 48, 64, 96, 128])
+@pytest.mark.parametrize("rows", [3, 8, 16])
+def test_point_to_point_small_row_major_rows(mesh_device, dtype, row_bytes, rows):
+    # Row sizes below and around the 64 B DRAM alignment.
+    width = row_bytes // torch.tensor([], dtype=dtype).element_size()
+    test_point_to_point(mesh_device, ((1, 1, rows, width), ((0, 0), (0, 1)), ttnn.ROW_MAJOR_LAYOUT), dtype)
