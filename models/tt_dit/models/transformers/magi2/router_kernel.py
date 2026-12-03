@@ -40,7 +40,7 @@ CB_BIAS, CB_OUT2 = 5, 17
 # each SFPU plane holding its broadcast operand) unpacked as they are, instead of 2 + rows broadcast unpacks per
 # step; the same arithmetic. A/B "rcompact".
 SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
-        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact"}  # fmt: skip
+        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact", "diag": 0}  # fmt: skip
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -74,7 +74,7 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         out2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                               ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = [x_heads, gate, bias, out, out2]
-    sfpi = ("compact" if SFPI["compact"] else True) if pair and SFPI["on"] else False
+    sfpi = ("compact" if SFPI["compact"] else SFPI["diag"] or True) if pair and SFPI["on"] else False
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
         (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ())
     if pair:
@@ -154,6 +154,8 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
     wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y)), ("RT_GR", str(gr)),
           ("RT_ROWS", str(rt))] + ([("RT_COMPACT", "1")] if sfpi == "compact" else [("RT_SFPI", "1")] if sfpi
                                    else [])  # fmt: skip
+    if sfpi is not True and isinstance(sfpi, int) and sfpi > 1:  # timing diagnostics (wrong results): RT_DIAG
+        wd.append(("RT_DIAG", str(sfpi - 1)))
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(

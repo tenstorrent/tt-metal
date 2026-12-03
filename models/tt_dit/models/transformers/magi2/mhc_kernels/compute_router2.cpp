@@ -24,6 +24,9 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #endif
 #include "api/compute/compute_kernel_hw_startup.h"
+#ifndef RT_DIAG
+#define RT_DIAG 0
+#endif
 #if RT_SFPI || RT_COMPACT
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "magi_router_sfpu.hpp"
@@ -94,6 +97,7 @@ void kernel_main() {
             for (uint32_t m = 0; m < STEPS; ++m) {
                 cbx.wait_front(GR);
                 cbg.wait_front(2);
+#if RT_DIAG != 2 && RT_DIAG != 3  // (RT_DIAG: timing only, wrong results: 1 no SFPU, 2 no unpacks, 3 neither)
                 unary_bcast_init<BroadcastType::COL>(CB_XB);
                 for (uint32_t ri = 0; ri < GR; ++ri) {
                     unary_bcast<BroadcastType::COL>(CB_XB, ri, D_X + ri);
@@ -101,12 +105,16 @@ void kernel_main() {
                 unary_bcast_init<BroadcastType::ROW>(CB_GB);
                 unary_bcast<BroadcastType::ROW>(CB_GB, 0, D_G0);
                 unary_bcast<BroadcastType::ROW>(CB_GB, 1, D_G1);
+#endif
                 cbx.pop_front(GR);
                 cbg.pop_front(2);
 #if RT_SFPI
                 // a38: every accumulator of the unit in one SFPI pass (magi_router_sfpu.hpp), same arithmetic
-                MATH((SFPU_UNARY_INIT(unused)));
-                if (m == 0) {
+                if (RT_DIAG != 1 && RT_DIAG != 3) {
+                    MATH((SFPU_UNARY_INIT(unused)));
+                }
+                if (RT_DIAG == 1 || RT_DIAG == 3) {
+                } else if (m == 0) {
                     MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                         DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_first, 0, VectorMode::RC_custom)));
                 } else {

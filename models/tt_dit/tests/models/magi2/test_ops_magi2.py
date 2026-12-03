@@ -872,6 +872,22 @@ def test_router_sfpi(mesh_device):
     gate = tensor.from_torch(torch.randn(h, d, e, generator=gen) / 16, device=mesh_device, dtype=ttnn.float32)
     bias = tensor.from_torch(torch.randn(1, h, 1, e, generator=gen) * 0.01, device=mesh_device, dtype=ttnn.float32)
     ok = True
+    if os.environ.get("MAGI2_ROUTER_DIAG") == "1":  # timing only: SFPI kernel without SFPU / unpacks / both
+        x = tensor.from_torch(torch.randn(1, h, 1888, d, generator=gen), device=mesh_device, dtype=ttnn.bfloat16)
+        for pair in (True, 4):
+            for diag in (0, 2, 3, 4):
+                rk.SFPI.update(on=True, compact=False, diag=diag)
+                fn = lambda: rk.router_logits(x, gate, 16, pair=pair)  # noqa: E731
+                fn()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.perf_counter()
+                for _ in range(10):
+                    fn()
+                ttnn.synchronize_device(mesh_device)
+                logger.info(f"A38 router diag pair {pair} RT_DIAG {max(diag - 1, 0)}: "
+                            f"{(time.perf_counter() - t0) * 1e5:.1f} us per call")  # fmt: skip
+        rk.SFPI.update(on=False, compact=False, diag=0)
+        return
     for rows in (928, 1888):
         x = tensor.from_torch(torch.randn(1, h, rows, d, generator=gen), device=mesh_device, dtype=ttnn.bfloat16)
         for pair in (True, 4):
