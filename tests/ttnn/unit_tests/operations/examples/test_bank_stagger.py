@@ -43,6 +43,14 @@ from ttnn.operations.examples.bank_stagger import (
 
 from loguru import logger
 
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
+    check_regime,
+    grid_cores,
+    interleaved_ns,
+    kind_on_cores,
+    read_kernel_ns,
+)
+
 TILE = 32
 
 # Cases are (H, W, chunk_wt, src) with src "ws" (DRAM width-sharded, one shard per bank) or
@@ -75,8 +83,6 @@ N_LAUNCHES = int(os.environ.get("BS_LAUNCHES", "10"))
 N_WARMUP = 3
 REPORT_PATH = os.environ.get("BS_REPORT")
 
-_DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
-
 
 def _memory_config(device, h, w, src):
     if src == "il":
@@ -100,27 +106,13 @@ def _make_input(device, h, w, src="ws"):
     return torch_input, tt
 
 
-def _read_kernel_ns(device):
-    ttnn.ReadDeviceProfiler(device)
-    per_chip = ttnn.get_latest_programs_perf_data()
-    total, found = 0.0, False
-    for programs in (per_chip or {}).values():
-        for program in programs:
-            entry = (getattr(program, "program_analyses_results", None) or {}).get(_DURATION_KEY)
-            if entry is None:
-                continue
-            total += float(entry.duration)
-            found = True
-    return total if found else None
-
-
 def _measure_ns(device, run_fn):
     """One trial = N_LAUNCHES launches, averaged."""
     ttnn.synchronize_device(device)
-    _read_kernel_ns(device)  # flush
+    read_kernel_ns(device)  # flush
     for _ in range(N_LAUNCHES):
         run_fn()
-    total = _read_kernel_ns(device)
+    total = read_kernel_ns(device)
     return total / N_LAUNCHES if total is not None else None
 
 
@@ -210,3 +202,64 @@ def test_bank_stagger_device_perf(device):
     logger.info("\n" + text)
     if REPORT_PATH:
         Path(REPORT_PATH).write_text(text + "\n")
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted on the architecture they were measured on, logged elsewhere; `perf_test_utils.check_regime`).
+# Defined the same way on every board, sized like the auto cases: "ws" = width-sharded, one shard per DRAM bank,
+# `rows` tile-rows per Tensix core on the whole grid, `chunk` tiles per block (blocks per Tensix core = banks x rows);
+# "il" = interleaved, one tile-row per Tensix core, W = 512. Timing: `interleaved_ns`, N_LAUNCHES launches per trial.
+# "bh": BH p150b 11x10 = 110 Tensix cores, 8 banks, bh-50 (reservation 188663), min-max of three runs of this test;
+# "wh": WH B0 n150 8x8, 12 banks, bgd-lab-22, min-max of three runs of this test. Same verdicts on both archs: the staggered
+# block order pays on width-sharded sources with 12 banks too.
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 5
+
+# Tensix cores each board's numbers were measured on. The shapes scale with the grid (`rows` tile-rows per Tensix
+# core on the whole grid), so a board of the same arch with another core count (a larger BH grid, WH 8x7) runs a
+# DRAM contention nobody measured: there the regime is logged, not asserted.
+_REGIME_CORES = {"bh": (110,), "wh": (64,)}
+
+# (id, src, rows, chunk, lever variant, kind, measured)
+_REGIMES = [
+    ("helps_stagger_ws_256B_1row", "ws", 1, 4, "stagger", "helps", {"bh": 1.33, "wh": (1.28, 1.29)}),
+    ("helps_stagger_ws_1024B_1row", "ws", 1, 16, "stagger", "helps", {"bh": (1.18, 1.19), "wh": (1.15, 1.16)}),
+    ("helps_stagger_ws_256B_2rows", "ws", 2, 4, "stagger", "helps", {"bh": (1.20, 1.21), "wh": (1.15, 1.16)}),
+    ("does_not_help_rows_ws_256B_1row", "ws", 1, 4, "rows", "does_not_help", {"bh": 0.99, "wh": (0.98, 0.99)}),
+    (
+        "does_not_help_stagger_il_height",
+        "il",
+        1,
+        16,
+        "stagger",
+        "does_not_help",
+        {"bh": (0.99, 1.00), "wh": (1.00, 1.01)},
+    ),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_bank_stagger_regimes(device, regime):
+    """none vs the lever, both checked bit-exact, then interleaved trials; verdict from check_regime."""
+    rid, src, rows, chunk, lever_v, kind, measured = regime
+    n, nb = grid_cores(device), num_dram_banks(device)
+    kind, note = kind_on_cores(device, kind, n, _REGIME_CORES)
+    h, w = (TILE * rows * n, nb * TILE * chunk) if src == "ws" else (TILE * n, 512)
+    torch_input, tt_input = _make_input(device, h, w, src)
+    runners = {v: (lambda v=v: bank_stagger(tt_input, **VARIANTS[v], chunk_wt=chunk)) for v in ("none", lever_v)}
+    for v, run in runners.items():
+        assert torch.equal(ttnn.to_torch(run()), torch_input), f"{rid} {v}: mismatch"
+
+    def measure():
+        samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS, launches=N_LAUNCHES, warmup=N_WARMUP)
+        return samples["none"], samples[lever_v]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"[{h}, {w}] {src}, {2 * TILE * chunk} B reads, none -> {lever_v} on {n} Tensix cores, {nb} banks{note}",
+    )

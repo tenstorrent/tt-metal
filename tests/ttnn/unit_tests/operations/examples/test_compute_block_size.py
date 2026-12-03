@@ -31,6 +31,7 @@ import torch
 import ttnn
 from loguru import logger
 
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import check_regime, interleaved_ns, read_kernel_ns
 from ttnn.operations.examples.compute_block_size import (
     BASELINE,
     VARIANTS,
@@ -41,7 +42,6 @@ from ttnn.operations.examples.compute_block_size import (
 )
 
 TILE = 32
-_DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 
 
 # =============================================================================
@@ -99,28 +99,16 @@ def _check(output, expected, label, min_pcc=0.99):
 # =============================================================================
 # In-process device-kernel timing (validated pattern — do not reinvent)
 # =============================================================================
-def _read_kernel_ns(device):
-    ttnn.ReadDeviceProfiler(device)
-    total, found = 0.0, False
-    for programs in (ttnn.get_latest_programs_perf_data() or {}).values():
-        for program in programs:
-            entry = (getattr(program, "program_analyses_results", None) or {}).get(_DURATION_KEY)
-            if entry is not None:
-                total += float(entry.duration)
-                found = True
-    return total if found else None
-
-
 def _measure(device, runners, trials, kernel_iters):
     for run in runners.values():
         run()
     ttnn.synchronize_device(device)
-    _read_kernel_ns(device)  # discard warmup window
+    read_kernel_ns(device)  # discard warmup window
     samples = {name: [] for name in runners}
     for trial in range(trials + 1):
         for name, run in runners.items():
             run()
-            duration = _read_kernel_ns(device)
+            duration = read_kernel_ns(device)
             assert duration is not None, f"no profiler data for {name}"
             if trial:  # discard first timed pass
                 samples[name].append(duration / kernel_iters)
@@ -320,3 +308,68 @@ def _format_report(samples, pccs, m_tiles, k_tiles, n_tiles, *, box, arch, trial
             f"{std / median * 100:.1f}% | {speedup} | {pccs.get(variant, float('nan')):.5f} |"
         )
     return "\n".join(lines) + "\n"
+
+
+# =============================================================================
+# Regimes: where a bigger block per helper call helps, and where it stops paying
+# =============================================================================
+_REGIME_TRIALS = 11
+_REGIME_ITERS = 20
+
+# (id, (M_tiles, K_tiles, N_tiles), baseline variant, lever variant, kind, measured speedup per architecture)
+#   helps:          M8 K4 N4 -- 5 phases x 8 passes of fixed cost vs ~17 us of payload
+#   small:          M2 K16 N16 -- per-pass fixed cost (~1.5 us) is ~4-7% of a ~37 us pass: at most a small gain,
+#                   so it is a "does_not_help" regime (the speedup stays below the bound derived from the
+#                   measured value)
+# The bound each regime is asserted against is derived from the speedup measured on the architecture it runs on
+# (`perf_test_utils.regime_bound`): "helps" asserts half the measured gain but never closer than 10% to the
+# measurement; "does_not_help" asserts <= max(1.0, 1.10 x the highest measured value). An architecture with no
+# number below is logged, not asserted, and a missed bound is re-measured once and re-checked on the pooled
+# samples. Numbers per board in README.md; BH values are BH p150b 11x10 = 110 Tensix cores
+# (bh-50-special-adamjanovic-for-reservation-188663, 1350 MHz), 3 passes. Single Tensix core, so no grid guard is
+# needed.
+_REGIMES = [
+    pytest.param(
+        (8, 4, 4), "per_tile_row", "one_block", "helps", {"wh": 1.68, "bh": 2.0}, id="helps_M8K4N4_8passes_to_1"
+    ),
+    pytest.param(
+        (2, 16, 16),
+        "per_tile_row",
+        "one_block",
+        "does_not_help",
+        {"wh": 1.04, "bh": 1.07},
+        id="small_M2K16N16_2passes_to_1",
+    ),
+]
+
+
+@pytest.mark.parametrize("shape,base_variant,lever_variant,kind,measured", _REGIMES)
+def test_compute_block_size_regimes(device, shape, base_variant, lever_variant, kind, measured):
+    m_tiles, k_tiles, n_tiles = shape
+    inputs, expected = _make_case(device, m_tiles, k_tiles, n_tiles)
+    base_rows = block_rows_for(base_variant, m_tiles)
+    lever_rows = block_rows_for(lever_variant, m_tiles)
+    for rows in (base_rows, lever_rows):  # correctness gate
+        out = run_op(inputs, block_rows=rows, kernel_iters=1)
+        _check(out, expected, f"block_rows={rows}")
+
+    runners = {
+        "base": lambda: run_op(inputs, block_rows=base_rows, kernel_iters=_REGIME_ITERS),
+        "lever": lambda: run_op(inputs, block_rows=lever_rows, kernel_iters=_REGIME_ITERS),
+    }
+
+    def measure():
+        s = interleaved_ns(device, runners, trials=_REGIME_TRIALS, per_launch_divisor=_REGIME_ITERS)
+        return s["base"], s["lever"]
+
+    check_regime(
+        device,
+        f"compute_block_size M{m_tiles}K{k_tiles}N{n_tiles}",
+        kind,
+        measured,
+        measure,
+        detail=(
+            f"{base_variant} (block_rows={base_rows}, {m_tiles // base_rows} passes) vs {lever_variant} "
+            f"(block_rows={lever_rows}, {m_tiles // lever_rows} passes), 1 Tensix core, ns per (A+B)@C evaluation"
+        ),
+    )

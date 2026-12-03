@@ -1,423 +1,401 @@
 # Performance examples — catalog
 
-Short, self-contained, **runnable** ops that each isolate one or two kernel-level performance
-concepts and **measure** them on device (real `ns`, never a claimed speedup). Use them to learn a
-pattern, then re-measure on your own shapes with each example's CLI / test.
+Short, self-contained, **runnable** ops that each isolate one kernel-level performance lever and
+**measure** it on device. Every entry says when the lever helps **and when it does not**, with
+real device-kernel ns for both, on **both** Wormhole B0 and Blackhole where measured.
 
-**Reading order:** this file → the example's `README.md` → read the code and run the test only if
-you need to. For the ⭐ Starter examples, the *gist* below is often enough to act immediately.
+**How to use this catalog.** Measure first, then look up. An entry fixes the one stage it isolates;
+it cannot tell you which stage is your op's largest, and that stage may be one no entry covers. So do
+not pick an entry because its *Situation* resembles your op — first find where the time goes:
 
-**Difficulty:**
-- **⭐ T1 Starter** — one knob/placement decision, no kernel restructure. Actionable from the gist.
-- **⭐⭐ T2 Intermediate** — a CB-sizing / transfer-shape / kernel change. Read the README.
-- **⭐⭐⭐ T3 Advanced** — kernel restructure, overlap scheduling, mcast / semaphores. Read the code.
+1. **Per-stage timeline.** Put device zones around every stage of every kernel (reader, each compute
+   step, writer; waits split from work — a helper that blocks hides its wait) and read the per-core
+   timeline. Stubbing the payload of a whole RISC-V (reads, writes, compute) says which RISC-V binds;
+   only the timeline says which stage inside it does, and whether a core sits idle waiting on another.
+2. **On every regime the op supports**, not one shape: each placement (interleaved, height / width /
+   block sharded), Layout, and size class. A cell of a few µs sits near the launch floor (Wormhole
+   vs Blackhole table below) and a large cell is bound by bytes, so the two land in different rows; a
+   placement that forces a cross-core combine (width / block sharded) has a stage the others lack. Run it
+   on your smallest typical cell **and** on the largest shape the op is used with — not only the
+   largest shape in your own test set: production shapes can be 10–50× larger.
+3. **Rank the stages by ns**, compare achieved GB/s with the board's DRAM spec and active Tensix cores
+   with the grid, then find the row below for the **top** stage.
 
-Every number below is stamped in that example's `report.md` with the box + arch it was measured
-on. They are illustrative of the *effect*, not CI bounds.
+**Every number in an entry is the example's own** — measured on its kernels, its combine, its shapes,
+on the boards it names. A crossover, a threshold or a "k ≤ 8" is where that example's lever paid, not
+a rule for your op: re-measure it on your op before it becomes a default, a predicate or a host rule.
+Each entry gives the mechanism and both boards' numbers, so the boundary's dependence on the board is
+visible; your op's boundary depends on its own costs the same way. After a lever lands, re-measure the
+timeline: the top stage moves.
+
+Search: `grep -n "^## " master.md` lists every entry with its problem type; `grep -n -A12 "<example>"`
+returns one whole entry; its **Code** line names the file and functions where the lever lives.
+Details, the full regime × board table and CLI: `examples/<example>/README.md`.
+
+| If you measure… | Problem type | Examples |
+|---|---|---|
+| Few Tensix cores active, or one Tensix core holds the whole time | **Grid not filled** | [`width_split`](width_split/) |
+| Reads/writes dominate, achieved GB/s far below the ceiling, few reads in flight per barrier | **Data movement below the ceiling: latency** | [`double_buffer`](double_buffer/), [`trid_double_issue`](trid_double_issue/) |
+| …and each page goes out as several small writes, one barrier each — or contiguous bytes come in as many small reads | **…: transfer size** | [`tile_reorder`](tile_reorder/), [`read_coalescing`](read_coalescing/) |
+| …and one data-movement RISC-V's own time equals the kernel time and scales with the read count | **…: issue-bound** | [`split_reader`](split_reader/) |
+| …and time changes with which Tensix cores / which NoC run the same bytes, or with the order the Tensix cores walk the DRAM banks | **…: contention** | [`noc_placement`](noc_placement/), [`tensix_all_reduce_ring_transport`](tensix_all_reduce_ring_transport/), [`bank_stagger`](bank_stagger/) |
+| Many Tensix cores fetch the same bytes from DRAM | **Redundant reads** | [`shared_input_reuse`](shared_input_reuse/), [`mcast_topology`](mcast_topology/) |
+| Compute dominates and cost is per helper call, not per tile | **Compute-bound: fixed cost per call** | [`compute_block_size`](compute_block_size/) |
+| …intermediates or an accumulator round-trip through L1 between steps | **Compute-bound: L1 round-trips** | [`compute_fusion`](compute_fusion/), [`eltwise_l1_vs_dest_accumulate`](eltwise_l1_vs_dest_accumulate/) |
+| …a reduction over many tiles per output | **Compute-bound: reduction** | [`reduce_accumulate`](reduce_accumulate/), [`row_reduce_accumulate`](row_reduce_accumulate/), [`reduce_block`](reduce_block/), [`tensix_all_reduce_compute`](tensix_all_reduce_compute/) |
+| …SFPU work on lanes whose results are never read | **Compute-bound: wasted SFPU work** | [`sfpu_tile_scope`](sfpu_tile_scope/) |
+| …matmul reloading SRC operands per output tile | **Compute-bound: SRC operand reload** | [`matmul_output_subblock`](matmul_output_subblock/) |
+| A `Layout::ROW_MAJOR` input sharded in L1 (HEIGHT / WIDTH / BLOCK) with **< 32 sticks per Tensix core or sticks < 32 elements wide**: the tilize path's tiles are mostly zero padding — flat tiles over tilize 15–24× (BH p150b) and 24–36× (WH B0) at 1 stick per Tensix core | **Padding: tiles that are mostly zero** | [`row_major_flat_tiles` (sharded)](row_major_flat_tiles/README.md#l1-sharded-reduce--the-regimes-where-the-baseline-is-mostly-padding) |
+| …tilize and untilize around `Layout::ROW_MAJOR` data whose math does not depend on tile layout (elementwise, a per-row sum + apply) | **Compute-bound: format conversion the math does not need** | [`row_major_flat_tiles`](row_major_flat_tiles/) |
+| …converting a `Layout::TILE` tensor between tile heights (`[16, 32]` ↔ `[32, 32]`, tiny tiles) through row-major + tilize, or by one copy per 32-byte face row | **Compute-bound: format conversion the math does not need** | [`retile_face_regroup`](retile_face_regroup/) |
+| Tensix cores wait on each other (gather, reduce, ring), or a combine's time grows with the number of Tensix cores at fixed work per core | **Cross-core communication** | [`tensix_all_reduce`](tensix_all_reduce/), [`tensix_all_reduce_row_vector`](tensix_all_reduce_row_vector/), [`tensix_all_reduce_wave_pipeline`](tensix_all_reduce_wave_pipeline/) |
+| …a combine's time grows with **tile-rows per Tensix core** (a split the placement forces: WIDTH_SHARDED or BLOCK_SHARDED with many rows): one owner / root works through every tile-row while the rest of its group waits, or each tile-row is its own exchange round | **Cross-core communication: combine per tile-row** | [`tensix_all_reduce`](tensix_all_reduce/) (spread the reducing over owners), [`tensix_all_reduce_compute`](tensix_all_reduce_compute/) (reducer cost per contributor × tile), [`tensix_all_reduce_wave_pipeline`](tensix_all_reduce_wave_pipeline/) (hide the exchange behind compute across tile-rows). The payload entries ([`tensix_all_reduce_row_vector`](tensix_all_reduce_row_vector/)) measure 1–4 tile-rows per member; at many tile-rows the combine's **compute** and its serialization usually dominate the bytes — time both before choosing. |
+| Input and output already L1-sharded, but the work split ignores the shard spec: Tensix cores gather sticks from each other, and time grows with Tensix cores, not bytes | **Cross-core communication: resident shards** | [`resident_shard_locality`](resident_shard_locality/) |
+
+## Wormhole vs Blackhole — read before trusting a number
+
+Boards measured: **WH B0 n150** and **BH p150b with an 11×10 = 110-Tensix-core compute grid**. Every BH number in
+the catalog is from that board; a Blackhole Galaxy has 12×10 = 120 Tensix cores, so grid-filling numbers move there. Every number below names its board. A lever's *direction* is the same on both archs
+for most examples, but the **boundary** (how many tiles, Tensix cores or steps before it pays) moves,
+and for a few levers the verdict **flips**.
+
+| | WH B0 n150 | BH p150b |
+|---|---|---|
+| Tensix compute grid | 8×8 = 64 Tensix cores | 11×10 = 110 Tensix cores (p150, firmware ≥ 19.5; Blackhole Galaxy 12×10 = 120) — size work from `compute_with_storage_grid_size()`, never a constant |
+| DRAM banks | 12 | 8 — interleaved page `p` lands in bank `p % 8` |
+| Matmul grid cap | full grid | at most 11×10 = 110 Tensix cores, even on a 12×10 Blackhole Galaxy (power-supply limit) |
+| AICLK | 1000 MHz | 1350 MHz |
+| L1 per Tensix core | 1464 KB | 1536 KB |
+| NoC flit / max single packet | 32 B / 8 KB | 64 B / 16 KB |
+| DRAM alignment (NoC DRAM read alignment) | 32 B | **64 B** — row-major pages pad to 64 B |
+| DST capacity | 16 tiles full, 8 half-sync bf16, 4 half-sync fp32 | same |
+| Kernel launch floor (1-tile relu, 1 Tensix core) | ~1.8 µs | ~1.0 µs |
+| Achieved DRAM read + write, full grid (what the examples' copies reached — **not** a hardware limit, see below) | ~190 GB/s | ~420–435 GB/s |
+
+**"The DRAM ceiling" in every entry below means this row**: the read + write rate the examples'
+full-grid copies happened to reach on that board — a rate known to be reachable, **not** a limit to
+stop at. Entries that quote a single stream "at the ceiling" (~440–450 GB/s, BH) mean that stream's
+measured rate, not a limit either. **Judge an op against the board's DRAM spec instead: ~288 GB/s on
+WH B0 n150, ~512 GB/s on BH p150b.** Full-grid copies have already measured above this row on BH p150b
+(`noc_placement`: ~450 GB/s read + write, up to ~458 GB/s), so matching or passing the row says nothing about
+headroom. Call a shape DRAM-bound only when its measured read + write rate is within a few percent of
+the spec; at ~450 GB/s on BH ~12% is still left, and the question to measure is what holds the reads and
+writes short of the spec — not which other cell to move to.
+
+Where the boundary or verdict moves on BH p150b (everything else: same verdict, numbers in each entry):
+
+| Example | WH B0 n150 | BH p150b |
+|---|---|---|
+| `width_split` | pays from Wt = 3 tile-columns | pays from Wt = 2 (lower launch floor) |
+| `double_buffer` | flat at 64 Tensix cores (0.98×, DRAM saturated) | never flat: 1.05× at 110 Tensix cores, 1.09× at 4× the tiles (DRAM ceiling ~2× higher) |
+| `tile_reorder` | DRAM output 1.58× | DRAM output **1.02–1.04×** at ~19 tiles per Tensix core, 1.18× at one tile-row per Tensix core (DRAM-bandwidth-bound, ~360–370 GB/s); L1 output still 1.61× |
+| `shared_input_reuse` | crossover ~32 tiles per chunk | crossover 8–16 tiles per chunk (8 tiles 0.85×, 16 tiles 1.22×) |
+| `mcast_topology` | 4×4 grid flat (1.03×) | 4×4 grid loses (0.79–0.80×) |
+| `matmul_output_subblock` | ~1.7× from Kt = 1 to 12; tall 8×1 slower than wide 1×8 | 1.46× at Kt = 1 → **1.10× at Kt = 4**; tall 8×1 = wide 1×8 |
+| `eltwise_l1_vs_dest_accumulate` | DEST accumulation 1.30× at 64 steps | 2.09× at 64 steps |
+| `reduce_accumulate` | all dims pay from ~8 tiles | row needs 16 tiles; col / scalar pay from 8 |
+| `row_reduce_accumulate` | pays from 16 tiles (bf16 input) | pays from 8 tiles |
+| `reduce_block` | all dims pay from ~8 tiles per output | row pays from 8 (marginal 1.07×; 1.57× at 16); col / scalar from 4 |
+| `compute_block_size` | flat at 2 passes (1.04×) | smallest gain 1.07×; no flat case fits L1 |
+| `noc_placement` | single Tensix core loses 0.94× on the canonical NoC pairing | flat (1.02×) |
+| `tensix_all_reduce_row_vector` | row + multicast fastest from K = 8 (1.46×); faces 0/2 unicast return pays at b = 1 (K = 64 1.24×) | row over faces loses at K ≤ 8, b = 1 (0.88–0.96×), null at K = 12–16 for b = 1 **and for b = 4** (K = 12, b = 4: 1.03×; WH 1.19–1.21×); multicast return pays only from K = 16; faces return null at b = 1 |
+| `tensix_all_reduce_wave_pipeline` | one tile-row per wave still gains (8 × 16, 8 waves 1.17×) | one tile-row per wave flat (1.02×) |
+| `resident_shard_locality` | same verdicts, smaller gains (64 Tensix cores): [72, 544] 4.10×, [24, 4064] 1.31× | 10.04–10.24×, 6.01–6.05× (110 Tensix cores); the gain grows up to ~2 grid rows of Tensix cores, then stays flat at ~10× |
+| `noc_placement` (full grid) | write split and `swap_columns=3` **lose** on every full-grid copy (0.66–0.89×); reads NoC1 → NoC0 on the whole grid 1.94× | write split 1.10–1.11×, `swap_columns=3` 1.06–1.11× where the copy sits below the DRAM ceiling (flat, 1.01×, on a 65-Tensix-core partial grid); NoC flip 1.35× |
+| `read_coalescing` | coalescing alone 1.10–1.21×; **bank affinity is the lever** (1.44–1.55×); affinity after coalescing 1.28–1.30× | **coalescing is the lever** (128 B rows 3.24–3.67×); affinity after coalescing 0.90–1.20× (128 B rows) |
+| `trid_double_issue` | same direction, about half the gain: 1 / 2 / 4 tiles per block 1.29× / 1.19× / 1.09× | 1.53× / 1.64× / 1.38× |
+| `compute_fusion` (`fpu_chain` dest-reuse) | still gains at 4 tiles per call (1.11×) | crossover 2–4 tiles (0.98× at 4) |
+| `tensix_all_reduce` flush lever | 1.04–1.07× at 1–6 tiles per Tensix core | pull 1.03–1.10×, push 1.06–1.24× (isolated groups) |
+| `row_major_flat_tiles` (sharded) | larger gains where the tiles are mostly padding (1 stick per Tensix core 23.5–36×); narrow flat tiles pay from > 128 sticks of 8 / ~512 sticks of 16 per Tensix core; W = 544 still 1.47× at 16 sticks | 15–24×; narrow from ~150 / ~300 sticks; W = 544 crossover at 16 sticks (1.00×) |
+| `row_major_flat_tiles` (interleaved DRAM) | per-row reduce already gains at 1 flat tile per row (1.08×) | per-row reduce needs 4 flat tiles per row; 1 flat tile **0.83×** |
+| `width_split` (ROW_MAJOR, no combine) | larger gains, best k up to 64 (64 B pieces) at R_t ≤ 2; R_t = 16, W = 128, k = 4 **1.13–1.15×** | best k = 8–16; R_t = 16, W = 128, k = 4 **0.52–0.53×** |
+
+Numbers move between sessions and even between runs, not only between boards: unchanged kernels on
+ms-scale DRAM-bound cells can land far apart (WH B0 n150: one `resident_shard_locality` baseline moved
+32–43 µs inside one run; the session-to-session spread is not quantified on BH 11×10). Compare a baseline and
+a candidate back to back in one session; never against a number recorded in an earlier session.
+
+Kernel-writing differences that are not levers (code, not measurement): DRAM reads must be 64 B
+aligned on BH (`NOC_DRAM_READ_ALIGNMENT_BYTES`, `tt_metal/hw/inc/internal/tt-1xx/blackhole/noc/noc_parameters.h`);
+`reduce_uninit` and `untilize_uninit` take different arguments per arch (`tt_metal/hw/inc/api/compute/reduce.h`,
+`untilize.h`); the matmul dynamic throttle and `skip_cmdbuf_chk` are BH-only
+(`tt_metal/hw/inc/api/compute/matmul.h`, `tt_metal/hw/inc/api/dataflow/dataflow_api.h`). Shapes sized
+for an 8×8 grid (64 tile-rows → one per Tensix core) do **not** map one-per-Tensix-core on 11×10.
+
+Each entry, in this order: `## <example> — <problem type>` · **Situation** · **How to recognize
+it** · **Helps when** · **Does not help when** · **Gist** · **Code** (where the lever lives) · **See also**.
+Numbers are device kernel ns, baseline → lever, speedup = baseline / lever (< 1.00× = slower), each
+labelled WH B0 (n150) or BH (p150b unless another board is named). Both boards' numbers come from
+the example's `test_<example>_regimes`, which is arch-agnostic: it runs the same regimes on any board,
+skips a case the board's grid is too small for, and asserts a regime only on an architecture it was
+measured on — against a bound derived from that architecture's measured speedup, with a 10% noise
+margin and one confirmation pass (`tests/ttnn/unit_tests/operations/examples/perf_test_utils.py`).
+A regime whose verdict differs by board carries a per-arch kind (`{"bh": "helps", "wh": "does_not_help"}`)
+and asserts each board's own direction. On an unmeasured architecture, for a gain too small to tell from noise
+(under ~1.12×), and for a `measure` regime (sits on the edge) it only logs the speedup, so the
+per-board verdicts live here and in the README. The measurement sweeps behind the newer tables
+(`width_split` reduce, `noc_placement` write-split / swap-columns, `shared_input_reuse` window,
+`resident_shard_locality`, `tensix_all_reduce` flush / boundary, `tensix_all_reduce_row_vector`,
+`tensix_all_reduce_wave_pipeline`, `compute_fusion` per-call, `row_major_flat_tiles`) are opt-in: `EXAMPLES_SWEEPS=1`, or the
+example's CLI, which sets its own switch; the older `*_device_perf` tests still run by default. Sweep
+points come from the README. Every regime of every example has a WH B0 n150 reference (bgd-lab-22; 136 regimes run on WH, the rest skipped where 64 Tensix cores cannot place them). A regime that runs is asserted only where its measured effect clears the noise margin: `measure` regimes and gains under the assert floor (a measured gain below ~1.12×, `perf_test_utils.regime_bound`) are logged, not asserted, and `trid_double_issue`, `bank_stagger`, `read_coalescing`, `retile_face_regroup`, `width_split`'s ROW_MAJOR no-combine case (`rm_split.py`) and `row_major_flat_tiles`' L1-sharded inputs are measured on both boards (`report_*wh_n150.md` next to the BH reports). `row_major_flat_tiles` on interleaved DRAM is measured on both boards as well.
+**Not covered yet** (no example — measure it yourself): fixed launch cost of kernels with nothing to
+move.
+
+<!-- END OF INDEX -->
 
 ---
 
-## ⭐⭐ T2 — [`noc_placement`](noc_placement/README.md)
-**Concept:** two knobs for interleaved-DRAM NoC contention — core **placement** (column/row/diagonal)
-and **NoC selection** (which NoC a read/write stream uses) — as a switchable placement × NoC × op matrix.
-**Situation:** you spread a *line* of cores over an interleaved-DRAM tensor (grid-filling copies, or the
-reader line of an mcast) and it is slower than it should be; and/or you are unsure whether reads/writes
-belong on NoC0 vs NoC1.
-**Measured win:** placing the line as a **row**/**diagonal** instead of a **column** is **~2.9× faster**
-(WH B0, 8 cores); and **reads on NoC0 / writes on NoC1** (the default) is **2.5–4.8× faster** than the
-reverse for those spread placements. Reads and writes are mirror images (read·NoC0 ≈ write·NoC1).
-**Gist:** a column line is what `split_work_to_cores(..., row_wise=False)` (the **default**) gives you —
-pass **`row_wise=True`** to spread across the DRAM-facing axis; keep reads on NoC0 / writes on NoC1
-(the `ReaderConfigDescriptor`/`WriterConfigDescriptor` default). NoC0's east→south routing disperses
-column-localized DRAM traffic; NoC1's north→west concentrates it. The `noc_placement_matrix.html`
-report is reconstructed from code + tt-npe (`--report`). (Diagonal only beats row on asymmetric grids like Blackhole.)
+# Grid not filled
 
-## ⭐⭐ T2 — [`width_split`](width_split/README.md)
-**Concept:** work distribution — splitting a **wide, short** tensor along its **width** (tile-columns)
-to fill the grid, instead of along its height (tile-rows), which strands a one-tile-row-tall tensor
-on a single core.
-**Situation:** a wide, short tensor (few tile-rows, many tile-columns; extreme: one tile-row tall
-like `[32, 8192]`) runs at single-core speed — the natural tile-row split has only `nt_h` rows to
-hand out, so for `nt_h=1` one core does everything and the other 63 sit idle.
-**Measured win:** width-splitting the `Wt` tiles across `min(Wt, grid)` cores is **up to ~7.8× faster**
-than the single-core (tile-row-split) baseline (WH B0, 64-core grid, bf16, relu): 2.24× at Wt=8,
-4.25× at Wt=32, 6.25× at Wt=64 (grid saturation), 7.76× at Wt=256. The only regime with no benefit is
-`Wt=1` (a single tile-column — nothing to split).
-**Gist:** when `Wt > nt_h` (especially `nt_h` small), do **not** split work by tile-rows — assign each
-core a contiguous tile-**column** range, capped by a `WT_CHUNK` constant so per-core L1 stays bounded.
-Same reader/compute/writer kernels; only the per-core `(start_page, num_pages)` and the active-core
-count change.
+## width_split — grid not filled
+**Situation:** a short tensor split by tile-rows, so only R_t Tensix cores work (1 for a single tile-row), each over all Wt tile-columns; for a per-row reduce + apply (norm, softmax, centering) a width split also needs a per-row combine between the k Tensix cores sharing a row, and on `Layout::ROW_MAJOR` sticks it also cuts every stick into k smaller DRAM transfers.
+**How to recognize it:** active Tensix cores = tile-rows R_t ≪ grid; time grows by a fixed cost per tile above the launch floor — WH B0 ~240 ns (eltwise) / ~360 ns (reduce + apply) above ~1.8 µs, BH ~160 / ~225 ns above ~1.0 µs. Reduce case: also check the baseline's DRAM rate, (in + out bytes) ÷ time, against the board's DRAM spec. ROW_MAJOR: also count DRAM transfers per launch (2 · sticks · pieces per stick) — pieces below a few hundred bytes are count-bound (~1.1 ns per transfer across the grid on BH).
+**Helps when:** `Layout::ROW_MAJOR` with **no combine** (a `ROW_MAJOR` → `TILE` conversion, elementwise on sticks), few tile-rows: BH p150b R_t = 1, W = 2048 (4 KB sticks) k = 16, **256 B pieces**: 4 727 → 2 224 ns = **2.13×**; W = 8192 k = 32 (512 B pieces) **2.69–2.73×**; W = 256 k = 8 (**64 B pieces**) **1.20×**; R_t = 2, W = 1024 k = 8 1.53–1.56× (`rm_split.py`) · WH B0 at the same k 2.52–2.59× / 3.43–3.49× / 1.94–1.97×, best k up to 64 (64 B pieces) at R_t ≤ 2 (W = 8192 k = 64 **3.67×**). Elementwise (no combine): the single Tensix core's work sits above the launch floor — WH B0 from Wt = 3 tile-columns, BH from Wt = 2. `[32,2048]` (Wt=64, 64 Tensix cores): WH B0 16 832 → 2 720 ns = **6.19×** · BH 11 095 → 1 465 ns = **7.47–7.60×**. Wt=3: WH 1.30× · BH 1.38×; Wt=8: WH 2.2× · BH 2.18×; BH Wt=256 on 110 Tensix cores 13.54×. Reduce + combine: the tile-rows leave most of the grid idle and the work each Tensix core sheds beats the combine. R_t=1, Wt=32: WH B0 14 262 → 6 799 ns = **2.10×** at k=4 (k=8 2.01×) · BH 8 400 → 3 712 ns = **2.26×** at k=8. Wt=64: WH 2.96× · BH 3.36× (k=8 on both); Wt=128: WH 4.19× (k=8); Wt=16: WH 1.58× (k=4) · BH 1.64× (k=4); Wt=8: WH 1.17× (k=4) · BH 1.11–1.12× (k=2–4). Few wide rows, R_t=4, Wt=128, k=8 (4 → 32 Tensix cores, 16-tile slices): WH 50 120 → 17 631 ns = **2.84×** · BH 29 925 → 9 019 ns = **3.32×**. Tile-rows on ~1/8–1/4 of the grid gain little: WH R_t=16 of 64 1.04–1.23× (wide rows only) · BH R_t=16 of 110 1.04–1.26×. ROW_MAJOR sticks: same R_t condition plus long sticks and pieces ≥ ~512 B. R_t=1, W=2048 (4 KB sticks), k=4 (1 KB pieces): WH 31 616 → 13 222 ns = **2.39×** · BH 12 670 → 6 753 ns = **1.87–1.88×**; R_t=1, W=512 (1 KB sticks), k=4: WH 1.27× · BH 1.12×; R_t=16, 2–4 KB sticks: WH 1.38–1.56× (k=4) · BH 1.27–1.50× (k=4).
+**Does not help when:** elementwise: the single Tensix core is already at the launch floor — WH B0 Wt ≤ 2 (`[32,64]` 2 076 → 2 105 ns = **0.99×**, 0.89–0.99×), BH Wt = 1 only (1.00–1.01×; BH already gains **1.19–1.20×** at Wt = 2). Reduce + combine: the tile-rows already cover a large part of the grid — WH R_t=64 on all 64 Tensix cores 1.00–1.06× · BH R_t=64 of 110, k=2, Wt=16 12 830 → 13 669 ns = **0.93–0.94×**, Wt=8 6 487 → 8 079 ns = **0.80×** — a clear loss on BH, not an edge case: k = 2 needs 128 Tensix cores for one tile-row per pair, so on 110 nine of the 55 pairs run two tile-rows plus two combines, while the 64-core baseline already moves 274–339 GB/s (BH R_t=64: 0.77–1.08×); Wt=4 at any R_t, k: WH 0.89–0.96× · BH 0.77–0.88×; 1-tile slices (k = Wt): WH 0.42–0.90× · BH 0.57–0.94×; k past the best, because this example's all-gather combine grows with k (WH ≈ 0.9 / 1.3 / 3.0 / 7 µs at k = 2 / 4 / 8 / 16 · BH ≈ 0.6 / 0.9 / 1.6 / 3.7 µs): R_t=1, Wt=128 WH k=16 3.85× vs k=8 4.19×; BH R_t=4, Wt=128 k=16 2.90×, k=32 1.54× vs k=8 3.32×. ROW_MAJOR with no combine: R_t ≥ 16 of 110 — BH R_t = 16, 256 B sticks, k = 2 **0.81×**; R_t = 47, 512 B sticks, k = 2 **0.74×**; R_t = 16, 256 B sticks, k = 4 **0.52–0.53×** (WH B0 the same cell **1.13–1.15×**: on 64 Tensix cores it still pays); R_t = 16, 4 KB sticks, k = 2 BH 0.95–0.96× · WH 0.91–0.94×. ROW_MAJOR with a combine: short sticks or small pieces with the tile-rows on a large part of the grid — WH R_t=47, 128–512 B sticks: 0.65–0.88× · BH `2048 × 256` (R_t=64, 512 B sticks → 256 B pieces, 64 → 110 Tensix cores): 8 129 → 13 227 ns = **0.61×**; BH R_t ≥ 47 with pieces ≤ 512 B: 0.39–0.94×; short sticks at any R_t: WH ≤ 256 B 0.93–0.98× (512 B: 1.05–1.08× at R_t ≤ 16) · BH ≤ 512 B 0.39–0.99×.
+**Gist:** give each Tensix core a contiguous tile-column range over min(Wt, grid) Tensix cores. For a row reduction, split each row over k neighbouring Tensix cores while R_t·k fits the grid and the per-core time saved, (Wt − Wt/k) × t_tile, beats the combine C(k) — measure both on your op: t_tile from T(1, Wt) at two widths, C(k) as T(k, Wt) − T(1, Wt/k). This example's values (t_tile ≈ 360 ns WH B0 / 225 ns BH; C(k) above) put the best k where each slice keeps ~8–16 tiles on WH B0 and ~4–16 on BH; a cheaper combine than this example's one-round all-gather (a reduce-scatter or a row payload, `tensix_all_reduce`, `tensix_all_reduce_row_vector`) moves the best k up, so sweep k rather than reuse this example's. On ROW_MAJOR sticks a Tensix core still issues 32 reads + 32 writes per tile-row at any k, so the split only saves tilize / reduce / untilize work while adding k-fold transfers to the grid: with a combine, keep whole sticks unless R_t is small and the pieces stay ≥ ~512 B; **without** a combine (tilize, elementwise) that floor does not apply — at R_t ≤ 2–4 split down to 64–256 B pieces (best k = 8–16 on BH p150b, 16–64 on WH B0, growing with the stick), and stop splitting once the tile-rows cover a good part of the grid. Padding does not change the split: size k from the data's tile-rows and sticks, the same for a padded call as for an unpadded one (not measured separately). Fence the partials with a write barrier before the semaphore increments: signalling after a flush intermittently returned wrong row sums in a Blackhole sweep, never when the failing cell was launched alone (README). The numbers above, on both boards, are with the barrier.
+**Code:** `examples/width_split/rm_split.py` — `rm_split_layout()` (ROW_MAJOR, no combine); `examples/width_split/width_split.py` — `_num_cores_for()`, `_assign_pages()` (eltwise, host only); `reduce_layout()`, `create_reduce_program_descriptor()` + `kernels/ws_reduce_writer.cpp` (combine); `WS_ROW_MAJOR` paths in `kernels/ws_reduce_*.cpp` (stick pieces, tilize / untilize).
+**See also:** `double_buffer` (per-core efficiency once the grid is full), `tensix_all_reduce` (combine topologies across many Tensix cores).
 
-## ⭐⭐ T2 — [`double_buffer`](double_buffer/README.md)
-**Concept:** keeping bytes in flight on the NoC for a DRAM reader→compute→writer pipeline, via three
-levers — outstanding reads per barrier (`block`), double-buffered CBs, and transfer size (dtype).
-**Situation:** you wrote the reader the obvious way — *read one tile, barrier, push, repeat* — with
-one-tile CBs. It's correct but leaves the NoC mostly idle (latency-bound).
-**Measured win:** on **1 core** (bf16), trap (`block=1`, single-buffered: **6.5 GB/s**) →
-`block=4` + double-buffered = **2.78× (17.9 GB/s)** (Wormhole B0). The levers **compound**: batching
-alone buys ~2× but saturates ~13 GB/s (can't overlap read+write); double buffering lifts it to the
-single-core NoC limit. **Transfer size** sets the bandwidth ceiling: best GB/s scales ~linearly with
-tile bytes (bfp8 9.8 → bf16 17.9 → fp32 31.7), but a smaller dtype moves less data so it wins on
-wall time. **No gain once DRAM-bandwidth-bound** — 64 cores hit **190.8 GB/s** (≈DRAM peak) untuned.
-**Gist:** never `read-one / barrier` — issue a **block** (~4–8) of async reads then **one** barrier,
-and size each CB to `2 * block` tiles (double-buffered). Small sweet spot (~4–8); bigger wastes L1.
-Use the smallest dtype your accuracy allows. Skip all of it if you're already bandwidth-bound (enough
-cores) or compute-bound.
+# Data movement below the ceiling
 
-## ⭐⭐ T2 — [`trid_double_issue`](trid_double_issue/README.md)
-**Concept:** barrier **granularity** on a DRAM read stream — a drain-everything
-`noc_async_read_barrier()` vs. a wait scoped to one **transaction id**, so reads stay on the wire
-across the wait.
-**Situation:** your reader batches reads (a block, then ONE barrier) and you cannot widen the block
-— a shard size, a wide tensor, co-resident buffers cap it — but the NoC still goes idle at every
-barrier.
-**Measured win:** **1.11–1.63×** over a properly tuned non-trid reader at equal CB (Blackhole,
-1 core, bf16 interleaved-DRAM copy): 1.54× at block=1 falling to 1.11× at block=16. **Batch your
-barriers first — that is the bigger win:** issuing several blocks before the one barrier takes
-block=8 from 52.1 to 85.1 GB/s, and its optimum is `cb_blocks/2` (a 1/2/4 sweep straddles it). What
-trids add on top is **L1, not peak bandwidth** — everything converges to the same ~122 GB/s
-single-core ceiling, and trids just reach a given bandwidth with ~1.5–2× less L1. At a large CB the
-trivial one-block loop is within 3% of the best number in the study, so don't bother.
-**Gist:** `dataflow_kernel_lib::set_read_trid(noc, id)` before each block, then retire the OLDEST id
-with `::async_read_barrier_with_trid(noc, id)` once `T` are outstanding. Block `k` and `k-T` share an
-id, so one barrier both retires the old block and frees the id — the ring needs no counters. Depth
-3–4 is where it pays; `trid ×2` can merely tie a tuned baseline. **Read the README before writing
-it:** the CB write pointer lags the in-flight blocks, and getting the landing slot wrong silently
-overwrites data still in flight.
+## double_buffer — data movement below the ceiling: latency
+**Situation:** a reader that does *read one tile, barrier, push* into one-tile CBs.
+**How to recognize it:** per-Tensix-core DRAM rate ~6.5 GB/s (WH B0) / ~8.8 GB/s (BH), bf16, vs a single-core ceiling of ~18 / ~26 GB/s, and Tensix cores × that rate well below the achieved DRAM ceiling (~190 GB/s WH B0, ~420–435 GB/s BH).
+**Helps when:** Tensix cores × per-core rate ≪ DRAM ceiling. 1 Tensix core `[512,512]`: WH B0 155 933 → 59 156 ns = **2.64×** · BH 118 815 → 40 349 ns = **2.94–2.95×**. 8 Tensix cores `[2048,2048]`: WH B0 322 468 → 118 236 ns = **2.73×** · BH 238 331 → 85 963 ns = **2.77×**. At 4096 tiles: WH 16 Tensix cores 1.97×, 32 1.11× · BH 16 2.44×, 32 1.52×.
+**Does not help when:** the naive reader already saturates DRAM. WH B0 64 Tensix cores `[2048,2048]` 87 884 → 89 425 ns = **0.98×** (190.9 GB/s untuned). BH never goes flat: 64 Tensix cores 1.09–1.10×, the full 110 Tensix cores 42 291 → 40 171 ns = **1.05×** (397 → 418 GB/s), `[4096,4096]` on 110 Tensix cores 1.09× (399 → 435 GB/s) — the BH DRAM ceiling is ~2× WH, so the gain shrinks but stays.
+**Gist:** issue ~4–8 async reads per barrier and size each CB to 2 × block. On WH B0 skip it once Tensix cores × naive rate reaches DRAM peak; on BH keep it — it still adds ~5–9% at the full grid.
+**Code:** `examples/double_buffer/double_buffer.py` — `_DEPTH`, `create_program_descriptor()` CB `total_size` (host only; kernels unchanged).
+**See also:** `split_reader`, `width_split`.
 
-## ⭐⭐ T2 — [`tile_reorder`](tile_reorder/README.md)
-**Concept:** transfer coalescing on a DRAM-bandwidth-bound move.
-**Situation:** a whole-tile relocation (permute / transpose-of-tiles) written the generic way —
-as many small sub-tile (face) writes with a barrier each.
-**Measured win:** relocating each **whole 2 KB tile in one NoC write** is at least as fast as, and
-on this move faster than, writing it as 4 × 512 B faces — bigger coalesced transactions hit higher
-achieved DRAM bandwidth. Reader on NoC0, writer on NoC1 to overlap.
-**Gist:** on a DRAM-bound move, move whole pages and batch barriers; don't scatter sub-tile faces.
+## trid_double_issue — data movement below the ceiling: latency
+**Situation:** a reader that already batches reads (a block, or several blocks, per barrier) but cannot widen the block — a shard size, a wide tensor or co-resident buffers cap L1 — and whose `noc_async_read_barrier()` drains every outstanding read, so the NoC idles once per block; lever: tag each block with a transaction id and retire only the oldest (`noc_async_read_barrier_with_trid`).
+**How to recognize it:** reads are batched, yet single-Tensix-core GB/s sits well below the ~122–126 GB/s single-core ceiling (BH) and keeps rising with block size and with blocks issued per barrier (`ahead`) — depth is being bought with L1.
+**Helps when:** small blocks at a fixed CB (`cb_blocks=6`), 1 Tensix core, bf16 `[512,512]`: block=2 best baseline (`ahead=3`) → trid ×4: BH p150b 26 673 → 16 284 ns, 39.3 → 64.4 GB/s = **1.64×**; block=1 1.53×, block=4 1.38×, block=8 1.19×, block=16 1.13× (GB/s, same bytes, so the ratio is the time ratio). Per Tensix core: block=1 still 1.46× on 6 Tensix cores (vs the best baseline). At a 96 KB CB 90.3 → 109.5 GB/s = 1.21× (BH). WH B0 n150, same cells: about half the gain — block=1 56 554 → 43 772 ns = **1.29×**, block=2 1.19×, block=4 1.09×, block=16 1.03–1.06× (vs `ahead=2` / `ahead=3`); 6 Tensix cores, block=1 1.30×.
+**Does not help when:** L1 is free to widen the block: at a 768 KB CB best baseline 122.6 → best trid 125.1 GB/s = **1.02×**, and the trivial one-block loop (119.7 GB/s) is within 5% (BH). A shallow ring does not beat a tuned baseline: block=4 `ahead=3` 62.3 → `trid ×2` 61.6 GB/s = **0.99×** (BH). The DRAM-saturated full grid: not measured (either board). WH B0, 6 Tensix cores at 16 tiles per block: trid loses to the one-block baseline (0.91–0.95×).
+**Gist:** tune `ahead` first (optimum ≈ `cb_blocks/2`; block=8 52.2 → 85.7 GB/s, BH) — it is the bigger win; add a trid ring of depth 3–4 only when L1 caps the block — it reaches a given GB/s with ~1.5–2× less L1, not a higher ceiling. Land each new block at `get_write_ptr() + in_flight` slots (README). Both archs have 16 NoC transaction ids.
+**Code:** `examples/trid_double_issue/kernels/trid_reader.cpp` — `if constexpr (num_trids == 0)` (full barrier, `ahead` blocks per barrier) vs the trid ring (`dataflow_kernel_lib::set_read_trid` / `async_read_barrier_with_trid`); `trid_double_issue.py` `create_program_descriptor()` passes `num_trids`, `ahead`, `cb_blocks` (reader only; writer and CB size shared).
+**See also:** `double_buffer`, `split_reader`.
 
-## ⭐⭐ T2 — [`split_reader`](split_reader/README.md)
-**Concept:** when a *single* data-movement RISC-V is the bottleneck — saturated **issuing** NoC read
-transactions — split those independent reads across both data-movement RISC-Vs (NCRISC + BRISC) so
-the issue work runs in parallel.
-**Situation:** you have measured that one reader RISC-V is issue-bound: it is on the critical path
-and its time goes to issuing NoC commands. The reads divide into independent ranges and the other
-data-movement RISC-V has spare capacity.
-**Does NOT solve:** this is *not* a general "make reads faster" trick — it does nothing unless a
-data-movement RISC-V is itself the bottleneck. First confirm you are RISC-V-issue-bound.
-**Gist:** split the disjoint reads across NCRISC and BRISC, preserving the second RISC-V's existing
-role. The example shrinks the NoC transaction size only to *create* that bottleneck and expose the
-effect (up to ~1.7×, Wormhole B0; see [`report.md`](split_reader/report.md)) — transaction size is
-the knob, not the point.
+## tile_reorder — data movement below the ceiling: transfer size
+**Situation:** a whole-tile relocation whose writer sends each 2 KB tile as 4 × 512 B face writes with a barrier after each face.
+**How to recognize it:** the writer RISC-V (BRISC) is on the critical path and its time scales with the write-barrier count, not with bytes; the gap persists with an L1 output, so it is not DRAM bandwidth.
+**Helps when:** destination pages are remote to the writer and the op is not DRAM-bound. L1-interleaved output: WH B0 `(2048,1024)` 43 773 → 31 317 ns = **1.40×** · BH `(3520,1024)` 37 658 → 23 400 ns = **1.61×**. DRAM output on WH B0 `(2048,1024)` 71 855 → 45 513 ns = **1.58×**. Small moves gain too (2 tiles 2.24×, WH B0).
+**Does not help when:** every output page is in the writer's own L1 (L1 `HEIGHT_SHARDED`, one tile-row per Tensix core): WH B0 `(2048,1024)` 23 666 → 23 515 ns = **1.01×** · BH `(3520,1024)` 23 413 → 23 209 ns = **1.00–1.01×**. On BH, DRAM output gains little: `(2048,1024)` (~19 tiles per Tensix core) 23 296 → 22 617 ns = **1.02–1.04×** — DRAM read + write runs at ~360–370 GB/s with either writer, so DRAM bandwidth, not the writer's barriers, sets the pace; one tile-row per Tensix core, `(3520,1024)`, 46 719 → 39 703 ns = 1.18×.
+**Gist:** write whole pages with one barrier per page or batch whenever the target is remote — the win is fewer barrier round trips; on BH it shows in full for L1 destinations, while a full-grid DRAM → DRAM move gains only 1.02–1.18×. Size shapes to the grid: a 64-tile-row shape is one tile-row per Tensix core on 8×8 but not on 11×10 — there the "local" shard output becomes a remote write and gains 1.90× (BH).
+**Code:** `examples/tile_reorder/` — `_WRITER_SOURCE` picks `kernels/tile_reorder_writer_relocate.cpp` vs `tile_reorder_writer_scatter.cpp` (writer only; reader, CBs and work split shared).
+**See also:** `noc_placement`, `split_reader`, `double_buffer` (BH DRAM ceiling).
 
-## ⭐⭐ T2 — [`bank_stagger`](bank_stagger/README.md)
-**Concept:** DRAM bank contention — rotate each core's **issue order** so the grid's requests at any
-moment land on different banks instead of all on one.
-**Situation:** every core walks its data in the same order and the data lines up on the banks — e.g.
-a **width-sharded DRAM source** with one shard per bank, where each column block is one bank; or an
-**interleaved DRAM source** split by width (cores share rows) or by height on Blackhole (rows start at
-`32·k`, `32·k % 8 == 0`), where every core starts on the same bank (both measured). Writes into
-width-sharded or bank-aligned outputs are the same pattern (see the README).
-**Measured win (Blackhole, 110 cores):** starting each core at block `core % n_w` is **1.32×** at
-256 B reads and 1.16× at 1024 B with 8 blocks per core: bf16 tensors of shape **3520×1024** and
-**3520×4096** (H×W), respectively. Doubling H to **7040** gives 16 blocks per core; speedups fall to
-**1.19× and 1.13×**, respectively: relative gains and savings per unit of work decrease, even though
-total time saved increases. The measured benefit is stronger for the shorter workloads; do not
-extrapolate the 8-block speedups to workloads with many blocks per core.
-On an interleaved source, starting each core at row `core % 32` (`stagger_rows`), with one block per
-core: width blocking is **1.04×** at 128 B reads (**32×7040**) and **1.07×** at 1024 B (**32×56320**);
-height blocking is **1.05×** at 1024 B (**3520×512**). With four blocks per core (**128×56320**) it
-is 1.01×. The time saved stays at ~0.3–1.3 µs, so the ratio shrinks
-as the work per core grows.
-**Gist:** start each core's walk at a different index and wrap. `stagger_blocks` and `stagger_rows`
-are compile-time switches, so flip them per call to check whether they pay on your shape.
+## read_coalescing — data movement below the ceiling: transfer size
+**Situation:** a reader walks a width-sharded DRAM source (one full-height shard per bank) one shard row at a time — 32 small `noc_async_read` calls per 32-row block — although those 32 rows are contiguous in that bank; lever: read the block's rows with one wide call (`coalesce_reads`), and separately try giving each Tensix core one bank's column block (`bank_affinity`).
+**How to recognize it:** the source is width-sharded (or otherwise bank-contiguous) and the reader issues one call per row of each shard; the per-row reads are small (≤ 256 B) and the reader's time scales with the call count, not with bytes. Legal only when the block's rows are physically contiguous with no alignment gaps and the read stays inside one shard and one reserved CB slot — never across interleaved pages (consecutive pages there sit on different banks).
+**Helps when:** small shard rows. BH, 104 Tensix cores (11×10 grid), bf16 width-sharded DRAM → interleaved DRAM copy: `3328×512` (128 B rows) 88 545 → 27 288 ns = **3.24×**; `6656×512` **3.66×**; `3328×1024` (256 B rows) **2.05×**; `6656×1024` **2.19×**. Bank affinity alone: **1.23–1.48×**; both together on `3328×512` 22 720 ns = **3.90×**. **WH B0 n150 differs** (60 Tensix cores, 12 DRAM banks): coalescing alone only 1.10–1.21× (`1920×768`, 128 B rows: 69 142 → 62 588 ns), bank affinity alone **1.44–1.55×**, both **1.61–1.64×** on 128 B rows; affinity added after coalescing 1.28–1.30× (2 block-rows).
+**Does not help when:** the rows are already wide — 1024 B rows (`3328×4096`, `6656×4096`): coalescing only **1.11–1.16×**. Adding bank affinity after coalescing is not always a win: **0.90×** on `6656×512` (47 226 → 52 753 ns) and **0.95×** on `6656×1024`, while **1.14–1.27×** on the other four shapes. The fixed write stage can cap the copy even when the reads get faster (BH). WH B0: coalescing alone is near-null on 256 B rows (1.01×, 1 block-row); 1024 B rows still 1.21×. Times are within-timer-cluster spans (the board's Tensix core timers have different bases; README).
+**Gist:** when a block's rows are contiguous in one bank, issue them as one read call — the API splits it into hardware bursts, so one call is not one packet; on BH coalescing alone is the default and `bank_affinity` is measured per shape; on WH B0 the bank assignment is the bigger lever — use both there. A padded shape (an H tail, a W tail, pad tile-rows) is no reason to leave this path: read the valid rows coalesced and fill the pad bytes afterwards in L1 — a padded call routed to one read per row gives these gains back (the padded form is not measured separately here).
+**Code:** `examples/read_coalescing/kernels/reader.cpp` — `if constexpr (coalesce_reads)` (rows per read call) and `if constexpr (bank_affinity)` (block → bank assignment); `read_coalescing.py` `work_geometry()` and the `VARIANTS` table (host).
+**See also:** `bank_stagger` (the same width-sharded source: bank order across Tensix cores), `split_reader` (many small reads from one RISC-V), `tile_reorder` (the write-side transfer-size case).
 
-## ⭐⭐ T2 — [`read_coalescing`](read_coalescing/README.md)
-**Concept:** replace many small reads with one wide call over physically contiguous shard rows;
-compare bank-affine work assignment as another approach to the read bottleneck, both alone
-and combined. Gains can overlap or interfere. A plain ROW_MAJOR
-DRAM copy, two data-movement kernels, one double-buffered CB, no compute kernel.
-**Situation:** a width-sharded DRAM source has one full-height shard per bank, but the reader
-issues 32 small calls per row block even though those rows are contiguous in that bank.
-**Measured win (Blackhole, 104 cores):** for bf16 **3328×512** with 128 B rows per shard,
-coalescing alone gives **3.24×** (**88.308 → 27.256 µs**). Adding bank affinity gives another
-**1.20×**, reaching **3.90×** combined (**22.657 µs**). Across six cases coalescing wins
-**1.11–3.66×**. Affinity added after coalescing ranges **0.91–1.28×**: two longer cases
-regress, so enabling both is not universally best. Coalescing alone is the default.
-These use maximum within-timer-cluster spans because the measured board has mismatched core
-timer bases; see the report. Same cores, CB capacity, bytes and output transfers in all arms;
-equal work per core on the benchmark shapes. Baseline has no bank staggering.
-**Gist:** combine all 32 adjacent full shard rows into one wide read API call (`coalesce_reads`);
-the API splits hardware bursts as needed. This requires physical contiguity, no alignment gaps,
-and a read wholly inside the shard and reserved CB window — invalid across interleaved pages.
-Then try assigning each core one bank's column block and splitting that bank's height among its
-cores (`bank_affinity`). Two independent compile-time switches measure all four combinations.
-**Concrete layout:** the 3328×512 bf16 input is eight 3328×64 DRAM shards (one per bank),
-with consecutive 128 B rows. Coalescing turns each 32-row block into one **4 KiB** read call.
-Without affinity a core reads **8 banks × 1 block**; with affinity it reads **1 bank × 8 blocks**
-(13 cores per bank). Both copy **32 KiB/core**, with unchanged storage. Coalescing controls a
-transfer; affinity controls the bank used across transfers. Neither is a subset of the other.
+## split_reader — data movement below the ceiling: issue-bound
+**Situation:** one Tensix core gathers many small NoC reads issued from NCRISC alone while BRISC only writes.
+**How to recognize it:** NCRISC lifetime ≈ device time and grows with the read count at fixed bytes (128 KiB: 32 B reads 146 µs vs 2048 B reads 24 µs on WH B0; 111 µs vs 19 µs on BH).
+**Helps when:** ≤ 256 B per NoC read. 32 B reads (4096 reads/launch): WH B0 147 274 → 79 968 ns = **1.84×** · BH 111 998 → 58 758 ns = **1.91×**; BH 256 B 1.70×.
+**Does not help when:** no flat regime is reachable in this example on either arch — with ≥ 1 KiB reads the gain shrinks to WH B0 **1.38×** (2048 B: 25 041 → 18 182 ns; lowest seen 1.29×) · BH **1.62×** (2048 B: 19 415 → 11 997 ns; 1.60× at 1 KiB). The remaining gain is per-tile barrier latency, which batching reads (`double_buffer`) also removes.
+**Gist:** split disjoint reads across NCRISC and BRISC only when the reader's lifetime scales with read count; otherwise batch reads per barrier first.
+**Same op, every path:** the condition is per RISC-V, not per layout — a padded call, a sharded / ND-sharded `TensorAccessor` source and a multi-page stick are the same situation; keep the split there and let one RISC-V fill pad after its reads (the padded and ND-sharded forms are not measured in this example).
+**Code:** `examples/split_reader/split_reader.py` — `_create_program_descriptor()` (`make_reader(num_halves)`, `writer_compile_args`); `kernels/gather_writer.cpp` `if constexpr (split_reader)` (host and kernel).
+**See also:** `double_buffer`.
 
-## ⭐⭐ T2 — [`matmul_output_subblock`](matmul_output_subblock/README.md)
-**Concept:** matmul output-subblock shape → SRC-register operand reuse (via the `matmul_block` helper).
-**Situation:** you wrote a tiled matmul that produces **one output tile per block-matmul** (a `1×1` subblock), so every output tile re-loads both its A and B operand into the SRC registers; you wonder whether a bigger output subblock is worth it.
-**Measured win:** grouping output tiles into a bigger subblock is **~1.46×** (Blackhole, 1 core, sharded L1, M=N=16, Kt=1). A **wide** subblock (`1×8`) loads one A-tile into SRC once and reuses it across 8 B-tiles; a **tall** one (`8×1`) reuses one B-tile across 8 A-rows. The win tracks subblock **size**, not shape — every 8-tile subblock (`1×8`,`8×1`,`2×4`,`4×2`) lands at 1.46×, wide (reuse A) and tall (reuse B) symmetric; the 4-tile `2×2` gets 1.40× (less amortization). Ceiling is the DEST budget (8 fp16 tiles).
-**Gist:** make the output subblock as large as the DEST budget allows — it amortizes the SRC operand load across the block. Caveat: a real multi-K matmul (`Kt>1`) needs a 32-bit DEST (`fp32_dest_acc_en`), halving the budget to 4 tiles, so cap the subblock at 4 (e.g. `2×2`/`1×4`) for ~1.40×. Matters most for **short-K** matmuls (small contraction depth) where the contraction can't hide the per-tile operand-load overhead.
+## noc_placement — data movement below the ceiling: contention
+**Situation:** a line or grid of Tensix cores streams interleaved-DRAM pages, laid out as a column (`split_work_to_cores(..., row_wise=False)`, the default), with reads on NoC1, or with every Tensix core on the same NoC pairing.
+**How to recognize it:** same bytes and kernel, but time changes a lot when the line moves to a row or the NoC flips; per-Tensix-core time grows with outstanding reads on the line; a full-grid read+write copy runs below the DRAM ceiling (read+write bytes ÷ device kernel duration < ~450 GB/s on BH p150b).
+**Helps when:** ≥ 16 outstanding 2 KB reads on the line (8 Tensix cores × 16 per barrier): column → row WH B0 246 765 → 84 917 ns = **2.91×** · BH 97 734 → 43 801 ns = **2.22–2.23×**; reads NoC1 → NoC0 WH B0 278 002 → 85 066 ns = **3.27×** · BH 104 728 → 43 922 ns = **2.38–2.39×**; whole grid (110 Tensix cores), 32 MB copy: 202 160 → 150 103 ns = **1.35×** (BH). A quarter of one stream's writes on the read NoC (`write_split=4`) only where the full-grid DRAM write stream sits below the ceiling: 16 MB L1→DRAM 61 286 → 55 682 ns = **1.10–1.11×** (BH). Reversed pairing (reads NoC1 / writes NoC0) on only the 3 worker columns nearest DRAM (`swap_columns=3`) while a full-grid copy is below the DRAM ceiling and bandwidth-bound: 8 MB read+write 20 136 → 18 700 ns = **1.08×**, 34 MB at 64 pages per barrier 77 834 → 73 340 ns = **1.06×**, DRAM→L1 1.10–1.11× (BH). Whole grid on WH B0 (64 Tensix cores), 32 MB copy, reads NoC1 → NoC0: **1.93–1.94×**.
+**Does not help when:** latency-bound line (2 Tensix cores × 1 read per barrier): column → row WH B0 **1.03×** · BH **1.03×**. On a single Tensix core the default NoC pairing is WH B0 **0.94×** · BH **1.02×**. Payload size is not the boundary (16 tiles still 1.51×, WH B0); reads in flight are. BH p150b: write split on a stream already at its measured limit (whole grid, 32 MB DRAM→DRAM, 448 GB/s): a quarter 1.01×, a half 150 124 → 155 747 ns = **0.96×**; where the NoC is the bound it loses (half on DRAM→L1 **0.86×**, 8-core row **0.65×**); `NOC_MODE::DM_DYNAMIC_NOC` alone costs 12–27% on 1–2 Tensix cores. Column swap on a long full-grid stream at its measured limit (176 MB, 450 GB/s): 391 430 → 393 322 ns = **0.99–1.00×**; at 1 page per barrier **1.01×**; 34 MB at 16 pages per barrier 1.02×; **on a 65-Tensix-core partial grid (67 MB) it is flat on BH 11×10: 153 500 → 152 493 ns = 1.01×** (logged, not asserted); 6 of 11 columns swapped 0.93–0.97×; every column 0.61–0.77× (BH). **WH B0 n150: both levers lose on every full-grid copy** — write split 0.66–0.89× (`write_split=4` L1→DRAM 0.87–0.89×, 8-core row 0.47×), `swap_columns=3` 0.82–0.87× (8 MB, 34 MB, 176 MB).
+**Gist:** with ≥ ~16 pages in flight, use `row_wise=True` (row/diagonal) and keep reads on NoC0 / writes on NoC1 on most of the grid. Measured exception: on a full-grid copy below the DRAM ceiling, give the 2–4 worker columns nearest a DRAM column (ask the device: `get_optimal_dram_bank_to_logical_worker_assignment`) the reversed pairing; never more than ~a third of the grid. With 1 read per barrier fix latency first. Split writes across NoCs only for a full-grid write stream below the DRAM ceiling, a quarter at most. Both exceptions are BH p150b's: on WH B0 keep reads NoC0 / writes NoC1 on every Tensix core.
+**Code:** `examples/noc_placement/noc_placement.py` — `_ordered_cores()` (incl. `grid`), `_dm_config()` (NoC + `NOC_MODE`), `dram_adjacent_columns()` + the two kernel groups in `_copy()` (`swap_columns`); `kernels/copy_writer.cpp` `write_split` (every k-th page on the read NoC, two-NoC barrier).
+**See also:** `split_reader`, `mcast_topology`, `tile_reorder`.
 
-## ⭐⭐ T2 — [`tensix_all_reduce_compute`](tensix_all_reduce_compute/README.md)
-**Concept:** FPU destination reuse for a multi-block tile reduction already resident in L1.
-**Situation:** a reducer copies each contributor into DST, repeatedly calls
-`add_binary_tile_init()`, and uses one SFPU binary add per contributor.
-**Measured win:** pairwise FPU `add_tiles(..., acc_to_dest=true)` with FP32 DST is **2.70× faster**
-for 2 blocks and **5.92× faster** for 8 blocks (six tiles, one Wormhole B0 core). At 16 blocks it
-is **6.75× faster** (**3.46 µs** versus **23.31 µs**).
-**Gist:** initialize FPU add once per DST batch, pair source blocks, accumulate directly into DST,
-and pack only the final sum. Seed DST with one copy only for an odd contributor count.
+## tensix_all_reduce_ring_transport — data movement below the ceiling: contention
+**Situation:** a reduce-and-forward ring of neighbour L1 writes whose ring order runs against the chosen NoC's routing direction.
+**How to recognize it:** the same ring payload on NoC0 vs NoC1 differs by a large factor on a line; the semaphore-only variants differ by only ~2×.
+**Helps when:** ring along a line (all hops one direction), 12 KiB per hop, 1×8 × 8 groups NoC1 → NoC0: WH B0 26 373 → 4 364 ns = **6.04×** · BH 10 246 → 2 623 ns = **3.91×** (64 of 110 Tensix cores); on BH's full-width `1x11` lines the gain grows with payload, 5.73× at 12 KiB to **9.71×** at 48 KiB.
+**Does not help when:** a 2-row serpentine (equal traffic both directions), 2×8 × 4 groups: WH B0 48 920 → 47 490 ns = **1.03×** · BH 19 672 → 19 467 ns = **1.01×** (full-width `2x11` × 5: 1.00×).
+**Gist:** on line rings keep ring order along the NoC's routing direction; on a serpentine, switching NoC does nothing — reorder or split the ring.
+**Code:** `examples/tensix_all_reduce_ring_transport/program_descriptor_with_inline_kernels.py` — `create_program_descriptor()` `use_noc1` branch (host only; same `_PAYLOAD_RING_KERNEL`).
+**See also:** `noc_placement`, `tensix_all_reduce`.
 
-## ⭐⭐ T2 — [`eltwise_l1_vs_dest_accumulate`](eltwise_l1_vs_dest_accumulate/README.md)
-**Concept:** the accumulate mechanism in a reduction loop, ranked by how much L1 traffic the running accumulator pays — L1↔DEST round-trip vs. packer L1-accumulation vs. DEST-resident accumulation.
-**Situation:** you build a running accumulator by summing a stream of tiles into it. Addition can happen at three distinct points in the pipeline — the **FPU adder** (`add_tiles(A, B)` → DEST, any FPU binary op), the **DEST accumulator** (`acc_to_dest` folds each FPU result into a held DEST tile), and the **L1 accumulator** (`pack_reconfig_l1_acc` folds DEST onto the resident L1 tile at pack). What you accumulate is incidental. The dominant cost is re-touching `acc` in L1 every step; the naive read-modify-write uses only the FPU adder, so `acc` round-trips L1 (unpack, add, pack) every step.
-**Measured win:** three mechanisms, each stripping more accumulator L1 traffic (64 fp32 single-tile steps, one Blackhole core, sharded L1). Baseline `rmw` (**975 µs**) round-trips `acc` through unpack+add+pack every tile. `pack_l1_acc` (**192 µs, 5.09×**) reads two tiles per step, sums them in DEST, and lets the **packer** fold that onto `acc` in place — `acc` is only packed, never unpacked (B/2 steps). `dest_acc` (**92 µs, 10.59×**) keeps the running sum in a sticky DEST tile and touches L1 once, at the end — the upper bound.
-**Gist:** the win tracks accumulator L1 traffic. Don't re-read `acc` every step: either **pack-L1-accumulate** onto it (`OutputLifecycle::L1AccumulationCallerManaged` — never unpacks `acc`), or if DEST is free keep the running sum **in DEST** (`BinaryFpu<…, DestAccumulation::Enabled>` → `OutputLifecycle::DestAccumulation`, one pack at the end). `dest_acc` is the upper bound — it camps DEST for the whole reduction, so it only applies when DEST isn't needed for per-step work; otherwise `pack_l1_acc` is the realistic win with `acc` resident in L1.
-**Syntax — the part that is not guessable.** `DestAccumulation` lives on `BinaryFpu`, which takes TWO CB
-inputs, so accumulating ONE stream looks impossible and the tempting fix is to pair every tile against a
-zero tile. Don't: that zero tile has to be filled, and the fill is never free. Instead point BOTH operands
-at the SAME CB and offset the second by half the run — the operands are the two **HALVES** of the stream
-(`x[i] + x[i + N/2]`), not adjacent pairs — so N tiles fold in N/2 FPU steps with no identity operand:
-```cpp
-constexpr uint32_t N = B / 2;                       // B tiles to sum; the SECOND operand starts at N
-ckl::eltwise_chain<ckl::SetupOwner::Caller>(
-    ckl::EltwiseShape::tiles(N),
-    ckl::BinaryFpu<cb_in, cb_in, Add, None, ..., D0,
-                   InputTileMapping::Block, InputTileMapping::Block,
-                   ckl::TileAddressing::Direct, ckl::TileAddressing::Offset,
-                   ckl::DestAccumulation::Enabled>{0, N},        // <- {A base, B base} IS the trick
-    ckl::PackTile<cb_out, ckl::OutputLifecycle::DestAccumulation, ..., D0>{});
-```
-`tiles(...)` is one contiguous shape, so the accumulation scope is `WholeShape`/`Enabled` (`PerRow` is
-rejected there); a 2D walk uses `grid(H, W)` with `TileAddressing::Strided` + a `StridedTileRange{base,
-row_stride}` per operand. **Odd N does not tile into halves.** For the specific case of summing tiles that
-are ALREADY reduced (per-core partials from an earlier `REDUCE_ROW`), `reduce_helpers_compute.hpp` does it
-for you — `ReduceAlgorithm::AccumulateViaAdd` + `ReduceWithinTile::Skip`.
+## bank_stagger — data movement below the ceiling: contention
+**Situation:** every Tensix core walks its DRAM data in the same order and the data lines up on the banks — a width-sharded DRAM source with one shard per bank, or an interleaved source split by width (Tensix cores share rows) or by height on Blackhole (rows start at `32·k`, `32·k % 8 == 0`) — so at any moment the whole grid reads one bank; lever: start each Tensix core's walk at a different block (`stagger_blocks`) or row (`stagger_rows`) and wrap. This is a property of every read loop over such a source, not of one read path: a generic `TensorAccessor` loop that walks column blocks `0, 1, 2, …` on every Tensix core has it just as much as a dedicated gather — stagger each loop that walks the source, not only the one you tuned.
+**How to recognize it:** map each Tensix core's first page to its DRAM bank (shard → bank for width-sharded; row `r` → bank `r % num_banks` for interleaved): every Tensix core starts on the same bank and steps through the banks in lockstep. Same transactions and bytes; only the order differs. In code: a column-block loop that starts at block 0 on every Tensix core over a width-sharded source is this case even if rows are already rotated — rotating rows does not change which bank a column block lives on.
+**Helps when:** width-sharded source, few blocks per Tensix core, 8 blocks per core, 256 B reads: BH p150b (110 Tensix cores) `3520×1024` 101 138 → 77 137 ns = **1.31×** (regime test 1.33×); 1024 B reads `3520×4096` 1.18× (regime test 1.18–1.19×). WH B0 n150 (64 Tensix cores, 12 DRAM banks, so 12 blocks per Tensix core): `2048×1536` 104 876 → 81 242 ns = **1.29×**, 1024 B reads 1.15–1.16× — not an 8-bank effect.
+**Does not help when:** interleaved source with several blocks per Tensix core: `stagger_rows`, `128×56320`, 4 blocks per core 66 088 → 65 530 ns = **1.01×** (BH p150b); at 1 block per core it is only 1.03–1.05× (~0.3–0.9 µs saved, BH p150b). On the width-sharded source the gain shrinks as blocks per core grow: 16 blocks 1.21× / 1.12× (256 B / 1024 B, BH p150b) — do not extrapolate the 8-block numbers (WH B0 2 tile-rows per Tensix core: 1.12–1.16×). Interleaved on WH B0: 1.00–1.03×.
+**Gist:** pick the variant by what sets the bank, then start each Tensix core at a different point and wrap. Width-sharded or bank-aligned source — the column block sets the bank: rotate blocks (`stagger_blocks`, Tensix core k starts at block `k % n_w`); rotating rows there leaves every Tensix core on the same bank (`rows` on the width-sharded shapes: **0.99–1.00×**, BH p150b). Interleaved source split by height or width — the row sets the bank: rotate rows (`stagger_rows`, row `k % 32`); rotating blocks there does nothing (**0.99–1.00×**, BH p150b). Both are compile-time switches, so flip them per call and keep them where they pay — mostly width-sharded sources with few blocks per core. Writes into width-sharded or bank-aligned outputs are the same pattern (README).
+**Code:** `examples/bank_stagger/kernels/bs_reader.cpp` — `if constexpr (stagger_blocks)` / `if constexpr (stagger_rows)` (and `stagger_blocks` in `bs_writer.cpp`); `bank_stagger.py` `create_program_descriptor()` sets `blk_rot` / `row_rot` per Tensix core (compute kernel unchanged).
+**See also:** `noc_placement`, `read_coalescing` (the same width-sharded source: one wide read per contiguous block).
 
-## ⭐⭐ T2 — [`compute_fusion`](compute_fusion/README.md)
-**Concept:** fusing a small expression through DEST vs. computing it as separate helper calls that
-round-trip each intermediate through an L1 circular buffer (single core, pure compute).
-**Situation:** you built `exp(sqrt(x)+y)` / `sqrt(x)*b` / `1/rowsum(x)` the readable way — one helper
-per op — and wonder whether fusing it into one pass (or using a reduce post-op) is worth it.
-**Measured win (Wormhole B0, 1 core):** it depends entirely on **which engine consumes the
-intermediate**. When the consumer is an **SFPU** op (reads DEST natively), fusion wins:
-`exp(sqrt(x)+y)` **1.03–1.12×**, reduce+reciprocal post-op **1.01–1.07×**. When the consumer is an
-**FPU** op, fusing via DEST-reuse **loses** (`sqrt(x)*b` at **0.94–1.02×**; isolating just the combine
-step, dest-reuse is **0.82×** — the L1 round-trip is 1.22× *faster*), because the FPU wants operands
-in source registers and DEST→src costs more than the pack+unpack it replaces. Doing a plain multiply
-on the SFPU instead of the FPU is a **0.58×** loss. DEST-lane block size is a ~1–3% second-order knob.
-**Gist:** fuse (keep intermediates in DEST) when the next op is **SFPU** — sqrt/exp/recip and reduce
-post-ops. Do **not** reach for FPU dest-reuse just to "skip L1": for a single FPU binary, pack the
-intermediate to L1 and let the unpacker feed it back. Never use the SFPU for what the FPU does.
-Ships a `--microbench` mode (`DeviceZoneScopedN` per phase, per TRISC) that shows the mechanism at
-engine granularity: the L1 round-trip surfaces as **unpack** cost; dest-reuse surfaces as extra
-**math** cost; SFPU-mul is ~22k ns more math than FPU-mul.
+# Redundant reads
 
-## ⭐⭐ T2 — [`compute_block_size`](compute_block_size/README.md)
-**Concept:** compute block / loop granularity — amortizing the fixed per-helper-call overhead
-(phase-boundary data-format reconfig + LLK init/uninit + unpack/math/pack pipeline fill/drain) over
-more tiles per call (single core, pure compute).
-**Situation:** you built a row-parallel compute chain (here `out = (A + B) @ C`: tilize A, tilize B,
-add, matmul, untilize) the readable way — loop over the M rows a tile-row at a time, running the whole
-chain on each — and wonder whether doing more of M per pass is worth it.
-**Measured win (Wormhole B0, 1 core):** doing the whole chain in **one pass** over M is **1.65×**
-faster than tile-row-by-tile-row (17.4 µs vs 28.7 µs, M=256 K=128 N=128, bf16), identical math (PCC
-0.99999). The curve is monotonic with diminishing returns (1.27× → 1.51× → 1.65× as the block
-doubles) — the amortize-a-fixed-cost signature; ≈1.6 µs of pure overhead per extra pass. The win
-**shrinks as the per-block payload grows** (wider N=256 → 1.40×) and **grows with the phase count**
-(five reconfigs here). Costs L1: intermediate CBs scale with the block.
-**Gist:** don't loop a row-parallel compute chain a tile-row at a time — run each helper on the whole
-row-parallel block in one call (or the largest block your L1 budget allows). Every extra pass repays
-the per-phase reconfig + init + pipeline fill/drain for no extra work. Biggest payoff on many-phase
-chains (tilize/eltwise/matmul/untilize) with small per-call payloads; smaller once each call already
-does a lot.
-**Second lever (same mechanism, other side):** the helpers reconfig data formats at every phase
-boundary by default; when the format never changes (all-bf16 chain) that reconfig is wasted MMIO.
-Turning it off — keep the inits, drop the format reconfig — is correct (PCC unchanged) and up to
-**1.19×** faster, largest where there are the most transitions. Compounds with block size to
-**1.72×** (WH B0). Only safe when the dtype is genuinely constant across the boundary. See the
-example's `report_reconfig_ablation.md`.
+## shared_input_reuse — redundant reads
+**Situation:** many Tensix cores read the same DRAM bytes: (1) a multi-MB input every Tensix core streams in chunks, or (2) a small window (bias, scale) every Tensix core keeps resident in L1 while streaming its own rows. Lever: one injector reads once and multicasts; (1) chunk by chunk with an ack-then-broadcast handshake (`mcast_pipe`), (2) one-shot, a semaphore set per chunk and no handshake.
+**How to recognize it:** N Tensix cores read identical page ids, so DRAM bytes = N × unique bytes. (1) Check the chunk size (bytes per handshake). (2) Compute r = window bytes ÷ x bytes per Tensix core, and check whether the per-core stream is DRAM-bound (bytes ÷ time near the ceiling).
+**Helps when:** (1) chunks amortize the handshake. 1216-tile stream, 64-tile chunks: WH B0 (2×8 = 16 Tensix cores) 255 592 → 191 246 ns = **1.34×** · BH p150b (2×11 = 22 Tensix cores) 135 031 → 76 977 ns = **1.75×**; 128-tile chunks BH 1.93×; 16-tile chunks BH **1.22×** (WH 0.93×). (2) r ≥ 0.5, BH p150b 11×10: 110 Tensix cores, 256 KB window, 55 MiB x (r = 0.5) 320 322 → 276 603 ns = **1.16×**; r = 1 **1.33–1.34×**; 16–64 Tensix cores at r ≥ 0.5 1.15–1.28×; WH B0 n150 64 Tensix cores, 256 KB window, r = 0.5 **1.12×**. Gain ≈ 1 + r/2 while DRAM-bound.
+**Does not help when:** (1) small chunks: 8-tile WH B0 214 339 → 262 332 ns = **0.82×** · BH 134 290 → 157 157 ns = **0.85×** — a loss on BH too (asserted does-not-help on BH p150b 11×10); 1-tile WH 0.70× · BH 0.63×. Crossover WH ~32 tiles (64 KB) per chunk, BH between 8 and 16 tiles. (2) BH p150b 11×10, r ≤ 0.125: 110 Tensix cores, 16 KB window 72 375 → 74 455 ns = **0.97×**; 32 Tensix cores, 256 KB window, 64 MiB 1.00–1.01×; windows ≤ 16 KB on ≥ 64 Tensix cores 0.95–1.00×; near the boundary the gain is small (64 KB window, r = 0.43, 110 Tensix cores 1.07×). A per-chunk handshake on (2) costs ≈ 0.9–1.1 µs per chunk on 110 Tensix cores: 1-tile chunks 86 396 → 117 971 ns = **0.73×** (WH B0 0.87×). WH B0 r ≤ 0.125: 0.98–1.06×.
+**Gist:** (1) multicast a shared stream only with chunks large enough to amortize the handshake; otherwise enlarge the chunks first, or keep per-core reads. (2) Broadcast a resident window once, with large chunks and no handshake, when it is ≥ half of each Tensix core's own x bytes. Waiting for the whole window before streaming is free, because the first row needs all of it; each handshake round is not.
+**Code:** `examples/shared_input_reuse/shared_input_reuse.py` — `create_program_descriptor()` (`per_core_dram` vs `ttnn.Mcast` path); `examples/shared_input_reuse/resident_window.py` — `create_window_program_descriptor()`, `_READER_KERNEL` `get_window` (`WINDOW_PER_CORE` / `WINDOW_ONESHOT` / `WINDOW_LOCKSTEP`).
+**See also:** `mcast_topology`.
 
-## ⭐⭐ T2 — [`row_reduce_accumulate`](row_reduce_accumulate/README.md)
-**Concept:** how to sum a **row of `W` tiles** for a mean (`REDUCE_ROW`) — fold the cross-tile sum into the
-reduce, or do it separately (FPU `add_tiles` into DEST, or the packer's L1 accumulator) and finalize the
-within-tile collapse on the **FPU reduce library or the SFPU** (`sfpu_reduce` in DEST) — measured on two
-precision axes: **input dtype × accumulation dtype**, over three input distributions (single core, pure compute).
-**Situation:** you wrote a row-mean as one reduce over the whole strip and it scales badly as the row widens,
-because the reduce pays its per-tile datapath cost `W` times.
-**Measured win (WH B0, 1 core, sweep 1→32 tiles = 32→1024 elements):** at narrow rows (1–2 tiles) the single
-reduce (`reduce_fold`) is *fastest*; from **W≥4** the cheapest path is **pairwise `add_tiles(acc_to_dest)`
-then one finalize reduce** (`dest_accum_pairs`) — **2.91×** at 32 tiles (bf16 input); `dest_accum` **1.84×**;
-packer L1-accumulate (`l1_accum`) only ties the baseline (1.03×) at 32 tiles. fp32 input ≈ halves the win
-(pairs 1.86×) since the add path unpacks 2× the bytes; `reduce_fold`'s cost is input-dtype-insensitive.
-**Accuracy (error vs fp64 mean, swept over input distributions signal/uniform/positive):** the two precision
-axes behave oppositely — bf16 **input** error *averages DOWN* with width (a wide mean washes out input
-quantization: `reduce_fold` bf16-fp32 0.17→0.04 ULP, all methods stay sub-ULP; fp32 accumulation is ~exact),
-while bf16 **accumulation** error *grows UP* with width. In bf16 accumulation on all-positive/`signal` data
-`reduce_fold` is worst (**13.3 ULP** @ W=32 — the full running sum lives in one bf16 DEST), `dest_accum` 2.4,
-`dest_accum_pairs` 1.4 (fewer rounding steps), `l1_accum` best at **0.24 ULP** (packer L1-acc is
-**fp32-DEST-only**, so its finalize reduce stays fp32). On zero-mean `uniform` data every method keeps max-abs
-tiny (~1e-3) — a near-zero mean has little to lose — so max-abs (not ULP, which is inflated near zero) is the
-honest metric and the method choice barely matters there.
-**SFPU vs FPU finalize:** doing the within-tile collapse on the SFPU in DEST (`sfpu_reduce` + a scalar-mul for
-1/N) instead of the FPU reduce library reads DEST natively and skips the pack→L1→unpack round-trip, but is
-**not faster** (the SFPU vector reduce costs more than the FPU matmul-reduce, just outweighing the saved
-round-trip) — it buys **bf16 accuracy** instead (it collapses the columns in fp32 internally): `dest_accum_pairs_sfpu`
-is ~2.85× and the most accurate bf16 DEST-add option.
-**Odd tile count:** don't reach for a phantom zero CB to give the unpaired tile a partner — resolve parity at
-the SEED (`copy_tile` one tile when odd, `add_tiles` the first pair when even) so the remainder is always even
-and the pair loop needs no zero CB (fewer L1 CBs, no dataflow zero-fill, ~1–2% faster at odd widths, `W==1`
-free). `copy_tile` is unary; only strict 1-tile-per-add needs the binary zero operand.
-**Gist:** for a mean over a wide row of tiles, don't fold it into one reduce — accumulate the tiles first
-(`add_tiles(acc_to_dest)`, two tiles per add, parity resolved at the seed) and reduce **once** at the
-end (fastest AND the more accurate of the DEST-add methods). Keep the single reduce only for narrow rows
-(≤2 tiles). bf16 *input* is nearly free for a wide mean; bf16 *accumulation* is what costs precision — use
-fp32 DEST if it matters (packer L1-accumulate forces fp32 DEST regardless), or the SFPU finalize for a bit
-more bf16 accuracy at equal speed.
+## mcast_topology — redundant reads
+**Situation:** a 2-D work split where every Tensix core in a row needs the same A slice and every Tensix core in a column the same B slice, each fetched from DRAM; lever: two 1-D multicasts (`Mcast` channels grouped `RowMajor` + `ColumnMajor`).
+**How to recognize it:** count Tensix cores reading identical tiles — the line length is the DRAM-read reduction factor.
+**Helps when:** a big grid with several tiles per Tensix core. 8×8 (lines of 8), Mt=8 Nt=32 Kt=4: WH B0 16 204 → 8 677 ns = **1.87×** · BH 8 479 → 4 412 ns = **1.91–1.93×**; Kt=16 WH 2.67× · BH 3.19×; Kt=64 WH 3.47× · BH 3.83×. BH full 10×11 = 110 Tensix cores, Kt=4: 13 034 → 5 452 ns = **2.39×** (Kt=16 3.96×); 5×11 = 55 Tensix cores 1.30×.
+**Does not help when:** lines of ≤ 4 Tensix cores: 4×4 WH B0 4 186 → 4 056 ns = **1.03×** · BH 1 792 → 2 259 ns = **0.79–0.80×**; 2×2 WH 0.73× · BH 0.65–0.66×; 1×8 WH 0.84× · BH 0.74×; 2×8 WH 0.86× · BH 0.88×. BH boundary: between 4×4 (0.79×) and 5×11 (1.30×).
+**Gist:** use two 1-D multicasts only when the split fills a big grid with several tiles per Tensix core; on ≤ 4×4 grids per-core reads match (WH) or beat (BH) them. A 2-D *work* split needs 1-D multicasts. These numbers are matmul operands fetched per output block; a one-shot broadcast of a small resident window (a bias, a scale) is measured in `shared_input_reuse` (resident window).
+**Code:** `examples/mcast_topology/mcast_topology.py` — `_PER_CORE_DRAM_READER` vs `_1D_PAIR_READER`, `create_program_descriptor()` `mcast_1d_pair` branch (two `ttnn.Mcast` channels, `RowMajor` + `ColumnMajor`; work split and writer unchanged).
+**See also:** `shared_input_reuse`.
 
-## ⭐⭐ T2 — [`reduce_accumulate`](reduce_accumulate/README.md)
-**Concept:** build a SUM/mean reduce as cross-tile **FPU `add_tiles` accumulate + within-tile SFPU
-`sfpu_reduce` finalize** (SFPU reads DEST in place, no L1 round-trip), across all three reduce dims, vs the
-standard reduce library (FPU matmul-with-ones) — with a dispatch that picks per (dim, width). Single core,
-pure compute.
-**Situation:** you reduce N tiles with the reduce library and wonder whether accumulating first + finalizing
-on the SFPU is faster / more accurate, and whether it generalizes past width reductions.
-**Measured win (WH B0, 1 core, N tiles reduced):** the fast path wins once there are enough tiles, and the
-**crossover is dim-dependent** because the FPU REDUCE_COL datapath is cheaper than REDUCE_ROW: **row wins from
-4t → 2.87× @32t; scalar from ~8t → 2.94×; col from ~8t → only 1.71×** (col benefits least). Below the
-crossover the single matmul-reduce is faster, so `dispatch` (row≥4, col≥8, scalar≥8) falls back and is **never
-slower than the library**. Accuracy: **equal in fp32, better in bf16** (the SFPU collapses columns in fp32
-before one rounding — row/col bf16 ~3–5.5× lower error @32t); for **scalar the fast path is ~100× more
-accurate even in fp32** — it multiplies by 1/N once vs the library's AVG-scalar applying a 1/√N scaler twice.
-**Gist:** for a *wide* SUM/mean reduce, accumulate the tiles (pairwise `add_tiles`, copy-seed the odd one)
-then finalize on the SFPU (`sfpu_reduce` + a `mul_unary_tile` 1/N) — it generalizes to row/col/scalar and is
-markedly more accurate for scalar. But it's a **dispatched fast path, not a replacement**: it loses below the
-(dim-dependent) crossover, benefits least on col, and the win is compute-only/single-core (most real reductions
-are data-movement-bound, where it won't show).
+# Compute-bound
 
-## ⭐⭐ T2 — [`reduce_block`](reduce_block/README.md)
-**Concept:** the accumulate + SFPU-finalize reduce, applied **per output tile** over a full 2-D `(Ht, Wt, NC)`
-block (many output tiles), vs the matmul-reduce library — with a per-dim, per-width dispatch. Single core, pure
-compute.
-**Situation:** the fast reduce (accumulate the tiles, finalize once on the SFPU) is easy when a strip collapses
-to *one* output tile; a real reduce runs over a 2-D block and emits *many* output tiles, and you wonder if the
-fast path still wins there — and whether it clears the library's `REDUCE_COL` DST/chunk limit.
-**Measured win (BH, 1 core, bf16 in / fp32 acc, reducing R tiles into one output):** the fast path becomes a
-**loop over output tiles** (one DEST each → no chunk limit) and each output costs the same as the single-strip
-reduce, so a block ≈ `out_tiles × single-output`. It wins past a dim-dependent crossover: **row from ~4 reduced
-tiles → 5.35× @32t; scalar → 4.88× @32t; col → 3.37× @32t** (col wins least — the FPU `REDUCE_COL` datapath is
-already cheap). Below the crossover the single matmul-reduce is faster, so `dispatch` (row≥4, col≥8, scalar≥8)
-falls back and is **never slower than the library**. Accuracy: equal in fp32, lower error in bf16 (SFPU collapses
-columns in fp32 before one rounding).
-**Gist:** to reduce a wide 2-D block along one dim, don't fold it into the matmul-reduce — loop over the output
-tiles, and for each accumulate its input subset (`add_tiles(acc_to_dest)`, one DEST) then finalize on the SFPU
-(`sfpu_reduce` + `mul_unary_tile` 1/N). One DEST per output also sidesteps the `REDUCE_COL` DST/chunk limit. It's
-a **dispatched fast path, not a replacement**: it loses below the (dim-dependent) crossover, wins least on col,
-and the win is compute-only / single-core (most real reductions are data-movement-bound, where it won't show).
-The same `AccumulateViaAdd` datapath also (correctness-validated in the bench, not part of the perf table)
-handles **partial** (non-tile-aligned) row/col via a masked bcast-mul on the last tile, **streaming**
-(`WaitAndPopPerTile` — DST is the accumulator, ~2 tiles resident), and **cross-call accumulate** (a raw
-partial-sum CB tile folded into the pairwise add natively by parity — no `binary_dest_reuse` — finalized only on
-the last chunk).
-## ⭐⭐/⭐⭐⭐ T2/T3 — [`sfpu_tile_scope`](sfpu_tile_scope/README.md)
-**Concept:** SFPU work-scoping — run only the 32-lane **vector ops** that cover the meaningful axis of a tile,
-instead of the whole 32×32 tile. An SFPU vector op = 4 rows × 8 stride-2 columns; a tile = 32 vector ops (4
-faces × 4 row-groups × 2 column parities), walked `[rg0-even, rg0-odd, rg1-even, …]`.
-**Situation:** you apply `rsqrt`/`recip` (a norm denominator, softmax `1/rowsum`, any reduce-then-activate
-epilogue) to a tile whose useful value lives on **one axis** — a per-row result in column 0, a per-column
-result in row 0, or a scalar at `[0,0]` — but the SFPU runs all 32 vectors, most on lanes you never read.
-**Measured win (BH, 1 core, sharded L1, isolated MATH-thread ns per SFPU call — copy+pack OUTSIDE the timed
-`DeviceZoneScopedN`, only the SFPU on the math thread; cost is ~flat per vector op, ~24 ns rsqrt / ~28 ns
-recip; zone unpack/pack ≈0 ns = proof of isolation):** the ladder is just vector count — rc=32 → r/c=16
-(**1.98×**) → face=8 (**3.96×**) → face_iter1=1 (**26.5×**). The two axis-optimal tricks: **row-0 via
-`ITERATIONS` alone** — `r_iter2` (`VectorMode::R` + `ITERATIONS=2`) = 4 vectors, **7.26× vs rc (rsqrt), 7.37×
-(recip)**, ~3.7× vs the coarse `R`; **col-0 via an address stride (raw sfpi)** — `c_skip` (`VectorMode::C` +
-even-parity `dst_reg+=2`) = 8 vectors, rsqrt **3.84× vs rc / clean 1.94× vs `c`** (same body). `r_iter2` (4)
-beats `c_skip` (8): a row collapses to one row-group, a column still spans all 32 rows. Caveat: `recip`'s
-`c_skip` (~10×) is confounded — reciprocal's fast path uses `SFPLOADMACRO` addressing that can't be strided, so
-the skip forces a cheaper hand-written Newton body (ns/vector ≈11 vs 28); the clean pure-skip number is rsqrt's
-1.94× over `c`. ISOLATION only — a full op's copy/pack/DRAM dilute it, a DM-bound op won't show it.
-**Gist:** when a reduction has collapsed data onto one axis, scope the SFPU to match. **Row-0 result → the
-`ITERATIONS` knob** (`VectorMode::R` + `ITERATIONS=2`): the row waste is the OUTER walk axis, so truncating
-iterations keeps just the top row-group of both top faces (4 vectors). **Col-0 result → an even-parity address
-stride** (raw sfpi `dst_reg += 2` inside a `VectorMode::C` body): the waste is column PARITY, the INNER walk
-axis, which `ITERATIONS` can't isolate — you skip the odd-parity vectors (they never touch column 0), 8 vectors.
-Coarser fallbacks: a half-tile result → `VectorMode::R`/`::C`; a scalar → `VectorMode::None` (+ `ITERATIONS=1`).
-`recip_tile` takes `vector_mode` directly; `rsqrt_tile` hardcodes it (scope via the `SFPU_UNARY_CALL` macro);
-neither exposes `ITERATIONS` or a parity stride, so `r_iter2`/`c_skip` need the underlying calls.
+## compute_block_size — compute-bound: fixed cost per call
+**Situation:** a row-parallel compute chain (tilize, tilize, add, matmul, untilize) looped one tile-row at a time.
+**How to recognize it:** time vs number of passes over M: ~1.5 µs (WH B0) / ~1.3 µs (BH) per extra pass, flat across payload size.
+**Helps when:** many passes, small payload each: M,K,N = 8,4,4 tiles WH B0 29 064 → 17 271 ns = **1.68×** · BH 17 964 → 8 978 ns = **2.00×**; 8,2,16 1.39× (WH B0).
+**Does not help when:** few passes that each carry a large payload: 2,16,16 tiles WH B0 37 202 → 35 634 ns = **1.04×**. BH has no flat case that fits L1: 2,16,16 is 19 879 → 18 620 ns = **1.07×** (on BH the per-pass payload time is shorter while the fixed cost stays).
+**Gist:** run each helper on the whole row-parallel block (or the largest L1 allows); also drop data-format reconfig at boundaries where the format is constant (up to 1.19× on WH B0, 1.18× on BH, see README). Size any block, chunk or DEST window that walks W as balanced pieces with a ragged last piece (pieces = ⌈W / cap⌉, piece = ⌈W / pieces⌉), never as the largest divisor of W under a cap: a prime tile count (127 tiles = 4064 elements) then collapses to 1-tile pieces — `resident_shard_locality` README, BH p150b: [24, 4064] 71.6 µs with 1-tile chunks vs 10.2 µs balanced.
+**Code:** `examples/compute_block_size/program_descriptor_with_inline_kernels.py` — `block_rows_for()`, `create_program_descriptor()` (host only; `_COMPUTE_KERNEL` unchanged, block size is a compile-time arg).
+**See also:** `compute_fusion`.
 
-## ⭐⭐ T2 — [`mcast_topology`](mcast_topology/README.md)
-**Concept:** the multicast topology a **2-D (block-sharded) work split** requires — two **1-D** mcast channels (`Mcast` grouped `RowMajor` + `Mcast` grouped `ColumnMajor`) — vs. every core re-reading its own operand slices from DRAM.
-**Situation:** neither `M` nor `N` alone is long enough to fill the grid, so you split both at once (grid rows carry `M`, grid columns carry `N`). Core `(x=c, y=r)` then needs `A[M_r, :]` and `B[:, N_c]`. Written the obvious way every core fetches its own two slices, which is redundant *by construction* — all `Gc` cores in a row want the same A slice and all `Gr` cores in a column want the same B slice. This is exactly the point where "a 2-D split costs `P×` the operand traffic" gets written down as a reason to reject the 2-D split; it is only true if every core reads for itself.
-**Measured result:** delivering the same operands to the same 64 cores is **1.91× faster** with the two 1-D mcasts (Blackhole, 11×10 grid, 8×8 split, `M=8t N=32t K=4t`; **8512 ns → 4450 ns**). DRAM tile-reads drop `1280 → 160` (**8×**). As in `shared_input_reuse`, the device-time win is *much smaller than the read-count reduction* — each line's sender reads its slice serially and the bytes still cross the NoC.
-**Gist:** broadcast an operand along the axis it does **not** vary with. On a 2-D split that means **two** `Mcast` channels on the same grid at disjoint semaphore ids (the second attaches at the first's `next_semaphore_id()`) — row-major groups for the operand that is constant along a row, column-major groups for the one constant down a column — with each core a sender on one, both, or neither (four CT-specialized reader kernels, so every core hosts exactly one). **The naming inverts and this is the trap:** a 2-D work split needs **1-D** mcasts, while a 1-D work split (cut `M` only, every core needing all of `B`) is what needs a **2-D** mcast to a whole rectangle. "More sharded" means a *shorter, narrower* path per operand, not a bigger broadcast. Ordering is deadlock-free because every core completes its A phase before any core can block in its B phase.
+## compute_fusion — compute-bound: L1 round-trips
+**Situation:** one helper call per op, each packing its result to a CB that the next op unpacks.
+**How to recognize it:** the phase after the producer is unpack-bound although its math is cheap; check whether the consumer is SFPU or FPU.
+**Helps when:** SFPU consumer, small work per call: `sfpu_chain` 4 tiles WH B0 9 674 → 8 632 ns = **1.12×** · BH 6 319 → 5 666 ns = **1.12×**; the win is ~0.65–1 µs per call, so it shrinks with tile count (64 tiles WH B0 1.05× · BH 1.03×). FPU → FPU chain (`fpu_chain`, `(a+b)*c`) at ≤ 2 tiles per call: BH 1 tile 339 → 298 ns = **1.14×**, 2 tiles 1.03× · WH B0 1 tile **1.26×**, 4 tiles still 1.11×.
+**Does not help when:** FPU consumer: `fpu_sfpu` 64 tiles (dest-reuse) WH B0 77 734 → 84 105 ns = **0.92×** · BH 54 002 → 58 305 ns = **0.93×** — the DEST → SRC move costs more than the pack + unpack it replaces. `fpu_chain` from 4 tiles per call (crossover 2–4, BH; above 4 on WH B0): 4 tiles 711 → 726 ns = **0.98×**, 64 tiles 5 882 → 8 169 ns = **0.72×** (WH B0 0.81×) — ~38–46 ns per tile of DEST → SrcA move outweighs the second pass's ~85–135 ns fixed cost (BH).
+**Gist:** keep intermediates in DEST when the next op is SFPU; for an FPU consumer pack to L1 and let the unpacker feed it back, unless a call covers only 1–2 tiles (crossover ≈ the extra pass's fixed cost ÷ ~40 ns per tile, BH).
+**Code:** `examples/compute_fusion/program_descriptor_with_inline_kernels.py` — `_SFPU_CHAIN_KERNEL`, `_FPU_SFPU_KERNEL`, `_FPU_CHAIN_KERNEL` `if constexpr (method == …)` branches, `_VARIANT_SPEC` (kernel only; host adds scratch CBs); work-per-call sweep `test_compute_fusion_per_call`.
+**See also:** `eltwise_l1_vs_dest_accumulate`, `sfpu_tile_scope`.
 
-## ⭐⭐⭐ T3 — [`shared_input_reuse`](shared_input_reuse/README.md)
-**Concept:** redundant-DRAM-read elimination — stream a shared input once and NoC-multicast it (the `mcast_pipe` helper) vs. every core re-reading it from DRAM.
-**Situation:** a grid of cores all need the **same** multi-MB input — a large shared matrix `[R, C]` (~2.4 MB) streamed in fixed-size chunks (larger than L1). Written the obvious way, every core streams the whole input from DRAM — `N×` the unique bytes.
-**Measured result:** reading each chunk once on a top-left injector and `mcast_pipe`-broadcasting it to the other cores is **1.71×** faster than per-core DRAM reads (Blackhole, 22 cores = 2×11, shared input = 19×16×4 = 1216 tiles ≈ 2.4 MB bf16; **135 µs → 79 µs**). The device-time win is *smaller than the ~11× DRAM-read-**count** reduction* forwarding gives, because the single injector reads the input serially and the bytes still cross the NoC.
-**Gist:** for a shared, re-read multi-MB input at grid scale, read each chunk once + `noc_async_write_multicast` to the rest (use the `mcast_pipe` `SenderPipe`/`ReceiverPipe` helper + `ttnn.Mcast` host wiring; sender-in-rect self-excludes; double-buffer so the injector prefetches while consumers drain). The win grows with core count and with more concurrent injectors (one per independent stream). Two orthogonal correctness notes it demonstrates: keep output ≪ input (write a tiny per-core reduction, not the block) so you measure the READ not the write; and accumulate bf16 data in **fp32** via `add_tiles(acc_to_dest)` (never `binary_dest_reuse`, which round-trips the sum through a bf16 Src register and saturates at 256).
+## eltwise_l1_vs_dest_accumulate — compute-bound: L1 round-trips
+**Situation:** a running L1 accumulator rebuilt each step by unpacking it, adding on the FPU and packing it back (`rmw`).
+**How to recognize it:** `rmw` grows ~370 ns (WH B0) / ~150 ns (BH) per step while packer L1-accumulation (`pack_l1_acc`) costs ~90 / ~29 ns per step.
+**Helps when:** `rmw` → `pack_l1_acc` at every step count: 64 fp32 steps WH B0 23 784 → 5 769 ns = **4.12×** · BH 9 879 → 1 946 ns = **5.08×**; 2 steps WH 2.03× · BH 2.09×. DEST-resident `dest_acc` over `pack_l1_acc` pays sooner on BH: 64 steps WH 1.30× · BH 1 947 → 930 ns = **2.09×**; 4 steps WH 1.09× · BH 1.17×.
+**Does not help when:** short loops for the DEST-resident version: 2 steps `pack_l1_acc` → `dest_acc` WH B0 367 → 370 ns = **0.99×** · BH 156 → 156 ns = **1.00×**.
+**Gist:** fold pairs into the L1 accumulator with `pack_l1_acc`; reserve DEST (`dest_acc`) for loops of ≥ 4 steps when DEST is free (WH needs longer loops for it to matter). Syntax for one stream: README.
+**Code:** `examples/eltwise_l1_vs_dest_accumulate/eltwise_l1_vs_dest_accumulate.py` — `_ACCUMULATE_KERNEL` `if constexpr (method == …)` branches, `_METHOD` (kernel only; host unchanged).
+**See also:** `compute_fusion`, `reduce_accumulate`.
 
-## ⭐⭐⭐ T3 — [`tensix_all_reduce_ring_transport`](tensix_all_reduce_ring_transport/README.md)
-**Concepts:** neighbor semaphore cost and direction-sensitive NoC contention in serpentine rings.
-**Situation:** a reduce-and-forward ring is much slower when a rectangular group spans two rows.
-**Measured result:** for a 12 KiB payload on 64 Wormhole B0 cores, NoC0 forwards 8-core lines in
-**4.34–4.49 µs**, while NoC1 takes **26.30–27.57 µs** (**6.07–6.14× slower**) because the fixed
-ring order opposes NoC1 routing. A `2x8` serpentine costs **47.17 µs** on NoC0 and **48.55 µs** on
-NoC1 because it contains equal traffic in both horizontal directions. tt-npe predicts the same
-geometry reversal: **3,066 → 20,097 cycles** for lines and **43,065 cycles** on either NoC for
-`2x8`.
+## reduce_accumulate — compute-bound: reduction
+**Situation:** a SUM/mean reduce of N tiles written with the reduce library (matmul-with-ones per tile); lever: pairwise `add_tiles` accumulate + one SFPU finalize.
+**How to recognize it:** library time grows ~linearly per tile; the fast path has a ~800–900 ns (WH B0) / ~420–535 ns (BH) floor plus a small slope.
+**Helps when:** WH B0 ≥ 8 tiles reduced per output; BH col / scalar ≥ 8, row ≥ 16. 32 tiles: row WH 3 652 → 1 865 ns = **1.96×** · BH 1 361 → 723 ns = **1.88×**; col WH 1.72× · BH **3.12×**; scalar WH 2.93× · BH 4.09×. BH 8 tiles: col 1.41×, scalar 1.63×; BH row 16 tiles 1.34×.
+**Does not help when:** WH B0 ≤ 4 tiles: row 1 tile 467 → 940 ns = **0.50×**, row 4 0.83×, col 4 0.81×, scalar 4 0.95×. BH: row ≤ 8 tiles (8: 490 → 510 ns = **0.96×**; 4: 0.74×), col 4 tiles 0.98×; scalar 4 tiles is flat, 566 → 543 ns = 1.04×. The example's `dispatch` thresholds are per arch: WH B0 row / col / scalar ≥ 8 / 8 / 8 tiles, BH ≥ 16 / 8 / 8 tiles (`dispatch_min(dim, arch)`; an unknown arch gets the larger value per dim).
+**Gist:** accumulate + SFPU finalize only when the reduce spans enough tiles per output (WH ~8; BH 8 for col / scalar, 16 for row); below that use the library reduce.
+**Code:** `examples/reduce_accumulate/program_descriptor_with_inline_kernels.py` — `_HELPER_KERNEL` vs `_FAST_KERNEL`, `_resolve()` + `dispatch_min(dim, arch)` / `_DISPATCH_MIN` for `dispatch` (separate compute kernel per variant).
+**See also:** `row_reduce_accumulate`, `reduce_block`.
 
-## ⭐⭐⭐ T3 — [`tensix_all_reduce`](tensix_all_reduce/README.md)
-**Concepts:** Tensix-to-Tensix collective topology and reduction work distribution (seven variants,
-incl. two grid-hierarchy vs. flat-root reducers).
-**Situation:** every core in each rectangular L1-sharded group contributes the same tile block,
-and every member needs the elementwise group sum.
-**Measured result:** with FPU destination-reuse reduction, reduce-scatter worker reduction beats ring
-push by **4.64–4.73×** on 8-core lines and **6.48×** on a 16-core `2x8` group (**8.36 µs** versus
-**54.18 µs**, 9.8% noise, WH B0). On 4-core groups, root reduction is fastest at **4.00 µs** because
-the extra reduce-scatter handoff is not amortized. On **fully 2-D groups the best reducer is
-regime-dependent** (Blackhole): under **grid-filling / multi-group NoC contention**,
-`tree_reduce_mcast` (hierarchical reduce along one grid axis then the other: reduce x →
-row-leaders, reduce y → root, mcast back) wins — **1.45–1.60×** over flat root, **3.58–3.88 µs**, and
-the only steady variant (<1% vs 15–28% noise) because its per-axis fan-in stays small (`cols`, then
-`rows`) and its traffic is localized. But in an **isolated single group with several tiles/core** the
-tile-index `reduce_scatter_mcast` wins instead (**~2×** over root) by parallelizing across tiles;
-at **1 tile/core** tree reduce wins again (low fan-in; reduce-scatter degenerates to one worker).
-Rule of thumb: **tree reduce when the grid is busy or the payload is tiny; tile-index reduce-scatter
-for an isolated, well-fed group.** On a 1-D group there is only one row, so the tree's first stage has
-nothing to do: every core sends its partial to one root, the root reduces and multicasts the result back.
-That root reduce plus one multicast back is still the recommended shape for a 1-D line with a tiny payload.
-**It is also robust to ragged splits, which is the normal case:** `num_tiles` need not divide the worker
-count, and a ragged split measures on the same curve as an even one (a ragged 20-tiles-over-8 point lands
-on the straight line through its even 16 and 24 neighbours, well inside run-to-run spread). Two properties
-to copy when distributing any ragged split over a CB: size both CBs at the **uniform** `max_assigned =
-ceil(num_tiles/W)` and have every worker push/pop that amount with gather stride `contributor *
-max_assigned` rather than its own share — a CB's capacity must be an exact multiple of its push/pop
-quantum, so a per-worker quantum wraps at a different offset on every core and contributors land on each
-other's slots (the unread pad slots cost a little L1 and nothing else); and let **every** core work, root
-included (`W = min(num_tiles, group_size)`, the root taking a share and only then multicasting), since
-reserving the root idles `1/G` of the group for the whole gather/reduce phase and leaves `W` coprime with
-power-of-two tile counts — a *more* ragged split, not less.
-**L1 is the other axis, and the gap is bigger than the speed gap:** the root reducers **push** into the
-root's gather buffer, so that buffer must be allocated identically on *every* core for the contributor's
-local `get_write_ptr()` to resolve to the root's address — `G * T * P` per core, growing with group size.
-Reduce-scatter **pulls** from each contributor's (already symmetric) shard into a buffer nobody else
-addresses, so it lives only on the `W` workers and holds only that worker's `1/W` slice — `(G+1) * A * P
-~= T * P`, essentially **independent of `G`**. Measured on Blackhole (1.5 MB L1, bf16, one group): flat
-root tops out at **70** tiles/core on a `1x8` line and **36** on `4x4`, tree reduce at **64** on `4x4`,
-reduce-scatter at **224** on both — **3.2×/6.2×** more payload. Past ~200 tiles/core the binding cost is
-the `2*T*P` of the input and output shards, not the reducer. Headroom, not speed, is usually what rules
-the root reducers out first.
-**Push or pull the gather is second-order next to the topology choice.** `reduce_scatter_push`
-(contributors write into the owning worker) shows **no L1 difference** — the buffer's size follows the
-*work* split, not the direction — and it is **not** contention-limited: `--collect-noc-traces` + tt-npe
-puts congestion at *exactly 0 cycles* for both, link util ≤11%. A trace census shows identical payload
-plus **512 extra `SEMAPHORE_INC`** for push (`G*W`/group), the handshake pull never needs since it reads
-the immutable input. Pull is faster wherever it behaves, but goes erratic above ~24 tiles/core (36 t/c
-1.46× slower than 48) where push stays monotone ≤1.5%. Prefer pull; compare only at `--kernel-iters 1`
-(push has no back-pressure, so in-kernel repeats inflate it).
+## row_reduce_accumulate — compute-bound: reduction
+**Situation:** a row mean over W tiles written as one `reduce<SUM, REDUCE_ROW>` over the row; lever: pairwise `add_tiles` into DEST then one finalize reduce (`dest_accum_pairs`).
+**How to recognize it:** the single reduce costs ~70–140 ns (WH B0) / ~36 ns (BH) per tile; `dest_accum_pairs` has a ~800 ns (WH) / ~390 ns (BH) floor plus a small per-tile slope.
+**Helps when:** WH B0 rows ≥ 16 tiles (bf16 input) or ≥ 8 (fp32); BH ≥ 8 tiles for both. 32 tiles: fp32 WH 4 478 → 2 850 ns = **1.57×** · BH 1 361 → 767 ns = **1.77–1.78×**; bf16 WH 2 419 → 1 803 ns = **1.34×** · BH 1 349 → 657 ns = **2.05×**. BH 8 tiles 1.05–1.16× (1.08× bf16 input, marginal), 16 tiles 1.38–1.58×.
+**Does not help when:** narrow rows: bf16 1 tile WH B0 433 → 837 ns = **0.52×** · BH 222 → 392 ns = **0.57×**; 2 tiles WH 0.60× · BH 0.68×; 4 tiles BH 0.83×; 8 tiles WH 0.87× (BH already 1.08×).
+**Gist:** use `dest_accum_pairs` (parity resolved at the seed, no zero CB) for wide rows; keep the single reduce for narrow ones. bf16 accumulation, not bf16 input, costs precision (README).
+**Code:** `examples/row_reduce_accumulate/program_descriptor_with_inline_kernels.py` — `_COMPUTE_KERNEL` `if constexpr (method == …)` branches, `_METHOD_ID` (kernel; host only varies CBs via `_NEEDS_INTERM` / `_NEEDS_SCALER_CB` / `_NEEDS_ZERO`).
+**See also:** `reduce_accumulate`, `reduce_block`.
+
+## reduce_block — compute-bound: reduction
+**Situation:** a 2-D `(Ht, Wt, NC)` block reduced along one dim into many output tiles with the default `reduce_tile`; lever: `AccumulateViaAdd` per output tile.
+**How to recognize it:** count reduced tiles per output tile (row Wt, col Ht, scalar Ht×Wt) — that, not block size, decides it.
+**Helps when:** WH B0 ≥ 8 reduced tiles per output; BH col / scalar ≥ 4, row ≥ 8. Row `(2,32,1)` WH 6 977 → 3 343 ns = **2.09×** · BH 2 541 → 1 167 ns = **2.18×**; col 32 WH 1.88× · BH 3.83×; scalar `(4,8,1)` WH 3.04× · BH 4.46×. BH col `(4,2,1)` 715 → 601 ns = **1.19×**, scalar `(2,2,1)` 573 → 480 ns = 1.19×; BH row pays from 8 reduced tiles, marginally: `(2,8,1)` 796 → 747 ns = **1.07×**, 1.57× at 16.
+**Does not help when:** WH B0 ≤ 4 per output: row `(4,2,1)` 1 307 → 2 569 ns = **0.51×**, row `(2,4,1)` 0.81×, col 0.90×, scalar `(2,2,1)` 1.02×. BH: row ≤ 4 (`(2,4,1)` 505 → 680 ns = **0.74×**; 2 tiles `(4,2,1)` 0.46×), col / scalar 2 tiles 0.83× / 0.81×. The example's `dispatch` thresholds (row 4, col 8, scalar 8) are one table for every arch, so on BH it runs the fast path for row at 4 reduced tiles (0.74×) and keeps the library for col / scalar at 4, where the fast path already wins.
+**Gist:** opt into `AccumulateViaAdd` only when each output reduces enough tiles (WH ~8; BH 4 for col / scalar, 8 for row — marginal there); one DEST per output also avoids the `REDUCE_COL` chunk limit.
+**Code:** `examples/reduce_block/program_descriptor_with_inline_kernels.py` — `_HELPER_BLOCK_KERNEL` `algo` arg (`ReduceAlgorithm::Auto` vs `AccumulateViaAdd`), `_FAST_BLOCK_KERNEL`, `_resolve()` (kernel; scaler kernel shared).
+**See also:** `reduce_accumulate`, `row_reduce_accumulate`.
+
+## tensix_all_reduce_compute — compute-bound: reduction
+**Situation:** a reducer that copies each contributor into DEST, re-runs `add_binary_tile_init()` and does one SFPU add per contributor.
+**How to recognize it:** single-Tensix-core reducer time grows ~linearly with (blocks − 1) × tiles with low unpack/pack counts.
+**Helps when:** always, growing with blocks: 8 blocks × 6 tiles WH B0 11 178 → 1 899 ns = **5.89×** · BH 6 937 → 735 ns = **9.44×**; 2 blocks WH 1.90× · BH 3.90× (2 × 6 tiles), 4 blocks WH 3.01× · BH 6.73× (4 × 6 tiles).
+**Does not help when:** no slower case exists in the measured range (≥ 2 blocks); the smallest gain is 2 blocks × 1 tile, one call: WH B0 783 → 568 ns = **1.38×** · BH 467 → 344 ns = **1.35–1.37×**. FP32 vs BF16 DEST on the fast path, 16 blocks × 6 tiles: WH 1.03–1.04× · BH 0.92× (fp32 DEST 3–8% slower on BH from 4 blocks up).
+**Gist:** pairwise FPU `add_tiles(..., acc_to_dest=true)`, one init per DEST batch, pack once.
+**Code:** `examples/tensix_all_reduce_compute/program_descriptor_with_inline_kernels.py` — `_SFPU_SERIAL_KERNEL` vs `_FPU_DEST_REUSE_KERNEL`, chosen in `create_program_descriptor()` (compute kernel only).
+**See also:** `eltwise_l1_vs_dest_accumulate`, `tensix_all_reduce`.
+
+## sfpu_tile_scope — compute-bound: wasted SFPU work
+**Situation:** `rsqrt`/`recip` run on all 32 vector ops of a tile whose meaningful result lives on one row or column after a reduction — a REDUCE_ROW result read back through `BroadcastDim::Col` uses column 0 only.
+**How to recognize it:** MATH-thread zone ns per SFPU call is flat per vector op (rsqrt ~35.6 ns WH B0 / ~25 ns BH; recip ~17.6 / ~6.5 ns), so cost tracks the vector count.
+**Helps when:** SFPU math dominates. Row-0 result: `VectorMode::R` + `ITERATIONS=2` (4 vectors) rsqrt WH B0 1 139 → 156 ns = **7.30×** · BH 795.6 → 109.0 ns = **7.30×**; recip WH 6.69× · BH 5.46× (math zone); whole op on 1 tile WH 2.22× / 1.61× · BH 2.34–2.40× / 1.37–1.40×. Column-0 result: `c_skip` (`VectorMode::C` + even-parity stride `dst_reg += 2`, 8 vectors) rsqrt BH 795.6 → 206.8 ns = **3.85×** vs all 32 vectors, **1.94×** vs `VectorMode::C` (16 vectors, same body).
+**Does not help when:** swapping scopes with the same vector count: `VectorMode::C` → `R` (16 vectors) WH B0 576 → 576 ns = **1.00×** · BH 402 → 402 ns = **1.00×** — this compares equal vector counts only; it says nothing against `c_skip` (8 vectors) or `r_iter2` (4).
+**Gist:** scope the SFPU to the minimum vectors covering the result. Row 0: `ITERATIONS=2`. Column 0: one raw-sfpi pass over the 8 even-parity vectors of faces 0/2 (`dst_reg += 2` inside a `VectorMode::C` body). `rsqrt_tile` hardcodes its vector mode and exposes neither `ITERATIONS` nor a parity stride, so `r_iter2` / `c_skip` need the underlying calls (README).
+**Code:** `examples/sfpu_tile_scope/program_descriptor_with_inline_kernels.py` — `_SCOPE` (`VectorMode`, `ITERATIONS` per variant), `_KERNEL` `kernel_main()` / `cskip()` (one kernel; compile-time args differ).
+**See also:** `reduce_accumulate`.
+
+## matmul_output_subblock — compute-bound: SRC operand reload
+**Situation:** `matmul_block` with a 1×1 output subblock, so every output tile reloads both operands into SRC.
+**How to recognize it:** sweeping the subblock shape at fixed Mt/Nt/Kt drops time 1.5–1.8× (WH B0) / ~1.46× (BH, Kt = 1 only) at 8-tile subblocks.
+**Helps when:** many output tiles per call, and on BH short K. 16×16 output tiles, Kt=1, 1×1 → 2×4: WH B0 24 312 → 13 905 ns = **1.75×** · BH 10 403 → 7 123 ns = **1.46×**. WH holds 1.66–1.69× at Kt=2–12; BH drops to 1.18× at Kt=2 and **1.10×** at Kt=4 (29 298 → 26 624 ns), 1.05× by Kt=12. Tall 8×1 → wide 1×8: WH 1.40× · BH **1.00×** (equivalent on BH). BH 8×8 output tiles 1.36×.
+**Does not help when:** only a handful of output tiles: 2×2 output tiles, Kt=1, 1×1 → 2×2 WH B0 670 → 656 ns = **1.02×** · BH 345 → 354 ns = **0.97–0.98×**; 2×2 at Kt=8 WH still 1.34× · BH 0.98×.
+**Gist:** use the largest subblock that fits DEST (2×4, 4×2, 1×8 — avoid a tall 8×1 on WH; on BH orientation does not matter); with fp32 DEST the budget halves to 4 tiles. On BH expect ~1.1–1.2× once Kt ≥ 2, not the WH 1.7×.
+**Code:** `examples/matmul_output_subblock/matmul_output_subblock.py` — `SUBBLOCK`, `create_program_descriptor()` (host only; `_MATMUL_KERNEL` unchanged, subblock shape is a compile-time arg).
+**See also:** `tile_reorder`.
+
+## row_major_flat_tiles (sharded) — padding: tiles that are mostly zero
+**Situation:** a `Layout::ROW_MAJOR` input sharded in L1 (`HEIGHT_SHARDED`, or the per-core step of `WIDTH_SHARDED` / `BLOCK_SHARDED` before the combine), per-row math that does not depend on tile layout (norm, centering, elementwise), and **fewer than 32 sticks per Tensix core or sticks narrower than 32 elements**. A tilize path stages each shard into 32 × 32 tiles, so it tilizes, reduces, applies and untilizes 32 / S rows and 32 / W columns of zeros for every real one. Lever: flat tiles on the shard itself — the S × W contiguous shard elements read as 1024-element tiles, in place (the CB is the shard), no staging, no padding.
+**How to recognize it:** real elements per Tensix core (S × W) far below the tiles it tilizes (ceil(S/32) · ceil(W/32) · 1024); per-cell time that does not shrink with S or W; a 15–24× (BH p150b) or 24–36× (WH B0) gap to a flat-tile implementation on the same sharded cells.
+**Helps when:** BH p150b, per-row reduce + apply (x − mean_row), 64 Tensix cores: **1 stick** per Tensix core, W = 8192: 32 881 → 1 353 ns = **24.30×**, W = 4096 (32 Tensix cores) **15.35×**; 4 sticks **7.48×**; 8 sticks **4.10×** (W % 1024 == 0: CB aliased onto the shard). **Narrow sticks** (W = 8 / 16, a multiple of 16 B), many per Tensix core: 1 024 sticks of 8 35 419 → 7 719 ns = **4.59×**, 2 048 sticks of 16 **4.22×** (1024 / W sticks per flat tile; per-stick sums `Σ_j x_j @ S_j`, apply via `@ E_j`, 0/1 matrices). Any other W, 1 stick per Tensix core: zero-tailed flat tiles W = 1056 **4.74×**, W = 544 **3.97×**. WH B0 n150, same cells: 1 stick W = 8192 82 243 → 2 281 ns = **36.06×**, W = 4096 **23.5–23.7×**; 4 sticks 10.4×; 8 sticks 5.22×; 1 024 sticks of 8 3.78×; 2 048 of 16 3.61×; W = 1056 8.39×, W = 544 6.2×. With a cross-core combine (WIDTH / BLOCK shards) the tilize path also carries the padding through the combine, so its baseline costs more per stick and the narrow crossover moves to fewer sticks.
+**Does not help when:** a full tile-row per Tensix core (S ≥ 32) and W ≥ 32 — only the conversion is saved: W % 1024 == 0 1.12–1.46×; zero-tailed flat tiles lose (W = 544, S = 32 **0.59×**; W = 96 **0.30×**; crossover ~S = 16 at W = 544 on BH p150b, between 16 and 32 on WH B0, where S = 32 is 0.87× and W = 96 0.29×). WH B0 S = 32: W % 1024 == 0 1.56–1.84×. Narrow sticks with few per Tensix core, **in this example only** (a cheap single-step baseline; the 2W constant tiles built every launch, ~7–12 µs on BH): 128 sticks of 16 **0.52×**, of 8 0.90× (WH B0 0.36× / 0.65×: there `flat_tiles` takes ~15 µs at W = 8 and ~26 µs at W = 16 nearly independent of the stick count — a fixed per-launch cost — so this example pays from > 128 sticks of 8 and ~512 of 16). That crossover moves with the op's tilize-path cost and the constant build — measure against the op's own tilize path; ~150 / ~300 sticks is not a threshold.
+**Gist:** pick by W per Tensix core: W % 1024 == 0 → `cb_descriptor_from_sharded_tensor` with the page size overridden to one tile, sum each stick's W / 1024 flat tiles (REDUCE_SCALAR), scalar-broadcast apply; W divides 16 → in place, `matmul_tiles` against 0/1 S_j / E_j tiles the reader builds once (in a flat tile a stick of W | 16 elements lies in one tile row); otherwise zero-tailed flat tiles while sticks per Tensix core are below the crossover. For WIDTH / BLOCK shards the per-core partial sums feed the usual combine. Zero L1 with `Noc::async_write_zeros`, not RISC-V stores.
+**Code:** `examples/row_major_flat_tiles/program_descriptor_with_inline_kernels.py` — `_create_l1_program_descriptor()`, `_L1_READER` / `_L1_WRITER` modes 0 / 1 / 2, `_REDUCE_NARROW_COMPUTE`, `flat_mode()`, `narrow_matrices()`; README section "L1-sharded reduce".
+**See also:** `tensix_all_reduce` (the combine after a WIDTH-sharded per-core step), `resident_shard_locality`.
+
+## row_major_flat_tiles — compute-bound: format conversion the math does not need
+**Situation:** a `Layout::ROW_MAJOR` op on **interleaved DRAM** that tilizes 32 stick pieces, computes, and untilizes, where the math does not depend on where an element sits inside a tile — elementwise, or a per-row reduction + apply whose rows are whole flat tiles (W % 1024 == 0); lever: use 1024 contiguous row-major elements in a CB page as a 32×32 tile directly — no tilize, no untilize. (Sharded inputs: the entry above; its gains are padding, and none of this entry's limits apply there.)
+**How to recognize it:** time the tilize and untilize stages: ~170 ns per tile together on WH B0, ~65–76 ns on BH (baseline − lever, 1 Tensix core, any op); a large share only when the math per tile is light and the Tensix cores, not DRAM, set the time.
+**Helps when:** WH B0 n150, few tile-rows: eltwise relu [32, 4096] on 1 Tensix core 59 222 → 37 132 ns = **1.59×**, [512, 4096] on 16 **1.42×**; reduce x − mean_row(x) [32, 8192] (8 flat tiles per row) 83 321 → 45 006 ns = **1.85×**, [512, 4096] 1.30×. BH p150b, same cells: relu [32, 4096] 31 858 → 22 149 ns = **1.44×**, [512, 4096] on 16 1.37×; reduce [32, 8192] 32 561 → 22 910 ns = **1.42×**, [512, 4096] 1.25×.
+**Does not help when:** DRAM-bound full grid (WH B0 186–199 GB/s read + write: 1.00× · BH 110 Tensix cores 0.98–1.04×); heavy math per element (16 relu passes) WH 1.04–1.09× · BH 1.03–1.05×; reduce rows of 1 flat tile WH 1.08× at best · BH **0.83×** (6 297 → 7 593 ns, a loss: the per-tile saving is smaller on BH, so the per-row reduce pays only from 4 flat tiles per row, W ≥ 4096; 2 flat tiles 0.89×). A per-row reduction with W % 1024 != 0 on interleaved DRAM is refused here (a DRAM page is one stick).
+**Gist:** feed staged ROW_MAJOR pages straight to layout-agnostic math; per-row reduce: FPU `reduce_tile` for 1–2 flat tiles per row, DEST accumulate + SFPU collapse from 4 (WH B0); on BH keep the tilize path for rows of < 4 flat tiles; issue a block's transfers flat-tile column by column across its sticks.
+**Code:** `examples/row_major_flat_tiles/program_descriptor_with_inline_kernels.py` — `_ELTWISE_COMPUTE` `if constexpr (flat)`, `_REDUCE_FLAT_COMPUTE`, `_READER` / `_WRITER` mode 1 + `order`, `resolve_reduce_algo()`.
+**See also:** `width_split` (ROW_MAJOR reduce + apply on few tile-rows), `reduce_accumulate`.
+
+## retile_face_regroup — compute-bound: format conversion the math does not need
+**Situation:** a `Layout::TILE` tensor must change tile height (`[th_in, 32]` → `[th_out, 32]`, th ∈ 1…32) — a byte permutation: one face row (16 elements, 32 B) is contiguous in every tile shape and each output face row is one input face row; lever: gather the output tiles straight from the staged input tiles in the reader (no compute kernel), **one NoC read and one loop iteration per run** of min(input face height, output face height) consecutive face rows (16 ↔ 32: a whole 512 B face).
+**How to recognize it:** a retile path that untilizes to sticks and tilizes again, or a reader that loops per 32 B face row; its time grows with face rows, not bytes, on few Tensix cores (BH p150b: ~4 µs for two 32×32 tiles; WH B0 ~5.7 µs).
+**Helps when:** both sides have ≥ 8-row faces, few Tensix cores. BH p150b, [32, 64] 16 → 32 on 1 Tensix core: via row-major 4 125 → runs 1 121 ns = **3.68×**; [32, 256] 32 → 16 **6.24×**; [128, 512] 16 → 32 on 8 Tensix cores **5.11–5.15×**; 8 → 4 1.72×. WH B0 n150, same cells: 3.78–3.93× ([32, 64] 32 → 16), 4.90–5.06× ([32, 256] 16 → 32), 4.41–4.50× ([128, 512]), 8 → 4 1.88×. One read per face row without the compute kernel is no faster than the round trip (BH 0.84–1.25×, WH B0 0.77–1.34×): the loop per face row is the cost.
+**Does not help when:** a side has 1- or 2-row tiles (32 B runs whatever the loop): 1 → 32 BH 0.98–1.08× · WH B0 0.92–1.05×; smaller on a DRAM-bound full grid: [2048, 2048] 16 ↔ 32 BH 1.69–1.74× on 110 Tensix cores, 1 → 32 0.97–0.99× (WH B0, 64 Tensix cores: 1.48–1.62×; 1 → 32 0.92–0.96×).
+**Gist:** compute the run length at compile time (min of the two face heights), loop over runs with the source tile from row / th_in and both offsets from (face, face row), and read each run with one local NoC read; skip the compute kernel when nothing else needs it. For 32 B runs the per-read issue cost is what to cut next.
+**Code:** `examples/retile_face_regroup/program_descriptor_with_inline_kernels.py` — `_READER` mode 2 (`run`), `face_row_offset()`.
+**See also:** `row_major_flat_tiles` (skip conversions the math does not need), `read_coalescing` (many small reads of contiguous bytes, DRAM side).
+
+# Cross-core communication
+
+## tensix_all_reduce — cross-core communication
+**Situation:** Tensix cores in an L1-sharded group all need the group sum, and one root Tensix core gathers and adds every contributor serially, then multicasts (`reduce_root_mcast`). A row norm (RMS / layer norm) whose W is split across Tensix cores — W-split interleaved or WIDTH-sharded — is a group all-reduce of one partial per tile-row per member, and every member needs the total back (what the partial ships as — a row vector instead of whole tiles: `tensix_all_reduce_row_vector`). An all-gather (every member receives every partial and adds them itself) also gives every member the total, but it is the slowest topology measured here (see **Does not help when**).
+**How to recognize it:** the root alone is busy for (group size − 1) × tiles-per-core adds while the others idle.
+**Helps when:** groups ≥ 8 Tensix cores and enough tiles per core: `reduce_scatter_mcast` on 1×8 × 8 groups, 6 tiles WH B0 6 145 → 3 646 ns = **1.68×** · BH 2 572 → 1 802 ns = **1.43×**. BH 1-D crossover 2–4 tiles per core; 16 tiles 1.58×. Large payloads on groups of ≥ 2 rows: 4×4 32 tiles 20 022 → 4 799 ns = **4.17×** (regime 4.05–4.12×; WH B0 **4.57–4.67×**; 1×8 32 tiles push WH 1.40× · BH 1.30×), 5×5 24 tiles **4.93×** (BH, isolated groups; 1.11–1.86× packed across the grid); lines of ≥ 10 Tensix cores need the push form (`reduce_scatter_push`) past ~16 tiles per core: BH p150b `1x11` 16 tiles root → push **1.24×** (pull 0.88×), 32 tiles 1.37×; `10x1` 16 tiles 1.19× (pull 0.78×) (kernel-iters 1). Signal after `noc_async_writes_flushed()` instead of a write barrier (`*_flush` variants), 1–6 tiles per core: push `1x8` 1 tile 1 513 → 1 270 ns = **1.19×**, push 1.06–1.24×, pull 1.03–1.10× (BH, isolated groups of 4–22 members); WH B0 1×8: push 1.04–1.07×, pull 1.04–1.05×.
+**Does not help when:** all-gather in place of a reduction — every member receives every other member's block and reduces locally (`unicast_all_gather` / `mcast_all_gather`): the slowest family on every packed placement in `report.md` (6 tiles per Tensix core), as a speedup vs the best reduction: WH B0 `1x8` 22 962 / 8 938 ns vs 3 647 ns reduce-scatter = **0.16× / 0.41×**, `2x8` 0.14× / 0.41× · BH p150b `2x11` × 5 45 459 / 21 561 ns vs 5 173 ns tree = **0.11× / 0.24×**, `10x2` 0.11× / 0.07×, `5x5` 0.08× / 0.11×; its traffic grows with the square of the group size. 4-core groups WH B0 3 976 → 4 663–5 120 ns = **0.78–0.85×** · BH 1 809 → 2 510 ns = **0.71–0.76×** (lever noisy); 1 tile per core WH 1 614 → 1 994 ns = **0.81×** · BH 985 → 1 315 ns = **0.75×**; BH 5-core half-row groups (`1x5` × 20): tree ≈ root (2 696 vs 2 699 ns), reduce-scatter 0.95× — keep root reduction there. BH p150b: pull form on 1-D lines with large payloads — on the 11-wide whole-row line an isolated `1x11` at 16 tiles now sits **at the crossover** (1.06–1.12×; logged, not asserted) rather than losing, and loses from 24 tiles (0.87–0.92×; 32 tiles 14 921 → 17 157 ns = **0.87×**); packed across the grid, lines of 10–11 Tensix cores lose from 16 tiles (0.76–0.93×), `1x8` at 32–48 tiles 0.93–0.98×. Root reduction stops fitting past (G + 2) · tiles ≈ 700 tiles of L1 per Tensix core (BH p150b's L1). Flush lever: null by 32 tiles per core (0.93–1.06×, BH p150b).
+**Gist:** never all-gather to all-reduce — gather to a reducer (root, tree leaders, or reduce-scatter owners) and multicast the result back. Reduce-scatter for well-fed groups of 8+; root (or BH tree) reduction for small groups or tiny payloads; on 2-D groups packed across the grid the tree wins (BH p150b, 6 tiles per Tensix core, `report.md`: `2x8` × 5 tree 3 642 ns vs reduce-scatter 5 297 ns vs root 5 221 ns; `4x4` × 4 3 439 vs 3 761 vs 4 787 ns); on lines past ~16 tiles per core use the push form; reduce-scatter also needs far less L1 per Tensix core (README). When a data write and its semaphore increment share NoC, VC and destination, flush rather than barrier before the increment (~0.05–0.2 µs per signal, BH p150b) and keep one barrier at kernel exit — and stress the result under the op's real launch sequence before relying on it: the same substitution in `width_split`'s combine intermittently returned wrong row sums in a sweep, and never when the failing shape was launched alone.
+**Code:** `examples/tensix_all_reduce/program_descriptor_with_inline_kernels.py` — `_create_reduce_root_descriptor()` + `_REDUCE_ROOT_KERNEL` vs `_create_reduce_scatter_descriptor()` + `_REDUCE_SCATTER_KERNEL` (pull) / `_create_reduce_scatter_push_descriptor()` + `_REDUCE_SCATTER_PUSH_KERNEL`; flush lever `_SIGNAL_FENCE` (`fence_before_signal()`, `SIGNAL_AFTER_FLUSH` via `_signal_defines()`) in the `*_flush` variants (host and dataflow kernels).
+**See also:** `tensix_all_reduce_row_vector` (a per-row vector instead of whole tiles), `tensix_all_reduce_compute`, `tensix_all_reduce_ring_transport`, `tensix_all_reduce_wave_pipeline`.
+
+## tensix_all_reduce_row_vector — cross-core communication
+**Situation:** A row reduction WIDTH_SHARDED across K Tensix cores, each member's partial is one value per row (column 0 of a float32 tile per tile-row), one owner per tile-row adds the K partials and every member needs the totals back (`row_sum_all_reduce`); choices: ship the whole 4096 B tile, faces 0/2 (2 × 1024 B) or the 32 datums as one 128 B row, and return by per-owner unicast to all K members or one root multicast.
+**How to recognize it:** Device kernel time grows ~linearly with K at fixed work per Tensix core (whole tile + unicast, b = 1, BH p150b: K = 16 3.9 µs → K = 110 17.7 µs), because each owner takes K partials in and issues K result writes.
+**Helps when:** BH p150b, b = tile-rows per member, w = 1: faces 0/2 over whole tile from K = 4, most with multicast — K = 110 (the whole 11×10 grid), b = 4 12 097 → 8 639 ns = **1.39–1.41×**; K = 8, b = 4 unicast 1.17–1.19×. Row over faces at K ≥ 32, any b (1.13–1.72×): K = 64, b = 1 mcast 5 069 → 3 463 ns = **1.46–1.47×**. Multicast return from K = 16: K = 64, b = 1 tile partial 10 978 → 6 661 ns = **1.64–1.65×**; K = 16, b = 4 faces partial 1.26–1.27×. Both: K = 110, b = 4 `tile_partial_unicast` 23 308 → `row_partial_mcast` 5 154 ns = **4.48–4.54×**. Faces 0/2 return on a unicast with b = 4: 1.08–1.19×.
+**Does not help when:** BH p150b: row partial at K ≤ 8, b = 1 0.88–0.96× (two transposes, the transpose back, the zero-fill); K = 12–16, b = 1 null (1.00–1.06×); **on BH 11×10 the row partial no longer wins at K = 12–16 with b = 4 either** — 1.02–1.09× (K = 12, b = 4: 3 901 → 3 796 ns = **1.03×**, logged, not asserted). Multicast return at K ≤ 4: 0.84–0.95× (K = 8–12 marginal, 1.07–1.14×). Faces 0/2 return under multicast: **0.66–0.80×** at b = 4 (K = 16 4 152 → 6 256 ns; 2b small multicasts instead of one b × 4 KB), 0.92–0.96× at b = 1; on a unicast with b = 1 null (0.97–1.02×). Faces over tile at K ≤ 2, b = 1: 0.99–1.01× (null). WH B0 n150 (8×8): the crossovers sit at smaller K — row + multicast is already fastest at K = 8, b = 1 (5 310 → 3 625 ns = **1.46×**; row over faces 1.10×, BH 0.96×), row over faces 1.20× at K = 12, b = 1 (BH 1.00–1.01×), faces 0/2 unicast return pays at b = 1 (K = 64 **1.24×**, BH 0.97×), multicast return null at K = 4 (1.02×); still loses: faces return under multicast (K = 16, b = 4 **0.86×**), row over faces at K = 4, b = 1 (0.95×). K = 64, b = 1 `tile_partial_unicast` → `row_partial_mcast`: 27 992 → 5 037 ns = **5.56×** (WH).
+**Gist:** Never ship the whole tile. BH: K ≤ 4: faces 0/2 + unicast return trimmed to faces 0/2; K = 8–16: multicast return with a faces 0/2 or row partial (within 6% of each other); K ≥ 32: row (K × 128 B in, ⌈K/32⌉ tiles to column-reduce) + multicast. Return the un-expanded column-0 tile (apply with `mul_tiles_bcast_cols`); trim it to faces 0/2 only on a unicast return with b ≥ 4, never under multicast. On WH B0 the crossovers move down: K ≤ 4 faces 0/2 + faces 0/2 unicast return (any b), K ≥ 8 row + multicast. Zero-fill unused gather rows with NoC reads of the zeros region; keep owners in distinct grid columns.
+**Code:** `examples/tensix_all_reduce_row_vector/program_descriptor_with_inline_kernels.py` — `create_row_vector_program_descriptor()` + `_RV_GATHER_KERNEL` (`FACES_PARTIAL` / `ROW_PARTIAL` writes), `_RV_COMPUTE_KERNEL` (`transpose_tiles()`, `REDUCE_COL` vs paired `add_tiles`), `_RV_RETURN_KERNEL` (`MCAST_RETURN`, `FACES_RETURN`, zeros-region fill), `row_owner_indices()`.
+**See also:** `tensix_all_reduce` (whole-tile reducers and the flush-before-signal lever), `width_split` (a per-row reduce split across k Tensix cores), `tensix_all_reduce_wave_pipeline`.
+
+## tensix_all_reduce_wave_pipeline — cross-core communication
+**Situation:** an L1-sharded group runs a reduce-scatter exchange between two compute steps (each member sends its row partials to the row's owner; the owner sums them and all-gathers the totals) once per block, so exchange and compute run back to back; lever: split the block's tile-rows into waves, so wave k's partials travel while wave k+1 is computed and wave k is applied as soon as its totals land.
+**How to recognize it:** compute and exchange take about the same time: stubbing either alone barely moves the kernel time while stubbing both collapses it, and the compute step after the exchange waits on its result.
+**Helps when:** each wave keeps ≥ 16 tiles of compute per Tensix core. 8×8 groups of 8 Tensix cores, 32 tile-rows × 4 tiles per Tensix core: 1 wave 21 928 → 4 waves 16 184 ns = **1.35–1.36×** (2 waves 1.24×, 8 waves 1.36×) · 8 tile-rows × 16 tiles: 13 801 → 11 896 ns = **1.16×** at 4 waves (BH p150b).
+**Does not help when:** waves of ≤ 2 tiles per Tensix core: BH p150b 8 tile-rows × 1 tile, 4 waves 5 416 → 5 885 ns = **0.91–0.93×**, 8 waves (1 tile) **0.66×** — each wave adds a semaphore round and too little compute to hide it. One tile-row per wave funnels the wave through one owner: 8 × 16 at 8 waves **1.02×** (vs 1.16× at 4). WH B0 n150 (8×8 groups): 32 × 4 at 4 waves 47 342 → 40 375 ns = **1.17×** (8 waves 1.22×); 8 × 16 at 4 waves 1.19×; 8 × 1 at 4 waves **0.89×**, 8 waves 0.72× — same verdicts, except one tile-row per wave: 8 × 16 at 8 waves still **1.17×** on WH.
+**Gist:** pipeline the exchange in ~4 waves per block, keeping ≥ 16 tiles and ≥ 2 tile-rows per wave per Tensix core; give each wave its own semaphore pair (one counter cannot tell wave k's arrivals from a faster member's wave k+1); drive the four exchange steps from a non-blocking poll loop, since any blocking wait serializes the waves again; order compute as all partials, then owned sums, then the apply step wave by wave. L1 cost: the one-shot's pages plus one semaphore pair per wave.
+**Code:** `examples/tensix_all_reduce_wave_pipeline/program_descriptor_with_inline_kernels.py` — `_EXCHANGE_KERNEL` poll loop (`try_send` / `try_push_gather` / `try_allgather` / `try_push_result`), `_COMPUTE_KERNEL` wave order, `wave_plan()` (one kernel for both; `one_shot` = 1 wave).
+**See also:** `tensix_all_reduce`, `tensix_all_reduce_ring_transport`.
+
+## resident_shard_locality — cross-core communication
+**Situation:** an L1-sharded ROW_MAJOR input (HEIGHT or BLOCK, bf16 or fp32) that the op tilizes → computes → untilizes into an L1-sharded output, with the work dealt out like an interleaved tensor (tile-rows of 32 sticks over the Tensix cores, each stick fetched from its owner through a sharded `TensorAccessor`); lever: make the work split the shard spec — each Tensix core copies its own sticks locally into a staging CB, one ≤ 32-tile column chunk at a time, padding a partial last tile-row and a partial last tile-column locally — and when the shard is whole tile-rows ≤ 32 tiles wide, alias the input/output CBs onto the shards. Same problem when input and output are both sharded but with **different** shard specs (an op that also reshards, e.g. a layout conversion into another ND or legacy 2-D shard spec): a work split that follows only the output shards and fetches each input stick — or each shard-width piece of a stick — through a sharded `TensorAccessor` is this example's `resplit` baseline.
+**How to recognize it:** stub the reader's NoC reads — time collapses (54.4 → 21.0 µs, BH); the same op with the same per-core shard grows ~10× from 1 Tensix core to two grid rows (BH p150b) instead of staying flat; a local path gated on shard height % 32, shard width % 32, or "the whole row fits in L1" (each gate sends real shards back to the gather).
+**Helps when:** ≥ 3 sticks per Tensix core at any stick width, or any stick count at ≤ 2 KB sticks — for any shard height AND width. BH p150b, 11×10 (110 Tensix cores): HEIGHT [72, 544] 54 199 → 5 320 ns = **10.04–10.24×**; wide rows chunked into ≤ 32-tile column chunks: [24, 4064] (127 tiles per stick) 61 381 → 10 154 ns = **6.01–6.05×**, [17, 5120] (160 tiles) 109 452 → 11 732 ns = **8.86–9.34×**, using 384 KB of CBs per Tensix core where whole-row staging needs 1 524 / 1 920 KB. Partial-width BLOCK on the 10×11 grid: [311, 320] **4.29–4.37×**, [221, 400] 39 490 → 9 601 ns = **4.06–4.19×**, [23, 848] **6.29–6.36×**, [16, 848] **4.23–4.27×**, fp32 [13, 632] 11 943 → 5 524 ns = **2.15–2.17×**. Grows with Tensix cores only up to about two grid rows, then stays flat: 1.04× (1), 1.31–1.32× (2), 4.26× (11, one grid row), 10.2–10.3× (26), ~10× flat from 26 to 110 (9.8–10.2× on 110). Aliasing on top, whole-tile shards: [32, 1024] 4 223 → 2 729 ns = **1.53–1.55×** over local.
+**Does not help when:** ≤ 2 sticks per Tensix core of ≥ 8 KB sticks — the boundary is sticks per Tensix core, not tiles per core or row width: local tilizes a whole tile-row (~68 ns per tile, BH) for 1–2 valid sticks while the re-split packs full tile-rows on fewer Tensix cores: [1, 8192] on 96 Tensix cores 8 970 → 17 143 ns = **0.51–0.54×**; [2, 8192] 0.79–0.81×, 8 KB sticks 0.65× (1 stick) / 0.83–0.85× (2 sticks); at 3 sticks local already wins, narrowly (1.09–1.17×). WH B0 n150 (8×8 = 64 Tensix cores): every helps regime holds with smaller gains — [72, 544] 88 918 → 21 698 ns = **4.10×**, [17, 5120] 4.56×, BLOCK [311, 320] 3.75×, [23, 848] 4.36×, fp32 [13, 632] 2.32×, but [24, 4064] only **1.31×** and [221, 400] **1.25×**; aliasing [32, 1024] 1.74×. The `local` path is ~4× slower in absolute time than on BH (21.7 vs 5.3 µs at [72, 544]). Whole-tile-row shards: `local` vs `resplit` flat (1.01–1.03×; BH 1.12–1.26×). The ≤ 2 sticks per Tensix core boundary needs 96 Tensix cores: not measured on WH.
+**Gist:** the work split is the shard spec for any shard height and width; pad the last tile-row and tile-column locally. Chunk W into balanced ≤ 32-tile column chunks (chunks = ⌈W tiles / 32⌉, chunk = ⌈W tiles / chunks⌉; not "widest divisor ≤ 32", which turns 127 tiles into 1-tile chunks: 71.6 vs 10.2 µs on BH p150b) and stage only the current chunk, 2 deep. The ≤ 32-tile chunk is this example's L1-fit rule for staging an L1-resident shard — it is not a block width for interleaved or DRAM inputs, where the width that pays depends on the row and must be measured (not measured in this example) — a local path that does not fit L1 means W is not chunked, never a reason to fall back to the re-split. A row reduction that needs two passes keeps only the tilized row resident (or re-reads the shard for the second pass) and stages the rest per chunk. Input and output shard specs differ: still no per-stick or per-stick-piece accessor gather — even with every read already local, per-stick sharded `TensorAccessor` addressing alone costs 1.12–1.55× (BH p150b, README), and cross-core it is the 10× case. Keep one side local (walk the input shard and write remote, or the reverse), and move each contiguous run that two owners share as one transfer (`tile_reorder`); this reshard form is not measured in this example, so A/B it against the per-stick path on the op. Re-split only for ≤ 2 sticks of ≥ 8 KB per Tensix core; if it must stay, put the read NoC along the owner direction (1 grid row: 4.26× → 1.30×, BH p150b; on the full grid that still leaves 9.3–9.5×).
+**Code:** `examples/resident_shard_locality/program_descriptor_with_inline_kernels.py` — `_LOCAL_READER` / `_LOCAL_WRITER` vs `_RESPLIT_READER` / `_RESPLIT_WRITER`, `chunk_plan()` / `local_l1_bytes()`, `create_program_descriptor()` (`resplit` unit deal-out; `local_alias` branch: `cb_descriptor_from_sharded_tensor` with tile-sized pages); `_COMPUTE` shared.
+**See also:** `noc_placement` (NoC direction and contention), `tile_reorder` (L1-sharded destinations).

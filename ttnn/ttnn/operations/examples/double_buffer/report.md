@@ -130,3 +130,97 @@ reaches ~**33 GB/s**. To push bf16 to ~32 GB/s on one core you must make each No
 - **Scope / caveat:** compute is held light. If compute is the bottleneck, the compute engine's
   independent unpack/math/pack threads already hide the DRAM traffic at any block/depth, so these
   levers are moot — they pay off only while data movement is what stalls the pipeline.
+
+## Helps / does-not-help calibration (Wormhole B0 n150)
+
+| stamp | value |
+|---|---|
+| board | Wormhole B0 n150 (8×8 = 64 Tensix cores, 12 DRAM banks) |
+| base commit | `adce58258c3` |
+| test | `test_double_buffer_regimes` (bf16, 2048 B per tile, interleaved DRAM) |
+| baseline / lever | `block=1, single_buffered` (trap) / `block=4, double_buffered` |
+| method | 5 warmup launches per variant; then 12 trials per variant, interleaved trap/lever; a trial = mean `DEVICE KERNEL DURATION [ns]` over 5 launches; median compared |
+
+Run 1 (min–max over the 12 trials; GB/s = read+write DRAM traffic ÷ median time):
+
+| regime | shape | Tensix cores | tiles/core | trap median ns | lever median ns | speedup |
+|---|---|--:|--:|---|---|--:|
+| helps_1core_256tiles | 512×512 | 1 | 256 | 155932.9 (155409.4–156387.4), 6.7 GB/s | 59155.6 (59111.2–59187.4), 17.7 GB/s | 2.64× |
+| helps_8cores_512tiles_per_core | 2048×2048 | 8 | 512 | 322467.7 (321181.8–324683.2), 52.0 GB/s | 118235.7 (117999.8–118480.4), 141.9 GB/s | 2.73× |
+| does_not_help_64cores_64tiles_per_core | 2048×2048 | 64 | 64 | 87883.9 (87112.8–88587.4), 190.9 GB/s | 89424.8 (88530.2–91176.6), 187.6 GB/s | 0.98× |
+
+Speedups over four runs: 1 core 2.64 / 2.63 / 2.63 / 2.64×; 8 cores 2.73 / 2.73 / 2.73 / 2.73×;
+64 cores 0.98 / 0.98 / 0.97 / 0.97×.
+
+Core-count sweep (`test_double_buffer_device_perf`, `DB_SHAPE=2048,2048 DB_BLOCKS=1,4,8`, 4096 tiles,
+mean of 20 launches; trap vs `block=4, double_buffered`):
+
+| Tensix cores | tiles/core | trap ns (GB/s) | block=4 double ns (GB/s) | speedup |
+|--:|--:|---|---|--:|
+| 1 | 4096 | 2584500 (6.5) | 917215 (18.3) | 2.82× |
+| 8 | 512 | 327455 (51.2) | 118196 (141.9) | 2.77× |
+| 16 | 256 | 181924 (92.2) | 92193 (182.0) | 1.97× |
+| 32 | 128 | 101087 (166.0) | 90876 (184.6) | 1.11× |
+| 64 | 64 | 87993 (190.7) | 89350 (187.8) | 0.98× |
+
+Confirms the existing "no gain once DRAM-bandwidth-bound" claim on WH B0 n150 and locates the
+crossover: the lever pays while `active Tensix cores × ~6.5 GB/s (trap rate per core)` is well below
+the ~190 GB/s DRAM peak, and is flat from ≈32 Tensix cores up (bf16).
+
+## Blackhole p150b 11x10 — bh-50-special-adamjanovic-for-reservation-188663
+
+| stamp | value |
+|---|---|
+| arch / board | Blackhole p150b, compute grid 11×10 = 110 Tensix cores, 8 DRAM banks, AICLK 1350 MHz, firmware 19.7.0 |
+| build | Release |
+| metric / method | same as the WH blocks above: `test_double_buffer_device_perf` (mean of 20 launches per cell) and `test_double_buffer_regimes` (5 warmup launches; 12 trials per variant interleaved, a trial = mean `DEVICE KERNEL DURATION [ns]` over 5 launches; medians compared; 3 runs). GB/s = read+write DRAM traffic ÷ device time |
+
+### Config A — 1 Tensix core, `shape=(512,512)`, bfloat16 (256 tiles, 2048 B per tile, 1.05 MB traffic) — `test_double_buffer_device_perf`
+
+```
+    block  variant                 ns/op     GB/s   vs trap
+        1  single_buffered      118971.8      8.8  (trap)
+        1  double_buffered      104176.4     10.1   1.14x
+        2  single_buffered       83473.4     12.6   1.43x
+        2  double_buffered       59273.6     17.7   2.01x
+        4  single_buffered       65273.0     16.1   1.82x
+        4  double_buffered       40317.6     26.0   2.95x   <- best
+        8  single_buffered       56179.4     18.7   2.12x
+        8  double_buffered       40527.2     25.9   2.94x
+       16  single_buffered       51547.4     20.3   2.31x
+       16  double_buffered       40960.9     25.6   2.90x
+       32  single_buffered       49650.8     21.1   2.40x
+       32  double_buffered       41803.7     25.1   2.85x
+```
+
+### Regimes (`test_double_buffer_regimes`) and core-count sweep — trap vs `block=4, double_buffered`
+
+Regime ns = median of the 3 runs' medians; speedup = min–max over the 3 runs. Sweep rows: `test_double_buffer_device_perf`
+with `DB_CORES` / `DB_SHAPE` / `DB_BLOCKS=1,4` (mean of 20 launches).
+
+| regime / source | shape | Tensix cores | tiles per Tensix core | trap ns (GB/s) | lever ns (GB/s) | speedup | test asserts |
+|---|---|--:|--:|---|---|--:|---|
+| helps_1core_256tiles | 512×512 | 1 | 256 | 118815.0 (8.8) | 40348.7 (26.0) | 2.94–2.95× | helps, `measured` WH 2.63× / BH 2.94–2.95× (bound from `regime_bound`) |
+| helps_8cores_512tiles_per_core | 2048×2048 | 8 | 512 | 238330.6 (70.4) | 85963.4 (195.2) | 2.77× | helps, `measured` WH 2.73× / BH 2.77× |
+| sweep | 2048×2048 | 16 | 256 | 120385.8 (139.4) | 49331.9 (340.1) | 2.44× | — |
+| sweep | 2048×2048 | 32 | 128 | 65937.8 (254.4) | 43513.8 (385.6) | 1.52× | — |
+| small_64cores_64tiles_per_core | 2048×2048 | 64 | 64 | 44289.0 (378.8) | 40538.2 (413.9) | 1.09–1.10× | does_not_help, `measured` WH 0.98× / BH 1.09–1.10×; skips below 64 Tensix cores |
+| sweep | 2048×2048 | 110 | ~37 | 42290.5 (396.7) | 40171.1 (417.6) | 1.05× | — |
+| sweep | 4096×4096 | 110 | ~149 | 168132.3 (399.1) | 154245.6 (435.1) | 1.09× | — |
+
+At 32 Tensix cores `block=4, single_buffered` (42016.1 ns, 399.3 GB/s) was a little faster than the double-buffered
+lever (1.57× vs 1.52× over the trap): near the DRAM ceiling the deeper CB stops paying.
+
+### Reading it
+- **Single Tensix core: same curve, higher ceiling.** The trap is 8.8 GB/s (WH B0 n150: 6.5); `block=4,
+  double_buffered` is the best cell again at 26.0 GB/s, **2.95×** (WH B0: 17.9 GB/s, 2.78×). Batching past
+  `block=4` plateaus at ~25–26 GB/s, as on WH B0.
+- **No clean flat on BH p150b.** The achievable read+write DRAM bandwidth is ~420–435 GB/s, ~2.2× the WH B0
+  n150 ceiling (~190 GB/s). The trap reaches ~379 GB/s at 64 Tensix cores and ~397–399 GB/s on the full
+  110-Tensix-core grid, so the lever still recovers **1.05–1.10×** there. On WH B0 n150 the trap hits the
+  ceiling at ~32 Tensix cores and the lever is flat (0.98× at 64).
+- **Where it shrinks:** 16 Tensix cores 2.44×, 32 → 1.52×, 64 → 1.09–1.10×, 110 → 1.05× (1.09× with 4× the tiles)
+  (WH B0: 1.97×, 1.11×, 0.98×). The crossover moves from ≈32 Tensix cores (WH B0) to ≈64 (BH p150b) because the
+  ceiling roughly doubles while the trap rate per Tensix core grows only ~1.35×.
+- **Agent rule for BH p150b:** keep `block≈4` + CB depth 2 at any Tensix-core count; it costs only L1, and the
+  "enough Tensix cores make it moot" shortcut from WH B0 does not hold on this board.
