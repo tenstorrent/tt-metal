@@ -2290,13 +2290,16 @@ def test_switch_halos_exact(fk, monkeypatch, order, h):
     if order == "snapshot":
         for i, p in enumerate(range(h - 128, h)):
             rows[p % 128] = nat[i]
-    st.bind(b, None, 0, h)
+    st.bind(b, None, 0, h, tag="rq7")
     st.put_carry(L, _rep(fk, rows, [1, 1, 128, 512]), h, order=order)
     st.put_carry(30, _rep(fk, rows, [1, 1, 128, 512]), h, order=order)  # (a layer outside the halos' list: not kept)
     st.finish()
-    assert sh.holds(b, L, h) and not sh.holds(b, L, h + 64) and (b, 30) not in sh.held
+    assert sh.holds(b, L, h, "rq7") and not sh.holds(b, L, h + 64, "rq7") and (b, 30) not in sh.held
+    assert not sh.holds(b, L, h, "rq8") and not sh.holds(b, L, h, None)  # (another request's / an untagged one: never)
+    with pytest.raises(AssertionError):
+        sh.load(b, L, h, ring, "rq8")
     live = set(fk.live)
-    sh.load(b, L, h, ring)
+    sh.load(b, L, h, ring, "rq7")
     assert set(fk.live) == live
     for k in ring.d:
         got = ring.d[k].reshape(192, 8)
@@ -2356,7 +2359,7 @@ def test_put_carries_equal_put_carry(fk, monkeypatch, end, pattern, switch):
             st.warm()
             if sh is not None:
                 assert int(sh.ids_sa.shape[-1]) == PS.HDR + 128 * len(layers)
-        st.bind(b, None, 0, end)
+        st.bind(b, None, 0, end, tag="rq")
         fk.calls.clear()
         live0 = set(fk.live)
         if batch:
@@ -2604,21 +2607,23 @@ def test_switch_halos_load_all_equal_load(fk, monkeypatch, nl):
     st.attach_switch_halos(sh)
     assert sh.nl_l == nl
     st.warm_load_batch(_junk_ring(fk))
-    st.bind(b, None, 0, h)
+    st.bind(b, None, 0, h, tag="rq")
     for L in layers:
         st.put_carry(L, _rep(fk, _carry_rows(L, h, "snapshot"), [1, 1, 128, 512]), h, order="snapshot")
     st.finish()
     ra, rb = {L: _junk_ring(fk) for L in layers}, {L: _junk_ring(fk) for L in layers}
     for L in layers:
-        sh.load(b, L, h, ra[L])
+        sh.load(b, L, h, ra[L], "rq")
     fk.calls.clear()
-    assert sh.load_all(b, [(L, rb[L]) for L in layers], h) == -(-len(layers) // nl)
+    assert sh.load_all(b, [(L, rb[L]) for L in layers], h, "rq") == -(-len(layers) // nl)
+    with pytest.raises(AssertionError):
+        sh.load_all(b, [(layers[0], rb[layers[0]])], h, "other")
     assert [c[0] for c in fk.calls].count("copy_multi") == -(-len(layers) // nl)
     for L in layers:
         for k in ra[L].d:
             assert torch.equal(ra[L].d[k], rb[L].d[k]), (L, k)
     with pytest.raises(AssertionError):
-        sh.load_all(b, [(5, rb[0])], h)
+        sh.load_all(b, [(5, rb[0])], h, "rq")
 
 
 class _LoadWin:
@@ -2635,9 +2640,12 @@ class _LoadWin:
 
 @pytest.mark.parametrize("nl", [3, 21])
 def test_load_window_carry_batch(fk, monkeypatch, nl):
-    """store_api.load_window_carry under PONE_STORE_LOAD_BATCH=1 (+ attach_load_batch): the same P rings as a layer at a time for a mix of
-    exact (APC rows), switch (held) and ring layers; P's bookkeeping once a layer; the ring layers in ceil(n / nl) sets, the switch
-    layers in ceil(m / nl), the exact ones a layer each (as before)"""
+    """store_api.load_window_carry under PONE_STORE_LOAD_BATCH=1 (+ attach_load_batch) == a layer at a time:
+      a suspended request resuming (rows None, its own tag): switch layers (held for it) + ring layers (not held), the ring layers in
+          ceil(n / nl) sets, the switch layers in ceil(m / nl); P's bookkeeping once a layer;
+      an APC resume (rows for EVERY layer): each layer exact (copy_offs a layer), no switch halo / ring read;
+    and the coordinator's rules (12-03): an APC resume missing a layer's rows raises; a halo held at h for ANOTHER request raises.
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
@@ -2646,8 +2654,8 @@ def test_load_window_carry_batch(fk, monkeypatch, nl):
     monkeypatch.setenv("PONE_STORE_SWITCH_HALO", "1")
     U, b, h = 2, 5, 4096
     layers = list(range(0, 21, 2))  # (11 layers)
-    switch_l, exact_l = {2, 8, 14}, {4}
-    outs = {}
+    switch_l = {2, 8, 14}
+    outs, outs_apc = {}, {}
     for batch in ("0", "1"):
         monkeypatch.setenv("PONE_STORE_LOAD_BATCH", batch)
         d = _dmodel(fk, U, True, R=288)
@@ -2657,31 +2665,80 @@ def test_load_window_carry_batch(fk, monkeypatch, nl):
         st.attach_ring_loader(ld)
         st.attach_switch_halos(sh)
         st.attach_load_batch(nl)
-        st.bind(b, None, 0, h)
+        st.bind(b, None, 0, h, tag="rqA")
         for L in layers:  # (rings of every layer; the switch layers' halos too)
             st.put_carry(L, _rep(fk, _carry_rows(L, h, "natural"), [1, 1, 128, 512]), h, order="natural")
         st.finish()
-        rows = {
-            L: fk._dev([1, 1, 128, 512], {k: _carry_rows(L, h, "natural") * 0.5 for k in fk._keys()}, "bf16", "rm")
-            for L in exact_l
-        }
+        # (the suspended request rqA resuming at h)
         wins = {L: _LoadWin(fk) for L in layers}
-        st.bind(b, None, 0, h + 1024)
+        st.bind(b, None, h, h + 1024, tag="rqA")
         fk.calls.clear()
-        assert store_api.load_window_carry(wins, layers, h, st, rows=rows) == len(layers)
-        st.finish()
+        assert store_api.load_window_carry(wins, layers, h, st) == len(layers)
         cm = [c for c in fk.calls if c[0] == "copy_multi"]
         if batch == "1":
-            n_ring = len(layers) - len(switch_l) - len(exact_l)
+            n_ring = len(layers) - len(switch_l)
             assert len(cm) == -(-n_ring // nl) + -(-len(switch_l) // nl), fk.calls
-            assert [c for c in fk.calls if c[0] == "copy_offs"] == [("copy_offs", 128)] * len(exact_l)
         else:
             assert not cm
         assert all(w.loads == [h] for w in wins.values())
         outs[batch] = wins
+        # (an APC resume: rows for every layer, exact)
+        rows = {
+            L: fk._dev([1, 1, 128, 512], {k: _carry_rows(L, h, "natural") * 0.5 for k in fk._keys()}, "bf16", "rm")
+            for L in layers
+        }
+        wa = {L: _LoadWin(fk) for L in layers}
+        fk.calls.clear()
+        assert store_api.load_window_carry(wa, layers, h, st, rows=rows) == len(layers)
+        assert [c for c in fk.calls if c[0] == "copy_offs"] == [("copy_offs", 128)] * len(layers)
+        assert not [c for c in fk.calls if c[0] in ("copy_multi", "paged_gather_rows")]
+        outs_apc[batch] = wa
+        # (an APC resume missing a layer: raises before any load)
+        part = {L: t for L, t in rows.items() if L != 8}
+        wm = {L: _LoadWin(fk) for L in layers}
+        with pytest.raises(ValueError, match="without halo rows for layers"):
+            store_api.load_window_carry(wm, layers, h, st, rows=part)
+        assert all(w.loads == [] for w in wm.values())
+        st.finish()
+        # (another request rqB of the same user resuming at the same h: rqA's halo is refused, loudly)
+        st.bind(b, None, h, h + 1024, tag="rqB")
+        with pytest.raises(ValueError, match="saved for request 'rqA'"):
+            store_api.load_window_carry({L: _LoadWin(fk) for L in layers}, layers, h, st)
+        st.finish()
     for L in layers:
         for k in outs["0"][L].ring.t.d:
             assert torch.equal(outs["0"][L].ring.t.d[k], outs["1"][L].ring.t.d[k]), (L, k)
+            assert torch.equal(outs_apc["0"][L].ring.t.d[k], outs_apc["1"][L].ring.t.d[k]), (L, k)
+
+
+def test_switch_halos_dropped_at_a_fresh_bind(fk, monkeypatch):
+    """wire review 12-03: a user's switch halos belong to its live request only: a fresh bind (write_from 0) of that user id drops them
+    (another request resuming at the same h must not load them); a bind at h > 0 (the suspended request resuming) keeps them; drop(user)
+    touches no other user"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    _stub_p_window(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    monkeypatch.setenv("PONE_STORE_SWITCH_HALO", "1")
+    d = _dmodel(fk, 2, True, R=288)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    sh = PV.SwitchHalos(st, layers=[0, 7], users=8)
+    st.attach_switch_halos(sh)
+    h = 2048
+    for u in (5, 6):
+        st.bind(u, None, 0, h, tag=f"rq{u}")
+        st.put_carry(7, _rep(fk, _carry_rows(7, h, "natural"), [1, 1, 128, 512]), h)
+        st.finish()
+    assert sh.holds(5, 7, h, "rq5") and sh.holds(6, 7, h, "rq6")
+    st.bind(5, None, h, h + 1024, tag="rq5")  # (the suspended request resuming: kept)
+    assert sh.holds(5, 7, h, "rq5")
+    st.finish()
+    st.bind(5, None, 0, 4096, tag="rq9")  # (a fresh request of user 5: dropped; user 6 untouched)
+    assert not sh.holds(5, 7, h, "rq5") and sh.held_at(5, 7) is None and sh.holds(6, 7, h, "rq6")
+    st.finish()
+    sh.drop(6)
+    assert not sh.held
 
 
 @pytest.mark.parametrize("head_pos", [1024, 2560])

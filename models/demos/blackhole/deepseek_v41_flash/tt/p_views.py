@@ -1241,7 +1241,7 @@ class SwitchHalos:
             self.ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def load_all(self, user, pairs, h, warm=False):
+    def load_all(self, user, pairs, h, tag=None, warm=False):
         """PONE_STORE_LOAD_BATCH=1: ``pairs`` [(layer, P ring tensor)] <- the user's switch slots holding [h - 128, h) (rows p % 192, every
         chip), ``nl_l`` layers a copy_multi (one dispatch + one id upload a set instead of those a layer). -> sets."""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_multi
@@ -1260,7 +1260,7 @@ class SwitchHalos:
                 dsts.append(ring_t)
                 if warm:
                     continue
-                assert self.holds(user, L, h), (user, L, h, self.held.get((int(user), int(L))))
+                assert self.holds(user, L, h, tag), (user, L, h, tag, self.held.get((int(user), int(L))))
                 sids[k * W : (k + 1) * W] = self._base(user, L) + torch.arange(W)
                 dids[k * W : (k + 1) * W] = dst
             dsts += [dsts[0]] * (nl - len(dsts))
@@ -1287,8 +1287,9 @@ class SwitchHalos:
         w[0] = int(src0)
         self.ttnn.copy_host_to_device_tensor(self.store._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), t)
 
-    def save(self, user, layer, rows_t, end, order="natural"):
-        """``rows_t`` [1, 1, 128, 512] bf16 on every chip: positions [end - 128, end) in ``order`` (p_store.carry_positions)."""
+    def save(self, user, layer, rows_t, end, order="natural", tag=None):
+        """``rows_t`` [1, 1, 128, 512] bf16 on every chip: positions [end - 128, end) in ``order`` (p_store.carry_positions); held for the
+        request ``tag`` (the store binding's)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import carry_positions, copy_offs
 
         if int(layer) not in self.li:
@@ -1298,10 +1299,10 @@ class SwitchHalos:
         dst = torch.where(pos >= 0, self._base(user, layer) + nat, torch.full_like(pos, SKIP))
         self._put(self.ids_s, 0, dst)
         copy_offs(self.buf, rows_t, self.ids_s, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
-        self.held[(int(user), int(layer))] = int(end)
+        self.held[(int(user), int(layer))] = (int(end), tag)
         return True
 
-    def save_all(self, user, layers, rows_all, end, orders):
+    def save_all(self, user, layers, rows_all, end, orders, tag=None):
         """put_carries: ``rows_all`` [1, 1, 128 NL, 512] bf16 (block k = ``layers[k]``'s carry at ``end`` in ``orders[layer]``; layers not in
         ``orders`` or not kept here skipped) -> every slot in ONE copy_offs (the same rows as save a layer)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import carry_positions, copy_offs
@@ -1324,7 +1325,7 @@ class SwitchHalos:
         self._put(self.ids_sa, 0, dst)
         copy_offs(self.buf, rows_all, self.ids_sa, n, base=0, n_cores=64, row_b=2 * ROW_B)
         for L in saved:
-            self.held[(int(user), L)] = end
+            self.held[(int(user), L)] = (end, tag)
         return len(saved)
 
     def warm_batch(self, rows_all):
@@ -1335,14 +1336,33 @@ class SwitchHalos:
         self._put(self.ids_sa, 0, torch.full((n,), SKIP, dtype=torch.long))
         copy_offs(self.buf, rows_all, self.ids_sa, n, base=0, n_cores=64, row_b=2 * ROW_B)
 
-    def holds(self, user, layer, h):
-        return self.held.get((int(user), int(layer))) == int(h)
+    def drop(self, user):
+        """forget every slot of ``user`` (host only): a fresh request of that user id (PagedPStore.bind at 0) or its release; a halo is then
+        only ever held by the user's live, suspended request (wire review 12-03: held survived requests, a later request resuming at the
+        same h would have loaded another request's rows)"""
+        for k in [k for k in self.held if k[0] == int(user)]:
+            del self.held[k]
 
-    def load(self, user, layer, h, ring_t):
-        """the slot of (user, layer) holding [h - 128, h) -> P's ring rows p % 192 (every chip)."""
+    def holds(self, user, layer, h, tag):
+        """the slot of (user, layer) holds [h - 128, h) saved for request ``tag`` (None never matches: an untagged request has no halo)"""
+        e = self.held.get((int(user), int(layer)))
+        return tag is not None and e is not None and e == (int(h), tag)
+
+    def held_at(self, user, layer):
+        """the end the slot of (user, layer) holds (any request), or None"""
+        e = self.held.get((int(user), int(layer)))
+        return None if e is None else e[0]
+
+    def tag_of(self, user, layer):
+        e = self.held.get((int(user), int(layer)))
+        return None if e is None else e[1]
+
+    def load(self, user, layer, h, ring_t, tag):
+        """the slot of (user, layer) holding [h - 128, h) for request ``tag`` -> P's ring rows p % 192 (every chip); refuses another
+        request's halo."""
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_offs
 
-        assert self.holds(user, layer, h), (user, layer, h, self.held.get((int(user), int(layer))))
+        assert self.holds(user, layer, h, tag), (user, layer, h, tag, self.held.get((int(user), int(layer))))
         p = int(h) - self.W + torch.arange(self.W)
         dst = torch.where(p >= 0, p % self.P, torch.full_like(p, SKIP))
         self._put(self.ids_l, self._base(user, layer), dst)

@@ -57,6 +57,7 @@ assert (
 CBATCH = (
     os.environ.get("PONE_STORE_CARRY_BATCH", "0") == "1"
 )  # run B's final carries: store_api.final_carries + one put_carries
+RTAG = "pstore-runB"  # (run B's request tag: the switch halos it saves load only for a bind with the same tag)
 LBATCH = (
     os.environ.get("PONE_STORE_LOAD_BATCH", "0") == "1"
 )  # the ST-3 loads: load_all a set of PSTORE_LOAD_NL layers (default all)
@@ -649,7 +650,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         replay = _replay
 
-    store.bind(USER, None, 0, NTOK)
+    store.bind(USER, None, 0, NTOK, tag=RTAG)  # (run B = one request: its switch halos saved under RTAG)
     # (coordinator 12-03: pad positions (>= n) must never reach the store. Before run B: the user's pool rows of entries >= n
     # (every source, up to the user's pages' end) and its key-slab entries >= n, as they are now; compared after run B)
     pad_pre = {}
@@ -863,7 +864,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             store.attach_load_batch(LOAD_NL or len(LAYERS))
             res["load_batch_mib_per_chip"] = round(ld.batch_bytes_per_chip() / 2**20, 3)
         prev_ring = store_api.install(store)  # (the chunk at h publishes to the store)
-        store.bind(USER, None, 0, NTOK)
+        # (a RESUME bind at h, as serving does: a fresh bind at 0 would drop the user's switch halos (12-03 review fix); it rebuilds
+        # the attached views, their gathers set above)
+        store.bind(USER, None, h, NTOK, tag=RTAG)
         ld.warm(sb.window[LAYERS[0]].ring.t)
         if LBATCH:
             store.warm_load_batch(sb.window[LAYERS[0]].ring.t)
@@ -967,11 +970,11 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 sw_pairs = []
                 for L in LAYERS:
                     sw.window[L].load_ring_device(h, lambda rt, L=L: sw_pairs.append((L, rt)))
-                shalo.load_all(USER, sw_pairs, h)
+                shalo.load_all(USER, sw_pairs, h, RTAG)
                 model.sync()
             for L in LAYERS:
                 if not LBATCH:
-                    sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt))
+                    sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt, RTAG))
                     model.sync()
                 a, bb = sb.window[L].ring.host_rows(), sw.window[L].ring.host_rows()
                 rows = torch.tensor([p % 192 for p in range(h - 128, h)])
@@ -1011,7 +1014,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         outs_h = {}
         for name, stt in (("host", sr), ("device", sdv)):
             resume.seed_history(stt, full, h)
-            store.bind(USER, None, h, h + CHUNK)
+            store.bind(USER, None, h, h + CHUNK, tag=RTAG)
             store.chunk(h, h + CHUNK, CHUNK)
             ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
             ids[:CHUNK] = ext

@@ -47,14 +47,15 @@ def mode() -> str:
 class Binding:
     """The request a store writes for (host only)."""
 
-    def __init__(self, user: int, row: int, write_from: int, total: int, in_zone: bool):
+    def __init__(self, user: int, row: int, write_from: int, total: int, in_zone: bool, tag=None):
         self.user, self.row = int(user), int(row)
         self.write_from, self.total, self.in_zone = int(write_from), int(total), bool(in_zone)
+        self.tag = tag  # (the request's identity, e.g. its id: a switch halo saved for it loads only for it again)
 
     def __repr__(self) -> str:
         return (
             f"Binding(user={self.user}, row={self.row}, write_from={self.write_from}, total={self.total}, "
-            f"in_zone={self.in_zone})"
+            f"in_zone={self.in_zone}, tag={self.tag!r})"
         )
 
 
@@ -68,10 +69,13 @@ class Store:
         self.stats = {"chunks": 0, "latent_writes": 0, "key_writes": 0, "carries": 0}
 
     # ---- binding
-    def bind(self, user: int, row: int, write_from: int, total: int, in_zone: bool = False) -> Binding:
+    def bind(self, user: int, row: int, write_from: int, total: int, in_zone: bool = False, tag=None) -> Binding:
+        """``tag``: the request's identity (wire: its request id). Switch halos (PONE_STORE_SWITCH_HALO) are saved under it and load only
+        for a bind with the same tag (coordinator 12-03: a halo serves the request suspended mid-prompt that saved it, nothing else).
+        """
         assert self.binding is None, f"{self.name}: already bound to {self.binding}"
         assert 0 <= int(write_from) <= int(total), (write_from, total)
-        self.binding = Binding(user, row, write_from, total, in_zone)
+        self.binding = Binding(user, row, write_from, total, in_zone, tag)
         return self.binding
 
     def _bound(self) -> Binding:
@@ -421,41 +425,55 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     """At a resume at h (after the rings hold [h - 128, h): the APC's halo restore, or put_carry at a user switch): every listed
     layer's P window cache loads its carry from the store's rings on the device (``store.ring_loader``: rel7's p_views.RingCarryLoader)
     with load_host's bookkeeping (TtWindowCache.load_ring_device), so the chunk at h reads it (carry_ready) instead of truncating.
-    ``windows``: {layer: TtWindowCache} (P's slot state's window caches). ``rows`` {layer: [1, 1, 128, 512] bf16 tensor} (the APC's
-    restored bf16 halo records, valid on the user's mesh row): the EXACT carry from those rows instead of the fp8 rings (an APC hit);
-    None: from the rings (a user switch). -> layers loaded."""
+    ``windows``: {layer: TtWindowCache} (P's slot state's window caches).
+      ``rows`` given (an APC resume): {layer: [1, 1, 128, 512] bf16 tensor} (the APC's restored bf16 halo records, valid on the user's mesh
+          row), the EXACT carry; EVERY listed layer must be in it (coordinator 12-03: a missing layer raises, never a fallback).
+      ``rows`` None (a request suspended mid-prompt resuming): the store's switch halo of the layer when it holds [h - 128, h) under the
+          bound request's tag (exact bf16), else the fp8 rings; a halo held at h under ANOTHER tag raises (another request's rows).
+    -> layers loaded."""
     ld = getattr(store, "ring_loader", None)
     if ld is None:
         raise RuntimeError(
             "load_window_carry: the store has no ring_loader (rel7 p_views.RingCarryLoader, attach_ring_loader)"
         )
+    if rows is not None:
+        missing = [int(L) for L in layers if int(L) not in rows]
+        if missing:
+            raise ValueError(f"load_window_carry: an APC resume at {h} without halo rows for layers {missing}")
     # (PONE_STORE_LOAD_BATCH=1 + store.attach_load_batch: P's bookkeeping a layer as before, the device writes deferred and issued as
     # one batched load of the ring layers + one of the switch layers (load_ring_device's write is its only device op))
     batch = load_batch_on() and getattr(store, "load_nl", None) is not None
     ring_pairs, sw_pairs = [], []
     n = 0
     sh = getattr(store, "switch_halos", None)
-    user = store._bound().user if store.binding is not None else None
+    b = store.binding
+    user = b.user if b is not None else None
+    tag = getattr(b, "tag", None)
     for L in layers:
         wc = windows[int(L)]
-        if rows is not None and int(L) in rows:  # (an APC hit: the restored bf16 halo records, exact)
+        if rows is not None:  # (an APC hit: the restored bf16 halo records, exact)
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
-        elif (
-            sh is not None and user is not None and sh.holds(user, int(L), int(h))
-        ):  # (a switch back: the bf16 switch halo, exact)
+        elif sh is not None and user is not None and sh.holds(user, int(L), int(h), tag):
+            # (a suspended request resuming: its own bf16 switch halo, exact)
             if batch:
                 wc.load_ring_device(int(h), lambda ring_t, L=int(L): sw_pairs.append((L, ring_t)))
             else:
-                wc.load_ring_device(int(h), lambda ring_t, L=int(L): sh.load(user, L, int(h), ring_t))
-        elif batch:
-            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ring_pairs.append((L, ring_t)))
+                wc.load_ring_device(int(h), lambda ring_t, L=int(L): sh.load(user, L, int(h), ring_t, tag))
         else:
-            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
+            if sh is not None and user is not None and sh.held_at(user, int(L)) == int(h):
+                raise ValueError(
+                    f"load_window_carry: user {user} layer {int(L)}: the switch halo at {h} was saved for request "
+                    f"{sh.tag_of(user, int(L))!r}, not {tag!r} (another request's rows; its rings too)"
+                )
+            if batch:
+                wc.load_ring_device(int(h), lambda ring_t, L=int(L): ring_pairs.append((L, ring_t)))
+            else:
+                wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
         n += 1
     if ring_pairs:
         ld.load_all(ring_pairs, int(h))
     if sw_pairs:
-        sh.load_all(user, sw_pairs, int(h))
+        sh.load_all(user, sw_pairs, int(h), tag)
     return n
 
 

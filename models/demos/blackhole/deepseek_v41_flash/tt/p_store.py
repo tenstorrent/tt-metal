@@ -620,7 +620,7 @@ class PagedPStore(Store):
             self.ttnn.deallocate(t)
 
     # ---- protocol
-    def bind(self, user, row=None, write_from=0, total=0, in_zone=False):
+    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None):
         """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
         before P writes; rel7's decode reads the same table)."""
         t0 = time.perf_counter()
@@ -629,7 +629,11 @@ class PagedPStore(Store):
         assert (
             row == user // self.U
         ), f"ST-1 (spread mode): P writes the user's own mesh row ({user // self.U}), not {row}"
-        b = super().bind(user, row, write_from, total, in_zone)
+        b = super().bind(user, row, write_from, total, in_zone, tag)
+        if (
+            int(write_from) == 0 and self.switch_halos is not None
+        ):  # (a fresh request: the user's old switch halos are not its own)
+            self.switch_halos.drop(user)
         r, k = self.pool.user_key(user)
         if k in self.pool.allocs[r].pages:
             self.pool.grow(user, int(total), self.reserve)
@@ -1218,7 +1222,7 @@ class PagedPStore(Store):
             from models.demos.blackhole.deepseek_v41_flash.tt.p_views import switch_halo_on
 
             if switch_halo_on():
-                sh.save_all(b.user, self.carry_layers, self.carry_all, end, orders)
+                sh.save_all(b.user, self.carry_layers, self.carry_all, end, orders, tag=b.tag)
         self.stats["carries"] += len(orders)
         self.stats["carry_batches"] = self.stats.get("carry_batches", 0) + 1
         return len(orders)
@@ -1253,7 +1257,8 @@ class PagedPStore(Store):
                 from models.demos.blackhole.deepseek_v41_flash.tt.p_views import switch_halo_on
 
                 if switch_halo_on():
-                    sh.save(self._bound().user, int(layer), rows, int(end), order)
+                    b = self._bound()
+                    sh.save(b.user, int(layer), rows, int(end), order, tag=b.tag)
             return self._put_carry_body(layer, rows, end, order)
         finally:
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
