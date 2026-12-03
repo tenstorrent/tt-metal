@@ -159,7 +159,8 @@ inline void _calculate_tangent_rows_(P0T p0, C... c) {
         sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::vInt i;
 
-        // j = round(v * 2/PI): adding the bias 1.5*2^23 (Prgm3) rounds to an integer. The builtin keeps it one SFPMAD.
+        // j = round(v * 2/PI): adding the bias 1.5*2^23 (Prgm3) rounds to an integer. The builtin keeps it one SFPMAD
+        // (tenstorrent/tt-metal#67160).
         sfpi::vFloat scale = sfpi::vConstFloatPrgm2;
         sfpi::vFloat rounding_bias = sfpi::vConstFloatPrgm3;
         sfpi::vFloat j =
@@ -193,7 +194,8 @@ inline void _calculate_tangent_rows_(P0T p0, C... c) {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tangent() {
     // Constants loaded once per call. A row leaves 3 LRegs free on fp32 Dest and 4 on
-    // 16-bit Dest; one more does not compile ("too few lregs").
+    // 16-bit Dest; one more does not compile
+    // ("there are too few lregs to hold live values").
     const float P0 = -0x1.92p+0f;
     if constexpr (is_fp32_dest_acc_en) {
         const sfpi::vFloat c6 = TanPoly::FP32_C6;
@@ -242,7 +244,8 @@ inline void calculate_sine() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
 
-        // j = round(v / PI): adding the bias 1.5*2^23 (Prgm3) rounds to an integer. The builtin keeps it one SFPMAD.
+        // j = round(v / PI): adding the bias 1.5*2^23 (Prgm3) rounds to an integer. The builtin keeps it one SFPMAD
+        // (tenstorrent/tt-metal#67160).
         sfpi::vFloat scale = sfpi::vConstFloatPrgm2;
         sfpi::vFloat rounding_bias = sfpi::vConstFloatPrgm3;
         sfpi::vFloat j =
@@ -1066,6 +1069,7 @@ inline void calculate_asinh() {
         // hoisting them into vFloats pushes the SFPU register allocator past its
         // reload budget and the kernel fails to compile (internal compiler error:
         // maximum number of generated reload insns), so the recompute is deliberate.
+        // See tenstorrent/tt-metal#67161.
         // Build the per-region log1p argument over |x|, clamp |x| < 0.75 lanes to a
         // safe value, run the shared log1p, then overwrite the |x| < 0.75 lanes with
         // the direct polynomial. Sign is restored from inp.
