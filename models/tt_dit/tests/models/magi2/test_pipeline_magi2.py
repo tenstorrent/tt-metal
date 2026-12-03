@@ -381,18 +381,33 @@ def test_preview_pass_time(mesh_device):
 
         attns = [layer.attention for layer in model.block.layers]
         sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
+        ring_ccls = {}
         for n in ab_names.replace("+", ",").split(","):
             if n.startswith("sdpa_q") and "k" in n[6:]:
-                # a trailing "c": the CCL cores in a column (worker grid x-1 by y) instead of a row
-                qc, kc = (int(v) for v in n[6:].rstrip("c").split("k"))
-                reserve = "column" if n.endswith("c") else "row"
+                # a trailing "c": the CCL cores in a column (worker grid x-1 by y) instead of a row; "l<n>": the ring
+                # on n links (its own CCLManager; l0 = all the mesh has)
+                spec, _, links = n[6:].partition("l")
+                qc, kc = (int(v) for v in spec.rstrip("c").split("k"))
+                reserve = "column" if spec.endswith("c") else "row"
                 alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve=reserve)
+                ring_ccl = None
+                if links:
+                    from models.common.tt_ccl import get_num_links
+                    from models.tt_dit.parallel.manager import CCLManager
 
-                def _set_sdpa(on, alt=alt):
+                    nl = int(links) or get_num_links(attns[0].layout.mesh_device)
+                    if nl not in ring_ccls:
+                        ring_ccls[nl] = CCLManager(mesh_device=attns[0].layout.mesh_device, num_links=nl,
+                                                   topology=attns[0].layout.ccl_manager.topology)  # fmt: skip
+                    ring_ccl = ring_ccls[nl]
+
+                def _set_sdpa(on, alt=alt, ring_ccl=ring_ccl):
                     for a in attns:
                         a.program_config, a.sdpa_compute, a.ccl_offset = alt if on else sdpa_default
+                        a.ring_ccl = ring_ccl if on else None
 
-                switches[n] = (_set_sdpa, lambda: str(attns[0].program_config))
+                switches[n] = (_set_sdpa, lambda: (str(attns[0].program_config),
+                                                   getattr(attns[0].ring_ccl, "num_links", None)))  # fmt: skip
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -425,6 +440,7 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
         for a in attns:  # the SDPA sweep ends on the default config
             a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
+            a.ring_ccl = None
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False

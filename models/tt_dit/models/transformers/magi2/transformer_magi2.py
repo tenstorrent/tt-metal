@@ -268,10 +268,11 @@ class PreviewAttention(Module):
         # sequences (CFG cond and uncond) share the rows; they never attend to each other.
         segments = logical_n if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
         outs = []
+        ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager  # ring_ccl: another link count (A/B)
         for a, b, n_tokens in segments:
             part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
             outs.append(ring_attention_with_sink(
-                part(q), part(k), part(v), self.sink, ccl_manager=self.layout.ccl_manager,
+                part(q), part(k), part(v), self.sink, ccl_manager=ccl,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=self.program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset,
             ))  # fmt: skip
