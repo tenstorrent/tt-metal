@@ -160,6 +160,8 @@ class ChunkScalars:
         )
         self.table = self._dev(torch.zeros(1, WORDS, dtype=torch.int64))
         self._one = {}  # key -> (tensor, value function)
+        self._ext = {}  # name -> (first word, count, value function -> list of count ints): the 64-127 extension
+        self._ext_next = STORE_END
         self.words = [0] * WORDS
         self.ctx = None  # the context of the last begin_chunk (call sites check their start against it)
         self.frozen = False  # set by the trace harness after the captures: no new scalar may be allocated
@@ -196,6 +198,24 @@ class ChunkScalars:
             self._write_one(t, fn(self.ctx))
         return t
 
+    def words_for(self, name, count: int, fn) -> int:
+        """``count`` table words in P's extension (64-127) for ``name``, filled by ``fn(ctx)`` (a list of ``count``
+        ints) at every begin_chunk; returns the first word's index (load time; re-asking returns the same words).
+        The non-affine values of kern's indirect slots (ring pieces, snapshot codes, band counts) live here."""
+        hit = self._ext.get(name)
+        if hit is not None:
+            if hit[1] != count:
+                raise ValueError(f"chunk words {name!r}: {count} asked, {hit[1]} given before")
+            return hit[0]
+        if self.frozen:
+            raise RuntimeError(f"chunk words {name!r} asked after the P captures")
+        if self._ext_next + count > WORDS:
+            raise ValueError(f"chunk words {name!r}: {count} more do not fit (next {self._ext_next}, table {WORDS})")
+        base = self._ext_next
+        self._ext[name] = (base, int(count), fn)
+        self._ext_next += int(count)
+        return base
+
     def scalar(self, key):
         return self._one[key][0]
 
@@ -222,6 +242,11 @@ class ChunkScalars:
         """before a P chunk (eager or replay): the table and every declared scalar for this chunk, CQ0-ordered"""
         ctx = ctx_of(start, chunk, end, run_end, slot)
         words = words_of(ctx, extra, store_words)
+        for name, (base, n, fn) in self._ext.items():
+            vals = [int(v) for v in fn(ctx)]
+            if len(vals) != n:
+                raise ValueError(f"chunk words {name!r}: {len(vals)} values, {n} expected")
+            words[base : base + n] = vals
         self.write_words(words)
         for t, fn in self._one.values():
             self._write_one(t, fn(ctx))

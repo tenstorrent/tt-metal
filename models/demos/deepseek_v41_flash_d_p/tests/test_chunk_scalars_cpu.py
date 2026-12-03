@@ -174,3 +174,25 @@ def test_upkv_scalars_values_match_the_deviceScalars_path(monkeypatch):
     slot, kv, valid = CS.upkv_scalars(mesh, 3, 2, 15360, 20480)
     assert kv.value == [7680] and valid.value == [10240] and slot.value == [3]
     CS._BY_MESH.clear()
+
+
+def test_extension_words(monkeypatch, expect_error):
+    log = []
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn(log))
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    CS._BY_MESH.clear()
+    cs = CS.instance(object())
+    a = cs.words_for("ring_pieces", 12, lambda c: [c["start"] % 192] * 12)
+    b = cs.words_for("snap", 2, lambda c: [c["end"], 7])
+    assert a == CS.STORE_END and b == a + 12 and cs.words_for("ring_pieces", 12, None) == a
+    with expect_error(ValueError, "asked, 12 given"):
+        cs.words_for("ring_pieces", 3, None)
+    w = cs.begin_chunk(10240, 5120)
+    assert w[a : a + 12] == [10240 % 192] * 12 and w[b : b + 2] == [15360, 7] and cs.table.value == w
+    assert w[CS.STORE_FIRST : CS.STORE_END] == [0] * 32  # (the store's words untouched)
+    with expect_error(ValueError, "do not fit"):
+        cs.words_for("big", CS.WORDS, None)
+    cs.frozen = True
+    with expect_error(RuntimeError, "after the P captures"):
+        cs.words_for("late", 1, None)
+    CS._BY_MESH.clear()
