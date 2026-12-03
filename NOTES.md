@@ -68,27 +68,41 @@ Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run
 - `stage2b-1187` (pid 3278918) went on to the measure at 05:57 PST, then the score (bq, bf, bx; about 4 minutes a
   clip) and `STAGE2 done:`. Step 1 below is done; step 5's leaf is done.
 
-## Next steps, in order
+## Run 4495, 06:15 PST 12-03: smallest set read, CONCLUSION.txt final but for the score rows
 
-0. Once the probe passes (a light wake): from the project root
-   `ttp detach stage2b-1187 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/tt-metal/tt-project/t1187/stage2b-1187.sh`
-   (root commit 286cac2a07db; it refuses while the order is unanswered; chain c1187bf takes up cancelled job 364 as
-   "no try" and submits again; then c1187bx, the measure over bh, bq, bf, bx and the score; last line
-   `STAGE2 done: ...`). Hand off `waiting` on the `retry_when` it prints, `wake_tier` standard.
-1. Read `stage2b-1187.log`, `tt-project/t1187/c1187b{q,f,x}.{results,done,ran}`; a failed chain: quote the job
-   log's last 20 lines and first error line. Check each new clip's row in `clips/index.jsonl`: start noise
-   `3cf73970d8b8d41b`/`2661cf4b2d127018` (seed 44); `applied` shows the arm's build.
-2. Read the rewritten `TABLE-s44.txt`, the new stills, crops and pairs; name the smallest set (which of QKV, FF up,
-   SDPA at HiFi4 gives the cut at 114; none alone: say so, the set is all three or a pair not rendered). The verdict
-   stays "no change" whatever they show (C missed; the rule is not rewritten): the smallest set goes in the proposal.
-3. `python3 -I tt-project/t1187/table1187.py` (from another folder); rewrite `CONCLUSION.txt` as final (drop INTERIM).
-4. Receipts: `ttp obligation receipt o425 ... --milestone s3-cut-seeds`, progress or receipt for o426.
-5. Cleanup: remove the leaf `/home/smarton/fasth3/data/t1187/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln`
-   and raw frames (literal paths, after looking), close ledger #7072/#7073 as fits, `tp-commit --check`.
-6. result.json `done` with `message` (posted to the user's chat): the conclusion, a table per seed, the landed commit
-   of follow-up 10434 (linked), "no note to sulphur: no default landed", paths. Follow-ups: the proposal (matmul
-   fidelity at HiFi4 for Sulphur 3 at full steps) and why the tip's seven-off differs from job 142's and main in the
-   leaves window (candidates 07d96d4d2f21 float32 start-frame encode, 0a817e50a13a main merge).
+- Measure ended 06:06 PST (fail=0). `TABLE-s44.txt` now holds bq, bf, bx: each ALONE at HiFi4 (pins off, the other
+  two at HiFi2) cuts at 114 and holds lines 1-4 against d; line 5 by the crops (sign f60, late f200: no seams,
+  blocks, boiling). PSNR to d before the cut 38.7 / 39.1 / 39.2 dB (b 28.2, a 28.9). Seconds a forward from the
+  logs: bq 2.40, bf 2.45, bx 3.29, bh and d 3.54, b 2.30, a 1.82. Leaves window: bq 0.182, bf 0.173, bx 0.189,
+  bh 0.212, d 0.209, main 0.12.
+- So: no single switch; the cut is at 104 only when all three matmuls run below HiFi4. Smallest set = any one at
+  HiFi4; cheapest = QKV alone.
+- Verdict unchanged: NO default change (A: b misses the cut and bs/bp/bv would repeat b; C: d against main leaves
+  0.209 against 0.12; D: HiFi4 is another kind of change than the off list). Proposal: pick bh (pins off, three at
+  HiFi4; d's latent bit for bit), cheaper bq.
+- `CONCLUSION.txt` rewritten as final 06:15 PST. Still to fill: the VBench and background numbers of bh, bq, bf, bx
+  in "Beside the rule" and the header's "still being scored" wording.
+- `MESSAGE-draft.md` (worktree, untracked on purpose until final) is the chat answer with a `SCORE_LINES`
+  placeholder; `TASK_LINK` is to be written as plain `task #1187`.
+- `stage2b-1187` was scoring at 06:09 PST (bh s44 first, then bh s42, bq, bf, bx; then bgstab over 10 pairs).
+  `tp-commit --check` lists none of ours (only t1226's). The chain's measure recorded progress on o425 and o426.
+
+## Next steps, in order (all model work left is step 2-5)
+
+1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4476/stage2b-1187.rc` passes; the log
+   ends `STAGE2 done:`; `AFTER1187 score done fail=...` says 0 (a failed clip: read its `vb/*.log`).
+2. From another folder: `python3 -I /home/smarton/fasth3/tt-metal/tt-project/t1187/table1187.py`; read TABLE.txt's
+   VBench and background rows of bh, bq, bf, bx; put them in CONCLUSION.txt ("Beside the rule", header) and in
+   MESSAGE-draft.md (`SCORE_LINES`). Reported, not judged: no verdict changes.
+3. Receipts: `ttp obligation receipt o425 "<evidence>" --milestone s3-cut-seeds`; o426: receipt or progress
+   (the full-steps baseline: seven-off and bh render one latent; no default landed, a proposal).
+4. Cleanup: the land worktree `/home/smarton/fasth3/data/t1187/land` (branch `ttp/t1187-land`, landed as
+   51a4e808fa4c) may go with `git worktree remove` if clean; ledger #7072 (data folder, ends 12-09) stays open
+   while the folder stays, #7073 is the kept result folder; `tp-commit --check`.
+5. result.json `done` with `message` = MESSAGE-draft.md, `no_push` (only notes beyond the landed commit), cells,
+   follow-ups: (a) the proposal as the user's decision (bh pick, bq cheaper; per-file fidelity in policy.py, CPU
+   test, default-path device job, a second start-frame case with a still region first); (b) why the tip's
+   seven-off differs from job 142 and main in the leaves window (07d96d4d2f21, 0a817e50a13a).
 
 ## Not to forget
 
