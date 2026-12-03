@@ -23,6 +23,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
+#if MHC_V2
+#include "magi_post_v2_sfpu.hpp"
+#endif
 
 namespace {
 
@@ -110,6 +113,45 @@ void kernel_main() {
         cbb(CB_BCAST);
     cbphi.wait_front(KC * WT);
     for (uint32_t r = j; r < RT; r += J) {
+#if MHC_V2
+        // a36: the mix as one SFPI pass per column tile (magi_post_v2_sfpu.hpp); CB_COL holds one compact
+        // coefficient tile per row tile
+        cbcol.wait_front(1);
+        cbsn.reserve_back(KC);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            cbx.wait_front(N);
+            cby.wait_front(1);
+            tile_regs_acquire();
+            copy_init(CB_X);
+            for (uint32_t i = 0; i < N; ++i) {
+                copy_tile(CB_X, i, i);
+            }
+            copy_tile(CB_Y, 0, N);
+            copy_tile(CB_COL, 0, N + 1);
+            MATH((SFPU_UNARY_INIT(unused)));
+            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                DST_SYNC_MODE, DST_ACCUM_MODE, magi_post_v2_mix, 0, VectorMode::RC_custom)));
+            typecast_tile_init<F32, BF16>();
+            for (uint32_t o = 0; o < N; ++o) {
+                typecast_tile<F32, BF16>(o);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cbo.reserve_back(N);
+            for (uint32_t o = 0; o < N; ++o) {
+                pack_tile(o, CB_OUT);
+            }
+            cbo.push_back(N);
+            for (uint32_t o = 0; o < N; ++o) {
+                pack_tile<true>(o, CB_SN, o * CC + cl);
+            }
+            tile_regs_release();
+            cbx.pop_front(N);
+            cby.pop_front(1);
+        }
+        cbsn.push_back(KC);
+        cbcol.pop_front(1);
+#else
         // the coefficient column tiles broadcast across the columns (exact: bf16 values), as compute_mhc_mix.cpp
         cbcol.wait_front(N_COEF);
         unary_bcast_init<BroadcastType::COL>(CB_COL);
@@ -184,6 +226,7 @@ void kernel_main() {
         }
         cbsn.push_back(KC);
         cbb.pop_front(N_COEF);
+#endif
 
         // statistics of the unit's new tiles (compute_mhc_stats.cpp)
         cbsn.wait_front(KC);

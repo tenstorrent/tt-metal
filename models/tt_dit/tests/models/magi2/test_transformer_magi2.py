@@ -2128,6 +2128,9 @@ def test_a36_kernels(mesh_device):
             cmp(f"postpair[{rows},w{wcols}]",
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair=True),
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
+            cmp(f"postv2[{rows},w{wcols}]",
+                lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair="v2"),
+                lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
         # data-movement batching ("dm"): norm_apply (pre-norm width, one modality) and row_sumsq, on vs off
         xn = dev(torch.randn(rows, c, generator=gen) * 3)
         wn = dev((1 + torch.randn(c, generator=gen) * 0.1).view(1, c).expand(32, c).contiguous(), ttnn.float32)
