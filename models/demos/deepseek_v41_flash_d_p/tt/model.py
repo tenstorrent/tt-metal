@@ -1896,6 +1896,9 @@ class TtDS41Model:
             dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=max_grid()
         )
         dealloc(dev_ids)
+        vis = getattr(self, "vis", None)
+        if vis is not None:  # P_VIS (tt/vision_p.py): the chunk's image rows, e * keep + override (e itself: no image)
+            e = vis.override(e)
         return self._embed_rest(e)
 
     def reorder_ids(self, inp, start: int, valid: int):

@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""rel7's side of image prompts prefilled on P (pone PLAN section J; P's side: models/demos/deepseek_v41_flash_d_p/tt/vision_p.py).
+
+What the P prefill path in this process does for a request with images, the same semantics as rel7's own prefill:
+  * tower: rel7's DSV41Vision + VisionBook, built by ``init_vision`` on the model's mesh with the MODEL's CCLManager (vision bug 1: a second
+    CCLManager created after the model's persistent L1 corrupted the all-reduces). ``tower_update`` runs ``update_many`` for the step BEFORE P's chunk,
+    after a ``synchronize_device`` when P returned with work in flight (the mixed-batch hang theory: tower collectives interleaved with in-flight prefill
+    collectives);
+  * piece ends: a piece never ends inside an image span (``piece_end``: VisionBook only places spans that end at or before the piece's end; a piece cut
+    inside a span is shortened to the grid boundary below the span; nothing to compute when that is not past its start). P chunks INSIDE a piece may split
+    a span: ``chunk_vis`` slices the user's VisionSeq exactly as ``VisionSeq.window`` does;
+  * cache: an image request is bound ``nocommit`` (never resumed from the APC, never published) unless DSV41_APC_IMG_KEYS=1, which stays off for P; the
+    plugin's ``skip_reading_prefix_cache`` for multimodal requests stays (vLLM never reports a hit for them);
+  * Engram DEAD / zero rows and bias_vl: P's side, from the chunk's VisChunk.
+Pure host code: importable without a device (tests/test_p_vision_cpu.py).
+"""
+
+import os
+
+from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
+
+# the piece-end grid for P (a piece cut inside a span ends on a multiple of it); TODO(store): P's resume grid once the paged store fixes it
+P_PIECE_ALIGN = int(os.environ.get("DSV41_P_PIECE_ALIGN", "512"))
+
+
+def piece_end(spans, end, align=None, tokens=None, grids=None, vbook=None):
+    """the largest piece end <= ``end`` that does not cut an image span, moved to a multiple of ``align`` when it moves. ``spans``: vLLM's
+    [(offset, length, identifier)] of ALL images of the request (authoritative: a literal image token in the text is not an image); without spans (an
+    old plugin) the VisionBook's token search on ``tokens`` / ``grids`` (rel7's fallback)."""
+    a = int(P_PIECE_ALIGN if align is None else align)
+    if spans:
+        return IK.cut_end_spans(spans, end, align=a)
+    if vbook is not None and grids is not None and tokens is not None:
+        return vbook.cut_end(tokens, end, grids, align=a)
+    return int(end)
+
+
+def chunk_vis(seq, start, n):
+    """the P chunk [start, start + n) of a user with VisionSeq ``seq`` (None: no image so far) -> vision_p.VisChunk"""
+    from models.demos.deepseek_v41_flash_d_p.tt.vision_p import VisChunk
+
+    return VisChunk.from_seq(seq, int(start), int(n))
+
+
+def is_image_request(mm_spans=None, pixel_values=None):
+    """a request with images: vLLM placeholder spans (all images, also those whose pixels vLLM stripped) or pixels"""
+    return bool(mm_spans) or pixel_values is not None
+
+
+def img_keys_on():
+    return os.environ.get("DSV41_APC_IMG_KEYS", "0") == "1"
+
+
+def bind_policy(mm_spans=None, pixel_values=None):
+    """-> {"nocommit": bool, "may_resume": bool} for the request's binding in the paged store / APC. Image requests: nocommit and never resumed
+    (P serves them cold; their pieces still run on P). DSV41_APC_IMG_KEYS=1 would key them by image identifier; it stays off on the P path.
+    """
+    img = is_image_request(mm_spans, pixel_values)
+    keyed = img and img_keys_on()
+    return {"nocommit": img and not keyed, "may_resume": (not img) or keyed}
+
+
+def tower_update(vbook, requests, mm_spans=None, mesh_device=None, p_inflight=False, sync=None):
+    """the step's tower work, before P's chunk: ``vbook.update_many(requests, mm_spans)`` -> {user: VisionSeq or None}. ``p_inflight``: P returned with
+    work still enqueued (an early return / queued read-backs): the device is synchronized first (``sync`` or ttnn.synchronize_device(mesh_device)).
+    """
+    if not requests:
+        return {}
+    if p_inflight:
+        if sync is not None:
+            sync()
+        else:
+            import ttnn
+
+            ttnn.synchronize_device(mesh_device)
+    return vbook.update_many(requests, mm_spans=mm_spans or None)
+
+
+def check_shared_ccl(vision, model):
+    """vision bug 1: the tower must run on the model's own CCLManager (no second manager after the model's persistent L1)"""
+    ccl = getattr(vision, "ccl", None)
+    assert ccl is getattr(model, "ccl", None), "the vision tower must share the model's CCLManager (m.ccl)"

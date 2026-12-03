@@ -1,0 +1,636 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""P's vision layer (P_VIS=1, default off; pone PLAN section J): image prompts prefilled on P with rel7's semantics.
+
+rel7 (models/demos/blackhole/deepseek_v41_flash) computes the image rows with its tower and keeps them per user in a
+VisionBook (tt/vision_state.py). For a P chunk [start, start + n) the caller hands P a ``VisChunk``: the image mask of
+the chunk's natural positions and the encoder rows of the masked positions, in order (``VisChunk.from_seq`` slices the
+user's VisionSeq exactly as ``VisionSeq.window`` does, without building the [n, dim] window). P then applies, per chunk:
+
+  * embedding override: x = emb * keep + override (keep 0 / 1: exact) on the embedding's own layout, chip (r, c) =
+    natural rows [r W, (r + 1) W) of the chunk (W = n / SP) and hidden columns c. Only the image rows go up, as a
+    per-chip table [Kb, H/TP] (row 0 zero; Kb a bucket) plus an index map [W] (0 = keep the embedding, k = table row
+    k) and keep [W, 1]: ov = embedding(index, table) on the device, three ops a chunk with images, none without;
+  * bias_vl routing (checkpoint Gate: rank = score + where(image, bias_vl, bias)):
+      - MOE_IMPL=block, MOE_HEAD=fused (the served P): the fused head reads its router bias once a call
+        (router_input_feeder.cpp). Each layer's ``head_w.router_bias`` becomes an EXTENDED tensor (control tile + the
+        text bias + bias_vl, 1 + 2 T pages, kernels/vis_bias_vl.hpp) and one SELECTOR tensor (a 4 KB page a chip: per
+        row tile of its SP row (kind, lane mask)) is rewritten per chunk with images (and once after: the text chunk
+        that follows). The feeder of row tile g then holds where(lane image, bias_vl, bias) per lane;
+      - MOE_IMPL=flat (tt/router.py): the full-shape bias rows of the fused gate are bias + vl * (bias_vl - bias)
+        (rel7's DSV41Gate formula), vl [W, 1] per chunk;
+  * Engram: image positions are DEAD (no n-gram spans an image; the tails carry DEAD across chunks) and their Engram
+    rows are zero (the checkpoint's masked gate: value = wkv(0) = 0). One extra entry of the hasher's token map maps
+    the SENTINEL id to DEAD; the host ids of image positions become the sentinel (csrc/engram_host.cpp writes row -1 =
+    a zero row for a position whose own compressed id is DEAD; never true for a vocabulary id).
+
+Host packers and the kernel's page / word math are pure torch / numpy (tests/test_vision_p_cpu.py); ``VisionP`` is the
+device side. Install: ``VisionP.install(runtime, chunk_sizes)`` after ``adapter.build_runtime`` and BEFORE
+``runtime.compile`` and before rel7's first trace capture (every persistent tensor is allocated there); the chunk's
+VisChunk goes in as ``runtime.prefill_chunk(..., vis=VisChunk)``.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import numpy as np
+import torch
+
+LANES = 32
+TILE_WORDS = 1024
+# the extended router bias (kernels/vis_bias_vl.hpp: the same constants)
+MARKER0, MARKER1 = 0x56495331, 0x4C425631
+SELECTOR_ADDRESS_WORD = 2
+TILES_WORD = 3
+LANDING_WORD = 16
+VL_WORD = 256
+KIND_TEXT, KIND_IMAGE, KIND_MIXED = 0, 1, 2
+# the override table's row buckets (a table holds Kb rows a chip, row 0 zero); the last bucket is W + 32 (a whole SP row)
+OV_BUCKETS = (128, 512)
+
+
+def on() -> bool:
+    return os.environ.get("P_VIS", "0") == "1"
+
+
+# ------------------------------------------------------------------------------------------------ tile word layout
+def tile_word(row: int, col: int) -> int:
+    """word of element (row, col) of a 32 x 32 tile of 32-bit values: four 16 x 16 faces, row-major (vis_bias_vl.hpp)"""
+    return ((row >> 4) * 2 + (col >> 4)) * 256 + (row & 15) * 16 + (col & 15)
+
+
+_W2RC = None
+
+
+def _w2rc():
+    global _W2RC
+    if _W2RC is None:
+        rows = np.empty(TILE_WORDS, dtype=np.int64)
+        cols = np.empty(TILE_WORDS, dtype=np.int64)
+        for r in range(32):
+            for c in range(32):
+                w = tile_word(r, c)
+                rows[w], cols[w] = r, c
+        _W2RC = (rows, cols)
+    return _W2RC
+
+
+def logical_from_words(words) -> np.ndarray:
+    """the raw words of one tile page [1024] -> the logical [32, 32] matrix whose TILE layout has those words"""
+    words = np.asarray(words).reshape(-1)
+    assert words.size == TILE_WORDS, words.size
+    rows, cols = _w2rc()
+    out = np.zeros((32, 32), dtype=words.dtype)
+    out[rows, cols] = words
+    return out
+
+
+def words_from_logical(t) -> np.ndarray:
+    """a logical [32, 32] tile -> its page words (TILE layout)"""
+    t = np.asarray(t)
+    rows, cols = _w2rc()
+    return t[rows, cols]
+
+
+# ------------------------------------------------------------------------------------------------ the chunk's images
+class VisChunk:
+    """The images of one P chunk: ``start`` (absolute position of the chunk's row 0), ``n`` (rows, the chunk size),
+    ``mask`` bool [n] (natural positions start .. start + n - 1 inside an image span), ``rows`` bf16 [k, dim]: the
+    encoder rows of the masked positions in position order (k = mask.sum(); a masked position without encoder rows -
+    an image inside a prefix hit, never computed - holds zeros, exactly as VisionSeq.window)."""
+
+    def __init__(self, start: int, n: int, mask, rows):
+        self.start, self.n = int(start), int(n)
+        self.mask = torch.as_tensor(mask, dtype=torch.bool).reshape(-1)
+        assert self.mask.numel() == self.n, (self.mask.numel(), self.n)
+        self.rows = rows
+        k = int(self.mask.sum())
+        assert (k == 0 and (rows is None or rows.shape[0] == 0)) or rows.shape[0] == k, (
+            k,
+            None if rows is None else rows.shape,
+        )
+
+    @property
+    def any(self) -> bool:
+        return bool(self.mask.any())
+
+    @classmethod
+    def from_window(cls, start: int, mask, emb):
+        """from ``VisionSeq.window(start, n)``'s (mask [n], emb [n, dim])"""
+        m = torch.as_tensor(mask, dtype=torch.bool).reshape(-1)
+        return cls(start, m.numel(), m, emb[m].contiguous())
+
+    @classmethod
+    def from_seq(cls, seq, start: int, n: int):
+        """``VisionSeq.window(start, n)`` restricted to the masked rows: the same mask, the same rows (bit-equal), no
+        [n, dim] window. ``seq`` None: a text chunk."""
+        if seq is None:
+            return cls(start, n, torch.zeros(n, dtype=torch.bool), None)
+        L = seq.types.numel()
+        m = torch.zeros(n, dtype=torch.bool)
+        k = max(0, min(n, L - start))
+        if k:
+            m[:k] = seq.types[start : start + k] >= 0
+        cnt = int(m.sum())
+        if cnt == 0:
+            return cls(start, n, m, torch.zeros(0, seq.dim, dtype=torch.bfloat16))
+        rows = torch.zeros(cnt, seq.dim, dtype=torch.bfloat16)
+        rank = torch.cumsum(m.to(torch.int64), 0) - 1  # (row in ``rows`` of each masked position)
+        for s, r in seq.spans:
+            lo, hi = max(s, start), min(s + r.shape[0], start + n)
+            if lo < hi:
+                sel = m[lo - start : hi - start]
+                dst = rank[lo - start : hi - start][sel]
+                rows[dst] = r[lo - s : hi - s][sel].to(torch.bfloat16)
+        return cls(start, n, m, rows)
+
+
+# ------------------------------------------------------------------------------------------------ bias_vl: fused head
+def selector_words(mask, sp: int, W: int) -> np.ndarray:
+    """the chunk's image mask (natural positions, [sp * W]) -> int32 [sp, 1024]: per SP row r, words [2 g], [2 g + 1]
+    = (kind, lane mask) of row tile g (rows 32 g .. 32 g + 31 of the SP row)"""
+    m = np.asarray(mask, dtype=bool).reshape(sp, W)
+    R = W // LANES
+    assert R * LANES == W and 2 * R <= TILE_WORDS, (W, R)
+    bits = m.reshape(sp, R, LANES).astype(np.uint64) << np.arange(LANES, dtype=np.uint64)
+    lanes = bits.sum(axis=-1).astype(np.uint64)  # [sp, R]
+    full = np.uint64(0xFFFFFFFF)
+    kind = np.where(lanes == 0, KIND_TEXT, np.where(lanes == full, KIND_IMAGE, KIND_MIXED)).astype(np.int64)
+    out = np.zeros((sp, TILE_WORDS), dtype=np.uint32)
+    out[:, 0 : 2 * R : 2] = kind.astype(np.uint32)
+    out[:, 1 : 2 * R : 2] = lanes.astype(np.uint32)
+    return out.view(np.int32)
+
+
+def selector_pages(mask, sp: int, W: int) -> np.ndarray:
+    """int32 [sp, 32, 32]: each SP row's selector page as the logical tile ttnn tilizes into those words"""
+    w = selector_words(mask, sp, W)
+    return np.stack([logical_from_words(w[r]) for r in range(sp)])
+
+
+def _f32_bits(x: torch.Tensor) -> np.ndarray:
+    return x.detach().to(torch.float32).contiguous().view(torch.int32).numpy()
+
+
+def ext_bias_rows(bias: torch.Tensor, bias_vl: torch.Tensor, selector_address: int) -> np.ndarray:
+    """bias / bias_vl fp32 [E] (the head's expert order) -> int32 [32 + 2 E, 32]: the extended router bias as a
+    logical TILE matrix (vis_bias_vl.hpp): page 0 the control tile, pages 1 .. T the text bias, T+1 .. 2T bias_vl"""
+    E = int(bias.numel())
+    assert E % LANES == 0 and E + VL_WORD <= TILE_WORDS and int(bias_vl.numel()) == E, (E, bias_vl.shape)
+    T = E // LANES
+    ctrl = np.zeros(TILE_WORDS, dtype=np.uint32)
+    ctrl[0], ctrl[1] = MARKER0, MARKER1
+    ctrl[SELECTOR_ADDRESS_WORD] = int(selector_address) & 0xFFFFFFFF
+    ctrl[TILES_WORD] = T
+    ctrl[VL_WORD : VL_WORD + E] = _f32_bits(bias_vl).view(np.uint32)
+    ctrl32 = ctrl.view(np.int32)
+    out = np.empty((32 + 2 * E, LANES), dtype=np.int32)
+    out[:32] = logical_from_words(ctrl32)
+    out[32 : 32 + E] = np.repeat(_f32_bits(bias).reshape(E, 1), LANES, axis=1)
+    out[32 + E :] = np.repeat(_f32_bits(bias_vl).reshape(E, 1), LANES, axis=1)
+    return out
+
+
+def emulate_feeder(stock_or_ext_rows: np.ndarray, selector_page_logical, row_tile: int, tiles: int) -> np.ndarray:
+    """What router_input_feeder.cpp leaves in cb_bias (as fp32 [32 tiles, 32] logical, rows = experts): the stock
+    read of pages 0 .. tiles - 1 then vis_bias_vl::select, word by word on the page layout (the CPU twin of the
+    kernel). ``stock_or_ext_rows``: int32 logical [rows, 32] of the router bias tensor; ``selector_page_logical``:
+    int32 [32, 32] of the chip's selector page (None for a stock bias)."""
+    t = np.asarray(stock_or_ext_rows, dtype=np.int32)
+    pages = [words_from_logical(t[32 * p : 32 * p + 32]) for p in range(t.shape[0] // 32)]
+    cb = [pages[p].copy() for p in range(tiles)]  # (the stock read)
+    ctrl = cb[0]
+    u = ctrl.view(np.uint32)
+    if not (int(u[0]) == MARKER0 and int(u[1]) == MARKER1):
+        return _cb_rows(cb)
+    sel = words_from_logical(np.asarray(selector_page_logical, dtype=np.int32))
+    byte = 8 * row_tile
+    ctrl[LANDING_WORD : LANDING_WORD + 16] = sel[(byte & ~63) // 4 : (byte & ~63) // 4 + 16]  # (the 64 B read)
+    at = LANDING_WORD + ((2 * row_tile) & 15)
+    kind, lanes = int(u[at]), int(u[at + 1])
+    if kind == KIND_IMAGE:
+        return _cb_rows([pages[1 + tiles + i].copy() for i in range(tiles)])
+    mixed = kind == KIND_MIXED and lanes != 0
+    vl_head = ctrl[VL_WORD : VL_WORD + 32].copy() if mixed else None
+    for i in range(1, tiles):
+        cb[i] = pages[1 + i].copy()
+    if mixed:
+        for i in range(1, tiles):
+            _patch(cb[i], ctrl[VL_WORD + 32 * i : VL_WORD + 32 * i + 32], lanes)
+    cb[0] = pages[1].copy()
+    if mixed:
+        _patch(cb[0], vl_head, lanes)
+    return _cb_rows(cb)
+
+
+def _patch(tile_words, values, lanes):
+    for row in range(32):
+        for j in range(32):
+            if lanes >> j & 1:
+                tile_words[tile_word(row, j)] = values[row]
+
+
+def _cb_rows(cb) -> np.ndarray:
+    return np.concatenate([logical_from_words(w) for w in cb]).view(np.float32)
+
+
+def lane_bias_reference(bias, bias_vl, lane_mask) -> np.ndarray:
+    """the checkpoint's rule for 32 token lanes: fp32 [E, 32] = where(lane image, bias_vl, bias)"""
+    m = np.asarray(lane_mask, dtype=bool).reshape(1, LANES)
+    b = bias.detach().float().numpy().reshape(-1, 1)
+    v = bias_vl.detach().float().numpy().reshape(-1, 1)
+    return np.where(m, v, b).astype(np.float32)
+
+
+# ------------------------------------------------------------------------------------------------ bias_vl: flat router
+def vl_rows(mask, sp: int, W: int) -> torch.Tensor:
+    """fp32 [sp, 1, W, 1]: 1 at the image rows of each SP row (tt/router.py's per-token bias, rel7's ``vl``)"""
+    return torch.as_tensor(mask, dtype=torch.bool).reshape(sp, 1, W, 1).float()
+
+
+# ------------------------------------------------------------------------------------------------ embedding override
+def ov_bucket(k_rows: int, W: int) -> int:
+    """the table rows for a chunk whose busiest SP row has ``k_rows`` image rows (row 0 is the zero row)"""
+    for b in OV_BUCKETS:
+        if k_rows + 1 <= b and b < W + 32:
+            return b
+    return W + 32
+
+
+def ov_buckets(W: int) -> list:
+    return sorted({b for b in OV_BUCKETS if b < W + 32} | {W + 32})
+
+
+def pack_override(vc: VisChunk, sp: int):
+    """-> (index int32 [sp, W] (0 = keep the embedding, k >= 1 = table row k), keep bf16 [sp, W] (1 text, 0 image),
+    table bf16 [sp, Kb, dim] (row 0 zero), Kb): each SP row's own image rows in order"""
+    n = vc.n
+    W = n // sp
+    assert W * sp == n, (n, sp)
+    m = vc.mask.reshape(sp, W)
+    cnt = m.sum(dim=1)
+    Kb = ov_bucket(int(cnt.max()), W)
+    dim = vc.rows.shape[1]
+    idx = torch.zeros(sp, W, dtype=torch.int32)
+    keep = torch.ones(sp, W, dtype=torch.bfloat16)
+    table = torch.zeros(sp, Kb, dim, dtype=torch.bfloat16)
+    off = 0
+    for r in range(sp):
+        k = int(cnt[r])
+        if k == 0:
+            continue
+        pos = m[r].nonzero().reshape(-1)
+        idx[r, pos] = torch.arange(1, k + 1, dtype=torch.int32)
+        keep[r, pos] = 0
+        table[r, 1 : 1 + k] = vc.rows[off : off + k]
+        off += k
+    assert off == vc.rows.shape[0], (off, vc.rows.shape)
+    return idx, keep, table, Kb
+
+
+def emulate_override(emb, idx, keep, table) -> torch.Tensor:
+    """the device ops on each chip, gathered back: emb bf16 [sp * W, dim] (the chunk's embedding rows, natural order)
+    -> emb * keep + table[idx] (bf16 arithmetic as the device: exact for keep 0 / 1)"""
+    sp, W = idx.shape
+    e = emb.reshape(sp, W, -1).to(torch.bfloat16)
+    ov = torch.stack([table[r][idx[r].long()] for r in range(sp)])
+    return (e * keep.reshape(sp, W, 1) + ov).reshape(sp * W, -1)
+
+
+# ------------------------------------------------------------------------------------------------ Engram
+def enable_engram_sentinel(engram_rows_by_layer) -> int | None:
+    """Extend every engram layer's hasher token map by one DEAD entry (once per hasher) -> the sentinel id (the old map
+    size; None without engram layers). Before the first chunk (the C++ constants are cached per hasher: cleared)."""
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD
+
+    sentinel, seen = None, set()
+    for rows in engram_rows_by_layer.values():
+        h = rows.hasher
+        if id(h) not in seen:
+            seen.add(id(h))
+            if getattr(h, "_vis_sentinel", None) is None:
+                tm = h.token_map
+                h._vis_sentinel = int(tm.shape[0])
+                h.token_map = torch.cat([tm, torch.tensor([DEAD], dtype=tm.dtype)])
+            assert sentinel is None or sentinel == h._vis_sentinel, "engram layers with different token maps"
+            sentinel = h._vis_sentinel
+        rows.vocab = int(h.token_map.shape[0])
+    try:
+        from models.demos.deepseek_v41_flash_d_p.tt import engram_host_cpp as EH
+
+        EH._HASH_ARGS.clear()
+    except Exception:  # noqa: BLE001 (no C++ path in this process)
+        pass
+    return sentinel
+
+
+def engram_ids(ids, mask, sentinel: int, valid: int | None = None):
+    """the chunk's natural-order host ids [n] (PAD past the end) -> a copy with ``sentinel`` at the image positions
+    below ``valid`` (the pad stays pad)"""
+    out = torch.as_tensor(ids).reshape(-1).clone()
+    m = torch.as_tensor(mask, dtype=torch.bool).reshape(-1)[: out.numel()].clone()
+    if valid is not None:
+        m[int(valid) :] = False
+    out[m] = int(sentinel)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ device side
+ACTIVE = None  # the process's VisionP (tt/router.py reads ``router_vl`` through it)
+
+
+def router_vl(rows: int):
+    """MOE_IMPL=flat: the current chunk's vl [1, 1, rows, 1] fp32 per chip, or None (no image in the chunk)"""
+    v = ACTIVE
+    return None if v is None else v.vl_for(rows)
+
+
+class VisionP:
+    """P_VIS=1 on one P runtime (DS41PrefillRuntime): the persistent buffers, the per-chunk uploads and the hooks."""
+
+    def __init__(self, runtime, chunk_sizes=None, log=print):
+        import ttnn
+
+        from .settings import settings
+
+        self.ttnn, self.log = ttnn, log
+        self.runtime = runtime
+        self.model = runtime.model
+        self.mesh = self.model.mesh
+        self.sp, self.tp = (int(x) for x in tuple(self.mesh.shape))
+        self.dim = int(self.model.cfg.dim)
+        sizes = sorted({int(c) for c in (chunk_sizes or [self.model.chunk])})
+        assert all(c % (self.sp * LANES) == 0 for c in sizes), sizes
+        self.sizes = sizes
+        self.impl = settings.get("MOE_IMPL")
+        self.head = self.impl == "block"
+        if self.head:
+            assert (
+                settings.get("MOE_HEAD") == "fused" and settings.get("MOE_BLOCK_SRC") == "block"
+            ), "P_VIS bias_vl: MOE_IMPL=block needs MOE_HEAD=fused, MOE_BLOCK_SRC=block (the moe_head feeder)"
+        if self.model.engram:
+            assert (
+                settings.get("ENGRAM_DEVICE") == "off"
+            ), "P_VIS: the Engram DEAD positions are host-side (ENGRAM_DEVICE=off)"
+            assert (
+                settings.get("ENGRAM_HOST_IMPL") == "cpp"
+            ), "P_VIS: image rows are zeroed by the C++ hash (ENGRAM_HOST_IMPL=cpp)"
+        self.sentinel = enable_engram_sentinel(self.model.engram) if self.model.engram else None
+        self.cur = None  # (W, Kb) of the chunk running with images
+        self._cur_mask = None
+        self._sel_dirty = False
+        self._ext = {}  # layer -> extended router bias (persistent)
+        self._seen = set()
+        self.t_upload = 0.0
+        self._alloc()
+
+    # ---- persistent buffers (before rel7's first capture)
+    def _rep(self, t, dtype, layout):
+        ttnn = self.ttnn
+        return ttnn.from_torch(
+            t,
+            dtype=dtype,
+            layout=layout,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+
+    def _host(self, t, dtype, layout, dims):
+        ttnn = self.ttnn
+        return ttnn.from_torch(
+            t.contiguous(),
+            dtype=dtype,
+            layout=layout,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=dims),
+        )
+
+    def _dev(self, t, dtype, layout, dims):
+        ttnn = self.ttnn
+        return ttnn.to_device(self._host(t, dtype, layout, dims), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _alloc(self):
+        ttnn = self.ttnn
+        t0 = time.perf_counter()
+        if self.head:  # the selector: a page a chip, its SP row's words (all text)
+            self.sel = self._dev(
+                torch.zeros(self.sp, 1, 32, 32, dtype=torch.int32), ttnn.int32, ttnn.TILE_LAYOUT, (0, None)
+            )
+            self.sel_address = int(self.sel.buffer_address())
+        self.ov = {}
+        self.vl = {}
+        for c in self.sizes:
+            W = c // self.sp
+            idx = self._dev(torch.zeros(self.sp, W, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None))
+            keep = self._dev(
+                torch.ones(self.sp, 1, W, 1, dtype=torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, (0, None)
+            )
+            tables = {
+                kb: self._dev(
+                    torch.zeros(self.sp * kb, self.dim, dtype=torch.bfloat16),
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    (0, 1),
+                )
+                for kb in ov_buckets(W)
+            }
+            self.ov[W] = (idx, keep, tables)
+            if not self.head:
+                self.vl[W] = self._dev(torch.zeros(self.sp, 1, W, 1), ttnn.float32, ttnn.TILE_LAYOUT, (0, None))
+        self.log(
+            f"P_VIS: buffers for chunks {self.sizes} (override buckets {[ov_buckets(c // self.sp) for c in self.sizes]}, "
+            f"{'fused-head selector' if self.head else 'flat-router vl'}) in {time.perf_counter() - t0:.2f} s"
+        )
+
+    # ---- install
+    @classmethod
+    def install(cls, runtime, chunk_sizes=None, log=print):
+        """P_VIS=1: the hooks on ``runtime`` (DS41PrefillRuntime) and its model. Call after build_runtime, before
+        compile (the MoE heads' extended biases are attached when the heads are built: their first call)."""
+        global ACTIVE
+        self = cls(runtime, chunk_sizes, log)
+        runtime.vision = self
+        self.model.vis = self
+        ACTIVE = self
+        if self.head:
+            from .moe_block_v2_adapter import TtMoEBlockV2Layer
+
+            orig = TtMoEBlockV2Layer._head_weights
+            if not getattr(orig, "_p_vis", False):
+
+                def _head_weights(L, blk):
+                    out = orig(L, blk)
+                    v = ACTIVE
+                    if v is not None and L.head_w is not None and id(L.head_w) not in v._seen:
+                        v.attach(L, blk)
+                        out = orig(L, blk)  # (MoEBlockWeights again, over the patched head weights)
+                    return out
+
+                _head_weights._p_vis = True
+                TtMoEBlockV2Layer._head_weights = _head_weights
+            for L in self._moe_layers():  # (heads already built: a late install)
+                if L.head_w is not None and id(L.head_w) not in self._seen:
+                    self.attach(L, L.block())
+        log(
+            f"P_VIS: installed (MoE {'fused head: extended router bias + selector' if self.head else 'flat router: vl rows'}, Engram sentinel {self.sentinel})"
+        )
+        return self
+
+    def _moe_layers(self):
+        from .moe_block_v2_adapter import TtMoEBlockV2Layer
+
+        blocks = getattr(self.model, "blocks", None) or {}
+        return [b.moe_block for b in blocks.values() if isinstance(getattr(b, "moe_block", None), TtMoEBlockV2Layer)]
+
+    def attach(self, L, blk):
+        """one MoE layer (TtMoEBlockV2Layer: ``head_w``, ``ck``, ``layer``, ``perm``): its extended router bias"""
+        ttnn = self.ttnn
+        assert blk.splits == 1 and blk.row_blocks == 1, (
+            f"P_VIS bias_vl: the head must route the chunk in one call, one row block (splits {blk.splits}, row blocks "
+            f"{blk.row_blocks}): the feeder reads the bias once a call"
+        )
+        self._check_plan(blk)
+        hw = L.head_w
+        lay = int(L.layer)
+        ext = self._ext.get(lay)
+        if ext is None:
+            p = f"layers.{lay}.ffn.gate."
+            b = L.ck.weight(p + "bias", torch.float32)[L.perm].float()
+            bv = L.ck.weight(p + "bias_vl", torch.float32)[L.perm].float()
+            assert (
+                int(hw.router_bias.shape[0]) == b.numel() and int(hw.router_bias.shape[-1]) == LANES
+            ), f"router_bias {tuple(hw.router_bias.shape)} vs {b.numel()} experts"
+            rows = torch.from_numpy(ext_bias_rows(b, bv, self.sel_address))
+            ext = self._ext[lay] = self._rep(rows, ttnn.int32, ttnn.TILE_LAYOUT)
+        hw.router_bias = ext  # (MoEHeadWeights.router_bias is read-write; the feeder reads it at every call)
+        self._seen.add(id(hw))
+
+    def _check_plan(self, blk):
+        """one router iteration (the bias is read once a call): the head plan's layout names its iterations when > 1"""
+        try:
+            from .moe_block_v2_adapter import _mb
+
+            fit = _mb().plan_moe_head(blk.resources, blk.dtypes, blk.accumulators)
+            desc = repr(fit.planned[0].layout) if fit and fit.planned else ""
+        except Exception as e:  # noqa: BLE001 (a binding without plan_moe_head: say so, do not guess)
+            self.log(f"P_VIS bias_vl: head plan not readable ({type(e).__name__}: {e}); router iterations unchecked")
+            return
+        assert "router iterations" not in desc, f"P_VIS bias_vl: the head runs several router iterations ({desc})"
+
+    # ---- per chunk
+    def begin(self, vc: VisChunk | None, start: int, n: int | None = None):
+        """before the chunk at ``start`` (``n`` rows, the model's chunk): the uploads for its images (none and nothing
+        written for a text chunk, but the selector's reset after an image chunk)"""
+        ttnn = self.ttnn
+        n = int(n or self.model.chunk)
+        W = n // self.sp
+        has = vc is not None and vc.any
+        if has:
+            assert vc.n == n and vc.start == int(
+                start
+            ), f"P_VIS: VisChunk [{vc.start}, +{vc.n}) for the chunk [{start}, +{n})"
+        t0 = time.perf_counter()
+        if self.head and (has or self._sel_dirty):
+            words = selector_pages(vc.mask.numpy() if has else np.zeros(n, dtype=bool), self.sp, W)
+            ttnn.copy_host_to_device_tensor(
+                self._host(
+                    torch.from_numpy(words).reshape(self.sp, 1, 32, 32), ttnn.int32, ttnn.TILE_LAYOUT, (0, None)
+                ),
+                self.sel,
+            )
+            self._sel_dirty = has
+        self.cur = None
+        self._cur_mask = None
+        if has:
+            assert W in self.ov, f"P_VIS: chunk {n} not prepared ({self.sizes})"
+            idx, keep, table, kb = pack_override(vc, self.sp)
+            d_idx, d_keep, tables = self.ov[W]
+            ttnn.copy_host_to_device_tensor(
+                self._host(idx.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (0, None)), d_idx
+            )
+            ttnn.copy_host_to_device_tensor(
+                self._host(keep.reshape(self.sp, 1, W, 1), ttnn.bfloat16, ttnn.TILE_LAYOUT, (0, None)), d_keep
+            )
+            ttnn.copy_host_to_device_tensor(
+                self._host(table.reshape(self.sp * kb, self.dim), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (0, 1)),
+                tables[kb],
+            )
+            if not self.head:
+                ttnn.copy_host_to_device_tensor(
+                    self._host(vl_rows(vc.mask, self.sp, W), ttnn.float32, ttnn.TILE_LAYOUT, (0, None)), self.vl[W]
+                )
+            self.cur = (W, kb)
+            self._cur_mask = vc.mask
+        self.t_upload = time.perf_counter() - t0
+
+    def end(self):
+        self.cur = None
+        self._cur_mask = None
+
+    def engram_ids(self, ids, valid: int | None = None):
+        """the chunk's host ids -> the sentinel at its image positions (ids itself for a text chunk)"""
+        if self._cur_mask is None or self.sentinel is None:
+            return ids
+        return engram_ids(ids, self._cur_mask, self.sentinel, valid)
+
+    def vl_for(self, rows: int):
+        if self.cur is None or self.head:
+            return None
+        W, _ = self.cur
+        assert rows == W, (rows, W)
+        return self.vl[W]
+
+    def override(self, e):
+        """model.embed: the embedding's output (per chip the SP row's W natural rows x DIM/TP) -> e * keep + ov for a
+        chunk with images (consumes e), e itself otherwise"""
+        if self.cur is None:
+            return e
+        return self._override(e, *self.cur)
+
+    def _override(self, e, W, kb):
+        ttnn = self.ttnn
+        from .cores import max_grid
+
+        idx, keep, tables = self.ov[W]
+        w = self.dim // self.tp
+        ov = ttnn.bringup.embedding(
+            idx,
+            tables[kb],
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            max_grid=max_grid(),
+        )
+        e4 = ttnn.reshape(e, [1, 1, W, w])
+        o4 = ttnn.reshape(ov, [1, 1, W, w])
+        m = ttnn.multiply(e4, keep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.add(m, o4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for t in (m, o4, ov, e4, e):
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        return out
+
+    def warm(self):
+        """compile the override's programs for every (chunk, bucket) on junk embeddings (no request state touched);
+        call before rel7's first capture. The head path needs no warm-up: the feeder's code is the same program."""
+        ttnn = self.ttnn
+        w = self.dim // self.tp
+        t0 = time.perf_counter()
+        for W in self.ov:
+            for kb in self.ov[W][2]:
+                e = ttnn.from_torch(
+                    torch.zeros(self.sp, W, self.dim, dtype=torch.bfloat16),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 2)),
+                )
+                ttnn.deallocate(self._override(e, W, kb))
+        ttnn.synchronize_device(self.mesh)
+        self.log(
+            f"P_VIS: override programs warmed ({sum(len(v[2]) for v in self.ov.values())} kinds) in {time.perf_counter() - t0:.1f} s"
+        )

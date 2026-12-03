@@ -260,6 +260,7 @@ class DS41PrefillRuntime:
         metadata_msg=None,
         last: bool | None = None,
         write_start: int | None = None,
+        vis=None,
     ):
         ttnn = self._ttnn
         model = self.model
@@ -288,11 +289,16 @@ class DS41PrefillRuntime:
             self, "t1_last", False
         ):  # P.51: the decoder never runs in prefill (decode runs [P, N) itself)
             last = False  # (P1D T1, P_ONLY_PREFILL.md: t1_last=True lets the caller run layer 20 in full on the replay-zone chunks)
+        V = getattr(self, "vision", None)  # P_VIS (tt/vision_p.py): this chunk's images (uploads; none for text)
+        if V is not None:
+            V.begin(vis, start)
         if model.engram_on():  # P.87 (ENGRAM_DEVICE=on): the lookup and the embedding read the device ids: no readback
             ids = None
             model.begin_chunk(None, start, last=last, write_start=write_start, device_ids=inp, valid=run_end - start)
         else:
             ids = self._host_ids(inp, start, run_end)
+            if V is not None:  # (image positions -> the Engram sentinel: DEAD, zero rows)
+                ids = V.engram_ids(ids, run_end - start)
             st.note_tokens(ids, start, run_end)
             # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
             model.begin_chunk(ids, start, last=last, write_start=write_start)
@@ -328,6 +334,8 @@ class DS41PrefillRuntime:
             self.last_out = h
         else:
             model.free(h)
+        if V is not None:
+            V.end()
 
     def _acks_only(self, st, slot, start, end, cap, sink, d2h, metadata_msg) -> None:
         """PREFILL_END=cap (P.49), a chunk with no position below cap (the request's last chunk, its whole range in
@@ -402,6 +410,7 @@ class DS41PrefillRuntime:
         metadata_msg=None,
         last=None,
         global_write_start=None,
+        vis=None,
         **_unused,
     ):
         """``last`` (P.30): whether the chunk is the request's last. tt-d-gen's chunk header has no such flag yet, so
@@ -434,6 +443,7 @@ class DS41PrefillRuntime:
             metadata_msg=metadata_msg,
             last=None if last is None else bool(last),
             write_start=gws,
+            vis=vis,  # (P_VIS: tt/vision_p.VisChunk of this chunk, None for text)
         )
         return None  # last / single rank: the populated cache is the output
 

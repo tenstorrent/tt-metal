@@ -96,9 +96,11 @@ class TtRouter:
         max_rows: int,
         top_k: int = 6,
         route_scale: float = 1.5,
+        bias_vl: torch.Tensor | None = None,
     ):
         """weight: ffn.gate.weight [E, H] (bf16 as stored), bias: ffn.gate.bias [E] fp32. max_rows: the largest
-        per-chip row count (chunk / SP)."""
+        per-chip row count (chunk / SP). bias_vl (P_VIS, tt/vision_p.py): ffn.gate.bias_vl [E]: the image rows of a
+        chunk rank with bias + vl * (bias_vl - bias) (rel7's DSV41Gate rule; vl from vision_p.router_vl)."""
         self.mesh, self.top_k, self.route_scale = mesh, int(top_k), float(route_scale)
         E, H = weight.shape
         assert E % TILE == 0, f"{E} experts not tile aligned"
@@ -113,9 +115,29 @@ class TtRouter:
             self._bias_rows = {self.max_rows: self.bias}
         else:
             self.bias = _replicate(mesh, b - b.mean(), ttnn.float32)
+        self.dbias = (
+            None
+            if bias_vl is None
+            else _replicate(mesh, (bias_vl.float() - bias.float()).reshape(1, 1, 1, E), ttnn.float32)
+        )
         self.zeros = _replicate(mesh, torch.zeros(1, 1, self.max_rows, E), ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.cfg = compute_config(mesh)
         self.dense = True  # the dense [S/SP, E] routing; tt/model.py turns it off when its only reader takes wts
+
+    def _vl_bias(self, bias, s: int):
+        """P_VIS (tt/vision_p.py): a chunk with image rows -> bias + vl * (bias_vl - bias) [1, 1, s, E] (a new tensor);
+        else ``bias`` itself"""
+        if self.dbias is None:
+            return bias
+        from .vision_p import router_vl
+
+        vl = router_vl(s)
+        if vl is None:
+            return bias
+        d = ttnn.multiply(vl, self.dbias, memory_config=DRAM)
+        out = ttnn.add(d, bias, dtype=ttnn.float32, memory_config=DRAM)
+        dealloc(d)
+        return out
 
     def _rows(self, t, s):
         if s == self.max_rows:
@@ -138,7 +160,10 @@ class TtRouter:
         dealloc(logits)
         scores = ttnn.sqrt(sp, memory_config=DRAM, sub_core_grids=sub_cores(sp))
         dealloc(sp)
-        choice = ttnn.add(scores, self.bias, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(scores))
+        vb = self._vl_bias(self.bias, s)
+        choice = ttnn.add(scores, vb, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(scores))
+        if vb is not self.bias:
+            dealloc(vb)
         _, idx = ttnn.topk(choice, k=self.top_k, dim=-1, largest=True, sorted=True)
         dealloc(choice)
         top = ttnn.gather(scores, dim=-1, index=idx)
@@ -162,8 +187,11 @@ class TtRouter:
         bias = self._bias_rows.get(s)
         if bias is None:  # (a row count other than the chunk's: sliced once and kept)
             bias = self._bias_rows[s] = self._rows(self.bias, s)
-        wts, idx = fused_gate(logits, bias, self.top_k, self.route_scale)
+        vb = self._vl_bias(bias, s)
+        wts, idx = fused_gate(logits, vb, self.top_k, self.route_scale)
         dealloc(logits)
+        if vb is not bias:
+            dealloc(vb)
         if not self.dense:
             return None, idx, wts
         w32 = ttnn.typecast(
@@ -197,4 +225,11 @@ def build_router(mesh, ck, cfg, layer: int, chunk: int) -> TtRouter:
         -(-int(chunk) // sp),
         top_k=cfg.topk_experts,
         route_scale=cfg.route_scale,
+        bias_vl=ck.weight(p + "bias_vl", torch.float32) if _vis_on() else None,
     )
+
+
+def _vis_on() -> bool:
+    from .vision_p import on
+
+    return on()
