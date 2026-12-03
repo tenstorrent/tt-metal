@@ -1,6 +1,8 @@
 # Draft of the one note to sulphur (task #1197)
 
-Written in run 4548 (09:00 PST 12-03), before row v1nm025hf was rendered. NOT SENT.
+Written in run 4548 (09:00 PST 12-03), before row v1nm025hf was rendered. Row 6 filled in run 4570 (10:46 PST 12-03)
+from TABLE.txt's ARM v1nm025hf. SENT at 10:46 PST 12-03 as note 6bdb2e5b8736f84d (stored 3285 characters,
+sha256 318d5ee9c9dc): do not send again.
 Before sending: fill row 6 from TABLE.txt's ARM v1nm025hf (or say "not rendered" with the reason), fix the
 short answer's count if row 6 is clean, check the length (`ttp note --to sulphur` refuses over 4,000
 characters) and send the text between the two marker lines with `ttp note --to sulphur "$(sed -n '/^BEGIN$/,/^END$/p' ... | sed '1d;$d')"`.
@@ -29,7 +31,7 @@ Rows:
 3. ErosMax full + LightX2V, 4: not clean. Fur blurred; darkens about 6 grey levels by frame 120; alley pale with warped walls. No shimmer seen on the still sign.
 4. ErosMax full + HyperFlow, 8: not clean. Fur blurred; highlights dim about 8 grey levels by frame 120; alley plain white, not blurry. No shimmer seen on the still sign.
 5. ErosMax + Mystic 0.25 + LightX2V, 4: not clean. Fur blurred; darkens about 11 grey levels by frame 120 (6 without Mystic). No shimmer seen on the still sign.
-6. ErosMax + Mystic 0.25 + HyperFlow, 8: ROW6
+6. ErosMax + Mystic 0.25 + HyperFlow, 8: not clean. Fur blurred (the same stack at full steps is as soft); highlights dim about 8 grey levels by frame 120; alley plain white, like its full-steps clip. No shimmer seen on the still sign. Mystic at 0.25 changes little here.
 
 Limits: an AI read stills and crop sheets; nobody watched the clips in motion. Shimmer in the alley clips is unclear in every row. The verdicts follow a rule written before any clip was rendered. In the ErosMax rows with HyperFlow, where the adapter moves the time embedding the model's answer is partly base H3's, because no file holds ErosMax's.
 

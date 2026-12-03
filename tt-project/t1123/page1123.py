@@ -37,7 +37,8 @@ VERDICT = {
     "v1nhf": "not clean (hedgehog: blur); no shimmer seen on the hedgehog's still sign, unclear on the alley",
     "v1nm025lx": "not clean (hedgehog: blur); no shimmer seen on the hedgehog's still sign, unclear on the alley; "
                  "no flicker seen in the crop frames",  # task #1197's two rows: TABLE.txt's verdicts
-    "v1nm025hf": "not read yet",
+    "v1nm025hf": "not clean (hedgehog: blur); no shimmer seen on the hedgehog's still sign, unclear on the alley; "
+                 "no flicker seen in the crop frames",
 }
 SHEETS = {"s3m025lx": "s3m025", "s3m025hf": "s3m025", "v1nlx": "v1n", "v1nhf": "v1n",
           "v1nm025lx": "v1nm025", "v1nm025hf": "v1nm025"}

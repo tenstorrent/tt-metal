@@ -376,3 +376,35 @@ Woken by the spec's update: submit no new blx04 job of this task until
   (deadline 12:33 PST 12-03), wake tier standard.
 
 **Next step at the wake:** RUN 4543's list above, unchanged.
+
+## RUN 4570 (10:36-10:55 PST 12-03): row v1nm025hf read, the note to sulphur sent, task finished
+
+FINISHED STATE: nothing is left to render or read. Tasks #1123 and #1197 ran 19 of the 19 device jobs they may
+submit. `seq1197d` and `look1197d` ended rc 0; no blx04 job of this task is in line.
+- Job 470 rendered both clips of row v1nm025hf (ErosMax full + Mystic 0.25 + HyperFlow v1.0, 8 forwards; device
+  files: job 464; tree b6a097564b9a). Clips exported at 10:34 PST; the sequence then removed the row's weight leaf
+  (63 G), the rebuilt model folder `h3-layout/v1nm025` (62 G) and its cache folder (`chains/seq.log`).
+- Read at 10:45 PST by RULE.txt (sha256 75f31cd75a33..., unchanged): not clean (hedgehog cell: blur, the fur is as
+  soft as the same stack at full steps, so the adapter does not add it). Shimmer: none seen on the hedgehog's still
+  sign, unclear on the alley (the camera moves in every frame). Flicker: none seen in the crop frames. Outside the
+  rule's words: the hedgehog clip darkens 4.2 grey levels by frame 120 (reference 2.4; the LightX2V row 11.3), the
+  alley looks like its full-steps clip but the blue door has two flower decorations the reference lacks. An AI
+  read stills and crop sheets; nobody watched the clips in motion.
+- `/home/smarton/fasth3/private/lightx2v-10eros/TABLE.txt`: `ARM v1nm025hf` replaces the `NOT RENDERED YET` block,
+  and a closing block `ALL ADAPTER ROWS RENDERED AND READ (10:46 PST 12-03)` says all six rows are not clean.
+  sha256 5c4f32d2b1f86b4f635984d6fd360d42b5843a7d36dce188d139001a8e0c17a3; the file as it was before this run:
+  `/home/smarton/fasth3/data/t1123/TABLE.before-run4570.txt`.
+- Page rebuilt (`tt-project/t1123/page1123.py` carries the row's verdict): 38 cards, 0 missing files,
+  `/home/smarton/fasth3/private/lightx2v-10eros/pages/index.html`.
+- One notice to the user for row v1nm025hf (`ttp notify --severity normal`, queued; it goes out when the run ends).
+  The lx row's notice went out in run 4543 and was not resent.
+- The note to sulphur went out once, at 10:46 PST: note 6bdb2e5b8736f84d (3,285 characters, sha256 318d5ee9c9dc),
+  `ttp note --status` at 10:49 PST: delivered. Its text: `tt-project/t1197/SULPHUR-NOTE-DRAFT.md`. It asks nothing
+  of serving. Do not send it again.
+- Obligations o408, o423, o379: progress at 10:47 PST and a milestone receipt at 10:50 PST
+  (`ttp obligation --milestone t1197-two-rows-and-sulphur-note receipt <id> ...`), which leaves each order open:
+  this task's part is delivered, but no stack is clean, so no option is ready to serve.
+- Not built: the serving route for ErosMax + LightX2V (merge the adapter's 312 targets into the pruned file and
+  keep the table), see `tt-project/t1123/NOTES.md`, `Limits of this build`.
+- Scratch of this run: `/home/smarton/fasth3/data/t1123/tmp/run4570/` (the entry draft, the splice script, the
+  note body as sent).
