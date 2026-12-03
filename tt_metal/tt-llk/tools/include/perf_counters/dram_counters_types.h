@@ -62,12 +62,17 @@ inline constexpr std::uint32_t MAX_AICLK_MHZ = 1350;
 // decoder reads them from here.
 inline constexpr const char TRAFFIC_LOG[]       = "dram_traffic.csv";
 inline constexpr const char IDLE_LOG[]          = "dram_idle.csv";
+inline constexpr const char CONTROLLER_LOG[]    = "dram_controller.csv";
 inline constexpr const char TRAFFIC_HEADER[]    = "device_id,program_id,launch_seq,flags,elapsed_ns,channel,dram_x,dram_y,noc,counter,delta_words,self_words";
 inline constexpr const char IDLE_HEADER[]       = "device_id,dram_x,dram_y,noc,counter,words_per_snapshot_pair,words_per_second";
+inline constexpr const char CONTROLLER_HEADER[] = "device_id,program_id,launch_seq,flags,elapsed_ns,channel,dram_x,dram_y,counter,value";
 
 // FLAG_OVERLAPPED (bit 0), FLAG_NOT_FINISHED (bit 3) and FLAG_SERVICE_ACTIVE (bit 4) are in host_capture_types.h.
 inline constexpr std::uint32_t FLAG_UNSETTLED        = 1u << 1; // write counters were still moving when the settle loop gave up
+inline constexpr std::uint32_t FLAG_INTERVAL_WRAPPED = 1u << 2; // the window was long enough for the controller interval to run out
 inline constexpr std::uint32_t FLAG_WORDS_MAY_HAVE_WRAPPED = 1u << 5; // the window was long enough for a 32-bit tile counter to wrap more than once
+inline constexpr std::uint32_t FLAG_CONTROLLER_PREEMPTED =
+    1u << 6; // the firmware set its own interval during the window, the controller counts are not the capture's
 inline constexpr std::uint32_t FLAG_DEVICE_PROFILER = 1u << 8; // the device profiler was on, its own DRAM writes are in the window
 
 } // namespace llk::perf::dram
