@@ -272,6 +272,12 @@ class PLifecycleError(RuntimeError):
     pass
 
 
+class PBusy(RuntimeError):
+    """pone wire hunk (rr, coordinator 12-03 ~22:30Z): the backend has no P slot for this request now (the slot's holder cannot be parked:
+    an image request, a tail holding taps); nothing was computed for it. PPrefill hands the request back to the plugin to retry later
+    (``retry``: the plugin's request_retry_later) instead of failing the step."""
+
+
 @dataclass
 class _Life:
     rid: object
@@ -441,8 +447,12 @@ class NoBackend:
 class PPrefill:
     """The P-only prefill driver (module docstring). ``backend``: a ``PBackend``; ``cap``: ``PCapacity``; ``release_user``: optional callable(user) that returns pages + APC binding on abort."""
 
-    def __init__(self, backend, cap=None, release_user=None, log=print, chunk_vis=None, restart=None):
+    def __init__(self, backend, cap=None, release_user=None, log=print, chunk_vis=None, restart=None, retry=None):
         self.backend = backend
+        # (pone wire hunk, rr: callable(request id) that hands a request back to the scheduler to retry later (PBusy: no P slot now; nothing
+        # computed, its published blocks stay): the plugin's request_retry_later; ``retried``: the users of the last ``run`` handed back)
+        self.retry = retry
+        self.retried = set()
         # (A-10: callable(request id) that restarts a request from position 0 with all its images: the plugin's request_restart_from_zero; ``restarted``: the users
         # of the last ``run`` whose request was handed back that way (they computed nothing))
         self.restart = restart
@@ -498,6 +508,7 @@ class PPrefill:
         items = [PItem(*it) for it in items]
         self.restarted = set()
         users = [it.user for it in items]
+        self.retried = set()
         if len(set(users)) != len(users):
             raise ValueError(f"a user appears twice in one prefill step: {users}")
         out, fin = {}, []
@@ -521,7 +532,12 @@ class PPrefill:
                 # ``vis`` holds every image request of the step (value: its VisionSeq so far, or None): bound nocommit (never published / resumed, PLAN.md J)
                 noc = (u in nocommit) if nocommit is not None else (vis is not None and u in vis)
                 self.lc.bind(u, rid, st, total, nocommit=noc)
-                got = self.backend.begin(u, rid, st, total, noc)
+                try:
+                    got = self.backend.begin(u, rid, st, total, noc)
+                except PBusy as e:
+                    self._retry_later(u, rid, st, e)
+                    out[u] = (0, None)
+                    continue
                 h = st if got is None else int(got)
                 if h != st:  # A-10: the backend could not honour the start (a lost prefix hit)
                     if not 0 <= h < st:
@@ -542,18 +558,29 @@ class PPrefill:
             img = vis is not None and u in vis
             if not final:
                 self._check_zone_cut(u, rid, st, e, total)
-            for ch in plan_chunks(st, e, self.cap.sizes, total=total):
+            busy = False
+            for k_ch, ch in enumerate(plan_chunks(st, e, self.cap.sizes, total=total)):
                 self._throttle()
                 last = final and ch.hi == e
                 # (text: None; an image request: the chunk's VisChunk)
                 cv = self._chunk_vis(vis[u], ch.lo, ch.size) if img else None
-                ev = self.backend.chunk(u, it.tokens, ch.lo, ch.hi, ch.size, last, cv, bool(want_logits))
+                try:
+                    ev = self.backend.chunk(u, it.tokens, ch.lo, ch.hi, ch.size, last, cv, bool(want_logits))
+                except PBusy as e_:  # (a parked request's piece found no slot: raised before anything of the piece was enqueued)
+                    if k_ch:
+                        raise
+                    self._retry_later(u, rid, st, e_)
+                    busy = True
+                    break
                 self._inflight.append(ev)
                 self.stats["chunks"] += 1
                 self.stats["chunk_tokens"] += ch.hi - ch.lo
                 self.stats["pad_tokens"] += ch.size - (ch.hi - ch.lo)
                 step_tok += ch.size
                 step_chunks += 1
+            if busy:
+                out[u] = (0, None)
+                continue
             self.lc.enqueue(u, st, e, final, reported=it.reported)
             if final:
                 fin.append(u)
@@ -589,6 +616,18 @@ class PPrefill:
             out[u] = got[u]
             self.lc.decoding(u)
         return out
+
+    def _retry_later(self, u, rid, st, why):
+        """pone wire hunk (rr): PBusy for user u's request at ``st``: nothing of this piece was computed; the request's life ends here (a parked
+        request's parked state and switch halos go: backend.drop) and the plugin retries it later (its blocks stay published: an APC hit
+        resumes it). Loud without the hook / request id (the old behaviour: the step fails)."""
+        self.abort(u)
+        if self.retry is None or rid is None:
+            raise PBusy(f"{why} (and no retry hook / request id to hand request {rid} back)") from why
+        self.retry(rid)
+        self.retried.add(u)
+        self.stats["retries"] = self.stats.get("retries", 0) + 1
+        self.log(f"pone: request {rid} (user {u}) at {st}: no P slot now ({why}): handed back to the scheduler to retry later")
 
     def _restart_from_zero(self, u, rid, st):
         """A-10, an image request whose hit was lost at bind time: vLLM stripped the pixels of the images below ``st``, so P cannot compute [0, st) here; the
@@ -706,7 +745,7 @@ def build(gen):
     gen_log(
         f"pone ON: every prefill runs on P ({type(backend).__name__}); step {cap.step_tokens} tokens, sizes {cap.sizes}, {cap.step_users} request(s) per step, {cap.inflight} chunk(s) in flight"
     )
-    return PPrefill(backend, cap, release_user=None, log=gen_log, restart=_restart_hook)
+    return PPrefill(backend, cap, release_user=None, log=gen_log, restart=_restart_hook, retry=_retry_hook())
 
 
 def idle_check_after_release(gen):
@@ -754,6 +793,15 @@ def _resume_from_own_blocks(gen, i, rid, toks, total, st):
             paged.idx.cancel(rid)
         return None
     return plan.user, int(plan.hit_tokens)
+
+
+def _retry_hook():
+    """pone wire hunk (rr): the plugin's prefix_hooks.request_retry_later when it has one (sched's plugin), else None (PBusy stays loud)"""
+    try:
+        from vllm_tt_plugin.prefix_hooks import request_retry_later
+    except ImportError:
+        return None
+    return request_retry_later
 
 
 def _restart_hook(rid):
@@ -1019,6 +1067,8 @@ def prefill_forward(
         res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits, nocommit=noc_users)
         # (A-10: rows whose request P handed back to the plugin for a restart from 0 computed nothing: like the vis-rejected rows)
         restart = set(restart) | {i for i in range(N) if phys[i] in getattr(gen.pp, "restarted", ())}
+        # (pone wire hunk, rr: rows handed back to retry later (PBusy) computed nothing either: their token dropped, the request re-queued)
+        restart |= {i for i in range(N) if phys[i] in getattr(gen.pp, "retried", ())}
     else:
         res, gen.pp.last = {}, {"skipped": len(skipped), "restart": len(restart)}
     for i in restart:  # (nothing computed; the plugin drops this row's token and preempts the request)
