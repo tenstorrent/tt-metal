@@ -55,6 +55,7 @@ Tensor dit_fused_distributed_groupnorm(
     const std::optional<Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis = std::nullopt);
+    std::optional<uint32_t> second_cluster_axis = std::nullopt,
+    float padded_to_real_ratio = 1.0f);
 
 }  // namespace ttnn::prim
