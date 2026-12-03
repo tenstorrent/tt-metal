@@ -92,6 +92,12 @@ void kernel_main() {
         volatile tt_l1_ptr float* const Zi =
             reinterpret_cast<volatile tt_l1_ptr float*>(state_i_l1);
 
+#ifdef RFFT_SKIP_UNSCRAMBLE_DIAG
+        // Diagnostic build: skip ALL scalar FP unscramble to isolate perf cost
+        // of software-emulated float on NCRISC.  Output will be numerically
+        // garbage; only use this to time the writer path.
+        (void)Zr; (void)Zi;
+#else
         // ── k = 0: DC + Nyquist, both real, packed into slot 0 ──
         const float Zr0 = Zr[0], Zi0 = Zi[0];
         Zr[0] = Zr0 + Zi0;   // X[0].re        (DC)
@@ -160,6 +166,7 @@ void kernel_main() {
             Zr[k] = Ar - iWDr;
             Zi[k] = Ai - iWDi;
         }
+#endif  // RFFT_SKIP_UNSCRAMBLE_DIAG
 
         // ── DMA STATE (now the unscrambled X) to output tensors ──
         for (uint32_t t = 0; t < NUM_TILES; ++t) {
