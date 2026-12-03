@@ -554,10 +554,16 @@ QUASAR = ArchProfile(ChipArchitecture.QUASAR, QuasarDataTransferBlocks)
 golden = get_golden(Op.EltwiseBinary, QUASAR, MathOperation.Elwmul, MathFidelity.HiFi4)
 ```
 
-`arch` is the run-time handle, so an architecture the harness read reaches
-`get_golden` unchanged and `get_golden` takes either it or the profile. `name`
-is derived from it, capitalized the way `L1Support` spells it, and is what
-refusals print.
+The key is `ChipArchitecture`, the same handle `get_chip_architecture()` returns
+and the same one `L1Support` already carries, so there is one spelling of the
+name and `ArchProfile.name` derives from it. `get_golden` and every pipeline
+take either that enum or the profile, and `profile_for` turns one into the
+other, so a test that reads its own architecture at run time passes it through
+unchanged:
+
+```python
+golden = get_golden(Op.Matmul, get_chip_architecture(), MathFidelity.HiFi4)
+```
 
 Before this each fact was restated per operation — `blocks` in five files, the
 Quasar mantissa split in three — so the file count grew as `ops x architectures`
@@ -585,8 +591,19 @@ operation, which is the shape this replaced.
 | Registry | Holds | Adding a row means |
 |---|---|---|
 | `_PIPELINES` | the class each `Op` runs | a new operation |
-| `_VALIDATED_ON` | the architectures an `Op` has been checked on | narrowing one |
+| `_VALIDATED_ON` | the architectures an `Op` has been checked on | claiming one |
 | `_ARCH_PIPELINES` | a different class for one `(op, arch)` | an architecture's own chain |
+
+`_VALIDATED_ON` is an allowlist. An `Op` missing from it, or an architecture
+missing from its row, is refused, so a new operation starts refused everywhere
+rather than inheriting a claim nobody earned. Every pipeline will run on any
+architecture and hand back numbers, which is exactly why the claim has to be
+written down.
+
+`get_golden` forwards everything after `arch` to the pipeline, so its docstring
+carries the argument table and `OPERATION_ARGUMENTS` carries it as data.
+`test_get_golden_documents_every_pipeline_s_arguments` reads that against the
+real `__init__` signatures, so the table cannot go stale.
 
 `_ARCH_PIPELINES` is empty today. The day Quasar needs its own datacopy chain it
 gains one row, `(Op.DataCopy, QUASAR): QuasarDataCopyGolden`, and no caller
