@@ -1531,15 +1531,16 @@ class TtWindowCache:
 
     # ------------------------------------------------------------------ harness / serving boundary (host)
     @staticmethod
-    def ring_upload_rows(rows: torch.Tensor, p0: int) -> torch.Tensor:
-        """Host [RING, 512] float32: rows [n, 512] of positions [p0, p0 + n) at their ring rows, zeros elsewhere -- the
-        tensor ``load_host`` uploads on the ring path (DS41F-0183 bulk restore: the caller uploads it in one batch)."""
+    def ring_upload_rows(rows: torch.Tensor, p0: int, dtype=torch.float32) -> torch.Tensor:
+        """Host [RING, 512] ``dtype``: rows [n, 512] of positions [p0, p0 + n) at their ring rows, zeros elsewhere -- the
+        tensor ``load_host`` uploads on the ring path (DS41F-0183 bulk restore: the caller uploads it in one batch, in
+        bf16 straight from the record's bf16 rows -- the same values as float32 -> bf16)."""
         n = rows.shape[0]
         lo, hi = TtWindowCache._ring_span(p0, p0 + n)
-        host = torch.zeros(RING, TtWindowCache.WIDTH)
+        host = torch.zeros(RING, TtWindowCache.WIDTH, dtype=dtype)
         for q in range(lo, hi, 32):
             m = max(0, min(32, p0 + n - q))
-            host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
+            host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].to(dtype)
         return host
 
     def load_host(self, rows: torch.Tensor, p0: int, up: ttnn.Tensor | None = None) -> None:

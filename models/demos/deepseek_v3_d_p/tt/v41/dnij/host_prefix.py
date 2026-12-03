@@ -230,11 +230,13 @@ class HostPrefix:
             if k < nkv:
                 h, shape = p.reshape(-1, p.shape[-1]), tuple(p.shape)
             else:
-                ring = type(st.window[wins[k - nkv]]).ring_upload_rows(p, end - 192)
+                if p.dtype != torch.bfloat16:
+                    raise ValueError(f"host prefix: window piece {k} is {p.dtype}, the record keeps bf16 rows")
+                ring = type(st.window[wins[k - nkv]]).ring_upload_rows(p, end - 192, dtype=torch.bfloat16)
                 h, shape = ring, (1, 1) + tuple(ring.shape)
-            if h.dtype != torch.bfloat16 and not torch.equal(h.to(torch.bfloat16).float(), h.float()):
-                raise ValueError(f"host prefix: piece {k} is not bf16-exact ({h.dtype}); the bulk batch is bf16")
-            groups.setdefault(int(h.shape[-1]), []).append((k, h.to(torch.bfloat16), shape))
+            if h.dtype != torch.bfloat16:  # (records hold bf16 rows: _ring_natural / the writer taps' bf16 rows_rm)
+                raise ValueError(f"host prefix: piece {k} is {h.dtype}; the bulk batch is bf16")
+            groups.setdefault(int(h.shape[-1]), []).append((k, h, shape))
         check = _flag(ENV_CHECK, "0")
         dev = {}
         try:

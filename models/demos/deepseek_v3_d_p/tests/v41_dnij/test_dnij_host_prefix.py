@@ -15,15 +15,15 @@ from test_dnij_port_t0 import FakeWindow, make_shim
 RING = 192  # tt/attention.RING (the window ring's rows)
 
 
-def ring_host(rows, p0):
+def ring_host(rows, p0, dtype=torch.float32):
     """tt/attention.TtWindowCache.ring_upload_rows' arrangement (the oracle for the bulk restore's window pieces)."""
     n = rows.shape[0]
     b = -(-(p0 + n) // 32) * 32
     lo, hi = max(p0, b - RING), b
-    host = torch.zeros(RING, 512)
+    host = torch.zeros(RING, 512, dtype=dtype)
     for q in range(lo, hi, 32):
         m = max(0, min(32, p0 + n - q))
-        host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].float()
+        host[q % RING : q % RING + m] = rows[q - p0 : q - p0 + m].to(dtype)
     return host
 
 
