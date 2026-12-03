@@ -122,10 +122,29 @@ void kernel_main() {
                         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
                     volatile tt_l1_ptr uint32_t* dst =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
+#if RT_DMB
+                    // a38: 16 loads issued back to back, then 16 stores (volatile accesses keep program order: a
+                    // load-store pair per element waits for every load's L1 latency)
+#pragma GCC unroll 1
+                    for (uint32_t fr = 0; fr < 2; ++fr) {
+                        volatile tt_l1_ptr uint16_t* s = src + (fr * 2 + (jc >> 4)) * 256 + (jc & 15);
+                        volatile tt_l1_ptr uint32_t* dd = dst + fr * 512;
+                        uint32_t v[16];
+#pragma GCC unroll 16
+                        for (uint32_t tt = 0; tt < 16; ++tt) {
+                            v[tt] = s[tt * 16];
+                        }
+#pragma GCC unroll 16
+                        for (uint32_t tt = 0; tt < 16; ++tt) {
+                            dd[tt * 16] = v[tt] << 16;  // bf16 -> fp32, exact
+                        }
+                    }
+#else
 #pragma GCC unroll 8
                     for (uint32_t t = 0; t < 32; ++t) {
                         dst[tile_el(t, 0)] = static_cast<uint32_t>(src[tile_el(t, jc)]) << 16;  // bf16 -> fp32, exact
                     }
+#endif
                 }
                 cbxb.push_back(GR);
             }

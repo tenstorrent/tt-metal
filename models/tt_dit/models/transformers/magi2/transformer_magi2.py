@@ -154,7 +154,8 @@ MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
 # as one extra 128-column q "head" [q | g, 0 | k | v]: one matmul, nlp_create_qkv_heads splits it (hl + 1 q heads),
 # then q and the gate head are sliced apart. The same bf16 weights and outputs (fp32 accumulation, rounded once to
 # bf16); only the K blocking of the gate columns changes. Lossless path (bf16 weights, one modality or
-# K-concatenated); a26 / a33 (ported by a38), MAGI2_GQKV=1, toggled by the pass test's A/B ("gqkv").
+# K-concatenated); a26 / a33 (ported by a38), MAGI2_GQKV=1, toggled by the pass test's A/B ("gqkv"). Off: on the a36
+# tip it is slower (252603: 0.4415 -> 0.4442 s per CFG step; the two slices cost more than linear_g's matmul).
 GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1"}
 # Column-split mHC residual (PreviewBlock): each TP device keeps only its 768 columns of each of the 4 streams
 # (PreviewLayer._forward_colsplit). Stream mixes on the local columns; row statistics (mHC sum of squares and

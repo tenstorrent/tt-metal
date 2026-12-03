@@ -108,11 +108,32 @@ void kernel_main() {
                         raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2) * 256 + (jr & 15) * 16;
                     volatile tt_l1_ptr uint32_t* dst =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb) + k * page);
+#if RT_DMB
+                    // a38: loads batched before the stores (see writer_router_x2.cpp)
+                    uint32_t a[16], b[16];
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        a[i] = src[i];
+                    }
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        b[i] = src[256 + i];
+                    }
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        dst[i] = a[i];
+                    }
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        dst[256 + i] = b[i];
+                    }
+#else
 #pragma GCC unroll 16
                     for (uint32_t i = 0; i < 16; ++i) {
                         dst[i] = src[i];
                         dst[256 + i] = src[256 + i];
                     }
+#endif
                 }
                 cbgb.push_back(2);
             }

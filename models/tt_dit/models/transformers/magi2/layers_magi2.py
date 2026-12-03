@@ -98,7 +98,9 @@ CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "0") == "1"}
 # chunk-paged one, slower for bf16) and the ops own their semaphores. "rs_workers": workers per link of the
 # reduce-scatters (either op; the manager's default 2). Bit-identical (the same per-device sum order: test_ccl_perf).
 # MAGI2_CCL_OPS=rs,ag (or 0), MAGI2_CCL_RS_WORKERS; toggled by the pass test's A/B (a38rs, a38ag, a38ccl, a38rsw).
-_CCL_ENV = os.environ.get("MAGI2_CCL_OPS", "0")
+# Default "rs": 252603 same-job alternated A/B 0.4470 -> 0.4428 s per CFG step, bit-identical, moe tests pass;
+# "ag" (ttnn.all_gather) was slower (0.4427 -> 0.4462: host cost per call).
+_CCL_ENV = os.environ.get("MAGI2_CCL_OPS", "rs")
 CCL_OPS = {"rs": "rs" in _CCL_ENV.split(","), "ag": "ag" in _CCL_ENV.split(","),
            "rs_workers": int(os.environ.get("MAGI2_CCL_RS_WORKERS", "0"))}  # fmt: skip
 

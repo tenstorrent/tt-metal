@@ -893,8 +893,8 @@ def test_router_sfpi(mesh_device):
         for pair in (True, 4):
             for b in (None, bias):
                 res, outs = {}, {}
-                for mode in ("off", "sfpi", "compact"):
-                    rk.SFPI.update(on=mode != "off", compact=mode == "compact")
+                for mode in ("off", "sfpi", "dmb", "sfpi_dmb"):
+                    rk.SFPI.update(on=mode.startswith("sfpi"), compact=False, dmb=mode.endswith("dmb"))
                     fn = lambda: rk.router_logits(x, gate, 16, pair=pair, bias=b)  # noqa: E731
                     try:
                         o = fn()
@@ -909,7 +909,7 @@ def test_router_sfpi(mesh_device):
                         fn()
                     ttnn.synchronize_device(mesh_device)
                     res[mode] = (time.perf_counter() - t0) * 1e5
-                for mode in ("sfpi", "compact"):
+                for mode in ("sfpi", "dmb", "sfpi_dmb"):
                     if mode not in outs:
                         continue
                     same = all(torch.equal(a, c) for a, c in zip(outs["off"], outs[mode]))
@@ -917,5 +917,5 @@ def test_router_sfpi(mesh_device):
                     ok = ok and same
                     logger.info(f"A38 router {mode} rows {rows} pair {pair} epi {b is not None}: bitwise {same} "
                                 f"(max diff {diff:.3g}), us per call off {res['off']:.1f} {mode} {res[mode]:.1f}")  # fmt: skip
-    rk.SFPI.update(on=False, compact=False)
+    rk.SFPI.update(on=False, compact=False, dmb=False)
     assert ok

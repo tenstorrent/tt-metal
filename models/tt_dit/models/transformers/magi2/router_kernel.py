@@ -40,7 +40,10 @@ CB_BIAS, CB_OUT2 = 5, 17
 # each SFPU plane holding its broadcast operand) unpacked as they are, instead of 2 + rows broadcast unpacks per
 # step; the same arithmetic. A/B "rcompact".
 SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
-        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact", "diag": 0}  # fmt: skip
+        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "0") == "compact", "diag": 0,
+        # "dmb" (MAGI2_ROUTER_DMB=1): the pair kernels' data-movement loops with their L1 loads batched before the
+        # stores (the kernel is data-movement bound: test_router_sfpi RT_DIAG); data movement only. A/B "rdmb".
+        "dmb": os.environ.get("MAGI2_ROUTER_DMB", "0") == "1"}  # fmt: skip
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -76,7 +79,8 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         io = [x_heads, gate, bias, out, out2]
     sfpi = ("compact" if SFPI["compact"] else SFPI["diag"] or True) if pair and SFPI["on"] else False
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ())
+        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
+        (("dmb",),) if pair and SFPI["dmb"] else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi)  # fmt: skip
@@ -156,6 +160,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
                                    else [])  # fmt: skip
     if sfpi is not True and isinstance(sfpi, int) and sfpi > 1:  # timing diagnostics (wrong results): RT_DIAG
         wd.append(("RT_DIAG", str(sfpi - 1)))
+    dmb = ("dmb",) in key
+    if dmb:
+        wd.append(("RT_DMB", "1"))
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(
@@ -201,7 +208,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                               defines=wd),
     ]  # fmt: skip
-    phash = zlib.crc32(repr(("magi2_router2", gr, sfpi) + key[1:]).encode()) | (0x6D686342 << 32)
+    phash = zlib.crc32(repr(("magi2_router2", gr, sfpi, dmb) + key[1:]).encode()) | (0x6D686342 << 32)
     _PROGRAMS[key] = (kernels, cbs, phash)
     return _PROGRAMS[key]
 
