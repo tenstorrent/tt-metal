@@ -535,7 +535,7 @@ tests/tt_eager/python_api_testing/unit_testing/misc/test_untilize_test.py @tenst
 tests/tt_eager/python_api_testing/unit_testing/misc/test_update_cache.py @tenstorrent/metallium-maintainers-llama-models
 
 
-tests/ttnn/ @razorback3 @dongjin-na @bbradelTT @tenstorrent/metalium-developers-ttnn-core
+tests/ttnn/ @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 # op tests follow op ownership, mirroring ttnn/cpp/ttnn/operations/
 tests/nightly/blackhole/sdpa/ @tenstorrent/metalium-developers-sdpa
 tests/nightly/t3000/ccl/test_all_reduce.py @tenstorrent/metalium-developers-ops-data-movement
