@@ -84,14 +84,19 @@ class TtAttnInProj:
         if full_rows:
             dims = (None, None)
         # DENSE_WEIGHTS (P.13): bf16 (exact) or bfloat8_b (the checkpoint's 8-bit width)
-        wdt = dense_dtype(w_t, "attn." + " | ".join(cols))
-        self.weight = from_torch(
-            w_t.reshape(1, 1, hidden, self.width),
-            dtype=wdt,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+        from . import weight_share as WS
+
+        self.weight = WS.shared(  # (pone M1: sibling models of other chunk sizes reuse it, tt/weight_share.py)
+            mesh,
+            WS.site_key("TtAttnInProj.weight", w_t.shape, (dims, tuple(cols))),
+            lambda: from_torch(
+                w_t.reshape(1, 1, hidden, self.width),
+                dtype=dense_dtype(w_t, "attn." + " | ".join(cols)),
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+            ),
         )
 
     def __call__(self, xq: ttnn.Tensor) -> ttnn.Tensor:

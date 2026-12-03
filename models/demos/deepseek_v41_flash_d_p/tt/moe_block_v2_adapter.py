@@ -198,11 +198,13 @@ class TtMoEBlockV2Layer:
         self.ring = 0
         if shared is not None:
             self.ring = int(shared.get("ring", 40 if shared.get("layout") == "ring40" else 0))
-            assert self.ring == 40, f"MOE_BLOCK_V2 layer={layer}: shared experts in layout {shared.get('layout')} ring {self.ring}"
+            assert (
+                self.ring == 40
+            ), f"MOE_BLOCK_V2 layer={layer}: shared experts in layout {shared.get('layout')} ring {self.ring}"
             perm = shared.get("perm")
-            assert perm is not None and sorted(int(p) for p in perm) == list(range(int(cfg.n_experts))), (
-                f"MOE_BLOCK_V2 layer={layer}: shared experts need perm, a permutation of the {cfg.n_experts} experts"
-            )
+            assert perm is not None and sorted(int(p) for p in perm) == list(
+                range(int(cfg.n_experts))
+            ), f"MOE_BLOCK_V2 layer={layer}: shared experts need perm, a permutation of the {cfg.n_experts} experts"
             self.perm = torch.as_tensor([int(p) for p in perm], dtype=torch.long)
             assert self.dtypes.routed_weights == ttnn.bfloat4_b, "shared experts: rel7's tensors are bfloat4_b"
         _apply_core_cap(mesh)
@@ -474,10 +476,22 @@ class TtMoEBlockV2Layer:
         blk = out.block()
         if self.ring:  # (rel7's tensors: the same at every chunk)
             out.lay = out._plan(blk)
-            logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: rel7's ring tensors shared with chunk {self.chunk}")
+            logger.info(
+                f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: rel7's ring tensors shared with chunk {self.chunk}"
+            )
         elif _packing(self.lay) == _packing(out._plan(blk)):
             logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: routed weights shared with chunk {self.chunk}")
         else:
+            import os
+
+            from . import weight_share as WS
+
+            if WS.mode() == "reuse" and os.environ.get("PONE_P_SIZES_ALLOW_COPY", "0") != "1":
+                raise RuntimeError(
+                    f"pone M1: layer {self.layer}'s routed experts at chunk {chunk} need another flat plan than chunk "
+                    f"{self.chunk} ({_packing(out._plan(blk))} vs {_packing(self.lay)}): a second copy of the experts "
+                    "(PONE_P_SIZES_ALLOW_COPY=1 to accept it)"
+                )
             logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: another flat plan - its own routed weights")
             out.gidx, out.w_gu, out.w_d = out._routed(blk)
         return out

@@ -57,13 +57,21 @@ class TtEngramKv:
             w_t = streams_cols_to_chip_major(w_t, hidden, tp, BLOCKS)  # [K, tp x 5 x H/TP]: chip column c's block
         dims = (None, 3) if TP_AXIS == 1 else (3, None)
         w_t = w_t.reshape(1, 1, k, BLOCKS * hidden).contiguous()
-        self.weight = from_torch(
-            w_t,
-            dtype=dense_dtype(w_t, "engram.wkv"),  # DENSE_WEIGHTS (P.13): bf16 (exact) or bfloat8_b
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+        from . import weight_share as WS  # (pone M1: sibling models of other chunk sizes reuse it, tt/weight_share.py)
+
+        self.weight = WS.site(
+            mesh,
+            "TtEngramKv.weight",
+            w_t.shape,
+            dims,
+            lambda: from_torch(
+                w_t,
+                dtype=dense_dtype(w_t, "engram.wkv"),  # DENSE_WEIGHTS (P.13): bf16 (exact) or bfloat8_b
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+            ),
         )
 
     def __call__(self, rows: ttnn.Tensor) -> ttnn.Tensor:

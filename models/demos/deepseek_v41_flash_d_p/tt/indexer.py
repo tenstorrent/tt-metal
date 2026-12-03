@@ -238,7 +238,17 @@ class TtIndexer:
         assert torch.equal(wq_t.bfloat16().float(), wq_t), "wq_b must be bf16-exact (e4m3 x 2^k)"
         # DENSE_WEIGHTS (P.13): bf16 (exact fp8 values) or bfloat8_b (the checkpoint's 8-bit width). weights_proj is
         # bf16 in the checkpoint: it stays bf16 (rule 7)
-        self.wq_b = _upload(mesh, wq_t.reshape(1, 1, q_lora, -1), dense_dtype(wq_t, "indexer.wq_b"))
+        from . import (
+            weight_share as WS,  # (pone M1: sibling models of other chunk sizes reuse these, tt/weight_share.py)
+        )
+
+        self.wq_b = WS.site(
+            mesh,
+            "TtIndexer.wq_b",
+            wq_t.shape,
+            None,
+            lambda: _upload(mesh, wq_t.reshape(1, 1, q_lora, -1), dense_dtype(wq_t, "indexer.wq_b")),
+        )
         # weights_proj [nh, H] scaled by hd^-0.5 nh^-0.5 (a power of two: exact) -> W^T [H, nh], K rows split over TP
         scale = self.hd**-0.5 * self.nh**-0.5
         wp = w["weights_proj"].float() * scale
@@ -248,7 +258,13 @@ class TtIndexer:
         dims = (None, 2) if TP_AXIS == 1 else (2, None)
         if full_rows:
             dims = None  # replicated
-        self.wproj = _upload(mesh, wp.t().reshape(1, 1, hidden, self.nh), ttnn.bfloat16, dims=dims)
+        self.wproj = WS.site(
+            mesh,
+            "TtIndexer.wproj",
+            wp.shape,
+            dims,
+            lambda: _upload(mesh, wp.t().reshape(1, 1, hidden, self.nh), ttnn.bfloat16, dims=dims),
+        )
         self.ccl = get_tt_ccl(mesh)
         # pone perf-trace Blocker 3 (PONE_P_TRACE=1, default off): a FIXED all-gather semaphore pair of this call site
         # (load time, on the CCL's sub-device cores) instead of the CCL's A/B cycle, which a trace freezes in its
@@ -333,9 +349,9 @@ class TtIndexer:
         cs = self._cs
         if cs is None or start % (32 * self.ratio) or not cs.has(("ix_kvlen", self.ratio, t, self.chunk)):
             return None
-        assert cs.ctx is not None and cs.ctx["start"] == start and cs.ctx["chunk"] == self.chunk, (
-            f"indexer at {start}: the chunk scalars hold {cs.ctx} (ChunkScalars.begin_chunk before the chunk)"
-        )
+        assert (
+            cs.ctx is not None and cs.ctx["start"] == start and cs.ctx["chunk"] == self.chunk
+        ), f"indexer at {start}: the chunk scalars hold {cs.ctx} (ChunkScalars.begin_chunk before the chunk)"
         kvl = cs.scalar(("ix_kvlen", self.ratio, t, self.chunk))
         self._vl = (kvl, cs.scalar(("ix_nblk", self.ratio, t, self.chunk, BSEL_BLOCK)))
         return dict(chunk_start_idx_tensor=cs.scalar(("ix_start", self.ratio)), valid_end_tensor=kvl)

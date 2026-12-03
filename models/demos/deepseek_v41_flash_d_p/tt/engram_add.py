@@ -84,24 +84,40 @@ class TtEngramAdd:
         wt = (q_weight.float() * k_weight.float()).reshape(1, HC * hidden)  # the reference's fp32 product
         wt = streams_cols_to_chip_major(wt, hidden, tp)  # chip column c's [4 x H/TP] block (stream-major)
         dims = ((None, 3) if TP_AXIS == 1 else (3, None)) if not self.own_rows else (None, None)
-        self.weight = from_torch(
-            wt.reshape(1, 1, 1, HC * hidden).contiguous(),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+        from . import (
+            weight_share as WS,  # (pone M1: sibling models of other chunk sizes reuse these, tt/weight_share.py)
         )
-        self.fused = settings.get("MHC_FUSED") == "on"
-        self.weight32 = None
-        if self.fused:  # the engram mode of mhc_pre_xing_pack reads the weight row on all 32 rows of a tile
-            self.weight32 = from_torch(
-                wt.reshape(1, 1, 1, HC * hidden).expand(1, 1, 32, HC * hidden).contiguous(),
+
+        self.weight = WS.site(
+            mesh,
+            "TtEngramAdd.weight",
+            wt.shape,
+            dims,
+            lambda: from_torch(
+                wt.reshape(1, 1, 1, HC * hidden).contiguous(),
                 dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh,
                 memory_config=DRAM,
                 mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+            ),
+        )
+        self.fused = settings.get("MHC_FUSED") == "on"
+        self.weight32 = None
+        if self.fused:  # the engram mode of mhc_pre_xing_pack reads the weight row on all 32 rows of a tile
+            self.weight32 = WS.site(
+                mesh,
+                "TtEngramAdd.weight32",
+                wt.shape,
+                dims,
+                lambda: from_torch(
+                    wt.reshape(1, 1, 1, HC * hidden).expand(1, 1, 32, HC * hidden).contiguous(),
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=DRAM,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+                ),
             )
         # TINY_KERNELS=on (P.24, OWN_ROWS: the pass's sums are the whole rows' sums): the engram pass also writes the
         # gates (mhc_pre_xing_pack engram_gate_eps) into columns 3n .. 4n-1 of its row; mhc_post reads them there

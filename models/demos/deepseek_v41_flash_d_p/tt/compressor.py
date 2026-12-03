@@ -66,8 +66,9 @@ import torch
 import ttnn
 
 from . import tail_api  # (pone Ph3)
-from . import ccl, chunk_scalars, cores, history_gather, host_alloc, index_keys, store_api
+from . import ccl, chunk_scalars, cores, history_gather, host_alloc, index_keys
 from . import mm_configs as mm
+from . import store_api
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS, attn_compute_config, bf16_activations, cast, tp_sum
 from .cores import from_torch, max_grid, sub_cores, sub_cores_tiled, to_rm
@@ -937,7 +938,17 @@ class TtCompressor:
         dims = (None, 2) if TP_AXIS == 1 else (2, None)
         if full_rows:
             dims = None  # replicated
-        self.proj_w = _upload(mesh, w_t.reshape(1, 1, hidden, -1), ttnn.bfloat16, ttnn.TILE_LAYOUT, dims)
+        from . import (
+            weight_share as WS,  # (pone M1: sibling models of other chunk sizes reuse these, tt/weight_share.py)
+        )
+
+        self.proj_w = WS.site(
+            mesh,
+            "TtCompressor.proj_w",
+            w_t.shape,
+            dims,
+            lambda: _upload(mesh, w_t.reshape(1, 1, hidden, -1), ttnn.bfloat16, ttnn.TILE_LAYOUT, dims),
+        )
         # BF16_ACTIVATIONS=on (P.20, ROPE_IMPL=on): the normed latent written bf16 (the GPU code's norm(kv.to(dtype))),
         # read as is by the rope (ckv) and by wk, which writes bf16 too (the GPU code's bf16 wk)
         self.bf16 = bf16_activations() and self.stock
@@ -946,7 +957,13 @@ class TtCompressor:
         )
         wk = w["wk"].float()[permk][:, perm].t().contiguous()  # [512 (latent, de-interleaved), 128]
         assert torch.equal(wk.bfloat16().float(), wk), "wk must be bf16-exact (as stored)"
-        self.wk = _upload(mesh, wk.reshape(1, 1, self.hd, self.idx), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        self.wk = WS.site(
+            mesh,
+            "TtCompressor.wk",
+            wk.shape,
+            None,
+            lambda: _upload(mesh, wk.reshape(1, 1, self.hd, self.idx), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        )
         # ROPE_IMPL=on: k_norm writes the bf16 the stock rope reads (its last multiply's packer rounds once)
         kdt = ttnn.bfloat16 if self.stock else None
         self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=kdt)

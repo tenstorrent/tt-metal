@@ -99,13 +99,19 @@ class TtDistributedRmsNorm:
         # w as [1, 1, 1, H] fp32 TILE, the last dim split over the TP axis (chip column c holds w[c H/TP, (c+1) H/TP)),
         # replicated over the SP axis; split=False: replicated everywhere.
         dims = ((None, 3) if TP_AXIS == 1 else (3, None)) if split else (None, None)
-        self.weight = from_torch(
-            weight.float().reshape(1, 1, 1, hidden).contiguous(),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=DRAM,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+        from . import weight_share as WS
+
+        self.weight = WS.shared(  # (pone M1: sibling models of other chunk sizes reuse it, tt/weight_share.py)
+            mesh,
+            WS.site_key(type(self).__name__ + ".weight", (hidden,), dims),
+            lambda: from_torch(
+                weight.float().reshape(1, 1, 1, hidden).contiguous(),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=dims),
+            ),
         )
 
     def rstd(self, x: ttnn.Tensor) -> ttnn.Tensor:
