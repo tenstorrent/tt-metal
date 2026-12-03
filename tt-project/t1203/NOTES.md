@@ -1,43 +1,47 @@
-# task #1203 notes (times PST; written 23:52 PST 12-02)
+# task #1203 notes (times PST; rewritten 00:55 PST 12-03)
 
-Scope since the coordinator's steer of 23:41 12-02: only the chained test. Four first+last-frame clips, 10 s, 1344x768,
-each from the previous clip's last frame, LightX2V (h3-fast as served) against h3-10eros (10Eros-Max as served).
-Weights belong to task #1204, the single-clip pair against main to task #1205. no_push: renders, measures, notes only.
-Limits: at most 6 blx04 jobs and 60 box-minutes in all (T1203_CAP=6 in after1203.sh), 600 s preemptable, never 1200.
+Scope (coordinator's steers of 23:41 12-02 and 00:46 12-03): only the chained test of user msg #2710. Four
+first+last-frame clips, 10 s, 1344x768, each from the previous clip's last frame, LightX2V (h3-fast as served) against
+h3-10eros (10Eros-Max as served), looking for flashes and shimmer at the joins. Weights belong to task #1204, the
+single-clip pair against main to task #1205. no_push: renders, measures, notes only; a fix belongs to #1204/#1205.
+Limits: at most 10 blx04 jobs and 90 box-minutes in all, 600 s preemptable, never 1200; h3-10eros clips only as this
+test's comparison arm; no other variant clip. Do not put the TTP_NO_DEVICE check back into t1203/blx04-submit.sh while
+chain1203 or eros1203b may still submit (update of 00:46 PST).
 
-## Done
-- Rule written first: /home/smarton/fasth3/private/lightx2v-served/chain4/RULE.txt (sha256 in a ttp note, about 23:45 12-02).
-- Leaf compare (leafcheck.py; started before the steer, left to end): detached `leaf1203a`, rows in
-  /home/smarton/fasth3/private/lightx2v-served/leafcheck-fl2v-v1.3.jsonl, table step1-weights.txt beside it
-  (leafsum.py; after1203.sh writes it again at its end). At 23:52 PST 12-02: 60 leaf tensors read, 60 equal a fresh host merge
-  with stochastic rounding, 0 plain, 0 equal to the base, 0 elements differ from our own leaf (data/t772).
-- LightX2V chain: scripts are copies of task #1205's (drive_t1203.py, run1203.sh, prep1203.sh, blx04-submit.sh,
-  chain1203.sh) plus a `clip_of` wrapper in the driver: token `ex4s-n243-f4-e-s44-k<1..4>`; clip 1 = ex4 first picture
-  to last picture, seed 44; clip k = starts from clip k-1's last lossless frame, seed 44+k-1, end picture alternating
-  (last, first, last, first). Label `lxhc` (served switches MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0, dynamic length
-  off), tree ltx-rt 51a4e808fa4c on build worktrees/t1140-land. Prep and check passed; collect log t1203/collect.log.
-- Launched about 23:46 12-02: `ttp detach --idle-ok "waits on the blx04 broker" chain1203 -- bash t1203/after1203.sh`
-  (rc: state/runs/4413/chain1203.rc; chain log t1203/lx.log, state t1203/lx.state, job ids t1203/lx.ran).
-  after1203.sh waits at most 10 min for task #1205's second job to be in line, runs `chain1203.sh lx lxhc <plan> - 3`,
-  exports /home/smarton/fasth3/private/lightx2v-served/chain4/lx-chain4.mp4 (export1203.sh: each clip x264 veryfast
-  crf 17, joined without re-encode) and sends the ttp notify with the path; a notify at 00:25 12-03 with the state if
-  the chain's own has not gone out; then runs t1203/phase2.sh if that file exists; then touches t1203/after1203.done.
-  Clips: /home/smarton/fasth3/data/t1203/out/lxhc/lxhc-ex4s-n243-f4-e-s44-k<k>.{yuv,json,start.png,rows.npy}.
-- The tt-metal main build of mine (worktrees/t1203-main) was stopped: the steer names the built tree under data/t1186.
+Report folder: X = /home/smarton/fasth3/private/lightx2v-served/chain4
+  RULE.txt (written before any clip; sha256 6ba952f6...), CHAIN.txt (how serving chains clips against how this chain
+  does), REPORT-0030.txt (state at 00:15 PST, the lost time, the job list), CONCLUSION.txt (to write).
 
-## Not done (next run, in this order)
-1. h3-10eros chain: no driver yet. Serving's mode `h3-10eros` loads model_codes.Q7_FILE (sulphur ltx_server/h3.py lines
-   87-160: 10Eros-Max with its 8-step distill baked in). #1194's and #1205's run scripts know only the labels hf* and
-   lx*. Find an earlier task of ours that rendered 10Eros as served (`ttp task FastH3 list --all`), add a label to
-   run1203.sh/drive_t1203.py (weights, steps, served env of that mode), and write t1203/phase2.sh that runs
-   `T1203_CAP=6 bash t1203/chain1203.sh er <label> <plan> - 3`, exports er-chain4.mp4 and notifies. If phase2.sh exists
-   before the LightX2V chain ends, after1203.sh runs it; else launch it detached yourself.
-2. Serving's chain code was not read (ltx_server/h3_stream.py, streams.py, h3.py, hotswap.py; read only): how a stream
-   takes clip k's last frame (decoded frame or file, re-encode, TEMPORAL_VF), which end picture and which seed clip k+1
-   gets. The chain above uses the lossless last frame, seed+1 and alternating end pictures: write down what differs.
-3. Measure script by RULE.txt (join change, brightness step and drift, flashes, static flicker in the two windows,
-   sharpness) on the exports; difference video under the colour video at each join; crops; look at them before any
-   claim. Tools to borrow: /home/smarton/chat-run/method.py, /home/smarton/fasth3/private/lx-fl-pops/repro/pops.py.
-   CPU batches through harness/bin/fasth3-cpu.
-4. Verdict line, notes to tasks #1204 and #1205 if LightX2V is worse, the report, `ttp obligation receipt o463`.
-5. If jobs are left: the LightX2V chain on tt-metal main (built tree under /home/smarton/fasth3/data/t1186), same noise.
+## Jobs (blx04 broker)
+  371  LightX2V chain, 4 clips, label lxhc      queued 00:13:37 PST   driver: detached `chain1203` (run 4413), after1203.sh
+  372  h3-10eros weight leaf, load only (erb)   queued 00:20:36 PST   driver: detached `eros1203b` (run 4426), eros1203b.sh
+  377  h3-10eros chain, 4 clips, label erd      queued 00:40:20 PST   same driver
+Chain state: t1203/{lx,erb,er}.state, job ids in {lx,erb,er}.ran, logs {lx,erb,er}.log.
+Clips: /home/smarton/fasth3/data/t1203/out/<label>/<label>-ex4s-n243-f4-e-s44-k<1..4>.{yuv,json,start.png,rows.npy}.
+No chain job was in line before 00:13:38 PST: 16 submits were refused by the TTP_NO_DEVICE line (see REPORT-0030.txt).
+
+## What runs by itself
+- after1203.sh (chain1203): LightX2V chain, export X/lx-chain4.mp4, a ttp notify with the path, then t1203/phase2.sh
+  (= `fasth3-cpu bash read1203.sh lx`: the join readings of that chain), then leafsum.py, then touches after1203.done.
+- eros1203b.sh: leaf job and chain job, export X/er-chain4.mp4, a ttp notify, touches eros1203.done.
+- finish1203.sh <give-up epoch> (detached `finish1203`, if launched: see the hand-off): waits for both .done files,
+  runs `read1203.sh er` and `read1203.sh cmp`, touches finish1203.done.
+
+## Reading the joins
+- measure1203.py (modes read, compare, stills, diffvid, export, plot; `--pin` applies serving's frame-0 pin and its
+  8-frame hand-off, copied from sulphur ltx_server/h3.py, which my render driver does not apply).
+- read1203.sh lx|er|cmp writes into X: read/<arm>-{raw,pin,x264,pin-x264}.{json,txt,npz} (x264 = the rule's reading;
+  pin-x264 = what a viewer of the served stream gets), stills/<arm>-<raw|pin>-join<k>.png and -windows.png,
+  diff/<arm>-<raw|pin>-join<k>-diff-slow4x.mp4, <arm>-chain4.mp4, <arm>-chain4-pin.mp4, TABLE.txt, joins-*.png.
+- mtest1203.sh: tries every mode on task #1205's two clips; outputs /home/smarton/fasth3/data/t1203/mtest/.
+- All CPU batches through harness/bin/fasth3-cpu (one at a time per task; a second one waits for the first).
+
+## Next (the run that wakes on the .done files)
+1. Look at X/stills and X/diff for both arms (crops and difference videos first, numbers after), read X/TABLE.txt.
+2. Write X/CONCLUSION.txt: per chain and join: flash yes/no, brightness step, shimmer growth over the four clips,
+   sharpness decay; the verdict line of RULE.txt; playable paths; what was not checked; the lost time; each job's id,
+   start and end in PST (tt-device-mcp status RECENT, the chain logs).
+3. One `ttp notify` (normal) with the paths; notes to tasks #1204 and #1205 if LightX2V is worse;
+   `ttp obligation receipt o463 "<evidence>"`; hand off done with no_push.
+4. Only if jobs are left inside 10 jobs / 90 box-minutes: the LightX2V chain on tt-metal main (built tree ef845e9eb28a
+   under /home/smarton/fasth3/data/t1186, read-only; check its commit first).
