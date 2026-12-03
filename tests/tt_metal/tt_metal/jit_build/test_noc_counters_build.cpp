@@ -27,7 +27,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "jit_build/build_env_manager.hpp"
-#include "mock_blackhole_fixture.hpp"
+#include "jit_build_device_fixture.hpp"
 
 namespace tt::tt_metal {
 
@@ -80,7 +80,7 @@ bool noc_elf_defines_symbol_containing(const std::string& elf_path, const std::s
 
 }  // namespace
 
-class NocCountersBuildFixtureBase : public MockBlackholeMeshDispatchFixture {
+class NocCountersBuildFixtureBase : public JitBuildDeviceFixture<MockBlackhole> {
 protected:
     // Compiles the data-movement kernel on BRISC and reports whether its ELF and the BRISC firmware ELF define the
     // capture's functions and the start values.
