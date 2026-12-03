@@ -71,12 +71,14 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
  * Both reduce operands of an MxFp4 reduce use operandA's table format, so both unpackers are restored from it.
  */
 inline void llk_unpack_AB_reduce_uninit(const std::uint32_t operandA) {
-    const std::uint32_t operandA_id = get_operand_id(operandA);
-    if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
-        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
-            get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
-        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false /*EN_32BIT_DEST*/>(
-            get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+    if constexpr (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT) {
+        const std::uint32_t operandA_id = get_operand_id(operandA);
+        if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
+                get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false /*EN_32BIT_DEST*/>(
+                get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+        }
     }
 }
 
