@@ -80,7 +80,11 @@ class GLM53DecoderLayer:
         place), so the stream never leaves L1 and never pads to 32 rows. Returns ``(x, pending)``: this layer's MLP
         output is still pending -- the next layer's input norm (or ``flush`` / the final norm) adds it."""
         ctx, d = self.ctx, x.shape[-1]
-        a = row_norm(x, self.input_norm, self.eps, residual=pending)  # RM row, DRAM: qkv_decode's input
+        a_mem = self.attn.input_mem()  # the split qkv matmul's activation spec: the norm writes TILE there
+        if a_mem is not None:
+            a = row_norm(x, self.input_norm, self.eps, residual=pending, memory_config=a_mem, layout=TL)
+        else:
+            a = row_norm(x, self.input_norm, self.eps, residual=pending)  # RM row, DRAM: qkv_decode's input
         r1 = row_all_reduce(ctx, self.attn.forward(a, step, reduce=False))
         if self.is_moe:
             m = row_norm(x, self.post_norm, self.eps, residual=r1, layout=TL)  # TILE DRAM, the MoE's input

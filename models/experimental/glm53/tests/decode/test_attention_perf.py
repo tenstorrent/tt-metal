@@ -57,13 +57,24 @@ def test_attention_decode_perf(tp_stage) -> None:
         mesh_mapper=ctx.replicate(),
     )
 
+    # each layer's input as the decoder layer's input norm writes it: TILE in the split qkv matmul's activation spec
+    # (attention.input_mem), else the ROW_MAJOR row in DRAM
+    def layer_input(layer):
+        mem = layer.input_mem()
+        if mem is None:
+            return x
+        return ttnn.to_memory_config(ttnn.to_layout(x, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG), mem)
+
+    xf, xs = layer_input(full), layer_input(shared)
     t = {}
-    t["full attn"] = traced_us(ctx.device, lambda: full.forward(x, step, reduce=False))
-    t["shared attn"] = traced_us(ctx.device, lambda: shared.forward(x, step, reduce=False))
-    partial = full.forward(x, step, reduce=False)
+    t["full attn"] = traced_us(ctx.device, lambda: full.forward(xf, step, reduce=False))
+    t["shared attn"] = traced_us(ctx.device, lambda: shared.forward(xs, step, reduce=False))
+    partial = full.forward(xf, step, reduce=False)
     t["all-reduce"] = traced_us(ctx.device, lambda: row_all_reduce(ctx, partial))
-    t["full + all-reduce"] = traced_us(ctx.device, lambda: row_all_reduce(ctx, full.forward(x, step, reduce=False)))
-    t["shared + all-reduce"] = traced_us(ctx.device, lambda: row_all_reduce(ctx, shared.forward(x, step, reduce=False)))
+    t["full + all-reduce"] = traced_us(ctx.device, lambda: row_all_reduce(ctx, full.forward(xf, step, reduce=False)))
+    t["shared + all-reduce"] = traced_us(
+        ctx.device, lambda: row_all_reduce(ctx, shared.forward(xs, step, reduce=False))
+    )
     logger.info(
         f"TP{ctx.tp} ({tuple(tp_stage.shape)}) pos {POS}: " + ", ".join(f"{k} {v:.1f} us" for k, v in t.items())
     )

@@ -35,7 +35,7 @@ from typing import Optional
 import torch
 
 import ttnn
-from models.experimental.glm53.tt.common import DRAM, RM, TL, DecodeLinear, TPContext, WeightLoader
+from models.experimental.glm53.tt.common import DRAM, RM, TL, DecodeLinear, TPContext, WeightLoader, row_tile_mem
 
 TILE = 32
 KV_BLOCK = 64  # rows per page of the latent cache as fused_lightning_select_kv reads it
@@ -43,6 +43,18 @@ KV_BLOCK = 64  # rows per page of the latent cache as fused_lightning_select_kv 
 # flash_mqa_decode (DeepSeek V4.1's, ported to Wormhole): ~45-48 us faster per layer, but its bf16 DEST shrinks the
 # attention output by ~1-3% vs HF (test_decoder_layer's |delta| ratio bound fails marginally), so it is opt-in.
 FLASH_MQA = os.environ.get("GLM_FLASH_MQA", "0") not in ("0", "", "false")
+# x @ w_qkv_a column-split over the stage (each chip its 1 / tp of [q_a | c | k_rope], all-gathered) instead of every
+# chip reading the whole replicated weight inside qkv_decode; GLM_QKV_SPLIT=0 keeps the replicated form.
+QKV_SPLIT = os.environ.get("GLM_QKV_SPLIT", "1") not in ("0", "", "false")
+# With the split: qkv_decode also emits q per head as tiles (no tilize / slices before the absorb) and, on a layer
+# with its own indexer, the indexer query of this chip's heads and the indexer key (LayerNorm + RoPE, written into the
+# key cache) and head weights (copied to every core); GLM_QKV_FUSED=0 keeps those as separate ops.
+QKV_FUSED = os.environ.get("GLM_QKV_FUSED", "1") not in ("0", "", "false")
+# its matmul's fidelity (GLM_QKV_SPLIT_FIDELITY: hifi4 / hifi2 / lofi)
+QKV_SPLIT_CKC = lambda ctx: getattr(ctx, os.environ.get("GLM_QKV_SPLIT_FIDELITY", "hifi4"))
+# kv_b_proj's absorbed key / value halves (W_uk, W_uv) in bfloat8_b: ~10 + 13 us faster per layer than bf16
+# (both matmuls read their weight once per step); GLM_ABSORB_BF8=0 keeps bf16.
+ABSORB_BF8 = os.environ.get("GLM_ABSORB_BF8", "1") not in ("0", "", "false")
 FLASH_MQA_K_CHUNK = 64
 FLASH_MQA_S_BLOCKS = 8
 
@@ -62,6 +74,20 @@ def rope_angles(cfg, pos: int) -> torch.Tensor:
     return (pos * inv_freq).repeat_interleave(2)
 
 
+def idx_rope_row_angles(cfg, tp: int, angles: torch.Tensor) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """cos / sin [..., hl * di] for RoPE on a row of a chip's hl = index_n_heads / tp indexer heads, from ``angles``
+    [..., rope]; None when the stage does not split the indexer by heads (see GLM53MLADecode.idx_q_split)."""
+    hi, di, rope = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim
+    if not (QKV_SPLIT and tp > 1 and hi % tp == 0):
+        return None
+    hl = hi // tp
+    lead = angles.shape[:-1]
+    ones, zeros = torch.ones(*lead, di - rope), torch.zeros(*lead, di - rope)
+    cos = torch.cat([angles.cos(), ones], -1).repeat(*([1] * len(lead)), hl)
+    sin = torch.cat([angles.sin(), zeros], -1).repeat(*([1] * len(lead)), hl)
+    return cos, sin
+
+
 @dataclass
 class DecodeStep:
     """One decode step's position inputs, uploaded once and shared by every layer of the stage."""
@@ -75,11 +101,16 @@ class DecodeStep:
     cos_vec: ttnn.Tensor  # [1, 1, 1, rope] bf16 TILE, broadcast over the indexer's head rows
     sin_vec: ttnn.Tensor
     lengths: ttnn.Tensor  # [1, 1, 1, 2] int32 RM: [pos + 1, 0], flash_mqa_decode's valid rows (clamped to index_topk)
+    # The indexer query's RoPE as a row of this chip's heads (the head-split indexer): [1, 1, 1, hl * di] bf16 TILE, each
+    # head's first rope columns the angles, the rest cos 1 / sin 0. None where the stage does not split the indexer.
+    idx_cos_row: Optional[ttnn.Tensor] = None
+    idx_sin_row: Optional[ttnn.Tensor] = None
 
     @classmethod
     def make(cls, ctx: TPContext, cfg, pos: int) -> "DecodeStep":
         ang = rope_angles(cfg, pos)
         cos, sin = ang.cos(), ang.sin()
+        idx = idx_rope_row_angles(cfg, ctx.tp, ang)
         row = lambda v: torch.nn.functional.pad(v.reshape(1, 1, 1, -1), (0, 0, 0, TILE - 1))
         i32 = lambda v: ctx.upload(torch.tensor([v], dtype=torch.int32), ttnn.int32, RM)
         return cls(
@@ -92,13 +123,26 @@ class DecodeStep:
             cos_vec=ctx.upload(cos.reshape(1, 1, 1, -1)),
             sin_vec=ctx.upload(sin.reshape(1, 1, 1, -1)),
             lengths=ctx.upload(torch.tensor([[[[pos + 1, 0]]]], dtype=torch.int32), ttnn.int32, RM),
+            **(
+                {}
+                if idx is None
+                else dict(
+                    idx_cos_row=ctx.upload(idx[0].reshape(1, 1, 1, -1)),
+                    idx_sin_row=ctx.upload(idx[1].reshape(1, 1, 1, -1)),
+                )
+            ),
         )
 
     @staticmethod
-    def rope_tables(ctx: TPContext, cfg, max_seq: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """cos / sin of every position, bf16 ROW_MAJOR [max_seq, rope]: the tables ``from_packet`` looks a step up in."""
+    def rope_tables(ctx: TPContext, cfg, max_seq: int) -> tuple:
+        """cos / sin of every position, bf16 ROW_MAJOR [max_seq, rope], and (head-split indexer) the indexer query's
+        row-form cos / sin [max_seq, hl * di]: the tables ``from_packet`` looks a step up in."""
         ang = torch.stack([rope_angles(cfg, p) for p in range(max_seq)])
-        return ctx.upload(ang.cos(), ttnn.bfloat16, RM), ctx.upload(ang.sin(), ttnn.bfloat16, RM)
+        tables = (ctx.upload(ang.cos(), ttnn.bfloat16, RM), ctx.upload(ang.sin(), ttnn.bfloat16, RM))
+        idx = idx_rope_row_angles(cfg, ctx.tp, ang)
+        if idx is not None:
+            tables += (ctx.upload(idx[0], ttnn.bfloat16, RM), ctx.upload(idx[1], ttnn.bfloat16, RM))
+        return tables
 
     @classmethod
     def from_packet(cls, cfg, pkt: ttnn.Tensor, tables: tuple[ttnn.Tensor, ttnn.Tensor]) -> "DecodeStep":
@@ -112,7 +156,7 @@ class DecodeStep:
 
         pos_u = ttnn.reshape(ttnn.typecast(pos_rm, ttnn.uint32), (1, 1))
         rows = []
-        for table in tables:
+        for table in tables[:2]:
             e = ttnn.reshape(
                 ttnn.embedding(pos_u, table, layout=RM, dtype=ttnn.bfloat16), (1, 1, 1, cfg.qk_rope_head_dim)
             )
@@ -121,6 +165,10 @@ class DecodeStep:
         nk = ttnn.add(pos_f, 1.0)
         nk_row = ttnn.reshape(ttnn.to_layout(ttnn.typecast(nk, ttnn.int32), RM, memory_config=DRAM), (1, 1, 1, 1))
         lengths = ttnn.pad(nk_row, [(0, 0), (0, 0), (0, 0), (0, 1)], 0)  # [pos + 1, 0]
+        idx_rows = []
+        for table in tables[2:]:  # the head-split indexer's row-form cos / sin: [1, 1, 1, hl * di] TILE
+            e = ttnn.reshape(ttnn.embedding(pos_u, table, layout=RM, dtype=ttnn.bfloat16), (1, 1, 1, table.shape[-1]))
+            idx_rows.append(ttnn.to_layout(e, TL, memory_config=DRAM))
         return cls(
             pos=ttnn.reshape(pos_rm, (1,)),
             num_keys=index(nk, ttnn.int32),
@@ -131,6 +179,8 @@ class DecodeStep:
             cos_vec=rows[0][1],
             sin_vec=rows[1][1],
             lengths=lengths,
+            idx_cos_row=idx_rows[0] if idx_rows else None,
+            idx_sin_row=idx_rows[1] if idx_rows else None,
         )
 
 
@@ -163,12 +213,30 @@ class IndexerState:
             use_height_and_width_as_shard_shape=True,
         )
         self.q_replica_mem = replica((hi, di))
+        self.all_cores = all_cores
+        # the gathered query row, width-sharded for all_gather_for_matmul (16 cores x hi * di / 16)
+        self.q_row_mem = ttnn.create_sharded_memory_config(
+            (1, hi * di // 16),
+            core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 1))}),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
         self.w_replica_mem = replica((1, hi))
         self.key_write_mem = ttnn.create_sharded_memory_config(
             (TILE, di),
             core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
             strategy=ttnn.ShardStrategy.HEIGHT,
             use_height_and_width_as_shard_shape=True,
+        )
+        # the fused path's head-weight replicas: qkv_decode writes each core's shard in place
+        self.w_buf = ttnn.from_torch(
+            torch.zeros(self.n_cores, 1, 1, hi),
+            dtype=ttnn.bfloat16,
+            layout=RM,
+            device=ctx.device,
+            memory_config=self.w_replica_mem,
+            mesh_mapper=ctx.replicate(),
         )
         self.q_replica = self.w_replica = None  # this step's
         self.export_row = False
@@ -191,6 +259,16 @@ class IndexerState:
                 dim=3,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
+
+    def update_fused(self, q_idx: ttnn.Tensor) -> None:
+        """The fused path: qkv_decode appended the key and filled ``w_buf``; q_idx the gathered query row
+        [1, 1, 1, hi * di] RM DRAM -> one all_gather_for_matmul replica per core, viewed as [cores, hi, 1, di]."""
+        hi, di = self.heads, self.dim
+        self.w_replica = self.w_buf
+        q = ttnn.to_memory_config(q_idx, self.q_row_mem)
+        rep = ttnn.experimental.deepseek.all_gather_for_matmul(q, self.all_cores)
+        ttnn.deallocate(q)
+        self.q_replica = ttnn.experimental.view(rep, [self.n_cores, hi, 1, di])
 
     def ingest(self, flat: ttnn.Tensor, step: "DecodeStep") -> None:
         """A mirror's step: ``flat`` as an earlier stage's ``update`` built it."""
@@ -236,11 +314,30 @@ class GLM53MLADecode:
         ql, kvl, rope, nope, vd = self.ql, self.kvl, self.rope, self.nope, self.vd
 
         # ---- qkv_decode weights ----
-        self.w_qkv_a = load(
-            "attn.w_qkv_a",
-            lambda: torch.cat([a("q_a_proj.weight").t(), a("kv_a_proj_with_mqa.weight").t()], 1),
-            dtype=ttnn.bfloat8_b,
-        )  # [D, q_lora + kv_lora + rope], replicated
+        self.n_qkv = ql + kvl + rope
+        self.qkv_split = QKV_SPLIT and tp > 1
+        qkv_a = lambda: torch.cat([a("q_a_proj.weight").t(), a("kv_a_proj_with_mqa.weight").t()], 1)
+        # A layer with its own indexer also takes its key / head-weight projection x @ [wk | weights_proj] from the
+        # split matmul: its columns follow [q_a | c | k_rope] (same input x, no extra pass over it).
+        hi, di = cfg.index_n_heads, cfg.index_head_dim
+        self.fold_kw = self.qkv_split and indexer_source is None
+        w_scale = (hi**-0.5) * (di**-0.5)  # HF: weights_proj(x) * n_heads^-0.5, scores * head_dim^-0.5
+        idx_kw = lambda: torch.cat([a("indexer.wk.weight").t(), a("indexer.weights_proj.weight").t() * w_scale], 1)
+        if self.qkv_split:
+            # each chip's [D, per] column slice, per = the columns / tp rounded up to whole tiles (zero columns after)
+            cols = self.n_qkv + (di + hi if self.fold_kw else 0)
+            self.qkv_per = -(-cols // (tp * TILE)) * TILE
+
+            def qkv_a_split():
+                w = torch.cat([qkv_a(), idx_kw()], 1) if self.fold_kw else qkv_a()
+                return torch.cat([w, torch.zeros(w.shape[0], self.qkv_per * tp - cols)], 1)
+
+            name = "attn.w_qkv_a_split_kw" if self.fold_kw else "attn.w_qkv_a_split"
+            w_split = load(name, qkv_a_split, dtype=ttnn.bfloat8_b, shard_dim=-1)
+            self.qkv_a_mm = DecodeLinear(ctx, w_split, ckc=QKV_SPLIT_CKC(ctx), free_src=True)
+            self.w_qkv_a = None
+        else:
+            self.w_qkv_a = load("attn.w_qkv_a", qkv_a, dtype=ttnn.bfloat8_b)  # [D, q_lora + kv_lora + rope], replicated
         self.w_q_b = load(
             "attn.w_q_b",
             lambda: a("q_a_layernorm.weight")[:, None] * a("q_b_proj.weight").t(),
@@ -257,8 +354,15 @@ class GLM53MLADecode:
         def kv_b():
             return a("kv_b_proj.weight").reshape(H, nope + vd, kvl)
 
-        self.w_uk = load("attn.w_uk", lambda: kv_b()[:, :nope, :][None], shard_dim=1)  # [1, H, nope, kv_lora]
-        self.w_uv = load("attn.w_uv", lambda: kv_b()[:, nope:, :].transpose(1, 2)[None], shard_dim=1)  # [1,H,kvl,vd]
+        uk_dt, sfx = (ttnn.bfloat8_b, "_bf8") if ABSORB_BF8 else (ttnn.bfloat16, "")
+        self.w_uk = load(
+            f"attn.w_uk{sfx}", lambda: kv_b()[:, :nope, :][None], dtype=uk_dt, shard_dim=1
+        )  # [1,H,nope,kvl]
+        self.w_uv = load(
+            f"attn.w_uv{sfx}", lambda: kv_b()[:, nope:, :].transpose(1, 2)[None], dtype=uk_dt, shard_dim=1
+        )  # [1, H, kv_lora, vd]
+        # the absorb on an 8 x 8 grid (bf8: 23 vs 35 us on the default grid; the value matmul is fastest on its default)
+        self.absorb_grid = ttnn.CoreGrid(y=8, x=8) if ABSORB_BF8 else None
         self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=ttnn.bfloat8_b, shard_dim=0)  # [H*vd, D]
         self.o_mm = DecodeLinear(ctx, self.w_o, ckc=ctx.hifi2, free_src=True)  # bf8 weight: HiFi2 is exact for it
 
@@ -276,25 +380,46 @@ class GLM53MLADecode:
         self.indexer_source = indexer_source  # an IndexerState: the source layer's, or a mirror of it
         self.own_indexer = indexer_source is None
         if self.own_indexer:
-            hi, di = cfg.index_n_heads, cfg.index_head_dim
             self.idx_heads, self.idx_dim = hi, di
-            w_scale = (hi**-0.5) * (di**-0.5)  # HF: weights_proj(x) * n_heads^-0.5, scores * head_dim^-0.5
-
-            self.w_idx_q = load(
-                "idx.wq_b",
-                lambda: a("q_a_layernorm.weight")[:, None] * a("indexer.wq_b.weight").t(),
-                dtype=ttnn.bfloat8_b,
-            )  # [q_lora, hi * di]
-            self.w_idx_kw = load(
-                "idx.wk_weights",
-                lambda: torch.cat([a("indexer.wk.weight").t(), a("indexer.weights_proj.weight").t() * w_scale], 1),
-            )  # [D, di + hi]
-            self.idx_kw_mm = DecodeLinear(ctx, self.w_idx_kw, ckc=ctx.hifi4, free_src=True)
-            self.idx_q_mm = DecodeLinear(ctx, self.w_idx_q, ckc=ctx.hifi4, free_src=True)
+            # The indexer query q_a @ wq_b: split by heads over the stage (hi / tp heads per chip, all-gathered after
+            # their RoPE) when the stage splits the qkv projection; else every chip computes all hi heads.
+            self.idx_q_split = self.qkv_split and hi % tp == 0
+            idx_q = lambda: a("q_a_layernorm.weight")[:, None] * a("indexer.wq_b.weight").t()  # [q_lora, hi * di]
+            if self.idx_q_split:
+                self.w_idx_q = load("idx.wq_b", idx_q, dtype=ttnn.bfloat8_b, shard_dim=-1)  # this chip's heads
+            else:
+                self.w_idx_q = load("idx.wq_b", idx_q, dtype=ttnn.bfloat8_b)
+            if not self.fold_kw:
+                self.w_idx_kw = load("idx.wk_weights", idx_kw)  # [D, di + hi]
+                self.idx_kw_mm = DecodeLinear(ctx, self.w_idx_kw, ckc=ctx.hifi4, free_src=True)
+            # the fused path reads w_idx_q itself (the DecodeLinear copy serves the unfused fallback)
+            fuse_idx = self.fold_kw and self.idx_q_split and QKV_FUSED
+            self.idx_q_mm = DecodeLinear(ctx, self.w_idx_q, ckc=ctx.hifi4, free_src=not fuse_idx)
             self.k_norm_w = load("idx.k_norm_w", lambda: a("indexer.k_norm.weight").reshape(1, 1, 1, -1))
             self.k_norm_b = load("idx.k_norm_b", lambda: a("indexer.k_norm.bias").reshape(1, 1, 1, -1))
             self.trans_idx = load("idx.trans_bd", lambda: torch.block_diag(*[trans_mat()] * (rope // TILE)))
+            if self.idx_q_split:
+                hl = hi // tp
+
+                def rot_rows():  # per head: the rope pairs' rotation on its first rope columns, zero on the rest
+                    head = torch.zeros(di, di)
+                    head[:rope, :rope] = torch.block_diag(*[trans_mat()] * (rope // TILE))
+                    return torch.block_diag(*[head] * hl)
+
+                self.idx_rot_rows = load(f"idx.rot_rows{hl}", rot_rows)  # [hl * di, hl * di]
             self.idx_state = IndexerState(ctx, cfg, max_seq)  # key cache + this step's query / weight replicas
+            if fuse_idx:
+                self.k_norm_wb = load(
+                    "idx.k_norm_wb",
+                    lambda: torch.nn.functional.pad(
+                        torch.cat([a("indexer.k_norm.weight"), a("indexer.k_norm.bias")])[None], (0, 0, 0, TILE - 1)
+                    ),
+                )  # [32, 2 * di], row 0 [weight | bias]
+        # qkv_decode's per-head q outputs (zero padding rows, written in place each step)
+        self.q_tiled = self.qkv_split and QKV_FUSED
+        if self.q_tiled:
+            self.q_nope_buf = ctx.upload(torch.zeros(1, self.heads, 1, nope))
+            self.q_rope_buf = ctx.upload(torch.zeros(1, self.heads, 1, rope))
 
         # flash_mqa_decode keeps DEST in bf16 (fp32 accumulation unsupported); HiFi3 removes most of HiFi2's
         # truncation bias in Q @ K^T and P @ V for ~2 us (HiFi4 measures no better).
@@ -311,6 +436,12 @@ class GLM53MLADecode:
         )
 
     # ---------------------------------------------------------------------------------------------------------------
+    def input_mem(self) -> Optional[ttnn.MemoryConfig]:
+        """Where the input norm should write the normed token as TILE for the split qkv matmul: its own 16-core row
+        grid as one tile row (``row_tile_mem``; sharded_rmsnorm writes only onto its input's grid), which the matmul
+        reshards L1 -> L1 into its activation spec -- no tilize. None: pass the ROW_MAJOR row."""
+        return row_tile_mem(self.ctx, self.cfg.hidden_size) if self.qkv_split else None
+
     def _rope_cols(self, x: ttnn.Tensor, step: DecodeStep) -> ttnn.Tensor:
         """RoPE on the first ``rope`` columns of every row of ``x [1, 1, R, di]`` TILE (the indexer's layout)."""
         r = ttnn.slice(x, (0, 0, 0, 0), (1, 1, x.shape[-2], self.rope))
@@ -323,19 +454,40 @@ class GLM53MLADecode:
         """This step's indexer: appends the token's key to the key cache and leaves the query / head-weight replicas
         ``fused_lightning_select_kv`` reads in ``self.q_replica`` / ``self.w_replica``."""
         ctx, hi, di = self.ctx, self.idx_heads, self.idx_dim
-        kw = self.idx_kw_mm(x)  # [1,1,32,di+hi]
-        k = ttnn.slice(kw, (0, 0, 0, 0), (1, 1, TILE, di))
+        if self.fold_kw:  # [k | weights] from the split qkv projection's gathered tiles
+            g, n = self._qkv_tiles, self.n_qkv
+            k = ttnn.slice(g, (0, 0, 0, n), (1, 1, TILE, n + di), memory_config=DRAM)  # [1,1,32,di] TILE
+            w = ttnn.to_layout(ttnn.slice(g, (0, 0, 0, n + di), (1, 1, 1, n + di + hi)), RM, memory_config=DRAM)
+        else:
+            kw = self.idx_kw_mm(x)  # [1,1,32,di+hi]
+            k = ttnn.slice(kw, (0, 0, 0, 0), (1, 1, TILE, di))
+            w = ttnn.to_layout(ttnn.slice(kw, (0, 0, 0, di), (1, 1, 1, di + hi)), RM)  # [1,1,1,hi]
         k = ttnn.layer_norm(k, epsilon=1e-6, weight=self.k_norm_w, bias=self.k_norm_b, compute_kernel_config=ctx.hifi4)
         k = self._rope_cols(k, step)  # row 0 the token's key
         k_row = ttnn.slice(k, (0, 0, 0, 0), (1, 1, 1, di))  # [1,1,1,di] TILE
 
-        w = ttnn.to_layout(ttnn.slice(kw, (0, 0, 0, di), (1, 1, 1, di + hi)), RM)  # [1,1,1,hi]
-
-        q_a_tile = ttnn.to_layout(q_a, TL)  # [1,1,1(32),q_lora]
-        q_idx = self.idx_q_mm(q_a_tile)
-        q_idx = ttnn.reshape(ttnn.slice(q_idx, (0, 0, 0, 0), (1, 1, 1, hi * di)), (1, 1, hi, di))  # heads as rows
-        q_idx = self._rope_cols(q_idx, step)
-        q_idx = ttnn.reshape(ttnn.to_layout(q_idx, RM), (1, hi, 1, di))
+        if self.qkv_split:
+            q_a_tile = ttnn.slice(self._qkv_tiles, (0, 0, 0, 0), (1, 1, TILE, self.ql), memory_config=DRAM)
+        else:
+            q_a_tile = ttnn.to_layout(q_a, TL)  # [1,1,1(32),q_lora]
+        q_idx = self.idx_q_mm(q_a_tile)  # [1,1,32,hl * di], row 0
+        if self.idx_q_split:
+            # RoPE on the row (each head's first rope columns), then every chip's heads gathered in head order
+            hl = hi // ctx.tp
+            cos_row, sin_row = step.idx_cos_row, step.idx_sin_row
+            assert cos_row is not None, "the head-split indexer needs DecodeStep's idx_cos_row / idx_sin_row"
+            assert cos_row.shape[-1] == hl * di
+            rot = ttnn.matmul(q_idx, self.idx_rot_rows, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
+            q_idx = ttnn.add(ttnn.multiply(q_idx, cos_row), ttnn.multiply(rot, sin_row))
+            q_idx = ttnn.to_layout(ttnn.slice(q_idx, (0, 0, 0, 0), (1, 1, 1, hl * di)), RM, memory_config=DRAM)
+            q_idx = ttnn.all_gather(
+                q_idx, dim=3, cluster_axis=ctx.axis, topology=ttnn.Topology.Linear, memory_config=DRAM
+            )  # [1,1,1,hi * di]
+        else:
+            q_idx = ttnn.reshape(ttnn.slice(q_idx, (0, 0, 0, 0), (1, 1, 1, hi * di)), (1, 1, hi, di))  # heads as rows
+            q_idx = self._rope_cols(q_idx, step)
+            q_idx = ttnn.to_layout(q_idx, RM)
+        q_idx = ttnn.reshape(q_idx, (1, hi, 1, di))
         self.idx_state.update(k_row, w, q_idx, step)
 
     def _select(self, step: DecodeStep) -> ttnn.Tensor:
@@ -360,14 +512,45 @@ class GLM53MLADecode:
         """x the normed token: [1, 1, 32, D] bf16 TILE (row 0), or the [1, 1, 1, D] ROW_MAJOR row ``sharded_rmsnorm``
         writes -> attention output [1, 1, 32, D] TILE (row 0), all-reduced (``reduce``) or this chip's partial."""
         ctx, h = self.ctx, self.heads
-        if x.layout == RM:
+        if x.layout == TL and x.memory_config().is_sharded():
+            assert self.qkv_split, "a sharded TILE input is the split qkv matmul's activation (see input_mem)"
+            x_row = None  # the split path reads only the gathered projection row
+        elif x.layout == RM:
             x_row = x  # qkv_decode's input as is; the indexer (full layers only) takes it as a tile row
-            x = ttnn.to_layout(x, TL, memory_config=DRAM) if self.own_indexer else None
+            x = ttnn.to_layout(x, TL, memory_config=DRAM) if (self.own_indexer or self.qkv_split) else None
         else:
             x_row = ttnn.to_layout(ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, x.shape[-1])), RM)  # [1,1,1,D]
-        q, q_a = ttnn.experimental.deepseek.mla.qkv_decode(
-            x_row,
-            self.w_qkv_a,
+        if self.qkv_split:
+            # this chip's [q_a | c | k_rope (| k | weights)] columns, gathered on every chip as tiles (row 0 the token:
+            # x's padding rows are zero), which qkv_decode and the indexer read without a layout change
+            row = ttnn.all_gather(
+                self.qkv_a_mm(x), dim=3, cluster_axis=ctx.axis, topology=ttnn.Topology.Linear, memory_config=DRAM
+            )  # [1,1,32,per * tp] TILE
+            self._qkv_tiles = row
+            qkv_in, w_in = row, row
+        else:
+            qkv_in, w_in = x_row, self.w_qkv_a
+        # the indexer fused into qkv_decode (not when this step's indexer row is exported to a mirror)
+        fused_idx = self.own_indexer and hasattr(self, "k_norm_wb") and not self.idx_state.export_row
+        extra = {}
+        if self.q_tiled:
+            extra.update(q_heads_tiled=True, q_nope_out=self.q_nope_buf, q_rope_out=self.q_rope_buf)
+        if fused_idx:
+            s = self.idx_state
+            extra.update(
+                idx_wq_b=self.w_idx_q,
+                idx_q_heads=self.idx_heads // ctx.tp,
+                idx_head_dim=self.idx_dim,
+                idx_k_norm=self.k_norm_wb,
+                idx_key_cache=s.key_cache,
+                idx_page_table=s.page_table,
+                idx_w_out=s.w_buf,
+                idx_w_heads=self.idx_heads,
+                idx_k_eps=1e-6,
+            )
+        outs = ttnn.experimental.deepseek.mla.qkv_decode(
+            qkv_in,
+            w_in,
             self.w_q_b,
             self.kv_gamma,
             step.cos_row,
@@ -381,16 +564,36 @@ class GLM53MLADecode:
             num_heads=h,
             qk_head_dim=self.hd,
             epsilon=self.eps,
+            precomputed_qkv_a=self.qkv_split,
+            **extra,
         )
-        if self.own_indexer:
+        q, q_a = outs[0], outs[1]
+        if self.qkv_split:
+            q_a = None  # the op leaves q_a unwritten: the indexer slices it from self._qkv_tiles
+        if self.own_indexer and fused_idx:
+            # this chip's indexer heads (RoPE'd) gathered in head order; the key and head weights are already in place
+            q_idx = ttnn.all_gather(
+                outs[-1], dim=3, cluster_axis=ctx.axis, topology=ttnn.Topology.Linear, memory_config=DRAM
+            )  # [1,1,1,hi * di]
+            self.idx_state.update_fused(q_idx)
+        elif self.own_indexer:
             self._indexer(x, q_a, step)
         kv = self._select(step)
 
         # absorb: q_lat = q_nope @ W_uk per head; q = [q_lat | q_rope]
-        q = ttnn.to_layout(ttnn.reshape(q, (1, h, 1, self.hd)), TL)  # [1,h,1(32),hd]
-        q_nope = ttnn.slice(q, (0, 0, 0, 0), (1, h, 1, self.nope))
-        q_rope = ttnn.slice(q, (0, 0, 0, self.nope), (1, h, 1, self.hd))
-        q_lat = ttnn.matmul(q_nope, self.w_uk, compute_kernel_config=ctx.hifi4, memory_config=DRAM)  # [1,h,1,kvl]
+        if self.q_tiled:
+            q_nope, q_rope = outs[0], outs[2]  # [1,h,1(32),nope] / [1,h,1(32),rope] TILE
+        else:
+            q = ttnn.to_layout(ttnn.reshape(q, (1, h, 1, self.hd)), TL)  # [1,h,1(32),hd]
+            q_nope = ttnn.slice(q, (0, 0, 0, 0), (1, h, 1, self.nope))
+            q_rope = ttnn.slice(q, (0, 0, 0, self.nope), (1, h, 1, self.hd))
+        q_lat = ttnn.matmul(
+            q_nope,
+            self.w_uk,
+            compute_kernel_config=ctx.hifi4,
+            memory_config=DRAM,
+            **({"core_grid": self.absorb_grid} if self.absorb_grid else {}),
+        )  # [1,h,1,kvl]
         q = ttnn.permute(ttnn.concat([q_lat, q_rope], dim=-1), (0, 2, 1, 3))  # [1,1,h,kvl+rope]
 
         if FLASH_MQA:
