@@ -1,4 +1,4 @@
-# task #1203 notes (times PST; rewritten 00:55 PST 12-03)
+# task #1203 notes (times PST; rewritten 00:55 PST 12-03, LightX2V reading added 01:12 PST)
 
 Scope (coordinator's steers of 23:41 12-02 and 00:46 12-03): only the chained test of user msg #2710. Four
 first+last-frame clips, 10 s, 1344x768, each from the previous clip's last frame, LightX2V (h3-fast as served) against
@@ -40,6 +40,26 @@ No chain job was in line before 00:13:38 PST: 16 submits were refused by the TTP
   diff/<arm>-<raw|pin>-join<k>-diff-slow4x.mp4, <arm>-chain4.mp4, <arm>-chain4-pin.mp4, TABLE.txt, joins-*.png.
 - mtest1203.sh: tries every mode on task #1205's two clips; outputs /home/smarton/fasth3/data/t1203/mtest/.
 - All CPU batches through harness/bin/fasth3-cpu (one at a time per task; a second one waits for the first).
+
+## LightX2V chain alone (read 01:10 PST 12-03, run 4431; job 371 ran 00:54:41-00:59:23 PST, 282 s)
+- Flashes: none in any reading (no frame 3.0 grey levels off its neighbours, joins or inside).
+- Join as rendered (no pin): clip k+1's frame 0 is 1.0-1.8 grey levels darker than clip k's last frame; join change
+  2.0-2.1x the inside median (raw), 2.3-2.8x (x264); 8-frame brightness step -0.5 to -0.8. With serving's frame-0 pin
+  (pin-x264): 0.72/0.83/0.83x, step +0.05 to +0.08: a clean join, luma sinks about 1 level over the new clip's first 8
+  frames.
+- Static shimmer: 'leaves' window in the first 24 frames of a clip 0.30-0.51 (x264) against 0.17-0.18 for the rest;
+  24 after / 24 before a join: leaves 4.4, 2.7, 2.0, sign text 1.8, 1.5, 1.25. No growth over the chain (clip 4 /
+  clip 1 = 1.03), no sharpness decay, drift under about 1.3 levels.
+- The look (not judged by RULE.txt, "motion inside a clip"; report it beside the verdict): a pose flip early in the
+  clip. Clips 2 and 4 (start = side-on hedgehog, end picture first.jpg) hold the start pose to frame 9, flip the face in
+  one frame (9 to 10), body jumps over frames 10-13; frame change d at frames 8..13: clip 2 = 4.19 7.49 5.63 6.10 5.69
+  6.64, clip 4 = 2.29 5.42 3.51 3.57 3.21 (inside median about 0.9). Clip 1 morphs the face over frames 0-3 (d 2.98 0.28
+  2.73 1.98), clip 3 opens the eyes over frames 0-4 and shuts the mouth at 9 to 10. Tiles X/stills/lx-snap-k<k>-
+  hedgehog-f0-15.png. For the h3-10eros arm: `fasth3-cpu bash tt-project/t1203/snap.sh erd er`, then compare the same
+  frames and d (X/read/er-raw.npz key d, 243 per clip minus the joins: 972 mean luma, 971 d).
+- The served clip's mod-8 near-duplicate pattern is not in these renders (d by frame mod 8 flat over frames 24-241).
+- Sent: ttp note (01:10 PST), note for task #1205 (snap, mod 8), `ttp obligation progress o463`.
+- At 01:08 PST job 377 (h3-10eros chain) was 1st in line behind another project's job 375 (25 min, began 01:05:36).
 
 ## Next (the run that wakes on the .done files)
 1. Look at X/stills and X/diff for both arms (crops and difference videos first, numbers after), read X/TABLE.txt.
