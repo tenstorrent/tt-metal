@@ -324,6 +324,35 @@ def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch
     return out
 
 
+def _expk_stamp_stats(s: torch.Tensor) -> dict:
+    """Per-core stamps of the expert kernel (expert_kernel.CFG["stamp"]; one device) -> load-balance summary in wall
+    clock ticks from the earliest reader start: plan time, first output, end; least-squares end ~ a * tiles + b *
+    units + c over the cores that did work."""
+    s = (s.to(torch.int64) & 0xFFFFFFFF).reshape(-1, expert_kernel.STAMP_WORDS)
+    units, tiles = s[:, 1].double(), s[:, 2].double()
+    t0 = s[:, 3].min()
+    rel = lambda col: ((s[:, col] - t0) & 0xFFFFFFFF).double()  # noqa: E731
+    end, plan, first_out = rel(7), ((s[:, 4] - s[:, 3]) & 0xFFFFFFFF).double(), rel(6)
+    busy = tiles > 0
+    out = {
+        "cores": int(s.shape[0]), "busy_cores": int(busy.sum()), "units": int(units.sum()), "tiles": int(tiles.sum()),
+        "tiles_max": int(tiles.max()), "units_max": int(units.max()), "plan_ticks_max": int(plan.max()),
+        "end_ticks_max": int(end.max()), "end_ticks_mean_busy": int(end[busy].mean()) if busy.any() else 0,
+        "end_ticks_min_busy": int(end[busy].min()) if busy.any() else 0,
+        "first_out_ticks_mean": int(first_out[busy].mean()) if busy.any() else 0,
+    }  # fmt: skip
+    if busy.sum() >= 4:
+        a = torch.stack([tiles[busy], units[busy], torch.ones(int(busy.sum()), dtype=torch.float64)], 1)
+        coef = torch.linalg.lstsq(a, end[busy].unsqueeze(1)).solution.flatten()
+        out["fit_ticks_per_tile"], out["fit_ticks_per_unit"], out["fit_ticks_const"] = [round(v, 1) for v in coef.tolist()]
+    samples, throttled = s[:, 8].sum().item(), s[:, 9].sum().item()
+    out["throttled_frac"] = round(throttled / max(samples, 1), 4)  # firmware matmul throttle flag while waiting
+    out["throttle_flag_end"] = sorted(set(s[:, 10].tolist()))[:4]
+    worst = int(end.argmax())
+    out["worst_core"] = {"tiles": int(tiles[worst]), "units": int(units[worst])}
+    return out
+
+
 @GALAXY
 @pytest.mark.timeout(1500)
 def test_expert_kernel_time(mesh_device):
@@ -446,6 +475,10 @@ def test_expert_kernel_time(mesh_device):
                     ttnn.deallocate(core._routed_rows(x_rm, x_row_index, counts, n))
                 ttnn.synchronize_device(mesh_device)
                 res[f"routed_rows_ms[{spec}]"] = round((time.time() - t0) * 100, 3)
+                if expert_kernel.CFG["stamp"]:
+                    res[f"stamps[{spec}]"] = _expk_stamp_stats(
+                        ttnn.to_torch(ttnn.get_device_tensors(expert_kernel.LAST_STAMP[0])[0]))
+                    logger.info(f"EXPERT KERNEL stamps [{spec}]: {res[f'stamps[{spec}]']}")
                 o = first(core._fused_experts(x_all, wl, mask)).flatten()
                 res[f"pcc_vs_off[{spec}]"] = round(torch.corrcoef(torch.stack([o, b]))[0, 1].item(), 8)
             except Exception as ex:  # noqa: BLE001 - e.g. L1 too small for a configuration

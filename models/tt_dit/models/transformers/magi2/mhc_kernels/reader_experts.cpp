@@ -48,6 +48,9 @@ void kernel_main() {
     const auto gu_acc = TensorAccessor(gu_args, gu_addr, TILE_BYTES);
     const auto dn_acc = TensorAccessor(dn_args, dn_addr, TILE_BYTES);
 
+#if EX_STAMP
+    const uint32_t t_start = get_timestamp_32b();
+#endif
     Noc noc;
     CircularBuffer cbx(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbplan(cb_plan), cbcnt(cb_cnt), cbidx(cb_idx);
 
@@ -61,9 +64,17 @@ void kernel_main() {
     const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
     cbplan.reserve_back(1);
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
+#if EX_DIAG & 4  // diagnostic: plan only
+    const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, plan + 1);
+#else
     const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, plan + 1);
+#endif
     ASSERT(units <= EX_PLAN_CAP);
     plan[0] = units;
+#if EX_STAMP
+    plan[1 + experts_plan::kUnitWords * EX_PLAN_CAP] = t_start;
+    plan[2 + experts_plan::kUnitWords * EX_PLAN_CAP] = get_timestamp_32b();
+#endif
     cbplan.push_back(1);
 
     cbidx.reserve_back(1);
@@ -71,16 +82,18 @@ void kernel_main() {
 
     auto read_block = [&](uint32_t g, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
+        cbdn.reserve_back(DN_TILES);
+#if !(EX_DIAG & 1)  // diagnostic: no weight reads
         const uint32_t gu_page = (g * EX_J + j) * GU_TILES;
         for (uint32_t i = 0; i < GU_TILES; ++i) {
             noc.async_read(gu_acc, cbgu, TILE_BYTES, {.page_id = gu_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
-        cbdn.reserve_back(DN_TILES);
         const uint32_t dn_page = (g * HT + j * EX_NB) * EX_DT;
         for (uint32_t i = 0; i < DN_TILES; ++i) {
             noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
         noc.async_read_barrier();
+#endif
         cbgu.push_back(GU_TILES);
         cbdn.push_back(DN_TILES);
     };

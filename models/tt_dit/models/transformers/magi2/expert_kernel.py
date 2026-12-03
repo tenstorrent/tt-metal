@@ -34,10 +34,20 @@ CFG = {
     "xrows": int(os.environ.get("MAGI2_EXPK_XROWS", "2")),
     "wcost": int(os.environ.get("MAGI2_EXPK_WCOST", "3")),  # deal cost of an expert piece (weight read), row tiles
     "il": int(os.environ.get("MAGI2_EXPK_IL", "0")),  # 1: gate / up of block j + 1 interleaved with the down of j
+    # SwiGLU SFPU routine: 0 the op's (swiglu_sfpu.h); 1 the same math in fewer instructions; 2 with the exp_21f exp
+    "act": int(os.environ.get("MAGI2_EXPK_ACT", "0")),
+    "rowmop": int(os.environ.get("MAGI2_EXPK_ROWMOP", "0")),
+    "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
+    # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
+    "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
+    "stamp": 0,  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
 }
 
 _PROGRAMS: dict[tuple, tuple] = {}
+LAST_STAMP: list = []  # [stamp tensor] of the last routed_experts call with CFG["stamp"]
+CB_STAMP = 9
+STAMP_WORDS = 16
 
 
 def _layouts(tensors) -> str:
@@ -77,12 +87,19 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     device = x_rm.device()
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-    io = [x_rm, x_row_index, counts, gu, dn, y]
+    stamp = None
+    if CFG["stamp"]:
+        grid = device.compute_with_storage_grid_size()
+        stamp = ttnn.allocate_tensor_on_device(ttnn.Shape([grid.x * grid.y, STAMP_WORDS]), ttnn.uint32,
+                                               ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        LAST_STAMP[:] = [stamp]
+    io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + [y]
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash
-    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"], _layouts(io))
+    key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, CFG["noact"], CFG["diag"],
+           CFG["stamp"], CFG["act"], CFG["rowmop"], CFG["wbuf"], _layouts(io))  # fmt: skip
     kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il)
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
-    kernels[1].common_runtime_args = [y.buffer_address()]
+    kernels[1].common_runtime_args = [y.buffer_address()] + ([stamp.buffer_address()] if stamp is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
@@ -320,7 +337,9 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
 
 
 def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
-    x_rm, x_row_index, counts, gu, dn, y = io
+    x_rm, x_row_index, counts, gu, dn = io[:5]
+    y = io[-1]
+    stamp = io[5] if len(io) == 7 else None
     device = x_rm.device()
     grid = device.compute_with_storage_grid_size()
     ncores = grid.x * grid.y
@@ -331,7 +350,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(CFG["noact"])),
-        ("EX_XN", str(x_rm.shape[0])),
+        ("EX_XN", str(x_rm.shape[0])), ("EX_DIAG", str(CFG["diag"])), ("EX_ACTFN", str(CFG["act"])), ("EX_ROWMOP", str(CFG["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page):
@@ -347,20 +366,22 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
     gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_GU, 2 * gu_tiles, ttnn.bfloat16, BF16_TILE),
-        cb(CB_DN, 2 * dn_tiles, ttnn.bfloat16, BF16_TILE),
+        cb(CB_GU, CFG["wbuf"] * gu_tiles, ttnn.bfloat16, BF16_TILE),
+        cb(CB_DN, CFG["wbuf"] * dn_tiles, ttnn.bfloat16, BF16_TILE),
         cb(CB_X, mt_max * dt, ttnn.bfloat16, BF16_TILE),
         cb(CB_H, (2 if il else 1) * mt_max * nb, ttnn.bfloat16, BF16_TILE),
         cb(CB_PART, mt_max * dt, ttnn.float32, F32_TILE),
         cb(CB_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_PLAN, 1, ttnn.uint32, rounded(4 * (1 + 4 * plan_cap))),
+        cb(CB_PLAN, 1, ttnn.uint32, rounded(4 * (1 + 4 * plan_cap + 2))),  # + 2 words: the reader's stamps
         cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups)),
         cb(CB_IDX, 1, ttnn.uint32, rounded(4 * mt_max * TILE + 128)),
     ]
+    if stamp is not None:
+        cbs.append(cb(CB_STAMP, 1, ttnn.uint32, 4 * STAMP_WORDS))
     acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
     reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_rm) + acc(x_row_index) + acc(counts)
     reader_ct += acc(gu) + acc(dn)
-    writer_ct = [CB_OUT, CB_PLAN] + acc(y)
+    writer_ct = [CB_OUT, CB_PLAN, CB_STAMP] + acc(y) + (acc(stamp) if stamp is not None else [])
     compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -372,7 +393,8 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
                               common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(), defines=defines),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_experts.cpp"), core_ranges=cores,
                               compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                              common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=defines),
+                              common_runtime_args=[0] * (2 if stamp is not None else 1),
+                              config=ttnn.WriterConfigDescriptor(), defines=defines),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_experts.cpp"), core_ranges=cores,
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                               defines=defines),

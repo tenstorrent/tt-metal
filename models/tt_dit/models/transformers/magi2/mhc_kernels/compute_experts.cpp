@@ -23,6 +23,54 @@
 #include "api/dataflow/circular_buffer.h"
 #ifdef TRISC_PACK
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
+
+// EX_ACTFN 1 / 2: the same SwiGLU-OAI (clamp 7, alpha 1.702, up + 1) with fewer SFPU instructions: clamps by
+// min / max instead of predicated moves, the gate also clamped below at -50 so exp(-alpha gate) <= e^85.1 stays finite
+// and the exp needs no overflow / underflow guards (below -50 the output is ~1e-36 instead of 0), the exp constants
+// log2(e) and -ln2_hi from programmable registers. 1: the same fp32 exp (Juffa) and reciprocal (2 Newton steps) as the
+// op, so the same values; 2: the exp_21f exp (fewer instructions, ~2^-21 relative error).
+namespace ckernel::sfpu {
+template <int ITERATIONS, int MODE>
+inline void calculate_swiglu_oai_lean(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
+    constexpr uint dst_tile_size = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
+        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
+        gate = sfpi::clamp(gate, -50.0f, 7.0f);
+        up = sfpi::clamp(up, -7.0f, 7.0f);
+        up = up + 1.0f;
+        const sfpi::vFloat neg_x = gate * -1.702f;  // -(alpha * gate), exactly
+        sfpi::vFloat e;
+        if constexpr (MODE == 1) {
+            e = _sfpu_exp_fp32_accurate_<true /*unsafe*/>(
+                neg_x, sfpi::vConstFloatPrgm1, sfpi::vConstFloatPrgm2, EXP_FP32_P0, EXP_FP32_P1);
+        } else {
+            e = _sfpu_exp_21f_bf16_unsafe_<true>(neg_x);
+        }
+        const sfpi::vFloat sig = sfpu_reciprocal_iter<2>(1.0f + e);
+        const sfpi::vFloat glu = gate * sig;
+        sfpi::dst_reg[out_tile_idx * dst_tile_size] = up * glu;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+
+FORCE_INLINE void swiglu_act_init() {
+    ckernel::llk_math_eltwise_binary_sfpu_swiglu_init();
+#if EX_ACTFN
+    sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_FP32_LOG2E;
+    sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+#endif
+}
+
+FORCE_INLINE void swiglu_act(uint32_t gate, uint32_t up, uint32_t out) {
+#if EX_ACTFN
+    SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_swiglu_oai_lean, (8, EX_ACTFN), gate, up, out,
+                     ckernel::VectorMode::RC);
+#else
+    ckernel::llk_math_eltwise_binary_sfpu_swiglu<true>(gate, up, out);
+#endif
+}
 #endif
 
 namespace {
@@ -46,6 +94,14 @@ constexpr uint32_t H_MAX = EX_MTMAX * NB;
 constexpr uint32_t P_MAX = EX_MTMAX * DT;
 constexpr uint32_t DN_CT = 4;  // down output tiles per dest acquire (fp32 half-sync dest: 4 tiles)
 
+#if EX_DIAG & 2  // diagnostic: no matmuls / activation (data movement and packing only)
+#define EX_MM(...)
+#define EX_ACT 0
+#else
+#define EX_MM(...) matmul_block_k<EX_ROWMOP != 0>(__VA_ARGS__)
+#define EX_ACT !EX_NOACT
+#endif
+
 FORCE_INLINE void drain_packer() { PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK)); }
 
 // broadcast a value read by UNPACK to MATH and PACK
@@ -63,7 +119,7 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gu, cb_h);
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+    PACK((swiglu_act_init()));
 
     CircularBuffer cbxrm(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbx(cb_x), cbh(cb_h), cbpart(cb_part), cbout(cb_out),
         cbplan(cb_plan);
@@ -105,16 +161,18 @@ void kernel_main() {
             reconfig_data_format(cb_gu, cb_x);
             pack_reconfig_data_format(cb_h);
             PACK((llk_pack_reconfig_l1_acc(0)));
-            matmul_block_init(cb_x, cb_gu, 0, 4, 1, DT);
+            matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
             for (uint32_t s = 0; s < NB / 2; ++s) {
                 tile_regs_acquire();
-                matmul_block_k(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+                EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
                 tile_regs_commit();
                 tile_regs_wait();
+#if EX_ACT
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(0, 1, 0)));
-                PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(2, 3, 2)));
+                PACK((swiglu_act(0, 1, 0)));
+                PACK((swiglu_act(2, 3, 2)));
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
                 pack_tile<true>(0, cb_h, m * NB + 2 * s);
                 pack_tile<true>(2, cb_h, m * NB + 2 * s + 1);
                 tile_regs_release();
@@ -125,10 +183,10 @@ void kernel_main() {
             reconfig_data_format(cb_dn, cb_h);
             pack_reconfig_data_format(cb_part);
             PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
-            matmul_block_init(cb_h, cb_dn, 0, DN_CT, 1, NB);
+            matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
             for (uint32_t c = 0; c < DT; c += DN_CT) {
                 tile_regs_acquire();
-                matmul_block_k(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t i = 0; i < DN_CT; ++i) {
@@ -175,18 +233,18 @@ void kernel_main() {
             reconfig_data_format(cb_gu, cb_x);
             pack_reconfig_data_format(cb_h);
             PACK((llk_pack_reconfig_l1_acc(0)));
-            matmul_block_init(cb_x, cb_gu, 0, 4, 1, DT);
+            matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
             cbh.reserve_back(H_MAX);
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t s = 0; s < NB / 2; ++s) {
                     tile_regs_acquire();
-                    matmul_block_k(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+                    EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
                     tile_regs_commit();
                     tile_regs_wait();
-#if !EX_NOACT  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
+#if EX_ACT  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(0, 1, 0)));
-                    PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(2, 3, 2)));
+                    PACK((swiglu_act(0, 1, 0)));
+                    PACK((swiglu_act(2, 3, 2)));
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #endif
                     pack_tile<true>(0, cb_h, m * NB + 2 * s);
@@ -202,11 +260,11 @@ void kernel_main() {
             reconfig_data_format(cb_dn, cb_h);
             pack_reconfig_data_format(cb_part);
             PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
-            matmul_block_init(cb_h, cb_dn, 0, DN_CT, 1, NB);
+            matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t c = 0; c < DT; c += DN_CT) {
                     tile_regs_acquire();
-                    matmul_block_k(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                     tile_regs_commit();
                     tile_regs_wait();
                     for (uint32_t i = 0; i < DN_CT; ++i) {
