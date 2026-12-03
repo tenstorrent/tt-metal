@@ -160,7 +160,9 @@ def test_sparse_sdpa_host_dispatch(device, name, h, s, t, topk, kv_dtype):
     kv_format = formats.BF16 if kv_dtype == ttnn.bfloat16 else formats.FP8_E4M3
 
     def call():
-        return ttnn.transformer.sparse_sdpa(q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=128)
+        return ttnn.transformer.sparse_sdpa(
+            q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=128
+        )
 
     _record(name, *_time_calls(device, call))
 
