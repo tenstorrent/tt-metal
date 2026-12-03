@@ -581,10 +581,12 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
 
     const auto arch = input.device()->arch();
 
-    // Quasar threads: R reader harts feed C NEOs, which feed W writer harts, on STRIDED rings (reader hart p feeds NEOs
-    // p, p + R, ...; writer hart w drains NEOs w, w + W, ...), so C is a multiple of R and W. Only the generic chain
-    // kernel and the plain interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches
-    // walk every page on each thread, so those programs (and temporary-buffer ones) keep one thread each.
+    // Quasar threads: R reader harts feed C NEOs, which feed W writer harts, on STRIDED rings. Thread t of N on a
+    // STRIDED ring takes entries t, t + N, ... in ring order, and every ring carries the core's tiles in order, so
+    // reader, compute and writer thread t each handle tiles start + t, start + t + N, ... The kernels rely only on
+    // that, which holds whenever R and W divide C (static_assert below). Only the generic chain kernel and the plain
+    // interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every page on
+    // each thread, so those programs (and temporary-buffer ones) keep one thread each.
     constexpr uint32_t kReaderThreads = 4;
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
