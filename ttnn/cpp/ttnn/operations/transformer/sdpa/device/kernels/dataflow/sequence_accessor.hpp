@@ -5,7 +5,13 @@
 // A virtual per-head concatenation of tile-padded segments. Segment boundaries
 // change addresses and padding masks, never softmax-state lifetime.
 // Pages are 32x32 tiles, DHt per 32-row sequence tile.
-template <uint32_t PrimaryRows, uint32_t JointRows, uint32_t ChunkRows, typename Primary, typename Joint, uint32_t DHt = 4>
+template <
+    uint32_t PrimaryRows,
+    uint32_t JointRows,
+    uint32_t ChunkRows,
+    typename Primary,
+    typename Joint,
+    uint32_t DHt = 4>
 struct SequenceAccessor {
     static constexpr bool has_partial_rows = PrimaryRows % 32 != 0 || JointRows % 32 != 0;
     static constexpr uint32_t primary_rows = ((PrimaryRows + 31) / 32) * 32;
@@ -46,7 +52,13 @@ struct SequenceAccessor {
     }
 };
 
-template <uint32_t PrimaryRows, uint32_t JointRows, uint32_t ChunkRows, uint32_t DHt = 4, typename Primary, typename Joint>
+template <
+    uint32_t PrimaryRows,
+    uint32_t JointRows,
+    uint32_t ChunkRows,
+    uint32_t DHt = 4,
+    typename Primary,
+    typename Joint>
 auto sequence_accessor(Primary primary, Joint joint) {
     return SequenceAccessor<PrimaryRows, JointRows, ChunkRows, Primary, Joint, DHt>{primary, joint};
 }

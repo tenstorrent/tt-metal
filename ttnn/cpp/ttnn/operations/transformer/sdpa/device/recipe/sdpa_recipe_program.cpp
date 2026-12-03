@@ -63,8 +63,7 @@ uint32_t recipe_dense_q_tiles(const std::optional<SDPAProgramConfig>& program_co
 
 uint32_t recipe_dense_k_tiles(const std::optional<SDPAProgramConfig>& program_config) {
     const uint32_t k_chunk = program_config ? program_config->k_chunk_size : 512;
-    TT_FATAL(
-        k_chunk % 32 == 0 && k_chunk >= 32, "Named SDPA recipes support tile-aligned K chunks, got {}", k_chunk);
+    TT_FATAL(k_chunk % 32 == 0 && k_chunk >= 32, "Named SDPA recipes support tile-aligned K chunks, got {}", k_chunk);
     return k_chunk / 32;
 }
 
@@ -408,8 +407,7 @@ void validate_recipe_mask(const Tensor& q, const Tensor& k, const Tensor& mask, 
         k.logical_shape());
     const auto& mp = mask.padded_shape();
     TT_FATAL(
-        mp[0] == ms[0] && mp[1] == ms[1] && mp[2] == ((ms[2] + 31) / 32) * 32 &&
-            mp[3] == ((ms[3] + 31) / 32) * 32,
+        mp[0] == ms[0] && mp[1] == ms[1] && mp[2] == ((ms[2] + 31) / 32) * 32 && mp[3] == ((ms[3] + 31) / 32) * 32,
         "SDPA recipe attn_mask only supports minimal tile padding");
 }
 
@@ -788,7 +786,8 @@ ProgramDescriptor recipe_program(
         program.cbs.push_back(CBDescriptor{
             .total_size = groups * group_bytes,
             .core_ranges = grid,
-            .format_descriptors = {{.buffer_index = kRecipeMaskCb, .data_format = mask_format, .page_size = mask_page}}});
+            .format_descriptors = {
+                {.buffer_index = kRecipeMaskCb, .data_format = mask_format, .page_size = mask_page}}});
         auto& compute_args = program.kernels.front().named_compile_time_args;
         set_named_arg(compute_args, "recipe_mask", 1);
         if (attn_mask) {
@@ -1164,8 +1163,9 @@ std::pair<uint64_t, std::optional<RecipeL1Estimate>> recipe_l1_need(
     const RecipeDenseOptions& options);
 }  // namespace
 
-// The L1 a recipe layout may use (recipe_program's l1_budget). The cap is the blocking chooser's preferred layout (recipe_l1_bytes: double-buffered
-// mask groups and the fused CBs), which is never below the layout recipe_program builds.
+// The L1 a recipe layout may use (recipe_program's l1_budget). The cap is the blocking chooser's preferred layout
+// (recipe_l1_bytes: double-buffered mask groups and the fused CBs), which is never below the layout recipe_program
+// builds.
 uint64_t recipe_l1_budget(
     const std::vector<std::array<Tensor, 3>>& segments,
     const PrecisionPolicy& policy,

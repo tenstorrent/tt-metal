@@ -105,8 +105,7 @@ void validate_dense_recipe(const SDPAParams& attrs, const SDPAInputs& tensors, c
             nk,
             map_shape);
     }
-    TT_FATAL(
-        !attrs.output_concat_heads || !chunked, "output_concat_heads is not supported with chunked prefill");
+    TT_FATAL(!attrs.output_concat_heads || !chunked, "output_concat_heads is not supported with chunked prefill");
     if (attrs.use_mla && tensors.v) {
         // Multi-latent attention with its own V: each Q head reads V head h / (H / Hv).
         const uint32_t nqh = tensors.q.logical_shape()[1], nvh = tensors.v->logical_shape()[1];

@@ -449,11 +449,7 @@ inline void _llk_math_matmul_uninit_no_mop_()
 // INNER_HALF replays only the first half of a full-tile high-fidelity image: its first 8 MVMULs cover every
 // output face with inner indices 0-15, so a matmul whose in0 columns 16-31 (in1 rows 16-31) are zero needs
 // no more (the counters are reset after the replay either way).
-template <
-    MathFidelity math_fidelity,
-    int THROTTLE_LEVEL = 0,
-    int PHASES = get_math_num_fidelity_phases(math_fidelity),
-    bool INNER_HALF = false>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, int PHASES = get_math_num_fidelity_phases(math_fidelity), bool INNER_HALF = false>
 inline void _llk_math_matmul_no_mop_(
     std::uint32_t dst_index,
     const std::uint32_t ct_dim         = 1,

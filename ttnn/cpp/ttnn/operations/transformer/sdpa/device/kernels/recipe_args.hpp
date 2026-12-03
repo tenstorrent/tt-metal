@@ -13,9 +13,9 @@ namespace sdpa_recipe_args {
 constexpr uint32_t kReaderQ = 0, kReaderK = 1, kReaderV = 2;
 constexpr uint32_t kReaderMask = 3;
 constexpr uint32_t kReaderSink = 4;
-constexpr uint32_t kReaderJointQ = 5;  // joint Q, K, V: 5, 6, 7
-constexpr uint32_t kReaderQOffset = 8;    // key ranges: device Q offset (chunk_start_idx / windowed Q offset tensor)
-constexpr uint32_t kReaderSegments = 9;   // key ranges: cu_window_seqlens
+constexpr uint32_t kReaderJointQ = 5;      // joint Q, K, V: 5, 6, 7
+constexpr uint32_t kReaderQOffset = 8;     // key ranges: device Q offset (chunk_start_idx / windowed Q offset tensor)
+constexpr uint32_t kReaderSegments = 9;    // key ranges: cu_window_seqlens
 constexpr uint32_t kReaderPageTable = 10;  // key ranges: page table
 constexpr uint32_t kReaderCommonArgs = 11;
 
