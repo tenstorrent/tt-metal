@@ -1,0 +1,158 @@
+"""pone perf-trace G1 of the traced chunk path WITH THE STORE (DS41_STORE=paged: P's chunk rows also go to rel7's pool and key
+slabs, rel7's tt/p_store.PagedPStore, standalone as in store's test_p_store_time): PInProc.prefill_store over one request
+of ST_CHUNKS whole chunks, user USER.
+  E1, E2: eager (E2 the reference; E1 == E2 the determinism check);
+  T1:     enable_ptraces + ptrace_capture (each kind captured at its first chunk, then replayed);
+  T2:     frozen, every chunk a replay.
+After each pass: the user's pool latents of every KV source (rel7's paged_gather_rows over the page table, every column of the
+user's mesh row), the key owners' k_cache / k_head (whole tensors) and P's window rings. T1 / T2 == E2 bit-equal?
+The store's key ids: PONE_STORE_KEY_IDS (default here: refresh, exact ids as device data: store's trace-ready mode).
+'PONE_STRACE {json}'. Env: ST_CHUNKS (4), PONE_STORE_KEY_IDS, P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+import numpy as np
+import pytest
+import torch
+
+import ttnn
+from models.demos.common.bringup.testing.harness import spec
+
+S = spec()
+MESH = (4, 8)
+NCH = int(os.environ.get("ST_CHUNKS", "4"))
+REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
+OUT = os.environ.get("PT_OUT", "/tmp")
+
+
+def _params():
+    from models.demos.deepseek_v41_flash_d_p.bringup.hooks import device_params
+
+    p = dict(device_params(S))
+    p["fabric_config"] = getattr(ttnn.FabricConfig, os.environ.get("BRINGUP_FABRIC", "FABRIC_1D_RING"))
+    p["trace_region_size"] = REGION
+    return p
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param(MESH, _params(), id="4x8-strace")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(3 * 3600)
+def test_pone_store_trace(mesh_device, device_params, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_p_store_device as SD
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    from pf_two_node.p7_inproc import PInProc
+
+    md = mesh_device
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_IDS_CALLER", "1")
+    if os.environ.get("PONE_STORE_KEY_IDS") is None:
+        monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
+    if os.environ.get(settings.env_name("ENGRAM_TABLE")) is None:
+        monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
+    chunk = int(S.get("target.chunk"))
+    cap = NCH * chunk
+    max_seq = -(-max(cap + chunk, 131072) // chunk) * chunk
+    if os.environ.get("PT_ART"):  # (the runtime loads its own spec: the art override there too)
+        from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+        orig = AD.bringup_spec
+
+        def _spec_art():
+            s = orig()
+            s.data.setdefault("paths", {})["art"] = os.environ["PT_ART"]
+            return s
+
+        monkeypatch.setattr(AD, "bringup_spec", _spec_art)
+    monkeypatch.setitem(S.data["target"], "seq", max_seq)
+    t0 = time.time()
+    P = PInProc(md, nslot=1, max_seq=max_seq)
+    settings.refresh()
+    rt = P.runtime
+    d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(cap + 256) // 128))
+    store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
+    store.warm()
+    user, mrow = SD.USER, SD.USER // SD.U
+    hdr = dict(
+        chunk=chunk,
+        chunks=NCH,
+        build_s=round(time.time() - t0, 1),
+        key_ids=os.environ.get("PONE_STORE_KEY_IDS"),
+        user=user,
+        layers=P.n_layers,
+    )
+    print(f"PONE_STRACE build {json.dumps(hdr)}", flush=True)
+    g = torch.Generator().manual_seed(29)
+    ids = torch.randint(100, 120000, (cap + 1,), generator=g, dtype=torch.int64).numpy()
+
+    def snap():
+        out = {}
+        for L in sorted(PS.SRC_RATIO):
+            if L >= P.n_layers:
+                continue
+            e = torch.arange(cap // PS.SRC_RATIO[L])
+            cols = d.gather(d.pool.phys_rows(user, L, e), mrow)
+            out[f"lat{L}"] = torch.stack([cols[c] for c in range(len(cols))])
+        for L, o in d.index_owner.items():
+            for nm in ("k_cache", "k_head"):
+                out[f"{nm}{L}"] = torch.cat(
+                    [ttnn.to_torch(t).float().reshape(-1) for t in ttnn.get_device_tensors(getattr(o, nm))]
+                )
+        st = rt.state(P.kv, 0)
+        for i, c in st.window.items():
+            r = getattr(c, "ring", None)
+            if r is not None and getattr(r, "t", None) is not None:
+                out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
+        return out
+
+    def run(name, rid):
+        tw = time.time()
+        tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user)
+        ttnn.synchronize_device(md)
+        wall = round((time.time() - tw) * 1e3 / NCH, 2)
+        sn = snap()
+        store.pool.release(int(user))
+        store.pool.sync_page_table()
+        print(f"PONE_STRACE pass {name} {wall} ms a chunk (prefill_store {tm})", flush=True)
+        return sn, wall
+
+    def diff(a, b):
+        bad = sorted(k for k in a if k not in b or not torch.equal(a[k], b[k]))
+        return dict(equal=not bad, differ=bad[:20], n=len(a))
+
+    rec = dict(hdr)
+    try:
+        e1, _ = run("E1", 7500)
+        e2, rec["eager_ms"] = run("E2", 7501)
+        rec["eager_deterministic"] = diff(e1, e2)
+        rt.enable_ptraces()
+        rt.ptrace_capture = True
+        t1, rec["t1_ms"] = run("T1", 7502)
+        rt.ptrace_capture = False
+        rt.ptraces.freeze()
+        rec["t1_vs_eager"] = diff(t1, e2)
+        t2, rec["traced_ms"] = run("T2", 7503)
+        rec["t2_vs_eager"] = diff(t2, e2)
+        rec["keys"] = [str(k) for k in rt.ptraces.traces]
+        rec["stats"] = dict(rt.ptraces.stats)
+        rec["why_eager"] = dict(rt.ptrace_why)
+    except Exception as e:  # noqa: BLE001 - a blocker is a finding
+        import traceback
+
+        rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
+        print("PONE_STRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True)
+    print(f"PONE_STRACE {json.dumps(rec)}", flush=True)
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "pone_strace.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+    if getattr(rt, "ptraces", None) is not None:
+        rt.ptraces.release_all()
+    assert "error" not in rec, rec["error"]
