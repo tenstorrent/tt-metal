@@ -141,25 +141,25 @@ Tensor sdpa(
     std::optional<ttnn::operations::transformer::SDPAPrecision> precision) {
     using OperationType = ttnn::prim::SDPAOperation;
     OperationType::operation_attributes_t attrs{
-            .scale = scale,
-            .output_mem_config = output_mem_config,
-            .program_config = std::move(program_config),
-            .is_causal = is_causal,
-            .chunk_start_idx = chunk_start_idx,
-            .chunk_start_idx_tensor = chunk_start_idx_tensor,
-            .compute_kernel_config = compute_kernel_config,
-            .use_mla = use_mla,
-            .head_dim_v = head_dim_v,
-            .sliding_window_size = sliding_window_size,
-            .windowed_mode = !cu_window_seqlens.has_value() ? WindowedMode::None
-                             : is_causal                    ? WindowedMode::Causal
-                                                            : WindowedMode::Bidirectional,
-            .windowed_q_token_offset = windowed_q_token_offset,
-            .paged_cache_geometry =
-                paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
-            .output_concat_heads = output_concat_heads,
-            .precision = precision.value_or(ttnn::operations::transformer::SDPAPrecision::STANDARD),
-        };
+        .scale = scale,
+        .output_mem_config = output_mem_config,
+        .program_config = std::move(program_config),
+        .is_causal = is_causal,
+        .chunk_start_idx = chunk_start_idx,
+        .chunk_start_idx_tensor = chunk_start_idx_tensor,
+        .compute_kernel_config = compute_kernel_config,
+        .use_mla = use_mla,
+        .head_dim_v = head_dim_v,
+        .sliding_window_size = sliding_window_size,
+        .windowed_mode = !cu_window_seqlens.has_value() ? WindowedMode::None
+                         : is_causal                    ? WindowedMode::Causal
+                                                        : WindowedMode::Bidirectional,
+        .windowed_q_token_offset = windowed_q_token_offset,
+        .paged_cache_geometry =
+            paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
+        .output_concat_heads = output_concat_heads,
+        .precision = precision.value_or(ttnn::operations::transformer::SDPAPrecision::STANDARD),
+    };
     OperationType::tensor_args_t tensor_args{
         .q = input_tensor_q,
         .k = input_tensor_k,

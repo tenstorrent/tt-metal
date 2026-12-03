@@ -39,8 +39,8 @@ static_assert(k_tiles % qk_subblock_w == 0 && vd_tiles % pv_subblock_w == 0);
 
 // Circular buffers (host: recipe_compute_program).
 constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_identity_scale = 3, cb_col_identity = 4, cb_recip_scratch = 5;
-constexpr uint32_t cb_qk = 6, cb_out_a = 8, cb_out_b = 9, cb_max_a = 10, cb_max_b = 11, cb_sum_a = 12,
-                   cb_sum_b = 13, cb_exp_max_diff = 14, cb_mask = 15, cb_out = 16;
+constexpr uint32_t cb_qk = 6, cb_out_a = 8, cb_out_b = 9, cb_max_a = 10, cb_max_b = 11, cb_sum_a = 12, cb_sum_b = 13,
+                   cb_exp_max_diff = 14, cb_mask = 15, cb_out = 16;
 
 // B-E: FP32 recipes process one Q tile row per group; paired BF16 recipes two (the host pads odd chunks).
 void recipe_run(uint32_t jobs) {

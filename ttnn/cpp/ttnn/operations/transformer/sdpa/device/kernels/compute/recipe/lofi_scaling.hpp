@@ -22,7 +22,8 @@ ALWI void recipe_output_scale_init(uint32_t out_cb, uint32_t scale_cb, uint32_t 
     }
 }
 
-ALWI void recipe_output_scale_tile(uint32_t out_cb, uint32_t scale_cb, uint32_t out_tile, uint32_t scale_tile, uint32_t dst) {
+ALWI void recipe_output_scale_tile(
+    uint32_t out_cb, uint32_t scale_cb, uint32_t out_tile, uint32_t scale_tile, uint32_t dst) {
     if constexpr (recipe::lofi) {
         MATH((llk_math_eltwise_binary<
               EltwiseBinaryType::ELWMUL,

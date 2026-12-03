@@ -120,8 +120,9 @@ FORCE_INLINE void write_recipe() {
     DataflowBuffer cb(16);
     if constexpr (krange) {
         // Key ranges (recipe_key_range.hpp): per Q chunk, the control page compute reads and the edge chunks' masks,
-        // before its output. The scalar Q offset (per-core arg), the Q offset tensor and cu_window_seqlens (common args,
-        // 0 when absent) read into this kernel's half of the scratch CB, and with Q slabs the slabs' first Q chunks.
+        // before its output. The scalar Q offset (per-core arg), the Q offset tensor and cu_window_seqlens (common
+        // args, 0 when absent) read into this kernel's half of the scratch CB, and with Q slabs the slabs' first Q
+        // chunks.
         constexpr uint32_t kr_cta0 = TensorAccessorArgs<3>().next_compile_time_args_offset();
         constexpr uint32_t kr_cta1 = next_args_offset<q_offset_page != 0, kr_cta0>();
         RecipeKeyRange<causal, window, segments> keys{
@@ -130,7 +131,8 @@ FORCE_INLINE void write_recipe() {
         if constexpr (q_offset_page != 0) {
             keys.q_offset = recipe_read_index_page(
                 noc,
-                TensorAccessor(TensorAccessorArgs<kr_cta0>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kWriterQOffset)),
+                TensorAccessor(
+                    TensorAccessorArgs<kr_cta0>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kWriterQOffset)),
                 0,
                 q_offset_page,
                 scratch);
@@ -138,7 +140,8 @@ FORCE_INLINE void write_recipe() {
         if constexpr (segments_page != 0) {
             recipe_read_index_page(
                 noc,
-                TensorAccessor(TensorAccessorArgs<kr_cta1>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kWriterSegments)),
+                TensorAccessor(
+                    TensorAccessorArgs<kr_cta1>(), get_common_arg_val<uint32_t>(sdpa_recipe_args::kWriterSegments)),
                 0,
                 segments_page,
                 scratch + RecipeScratch::Segments);
@@ -151,7 +154,9 @@ FORCE_INLINE void write_recipe() {
                 i < 16 ? kRecipeMaskExponents : kRecipeMaskedNibbles;
         }
         CircularBuffer rcb(key_range_cb), mcb(mask_cb);
-        const RecipeQSlabs<q_slab_jobs> slabs{{recipe_arg<q_slabs>(sdpa_recipe_args::kWriterSlab), recipe_arg<q_slabs>(sdpa_recipe_args::kWriterSlab + 1)}};
+        const RecipeQSlabs<q_slab_jobs> slabs{
+            {recipe_arg<q_slabs>(sdpa_recipe_args::kWriterSlab),
+             recipe_arg<q_slabs>(sdpa_recipe_args::kWriterSlab + 1)}};
         // This core's Q chunks in the snake deal (runtime arg 1: the core's index; reader_recipe.cpp).
         for (uint32_t qi = 0; qi < jobs; ++qi) {
             const uint32_t job = recipe_snake_job(first_job, qi, cores, batch_heads, q_jobs);
