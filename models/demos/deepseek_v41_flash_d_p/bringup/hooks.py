@@ -1137,7 +1137,8 @@ def batch_call_settings(env=None) -> tuple:
     # batch_call_apply refreshes it in a load-time snapshot);
     # PACKED_WARM_CONT1 (PB.FX: runtime.compile's packed warm-up set, read per compile call); INDEXER_BLOCK_SELECT /
     # _MIN / _MIN_PACKED (PB.BM: read per indexer call, refreshed like POS_DYNAMIC); MM_TUNED256 (PB.MM256: the 8192
-    # chunk's re-swept matmul configs, tt/mm_configs.py, read per call, refreshed like POS_DYNAMIC)
+    # chunk's re-swept matmul configs, tt/mm_configs.py, read per call, refreshed like POS_DYNAMIC);
+    # FFN_FEED_PORTS (PM.1: tt/ffn_feed.ports_beyond, read per mhc_post call, refreshed like POS_DYNAMIC)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1156,6 +1157,7 @@ def batch_call_settings(env=None) -> tuple:
         "INDEXER_BLOCK_SELECT_MIN",
         "INDEXER_BLOCK_SELECT_MIN_PACKED",
         "MM_TUNED256",
+        "FFN_FEED_PORTS",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1171,6 +1173,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["INDEXER_BLOCK_SELECT_MIN"] = _settings._read("INDEXER_BLOCK_SELECT_MIN")  # PB.BM: likewise
         _settings.snap["INDEXER_BLOCK_SELECT_MIN_PACKED"] = _settings._read("INDEXER_BLOCK_SELECT_MIN_PACKED")
         _settings.snap["MM_TUNED256"] = _settings._read("MM_TUNED256")  # PB.MM256: likewise
+        _settings.snap["FFN_FEED_PORTS"] = _settings._read("FFN_FEED_PORTS")  # PM.1: likewise
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")
