@@ -13,10 +13,16 @@
 //          the multi-tile state (in-vector butterflies for stages 0..4,
 //          cross-vector stages for the rest)
 
-#include "compute_kernel_api/common.h"
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "experimental/kernel_args.h"
 
-namespace NAMESPACE {
-void MAIN {
+constexpr uint32_t LOG2_N = get_arg(args::log2_N);
+
+void kernel_main() {
+    const uint32_t batch_per_core = get_arg(args::batch_per_core);
+    (void)batch_per_core;
+    (void)LOG2_N;
     // Phase 3c: no-op.  Reader → state → writer flows through without us.
 }
-}  // namespace NAMESPACE
