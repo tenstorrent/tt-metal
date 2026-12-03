@@ -71,6 +71,60 @@ def zone_plan(
     return out
 
 
+# ------------------------------------------------------------------------------------------------------------------- exactness (CPU)
+WIN = 128  # attention window (positions p - 127 .. p)
+STAIR = (
+    (tuple(range(20, 25)), 3072),
+    (tuple(range(25, 33)), 2048),
+    (tuple(range(33, 40)), 1024),
+)  # T-stair (coordinator 12-03)
+
+
+def layer_starts(
+    n: int, chunk: int = 5120, mode: str = "uniform", R: int | None = None, start: int = 0, steps=STAIR
+) -> dict:
+    """{layer: first position it runs on} for layers 20..39. uniform: zone_plan's first zone chunk for every decoder layer; stair: step k's
+    layers on the last rows_k positions (start 32-aligned down, clamped at the request start)."""
+    if mode == "uniform":
+        z = next(lo for lo, _, last in zone_plan(n, chunk, R=R, start=start) if last is None)
+        return {L: z for L in range(20, 40)}
+    out = {}
+    for layers, rows in steps:
+        s0 = max(int(start), (n - rows) // 32 * 32)
+        for L in layers:
+            out[L] = s0
+    return out
+
+
+def exact_from(n: int, starts: dict, l20_window: bool = False, win: int = WIN) -> dict:
+    """Per layer 19..39 the first position from which its OUTPUT is exact, given where each decoder layer runs (``starts``) with its window
+    truncated there (start class 0: rows before it masked) unless the layer's carry is complete (layer 20 with ``l20_window``, or a start at
+    position 0). Layer 19's output is exact everywhere (layers 0-19 run on every chunk). Output p of layer L is exact iff p >= s_L (computed),
+    its 128 window rows are all present (p - 127 >= s_L, or the carry is complete) and its input is exact on [p - 127, p].
+    """
+    e = {19: 0}
+    for L in range(20, 40):
+        s = int(starts[L])
+        full_carry = s == 0 or (L == 20 and l20_window)
+        own = s if full_carry else s + (win - 1)
+        prev = e[L - 1]
+        e[L] = max(own, prev + (win - 1) if prev > 0 else 0)
+    return e
+
+
+def tail_exact(n: int, starts: dict, l20_window: bool = False, keep: int = WIN) -> dict:
+    """What decode / the drafter read, exact? window rows of layers 21-39 at [n - keep, n) (= each layer's input there), taps (inputs of
+    37 / 38 / 39) at [n - 128, n), layer 39's output on the last 128 rows (row n - 1: the first token). -> dict of bools + the bounds.
+    """
+    e = exact_from(n, starts, l20_window)
+    lo = max(0, n - keep)
+    win_ok = all(e[L - 1] <= lo and starts[L] <= lo for L in range(21, 40))
+    taps_ok = all(e[L - 1] <= max(0, n - TAP_ROWS) and starts[L] <= max(0, n - TAP_ROWS) for L in TAP_LAYERS)
+    out_ok = e[39] <= max(0, n - WIN)
+    rows = sum(n - starts[L] for L in range(20, 40))
+    return dict(window_rows=win_ok, taps=taps_ok, last128=out_ok, first_token=e[39] <= n - 1, rows=rows, e=e)
+
+
 # --------------------------------------------------------------------------------------------------------------------------- weights
 def dense_host(
     wq_b: torch.Tensor, wo_a: torch.Tensor, wo_b: torch.Tensor, n_heads=64, head_dim=HEAD_DIM, groups=8, rank=1024

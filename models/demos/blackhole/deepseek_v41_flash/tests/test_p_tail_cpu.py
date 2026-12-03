@@ -638,3 +638,63 @@ def test_run_request_error_unbinds():
     finally:
         tail_api.install(prev)
     assert sink.calls[-1] == ("unbind",) and not any(c[0] == "finish" for c in sink.calls)
+
+
+# ==================================================================================================== zone exactness (uniform vs staircase, CPU)
+NS_EXACT = [3073, 3200, 5120, 5121, 7000, 8191, 10240 + 33, 12017, 65536 + 4095, 1048000, 1048575]
+
+
+@pytest.mark.parametrize("n", NS_EXACT)
+@pytest.mark.parametrize("l20_window", [False, True])
+def test_uniform_zone_exact(n, l20_window):
+    r = PT.tail_exact(n, PT.layer_starts(n, 5120, "uniform"), l20_window)
+    assert r["window_rows"] and r["taps"] and r["last128"] and r["first_token"], (n, r["e"][38], r["e"][39])
+
+
+@pytest.mark.parametrize("n", NS_EXACT + [1024, 2048, 3072, 100])
+@pytest.mark.parametrize("l20_window", [False, True])
+def test_stair_zone_exact(n, l20_window):
+    """the regrouped staircase (20-24 on 3072, 25-32 on 2048, 33-39 on 1024) is exact on everything decode and the drafter read, with no
+    carry pass, whether or not layer 20's window is complete (P's kv_only pass writes no window KV: l20_window=False is today's code)
+    """
+    st = PT.layer_starts(n, mode="stair")
+    r = PT.tail_exact(n, st, l20_window)
+    assert r["window_rows"] and r["taps"] and r["last128"] and r["first_token"], (
+        n,
+        {L: n - r["e"][L] for L in (24, 32, 39)},
+    )
+    if (
+        n > 3072 and n % 32 == 0
+    ):  # (the coordinator's numbers: exact rows of layers 24 / 32 / 39; a step at position 0 is exact everywhere)
+        assert n - r["e"][24] == 3072 - (4 if l20_window else 5) * 127
+        assert n - r["e"][32] >= 1024 and n - r["e"][39] >= 128
+        if not l20_window:
+            assert (n - r["e"][32], n - r["e"][39]) == (2048 - 8 * 127, 1024 - 7 * 127) == (1032, 135)
+
+
+def test_stair_rows_and_offbyone_grouping_fails():
+    n = 100 * 1024
+    uni = PT.tail_exact(n, {L: n - 3072 for L in range(20, 40)})
+    st = PT.tail_exact(n, PT.layer_starts(n, mode="stair"))
+    assert (uni["rows"], st["rows"]) == (20 * 3072, 5 * 3072 + 8 * 2048 + 7 * 1024) == (61440, 38912)  # -37 % [C]
+    # the first grouping (20-23 / 24-31 / 32-39) with truncated windows leaves layer 39 exact on its last 8 rows only: a hole
+    bad = ((tuple(range(20, 24)), 3072), (tuple(range(24, 32)), 2048), (tuple(range(32, 40)), 1024))
+    b = PT.tail_exact(n, PT.layer_starts(n, mode="stair", steps=bad))
+    assert not b["last128"] and n - b["e"][39] == 1024 - 8 * 127 == 8
+
+
+def test_decoder_halo_exactness_for_apc():
+    """Ph2 input (APC publish of layers 20-39's halos at a block end h < n): a halo at h needs every decoder layer's window rows
+    [h - 128, h) exact. Report how far back from n that holds: uniform zone vs staircase (the staircase shrinks it to the tip).
+    """
+    n = 64 * 1024 + 300
+    for mode, want in (("uniform", None), ("stair", None)):
+        r = PT.tail_exact(n, PT.layer_starts(n, mode=mode))
+        lo = max(r["e"][L - 1] for L in range(21, 40))  # every decoder layer's input exact from here
+        back = n - (lo + 128)  # a halo at h is exact for h >= lo + 128
+        if mode == "stair":
+            assert (
+                back < 256
+            )  # (the tip only: 134 rows + the 32-alignment of the last step; a block end further back has inexact decoder halos)
+        else:
+            assert back >= 512  # (uniform R = 3072: halos at block ends up to ~n - 512 and more are exact)
