@@ -4,10 +4,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/core_local_mem.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     Noc noc;
@@ -18,19 +18,14 @@ void kernel_main() {
     constexpr uint32_t FACE_SIZE = 16 * 16;
     constexpr uint32_t FACE_SIZE_BYTES = FACE_SIZE * DATA_FORMAT_BYTES;
 
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_output_blocks_w_per_core = get_arg_val<uint32_t>(1);
-    uint32_t start_id = get_arg_val<uint32_t>(2);
-    uint32_t out_num_blocks_h = get_arg_val<uint32_t>(3);
-    uint32_t out_num_blocks_w = get_arg_val<uint32_t>(4);
+    uint32_t num_output_blocks_w_per_core = get_arg(args::num_output_blocks_w_per_core);
+    uint32_t start_id = get_arg(args::start_id);
+    uint32_t out_num_blocks_h = get_arg(args::out_num_blocks_h);
+    uint32_t out_num_blocks_w = get_arg(args::out_num_blocks_w);
 
-    constexpr uint32_t intermed_cb_id1 = get_compile_time_arg_val(0);
-    constexpr uint32_t intermed_cb_id2 = get_compile_time_arg_val(1);
-    constexpr uint32_t output_cb_id = get_compile_time_arg_val(2);
-
-    CircularBuffer cb_intermed1(intermed_cb_id1);
-    CircularBuffer cb_intermed2(intermed_cb_id2);
-    CircularBuffer cb_output(output_cb_id);
+    DataflowBuffer cb_intermed1(dfb::intermed1);
+    DataflowBuffer cb_intermed2(dfb::intermed2);
+    DataflowBuffer cb_output(dfb::output);
 
     // Faces are gathered from cb_intermed1 into cb_intermed2 L1->L1 via a NoC loopback to this
     // core's own coordinates.
@@ -39,8 +34,8 @@ void kernel_main() {
     const uint32_t local_noc_y = my_y[noc.get_noc_id()];
 
     constexpr uint32_t onetile = 1;
-    constexpr auto dst_args = TensorAccessorArgs<3>();
-    const auto s = TensorAccessor(dst_args, dst_addr);
+    const auto s = TensorAccessor(tensor::output);
+    const uint32_t output_tile_bytes = cb_output.get_tile_size();
 
     const uint32_t end_id = start_id + num_output_blocks_w_per_core;
 
@@ -100,13 +95,12 @@ void kernel_main() {
             cb_intermed2.push_back(onetile);
 
             cb_output.wait_front(onetile);
-            uint32_t l1_read_addr = cb_output.get_read_ptr();
             noc.async_write(
-                CoreLocalMem<uint32_t>(l1_read_addr),
+                cb_output,
                 s,
-                get_tile_size(output_cb_id),
-                {},
-                {.page_id = (block_h_id * out_num_blocks_w) + i});
+                output_tile_bytes,
+                {.offset_bytes = 0},
+                {.page_id = (block_h_id * out_num_blocks_w) + i, .offset_bytes = 0});
             noc.async_write_barrier();
             cb_output.pop_front(onetile);
         }

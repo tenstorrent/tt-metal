@@ -5,11 +5,12 @@
 #include "prefix_scan_program_factory.hpp"
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
 
@@ -17,21 +18,22 @@ namespace ttnn::experimental::prim {
 
 using namespace tt::constants;
 
-tt::tt_metal::ProgramDescriptor PrefixScanProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts PrefixScanProgramFactory::create_program_artifacts(
     const PrefixScanParams& operation_attributes, const PrefixScanInputs& tensor_args, Tensor& tensor_return_value) {
     const auto& a = tensor_args.a;
     const auto& bx = tensor_args.bx;
     const auto& h_prev = tensor_args.h_prev;
     auto& output = tensor_return_value;
 
-    Buffer* a_buffer = a.buffer();
-    Buffer* bx_buffer = bx.buffer();
-    Buffer* h_buffer = h_prev.buffer();
-    Buffer* output_buffer = output.buffer();
-    TT_FATAL(a_buffer != nullptr, "Input a buffer should be allocated on device");
-    TT_FATAL(bx_buffer != nullptr, "Input bx buffer should be allocated on device");
-    TT_FATAL(h_buffer != nullptr, "Input h_prev buffer should be allocated on device");
-    TT_FATAL(output_buffer != nullptr, "Output buffer should be allocated on device");
+    TT_FATAL(a.is_allocated(), "Input a buffer should be allocated on device");
+    TT_FATAL(bx.is_allocated(), "Input bx buffer should be allocated on device");
+    TT_FATAL(h_prev.is_allocated(), "Input h_prev buffer should be allocated on device");
+    TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device");
+
+    const auto& a_tensor = a.mesh_tensor();
+    const auto& bx_tensor = bx.mesh_tensor();
+    const auto& h_prev_tensor = h_prev.mesh_tensor();
+    const auto& output_tensor = output.mesh_tensor();
 
     const tt::DataFormat input_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
     const uint32_t input_tile_size = tt::tile_size(input_format);
@@ -52,208 +54,276 @@ tt::tt_metal::ProgramDescriptor PrefixScanProgramFactory::create_descriptor(
     // One chunk is a row of 32 tiles where an untilize call will move each row into a separate tile
     constexpr uint32_t num_tiles_in_chunk = 32;
     const uint32_t num_chunks_per_row = tt::div_up(total_tiles_per_row, num_tiles_in_chunk);
-
-    // Create all non-shard-backed CBs BEFORE shard-backed CBs to keep them at low L1 addresses.
-    // The CB allocator tracks the sequential allocation pointer; shard-backed CBs at high buffer
-    // addresses would push the pointer up, placing subsequent non-shard-backed CBs near the L1 limit.
-
-    // Non-shard-backed staging CB shared between a and bx inputs.
-    // The untilize operation always reads 32 tiles. When total_tiles_per_row is not a multiple of 32,
-    // the last chunk has fewer tiles in the shard, causing OOB reads on a shard-backed CB.
-    // Using a staging CB with exactly 32 tiles ensures the untilize reads stay within allocated memory.
-    // The reader kernel copies data from the shard to this staging CB chunk by chunk via NOC read,
-    // alternating between a and bx data. The compute kernel consumes each in sequence.
-    const uint32_t cb_a_in_id = tt::CBIndex::c_0;
-    const uint32_t cb_bx_in_id = cb_a_in_id;  // shared staging CB
-
-    const uint32_t num_tiles_in_row_to_tile_cb = 32;  // Tilizing 32 tiles will pack tensor rows into separate tiles
-    const uint32_t cb_a_tilize_in_id = tt::CBIndex::c_24;
-    const uint32_t cb_bx_tilize_in_id = tt::CBIndex::c_25;
-    const uint32_t cb_tilize_out_id = tt::CBIndex::c_26;
-    const uint32_t cb_h_prev_id = tt::CBIndex::c_27;
-    const uint32_t cb_ah_id = tt::CBIndex::c_28;
-    const uint32_t cb_h_id = tt::CBIndex::c_29;
-    const uint32_t cb_h_acc_id = tt::CBIndex::c_31;
-
-    // Non-shard-backed staging CB for h_in. The h_prev shard uses intermediary_row_size pages
-    // (64 bytes) but Float16_b format. The unpacker reads full-format tiles (~2KB) which overshoot
-    // the 64-byte page boundary. If the shard is near the L1 limit this causes OOB.
-    // Using a non-shard-backed CB at a low L1 address avoids this.
-    const uint32_t cb_h_in_id = tt::CBIndex::c_2;
-
-    // Shard-backed output CB last - buffer address may be high in L1
-    const uint32_t cb_out_id = tt::CBIndex::c_16;
+    const uint32_t num_tiles_in_row_to_tile_dfb = 32;  // Tilizing 32 tiles will pack tensor rows into separate tiles
     const bool partial_row = (total_tiles_per_row % num_tiles_in_chunk) != 0;
-    const uint32_t cb_tilize_scratch_id = tt::CBIndex::c_30;
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        cb_a_in_id, cb_bx_in_id, cb_h_in_id, input_tile_size, intermediary_row_size};
-    std::vector<uint32_t> writer_compile_time_args = {cb_out_id, cb_h_acc_id};
-    tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_time_args);
-    std::vector<uint32_t> compute_compile_time_args = {
-        cb_a_in_id,
-        cb_bx_in_id,
-        cb_h_in_id,
-        cb_a_tilize_in_id,
-        cb_bx_tilize_in_id,
-        cb_h_prev_id,
-        cb_ah_id,
-        cb_h_id,
-        cb_tilize_out_id,
-        cb_out_id,
-        cb_h_acc_id,
-        cb_tilize_scratch_id,
-        static_cast<uint32_t>(partial_row)};
+    const KernelSpecName READER{"prefix_scan_reader"};
+    const KernelSpecName WRITER{"prefix_scan_writer"};
+    const KernelSpecName COMPUTE{"prefix_scan_compute"};
 
-    const std::vector<CoreCoord> cores = corerange_to_cores(all_cores, std::nullopt, /*row_wise=*/true);
+    const DFBSpecName STAGING{"staging"};
+    const DFBSpecName A_TILIZE_IN{"a_tilize_in"};
+    const DFBSpecName BX_TILIZE_IN{"bx_tilize_in"};
+    const DFBSpecName TILIZE_OUT{"tilize_out"};
+    const DFBSpecName H_PREV_DFB{"h_prev"};
+    const DFBSpecName AH{"ah"};
+    const DFBSpecName H{"h"};
+    const DFBSpecName H_ACC{"h_acc"};
+    const DFBSpecName H_FINAL{"h_final"};
+    const DFBSpecName H_IN{"h_in"};
+    const DFBSpecName TILIZE_SCRATCH{"tilize_scratch"};
+    const DFBSpecName OUT{"out"};
 
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Build ProgramDescriptor
-    ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor desc;
+    const TensorParamName A{"prefix_scan_a"};
+    const TensorParamName BX{"prefix_scan_bx"};
+    const TensorParamName H_PREV{"prefix_scan_h_prev"};
+    const TensorParamName OUTPUT{"prefix_scan_output"};
 
-    // Non-shard-backed staging CB shared between a and bx inputs (see above).
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_tiles_in_chunk * input_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_a_in_id),
-            .data_format = input_format,
-            .page_size = input_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_tiles_in_row_to_tile_cb * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_a_tilize_in_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_tiles_in_row_to_tile_cb * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_bx_tilize_in_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_tiles_in_row_to_tile_cb * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_tilize_out_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_h_prev_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_ah_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_h_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_chunks_per_row * intermediary_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_h_acc_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_tile_size}}}});
-
-    // Non-shard-backed staging CB for h_in (see above).
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = total_tiles_per_row * intermediary_row_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_h_in_id),
-            .data_format = intermediary_format,
-            .page_size = intermediary_row_size}}}});
-
+    // Staging DFB shared between the a and bx inputs. The untilize operation always reads 32 tiles; when
+    // total_tiles_per_row is not a multiple of 32 the last chunk of a shard is shorter, so the reader copies
+    // each chunk into this 32-tile DFB and zero-pads it, keeping the untilize reads in bounds.
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = STAGING,
+            .entry_size = input_tile_size,
+            .num_entries = num_tiles_in_chunk,
+            .data_format_metadata = input_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = A_TILIZE_IN,
+            .entry_size = intermediary_tile_size,
+            .num_entries = num_tiles_in_row_to_tile_dfb,
+            .data_format_metadata = intermediary_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = BX_TILIZE_IN,
+            .entry_size = intermediary_tile_size,
+            .num_entries = num_tiles_in_row_to_tile_dfb,
+            .data_format_metadata = intermediary_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = TILIZE_OUT,
+            .entry_size = intermediary_tile_size,
+            .num_entries = num_tiles_in_row_to_tile_dfb,
+            .data_format_metadata = intermediary_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = H_PREV_DFB,
+            .entry_size = intermediary_tile_size,
+            .num_entries = 2,
+            .data_format_metadata = intermediary_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = AH,
+            .entry_size = intermediary_tile_size,
+            .num_entries = 2,
+            .data_format_metadata = intermediary_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = H,
+            .entry_size = intermediary_tile_size,
+            .num_entries = 2,
+            .data_format_metadata = intermediary_format,
+        },
+        // h_final is h_acc's memory: after the last row, compute pops h_acc and pushes the same entries on h_final,
+        // so the writer receives the final hidden state without a copy.
+        DataflowBufferSpec{
+            .unique_id = H_ACC,
+            .entry_size = intermediary_tile_size,
+            .num_entries = num_chunks_per_row,
+            .data_format_metadata = intermediary_format,
+            .advanced_options = {.alias_with = {H_FINAL}},
+        },
+        DataflowBufferSpec{
+            .unique_id = H_FINAL,
+            .entry_size = intermediary_tile_size,
+            .num_entries = num_chunks_per_row,
+            .data_format_metadata = intermediary_format,
+            .advanced_options = {.alias_with = {H_ACC}},
+        },
+    };
+    // Staging DFB for h_prev, one tile per chunk: the unpacker reads whole tiles, which would read past the end of an
+    // h_prev shard near the L1 limit.
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = H_IN,
+        .entry_size = intermediary_tile_size,
+        .num_entries = num_chunks_per_row,
+        .data_format_metadata = intermediary_format,
+    });
     // Tail chunk is shorter than 32 tiles; tilize still writes 32.
     if (partial_row) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = num_tiles_in_chunk * input_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_tilize_scratch_id),
-                .data_format = input_format,
-                .page_size = input_tile_size}}}});
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = TILIZE_SCRATCH,
+            .entry_size = input_tile_size,
+            .num_entries = num_tiles_in_chunk,
+            .data_format_metadata = input_format,
+        });
+    }
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT,
+        .entry_size = input_tile_size,
+        .num_entries = total_tiles,
+        .data_format_metadata = input_format,
+        .borrowed_from = OUTPUT,
+    });
+
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/experimental/ssm/prefix_scan/device/kernels/reader_ssm_prefix_scan.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = STAGING,
+                    .accessor_name = "staging",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = H_IN,
+                    .accessor_name = "h_in",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = A, .accessor_name = "a"},
+                TensorBinding{.tensor_parameter_name = BX, .accessor_name = "bx"},
+                TensorBinding{.tensor_parameter_name = H_PREV, .accessor_name = "h_prev"},
+            },
+        .compile_time_args = {{"input_tile_size", input_tile_size}, {"h_page_size", intermediary_row_size}},
+        .runtime_arg_schema = {.runtime_arg_names = {"total_tiles_per_row", "total_tiles_per_col"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/experimental/ssm/prefix_scan/device/kernels/writer_ssm_prefix_scan.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUT,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = H_FINAL,
+                    .accessor_name = "h_final",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = H_PREV, .accessor_name = "h_prev"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles_per_core", "hidden_state_len", "num_chunks_per_row"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+
+    Group<DFBBinding> compute_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = STAGING, .accessor_name = "staging", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = H_IN, .accessor_name = "h_in", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = A_TILIZE_IN, .accessor_name = "a_tilize_in", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{
+            .dfb_spec_name = A_TILIZE_IN, .accessor_name = "a_tilize_in", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = BX_TILIZE_IN, .accessor_name = "bx_tilize_in", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{
+            .dfb_spec_name = BX_TILIZE_IN, .accessor_name = "bx_tilize_in", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = TILIZE_OUT, .accessor_name = "tilize_out", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{
+            .dfb_spec_name = TILIZE_OUT, .accessor_name = "tilize_out", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = H_PREV_DFB, .accessor_name = "h_prev", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = H_PREV_DFB, .accessor_name = "h_prev", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = AH, .accessor_name = "ah", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = AH, .accessor_name = "ah", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = H, .accessor_name = "h", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = H, .accessor_name = "h", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = H_ACC, .accessor_name = "h_acc", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = H_ACC, .accessor_name = "h_acc", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = H_FINAL, .accessor_name = "h_final", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+    if (partial_row) {
+        compute_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = TILIZE_SCRATCH,
+            .accessor_name = "tilize_scratch",
+            .endpoint_type = DFBEndpointType::PRODUCER});
+        compute_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = TILIZE_SCRATCH,
+            .accessor_name = "tilize_scratch",
+            .endpoint_type = DFBEndpointType::CONSUMER});
     }
 
-    // Shard-backed output CB last - buffer address may be high in L1.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = total_tiles * input_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_out_id),
-            .data_format = input_format,
-            .page_size = input_tile_size}}},
-        .buffer = output_buffer});
-
-    // Build kernels with per-core runtime args.
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ssm/prefix_scan/device/kernels/reader_ssm_prefix_scan.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = all_cores;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_kernel_desc.config = ReaderConfigDescriptor{};
-    reader_kernel_desc.runtime_args.reserve(cores.size());
-
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ssm/prefix_scan/device/kernels/writer_ssm_prefix_scan.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = all_cores;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_kernel_desc.config = WriterConfigDescriptor{};
-    writer_kernel_desc.runtime_args.reserve(cores.size());
-
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ssm/prefix_scan/device/kernels/ssm_prefix_scan.cpp";
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = all_cores;
-    compute_kernel_desc.compile_time_args = std::move(compute_compile_time_args);
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = operation_attributes.math_fidelity, .fp32_dest_acc_en = false, .math_approx_mode = false};
-    compute_kernel_desc.runtime_args.reserve(cores.size());
-
-    for (const auto& core : cores) {
-        // (total_tiles_per_row, total_tiles_per_col, a_shard_addr, bx_shard_addr, h_shard_addr)
-        reader_kernel_desc.emplace_runtime_args(
-            core, {total_tiles_per_row, total_tiles_per_col, a_buffer, bx_buffer, h_buffer});
-
-        // (num_tiles_per_core, hidden_state_len, h_shard_addr)
-        writer_kernel_desc.emplace_runtime_args(core, {total_tiles, sharded_hidden_state_length, h_buffer});
-
-        // (total_tiles, total_tiles_per_row, total_tiles_per_col, num_chunks_per_row)
-        compute_kernel_desc.emplace_runtime_args(
-            core, {total_tiles, total_tiles_per_row, total_tiles_per_col, num_chunks_per_row});
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    if (partial_row) {
+        compute_defines["PARTIAL_ROW"] = "1";
     }
 
-    desc.kernels.push_back(std::move(reader_kernel_desc));
-    desc.kernels.push_back(std::move(writer_kernel_desc));
-    desc.kernels.push_back(std::move(compute_kernel_desc));
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/experimental/ssm/prefix_scan/device/kernels/ssm_prefix_scan.cpp",
+        .compiler_options = {.defines = std::move(compute_defines), .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"total_tiles", "total_tiles_per_row", "total_tiles_per_col", "num_chunks_per_row"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = operation_attributes.math_fidelity,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = false,
+            },
+    };
 
-    return desc;
+    ProgramSpec spec{
+        .name = "prefix_scan",
+        .kernels = {reader, writer, compute},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = A, .spec = a_tensor.tensor_spec()},
+                TensorParameter{.unique_id = BX, .spec = bx_tensor.tensor_spec()},
+                TensorParameter{.unique_id = H_PREV, .spec = h_prev_tensor.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
+            },
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}},
+    };
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+
+    for (const auto& core : corerange_to_cores(all_cores, std::nullopt, /*row_wise=*/true)) {
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"total_tiles_per_row", total_tiles_per_row}, {"total_tiles_per_col", total_tiles_per_col}});
+
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_tiles_per_core", total_tiles},
+             {"hidden_state_len", sharded_hidden_state_length},
+             {"num_chunks_per_row", num_chunks_per_row}});
+
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
+            core,
+            {{"total_tiles", total_tiles},
+             {"total_tiles_per_row", total_tiles_per_row},
+             {"total_tiles_per_col", total_tiles_per_col},
+             {"num_chunks_per_row", num_chunks_per_row}});
+    }
+
+    ProgramRunArgs run_args{
+        .kernel_run_args = {reader_run_args, writer_run_args, compute_run_args},
+        .tensor_args =
+            {
+                {A, a_tensor},
+                {BX, bx_tensor},
+                {H_PREV, h_prev_tensor},
+                {OUTPUT, output_tensor},
+            },
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim
