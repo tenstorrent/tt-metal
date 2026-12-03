@@ -1,2 +1,5 @@
 s3lxe.1	pending
 s3lxe.1	job	295
+s3lxe.1	end	295	failed	7
+s3lxe.2	pending
+s3lxe.2	job	305

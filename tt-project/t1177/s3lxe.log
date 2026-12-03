@@ -1,2 +1,5 @@
 T1177 main: inputs ok for s3lx.e at ef845e9eb28a, start noise to match 3cf73970d8b8d41b, kernels 2 entries, own transformer leaf 0
 [chain] 2026-12-03 00:13:03 s3lxe.1: submitted job 295
+[chain] 2026-12-03 00:59:44 s3lxe.1: job 295 ended: status failed exit 7
+T1177 main: inputs ok for s3lx.e at ef845e9eb28a, start noise to match 3cf73970d8b8d41b, kernels 2 entries, own transformer leaf 1
+[chain] 2026-12-03 01:02:17 s3lxe.2: submitted job 305
