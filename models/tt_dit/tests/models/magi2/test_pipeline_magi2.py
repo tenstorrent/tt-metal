@@ -421,8 +421,10 @@ def test_preview_pass_time(mesh_device):
             if m_auto:
 
                 def _set_auto(on, k=int(m_auto[1] or 512)):
-                    for a in attns:
+                    for a in attns:  # off: the default fixed config (an earlier sdpa_* A/B leaves its "on" config)
                         a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = on, k, {}
+                        a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
+                        a.ring_ccl = None
 
                 switches[n] = (_set_auto, lambda: {r: (pc.q_chunk_size, pc.k_chunk_size,
                                                        str(pc.compute_with_storage_grid_size))
