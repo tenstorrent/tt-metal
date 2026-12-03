@@ -99,7 +99,7 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
-from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
+from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel, host_time_embedding
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -206,6 +206,10 @@ MINIMAX_H3_AUDIO_CONDITION_TIMESTEP = 1.0
 # are the same for every step count that fits: the warmup's short denoise compiles them, and a request that needs
 # more rows is rejected instead of compiling new ones.
 ADALN_PREPARED_ROWS = 256
+
+TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
+#: "0" puts the time embedding back on the device (`MiniMaxH3TimestepEmbedding`); the host's is the reference's.
+HOST_TEMB_ENV = "MINIMAX_H3_HOST_TEMB"
 
 # Read from the two scheduler_config.json files, which hold nothing else. Distillation adapters may
 # need other shifts.
@@ -1059,6 +1063,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # A ComfyUI-layout transformer file (Comfy-Org builds, fine-tunes such as 10Eros-Max) in place
         # of the partition's weights; the partition's config.json still describes the architecture.
         self.transformer_file, self.transformer_layout = _transformer_file_from_env()
+        self._host_time_states: dict[str, dict[str, torch.Tensor]] | None = None
         self._adaln_t_table = None
         if self.transformer_layout == "comfy_pruned":
             from safetensors import safe_open
@@ -2078,7 +2083,29 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 state.shape_key = None
             self._index_shape_key = None
         self.residency.load(self._transformer)
+        if self._host_time_states is None and self.transformer_file is None and os.environ.get(HOST_TEMB_ENV) != "0":
+            keys = {key: f"time_embedder.{key}" for key in TIME_EMBEDDER_KEYS}
+            tensors = self._read_checkpoint_tensors(list(keys.values()))
+            self._host_time_states = {"time_embedder": {key: tensors[name].float() for key, name in keys.items()}}
+        self._transformer.host_temb = self._host_time_states is not None
         return self._transformer
+
+    def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
+        """A few named tensors from the transformer partition, without reading the other 62 GB."""
+        from safetensors import safe_open
+
+        directory = self.weights_dir / self.transformer_subfolder
+        index = directory / "diffusion_pytorch_model.safetensors.index.json"
+        if index.is_file():
+            weight_map = json.loads(index.read_text())["weight_map"]
+            shards = {key: directory / weight_map[key] for key in keys}
+        else:
+            shards = {key: directory / "diffusion_pytorch_model.safetensors" for key in keys}
+        tensors = {}
+        for key, shard in shards.items():
+            with safe_open(str(shard), framework="pt", device="cpu") as handle:
+                tensors[key] = handle.get_tensor(key)
+        return tensors
 
     @property
     def patch_size(self) -> tuple[int, int, int]:
@@ -3782,6 +3809,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The transformer's `timestep` / `endpoint_timestep` host values for one step's per-slot levels."""
         timestep, endpoint = levels
+        states = self._host_time_states
+        if states is not None:
+            temb = host_time_embedding(states["time_embedder"], timestep)
+            if endpoint is not None:
+                gate = self._transformer.two_time.gate
+                temb = temb + gate * (host_time_embedding(states["endpoint_time_embedder"], endpoint) - temb)
+            return temb.reshape(1, 1, *temb.shape), None
         if self._adaln_t_table is None:
             timestep_value = timestep.reshape(1, 1, -1, 1)
         else:
@@ -4648,10 +4682,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
-            def stacked(k: int) -> ttnn.Tensor:
+            def stacked(k: int) -> torch.Tensor:
                 rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                return torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -4684,8 +4717,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if precompute_adaln_modulation:
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
-                    stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ts, stacked_ep = (
+                        None if value is None else from_torch(value, device=self.mesh_device, dtype=ttnn.float32)
+                        for value in self._timestep_inputs((stacked(0), None if endpoints is None else stacked(1)))
+                    )
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:

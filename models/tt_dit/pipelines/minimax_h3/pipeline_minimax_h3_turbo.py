@@ -39,7 +39,7 @@ import ttnn
 from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_dense_edits, iter_h3_host_deltas
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
-from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
+from .pipeline_minimax_h3 import AUDIO_SHIFT, TIME_EMBEDDER_KEYS, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .policy import SOL_PRESET_TASK
 from .scheduler import MiniMaxH3Scheduler, shift_sigmas
 from .weights_minimax_h3 import LORA_PATH_ENV, resolve_adapter_settings
@@ -49,7 +49,6 @@ TURBO_NUM_FORWARDS = (4, 8)
 
 #: A HyperFlow file's float32 targets: the base time embedder and the endpoint copy it adds.
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
-_TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
 
 #: The LightX2V 4-step adapters, by file stem: the `policy.SOL_PRESETS` entry of each.
 LIGHTX2V_SOL_PRESETS = {
@@ -257,6 +256,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             contract.assert_supports_task(self.task)
             contract.assert_supports_subfolder(self.transformer_subfolder)
             self._time_embedder_states = self._fused_time_embedder_states()
+            if self._host_time_states is not None:
+                self._host_time_states = self._time_embedder_states
             endpoint = MiniMaxH3TimestepEmbedding(
                 in_channels=transformer.time_embedder.linear_1.in_features,
                 hidden_dim=transformer.time_embedder.linear_1.out_features,
@@ -276,39 +277,24 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
 
     def _fused_time_embedder_states(self) -> dict[str, dict[str, torch.Tensor]]:
         """Base `time_embedder` weights plus each embedder's own float32 delta, as two state dicts."""
-        base = self._read_checkpoint_tensors([f"time_embedder.{key}" for key in _TIME_EMBEDDER_KEYS])
+        base = self._read_checkpoint_tensors([f"time_embedder.{key}" for key in TIME_EMBEDDER_KEYS])
         deltas = h3_host_deltas(str(self.lora_path), HYPERFLOW_HOST_PREFIXES, scale=self.lora_strength)
         expected = {
             f"{prefix}{key}"
             for prefix in HYPERFLOW_HOST_PREFIXES
-            for key in _TIME_EMBEDDER_KEYS
+            for key in TIME_EMBEDDER_KEYS
             if key.endswith("weight")
         }
         if set(deltas) != expected:
             raise RuntimeError(f"hyperflow adapter time-embedder targets {sorted(deltas)}, expected {sorted(expected)}")
         states = {}
         for prefix in HYPERFLOW_HOST_PREFIXES:
-            state = {key: base[f"time_embedder.{key}"].float().clone() for key in _TIME_EMBEDDER_KEYS}
-            for key in _TIME_EMBEDDER_KEYS:
+            state = {key: base[f"time_embedder.{key}"].float().clone() for key in TIME_EMBEDDER_KEYS}
+            for key in TIME_EMBEDDER_KEYS:
                 if key.endswith("weight"):
                     state[key] += deltas[f"{prefix}{key}"]
             states[prefix.rstrip(".")] = state
         return states
-
-    def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
-        """A few named tensors from the transformer partition, without reading the other 62 GB."""
-        directory = self.weights_dir / self.transformer_subfolder
-        index = directory / "diffusion_pytorch_model.safetensors.index.json"
-        if index.is_file():
-            weight_map = json.loads(index.read_text())["weight_map"]
-            shards = {key: directory / weight_map[key] for key in keys}
-        else:
-            shards = {key: directory / "diffusion_pytorch_model.safetensors" for key in keys}
-        tensors = {}
-        for key, shard in shards.items():
-            with safe_open(str(shard), framework="pt", device="cpu") as handle:
-                tensors[key] = handle.get_tensor(key)
-        return tensors
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         contract = self.hyperflow

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -83,6 +84,19 @@ class MiniMaxH3TimestepEmbedding(Module):
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         return self.linear_2(ttnn.silu(self.linear_1(x)))
+
+
+def host_time_embedding(state: dict[str, torch.Tensor], timestep: torch.Tensor) -> torch.Tensor:
+    """`time_embedder(time_proj(timestep))` on the host in float32, as the reference runs it: `[rows, out_dim]`.
+
+    The device's embedder is 7% rms off this at t = 0: its `silu` is inaccurate on the few hidden units with a large
+    negative input, and all 50 blocks read the result.
+    """
+    half = state["linear_1.weight"].shape[1] // 2
+    args = timestep.float().reshape(-1, 1) * torch.exp(-math.log(10000) * torch.arange(half) / half)
+    proj = torch.cat([args.cos(), args.sin()], dim=-1)
+    hidden = torch.nn.functional.silu(proj @ state["linear_1.weight"].T + state["linear_1.bias"])
+    return hidden @ state["linear_2.weight"].T + state["linear_2.bias"]
 
 
 @dataclass
@@ -372,6 +386,8 @@ class MiniMaxH3Transformer3DModel(Module):
             )
         )
         self.two_time: MiniMaxH3TwoTime | None = None
+        #: Set by the pipeline: `timestep` is then the host's `temb` (`host_time_embedding`), endpoint included.
+        self.host_temb = False
 
         # 3. Text stream refiner. It runs before the packed sequence is fractured, so its text stream
         # is replicated on SP and attention is local.
@@ -853,6 +869,8 @@ class MiniMaxH3Transformer3DModel(Module):
 
     def time_embedding(self, timestep: ttnn.Tensor, endpoint_timestep: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """`temb` for `forward`'s `timestep` / `endpoint_timestep` inputs: `[1, 1, num_slots, time_embed_dim]`."""
+        if self.host_temb:
+            return timestep
         if self.adaln_curve:
             # Pruned ComfyUI weights: `timestep` already carries the curve embedding.
             temb = timestep

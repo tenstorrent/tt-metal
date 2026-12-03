@@ -285,6 +285,7 @@ def _fake_pipeline(monkeypatch, *, coresident=True, enabled=True):
         _adaln_plan=None,
         _adaln_plan_owner=None,
         _adaln_t_table=None,
+        _host_time_states=None,
         _log=logs.append,
         _host_log=logs.append,
     )
@@ -380,3 +381,42 @@ def test_pipeline_routes_a_slot_subset_onto_the_full_roles(monkeypatch):
     assert subset == full and transformer.writes == [1]
     # A request without levels for every pinned role stays on device.
     assert pm.MiniMaxH3Pipeline._adaln_segment(fake, transformer, ("video", "audio"), _levels([[0.9, 0.8]])) is None
+
+
+def test_timestep_inputs_carry_the_references_time_embedding(monkeypatch):
+    """With host states, `_timestep_inputs` uploads the reference's float32 `temb`, the endpoint folded in."""
+    from diffusers.models.embeddings import get_timestep_embedding
+
+    generator = torch.Generator().manual_seed(0)
+
+    def state():
+        shapes = {
+            "linear_1.weight": (48, 16),
+            "linear_1.bias": (48,),
+            "linear_2.weight": (24, 48),
+            "linear_2.bias": (24,),
+        }
+        return {key: torch.randn(shape, generator=generator) for key, shape in shapes.items()}
+
+    def reference(state, timestep):
+        proj = get_timestep_embedding(timestep, 16, flip_sin_to_cos=True, downscale_freq_shift=0)
+        hidden = torch.nn.functional.silu(
+            torch.nn.functional.linear(proj, state["linear_1.weight"], state["linear_1.bias"])
+        )
+        return torch.nn.functional.linear(hidden, state["linear_2.weight"], state["linear_2.bias"])
+
+    fake, _ = _fake_pipeline(monkeypatch)
+    states = fake._host_time_states = {"time_embedder": state(), "endpoint_time_embedder": state()}
+    fake._transformer = SimpleNamespace(two_time=SimpleNamespace(gate=0.25))
+    t, r = torch.tensor([[0.0, 0.3, 1.0]]), torch.tensor([[0.2, 0.5, 1.0]])
+    emb_t = reference(states["time_embedder"], t.flatten())
+    emb_r = reference(states["endpoint_time_embedder"], r.flatten())
+
+    value, endpoint = fake._timestep_inputs((t, None))
+    assert endpoint is None and value.shape == (1, 1, 3, 24)
+    torch.testing.assert_close(value[0, 0], emb_t, rtol=1e-5, atol=1e-5)
+    value, endpoint = fake._timestep_inputs((t, r))
+    assert endpoint is None
+    torch.testing.assert_close(value[0, 0], emb_t + 0.25 * (emb_r - emb_t), rtol=1e-5, atol=1e-5)
+    # The transformer then takes its `timestep` input as `temb`.
+    assert tm.MiniMaxH3Transformer3DModel.time_embedding(SimpleNamespace(host_temb=True), value) is value
