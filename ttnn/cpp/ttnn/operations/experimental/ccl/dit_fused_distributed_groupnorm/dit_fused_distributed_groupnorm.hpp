@@ -22,6 +22,11 @@ namespace ttnn::experimental {
 // with no fabric. multi_device_global_semaphore[i] serves the i-th gather.
 // ``fused_activation`` optionally applies a unary activation (e.g. SiLU) to the output tile
 // while it is still in DEST, removing the separate activation op's DRAM round-trip.
+// ``padded_to_real_ratio`` is for input whose spatial extent the caller padded
+// with zeros, such as an image extended to split evenly over the devices: the
+// padded / real element count of a group over the whole mesh. The statistics
+// then leave the zeros out. It is a runtime argument, so a new ratio reuses the
+// program.
 ttnn::Tensor dit_fused_distributed_groupnorm(
     const ttnn::Tensor& input_tensor,
     int num_groups,
@@ -37,7 +42,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
     std::optional<DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
     const std::optional<ttnn::Tensor>& persistent_output_buffer = std::nullopt,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id = std::nullopt,
-    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation = std::nullopt);
+    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation = std::nullopt,
+    float padded_to_real_ratio = 1.0f);
 
 // Persistent DRAM scratch for the stats all-gathers over cluster_axes. Returns
 // nullopt when there is nothing to gather (every axis has width 1). Always
