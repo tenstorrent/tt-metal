@@ -60,6 +60,13 @@ uint32_t deal(
                 if (budget < wcost + 1) {
                     return 0xFFFFFFFFu;  // a budget below one piece's cost never fits
                 }
+#if EX_GALLOP
+                if constexpr (!record) {
+                    if (core >= EX_NCORES) {  // a piece needs core index EX_NCORES: does not fit, stop here
+                        return EX_NCORES + 1;
+                    }
+                }
+#endif
                 continue;
             }
             if constexpr (record) {
