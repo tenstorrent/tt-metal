@@ -575,3 +575,103 @@ Totals of the task: 31 deletes, 190.4 G by du, about 148.7 G real (24 earlier: 9
 this run 7: 96.0 G by du, 86.6 G real). The spec's 130 G is met.
 
 The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).
+
+## Wake of 10:32 PST 12-03 (ninth look, out dir `p9`, run 4569): the 10:09 PST urgent order
+
+Order: delete `build` and `build_*` in the kept worktrees t1135, t1156, t1159, t1180, t1202 and what is left
+in the 17 older ones, until /home has 440 G free; say what took about 60 G between 09:47 and 10:09 PST; if
+400 G is not reached, hand off the 10 largest folders with a proposal each.
+
+### Readings
+
+| time (PST) | /home free | note |
+|---|---|---|
+| 09:31 | 433.1 G | after the eighth look's deletes |
+| 10:09 | 365 G | the coordinator's probe |
+| 10:32 | 319 G | start of this run (low point seen; submits are refused under 300 G) |
+| 10:33 | 326.6 G | |
+| 10:36 | 439.1 G | task #1197's own removal at 10:34 PST (below) |
+| 10:38 | 435.9 G | data folder 954.3 G (977,199 M, one `du -sx`); `fasth3-blx04-disk` exit 0 |
+
+This run deleted nothing: 0 G freed. The 124 G that came back at 10:34 PST is task #1197's own clean-up.
+
+### Step 1: the build folders (nothing deletable)
+
+- t1135, t1156, t1180, t1202: `build` is an empty folder (0 M). t1159: no `build`, no `build_*`.
+  (`build_metal.sh` in each tree is a source file the `build_*` pattern matches: not a build folder, left.)
+- Of the 17 older worktrees only three hold build output, 2,170 M each, and `wtcheck1229.sh` stops on each
+  (exit 3; `p9/wtcheck-t764.txt`, `p9/wtcheck-t772.txt`, `p9/wtcheck-t889.txt`):
+  - `worktrees/t764/build_Release`: `tt-project/t925/prep925.sh` names the worktree (queued task #925);
+    `data/t871` and `data/t900` link into it.
+  - `worktrees/t772/build_Release`: `tt-project/t924/run924.sh` names it (queued tasks #890, #923, #924).
+  - `worktrees/t889/build_Release`: `tt-project/t1123/run1123.sh` names it (open task #1197).
+- t767, t791, t871: `build` is a dangling link to the `build_Release` deleted in the eighth look. t773, t897,
+  t914, t960: `build` empty. t512, t840, t863, t873, t892, t912, t913: none.
+- So the rule gives 0 G; with all three skips lifted it would give at most 6.5 G by du.
+
+### Step 2: what took the room between 09:47 and 10:32 PST
+
+Files over 200 M newer than 09:45 PST: `p9/newer-0945-big.tsv`. Per-folder sizes: `p8/du-data.tsv` (09:34 PST)
+against `p9/du-data.tsv` (10:33 PST).
+
+- 09:47 to 09:49 PST, +62.5 G (`data/t1123` 67.5 G to 129.9 G): task #1197's ErosMax + Mystic 0.25 HyperFlow
+  leaf, `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16`
+  (154 files over 200 M). Writer: broker job 464, `tt-project/t1123/run1123s.sh`, started 09:40 PST (exit 7
+  after 563.6 s; job 470 of the same script then ran the row, exit 0 at 10:30 PST).
+- 10:27 to 10:29 PST, +38.6 G (`data/t1239` 5.1 G to 43.7 G): task #1239's Sulphur 3 leaf,
+  `/home/smarton/fasth3/data/t1239/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16`
+  (104 files over 200 M so far, 26.1 G in them). Writer: broker job 469, `tt-project/t1239/run1239.sh`, started
+  10:25 PST (exit 7 after 276 s). Its next job 476 is queued; a whole leaf is about 62 G, so expect up to
+  24 G more.
+- Smaller, all open tasks' own outputs: `data/t1247` 0 to 7.6 G, `data/t1249` 0 to 7.2 G, `data/t1243` 8.6 to
+  11.5 G, `data/t1200` 75.1 to 76.8 G.
+- Given back at 10:34 PST by task #1197 itself (`tt-project/t1123/chains/seq.log` lines 143 to 145): the
+  HyperFlow leaf (63 G), the rebuilt model folder `data/t1123/h3-layout/v1nm025` (62 G) and the cache folder
+  (1 G). `data/t1123` is 5.8 G now.
+
+### Step 4 lists (step 1 did not reach 400 G; the room came from task #1197's own delete)
+
+Data folder, ten largest entries (`p9/du-data.tsv`, per-entry `du -sx` at 10:33 PST, `data/t1123` re-read at
+10:36 PST; hard links are counted once per entry, so the column adds up to more than the folder's 954 G):
+
+| # | folder | G by du | last writer | open task that reads it | proposal |
+|---|---|---|---|---|---|
+| 1 | t1060 | 118.0 | task #1060 (done) | #1200 links into its base H3 LightX2V and HyperFlow leaves | keep (never-list) |
+| 2 | shared | 77.2 | none (v1tm025, v1nm025 Mystic 0.25 leaves, 38.6 G each) | none open found (#1230, which read them, is done) | delete only if no variant work needs them warm: one device job a leaf to rebuild (never-list today) |
+| 3 | t1200 | 76.8 | task #1200 (queued, job 475 in line) | #1200 | keep; its `dit_cache-main-s3hf` (62.1 G) goes when #1200 removes it |
+| 4 | t772 | 70.0 | task #772 (failed) | about 28 task folders link into its `dit_cache`, #1200 among them; queued #890, #923, #924 | keep (never-list) |
+| 5 | ltx25 | 66.2 | LTX work | none (LTX stop) | keep: no LTX file changes |
+| 6 | t940 | 45.2 | task #940 (done) | none found | keep: 0 G of its own, a delete frees nothing (never-list) |
+| 7 | t1239 | 43.7 | task #1239 (open, job 476 in line) | #1239 | keep; the leaf goes when #1239 ends |
+| 8 | t1205 | 41.5 | task #1205 (failed) | `out` (32.2 G): queued #1224; `jit`: #1227 | delete `out` once #1224 has run; keep the rest |
+| 9 | t807 | 39.6 | task #807 (done) | none found | keep: 0 G of its own (never-list) |
+| 10 | t875 | 29.0 | task #875 (done) | queued #925 copies from `jit` | keep (never-list) |
+
+Next: t498 24.5 and te0817 24.5 (LTX text encoders, hard-linked with `ltx25/text_encoders`), gemma-3-12b-it
+22.7 (never-list), t1029 16.3 (never-list), t1226 13.4 and t1230 7.8 and t1236 6.9 (kept by the 10:09 PST
+order), t1081 12.1 (the kept exports), t1136 6.8 (`out` 5.8 G is the only copy).
+
+Worktrees, ten largest (`p9/du-wt.tsv`, 10:33 PST):
+
+| # | worktree | G by du | task | open task that reads it | proposal |
+|---|---|---|---|---|---|
+| 1 | t1205-main | 7.0 | #1205 (failed) | #1200 (`runm1200.sh`, `runtw1200.sh`) | keep |
+| 2 | t1140-land | 6.9 | #1140 (done) | #1194 and #1200 | keep |
+| 3 | t901 | 6.8 | #901 (queued) | its own task | keep |
+| 4 | t889 | 6.8 | #889 (done) | #1197 (`t1123/run1123.sh`, `run1123s.sh`) | keep until #1197 ends |
+| 5 | t764 | 6.8 | #764 (done) | queued #925 | keep |
+| 6 | t764b | 6.8 | #764 (done) | none | delete `.cpmcache` (3.4 G) and `build_Release` (1.0 G of its own) |
+| 7 | t772 | 6.8 | #772 (failed) | queued #890, #923, #924 | keep |
+| 8 | t926 | 6.8 | #926 (queued) | its own task | keep |
+| 9 | t1203-main | 5.8 | #1203 (done) | named in #1200's notes only | keep while #1200 is open |
+| 10 | t767 | 4.8 | #767 (failed) | none | delete `.cpmcache` (3.4 G) |
+
+Then t791 4.7 G and t871 4.7 G (done, no reader): delete `.cpmcache` (3.4 G each). The four `.cpmcache`
+folders and `t764b/build_Release` give 14.8 G together; a build's configure step downloads the cache again.
+Nothing here is approved, nothing was done.
+
+### Room now
+
+435.9 G free at 10:38 PST: 64 G above the 372 G line, so task #1239's leaf build (job 476) is not refused,
+and one more new leaf fits after it. Open leaves that go back by themselves: `data/t1200/dit_cache-main-s3hf`
+62.1 G (task #1200) and task #1239's leaf.

@@ -1,0 +1,40 @@
+== /home/smarton/fasth3/tt-metal/tt-project/worktrees/t889/build_Release at 2026-12-03 10:33:23 PST
+total 13488
+drwxrwxr-x 1 smarton smarton    1110 Nov 28 05:22 .
+drwxrwxr-x 1 smarton smarton    1346 Nov 28 10:31 ..
+drwxrwxr-x 1 smarton smarton     216 Nov 28 05:21 bin
+-rw-rw-r-- 1 smarton smarton 7422211 Nov 28 04:52 build.ninja
+-rw-rw-r-- 1 smarton smarton    9534 Nov 28 04:40 .clang-tidy
+drwxrwxr-x 1 smarton smarton      98 Nov 28 05:20 cmake
+-rw-rw-r-- 1 smarton smarton  136549 Nov 28 04:52 CMakeCache.txt
+drwxrwxr-x 1 smarton smarton     436 Nov 28 04:52 CMakeFiles
+-rw-rw-r-- 1 smarton smarton    6068 Nov 28 04:52 cmake_install.cmake
+-rw-rw-r-- 1 smarton smarton  554966 Nov 28 04:52 compile_commands.json
+-rw-r--r-- 1 smarton smarton   14767 Nov 28 04:52 CPackConfig.cmake
+du: 2170M; files 14175
+btrfs (total exclusive shared, bytes): 2260836352  1127448576   883339264  /home/smarton/fasth3/tt-metal/tt-project/worktrees/t889/build_Release
+git status --porcelain -- build_Release: empty
+git ls-files -- build_Release: none tracked
+STOP: open task folder names worktrees/t889: /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123.sh
+/home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s.sh
+process cwd: none under /home/smarton/fasth3/tt-metal/tt-project/worktrees/t889
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2528286/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2678508/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2678510/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2678513/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2694675/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2711514/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2711538/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2711722/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2712080/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2712082/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2712084/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2712087/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2712395/cmdline: No such file or directory
+tt-project/t1229/wtcheck1229.sh: line 21: /proc/2712401/cmdline: No such file or directory
+process command lines: none names worktrees/t889/
+lsof +D: empty
+broker status: no job names worktrees/t889 (31 lines read)
+data folder symlink scan: none into worktrees/t889/
+other worktrees: no build or python_env link into /home/smarton/fasth3/tt-metal/tt-project/worktrees/t889
+rc=3

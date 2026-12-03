@@ -4,13 +4,14 @@
  "no_push": "clean-up and notes only",
  "outcome": "kept",
  "cells": {
-  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3); fourth look 07:25 PST with the candidate list of the 07:28 PST order (tt-project/t1229/p4); fifth look 07:38 PST at done task #1226's folder (tt-project/t1229/p5); sixth look 07:55 PST when /home fell under 330 G (tt-project/t1229/p6): nothing deletable, the 'blx04 disk:' notify sent; seventh look 08:03 PST for the 07:45 PST room rule (tt-project/t1229/p7): t1205/jit-main and t1205/jit-s pass it; eighth look 09:21 PST for the 08:02 to 09:06 PST orders (tt-project/t1229/p8): the three approved folders, the worktrees' build outputs, the growing folders and the worktree size list",
+  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3); fourth look 07:25 PST with the candidate list of the 07:28 PST order (tt-project/t1229/p4); fifth look 07:38 PST at done task #1226's folder (tt-project/t1229/p5); sixth look 07:55 PST when /home fell under 330 G (tt-project/t1229/p6): nothing deletable, the 'blx04 disk:' notify sent; seventh look 08:03 PST for the 07:45 PST room rule (tt-project/t1229/p7): t1205/jit-main and t1205/jit-s pass it; eighth look 09:21 PST for the 08:02 to 09:06 PST orders (tt-project/t1229/p8): the three approved folders, the worktrees' build outputs, the growing folders and the worktree size list; ninth look 10:32 PST for the 10:09 PST order (tt-project/t1229/p9): the build folders of the named worktrees, what grew since 09:45 PST and the two top-10 lists",
   "deletes": "done: 31 deletes, 190.4 G by du, about 148.7 G real; the 130 G goal is met. The last seven at 09:26 to 09:45 PST 12-03: on the coordinator's yes data/t1125/comfy-models 53.4 G, data/t1196/out 17.1 G, data/t1189/out 11.6 G and the build outputs of worktrees t767, t791, t871 (6.4 G by du, 3.7 G real), which took /home from 348.0 G to 433.1 G free; under the spec's rule the kernel cache copy data/t1236/jit of done task #1236 (7.5 G by du, 1.5 G real)",
   "watch": "done: kept until 12:00 PST 12-03 by wake1229.sh; the end read is in NOTES.md 'End of the watch'"
  },
  "proposal_over_20g": [
-  "09:45 PST proposal (nothing here is approved; nothing over 20 G is left outside the never-list and open tasks' data): the build download cache .cpmcache in the worktrees of ended tasks with no reader, t767, t791, t871, t764b: 3.4 G each, 13.8 G real together, plus t764b/build_Release 1.0 G real; a build's configure step downloads it again | data/t1236/out 6.3 G (18 raw clips of done task #1236; all 18 exported to /home/smarton/fasth3/private/two-pass-erosmax/clips/): kept because task #1236's proposed follow-up 11139 may read the lossless frames; it goes once that follow-up has run or is dropped | data/t1205/out 32.2 G by du (failed task #1205; queued task #1224 reads it) once #1224 ends | data/t1136/out 5.8 G (done task #1136; only copy: stays)",
-  "never-list or open tasks' data, unchanged: t1060/dit_cache 114.1 G | shared/v1tm025 + shared/v1nm025 77.2 G | t772/dit_cache 66.8 G | ltx25 66.2 G (LTX stop) | t1200/dit_cache-main-s3hf 62.1 G (open task #1200 removes it itself) | t1123/h3-layout 61.7 G (task #1197 builds from it) | t875/jit 27.9 G | t498/text_encoders 24.5 G (LTX) | gemma-3-12b-it 22.7 G"
+  "10:40 PST proposal (nothing here is approved): the build download cache .cpmcache in the worktrees of ended tasks with no reader, t767, t791, t871, t764b: 3.4 G each, 13.8 G real together, plus t764b/build_Release 1.0 G real; a build's configure step downloads it again | data/t1205/out 32.2 G by du (failed task #1205) once queued task #1224 has read it | the two shared Mystic 0.25 leaves data/shared/v1tm025 and v1nm025, 77.2 G (never-list; no open task reads them since task #1230 ended; one device job a leaf to rebuild) | data/t1136/out 5.8 G (only copy: stays) | data/t1236 6.9 G (kept by the 10:09 PST order for the split task)",
+  "never-list or open tasks' data, unchanged: t1060 118.0 G | t1200 76.8 G (open task #1200 removes its 62.1 G leaf itself) | t772 70.0 G | ltx25 66.2 G (LTX stop) | t940 45.2 G and t807 39.6 G (0 G of their own) | t1239 43.7 G (open task #1239's leaf) | t875 29.0 G | t498 and te0817 text encoders 24.5 G (LTX) | gemma-3-12b-it 22.7 G",
+  "worktree build folders, 10:09 PST order: nothing deletable. t1135, t1156, t1180, t1202 build empty, t1159 none; t764, t772, t889 build_Release 2.2 G each skipped (open tasks' scripts name them: t925/prep925.sh, t924/run924.sh, t1123/run1123.sh)"
  ],
  "artifacts": [
   "tt-project/t1229/NOTES.md",
@@ -22,6 +23,7 @@
   "tt-project/t1229/p6/",
   "tt-project/t1229/p7/",
   "tt-project/t1229/p8/",
+  "tt-project/t1229/p9/",
   "tt-project/t1229/wtcheck1229.sh",
   "tt-project/t1229/dupass1229.sh",
   "tt-project/t1229/wake1229.sh",
@@ -39,7 +41,10 @@
   "notify_sent_pst": "08:00 12-03",
   "home_free_g_before_0926_pst": 348.0,
   "home_free_g_after_0931_pst": 433.1,
-  "data_folder_g_0936_pst": 963.4
+  "data_folder_g_0936_pst": 963.4,
+  "home_free_g_low_1032_pst": 319,
+  "home_free_g_1038_pst": 435.9,
+  "data_folder_g_1038_pst": 954.3
  },
  "tried": [
   {
@@ -96,6 +101,11 @@
    "title": "look at done task #1236's data folder (ended during the eighth look)",
    "outcome": "kept",
    "result": "data/t1236/jit deleted: 7.5 G by du, 1.5 G real; data/t1236/out (6.3 G raw clips) kept for proposed follow-up 11139"
+  },
+  {
+   "title": "ninth look (10:09 PST order): build and build_* in worktrees t1135, t1156, t1159, t1180, t1202 and the 17 older ones",
+   "outcome": "rejected",
+   "result": "0 G: five hold no build output; t764, t772, t889 (2.2 G each) are named by open tasks' scripts and were skipped"
   }
  ],
  "context_gaps": [
