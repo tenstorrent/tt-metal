@@ -68,13 +68,17 @@ def test_vae_decode_time(mesh_device):
     # MAGI2_VAE_REPS times; frames compared with the first configuration's (identical pixels, PCC).
     spec = os.environ.get("MAGI2_VAE_AB", "base:")
     configs = [tuple(item.split(":", 1)) for item in spec.split(";") if ":" in item]
-    results, ref = {}, None
+    results, ref, reload_next = {}, None, False
     for name, env in configs:
         saved = {}
         for kv in filter(None, env.split("+")):
             k, v = kv.split("=", 1)
             saved[k] = os.environ.get(k)
             os.environ[k] = v
+        if "BLK" in env or reload_next:  # blockings are fixed when the decoder is built (weights by C_in_block)
+            pipe.load_vae()
+            pipe.vae.sync_stats = True
+        reload_next = "BLK" in env
         runs = []
         for r in range(reps):
             pipe.vae.stats = {}

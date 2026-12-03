@@ -58,6 +58,25 @@ _BLOCKINGS = {
 }
 
 
+# Per-shape blockings at the production size (refined 1088x1920 on the 4x8 mesh), from test_conv3d_sweep_magi2.py:
+# ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking. Used with MAGI2_VAE_SHAPE_BLK=1 (the
+# default once A/B'd); MAGI2_VAE_BLK="cin,cout,kt,kh,kw@h=cb,ob,t,hb,wb;..." replaces the table (sweeps / A/B).
+_SHAPE_BLOCKINGS: dict = {}
+
+
+def _shape_blockings() -> dict:
+    spec = os.environ.get("MAGI2_VAE_BLK")
+    if spec is None:
+        return _SHAPE_BLOCKINGS if os.environ.get("MAGI2_VAE_SHAPE_BLK", "0") == "1" else {}
+    table = {}
+    for item in filter(None, spec.split(";")):
+        lhs, rhs = item.split("=")
+        conv, h = lhs.split("@") if "@" in lhs else (lhs, "0")
+        ci, co, kt, kh, kw = (int(v) for v in conv.split(","))
+        table[((ci, co, (kt, kh, kw)), int(h))] = tuple(int(v) for v in rhs.split(","))
+    return table
+
+
 def _hifi4(mesh_device: ttnn.MeshDevice) -> ttnn.DeviceComputeKernelConfig:
     return ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
@@ -114,20 +133,32 @@ class TurboVAEDConv3d(LTXCausalConv3d):
         )
         self.compute_kernel_config = _hifi4(mesh_device)
 
-        blocking = _BLOCKINGS.get((self.in_channels, self.out_channels, self.kernel_size))
+        key = (self.in_channels, self.out_channels, self.kernel_size)
+        # Per-shape blockings (by the per-device input height, which tells the stage apart): the first entry's
+        # C_in_block lays out the weights; entries with another C_in_block are skipped.
+        self._shape_configs: dict[int, ttnn.Conv3dConfig] = {}
+        shaped = [(h, b) for (k, h), b in _shape_blockings().items() if k == key]
+        blocking = shaped[0][1] if shaped else _BLOCKINGS.get(key)
         if blocking is not None and dtype != ttnn.float32:
-            c_in_block, c_out_block, t_block, h_block, w_block = blocking
-            # Set before load: _prepare_torch_state lays the weights out by C_in_block.
-            self.conv_config = ttnn.Conv3dConfig(
-                weights_dtype=dtype,
-                output_layout=ttnn.ROW_MAJOR_LAYOUT,
-                T_out_block=t_block,
-                W_out_block=w_block,
-                H_out_block=h_block,
-                C_out_block=c_out_block,
-                C_in_block=c_in_block,
-                compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
-            )
+            self.conv_config = self._config(blocking)  # set before load: the weights are laid out by C_in_block
+        self._base_config = self.conv_config
+        if blocking is not None and dtype != ttnn.float32:
+            for h, b in shaped:
+                if b[0] == blocking[0]:
+                    self._shape_configs[h] = self._config(b)
+
+    def _config(self, blocking) -> ttnn.Conv3dConfig:
+        c_in_block, c_out_block, t_block, h_block, w_block = blocking
+        return ttnn.Conv3dConfig(
+            weights_dtype=self.dtype,
+            output_layout=ttnn.ROW_MAJOR_LAYOUT,
+            T_out_block=t_block,
+            W_out_block=w_block,
+            H_out_block=h_block,
+            C_out_block=c_out_block,
+            C_in_block=c_in_block,
+            compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
+        )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         # LTXCausalConv3d pads the weight's out channels to the tile but not the stored bias (conv_out: 12 -> 32).
@@ -137,6 +168,9 @@ class TurboVAEDConv3d(LTXCausalConv3d):
         super()._prepare_torch_state(state)
 
     def forward(self, x_BTHWC: ttnn.Tensor, logical_h: int, logical_w: int) -> ttnn.Tensor:
+        if self._shape_configs:
+            base = self._shape_configs.get(0, self._base_config)
+            self.conv_config = self._shape_configs.get(int(x_BTHWC.shape[2]), base)
         return super().forward(x_BTHWC, causal=False, logical_h=logical_h, logical_w=logical_w)
 
 
