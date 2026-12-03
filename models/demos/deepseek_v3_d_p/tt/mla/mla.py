@@ -41,7 +41,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
-# PREFILL_MLA_A2AMM=0 keeps the early-Q stem on the TTNN chain instead of
+# PREFILL_MLA_A2AMM=0 keeps the early-Q stem and the sparse path's wkv_b2 on the TTNN chain instead of
 # ttnn.experimental.all_to_all_matmul (A/B). Read at call time.
 MLA_A2AMM = os.environ.get("PREFILL_MLA_A2AMM", "1") != "0"
 
@@ -764,6 +764,9 @@ class ttMLA:
                 )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
         self._a2amm_refusals = set()
+        self._wkv_b2_full = None
+        if MLA_A2AMM and not kv_only and self._a2amm_wkv_b2_layer_refusal() is None:
+            self._wkv_b2_full_weight()
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
 
@@ -1952,6 +1955,8 @@ class ttMLA:
             **self._get_mm_kwargs("wkv_b2", seq_len_local),
         )
 
+    _A2AMM_MAX_V_HEAD_DIM = 256  # the converse all_to_all_matmul's output width: one DEST subblock
+
     def _a2amm_refused(self, site: str, reason: str | None) -> bool:
         """True if `reason` keeps `site` on the chain; logs each reason once per layer."""
         if reason is not None and (site, reason) not in self._a2amm_refusals:
@@ -1969,6 +1974,13 @@ class ttMLA:
         dims = (self.qk_nope_head_dim, self.qk_rope_head_dim, self.kv_lora_rank, self.v_head_dim)
         if any(d <= 0 or d % ttnn.TILE_SIZE for d in dims):
             return f"head dims (qk_nope, qk_rope, kv_lora, v_head) = {dims} are not all tile-aligned"
+        return None
+
+    def _a2amm_wkv_b2_layer_refusal(self) -> str | None:
+        if (reason := self._a2amm_layer_refusal()) is not None:
+            return reason
+        if self.v_head_dim > self._A2AMM_MAX_V_HEAD_DIM:
+            return f"v_head_dim {self.v_head_dim} > {self._A2AMM_MAX_V_HEAD_DIM}"
         return None
 
     @staticmethod
@@ -2027,6 +2039,49 @@ class ttMLA:
             memory_config=mc,
             compute_kernel_config=self._compute_descriptor(kernel_config),
             qk_rope_head_dim=self.qk_rope_head_dim,
+        )
+
+    def _wkv_b2_full_weight(self) -> ttnn.Tensor:
+        """wkv_b2 for every head on every chip [1, H, kv_lora_rank, v_head_dim], gathered once from the TP shards,
+        as the converse all_to_all_matmul takes it."""
+        if self._wkv_b2_full is None:
+            self._wkv_b2_full = ttnn.all_gather(
+                self.wkv_b2_weight, dim=1, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        return self._wkv_b2_full
+
+    def _a2amm_wkv_b2(self, attn: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor | None:
+        """sparse_sdpa's row-major output [1, H, S/(sp*tp), kv_lora_rank] -> [1, H/tp, S/sp, v_head_dim]: the
+        all-to-all back to heads and wkv_b2 as one converse all_to_all_matmul call (wkv_b2 on this chip's rows for
+        every head first, then each chip's heads to it), the chain's output placement and dtype. None: the chain runs.
+        """
+        site = "wkv_b2"
+        if not MLA_A2AMM or self._a2amm_refused(site, self._a2amm_wkv_b2_layer_refusal()):
+            return None
+        kw = self._get_mm_kwargs("wkv_b2", seq_len_local)
+        if attn.layout != ttnn.ROW_MAJOR_LAYOUT or attn.dtype != ttnn.bfloat16:
+            reason = f"sparse_sdpa output is {attn.dtype} {attn.layout}, the op takes bfloat16 ROW_MAJOR"
+        elif attn.shape[2] % ttnn.TILE_SIZE:
+            reason = f"{attn.shape[2]} rows per chip are not tile-aligned"
+        elif kw["memory_config"].memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            reason = "the chain's wkv_b2 output is not interleaved"
+        elif kw["dtype"] != ttnn.bfloat8_b:
+            reason = f"the chain's wkv_b2 output is {kw['dtype']}, the op writes bfloat8_b"
+        elif kw["compute_kernel_config"].fp32_dest_acc_en:
+            reason = "the chain's wkv_b2 accumulates in fp32 DEST, the op in 16-bit DEST"
+        else:
+            reason = None
+        if self._a2amm_refused(site, reason):
+            return None
+        return self._a2amm(
+            site,
+            attn,
+            self._wkv_b2_full_weight(),
+            {},
+            memory_config=kw["memory_config"],
+            compute_kernel_config=self._compute_descriptor(kw["compute_kernel_config"]),
+            in_dim=2,
+            out_dim=1,
         )
 
     def _write_kvpe(self, kvpe_cache: MlaKvCache, tt_kvpe: ttnn.Tensor, cache_layer_idx: int) -> None:
@@ -2834,9 +2889,9 @@ class ttMLA:
         prefetch=None,
     ):
         """Consume joined/finalized branch outputs on the restored default full-grid manager."""
-        # Sparse attention runs over latent V; project to v_head_dim afterwards. The prefix is already
+        # Sparse attention runs over latent V, projected to v_head_dim by _sparse_mla. The prefix is already
         # sliced to this slot (batch-1), so no cache_batch_idx.
-        attn_out = self._sparse_mla(
+        v = self._sparse_mla(
             tt_q,
             kvpe_dev,
             indices,
@@ -2851,8 +2906,6 @@ class ttMLA:
         # sp==1 non-dedup route did produce a genuinely transient slice; with the SP-only gather gone
         # there is no transient buffer here any more.
         ttnn.deallocate(tt_q)
-        v = self._apply_wkv_b2(attn_out, seq_len_local)
-        ttnn.deallocate(attn_out)
         return v
 
     def _select_and_gather_overlapped(
@@ -3158,7 +3211,9 @@ class ttMLA:
         single [1, 1, T, row_width] slot (single-shot path).
 
         compact: ``kvpe`` is a compact buffer, addressed by the rewritten slots directly (no block-cyclic
-        remap). prefetch: a send to run beside the attention on the dispatch sub-device (see _beside_prefetch)."""
+        remap). prefetch: a send to run beside the attention on the dispatch sub-device (see _beside_prefetch).
+
+        Returns the attention output projected by wkv_b2, [1, H/tp, S/sp, v_head_dim]."""
         sp = self.sp_factor
         # A row-major q comes from _q_stem_seq_sharded, already sequence-sharded over TP.
         q_seq_ready = q.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -3251,6 +3306,10 @@ class ttMLA:
             ttnn.deallocate(out)
 
         if transpose_head_to_seq:
+            v = self._a2amm_wkv_b2(ret, seq_len_local)
+            if v is not None:
+                ttnn.deallocate(ret)
+                return v
             # Invert the redistribution so the result matches the head-sharded
             # [1, H/tp, S/sp, v_dim] consumed by the epilogue.
             head_sharded = ttnn.experimental.all_to_all_async_generic(
@@ -3263,7 +3322,9 @@ class ttMLA:
             )
             ttnn.deallocate(ret)
             ret = head_sharded
-        return ret
+        v = self._apply_wkv_b2(ret, seq_len_local)
+        ttnn.deallocate(ret)
+        return v
 
     def _gather_kvpe_prefix(
         self,
