@@ -205,6 +205,7 @@ assert _KERNEL_FUSED.count("O.get_noc_addr(Q0") == 2, "the fused send kernel's e
 _COPY_KERNEL = r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 
 constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes a row (a page)
 constexpr uint32_t B = get_compile_time_arg_val(1);     // rows read a NoC barrier
@@ -215,6 +216,7 @@ constexpr auto r_args = TensorAccessorArgs<o_args.next_compile_time_args_offset(
 constexpr auto g_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
+    PP_RESOLVE_SCALARS();  // (indirect values: the ring pieces from the chunk scalar table; empty otherwise)
     const uint32_t rows = get_arg_val<uint32_t>(0);
     const uint32_t region = get_arg_val<uint32_t>(1);
     const uint32_t ring = get_arg_val<uint32_t>(2);
@@ -629,6 +631,28 @@ class WindowSend:
             vals += [int(src), int(dst), int(n)]
         vals += [0] * (3 * RING_PIECES - len(vals))
         ttnn.bringup.run_prepared(self._fpp, io, vals)
+
+    def fused_ind(self, region: ttnn.Tensor, tail: ttnn.Tensor, rows: ttnn.Tensor, ring: ttnn.Tensor, pieces) -> None:
+        """fused() with the ring pieces read on the device from the chunk scalar table (pone perf-trace Blocker 1,
+        tt/indirect.py): ``pieces`` = RING_PIECES x (src row, ring row, rows), each an Ind or an int constant (the wrap
+        split is host-precomputed: (start + c) % 192 per piece, WindowRing.plan). Its own prepared program."""
+        from .indirect import split, table
+
+        assert self._geom(region) == [self.pages, self.page_bytes], (region.shape, self.pages)
+        assert self._geom(tail) == [self.carry, self.page_bytes], tail.shape
+        assert self._geom(rows) == [self.pages - WINDOW_ROW0, self.page_bytes], (rows.shape, self.pages)
+        assert self._geom(ring)[1] == self.page_bytes and self.carry == WINDOW_ROW0, (ring.shape, self.carry)
+        assert len(pieces) == RING_PIECES, ("fused_ind: every piece given (unused ones 0)", pieces)
+        io = [region, tail, rows, ring, table(self.mesh)]
+        if getattr(self, "_fipp", None) is None:
+            slots = [(1, 7 + j) for j in range(3 * RING_PIECES)]
+            self._fipp = ttnn.bringup.prepare_program(
+                self._build_fused(region, tail, rows, ring), io, slots, indirect=list(range(len(slots))), scalar_table=4
+            )
+            direct = self.n * (3 + 3 * self.copy_cores + 3 * RING_PIECES * self.copy_cores) + len(self._relays)
+            assert self._fipp.patch_count > direct, f"window write (indirect): {self._fipp.patch_count} patched slots"
+        specs, affine = split([v for p in pieces for v in p])
+        ttnn.bringup.run_prepared(self._fipp, io, specs, affine=affine)
 
     def __call__(self, region: ttnn.Tensor, tail: ttnn.Tensor) -> None:
         assert self._geom(region) == [self.pages, self.page_bytes], (region.shape, self.pages)
