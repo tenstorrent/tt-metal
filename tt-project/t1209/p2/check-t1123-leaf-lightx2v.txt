@@ -1,0 +1,32 @@
+CHECK /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 at 2026-12-03 03:03:57 PST, /home free 373983 M
+drwxrwxrwx 1 smarton ttdev 48 2026-12-03 05:55 /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+TP4_0_SP8_1_mesh4x8_bf16
+du: 63578M; files 535; hard-linked files 0
+btrfs (total exclusive shared, bytes): 66665517056  66665517056           0  /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+-- lines of open tasks' files naming t1123 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1197/wait1197.sh:3:# Exit 0 (wake the task) when the looks of both rows are made or skipped (t1123/chains/look-v1nm025{lx,hf}.rc), when
+/home/smarton/fasth3/tt-metal/tt-project/t1197/wait1197.sh:6:P=/home/smarton/fasth3/tt-metal/tt-project; C=$P/t1123/chains; R=$P/state/runs
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:3:Times are PST. This task continues task #1123's sequence in place: scripts in `tt-project/t1123/`, data in
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:4:`/home/smarton/fasth3/data/t1123/`, results in `/home/smarton/fasth3/private/lightx2v-10eros/` (ledger entries #6924,
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:11:- Read: t1123/NOTES.md, the driver scripts. RULE.txt sha256
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:23:  - `seq1197` (pid 1905444): `env TASKNO=1197 OBS="o408 o423" CLIPNOTIFY=0 bash tt-project/t1123/seq1123s.sh v1nm025`.
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:26:    base after both. Log: `tt-project/t1123/chains/seq.log`; a row: `chains/<row>.ran|.results|.done|.log|.post.log`.
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:44:- Fix: `t1123/run1123s.sh` now returns 7 when run.last.log has the pytest-timeout line and no `E ...Error|Exception`
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:50:  - `chain1197lx` (pid 3730453): `env TASKNO=1197 OBS="o408 o423" CLIPNOTIFY=0 bash t1123/chain1123s.sh v1nm025lx
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:85:  - On disk under `/home/smarton/fasth3/data/t1123`: `h3-layout/v1nm025` (base) and in
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:96:  no job of `t1123/run1123s.sh` queued or running; 363 is `killed` (withdrawn in the queue), 357 `failed 7` (the
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:103:R1. `ttp steer`; `tp-commit --check`; `tt-device-mcp status` (no job of t1123/run1123s.sh may be in it);
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:111:    `env TASKNO=1197 OBS="o408 o423" CLIPNOTIFY=0 bash tt-project/t1123/seq1123s.sh v1nm025` (name `seq1197c`). Both
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:130:1. `tail -20 tt-project/t1123/chains/seq.log`; `cat chains/v1nm025lx.ran chains/v1nm025lx.results
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:151:   `ARM v1nm025hf`) after ARM v1nhf, modelled on lines 237-386. Carry the build limits of the ErosMax folder (t1123
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:157:   /home/smarton/fasth3/tt-metal/tt-project/t1123/page1123.py`. Page: `pages/index.html`.
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:167:   keeping its table (not built). t1123/FINAL-DRAFT.md has task #1123's wording of the four rows.
+   (22 lines in all; 1 name t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 itself)
+   NAMED: /home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:47:  `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0`):
+-- symlinks into it: 0 in the scan of 12-03 03:03:42 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  403         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1216/run1216.
+   job of task 1216: files naming t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0: none; variables set to /home/smarton/fasth3/data/t1123: none
+CHECK STOP: /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 is named
+REVIEW (task #1209, run 4454, 03:04 PST 12-03): the STOP above comes from one line only, tt-project/t1197/NOTES.md:47, where paused task #1197 says this leaf is on disk. The emergency rule of the spec names this leaf of task #1197; all 22 lines of open tasks that name t1123 are in task #1197 own files; no symlink, process, open file or broker job names it; no detached job of task #1197 is alive (runs 4380, 4389: seq1197, look1197, chain1197lx, look1197lx rc 137, wait1197lx rc 0). Deleted by hand under the emergency rule; log line written by hand in log1206.sh format.

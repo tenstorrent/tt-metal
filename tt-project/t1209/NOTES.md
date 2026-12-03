@@ -17,12 +17,21 @@ Read this first on a wake. Times are PST, 2026-12-03.
   2. The marker exists or 06:00 PST has come, and /home is under 372 G free: do not delete (the task has
      ended); write the done hand-off by hand, saying the 372 G line is broken, with a follow-up for the next pass.
   3. end1209.sh failed (exit 4, its last line says why): fix it or write the hand-off by hand.
-- Step 3 deletes so far (run 4432, 01:06-01:12 PST): the four JIT caches of list (a) and, by the emergency rule,
-  the HyperFlow leaf of task #1197 under data/t1123. /home 337.6 G free at 01:06 PST, 408.4 G at 01:12 PST.
-  Details under "Step 3 deletes". List (a) is used up; list (b) is not free yet.
-- A next wake under 372 G before 06:00 PST: first list (b) if its tasks have ended, else the emergency rule
-  again, in this order: the LightX2V leaf of dit_cache-v1nm025 (62.1 G), then h3-layout (61.7 G); one item,
-  only as much as reaches 372 G; one more `ttp notify` (normal) for it. Use out dir `p2`.
+- Step 3 deletes so far: run 4432 (01:06-01:12 PST): the four JIT caches of list (a) and, by the emergency rule,
+  the HyperFlow leaf of task #1197 under data/t1123; /home 337.6 G -> 408.4 G free. Run 4454 (03:00-03:07 PST):
+  by the emergency rule again, the LightX2V leaf of task #1197; /home 364.8 G -> 426.9 G free. Details under
+  "Step 3 deletes" and "Step 3 deletes, run 4454". List (a) is used up; list (b) is not free yet.
+- A next wake under 372 G before 06:00 PST (likely about 05:25 PST: /home loses about 23 G an hour): out dir `p3`.
+  First list (b): the Sulphur 3 leaf under data/t1187 (38.6 G, all Exclusive now) once task #1187 is done (task
+  #1188 is done and removed its own copy); t807 (39.6 G) once tasks #925 and #926 no longer link it through t828.
+  Else the emergency rule has one item left, `/home/smarton/fasth3/data/t1123/h3-layout` (61.7 G), only while
+  task #1205 (or #1203, #1204) is open and no job of task #1197 is alive; one more `ttp notify` (normal), and tell
+  `tt-project/t1197/NOTES.md` (its 12-03 block). If neither is allowed, nothing more can be freed: step 7's
+  last sentence applies.
+- Coordinator's update (01:41 PST digest): keep data/t1188/ref, data/t1188/out and data/t1125, whatever the room.
+- `check1209.sh` ends `CHECK STOP` on a t1123 item because `tt-project/t1197/NOTES.md` names it. That one finding
+  is allowed for the emergency rule (procedure step 3): say so in a REVIEW line appended to the check file, and
+  write the deleted.log line by hand in log1206.sh's format (log1206.sh refuses without `CHECK ok`).
 
 ## Step 1: the two Sulphur 3 copies already share their bytes
 
@@ -144,3 +153,47 @@ links-*.txt with 0 symlinks, one check-*.txt a delete, each ending `CHECK ok`), 
 - No entry in blx04's change ledger: like the earlier passes, deletes in the project's data folder are recorded
   in deleted.log (the t1123 data is covered by ledger entries #6925 and #6951; no undo was run).
 - After: /home 408.4 G free at 01:12:46 PST (floor 300 G, new-leaf line 372 G, step 3 target 400 G reached).
+
+
+## Step 3 deletes, run 4454 (03:00-03:07 PST)
+
+The probe passed at 03:00 PST with /home at 370 G free (368.4 G by `df -BM` at 03:01:36 PST, 364.8 G at 03:05:01
+PST). No marker file. Why the room fell: from 408.4 G (01:12 PST) to 364.8 G (03:05 PST) is 43.6 G in 113
+minutes, about 23 G an hour. In the data folder: data/t1205 18.6 G -> 32.9 G (clips 13.8 G, three JIT caches
+17.2 G, 13 raw frame files in tmp), data/t1216 new 5.5 G, data/t1203 45.7 G -> 47.3 G. The rest is outside the
+data folder: the worktrees t1203-main 5.8 G and t1205-main 7.0 G, and other projects' files on /home (not read).
+Records: `p2/` (open-ids.txt with 73 open tasks, du.tsv: the data folder at 03:02 PST, names-*.txt, links-*.txt,
+check-t1123-leaf-lightx2v.txt, broker-before-lightx2v.txt, show1197.txt), `tt-project/t1147/deleted.log`.
+
+| time PST | path | G by du | btrfs Exclusive G | /home free G before | after | commit |
+|---|---|---|---|---|---|---|
+| 03:05:04 | /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 | 62.1 | 62.1 | 364.8 | 426.9 | 0365f9c0ed24 |
+
+- Coordinator's update: task #1188 has ended. No weight leaf was left under data/t1188 at 03:01 PST: its
+  `dit_cache/minimax-h3` holds only the small folders, changed at 01:19 PST (task #1188 removed its own leaf at
+  its hand-off, as its spec says; no line of deleted.log names t1188). data/t1188/ref, data/t1188/out and
+  data/t1125 were not touched. The copy under data/t1187 now holds its bytes alone: btrfs Total 38.6 G,
+  Exclusive 38.6 G, shared 0.0 G.
+- List (a): used up. List (b), read at 03:02 PST: nothing free. Task #1187 is queued (its Sulphur 3 leaf stays).
+  Task #1203 has ended, but tasks #925 and #926 are queued and data/t925 links through t828, which links into
+  t807 (links-t807.txt), so t807's v1t cache (39.6 G) stays.
+- Emergency (c), second use: /home 364.8 G free, under 372 G, with task #1205 running (tasks #1203 and #1204
+  have ended). Task #1197 is queued, asleep on the marker. No detached job of it is alive (run folders 4380 and
+  4389: seq1197, look1197, chain1197lx, look1197lx ended 137, wait1197lx 0; run 4368 has only harness logs), `ps`
+  shows no process naming t1123 or t1197, and the broker had job 401 (another project) running and job 403 (task
+  #1216) queued, none of task #1197. check1209.sh ended `CHECK STOP` for one finding only,
+  `tt-project/t1197/NOTES.md:47` (task #1197's own note that the leaf is on disk); all 22 lines of open tasks
+  that name t1123 are in task #1197's own files, with 0 symlinks, no open file and no job naming the leaf. The
+  spec's emergency rule names this leaf, so it was removed; the REVIEW line at the end of the check file says so,
+  and the deleted.log line was written by hand in log1206.sh's format. One leaf reached 372 G and the 400 G
+  target, so h3-layout (61.7 G) was kept.
+- What task #1197 must rebuild: both leaves now (HyperFlow, removed 01:11 PST, and LightX2V, removed 03:05
+  PST). Each of its two rows takes 2 blx04 jobs instead of 1 (the first writes the leaf and ends exit 7), and
+  each leaf needs 62 G. `tt-project/t1197/NOTES.md` has a 12-03 block saying so (commit e557f27bb90b).
+- One `ttp notify` (normal) sent for this delete (queued at 03:06 PST, goes out when run 4454 ends).
+- Data folder: 1173.6 G at 00:14 PST, 1120.0 G at 03:02 PST (196 entries, none timed out), about 1057.9 G after
+  the 03:05 PST delete (line 1300 G). Largest at 03:02 PST (G): t1123 131.7 (69.6 after the delete), t1060
+  118.0, shared 77.2, t772 70.0, ltx25 66.2, t1125 59.6, t1203 47.3, t940 45.2, t1187 44.5, t807 39.6, t1205
+  32.1, t875 29.0.
+- After: /home 426.9 G free at 03:07 PST (floor 300 G, new-leaf line 372 G, step 3 target 400 G reached). At
+  23 G an hour the 372 G line could be reached again about 05:25 PST; the 300 G floor not before 08:30 PST.

@@ -1,0 +1,10 @@
+RUNNING
+  ID            Owner       Runtime  Command
+  401         👤 smarton  1m53s    [PREEMPTABLE 25min] /home/smarton/quad/bin/broker-job-wrap bash /home/smarton/qu
+              DEVICE IDLE for 55s
+
+QUEUED
+  #  ID            Owner       Command
+  1  403         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1216/run1216.
+
+RECENT (last 15)

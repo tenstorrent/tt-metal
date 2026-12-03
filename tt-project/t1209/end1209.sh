@@ -66,6 +66,11 @@ if dels:
         '; '.join('%s (%.1f G by du, Exclusive %.1f G, %s)' % d for d in dels)
 else:
     dtxt = 'no delete: /home never went under 372 G free while this task waited, so step 3 was not reached'
+gone = [x for x in s3 if x.endswith('gone')]
+if not gone: s3tail = 'Deleting one Sulphur 3 copy frees 0 G; both together hold at most 38.6 G.'
+elif len(gone) == 1: s3tail = ('One Sulphur 3 copy is gone (task #1188 removed its own at about 01:19 PST 12-03, at its hand-off; '
+                               'not this task), so the other holds its 38.6 G alone and can go once task #1187 is done.')
+else: s3tail = 'Both Sulphur 3 copies are gone.'
 risk = ('Neither line is at risk now: /home has %.1f G free against the 372 G a new leaf needs and the 300 G floor, '
         'and the data folder holds %.1f G against its 1300 G line.' % (free_end, g1))
 summary = (
@@ -73,8 +78,8 @@ summary = (
     'and %.1f G at the end (sum of its entries%s). Sharing: nothing to do. The two Sulphur 3 cache copies (data/t1187 and data/t1188, '
     '38.6 G each) already shared every byte with each other at 00:11 PST: btrfs Exclusive 0 G on both before, and 530 of 530 files sit '
     'on the same disk extents (the one 17-byte file is equal), so no file was changed; at the end: %s. Deletes: %s. '
-    'Largest holders now (G): %s. %s Deleting one Sulphur 3 copy frees 0 G; both together hold at most 38.6 G.'
-) % (why, free_end, ft, g1, ', %d entries timed out' % tmo if tmo else '', '; '.join(s3), dtxt, tops, risk)
+    'Largest holders now (G): %s. %s %s'
+) % (why, free_end, ft, g1, ', %d entries timed out' % tmo if tmo else '', '; '.join(s3), dtxt, tops, risk, s3tail)
 cells = {
     's3-share': 'done: skipped as the spec says: btrfs Exclusive 0 G on both copies before (00:11 PST), 530/530 files on the same extents, nothing changed; at the end: ' + '; '.join(s3),
     'wait-372': 'done: waited model-free on /home under 372 G free; ended because ' + why + ' with %.1f G free at %s' % (free_end, ft),
@@ -102,6 +107,18 @@ res = {
     'tried': [{'title': 'share the bytes of the two Sulphur 3 cache copies', 'outcome': 'rejected',
                'result': 'already shared: btrfs Exclusive 0 G on both, 530/530 files on the same extents'}],
 }
+if dels:
+    jit = [d for d in dels if d[0].endswith('/jit') or d[0].endswith('/jit-main')]
+    em = [d for d in dels if '/data/t1123/' in d[0]]
+    lb = [d for d in dels if d not in jit and d not in em]
+    gs = lambda x: '%d items, %.1f G by du, %.1f G btrfs Exclusive' % (len(x), sum(d[1] for d in x), sum(d[2] for d in x))
+    res['tried'] += [
+        {'title': 'delete the four JIT caches of list (a)', 'outcome': 'kept', 'result': gs(jit)},
+        {'title': 'delete ended weight caches of list (b)', 'outcome': 'kept' if lb else 'shelved',
+         'result': gs(lb) if lb else 'none free while this task ran: see the ended-caches cell'},
+        {'title': 'emergency: rebuildable weights of paused task #1197 under data/t1123', 'outcome': 'kept' if em else 'shelved',
+         'result': gs(em) if em else 'not used'},
+    ]
 notes = T + '/NOTES.md'
 if '## End (written by end1209.sh)' not in (open(notes).read() if os.path.exists(notes) else ''):
     with open(notes, 'a') as f:
