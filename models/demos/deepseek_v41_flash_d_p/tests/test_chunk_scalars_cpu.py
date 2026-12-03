@@ -196,3 +196,21 @@ def test_extension_words(monkeypatch, expect_error):
     with expect_error(RuntimeError, "after the P captures"):
         cs.words_for("late", 1, None)
     CS._BY_MESH.clear()
+
+
+def test_ring_pieces_and_snap_codes_match_the_recorded_values():
+    """[M argdiff mock .46, relpf/pone/trace/runs/g0m_ad2]: chunk 5120 on 4x8 (32 chips, 160 rows a chip)"""
+    c = CS.ctx_of(10240, 5120)
+    assert CS.ring_pieces(c, 160, 32) == [128, 0, 32, 0, 32, 160] + [0] * 6
+    c = CS.ctx_of(128000, 5120)
+    assert CS.ring_pieces(c, 160, 32) == [128, 64, 32, 0, 96, 96, 96, 0, 64] + [0] * 3
+    assert CS.snap_codes(CS.ctx_of(10240, 5120), 160)[0] == 2692767808
+    assert CS.snap_codes(CS.ctx_of(5120, 5120), 160)[0] == 536912000
+    assert CS.snap_codes(CS.ctx_of(128000, 5120), 160)[0] == 536912000
+    assert CS.snap_codes(CS.ctx_of(128000, 5120), 160)[1] == 31 * 0x01010101
+    # 1024 chunks (32 rows a chip): the last 128 rows on chips 28..31
+    rrp, cp = CS.snap_codes(CS.ctx_of(4096, 1024), 32)
+    assert [(cp >> (8 * b)) & 0xFF for b in range(4)] == [28, 29, 30, 31]
+    # (1024: the last 192 rows span 6 chips, > RING_PIECES: the fused write is not this size's path; refused loudly)
+    with pytest.raises(ValueError, match="ring pieces: 6 > 4"):
+        CS.ring_pieces(CS.ctx_of(4096, 1024), 32, 32)

@@ -145,6 +145,51 @@ def upkv_scalars(mesh, slot: int, ratio: int, start: int, end: int):
     return slot_t, kv, valid
 
 
+# ------------------------------------------------------------------ non-affine words (kern's indirect slots)
+RING, SNAP, RING_PIECES = 192, 128, 4  # attention.RING, attention.SNAP, window_send.RING_PIECES
+
+
+def ring_pieces(ctx: dict, q_rows: int, n: int) -> list:
+    """WindowSend.fused's values for a chunk written by ``write_own(defer=True)`` (tt/attention.py): the ring pieces
+    [(source row, ring row, rows)] of the chunk's last ring span [max(start, b - 192), b), b = ceil32(end), each chip q's
+    part split at the ring's wrap (WindowRing.plan), flattened and zero-padded to 3 x RING_PIECES."""
+    start, end = ctx["start"], ctx["end"]
+    b = _ceil32(end)
+    lo, hi = max(start, b - RING), b
+    vals = []
+    for q in range(int(n)):
+        a, bb = max(lo - start, q * q_rows), min(hi - start, (q + 1) * q_rows)
+        if a >= bb:
+            continue
+        p, r, stop = start + a, a - q * q_rows, start + bb
+        while p < stop:
+            slot = p % RING
+            take = min(RING - slot, stop - p)
+            vals += [r, slot, take]
+            p += take
+            r += take
+    if len(vals) > 3 * RING_PIECES:
+        raise ValueError(f"ring pieces: {len(vals) // 3} > {RING_PIECES} at {ctx}")
+    return vals + [0] * (3 * RING_PIECES - len(vals))
+
+
+def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64) -> list:
+    """SnapshotSend's dynamic values (rrp, cp) of a FULL continued chunk whose ring holds its last 128 rows (every block
+    of the snapshot written by this chunk, owner = the chip whose rows they are): blocks k0 = 0, 32, 64, 96 at positions
+    p = cap - 128 + ((k0 - cap) mod 128), cap = end // kv_block x kv_block (attention.snapshot_cap); rrp packs p mod 192,
+    cp the owner chip, a byte a block (snapshot_send._call_dyn)."""
+    start, end = ctx["start"], ctx["end"]
+    cap = int(end) // int(kv_block) * int(kv_block)
+    if cap - SNAP < start:
+        raise ValueError(f"snap codes: the snapshot [{cap - SNAP}, {cap}) is not all this chunk's ({ctx})")
+    rrp = cp = 0
+    for b, k0 in enumerate(range(0, SNAP, 32)):
+        p = cap - SNAP + ((k0 - cap) % SNAP)
+        rrp |= (p % RING) << (8 * b)
+        cp |= ((p - start) // int(q_rows)) << (8 * b)
+    return [rrp, cp]
+
+
 class ChunkScalars:
     """the device side of one mesh: ``table`` + named [1, 1] scalars (allocated at load, written by ``begin_chunk``)"""
 
