@@ -210,6 +210,89 @@ def test_conv2d_fixed_slices_override_l1_full(device):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fixed_slices_prepared_weights(device):
+    """Weights prepared by prepare_conv_weights with the fixed config, and a
+    bias by prepare_conv_bias, as tt_dit's Conv2d does, serve every size."""
+    torch.manual_seed(0)
+    c, kernel, padding, slice_hw = 64, (3, 3), (1, 1, 1, 1), (32, 64)
+    weight = (torch.randn(c, c, *kernel) / (math.prod(kernel) * c) ** 0.5).bfloat16()
+    bias = torch.randn(1, 1, 1, c).bfloat16()
+    sizes = [(103, 200), (70, 138), (40, 74)]
+    prepare_kwargs = dict(
+        input_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        input_layout=ttnn.ROW_MAJOR_LAYOUT,
+        input_dtype=ttnn.bfloat16,
+        in_channels=c,
+        out_channels=c,
+        batch_size=1,
+        input_height=sizes[0][0],
+        input_width=sizes[0][1],
+        kernel_size=kernel,
+        stride=(1, 1),
+        padding=padding,
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, shard_layout=BS, act_block_h_override=32),
+    )
+    tt_weight = ttnn.prepare_conv_weights(
+        weight_tensor=ttnn.from_torch(weight, dtype=ttnn.bfloat16),
+        weights_format="OIHW",
+        has_bias=True,
+        slice_config=ttnn.Conv2dSliceConfig(slice_height=slice_hw[0], slice_width=slice_hw[1]),
+        **prepare_kwargs,
+    )
+    tt_weight = ttnn.to_device(tt_weight, device)
+    tt_bias = ttnn.prepare_conv_bias(bias_tensor=ttnn.from_torch(bias, dtype=ttnn.bfloat16), **prepare_kwargs)
+    tt_bias = ttnn.to_device(tt_bias, device)
+    entries = []
+    for h, w in sizes:
+        x = torch.randn(1, c, h, w).bfloat16()
+        before = device.num_program_cache_entries()
+        result, tt_weight, tt_bias = _run(
+            device,
+            x,
+            tt_weight,
+            tt_bias,
+            out_channels=c,
+            kernel=kernel,
+            stride=(1, 1),
+            dilation=(1, 1),
+            padding=padding,
+            slice_hw=slice_hw,
+            shard=BS,
+        )
+        entries.append(device.num_program_cache_entries() - before)
+        expected = torch.nn.functional.conv2d(x.float(), weight.float(), bias.reshape(-1).float(), padding=1)
+        assert_with_pcc(expected, result.float(), 0.999)
+    assert entries[1:] == [0] * (len(entries) - 1), entries
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fixed_slices_rejects_gap(device, expect_error):
+    """With two slices and top padding wider than a slice, moving the last
+    slice out of the padding would leave rows between the slices unwritten,
+    so the config is rejected."""
+    c, kernel, padding = 64, (7, 7), (3, 3, 3, 3)
+    x = torch.randn(1, c, 4, 32).bfloat16()
+    weight = ttnn.from_torch(torch.randn(c, c, *kernel, dtype=torch.bfloat16), dtype=ttnn.bfloat16)
+    with expect_error(RuntimeError, "too small for the op's top padding"):
+        _run(
+            device,
+            x,
+            weight,
+            None,
+            out_channels=c,
+            kernel=kernel,
+            stride=(1, 1),
+            dilation=(1, 1),
+            padding=padding,
+            slice_hw=(2, 32),
+            shard=BS,
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
 @pytest.mark.parametrize("slice_type", [None, ttnn.Conv2dL1Full], ids=["auto", "l1_full"])
 @pytest.mark.parametrize(
     "pool, extra", [(ttnn.max_pool2d, {"dilation": [1, 1]}), (ttnn.avg_pool2d, {})], ids=["max", "avg"]
