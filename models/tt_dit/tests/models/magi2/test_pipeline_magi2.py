@@ -1287,7 +1287,7 @@ def test_refiner_ab(mesh_device):
     """Same-job A/B of refiner configurations (MAGI2_RF_AB, comma-separated, see _refiner_switch; the first is the
     reference) at MAGI2_SECONDS (default 10 s): per configuration one warm-up CFG pass, then MAGI2_AB_PASSES timed CFG
     passes (cond + uncond), and the velocity's PCC / max diff vs the first configuration."""
-    configs = os.environ.get("MAGI2_RF_AB", "base,rf").split(",")
+    configs = re.split(r"[,:]", os.environ.get("MAGI2_RF_AB", "base:rf"))  # ':' also (sbatch --export splits ',')
     n_pass = int(os.environ.get("MAGI2_AB_PASSES", "2"))
     seconds = float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS))
     pipe = Magi2Pipeline(mesh_device, _ckpt())
