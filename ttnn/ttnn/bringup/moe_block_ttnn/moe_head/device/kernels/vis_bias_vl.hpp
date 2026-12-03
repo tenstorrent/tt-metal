@@ -45,8 +45,10 @@ FORCE_INLINE void patch_lanes(uint32_t tile_l1, Values values, uint32_t lanes) {
     volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_l1);
     for (uint32_t row = 0; row < 32; ++row) {
         const uint32_t v = values[row];
-        for (uint32_t m = lanes; m != 0; m &= m - 1) {
-            tile[tile_word(row, __builtin_ctz(m))] = v;
+        for (uint32_t lane = 0; lane < 32; ++lane) {  // (a plain bit test: no Zbb on the RISCs, ctz is a library loop)
+            if ((lanes >> lane) & 1) {
+                tile[tile_word(row, lane)] = v;
+            }
         }
     }
 }
