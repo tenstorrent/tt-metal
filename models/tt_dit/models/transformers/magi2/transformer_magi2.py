@@ -89,6 +89,9 @@ EXPERT_KERNEL = {"on": os.environ.get("MAGI2_EXPERT_KERNEL", "1") != "0"}
 COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # Diagnostic: the first MAGI2_EXPK_CHECK fused-path calls check x_row_index / counts against the routing on host
 # (expert_kernel.check_index; MAGI2_EXPK_CHECK_DEVICES devices, default 1). Off (0) by default.
+# Diagnostic: device synchronizations around the kernels (MAGI2_EXPK_SYNC, comma list of pre = before the expert
+# kernel, mid = after it, precomb = before the combine kernel, post = after it), to locate a timing-dependent fault.
+EXPK_SYNC = set(filter(None, os.environ.get("MAGI2_EXPK_SYNC", "").split(",")))
 EXPK_CHECK = {"calls": int(os.environ.get("MAGI2_EXPK_CHECK", "0")),
               "devices": int(os.environ.get("MAGI2_EXPK_CHECK_DEVICES", "1"))}  # fmt: skip
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
@@ -577,6 +580,8 @@ class CoreMultiHeadMoE(Module):
             res = expert_kernel.check_index(wl, x_row_index, counts, hl, ec, n, EXPK_CHECK["devices"])
             logger.info(f"EXPK CHECK n={n}: {res}")
         y = self._routed_rows(x_rm, x_row_index, counts, n)
+        if "mid" in EXPK_SYNC:
+            ttnn.synchronize_device(self.layout.mesh_device)
         if self.sections:
             self.sections.mark("fused_experts")
         region = self._fused_consts(n)[4]
@@ -585,7 +590,11 @@ class CoreMultiHeadMoE(Module):
         ri = ttnn.to_layout(ttnn.reshape(row_index, [1, 1, hl * n, ec]), rm)
         if COMBINE_KERNEL["on"]:  # routed rows only, fp32 weights (expert_kernel.combine)
             wf = ttnn.to_layout(ttnn.reshape(to_f32(wl), [1, 1, hl * n, ec]), rm)
+            if "precomb" in EXPK_SYNC:
+                ttnn.synchronize_device(self.layout.mesh_device)
             combined = expert_kernel.combine(y, ri, wf, self.SKIP_ROW, min(self.top_k, ec))
+            if "post" in EXPK_SYNC:
+                ttnn.synchronize_device(self.layout.mesh_device)
             ttnn.deallocate(y)
             return ttnn.reshape(combined, [1, hl, n, d])
         wt = ttnn.to_layout(ttnn.reshape(to_bf16(wl), [1, 1, hl * n, ec]), rm)
@@ -602,6 +611,8 @@ class CoreMultiHeadMoE(Module):
         g_count = self.local_heads * self.local_experts
         if EXPERT_KERNEL["on"] and self.fused_compute is None and not self.bf8_experts:
             gu, dn = self._expk_weights()
+            if "pre" in EXPK_SYNC:
+                ttnn.synchronize_device(self.layout.mesh_device)
             return expert_kernel.routed_experts(x_rm, x_row_index, counts, gu, dn, n, g_count)
         idx_table, offsets = self._fused_consts(n)[:2]
         w_g, w_u, w_d = self._fused_weights()
