@@ -972,19 +972,29 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     configure_single_tile_pack(cb_sum_in);
     {
         uint32_t rs_stride = 0;
+        uint32_t rs_rt = 0;
         for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
             tile_regs_acquire();
-            for (uint32_t gg = 0; gg < n_g; ++gg) {
+            // Consecutive members with the same width are contiguous rows of stride W in the scratch: one matmul of
+            // rt = Sq_chunk_t * run per column instead of one per member (the identity is unpacked once per column).
+            for (uint32_t gg = 0; gg < n_g;) {
                 const uint32_t g = g0 + gg;
-                if (W[g] != rs_stride) {
-                    sdpa_pv_mm_setup(cb_qkt_im, cb_sum_identity, false, 1, Sq_chunk_t, W[g]);
+                uint32_t e = gg + 1;
+                while (e < n_g && W[g0 + e] == W[g]) {
+                    ++e;
+                }
+                const uint32_t rt = (e - gg) * Sq_chunk_t;
+                if (W[g] != rs_stride || rt != rs_rt) {
+                    sdpa_pv_mm_setup(cb_qkt_im, cb_sum_identity, false, 1, rt, W[g]);
                     rs_stride = W[g];
+                    rs_rt = rt;
                 }
                 for (uint32_t c = 0; c < W[g]; ++c) {
                     sdpa_matmul_block_no_mop(
-                        cb_qkt_im, cb_sum_identity, sidx(g, 0, c), 0, gg * Sq_chunk_t, false, 1, Sq_chunk_t, W[g]);
+                        cb_qkt_im, cb_sum_identity, sidx(g, 0, c), 0, gg * Sq_chunk_t, false, 1, rt, W[g]);
                 }
+                gg = e;
             }
             tile_regs_commit();
             tile_regs_wait();
