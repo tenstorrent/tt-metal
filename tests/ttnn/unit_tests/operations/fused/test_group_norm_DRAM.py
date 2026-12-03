@@ -962,6 +962,7 @@ GROUP_NORM_MEAN_RSTD_CASES = [
     (40, 64, 32, 32, 8, ("mean", "rstd")),  # no-mcast, mean/rstd span two tile rows
     (2, 32, 32, 32, 8, ("mean",)),  # mean only
     (2, 32, 32, 32, 8, ("rstd",)),  # rstd only
+    (2, 32, 32, 32, 8, ()),  # none passed: return_mean_rstd creates and returns both
 ]
 
 
@@ -992,7 +993,19 @@ def test_group_norm_DRAM_mean_rstd(device, N, C, H, W, num_groups, dtype, output
     grid = ttnn.determine_expected_group_norm_dram_grid_size(
         device=device, num_channels=C, num_groups=num_groups, input_nhw=N * H * W, num_batches=N
     )
-    ttnn.group_norm(tt_input, num_groups=num_groups, epsilon=1e-5, core_grid=grid, inplace=False, **stats)
+    result = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        epsilon=1e-5,
+        core_grid=grid,
+        inplace=False,
+        return_mean_rstd=not outputs,
+        **stats,
+    )
+    if not outputs:
+        # Created in the input's memory config (DRAM here).
+        _, stats["mean"], stats["rstd"] = result
+        memory_configs = {"mean": ttnn.DRAM_MEMORY_CONFIG, "rstd": ttnn.DRAM_MEMORY_CONFIG}
 
     for name, actual in stats.items():
         assert actual.memory_config() == memory_configs[name]
