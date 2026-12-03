@@ -72,6 +72,32 @@ left. Else 'no candidate held'. At most 2 jobs; no second candidate.
   whole frame, the window and the head window; checks the window run against the whole-frame decode);
   `ttp note "D: ..."`; fill TABLE-DIP.txt's D row.
 
+## Waiter (run 4637, started 14:53 PST)
+`ttp detach waitjoin1271` = tt-project/t1271/waitjoin1271.sh: waits for state/runs/4637/vaecrop1271.rc, then writes
+dip/joinwin.txt (stderr dip/joinwin.err) with joinwin1271.py, runs `post1271.sh clean` and reports result key d-join.
+Log state/runs/4637/waitjoin1271.log ("WAITJOIN: join rc N", "WAITJOIN: clean rc N"), rc
+state/runs/4637/waitjoin1271.rc. At 14:55 PST: vb1271 had 1 of 4 VB lines (2p c1: subject 0.9785, background 0.9868,
+imaging 0.7836); vaecrop1271 had written the first picture's window decode, no rows file yet.
+K note posted 14:55 PST (numbers and look pass; VBench under way); o379 progress recorded 14:55 PST.
+
+## Draft hand-off lines (finish with the VBench and joinwin numbers)
+- P: yes at seed 44, smaller than 4+2: sink ErosMax 8+3 start picture 13 px (rerun job 480: 10), Mystic 8+3 14
+  (rerun 21), ErosMax 8+3 first+last 11; seed 42: 0; one-pass Euler 0-2. By the rule's pulse 'no' for ErosMax 8+3
+  (-8.6 / -7.8 px; the figure is confounded by the head's real upward move). Shrinks with more small forwards
+  (3: 22, 4: 14, 6: 10, 8: 10-13 px), not ordered by full forwards.
+- C: as in section C above.
+- K: as in section K; "gone" by the rule if VBench fast dims of 2e are not worse than 2p on c1 and c2; say the
+  post-hoc sink too (14/21 -> 6 px, up to 8 px at frames 8-9 of c2).
+- D: G 0 (-0.03 / -0.06); V whole frame on the first picture -2.96; R -3.05 (4+2), -5.01 (one pass 4) on clip 1;
+  joins on the window and head window from dip/joinwin.txt; V is a still of 3 latent frames, authors' code, CPU fp32.
+- F (if K holds): run the stream's two-pass split with the Euler step in both passes (MINIMAX_H3_SAMPLER=euler on the
+  two-pass keys; policy.sampler, policy.py:311-329; 0 code lines, or a per-pass default of about 10 lines); 6-8 px
+  of sink is left. A followups entry names the default-on change as a code task.
+- W: no ComfyUI render of the card's recipe; small-pass LCM, the refine-start renoise and refine-pass LCM not
+  separated (one candidate only); the cause of the 6-8 px left untested; V not from the device VAE and on a window
+  at the joins; one seed (44), one scene (ex4), two clips per arm; VBench fast dimensions only; seconds per clip not
+  measured (optimization pause).
+
 ## Left
 - dip/TABLE-DIP.txt is written with P, C, the card's recipe beside the arms and D's T and G; K section and D's V, R
   are to fill in.
