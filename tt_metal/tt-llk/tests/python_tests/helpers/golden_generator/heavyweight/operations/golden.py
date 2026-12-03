@@ -110,7 +110,7 @@ def check_pack_effects(pack_effects: Dict) -> Dict:
         raise TypeError(
             f"got unexpected keyword argument(s) {unknown}. The surplus "
             f"keywords are the pack effects "
-            f"{sorted(PACK_EFFECT_KEYWORDS)};"
+            f"{sorted(PACK_EFFECT_KEYWORDS)}."
         )
     return pack_effects
 
@@ -649,11 +649,10 @@ class Golden:
         if missing or unused:
             raise ValueError(
                 f"{type(self).__name__}'s chain reads "
-                f"{[str(n) for n in inputs]}; "
-                + (f"missing {[str(n) for n in missing]}" if missing else "")
-                + ("; " if missing and unused else "")
-                + (f"never reads {[str(n) for n in unused]}" if unused else "")
-                + ". Pass the buffers as a mapping keyed by register name."
+                f"{[str(n) for n in inputs]}. "
+                + (f"It is missing {[str(n) for n in missing]}. " if missing else "")
+                + (f"It never reads {[str(n) for n in unused]}. " if unused else "")
+                + "Pass the buffers as a mapping keyed by register name."
             )
 
         self.last_chain = chain
