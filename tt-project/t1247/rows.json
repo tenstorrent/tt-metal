@@ -445,5 +445,224 @@
     }
    }
   }
+ },
+ "G": {
+  "label": "reset when far (mrlev085)",
+  "clips": {
+   "1": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_a-k1.client.mp4",
+    "default": {
+     "d_first": 0.812,
+     "d_mid": 0.638,
+     "d_last": 0.421,
+     "first25": 0.935,
+     "luma": 114.466,
+     "spread": 71.563,
+     "sat": 119.003,
+     "dark": 9.22,
+     "bright": 9.554
+    },
+    "accurate": {
+     "d_first": 0.812,
+     "d_mid": 0.638,
+     "d_last": 0.421,
+     "first25": 0.935,
+     "luma": 115.759,
+     "spread": 71.556,
+     "sat": 117.343,
+     "dark": 8.924,
+     "bright": 9.962
+    }
+   },
+   "2": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_mrlev085-k2.client.mp4",
+    "default": {
+     "d_first": 0.406,
+     "d_mid": 0.784,
+     "d_last": 0.922,
+     "first25": 0.496,
+     "join": 1.284,
+     "luma": 111.683,
+     "spread": 66.435,
+     "sat": 143.18,
+     "dark": 11.391,
+     "bright": 1.89
+    },
+    "accurate": {
+     "d_first": 0.406,
+     "d_mid": 0.784,
+     "d_last": 0.921,
+     "first25": 0.495,
+     "join": 1.28,
+     "luma": 112.98,
+     "spread": 66.523,
+     "sat": 141.639,
+     "dark": 11.042,
+     "bright": 2.326
+    }
+   },
+   "3": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_mrlev085-k3.client.mp4",
+    "default": {
+     "d_first": 0.89,
+     "d_mid": 0.879,
+     "d_last": 0.353,
+     "first25": 0.964,
+     "join": 1.335,
+     "luma": 103.383,
+     "spread": 75.104,
+     "sat": 148.921,
+     "dark": 12.726,
+     "bright": 4.722
+    },
+    "accurate": {
+     "d_first": 0.889,
+     "d_mid": 0.879,
+     "d_last": 0.353,
+     "first25": 0.964,
+     "join": 1.332,
+     "luma": 104.609,
+     "spread": 75.185,
+     "sat": 147.512,
+     "dark": 12.14,
+     "bright": 5.312
+    }
+   },
+   "4": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_mrlev085-k4.client.mp4",
+    "default": {
+     "d_first": 0.343,
+     "d_mid": 0.982,
+     "d_last": 0.998,
+     "first25": 0.498,
+     "join": 1.212,
+     "luma": 109.75,
+     "spread": 62.02,
+     "sat": 131.976,
+     "dark": 13.078,
+     "bright": 0.073
+    },
+    "accurate": {
+     "d_first": 0.343,
+     "d_mid": 0.982,
+     "d_last": 0.998,
+     "first25": 0.498,
+     "join": 1.209,
+     "luma": 111.01,
+     "spread": 62.166,
+     "sat": 131.462,
+     "dark": 12.775,
+     "bright": 0.104
+    }
+   },
+   "5": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_mrlev085-k5.client.mp4",
+    "default": {
+     "d_first": 0.961,
+     "d_mid": 0.684,
+     "d_last": 0.441,
+     "first25": 0.876,
+     "join": 1.312,
+     "luma": 101.994,
+     "spread": 64.803,
+     "sat": 153.681,
+     "dark": 12.22,
+     "bright": 1.841
+    },
+    "accurate": {
+     "d_first": 0.961,
+     "d_mid": 0.684,
+     "d_last": 0.441,
+     "first25": 0.876,
+     "join": 1.307,
+     "luma": 103.239,
+     "spread": 64.902,
+     "sat": 152.358,
+     "dark": 11.874,
+     "bright": 2.076
+    }
+   },
+   "6": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_mrlev085-k6.client.mp4",
+    "default": {
+     "d_first": 0.428,
+     "d_mid": 0.875,
+     "d_last": 1.114,
+     "first25": 0.515,
+     "join": 1.23,
+     "luma": 112.529,
+     "spread": 64.535,
+     "sat": 142.991,
+     "dark": 12.819,
+     "bright": 0.642
+    },
+    "accurate": {
+     "d_first": 0.427,
+     "d_mid": 0.875,
+     "d_last": 1.113,
+     "first25": 0.515,
+     "join": 1.227,
+     "luma": 113.775,
+     "spread": 64.673,
+     "sat": 142.015,
+     "dark": 12.351,
+     "bright": 0.794
+    }
+   },
+   "7": {
+    "file": "/home/smarton/fasth3/data/t1247/out/lxhc/lxhc-ex6_mrlev085-k7.client.mp4",
+    "default": {
+     "d_first": 1.073,
+     "d_mid": 0.889,
+     "d_last": 0.602,
+     "first25": 0.913,
+     "join": 1.296,
+     "luma": 102.941,
+     "spread": 67.943,
+     "sat": 148.794,
+     "dark": 16.934,
+     "bright": 1.414
+    },
+    "accurate": {
+     "d_first": 1.073,
+     "d_mid": 0.889,
+     "d_last": 0.602,
+     "first25": 0.913,
+     "join": 1.296,
+     "luma": 104.179,
+     "spread": 68.068,
+     "sat": 147.748,
+     "dark": 16.466,
+     "bright": 1.597
+    }
+   },
+   "8": {
+    "file": "/home/smarton/fasth3/data/t1247/tmp/chainmeas/lxhc-ex6_mrlev085-k8.client.mp4",
+    "default": {
+     "d_first": 0.582,
+     "d_mid": 1.177,
+     "d_last": 0.896,
+     "first25": 0.693,
+     "join": 1.244,
+     "luma": 106.098,
+     "spread": 61.856,
+     "sat": 147.344,
+     "dark": 11.86,
+     "bright": 0.242
+    },
+    "accurate": {
+     "d_first": 0.582,
+     "d_mid": 1.177,
+     "d_last": 0.896,
+     "first25": 0.693,
+     "join": 1.239,
+     "luma": 107.334,
+     "spread": 62.005,
+     "sat": 146.421,
+     "dark": 11.591,
+     "bright": 0.317
+    }
+   }
+  }
  }
 }
