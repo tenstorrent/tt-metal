@@ -22,9 +22,13 @@ and traced (median of 20 replays), and the output PCC between the two.
 Every test holds the host CPU at full clock (hold_full_cpu_clock, after the mesh opens) and records the hold in its
 JSON as "host_clock".
 
-Needs the device profiler for test_indexer_stem (set before the mesh opens):
+test_indexer_stem also times each stem untraced (every program dispatched by the host): host us per call of calls
+issued back to back, host us of one call plus its sync, and with the profiler the device window of each untraced call.
+
+Device times need the device profiler (set before the mesh opens):
   TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1
   TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1
+Without it test_indexer_stem records only the untraced host times (stem_<mesh>_<model>_<rows>_host.json).
 """
 
 import json
@@ -211,6 +215,55 @@ def _windows(mesh, call, experiments):
     return windows, k, busy
 
 
+UNTRACED_CALLS = 20
+UNTRACED_BATCHES = 5
+PROFILER = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
+
+
+def _untraced(mesh, call, k):
+    """Eager (untraced) calls, every program dispatched by the host. Batches of calls issued back to back, one sync
+    per batch: host us per call (median over batches) and, with the profiler, the device window of each call (slowest
+    chip, median). Then single calls each followed by a sync: host us."""
+    for _ in range(3):
+        call()
+    ttnn.synchronize_device(mesh)
+    if PROFILER:
+        _read(mesh)
+    pipelined, windows = [], []
+    for _ in range(UNTRACED_BATCHES):
+        t0 = time.perf_counter()
+        for _ in range(UNTRACED_CALLS):
+            call()
+        ttnn.synchronize_device(mesh)
+        pipelined.append((time.perf_counter() - t0) * 1e6 / UNTRACED_CALLS)
+        if PROFILER:
+            per = _read(mesh)
+            chips = sorted(per)
+            assert all(len(per[c]) == UNTRACED_CALLS * k for c in chips), {c: len(per[c]) for c in chips}
+            ns_per_cycle = {c: st.median(d / (e - s) for s, e, d in per[c] if e > s) for c in chips}
+            windows += [
+                max((per[c][(i + 1) * k - 1][1] - per[c][i * k][0]) * ns_per_cycle[c] for c in chips)
+                for i in range(UNTRACED_CALLS)
+            ]
+    single = []
+    for _ in range(UNTRACED_CALLS):
+        t0 = time.perf_counter()
+        call()
+        ttnn.synchronize_device(mesh)
+        single.append((time.perf_counter() - t0) * 1e6)
+    if PROFILER:
+        _read(mesh)
+    out = {
+        "untraced_host_pipelined_us_per_call": st.median(pipelined),
+        "untraced_host_pipelined_batches_us": pipelined,
+        "untraced_host_single_call_synced_median_us": st.median(single),
+        "untraced_host_single_call_synced_min_us": min(single),
+    }
+    if PROFILER:
+        out["untraced_device_window_slowest_median_us"] = st.median(windows) / 1e3
+    return out
+
+
 def _q(v, f):
     v = sorted(v)
     return v[min(len(v) - 1, int(f * len(v)))]
@@ -304,11 +357,16 @@ def test_indexer_stem(request, mesh_device, device_params, variant, rows, config
             ttnn.deallocate(q)
             ttnn.deallocate(w)
 
-        windows, k, busy = _windows(mesh_device, call, EXPERIMENTS)
-        result[name] = {"programs_per_call": k, **_stats(windows, busy)}
+        if PROFILER:
+            windows, k, busy = _windows(mesh_device, call, EXPERIMENTS)
+            result[name] = {"programs_per_call": k, **_stats(windows, busy), **_untraced(mesh_device, call, k)}
+        else:
+            result[name] = _untraced(mesh_device, call, None)
         print(f"{variant.name} {name}: {json.dumps(result[name])}")
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"stem_{mesh}_{variant.name}_{rows}.json").write_text(json.dumps(result, indent=1))
+    (OUT / f"stem_{mesh}_{variant.name}_{rows}{'' if PROFILER else '_host'}.json").write_text(
+        json.dumps(result, indent=1)
+    )
 
 
 @pytest.mark.timeout(0)
