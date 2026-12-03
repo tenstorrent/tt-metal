@@ -1226,6 +1226,20 @@ notes:
   t: '2026-12-02T20:55:10'
   text: 'The overseer stopped attempt 1 (fix): VF.1 is gate-only (paths []): a failure goes to the overseer for diagnosis,
     not to a fix agent'
+- id: OV-117
+  tasks:
+  - FIX.48
+  status: open
+  t: '2026-12-03T01:31:33'
+  text: 'The overseer stopped attempt 2 (overseer): FIX.48 attempt 1 passed both units; the gate FAIL is the framework (metrics
+    of a reused unit missing), not the test: no agent attempt'
+- id: OV-118
+  tasks:
+  - FIX.48
+  status: open
+  t: '2026-12-03T01:32:10'
+  text: 'The overseer stopped attempt 3 (overseer): framework gate bookkeeping (FIX.48 metrics), the test already passes:
+    no agent attempt'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -2134,7 +2148,7 @@ fixes:
   title: 'OWNER 2026-12-02 (approved): update the frozen contract test test_cache_starts for the 8x4 snapshot window (WINDOW_KV_KEEP=snapshot128)'
   gate:
   - VF.1
-  status: queued
+  status: placed
   t: '2026-12-02T21:48:58'
   text: 'OWNER APPROVED editing this frozen test (2026-12-02). Diagnosis: results/analysis_20261202/cache_starts_diag.md.
     The 8x4 default serves a 128-row window snapshot [cap-128, cap); the test reads the 192-row ring via state.served(...)[''0_window_kv'']
@@ -2155,6 +2169,38 @@ fixes:
   units:
   - VF.1#test_cache_starts
   released: '2026-12-02T22:25:30'
+  placed: '2026-12-02T22:28:45'
+- id: FIX.49
+  title: 'OWNER 2026-12-02 (standalone DS4.1, follow-up): the last two llk_helper_library-only dependencies of DeepSeek''s
+    forks (up_front_compile.hpp in the rotary fork; ttnn.operations._op_contract in mhc_pre / mhc_post / rms_norm)'
+  gate:
+  - MN.1
+  status: placed
+  t: '2026-12-03T00:21:57'
+  text: 'MN.1 (standalone DS4.1) missed two dependencies on files that exist on origin/llk_helper_library but NOT on origin/main
+    (check: git cat-file -e origin/main:<path>): (a) ttnn/api/ttnn/up_front_compile.hpp (the up-front JIT precompile; Marko
+    Staletovic, #55962): ttnn/ttnn/bringup/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp:29
+    includes it and :877-879 uses ttnn::up_front_compile::should_defer_compile() and the 3-argument Program(..., defer_compile).
+    (b) ttnn/ttnn/operations/_op_contract.py (ExcludedCell, UnsupportedAxisValue): imported by ttnn/ttnn/bringup/mhc_pre_ttnn/mhc_pre.py:20,
+    mhc_post_ttnn/mhc_post.py:17, and looked up from C++ via nb::module_::import_("ttnn.operations._op_contract") in rms_norm_ttnn_nanobind.cpp:235
+    and mhc_pre_ttnn_nanobind.cpp:63 (also the tests under those forks). GOAL (owner): DeepSeek''s forks build and run on
+    main without these files, while behaviour on THIS branch stays identical. DO NOT edit or remove up_front_compile.hpp,
+    _op_contract.py, kernel_lib or LLK. Approach: (a) guard with #if __has_include("ttnn/up_front_compile.hpp") ... use
+    it ... #else the 2-argument Program, no deferral #endif (precompile is a compile-time-scheduling feature, output-neutral).
+    (b) a fork-local exceptions module (e.g. ttnn/ttnn/bringup/<fork>/_contract.py or one shared file under ttnn/ttnn/bringup)
+    defining ExcludedCell / UnsupportedAxisValue with the same base classes and fields as _op_contract.py, used by the forks''
+    Python and nanobind lookups (or try the _op_contract import and fall back to the local classes); keep the raised types''
+    behaviour (NotImplementedError subclass) unchanged. Then grep every DeepSeek fork / native op once more for any other
+    include or import of a file absent on origin/main but present on origin/llk_helper_library (compare git ls-tree of both
+    refs for every include / import the forks make) and fix the same way or list it in BREADCRUMBS under the MN.1 entry.
+    One rebuild. Gate: MN.1''s (5120 cross-branch bit identity, determinism, contract).'
+  paths:
+  - ttnn/ttnn/bringup/rotary_embedding_indexed
+  - ttnn/ttnn/bringup/mhc_pre_ttnn
+  - ttnn/ttnn/bringup/mhc_post_ttnn
+  - ttnn/ttnn/bringup/rms_norm_ttnn
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  placed: '2026-12-03T00:27:41'
 classified:
   L.smoke:
     kind: framework
@@ -2180,3 +2226,20 @@ classified:
     kind: framework
     why: ''
     t: '2026-12-01T16:58:20'
+  PL.2:
+    kind: framework
+    why: the framework's determinism unit loaded the shared runner without DS41_DECODER_SKIP=decode; the ladder item inherited
+      it
+    t: '2026-12-03T04:38:14'
+  DS.1:
+    kind: framework
+    why: ''
+    t: '2026-12-03T11:01:36'
+  DS.2:
+    kind: framework
+    why: ''
+    t: '2026-12-03T12:21:30'
+  DS.3:
+    kind: framework
+    why: ''
+    t: '2026-12-03T13:37:22'
