@@ -22,4 +22,16 @@ Measures and results:
 /home/smarton/chat-run/first.py, dark.py, method.py          the measures (read only, run with -I)
 /home/smarton/fasth3/private/hyperflow-8fwd                  RULE-SIZE-LENGTH.txt (lines appended, never rewritten), TABLE.txt (task 1160's rows, read), cpu-1344/ (this task's clips, table and conclusion)
 
-The device twins' tree copy and weight-cache leaves are added below before the first device job.
+
+Device twins (added 2026-12-02 21:35 PST, before the first device job; blx04 ledger entry 7110 for this task's folder):
+/home/smarton/fasth3/data/t1194/tree-b6a77fd244e6            this task's own copy of the ltx-rt tip's Python tree (b6a77fd244e658b1e9f53b40cd31b5b95cfa887f)
+/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land  the built libraries the twins run on (build e73131f2687c, task 1140's; read only)
+/home/smarton/fasth3/data/t1194/dit_cache/minimax-h3         weight-cache folder of this task; its leaves are links (read only) except the VAE encoder leaf, a copy:
+/home/smarton/fasth3/data/t1136/dit_cache/minimax-h3         the leaves the links resolve through: text encoder, audio decoder, vision tower, VAE decoder (task 1136's folder)
+  transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0/TP4_0_SP8_1_mesh4x8_bf16   base H3 + LightX2V (task 772's leaf)
+  transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16              base H3 + HyperFlow (sulphur's cache, read only)
+/home/smarton/fasth3/data/t1194/jit-tip                      kernel cache, a copy of task 1187's (written by this task's jobs)
+/home/smarton/fasth3/data/t1194/cases.json, frames/ex4-first.png   the hedgehog case, copies of task 1160's (equal to the CPU run's inputs)
+/home/smarton/fasth3/data/t1194/out/lx, out/hf               the twins' clips (<name>.yuv), records (<name>.json) and logs
+/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml    the broker env file of the jobs (read only)
+No ErosMax, Mystic or Sulphur leaf (comfy_pruned_*) is linked or loaded.
