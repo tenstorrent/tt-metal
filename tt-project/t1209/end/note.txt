@@ -1,0 +1,1 @@
+task #1209 ended: the urgent order is answered (marker file exists). /home 388.6 G free at 04:38:06 PST (393.9 G at 00:11 PST), data folder 1081.1 G (1173.6 G). The two Sulphur 3 copies already shared all bytes (nothing changed). Deletes: 6, 143.2 G by du.
