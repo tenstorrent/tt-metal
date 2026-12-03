@@ -233,22 +233,47 @@ def test_bf16_output_only_rounds_o(device):
 
 
 # return_intermediates=False runs ttnn's scan instead of the loop: o and final_state against the reference.
-NO_INTERMEDIATES_CASES = [p for p in CASES if p.id in ("qwen_tp4_c64", "b2_k96_v160", "decay_gate", "scale_0.3")]
+# qwen_tp4_c64 runs as #65496's no-grad call does, with o in q's dtype.
+_CASE = {p.id: p.values[0] for p in CASES}
+NO_INTERMEDIATES_CASES = [
+    pytest.param(_CASE["qwen_tp4_c64"], ttnn.bfloat16, id="qwen_tp4_c64"),
+    pytest.param(_CASE["b2_k96_v160"], ttnn.float32, id="b2_k96_v160"),
+    pytest.param(_CASE["decay_gate"], ttnn.float32, id="decay_gate"),
+    pytest.param(_CASE["scale_0.3"], ttnn.float32, id="scale_0.3"),
+]
 
 
-@pytest.mark.parametrize("case", NO_INTERMEDIATES_CASES)
-def test_without_intermediates(case, device):
+def _check_without_intermediates(case, output_dtype, device):
     shape, chunk = case["shape"], case["chunk"]
     B, T, HK, HV, K, V = shape
     x = _build_inputs(shape, case["with_h0"], gate_scale=case["gate_scale"], aligned_keys=case["aligned_keys"])
     outs = _dispatch(
-        _upload(x, shape, case["gate_dtype"], device), K, chunk, scale=case["scale"], return_intermediates=False
+        _upload(x, shape, case["gate_dtype"], device),
+        K,
+        chunk,
+        scale=case["scale"],
+        output_dtype=output_dtype,
+        return_intermediates=False,
     )
     assert outs[2] is None and outs[3] is None and outs[4] is None
     assert tuple(outs[0].shape) == (B * HV, 1, T, V) and tuple(outs[1].shape) == (B, HV, K, V)
+    assert outs[0].dtype == output_dtype and outs[1].dtype == ttnn.float32
     exp = _reference(x, chunk, case["gate_dtype"], case["scale"])
     _check_close("o", exp[0], ttnn.to_torch(outs[0]).double().reshape(B * HV, T, V), case["rms_max"]["o"])
     _check_close("final_state", exp[1], ttnn.to_torch(outs[1]).double(), case["rms_max"]["final_state"])
+
+
+@pytest.mark.parametrize("case,output_dtype", NO_INTERMEDIATES_CASES)
+def test_without_intermediates(case, output_dtype, device):
+    _check_without_intermediates(case, output_dtype, device)
+
+
+def test_without_intermediates_more_heads_than_cores(device):
+    """The scan takes a core per head, so one head past the compute grid runs the loop instead."""
+    grid = device.compute_with_storage_grid_size()
+    HV = 2
+    shape = (grid.x * grid.y // HV + 1, 32, 1, HV, 32, 32)
+    _check_without_intermediates(_case(shape, 32), ttnn.float32, device)
 
 
 # Every rejection starts from valid inputs (B=1, T=64, HK=1, HV=2, K=V=32, chunk 32) and changes one thing.

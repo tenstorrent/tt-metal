@@ -41,7 +41,8 @@ struct ChunkGatedDeltaRuleCompositeResult {
 //
 // The state-independent per-chunk terms, (I + N)^-1 included, come from ttnn's chunk_gdn_prep, the first phase of
 // ttnn's chunked forward.  With return_intermediates the loop over the chunks carries the state with ttnn matmuls;
-// without it ttnn's chunk_gdn_scan does, in one launch, so its output differs from the loop's by rounding.
+// without it ttnn's chunk_gdn_scan does, in one launch, so its output differs from the loop's by rounding.  The scan
+// takes a core per head, so when B*HV exceeds the compute grid the loop runs either way.
 ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     const ttnn::Tensor& q,
     const ttnn::Tensor& k,

@@ -242,8 +242,9 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     };
 
     // Without the intermediates, ttnn's scan runs the recurrence and the output in one launch.  Its o differs from
-    // the loop's by rounding.
-    if (!return_intermediates) {
+    // the loop's by rounding.  The scan puts one head on a core and fails past the compute grid, where the loop runs.
+    const auto grid = device->compute_with_storage_grid_size();
+    if (!return_intermediates && BH <= grid.x * grid.y) {
         const Tensor s0 = initial_state.has_value() ? ttnn::reshape(*initial_state, ttnn::Shape{BH, K, V})
                                                     : core::zeros(ttnn::Shape{BH, K, V}, device, kF32);
         const auto scan = ttnn::prim::chunk_gdn_scan(
@@ -291,10 +292,15 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     }
     auto h = ttnn::concat(h_parts, /*dim=*/1);          // [BH, NC, K, V]
     auto v_new = ttnn::concat(v_new_parts, /*dim=*/1);  // [BH, NC, C, V]
+    auto output = finish_output(ttnn::add(mm(q_decay, h), mm(intra, v_new)));
+    auto final_state = ttnn::reshape(state, ttnn::Shape{B, HV, K, V});
+    if (!return_intermediates) {
+        return {.output = std::move(output), .final_state = std::move(final_state)};
+    }
 
     return {
-        .output = finish_output(ttnn::add(mm(q_decay, h), mm(intra, v_new))),
-        .final_state = ttnn::reshape(state, ttnn::Shape{B, HV, K, V}),
+        .output = std::move(output),
+        .final_state = std::move(final_state),
         .h = std::move(h),
         .v_new = ttnn::reshape(v_new, ttnn::Shape{BH, 1U, T, V}),
         .a = ttnn::reshape(t_inv, ttnn::Shape{BH, 1U, T, C}),
