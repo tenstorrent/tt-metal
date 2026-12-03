@@ -27,10 +27,12 @@ import socket
 import statistics
 from pathlib import Path
 
+import pytest
 import torch
 import ttnn
 from loguru import logger
 
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import check_regime, interleaved_ns, read_kernel_ns
 from ttnn.operations.examples.row_reduce_accumulate import (
     BASELINE,
     METHODS,
@@ -41,7 +43,6 @@ from ttnn.operations.examples.row_reduce_accumulate import (
 )
 
 TILE = 32
-_DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 
 _DEFAULT_WIDTHS_ELEMS = (32, 64, 128, 256, 512, 1024)
 
@@ -118,28 +119,16 @@ def _check(output, golden, precision, label):
 # =============================================================================
 # In-process device-kernel timing (validated pattern — do not reinvent)
 # =============================================================================
-def _read_kernel_ns(device):
-    ttnn.ReadDeviceProfiler(device)
-    total, found = 0.0, False
-    for programs in (ttnn.get_latest_programs_perf_data() or {}).values():
-        for program in programs:
-            entry = (getattr(program, "program_analyses_results", None) or {}).get(_DURATION_KEY)
-            if entry is not None:
-                total += float(entry.duration)
-                found = True
-    return total if found else None
-
-
 def _measure(device, runners, trials, kernel_iters):
     for run in runners.values():
         run()
     ttnn.synchronize_device(device)
-    _read_kernel_ns(device)  # discard warmup window
+    read_kernel_ns(device)  # discard warmup window
     samples = {key: [] for key in runners}
     for trial in range(trials + 1):
         for key, run in runners.items():
             run()
-            duration = _read_kernel_ns(device)
+            duration = read_kernel_ns(device)
             assert duration is not None, f"no profiler data for {key}"
             if trial:  # discard first timed pass
                 samples[key].append(duration / kernel_iters)
@@ -391,3 +380,65 @@ def _format_report(
             lines.append("")
 
     return "\n".join(lines) + "\n"
+
+
+# =============================================================================
+# Regimes: where dest_accum_pairs helps vs does not, vs the single reduce_fold
+# =============================================================================
+# (id, row width in tiles, precision, kind, measured speedup per arch)
+#   speedup = reduce_fold_ns / dest_accum_pairs_ns (baseline `reduce_fold`, lever `dest_accum_pairs`; 1 Tensix
+#   core, input sharded in L1, `positive` distribution, HiFi4, 200 in-kernel iters, ns per in-kernel iter).
+#   measured = {"wh": Wormhole B0 n150, "bh": Blackhole p150b 11x10 = 110 Tensix cores (min-max over 3 passes)},
+#   from README.md "When it helps".
+# The bound is derived per arch from the number measured on THAT arch by `perf_test_utils.regime_bound`
+# (helps: about half the measured gain, at least the noise margin below it; does_not_help: at most the
+# measured value plus the noise margin, never below 1.0x). An arch with no measured number is logged, not
+# asserted; a missed bound gets one confirmation pass (pooled samples) before it fails. `measure` regimes
+# only log: their verdict differs between boards.
+_REGIME_TRIALS = 11
+_REGIME_KERNEL_ITERS = 200
+_REGIMES = [
+    ("helps_bf16_32t", 32, "bf16-fp32", "helps", {"wh": 1.34, "bh": 2.05}),
+    ("helps_fp32_32t", 32, "fp32-fp32", "helps", {"wh": 1.57, "bh": (1.77, 1.78)}),
+    ("not_bf16_1t", 1, "bf16-fp32", "does_not_help", {"wh": 0.52, "bh": 0.57}),
+    ("not_bf16_2t", 2, "bf16-fp32", "does_not_help", {"wh": 0.60, "bh": 0.68}),
+    ("measure_bf16_8t", 8, "bf16-fp32", "measure", {"wh": 0.87, "bh": 1.08}),  # verdict differs by arch
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_row_reduce_accumulate_regimes(device, regime):
+    name, width_tiles, precision, kind, measured = regime
+    input_dtype, _ = split_precision(precision)
+    x_dev, golden = _make_input(device, width_tiles, input_dtype, "positive")
+    lever = "dest_accum_pairs"
+
+    def runner(method):
+        return lambda: run_op(
+            x_dev, method=method, precision=precision, width_tiles=width_tiles, kernel_iters=_REGIME_KERNEL_ITERS
+        )
+
+    for method in (BASELINE, lever):
+        out = run_op(x_dev, method=method, precision=precision, width_tiles=width_tiles, kernel_iters=1)
+        _check(out, golden, precision, f"{method}/{precision} W={width_tiles}t")
+
+    def measure():
+        samples = interleaved_ns(
+            device,
+            {BASELINE: runner(BASELINE), lever: runner(lever)},
+            trials=_REGIME_TRIALS,
+            per_launch_divisor=_REGIME_KERNEL_ITERS,
+        )
+        return samples[BASELINE], samples[lever]
+
+    check_regime(
+        device,
+        name,
+        kind,
+        measured,
+        measure,
+        detail=(
+            f"row width={width_tiles} tiles precision={precision}, 1 Tensix core, "
+            f"ns per in-kernel iter (of {_REGIME_KERNEL_ITERS})"
+        ),
+    )

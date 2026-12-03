@@ -31,6 +31,13 @@ from ttnn.operations.examples.read_coalescing import (
 
 from loguru import logger
 
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
+    alternating_samples,
+    check_regime,
+    grid_cores,
+    kind_on_cores,
+)
+
 BLOCK_ROWS = 32
 
 # HxWxSHARD_WIDTH cases, one width shard per DRAM bank. Auto sizes H to equal work per core.
@@ -222,3 +229,79 @@ def test_read_coalescing_device_perf(device):
     logger.info("\n" + text)
     if REPORT_PATH:
         Path(REPORT_PATH).write_text(text + "\n")
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted on the architecture they were measured on, logged elsewhere; `perf_test_utils.check_regime`).
+# A regime is defined the same way on every board: one width shard per DRAM bank, `rows` tile-rows of blocks per
+# Tensix core over (grid // banks) * banks Tensix cores, `chunk` elements per shard row (2 * chunk B per read).
+# Timing is this file's own `_measure_ns` (max within-timer-cluster span), alternated arm by arm.
+# "bh": BH p150b 11x10 = 110 Tensix cores (104 used), 8 banks, bh-50 (reservation 188663), min-max of three runs
+# of this test; "wh": WH B0 n150 8x8, 60 Tensix cores, 12 banks, bgd-lab-22, min-max of three runs of this test.
+# The verdicts differ: on BH coalescing is the lever (128 B rows 3.2-3.7x) and affinity is secondary; on WH
+# coalescing alone gains little and affinity is the lever, and affinity added after coalescing pays 1.28-1.30x
+# (BH: 0.90-1.27x).
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 7
+
+# Tensix cores each board's numbers were measured on. The shape scales with the grid (the same work per Tensix
+# core on (grid // banks) * banks Tensix cores), so a board of the same arch with another core count (a BH grid
+# other than 11x10, WH 8x7) runs at a DRAM contention nobody measured: there the regime is logged, not asserted.
+_REGIME_CORES = {"bh": (104,), "wh": (60,)}
+
+# (id, rows, chunk, baseline variant, lever variant, kind, measured)
+_REGIMES = [
+    ("coalesce_128B_rows", 1, 64, "none", "coalesce", "helps", {"bh": (3.24, 3.25), "wh": (1.10, 1.11)}),
+    ("coalesce_128B_rows_2blk", 2, 64, "none", "coalesce", "helps", {"bh": (3.65, 3.67), "wh": 1.19}),
+    ("affinity_128B_rows", 1, 64, "none", "affinity", "helps", {"bh": (1.46, 1.47), "wh": (1.44, 1.46)}),
+    ("both_128B_rows", 1, 64, "none", "both", "helps", {"bh": (3.90, 3.91), "wh": (1.61, 1.64)}),
+    ("affinity_256B_rows", 1, 128, "none", "affinity", "helps", {"bh": (1.43, 1.44), "wh": (1.53, 1.55)}),
+    # wide rows: BH's coalescing gain is small here; WH's is its largest
+    (
+        "coalesce_1024B_rows",
+        1,
+        512,
+        "none",
+        "coalesce",
+        {"bh": "does_not_help", "wh": "helps"},
+        {"bh": 1.11, "wh": 1.21},
+    ),
+    # affinity on top of coalescing, 2 block-rows per Tensix core: BH loses, WH gains
+    (
+        "affinity_after_coalesce_128B_rows_2blk",
+        2,
+        64,
+        "coalesce",
+        "both",
+        {"bh": "does_not_help", "wh": "helps"},
+        {"bh": (0.90, 0.91), "wh": (1.28, 1.30)},
+    ),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_read_coalescing_regimes(device, regime):
+    """Both arms checked bit-exact, then alternated `_measure_ns` trials; verdict from check_regime."""
+    rid, rows, chunk, base_v, lever_v, kind, measured = regime
+    nb = num_dram_banks(device)
+    n = (grid_cores(device) // nb) * nb
+    h, w = BLOCK_ROWS * rows * n, nb * chunk
+    kind, note = kind_on_cores(device, kind, n, _REGIME_CORES)
+    torch_input, tt_input = _make_input(device, h, w)
+    runners = {v: (lambda v=v: read_coalescing(tt_input, **VARIANTS[v], shard_width=chunk)) for v in (base_v, lever_v)}
+    for v, run in runners.items():
+        assert torch.equal(ttnn.to_torch(run()), torch_input), f"{rid} {v}: mismatch"
+
+    def measure():
+        samples = alternating_samples(runners, lambda f: _measure_ns(device, f), trials=_REGIME_TRIALS, warmup=N_WARMUP)
+        return samples[base_v], samples[lever_v]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"[{h}, {w}] width-sharded over {nb} banks, {2 * chunk} B rows, {base_v} -> {lever_v} on {n} Tensix cores{note}",
+    )

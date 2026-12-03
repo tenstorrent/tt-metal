@@ -40,6 +40,7 @@ from ttnn.operations.examples.trid_double_issue import trid_double_issue, VARIAN
 
 from loguru import logger
 
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import alternating_samples, check_regime, read_kernel_ns
 
 TILE = 32
 _DTYPES = {"bfloat8_b": ttnn.bfloat8_b, "bfloat16": ttnn.bfloat16, "float32": ttnn.float32}
@@ -61,47 +62,25 @@ DTYPE = _DTYPES[DTYPE_NAME]
 N_WARMUP = 5
 N_PROFILE_ITERS = int(os.environ.get("TDI_TRIALS", "10"))
 
-_DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 
-
-def _make_input(device, dtype=DTYPE):
+def _make_input(device, dtype=DTYPE, shape=SHAPE):
     torch.manual_seed(0)
-    torch_input = torch.rand(SHAPE, dtype=torch.float32) * 2.0 - 1.0
+    torch_input = torch.rand(shape, dtype=torch.float32) * 2.0 - 1.0
     return ttnn.from_torch(
         torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
 
-def _read_kernel_ns(device):
-    """Sum of on-device kernel duration over programs dispatched since the last read.
-
-    ReadDeviceProfiler finishes the queue before reading and *consumes* the window,
-    so a flush-read then a work-read brackets exactly the ops run in between.
-    """
-    ttnn.ReadDeviceProfiler(device)
-    per_chip = ttnn.get_latest_programs_perf_data()
-    total, found = 0.0, False
-    for programs in (per_chip or {}).values():
-        for program in programs:
-            results = getattr(program, "program_analyses_results", None) or {}
-            entry = results.get(_DURATION_KEY)
-            if entry is None:
-                continue
-            total += float(entry.duration)
-            found = True
-    return total if found else None
-
-
-def _measure_ns(device, run_fn):
-    """Average ns/op: warm up, flush, run N, read, divide by N."""
+def _measure_ns(device, run_fn, iters=N_PROFILE_ITERS):
+    """Average ns/op: warm up, flush, run `iters`, read, divide by `iters`."""
     for _ in range(N_WARMUP):
         run_fn()
     ttnn.synchronize_device(device)
-    _read_kernel_ns(device)  # flush the warmup window
-    for _ in range(N_PROFILE_ITERS):
+    read_kernel_ns(device)  # flush the warmup window (ReadDeviceProfiler consumes the window)
+    for _ in range(iters):
         run_fn()
-    total_ns = _read_kernel_ns(device)
-    return total_ns / N_PROFILE_ITERS if total_ns is not None else None
+    total_ns = read_kernel_ns(device)
+    return total_ns / iters if total_ns is not None else None
 
 
 def _gbps(ns_per_op, num_pages, page_bytes):
@@ -249,3 +228,64 @@ def test_trid_double_issue_device_perf(device):
             )
         lines.append("")
     logger.info("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------------------
+# Regimes (asserted on the architecture they were measured on, logged elsewhere; `perf_test_utils.check_regime`).
+# One Tensix core, bf16 [512, 512] identity copy, CB fixed at 6 blocks: the strongest non-trid reader
+# (`full_barrier`, ahead = 3 blocks issued before one barrier) vs `trid` at the given depth. Timing: this file's
+# `_measure_ns` (5 warmup + 10 averaged launches per trial), alternated. "bh": BH p150b 11x10 = 110 Tensix
+# cores, min-max of three runs of this test (README); "wh": WH B0 n150, bgd-lab-22, min-max of three runs of this
+# test. Same direction on WH, about half the gain: WH's DRAM read latency hides behind fewer blocks in flight.
+# ---------------------------------------------------------------------------------------
+
+_REGIME_TRIALS = 5
+_REGIME_AHEAD = 3
+# The regimes' own shape and launch count: the measured numbers are for these, so the CLI's TDI_SHAPE /
+# TDI_TRIALS (which move the sweep) must not move the regimes.
+_REGIME_SHAPE = (512, 512)
+_REGIME_ITERS = 10
+
+# (id, block, num_trids, kind, measured)
+_REGIMES = [
+    ("helps_block1_trid4", 1, 4, "helps", {"bh": 1.53, "wh": 1.29}),
+    ("helps_block2_trid4", 2, 4, "helps", {"bh": 1.64, "wh": 1.19}),
+    ("helps_block4_trid3", 4, 3, "helps", {"bh": 1.38, "wh": 1.09}),
+    ("measure_block16_trid2", 16, 2, "measure", {"bh": 1.13, "wh": 1.06}),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_trid_double_issue_regimes(device, regime):
+    """full_barrier ahead=3 vs trid, both checked bitwise exact, then alternated `_measure_ns` trials; verdict from
+    check_regime. The correctness tests do not cover these (block, depth, ahead) points, so the check is here."""
+    rid, block, trids, kind, measured = regime
+    tt_input = _make_input(device, ttnn.bfloat16, shape=_REGIME_SHAPE)
+    expected = ttnn.to_torch(tt_input)
+
+    def runner(variant, **kw):
+        return lambda: trid_double_issue(tt_input, variant=variant, block=block, cb_blocks=6, num_cores=1, **kw)
+
+    runners = {
+        "base": runner("full_barrier", num_trids=2, ahead=_REGIME_AHEAD),
+        "trid": runner("trid_double_issue", num_trids=trids),
+    }
+    for name, run in runners.items():
+        out = ttnn.to_torch(run())
+        diff = (out - expected).abs().max()
+        assert torch.equal(out, expected), f"{rid} {name}: copy is not bitwise exact (max |diff| {diff})"
+
+    def measure():
+        samples = alternating_samples(
+            runners, lambda f: _measure_ns(device, f, iters=_REGIME_ITERS), trials=_REGIME_TRIALS
+        )
+        return samples["base"], samples["trid"]
+
+    check_regime(
+        device,
+        rid,
+        kind,
+        measured,
+        measure,
+        detail=f"[{_REGIME_SHAPE[0]}, {_REGIME_SHAPE[1]}] bf16, 1 Tensix core, block {block} tiles, full_barrier ahead={_REGIME_AHEAD} -> trid x{trids}",
+    )
