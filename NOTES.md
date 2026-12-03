@@ -68,3 +68,45 @@ Per chain: tt-project/t1151/<label>.{log,state,results,ran,done}. A job's record
   Estimate from task 1136's numbers (not a result): +1 and +2 likely miss the 0.5 band at one end; shadow-weighted is close.
 - Budget: the task had about $36 left at this hand-off. Do the guard landing and the lift verdict first, REPORT.txt next;
   keep reads narrow (TABLE.txt and post.txt before any per-clip file; one sheet per model).
+
+## Run 4298 (2026-12-02, 13:50 to about 16:35 PST): everything read and reported except the guard
+
+READ THIS SECTION FIRST: the sections above describe earlier runs and are done.
+
+Done in this run:
+- All five device jobs read (233 LightX2V, 234 HyperFlow, 236 reference request, 245 and 272 tt-metal main).
+  `/home/smarton/fasth3/private/darkening-proof/REPORT.txt` is written: conclusion, sections 1 to 5, NOT CHECKED.
+  Only its GUARD section (pointed to by section 6) is missing.
+- Lift: MISS by RULE-LIFT.txt line 1 (shadow-weighted passes LightX2V, HyperFlow -0.7 at 220). Nothing lands.
+  12 pairs in `pairs/`, fit table in TABLE.txt and REPORT.txt section 4.
+- Step 7: `/home/smarton/fasth3/data/t1136/jit` and `.../tmp` did not exist any more (listed 16:25 PST).
+- Job 236's guard half failed for the environment, not the code: python_env's diffusers 0.38.0 has no
+  `autoencoder_kl_minimax_h3` (first error line: `ImportError: cannot import name 'autoencoder_kl_minimax_h3'`).
+  Fix: `/home/smarton/fasth3/data/t1151/refshim/diffusers` (a link to task 1124's reference venv, diffusers
+  0.40.0) first on PYTHONPATH, in the guard-only job script `tt-project/t1151/rungd1151.sh`.
+- Sixth and LAST device job of this task: blx04 broker job 296 (chain `gd`, detached as gd1151 in run 4298),
+  submitted 16:13 PST, 10th in the queue at 16:20 PST. It runs the test from the tree copy
+  `/home/smarton/fasth3/data/t1151/tree-4ee76b186e1c` (commit 4ee76b186e1c: the gain is logged before the PCC
+  check), float32 first, then bfloat16. No further device job may be submitted by this task.
+- Data folder trimmed to 7.7 GB: kept `jit`, `dit_cache`, `tree-4ee76b186e1c`, `refshim`, `tmp`, `out/*/*.json`
+  and logs. Scratch folder removed. `tt-project/t1151/dense_switches.py` committed in the root (74a2473ca849).
+- o413 and o440: milestone receipt `report-1151` filed 16:22 PST (the report); the plain receipt is still owed,
+  with the landed guard.
+
+Next steps for the wake (once `gd1151.rc` exists):
+1. Read `/home/smarton/fasth3/data/t1151/out/gd/guard.kept` (lines `job 296 fp32: ...` / `bf16: ...` with
+   `fl2va conditioning rows gain: X`, the PCC and PASSED/FAILED). If the job failed: last 20 lines and first
+   error line of `out/gd/guard.log` before naming a cause. No seventh job: if no device value came out, hand
+   the guard back as a follow-up with the provisional bound and say so.
+2. `git switch -c ttp/t1151-float32-h3-vae-encoder-on-the-landed-ltx-land origin/ltx-rt`; bring only the code:
+   the comment reword in `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py` and the guard in
+   `models/tt_dit/tests/models/minimax_h3/test_vae_minimax_h3.py` (`git checkout 4ee76b186e1c -- <the two files>`
+   after checking origin/ltx-rt did not change them since 07d96d4d2f21). Set FL2VA_FP32_MIN_GAIN between the
+   two device gains and put both values in the comment above it (BF16GAIN, FP32GAIN). One commit
+   (`SKIP=check-models-do-not-import-tests git commit`).
+3. CPU tests by exact id, `ttp checks --target origin/ltx-rt`, the ponytail lane, `ttp slop --diff`,
+   `ttp push --detach`, `ttp note "landed: <sha> ..."`, the note to sulphur (ends `[Authored by AI]`).
+   Say in the hand-off that the device values came from 4ee76b186e1c and the landed commit differs only in the
+   bound's value and its comment.
+4. Append the GUARD section to REPORT.txt; remove `refshim`, `jit`, `tree-4ee76b186e1c`, `dit_cache`, `tmp`
+   from the data folder; plain receipts on o413 and o440; result.json `done` with the full message.
