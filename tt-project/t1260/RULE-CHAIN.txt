@@ -1,0 +1,102 @@
+RULE-CHAIN.txt - task #1260 (FastH3), follow-up of message id 2848 part (B), order o478
+Written 2026-12-03 12:19 PST, before the job is submitted. No clip of this task exists yet. Only the two input pictures
+(ex4 first and last, task 1236's 1344x768 fits) were looked at, to place the head window. This file is not rewritten
+after a clip is opened; anything added later is a dated paragraph at the end.
+
+THE QUESTION
+Task 1249 picked 4 small + 2 full for streams and found: in a single clip the hedgehog's head dips in frames 2-5 and is
+back by frames 6-8 in every split; one pass 4 does not show it. A stream is a chain: each clip starts from the previous
+clip's last frame. Does the dip (or a flash, a luma step, a detail step) show at every join, and does it grow down
+the chain?
+
+(0) ARMS, CHAIN, FILES
+- Model: ErosMax low-step file v1t, 10 s (243 frames), 1344x768, first+last-frame clips, case ex4, seed 44 on every
+  clip, load switches as in blx04 job 474 (task 1249). No other model or variant.
+- Arm 1p4: one pass 4 as served (euler, 4 forwards at full size).
+- Arm 4+2: 4 small + 2 full (per request MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_STEPS=4 MINIMAX_H3_LOWRES_SCALE=2/3
+  MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2; the learned upscaler of task 1106 loaded).
+- Each arm: a chain of four clips, c1..c4.
+  start picture: c1 gets ex4-first.png (the 1344x768 fit of first.jpg). c2, c3, c4 get the last frame (frame 242) of
+    the same arm's previous clip, taken from the lossless frames the job keeps (BT.601 limited-range inverse, chroma
+    resized bilinearly, rounded to 8 bits), as the task orders. Each arm feeds on its own frames, so from c2 on the
+    two arms' start pictures differ.
+  last picture: every clip gets ex4-last.png (the fit of last.jpg). Why: sulphur's worker says its reference stream
+    client uploads the start and last pictures once and sends the same request body with each chain clip (peer data,
+    not checked by us), so on a stream the last picture stays the same down the chain. So c2-c4 run from about the
+    last picture to the last picture.
+  noise: the same seed, so the first noise draw is the same in both arms at every clip (the record's noise hash is
+    checked); the 4+2 arm's second pass draws its own noise (seed + 1000), as in task 1249.
+- Order in the one job: warm-up 4+2 (cold), warm-up 1p4 (cold), 1p4 c1-c4, warm-up 4+2 again, 4+2 c1-c4. Warm-ups are
+  dropped. Each arm's chain runs as a block with a dropped clip of its own arm directly before it.
+- The measured file is the served export: x264 veryfast crf 17, no sharpen, made from the lossless frames.
+  Luma, hair band, edge band, the fur window (x 256..431, y 464..639), the sign-text window and the leaves window
+  are those of task 1249's RULE-SPLIT.txt, unchanged.
+- VBench is not run.
+
+(1) THE HEAD WINDOW AND ITS MEASURES (frames 0-12 of each clip)
+Head window: x 240..463, y 328..535 (224 x 208 px, native size). It holds the hedgehog's head, ears and face in both
+input pictures.
+ h1 head luma: Lh[t] = mean luma of the window in frame t minus the mean luma of the same window in the clip's own
+    start picture, grey levels, t = 0..12.
+ h2 head hair share: hair-band energy of the window in frame t over that of the clip's own start picture,
+    t = 0, 2, 4, 8.
+ h3 head move: for t = 1..12 the whole-pixel shift (dx, dy), each within -24..24 px, at which the window of frame 0,
+    moved by (dx, dy), best matches frame t (smallest mean squared luma difference; a tie goes to the smaller shift).
+    dy > 0 is down. move[t] = sqrt(dx^2 + dy^2).
+    pulse = (largest move[t] over t = 1..6) - (smallest move[t] over t = 7..12): the part of the early move that is
+    undone again by frames 7-12. A steady motion gives a pulse near or under 0; a dip and return gives a positive one.
+    A pulse of 3 px or more counts as a head dip; under 3 px is no dip.
+ h4 head change: c[t] = mean |Y[t] - Y[0]| over the window, t = 1..12, reported as a curve beside h3 (no threshold).
+
+(2) THE JOIN ITSELF (clip k-1's last frame to clip k's frame 0, k = 2, 3, 4, on the exports played back to back)
+ j1 luma step: mean luma of clip k frame 0 minus mean luma of clip k-1's last frame, whole frame and head window.
+ j2 detail step: hair-band energy of clip k frame 0 over that of clip k-1's last frame (whole frame, fur window),
+    and the same for the edge band.
+ j3 join difference: mean |Y(k, 0) - Y(k-1, last)| with the mean step removed, beside the median of the same number
+    over the 24 frame pairs before it in clip k-1.
+
+(3) WHAT COUNTS AS 'HOLDS' AT A JOIN (clips 2, 3 and 4; 4+2 against 1p4 of the same clip number)
+ J1 head dip: 4+2's pulse is under 3 px, or it is not more than 1p4's pulse + 2 px.
+ J2 head luma: over frames 0..8, the largest |Lh[t]| of 4+2 is not more than 1p4's largest + 2.0 grey levels, and
+    the swing (largest Lh - smallest Lh over frames 0..8) is not more than 1p4's swing + 2.0 grey levels.
+ J3 head hair detail: at each of frames 2, 4 and 8, 4+2's head hair share is at least 0.90 x 1p4's.
+ J4 the join step: |j1 whole frame| of 4+2 is not more than 1p4's + 1.0 grey level; the whole-frame hair ratio j2 of
+    4+2 is not further from 1.00 than 1p4's by more than 0.10; j3 of 4+2 is not more than 1.25 x 1p4's.
+ J5 the look: in the join's colour video and its difference video (each frame minus the frame before it, x8, around
+    mid grey; last 12 frames of clip k-1 and first 24 of clip k) 4+2 shows no pulse, flash or step that 1p4 does not
+    show at the same join.
+ A join holds when J1-J5 all pass. J1-J4 are decided by the numbers alone, J5 by the look alone.
+ Worse: any of J1-J5 fails. The failing line and its numbers are named.
+ Both arms show it: when 1p4 has a pulse of 3 px or more too and J1 passes, the join holds against 1p4, and the dip
+ is named as a fault of both arms.
+
+(4) GROWTH DOWN THE CHAIN (4+2, clip 4 against clip 2)
+ Grows when the pulse at clip 4 is more than the pulse at clip 2 by 2 px or more, or the largest |Lh| over frames
+ 0..8 at clip 4 is more than clip 2's by 2.0 grey levels or more, or 4+2's whole-frame hair share against first.jpg
+ at frame 0 of clip 4 is under 0.90 x 1p4's while it was not at clip 2 (4+2 losing detail down the chain faster
+ than 1p4), or its whole-frame luma against first.jpg at frame 0 of clip 4 is more than 3.0 grey levels further
+ from 1p4's than it was at clip 2.
+
+(5) THE ONE LINE
+ 'holds': all three joins hold and nothing grows. 'does not hold': a join is worse or something grows; the line names
+ which. Clip 1 (it starts from first.jpg and is no join) is reported beside them as the repeat of task 1249's
+ finding and does not enter the verdict. If the numbers pass and the look fails, or the other way round, the line
+ says both and the verdict is 'does not hold' unless the table shows the failing measure caught something that is
+ not the head or the join (named there, as a dated addition here).
+
+(6) ALSO READ, FOR EACH CLIP OF EACH ARM (rows, no new threshold; task 1249's words where it had them)
+ - hair-scale and edge-scale detail (whole frame, fur window) and whole-frame luma at frames 0, 2, 4, 8, 24, 120,
+   against the clip's own start picture and against first.jpg (ex4-first.png).
+ - sign-text and leaves still-pixel flicker (first.py's static number, frames 24..last), ratio 4+2 / 1p4 with task
+   1249's words (removed <= 0.60, reduced <= 0.85, no change < 1.15, worse >= 1.15).
+ - the last frame against its last picture: PSNR of Y and mean Y offset; 'meets it as well' when the PSNR is not
+   more than 1.0 dB under 1p4's and the offset not more than 2 levels further from 0 (task 1249's rule (e)).
+
+(7) SECONDS PER CLIP (the one time figure; blx04's, none measured on a Beanfield box)
+ From this job's own log, each chain clip of both arms: the whole clip, and
+ whole = text encode + picture encode + other before the first forward + forwards (per-forward x forwards + set-up;
+ for 4+2: pass 1, the upscaler, pass 2) + sound decode + video decode + residue, the residue named.
+ Footing: for each clip the log says whether the text encode was paid or reused. By the order above c1 should reuse
+ it in both arms and c2-c4 should pay it in both (a new start picture is a new key). The table says what the log
+ shows; where the two arms' footing differs at a clip number, they are also compared with the text encode taken out.
+ No other speed measurement, tuning or A/B.
