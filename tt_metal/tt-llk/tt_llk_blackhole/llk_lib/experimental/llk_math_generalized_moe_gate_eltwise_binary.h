@@ -171,9 +171,7 @@ inline void _llk_math_generalized_moe_gate_eltwise_binary_init_(const std::uint3
         generalized_moe_gate_eltwise_binary_configure_mop<eltwise_binary_type, mode, math_fidelity>(acc_to_dest, num_faces);
     }
 
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     hal_lib::reset_counters_abd_f();
 }
