@@ -1,0 +1,6 @@
+# labels-g.txt: task #1247, RULE.txt section c, S1. Scene labels by look at stills (an AI looked; nobody watched the
+# motion), same format as labels.txt: case chain clip label file | remark. Written before a number of the new chain is
+# read against a clause. The two clip-8 frames of task 1226's chains were labelled 10:25 PST 2026-12-03 from the sheets
+# t1247-B-lasts.jpg and t1247-C-lasts.jpg (task #1244 counted both as building; labels.txt stops at clip 7).
+ex6 B 8 building lxhc-ex6_a-k8.client.png | close on the woman in profile at the yak's saddle, the red door's edge at the top left, grass slope behind; no peaks
+ex6 C 8 building lxhc-ex6_mlev085-k8.client.png | the same staging as clips 2, 4, 6 (profile at the yak's saddle, grass slope behind); the building itself is out of frame, no peaks
