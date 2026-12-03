@@ -428,7 +428,9 @@ Woken when `wait-end.sh` passed (chain b ended 11:13 PST). All renders are done:
 - Job 475 ('two' twin, ours all-off) has broker status 'failed, exit 6', but the render is whole and kept. Log
   `/var/log/tt-device-broker/2026-12-03_182634_475.log` ends: "T1200 kept s3hf-ex4-f22-f8-two-s44: 8 forwards,
   start noise equal", "1 passed", "T1200 two: pytest rc 0 ok 0 records 1 states 8 done yes stopped",
-  "T1200_PYTEST_FAIL rc=0 first error:" (empty), "T1200_EXIT=6". No error line. Cause: my guard at
+  "T1200_PYTEST_FAIL rc=0 first error:" (empty), "T1200_EXIT=6". The log's one error-level line is an Op message ('mesh_partition of tensor dim 3 along mesh axis 0,
+  which already shards dim 0') that the completed jobs of this task print too, on both trees (jobs 422, 435, 442,
+  462, 468); it has no failed-test line. Cause: my guard at
   runtw1200.sh:103 (`grep -aqE '[0-9]+ (failed|error|skipped)'`) matched ltx-rt's cache line "... 0 failed".
   Not resubmitted. Fix (match pytest's summary line only) is a named follow-up.
 - Forward 8 of the authors' run: cmp1200.py had the Euler step's sign wrong and left forward 8 out. New
@@ -463,6 +465,9 @@ Woken when `wait-end.sh` passed (chain b ended 11:13 PST). All renders are done:
   it. /home free 472 G before, 534 G after: 62 G freed. Kept: `data/t1200/jit-ours` (t1243/prep1243.sh:14 reads
   it), jit-main, out, ref, frames, clips, pages, .npy. The other entries of the two cache folders are links into
   other tasks' caches and were not touched.
-- Third and last notify queued (only what was new). Obligation o425: progress filed for this task's part.
+- Third and last notify queued (only what was new). Obligation o425: receipt filed for this task's part (the other owner tasks' rows were not rechecked).
 
 Nothing is left to run. Follow-ups are named in the hand-off, none started.
+- 12:10 PST: corrected one sentence on job 475's log in CONCLUSION.txt, TABLE.txt and here (the log has one
+  error-level Op line, 'mesh_partition ... already shards dim 0', that the completed jobs print too; no failed-test
+  line); page rebuilt. Next and last step: result.json in run 4578.
