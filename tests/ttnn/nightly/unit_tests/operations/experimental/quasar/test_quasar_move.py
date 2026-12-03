@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Interleaved moves through the quasar copy, ttnn.experimental.quasar.move. On a narrow grid (fewer than 2 cores
+# in either direction) every case here takes the MULTI_CORE path, and the overlapping cases run on a single core;
+# on a wider grid the overlapping cases take the MULTI_CORE_OVERLAP path instead.
+
+import pytest
+import torch
+import ttnn
+
+DRAM = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+L1 = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+
+# Freeing a dummy this small before the move shifts the output by less than one page in every bank, so the output
+# lands on top of the input (L1: just above it, so the move walks pages backwards; DRAM: just below it).
+TINY_DUMMY = [1, 1, 1, 8]
+
+
+def _make(shape, dtype):
+    if dtype == ttnn.int32:
+        return torch.randint(-(2**31), 2**31, shape, dtype=torch.int32)
+    return torch.randn(shape, dtype=torch.float32 if dtype == ttnn.float32 else torch.bfloat16)
+
+
+def _run_move(device, shape, layout, dtype, in_mem, out_mem, overlap):
+    """Move a tensor and check it bit for bit.
+
+    A dummy tensor is allocated before the input and freed before the move, so the output lands where the dummy
+    was: on top of the input for a tiny dummy, clear of it for a dummy as big as the input.
+    """
+    torch.manual_seed(1234)
+    torch_input = _make(shape, dtype)
+    if overlap:
+        dummy = ttnn.from_torch(
+            torch.zeros(TINY_DUMMY, dtype=torch.bfloat16),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=in_mem,
+        )
+    else:
+        dummy = ttnn.from_torch(_make(shape, dtype), dtype=dtype, layout=layout, device=device, memory_config=in_mem)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=layout, device=device, memory_config=in_mem)
+    input_address = tt_input.buffer_address()
+    ttnn.deallocate(dummy)
+
+    output = ttnn.experimental.quasar.move(tt_input, memory_config=out_mem)
+
+    if overlap:
+        # The output starts less than one page away from the input, so the two ranges overlap in each bank.
+        shift = abs(output.buffer_address() - input_address)
+        page_bytes = 2 * shape[-1] if layout == ttnn.ROW_MAJOR_LAYOUT else 32 * 32 * 2
+        assert 0 < shift < page_bytes, f"expected overlapping buffers, got a shift of {shift} bytes"
+    assert output.memory_config().buffer_type == out_mem.buffer_type
+    assert torch.equal(ttnn.to_torch(output), torch_input)
+    return output
+
+
+@pytest.mark.parametrize(
+    "in_mem, out_mem, overlap",
+    [
+        (DRAM, DRAM, False),
+        (DRAM, DRAM, True),
+        (L1, L1, False),
+        (L1, L1, True),
+        (DRAM, L1, False),
+        (L1, DRAM, False),
+    ],
+    ids=["dram_to_dram", "dram_to_dram-overlap", "l1_to_l1", "l1_to_l1-overlap", "dram_to_l1", "l1_to_dram"],
+)
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["TILE", "RM"])
+def test_quasar_move_interleaved(device, layout, in_mem, out_mem, overlap):
+    _run_move(device, [1, 2, 64, 96], layout, ttnn.bfloat16, in_mem, out_mem, overlap)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.int32], ids=["FLOAT32", "INT32"])
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["TILE", "RM"])
+def test_quasar_move_interleaved_dtypes(device, layout, dtype):
+    _run_move(device, [1, 1, 96, 64], layout, dtype, DRAM, DRAM, overlap=False)
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["TILE", "RM"])
+def test_quasar_move_interleaved_program_cache(device, layout):
+    # The second move reuses the cached program; a tensor kept alive from the first run shifts its buffers, so the
+    # kernels must pick up the new addresses.
+    first = _run_move(device, [1, 1, 64, 64], layout, ttnn.bfloat16, DRAM, DRAM, overlap=False)
+    second = _run_move(device, [1, 1, 64, 64], layout, ttnn.bfloat16, DRAM, DRAM, overlap=False)
+    assert second.buffer_address() != first.buffer_address()
+    assert device.num_program_cache_entries() == 1

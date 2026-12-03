@@ -4,14 +4,17 @@
 
 #pragma once
 
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "move_device_operation_types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::prim::qsr {
 
-// Program factory for MULTI_CORE and MULTI_CORE_OVERLAP strategies
+// Program factory for the MULTI_CORE strategy (Metal 2.0 / MetalV2FactoryConcept): an interleaved move, page by
+// page, through a small staging DFB between a reader and a writer kernel. An overlapping move runs on one core
+// (MoveOperationAttributes::single_core), walking pages backwards when dst is above src.
 struct MoveProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const MoveOperationAttributes& operation_attributes,
         const MoveTensorArgs& tensor_args,
         Tensor& tensor_return_value);

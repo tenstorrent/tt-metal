@@ -124,7 +124,7 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
     }
 
     return ttnn::prim::qsr::move(
-        ghost_input_tensor, output_tensor, output_mem_config, move_op_parallelization_strategy);
+        ghost_input_tensor, output_tensor, output_mem_config, move_op_parallelization_strategy, not non_overlap);
 }
 
 inline Tensor move_sharded(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
