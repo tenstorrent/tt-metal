@@ -550,6 +550,30 @@ class PoneBackend:
         return time.perf_counter() - t0
 
 
+def inner_of(backend):
+    """the PoneBackend under the APC wrapper (or the backend itself)"""
+    return getattr(backend, "inner", backend)
+
+
+def attach_vision(gen, log=None):
+    """P_VIS device path (vision track): rel7's tower ``gen.vision`` (built by init_vision after P, on the model's own CCL) hands each wave's
+    aligner rows to P's VisionP (``attach_tower``: the wave slot pool, allocated now, before rel7's first capture). No-op without P's VisionP
+    (P_VIS off) or without a tower. -> True when attached."""
+    pp = getattr(gen, "pp", None)
+    if pp is None or getattr(gen, "vision", None) is None:
+        return False
+    rt = getattr(getattr(inner_of(pp.backend), "p", None), "runtime", None)
+    V = getattr(rt, "vision", None)
+    if V is None:
+        return False
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_vision as PV
+
+    PV.check_shared_ccl(gen.vision, gen.m)
+    V.attach_tower(gen.vision)
+    (log or print)("pone wire: P's VisionP attached to rel7's tower (device path) before the captures")
+    return True
+
+
 # ---- P's in-process runner with the vision hook -------------------------------------------------------------------------------------------
 
 

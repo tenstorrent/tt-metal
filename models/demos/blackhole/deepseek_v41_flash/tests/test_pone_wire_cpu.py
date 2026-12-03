@@ -745,3 +745,16 @@ def test_image_chunks_reach_p_and_rel7s_engram_is_dead_on_image_positions(env, e
     for a, b in spans:
         want[a:b] = -1
     assert torch.equal(m.hasher.st.cache[1, :9000], want)
+
+
+def test_attach_vision_only_with_p_vision_and_a_tower(env):
+    ft, m, p, st, tl, be = mk()
+    gen = type("G", (), {})()
+    gen.pp, gen.vision, gen.m = pp_of(be), None, m
+    assert PW.attach_vision(gen) is False  # (no tower)
+    gen.vision = type("V", (), {"ccl": "ccl"})()
+    assert PW.attach_vision(gen) is False  # (P_VIS off: P has no VisionP)
+    got = []
+    p.runtime.vision = type("VP", (), {"attach_tower": lambda self, v: got.append(v)})()
+    m.ccl = "ccl"
+    assert PW.attach_vision(gen, log=lambda s: None) is True and got == [gen.vision]

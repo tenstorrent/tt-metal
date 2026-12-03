@@ -481,6 +481,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self = cls(generator, max_batch_size, max_seq_len)
         if os.environ.get("DSV41_VISION", "0") == "1":
             self.init_vision(hf_config)
+            if (
+                self.pp is not None
+            ):  # pone: P's image rows straight from rel7's tower on the device (VisionP.attach_tower), before any capture
+                from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as _pw
+
+                _pw.attach_vision(self)
         if (self.bucketing or (self.spec is not None and self.interleave)) and os.environ.get(
             "DSV41_VLLM_WARM", "1"
         ) == "1":
