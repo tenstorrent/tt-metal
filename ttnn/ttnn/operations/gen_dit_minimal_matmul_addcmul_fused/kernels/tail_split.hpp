@@ -81,21 +81,6 @@ FORCE_INLINE bool reader_owns(uint32_t n, uint32_t blk_cols, const Policy& p) {
     }
 }
 
-// Chunked finish (Perf 1 round 1): does the reader own tile `t` (column-major: unit * block_m + row) of a drained group
-// of `group_tiles` output tiles, or (GM_TAIL_POLICY, the bank split) output column `col` of the block? Splitting every
-// group by tile keeps both NoCs writing every group (a column cut would hand the reader the block's leading chunks
-// whole while the writer idles, and the reverse after).
-FORCE_INLINE bool reader_owns_unit_tile(
-    uint32_t t, uint32_t group_tiles, uint32_t col, uint32_t blk_cols, const Policy& p) {
-    if constexpr (mode == 1 && GM_TAIL_POLICY != 0) {
-        return reader_owns(col, blk_cols, p);
-    } else if constexpr (mode == 1) {
-        return t < (group_tiles * TAIL_NC_PCT + 50) / 100;
-    } else {
-        return false;
-    }
-}
-
 FORCE_INLINE volatile tt_l1_ptr uint32_t* word(uint32_t addr) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
 }

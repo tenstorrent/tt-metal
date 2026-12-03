@@ -216,7 +216,6 @@ void kernel_main() {
                     block_k_tiles,
                     num_k_blocks,
                     last_block_k_tiles,
-                    /*stream_out=*/false,
                     ragged_n,
                     block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials);
             }
