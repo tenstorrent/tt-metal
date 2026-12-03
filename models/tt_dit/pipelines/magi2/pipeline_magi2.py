@@ -411,7 +411,7 @@ class Magi2Pipeline:
         if pad:
             z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad, 1, 1)], dim=2)
         n = z.shape[2]
-        if os.environ.get("MAGI2_VAE_FAST_POST", "0") == "1":
+        if os.environ.get("MAGI2_VAE_FAST_POST", "1") == "1":
             return self._decode_video_fast(z, n, first, step, overlap, pad, t0)
         if n == first:
             chunks = [self.vae(z, is_first_chunk=True)]
@@ -480,9 +480,9 @@ class Magi2Pipeline:
         self.audio_sample_rate = full["sample_rate"]
         cfg = full["model"]["pretransform"]["config"]["decoder"]["config"]
         keys = ("out_channels", "channels", "latent_dim", "c_mults", "strides", "final_tanh")
-        # MAGI2_AUDIO_CHUNKED=1: on the whole mesh, the clip split over the devices in overlapping time windows
-        # (OobleckDecoder.forward_chunked); else on one chip.
-        self.audio_chunked = os.environ.get("MAGI2_AUDIO_CHUNKED", "0") == "1"
+        # MAGI2_AUDIO_CHUNKED (default 1): on the whole mesh, the clip split over the devices in overlapping time
+        # windows (OobleckDecoder.forward_chunked, bit-identical, 18.9 -> 3.0 s at 10 s, job 253894); 0: one chip.
+        self.audio_chunked = os.environ.get("MAGI2_AUDIO_CHUNKED", "1") == "1"
         if self.audio_chunked:
             chip = self.mesh_device
         else:
@@ -503,7 +503,8 @@ class Magi2Pipeline:
         t0 = time.time()
         lat = audio_latent[0].T.unsqueeze(0).float()
         if getattr(self, "audio_chunked", False):
-            wave = self.audio_decoder.forward_chunked(lat)  # (1, 2, A * 2048)
+            halo = int(os.environ.get("MAGI2_AUDIO_HALO", 16))
+            wave = self.audio_decoder.forward_chunked(lat, halo=halo)  # (1, 2, A * 2048)
         else:
             wave = self.audio_decoder(lat)
         audio = wave[0].T.numpy()

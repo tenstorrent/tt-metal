@@ -122,13 +122,18 @@ def test_audio_decode_time(mesh_device):
     reps = int(os.environ.get("MAGI2_AUDIO_REPS", 2))
     # MAGI2_AUDIO_AB=1: first the whole-mesh time-chunked decoder (MAGI2_AUDIO_CHUNKED=1; it must come first: the
     # one-chip decoder's submesh takes the command queues), then the one-chip default; waveforms compared.
-    modes = ["chunked", "one_chip"] if os.environ.get("MAGI2_AUDIO_AB") == "1" else [
-        "chunked" if os.environ.get("MAGI2_AUDIO_CHUNKED") == "1" else "one_chip"]
+    # MAGI2_AUDIO_HALOS="16,10": the chunked decoder at each halo (latent frames of context per side).
+    halos = [h for h in os.environ.get("MAGI2_AUDIO_HALOS", os.environ.get("MAGI2_AUDIO_HALO", "16")).split(",") if h]
+    chunked = [f"chunked{h}" for h in halos]
+    modes = chunked + ["one_chip"] if os.environ.get("MAGI2_AUDIO_AB") == "1" else (
+        chunked if os.environ.get("MAGI2_AUDIO_CHUNKED", "1") == "1" else ["one_chip"])
     pipe = Magi2Pipeline(mesh_device, _ckpt())
     latent = torch.randn(1, AUDIO_FRAMES, 64, generator=torch.Generator().manual_seed(1))
     result, waves = {"latent_frames": AUDIO_FRAMES}, {}
     for mode in modes:
-        os.environ["MAGI2_AUDIO_CHUNKED"] = "1" if mode == "chunked" else "0"
+        os.environ["MAGI2_AUDIO_CHUNKED"] = "1" if mode.startswith("chunked") else "0"
+        if mode.startswith("chunked"):
+            os.environ["MAGI2_AUDIO_HALO"] = mode[len("chunked") :]
         pipe.audio_decoder = None
         t0 = time.time()
         pipe.load_audio_decoder()
@@ -140,12 +145,14 @@ def test_audio_decode_time(mesh_device):
             logger.info(f"audio decode [{mode}] {r}: {runs[-1]}, samples {audio.shape}")
         waves[mode] = torch.from_numpy(audio).float()
         result[mode] = {"samples": list(audio.shape), "load_s": load_s, "first": runs[0], "warm": runs[1:]}
-    if len(waves) == 2:
-        a, b = waves["one_chip"].flatten(), waves["chunked"].flatten()
-        result["chunked_vs_one_chip"] = {"pcc": float(torch.corrcoef(torch.stack([a, b]))[0, 1]),
-                                         "max_abs_diff": float((a - b).abs().max()),
-                                         "rel_rmse": float((a - b).pow(2).mean().sqrt() / a.std())}  # fmt: skip
-        logger.info(f"AB AUDIO {result['chunked_vs_one_chip']}")
+    if "one_chip" in waves:
+        a = waves["one_chip"].flatten()
+        for mode in chunked:
+            b = waves[mode].flatten()
+            result[f"{mode}_vs_one_chip"] = {"pcc": float(torch.corrcoef(torch.stack([a, b]))[0, 1]),
+                                             "max_abs_diff": float((a - b).abs().max()),
+                                             "rel_rmse": float((a - b).pow(2).mean().sqrt() / a.std())}  # fmt: skip
+            logger.info(f"AB AUDIO {mode} {result[f'{mode}_vs_one_chip']}")
     _record("audio", result)
 
 

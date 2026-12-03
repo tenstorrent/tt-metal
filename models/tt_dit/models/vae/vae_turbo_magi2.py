@@ -60,14 +60,27 @@ _BLOCKINGS = {
 
 # Per-shape blockings at the production size (refined 1088x1920 on the 4x8 mesh), from test_conv3d_sweep_magi2.py:
 # ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking. Used with MAGI2_VAE_SHAPE_BLK=1 (the
-# default once A/B'd); MAGI2_VAE_BLK="cin,cout,kt,kh,kw@h=cb,ob,t,hb,wb;..." replaces the table (sweeps / A/B).
-_SHAPE_BLOCKINGS: dict = {}
+# default); MAGI2_VAE_BLK="cin,cout,kt,kh,kw@h=cb,ob,t,hb,wb;..." replaces the table (sweeps / A/B). First set: the
+# LTX-2 decoder's swept blockings for the same channel pairs (job 253894: VAE device time 11.9 -> 2.8 s for the clip,
+# frames PCC 0.99991 vs _BLOCKINGS, a different fp32 accumulation order).
+_SHAPE_BLOCKINGS: dict = {
+    ((512, 512, (3, 3, 3)), 17): (64, 256, 1, 16, 2),  # mid block
+    ((512, 512, (3, 3, 3)), 34): (64, 256, 1, 16, 2),  # up block 0
+    ((512, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),  # up block 1 conv_in
+    ((256, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),
+    ((256, 256, (3, 3, 3)), 68): (64, 256, 1, 16, 2),  # up block 1
+    ((128, 128, (3, 3, 3)), 68): (128, 64, 7, 2, 16),  # up block 2 conv_in
+    ((128, 128, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 2
+    ((128, 64, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 3 conv_in
+    ((64, 64, (3, 3, 3)), 136): (64, 64, 7, 2, 16),  # up block 3
+    ((64, 32, (3, 3, 3)), 136): (64, 32, 7, 2, 16),  # conv_out
+}
 
 
 def _shape_blockings() -> dict:
     spec = os.environ.get("MAGI2_VAE_BLK")
     if spec is None:
-        return _SHAPE_BLOCKINGS if os.environ.get("MAGI2_VAE_SHAPE_BLK", "0") == "1" else {}
+        return _SHAPE_BLOCKINGS if os.environ.get("MAGI2_VAE_SHAPE_BLK", "1") == "1" else {}
     table = {}
     spec = spec.replace("/", ";").replace(".", ",")  # sbatch --export splits on commas: "." and "/" also accepted
     for item in filter(None, spec.split(";")):
@@ -505,7 +518,7 @@ class TurboVAEDDecoder(Module):
         t1 = time.time()
 
         y_tt, logical_h, logical_w = self.forward_device(x_tt, is_first_chunk, logical_h, logical_w)
-        if os.environ.get("MAGI2_VAE_SLICE_OUT", "0") == "1":
+        if os.environ.get("MAGI2_VAE_SLICE_OUT", "1") == "1":
             # only the valid channels (12 of the 32 conv_out writes) go to the host: same values, 2.7x fewer bytes
             b, t, h, w, _ = y_tt.shape
             c = self.out_channels * self.patch_size**2
