@@ -52,3 +52,4 @@ Run 4375 (first run), started 20:41 PST 12-02. Run folder: /home/smarton/fasth3/
     log lines and first error line. No timing is reported from the twins (no speed measurement).
 - 12-02 22:10 PST, chain1194 (no model): LightX2V 4 forwards forward 2 of 4 ended (4130 s; this process at most 139.1 GB, lowest host memory available in it 114.0 GB). Projected end of the whole chain: 16.59 h of the 20 h cap (go).
 - 12-02 23:15 PST, chain1194 (no model): LightX2V 4 forwards forward 3 of 4 ended (3903 s; this process at most 139.1 GB, lowest host memory available in it 63.9 GB). Projected end of the whole chain: 16.19 h of the 20 h cap (go).
+- 12-03 00:42 PST, chain1194 (no model): LightX2V 4 forwards forward 4 of 4 ended (5214 s; this process at most 139.1 GB, lowest host memory available in it 63.9 GB). Projected end of the whole chain: 17.25 h of the 20 h cap (go).
