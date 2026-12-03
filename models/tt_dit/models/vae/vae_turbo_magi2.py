@@ -74,6 +74,12 @@ _SHAPE_BLOCKINGS: dict = {
     ((128, 64, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 3 conv_in
     ((64, 64, (3, 3, 3)), 136): (64, 64, 7, 2, 16),  # up block 3
     ((64, 32, (3, 3, 3)), 136): (64, 32, 7, 2, 16),  # conv_out
+    # job 254179 (bit-identical: same C_in_block): spatial 1x3x3 convs 3.84 -> 3.58 s, time convs -0.09 s
+    ((512, 512, (1, 3, 3)), 34): (256, 128, 2, 8, 4),  # up block 0 upsampler
+    ((256, 256, (1, 3, 3)), 68): (256, 128, 2, 8, 4),  # up block 1 upsampler
+    ((128, 128, (1, 3, 3)), 136): (128, 128, 2, 8, 4),  # up block 2 upsampler
+    ((512, 1024, (3, 1, 1)), 17): (256, 128, 3, 4, 4),  # up block 0 time conv
+    ((256, 512, (3, 1, 1)), 34): (256, 128, 3, 4, 4),  # up block 1 time conv
 }
 
 

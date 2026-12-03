@@ -53,6 +53,45 @@ ONE_CHIP = pytest.mark.parametrize(
 )
 
 
+@pytest.mark.timeout(1500)
+def test_conv3d_sweep_parallel():
+    """MAGI2_SWEEP_PARALLEL=1: every shape at once, one pytest process per shape on its own chip of the Galaxy
+    (TT_VISIBLE_DEVICES=<i>), logs in /tmp; then the per-shape results. Opens no device itself."""
+    if os.environ.get("MAGI2_SWEEP_PARALLEL") != "1":
+        pytest.skip("set MAGI2_SWEEP_PARALLEL=1")
+    import subprocess
+    import sys
+
+    only = os.environ.get("MAGI2_SWEEP_ONLY")
+    names = [s[0] for s in SHAPES if not only or s[0] in only.split(",")]
+    procs = []
+    for i, name in enumerate(names):
+        env = {**os.environ, "TT_VISIBLE_DEVICES": str(i), "MAGI2_SWEEP_ONLY": name}
+        env.pop("MAGI2_SWEEP_PARALLEL")
+        log = open(f"/tmp/magi2_sweep_{name}.log", "w")
+        cmd = [sys.executable, "-m", "pytest", f"{__file__}::test_conv3d_sweep", "-k", name, "-s", "--timeout=900"]
+        procs.append((name, subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT), log))
+        time.sleep(5)  # stagger device opens
+    t0 = time.time()
+    while any(p.poll() is None for _, p, _ in procs) and time.time() - t0 < 1300:
+        time.sleep(30)
+        logger.info(f"SWEEP PARALLEL {sum(p.poll() is None for _, p, _ in procs)} running after {time.time() - t0:.0f} s")
+    out = os.path.join(os.environ.get("MAGI2_OUTPUT", "magi2_output"), "conv3d_sweep")
+    for name, p, log in procs:
+        if p.poll() is None:
+            p.kill()
+        log.close()
+        path = os.path.join(out, f"{name}.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                s = json.load(f)
+            logger.info(f"SWEEP RESULT {name}: current {s['current']} {s['current_us']} us -> best {s['best']} "
+                        f"{s['best_us']:.0f} us ({s['flops'] / s['best_us'] / 1e6:.1f} TFLOP/s), x{s['speedup']}")  # fmt: skip
+        else:
+            tail = open(f"/tmp/magi2_sweep_{name}.log").read()[-600:]
+            logger.warning(f"SWEEP RESULT {name}: no result, rc {p.returncode}: {tail}")
+
+
 def _candidates(c_in, c_out, kernel, t_in, h_in, w_in, n):
     combos = bf.build_all_blockings(c_in, c_out, kernel, h_in, w_in, t_in, max_t_block=8, hw_product=32)
     t_out = t_in - (kernel[0] - 1)

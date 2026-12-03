@@ -507,7 +507,11 @@ class Magi2Pipeline:
             chip = self.mesh_device.create_submesh(ttnn.MeshShape(1, 1))
             self.mesh_device.quiesce_devices()  # the submesh holds the command queues from here (see encode_prompts)
         self.audio_chip = chip
-        self.audio_decoder = OobleckDecoder(mesh_device=chip, **{k: cfg[k] for k in keys if k in cfg})
+        # fp32 convs with the hi/lo operand split (lossless default); the low-precision configuration drops the split
+        # (MAGI2_AUDIO_SPLIT overrides: kernel | off)
+        lp = os.environ.get("MAGI2_LOW_PRECISION", "0") == "1"
+        split = os.environ.get("MAGI2_AUDIO_SPLIT", "off" if lp else "kernel")
+        self.audio_decoder = OobleckDecoder(mesh_device=chip, split_mode=split, **{k: cfg[k] for k in keys if k in cfg})
         prefix = "pretransform.model.decoder."
         state = {k[len(prefix) :]: v.float() for k, v in load_file(os.path.join(d, "model.safetensors")).items()
                  if k.startswith(prefix)}  # fmt: skip

@@ -105,7 +105,7 @@ class OobleckDecoderBlock(Module):
         # (no zero-stuffed input, ~5x less work; same weights, the zero products dropped)
         self.up = ConvTranspose1dViaConv3d(
             in_channels, out_channels, kernel_size=2 * stride, stride=stride, split_mode=split_mode,
-            polyphase=os.environ.get("MAGI2_AUDIO_POLYPHASE", "0") == "1", **common
+            polyphase=os.environ.get("MAGI2_AUDIO_POLYPHASE", "1") == "1", **common  # 2.13 -> 1.81 s, identical (254179)
         )  # fmt: skip
         self.res = ModuleList(
             OobleckResidualUnit(out_channels, dilation=d, split_mode=split_mode, **common) for d in (1, 3, 9)
