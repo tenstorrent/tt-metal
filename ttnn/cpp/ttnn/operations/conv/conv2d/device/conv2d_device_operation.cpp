@@ -135,7 +135,7 @@ void Conv2dDeviceOperation::validate_on_program_cache_miss(
             stats.layout(),
             stats.memory_config());
         TT_FATAL(
-            stats.tensor_spec().tile().get_tile_shape() == std::array<uint32_t, 2>{32, 32},
+            (stats.tensor_spec().tile().get_tile_shape() == std::array<uint32_t, 2>{32, 32}),
             "conv2d epilogue_stats needs 32x32 tiles (the writer writes whole FLOAT32 tile pages)");
         TT_FATAL(
             stats.device() == input_tensor_a.device(), "conv2d epilogue_stats must be on the activation's device");
