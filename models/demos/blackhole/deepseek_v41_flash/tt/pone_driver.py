@@ -1,0 +1,633 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone: the P-only prefill driver of the vLLM adapter (relpf/pone/PLAN.md Ph5 and Phase 0 I2-I4). Default OFF: ``DSV41_PONE=1``.
+
+Every prefill piece the plugin schedules runs on P (models/demos/deepseek_v41_flash_d_p) through ONE object, ``PPrefill``. It is shared by three tracks:
+
+    run(items, totals, finals, rids, vis, want_logits) -> {user: (token, logits)}      the pieces of one prefill step (sched)
+    capacity() -> PCapacity                                                             what one step may hold (sched, plugin capabilities)
+    abort(user) -> previous state                                                       finish / abort / preempt of the user's request (sched, apc)
+
+``run`` mirrors ``Model.prefill_interleaved(items, chunk, ..., final=, totals=, rids=, vis=)``: ``items`` are ``(user, tokens, start, end)`` (``PItem``; tokens from position 0, at least to
+``end``), the maps are keyed by user. A step whose items are all non-final returns as soon as P's chunks are ENQUEUED (no device read, every row gets ``(0, None)``: the plugin discards the
+token of a piece that does not end its prompt); a step with a final item syncs and reads the first token (device greedy) or the logits row (``want_logits``) of each final item. At most
+``inflight`` chunks are left in flight: the driver waits for the oldest one before enqueuing more (a prompt alone on the server, with no decode step to sync, cannot run the host ahead).
+
+Nothing here touches the device. The device work sits behind ``PBackend`` (the store / apc / tail tracks build it; ``PLAN.md`` Ph1-Ph3):
+
+    begin(user, rid, start, total, nocommit)   bind the request to the user's pages; start > 0 = an APC hit or a preempted request's own blocks: restore (KeyStore -> k_cache, halos)
+    chunk(user, tokens, lo, hi, size, final, vis, want_logits) -> event   enqueue P on [lo, hi) as one chunk of ``size`` (a legal P chunk >= hi - lo, pad rows masked), write back
+                                               through the page table, publish the 512-blocks that end in it (APC commit); no device read
+    wait(event)                                block until that chunk is done (in-flight bound)
+    first(users, want_logits) -> {user: (token, logits)}                 sync; the first token / logits row of each final user
+    drop(user)                                 forget the user's host plan (no device work: pages and the APC binding go back through ``release_user``)
+
+``release_user(user)`` (constructor argument) returns the user's pages and APC binding (``Model.release_user`` -> pool release -> ``PagedApc.drop_user``). In the served adapter it is None:
+``generator_vllm.release_request`` already calls ``Model.release_user`` right after ``abort`` (one release, not two). Committed APC blocks stay published after an abort (only the request's
+references go); a preempted request resumes from its own published blocks (the scheduler's next ``plan_hit``) and starts a NEW life here (``bind`` at the hit).
+
+Request lifecycle per model user (``PLifecycle``; every transition is checked, an illegal one raises ``PLifecycleError``):
+
+    FREE --bind(rid, start)--> BOUND --enqueue(non-final)--> PREFILL --enqueue(non-final)--> PREFILL
+                                 |                              |
+                                 +--enqueue(final)--> FINAL <---+--enqueue(final)
+                                                        |
+                                                        +--first token read--> DECODE
+    any state --abort--> FREE      (release_request: finish, abort, preempt)
+
+A piece must start where the user's P state ends (``start == position``): P keeps no request state on the device between chunks (PLAN.md target architecture), so "carried state lost" does
+not exist here; a mismatch is a scheduler / adapter bug and raises.
+
+Pure Python (numpy-free, torch only inside ``prefill_forward``): importable and testable on a CPU host.
+"""
+
+import os
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+# ---- switches -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def enabled():
+    """``DSV41_PONE=1``: every prefill runs on P (default off: the rel7 prefill, unchanged)."""
+    return os.environ.get("DSV41_PONE", "0") == "1"
+
+
+QUANTUM = 1024  # P's chunk geometry: a P chunk is a multiple of 1024 tokens (PLAN.md: 1024 ... 5120 legal, 2560 is not)
+
+
+def _ei(name, default):
+    return int(os.environ.get(name, str(default)))
+
+
+def legal_sizes(step_tokens):
+    """chunk sizes P runs, ascending: the multiples of ``QUANTUM`` up to ``step_tokens``. ``DSV41_PONE_SIZES`` (comma list) restricts them to the geometries that are compiled / warmed
+    (TODO(perf H3): the measured chunk-time table decides the default set)."""
+    env = os.environ.get("DSV41_PONE_SIZES", "")
+    sizes = (
+        sorted({int(x) for x in env.split(",") if x.strip()})
+        if env.strip()
+        else list(range(QUANTUM, int(step_tokens) + 1, QUANTUM))
+    )
+    bad = [s for s in sizes if s <= 0 or s % QUANTUM or s > int(step_tokens)]
+    if bad or not sizes or sizes[-1] != int(step_tokens):
+        raise ValueError(
+            f"DSV41_PONE sizes {sizes}: each must be a positive multiple of {QUANTUM}, at most the step {step_tokens}, and the step itself must be one of them"
+        )
+    return tuple(sizes)
+
+
+@dataclass(frozen=True)
+class PCapacity:
+    """What one prefill step may hold (``capacity()``). ``step_tokens``: the P chunk = the plugin's per-step prefill budget (``max_num_batched_tokens``); ``sizes``: the legal chunk sizes;
+    ``step_users``: requests per prefill step (1 = one P chunk per step; > 1 runs the users serially, TODO(D1): packing only if D1 says so); ``inflight``: chunks left in flight by a non-final
+    step; ``rows_free``: prompts the mesh rows can still take into prefill (None = no limit: P keeps no per-row prefill slot in spread mode; TODO(D1) row-local).
+    """
+
+    step_tokens: int = 5120
+    sizes: tuple = (1024, 2048, 3072, 4096, 5120)
+    step_users: int = 1
+    inflight: int = 2
+    rows_free: object = None
+
+    @classmethod
+    def from_env(cls):
+        c = _ei("DSV41_PONE_CHUNK", 5120)
+        return cls(
+            step_tokens=c,
+            sizes=legal_sizes(c),
+            step_users=max(1, _ei("DSV41_PONE_STEP_USERS", 1)),
+            inflight=max(1, _ei("DSV41_PONE_INFLIGHT", 2)),
+        )
+
+
+def plugin_capabilities(alignment, cap=None):
+    """the plugin capabilities of the P-only prefill (``model_capabilities``, read at import time like the rest of the dict):
+
+    * ``prefill_step_tokens`` = the P chunk: one prefill step holds at most one P chunk of work (the plugin caps the step's token budget and admits ``prefill_step_requests`` requests);
+    * ``max_partial_prefills`` 0: partial prompts survive any interleaving (their state is in the store), no cap;
+    * ``prefill_first_step_tokens`` 0: the step cap already bounds the first step of an idle engine;
+    * ``prefill_request_ids``: the runner passes the request ids on every prefill call (the lifecycle is keyed by them, also without the model-owned prefix policy);
+    * ``prefill_lookahead``: the runner passes ``prefill_final`` / ``prefill_total`` (a non-final step returns with its chunks in flight; the lifecycle checks every piece against the total).
+    """
+    cap = cap or PCapacity.from_env()
+    if alignment and cap.step_tokens % int(alignment):
+        raise ValueError(
+            f"DSV41_PONE_CHUNK={cap.step_tokens} is not a multiple of the prefill alignment {alignment}: a non-final piece would not end on the resume grid"
+        )
+    return {
+        "prefill_step_tokens": int(cap.step_tokens),
+        "prefill_step_requests": int(cap.step_users),
+        "prefill_request_ids": True,
+        "prefill_lookahead": True,
+        "max_partial_prefills": 0,
+        "prefill_first_step_tokens": 0,
+    }
+
+
+# ---- data -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+class PItem(NamedTuple):
+    """one piece of one request in a prefill step: ``tokens`` from position 0 (at least to ``end``), compute [start, end) on ``user``. A tuple: the items of ``Model.prefill_interleaved``."""
+
+    user: int
+    tokens: object
+    start: int
+    end: int
+
+
+class PChunk(NamedTuple):
+    """one P chunk: positions [lo, hi) computed as a chunk of ``size`` (>= hi - lo, a legal size; rows past hi are padding the backend masks)"""
+
+    lo: int
+    hi: int
+    size: int
+
+
+def plan_chunks(start, end, sizes):
+    """[start, end) -> P chunks: full chunks of the largest size, then the smallest legal size that holds the rest (a short suffix uses the smallest size that fits)."""
+    start, end = int(start), int(end)
+    if not 0 <= start < end:
+        raise ValueError(f"piece [{start}, {end}) is empty or reversed")
+    big = sizes[-1]
+    out, lo = [], start
+    while end - lo > big:
+        out.append(PChunk(lo, lo + big, big))
+        lo += big
+    rest = end - lo
+    out.append(PChunk(lo, end, next(s for s in sizes if s >= rest)))
+    return out
+
+
+# ---- lifecycle ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+FREE, BOUND, PREFILL, FINAL, DECODE = "FREE", "BOUND", "PREFILL", "FINAL", "DECODE"
+STATES = (FREE, BOUND, PREFILL, FINAL, DECODE)
+
+
+class PLifecycleError(RuntimeError):
+    pass
+
+
+@dataclass
+class _Life:
+    rid: object
+    start: int  # where this life began (0, an APC hit, or a preempted request's own blocks)
+    total: int  # the request's whole sequence length
+    pos: int  # end of the last ENQUEUED chunk: the next piece starts here
+    nocommit: bool = False  # image requests: never published / resumed (PLAN.md J)
+    state: str = BOUND
+    chunks: int = 0
+    t_bind: float = 0.0
+
+
+@dataclass
+class PLifecycle:
+    """host state of every model user's request on P (see the module docstring). ``events`` keeps the last transitions (tests, logs)."""
+
+    lives: dict = field(default_factory=dict)  # user -> _Life (absent = FREE)
+    by_rid: dict = field(default_factory=dict)  # rid -> user
+    counts: dict = field(
+        default_factory=lambda: {
+            "bind": 0,
+            "enqueue": 0,
+            "final": 0,
+            "decode": 0,
+            "abort": 0,
+            "abort_from": {s: 0 for s in STATES},
+        }
+    )
+
+    def state(self, user):
+        life = self.lives.get(int(user))
+        return FREE if life is None else life.state
+
+    def life(self, user):
+        return self.lives.get(int(user))
+
+    def user_of(self, rid):
+        return None if rid is None else self.by_rid.get(rid)
+
+    def position(self, user):
+        """the position the user's next piece must start at; None when the user holds no request in prefill (FREE / DECODE)"""
+        life = self.lives.get(int(user))
+        return None if life is None or life.state in (DECODE,) else life.pos
+
+    def bind(self, user, rid, start, total, nocommit=False, now=None):
+        user, start, total = int(user), int(start), int(total)
+        if self.state(user) != FREE:
+            raise PLifecycleError(
+                f"bind of user {user} (request {rid}) while it is {self.state(user)} with request {self.lives[user].rid}"
+            )
+        if rid is not None and rid in self.by_rid:
+            raise PLifecycleError(f"request {rid} is already bound to user {self.by_rid[rid]}")
+        if not 0 <= start < total:
+            raise PLifecycleError(f"bind of user {user}: start {start} outside [0, {total})")
+        self.lives[user] = _Life(
+            rid, start, total, start, bool(nocommit), BOUND, 0, time.monotonic() if now is None else now
+        )
+        if rid is not None:
+            self.by_rid[rid] = user
+        self.counts["bind"] += 1
+
+    def enqueue(self, user, start, end, final):
+        user, start, end = int(user), int(start), int(end)
+        life = self.lives.get(user)
+        if life is None or life.state not in (BOUND, PREFILL):
+            raise PLifecycleError(f"piece [{start}, {end}) for user {user} in state {self.state(user)}")
+        if start != life.pos:
+            raise PLifecycleError(
+                f"piece [{start}, {end}) for user {user} (request {life.rid}): its P state ends at {life.pos}"
+            )
+        if not start < end <= life.total:
+            raise PLifecycleError(f"piece [{start}, {end}) for user {user} outside its sequence of {life.total}")
+        if bool(final) != (end == life.total):
+            raise PLifecycleError(
+                f"piece [{start}, {end}) of user {user}: final={bool(final)} but the sequence ends at {life.total}"
+            )
+        life.pos = end
+        life.chunks += 1
+        life.state = FINAL if final else PREFILL
+        self.counts["enqueue"] += 1
+        if final:
+            self.counts["final"] += 1
+
+    def decoding(self, user):
+        life = self.lives.get(int(user))
+        if life is None or life.state != FINAL:
+            raise PLifecycleError(f"first token of user {user} in state {self.state(user)}")
+        life.state = DECODE
+        self.counts["decode"] += 1
+
+    def abort(self, user):
+        """-> the state the user was in (FREE: nothing to do). Any state -> FREE."""
+        user = int(user)
+        life = self.lives.pop(user, None)
+        if life is None:
+            return FREE
+        if life.rid is not None and self.by_rid.get(life.rid) == user:
+            del self.by_rid[life.rid]
+        self.counts["abort"] += 1
+        self.counts["abort_from"][life.state] += 1
+        return life.state
+
+    def check(self):
+        """invariants (tests): rid <-> user is a bijection over the bound lives, positions inside the sequence."""
+        for user, life in self.lives.items():
+            assert life.state in STATES[1:], f"user {user}: state {life.state}"
+            assert (
+                life.start <= life.pos <= life.total
+            ), f"user {user}: start {life.start} pos {life.pos} total {life.total}"
+            assert (life.state == BOUND) == (life.chunks == 0), f"user {user}: {life.state} after {life.chunks} chunks"
+            assert (life.state in (FINAL, DECODE)) == (
+                life.pos == life.total
+            ), f"user {user}: {life.state} at {life.pos} of {life.total}"
+            if life.rid is not None:
+                assert (
+                    self.by_rid.get(life.rid) == user
+                ), f"request {life.rid}: by_rid {self.by_rid.get(life.rid)} != {user}"
+        for rid, user in self.by_rid.items():
+            assert (
+                user in self.lives and self.lives[user].rid == rid
+            ), f"request {rid} maps to user {user} without that life"
+        return True
+
+
+# ---- the driver ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+class NoBackend:
+    """``DSV41_PONE=1`` on a build without P's device side: fails at the first prefill (never a silent fallback to the rel7 prefill). TODO(store ST-1..ST-5, apc Ph2, tail Ph3)."""
+
+    def _no(self, *a, **k):
+        raise NotImplementedError("DSV41_PONE=1: this build has no P device backend (pone store / apc / tail tracks)")
+
+    begin = chunk = wait = first = _no
+
+    def drop(self, user):
+        pass
+
+
+class PPrefill:
+    """The P-only prefill driver (module docstring). ``backend``: a ``PBackend``; ``cap``: ``PCapacity``; ``release_user``: optional callable(user) that returns pages + APC binding on abort."""
+
+    def __init__(self, backend, cap=None, release_user=None, log=print):
+        self.backend = backend
+        self.cap = cap or PCapacity.from_env()
+        self.release_user = release_user
+        self.log = log
+        self.lc = PLifecycle()
+        self._inflight = deque()
+        self.stats = {
+            "steps": 0,
+            "chunks": 0,
+            "chunk_tokens": 0,
+            "pad_tokens": 0,
+            "final_syncs": 0,
+            "inflight_waits": 0,
+            "early_returns": 0,
+            "max_step_tokens": 0,
+            "max_step_chunks": 0,
+        }
+
+    # ---- interface ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def capacity(self):
+        return self.cap
+
+    def position(self, user):
+        return self.lc.position(user)
+
+    def user_of(self, rid):
+        return self.lc.user_of(rid)
+
+    def abort(self, user):
+        """finish / abort / preempt of the request on ``user``: its host plan goes (any state -> FREE); pages + APC binding through ``release_user`` when wired (module docstring).
+        In-flight chunks of the user are NOT waited for: the device queue runs them before anything enqueued later can reuse the pages. -> the state the user was in.
+        """
+        old = self.lc.abort(user)
+        if old != FREE:
+            self.backend.drop(int(user))
+        if self.release_user is not None:
+            self.release_user(int(user))
+        return old
+
+    def run(self, items, totals=None, finals=None, rids=None, vis=None, want_logits=False):
+        """the pieces of ONE prefill step (module docstring). -> {user: (token, logits)}; (0, None) for a non-final piece."""
+        items = [PItem(*it) for it in items]
+        users = [it.user for it in items]
+        if len(set(users)) != len(users):
+            raise ValueError(f"a user appears twice in one prefill step: {users}")
+        out, fin = {}, []
+        step_tok = step_chunks = 0
+        for it in items:
+            u, st, e = int(it.user), int(it.start), int(it.end)
+            total = int(totals[u]) if totals is not None and u in totals else e
+            final = bool(finals[u]) if finals is not None and u in finals else e >= total
+            rid = rids.get(u) if rids is not None else None
+            life = self.lc.life(u)
+            if life is not None and (life.state == DECODE or (rid is not None and life.rid != rid)):
+                # the plugin releases a request (release_request -> abort) before its user takes another one; a user that still holds one here is a lost release: drop it, loudly
+                self.log(
+                    f"pone: user {u} still held request {life.rid} ({life.state}) when request {rid} arrived at {st}: dropped"
+                )
+                self.abort(u)
+                life = None
+            if life is None:
+                nocommit = bool(vis) and u in vis
+                self.lc.bind(u, rid, st, total, nocommit=nocommit)
+                self.backend.begin(u, rid, st, total, nocommit)
+            for ch in plan_chunks(st, e, self.cap.sizes):
+                self._throttle()
+                last = final and ch.hi == e
+                ev = self.backend.chunk(
+                    u, it.tokens, ch.lo, ch.hi, ch.size, last, None if vis is None else vis.get(u), bool(want_logits)
+                )
+                self._inflight.append(ev)
+                self.stats["chunks"] += 1
+                self.stats["chunk_tokens"] += ch.hi - ch.lo
+                self.stats["pad_tokens"] += ch.size - (ch.hi - ch.lo)
+                step_tok += ch.size
+                step_chunks += 1
+            self.lc.enqueue(u, st, e, final)
+            if final:
+                fin.append(u)
+            else:
+                out[u] = (0, None)
+        self.stats["steps"] += 1
+        self.stats["max_step_tokens"] = max(self.stats["max_step_tokens"], step_tok)
+        self.stats["max_step_chunks"] = max(self.stats["max_step_chunks"], step_chunks)
+        if step_chunks > 1:
+            self.stats["multi_chunk_steps"] = self.stats.get("multi_chunk_steps", 0) + 1
+            if self.stats["multi_chunk_steps"] in (1, 10, 100, 1000):
+                # (a plugin without ``prefill_step_tokens`` packs several requests / a whole budget into one step; or a lost start recomputed from 0): the 2:1 bound does not hold for it
+                self.log(
+                    f"pone: a prefill step carried {step_chunks} P chunks ({step_tok} rows): one per step is the rule (#{self.stats['multi_chunk_steps']})"
+                )
+        if not fin:
+            self.stats["early_returns"] += 1
+            return out
+        got = self.backend.first(
+            fin, bool(want_logits)
+        )  # (the sync: every enqueued chunk is done once the final ones are)
+        self._inflight.clear()
+        self.stats["final_syncs"] += 1
+        for u in fin:
+            out[u] = got[u]
+            self.lc.decoding(u)
+        return out
+
+    def _throttle(self):
+        while len(self._inflight) >= self.cap.inflight:
+            self.stats["inflight_waits"] += 1
+            self.backend.wait(self._inflight.popleft())
+
+
+def build(gen):
+    """the adapter's driver (``generator_vllm`` ``__init__``): None unless ``DSV41_PONE=1``. The device backend comes from the model (``Model.pone_backend()``, TODO store / apc / tail tracks);
+    without one the first prefill fails loudly (``NoBackend``)."""
+    if not enabled():
+        return None
+    mk = getattr(gen.m, "pone_backend", None)
+    backend = mk() if callable(mk) else NoBackend()
+    cap = PCapacity.from_env()
+    for name in ("DSV41_PIECE_LAG", "DSV41_PROTECT_PARTIAL", "DSV41_SLIVER_EXTEND", "DSV41_PREFILL_ROW_AWARE"):
+        if os.environ.get(name, "0") == "1":
+            gen_log(f"pone: {name}=1 is a rel7-prefill switch; P-only prefill ignores it")
+    gen_log(
+        f"pone ON: every prefill runs on P ({type(backend).__name__}); step {cap.step_tokens} tokens, sizes {cap.sizes}, {cap.step_users} request(s) per step, {cap.inflight} chunk(s) in flight"
+    )
+    return PPrefill(backend, cap, release_user=None, log=gen_log)
+
+
+def gen_log(msg):
+    try:
+        from loguru import logger
+
+        logger.info(msg)
+    except ImportError:  # (CPU test hosts)
+        print(msg)
+
+
+# ---- the adapter's P-only prefill (generator_vllm.prefill_forward with DSV41_PONE=1) --------------------------------------------------------------------------------------------------------------
+
+
+def _resume_from_own_blocks(gen, i, rid, toks, total, st):
+    """a piece at ``st`` > 0 of a request this driver does not hold and that has no reservation: a preempted request whose re-plan lost its reservation, or vLLM's own hit the model's
+    index cannot honour. Ask the index for the deepest record of the request's own prefix at or below ``st`` (``_resume_from_record`` of the rel7 path, without the rel7 tracker). -> (user, hit)
+    or None (start from 0)."""
+    paged = getattr(gen, "paged", None)
+    if paged is None or rid is None or total is None:
+        return None
+    try:
+        plan = paged.idx.plan_hit(rid, toks, int(total), max_hit=int(st))
+    except Exception:  # noqa: BLE001 - never worse than a recompute
+        return None
+    if plan is None or plan.hit_tokens <= 0 or plan.user < 0 or plan.user in gen.slots.live:
+        if plan is not None and plan.hit_tokens > 0:
+            paged.idx.cancel(rid)
+        return None
+    return plan.user, int(plan.hit_tokens)
+
+
+def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
+    """users of the rows of one P-only prefill call: a continuation keeps the user its request is bound to (by request id, else by the token prefix the tracker recorded); a new request
+    on a reserved APC hit takes the reserved user; any other new request claims a free user that no hit reserved. -> (phys, starts) with the effective starts (a lost start -> own blocks or 0).
+    """
+    N = len(ends)
+    pp = gen.pp
+    avoid = gen.paged.idx.reserved_all() if getattr(gen, "paged", None) is not None else set()
+    phys, eff = [None] * N, list(starts)
+    for i in range(N):
+        st, slot = int(starts[i]), int(empty_slots[i])
+        rid = request_ids[i] if request_ids is not None and i < len(request_ids) else None
+        p = pp.user_of(rid) if rid is not None else None
+        if p is None and st > 0 and rid is None:
+            p = gen.inprog.find(st, toks[i, :st], exclude=[q for q in phys if q is not None])
+        if p is not None and pp.position(p) == st:  # a continuation
+            gen.slots.bind(slot, p)
+            gen.slots.live.add(p)
+            phys[i] = p
+            continue
+        if p is not None:  # its P state is not at st: the request starts a new life (abort + own blocks)
+            gen_log(f"pone: request {rid} on user {p} at {st}, its P state ends at {pp.position(p)}: restarted")
+            pp.abort(p)
+            if hasattr(gen.m, "release_user"):
+                gen.m.release_user(p)
+            gen.slots.live.discard(p)
+        if st > 0 and getattr(gen, "paged", None) is not None and rid is not None:
+            plan = gen.paged.idx.reservation(rid)
+            if plan is not None and plan.hit_tokens == st and plan.user not in gen.slots.live and plan.user not in phys:
+                gen.slots.bind(slot, plan.user)
+                gen.slots.live.add(plan.user)
+                phys[i] = plan.user
+                continue
+        if st > 0:
+            rr = _resume_from_own_blocks(gen, i, rid, toks[i], None if totals is None else totals[i], st)
+            if rr is not None:
+                gen.slots.bind(slot, rr[0])
+                gen.slots.live.add(rr[0])
+                phys[i], eff[i] = rr
+                continue
+            gen_log(
+                f"pone: piece at {st} of request {rid} has no P state and no cached prefix: computed from position 0"
+            )
+            eff[i] = 0
+        phys[i] = _claim_new(gen, slot, set(avoid) | {x for x in phys if x is not None})
+    if len(set(phys)) != N:
+        raise ValueError(f"pone: duplicate users {phys} for slots {empty_slots}")
+    return phys, eff
+
+
+def _claim_new(gen, slot, avoid):
+    """a free user for a new request: the rel7 adapter's choice (lowest in-row index when decode / slot buckets are on, else balanced over the rows when the rows have few prefill slots, else
+    the slot's own user), minus the users reserved for APC hits"""
+    U = getattr(gen, "U", None)
+    load = {}
+    for p_ in gen.inprog.users:
+        load[p_ // U if U else 0] = load.get(p_ // U if U else 0, 0) + 1
+    m = gen.m
+    if (getattr(gen, "bucketing", False) or (hasattr(m, "slot_buckets_active") and m.slot_buckets_active())) and U:
+        return gen.slots.claim_packed(slot, load, U, avoid)
+    Up = getattr(m, "Up", None)
+    if U and Up and Up < U:
+        return gen.slots.claim_balanced(slot, load, U, avoid)
+    return gen.slots.claim([slot], avoid)[0]
+
+
+def prefill_forward(
+    gen,
+    tokens,
+    ends,
+    empty_slots,
+    start_pos,
+    device_sampling,
+    sampling_params=None,
+    mm=None,
+    prefill_final=None,
+    prefill_total=None,
+    request_ids=None,
+):
+    """``generator_vllm.prefill_forward`` with ``DSV41_PONE=1``: the pieces of one plugin prefill step -> ``PPrefill.run``. Host bookkeeping only (users, token book, tracker for the decode's
+    parked positions, spec flags, first tokens); the device work is the backend's. TODO(vis): image pieces (vision book update, cut_end, bias_vl) -- refused until the vision track lands.
+    """
+    import torch
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
+
+    N = len(ends)
+    ends = [int(e) for e in ends]
+    starts = (
+        [int(x) for x in (start_pos.tolist() if hasattr(start_pos, "tolist") else start_pos)]
+        if start_pos is not None
+        else [0] * N
+    )
+    toks = tokens.reshape(N, -1)
+    if any(gen._mm_row(mm, i)[0] is not None for i in range(N)):
+        raise NotImplementedError("DSV41_PONE=1: image prefill on P is the vision track's (PLAN.md J)")
+    if empty_slots is None:
+        used = {gen.slots.phys[s] for s in range(gen.max_num_seqs) if gen.slots.phys[s] in gen.slots.live}
+        empty_slots = [s for s in range(gen.max_num_seqs) if gen.slots.phys[s] not in used][:N]
+    finals = [bool(f) for f in prefill_final] if prefill_final is not None and len(prefill_final) == N else None
+    totals = [int(x) for x in prefill_total] if prefill_total is not None and len(prefill_total) == N else None
+    t0 = time.perf_counter()
+    phys, eff = place(gen, toks, starts, ends, [int(s) for s in empty_slots], request_ids, totals)
+    items = [PItem(phys[i], toks[i], eff[i], ends[i]) for i in range(N)]
+    total_map = {phys[i]: (totals[i] if totals is not None else ends[i]) for i in range(N)}
+    final_map = {phys[i]: (finals[i] if finals is not None else ends[i] >= total_map[phys[i]]) for i in range(N)}
+    rid_map = {phys[i]: request_ids[i] for i in range(N)} if request_ids is not None and len(request_ids) == N else None
+    samp = VS.row_sampling(sampling_params, N) if device_sampling else None
+    sampled = [] if samp is None else [i for i in range(N) if not VS.row_is_greedy(samp[0][i], samp[1][i])]
+    new_life = [
+        i
+        for i in range(N)
+        if gen.pp.lc.state(phys[i]) in ("FREE", "DECODE")
+        or (rid_map is not None and gen.pp.lc.life(phys[i]).rid != rid_map[phys[i]])
+    ]
+    if samp is not None:
+        for i in new_life:
+            if samp[3][i] is not None:
+                gen.gens[phys[i]] = torch.Generator().manual_seed(int(samp[3][i]))
+            else:
+                gen.gens.pop(phys[i], None)
+    want_logits = (not device_sampling) or bool(sampled)
+    pa = getattr(gen.m, "apc_paged", None) if getattr(gen, "paged", None) is not None else None
+    if (
+        pa is not None and os.environ.get("DSV41_APC_LITERAL", "0") == "1"
+    ):  # (the request id + salt the APC binding of ``backend.begin`` keys its chain with, as the rel7 path)
+        for i, p in enumerate(phys):
+            pa.set_info(
+                p,
+                gen._mm_spans(mm, i),
+                gen._mm_salt(mm, i),
+                request_ids[i] if request_ids is not None and i < len(request_ids) else None,
+            )
+    res = gen.pp.run(items, total_map, final_map, rid_map, None, want_logits)
+    for i, p in enumerate(phys):
+        gen.book.set_prompt(p, toks[i, : ends[i]].reshape(-1))
+        gen.inprog.update(
+            p, ends[i], toks[i]
+        )  # (the decode step parks a user in prefill at its end; decode_forward drops it once it decodes)
+        if gen.spec is not None:
+            gen.spec_has[p] = False
+            if i in new_life:
+                gen.spec_ok[p] = True
+            if ends[i] > gen.spec_isl_max:
+                gen.spec_ok[p] = False
+    gen.timing["prefill"] = time.perf_counter() - t0
+    gen._calls["prefill"] += 1
+    if device_sampling:
+        first = [int(res[p][0]) for p in phys]
+        for i in sampled:
+            lg = res[phys[i]][1]
+            if lg is not None:
+                first[i] = VS.sample_from_logits(lg.float(), samp[0][i], samp[1][i], samp[2][i], gen._gen_for(phys[i]))
+        return torch.tensor(first, dtype=torch.int32).reshape(N)
+    vocab = next((int(res[p][1].numel()) for p in phys if res[p][1] is not None), 0)
+    return (
+        torch.stack([res[p][1] if res[p][1] is not None else torch.zeros(vocab) for p in phys])
+        .float()
+        .reshape(N, 1, -1)
+    )
