@@ -78,3 +78,36 @@ Next steps on the wake (job 397 ended):
    remedy (or 'no arm holds') went to the chat and to sulphur.
 6. HyperFlow 8 chain is task #1216's (its job 396); cite its rows, render none.
 One `ttp notify` for the 03:00 PST deadline was queued at 02:46:48 PST (sent when the run ends; cut at 2000 characters).
+
+## State 04:18 PST 12-03 (run 4453, handed off waiting on blx04 job 411)
+
+Chain target (user msg 2747): every chain arm has ended (blx04 jobs 397, 405, 406, 409; label lxhc, 68 clips kept).
+- Final table and verdict: `/home/smarton/fasth3/private/lx-fl-pops/repro/PROPOSAL.txt` (proposal, not landed). Rows and
+  tone columns: `repro/CHAIN-INTERIM.txt` (first-piece block from `repro/chain-first.txt`; remade by chaininterim.py).
+- Verdict: mlev085 (tone match to the first picture, then level its detail to 0.85; needs the client to send the first
+  picture) holds detail, tone and flicker over 8 clips; lev085 alone misses (tone and flicker climb, clip 8 steps up);
+  no serving-alone arm holds (blur 0.6/0.9 px delays, strength 0.95/0.85 and 8 forwards faster, shift 9.0 slower but
+  rising, shift 3.0 faster). HyperFlow 8 (task #1216, job 403): slow climb 1.02 -> 1.74, darkens, not the same runaway.
+- First piece sent 04:03 PST: `ttp notify` queued (goes out when the run ends), sulphur note 7c498bc9d5ab3198 (reply to
+  fd77ed7fa3f37dac). Texts: `/home/smarton/fasth3/data/t1205/tmp/msg/{notify1,sulphur1}.txt`.
+- Pairs: `repro/clips/chainpair-a-vs-mlev085.mp4`, `repro/clips/chainpair-a-vs-lev085.mp4`.
+
+Reference-mode clip (coordinator, 02:56 PST): h3-fast-r2v, ex4 first.jpg + last.jpg as anchored references, seed 44, 6 s.
+- Scripts: `tt-project/t1205/{drive_ref1205.py,runref1205.sh}` (commit 9b227f1f777a on fasth3-opt). Leaf of symlinks into
+  serving's read-only cache leaf; a cache miss fails with exit 6 and writes nothing.
+- Chain `r` detached as `chainr` (run 4453) through `/home/smarton/fasth3/data/t1205/tmp/refchain.sh`: blx04 job 411,
+  handed in 04:06:08 PST behind quad's job 410; at most 2 jobs. After the job, refchain.sh runs read-one.sh ->
+  `repro/clips/lxhr-r-s44.mp4`, `repro/meas/lxhr-r-s44.txt`, `repro/meas/lxhr-r-s44.holds.txt`.
+- Count for the chain target since 02:56 PST: jobs 397, 405, 406, 409, 411 = 5 of 18; 27.4 box-minutes of 130 before 411.
+
+Next steps on the wake (`ttp detach --check .../state/runs/4453/chainr.rc` passes):
+1. `tt-project/t1205/r.log`, `out/lxhr/lxhr-r-s44.json` (warnings, forwards = 4, anchors packed). A failure: quote the
+   job log's last 20 lines and first error line; exit 6 on a cache miss means serving's leaf has another key: say so,
+   no second job unless the cause is mine and small.
+2. Read `repro/meas/lxhr-r-s44.txt` and `.holds.txt` (written for 243 frames: check they took 158), measure as job 366
+   (brightness over the first 24 frames, static flicker, single-frame flashes, held frames), stills, LOOK.
+3. Replace the PENDING line in PROPOSAL.txt and chain-expected.txt; say serving's H3_ANCHORED_REFS is False (it does not
+   send this job today).
+4. Final table to the chat (result.json `message`, one `ttp notify`) and to sulphur (`ttp note --reply fd77ed7fa3f37dac`,
+   under 4,000 characters, `[Authored by AI]`), then `touch /home/smarton/fasth3/private/urgent-2698-answered`, then
+   `ttp obligation receipt` for o463, o465, o469, o471. result.json `done` with `no_push`.
