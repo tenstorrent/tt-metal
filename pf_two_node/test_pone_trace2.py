@@ -178,6 +178,7 @@ def test_pone_trace2(mesh_device, device_params):
         try:
             # 1. eager reference per start
             ref, eager_ms = {}, {}
+            prev_eager = None
             for s in starts:
                 ws = []
                 for k in range(WARM + 1):
@@ -191,8 +192,16 @@ def test_pone_trace2(mesh_device, device_params):
                     ws.append((time.time() - tw) * 1e3)
                     if k == WARM:
                         ref[s] = host(out)
+                        if prev_eager is not None:  # (eager determinism: the last two eager runs at s, each after
+                            rep = bool(torch.equal(prev_eager, ref[s]))  # its own predecessor chunk)
+                            rec.setdefault("eager_repeat_equal", {})[s] = rep
+                            if not rep:
+                                rec.setdefault("eager_repeat_maxabs", {})[s] = float((prev_eager - ref[s]).abs().max())
+                    elif k == WARM - 1:
+                        prev_eager = host(out)
                     model.free(out)
                     model.free(h0)
+                prev_eager = None
                 eager_ms[s] = round(statistics.median(ws[1:]), 2)
             # 2. capture at starts[0]: fixed embedding + Engram rows (persistent copies of this chunk's)
             s0 = starts[0]
@@ -230,7 +239,9 @@ def test_pone_trace2(mesh_device, device_params):
                     run_prev(s)
                     prepare(s)
                     h0 = model.embed(toks[s])
-                    ttnn.copy(h0.streams if hasattr(h0, "streams") else h0, h0f.streams if hasattr(h0f, "streams") else h0f)
+                    ttnn.copy(
+                        h0.streams if hasattr(h0, "streams") else h0, h0f.streams if hasattr(h0f, "streams") else h0f
+                    )
                     model.free(h0)
                     if not native:
                         for i, t in live.items():
