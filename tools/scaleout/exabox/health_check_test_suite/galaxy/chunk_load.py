@@ -1402,7 +1402,8 @@ try:
             nb += a.blocks if p == "h3" else 0
         return nb
 
-    # per-unit time share: each part alone (with its check), synchronized, --calib-reps times (3); the measured seconds per launch
+    # per-unit time share: each part alone (with its check), synchronized, --calib-reps times (3);
+    # the measured seconds per launch
     calib = {}
     XT["on"] = False  # calib and the chunks run the main ops; the --heavy-x window turns them back on (step())
     for p in parts:
