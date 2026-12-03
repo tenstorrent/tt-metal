@@ -538,7 +538,13 @@ class TurboVAEDDecoder(Module):
         if os.environ.get("MAGI2_VAE_DL_SPLIT") == "1":  # timing: device -> host shards, then the composition
             y_tt = ttnn.from_device(y_tt)
             self.stats["dl_device_s"] = self.stats.get("dl_device_s", 0.0) + time.time() - t2
-        y = tensor.to_torch(y_tt, mesh_axes=mesh_axes[: len(y_tt.shape)], composer_device=self.mesh_device)
+        if os.environ.get("MAGI2_VAE_FAST_D2H", "0") == "1" and ttnn.is_tensor_storage_on_device(y_tt):
+            # async DMA from all 32 devices at once, zero-copy shards, host-side concat (as the LTX decoder)
+            concat = [None, None]
+            concat[pc.height_parallel.mesh_axis], concat[pc.width_parallel.mesh_axis] = 2, 3
+            y = tensor.fast_device_to_host(y_tt, self.mesh_device, concat)
+        else:
+            y = tensor.to_torch(y_tt, mesh_axes=mesh_axes[: len(y_tt.shape)], composer_device=self.mesh_device)
         if y.dim() == 4:  # wide download: (B, T, H, W * c) -> (B, T, H, W, c)
             y = y.view(y.shape[0], y.shape[1], y.shape[2], -1, self.out_channels * self.patch_size**2)
         t3 = time.time()
