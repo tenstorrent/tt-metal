@@ -858,7 +858,7 @@ two is then clamped differently.
 
 > This duplicates the encoding in `PackGolden` **on purpose**. Heavyweight owns
 > its own model of the packer so the old golden can be retired without stranding
-> it. **Nothing enforces that the two agree** -- there is no test comparing
+> it. **Nothing enforces that the two agree**. There is no test comparing
 > them, deliberately, since one would reintroduce the dependency.
 
 ## `PackEdgeMask(masks, select, mode)`
@@ -939,7 +939,7 @@ randomises, which is what `dest_to_l1` puts in its warning.
   this model are the same bytes by construction. The output side has one open
   bit. That codec drops the bf16 mantissa's low bit before aligning, which
   truncates the datum sitting at the block's largest exponent, while the rule
-  its own docstring states -- nearest, ties away from zero -- rounds it up. It
+  its own docstring states, nearest with ties away from zero, rounds it up. It
   is the only datum affected and only on a 16-bit Dest, since the early
   conversion to E8M6 zeroes that bit on a 32-bit one. Nothing in the tree can
   tell the two apart: every `Bfp8_b` comparison runs on a tolerance, PCC or
