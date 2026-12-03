@@ -148,8 +148,9 @@ class CompressRope:
         if pos_dynamic():  # MB.2: each mesh row its natural block's rows (one prepared copy, g0 a value), tiled there
             m = n // sp
             out = []
+            g0v = chunk_scalars.start_ind(self.mesh, g0, 0, 1, g0)  # pone perf-trace: the table's start (None: direct)
             for t in (self.cos, self.sin):
-                rm = pages_of(t, g0, m, [1, 1, m, self.width], sp_stride=m)
+                rm = pages_of(t, g0 if g0v is None else g0v, m, [1, 1, m, self.width], sp_stride=m)
                 tl = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rm))
                 if tl is not rm:
                     dealloc(rm)

@@ -186,6 +186,28 @@ def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64) -> list:
     return [rrp, cp]
 
 
+def start_ind(mesh, pos: int, extra_shift: int, mul: int, expect: int):
+    """kern's Ind(0, k + extra_shift, mul) = ((S >> (k + extra_shift)) * mul) for a position ``pos`` = S / 2^k of the chunk
+    whose start S the table holds (a token or compressed position), checked == ``expect``; None (the caller's direct int)
+    when indirect values are off, there is no chunk context, or pos is not S / 2^k"""
+    try:
+        from . import indirect
+    except ImportError:
+        return None
+    if not indirect.on():
+        return None
+    cs = instance(mesh)
+    if cs is None or cs.ctx is None:
+        return None
+    k = pow2_ratio(cs.ctx["start"], pos)
+    if k is None:
+        return None
+    v = indirect.Ind(0, k + int(extra_shift), int(mul))
+    if v.value(cs.words) != int(expect):
+        raise AssertionError(f"start_ind: pos {pos} of the chunk at {cs.ctx['start']}: {v} gives {v.value(cs.words)}, not {expect}")
+    return v
+
+
 def fabric_on() -> bool:
     """PONE_P_IND_FABRIC=1 (bring-up, default off even under PONE_P_TRACE until its device gate): the window ring pieces and
     the snapshot codes from named words (kern's WindowSend.fused_ind / SnapshotSend.call_ind)"""

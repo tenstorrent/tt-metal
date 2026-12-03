@@ -374,23 +374,10 @@ def _indirect_start(mesh, start: int, mul: int, s0: int):
     """pone perf-trace (PONE_P_INDIRECT / PONE_P_TRACE, kern's tt/indirect.py): the RoPE rows' first page
     s0 = (start // 32) x mul as an indirect value of chunk-scalar word 0 (the chunk's start S; ``start`` = S / 2^k, k >= 0:
     the token or a compressed position), checked against the table's words; else the int (the direct path)."""
-    try:
-        from . import indirect
-    except ImportError:  # (kern's module not merged here: the direct path)
-        return s0
-    if not indirect.on():
-        return s0
     from . import chunk_scalars
 
-    cs = chunk_scalars.instance(mesh)
-    if cs is None or cs.ctx is None:
-        return s0
-    k = chunk_scalars.pow2_ratio(cs.ctx["start"], start)
-    if k is None:  # (not S / 2^k: not a chunk position; the direct path)
-        return s0
-    v = indirect.Ind(0, 5 + k, int(mul))
-    assert v.value(cs.words) == s0, (start, S, mul, s0, v)
-    return v
+    v = chunk_scalars.start_ind(mesh, start, 5, mul, s0)
+    return s0 if v is None else v
 
 
 def rope_deinterleaved(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:

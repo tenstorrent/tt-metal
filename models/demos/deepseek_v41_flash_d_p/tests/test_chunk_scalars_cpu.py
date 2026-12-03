@@ -285,3 +285,31 @@ def test_attach_store_fills_words_32_63(monkeypatch):
     cs.attach_store(None)
     assert cs.begin_chunk(20480, 5120)[CS.STORE_FIRST : CS.STORE_END] == [0] * 32
     CS._BY_MESH.clear()
+
+
+def test_start_ind(monkeypatch):
+    import importlib
+
+    tt_dir = os.path.join(os.path.dirname(__file__), "..", "tt")
+    if not os.path.exists(os.path.join(tt_dir, "indirect.py")):
+        pytest.skip("kern's tt/indirect.py not in this tree")
+    pkg = types.ModuleType("ptt2")
+    pkg.__path__ = [tt_dir]
+    monkeypatch.setitem(sys.modules, "ptt2", pkg)
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn([]))
+    CSP = importlib.import_module("ptt2.chunk_scalars")
+    mesh = object()
+    monkeypatch.delenv("PONE_P_TRACE", raising=False)
+    monkeypatch.delenv("PONE_P_INDIRECT", raising=False)
+    assert CSP.start_ind(mesh, 10240, 5, 2, 640) is None  # (off)
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    cs = CSP.instance(mesh)
+    cs.begin_chunk(128000, 5120)
+    v = CSP.start_ind(mesh, 64000, 0, 1, 64000)  # (compressor RoPE rows, ratio 2: g0 = S / 2)
+    assert (v.word, v.shift, v.mul) == (0, 1, 1) and v.value(cs.words) == 64000
+    v = CSP.start_ind(mesh, 128000, 5, 2, 8000)  # (RoPE rows, width 64: (S // 32) x 2)
+    assert (v.word, v.shift, v.mul) == (0, 5, 2)
+    assert CSP.start_ind(mesh, 3000, 0, 1, 3000) is None  # (not a chunk position: direct)
+    with pytest.raises(AssertionError):
+        CSP.start_ind(mesh, 64000, 0, 1, 64001)
+    CSP._BY_MESH.clear()
