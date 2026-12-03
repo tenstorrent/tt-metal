@@ -609,8 +609,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
             // the program factory)
             std::string ports;
             for (const auto& [key, core] : plan->port_core) {
-                const auto* dev = resources.mesh_device().get_device(
-                    tt::tt_metal::distributed::MeshCoordinate(key.chip.r, key.chip.c));
+                const auto* dev = resources.mesh_device().get_device(key.chip.r, key.chip.c);
                 ports += fmt::format(
                     "{}.{}:d{}:l{}=dev{}@{},{};",
                     key.chip.r,
