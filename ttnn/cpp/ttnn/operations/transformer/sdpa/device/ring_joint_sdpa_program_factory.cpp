@@ -1743,8 +1743,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // The precision recipe owns the numerics (device/recipe/sdpa_precision_policy.hpp).
     namespace recipes = ttnn::operations::transformer::sdpa::detail;
-    const recipes::PrecisionPolicy policy =
-        recipes::resolve_recipe_policy(input_tensor_q, gathered_input_tensor_k, args.precision, scale, args.program_config);
+    const recipes::PrecisionPolicy policy = recipes::resolve_recipe_policy(
+        input_tensor_q, gathered_input_tensor_k, args.precision, scale, args.program_config);
 
     CoreCoord grid_size = args.program_config.has_value() ? args.program_config->compute_with_storage_grid_size
                                                           : mesh_device->compute_with_storage_grid_size();
@@ -1817,9 +1817,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t all_heads_num_q_chunks = B * NH * sizing_num_q_chunks;
     const uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
 
-
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
-
 
     // The recipe's matmul subblock height: one Q tile row per group for the FP32 recipes, two for the paired BF16
     // recipes (an odd Q chunk ends with a single row; the reader then pushes Q one row at a time).
@@ -1836,13 +1834,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         std::call_once(ignored_once, [] {
             log_warning(
                 tt::LogOp,
-                "RingJointSDPA ignores SDPAProgramConfig k_splits and segmented_accumulation: the precision recipes run "
+                "RingJointSDPA ignores SDPAProgramConfig k_splits and segmented_accumulation: the precision recipes "
+                "run "
                 "every Q chunk's K chunks on its own core and keep an FP32 denominator.");
         });
     }
     const uint32_t ksplit_count = 1;
     const bool seg_accum = false;
-
 
     const float scale_value = scale.value_or(1.0f);
     const uint32_t scale_packed = std::bit_cast<uint32_t>(scale_value);
@@ -2205,17 +2203,18 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         has_sliding_window
             ? ring_joint::chunked_sliding_halo_hop_count(chunked_sliding_halo_layout.halo_tile_rows, q_local_padded_Nt)
             : 0;
-    const uint32_t sliding_max_source_ranges =
-        has_sliding_window
-            ? ring_joint::sliding_q_work_plan_source_ranges(sliding_halo_hops, chunked_sliding_halo_layout.halo_slot_count)
-            : 1;
+    const uint32_t sliding_max_source_ranges = has_sliding_window
+                                                   ? ring_joint::sliding_q_work_plan_source_ranges(
+                                                         sliding_halo_hops, chunked_sliding_halo_layout.halo_slot_count)
+                                                   : 1;
     const uint32_t sliding_local_first = sliding_halo_hops > 1 ? 1 : 0;
 
     // NOTE: CreateKernel calls are deferred until after chain construction so that
     // the mcast_enabled compile-time arg can be determined first.
 
-    // Circular buffers: the recipe compute layout (recipe_compute_program, CBs 0-16 and 29-31; kernels/recipe_ring_cbs.hpp),
-    // then the ring's: the sink tile and the reader's derived lengths. Every CB spans the whole worker grid.
+    // Circular buffers: the recipe compute layout (recipe_compute_program, CBs 0-16 and 29-31;
+    // kernels/recipe_ring_cbs.hpp), then the ring's: the sink tile and the reader's derived lengths. Every CB spans the
+    // whole worker grid.
     const tt::DataFormat q_df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor_q.dtype());
     const tt::DataFormat k_df = tt::tt_metal::datatype_to_dataformat_converter(gathered_input_tensor_k.dtype());
     const tt::DataFormat v_df = tt::tt_metal::datatype_to_dataformat_converter(gathered_input_tensor_v.dtype());
@@ -2329,7 +2328,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         }
         for (auto& cb : desc.cbs) {
             if (cb.format_descriptors.front().buffer_index == recipe_ring_cb::out) {
-                cb.total_size = std::min<uint32_t>(cb.total_size, rows * vDHt * cb.format_descriptors.front().page_size);
+                cb.total_size =
+                    std::min<uint32_t>(cb.total_size, rows * vDHt * cb.format_descriptors.front().page_size);
             }
         }
         cb_bytes = recipes::recipe_cb_bytes(desc);
@@ -2341,7 +2341,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     }
     TT_FATAL(
         cb_bytes <= l1_available,
-        "RingJointSDPA recipe needs {} bytes of L1 per core at Q{}/K{}, but only {} are available; use a smaller Q or K "
+        "RingJointSDPA recipe needs {} bytes of L1 per core at Q{}/K{}, but only {} are available; use a smaller Q or "
+        "K "
         "chunk",
         cb_bytes,
         Sq_chunk_t * tt::constants::TILE_HEIGHT,
@@ -2844,8 +2845,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t rotated_max_slots_ct = use_rotated_q_split ? rotated_base_chunks + rotation_unit_chunks : 0;
     // Skip dense chunked K chunks past each device's causal end (reader and compute), on single-Q cores. The skip's
     // Q-end and region arithmetic assume the classic ring (no split KV).
-    const bool dense_causal_skip = kernel_chunked && !has_sliding_window &&
-                                   max_q_per_core == 1 && !use_rotated_q_split && args.kv_stripe_split == 1;
+    const bool dense_causal_skip = kernel_chunked && !has_sliding_window && max_q_per_core == 1 &&
+                                   !use_rotated_q_split && args.kv_stripe_split == 1;
     for (auto* args : {&reader_compile_time_args, &writer_compile_time_args, &compute_compile_time_args}) {
         args->push_back(rotated_max_slots_ct);
     }
@@ -2891,7 +2892,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     } else {
         log_debug(tt::LogOp, "K chain mode: head (NHK != 1, {})", head_mcast_enabled ? "mcast" : "unicast");
     }
-
 
     // Build kernel descriptors locally so we can append per-core runtime args
     // before pushing them into desc.kernels at the end. KernelDescriptor creation

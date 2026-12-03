@@ -341,8 +341,9 @@ void kernel_main() {
     if constexpr (is_causal && is_balanced && !has_sliding_window) {
         RingIdSequencer order = fused_op_receiver.seq;
         for (uint32_t it = 0; it < ring_size; ++it) {
-            const uint32_t id = ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
-                order.get_next_ring_id([](uint32_t, uint32_t) {}), mesh_rows, mesh_cols, snake_orientation);
+            const uint32_t id =
+                ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
+                    order.get_next_ring_id([](uint32_t, uint32_t) {}), mesh_rows, mesh_cols, snake_orientation);
             if (((active_ring_iter_mask >> it) & 1u) != 0 && id <= ring_index) {
                 early_last_iter = it;
             }
@@ -352,8 +353,8 @@ void kernel_main() {
     // One Q chunk's normalized output, in the row groups compute packs it.
     const auto write_output = [&](uint32_t q_flat, uint32_t ring_id) {
         const auto decoded = decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
-        const auto qi =
-            get_q_chunk_info<has_joint_q>(decoded.q_chunk, decoded.nb, decoded.nq, num_local_q_chunks, Sq_chunk_t, vDHt);
+        const auto qi = get_q_chunk_info<has_joint_q>(
+            decoded.q_chunk, decoded.nb, decoded.nq, num_local_q_chunks, Sq_chunk_t, vDHt);
         const auto& gen = [&]() -> const auto& {
             if constexpr (has_joint_q) {
                 if (qi.is_joint_q) {
