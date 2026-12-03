@@ -1776,6 +1776,82 @@ def test_kv_cache_rebuild_at_bind(fk, monkeypatch, h):
     st.finish()
 
 
+def _fake_copy_runs(fk):
+    def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=32):
+        _need(src, *dsts)
+        assert len(runs) <= jmax
+        for key in src.d:
+            S_ = src.d[key].reshape(-1, src.d[key].shape[-1])
+            for k, s0, d0, n in runs:
+                D = dsts[k].d[key].reshape(-1, dsts[k].d[key].shape[-1])
+                assert d0 + n <= D.shape[0] and s0 + n <= S_.shape[0], (k, s0, d0, n)
+                D[d0 : d0 + n] = S_[s0 : s0 + n]
+        fk.calls.append(("copy_runs", len(dsts), len(runs)))
+
+    return copy_runs
+
+
+@pytest.mark.parametrize("pieces", [None, "64,256", "128"])
+@pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
+def test_kv_cache_rebuild_all_equal_rebuild(fk, monkeypatch, h, pieces):
+    """PONE_STORE_REBUILD_BATCH=1: KVCache.rebuild_all (the sources' entry runs packed into shared staging pieces: one gather + one mesh
+    gather + one copy_runs a piece) leaves every view EXACTLY as rebuild a source does (entries < h / r; nothing past them written);
+    pieces split runs across pieces and cap the runs a piece; nothing stays allocated; through the store's bind at h"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    if pieces is None:
+        monkeypatch.delenv("PONE_STORE_REBUILD_PIECES", raising=False)
+    else:
+        monkeypatch.setenv("PONE_STORE_REBUILD_PIECES", pieces)
+    _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc = PV.KVCache(st)
+    monkeypatch.setattr(PV.KVCache, "PIECE", 512)
+    kvc.set_broadcast(_fake_bcast_sp(fk))
+    kvc.warm()
+    kvc.warm_rebuild()
+    kvc.warm_rebuild_all()
+    st.attach_kv_cache(kvc)
+    n_tok = 8 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _lat_rows(L, lo, lo + S, S, r), [1, 1, S // r, 512])
+            store_api.publish(("latents", L), t, lo, lo + S)
+            fk.deallocate(t)
+    st.finish()
+    want = {L: kvc.view(L).d[(0, 0)].reshape(-1, 8).clone() for L in (2, 8, 14, 20)}
+    for L in (2, 8, 14, 20):
+        for k in kvc.view(L).d:
+            kvc.view(L).d[k].fill_(SENT)
+    live = set(fk.live)
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    fk.calls.clear()
+    st.bind(b, None, h, n_tok)  # (the resume: rebuild_views -> rebuild_all)
+    assert set(fk.live) == live
+    total = sum(h // PS.SRC_RATIO[L] for L in (2, 8, 14, 20))
+    sizes = PV.rebuild_pieces(512)
+    np_ = sum(1 for c in fk.calls if c[0] == "copy_runs")
+    assert np_ >= -(-total // sizes[-1]) and not [c for c in fk.calls if c[0] == "row_copy_raw"], fk.calls
+    stats = st.finish()
+    assert stats["rebuild_kv_pieces"] == np_ and stats["host_ms_rebuild_kv"] >= 0
+    for L in (2, 8, 14, 20):
+        E = h // PS.SRC_RATIO[L]
+        for k in kvc.view(L).d:
+            got = kvc.view(L).d[k].reshape(-1, 8)
+            assert torch.equal(got[:E], want[L][:E]), (L, k)
+            assert bool((got[E:] == SENT).all()), (L, k)
+
+
 @pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
 def test_block_key_cache_rebuild_at_bind(fk, monkeypatch, h):
     """A resume at h: BlockKeyCache.rebuild(L, h) rebuilds entries [0, h / r) of every owner's block cache from rel7's column-sharded

@@ -75,6 +75,24 @@ CALL_ROWS = 32768  # rows a gather call (its id list in L1: 128 KiB)
 KEY_STEP = 32  # key views in tile rows
 
 
+def rebuild_batch_on() -> bool:
+    """PONE_STORE_REBUILD_BATCH=1 (default off): the rebuild at bind packs every source's view into shared pieces (KVCache.rebuild_all)."""
+    import os
+
+    return os.environ.get("PONE_STORE_REBUILD_BATCH", "0") == "1"
+
+
+def rebuild_pieces(largest: int) -> list:
+    """PONE_STORE_REBUILD_PIECES (rows, ascending; default "8192,<largest>"): the staging sizes rebuild_all chooses from (one program
+    set each, warmed)."""
+    import os
+
+    v = os.environ.get("PONE_STORE_REBUILD_PIECES", f"8192,{int(largest)}")
+    out = sorted({int(x) for x in v.split(",") if x})
+    assert out and all(p % 16 == 0 and 0 < p <= CALL_ROWS for p in out), out
+    return out
+
+
 def view_rows(pages: torch.Tensor, layer: int, n: int, nb: int) -> torch.Tensor:
     """Pool rows of source ``layer``'s entries [0, n), int64 [nb], SKIP past n (= PagedKVPool.phys_rows(b, layer, e))."""
     r = SRC_RATIO[int(layer)]
@@ -458,6 +476,70 @@ class KVCache:
         g = self._bcast(stage)  # [1, 1, rows x P, 512] on every chip
         row_copy_raw(self.buf[layer], g, cids, P, c0=int(src0), base_offset=int(c0))
         st._free([stage, g, ids, cids], keep=(self.buf[layer], st.pool.pool))
+
+    def rebuild_all(self, h):
+        """PONE_STORE_REBUILD_BATCH=1: every source's view of entries [0, h / r) rebuilt at once: the sources' entry runs packed into
+        staging pieces (sizes from ``rebuild_pieces()``, the smallest that holds what is left, else the largest), each piece ONE gather
+        (gather_raw, n = the rows used) + ONE gather over the mesh rows + ONE copy_runs into every source's view (instead of 2 id
+        uploads + 3 dispatches a source a PIECE of 32768 rows). The same view bytes as rebuild a source (G0). -> pieces.
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import RUNS_MAX, copy_runs
+
+        ttnn, st = self.ttnn, self.store
+        assert self._bcast is not None, "KVCache.rebuild_all: set_broadcast(all_gather over the mesh rows) first"
+        b = st._bound()
+        R = int(st.rows)
+        layers = sorted(self.buf)
+        dsts = [self.buf[L] for L in layers]
+        todo = []  # (k, entry start, entries, pool rows)
+        for k, L in enumerate(layers):
+            E = int(h) // SRC_RATIO[L]
+            assert E <= self.E[L], (L, h, self.E[L])
+            if E > 0:
+                todo.append([k, 0, E, view_rows(st._pages, L, E, E)])
+        sizes = rebuild_pieces(self.PIECE)
+        pieces = 0
+        while todo:
+            left = sum(t[2] - t[1] for t in todo)
+            P = next((p for p in sizes if p >= left), sizes[-1])
+            per = torch.full((P,), SKIP, dtype=torch.long)
+            runs, used = [], 0
+            while todo and used < P and len(runs) < RUNS_MAX:
+                k, e0, E, rows = todo[0]
+                n = min(E - e0, P - used)
+                per[used : used + n] = rows[e0 : e0 + n]
+                runs.append((k, b.row * P + used, e0, n))
+                used += n
+                if e0 + n == E:
+                    todo.pop(0)
+                else:
+                    todo[0][1] = e0 + n
+            ids = st._upload(mesh_rows_ids(per, R, b.row), dims=(0, None))
+            stage = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, P, ROW_B]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, st.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+            gather_raw(st.pool.pool, ids, stage, used, c0=0, n_max=P)
+            g = self._bcast(stage)  # [1, 1, rows x P, 512] on every chip
+            copy_runs(dsts, g, runs, row_b=ROW_B)
+            st._free([stage, g, ids], keep=(*dsts, st.pool.pool))
+            pieces += 1
+        return pieces
+
+    def warm_rebuild_all(self):
+        """rebuild_all's programs (one piece of every size, every id SKIP: nothing moves), before rel7's first capture."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_runs
+
+        ttnn, st, R = self.ttnn, self.store, int(self.store.rows)
+        dsts = [self.buf[L] for L in sorted(self.buf)]
+        for P in rebuild_pieces(self.PIECE):
+            ids = st._upload(torch.full((R, P), SKIP, dtype=torch.long), dims=(0, None))
+            stage = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, P, ROW_B]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, st.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+            gather_raw(st.pool.pool, ids, stage, P, c0=0, n_max=P)
+            g = self._bcast(stage)
+            copy_runs(dsts, g, [], row_b=ROW_B)
+            st._free([stage, g, ids], keep=(*dsts, st.pool.pool))
 
     def warm_rebuild(self):
         """The rebuild's programs (one piece, every id SKIP: nothing moves), before rel7's first capture."""

@@ -399,6 +399,55 @@ def copy_multi(dsts, src, ids, W, base=0, n_cores=64, g=8, row_b=1024):
     return ttnn.generic_op(io, prog)
 
 
+RUNS_MAX = 32  # (copy_runs: runs a dispatch, a fixed count of runtime args)
+
+
+def copy_runs(dsts, src, runs, n_cores=64, g=8, row_b=512, jmax=RUNS_MAX):
+    """dsts[k][d0 + i] = src[s0 + i] for i < n, for every run (k, s0, d0, n) of ``runs`` (paged_kernels/row_copy_runs.cpp: bytes as they
+    are, contiguous row runs into K destinations of one accessor geometry, the runs as runtime values: EAGER only, e.g. a bind's view
+    rebuild). ``dsts``: a fixed-length list (pad with dsts[0]: one program per K); at most ``jmax`` runs a call."""
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
+
+    K = len(dsts)
+    runs = [tuple(int(v) for v in r) for r in runs]
+    assert K >= 1 and len(runs) <= int(jmax), (K, len(runs), jmax)
+    assert all(0 <= r[0] < K and r[3] >= 0 for r in runs), runs
+    acc = _acc(dsts[0])
+    assert all(_acc(t) == acc for t in dsts[1:]), "copy_runs: destinations of one accessor geometry"
+    n_cores = max(1, int(n_cores))
+    cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    total = int(g) * int(row_b)
+    cb = ttnn.CBDescriptor(
+        total_size=total,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+    )
+    ct = [n_cores, 0, int(row_b), int(g), K, int(jmax)] + _acc(src) + acc
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(cores):
+        rt[c.x][c.y] = [i]
+    words = [w for r in runs for w in r] + [0] * (4 * (int(jmax) - len(runs)))
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/row_copy_runs.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=core_set,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=[src.buffer_address(), len(runs)] + [t.buffer_address() for t in dsts] + words,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (0x9B7 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    io, seen = [src], set()
+    for t in dsts:
+        if t.buffer_address() not in seen:
+            seen.add(t.buffer_address())
+            io.append(t)
+    return ttnn.generic_op(io, prog)
+
+
 # ---- the store ----------------------------------------------------------------------------------------------------------
 class PagedPStore(Store):
     """rel7's paged pool + decode key slabs + rings as P's store (write path, ST-1).
@@ -499,6 +548,9 @@ class PagedPStore(Store):
             host_ms_bind_pages=0.0,
             host_ms_bind_table=0.0,
             host_ms_bind_rebuild=0.0,
+            host_ms_rebuild_kv=0.0,
+            host_ms_rebuild_keys=0.0,
+            host_ms_rebuild_keycache=0.0,
         )
 
     # ---- device helpers
@@ -605,15 +657,28 @@ class PagedPStore(Store):
         """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
         (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
         shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_batch_on
+
+        t0 = time.perf_counter()
         if self.kv_cache is not None:
-            for L in sorted(self.kv_cache.buf):
-                self.kv_cache.rebuild(L, h)
+            if rebuild_batch_on():  # (PONE_STORE_REBUILD_BATCH: every source packed into shared pieces)
+                self.stats["rebuild_kv_pieces"] = self.kv_cache.rebuild_all(h)
+            else:
+                for L in sorted(self.kv_cache.buf):
+                    self.kv_cache.rebuild(L, h)
+        t1 = time.perf_counter()
         if self.key_block is not None:
             for L in sorted(self.key_block.buf):
                 self.key_block.rebuild(L, h)
+        t2 = time.perf_counter()
         if self.key_cache is not None:
             for L in sorted(self.key_cache.buf):
                 self.key_cache.load(L)
+        t3 = time.perf_counter()
+        # (host time a kind: the KV views, the block key caches, the natural test key view)
+        self.stats["host_ms_rebuild_kv"] = 1e3 * (t1 - t0)
+        self.stats["host_ms_rebuild_keys"] = 1e3 * (t2 - t1)
+        self.stats["host_ms_rebuild_keycache"] = 1e3 * (t3 - t2)
         self.stats["rebuilds"] = self.stats.get("rebuilds", 0) + 1
 
     def resume_ok(self):

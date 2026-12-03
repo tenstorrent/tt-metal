@@ -109,6 +109,10 @@ class DryTTNN(C.FakeTTNN):
         assert mark is not None, f"trace {tid} still capturing"
         return {uid: f"{t.dtype} {list(t.shape)}" for uid, t in self.live.items() if uid > mark and t.buf.alive}
 
+    def release_trace(self, md, tid):
+        assert self._marks.get(tid) is not None, f"release_trace({tid}): not a finished capture"
+        self.calls.append(("release", tid))
+
     def execute_trace(self, md, tid, cq_id=0, blocking=False):
         bad = self.unsafe(tid)
         if bad:
@@ -450,6 +454,9 @@ class DryModel:
         self.m = self.chunk // (C.ROWS * C.COLS)
         self.state, self._begun = None, None
         self.foreign, self.chunks, self.syncs = [], [], 0
+        self._engram_dev = (
+            {}
+        )  # (P's per-chunk engram rows: the dry layers have none; PSTORE_TRACED_LAT keeps / clears it)
         if (
             settings.get("HOST_GLUE") == "on"
         ):  # (P.21: P's load freezes the switches; a setenv needs settings.refresh())
@@ -457,6 +464,12 @@ class DryModel:
 
     def new_state(self, max_seq, **kw):
         return DryState(self, max_seq)
+
+    def wait_engram(self):
+        pass
+
+    def take_engram_rows(self, layer):
+        raise AssertionError(f"dry: layer {layer} has no engram rows")
 
     def begin_chunk(self, tokens, start, last=None, **kw):
         assert tokens is not None and tokens.numel() == self.chunk, (
@@ -575,6 +588,7 @@ def dk(fk, monkeypatch):
     C._fake_views(fk, monkeypatch)  # (p_views.gather_raw incl. 1088-B tile pages)
     monkeypatch.setattr(PS, "copy_offs", C._fake_copy_offs(fk))
     monkeypatch.setattr(PS, "copy_multi", C._fake_copy_multi(fk))  # (the batched ring / switch loads)
+    monkeypatch.setattr(PS, "copy_runs", C._fake_copy_runs(fk))  # (the packed view rebuild)
     po = sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.paged_ops"]
     po.PagedKVPool = _paged_kv_pool(fk)
     po.paged_gather_rows = _paged_gather_rows(fk)
@@ -665,6 +679,26 @@ ARMS = [
         dict(_VK, PONE_STORE_CARRY_BATCH="1", PONE_STORE_LOAD_BATCH="1", PSTORE_LOAD_NL="2", **_RS),
         id="view-kblock-ringload-switch-ids-cbatch-lbatch2",
     ),
+    # (PONE_STORE_REBUILD_BATCH: the packed KV rebuild at bind + its timings; PSTORE_TRACED_LAT: one chunk traced slab vs paged)
+    pytest.param(dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1"), id="view-kblock-rebuild-rbatch"),
+    pytest.param(dict(PSTORE_TRACED_LAT="1"), id="traced-lat"),
+    pytest.param(
+        dict(_VK, PSTORE_REBUILD="1", PONE_STORE_REBUILD_BATCH="1", PSTORE_TRACED_LAT="1", PONE_STORE_IDS_DATA="1"),
+        id="view-kblock-rebuild-rbatch-traced-ids",
+    ),
+    # (g1_rb_batch1: the composition's store flags + the rebuild batch + the traced number)
+    pytest.param(
+        dict(
+            _VK,
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PSTORE_TRACED_LAT="1",
+            PONE_STORE_CARRY_BATCH="1",
+            PONE_STORE_LOAD_BATCH="1",
+            **_RS,
+        ),
+        id="all-rbatch-traced",
+    ),
 ]
 
 
@@ -714,6 +748,14 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         assert "key_block_equal_slab" in res
     if mod.REBUILD:
         assert "rebuild_equal" in res and "run_a_after_warm_vs_before" in res
+        assert "host_ms_rebuild_kv" in res["rebuild_stats"], res["rebuild_stats"]
+        if mod.RBATCH:
+            assert sorted(res["rebuild_timing_ms"]) == ["keys_per_owner", "kv_batch", "kv_per_source"]
+            assert res["rebuild_stats"]["rebuild_kv_pieces"] >= 1 and any(c[0] == "copy_runs" for c in dk.calls)
+    if mod.TRACED_LAT:
+        tl = res["traced_chunk_ms"]
+        assert sorted(tl) == ["paged", "slab"] and "traced_store_overhead_pct" in res, tl
+        assert all(len(v["reps"]["traced"]) == 6 for v in tl.values())
     if mod.RINGLOAD:
         for k in ("ring_load", "ring_load_exact_rows", "chunk_at_h_bit_equal", "ring_load_ms"):
             assert k in res, k

@@ -61,6 +61,11 @@ LBATCH = (
     os.environ.get("PONE_STORE_LOAD_BATCH", "0") == "1"
 )  # the ST-3 loads: load_all a set of PSTORE_LOAD_NL layers (default all)
 LOAD_NL = int(os.environ.get("PSTORE_LOAD_NL", "0")) or None
+RBATCH = os.environ.get("PONE_STORE_REBUILD_BATCH", "0") == "1"
+# one chunk captured as a trace (P.21's ceiling method, tt/perf_trace.py) slab vs paged: does any per-chunk store work survive traces?
+TRACED_LAT = (
+    os.environ.get("PSTORE_TRACED_LAT", "0") == "1"
+)  # the rebuild at bind: KVCache.rebuild_all (sources packed in pieces)
 REBUILD = (
     os.environ.get("PSTORE_REBUILD", "0") == "1"
 )  # the views rebuilt at bind (needs PSTORE_VIEW=1 PSTORE_KEYBLOCK=1)
@@ -92,6 +97,10 @@ def _params():
         p["l1_small_size"] = int(os.environ["PSTORE_L1_SMALL"])
     if TRACE:  # (the stand-in for rel7's traces)
         p["trace_region_size"] = max(int(p.get("trace_region_size", 0) or 0), 16 << 20)
+    if TRACED_LAT:  # (a P chunk's trace: P.21 used 400 MiB a device)
+        p["trace_region_size"] = max(
+            int(p.get("trace_region_size", 0) or 0), int(os.environ.get("PSTORE_TRACE_REGION", str(400 << 20)))
+        )
     return p
 
 
@@ -228,6 +237,138 @@ def _chunks():
     return [(lo, min(lo + CHUNK, NTOK)) for lo in range(0, NTOK, CHUNK)]
 
 
+def _traced_chunk_ms(model, tokens, store, md, monkeypatch, settings, store_api, warm=4, runs=6):
+    """PSTORE_TRACED_LAT=1 (coordinator 12-03: does any per-chunk store work survive traces?): chunk [CHUNK, 2 CHUNK) of a fresh
+    state per mode (slab, paged with the store bound; chunk 0 eager first), P.21's ceiling method (tt/perf_trace.py): the chunk's
+    host inputs once (store tables, ids, begin_chunk, the engram rows kept and cloned inside the layers, layer 0's embedding),
+    ``warm`` untraced runs of the layer stack (synced walls), settle runs until weighted_combine sees no new address-keyed
+    descriptor, ONE capture, ``runs`` replays (synced walls). The same start every run (the store rewrites the same rows); before
+    every untraced run and the capture the window carry [CHUNK - 128, CHUNK) is put back (load_host of the rows chunk 0 left, outside
+    the timing: P reads the carry from its ring, which the chunk overwrites); the replays read whatever the ring holds (same work).
+    -> {mode: {untraced, traced, reps}}."""
+    import statistics
+
+    DRAM = ttnn.DRAM_MEMORY_CONFIG
+    lo, hi = CHUNK, min(2 * CHUNK, NTOK)
+    assert hi > lo, (NTOK, CHUNK)
+    try:
+        from models.demos.deepseek_v41_flash_d_p.tt import weighted_combine as WC
+
+        def n_seen():
+            return sum(len(wc.seen) for _, wc in WC._STATES.values())
+
+    except Exception:  # (no flat-op descriptor cache to settle)
+
+        def n_seen():
+            return 0
+
+    out = {}
+    for mode in ("slab", "paged"):
+        monkeypatch.setenv("DS41_STORE", mode)
+        monkeypatch.setenv("DS41_HISTORY_SRC", "view" if VIEW and mode == "paged" else "slab")
+        monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store" if KBLOCK and mode == "paged" else "served")
+        settings.refresh()
+        st_ = model.new_state(MAXSEQ)
+        if mode == "paged":
+            store_api.install(store)
+            store.bind(USER, None, 0, NTOK)
+        for a, e in ((0, CHUNK), (lo, hi)):  # (chunk 0 eager: the prefix; then the timed chunk's host inputs once)
+            if mode == "paged":
+                store.chunk(a, e, CHUNK)
+            ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
+            ids[: e - a] = tokens[a:e]
+            st_.note_tokens(ids, a, e)
+            model.begin_chunk(ids, a)
+            if a == 0:
+                hh = model.embed(ids, a)
+                for i in LAYERS:
+                    h2 = model.layer(i, hh, a, st_, end=e)
+                    model.free(hh)
+                    hh = h2
+                model.free(hh)
+                if settings.get("TRACE_SAFE") == "on":
+                    model.end_chunk(st_)
+        carry = {L: st_.window[L]._ring_natural(lo - 128, lo).to(torch.bfloat16) for L in LAYERS}
+
+        def restore():
+            for L in LAYERS:
+                st_.window[L].load_host(carry[L], lo - 128)
+            model.sync()
+
+        wait = getattr(model, "wait_engram", None)
+        if wait is not None:
+            wait()
+        rows = dict(getattr(model, "_engram_dev", None) or {})
+        if hasattr(model, "_engram_dev"):
+            model._engram_dev.clear()
+        prev_take = vars(model).get("take_engram_rows")
+        model.take_engram_rows = lambda layer: ttnn.clone(rows[layer], memory_config=DRAM)
+        inp = model.embed(ids, lo)
+
+        def fwd():
+            memo = getattr(st_, "memo", None)
+            if memo is not None:
+                memo.clear()
+            x = inp
+            for i in LAYERS:
+                x2 = model.layer(i, x, lo, st_, end=hi)
+                if x is not inp:
+                    model.free(x)
+                x = x2
+            return x
+
+        walls = []
+        for _k in range(warm):
+            restore()
+            t = time.perf_counter()
+            o = fwd()
+            model.sync()
+            walls.append(1e3 * (time.perf_counter() - t))
+            model.free(o)
+        settle, quiet = 0, 0
+        while quiet < 2 and settle < 20:
+            before = n_seen()
+            restore()
+            model.free(fwd())
+            settle += 1
+            quiet = quiet + 1 if n_seen() == before else 0
+        restore()
+        tid = ttnn.begin_trace_capture(md, cq_id=0)
+        try:
+            tout = fwd()
+        finally:
+            ttnn.end_trace_capture(md, tid, cq_id=0)
+        model.sync()
+        tw = []
+        for k in range(2 + runs):
+            t = time.perf_counter()
+            ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+            model.sync()
+            if k >= 2:
+                tw.append(1e3 * (time.perf_counter() - t))
+        ttnn.release_trace(md, tid)
+        model.free(tout)
+        model.free(inp)
+        if prev_take is None:
+            del model.take_engram_rows
+        else:
+            model.take_engram_rows = prev_take
+        for t in rows.values():
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        st_.free()
+        if mode == "paged":
+            store.finish()
+            store_api.install(None)
+        out[mode] = dict(
+            untraced=round(statistics.median(walls[1:] or walls), 2),
+            traced=round(statistics.median(tw), 2),
+            settle=settle,
+            reps=dict(untraced=[round(x, 2) for x in walls], traced=[round(x, 2) for x in tw]),
+        )
+    return out
+
+
 def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
     """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end,
     TRACE_SAFE's end_chunk). ``guard`` (pone D7): tracked ids checked after each chunk; ``replay``: rel7's stand-in trace
@@ -338,6 +479,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
             kvcache.set_broadcast(lambda t: pccl1.all_gather(t, 2, SP1))
             kvcache.warm_rebuild()
+            if RBATCH:
+                kvcache.warm_rebuild_all()
     kblock = None
     if (
         KBLOCK and d.index_owner
@@ -1110,7 +1253,38 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 m = q == qq
                 good &= bool(torch.equal(gb[row[m]], devs[L][:E][m]))
             rb[f"keys{L}"] = good
-        store.finish()
+        if (
+            RBATCH
+        ):  # (the KV views both ways, the keys alone: host enqueue and synced, PSTORE_REPS reps; the store still bound at h)
+            rt_ = {}
+            for _rep_i in range(max(3, int(os.environ.get("PSTORE_REPS", "3")))):
+                for how in ("kv_per_source", "kv_batch", "keys_per_owner"):
+                    model.sync()
+                    t = time.perf_counter()
+                    if how == "kv_batch":
+                        kvcache.rebuild_all(h)
+                    elif how == "kv_per_source":
+                        for L in sorted(kvcache.buf):
+                            kvcache.rebuild(L, h)
+                    else:
+                        for L in sorted(kblock.buf):
+                            kblock.rebuild(L, h)
+                    th = time.perf_counter()
+                    model.sync()
+                    rt_.setdefault(how, []).append((1e3 * (th - t), 1e3 * (time.perf_counter() - t)))
+            res["rebuild_timing_ms"] = {
+                how: dict(
+                    host=round(sorted(x[0] for x in v)[len(v) // 2], 2),
+                    synced=round(sorted(x[1] for x in v)[len(v) // 2], 2),
+                    reps=[(round(a, 2), round(b, 2)) for a, b in v],
+                )
+                for how, v in rt_.items()
+            }
+            logger.info(f"PSTORE {ID}: rebuild at h={h} timing {res['rebuild_timing_ms']}")
+        sfin = store.finish()
+        res["rebuild_stats"] = {
+            k: v for k, v in sfin.items() if k.startswith("host_ms_") and "rebuild" in k or k == "rebuild_kv_pieces"
+        }
         res["rebuild_equal"] = rb
         ok &= all(rb.values())
         logger.info(f"PSTORE {ID}: rebuild at h={h}: {rb}, {res['rebuild_ms']} ms")
@@ -1172,6 +1346,24 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
+    if TRACED_LAT and MODE != "mock":
+        try:  # (a measurement: its failure is recorded with every other result, the run is then not ok)
+            tl = _traced_chunk_ms(model, tokens, store, mesh_device, monkeypatch, settings, store_api)
+            res["traced_chunk_ms"] = tl
+            ts = tl["slab"]["traced"]
+            res["traced_store_overhead_pct"] = round(100.0 * (tl["paged"]["traced"] - ts) / ts, 2) if ts > 0 else None
+            logger.info(
+                f"PSTORE {ID}: one chunk traced (P.21 method) {tl}, store overhead {res['traced_store_overhead_pct']}%"
+            )
+        except Exception as e:
+            import traceback
+
+            res["traced_chunk_error"] = f"{type(e).__name__}: {str(e)[:400]}"
+            logger.info(f"PSTORE {ID}: traced chunk failed: {traceback.format_exc()[-3000:]}")
+            ok = False
+            if store.binding is not None:
+                store.finish()
+            store_api.install(None)
     ok &= ok_carry_src and ok_ring_all
     if (
         VIEW or KBLOCK
