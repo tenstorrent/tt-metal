@@ -74,7 +74,8 @@ CFG = {
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
     "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
-    "stamp": 0,  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
+    # a40 MAGI2_EXPK_STAMPLOG=k: stamps on, and the first k calls log per-device load / timing stats (diagnostic)
+    "stamp": int(os.environ.get("MAGI2_EXPK_STAMPLOG", "0") != "0"),  # 1: per-core wall-clock stamps into LAST_STAMP [ncores, 16] uint32 (timing tests)
 }
 
 # a35: the faster kernel configuration as one switch (pass A/B name "expkfast"), default on (MAGI2_EXPK_FAST=0 off): its values override CFG
@@ -171,7 +172,43 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
                                       dn.buffer_address()]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    out = ttnn.generic_op(io, program)
+    if stamp is not None and _STAMPLOG["left"] > 0:
+        _STAMPLOG["left"] -= 1
+        _log_stamps(stamp, gu.dtype)
+    return out
+
+
+_STAMPLOG = {"left": int(os.environ.get("MAGI2_EXPK_STAMPLOG", "0") or 0)}
+
+
+def _log_stamps(stamp: ttnn.Tensor, wdt) -> None:
+    """a40 diagnostic: per device, from the per-core stamps: row tiles (sum / max per core), units (weight reads),
+    plan ticks, end ticks (max / mean over busy cores), throttle samples; logged over the devices."""
+    import torch
+    from loguru import logger
+
+    rows = []
+    for t in ttnn.get_device_tensors(stamp):
+        s = (ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF).reshape(-1, STAMP_WORDS)
+        t0 = s[:, 3].min()
+        end = ((s[:, 7] - t0) & 0xFFFFFFFF).double()
+        plan = ((s[:, 4] - s[:, 3]) & 0xFFFFFFFF).double()
+        tiles, units = s[:, 2].double(), s[:, 1].double()
+        busy = tiles > 0
+        fit = None
+        if busy.sum() >= 4:
+            a = torch.stack([tiles[busy], units[busy], torch.ones(int(busy.sum()), dtype=torch.float64)], 1)
+            fit = [round(v) for v in torch.linalg.lstsq(a, end[busy].unsqueeze(1)).solution.flatten().tolist()]
+        rows.append({"tiles": int(tiles.sum()), "tmax": int(tiles.max()), "units": int(units.sum()),
+                     "umax": int(units.max()), "plan": int(plan.max()), "end": int(end.max()),
+                     "end_mean": int(end[busy].mean()) if busy.any() else 0,
+                     "thr": round(s[:, 9].sum().item() / max(s[:, 8].sum().item(), 1), 3), "fit": fit})  # fmt: skip
+    w = max(rows, key=lambda r: r["end"])
+    logger.info(f"EXPK STAMPS ({wdt}): devices {len(rows)}, end ticks min / mean / max "
+                f"{min(r['end'] for r in rows)} / {sum(r['end'] for r in rows) // len(rows)} / {w['end']}; "
+                f"tiles per device min / max {min(r['tiles'] for r in rows)} / {max(r['tiles'] for r in rows)}; "
+                f"units per device max {max(r['units'] for r in rows)}; slowest device {w}; all {rows}")  # fmt: skip
 
 
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
