@@ -219,3 +219,41 @@ def test_lint_carries_a_copied_forks_old_env_reads_into_its_namespace_copy(tmp_p
     dst.write_text('if (std::getenv("OP_EMULE") != nullptr) { simple(); }\nint k = atoi(std::getenv("OP_NEW"));\n')
     got = violations(tmp_path, MD, ["ttnn/ttnn/bringup/ds41/op/device/plan.cpp"])
     assert len(got) == 1 and got[0].startswith("ttnn/ttnn/bringup/ds41/op/device/plan.cpp:2:"), got
+
+
+def test_lint_finds_a_renamed_copys_original_through_its_recorded_origin(tmp_path):
+    """F334: F329 matched a copy's original by file name only, so a renamed copy kept being flagged (DeepSeek-V4.1 DS.4:
+    ds41/host/expert_upload.py, copied from flat_routed_expert_ttnn/bank_major.py). A line is also already there when it
+    is verbatim in a file at base under the origin folder that the copy's README / CHANGELOG (fork_op.py's "copied
+    from" line) or the file's own header records; a read the copy adds, or one in a file with no origin, still counts.
+    """
+    import subprocess
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+
+    read = 'if (std::getenv("OP_EMULE") != nullptr) { simple(); }'
+    pyread = "if not os.environ.get(LIMIT_ENV):"
+    for rel, text in (
+        ("ttnn/ttnn/bringup/op_ttnn/device/plan.cpp", read + "\n"),
+        ("ttnn/ttnn/bringup/old_ttnn/bank.py", f"import os\n\ndef up():\n    {pyread}\n        pass\n"),
+    ):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    git("init", "-q")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "add", ".")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "legacy forks")
+    ns = tmp_path / "ttnn/ttnn/bringup/ds41"
+    (ns / "op/device").mkdir(parents=True)
+    (ns / "namespace_nanobind.cpp").write_text("// ns\n")
+    (ns / "op/README.md").write_text(
+        "# op\n\n## Origin\ncopied from the legacy flat fork `ttnn/ttnn/bringup/op_ttnn` @ `abc`.\n"
+    )
+    (ns / "op/device/planner.cpp").write_text(read + '\nint k = atoi(std::getenv("OP_NEW"));\n')  # renamed copy
+    (ns / "host").mkdir()
+    upload = '"""Upload window (copied from `ttnn/ttnn/bringup/old_ttnn/bank.py`)."""\nimport os\n\n'
+    (ns / "host/upload.py").write_text(upload + f"def up():\n    {pyread}\n        pass\n")
+    (ns / "host/other.py").write_text(f"import os\n\ndef up():\n    {pyread}\n        pass\n")  # no origin recorded
+    files = [f"ttnn/ttnn/bringup/ds41/{f}" for f in ("op/device/planner.cpp", "host/upload.py", "host/other.py")]
+    got = sorted(v.split(": ")[0] for v in violations(tmp_path, MD, files))
+    assert got == ["ttnn/ttnn/bringup/ds41/host/other.py:4", "ttnn/ttnn/bringup/ds41/op/device/planner.cpp:2"], got

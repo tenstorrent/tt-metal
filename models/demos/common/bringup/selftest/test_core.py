@@ -368,6 +368,29 @@ def test_a_gate_commit_leaves_the_generated_dashboard_pages_out(sandbox):
     assert "bringup/dashboard/" in sandbox.git("status", "--porcelain", "--untracked-files=all")
 
 
+def test_a_gate_commit_takes_staged_renames_and_every_deletion_under_its_paths(sandbox):
+    """F332 (DeepSeek-V4.1 DS.4): the agent's `git mv models/demos/moe_block ...` staged the old paths' deletions; the
+    gate commit listed only the new paths (git's rename detection), so the deletions stayed staged. A gate commit takes
+    every change under the task's paths: a staged rename's both sides, a staged deletion, an unstaged deletion."""
+    for f in ("old/a.py", "old/b.py", "old/c.py", "outside/keep.py"):
+        (sandbox.repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (sandbox.repo / f).write_text(f"# {f}\n")
+    sandbox.git("add", "-A")
+    sandbox.git("commit", "-q", "-m", "tree")
+    (sandbox.repo / "src").mkdir()
+    sandbox.git("mv", "old/a.py", "src/a.py")  # a staged rename
+    sandbox.git("rm", "-q", "old/b.py")  # a staged deletion
+    (sandbox.repo / "old/c.py").unlink()  # an unstaged deletion
+    (sandbox.repo / "outside/keep.py").unlink()  # outside the task's paths: not committed
+    led = sandbox.tasks(task("A.1", record_cmd(pcc_out=0.995), metrics={"pcc_*": ">= 0.99"}, paths=["src", "old"]))
+    res = run_gate(sandbox.spec, led, "A.1", commit=True)
+    assert res.verdict == "PASS" and res.commit, res.summary()
+    changes = sandbox.git("show", "--name-status", "--no-renames", "--format=", "HEAD").splitlines()
+    assert {"D\told/a.py", "A\tsrc/a.py", "D\told/b.py", "D\told/c.py"} <= set(changes), changes
+    assert sandbox.git("status", "--porcelain", "--", "src", "old") == ""  # nothing left staged under the paths
+    assert sandbox.git("status", "--porcelain", "--", "outside") == "D outside/keep.py"
+
+
 def test_commit_only_names_a_file_too_large_and_stays_pending(sandbox):
     """F149: a refusal by the repo's large-file hook names the file; the task stays pending for the overseer's fix."""
     from models.demos.common.bringup.core.gate import commit_only
@@ -415,12 +438,15 @@ def test_commit_only_refuses_when_the_tasks_files_changed(sandbox):
     assert led.status("A.1") == "TODO" and "commit_pending" not in led.state()["A.1"]
 
 
+BLACK_REFUSAL = "black....Failed\n- hook id: black\n- files were modified by this hook\nreformatted src/test_x.py"
+
+
 def test_commit_only_takes_a_fix_to_the_files_the_hook_named(sandbox):
-    """F154: the hook names a file (DeepSeek-V4.1 P.18: prefer-expect-error on a fork unit test); fixing it is the
-    change it asks for and commits without a re-run. A change to any other task file still needs the gate."""
+    """F154: a formatter names a file; its fix is the change it asks for and commits without a re-run (F333: formatting
+    hooks only). A change to any other task file still needs the gate."""
     from models.demos.common.bringup.core.gate import commit_only
 
-    refusing_hook(sandbox, "src/test_x.py:3: use the expect_error fixture")
+    refusing_hook(sandbox, BLACK_REFUSAL)
     (sandbox.repo / "src").mkdir()
     (sandbox.repo / "src/impl.py").write_text("x = 1\n")
     (sandbox.repo / "src/test_x.py").write_text("raises\n")
@@ -436,8 +462,38 @@ def test_commit_only_takes_a_fix_to_the_files_the_hook_named(sandbox):
     (sandbox.repo / "src/impl.py").write_text("x = 1\n")
     res = commit_only(sandbox.spec, led, "A.1")
     assert res.verdict == "PASS" and res.commit, res.summary()
-    assert any("as the hook asked (F154): src/test_x.py" in ln for ln in res.lines)
+    assert any("as the formatter asked (F154): src/test_x.py" in ln for ln in res.lines)
     assert (sandbox.repo / "runs.txt").read_text() == "run\n"
+    assert "src/test_x.py" in sandbox.git("show", "--name-only", "--format=", "HEAD").split()
+
+
+def test_a_code_change_a_hook_asked_for_reruns_the_units_before_the_commit(sandbox):
+    """F333 (DeepSeek-V4.1 DS.3): the commit hook asked for a code change (a local div_up -> tt::div_up; P.18's
+    prefer-expect-error is the same kind) and F154 committed it without re-running the units. Only a formatter's own
+    edits commit without a re-run; after any other hook the task leaves COMMIT_PENDING and `gate --continue` re-runs
+    the units on the changed code, then commits."""
+    from models.demos.common.bringup.core.gate import commit_only, failed_hooks
+
+    lines = ["black....Passed", "prefer expect_error....Failed", "- hook id: prefer-expect-error", "- exit code: 1"]
+    assert failed_hooks(lines + ["llk-check....Passed", "- hook id: llk-check"]) == ["prefer-expect-error"]
+    refusing_hook(sandbox, "\n".join(lines[1:] + ["src/test_x.py:3: use the expect_error fixture"]))
+    (sandbox.repo / "src").mkdir()
+    (sandbox.repo / "src/test_x.py").write_text("raises\n")
+    led = sandbox.tasks(
+        task("A.1", counted(record_cmd(pcc_out=0.995), sandbox), metrics={"pcc_*": ">= 0.99"}, paths=["src"])
+    )
+    assert run_gate(sandbox.spec, led, "A.1", commit=True).verdict == "COMMIT_PENDING"
+    assert led.state()["A.1"]["commit_pending"]["failed_hooks"] == ["prefer-expect-error"]
+    (sandbox.repo / "bringup/REFUSE").unlink()
+    (sandbox.repo / "src/test_x.py").write_text("expect_error\n")  # the change the hook asked for
+    res = commit_only(sandbox.spec, led, "A.1")
+    assert res.verdict == "FAIL" and not res.commit and any("F333" in ln for ln in res.lines), res.lines
+    st = led.state()["A.1"]
+    assert st["status"] == "FAIL" and not st.get("commit_pending")
+    assert (sandbox.repo / "runs.txt").read_text() == "run\n"  # nothing ran yet, nothing committed
+    res = run_gate(sandbox.spec, led, "A.1", commit=True)  # gate --continue
+    assert res.verdict == "PASS" and res.commit, res.summary()
+    assert (sandbox.repo / "runs.txt").read_text() == "run\nrun\n"  # the unit re-ran on the changed code
     assert "src/test_x.py" in sandbox.git("show", "--name-only", "--format=", "HEAD").split()
 
 

@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The routed experts' pinned upload window (DS.4: from flat_routed_expert_ttnn/bank_major.py ``pinned_upload``, the
-part deepseek_v41_flash_d_p uses: DS41 uploads its routed weights without bank_major's PinnedStager, so the window only
-raises tt-metal's pinned host memory limit and restores it). The limit's C++ side is ttnn.bringup.ds41.moe_block's
-``pinned_memory_limit`` / ``set_pinned_memory_limit`` (moe_block/common/pinned_limit.cpp)."""
+"""The routed experts' pinned upload window (DS.4: copied from `ttnn/ttnn/bringup/flat_routed_expert_ttnn/bank_major.py`
+``pinned_upload``, the part deepseek_v41_flash_d_p uses: DS41 uploads its routed weights without bank_major's
+PinnedStager, so the window only raises tt-metal's pinned host memory limit and restores it). The limit's C++ side is
+ttnn.bringup.ds41.moe_block's ``pinned_memory_limit`` / ``set_pinned_memory_limit`` (moe_block/common/pinned_limit.cpp).
+"""
 
 from __future__ import annotations
 
@@ -45,6 +46,8 @@ def pinned_upload(mesh, limit_bytes: int | None = None):
         w = _WINDOWS[key] = {"mesh": mesh, "depth": 0, "prev": None, "raised": 0}
     w["depth"] += 1
     try:
+        # plumbing, not a switch: tt-metal's own pinned-memory limit (a runtime variable tt-metal reads at every pin
+        # request); an explicit value is the owner's, so the window leaves it alone (verbatim from bank_major.py, F334)
         if limit_bytes is not None and w["prev"] is None and not os.environ.get(PINNED_LIMIT_ENV):
             cur = pinned_limit(mesh)
             if cur < int(limit_bytes):

@@ -198,7 +198,8 @@ def _file_map(repo: Path, keep) -> dict:
             meta, path = entry.split("\t", 1)
             if keep(path):
                 files[path] = meta.split()[2]
-    changed = _git(repo, "diff", "HEAD", "--name-only", "-z").split("\0")
+    # F332: --no-renames, so a staged `git mv` lists its old path too (gone: dropped below) instead of keeping its HEAD hash
+    changed = _git(repo, "diff", "HEAD", "--name-only", "--no-renames", "-z").split("\0")
     changed += _git(repo, "ls-files", "-o", "--exclude-standard", "-z").split("\0")
     changed = sorted({p for p in changed if p and keep(p)})
     plain = [p for p in changed if (repo / p).is_file()]

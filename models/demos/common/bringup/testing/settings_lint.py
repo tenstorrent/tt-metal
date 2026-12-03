@@ -54,6 +54,51 @@ def _copy_origin_lines(repo: Path, rel: str, base: str) -> set[str]:
     return out
 
 
+# F334: the source paths an origin line names (fork_op.py's README / CHANGELOG "Origin: copied from ... `<path>` @ ...",
+# a moved file's "moved from" / "copied from" note), as fork folders: ttnn/ttnn/bringup/<fork> (or <ns>/<op>), or the
+# folder of a ttnn/cpp/ttnn/operations source
+ORIGIN_LINE = re.compile(r"\b(?:copied|moved)\s+from\b", re.I)
+ORIGIN_PATH = re.compile(r"ttnn/(?:ttnn/bringup|cpp/ttnn/operations)/[\w./-]*\w")
+
+
+def _origin_folders(repo: Path, rel: str) -> list[str]:
+    """F334: the origin folders recorded for ``rel`` (a file under ttnn/ttnn/bringup/<ns>/...): the origin lines of the
+    README.md / CHANGELOG.md in its folder and each parent up to the namespace folder, and of the file's own first
+    40 lines (a renamed file in a shared folder such as <ns>/host names its source there)."""
+    p = repo / rel
+    texts = ["\n".join(p.read_text(errors="replace").splitlines()[:40])] if p.is_file() else []
+    top = repo / FORKS / Path(rel).relative_to(FORKS).parts[0]
+    d = p.parent
+    while d != top.parent and top in (d, *d.parents):
+        texts += [(d / f).read_text(errors="replace") for f in ("README.md", "CHANGELOG.md") if (d / f).is_file()]
+        d = d.parent
+    out = []
+    for text in texts:
+        for line in text.splitlines():
+            if not ORIGIN_LINE.search(line):
+                continue
+            for src in ORIGIN_PATH.findall(line):
+                parts = src.split("/")
+                if src.startswith(FORKS):  # the fork folder: legacy <fork>, or a namespace's <ns>/<op>
+                    keep = 4 if (repo / FORKS / parts[3] / "namespace_nanobind.cpp").is_file() else 3
+                    src = "/".join(parts[: keep + 1])
+                elif Path(src).suffix:
+                    src = str(Path(src).parent)
+                if src != str(Path(rel).parent) and src not in out:
+                    out.append(src)
+    return out
+
+
+def _in_origin(repo: Path, line: str, folders: list[str], base: str) -> bool:
+    """F334: ``line`` (stripped) is verbatim a line of some file under ``folders`` at ``base`` (one git grep)."""
+    if not folders:
+        return False
+    r = subprocess.run(
+        ["git", "grep", "-h", "-F", "-e", line, base, "--", *folders], cwd=repo, capture_output=True, text=True
+    )
+    return r.returncode == 0 and any(ln.strip() == line for ln in r.stdout.splitlines())
+
+
 def violations(
     repo: Path, model_dir: str, files: list[str], base: str | None = "HEAD", imports: list[str] | None = None
 ) -> list[str]:
@@ -77,13 +122,19 @@ def violations(
         had = _base_lines(repo, rel, base) if (in_fork or hooks) else set()
         for ref in (imports or []) if in_fork else []:
             had |= _base_lines(repo, rel, ref)
-        if in_fork and base and not had:
+        copy = in_fork and base and not had
+        if copy:
             had = _copy_origin_lines(repo, rel, base)
+        origins = None
         for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
             if not ENV_READ.search(line) or line.lstrip().startswith(("#", "//", "*")):
                 continue
             if line.strip() in had:  # F106 / F289: the fork (or hooks.py) had this read before the change
                 continue
+            if copy:  # F334: a renamed copy: the read is verbatim in a file of its recorded origin folder at base
+                origins = _origin_folders(repo, rel) if origins is None else origins
+                if _in_origin(repo, line.strip(), origins, base):
+                    continue
             if in_model:
                 out.append(f"{rel}:{n}: reads the environment; put the switch in {model_dir}tt/settings.py")
             elif "diagnostic" not in line.lower():

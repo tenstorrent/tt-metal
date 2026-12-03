@@ -10,8 +10,11 @@ conftest.py, test_regression.py; the rms_norm / fake_op idioms). It marks the re
 the owner takes next. It never commits, pushes or launches anything: launching op-gen is the owner's call.
 
 ready(spec, ops, sources): a delivered op (op-gen's ``ttnn/ttnn/operations/<op>/``) becomes the Python bring-up op
-``ttnn.bringup.<op>``: copied into ttnn/ttnn/bringup/<op>/ (imports and kernel paths moved with it), registered in
-PYTHON_OPS, with a CHANGELOG.md and an INDEX.md row. The request is marked delivered, its deferred tasks go back to TODO
+``ttnn.bringup.<ns>.<op>`` of a model with ``forks: {namespace: <ns>}`` (F335): copied into ttnn/ttnn/bringup/<ns>/<op>/
+(imports and kernel paths moved with it), registered in that namespace's PYTHON_OPS (the namespace folder made with its
+first op), with a README.md / CHANGELOG.md and an entry in the model's INDEX.md section, all through fork_op.py's own
+helpers. A spec without forks.namespace keeps the legacy flat ``ttnn.bringup.<op>`` (ttnn/ttnn/bringup/<op>/, an
+INDEX.md row). The request is marked delivered, its deferred tasks go back to TODO
 with a brief that names the op, and everything downstream of them is reset (runs.rerun_from), so ``orchestrator
 resume`` redoes the swaps, M.1, the ladder, K.1, X.*, P.* and O.1.
 """
@@ -440,9 +443,25 @@ def register_python_op(init: Path, name: str, folder: str, fn: str) -> None:
     init.write_text("\n".join(lines[: node.lineno - 1] + [body] + lines[node.end_lineno :]) + "\n")
 
 
-def _move_paths(dst: Path, op: str) -> list[str]:
-    """ttnn.operations.<op> -> ttnn.bringup.<op> (imports) and ttnn/operations/<op> -> ttnn/bringup/<op> (kernel
-    paths) in every text file of the copy."""
+def _fork_op():
+    """fork_op.py (ttnn/ttnn/bringup), whose helpers make a model namespace folder and register its ops (F335: one
+    implementation; op_export never writes a namespace's registration itself)."""
+    import importlib.util
+
+    from models.demos.common.bringup.core.spec import CODE_ROOT
+
+    s = importlib.util.spec_from_file_location("bringup_fork_op", CODE_ROOT / BRINGUP_OPS / "fork_op.py")
+    mod = importlib.util.module_from_spec(s)
+    s.loader.exec_module(mod)
+    return mod
+
+
+def _move_paths(dst: Path, op: str, ns: str | None = None) -> list[str]:
+    """ttnn.operations.<op> -> ttnn.bringup[.<ns>].<op> (imports) and ttnn/operations/<op> -> ttnn/bringup[/<ns>]/<op>
+    (kernel paths) in every text file of the copy."""
+    py, path = (
+        (f"ttnn.bringup.{ns}.{op}", f"ttnn/bringup/{ns}/{op}") if ns else (f"ttnn.bringup.{op}", f"ttnn/bringup/{op}")
+    )
     changed = []
     for f in sorted(dst.rglob("*")):
         if not f.is_file():
@@ -451,8 +470,8 @@ def _move_paths(dst: Path, op: str) -> list[str]:
             text = f.read_text()
         except UnicodeDecodeError:
             continue
-        new = re.sub(rf"\bttnn\.operations\.{op}\b", f"ttnn.bringup.{op}", text)
-        new = new.replace(f"ttnn/operations/{op}", f"ttnn/bringup/{op}")
+        new = re.sub(rf"\bttnn\.operations\.{op}\b", py, text)
+        new = new.replace(f"ttnn/operations/{op}", path)
         if new != text:
             f.write_text(new)
             changed.append(str(f.relative_to(dst)))
@@ -475,6 +494,9 @@ def ready(spec, ops: list[str], sources: list[Path], bringup_ops: Path | None = 
 
     led = Ledger(spec.ledger_dir)
     bops = Path(bringup_ops) if bringup_ops else spec.repo / BRINGUP_OPS
+    ns = spec.get("forks.namespace")  # F335: the model's own fork folder, never the flat ttnn/ttnn/bringup/<op>
+    fo = _fork_op() if ns else None
+    home = bops / ns if ns else bops
     plan = []
     for op in ops:  # check everything before changing anything
         d = OR.request_dir(spec, op)
@@ -483,31 +505,53 @@ def ready(spec, ops: list[str], sources: list[Path], bringup_ops: Path | None = 
         req = OR.load(d)
         if req["status"] != "exported":
             raise ValueError(f"op request {op} is {req['status']}; only an exported request can be delivered")
-        if (bops / op).exists():
-            raise FileExistsError(f"{bops / op} exists")
+        if (home / op).exists():
+            raise FileExistsError(f"{home / op} exists")
+        if ns and op in fo.python_ops(home / "__init__.py"):
+            raise ValueError(f"{op} is already in ttnn.bringup.{ns}'s PYTHON_OPS")
         plan.append((op, d, req, _source(sources, op)))
-    out = {"ops": [], "reset": [], "paths": []}
+    out = {"ops": [], "names": [], "reset": [], "paths": []}
     for op, d, req, src in plan:
-        dst = bops / op
+        dst = home / op
+        name = f"ttnn.bringup.{ns}.{op}" if ns else f"ttnn.bringup.{op}"
+        rel = f"{ns}/{op}" if ns else op
+        if ns:
+            fo.ensure_namespace(bops, ns, spec.model)  # the namespace folder and its registration, with its first op
         shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        moved = _move_paths(dst, op)
-        register_python_op(bops / "__init__.py", op, op, op)
+        moved = _move_paths(dst, op, ns)
+        if ns:
+            fo.register_python(bops, ns, {op: (op, op)})
+        else:
+            register_python_op(bops / "__init__.py", op, op, op)
         clone = Path(_git(src, "rev-parse", "--show-toplevel") or src)
         sha = _git(src, "rev-parse", "--short=11", "HEAD") or "unknown"
         req_rel = str(d.relative_to(spec.repo))
+        if ns:  # the README the op lint wants (fork_op.py's records); the CHANGELOG below replaces fork_op's
+            origin = f"generated by op-gen from op request {spec.model}/{op} (`{req_rel}`), clone `{clone}` @ `{sha}`"
+            fo.write_records(
+                dst, ns, op, spec.model, ", ".join(req["tasks"]), origin, "generated by op-gen", "<the stock op>", "-"
+            )
         (dst / "CHANGELOG.md").write_text(
-            f"# {op} (ttnn.bringup.{op})\n\n"
+            f"# {op} ({name})\n\n"
             f"- Source: generated by op-gen from op request {spec.model}/{op} (`{req_rel}`)\n"
             f"- Source clone: `{clone}` @ `{sha}`\n"
-            f"- Python: `ttnn.bringup.{op}` (was `ttnn.operations.{op}`; PYTHON_OPS in `__init__.py`)\n"
+            f"- Python: `{name}` (was `ttnn.operations.{op}`; PYTHON_OPS in `{ns + '/' if ns else ''}__init__.py`)\n"
             f"- Used by: {spec.model} ({', '.join(req['tasks'])})\n\n"
             f"Mechanical changes on copy (op_export.py): imports and kernel paths moved from ttnn/operations/{op} to "
-            f"ttnn/bringup/{op}" + (f" ({', '.join(moved)})" if moved else "") + ".\n\n"
+            f"ttnn/bringup/{rel}" + (f" ({', '.join(moved)})" if moved else "") + ".\n\n"
             "## Changes\n\n"
             "<!-- One entry per change, newest last (none yet: the op is as op-gen delivered it). -->\n"
         )
         idx = bops / "INDEX.md"
-        if idx.exists():
+        if ns:
+            fo.index_add(
+                bops,
+                ns,
+                spec.model,
+                f"- `{name}` ({rel}): generated by op-gen, op request `{spec.model}/{op}` (clone `{clone}` @ `{sha}`); "
+                f"none changed (as generated). -> {rel}/README.md\n",
+            )
+        elif idx.exists():
             idx.write_text(
                 idx.read_text().rstrip("\n")
                 + f"\n| `{op}` | op-gen, op request `{spec.model}/{op}` (clone `{clone}` @ `{sha}`) | none (as generated) | "
@@ -520,15 +564,19 @@ def ready(spec, ops: list[str], sources: list[Path], bringup_ops: Path | None = 
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "from": str(src),
                 "commit": sha,
-                "op": f"ttnn.bringup.{op}",
+                "op": name,
             },
         )
         for tid in req["tasks"]:
             b = dict(led.task(tid).get("brief") or {})
-            b["details"] = f"use ttnn.bringup.{op} (op-gen, request {req_rel})"
+            b["details"] = f"use {name} (op-gen, request {req_rel})"
             led.update_task_def(tid, brief=b)
             out["reset"] += [t for t in rerun_from(led, tid) if t not in out["reset"]]
             led.update(tid, deferred=None)
         out["ops"].append(op)
-        out["paths"] += [str(p.relative_to(spec.repo)) for p in (dst, bops / "__init__.py", idx, d) if p.exists()]
+        out["names"].append(name)
+        regs = (home, bops / "bringup_nanobind.cpp") if ns else (bops / "__init__.py",)  # F335: what ready wrote
+        for p in (dst, *regs, idx, d):
+            if p.exists() and str(p.relative_to(spec.repo)) not in out["paths"]:
+                out["paths"].append(str(p.relative_to(spec.repo)))
     return out

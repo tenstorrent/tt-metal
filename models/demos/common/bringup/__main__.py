@@ -347,7 +347,7 @@ def cmd_op_export(a):
     return 0
 
 
-@command("op-ready", "bring op-gen's delivered op(s) in as ttnn.bringup.<op> and reset the deferred tasks")
+@command("op-ready", "bring op-gen's delivered op(s) in as ttnn.bringup[.<ns>].<op> and reset the deferred tasks")
 def cmd_op_ready(a):
     from models.demos.common.bringup.core.gate import git_commit
     from models.demos.common.bringup.plan.op_export import ready
@@ -357,7 +357,7 @@ def cmd_op_ready(a):
     if not a.from_:
         sys.exit("op-ready needs --from <generated ttnn/ttnn/operations/<op> folder, or the operations folder>")
     out = ready(spec, ops, [Path(p) for p in a.from_], a.bringup_ops and Path(a.bringup_ops))
-    print(f"delivered: {', '.join('ttnn.bringup.' + o for o in out['ops'])}")
+    print(f"delivered: {', '.join(out['names'])}")
     print("reset: " + " ".join(out["reset"]))
     if not a.no_commit:
         paths = out["paths"] + [str(p.relative_to(spec.repo)) for p in (led.tasks_path, *led.record_paths())]

@@ -519,6 +519,25 @@ def test_a_refused_commit_stops_the_run_and_resume_commits_without_a_rerun(orch,
     assert o.led.status("C.1") == "PASS" and sandbox.git("log", "-1", "--format=%s") == "[toy][C.1] component"
 
 
+def test_resume_reruns_the_gate_after_a_code_change_a_hook_asked_for(orch, sandbox):
+    """F333: a refusal by a hook that is not a formatter (prefer-expect-error, DS.3's div_up check), the task's file fixed
+    as it asked: resume re-runs the gate on the changed code (no agent), then commits."""
+    from models.demos.common.bringup.selftest.test_core import refusing_hook
+
+    refusing_hook(sandbox, "lint....Failed\n- hook id: prefer-expect-error\nsrc/impl.txt: fix it")
+    runs = sandbox.repo / "runs.txt"
+    gate = {"cmd": f"echo run >> {runs} && {PY} tests/check.py", "metrics": {"pcc_out": ">= 0.99"}}
+    o = orch([impl_task(tests=None, gate=gate)], {"C.1.implement.1.md": {"write": {"src/impl.txt": "0.999"}}})
+    assert o.run() == STOPPED and o.led.status("C.1") == "COMMIT_PENDING"
+    assert runs.read_text().count("run") == 2
+    (sandbox.repo / "bringup/REFUSE").unlink()
+    (sandbox.repo / "src/impl.txt").write_text("0.998")  # the change the hook asked for
+    assert o.run() == DONE
+    assert runs.read_text().count("run") == 3 and orch.calls() == ["C.1.implement.1.md bringup-engineer"]
+    assert o.led.status("C.1") == "PASS" and sandbox.git("log", "-1", "--format=%s") == "[toy][C.1] component"
+    assert sandbox.git("show", "HEAD:src/impl.txt") == "0.998"
+
+
 def test_a_fix_job_cut_off_mid_agent_restarts_its_agent_not_a_passing_gate(orch):
     """F193 (DeepSeek-V4.1 8x4 FIX.3): the overseer killed the run as a fix job's agent started; on resume the job's
     gate (tests that passed before the change it asks for) passed at once and committed the job with no agent."""

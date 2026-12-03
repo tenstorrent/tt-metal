@@ -662,7 +662,10 @@ GENERATED = ("*/dashboard/*.html",)
 def _commit_files(repo: Path, paths: list[str]) -> list[str]:
     """The changed files under ``paths`` (modified, new, deleted, or already staged), without the generated pages.
     An explicit list, not an exclude pathspec: git add skips an untracked file named outright next to an exclude
-    pathspec (F210 first try: P.6's results/P.6.json was never staged and the commit failed on it)."""
+    pathspec (F210 first try: P.6's results/P.6.json was never staged and the commit failed on it).
+    F332: the staged side lists both names of a rename (--no-renames): with git's rename detection a `git mv` showed
+    only its new path, so the old path's deletion stayed staged after the gate commit (DeepSeek-V4.1 DS.4: the git mv
+    of models/demos/moe_block)."""
     out = subprocess.run(
         ["git", "ls-files", "--modified", "--others", "--deleted", "--exclude-standard", "--", *paths],
         cwd=repo,
@@ -671,7 +674,11 @@ def _commit_files(repo: Path, paths: list[str]) -> list[str]:
         check=True,
     ).stdout.split()
     out += subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--", *paths], cwd=repo, capture_output=True, text=True, check=True
+        ["git", "diff", "--cached", "--name-only", "--no-renames", "--", *paths],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.split()
     keep = {f for f in out if not any(fnmatch.fnmatch(f, g) for g in GENERATED)}
     return sorted(f for f in keep if not _too_large_record(repo, f))
@@ -1742,6 +1749,26 @@ def task_files_key(repo: Path, task: dict) -> str:
     return hashlib.sha256((text + json.dumps(task.get("frozen"), sort_keys=True)).encode()).hexdigest()[:16]
 
 
+# F333 (DeepSeek-V4.1 DS.3): the hooks whose own edits are formatting. A pending commit refused only by these commits
+# a change to the files they named without a re-run (F154); any other hook asks for a code change (DS.3: a local
+# div_up -> tt::div_up), and the code changed at its request re-runs (gate --continue).
+FORMAT_HOOKS = frozenset(
+    {"black", "isort", "clang-format", "end-of-file-fixer", "trailing-whitespace", "mixed-line-ending", "gersemi"}
+)
+HOOK_ID = re.compile(r"^\s*- hook id: (\S+)")
+
+
+def failed_hooks(lines: list[str]) -> list[str]:
+    """F333: the ids of the hooks pre-commit reports Failed (the "- hook id:" line right after a "....Failed" line;
+    verbose hooks print the id line after "Passed" too)."""
+    out = []
+    for prev, ln in zip(lines, lines[1:]):
+        m = HOOK_ID.match(ln)
+        if m and prev.rstrip().endswith("Failed") and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 def _hook_fixed(pend: dict, now: dict) -> tuple[list, list]:
     """F154: the files changed since the gate passed, split into those the refusing hook named (a hook fix: commit
     without a re-run) and the rest (need the gate)."""
@@ -1765,7 +1792,8 @@ def _refused(spec: Spec, ledger: Ledger, task: dict, res: GateResult, err: Excep
     why += [f"    {ln}" for ln in hook]
     pend = dict(pend or {"lines": res.lines, "task_files": task_files_key(spec.repo, task)})
     pend.setdefault("files", task_files_map(spec.repo, task))  # F154: per file, so a hook fix can be told apart
-    pend.update(t=time.strftime("%Y-%m-%dT%H:%M:%S"), hook=hook, too_large=big)
+    failed = failed_hooks(str(err).splitlines())  # F333: from the whole output (``hook`` keeps its last 25 lines)
+    pend.update(t=time.strftime("%Y-%m-%dT%H:%M:%S"), hook=hook, too_large=big, failed_hooks=failed)
     ledger.update(
         tid,
         status="COMMIT_PENDING",
@@ -1795,7 +1823,21 @@ def commit_only(spec: Spec, ledger: Ledger, tid: str) -> GateResult:
                 + (f": {', '.join(other)} (not named by the hook)" if other != ["?"] else "")
             )
             return res
-        res.lines.append(f"  changed after the gate, as the hook asked (F154): {', '.join(fixed)}")
+        failed = pend["failed_hooks"] if "failed_hooks" in pend else failed_hooks(pend.get("hook") or [])
+        if not failed or not set(failed) <= FORMAT_HOOKS:  # F333: a code change the hook asked for re-runs its units
+            why = (
+                f"  changed after the gate at the hook's request: {', '.join(fixed)}; the refusing hook "
+                f"({', '.join(failed) or 'not a pre-commit formatter'}) asked for a code change, so the units re-run "
+                f"(F333): `gate {tid} --continue` runs those on the changed code, then commits"
+            )
+            t = time.strftime("%Y-%m-%dT%H:%M:%S")
+            ledger.update(
+                tid, status="FAIL", commit_pending=None, reason=[why.strip()], history_add={"t": t, "status": "FAIL"}
+            )
+            res.verdict = "FAIL"
+            res.lines.append(why)
+            return res
+        res.lines.append(f"  changed after the gate, as the formatter asked (F154): {', '.join(fixed)}")
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
     ledger.update(tid, status="PASS", commit_pending=None, reason=[], history_add={"t": now, "status": "COMMITTED"})
     try:

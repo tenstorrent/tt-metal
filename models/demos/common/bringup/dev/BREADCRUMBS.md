@@ -3221,3 +3221,58 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   - test_e2e_runtime.py::test_no_runner_contract_test_takes_a_fixed_threshold: per model; xing40_a4b_d_p an explicit skip (owner 2026-12-03: "I don't care about the old models really... I will never run" xing); not fixed.
 - Rule (owner 2026-12-03), agents/bringup-engineer.md rule 22 and skill/bringup/SKILL.md section 4: never re-run
   correctness measurements of the committed default path; check recorded results before any device run.
+- NB.1 ran determinism and the cross-branch identity on the A/B 'off' side: the committed default path, already judged by DS.4P / DS.Z8. A side now runs only the timing items (profiles, positions, executed-layer performance tests) whether a resident runner serves the spec or not; the accept gate judges the change once (orchestrator.py ab_timing_only, the gate-on estimate, the report note). Selftest: test_perf_ab.py::test_an_ab_side_measures_timing_only_without_a_resident_runner_too. test_one_process.py::test_segments_with_their_own_switch_go_to_another_process expects the side's batches to hold the timing items only (no ladder rung).
+
+## F332 (2026-12-03): a gate commit takes every change under the task's paths, renames included
+
+- DS.4 (DeepSeek's ds41 batch B6): the agent's `git mv models/demos/moe_block ...` staged the old paths' deletions, and
+  the gate commit left them staged: core/gate.py `_commit_files` read the staged side with `git diff --cached
+  --name-only`, which applies git's rename detection and lists a rename by its new path only. It now passes
+  `--no-renames`, so a staged rename's both sides, a staged deletion and an unstaged deletion under the task's paths
+  all go into the commit (a path outside them stays out). core/stamps.py `_file_map` (the code key) reads `git diff HEAD`
+  the same way, so a moved file's old path no longer keeps its HEAD hash in the key.
+- Selftest: test_core.py::test_a_gate_commit_takes_staged_renames_and_every_deletion_under_its_paths.
+
+## F333 (2026-12-03): only a formatter's own edits commit without a re-run (F154 narrowed)
+
+- DS.3: the commit hook asked to replace a local div_up with tt::div_up in C++; F154 committed that code change
+  without re-running the gate's units. A refused commit now records the hooks pre-commit reported Failed
+  (`commit_pending.failed_hooks`, core/gate.py `failed_hooks`). Commit-only commits the files those hooks named without
+  a re-run only when every one is a formatter (FORMAT_HOOKS: black, isort, clang-format, end-of-file-fixer,
+  trailing-whitespace, mixed-line-ending, gersemi). After any other hook (or output with no hook id) the change is code:
+  the task goes from COMMIT_PENDING to FAIL with the reason, and `gate <task> --continue` re-runs the units on the
+  changed code, then commits. The orchestrator does that itself on resume (orchestrator.py step: gate, then the commit;
+  a failing re-run stops the task).
+- Selftests: test_core.py::test_a_code_change_a_hook_asked_for_reruns_the_units_before_the_commit,
+  test_commit_only_takes_a_fix_to_the_files_the_hook_named (a black refusal now), test_orchestrator.py::
+  test_resume_reruns_the_gate_after_a_code_change_a_hook_asked_for.
+
+## F334 (2026-12-03): a renamed copy's env reads are found through its recorded origin
+
+- F329 matched a copy's original by file name only: ds41/host/expert_upload.py (copied from
+  flat_routed_expert_ttnn/bank_major.py) kept being flagged for the pinned-limit read bank_major.py already had. A new
+  file under ttnn/ttnn/bringup/ now also counts an env-read line as already there when it is verbatim in any file at
+  base under its origin folders (testing/settings_lint.py `_origin_folders`, `_in_origin`): the paths on the "copied
+  from" / "moved from" lines of the README.md / CHANGELOG.md in its folder and each parent up to the namespace (what
+  fork_op.py writes), or in the file's own first 40 lines (a file in a shared folder such as <ns>/host). One git grep
+  per read line still flagged by F106 / F329; a read the copy adds, or one in a file with no origin, still counts.
+- ds41/host/expert_upload.py names its origin path and marks the read as plumbing (tt-metal's own runtime variable).
+- Selftest: test_model_settings.py::test_lint_finds_a_renamed_copys_original_through_its_recorded_origin.
+
+## F335 (2026-12-03): op-ready brings an op-gen op into the model's namespace
+
+- plan/op_export.py `ready` copied op-gen's delivered op into the flat ttnn/ttnn/bringup/<op> for every spec. For a spec
+  with forks.namespace it now goes into ttnn/ttnn/bringup/<ns>/<op> as ttnn.bringup.<ns>.<op>: fork_op.py's own
+  helpers (loaded from the framework's tree, never duplicated) make the namespace folder and its bringup_nanobind.cpp
+  submodule with its first op (`ensure_namespace`), register the op in the namespace's PYTHON_OPS (`register_python`),
+  write the README (`write_records`; op_export's CHANGELOG replaces fork_op's) and add the entry to the model's INDEX.md
+  section (`index_add`). Imports and kernel paths move to ttnn.bringup.<ns>.<op> / ttnn/bringup/<ns>/<op>; the task
+  briefs and `op-ready`'s output name the namespaced op. A spec without forks.namespace keeps the flat op.
+- Selftest: test_opgen.py::test_op_ready_puts_a_scoped_models_op_in_its_namespace_folder.
+
+## F336 (2026-12-03): rebase-bringup syncs a model's copies for that model only
+
+- skill/rebase-bringup/SKILL.md step 3 described syncing every flat fork to its source. Model folders
+  (ttnn/ttnn/bringup/<ns>/) are per-model copies: one is synced to its source (its Origin line) only for its own model,
+  the owner deciding per model, and re-verified with that model's tests. Legacy flat forks stay as they are (no sync;
+  only what the new base breaks is ported).

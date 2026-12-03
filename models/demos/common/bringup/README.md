@@ -180,7 +180,7 @@ the step runs on the CPU through `testing/cpu_bridge.py`. Launching op-gen is al
 $B op-requests --spec <spec>                          # requests and their status
 $B approve op-request <op> --spec <spec>              # an edit voids it
 $B op-export <op> --spec <spec>                       # prompt + golden suite into the op-gen tree; prints next steps
-$B op-ready <op> --from <clone>/ttnn/ttnn/operations --spec <spec>   # ttnn.bringup.<op>, tasks reset
+$B op-ready <op> --from <clone>/ttnn/ttnn/operations --spec <spec>   # ttnn.bringup.<ns>.<op> (forks.namespace; else ttnn.bringup.<op>), tasks reset
 $O resume --spec <spec>
 ```
 

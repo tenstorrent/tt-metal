@@ -2620,9 +2620,18 @@ class Orchestrator:
             self.led.update(tid, waiting=None)  # a person answered (approval, reset, resume): the task runs again
         if self.led.status(tid) == "COMMIT_PENDING":  # F149: its gate passed; only the commit is retried
             res = commit_only(self.spec, self.led, tid)
-            if res.verdict != "PASS":
+            if res.verdict != "PASS" and self.led.status(tid) == "COMMIT_PENDING":
                 raise CommitPending(tid, res.summary())
-            self.echo(f"  [{tid}] committed without a re-run -> {res.commit}")
+            if res.verdict != "PASS":  # F333: code changed at a hook's request: its units re-run, then the commit
+                self.echo(f"  [{tid}] changed at the hook's request: the gate re-runs the units on the changed code")
+                res = self.gate(tid)
+                if res.verdict != "PASS":
+                    why = f"the re-run after the hook-requested change failed (F333): fix it, then `gate {tid}`"
+                    self.led.update(tid, status="STOPPED", reason=[why], history_add={"t": now(), "status": "STOPPED"})
+                    self.echo(f"  [{tid}] STOPPED: {why}")
+                    return STOPPED
+            else:
+                self.echo(f"  [{tid}] committed without a re-run -> {res.commit}")
             return self._human(task, self.needs_human(task)) if self.needs_human(task) else self._after(task)
         if task.get("tests") and not task.get("frozen"):
             reason = self.freeze_tests(task)
