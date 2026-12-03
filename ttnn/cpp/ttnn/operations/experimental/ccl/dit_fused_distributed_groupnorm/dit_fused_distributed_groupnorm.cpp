@@ -43,7 +43,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
     const std::optional<ttnn::Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis) {
+    std::optional<uint32_t> second_cluster_axis,
+    float padded_to_real_ratio) {
     // Always launch the fused device op. Width-1 runs local PRE+POST (no fabric);
     // width>1 runs PRE → fabric AG → POST. Packed RM γ/β + input_mask (same as ttnn.group_norm).
     return ttnn::prim::dit_fused_distributed_groupnorm(
@@ -62,7 +63,8 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
         persistent_output_buffer,
         subdevice_id,
         fused_activation,
-        second_cluster_axis);
+        second_cluster_axis,
+        padded_to_real_ratio);
 }
 
 std::optional<ttnn::Tensor> dit_fused_distributed_groupnorm_create_stats_buffer(
