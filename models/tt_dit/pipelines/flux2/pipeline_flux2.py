@@ -40,14 +40,14 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-# The image sizes (width, height) a pipeline supports by default: the square sizes the inference
-# server offers. Other sizes work where the fused group norm accepts each
-# device's share of the latents, a whole number of tiles of pixels.
+# The image sizes (width, height) traced calls accept by default: the square
+# sizes the inference server offers. Untraced calls take other sizes too (see
+# `Flux2Pipeline.__init__`).
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 
-# Untraced, `__call__` takes any size whose sides are multiples of
-# _SIDE_MULTIPLE pixels (one token) and at least _MIN_SIDE, up to the pipeline's
-# `max_pixels`.
+# Untraced, `__call__` takes sizes whose sides are multiples of _SIDE_MULTIPLE
+# pixels (one token) and at least _MIN_SIDE, up to the pipeline's `max_pixels`,
+# where the tokens split over the SP devices.
 _SIDE_MULTIPLE = 16
 _MIN_SIDE = 256
 
@@ -166,17 +166,18 @@ class Flux2Pipeline(PipelineAPIMixin):
     ) -> None:
         """Build the pipeline.
 
-        Untraced, ``__call__`` takes any size (width, height) whose sides are
+        Untraced, ``__call__`` takes a size (width, height) whose sides are
         multiples of 16 pixels and at least 256, with at most ``max_pixels``
-        pixels, by default those of the largest of ``resolutions``. Traced, it
+        pixels, by default those of the largest of ``resolutions``, and whose
+        tokens, with those of a reference image, leave every SP device some
+        (`_token_rows`). On four SP devices that rules out text-to-image sizes
+        of 257 to 288 tokens, such as 256x272. Traced, it
         takes the sizes of ``resolutions``. ``width`` and ``height`` give the
         default size. The default size is warmed up here, and with
         ``trace_warmup`` every size of ``resolutions``, untraced and traced.
         """
         self._resolutions = tuple(resolutions)
         self._max_pixels = max_pixels if max_pixels is not None else max(w * h for w, h in self._resolutions)
-        for w, h in self._resolutions:
-            self._check_size(width=w, height=h)
         if (width, height) not in self._resolutions:
             msg = f"the default size {width}x{height} is not one of the resolutions {self._resolutions}"
             raise ValueError(msg)
@@ -233,6 +234,9 @@ class Flux2Pipeline(PipelineAPIMixin):
         self._num_channels_latents = 32
         self._patch_size = 2
         self._vae_scale_factor = 8
+        for w, h in self._resolutions:
+            for edit in (False,) if dynamic_load else (False, True):
+                self._check_size(width=w, height=h, edit=edit)
 
         if num_heads % parallel_config.tensor_parallel.factor != 0:
             padding_config = PaddingConfig.from_tensor_parallel_factor(
@@ -415,7 +419,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         call."""
         return self._max_pixels
 
-    def _check_size(self, *, width: int, height: int) -> None:
+    def _check_size(self, *, width: int, height: int, edit: bool) -> None:
         if width % _SIDE_MULTIPLE or height % _SIDE_MULTIPLE:
             msg = f"{width}x{height}: the sides must be multiples of {_SIDE_MULTIPLE} pixels"
             raise ValueError(msg)
@@ -425,6 +429,16 @@ class Flux2Pipeline(PipelineAPIMixin):
         if width * height > self._max_pixels:
             msg = f"{width}x{height}: more than the {self._max_pixels} pixels the pipeline was built for"
             raise ValueError(msg)
+        token = self._vae_scale_factor * self._patch_size
+        tokens = (width // token) * (height // token)
+        if edit:
+            reference_width, reference_height = self._reference_size(width=width, height=height)
+            tokens += (reference_width // token) * (reference_height // token)
+        try:
+            self._token_rows(tokens)
+        except ValueError as e:
+            msg = f"{width}x{height}{' with a reference image' if edit else ''}: {e}"
+            raise ValueError(msg) from None
 
     def _largest_sizes(self) -> list[tuple[int, int]]:
         """Return, for each width that `__call__` accepts, the size (width,
@@ -481,6 +495,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         width: int = 1024,
         height: int = 1024,
         resolutions: Sequence[tuple[int, int]] = _DEFAULT_RESOLUTIONS,
+        max_pixels: int | None = None,
         is_fsdp: bool = False,
         dynamic_load: bool = False,
         trace_warmup: bool = False,
@@ -538,6 +553,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             width=width,
             height=height,
             resolutions=resolutions,
+            max_pixels=max_pixels,
             is_fsdp=is_fsdp,
             dynamic_load=dynamic_load,
             trace_warmup=trace_warmup,
@@ -562,8 +578,8 @@ class Flux2Pipeline(PipelineAPIMixin):
     ) -> list[Image.Image]:
         """Generate an image, or edit one if ``images`` holds a reference image.
 
-        ``width`` and ``height`` default to the size the pipeline was created with and must be one
-        of ``resolutions``. The reference image is center-cropped to the output's aspect ratio and
+        ``width`` and ``height`` default to the size the pipeline was created with. Untraced they
+        can be any size `__init__` describes, traced one of ``resolutions``. The reference image is center-cropped to the output's aspect ratio and
         resized to the output size, at most one megapixel. Each size gets its own
         traces, with and without a reference, captured on the first traced call.
         """
@@ -577,7 +593,7 @@ class Flux2Pipeline(PipelineAPIMixin):
 
         width = width if width is not None else self._width
         height = height if height is not None else self._height
-        self._check_size(width=width, height=height)
+        self._check_size(width=width, height=height, edit=reference_image is not None)
         if traced and (width, height) not in self._resolutions:
             msg = f"traced, {width}x{height} is not one of the resolutions {self._resolutions}"
             raise ValueError(msg)
