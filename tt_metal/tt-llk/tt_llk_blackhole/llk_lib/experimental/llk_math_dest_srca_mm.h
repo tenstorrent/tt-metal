@@ -31,6 +31,7 @@ template <MathFidelity math_fidelity, std::uint32_t in0_rows>
 inline void _llk_math_dest_srca_mm_init_()
 {
     static_assert(in0_rows == 8 || in0_rows == 16 || in0_rows == 32, "dest_srca_mm: in0_rows must be 8, 16 or 32");
+    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(true);
     _llk_math_matmul_init_<math_fidelity>(in0_rows, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, in0_rows == 8);
 
     // MOVD2A and the zero-flag clears address DEST and SrcA directly.
@@ -88,9 +89,12 @@ inline void _llk_math_dest_srca_mm_codes_post_(const std::uint32_t dst_index, co
  * @param num_faces: Faces of the unpacked tile, values = <1/2/4>
  * @note A copy must not overlap @ref _llk_math_dest_srca_mm_: while it runs, the unpacker has SrcA's address swizzle
  *       off. Wait for it first.
+ * @note Needs a 32-bit DEST: four tiles per bank of the zero-flag clear.
  */
 inline void _llk_math_dest_srca_mm_unpack_wait_(const std::uint32_t dst_index, const std::uint32_t num_faces)
 {
+    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(true);
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     math::math_unpack_to_dest_tile_ready();
     // The math offset selects the bank, the index the tile within it.
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
