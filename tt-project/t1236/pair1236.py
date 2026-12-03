@@ -24,9 +24,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 X = Path(os.environ.get("T1236_X", "/home/smarton/fasth3/private/two-pass-erosmax"))
-PIC = "/home/smarton/fasth3/data/t1236/frames/ex4-first.png"
+# T1236_PIC and T1236_WIN (JSON, with a "text" window) set another case's start picture and windows (the follow-up cells).
+PIC = os.environ.get("T1236_PIC", "/home/smarton/fasth3/data/t1236/frames/ex4-first.png")
 W, H, FPS, GAIN = 1344, 768, 24, 8
 WIN = {"text": (1150, 300, 192), "leaves": (0, 270, 192)}
+if os.environ.get("T1236_WIN"):
+    WIN = {k: tuple(int(i) for i in v) for k, v in json.loads(os.environ["T1236_WIN"]).items()}
+    assert "text" in WIN and all(len(v) == 3 for v in WIN.values()), WIN
 FONT = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
 SMALL = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 11)
 
