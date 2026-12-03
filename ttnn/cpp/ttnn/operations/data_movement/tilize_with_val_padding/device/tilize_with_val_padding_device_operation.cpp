@@ -130,8 +130,7 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     }
     // The kernels take the counts at run time and the buffers and page sizes
     // follow the row widths, so of the shapes only the last dims and the ranks
-    // stay in. enough_space_width steers no factory here, and the pad value is
-    // a runtime arg.
+    // stay in. The pad value is a runtime arg.
     const auto& layout = input_tensor.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
         factory.index(),
