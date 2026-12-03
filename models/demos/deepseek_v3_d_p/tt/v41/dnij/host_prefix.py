@@ -221,6 +221,33 @@ class HostPrefix:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.rt.mesh_device),
         )
 
+    def _export_carries(self, parts, nkv, wins):
+        """DS41F-0183 lean restore 2: the window export's input for each restored window layer, prepared on the host --
+        the record's ring rows [end - 128, end) (natural order, ``_ring_natural``'s last 128 rows) are exactly the 128-row
+        carry the export reads back from their snapshot after ``write_snapshot``. swa layers: the carry as is, key
+        ("xs", layer); csa layers under CP2: kv_export._chip_major(carry, 8)'s two 64-row halves (a row permutation),
+        keys ("xc", layer, half). Empty (the old device path) off the device, without CP2, or if the runtime has no
+        ``_export_windows_restored``."""
+        rt = self.rt
+        if getattr(rt, "_export_windows_restored", None) is None or _model_tt() is None:
+            return []
+        from models.demos.deepseek_v3_d_p.tt.v41.kv_export import cp2_split
+
+        if not cp2_split():
+            return []
+        out = []
+        for idx, i in enumerate(wins):
+            p = parts[nkv + idx]
+            if tuple(p.shape) != (192, 512):
+                return []  # (an unexpected record shape: the device path)
+            carry = p[64:192]
+            if rt.cfg.role(i).mode == "swa":
+                out.append((("xs", i), carry.contiguous()))
+            else:
+                halves = carry.reshape(8, 2, 8, 512).permute(1, 0, 2, 3).reshape(2, 64, 512)
+                out += [(("xc", i, 0), halves[0].contiguous()), (("xc", i, 1), halves[1].contiguous())]
+        return out
+
     def _bulk(self, st, parts, nkv, wins, end) -> dict:
         """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
         pieces keep their shape; a window piece becomes its ring's ``ring_upload_rows`` arrangement [1, 1, RING, 512].
@@ -237,6 +264,8 @@ class HostPrefix:
             if h.dtype != torch.bfloat16:  # (records hold bf16 rows: _ring_natural / the writer taps' bf16 rows_rm)
                 raise ValueError(f"host prefix: piece {k} is {h.dtype}; the bulk batch is bf16")
             groups.setdefault(int(h.shape[-1]), []).append((k, h, shape))
+        for key, rows in self._export_carries(parts, nkv, wins):
+            groups.setdefault(int(rows.shape[-1]), []).append((key, rows, (1, 1) + tuple(rows.shape)))
         check = _flag(ENV_CHECK, "0")
         dev = {}
         try:
@@ -245,7 +274,7 @@ class HostPrefix:
                 try:
                     for (k, h, shape), o in zip(items, offs):
                         dev[k] = _rows(full, o, o + int(h.shape[0]), shape)
-                        if check:
+                        if check and not isinstance(k, tuple):  # (export carries: the fixture byte-compares the export)
                             ref = self._upload_one(h.reshape(shape))
                             try:
                                 if not _same_on_every_chip(dev[k], ref):
@@ -263,7 +292,7 @@ class HostPrefix:
         return dev
 
     def _restore(self, kv, slot, start, end, ids, parts):
-        from .runtime import _Chunk
+        pass
 
         rt = self.rt
         st = rt.inner.state(kv.their, slot)
@@ -281,6 +310,20 @@ class HostPrefix:
         if len(parts) != nkv + len(wins):
             raise ValueError(f"host prefix: a record of {len(parts)} pieces, the model needs {nkv} + {len(wins)}")
         dev = self._bulk(st, parts, nkv, wins, end) if _flag(ENV_BULK, "1") else None
+        xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
+        try:
+            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev)
+            if xw:
+                rt._export_windows_restored(st, slot, end, kv.export, xw)
+            else:
+                rt._export_windows(st, slot, end, True, False, kv.export)
+        finally:
+            for t in xw.values():  # (an error part way: the carries not handed over yet)
+                ttnn.deallocate(t)
+
+    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev):
+        from .runtime import _Chunk
+
         try:
             rt._ctx = ctx = _Chunk(slot, start, end, kv.export)
             try:
@@ -317,4 +360,3 @@ class HostPrefix:
         # Contiguous hits start at zero. Each hit replaces its range of history before deriving the engram tails.
         previous = st.history[:start] if start else ids[:0]
         st.load_tokens(torch.cat((previous, ids)).long())
-        rt._export_windows(st, slot, end, True, False, kv.export)

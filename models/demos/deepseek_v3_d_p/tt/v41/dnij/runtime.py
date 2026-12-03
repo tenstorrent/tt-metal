@@ -603,6 +603,54 @@ class DnijPortRuntime:
             )
 
     # ---- windows --------------------------------------------------------------------------------------------------------
+    def _export_windows_restored(self, st, slot: int, end: int, exp, xw: dict) -> None:
+        """``_export_windows(st, slot, end, skip=True, snap=False)`` for a host-prefix RESTORED chunk (DS41F-0183 lean
+        restore 2), its export input from the record instead of the device: ``xw`` holds, uploaded with the record, each
+        window layer's 128-row carry (positions [end - 128, end): ("xs", layer), bf16 ROW_MAJOR) or, for csa layers under
+        CP2, its chip-major halves (("xc", layer, half), [1, 1, 64, 512]) -- the bytes the old path makes on the device
+        from their snapshot (slice -> TILE -> _chip_major -> slice -> ROW_MAJOR, all exact moves). Their snapshot is
+        still rewritten (their private state) and must hold every row (it does after the ring load); the swa layers keep
+        TILE + bfp8 + fill; the csa halves go straight to the writer's update_padded_kv_cache. Consumes ``xw``'s tensors.
+        """
+        row0 = (int(end) - SNAP) % RING
+        half = RING // 2
+        for i, rewrite in window_layers(self.layer_ids, self.decoder_set, True, False, self.windows):
+            c = st.window[i]
+            if rewrite:
+                c.write_snapshot(int(end))
+            if c.snap_cap != int(end):
+                raise RuntimeError(f"dnij port: layer {i} snapshot at cap {c.snap_cap}, the chunk ends at {end}")
+            if c.snap_missing is not None:
+                raise RuntimeError(f"dnij port: restored layer {i} snapshot rows {c.snap_missing} not held")
+            if self.cfg.role(i).mode == "swa":
+                rows = xw.pop(("xs", i))
+                carry = ttnn.to_layout(rows, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(rows)
+                blk = ttnn.typecast(carry, ttnn.bfloat8_b)
+                ttnn.deallocate(carry)
+                ttnn.kv_cache.fill_cache_for_user_(exp.swa, blk, exp.swa_batch(slot, i), update_idx=row0)
+                ttnn.deallocate(blk)
+                continue
+            b = exp.win_batch(slot, i)
+            for h in range(2):
+                t = xw.pop(("xc", i, h))
+                row = h * half + row0 // 2
+                piece = self.writer._piece_rows(64, row, int(exp.win.shape[2]))
+                pieces = (
+                    [t]
+                    if piece == 64
+                    else [ttnn.slice(t, [0, 0, j * piece, 0], [1, 1, (j + 1) * piece, 512]) for j in range(64 // piece)]
+                )
+                try:
+                    self.writer._write_rm_pieces(exp.win, pieces, b, row)
+                finally:
+                    for p in pieces:
+                        ttnn.deallocate(p)
+                    if t.is_allocated():
+                        ttnn.deallocate(t)
+        if xw:
+            raise RuntimeError(f"dnij port: restored window carries left over: {sorted(xw)}")
+
     def _export_windows(self, st, slot: int, end: int, skip: bool, snap: bool, exp) -> None:
         row0 = (int(end) - SNAP) % RING
         for i, rewrite in window_layers(self.layer_ids, self.decoder_set, skip, snap, self.windows):
