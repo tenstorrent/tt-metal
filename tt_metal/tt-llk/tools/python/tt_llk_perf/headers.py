@@ -5,11 +5,12 @@
 types.h gives the ordinal -> name table the firmware tags records with; <arch>.h gives (bank, select) -> name.
 """
 
+import functools
 import importlib.util
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Optional
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -340,3 +341,103 @@ def riscv_event_select(arch, kind, names, include_dir=None) -> int:
             )
         select |= event
     return select
+
+
+# NoC interface (NIU) counters: noc_counters_types.h has the names, groups and the {name, status register index, group}
+# table in capture order, noc_counters_<arch>.h the data word size and NoC count.
+_NOC_ARCH_HEADERS = {
+    "blackhole": ("noc_counters_tt1xx.h", "noc_counters_blackhole.h"),
+    "wormhole": ("noc_counters_tt1xx.h", "noc_counters_wormhole.h"),
+    "wormhole_b0": ("noc_counters_tt1xx.h", "noc_counters_wormhole.h"),
+    "quasar": ("noc_counters_quasar.h",),
+}
+NOC_GROUPS = ("MASTER", "SLAVE", "ATOMIC")
+_NOC_ENTRY = re.compile(
+    r"\{\s*NocCounter::(\w+)\s*,\s*(0[xX][0-9a-fA-F]+|\d+)\s*,\s*NocGroup::(\w+)\s*\}"
+)
+_NOC_TABLE_DECL = re.compile(
+    r"std::array<\s*Entry\s*,\s*(\d+)\s*>\s+noc_counters\b[^=;]*="
+)
+
+
+class NocEntry(NamedTuple):
+    name: str
+    reg: int
+    group: str
+
+
+class NocTable(NamedTuple):
+    entries: Tuple[NocEntry, ...]
+    num_nocs: int
+    word_bytes: int
+
+
+def noc_counter_names(include_dir=None) -> List[str]:
+    """NocCounter enumerator names in declaration order (UNDEF first), parsed from noc_counters_types.h."""
+    header = find_include_dir(include_dir) / "noc_counters_types.h"
+    names = parse_enum(header.read_text(), "NocCounter")
+    if not names:
+        raise ValueError(f"enum NocCounter in {header} parsed empty")
+    return [names[i] for i in sorted(names)]
+
+
+def _noc_constant(text: str, name: str, header) -> int:
+    match = re.search(rf"\b{name}\s*=\s*(0[xX][0-9a-fA-F]+|\d+)", text)
+    if match is None:
+        raise ValueError(f"{header}: constant {name} not found")
+    return int(match.group(1), 0)
+
+
+def noc_counter_table(arch, include_dir=None) -> NocTable:
+    """Capture-order counter table, NoC count and data word bytes of one arch. Parsed once per (arch, include_dir)."""
+    arch = normalize_arch(arch)
+    if arch not in _NOC_ARCH_HEADERS:
+        raise ValueError(
+            f"unknown arch {arch!r}; expected one of {sorted(_NOC_ARCH_HEADERS)}"
+        )
+    return _noc_counter_table(arch, None if include_dir is None else Path(include_dir))
+
+
+@functools.lru_cache(maxsize=None)
+def _noc_counter_table(arch, include_dir) -> NocTable:
+    base = find_include_dir(include_dir)
+    names = _NOC_ARCH_HEADERS[arch]
+    text = "\n".join(_strip_comments((base / n).read_text()) for n in names)
+    types = base / "noc_counters_types.h"
+    table_text = _strip_comments(types.read_text())
+    decl = _NOC_TABLE_DECL.search(table_text)
+    if decl is None:
+        raise ValueError(f"{types}: no noc_counters table found")
+    chunk = table_text[decl.end() :].split("}};", 1)[0]
+    entries = tuple(NocEntry(n, int(r, 0), g) for n, r, g in _NOC_ENTRY.findall(chunk))
+    if len(entries) != int(decl.group(1)):
+        raise ValueError(
+            f"noc_counters: parsed {len(entries)} entries but the array declares {decl.group(1)}"
+        )
+    where = " or ".join(names)
+    return NocTable(
+        entries,
+        _noc_constant(text, "NIU_NOCS", where),
+        _noc_constant(text, "NIU_DATA_WORD_BYTES", where),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _noc_marker_ids(include_dir):
+    types = find_include_dir(include_dir) / "noc_counters_types.h"
+    text = _strip_comments(types.read_text())
+    return tuple(
+        _noc_constant(text, n, types)
+        for n in ("MARKER_HEADER_ID", "MARKER_PAIR_ID_BASE", "MARKER_MAX_PAIRS")
+    )
+
+
+def noc_marker_ids(include_dir=None) -> Tuple[int, int, int]:
+    """(header marker id, pair marker id base, max pairs) of the NoC counter capture, from noc_counters_types.h."""
+    return _noc_marker_ids(None if include_dir is None else Path(include_dir))
+
+
+def noc_selected_counters(arch, group_mask, include_dir=None) -> List[NocEntry]:
+    """Entries of the groups a mask selects (bit n is NOC_GROUPS[n]), in capture order."""
+    table = noc_counter_table(arch, include_dir)
+    return [e for e in table.entries if (group_mask >> NOC_GROUPS.index(e.group)) & 1]

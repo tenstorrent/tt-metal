@@ -16,6 +16,8 @@ from loguru import logger
 try:
     from tt_llk_perf import metrics as _mc
     from tt_llk_perf import riscv_metrics as _riscv_metrics
+
+    from tt_llk_perf import noc_counters as _noc_counters
     from tt_llk_perf import riscv_pmc as _riscv_pmc
     from tt_llk_perf.headers import counter_type_names, num_neos
 except ModuleNotFoundError:
@@ -23,6 +25,8 @@ except ModuleNotFoundError:
     sys.path.append(str(Path(__file__).resolve().parents[2] / "tt_metal" / "tt-llk" / "tools" / "python"))
     from tt_llk_perf import metrics as _mc
     from tt_llk_perf import riscv_metrics as _riscv_metrics
+
+    from tt_llk_perf import noc_counters as _noc_counters
     from tt_llk_perf import riscv_pmc as _riscv_pmc
     from tt_llk_perf.headers import counter_type_names, num_neos
 
@@ -317,19 +321,21 @@ RISCV_PMC_REPORT_IDS = ("device_id", "run_host_id", "core_x", "core_y", "risc_ty
 RISCV_PMC_REPORT_RAW = ("mcycle", "minstret", "event3", "event4", "event5", "event6")
 
 
-def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
-    """Write RISCV_PMC_REPORT_NAME next to the ops report: one row per launch and core, from the device log's RISC-V
-    monitor markers. Returns None and writes nothing when the log has none."""
+def _read_marker_log(device_log_path: Path, marker_ids, with_zones: bool = False):
+    """The architecture and the TS_DATA marker rows with the given timer ids of a device log, the kernel and firmware zone
+    starts too with with_zones. None when the log is missing or has no such marker."""
     device_log_path = Path(device_log_path)
     if not device_log_path.is_file():
         return None
     with device_log_path.open() as f:
         arch = f.readline().split(",")[0].replace("ARCH:", "").strip()
     log = pd.read_csv(device_log_path, skiprows=1, skipinitialspace=True, na_filter=False)
-    is_marker = (log["type"] == "TS_DATA") & log["timer_id"].isin(_riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS)
+    is_marker = (log["type"] == "TS_DATA") & log["timer_id"].isin(marker_ids)
     if not is_marker.any():
         return None
-    is_zone = (log["type"] == "ZONE_START") & log["zone name"].str.endswith(("-KERNEL", "-FW"))
+    keep = is_marker
+    if with_zones:
+        keep = keep | ((log["type"] == "ZONE_START") & log["zone name"].str.endswith(("-KERNEL", "-FW")))
     rows = [
         {
             "device_id": r["PCIe slot"],
@@ -343,8 +349,18 @@ def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[
             "zone_name": r["zone name"],
             "type": r["type"],
         }
-        for _, r in log[is_marker | is_zone].iterrows()
+        for _, r in log[keep].iterrows()
     ]
+    return arch, rows
+
+
+def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
+    """Write RISCV_PMC_REPORT_NAME next to the ops report: one row per launch and core, from the device log's RISC-V
+    monitor markers. Returns None and writes nothing when the log has none."""
+    marker_log = _read_marker_log(device_log_path, _riscv_pmc.MARKER_IDS + _riscv_pmc.UPPER_MARKER_IDS, with_zones=True)
+    if marker_log is None:
+        return None
+    arch, rows = marker_log
     df = decode_riscv_pmc_markers(rows, arch)
     if df is None:
         return None
@@ -361,6 +377,67 @@ def write_riscv_pmc_report(device_log_path: Path, out_folder: Path) -> Optional[
     out_path = Path(out_folder) / RISCV_PMC_REPORT_NAME
     df.to_csv(out_path, index=False)
     logger.info(f"RISC-V PMC report generated at: {out_path}")
+    return out_path
+
+
+def decode_noc_counter_markers(rows: List[Dict[str, Any]], device_arch: str) -> Optional[pd.DataFrame]:
+    """One row per tile launch and NoC from the NoC interface counter markers of a device log; tt_llk_perf/noc_counters.py
+    has the marker layout.
+
+    Each row is a dict with device_id (the PCIe slot column), run_host_id, core_x, core_y, risc_type, marker_id,
+    record_time and data. A launch with a pair missing (a full profiler buffer) is skipped.
+    """
+    out = []
+    for (device_id, run_host_id, core_x, core_y, risc_type, time), by_id in _noc_counters.group_launches(rows).items():
+        if not _noc_counters.capture_core(device_arch, risc_type) or _noc_counters.HEADER_MARKER_ID not in by_id:
+            continue
+        pairs = {
+            marker_id - _noc_counters.PAIR_MARKER_ID_BASE: data
+            for marker_id, data in by_id.items()
+            if marker_id != _noc_counters.HEADER_MARKER_ID
+        }
+        try:
+            decoded = _noc_counters.decode_noc_launch(
+                device_arch, _noc_counters.unpack_launch(by_id[_noc_counters.HEADER_MARKER_ID], pairs)
+            )
+        except ValueError as e:
+            logger.warning("Skipping NoC counter launch at {} core {},{}: {}", time, core_x, core_y, e)
+            continue
+        for noc, counts in decoded["counts"].items():
+            out.append(
+                {
+                    "device_id": device_id,
+                    "run_host_id": run_host_id,
+                    "core_x": core_x,
+                    "core_y": core_y,
+                    "risc_type": risc_type,
+                    "record time": time,
+                    "noc": noc,
+                    "word_bytes": decoded["word_bytes"],
+                    **counts,
+                    **decoded["metrics"][noc],
+                }
+            )
+    return pd.DataFrame(out) if out else None
+
+
+NOC_COUNTERS_REPORT_NAME = "noc_counters_report.csv"
+
+
+def write_noc_counters_report(device_log_path: Path, out_folder: Path) -> Optional[Path]:
+    """Write NOC_COUNTERS_REPORT_NAME next to the ops report: one row per launch, core and NoC, from the device log's NoC
+    counter markers. Returns None and writes nothing when the log has none."""
+    marker_log = _read_marker_log(device_log_path, _noc_counters.MARKER_IDS)
+    if marker_log is None:
+        return None
+    arch, rows = marker_log
+    df = decode_noc_counter_markers(rows, arch)
+    if df is None:
+        return None
+    names = {"device_id": "device", "run_host_id": "run host id", "core_x": "core x", "core_y": "core y"}
+    out_path = Path(out_folder) / NOC_COUNTERS_REPORT_NAME
+    df.rename(columns={**names, "risc_type": "RISC"}).to_csv(out_path, index=False)
+    logger.info(f"NoC counters report generated at: {out_path}")
     return out_path
 
 

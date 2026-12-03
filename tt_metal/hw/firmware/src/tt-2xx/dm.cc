@@ -19,6 +19,7 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
 #include "internal/profiler/riscv_pmc.hpp"
+#include "internal/profiler/noc_counters.hpp"
 #include "api/kernel_thread_globals.h"
 #include "internal/tt-2xx/machine_external_interrupts.h"
 #include "internal/tt-2xx/worker_go_signalling.h"
@@ -487,6 +488,10 @@ extern "C" uint32_t _start1() {
                     mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
                 }
 
+                // The NoC window opens first so its register reads fall in neither the Tensix counter window nor the
+                // RISC-V monitor window.
+                NocCountersBegin();
+                NocCountersReserve();
                 // The counter window runs from here to StopPerfCounters after wait_subordinates.
                 StartPerfCounters();
                 RiscvPmcBegin();
@@ -534,6 +539,7 @@ extern "C" uint32_t _start1() {
                 }
                 wait_subordinates_and_finish_dfbs(implicit_sync_txn_ids);
                 RiscvPmcEnd();
+                NocCountersEnd();
 
                 // Every TRISC is done: the window spans the whole kernel and the TRISC profiler buffers are final.
                 StopPerfCounters();
