@@ -480,6 +480,9 @@ class Qwen3VlTextEncoder(Module):
     def create_rope_tensors(
         self, batch_size: int, sequence_length: int, attention_mask: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._fused_rope and batch_size != 1:
+            msg = f"fused_rope takes batch 1 (rotary_embedding_llama needs batch-1 RoPE tables), got {batch_size}"
+            raise ValueError(msg)
         cos, sin = create_rope_tensors(
             batch_size,
             sequence_length,
