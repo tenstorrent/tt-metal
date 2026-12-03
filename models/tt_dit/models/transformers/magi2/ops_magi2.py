@@ -126,6 +126,36 @@ def sink_tensor(sink: torch.Tensor, scale: float, mesh_device, tp_axis: int | No
     )
 
 
+# The ring attention's persistent K / V gather buffers. Default (MAGI2_RING_SLOTS=0): CCLManager's ag ping-pong pair,
+# which K and V share when their shapes match (K takes one buffer, V the other, on every call), so consecutive
+# attention calls gather into the same buffers, and the op has no receiver-ready barrier: a device that runs ahead into
+# the next attention can overwrite a peer's K / V while the peer still reads them. MAGI2_RING_SLOTS=N (>= 2): K and V
+# each rotate over their own N buffers (a call's buffers are reused N calls later).
+import os as _os
+
+RING_SLOTS = int(_os.environ.get("MAGI2_RING_SLOTS", "0"))
+_RING_POOL: dict[tuple, list] = {}
+
+
+def _ring_buffer(ccl_manager, t: ttnn.Tensor, sp_axis: int, kind: str) -> ttnn.Tensor:
+    if RING_SLOTS < 2:
+        return ccl_manager.get_ag_ping_pong_buffer(t.shape, 2, sp_axis)
+    mesh_device = t.device()
+    shape = list(t.shape)
+    shape[2] *= mesh_device.shape[sp_axis]
+    key = (id(mesh_device), kind, tuple(shape), sp_axis)
+    pool = _RING_POOL.get(key)
+    if pool is None:
+        ttnn.synchronize_device(mesh_device)
+        bufs = [ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device,
+                                               ttnn.DRAM_MEMORY_CONFIG) for _ in range(RING_SLOTS)]  # fmt: skip
+        ttnn.synchronize_device(mesh_device)
+        pool = _RING_POOL[key] = [bufs, 0]
+    bufs, i = pool
+    pool[1] = (i + 1) % len(bufs)
+    return bufs[i]
+
+
 def ring_attention_with_sink(
     q: ttnn.Tensor,
     k: ttnn.Tensor,
@@ -150,8 +180,8 @@ def ring_attention_with_sink(
         None,
         None,
         None,
-        persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis),
-        persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis),
+        persistent_output_buffer_k=_ring_buffer(ccl_manager, k, sp_axis, "k"),
+        persistent_output_buffer_v=_ring_buffer(ccl_manager, v, sp_axis, "v"),
         joint_strategy="rear",
         logical_n=logical_n,
         program_config=program_config,
