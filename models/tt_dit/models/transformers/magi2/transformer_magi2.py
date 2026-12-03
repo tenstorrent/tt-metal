@@ -2677,13 +2677,14 @@ class Magi2PreviewTransformer(Module):
                     bf16_swiglu=get("BF16_SWIGLU", "0") == "1",
                     bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"),
                     expk_fidelity=fid("EXPK", "HiFi4") if get("EXPK", "HiFi4") != "0" else None,
-                    moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "0") == "1")  # fmt: skip
+                    moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "0") == "1",
+                    lofi_linears=[s for s in get("LOFI", "").split("/") if s])  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
                           fused_qk=None, bf16_swiglu: bool = False, bf8_hidden: bool = False,
                           sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
-                          mm_bf8: bool = False) -> None:  # fmt: skip
+                          mm_bf8: bool = False, lofi_linears=()) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -2701,7 +2702,9 @@ class Magi2PreviewTransformer(Module):
         tiered path only). MAGI2_LP_EXPK=HiFi4 (default; HiFi2 / LoFi no faster) / HiFi2 / LoFi,
         0 = the fused op; `moe_kcat`: the MoE output linears as one K-concatenated matmul (MOE_KCAT) with bf8 weights
         too (MAGI2_LP_KCAT=1, default);
-        `mm_bf8`: the MM matmul blockings for bf8 weights too (MAGI2_LP_MM; process-wide, off when LP is off).
+        `mm_bf8`: the MM matmul blockings for bf8 weights too (MAGI2_LP_MM; process-wide, off when LP is off);
+        `lofi_linears`: linears whose attribute name contains one of these strings at LoFi instead of `fidelity`
+        (MAGI2_LP_LOFI="qkv/fc1", "/"-separated; the MoE output K-concat follows merge_linear).
         May be called again with other settings (bf8 weights, once set, stay bf8)."""
         dev = self.layout.mesh_device
         expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
@@ -2719,14 +2722,15 @@ class Magi2PreviewTransformer(Module):
 
         lm.MM_BF8["on"] = mm_bf8
 
-        def walk(m):
-            yield m
-            for _, c in m.named_children():
-                yield from walk(c)
+        def walk(m, name=""):
+            yield name, m
+            for n, c in m.named_children():
+                yield from walk(c, n)
 
-        for mod in walk(self):
+        lofi_cfg = mk(ttnn.MathFidelity.LoFi)
+        for name, mod in walk(self):
             if isinstance(mod, MagiLinear) and mod.weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
-                mod.compute = cfg
+                mod.compute = lofi_cfg if any(s in name for s in lofi_linears) else cfg
                 if bf8_weights and mod.weight.dtype == ttnn.bfloat16:
                     w = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
                     mod.weight.dtype = ttnn.bfloat8_b
@@ -2756,7 +2760,7 @@ class Magi2PreviewTransformer(Module):
                               "fused_norm": fused_norm, "fused_qk": fused_qk, "bf16_swiglu": bf16_swiglu, "bf8_hidden": bf8_hidden,
                               "sdpa_fidelity": str(sdpa_fidelity),
                               "expk_fidelity": None if expk_fidelity is None else str(expk_fidelity),
-                              "moe_kcat": moe_kcat, "mm_bf8": mm_bf8}  # fmt: skip
+                              "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears)}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:
