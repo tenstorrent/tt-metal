@@ -5,10 +5,10 @@
 # by one more that renders the rest (the driver skips kept clips). A job cancelled or expired in the queue never
 # started and is no try. Before each submit the chain waits for host memory (MemAvailable): the CPU references hold
 # about 135 GB each and blx04 serves users. No export and no measure runs here.
-# The task's cap is 5 jobs over all its chains. From tt-project/t1161/chain1161.sh. Launch: ttp detach --idle-ok "waits on the blx04 broker" ...
+# The task's cap is 7 jobs over all its chains (5 until the coordinator's update of 19:55 PST 12-02). From tt-project/t1161/chain1161.sh. Launch: ttp detach --idle-ok "waits on the blx04 broker" ...
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1189; P=/home/smarton/fasth3/tt-metal/tt-project
-N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; MAXJOBS=${4:-2}; CAP=5
+N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; MAXJOBS=${4:-2}; CAP=7
 SHA=${T1189_SHA:-$(cat $R/tree-3516af546986/COMMIT)}; RUN=${T1189_RUN:-run1189.sh}; TREE=${T1189_TREE:-"the fix on ltx-rt 3159993419c8, tree"}; MEM=60
 export FH_URGENT_TASK=t1189
 source $P/harness/templates/chain/chainlib.sh
