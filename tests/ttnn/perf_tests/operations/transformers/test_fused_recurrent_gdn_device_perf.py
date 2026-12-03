@@ -44,13 +44,16 @@ class Row:
     shape: str  # key of SHAPES (per-device head counts)
     B: int
     T: int
+    layer_inputs: bool = False  # bf16 q, k, v, g and beta, with q and k normalised in the kernel
 
 
 # The served decode shapes: single-token decode at the served head counts and batch widths, and the verify path at
 # HV 12 (T = 1 + draft tokens). b32_hv12_t1 is the batch-32 serving target; it does not fit the current op (one core
-# per (b, hv)) and is skipped until it does, so the table keeps its shape.
+# per (b, hv)) and is skipped until it does, so the table keeps its shape. The rows take fp32 inputs with q and k
+# normalised on the host, except b1_hv12_t1_bf16_norm, which takes the inputs as the layer has them.
 ROWS = {
     "b1_hv12_t1": Row("qwen27b_tp4", 1, 1),
+    "b1_hv12_t1_bf16_norm": Row("qwen27b_tp4", 1, 1, layer_inputs=True),
     "b8_hv12_t1": Row("qwen27b_tp4", 8, 1),
     "b32_hv12_t1": Row("qwen27b_tp4", 32, 1),
     "b1_hv6_t1": Row("qwen27b_tp8", 1, 1),
@@ -73,6 +76,7 @@ class Expected:
 # call); the first run on the CI runner class may move them within the margin or beyond, and then sets them.
 EXPECTED_BLACKHOLE = {
     "b1_hv12_t1": Expected(program_us=18.23, chain_us=18.23, ops_per_call=1),
+    "b1_hv12_t1_bf16_norm": Expected(program_us=21.27, chain_us=21.27, ops_per_call=1),
     "b8_hv12_t1": Expected(program_us=41.88, chain_us=41.88, ops_per_call=1),
     "b1_hv6_t1": Expected(program_us=14.99, chain_us=14.99, ops_per_call=1),
     "b1_hv32_t1": Expected(program_us=23.81, chain_us=23.81, ops_per_call=1),
@@ -83,8 +87,8 @@ EXPECTED_BLACKHOLE = {
 }
 
 
-def _to_device(device, t):
-    return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+def _to_device(device, t, dtype=ttnn.float32):
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
 def _fits(device, row):
@@ -95,8 +99,13 @@ def _fits(device, row):
 
 def _stage(device, row, seed):
     sh = SHAPES[row.shape]
-    x = make_inputs(row.B, row.T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed)
-    return {name: _to_device(device, x[name]) for name in ("q", "k", "v", "g", "beta", "initial_state")}
+    x = make_inputs(
+        row.B, row.T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed, normalize_qk=not row.layer_inputs
+    )
+    dtype = ttnn.bfloat16 if row.layer_inputs else ttnn.float32
+    inputs = {name: _to_device(device, x[name], dtype) for name in ("q", "k", "v", "g", "beta")}
+    inputs["initial_state"] = _to_device(device, x["initial_state"])
+    return inputs
 
 
 def _call(inputs, row):
@@ -110,6 +119,7 @@ def _call(inputs, row):
         initial_state=inputs["initial_state"],
         output_final_state=not per_token,
         output_per_token_state=per_token,
+        use_qk_l2norm_in_kernel=row.layer_inputs,
     )
 
 
