@@ -219,7 +219,6 @@ class Flux3KleinPipeline:
             ccl_manager=CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology),
             dit_ccl_manager=self._ccl,
             dit_sp_axis=sp_axis,
-            sizes=SIZES,
             tp_axis=tp_axis,
             h_axis=sp_axis,
         )
