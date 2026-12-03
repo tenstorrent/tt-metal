@@ -18,10 +18,15 @@
 // num_banks and first_i + t is a multiple of J, so they never wrap past the last bank.
 // write_group_depth buffers alternate; each buffer's writes carry their own transaction id, so
 // the gather into one buffer only waits for that buffer's previous writes to leave L1.
+// Direct gather (blocks_rm_bank_coalesced with direct_gather): the slots are the reader's bank-ordered
+// whole slots instead of compacted pages, and the gather walks each bank's pages as strided streams.
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_permute_common.hpp"
 #include "g6_permute_rm_transpose.hpp"
+
+// Ablation hooks (perf only; never defined in production): G6_ABLATE_GATHER drops the grouped gather and
+// G6_ABLATE_WRITES the grouped writes, keeping every barrier, flush and CB handshake.
 
 constexpr uint32_t cb_input_slots = get_compile_time_arg_val(0);
 constexpr uint32_t cb_output_rows = get_compile_time_arg_val(1);
@@ -44,9 +49,30 @@ constexpr uint32_t num_banks = get_compile_time_arg_val(13);
 constexpr uint32_t out_slot_bytes = get_compile_time_arg_val(14);
 // Slots of one bank region of a write group.
 constexpr uint32_t group_slots = get_compile_time_arg_val(15);
-constexpr auto output_args = TensorAccessorArgs<16>();
+// Direct gather (blocks_rm_bank_coalesced): cb_input_slots holds the reader's bank-staged slots, not
+// compacted pages; page k of a block sits in bank region k mod num_banks (stage_region_bytes apart, one
+// per input bank) at slot k div num_banks (page_stride apart).
+constexpr bool direct_gather = get_compile_time_arg_val(16) != 0;
+constexpr uint32_t stage_region_bytes = get_compile_time_arg_val(17);
+// Grouped writes: close the open group when the core's last block arrives, so its writes leave during
+// that block's gather instead of after it. The last block has landed only after every read of the core,
+// so these writes no longer compete with the core's own reads at the DRAM ports.
+constexpr bool write_before_last_block = get_compile_time_arg_val(18) != 0;
+constexpr auto output_args = TensorAccessorArgs<19>();
 
-constexpr uint32_t unit_slot_bytes = tensor_w * tensor_i * page_stride;
+constexpr uint32_t unit_pages = tensor_w * tensor_i;
+constexpr uint32_t gcd(uint32_t a, uint32_t b) { return b == 0 ? a : gcd(b, a % b); }
+// Direct gather: for a fixed i, the pages w and w + phase_w of a unit share a bank, phase_src_stride
+// apart, so each phase r < phase_w of w is one strided page stream. A unit starts at a whole bank
+// round, so its pages sit unit_pages / num_banks slots after the previous unit's in every region.
+constexpr uint32_t phase_w = direct_gather ? num_banks / gcd(tensor_i, num_banks) : 1;
+constexpr uint32_t phase_src_stride = tensor_i * phase_w / (direct_gather ? num_banks : 1) * page_stride;
+// Distance between consecutive units in cb_input_slots.
+constexpr uint32_t unit_slot_bytes = direct_gather ? unit_pages / num_banks * page_stride : unit_pages * page_stride;
+static_assert(
+    !direct_gather || (unit_pages % num_banks == 0 && tensor_j % 2 == 0 && phase_w % 2 == 0 &&
+                       tensor_w % phase_w == 0 && page_stride % sizeof(uint32_t) == 0),
+    "direct gather: units start at a bank round, J is even, and the w phases pair up and tile W");
 constexpr uint32_t unit_row_bytes = tensor_i * tensor_j * out_row_bytes;
 // Output pages of consecutive i of one unit are this far apart.
 constexpr uint32_t i_page_stride = tensor_h * tensor_j;
@@ -66,11 +92,39 @@ static_assert(!grouped_writes || (write_group_depth >= 1 && FIRST_GROUP_TRID + w
 static_assert(!grouped_writes || (out_slot_bytes >= out_page_bytes && out_slot_bytes % 16 == 0));
 static_assert(!grouped_writes || region_bytes <= NOC_MAX_BURST_SIZE, "one (run, bank) write is one packet");
 
+// Offset of page k of a unit from the unit's base in the bank-staged slots (direct gather).
+FORCE_INLINE constexpr uint32_t staged_page_offset(uint32_t k) {
+    return (k % num_banks) * stage_region_bytes + (k / num_banks) * page_stride;
+}
+
+// The [W, J] values of pages (w, i) of the unit at src_unit become the J rows of (unit, i), row j at
+// dst + j * dst_row_stride.
+template <uint32_t dst_row_stride>
+FORCE_INLINE void gather_rows(uint32_t src_unit, uint32_t i, uint32_t dst) {
+    if constexpr (!direct_gather) {
+        g6_permute::transpose_pages<tensor_w, tensor_j, tensor_i * page_stride, dst_row_stride, gather_pair_batch>(
+            src_unit + i * page_stride, dst);
+    } else {
+        // Phases r and r + 1 pair up: their pages w hold adjacent values of every row.
+        for (uint32_t r = 0; r < phase_w; r += 2) {
+            g6_permute::transpose_page_pairs<
+                tensor_w / phase_w,
+                tensor_j,
+                phase_src_stride,
+                phase_w * sizeof(uint16_t),
+                dst_row_stride,
+                gather_pair_batch>(
+                src_unit + staged_page_offset(r * tensor_i + i),
+                src_unit + staged_page_offset((r + 1) * tensor_i + i),
+                dst + r * sizeof(uint16_t));
+        }
+    }
+}
+
 // Per i, the [W, J] values of slots (w, i) become rows (i, j).
 FORCE_INLINE void gather_unit(uint32_t src_unit, uint32_t dst_unit) {
     for (uint32_t i = 0; i < tensor_i; ++i) {
-        g6_permute::transpose_pages<tensor_w, tensor_j, tensor_i * page_stride, out_row_bytes, gather_pair_batch>(
-            src_unit + i * page_stride, dst_unit + i * tensor_j * out_row_bytes);
+        gather_rows<out_row_bytes>(src_unit, i, dst_unit + i * tensor_j * out_row_bytes);
     }
 }
 
@@ -142,11 +196,13 @@ FORCE_INLINE void write_group(const Accessor& output, const WriteGroup& group) {
         for (uint32_t k = 0; k < banks; ++k) {
             const uint32_t q = b0 + k;
             const uint32_t count = (run_pages - k + num_banks - 1) / num_banks;
+#ifndef G6_ABLATE_WRITES
             noc_async_write_one_packet_with_trid(
                 run + (q % num_banks) * region_bytes + (q / num_banks) * out_slot_bytes,
                 output.get_noc_addr(first + k),
                 count * out_slot_bytes,
                 FIRST_GROUP_TRID + group.buffer);
+#endif
         }
     }
 }
@@ -163,18 +219,25 @@ FORCE_INLINE void start_group(WriteGroup& group, const OutCursor& cursor, uint32
 
 template <typename Accessor>
 FORCE_INLINE void gather_block_grouped(
-    const Accessor& output, WriteGroup& group, OutCursor& cursor, uint32_t extent, uint32_t groups_base) {
+    const Accessor& output,
+    WriteGroup& group,
+    OutCursor& cursor,
+    uint32_t extent,
+    uint32_t groups_base,
+    bool last_block) {
     uint32_t src = get_read_ptr(cb_input_slots);
     asm volatile("" ::: "memory");
     for (uint32_t u = 0; u < extent; ++u) {
-        if (group.units == write_group_units || (cursor.h == 0 && group.units != 0)) {
+        const bool close_early = write_before_last_block && last_block && u == 0;
+        if (group.units == write_group_units || ((cursor.h == 0 || close_early) && group.units != 0)) {
             write_group(output, group);
             start_group(group, cursor, groups_base);
         }
+#ifndef G6_ABLATE_GATHER
         for (uint32_t i = 0; i < tensor_i; ++i) {
-            g6_permute::transpose_pages<tensor_w, tensor_j, tensor_i * page_stride, region_bytes, gather_pair_batch>(
-                src + i * page_stride, group_row(group, i));
+            gather_rows<region_bytes>(src, i, group_row(group, i));
         }
+#endif
         ++group.units;
         src += unit_slot_bytes;
         cursor.advance();
@@ -184,11 +247,17 @@ FORCE_INLINE void gather_block_grouped(
 
 template <bool zoned, typename Accessor>
 FORCE_INLINE void gather_write_block_grouped(
-    const Accessor& output, WriteGroup& group, OutCursor& cursor, uint32_t extent, uint32_t groups_base) {
+    const Accessor& output,
+    WriteGroup& group,
+    OutCursor& cursor,
+    uint32_t extent,
+    uint32_t groups_base,
+    bool last_block) {
     G6_ZONED_STEP(zoned, "PERM-WR-WAIT", cb_wait_front(cb_input_slots, block_h));
     // Drops stale data-cache lines of the refilled slots.
     invalidate_l1_cache();
-    G6_ZONED_STEP(zoned, "PERM-WR-GATHER", gather_block_grouped(output, group, cursor, extent, groups_base));
+    G6_ZONED_STEP(
+        zoned, "PERM-WR-GATHER", gather_block_grouped(output, group, cursor, extent, groups_base, last_block));
     cb_pop_front(cb_input_slots, block_h);
 }
 
@@ -240,15 +309,18 @@ void kernel_main() {
             for (; block_idx < g6_permute::ZONED_BLOCKS && remaining > 0; ++block_idx) {
                 DeviceZoneScopedN("PERM-WR-GATHER-BLOCK");
                 const uint32_t extent = remaining < block_h ? remaining : block_h;
-                gather_write_block_grouped<true>(output, group, cursor, extent, rows_base);
+                gather_write_block_grouped<true>(output, group, cursor, extent, rows_base, remaining == extent);
                 remaining -= extent;
             }
             while (remaining > 0) {
                 const uint32_t extent = remaining < block_h ? remaining : block_h;
-                gather_write_block_grouped<false>(output, group, cursor, extent, rows_base);
+                gather_write_block_grouped<false>(output, group, cursor, extent, rows_base, remaining == extent);
                 remaining -= extent;
             }
-            write_group(output, group);
+            {
+                DeviceZoneScopedN("PERM-WR-LAST-GROUP");
+                write_group(output, group);
+            }
             // Untag the write command buffer. NOC_PACKET_TAG is sticky per command buffer and a plain
             // write never rewrites it, so a trid left here tags every later "untagged" write of the next
             // programs on this core and NoC; a native kernel that barriers on that trid then also waits
