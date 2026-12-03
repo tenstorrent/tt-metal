@@ -3170,31 +3170,6 @@ def _replace_rankfile_file_in_map_by_policy(policy: str, new_path: str) -> str:
     return policy[:idx] + f"rankfile:file={new_path}" + policy[start + end :]
 
 
-def extract_rankfile_hosts(rankfile_path: str) -> List[str]:
-    """Extract unique hosts from an OpenMPI rankfile, preserving first-seen order."""
-    hosts = []
-    seen_hosts = set()
-    try:
-        with open(rankfile_path, "r") as rankfile:
-            for raw_line in rankfile:
-                line = raw_line.split("#", 1)[0].strip()
-                if not line:
-                    continue
-
-                match = RANKFILE_LINE_PATTERN.match(line)
-                if not match:
-                    continue
-
-                host = match.group(1)
-                if host not in seen_hosts:
-                    seen_hosts.add(host)
-                    hosts.append(host)
-    except OSError as exc:
-        logger.warning(f"{TT_RUN_PREFIX} Failed to read rankfile '{rankfile_path}' for host inference: {exc}")
-
-    return hosts
-
-
 def has_host_selection_args(mpi_args: List[str]) -> bool:
     """Return True if host selection arguments are already present."""
     for arg in mpi_args:
@@ -3339,9 +3314,9 @@ def normalize_rankfile_mpi_args(
         )
 
     if detected_rankfile_path and not has_host_selection_args(normalized_args):
-        rankfile_hosts = extract_rankfile_hosts(detected_rankfile_path)
-        if rankfile_hosts:
-            host_csv = ",".join(rankfile_hosts)
+        # With a slot per rank, so ranks bound to their own cores need no --oversubscribe.
+        host_csv, _ = build_host_slots_from_rankfile(Path(detected_rankfile_path))
+        if host_csv:
             normalized_args.extend(["--host", host_csv])
             logger.debug(f"{TT_RUN_PREFIX} Inferred --host {host_csv} from MPI rankfile " f"'{detected_rankfile_path}'")
         else:
