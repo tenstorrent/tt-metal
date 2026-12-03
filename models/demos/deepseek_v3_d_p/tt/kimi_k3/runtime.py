@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import inspect
 
+from loguru import logger
+
 import ttnn
+from models.demos.common.prefill.media.plan import warm_media_refs
 from models.demos.common.prefill.prefill_chunk import validate_chunks
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
@@ -27,6 +30,14 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
 class TtKimiK3Runtime(TtPrefillRuntime):
     MODEL_CLS = TtKimiK3Transformer
+
+    def __init__(self, mesh_device, hf_config, state_dict, config, media_embedding_reader=None):
+        """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images. The
+        model's splice reads it, and release_trace closes it."""
+        super().__init__(mesh_device, hf_config, state_dict, config)
+        self.media_embedding_reader = media_embedding_reader
+        if media_embedding_reader is not None:
+            self.model.media_embedding_reader = media_embedding_reader
 
     def _build_model(self, state_dict: dict) -> None:
         # The shared build starts GLM-5.3's MTP predictor before MODEL_CLS runs, so reject here.
@@ -121,6 +132,48 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             self._check_kda_slabs(slabs, self.model.schedule.rank_kda_layer_ids())
         self.model.kda_states = slabs
         super().compile(kv_caches)
+        self._warm_media()
+
+    def _arm_media(self, media_refs) -> bool:
+        """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False."""
+        if not media_refs:
+            return False
+        if not self.config.is_first_rank:
+            raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
+        if self.config.use_trace:
+            raise ValueError("media refs do not support PREFILL_USE_TRACE=1; the splice runs eager")
+        if self.media_embedding_reader is None:
+            raise ValueError("media refs need a media_embedding_reader")
+        self.model.media_refs_hook = tuple(media_refs)
+        return True
+
+    def _warm_media(self) -> None:
+        """Compile every splice-table height an eager forward can reach, as MiniMax-M3's runtime does: zero rows, so
+        the store need not be reachable at compile time. Each height's tables are released once warmed. Trace
+        captures no splice, so skip it."""
+        cfg = self.config
+        if self.media_embedding_reader is None or not cfg.is_first_rank:
+            return
+        if cfg.use_trace:
+            logger.info("Kimi media splice warm-up skipped: PREFILL_USE_TRACE=1 does not splice image rows")
+            return
+        warmed = []
+        for height, refs in warm_media_refs(cfg.sp_factor, cfg.chunk_size, cfg.forward_chunks, True):
+            self.model.warm_media(refs, cfg.chunk_size, cfg.forward_chunks)
+            splice = self.model._media_splice
+            if splice is not None and splice.buffers is not None:
+                splice.buffers.release_tables()
+            warmed.append(height)
+        logger.info(f"Kimi media splice warmed table heights {warmed}")
+
+    def release_trace(self) -> None:
+        """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent."""
+        try:
+            super().release_trace()
+        finally:
+            reader, self.media_embedding_reader = self.media_embedding_reader, None
+            if reader is not None:
+                reader.close()
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
         """One stage per table config, always, in config order: kvpe, the DSA index cache when the model has
@@ -326,17 +379,27 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         )
 
     def prefill_chunk(self, *args, **kwargs):
-        """Validate the KDA bounds, then defer to the shared runtime."""
+        """Validate the KDA bounds, then defer to the shared runtime.
+
+        ``media_refs`` is popped before bind_partial: the shared signature does not name it, and the
+        runner passes it whenever the forward has images. The model reads it from a one-shot hook.
+        """
+        media_refs = kwargs.pop("media_refs", ())
         # Bound from the real signature rather than by counting positions: `actual_start` is the
         # fourth positional parameter, and the third is `slot_id`.
         bound = inspect.signature(TtPrefillRuntime.prefill_chunk).bind_partial(self, *args, **kwargs)
         # Validate before replaying a trace. Device-only metadata must satisfy the same
         # aligned-start, nonempty-interval contract.
         validate_kda_bounds(bound.arguments.get("actual_start"), bound.arguments.get("actual_end"))
-        return super().prefill_chunk(*args, **kwargs)
+        armed = self._arm_media(media_refs)
+        try:
+            return super().prefill_chunk(*args, **kwargs)
+        finally:
+            if armed:  # the forward takes the hook; this covers a failure before it does
+                self.model.media_refs_hook = None
 
     def prefill_forward(self, input_tensor, kv_caches, chunks, *args, **kwargs):
-        """Validate the chunks, then run the shared packed forward.
+        """Validate the chunks, pop ``media_refs`` (the shared signature does not take them), then run it.
 
         The chunks are checked against the shared chunk rules (validate_chunks) and each non-empty chunk against the
         KDA bounds contract (32-aligned start, end past it), all before any device work. A chunk at
@@ -354,4 +417,10 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         for c in chunks:
             if not c.is_empty:
                 validate_kda_bounds(c.actual_start, c.actual_end)
-        return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        media_refs = kwargs.pop("media_refs", ())
+        armed = self._arm_media(media_refs)
+        try:
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        finally:
+            if armed:  # the forward takes the hook; this covers a failure before it does
+                self.model.media_refs_hook = None
