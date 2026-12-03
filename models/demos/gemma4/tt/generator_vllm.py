@@ -7284,7 +7284,7 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         self._mtp_row_needs_logits = {}
         self._mtp_step_tables = None  # (page_table, page_tables_per_layer, kv_cache) of the latest decode step
         self._mtp_installed_tables = None  # the per-layer record tables last handed to the decoder
-        self._mtp_installed_keys = None  # (storage, version, shape, dtype) of the tables they were cloned from
+        self._mtp_installed_keys = None  # (table, version) of the tables last checked; holds those tables
         self._mtp_decline_logged = None
         # Proposals the runner committed past before verifying them (contract s.4d: an ordinary decode
         # submitted before the proposal was published drops it rather than verifying it).
@@ -8079,11 +8079,18 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
 
     @staticmethod
     def _mtp_table_key(table):
-        """What identifies a host table's content without reading it: its storage, in-place version, shape and
-        dtype (a view shares its base's version counter, so a block appended in place changes the key)."""
+        """What identifies a host table's content without reading it: the table object, which the key holds, and
+        its in-place version (a view shares its base's version counter, so a block appended in place changes the
+        key). Not its storage address: a step's tables are released with the step, and a later step's table of the
+        same shape is often allocated in the same storage at the same version with other content."""
         if table is None:
             return None
-        return (table.data_ptr(), int(table._version), tuple(table.shape), str(table.dtype))
+        return (table, int(table._version))
+
+    @staticmethod
+    def _mtp_same_key(a, b):
+        """Two keys name the same table content: the same object at the same version."""
+        return a[0] is b[0] and a[1] == b[1]
 
     def _mtp_remember_tables(self, layers):
         """Keep what the decoder was handed: one clone per distinct table object (the layers of a KV group share
@@ -8104,9 +8111,10 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
 
     def _mtp_tables_changed(self, layers):
         """Whether the step's per-layer tables differ from the ones last handed to the decoder: a layer whose
-        table is the same storage at the same version is unchanged without a read; a new object is compared
-        once per distinct (old, new) pair (every layer of a KV group shares one table, so 48 layers cost two or
-        three compares, not 48); when nothing changed the new objects' keys are kept for the next step."""
+        table is the same object (held by the last key) at the same version is unchanged without a read; a new
+        object is compared once per distinct (old, new) pair (every layer of a KV group shares one table, so 48
+        layers cost two or three compares, not 48); when nothing changed the new objects' keys are kept for the
+        next step."""
         previous = self._mtp_installed_tables
         if previous is None or len(previous) != len(layers):
             return True
@@ -8121,7 +8129,7 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
                 continue
             key = self._mtp_table_key(b)
             new_keys.append(key)
-            if i < len(keys) and keys[i] == key:
+            if i < len(keys) and self._mtp_same_key(keys[i], key):
                 continue
             pair = (id(a), id(b))
             same = compared.get(pair)

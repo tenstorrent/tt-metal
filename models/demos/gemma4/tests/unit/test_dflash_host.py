@@ -688,7 +688,7 @@ def test_propose_refreshes_the_verify_page_tables_when_the_block_table_changes(m
     mh._start_solo(mtp)
     assert _names(mtp, "refresh") == [("refresh", [[[10, 11, 0, 0]], [[10, 11, 0, 0]]])]
     mh._verify(mtp, [mh._block(150, [101, 102, 103, 104, 105])], [mh._positions(3, 6)], [5], [10])
-    # the change check reads no table whose storage and version the last install already saw, and compares a
+    # the change check reads no table whose object and version the last check already saw, and compares a
     # new object of the same content once per distinct object (both layers share the step's one table): an
     # unchanged step costs a key check per layer, not a compare per layer
     equal_calls = []
@@ -711,7 +711,20 @@ def test_propose_refreshes_the_verify_page_tables_when_the_block_table_changes(m
         torch.equal = real_equal
     assert len(_names(mtp, "refresh")) == 1, "an unchanged table is not re-installed"
     assert len({id(t) for t in mtp._mtp_installed_tables}) == 1 and len(mtp._mtp_installed_tables) == 2
-    assert mtp._mtp_installed_keys[0] == mtp._mtp_installed_keys[1] and mtp._mtp_installed_keys[0][2] == (1, 4)
+    # A table released with its step can be followed by a new one in the same storage at the same version with
+    # other content (the allocator reuses the address once nothing holds the old table): only the object the last
+    # key holds is taken unread, so the new one is read and the change found.
+    _full, layers = mtp._mtp_step_page_tables()
+    assert not mtp._mtp_tables_changed(layers)  # the keys now hold these objects
+    reused = torch.from_numpy(layers[0].numpy())  # the same storage under a version counter of its own
+    while reused._version < layers[0]._version:
+        reused.add_(0)  # an in-place no-op: only the version moves
+    reused.numpy()[0, 2] = 12  # other content, written outside torch: no version moves
+    assert reused.data_ptr() == layers[0].data_ptr() and reused._version == layers[0]._version
+    assert mtp._mtp_tables_changed([reused] * len(layers)), "a new object in a reused storage is read"
+    reused.numpy()[0, 2] = 0
+    keys = mtp._mtp_installed_keys
+    assert keys[0][0] is keys[1][0] and keys[0][1] == keys[1][1] and tuple(keys[0][0].shape) == (1, 4)
     # The block table grew by one block: the full per-layer tables are re-installed and the
     # record's flat row follows.
     mh._verify(
