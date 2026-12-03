@@ -80,6 +80,8 @@ _ROUTED_PACKING = {
     "down_first_columns": "col0s",
     "down_weight_region_tiles": "wd_rot_tiles",
 }
+# the plan dict keys FlatLayoutOptions.ring_source added (pone share; flat_routed_expert_nanobind.cpp as_dict)
+_RING_PLAN_KEYS = ("ring_source", "gate_up_core_pairs", "ring_w2_rows_per_expert", "ring_bank_rows_per_expert")
 
 
 def _mb():
@@ -170,7 +172,9 @@ class _ForkMoEBlock:
 class TtMoEBlockV2Layer:
     """One layer's MoE on the shared MoE block: __call__(ffn_norm x) -> the MoE output."""
 
-    def __init__(self, mesh, ck, cfg, layer: int, chunk: int, cache_dir=None, own_rows: bool = False):
+    def __init__(
+        self, mesh, ck, cfg, layer: int, chunk: int, cache_dir=None, own_rows: bool = False, shared: dict | None = None
+    ):
         from .moe_block_adapter import expert_permutation
 
         assert settings.get("MOE_HEAD") == "fused", "MOE_BLOCK_SRC=block: the block's head is fused (MOE_HEAD=fused)"
@@ -188,20 +192,40 @@ class TtMoEBlockV2Layer:
         rows, cols = tuple(mesh.shape)
         self.epc = int(cfg.n_experts) // (rows * cols)
         self.perm = expert_permutation(rows, cols, self.epc)
+        # (pone share, D5: DS41_EXPERTS_SRC=rel7 - weight_source.experts(layer)) rel7's resident routed experts read in place:
+        # its ring-40 bfp4 tensors (FlatLayoutOptions.ring_source), P's router rows in rel7's placement order (perm: block
+        # expert b = the checkpoint expert rel7 holds at chip b // epc, slot b % epc); P loads no routed copy of its own
+        self.ring = 0
+        if shared is not None:
+            self.ring = int(shared.get("ring", 40 if shared.get("layout") == "ring40" else 0))
+            assert self.ring == 40, f"MOE_BLOCK_V2 layer={layer}: shared experts in layout {shared.get('layout')} ring {self.ring}"
+            perm = shared.get("perm")
+            assert perm is not None and sorted(int(p) for p in perm) == list(range(int(cfg.n_experts))), (
+                f"MOE_BLOCK_V2 layer={layer}: shared experts need perm, a permutation of the {cfg.n_experts} experts"
+            )
+            self.perm = torch.as_tensor([int(p) for p in perm], dtype=torch.long)
+            assert self.dtypes.routed_weights == ttnn.bfloat4_b, "shared experts: rel7's tensors are bfloat4_b"
         _apply_core_cap(mesh)
         t0 = time.time()
         blk = self.block()
-        self.gidx, self.w_gu, self.w_d = self._routed(blk)
+        if shared is not None:
+            self.lay = self._plan(blk)
+            self.gidx = self._expert_ids()
+            self.w_gu, self.w_d = shared["w0_w1"], shared["w2"]
+            self.shared_fmt = shared.get("fmt", "?")
+        else:
+            self.gidx, self.w_gu, self.w_d = self._routed(blk)
         self.head_w = None  # (the head's weights: at the layer's first call)
         logger.info(
             f"MOE_BLOCK_V2 layer={layer} experts={cfg.n_experts} ({self.epc} a chip) chunk={chunk} "
             f"experts_impl={settings.get('EXPERTS_IMPL')} own_rows={self.own_rows} cap={_mb().max_grid()} "
             f"routed weights {time.time() - t0:.1f} s"
+            + (f" (rel7's ring-{self.ring} tensors in place, {self.shared_fmt})" if self.ring else "")
         )
 
     # ------------------------------------------------------------------ the block (one a mesh and chunk)
     def block(self):
-        key = (id(self.mesh), self.chunk, x_min_piece_bytes())
+        key = (id(self.mesh), self.chunk, x_min_piece_bytes(), self.ring)
         hit = _BLOCKS.get(key)
         if hit is None or hit[0] is not self.mesh:
             mb = _mb()
@@ -214,7 +238,10 @@ class TtMoEBlockV2Layer:
                 res,
                 dtypes=self.dtypes,
                 max_tokens_per_expert=max(self.chunk, 256),
-                layout=mb.FlatLayoutOptions(weights_nk=True, x_min_piece_bytes=x_min_piece_bytes()),
+                # (pone share: ring_source = rel7's ring tensors read in place, [K, N] tiles: no weights_nk)
+                layout=mb.FlatLayoutOptions(
+                    weights_nk=not self.ring, x_min_piece_bytes=x_min_piece_bytes(), ring_source=self.ring
+                ),
             )
             logger.info(
                 f"MOE_BLOCK_V2 chunk={self.chunk}: built in {time.time() - t0:.1f} s, accumulators "
@@ -259,7 +286,11 @@ class TtMoEBlockV2Layer:
         prefix = self._prefix()
         if prefix is None:
             return None
-        key = hashlib.sha1(repr((sorted(lay.items()), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
+        # (pone int2: the plan keys the share track's ring_source added are left out of the key when ring_source is off,
+        # so the default (own layout) path keeps pone-int1's cache files instead of rebuilding every layer from the
+        # checkpoint; ring mode reads rel7's tensors and caches nothing)
+        items = lay.items() if lay.get("ring_source") else [(k, v) for k, v in lay.items() if k not in _RING_PLAN_KEYS]
+        key = hashlib.sha1(repr((sorted(items), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
         return {n: Path(f"{prefix}.moe_blk.{key}.{n}.tensorbin") for n in ("w_gu", "w_d")}
 
     def _main_cache_paths(self, blk, lay):
@@ -301,15 +332,11 @@ class TtMoEBlockV2Layer:
         key = hashlib.sha1(repr((sorted(old.items()), "nk", str(self.dtypes.routed_weights))).encode()).hexdigest()[:12]
         return {n: Path(f"{prefix}.moe_main.{key}.{n}.tensorbin") for n in ("w_gu", "w_d")}
 
-    def _routed(self, blk):
-        """(gidx, w_gu, w_d): the routed experts in the flat plan's bank layout ([N, K] tiles), from the weight cache
-        (this block's, else the main block's when laid out the same) or the checkpoint."""
-        fw = _flat_weights_module()
+    def _expert_ids(self):
+        """The block's expert ids: chip k holds [k epc, (k + 1) epc) (device order)."""
         rows, cols = tuple(self.mesh.shape)
-        n = rows * cols
-        lay = self.lay = self._plan(blk)
-        gids = torch.arange(int(self.cfg.n_experts), dtype=torch.int32).reshape(n, 1, self.epc)
-        gidx = ttnn.from_torch(
+        gids = torch.arange(int(self.cfg.n_experts), dtype=torch.int32).reshape(rows * cols, 1, self.epc)
+        return ttnn.from_torch(
             gids,
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -317,6 +344,13 @@ class TtMoEBlockV2Layer:
             memory_config=DRAM,
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
+
+    def _routed(self, blk):
+        """(gidx, w_gu, w_d): the routed experts in the flat plan's bank layout ([N, K] tiles), from the weight cache
+        (this block's, else the main block's when laid out the same) or the checkpoint."""
+        fw = _flat_weights_module()
+        lay = self.lay = self._plan(blk)
+        gidx = self._expert_ids()
         paths = self._cache_paths(lay)
         if paths is not None:
             for label, cand in (("", paths), (" (the main block's files)", self._main_cache_paths(blk, lay))):
@@ -438,7 +472,10 @@ class TtMoEBlockV2Layer:
         out.head_w = None
         out._can_feed = None
         blk = out.block()
-        if _packing(self.lay) == _packing(out._plan(blk)):
+        if self.ring:  # (rel7's tensors: the same at every chunk)
+            out.lay = out._plan(blk)
+            logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: rel7's ring tensors shared with chunk {self.chunk}")
+        elif _packing(self.lay) == _packing(out._plan(blk)):
             logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: routed weights shared with chunk {self.chunk}")
         else:
             logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: another flat plan - its own routed weights")
@@ -532,5 +569,7 @@ class TtMoEBlockV2Layer:
         return out
 
 
-def build_moe_block_v2_layer(mesh, ck, cfg, layer: int, chunk: int, cache_dir=None, own_rows: bool = False):
-    return TtMoEBlockV2Layer(mesh, ck, cfg, layer, chunk, cache_dir=cache_dir, own_rows=own_rows)
+def build_moe_block_v2_layer(
+    mesh, ck, cfg, layer: int, chunk: int, cache_dir=None, own_rows: bool = False, shared: dict | None = None
+):
+    return TtMoEBlockV2Layer(mesh, ck, cfg, layer, chunk, cache_dir=cache_dir, own_rows=own_rows, shared=shared)

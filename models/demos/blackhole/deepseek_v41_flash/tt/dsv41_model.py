@@ -1945,7 +1945,12 @@ class Model:
             return None
         chunk = int(chunk or os.environ.get("DSV41_VLLM_CHUNK", "512"))
         try:
-            pa = APM.PagedApc(self, chunk, log=self.log)
+            if os.environ.get("DSV41_PONE_APC", "0") == "1":  # pone (tt/p_apc.py): the APC on P's state in rel7's store
+                from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import PoneApc
+
+                pa, chunk = PoneApc(self, log=self.log), APM.GRID
+            else:
+                pa = APM.PagedApc(self, chunk, log=self.log)
         except RuntimeError as e:
             self.log(f"APC paged OFF: {e}")
             return None

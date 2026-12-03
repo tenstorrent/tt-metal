@@ -148,13 +148,14 @@ constexpr uint32_t relay_rings_offset = get_named_compile_time_arg_val(combine_n
 constexpr uint32_t RDESC = combine_formats::relay_desc_offset(row_bytes);
 static_assert(!relay1d || (RDESC + combine_formats::kRelayDescBytes <= SLOT && RDESC % 16 == 0), "relay slot");
 static_assert(!relay1d || relay_depth >= 1, "relay depth");
-// pone hang track (combine_program.hpp; all off = today's kernel). zero_first: this core clears its relay slots' flags
-// before it counts in on the chip's zero gate. A source writes into a relay sub-ring here only after its own barrier,
-// which counts an increment from this chip; that increment comes from this chip's port facing the source (another
-// core: the relay port's own increments go to the second-leg line) and leaves only after the gate released, so after
-// the count-in. Clearing the flags later (after wait_released + conn.open, as without it) races with those writes: a
-// slot that lands first is wiped, its sub-ring's head never fills, its source finds the ring full - the 1-in-~50
-// request hang. Without the accumulators on the ports only (there the accumulator reader counts this core in).
+// pone hang track (combine_program.hpp). zero_first (the host's default; DS41_COMBINE_RELAY_ZERO_FIRST=0 turns it off):
+// this core clears its relay slots' flags before it counts in on the chip's zero gate. A source writes into a relay
+// sub-ring here only after its own barrier, which counts an increment from this chip; that increment comes from this
+// chip's port facing the source (another core: the relay port's own increments go to the second-leg line) and leaves
+// only after the gate released, so after the count-in. Clearing the flags later (after wait_released + conn.open, as
+// without it) races with those writes: a slot that lands first is wiped, its sub-ring's head never fills, its source
+// finds the ring full - the 1-in-~50 request hang. Without the accumulators on the ports only (there the accumulator
+// reader counts this core in).
 constexpr uint32_t relay_inputs_max = get_named_compile_time_arg_val(combine_names::kRelayInputsMax);
 constexpr bool relay_zero_first = relay1d && !combine_options::accumulators_on_ports &&
                                   get_named_compile_time_arg_val(combine_names::kRelayZeroFirst) != 0;

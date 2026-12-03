@@ -1,0 +1,1272 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone Ph2 (relpf/pone/PLAN.md, track "apc"): rel7's device-resident paged APC as P's prefix cache, working on P's state in
+rel7's store (tt/p_store.py, track "store"). Switch ``DSV41_PONE_APC=1`` (default off; with ``DSV41_APC_PAGED=1``).
+
+What is reused as it is: the block index (tt/apc_paged.BlockIndex: 512 grid, chained sha256 keys, refcounted pool pages,
+key / halo slots, LRU, reservations, image key salt), the pool allocator on top of it (apc_paged_model.IndexAllocator:
+a hit's shared pages ARE the pool pages P reads, no latent copy), the plugin hook, the Engram history restore, the image
+keys (tt/image_keys.py, DSV41_APC_IMG_KEYS). What changes (``PoneApc``):
+
+  keys    the key store holds bfloat8_b tiles in the DECODE key slab layout (``k_cache`` of the index-key owners 2 / 8 / 14
+          / 20; column-sharded: entry e on column e % cols at local row e // cols, so a 512-token block is 1 (ratio 2) or 2
+          (ratio 1) tile rows on every column). Save = k_cache block -> slot, load = slot -> k_cache block: raw tile-page
+          copies (paged_kernels/key_blocks.cpp), bit-exact, 21.25 KiB a block a chip (rel7's bf16 store: 40 KiB).
+          ``k_head`` (the replicated head slab, entries < n_head) is rebuilt from k_cache after a load (the fast key
+          hand-off's own all_gather over the row, rel7 dsv41_model._kx_fast) when the decode can score it (``head_needed``).
+  halos   part A = P's layers whose window carry exists at every chunk end (PONE_APC_PART_A, default 0-19: DECODER_SKIP=
+          decode; TODO(D4) layer 20), part B = layers that run only inside the zone (PONE_APC_PART_B, default none until the
+          tail track lands; TODO(tail)). A record is the 128 window rows [s - 128, s) of every layer of the part, bf16
+          ROW_MAJOR (P's carry format), copied page by page (paged_kernels/halo_rows.cpp) from P's carry rows (save) / into
+          the store's per-user halos (restore; ST-3, TODO(store)).
+  publish ``commit`` after each P chunk [lo, hi): every 512-block that ends in (lo, hi] is published with its keys; a halo A
+          (and B) record only where P's carry exists: the chunk end hi (thinned like rel7: at most about HALO_BUDGET records
+          a prompt) and the TIP (the last multiple of 512 <= n, the next turn's resume point), taken by a halo TAP inside
+          the last chunk (P's window pin, d_p tt/halo_tap.py) or at the chunk end when the tip is one.
+  resume  ``begin`` binds the reservation (``plan_hit`` on the scheduler thread, hit <= n - 128), adopts the shared pages, loads
+          the keys into k_cache / k_head and the halos into the store's per-user halos; P then starts at h (write_from = h,
+          no replay). A lost reservation starts at 0. Hits are not planned while the store cannot resume (ST-2: P reads its
+          history from the store; ``resume_ok``).
+  release a request's references go back through the pool release (IndexAllocator.release -> drop_user), as in rel7; the
+          scheduler's cancel (plugin cancel_model_hit) drops an unbound reservation.
+
+``ApcBackend`` is the PBackend (tt/pone_driver.py, track "sched") side: it wraps the store / P backend and adds the bind,
+restore, tap and commit around its chunks. ``supported()`` (apc_paged_model) needs no single chunk trace, chunk 512 or Up == U
+in this mode: the APC runs at B=16 too. Cross-row copies (DSV41_APC_PAGED_XROW) stay off here (TODO).
+
+Allocation rule: ``build`` allocates every store / table before rel7's first trace capture and compiles every program
+(``warm``); the per-call temporaries (P's carry rows, the head rebuild) are freed before the call returns.
+"""
+
+from __future__ import annotations
+
+import itertools
+import os
+import time
+
+import numpy as np
+import torch
+
+from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
+from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged_model as APM
+
+GRID = 512
+WINDOW = 128
+HALO_W = 512
+KEY_DIM = 128
+BFP8_TILE = 1088
+TILES_W = KEY_DIM // 32
+SKIP = 0xFFFFFFFF
+ROW_B = HALO_W * 2  # one bf16 window row
+HALO_PAGES_RM = WINDOW  # ROW_MAJOR: one page per row
+
+DEFAULT_KEY_BLOCKS = 2048
+DEFAULT_HALO_A = 128
+DEFAULT_HALO_B = 48
+
+
+def _ttnn():
+    import ttnn
+
+    return ttnn
+
+
+# ---- switches -------------------------------------------------------------------------------------------------------------------------
+def enabled():
+    """``DSV41_PONE_APC=1`` (default off): the paged APC runs on P's state (with ``DSV41_APC_PAGED=1``)."""
+    return os.environ.get("DSV41_PONE_APC", "0") == "1"
+
+
+def _layers(spec):
+    """'0-19' / '0,1,5' / '' -> tuple of layers"""
+    out = []
+    for part in str(spec).replace(" ", "").split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-")
+            out += list(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    return tuple(sorted(set(out)))
+
+
+def tail_on():
+    """the tail track's switch (``PONE_TAIL=1``: P runs layers 20-39 in the zone, D4)"""
+    return os.environ.get("PONE_TAIL", "0") == "1"
+
+
+def part_layers():
+    """{"A": layers whose carry exists at every chunk end, "B": layers run only inside the zone (empty: no part B)}. D4 (user 12-03): R = 3072, layer 20
+    KV-only outside the zone (no window rows there) -> A = 0-19 (PONE_APC_PART_A), B = 20-39 with the tail (PONE_APC_PART_B; default 20-39 when
+    PONE_TAIL=1, else empty)."""
+    a = _layers(os.environ.get("PONE_APC_PART_A", "0-19"))
+    b = _layers(os.environ.get("PONE_APC_PART_B", "20-39" if tail_on() else ""))
+    assert not set(a) & set(b), (a, b)
+    return {"A": a, "B": b}
+
+
+def zone_tokens():
+    """the zone R (the prompt's last R tokens run part B): PONE_APC_ZONE, else the tail's PONE_TAIL_R (default 3072, D4) when PONE_TAIL=1, else 0 (no
+    tail: part B empty, and zone 0 puts p0 at the prompt's last block: no hit needs a halo B)."""
+    v = os.environ.get("PONE_APC_ZONE")
+    if v is None:
+        v = os.environ.get("PONE_TAIL_R", "3072") if tail_on() else "0"
+    return max(0, int(v))
+
+
+B_EXACT_ROWS = (
+    19 * 127 + 128
+)  # (tail's p_tail.halo_exact, uniform zone: layer L's input exact from zf + (L - 19) 127; rows [s - 128, s) of 20-39)
+
+
+def halo_b_ok(s, total, zf=None, carried=None):
+    """may a halo B record (layers 20-39's window rows [s - 128, s)) be published at block end ``s`` of a prompt of ``total`` tokens (state/pone_apc_to_tail.md,
+    tail's p_tail.halo_exact)? ``zf``: the start of this request's first zone chunk (None: no zone chunk ran yet); ``carried``: the decoder layers' carry was
+    restored at that position (a resume with a halo B record: their rows are complete from there). PONE_APC_B_RULE: ``zone`` (default, D4's uniform zone: exact
+    iff s >= zf + 2541 (B_EXACT_ROWS); everywhere when zf == 0 or after a restored carry), ``exact:<k>`` (n - s <= k: a staircase anchored at n), ``tip`` (only the
+    tip: the staircase anchored at the tip, T-stair). The index's own zone rule (block start inside the zone) applies on top.
+    """
+    rule = os.environ.get("PONE_APC_B_RULE", "zone")
+    if rule == "tip":
+        return int(s) == tip_of(total)
+    if rule.startswith("exact:"):
+        return int(total) - int(s) <= int(rule.split(":", 1)[1])
+    if carried is not None and int(s) > int(carried):
+        return True
+    if zf is None:
+        return False
+    return int(zf) == 0 or int(s) >= int(zf) + int(os.environ.get("PONE_APC_B_EXACT_ROWS", str(B_EXACT_ROWS)))
+
+
+def env_sizes():
+    g = lambda k, d: int(os.environ.get(k, str(d)))
+    return (
+        g("DSV41_APC_PAGED_HALO_A", DEFAULT_HALO_A),
+        g("DSV41_APC_PAGED_HALO_B", DEFAULT_HALO_B),
+        g("DSV41_APC_PAGED_KEYBLOCKS", DEFAULT_KEY_BLOCKS),
+    )
+
+
+def head_mode():
+    """PONE_APC_HEAD: auto (default: rebuild k_head after a key load when the request can decode in head mode, i.e. its prompt ends
+    below the head range), 1 (always), 0 (never)."""
+    return os.environ.get("PONE_APC_HEAD", "auto")
+
+
+# ---- CPU geometry ---------------------------------------------------------------------------------------------------------------------
+class KeyBlockGeom:
+    """512-token key blocks of one decode key slab (``k_cache`` [U, 1, NL, 128] bfloat8_b per chip): block i = entries
+    [Cc i, Cc (i + 1)), Cc = 512 / ratio. Column-sharded (entry e on column e % cols, local row e // cols): block i is
+    local rows [i * Cc / cols, (i + 1) * Cc / cols) on every column; unsharded: rows [i Cc, (i + 1) Cc). ``nrb`` tile rows,
+    ``NP`` tile pages (4 tile columns) a block; user u's block i = slab pages u * DP + i * NP + [0, NP)."""
+
+    def __init__(self, ratio, cs, nl_local, cols):
+        self.ratio, self.cs, self.cols = int(ratio), bool(cs), int(cols)
+        c = self.cols if self.cs else 1
+        Cc = GRID // self.ratio
+        assert Cc % (32 * c) == 0, f"a 512-token block (ratio {ratio}) must be whole tile rows on each of {c} column(s)"
+        self.NL = int(nl_local)
+        assert self.NL % 32 == 0, self.NL
+        self.nrb = Cc // c // 32
+        self.NP = self.nrb * TILES_W
+        self.DP = self.NL // 32 * TILES_W
+        self.max_blocks = (self.NL // 32) // self.nrb
+        self.block_bytes = self.NP * BFP8_TILE
+
+    @classmethod
+    def of(cls, ix, cols):
+        return cls(ix.ratio, ix.cs, int(ix.k_cache.shape[2]), cols)
+
+    def slab_pages(self, u, i):
+        return [int(u) * self.DP + int(i) * self.NP + p for p in range(self.NP)]
+
+
+def block_ends(lo, hi, total):
+    """the 512-grid block ends s with lo < s <= min(hi, total): the blocks a chunk [lo, hi) completes"""
+    s0 = (int(lo) // GRID + 1) * GRID
+    return list(range(s0, min(int(hi), int(total)) + 1, GRID))
+
+
+def tip_of(total):
+    """the last 512-block end of a prompt of ``total`` tokens (the boundary its next turn resumes at)"""
+    return int(total) // GRID * GRID
+
+
+def halo_spacing(total, budget, thin=1):
+    """tokens between two halo A records of one prompt (rel7's thinning: at most about ``budget`` records a prompt; the tip always)"""
+    nb = int(total) // GRID
+    t = max(int(thin), -(-nb // int(budget))) if int(budget) > 0 else int(thin)
+    return max(1, t) * GRID
+
+
+def block_row(i0, slots, width):
+    """one key-block table row: [i0, n, slot_0, ..., slot_{n-1}, SKIP, ...] (None / negative slot = SKIP: that block is left alone)"""
+    slots = list(slots)
+    assert len(slots) + 2 <= width, f"{len(slots)} blocks do not fit a table row of {width}"
+    row = [SKIP] * int(width)
+    row[0], row[1] = int(i0), len(slots)
+    for j, s in enumerate(slots):
+        row[2 + j] = SKIP if (s is None or int(s) < 0) else int(s)
+    return row
+
+
+def table_host_values(n_rows, width, entries):
+    """int64 [n_rows, width] all SKIP, row k = entries[k] (a full row list) -> the host values of a table"""
+    t = torch.full((int(n_rows), int(width)), SKIP, dtype=torch.int64)
+    for k, row in entries.items():
+        t[int(k)] = torch.tensor(row, dtype=torch.int64)
+    return t
+
+
+def slot_row(slot):
+    return [SKIP if (slot is None or int(slot) < 0) else int(slot)] + [SKIP] * 31
+
+
+def head_entries(ix, total):
+    """entries of the replicated head slab a request needs after a key load (0: none): with ``auto`` only a request whose prompt ends
+    below the head range (it may decode in head mode); rel7's DSV41_KX_FAST_HEAD_SKIP rule"""
+    if ix is None or not getattr(ix, "cs", False) or getattr(ix, "k_head", None) is None:
+        return 0
+    mode = head_mode()
+    if mode == "0":
+        return 0
+    NH = int(ix.k_head.shape[2])
+    if mode == "auto" and int(total) // int(ix.ratio) >= NH:
+        return 0
+    return NH
+
+
+# ---- device: launches -----------------------------------------------------------------------------------------------------------------
+def _acc(t):
+    ttnn = _ttnn()
+    return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+
+def _launch(kernel, core_args, ct, common, tensors, cb_bytes, tag):
+    """one generic_op data-movement program: ``core_args`` [(CoreCoord, [runtime args])]; the last tensor is the one written"""
+    ttnn = _ttnn()
+    from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR
+
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _ in core_args])
+    cb = ttnn.CBDescriptor(
+        total_size=int(cb_bytes),
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=int(cb_bytes))],
+    )
+    rta = ttnn.RuntimeArgs()
+    for c, a in core_args:
+        rta[c.x][c.y] = a
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/{kernel}",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=cores,
+        compile_time_args=ct,
+        runtime_args=rta,
+        common_runtime_args=common,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog.custom_program_hash = (int(tag) << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+    ttnn.generic_op(tensors, prog)
+
+
+def key_blocks(slab, tab, store, users, geom, direction, cpu=8):
+    """save (store[slot_j] = slab block i0 + j) / load (the inverse) of every user's table row (paged_kernels/key_blocks.cpp)"""
+    ttnn = _ttnn()
+    d = {"save": 0, "load": 1}[direction]
+    W = int(tab.shape[-1])
+    K = int(store.shape[0])
+    cpu = max(1, int(cpu))
+    ct = [geom.NP, geom.DP, BFP8_TILE, 0, K, W, d, cpu, geom.max_blocks] + _acc(slab) + _acc(tab) + _acc(store)
+    core_args = [(ttnn.CoreCoord(c, u), [u, c]) for u in range(int(users)) for c in range(cpu)]
+    cb = (W * 4 + 63) // 64 * 64 + geom.NP * BFP8_TILE
+    tensors = [slab, tab, store] if d == 0 else [store, tab, slab]
+    _launch(
+        "key_blocks.cpp",
+        core_args,
+        ct,
+        [slab.buffer_address(), tab.buffer_address(), store.buffer_address()],
+        tensors,
+        cb,
+        0xA1,
+    )
+
+
+def halo_rows(tab, store, halos, lanes, direction, ncores=8, page_b=ROW_B, ppu=HALO_PAGES_RM):
+    """save (store record <- halos) / restore (halos <- store record) of every lane's slot (paged_kernels/halo_rows.cpp)"""
+    ttnn = _ttnn()
+    NL = len(halos)
+    d = {"save": 0, "restore": 1}[direction]
+    assert NL and int(store.shape[0]) % NL == 0 and ppu % ncores == 0
+    K = int(store.shape[0]) // NL
+    PPC = ppu // ncores
+    ct = [NL, int(lanes), ppu, PPC, d, int(page_b), 0, K] + _acc(tab) + _acc(store) + _acc(halos[0])
+    core_args = [(ttnn.CoreCoord(c, 0), [c]) for c in range(ncores)]
+    common = [tab.buffer_address(), store.buffer_address()] + [h.buffer_address() for h in halos]
+    tensors = [tab] + list(halos) + [store] if d == 0 else [tab, store] + list(halos)
+    _launch("halo_rows.cpp", core_args, ct, common, tensors, 128 + PPC * int(page_b), 0xA2)
+
+
+# ---- device: stores -------------------------------------------------------------------------------------------------------------------
+class KStore:
+    """The key store: per index-key owner L a [K, 1, nrb * 32, 128] bfloat8_b TILE tensor per chip (a slot = one 512-block of every
+    owner; each mesh row's chips hold that row's slots); tables ``save`` [rows * U, 32] and ``load`` [rows * U, WL] uint32 (row = global
+    user), all SKIP at build. Allocate before rel7's first trace capture."""
+
+    def __init__(self, md, owners, U, K=None, cpu=8):
+        ttnn = _ttnn()
+        self.md, self.U = md, int(U)
+        self.rows, self.cols = (int(v) for v in tuple(md.shape))
+        self.K = env_sizes()[2] if K is None else int(K)
+        self.cpu = int(cpu)
+        self.owners = dict(owners)
+        self.geom = {}
+        for L, ix in self.owners.items():
+            assert (
+                ix.k_cache.dtype == ttnn.bfloat8_b
+            ), f"layer {L}: key slab {ix.k_cache.dtype}, the raw copy needs bfloat8_b"
+            assert int(ix.k_cache.shape[0]) == self.U, (L, tuple(ix.k_cache.shape), self.U)
+            self.geom[L] = KeyBlockGeom.of(ix, self.cols)
+        maxb = max((g.max_blocks for g in self.geom.values()), default=0)
+        self.WS = 32
+        self.WL = -(-(maxb + 2) // 32) * 32
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.store = {
+            L: ttnn.zeros(
+                [self.K, 1, g.nrb * 32, KEY_DIM],
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=md,
+                memory_config=dram,
+            )
+            for L, g in self.geom.items()
+        }
+        n = self.rows * self.U
+        self.tab = {"save": self._table(n, self.WS), "load": self._table(n, self.WL)}
+
+    def _table(self, n, width):
+        ttnn = _ttnn()
+        return ttnn.from_torch(
+            torch.full((n, width), SKIP, dtype=torch.int64).to(torch.int32),
+            device=self.md,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+        )
+
+    def _set(self, kind, entries):
+        """entries {global user: (i0, [slots])} -> the table (h2d, non-blocking, CQ0-ordered)"""
+        ttnn = _ttnn()
+        dev = self.tab[kind]
+        W = int(dev.shape[-1])
+        vals = table_host_values(self.rows * self.U, W, {b: block_row(i0, sl, W) for b, (i0, sl) in entries.items()})
+        host = ttnn.from_torch(
+            vals.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+        )
+        ttnn.copy_host_to_device_tensor(host, dev)
+
+    def run(self, kind, entries):
+        """kind save | load; entries {global user: (first block index, [slot per block])}"""
+        direction = "save" if kind == "save" else "load"
+        self._set(kind, entries)
+        for L, g in self.geom.items():
+            key_blocks(self.owners[L].k_cache, self.tab[kind], self.store[L], self.U, g, direction, self.cpu)
+
+    def warm(self):
+        """compile save and load with all-SKIP tables (before the first trace capture); touches no data"""
+        for kind in ("save", "load"):
+            self.run(kind, {})
+
+    def bytes_per_chip(self):
+        return self.K * sum(g.block_bytes for g in self.geom.values())
+
+    def free(self):
+        ttnn = _ttnn()
+        for t in list(self.store.values()) + list(self.tab.values()):
+            if t.is_allocated():
+                ttnn.deallocate(t)
+
+
+class HaloRecords:
+    """Halo records of part A (and B): per part a [K * NL, 1, 128, 512] bf16 ROW_MAJOR tensor per chip (a record = the 128 window rows
+    of every layer of the part at one block end; each mesh row's chips hold that row's records). Tables per (direction, lanes)
+    [rows * lanes, 32] uint32, all SKIP at build: lanes 1 for P's carry rows (replicated: the row of the user picks the slot),
+    lanes U for per-user halo tensors [U, 1, 128, 512]."""
+
+    def __init__(self, md, parts, sizes, lanes=(1,)):
+        ttnn = _ttnn()
+        self.md = md
+        self.rows, self.cols = (int(v) for v in tuple(md.shape))
+        self.layers = {p: tuple(v) for p, v in parts.items() if v and int(sizes.get(p, 0)) > 0}
+        self.K = {p: int(sizes[p]) for p in self.layers}
+        self.store = {
+            p: ttnn.zeros(
+                [self.K[p] * len(self.layers[p]), 1, WINDOW, HALO_W],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=md,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for p in self.layers
+        }
+        self.tabs = {}
+        for d in ("save", "restore"):
+            for ln in sorted(set(int(x) for x in lanes)):
+                self.tabs[(d, ln)] = self._table(self.rows * ln)
+
+    def _table(self, n):
+        ttnn = _ttnn()
+        return ttnn.from_torch(
+            torch.full((n, 32), SKIP, dtype=torch.int64).to(torch.int32),
+            device=self.md,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+        )
+
+    def _set(self, direction, lanes, entries):
+        """entries {table row (mesh row * lanes + lane): slot}"""
+        ttnn = _ttnn()
+        dev = self.tabs[(direction, int(lanes))]
+        vals = table_host_values(self.rows * int(lanes), 32, {k: slot_row(s) for k, s in entries.items()})
+        host = ttnn.from_torch(
+            vals.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+        )
+        ttnn.copy_host_to_device_tensor(host, dev)
+
+    def run(self, part, direction, lanes, entries, halos):
+        """``halos``: {layer: tensor [lanes, 1, 128, 512] bf16 ROW_MAJOR} of every layer of the part; entries {table row: slot}"""
+        self._set(direction, lanes, entries)
+        hl = [halos[L] for L in self.layers[part]]
+        halo_rows(self.tabs[(direction, int(lanes))], self.store[part], hl, int(lanes), direction)
+
+    def warm(self, halos_by_lanes):
+        """compile every (part, direction, lanes) program with all-SKIP tables; ``halos_by_lanes`` {lanes: {layer: tensor}}"""
+        for p in self.store:
+            for d, ln in self.tabs:
+                hs = halos_by_lanes.get(ln)
+                if hs is not None and all(L in hs for L in self.layers[p]):
+                    self.run(p, d, ln, {}, hs)
+
+    def bytes_per_chip(self):
+        return {p: self.K[p] * len(self.layers[p]) * WINDOW * ROW_B for p in self.store}
+
+    def free(self):
+        ttnn = _ttnn()
+        for t in list(self.store.values()) + list(self.tabs.values()):
+            if t.is_allocated():
+                ttnn.deallocate(t)
+
+
+def rebuild_head(ix, users_rows, n_entries, ids_cache):
+    """k_head entries [0, n_entries) of local user u on mesh rows ``rows`` from the column-sharded k_cache (rel7 dsv41_model._kx_fast's
+    head path: the row's local head rows gathered over the columns, de-interleaved, tiled, raw-copied). ``users_rows`` {local user: [mesh
+    rows]}. ``ids_cache`` {key: persistent ids tensor} (allocated at build by ``PoneApc.build``: the warm-up call). Temporaries freed.
+    """
+    ttnn = _ttnn()
+    from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+    md = ix.k_cache.device()
+    rows, cols = (int(v) for v in tuple(md.shape))
+    NH = int(ix.k_head.shape[2])
+    HL = -(-(-(-NH // cols)) // 32) * 32
+    NTh = HL * cols // 32 * TILES_W
+    n = max(0, min(int(n_entries), NH))
+    nth = -(-n // 32)
+    key = ("head", NTh, int(ix.k_head.shape[0]), NH)
+    ids_t = ids_cache.get(key)
+    if ids_t is None:
+        ids_t = ids_cache[key] = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, NTh]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
+        )
+    for u, rsel in users_rows.items() if users_rows else [(0, [])]:
+        ids = torch.full((rows, NTh), SKIP, dtype=torch.int64)
+        if nth and rsel:
+            t = torch.arange(nth)
+            pages = ((int(u) * (NH // 32) + t)[:, None] * TILES_W + torch.arange(TILES_W)[None, :]).reshape(-1)
+            for r in rsel:
+                ids[int(r), : pages.numel()] = pages
+        host = ttnn.from_torch(
+            ids.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(rows, cols)),
+        )
+        ttnn.copy_host_to_device_tensor(host, ids_t)
+        # (each temporary is freed right after its consumer is enqueued (one queue, in order), by identity: an address-keyed dedup kept the slices alive
+        # across a trace replay (G1-op g1_ar, the tracker: 2 SliceDeviceOperation outputs))
+        own = (ix.k_cache, ix.k_head, ids_t)
+
+        def done(*ts):
+            for t_ in ts:
+                if t_ is not None and not any(t_ is o for o in own) and t_.is_allocated():
+                    ttnn.deallocate(t_)
+
+        k8 = ttnn.slice(ix.k_cache, [int(u), 0, 0, 0], [int(u) + 1, 1, HL, KEY_DIM])
+        k16 = ttnn.typecast(k8, ttnn.bfloat16)
+        if k16 is not k8:
+            done(k8)
+        k = ttnn.to_layout(k16, ttnn.ROW_MAJOR_LAYOUT)
+        if k is not k16:
+            done(k16)
+        g = ix.mc.allgather(k, ix.ccl, axis=1, dim=1)  # [1, cols, HL, 128]: g[:, c, l] = entry cols * l + c
+        if g is not k:
+            done(k)
+        gp = ttnn.permute(g, (0, 2, 1, 3))
+        if gp is not g:
+            done(g)
+        tab = ttnn.reshape(gp, [1, 1, HL * cols, KEY_DIM])  # (a view of gp)
+        tt_ = ttnn.to_layout(tab, ttnn.TILE_LAYOUT)
+        if tt_ is not tab:
+            done(gp)
+        hsrc = ttnn.typecast(tt_, ttnn.bfloat8_b)
+        if hsrc is not tt_:
+            done(tt_)
+        row_copy_raw(ix.k_head, hsrc, ids_t, NTh, c0=0, dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
+        done(hsrc)
+
+
+# ---- cross-row hits (DSV41_APC_PAGED_XROW=1) -------------------------------------------------------------------------------------------
+XROW_KG = 128  # key blocks per staged group
+XROW_KH = 32  # halo (slot, layer) blocks per stage (>= the layers of a part)
+
+
+def xrow_on():
+    """``DSV41_APC_PAGED_XROW=1`` (default off): a hit whose blocks live on another mesh row (no free user there) is copied into the user's row before the
+    bind (d2d, rows mode), then restored like a local hit; the receiving row's blocks are published (its later hits are local)
+    """
+    return os.environ.get("DSV41_APC_PAGED_XROW", "0") == "1"
+
+
+def latent_row_pairs(src_pages, dst_pages, hit):
+    """(donor pool rows, receiving pool rows) of the latents of a ``hit``-token prefix, the four sources concatenated in the same order (rel7's
+    kv_paged.PageLayout.phys_rows over each page list; no page table needed)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageLayout
+
+    lay = PageLayout()
+    ps, pd = [], []
+    for k, r in enumerate(lay.ratios):
+        e = torch.arange(int(hit) // int(r))
+        ps.append(torch.as_tensor(lay.phys_rows(src_pages, k, e)).long())
+        pd.append(torch.as_tensor(lay.phys_rows(dst_pages, k, e)).long())
+    return torch.cat(ps), torch.cat(pd)
+
+
+def key_pairs(src, cps):
+    """[(donor slot, new slot)] of the receiving blocks that got a key slot (rel7 xrow_d2d.key_pairs)"""
+    out = []
+    for i, cp in cps:
+        if cp.key_slot >= 0:
+            if src[i][2] < 0:
+                raise RuntimeError(f"donor block {i} has no key slot")
+            out.append((int(src[i][2]), int(cp.key_slot)))
+    return out
+
+
+def halo_pairs(src, cps):
+    """[(part, donor slot, new slot)] of the donor tip's halo records (rel7 xrow_d2d.halo_pairs)"""
+    tip = src[-1]
+    out = []
+    for _, cp in cps:
+        for pn, dslot, sslot in (("A", cp.halo_a, tip[3]), ("B", cp.halo_b, tip[4])):
+            if dslot >= 0 and sslot >= 0:
+                out.append((pn, int(sslot), int(dslot)))
+    return out
+
+
+def slot_copy_pages(tab, src, dst, n, nt, NP, page_b, ncores=16):
+    """rel7's paged_kernels/slot_copy.cpp with the page size and pages a block given (its rel7 launcher assumes bf16 tiles): dst block tab[nt + i] = src block
+    tab[i] for i < n (a block = NP pages of ``page_b`` bytes; SKIP / out of range = left alone), in place on dst"""
+    ttnn = _ttnn()
+    ncores = max(1, min(int(ncores), int(n)))
+    ct = (
+        [int(NP), int(page_b), 0, int(nt), int(n), int(src.shape[0]), int(dst.shape[0]), ncores]
+        + _acc(tab)
+        + _acc(src)
+        + _acc(dst)
+    )
+    core_args = [(ttnn.CoreCoord(c % 8, c // 8), [c]) for c in range(ncores)]
+    _launch(
+        "slot_copy.cpp",
+        core_args,
+        ct,
+        [tab.buffer_address(), src.buffer_address(), dst.buffer_address()],
+        [tab, src, dst],
+        2 * int(nt) * 4 + int(NP) * int(page_b),
+        0xA3,
+    )
+
+
+class PoneXrow:
+    """The device copy of a cross-row hit (d2d, rows mode: no p2p semaphores in L1): latents through rel7's ``xrow_d2d.XrowD2D`` (pool rows: gather on the
+    donor row, all_gather over the rows, scatter on the receiving row), key-store slots and halo records through a slot gather into a staging tensor, an
+    all_gather over the rows and a slot scatter (``slot_copy_pages``). Persistent staging allocated here (before rel7's first capture); every call's tables and
+    all_gather outputs are freed in the call (enqueued on CQ0, no sync)."""
+
+    def __init__(self, model, ks, hs, lat=None, kg=XROW_KG, kh=XROW_KH):
+        ttnn = _ttnn()
+        self.m, self.md = model, model.md
+        self.rows, self.cols = (int(v) for v in tuple(model.md.shape))
+        self.ks, self.hs, self.kg, self.kh = ks, hs, int(kg), int(kh)
+        if lat is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt.xrow_d2d import XrowD2D
+
+            lat = XrowD2D(model, None, None)  # (latents only: its key / halo stages are rel7's bf16 formats)
+        self.lat = lat
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.kst = {
+            L: ttnn.zeros(
+                [self.kg, 1, g.nrb * 32, KEY_DIM],
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.md,
+                memory_config=dram,
+            )
+            for L, g in ks.geom.items()
+        }
+        nl = max((len(v) for v in hs.layers.values()), default=0)
+        assert nl <= self.kh, (nl, self.kh)
+        self.hst = (
+            ttnn.zeros(
+                [self.kh, 1, WINDOW, HALO_W],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.md,
+                memory_config=dram,
+            )
+            if hs.store
+            else None
+        )
+
+    def _tab(self, per_row_src, per_row_dst, nt):
+        ttnn = _ttnn()
+        t = torch.full((self.rows, 2 * int(nt)), SKIP, dtype=torch.int64)
+        for r, v in per_row_src.items():
+            t[int(r), : len(v)] = torch.as_tensor(list(v), dtype=torch.int64)
+        for r, v in per_row_dst.items():
+            t[int(r), int(nt) : int(nt) + len(v)] = torch.as_tensor(list(v), dtype=torch.int64)
+        return ttnn.from_torch(
+            t.to(torch.int32),
+            device=self.md,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+        )
+
+    def _slots(self, st, stage, sri, dr, src_slots, dst_slots, K, NP, page_b):
+        """st[dst_slots[i]] on row dr = st[src_slots[i]] on row sri (every column its own data), via ``stage``; empty lists = all SKIP (warm-up)"""
+        ttnn = _ttnn()
+        src_slots, dst_slots = list(src_slots or []), list(dst_slots or [])
+        n = len(src_slots)
+        assert n == len(dst_slots) and n <= K, (n, len(dst_slots), K)
+        tg = self._tab({sri: src_slots}, {sri: list(range(n))}, K)
+        slot_copy_pages(tg, st, stage, K, K, NP, page_b)
+        full = ttnn.all_gather(
+            stage, dim=0, cluster_axis=0, num_links=1, topology=ttnn.Topology.Ring
+        )  # row r's stage at blocks [r K, (r + 1) K)
+        ts = self._tab({dr: [int(sri) * K + i for i in range(n)]}, {dr: dst_slots}, K)
+        slot_copy_pages(ts, full, st, K, K, NP, page_b)
+        for t in (tg, full, ts):  # (enqueued before: freed in queue order)
+            ttnn.deallocate(t)
+
+    def move_latents(self, sri, dr, phys_src, phys_dst):
+        ttnn = _ttnn()
+        for t in self.lat.move_latents(int(sri), int(dr), phys_src, phys_dst) or []:
+            if t is not None and t.is_allocated():
+                ttnn.deallocate(t)
+
+    def move_keys(self, sri, dr, pairs):
+        for g0 in range(0, len(pairs), self.kg):
+            grp = pairs[g0 : g0 + self.kg]
+            for L, st in self.ks.store.items():
+                g = self.ks.geom[L]
+                self._slots(
+                    st, self.kst[L], sri, dr, [a for a, _ in grp], [b for _, b in grp], self.kg, g.NP, BFP8_TILE
+                )
+
+    def move_halos(self, sri, dr, parts):
+        for pn, sslot, dslot in parts:
+            NL = len(self.hs.layers[pn])
+            self._slots(
+                self.hs.store[pn],
+                self.hst,
+                sri,
+                dr,
+                [int(sslot) * NL + l for l in range(NL)],
+                [int(dslot) * NL + l for l in range(NL)],
+                self.kh,
+                HALO_PAGES_RM,
+                ROW_B,
+            )
+
+    def warm(self):
+        """compile every program (latents: XrowD2D.warm; slot gathers / all_gathers / scatters of every key store and halo part) with all-SKIP tables"""
+        ttnn = _ttnn()
+        self.lat.warm()
+        for L, st in self.ks.store.items():
+            self._slots(st, self.kst[L], 0, 1 % self.rows, [], [], self.kg, self.ks.geom[L].NP, BFP8_TILE)
+        for pn in self.hs.store:
+            self._slots(self.hs.store[pn], self.hst, 0, 1 % self.rows, [], [], self.kh, HALO_PAGES_RM, ROW_B)
+        ttnn.synchronize_device(self.md)
+
+    def bytes_per_chip(self):
+        return (
+            sum(self.kg * g.block_bytes for g in self.ks.geom.values())
+            + (self.kh * WINDOW * ROW_B if self.hst is not None else 0)
+            + 8192 * HALO_W * 2
+        )  # (+ XrowD2D's latent slab, CH rows bf16)
+
+
+# ---- the cache ------------------------------------------------------------------------------------------------------------------------
+class PoneHook(AP.ApcPagedHook):
+    """the plugin hook: no hit is planned while the store cannot resume P at a hit (``PoneApc.resume_ok``)"""
+
+    def __init__(self, apc):
+        super().__init__(apc.idx, apc._key_tokens)
+        self.apc = apc
+
+    def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=()):
+        if not self.apc.resume_ok():
+            self.apc.stats["hits_refused"] = self.apc.stats.get("hits_refused", 0) + 1
+            return 0, -1
+        return super().plan_hit(
+            request_id, tokens, num_tokens, max_hit=max_hit, mm=mm, salt=salt, finished_ids=finished_ids
+        )
+
+
+class PoneApc(APM.PagedApc):
+    """rel7's ``PagedApc`` on P's state (module docstring). ``model``: rel7's model (``md``, ``rows``, ``cols``, ``U``, ``pool``,
+    ``num_pages``, ``index_owner`` {kv source layer: decode indexer}, optional ``host_rows`` / ``hasher`` for the Engram history).
+    """
+
+    def __init__(
+        self, model, log=print
+    ):  # noqa: D401 - (no PagedApc.__init__: its supported() / prefill-model reads are rel7 prefill)
+        self.model, self.chunk, self.log = model, GRID, log
+        rows, U = int(model.rows), int(model.U)
+        self.lanes = U
+        self.parts = part_layers()
+        self.zone = zone_tokens()
+        ha, hb, kb = env_sizes()
+        if not self.parts["B"]:
+            hb = 0
+        self.sizes = dict(halo_a=ha, halo_b=hb, key=kb)
+        self.free_fn = None
+        self.budget = int(os.environ.get("DSV41_APC_PAGED_HALO_BUDGET", "32"))
+        self.idx = AP.BlockIndex(
+            rows=rows,
+            users_per_row=U,
+            pages_per_row=int(model.num_pages) - APM.IDLE_PAGES * U,
+            chunk=GRID,
+            page=128,
+            halo_a=ha,
+            halo_b=max(hb, 1),  # (the index needs >= 1 slot; with no part B ``halo_b=False`` keeps it unused)
+            key_slots=kb,
+            zone=self.zone,
+            margin=128,
+            signature="",
+            free_users=self._free_users,
+            strict_spans=APM.img_keys_on(),
+            halo_budget=self.budget,
+            protect_fn=None,
+            halo_tip=os.environ.get("DSV41_APC_PAGED_HALO_TIP", "0") == "1",
+            xrow=xrow_on(),  # (cross-row hits: PoneXrow, d2d rows mode)
+            xrow_min=int(os.environ.get("DSV41_APC_PAGED_XROW_MIN", "2048")),
+            xrow_max=int(os.environ.get("DSV41_APC_PAGED_XROW_MAX", "65536")),
+            loss_log=self.log if os.environ.get("DSV41_APC_LOSS_LOG", "0") == "1" else None,
+        )
+        self.rid, self.auto, self.noc, self.plen = {}, set(), set(), {}
+        self.ks = self.hs = None
+        self.d2d = None
+        self.xr = None  # PoneXrow (build, with DSV41_APC_PAGED_XROW=1)
+        self.host_fallback = False
+        self._auto_n = itertools.count()
+        self.stats = dict(
+            hits=0, hit_tokens=0, lost=0, restores=0, restore_s=0.0, commits=0, commit_s=0.0, saves=0, halo_records=0,
+            taps=0, tap_missed=0, head_rebuilds=0, xrow=0, xrow_tokens=0, xrow_s=0.0, xrow_failed=0,
+        )  # fmt: skip
+        self.info, self.ktok = {}, {}
+        self.image_token_id = None
+        self.last_halo = {}  # user -> position of its request's last halo A record (thinning)
+        self.zf = {}  # user -> start of its request's first zone chunk (part B exactness)
+        self.bcarry = {}  # user -> the position its decoder layers' carry was restored at (a halo B restore)
+        self._resume_fn = None  # () -> bool: the store resumes P at a hit (ST-2 / ST-3); None = no
+        self._head_ids = {}
+        self.hook = PoneHook(self)
+
+    # ---- configuration
+    def lane(self, user):
+        return int(user)
+
+    def set_resume(self, fn):
+        """``fn() -> bool``: the store can resume P at a hit (P reads its history / keys / carry from the store at write_from); hits are
+        planned only then"""
+        self._resume_fn = fn
+
+    def resume_ok(self):
+        return self._resume_fn is not None and bool(self._resume_fn())
+
+    def halo_b_on(self):
+        return bool(self.parts["B"]) and self.sizes["halo_b"] > 0
+
+    def owners(self):
+        """({layer: ratio}, {layer: decode key slab}) of the index-key owners"""
+        ow = {int(L): ix for L, ix in dict(getattr(self.model, "index_owner", {}) or {}).items()}
+        return {L: int(ix.ratio) for L, ix in ow.items()}, {L: ix.k_cache for L, ix in ow.items()}
+
+    # ---- stores (before the first trace capture)
+    def build(self, carry_like=None, halo_dst=None, xrow_lat=None):
+        """allocate the stores + compile their programs; idempotent. ``carry_like``: a [1, 1, 128, 512] bf16 ROW_MAJOR tensor of P's carry
+        format (the save programs' warm-up; None: a zeros tensor made and freed here); ``halo_dst``: {layer: [U, 1, 128, 512]} the
+        store's per-user halos (ST-3; the restore programs' warm-up, None: not warmed: TODO(store))."""
+        if self.ks is not None:
+            return
+        ttnn = _ttnn()
+        m = self.model
+        t0 = time.perf_counter()
+        ow = {int(L): ix for L, ix in dict(getattr(m, "index_owner", {}) or {}).items()}
+        self.ks = KStore(m.md, ow, m.U, K=self.sizes["key"])
+        self.hs = HaloRecords(
+            m.md, self.parts, {"A": self.sizes["halo_a"], "B": self.sizes["halo_b"]}, lanes=(1, int(m.U))
+        )
+        self.ks.warm()
+        temps = []
+
+        def tmp(lanes):  # (a tensor of the halo layout: the programs depend on the layout, not on the buffer)
+            t = ttnn.zeros(
+                [lanes, 1, WINDOW, HALO_W],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=m.md,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            temps.append(t)
+            return t
+
+        try:
+            if carry_like is None:
+                carry_like = tmp(1)
+            allL = [L for p in self.hs.layers.values() for L in p]
+            by = {1: {L: carry_like for L in allL}}
+            if (
+                halo_dst is None and allL
+            ):  # (the store's halos not passed (rel7's apc_paged_build()): warm the restore on one of the same layout)
+                t_u = tmp(int(m.U))
+                halo_dst = {L: t_u for L in allL}
+            if halo_dst is not None:
+                by[int(m.U)] = halo_dst
+            self.hs.warm(by)
+            for L, ix in ow.items():
+                if head_entries(ix, 0) and head_mode() != "0":
+                    rebuild_head(ix, {}, 0, self._head_ids)  # (compile + the persistent ids tensor; all SKIP)
+            if xrow_on():
+                self.xr = PoneXrow(m, self.ks, self.hs, lat=xrow_lat)
+                self.xr.warm()
+        finally:
+            ttnn.synchronize_device(m.md)
+            for t in temps:
+                ttnn.deallocate(t)
+        kb = self.ks.bytes_per_chip()
+        hb = self.hs.bytes_per_chip()
+        self.log(
+            f"pone APC: stores built (keys {self.sizes['key']} blocks bfp8 = {kb / 2**20:.1f} MiB, halo "
+            + ", ".join(
+                f"{p} {self.hs.K[p]} x {len(self.hs.layers[p])} layers = {v / 2**20:.0f} MiB" for p, v in hb.items()
+            )
+            + f" per chip), programs warmed in {time.perf_counter() - t0:.1f} s"
+        )
+
+    def store_mib_per_bank(self):
+        """[C] DRAM of the stores per bank (8 banks a chip)"""
+        kb = self.sizes["key"] * sum(
+            KeyBlockGeom(r, True, 32 * (GRID // r // 8 // 32), 8).block_bytes for r in (2, 2, 2, 1)
+        )
+        hb = sum(
+            self.sizes[f"halo_{p.lower()}"] * len(self.parts[p]) * WINDOW * ROW_B for p in ("A", "B") if self.parts[p]
+        )
+        return (kb + hb) / 2**20 / 8
+
+    # ---- request binding (model thread, PBackend.begin) ---------------------------------------------------------------------
+    def begin(self, user, rid, start, total, nocommit=False):
+        """bind the request of ``user`` before P's first chunk. ``start`` > 0: the reservation of ``rid`` (``plan_hit``) at that hit.
+        -> (h, plan): P starts at ``h`` (= start for an honoured hit, 0 for a miss / a lost reservation); plan = the HitPlan to restore
+        (``restore``) or None. Pages: a hit adopts the shared pages of the plan; the store's bind grows them to the total.
+        """
+        b, start, total = int(user), int(start), int(total)
+        plan = None
+        if start > 0 and rid is not None and self.rid.get(b) != rid and self.idx.reservation(rid) is not None:
+            self.model.pool.release(b)  # (the previous request of the user, if the release has not come yet)
+            try:
+                plan = self.idx.bind(rid, start, user=b, prompt_len=total)
+            except ValueError:
+                plan = None
+            if plan is not None and plan.xrow_src >= 0 and plan.hit_tokens == start:
+                # a cross-row hit: the donor row's blocks are copied into this row's fresh pages / slots, then it is a local hit (None: the copy failed, released)
+                self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
+                plan = self.xrow_copy(b, rid, plan, total)
+            elif plan is not None and (plan.xrow_src >= 0 or plan.hit_tokens != start):
+                self.idx.release(rid)
+                plan = None
+            if plan is not None:
+                self.rid[b], self.plen[b] = rid, total
+                self._consume_info(b)
+                self.auto.discard(b)
+                self.noc.discard(b)
+                if nocommit:
+                    self.noc.add(b)
+                self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
+                self.last_halo[b] = start
+                self.zf.pop(b, None)
+                self.bcarry.pop(b, None)
+                self.stats["hits"] += 1
+                self.stats["hit_tokens"] += start
+                return start, plan
+            self.stats["lost"] += 1
+            self.idx.cancel(rid)
+            self.log(
+                f"pone APC: request {rid} lost its reservation (hit {start} tokens): P computes it from position 0"
+            )
+        elif start > 0:
+            self.stats["lost"] += 1
+            self.log(f"pone APC: request {rid} starts at {start} with no reservation: P computes it from position 0")
+        self.model.pool.release(b)
+        self.bind_new(b, rid, total, nocommit=nocommit)
+        self.last_halo[b] = 0
+        self.zf.pop(b, None)
+        self.bcarry.pop(b, None)
+        return 0, None
+
+    def xrow_copy(self, b, rid, plan, total):
+        """cross-row hit of request ``rid`` bound on user ``b``: the donor row ``plan.xrow_src`` holds the blocks, ``plan.page_ids`` are fresh pages of b's row.
+        Device (CQ0, no sync): pool rows of the hit -> the fresh pages; the donor key-store slots -> new slots of this row; the donor tip's halo records ->
+        new records here. Index: one copy chunk per donor block (``begin_chunk(copy=...)`` with the request's own chain), published, then ``xrow_finish``
+        -> the now LOCAL plan (restored like any hit), or None (released: the request computes from 0)."""
+        t0 = time.perf_counter()
+        U = int(self.model.U)
+        sri, dst, hit = int(plan.xrow_src), int(b) // U, int(plan.hit_tokens)
+        try:
+            if self.xr is None:
+                raise RuntimeError("cross-row copy not built (build() with DSV41_APC_PAGED_XROW=1)")
+            src = self.idx.xrow_source(rid)
+            assert src and len(src) == hit // GRID, (len(src or []), hit)
+            sp = torch.tensor([p for _, pages, *_ in src for p in pages], dtype=torch.long)
+            dp = torch.tensor(list(plan.page_ids), dtype=torch.long)
+            ps, pd = latent_row_pairs(sp, dp, hit)
+            self.xr.move_latents(sri, dst, ps, pd)
+            cps = []
+            for i, (_, _, _, ha, hb, bz) in enumerate(src):
+                last = i == len(src) - 1
+                cp = self.idx.begin_chunk(
+                    rid, i * GRID, (i + 1) * GRID, None, total, copy=(last and ha >= 0, last and hb >= 0, bz)
+                )
+                if cp is not None:
+                    cps.append((i, cp))
+            self.xr.move_keys(sri, dst, key_pairs(src, cps))
+            self.xr.move_halos(sri, dst, halo_pairs(src, cps))
+            for _, cp in cps:
+                self.idx.finish_chunk(cp)
+            new = self.idx.xrow_finish(rid)
+            if new is None:
+                raise RuntimeError("a receiving block is missing after the copy")
+        except Exception as ex:  # (the request computes from 0; the index forgets it)
+            self.stats["xrow_failed"] += 1
+            self.log(f"pone APC: cross-row copy of request {rid} (row {sri} -> {dst}, {hit} tokens) failed: {ex!r}")
+            self.idx.release(rid)
+            return None
+        dt = time.perf_counter() - t0
+        self.stats["xrow"] += 1
+        self.stats["xrow_tokens"] += hit
+        self.stats["xrow_s"] += dt
+        self.log(
+            f"pone APC: cross-row hit {hit} tokens row {sri} -> {dst} enqueued in {1e3 * dt:.1f} ms ({len(src)} blocks)"
+        )
+        return new
+
+    def restore(self, user, plan, total, halo_dst=None, tokens=None):
+        """enqueue the device copies of a hit (CQ0, before P's first chunk): key blocks -> k_cache (+ k_head), halo records -> the store's
+        per-user halos ``halo_dst`` ({layer: [U, 1, 128, 512]}; None: no read side yet, TODO(store ST-3)); Engram history from
+        ``tokens``. -> seconds (host)."""
+        t0 = time.perf_counter()
+        b = int(user)
+        U = int(self.model.U)
+        row, u = b // U, b % U
+        nb = int(plan.hit_tokens) // GRID
+        assert len(plan.key_slots) == nb, (len(plan.key_slots), nb)
+        self.ks.run("load", {b: (0, list(plan.key_slots))})
+        for L, ix in self.ks.owners.items():
+            ne = head_entries(ix, total)
+            if ne:
+                rebuild_head(ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
+                self.stats["head_rebuilds"] += 1
+        if halo_dst is not None:
+            for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
+                if part in self.hs.store and slot is not None and int(slot) >= 0:
+                    self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
+                    if part == "B":
+                        self.bcarry[b] = int(plan.hit_tokens)
+        if tokens is not None:
+            self.engram_history({b: plan}, [(b, tokens, int(plan.hit_tokens), int(total))])
+        self.idx.restored(self.rid[b])
+        dt = time.perf_counter() - t0
+        self.stats["restores"] += 1
+        self.stats["restore_s"] += dt
+        return dt
+
+    # ---- publish (after each P chunk is enqueued) -----------------------------------------------------------------------------
+    def committing(self, user):
+        b = int(user)
+        return self.rid.get(b) is not None and b not in self.auto and b not in self.noc and self.ks is not None
+
+    def tap_at(self, user, lo, hi, final):
+        """the position a halo tap must take inside the chunk [lo, hi), or None: the prompt's tip when it lies strictly inside its last
+        chunk (a tip at a chunk end is the chunk end's carry). P's legal grid keeps lo on the 512 grid, so the tap rows [tip - 128, tip)
+        are inside the chunk."""
+        b = int(user)
+        if not final or not self.committing(b):
+            return None
+        tip = tip_of(self.plen.get(b, hi))
+        if lo < tip < hi and tip - WINDOW >= lo:
+            return tip
+        return None
+
+    def halo_want(self, user, s, hi, tip, tapped):
+        b = int(user)
+        if not (s == hi or (s == tip and tapped)):
+            return False
+        if s == tip:
+            return True
+        return s - self.last_halo.get(b, 0) >= halo_spacing(self.plen.get(b, s), self.budget)
+
+    def commit(self, user, tokens, lo, hi, carry_rows=None, tap_rows=None, tapped_at=None):
+        """publish the 512-blocks of ``user``'s request that end in (lo, hi] (P's chunk [lo, hi) just ENQUEUED: the saves queue behind
+        it on CQ0). ``carry_rows(layers)`` -> {layer: [1, 1, 128, 512] bf16 ROW_MAJOR on every chip} = P's carry at hi (None: no halo at
+        the chunk end); ``tap_rows(layers)`` -> the same at ``tapped_at`` (the armed tap). The returned rows are freed by the callables'
+        owner (``free``). -> [(s, ChunkPlan)] published."""
+        b = int(user)
+        if not self.committing(b):
+            return []
+        t0 = time.perf_counter()
+        rid, total = self.rid[b], self.plen.get(b) or int(hi)
+        ends = block_ends(lo, hi, total)
+        if not ends:
+            return []
+        tip = tip_of(total)
+        if b not in self.zf and self.zone > 0 and int(hi) > int(total) - self.zone:
+            self.zf[b] = int(lo)  # (the request's first zone chunk: the decoder layers run from here)
+        ent = self.ktok.get(b)
+        if ent is None or ent[0] is not tokens:
+            t = tokens if isinstance(tokens, torch.Tensor) else torch.as_tensor(np.asarray(tokens))
+            ent = (tokens, self._key_array(b, t.reshape(-1)))
+            self.ktok[b] = ent
+        cps = []
+        for s in ends:
+            want = self.halo_want(b, s, hi, tip, tapped_at == s and tap_rows is not None)
+            if want and s == hi and carry_rows is None:
+                want = False
+            try:
+                cp = self.idx.begin_chunk(
+                    rid,
+                    s - GRID,
+                    s,
+                    ent[1],
+                    total,
+                    salt=self._salt(b),
+                    halo=want,
+                    halo_b=(
+                        None
+                        if (self.halo_b_on() and halo_b_ok(s, total, self.zf.get(b), self.bcarry.get(b)))
+                        else False
+                    ),
+                )
+            except (KeyError, ValueError) as ex:
+                self.log(f"pone APC: no commit for user {b} at {s}: {ex}")
+                cp = None
+            cps.append((s, cp))
+        live = [(s, cp) for s, cp in cps if cp is not None]
+        if not live:
+            return []
+        i0 = ends[0] // GRID - 1
+        slots = [cp.key_slot if (cp is not None and cp.key_slot >= 0) else None for _, cp in cps]
+        if any(x is not None for x in slots):
+            self.ks.run("save", {b: (i0, slots)})
+            self.stats["saves"] += 1
+        for s, cp in live:
+            if cp.halo_a < 0 and cp.halo_b < 0:
+                continue
+            src = carry_rows if s == hi else (tap_rows if s == tapped_at else None)
+            assert (
+                src is not None
+            ), f"pone APC: a halo record at {s} without P's carry there (chunk [{lo}, {hi}), tap {tapped_at})"
+            for part, slot in (("A", cp.halo_a), ("B", cp.halo_b)):
+                if part in self.hs.store and slot >= 0:
+                    rows = src(self.hs.layers[part])
+                    self.hs.run(part, "save", 1, {b // int(self.model.U): slot}, rows)
+            self.stats["halo_records"] += 1
+            self.last_halo[b] = s
+        published = []
+        for s, cp in live:
+            if self.idx.finish_chunk(cp):
+                published.append((s, cp))
+        self.stats["commits"] += len(published)
+        self.stats["commit_s"] += time.perf_counter() - t0
+        return published
+
+    # ---- release ------------------------------------------------------------------------------------------------------------
+    def drop_user(self, user):
+        super().drop_user(user)
+        self.last_halo.pop(int(user), None)
+        self.zf.pop(int(user), None)
+        self.bcarry.pop(int(user), None)
+
+    def line(self):
+        s = self.idx.stats()
+        return (
+            f"pone APC: lookups {s['lookups']} hits {s['hits']} ({s['hit_tokens']} tokens) lost {s['lost']} commits {s['commits']} dup {s['dup_commits']} "
+            f"evictions block/haloA/haloB {s['ev_block']}/{s['ev_halo_a']}/{s['ev_halo_b']}; restores {self.stats['restores']} ({1e3 * self.stats['restore_s']:.1f} ms) "
+            f"saves {self.stats['saves']} halo records {self.stats['halo_records']} taps {self.stats['taps']} (missed {self.stats['tap_missed']}) commit {1e3 * self.stats['commit_s']:.1f} ms"
+        )
+
+
+def plan_chunks(start, end, sizes):
+    """[start, end) -> [(lo, hi, size)]: full chunks of the largest size, then the smallest legal size that holds the rest (tt/pone_driver.plan_chunks)"""
+    sizes = tuple(sorted(int(s) for s in sizes))
+    out, lo = [], int(start)
+    while int(end) - lo > sizes[-1]:
+        out.append((lo, lo + sizes[-1], sizes[-1]))
+        lo += sizes[-1]
+    out.append((lo, int(end), next(s for s in sizes if s >= int(end) - lo)))
+    return out
+
+
+# ---- the PBackend side (tt/pone_driver.py) --------------------------------------------------------------------------------------------
+class ApcBackend:
+    """``PBackend`` (tt/pone_driver.py: begin / chunk / wait / first / drop) = the store / P backend ``inner`` + the APC. What the APC needs
+    from ``inner`` besides the PBackend methods (all optional; missing = that feature off):
+
+      halo_rows(user, at, layers) -> {layer: [1, 1, 128, 512] bf16 ROW_MAJOR on every chip}: P's carry [at - 128, at) after the chunk that
+                                     ends at ``at`` (or contains the armed tap at ``at``); ``free_rows(user, rows)`` frees them
+      tap_arm(user, at) -> bool / tap_disarm(user)   a halo tap at ``at`` inside the next chunk (d_p tt/halo_tap.py on P's window pins)
+      halo_dst(user) -> {layer: [U, 1, 128, 512]}    the store's per-user halos P's carry is read from at write_from (ST-3)
+      resume_ok() -> bool                            the store resumes P at write_from (ST-2: history, keys, carry from the store)
+
+    ``begin`` binds the APC first (the pool allocator needs the request id), then ``inner.begin`` at the effective start (the store's bind
+    grows the pages to the total and syncs the page table), then the restore, and RETURNS the effective start h (sched A-10: PPrefill
+    re-plans a text request from h < start, an image request restarts from 0 through the plugin). Every chunk must start where the
+    user's P state ends (a driver that ignored h would compute without history: raises). ``PONE_APC_CATCHUP=1`` (stopgap, default off):
+    a driver without A-10 gets [h, start) computed inside its first chunk call instead (text only; an image request raises).
+    ``drop`` forgets the host plan; the APC references go back through the pool release (Model.release_user), once.
+    """
+
+    def __init__(self, inner, apc, sizes=(1024, 2048, 3072, 4096, 5120), log=print):
+        self.inner, self.apc, self.sizes, self.log = inner, apc, tuple(sorted(sizes)), log
+        self.lag = {}  # user -> (h, start): a lost hit to compute before the driver's first chunk
+        self.pending_restore = (
+            {}
+        )  # user -> (plan, total): restored at the first chunk (it has the tokens for the Engram history)
+        self.pos = {}  # user -> where its P state ends (the next chunk starts here)
+        if hasattr(inner, "resume_ok"):
+            apc.set_resume(inner.resume_ok)
+        self.stats = {"catchup_chunks": 0}
+
+    # PBackend
+    def begin(self, user, rid, start, total, nocommit):
+        h, plan = self.apc.begin(user, rid, start, total, nocommit)
+        self.inner.begin(user, rid, h, total, nocommit)
+        if plan is not None:
+            dst = self.inner.halo_dst(int(user)) if hasattr(self.inner, "halo_dst") else None
+            self.pending_restore[int(user)] = (plan, int(total), dst)
+        self.pos[int(user)] = h
+        if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
+            self.lag[int(user)] = (h, int(start))
+        return h
+
+    def _restore(self, user, tokens):
+        got = self.pending_restore.pop(int(user), None)
+        if got is not None:
+            plan, total, dst = got
+            self.apc.restore(user, plan, total, halo_dst=dst, tokens=tokens)
+
+    def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+        u = int(user)
+        self._restore(u, tokens)
+        lag = self.lag.pop(u, None)
+        if lag is not None:
+            h, st = lag
+            if vis is not None:
+                raise RuntimeError(
+                    f"pone APC: the image request on user {u} lost its prefix hit at {st}: its stripped images cannot be recomputed here (restart from 0)"
+                )
+            for clo, chi, csz in plan_chunks(h, st, self.sizes):
+                self._one(u, tokens, clo, chi, csz, False, None, want_logits)
+                self.stats["catchup_chunks"] += 1
+        return self._one(u, tokens, lo, hi, size, final, vis, want_logits)
+
+    def _one(self, u, tokens, lo, hi, size, final, vis, want_logits):
+        at = self.pos.get(u)
+        if at is not None and int(lo) != at:
+            raise RuntimeError(
+                f"pone APC: chunk [{lo}, {hi}) of user {u}, its P state ends at {at} (a lost prefix hit: the driver must re-plan from begin()'s start, sched A-10)"
+            )
+        tap = self.apc.tap_at(u, lo, hi, final)
+        armed = tap is not None and hasattr(self.inner, "tap_arm") and bool(self.inner.tap_arm(u, tap))
+        if tap is not None and not armed:
+            self.apc.stats["tap_missed"] += 1
+        try:
+            ev = self.inner.chunk(u, tokens, lo, hi, size, final, vis, want_logits)
+            self.pos[u] = int(hi)
+            if self.apc.committing(u):
+                hr = getattr(self.inner, "halo_rows", None)
+                held = []
+
+                def rows_at(at):
+                    def get(layers):
+                        r = hr(u, at, layers)
+                        held.append(r)
+                        return r
+
+                    return get
+
+                try:
+                    self.apc.commit(
+                        u,
+                        tokens,
+                        lo,
+                        hi,
+                        carry_rows=rows_at(hi) if hr is not None else None,
+                        tap_rows=rows_at(tap) if (armed and hr is not None) else None,
+                        tapped_at=tap if armed else None,
+                    )
+                    if armed:
+                        self.apc.stats["taps"] += 1
+                finally:
+                    fr = getattr(self.inner, "free_rows", None)
+                    for r in held:
+                        if fr is not None:
+                            fr(u, r)
+            return ev
+        finally:
+            if armed:
+                self.inner.tap_disarm(u)
+
+    def wait(self, ev):
+        return self.inner.wait(ev)
+
+    def first(self, users, want_logits):
+        return self.inner.first(users, want_logits)
+
+    def drop(self, user):
+        u = int(user)
+        self.lag.pop(u, None)
+        self.pending_restore.pop(u, None)
+        self.pos.pop(u, None)
+        self.inner.drop(u)

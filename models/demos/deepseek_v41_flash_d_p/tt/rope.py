@@ -377,6 +377,55 @@ class RopeTable:
         return out[0], out[1]
 
 
+class SharedRopeTable(RopeTable):
+    """pone Ph3 (ROPE_SRC=rel7, tt/weight_source.py; audit_share S5): a RopeTable (ROPE_IMPL=on) whose rows come from
+    rel7's CompactRope tables in the same process (``ext``: {"cos", "sin"}: [P, 64] bf16 ROW_MAJOR, replicated,
+    ROPE_SHARD=0; the values equal P's pair_table rows bit for bit, audit_share §7), so P keeps no table of its own.
+    ``rows`` reads the chip row's block per call (POS_DYNAMIC: a page copy of the rows, one page a position; else a
+    slice + mesh_partition) and tilizes it ([1, 1, rows, 64] bf16 TILE, as RopeTable). rel7's tables are never freed
+    by P."""
+
+    def __init__(self, mesh, ext: dict, max_seq: int):
+        max_seq = -(-max_seq // 32) * 32
+        self.mesh, self.max_seq, self.half = mesh, max_seq, 32
+        self.stock = stock()
+        assert self.stock, "ROPE_SRC=rel7 needs ROPE_IMPL=on (rel7's tables are the [P, 64] pair rows)"
+        self.width, self.dtype = 2 * self.half, ttnn.bfloat16
+        c, s = ext["cos"], ext["sin"]
+        for t in (c, s):
+            assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.ROW_MAJOR_LAYOUT, (t.dtype, t.layout)
+            assert int(t.shape[-1]) == self.width and int(t.shape[-2]) >= max_seq, (tuple(t.shape), max_seq)
+        self.cos, self.sin = c, s
+        self.trans, self.trans_inv = rot_mats(mesh)
+        self.pairs = None
+        self.memo = RowsMemo(indexer_glue())
+
+    def _rows(self, start: int, length: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        sp = self.mesh.shape[SP_AXIS]
+        assert start % 32 == 0 and length % (32 * sp) == 0, (start, length, sp)
+        assert start + length <= self.max_seq, f"positions up to {start + length} > the table's {self.max_seq}"
+        from .page_copy import on as pos_dynamic
+        from .page_copy import pages_of
+
+        rows = length // sp
+        out = []
+        for t in (self.cos, self.sin):
+            if pos_dynamic():  # (one page a position: mesh row r takes [start + r rows, ..))
+                rm = pages_of(t, start, rows, [1, 1, rows, self.width], sp_stride=rows)
+            else:
+                sl = ttnn.slice(t, [start, 0], [start + length, self.width], memory_config=DRAM)
+                s4 = ttnn.reshape(sl, [1, 1, length, self.width])
+                rm = (
+                    ttnn.mesh_partition(s4, dim=2, cluster_axis=SP_AXIS, memory_config=DRAM)
+                    if sp > 1
+                    else ttnn.clone(s4)
+                )
+                dealloc(sl)
+            out.append(ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM))
+            dealloc(rm)
+        return out[0], out[1]
+
+
 def rope_deinterleaved(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
     """x [1, 1, R, W] fp32 TILE whose last 2 * half columns are [even | odd] (``deinterleave_perm``) -> the rotated
     vector in the reference's interleaved order, [1, 1, R, W] fp32 TILE. Does not consume its inputs."""

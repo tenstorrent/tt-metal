@@ -1,0 +1,663 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pone Ph3 (relpf/pone/PLAN.md, track "tail"): P computes everything rel7's prefill produced for decode, so rel7's prefill can go.
+
+Beyond the store's state (pool latents, key slabs, rings: tt/p_store.py), rel7's prefill produced for decode:
+  * layers 21-39 on the last R tokens of the prompt (tt/replay_cfg.py: they only read layer 20's KV, so only the tail matters);
+  * the drafter taps: the mean of the 4 mHC streams at the inputs of layers 37 / 38 / 39 over [n - 128, n) (tt/prefill_taps.py layout), tap_n == n;
+  * the first token: rel7's head on the last hidden row, device greedy (``sample_global``) or host logits for sampled / structured rows;
+  * prev_cs of the ratio-2 sources 2 / 8 / 14: the [kv | score] projection row of the prompt's last token (decode pools it with position n).
+
+Here:
+  Rel7Weights    P's weight provider (P tt/weight_source.py): the layers' attention shards wq_b / wo_a / wo_b from rel7's decode attention
+                 (identical TP column shards, audit_share F4; wo_a carries 512 zero rows first = ``lead``), the routed experts' ring tensors
+                 (D5: one shared copy; consumer = share track) and (TODO) the RoPE tables. ``standalone`` builds the dense shards from checkpoint
+                 tensors with rel7's own transform (``dense_host``) for tests that have no rel7 model.
+  zone_plan      P's chunk grid of a request with DECODER_SKIP=exact's flags: last=False outside the zone (layers 0-19 + layer 20's KV head),
+                 None inside it (every layer: 20-39 run, their windows truncated at the zone's first chunk). R = PONE_TAIL_R (default 3072:
+                 D4, user 12-03); exact when the zone's first chunk starts at or before n - 2668 (P's exact_rows: 20 decoder layers x 127 + 128).
+  PTail          P's tail sink (P tt/tail_api.py): ``bind`` a request; P's model calls ``layer_in`` (taps) and ``proj_rows`` (prev_cs) on the
+                 chunks; ``finish(last_out)`` after the last chunk writes the taps into rel7's stash (m.sink.taps, tap_n), runs rel7's head on
+                 P's row n - 1 (-> (token, logits row | None), rel7's prefill result format) and updates prev_cs on the user's row.
+
+Allocation rule (TRACKS.md): every persistent buffer (tap rows, prev_cs rows, select ids, zero rows) is made in ``PTail.__init__``, before
+rel7's first trace capture; per-call temporaries are freed before the call returns. Collectives go through ``self.cc`` (P's ccl: the TP sum
+and the gathers, data moves and exact adds of zeros) so the CPU test can drive the sink on a fake mesh.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+
+SKIP = 0xFFFFFFFF
+TAP_LAYERS = (37, 38, 39)
+TAP_ROWS = 128
+ROW_W = 512  # the taps stash row width (tt/prefill_taps.py)
+PREV_CS_LAYERS = (2, 8, 14)
+HEAD_DIM = 512
+DEFAULT_R = 3072
+
+
+# ------------------------------------------------------------------------------------------------------------------------------------ zone
+def zone_rows() -> int:
+    """R: the prompt's last R tokens run layers 21-39 (PONE_TAIL_R, default 3072: D4, user 12-03; layer 20 KV-only outside the zone)."""
+    return int(os.environ.get("PONE_TAIL_R", str(DEFAULT_R)))
+
+
+def zone_plan(
+    n: int, chunk: int, R: int | None = None, start: int = 0, exact_rows: int = 2668
+) -> list[tuple[int, int, bool | None]]:
+    """Chunks [(lo, hi, last)] covering [start, n) on P's grid from ``start``; ``last`` is begin_chunk's flag under DECODER_SKIP=exact:
+    False = not in the zone (the decoder skipped), None = in the zone (every layer runs; no last-chunk start check). The zone = the chunks
+    holding any of [n - R, n). Raises ValueError when the zone's first chunk would start after n - exact_rows on a request that has rows
+    before it (the decoder's windows would be inexact at n - 128; a zone starting at position 0 has no skipped rows)."""
+    n, chunk, start = int(n), int(chunk), int(start)
+    R = zone_rows() if R is None else int(R)
+    assert 0 <= start < n and chunk > 0 and start % 32 == 0, (start, n, chunk)
+    z = max(start, n - R)
+    out = [(lo, min(lo + chunk, n), None if min(lo + chunk, n) > z else False) for lo in range(start, n, chunk)]
+    first = next(lo for lo, _, last in out if last is None)
+    if first > 0 and first > n - exact_rows:
+        if first == start:  # TODO(Ph2): a resume at h with n - h < R needs the decoder layers' carry from the APC halos
+            raise ValueError(
+                f"tail zone starts at the request's start {start} with n {n} - start < {exact_rows}: the decoder layers' window "
+                "carry before it is not restored (TODO(Ph2): HaloStore halos of layers 20-39)"
+            )
+        raise ValueError(
+            f"tail zone first chunk {first} > n - exact_rows = {n - exact_rows} (R {R} too small for chunk {chunk})"
+        )
+    return out
+
+
+# ------------------------------------------------------------------------------------------------------------------- exactness (CPU)
+WIN = 128  # attention window (positions p - 127 .. p)
+STAIR = (
+    (tuple(range(20, 25)), 3072),
+    (tuple(range(25, 33)), 2048),
+    (tuple(range(33, 40)), 1024),
+)  # T-stair (coordinator 12-03)
+
+
+def layer_starts(
+    n: int, chunk: int = 5120, mode: str = "uniform", R: int | None = None, start: int = 0, steps=STAIR
+) -> dict:
+    """{layer: first position it runs on} for layers 20..39. uniform: zone_plan's first zone chunk for every decoder layer; stair: step k's
+    layers on the last rows_k positions (start 32-aligned down, clamped at the request start)."""
+    if mode == "uniform":
+        z = next(lo for lo, _, last in zone_plan(n, chunk, R=R, start=start) if last is None)
+        return {L: z for L in range(20, 40)}
+    out = {}
+    for layers, rows in steps:
+        s0 = max(int(start), (n - rows) // 32 * 32)
+        for L in layers:
+            out[L] = s0
+    return out
+
+
+def exact_from(n: int, starts: dict, l20_window: bool = False, win: int = WIN) -> dict:
+    """Per layer 19..39 the first position from which its OUTPUT is exact, given where each decoder layer runs (``starts``) with its window
+    truncated there (start class 0: rows before it masked) unless the layer's carry is complete (layer 20 with ``l20_window``, or a start at
+    position 0). Layer 19's output is exact everywhere (layers 0-19 run on every chunk). Output p of layer L is exact iff p >= s_L (computed),
+    its 128 window rows are all present (p - 127 >= s_L, or the carry is complete) and its input is exact on [p - 127, p].
+    """
+    e = {19: 0}
+    for L in range(20, 40):
+        s = int(starts[L])
+        full_carry = s == 0 or (L == 20 and l20_window)
+        own = s if full_carry else s + (win - 1)
+        prev = e[L - 1]
+        e[L] = max(own, prev + (win - 1) if prev > 0 else 0)
+    return e
+
+
+def tail_exact(n: int, starts: dict, l20_window: bool = False, keep: int = WIN) -> dict:
+    """What decode / the drafter read, exact? window rows of layers 21-39 at [n - keep, n) (= each layer's input there), taps (inputs of
+    37 / 38 / 39) at [n - 128, n), layer 39's output on the last 128 rows (row n - 1: the first token). -> dict of bools + the bounds.
+    """
+    e = exact_from(n, starts, l20_window)
+    lo = max(0, n - keep)
+    win_ok = all(e[L - 1] <= lo and starts[L] <= lo for L in range(21, 40))
+    taps_ok = all(e[L - 1] <= max(0, n - TAP_ROWS) and starts[L] <= max(0, n - TAP_ROWS) for L in TAP_LAYERS)
+    out_ok = e[39] <= max(0, n - WIN)
+    rows = sum(n - starts[L] for L in range(20, 40))
+    return dict(window_rows=win_ok, taps=taps_ok, last128=out_ok, first_token=e[39] <= n - 1, rows=rows, e=e)
+
+
+def tip_of(n: int, block: int = 512) -> int:
+    """The APC tip: the last multiple of ``block`` <= n (the next turn's resume point)."""
+    return int(n) // block * block
+
+
+def halo_exact(n: int, starts: dict, at: int, l20_window: bool = False) -> bool:
+    """APC part B (apc F-A13): the halo record at block end ``at`` = every decoder layer's window rows [at - 128, at): exact iff each layer
+    20..39 ran there and its input is exact from at - 128."""
+    if at <= 0:
+        return True
+    e = exact_from(n, starts, l20_window)
+    lo = max(0, at - WIN)
+    return all(starts[L] <= lo and e[L - 1] <= lo for L in range(20, 40))
+
+
+def stair_search(
+    n: int,
+    tip: int | None = None,
+    shapes=(1024, 2048, 3072, 5120),  # (P's legal, trace-compatible chunk shapes: coordinator 12-03)
+    l20_window: bool = False,
+    need_tip: bool = True,
+):
+    """T-stair design (CPU): the cheapest per-layer chunk shape X_L (L = 20..39, non-increasing up the stack: each step takes the last rows
+    of the layer below; step start = n - X_L, 32-aligned down) such that everything decode / the drafter read is exact at n (tail_exact) and,
+    with ``need_tip``, the APC tip's part-B halo is exact (halo_exact at tip_of(n)). -> (rows, {layer: shape}) or None.
+    """
+    import itertools
+
+    tip = tip_of(n) if tip is None else int(tip)
+    best = None
+    S = sorted(shapes, reverse=True)
+    # a non-increasing sequence of 20 shapes = how many layers take each shape (compositions of 20 into len(S) parts)
+    for cut in itertools.combinations(range(20 + len(S) - 1), len(S) - 1):
+        counts, prev = [], -1
+        for c in cut + (20 + len(S) - 1,):
+            counts.append(c - prev - 1)
+            prev = c
+        seq = [x for x, k in zip(S, counts) for _ in range(k)]
+        rows = sum(seq)
+        if best is not None and rows >= best[0]:
+            continue
+        starts = {L: max(0, (n - x) // 32 * 32) for L, x in zip(range(20, 40), seq)}
+        r = tail_exact(n, starts, l20_window)
+        if not (r["window_rows"] and r["taps"] and r["last128"]):
+            continue
+        if need_tip and not halo_exact(n, starts, tip, l20_window):
+            continue
+        best = (rows, dict(zip(range(20, 40), seq)))
+    return best
+
+
+# --------------------------------------------------------------------------------------------------------------------------- weights
+def dense_host(
+    wq_b: torch.Tensor, wo_a: torch.Tensor, wo_b: torch.Tensor, n_heads=64, head_dim=HEAD_DIM, groups=8, rank=1024
+):
+    """rel7's dense transform (tt/attention.py DSV41Attention.__init__): checkpoint wq_b [H 512, q_lora], wo_a [G rank, (H/G) 512],
+    wo_b [dim, G rank] -> the whole host tensors rel7 uploads: wq_b^T [1, 1, q_lora, H 512] (column-sharded on dim 3), wo_a
+    [1, 1, 512 + (H/G) 512, G rank] (512 zero rows first, column-sharded on dim 3: chip c = group c), wo_b^T [1, 1, G rank, dim]
+    (sharded on dim 2)."""
+    q_lora = wq_b.shape[-1]
+    wq = wq_b.T.reshape(1, 1, q_lora, n_heads * head_dim)
+    a = wo_a.reshape(groups, rank, n_heads * head_dim // groups).permute(2, 0, 1).reshape(-1, groups * rank)
+    wa = torch.cat([torch.zeros(head_dim, a.shape[1]), a.float()]).reshape(1, 1, -1, groups * rank)
+    wb = wo_b.T.reshape(1, 1, groups * rank, wo_b.shape[0])
+    return wq, wa, wb
+
+
+def chip_shards(full: torch.Tensor, dim: int, cols: int) -> list[torch.Tensor]:
+    """A column-sharded host tensor's per-chip pieces (ShardTensor2dMesh dims (None, dim): chip column c takes chunk c)."""
+    return list(full.chunk(cols, dim=dim))
+
+
+class Rel7Weights:
+    """P's weight provider (P tt/weight_source.py protocol) on rel7's resident tensors.
+
+    ``m``: rel7's DSV41Model (dense from ``m.attns[L]``, experts from ``m.layers``' decode expert state), or ``standalone``:
+    {layer: (wq_b, wo_a, wo_b) device tensors} for tests without a rel7 model (``upload_dense`` makes them with rel7's transform).
+    """
+
+    def __init__(self, m=None, standalone: dict | None = None):
+        assert (m is None) != (standalone is None), "Rel7Weights: rel7's model or standalone tensors"
+        self.m, self.standalone = m, standalone
+
+    def dense(self, layer: int) -> dict:
+        if self.standalone is not None:
+            wq, wa, wb = self.standalone[int(layer)]
+        else:
+            a = self.m.attns[int(layer)]
+            wq, wa, wb = a.wq_b, a.wo_a, a.wo_b
+        return {"wq_b": wq, "wo_a": wa, "wo_b": wb, "lead": HEAD_DIM}
+
+    def experts(self, layer: int) -> dict:
+        """D5 (state/pone_share_to_tail.md): rel7's ring-40 expert tensors of the layer, read in place by share's consumer."""
+        if self.m is None:
+            raise NotImplementedError("Rel7Weights.experts: standalone mode has no rel7 experts")
+        es = self._expert_state(int(layer))
+        fmt = "d_mse" if os.environ.get("DSV41_MOE_QUANT") == "mse" else "bfp4"
+        return {"w0_w1": es.tt_w0_w1, "w2": es.tt_w2, "layout": "ring40", "fmt": fmt, "layer": int(layer)}
+
+    def _expert_state(self, layer: int):
+        for L, lay, _ in getattr(self.m, "built", []):
+            if L == layer:
+                return lay.moe.decode.expert_state
+        raise KeyError(f"rel7 model has no layer {layer}")
+
+    def rope(self, kind: str) -> dict:
+        """rel7's CompactRope tables of ``kind`` ("plain": the window-only layers; "yarn": the compressed layers, rel7's ratio-1 step
+        group): {"cos", "sin"} [P, 64] bf16 ROW_MAJOR, replicated (DSV41_ROPE_SHARD=0 only; values = P's pair_table, audit_share §7).
+        standalone: the tables given at construction (tests)."""
+        if self.standalone is not None:
+            return dict(self.standalone["rope"][kind])
+        groups = self.m.step_groups
+        g = groups[0] if kind == "plain" else groups.get(1, groups.get(2))
+        r = getattr(g, "rope", None)
+        assert (
+            r is not None and not r.sharded
+        ), "ROPE_SRC=rel7 needs rel7's compact rope tables, replicated (DSV41_ROPE_SHARD=0)"
+        return {"cos": r.t["C"], "sin": r.t["S"]}
+
+
+def upload_dense(mesh, wq, wa, wb, dtype=None):
+    """The standalone dense shards: rel7's host tensors (``dense_host``) uploaded as rel7 does (bfloat8_b TILE DRAM interleaved; wq_b and
+    wo_a column-sharded on dim 3, wo_b on dim 2)."""
+    import ttnn
+
+    dtype = dtype or ttnn.bfloat8_b
+    rows, cols = tuple(mesh.shape)
+
+    def up(t, dim):
+        return ttnn.from_torch(
+            t.contiguous(),
+            device=mesh,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, dims=(None, dim), mesh_shape=(rows, cols)),
+        )
+
+    return up(wq, 3), up(wa, 3), up(wb, 2)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ host ids
+def own_block(chunk: int, sp: int, tp: int) -> int:
+    """Rows a chip holds under P's OWN_ROWS: chip (r, c) = block q = r tp + c, positions [start + q B, start + (q + 1) B)."""
+    assert chunk % (32 * sp * tp) == 0, (chunk, sp, tp)
+    return chunk // (sp * tp)
+
+
+def tap_select_ids(n: int, start: int, end: int, chunk: int, sp: int, tp: int) -> torch.Tensor | None:
+    """Per chip the own-row index of every tap row j (position n - 128 + j) it holds in the chunk [start, end), else B (the zero row):
+    int64 [sp, tp, 128]; None when the chunk holds no tap row."""
+    B = own_block(chunk, sp, tp)
+    pos = torch.arange(n - TAP_ROWS, n)
+    ok = (pos >= max(start, 0)) & (pos < end)
+    if not bool(ok.any()):
+        return None
+    loc = pos - start
+    ids = torch.full((sp, tp, TAP_ROWS), B, dtype=torch.int64)
+    for q in range(sp * tp):
+        mine = ok & (loc >= q * B) & (loc < (q + 1) * B)
+        ids[q // tp, q % tp] = torch.where(mine, loc - q * B, torch.full_like(loc, B))
+    return ids
+
+
+def tap_stash_ids(n: int, user: int, U: int, rows: int, d_model: int = 5120) -> torch.Tensor:
+    """Stash row ids [rows, 128 x 10] of the tap rows j (position n - 128 + j) of decode user ``user`` (mesh row user // U, in-row ud =
+    user % U), without the layer's base offset (tt/prefill_taps.py: row 10 (ud 128 + p % 128) + c); SKIP for positions < 0 and on every
+    other mesh row."""
+    pieces = d_model // ROW_W
+    r, ud = int(user) // int(U), int(user) % int(U)
+    pos = torch.arange(n - TAP_ROWS, n)
+    tok = torch.where(pos >= 0, ud * TAP_ROWS + pos % TAP_ROWS, torch.full_like(pos, -1))
+    ids = tok.unsqueeze(-1) * pieces + torch.arange(pieces)
+    ids = torch.where(tok.unsqueeze(-1) < 0, torch.full_like(ids, SKIP), ids).reshape(-1)
+    out = torch.full((rows, TAP_ROWS * pieces), SKIP, dtype=torch.int64)
+    out[r] = ids
+    return out
+
+
+def row_site(pos: int, start: int, chunk: int, sp: int, tp: int, own: bool = True) -> tuple[int, int, int]:
+    """Where position ``pos`` of the chunk at ``start`` sits: (block, local row, tile row start). own: P's own rows (block q = r tp + c,
+    B = chunk / (sp tp) rows); else the SP row layout (block = mesh row, chunk / sp rows, replicated over TP)."""
+    o = int(pos) - int(start)
+    assert 0 <= o < chunk, (pos, start, chunk)
+    b = own_block(chunk, sp, tp) if own else chunk // sp
+    q, l = o // b, o % b
+    return q, l, l // 32 * 32
+
+
+def prev_cs_mask(user: int, U: int, rows: int) -> torch.Tensor:
+    """[1, 1, rows U, 1] fp32: 1 at the decode user (prev_cs rows are sharded over the mesh rows, U a row), else 0."""
+    m = torch.zeros(1, 1, rows * U, 1)
+    m[0, 0, int(user)] = 1.0
+    return m
+
+
+# ---------------------------------------------------------------------------------------------------------------------- collectives
+class PCollectives:
+    """The sink's collectives on P's mesh, through P's ccl (fabric / stock as P is configured): ``gather(t, dim, axis)`` (a data move) and
+    ``allsum(t)`` = the sum over every chip of a bf16 TILE [1, 1, R, W] whose rows each come from one chip (zeros elsewhere: exact).
+    """
+
+    def __init__(self, mesh):
+        import ttnn
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
+
+        self.tt, self.ccl, self.mesh, self.SP, self.TP = ttnn, ccl, mesh, SP_AXIS, TP_AXIS
+
+    def gather(self, t, dim: int, axis: int):
+        return self.ccl.all_gather(t, dim, axis)
+
+    def allsum(self, t):
+        ttnn, ccl = self.tt, self.ccl
+        sp, tp = tuple(self.mesh.shape)
+        x = ccl.tp_sum(self.mesh, t, fp32=t.dtype != ttnn.bfloat16) if tp > 1 else t
+        if sp == 1:
+            return x if x is not t else ttnn.clone(t)
+        g = ccl.all_gather(x, 1, self.SP)  # [1, SP, R, W]
+        if x is not t:
+            ccl.dealloc(x)
+        R, W = int(t.shape[-2]), int(t.shape[-1])
+        acc = ttnn.slice(g, [0, 0, 0, 0], [1, 1, R, W])
+        for k in range(1, sp):
+            part = ttnn.slice(g, [0, k, 0, 0], [1, k + 1, R, W])
+            nxt = ttnn.add(acc, part)
+            ccl.dealloc(acc)
+            ccl.dealloc(part)
+            acc = nxt
+        ccl.dealloc(g)
+        return acc
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- the sink
+class PTail:
+    """P's tail sink (P tt/tail_api.py) on rel7's model ``m`` (DSV41Model: md, U, sink.taps, tap_n, head, mc, ccl, attns).
+
+    ``chunk``: P's chunk size (its own-rows block B = chunk / 32 on 4x8). ``tt`` / ``cc``: ttnn and the collectives (PCollectives; fakes in
+    the CPU test). ``tap_layers`` / ``cs_layers``: what P's model runs (taps need 37-39, prev_cs the ratio-2 sources).
+    """
+
+    def __init__(self, m, chunk: int, tt=None, cc=None, d_model: int = 5120, hc: int = 4, cs_width: int = 2 * HEAD_DIM):
+        if tt is None:
+            import ttnn as tt
+        self.tt, self.m, self.md = tt, m, m.md
+        self.rows, self.cols = tuple(self.md.shape)  # = P's (SP, TP) on the same mesh
+        self.cc = cc if cc is not None else PCollectives(self.md)
+        self.chunk, self.D, self.hc, self.cs_w = int(chunk), int(d_model), int(hc), int(cs_width)
+        self.B = own_block(self.chunk, self.rows, self.cols)
+        self.U = int(m.U)
+        self.taps = getattr(
+            getattr(m, "sink", None), "taps", None
+        )  # rel7's PrefillTaps stash (None: no spec / taps off)
+        self.cs_layers = tuple(L for L in PREV_CS_LAYERS if getattr(m.attns.get(L), "prev_cs", None) is not None)
+        tt, md = self.tt, self.md
+        rep = tt.ReplicateTensorToMesh(md)
+        dram = tt.DRAM_MEMORY_CONFIG
+
+        def zeros(shape, dtype, layout):
+            return tt.from_torch(
+                torch.zeros(shape), dtype=dtype, layout=layout, device=md, memory_config=dram, mesh_mapper=rep
+            )
+
+        # load-time buffers (before rel7's first capture)
+        self.tap_buf = (
+            [zeros([1, 1, TAP_ROWS, self.D], tt.bfloat16, tt.TILE_LAYOUT) for _ in TAP_LAYERS]
+            if self.taps is not None
+            else []
+        )
+        self.zero_row = zeros([1, self.D], tt.bfloat16, tt.ROW_MAJOR_LAYOUT)  # the embedding table's row B
+        self.sel_ids = tt.from_torch(
+            torch.zeros(self.rows, self.cols * TAP_ROWS, dtype=torch.int32),
+            dtype=tt.uint32,
+            layout=tt.ROW_MAJOR_LAYOUT,
+            device=md,
+            memory_config=dram,
+            mesh_mapper=tt.ShardTensor2dMesh(md, dims=(0, 1), mesh_shape=(self.rows, self.cols)),
+        )
+        self.cs_buf = {L: zeros([1, 1, 1, self.cs_w], tt.float32, tt.TILE_LAYOUT) for L in self.cs_layers}
+        self.req = None
+        self.stats = {}
+        self.scatter = None  # (rel7's paged_ops.paged_scatter_rows; the CPU test's fake)
+
+    # ---- host
+    def bind(self, user: int, n: int, want_logits: bool = False) -> None:
+        """Before the request's first chunk: decode user ``user`` (mesh row user // U), prompt length ``n`` (the first token is
+        sampled from position n - 1)."""
+        assert self.req is None, f"PTail: request {self.req} still bound"
+        self.req = dict(
+            user=int(user), n=int(n), want_logits=bool(want_logits), taps_from=None, cs={}, sel=None, tap_chunks=0
+        )
+        self.stats = dict(tap_rows=0, cs_rows=0)
+
+    def unbind(self) -> None:
+        """Drop the binding (an abort: the buffers are re-zeroed at the next finish / zeroed here)."""
+        if self.req is not None:
+            self._zero_taps()
+        self.req = None
+
+    def _zero_taps(self):
+        for b in self.tap_buf:
+            self.tt.multiply(b, 0.0, output_tensor=b)
+
+    def _free(self, *ts, keep=()) -> None:
+        """Free each tensor once, never one that shares a buffer with ``keep`` (the caller's tensors, the load-time buffers): a full-range
+        slice and a reshape may be views of their input."""
+        kept = {k.buffer_address() for k in keep if k is not None and k.is_allocated()}
+        kept |= {b.buffer_address() for b in self.tap_buf + list(self.cs_buf.values()) + [self.zero_row, self.sel_ids]}
+        seen = set()
+        for t in ts:
+            if t is None or not t.is_allocated():
+                continue
+            a = t.buffer_address()
+            if a in kept or a in seen:
+                continue
+            seen.add(a)
+            self.tt.deallocate(t)
+
+    # ---- P's hooks (tail_api)
+    def layer_in(self, layer: int, h, start: int, end) -> None:
+        r = self.req
+        if r is None or not self.tap_buf or layer not in TAP_LAYERS or not hasattr(h, "streams"):
+            return
+        n, li = r["n"], TAP_LAYERS.index(layer)
+        end = start + self.chunk if end is None else int(end)
+        if (
+            r["sel"] != start
+        ):  # (once a chunk: the select ids of the chunk's tap rows, a non-blocking write into the load-time table)
+            ids = tap_select_ids(n, start, min(end, n), self.chunk, self.rows, self.cols)
+            r["sel"], r["sel_any"] = start, ids is not None
+            if ids is None:
+                return
+            host = self.tt.from_torch(
+                ids.reshape(self.rows, self.cols * TAP_ROWS).to(torch.int32),
+                dtype=self.tt.uint32,
+                layout=self.tt.ROW_MAJOR_LAYOUT,
+                mesh_mapper=self.tt.ShardTensor2dMesh(self.md, dims=(0, 1), mesh_shape=(self.rows, self.cols)),
+            )
+            self.tt.copy_host_to_device_tensor(host, self.sel_ids)
+            r["tap_chunks"] += 1
+            self.stats["tap_rows"] += int((ids < self.B).sum()) // 1
+        if not r.get("sel_any"):
+            return
+        self._tap_rows(li, h.streams)
+
+    def _tap_rows(self, li: int, streams) -> None:
+        """mean over the 4 streams of the chip's own rows -> the tap rows it holds, selected (zero rows elsewhere) and summed over the mesh
+        (every row from one chip: exact) -> added into tap_buf[li] (rows of other chunks are zero there and in this chunk's sum).
+        """
+        tt, D, B = self.tt, self.D, self.B
+        assert self.hc == 4, self.hc
+        sl = [tt.slice(streams, [0, 0, 0, k * D], [1, 1, B, (k + 1) * D]) for k in range(self.hc)]
+        parts = [tt.typecast(x, tt.float32) for x in sl]  # (bf16 streams; the sum in fp32 as rel7's own_rows)
+        s01, s23 = tt.add(parts[0], parts[1]), tt.add(parts[2], parts[3])
+        s = tt.add(s01, s23)
+        mf = tt.multiply(s, 1.0 / self.hc)
+        mean = tt.typecast(mf, tt.bfloat16)
+        rmt = tt.to_layout(mean, tt.ROW_MAJOR_LAYOUT)
+        rm = tt.reshape(rmt, [B, D])
+        table = tt.concat([rm, self.zero_row], dim=0)  # [B + 1, D]: row B = 0
+        sel = tt.embedding(self.sel_ids, table, layout=tt.TILE_LAYOUT, dtype=tt.bfloat16)  # [1, 128, D]
+        sel4 = tt.reshape(sel, [1, 1, TAP_ROWS, D])
+        tot = self.cc.allsum(sel4)
+        tt.add(self.tap_buf[li], tot, output_tensor=self.tap_buf[li])
+        self._free(*sl, *parts, s01, s23, s, mf, mean, rmt, rm, table, sel, sel4, tot, keep=(streams,))
+
+    def proj_rows(self, layer: int, p, start: int) -> None:
+        r = self.req
+        if r is None or layer not in self.cs_buf:
+            return
+        pos = r["n"] - 1
+        if not (start <= pos < start + self.chunk):
+            return
+        row = self._row(p, pos, start, own=False)  # [1, 1, 1, 1024] fp32 on every chip
+        self.tt.copy(row, self.cs_buf[layer])
+        self._free(row, keep=(p,))
+        r["cs"][layer] = start
+        self.stats["cs_rows"] += 1
+
+    def _row(self, t, pos: int, start: int, own: bool):
+        """Row ``pos`` of a chunk tensor [1, 1, rows, W] TILE (own: P's own-rows layout; else the SP row's block, replicated over TP) -> a
+        new [1, 1, 1, W] on every chip: the 32-row tile holding it (the same local rows on every chip), gathered (TP then SP for own rows,
+        SP only else; data moves), the holder's row sliced out."""
+        tt = self.tt
+        q, l, l0 = row_site(pos, start, self.chunk, self.rows, self.cols, own)
+        W = int(t.shape[-1])
+        tile = tt.slice(t, [0, 0, l0, 0], [1, 1, l0 + 32, W])  # (a view of t when t is one tile row: never freed then)
+        if own:
+            gt = self.cc.gather(tile, 2, self.cc.TP)  # [1, 1, 32 TP, W]: column c's tile at c 32
+            c = q % self.cols
+            one = tt.slice(gt, [0, 0, c * 32, 0], [1, 1, c * 32 + 32, W])
+            gs = self.cc.gather(one, 2, self.cc.SP)  # [1, 1, 32 SP, W]
+            self._free(tile, one, gt, keep=(t,))
+            rr = q // self.cols
+        else:
+            gs = self.cc.gather(tile, 2, self.cc.SP)
+            self._free(tile, keep=(t,))
+            rr = q
+        k = rr * 32 + (l - l0)
+        out = tt.slice(gs, [0, 0, k, 0], [1, 1, k + 1, W])
+        self._free(gs, keep=(out,))
+        return out
+
+    # ---- after the request's last chunk
+    def finish(self, last_out, last_start: int) -> tuple[int, torch.Tensor | None]:
+        """``last_out``: P's last layer output of the chunk at ``last_start`` holding position n - 1 (DevH, the caller frees it). Writes the
+        taps (+ tap_n), prev_cs; returns (first token, logits row [vocab] or None) as rel7's prefill result (dsv41_model ``_res``).
+        """
+        r = self.req
+        assert r is not None, "PTail.finish: no request bound"
+        tt, m = self.tt, self.m
+        n, user = r["n"], r["user"]
+        mrow = user // self.U
+        if self.tap_buf:
+            ids = tap_stash_ids(n, user, self.taps.Ud, self.rows, self.D)
+            idd = tt.from_torch(
+                ids.to(torch.int32),
+                dtype=tt.uint32,
+                layout=tt.ROW_MAJOR_LAYOUT,
+                device=self.md,
+                memory_config=tt.DRAM_MEMORY_CONFIG,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols)),
+            )
+            scatter = self.scatter
+            if scatter is None:
+                from models.demos.blackhole.deepseek_v41_flash.tt import paged_ops as PO
+
+                scatter = PO.paged_scatter_rows
+            for li, b in enumerate(self.tap_buf):
+                rmt = tt.to_layout(b, tt.ROW_MAJOR_LAYOUT)
+                rm = tt.reshape(rmt, [1, 1, TAP_ROWS * (self.D // ROW_W), ROW_W])
+                scatter(self.taps.stash, rm, idd, base_offset=li * self.taps.S10)
+                self._free(rmt, rm)
+            self._free(idd)
+            m.tap_n[user] = n
+            self._zero_taps()
+        # first token: rel7's head on P's row n - 1 (the 4 streams + pre, the packed boundary of T1Bridge._put / audit F6)
+        D, hc = self.D, self.hc
+        st = self._row(last_out.streams, n - 1, last_start, own=True)  # [1, 1, 1, hc D]
+        pr = self._row(last_out.pre, n - 1, last_start, own=True)  # [1, 1, 1, >= hc]
+        st32 = tt.typecast(st, tt.float32) if st.dtype != tt.float32 else st
+        streams = tt.reshape(st32, [1, 1, hc, D])
+        pre = tt.slice(pr, [0, 0, 0, 0], [1, 1, 1, hc])
+        logits = m.head.forward(streams, pre)
+        tok_t = m.head.sample_global(logits, m.mc, m.ccl)
+        devs = tt.get_device_tensors(tok_t)
+        tok = int(tt.to_torch(devs[mrow * self.cols]).reshape(-1)[0])
+        row = None
+        if r["want_logits"]:
+            row = m.head.gather_logits(logits)[mrow].clone()
+        self._free(st, st32, streams, pr, pre, logits, tok_t, keep=(last_out.streams, last_out.pre))
+        # prev_cs of the ratio-2 sources on the user's row: masked update (rel7 prefill_handoff's rule)
+        if self.cs_buf:
+            mk = tt.from_torch(
+                prev_cs_mask(user, self.U, self.rows),
+                dtype=tt.float32,
+                layout=tt.TILE_LAYOUT,
+                device=self.md,
+                memory_config=tt.DRAM_MEMORY_CONFIG,
+                mesh_mapper=tt.ShardTensor2dMesh(self.md, dims=(2, None), mesh_shape=(self.rows, self.cols)),
+            )
+            neg = tt.neg(mk)
+            keep = tt.add(neg, 1.0)
+            self._free(neg)
+            for L in self.cs_layers:
+                if L not in r["cs"]:
+                    raise RuntimeError(
+                        f"PTail.finish: no projection row of layer {L} at position {n - 1} (did P run layer {L}'s last chunk?)"
+                    )
+                pc = m.attns[L].prev_cs
+                new = tt.repeat(self.cs_buf[L], [1, 1, self.U, 1])
+                a, b = tt.multiply(pc, keep), tt.multiply(new, mk)
+                upd = tt.add(a, b)
+                tt.copy(upd, pc)
+                self._free(new, a, b, upd, keep=(pc,))
+            self._free(keep, mk)
+        self.req = None
+        return tok, row
+
+
+# ------------------------------------------------------------------------------------------------------------------------------- driver
+def run_request(
+    p_model,
+    state,
+    tokens: torch.Tensor,
+    n: int,
+    tail: PTail | None,
+    user: int = 0,
+    want_logits=False,
+    store=None,
+    on_chunk=None,
+    pad_id: int = 0xFFFFFFFF,
+):
+    """One request through P's model directly (the harness path; the server path is PInProc): DECODER_SKIP=exact with the tail zone
+    (zone_plan), the tail sink bound (taps / prev_cs during the chunks, the first token at the end). ``store``: the PagedPStore (bound by
+    the caller) gets each chunk's ids. Returns (token, logits row | None, plan); without ``tail`` returns (None, None, plan) and leaves the
+    last output to ``on_chunk``."""
+    from models.demos.deepseek_v41_flash_d_p.tt import tail_api
+
+    C = p_model.chunk
+    plan = zone_plan(n, C, exact_rows=p_model.exact_rows() if p_model.decoder else 2668)
+    prev = tail_api.install(tail) if tail is not None else None
+    if tail is not None:
+        tail.bind(user, n, want_logits)
+    try:
+        out, last_lo = None, plan[-1][0]
+        for lo, hi, last in plan:
+            if store is not None:
+                store.chunk(lo, hi, C)
+            ids = torch.full((C,), pad_id, dtype=torch.int64)
+            ids[: hi - lo] = tokens[lo:hi]
+            state.note_tokens(ids, lo, hi)
+            p_model.begin_chunk(ids, lo, last=last)
+            h = p_model.embed(ids, lo)
+            for i in p_model.layers:
+                h2 = p_model.layer(i, h, lo, state, end=hi)
+                p_model.free(h)
+                h = h2
+            if on_chunk is not None:
+                on_chunk(lo, hi, last, h)
+            if lo == last_lo:
+                out = h
+            else:
+                p_model.free(h)
+        res = (None, None)
+        if tail is not None:
+            res = tail.finish(out, last_lo)
+        p_model.free(out)
+        return res[0], res[1], plan
+    except BaseException:
+        if tail is not None:
+            tail.unbind()
+        raise
+    finally:
+        if tail is not None:
+            tail_api.install(prev)

@@ -12,7 +12,7 @@ TEXT = -1
 
 
 class VisionSeq:
-    def __init__(self, types, spans, keys=None):
+    def __init__(self, types, spans, keys=None, ckeys=None):
         """``types`` [L] int (TEXT = -1 outside image spans, >= 0 inside: ``image_processor`` token types); ``spans`` [(start position, rows [n, dim] bf16)] (the
         rows of the whole span, delimiters included); ``keys``: the content hash (hex) of each span's image (prefix caching keys: tt/prefix_cache.py ``key_tokens``) or None.
         """
@@ -20,6 +20,9 @@ class VisionSeq:
         self.spans = [(int(s), r) for s, r in spans]
         self.keys = None if keys is None else list(keys)
         assert self.keys is None or len(self.keys) == len(self.spans)
+        # ``ckeys``: the UNSALTED content key of each span's image (the tower's device rows, P_VIS: vision_p.VisionP.wave_sink)
+        self.ckeys = None if ckeys is None else list(ckeys)
+        assert self.ckeys is None or len(self.ckeys) == len(self.spans)
         for s, r in self.spans:
             assert bool((self.types[s : s + r.shape[0]] >= 0).all()), f"span at {s} is not inside image tokens"
         self.dim = self.spans[0][1].shape[1] if self.spans else 0
@@ -94,6 +97,7 @@ class VisionBook:
     def __init__(self, vision, image_token_id, cache_images=None):
         self.vision, self.image_token_id = vision, image_token_id
         self.seqs, self._rows, self._ikeys = {}, {}, {}  # _ikeys: user -> {image index -> content hash}
+        self._ck = {}  # user -> {image index -> unsalted content hash} (P_VIS: the tower's device rows by content)
         # encoder rows of recent images by content (an image that comes again, e.g. a shared system image or a retry, skips the tower): LRU of DSV41_VISION_CACHE entries (~10 MB each), 0 = off
         import collections
         import os
@@ -106,6 +110,7 @@ class VisionBook:
         self.seqs.pop(p, None)
         self._rows.pop(p, None)
         self._ikeys.pop(p, None)
+        self._ck.pop(p, None)
 
     def get(self, p):
         return self.seqs.get(p)
@@ -182,6 +187,7 @@ class VisionBook:
                 patches = pv[offs[j] : offs[j + 1]].reshape(h * w, 3, a.patch, a.patch)
                 key = self._key(patches, h, w)
                 ikeys[j] = key if not salt else self._salted(key, salt)
+                self._ck.setdefault(p, {})[j] = key
                 if key in self._cache:
                     self._cache.move_to_end(key)
                     self.hits += 1
@@ -198,7 +204,13 @@ class VisionBook:
             )
         if jobs:
             keys = list(jobs)
-            spans = self.vision.image_rows_many([jobs[k] for k in keys])
+            self.vision.wave_keys = (
+                keys  # (the tower hands each wave's device rows to its wave_sink by these keys, P_VIS)
+            )
+            try:
+                spans = self.vision.image_rows_many([jobs[k] for k in keys])
+            finally:
+                self.vision.wave_keys = None
             done = dict(zip(keys, spans))
             if self.cache_max > 0:
                 for k, rows_ in done.items():
@@ -222,6 +234,9 @@ class VisionBook:
                 t = VP._ip.image_token_types(*llm[j])
                 types[s : s + t.numel()] = t
                 spans.append((s, self._rows[p][j]))
-            self.seqs[p] = VisionSeq(types, spans, [self._ikeys[p][j] for j in range(len(starts))])
+            ck = self._ck.get(p, {})
+            self.seqs[p] = VisionSeq(
+                types, spans, [self._ikeys[p][j] for j in range(len(starts))], [ck.get(j) for j in range(len(starts))]
+            )
             out[p] = self.seqs[p]
         return out

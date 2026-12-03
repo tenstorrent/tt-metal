@@ -102,6 +102,92 @@ std::vector<std::vector<uint32_t>> chains(
     }
     return out;
 }
+
+// (bring-up, pone share: FlatLayoutOptions.ring_source) rel7's moe_compute ring layout of the routed weights
+// (ttnn/cpp/.../moe_compute/device/kernels/moe_ring_common.h, mirrored by ttnn/_experimental/moe_compute_utils.py):
+// the gate/up columns split over C ring cores by a Euclidean rhythm; the compact w0_w1 layout (a ring core stores only
+// its columns: a 2-column core one block-column of ceil(K / 7) blocks of 7 4-tile rows (gate c, up c, gate c + 1, up
+// c + 1), a 1-column core one half block-column of ceil(K / 14) blocks, two K rows a stored row); an expert's blocks of
+// all cores back to back, cut into one equal piece a bank; w2 per ring core one 4-tile-wide group of hidden tiles, its
+// K rows (the intermediate tiles) in the ring-rotated chunk order, padded to whole 7-row blocks. Only the shapes rel7
+// serves (14-tile transactions, one w2 group, at most 2 columns a core, no core across a bank's piece).
+uint32_t ring_shard_tiles(uint32_t n, uint32_t c, uint32_t cores) {
+    const uint32_t n_big = n % cores, small = n / cores;
+    return small + ((n_big > 0 && (c * n_big) % cores < n_big) ? 1u : 0u);
+}
+
+void ring_geometry(FlatRoutedExpertPlan& p, uint32_t ring) {
+    constexpr uint32_t kTxnTiles = 14, kTxnsPerBlock = 2, kBlockW = 4, kHalfBlockW = 2, kA2aW = 4;
+    constexpr uint32_t kBlockRows = kTxnsPerBlock * kTxnTiles / kBlockW;          // 7
+    constexpr uint32_t kHalfBlockRows = kTxnsPerBlock * kTxnTiles / kHalfBlockW;  // 14
+    const uint32_t Kt = p.hidden_tiles, Nt = p.intermediate_tiles, banks = p.dram_banks;
+    TT_FATAL(
+        ring >= banks && ring % banks == 0,
+        "flat_routed_expert ring_source: {} ring cores over {} DRAM banks (a whole number a bank)",
+        ring,
+        banks);
+    TT_FATAL(!(Kt == 80 && Nt == 20 && ring == 8), "flat_routed_expert ring_source: 20-tile transactions unsupported");
+    const uint32_t max_cols = (Nt + ring - 1) / ring;
+    TT_FATAL(
+        max_cols <= 2 && max_cols < std::max(max_cols + max_cols % 2, kA2aW),
+        "flat_routed_expert ring_source: the compact w0_w1 layout of at most 2 columns a ring core only ({} columns)",
+        max_cols);
+    const uint32_t blocks_per_col = (Kt + kBlockRows - 1) / kBlockRows,
+                   blocks_per_half_col = (Kt + kHalfBlockRows - 1) / kHalfBlockRows;
+    p.ring_source = ring;
+    p.ring_cores_per_bank = ring / banks;
+    p.ring_cols.assign(ring, 0);
+    p.ring_col0.assign(ring, 0);
+    p.ring_block_offsets.assign(ring, 0);
+    std::vector<uint32_t> core_blocks(ring);
+    uint32_t col0 = 0, blocks = 0;
+    for (uint32_t c = 0; c < ring; ++c) {
+        p.ring_cols[c] = ring_shard_tiles(Nt, c, ring);
+        p.ring_col0[c] = col0;
+        p.ring_block_offsets[c] = blocks;
+        core_blocks[c] = (p.ring_cols[c] / 2) * blocks_per_col + (p.ring_cols[c] % 2) * blocks_per_half_col;
+        col0 += p.ring_cols[c];
+        blocks += core_blocks[c];
+    }
+    TT_FATAL(col0 == Nt, "flat_routed_expert ring_source: the ring's columns {} != I tiles {}", col0, Nt);
+    const uint32_t bank_blocks = (blocks + banks - 1) / banks;
+    p.ring_block_rows = kBlockRows;
+    p.ring_bank_rows_per_expert = bank_blocks * kBlockRows;
+    for (uint32_t c = 0; c < ring; ++c) {
+        const uint32_t s = c / p.ring_cores_per_bank;
+        TT_FATAL(
+            p.ring_cols[c] >= 1 && p.ring_cols[c] == p.ring_cols[c % p.ring_cores_per_bank] &&
+                p.ring_block_offsets[c] >= s * bank_blocks &&
+                p.ring_block_offsets[c] + core_blocks[c] <= (s + 1) * bank_blocks,
+            "flat_routed_expert ring_source: ring core {} ({} columns, blocks [{}, {})) is not inside bank piece {} "
+            "or breaks the banks' common column pattern",
+            c,
+            p.ring_cols[c],
+            p.ring_block_offsets[c],
+            p.ring_block_offsets[c] + core_blocks[c],
+            s);
+    }
+    // w2: rel7's w2_shard_tiles (the complementary pattern when Nt % C + Kt % C == C)
+    const uint32_t n_big_nt = Nt % ring, n_big_ht = Kt % ring, small_ht = Kt / ring;
+    for (uint32_t c = 0; c < ring; ++c) {
+        uint32_t w2_tiles = 0;
+        if (n_big_nt + n_big_ht == ring) {
+            const bool big_nt = n_big_nt > 0 && (c * n_big_nt) % ring < n_big_nt;
+            w2_tiles = big_nt ? small_ht : small_ht + 1;
+        } else {
+            w2_tiles = ring_shard_tiles(Kt, c, ring);
+        }
+        TT_FATAL(
+            w2_tiles == kA2aW,
+            "flat_routed_expert ring_source: ring core {} holds {} hidden tiles of w2 (one 4-wide group only)",
+            c,
+            w2_tiles);
+    }
+    p.ring_w2_tiles = kA2aW;
+    p.ring_w2_rows_per_expert = (Nt + kBlockRows - 1) / kBlockRows * kBlockRows;
+    // the down weight blocks: 4 K rows a stream (two 9 KB reads a block at bfp4), else 2 / 1
+    p.ring_down_k_tiles = Nt % 4 == 0 ? 4 : (Nt % 2 == 0 ? 2 : 1);
+}
 }  // namespace plan_detail
 using namespace plan_detail;
 
@@ -112,6 +198,21 @@ uint32_t FlatRoutedExpertPlan::down_k_block_tiles(uint32_t columns, uint32_t int
         }
     }
     TT_THROW("flat_routed_expert: no down K-block for {} columns", columns);
+}
+
+std::vector<uint32_t> FlatRoutedExpertPlan::ring_w2_k_order(uint32_t ring_core) const {
+    // rel7's prepare_w2_tensor_for_moe_compute: ring core c's w2 rows list the gate/up chunks of ring cores
+    // c, c - 1, .., 0, C - 1, .., c + 1 (reversed(range(C)).roll(1), rolled once more a core), each chunk its columns
+    // in order
+    TT_FATAL(ring_source && ring_core < ring_source, "flat_routed_expert: ring_w2_k_order off the ring");
+    std::vector<uint32_t> order;
+    for (uint32_t i = 0; i < ring_source; ++i) {
+        const uint32_t chunk = (ring_core + ring_source - i) % ring_source;
+        for (uint32_t k = 0; k < ring_cols[chunk]; ++k) {
+            order.push_back(ring_col0[chunk] + k);
+        }
+    }
+    return order;
 }
 
 uint32_t FlatRoutedExpertPlan::rectangle_of(const Core& c) const {
@@ -279,6 +380,29 @@ FlatRoutedExpertPlan make_plan(
     bool found = false;
     const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
+    // (bring-up, pone share: FlatLayoutOptions.ring_source) rel7's ring tensors read in place: one gate/up core a ring
+    // core (whole gate / up tile pairs, at most 2: the widest core's 4 weight tiles a K row size the rings), the x ring
+    // that fits beside the widest core's weight ring
+    const uint32_t ring = config.layout.ring_source;
+    if (ring) {
+        TT_FATAL(
+            !config.weights_bf8 && !config.layout.weights_nk && !config.layout.x_bf16 && !config.layout.h_bf16,
+            "flat_routed_expert ring_source: rel7's bfp4 [K, N] tiles (no weights_bf8 / weights_nk) with bfp8 x / h");
+        ring_geometry(p, ring);
+        for (uint32_t x_ring_blocks : {24u, 16u, 12u}) {
+            const uint32_t row_tiles = std::min(gu_dst(2, p.hidden_tiles, x_ring_blocks).first / 4, mt_max);
+            if (row_tiles >= 1 &&
+                2 * p.hidden_tiles * 4 * p.weight_tile_bytes + x_ring_blocks * row_tiles * kKBlk * p.x_tile_bytes <=
+                    budget) {
+                p.gate_up_pairs_per_core = 2;
+                p.units_per_core = 0;
+                p.half_width_gate_up = false;
+                p.x_ring_blocks = x_ring_blocks;
+                found = true;
+                break;
+            }
+        }
+    }
     for (uint32_t tiles_per_core = (tiles + 63) / 64; tiles_per_core <= 8 && !found; ++tiles_per_core) {
         if (tiles % tiles_per_core != 0 || (tiles / tiles_per_core) % slots != 0) {
             continue;
@@ -314,6 +438,9 @@ FlatRoutedExpertPlan make_plan(
     p.h_tiles_per_core = p.units_per_core ? (p.units_per_core + 1) / 2 : p.gate_up_pairs_per_core;
     p.column_groups = p.units_per_core ? 2 * p.intermediate_tiles / p.units_per_core
                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
+    if (ring) {  // (ring_source: a column group a ring core, of 2 or 1 pairs)
+        p.column_groups = ring;
+    }
     // A split of fewer gate/up cores than the fixed rectangles' 64 (V4.1-Flash: 48), or units not exactly 64: shape the
     // rectangles to the split, so the cores left over do down work
     const bool auto_shape = p.column_groups < 64 || (p.units_per_core && p.column_groups != 64);
@@ -509,7 +636,19 @@ FlatRoutedExpertPlan make_plan(
     // even split: the output tile columns over at most 32 down cores, the fewest cores with the fewest columns a core
     // (GLM-5.3 / M3 32 x 6, K2.7 32 x 7, GLM-5.3-Flash 32 x 4, V4.1-Flash 32 x 5, K3 28 x 4; K3 at M 2048, us per
     // expert: 26 down 5 columns max 409, 28 / 30 at 4 384, 32 at 4 400); the rest of the cores are left to the combine
-    if (!p.down_cores.empty()) {
+    if (ring) {
+        // (ring_source: a down core two ring cores' w2 streams - C / 2 cores of 2 x 4 columns, under the combine's 32
+        // y writers)
+        TT_FATAL(
+            p.down_cores.size() >= ring / 2 && ring % 2 == 0 && p.down_output_columns == ring * p.ring_w2_tiles,
+            "flat_routed_expert ring_source: {} down cores for {} ring cores ({} free cores, H tiles {})",
+            ring / 2,
+            ring,
+            p.down_cores.size(),
+            p.down_output_columns);
+        p.down_cores.resize(ring / 2);
+        down_core_count = p.down_cores.size();
+    } else if (!p.down_cores.empty()) {
         const uint32_t n = std::min<uint32_t>(32u, p.down_cores.size());
         const uint32_t columns_per_core = (p.down_output_columns + n - 1) / n;
         p.down_cores.resize(
@@ -573,6 +712,20 @@ FlatRoutedExpertPlan make_plan(
             p.gate_up_cores.push_back(gu_all[core_index]);
         }
     }
+    if (ring) {  // (ring_source: core j of a slot reads its bank's j-th ring core; every bank the same column pattern)
+        TT_FATAL(
+            p.gate_up_cores_per_weight_slot == p.ring_cores_per_bank && p.gate_up_cores.size() == ring,
+            "flat_routed_expert ring_source: {} gate/up cores ({} a slot) for {} ring cores ({} a bank)",
+            p.gate_up_cores.size(),
+            p.gate_up_cores_per_weight_slot,
+            ring,
+            p.ring_cores_per_bank);
+        for (uint32_t r = 0; r < n_slots; ++r) {
+            for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
+                p.gate_up_core_pairs.push_back(p.ring_cols[j]);
+            }
+        }
+    }
     for (uint32_t core_index = 0; core_index < gu_all.size(); ++core_index) {
         if (!placed[core_index]) {
             p.idle_gate_up_cores.push_back(gu_all[core_index]);
@@ -585,8 +738,7 @@ FlatRoutedExpertPlan make_plan(
         p.x_ring_offset + al(p.x_ring_blocks * x_bytes);  // gate/up: weight ring, x ring, then h_local and the pack CB
     uint32_t dn_ring_max = 0;
     for (uint32_t d = 0; d < down_core_count; ++d) {
-        const uint32_t down_k_tiles =
-            FlatRoutedExpertPlan::down_k_block_tiles(p.down_columns_per_core[d], p.intermediate_tiles);
+        const uint32_t down_k_tiles = p.down_k_tiles(p.down_columns_per_core[d]);  // (ring_source: K rows a stream)
         dn_ring_max = std::max(
             dn_ring_max,
             pyround(p.down_weight_ring_experts * (p.intermediate_tiles / down_k_tiles)) * down_k_tiles *
@@ -667,8 +819,7 @@ FlatRoutedExpertPlan make_plan(
     {
         uint32_t bank_share_tiles = 0;  // tiles: a core's share of one bank, the widest core's
         for (uint32_t d = 0; d < p.down_cores.size(); ++d) {
-            const uint32_t down_k_tiles = FlatRoutedExpertPlan::down_k_block_tiles(
-                               p.down_columns_per_core[d], p.intermediate_tiles),
+            const uint32_t down_k_tiles = p.down_k_tiles(p.down_columns_per_core[d]),
                            down_blocks = p.experts_per_chip * (p.intermediate_tiles / down_k_tiles);
             bank_share_tiles = std::max(
                 bank_share_tiles,

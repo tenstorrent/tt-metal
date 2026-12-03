@@ -116,15 +116,17 @@ struct CombinePlan {
     bool relay1d = false;
     RelayPlan relay;
     uint32_t relay_depth = 1, relay_rings_offset = 0, relay_inputs_max = 0;
-    // pone hang track (relpf/pone/audit_hang.md), all default off = today's kernel:
-    //  relay_zero_first (DS41_COMBINE_RELAY_ZERO_FIRST=1): a port core clears its relay slots' descriptor flags before
-    //    it counts in on the chip's zero gate (today: after wait_released + conn.open, unordered with the barrier
-    //    increments another core of its chip sends to the relay's sources - a slot that lands first is wiped: the hang)
+    // pone hang track (relpf/pone/audit_hang.md):
+    //  relay_zero_first (default ON; DS41_COMBINE_RELAY_ZERO_FIRST=0 = the old late clear): a port core clears
+    //    its relay slots' descriptor flags before it counts in on the chip's zero gate (before: after wait_released
+    //    + conn.open, unordered with the barrier increments another core of its chip sends to the relay's sources -
+    //    a slot that landed first was wiped: the 1-in-~50-request hang)
+    //  the two below default off:
     //  relay_diag (DS41_COMBINE_RELAY_DIAG=1): relay progress words in MISC for an L1 dump (rhead / rsent / rret, slots
     //    found landed by the late flag clear)
     //  relay_provoke_cycles (DS41_COMBINE_RELAY_PROVOKE_US, test only): relay ports start relaying that much after
     //    their barrier, and without the fix clear their flags only then (a deterministic late clear)
-    bool relay_zero_first = false, relay_diag = false;
+    bool relay_zero_first = true, relay_diag = false;
     uint32_t relay_provoke_cycles = 0;
 
     // Arena layout (arena-relative offsets; sparse_combine_rf_prepare's placement).
