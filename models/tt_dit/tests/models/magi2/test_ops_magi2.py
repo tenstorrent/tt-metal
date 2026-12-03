@@ -662,8 +662,11 @@ def test_ring_sdpa_perf(mesh_device):
 #   ag  MoE input all-gather over SP of the local heads [1, 3, R, 256] bf16 (dim 2, SP 8)
 #   rs  MoE output reduce-scatter over SP of the combined expert rows [1, 3, 8 R, 256] bf16 (dim 2, SP 8)
 #   rsf the same bytes as rs with the rows outermost [1, 1, 8 R, 768] (contiguous chunks)
+#   mp  attention output projection x [1, 1, R, 768] @ w [768, 3072] + TP all-reduce (matmul inputs)
+#   mk  MoE output K-concat x [1, 1, R, 2048] @ w [2048, 3072] + TP all-reduce
 CCL_CASES = {"ar": ("tp", [1, 1, 1, 3072], 2), "ag": ("sp", [1, 3, 1, 256], 2), "rs": ("sp", [1, 3, 8, 256], 2),
-             "rsf": ("sp", [1, 1, 8, 768], 2)}  # fmt: skip
+             "rsf": ("sp", [1, 1, 8, 768], 2), "mp": ("tp", [1, 1, 1, 768], 2),
+             "mk": ("tp", [1, 1, 1, 2048], 2)}  # fmt: skip
 
 
 def _ccl_label(label: str):
@@ -780,7 +783,29 @@ def test_ccl_perf(mesh_device):
         x = device_input(case, rows)
         try:
             ccl = manager(o.get("l", NUM_LINKS), bool(o.get("lin")))
-            if impl == "rsag":
+            if case in ("mp", "mk"):
+                # mm: the matmul alone (the model's blocking); mmar: + the TP all-reduce (opt t: ttnn.reduce_scatter);
+                # mmrs: fused matmul + reduce-scatter (MMRS) + all-gather
+                from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+
+                k = CCL_CASES[case][1][3]
+                if ("w", k) not in inputs:
+                    wt = torch.randn(k, 3072, generator=torch.Generator().manual_seed(k)) / k**0.5
+                    inputs[("w", k)] = tensor.from_torch(wt, device=mesh_device, dtype=ttnn.bfloat16)
+                w = inputs[("w", k)]
+                lay = lm.MeshLayout(mesh_device, ccl, SP_AXIS, TP_AXIS)
+                cfg = lm.hifi4(mesh_device)
+                mmf = lambda: lm.matmul(x, w, compute=cfg, dtype=ttnn.bfloat16)  # noqa: E731
+
+                def mmar(t=bool(o.get("t"))):
+                    lm.CCL_OPS["rs"] = t
+                    try:
+                        return lay.all_reduce(mmf())
+                    finally:
+                        lm.CCL_OPS["rs"] = False
+
+                fn = {"mm": mmf, "mmar": mmar, "mmrs": lambda: lay.matmul_all_reduce(x, w, cfg)}[impl]
+            elif impl == "rsag":
                 fn = lambda: ag(ccl, rs(ccl, x, axis, o), axis, o)  # noqa: E731
             elif impl == "rsag2":
                 fn = lambda: ag2(ccl, rs2(ccl, x, axis, o), axis, o)  # noqa: E731
