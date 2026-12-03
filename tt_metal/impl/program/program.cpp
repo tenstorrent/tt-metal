@@ -3856,11 +3856,8 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
     for (const auto& kernels : kernels_) {
         for (const auto& [id, kernel] : kernels) {
             // The program's kernel is not written: the build is prepared on a private copy, which the job then
-            // keeps as its settings. A kernel class without a copy is left to the program that uses it.
+            // keeps as its settings.
             const std::shared_ptr<Kernel> snapshot = kernel->build_snapshot();
-            if (!snapshot) {
-                continue;
-            }
             auto [build_options, kernel_hash] = this->prepare_kernel_build(snapshot, *build_env);
             // Precompiled binaries on disk are loaded, not built. Asked of the prepared copy: the lookup goes by the
             // kernel's full name, which the program's own kernel does not have before its compile.
@@ -3873,19 +3870,15 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
             // A job owns what it holds: the options carry no pointer to caller memory.
             TT_ASSERT(build_options.hlk_desc.get_hlk_args() == nullptr);
             try {
-                // A kernel class without a build plan is left to the program that uses it as well.
-                auto plan = kernel->build_plan(device, *build_env);
-                if (!plan) {
-                    unclaim_kernel_build(kernel_hash);
-                    continue;
-                }
+                KernelBuildPlan plan =
+                    kernel->build_plan(device_context.build_env_manager(), *build_env, device_context.hal());
                 list_kernel_build(KernelBuildJob{
                     .kernel_hash = kernel_hash,
                     .kernel_name = snapshot->get_full_kernel_name(),
                     .env = build_env,
                     .settings = snapshot,
                     .source = snapshot->kernel_source(),
-                    .plan = std::move(*plan),
+                    .plan = std::move(plan),
                     .options = std::move(build_options)});
             } catch (...) {
                 // What the plan throws is what compile() would throw; the hash can be listed again.

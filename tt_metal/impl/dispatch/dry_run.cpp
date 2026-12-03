@@ -8,16 +8,22 @@
 #include <atomic>
 #include <utility>
 
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/context/context_types.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dry_run_device.hpp"
 #include "impl/program/queued_builds.hpp"
 #include "jit_build/kernel_build_job.hpp"
+#include "llrt/tt_cluster.hpp"
 
 namespace tt::tt_metal {
 namespace {
 // Process-wide, so work started from any thread sees it.
 std::atomic<int> dry_run_depth{0};
-// Device opens and closes in progress on any thread; a dry run is off for the process while one is.
-std::atomic<int> dry_run_suspended{0};
+
+bool is_mock(const MetalContext& context) {
+    return context.get_cluster().get_target_device_type() == tt::TargetDevice::Mock;
+}
 }  // namespace
 }  // namespace tt::tt_metal
 
@@ -31,9 +37,7 @@ void end() {
     }
 }
 
-bool active() {
-    return dry_run_depth.load(std::memory_order_acquire) > 0 && dry_run_suspended.load(std::memory_order_acquire) == 0;
-}
+bool active() { return dry_run_depth.load(std::memory_order_acquire) > 0; }
 
 size_t finish_queued_builds(bool drop_queued) {
     detail::finish_queued_kernel_builds(drop_queued);
@@ -44,13 +48,14 @@ size_t finish_queued_builds(bool drop_queued) {
 
 namespace tt::tt_metal::internal::dry_run {
 
-// A device is not asked: a dry run covers every device of the process.
-bool active(const IDevice* /*device*/) { return experimental::dry_run::active(); }
-bool active(const distributed::MeshDevice* /*mesh_device*/) { return experimental::dry_run::active(); }
+// A dry run applies to mock devices only; the target is asked only while one is on.
+bool active(const IDevice* device) {
+    return experimental::dry_run::active() && is_mock(MetalContext::instance(extract_context_id(device)));
+}
+bool active(const distributed::MeshDevice* mesh_device) {
+    return experimental::dry_run::active() && is_mock(mesh_device->impl().metal_context());
+}
 bool active(const distributed::MeshDevice& mesh_device) { return active(&mesh_device); }
-
-Suspended::Suspended() { dry_run_suspended.fetch_add(1, std::memory_order_acq_rel); }
-Suspended::~Suspended() { dry_run_suspended.fetch_sub(1, std::memory_order_acq_rel); }
 
 static QueuedBuildsCount to_count(QueuedBuildsResult&& result) {
     return {

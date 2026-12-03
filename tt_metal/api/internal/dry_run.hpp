@@ -26,7 +26,8 @@ namespace tt::tt_metal::internal::dry_run {
 
 // ---- for the ttnn op adapter ----
 
-// Whether work for this device is not sent to it: a dry run is on.
+// Whether a program for this device has its kernel builds queued instead of compiled: a dry run is on and the device
+// is a mock.
 bool active(const distributed::MeshDevice& mesh_device);
 
 // Queues the builds of the kernels that `spec` lowers to on `devices` of `mesh_device`, and returns. The ttnn op
@@ -46,8 +47,8 @@ void queue_kernel_builds(
 // What became of queued builds. A failed build threw; a dropped one was not built (the caller asked, its source
 // file was gone, or another thread was building the kernel). Both can be queued again.
 struct QueuedBuildsCount {
-    size_t built = 0;    // kernels a queued build compiled or linked
-    size_t present = 0;  // queued builds that found their kernel built already, on disk or by this process
+    size_t built = 0;    // queued builds that ran (a binary found up to date on disk is reused, as in any build)
+    size_t present = 0;  // queued builds whose kernel this process had built meanwhile
     size_t failed = 0;
     size_t dropped = 0;
     // "<kernel name>/<kernel hash>/: <first line of the error>" for each failed build.

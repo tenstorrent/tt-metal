@@ -65,7 +65,6 @@ public:
         ChipId device_id, uint32_t programmable_core, uint32_t processor_class, int processor_id);
     const JitBuildState& get_kernel_build_state(
         ChipId device_id, uint32_t programmable_core, uint32_t processor_class, int processor_id);
-    JitBuildStateSubset get_kernel_build_states(ChipId device_id, uint32_t programmable_core, uint32_t processor_class);
 
     void build_firmware(ChipId device_id, bool ignore_precompiled = false);
 

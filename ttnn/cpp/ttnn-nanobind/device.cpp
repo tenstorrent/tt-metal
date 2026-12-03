@@ -453,8 +453,8 @@ void device_module(nb::module_& m_device) {
         )doc");
 
     m_device.def("BeginDryRun", &tt::tt_metal::experimental::dry_run::begin, R"doc(
-        Start a dry run: until EndDryRun, nothing is sent to a device, and a program that would have been launched has
-        its kernel builds queued instead (built by FinishQueuedBuilds). Used by the mock warm
+        Start a dry run: until EndDryRun, a program enqueued or prepared on a mock device has its kernel builds queued
+        instead of compiled (built by FinishQueuedBuilds). On a real device it does nothing. Used by the mock warm
         (tests/plugins/mock_warm.py).
         )doc");
     m_device.def("EndDryRun", &tt::tt_metal::experimental::dry_run::end, "End the dry run started by BeginDryRun.");
@@ -481,8 +481,9 @@ void device_module(nb::module_& m_device) {
             report["listed"] = tt::tt_metal::internal::dry_run::queued_builds_listed();
             return report;
         },
-        "What became of the kernel builds dry runs queued in this process: counts 'built', 'present' (found built), "
-        "'failed', 'dropped' and 'listed' (queued and not built), and 'failures' (one line each). Builds nothing.");
+        "What became of the kernel builds dry runs queued in this process: counts 'built', 'present' (built "
+        "meanwhile by a program), 'failed', 'dropped' and 'listed' (queued and not built), and 'failures' (one line "
+        "each). Builds nothing.");
 
     m_device.def("ClearKernelCache", &tt::tt_metal::experimental::ClearKernelCache, R"doc(
         Clear the in-memory kernel compilation hash lookup cache.

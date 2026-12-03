@@ -129,9 +129,12 @@ BuildEnvManager& build_env_manager_for(const IDevice& device) {
 
 // The kernel build states of one processor class in `env`, the device's own build environment or a copy of it.
 JitBuildStateSubset kernel_build_states_in(
-    const DeviceBuildEnv& env, const IDevice& device, uint32_t programmable_core, uint32_t processor_class) {
+    BuildEnvManager& build_env_manager,
+    const DeviceBuildEnv& env,
+    uint32_t programmable_core,
+    uint32_t processor_class) {
     const auto [first, count] =
-        build_env_manager_for(device).get_build_index_and_state_count(programmable_core, processor_class, false);
+        build_env_manager.get_build_index_and_state_count(programmable_core, processor_class, false);
     return {env.kernel_build_states.begin() + first, static_cast<size_t>(count)};
 }
 
@@ -1280,68 +1283,50 @@ void ComputeKernel::set_build_options(JitBuildOptions& build_options) const {
     build_options.bfp8_pack_precise = this->config_.bfp8_pack_precise;
 }
 
-void DataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
-    this->build_task(device)();
-}
-
-std::optional<KernelBuildPlan> DataMovementKernel::build_plan(IDevice* device, const DeviceBuildEnv& device_env) const {
-    uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
-                                    .hal()
-                                    .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
+KernelBuildPlan DataMovementKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
+    uint32_t tensix_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
     int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->config_.processor);
     const JitBuildState& build_state =
-        kernel_build_states_in(device_env, *device, tensix_core_type, dm_class_idx)[riscv_id];
+        kernel_build_states_in(build_env_manager, device_env, tensix_core_type, dm_class_idx)[riscv_id];
     return KernelBuildPlan{
         .genfiles = KernelGenfiles::KernelInclude,
         .grouping = KernelBuildGrouping::EachInTurn,
         .targets = {&build_state}};
 }
 
-void EthernetKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
-    this->build_task(device)();
-}
-
-std::optional<KernelBuildPlan> EthernetKernel::build_plan(IDevice* device, const DeviceBuildEnv& device_env) const {
-    uint32_t erisc_core_type = MetalContext::instance(this->get_context_id())
-                                   .hal()
-                                   .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
+KernelBuildPlan EthernetKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
+    uint32_t erisc_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
     int erisc_id = enchantum::to_underlying(this->config_.processor);
     const JitBuildState& build_state =
-        kernel_build_states_in(device_env, *device, erisc_core_type, dm_class_idx)[erisc_id];
+        kernel_build_states_in(build_env_manager, device_env, erisc_core_type, dm_class_idx)[erisc_id];
     return KernelBuildPlan{
         .genfiles = KernelGenfiles::KernelInclude,
         .grouping = KernelBuildGrouping::EachInTurn,
         .targets = {&build_state}};
 }
 
-void DramKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
-    this->build_task(device)();
-}
-
-std::optional<KernelBuildPlan> DramKernel::build_plan(IDevice* device, const DeviceBuildEnv& device_env) const {
-    uint32_t dram_core_type = MetalContext::instance(this->get_context_id())
-                                  .hal()
-                                  .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
+KernelBuildPlan DramKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
+    uint32_t dram_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-    const JitBuildState& build_state = kernel_build_states_in(device_env, *device, dram_core_type, dm_class_idx)[0];
+    const JitBuildState& build_state =
+        kernel_build_states_in(build_env_manager, device_env, dram_core_type, dm_class_idx)[0];
     return KernelBuildPlan{
         .genfiles = KernelGenfiles::KernelInclude,
         .grouping = KernelBuildGrouping::EachInTurn,
         .targets = {&build_state}};
 }
 
-void ComputeKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
-    this->build_task(device)();
-}
-
-std::optional<KernelBuildPlan> ComputeKernel::build_plan(IDevice* device, const DeviceBuildEnv& device_env) const {
-    const auto& hal = MetalContext::instance(this->get_context_id()).hal();
+KernelBuildPlan ComputeKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     const auto core_type = this->get_kernel_programmable_core_type();
     uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);
     uint32_t compute_class_idx = enchantum::to_underlying(HalProcessorClassType::COMPUTE);
-    auto build_states = kernel_build_states_in(device_env, *device, tensix_core_type, compute_class_idx);
+    auto build_states = kernel_build_states_in(build_env_manager, device_env, tensix_core_type, compute_class_idx);
     validate_rvv_opt_in(
         *this, std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(build_states.size())), [&](uint32_t id) {
             return hal.get_supports_rvv(core_type, HalProcessorClassType::COMPUTE, id);
@@ -1353,26 +1338,17 @@ std::optional<KernelBuildPlan> ComputeKernel::build_plan(IDevice* device, const 
     return plan;
 }
 
-std::optional<KernelBuildPlan> Kernel::build_plan(IDevice* /*device*/, const DeviceBuildEnv& /*device_env*/) const {
-    return std::nullopt;
+void Kernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
+    BuildEnvManager& build_env_manager = build_env_manager_for(*device);
+    const DeviceBuildEnv& device_env = build_env_manager.get_device_build_env(device->build_id());
+    const Hal& hal = MetalContext::instance(this->get_context_id()).hal();
+    build_kernel(device_env.build_env, *this, this->kernel_src_, this->build_plan(build_env_manager, device_env, hal));
 }
 
-std::function<void()> Kernel::build_task(IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
-    const DeviceBuildEnv& device_env = owned ? *owned : device_build_env_for(*device);
-    auto plan = this->build_plan(device, device_env);
-    if (!plan) {
-        return {};
-    }
-    return [this, owned = std::move(owned), &env = device_env.build_env, plan = std::move(*plan)] {
-        build_kernel(env, *this, this->kernel_src_, plan);
-    };
-}
-
-// A copy of the kernel for a queued build to read. It is of the kernel's own class, so every JitBuildSettings
-// answer is the one the kernel gives; what a build does not read (runtime arguments, loaded binaries) is left out.
+// It is of the kernel's own class, so every JitBuildSettings answer is the one the kernel gives.
 template <typename KernelClass>
-static std::shared_ptr<Kernel> snapshot_of(const KernelClass& kernel) {
-    auto copy = std::make_shared<KernelClass>(kernel);
+std::shared_ptr<Kernel> Kernel::snapshot_of(const KernelClass& kernel) {
+    std::shared_ptr<Kernel> copy = std::make_shared<KernelClass>(kernel);
     copy->forget_run_state();
     return copy;
 }
@@ -1579,20 +1555,13 @@ uint32_t experimental::quasar::DispatchEngineKernel::get_kernel_processor_type(i
     return enchantum::to_underlying(this->dm_processors_[0]);
 }
 
-void experimental::quasar::DispatchEngineKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
-    this->build_task(device)();
-}
-
-std::optional<KernelBuildPlan> experimental::quasar::DispatchEngineKernel::build_plan(
-    IDevice* device, const DeviceBuildEnv& device_env) const {
-    const uint32_t dispatch_core_type =
-        MetalContext::instance(this->get_context_id())
-            .hal()
-            .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
+KernelBuildPlan experimental::quasar::DispatchEngineKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
+    const uint32_t dispatch_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
     const int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->dm_processors_[0]);
     const JitBuildState& build_state =
-        kernel_build_states_in(device_env, *device, dispatch_core_type, dm_class_idx)[riscv_id];
+        kernel_build_states_in(build_env_manager, device_env, dispatch_core_type, dm_class_idx)[riscv_id];
     return KernelBuildPlan{
         .genfiles = KernelGenfiles::KernelInclude,
         .grouping = KernelBuildGrouping::EachInTurn,
@@ -1734,17 +1703,12 @@ std::vector<uint32_t> QuasarDataMovementKernel::get_processor_indices_for_binary
     return indices;
 }
 
-void QuasarDataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
-    this->build_task(device)();
-}
-
-std::optional<KernelBuildPlan> QuasarDataMovementKernel::build_plan(
-    IDevice* device, const DeviceBuildEnv& device_env) const {
-    const uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
-                                          .hal()
-                                          .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
+KernelBuildPlan QuasarDataMovementKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
+    const uint32_t tensix_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-    const JitBuildStateSubset states = kernel_build_states_in(device_env, *device, tensix_core_type, dm_class_idx);
+    const JitBuildStateSubset states =
+        kernel_build_states_in(build_env_manager, device_env, tensix_core_type, dm_class_idx);
 
     // A legacy kernel is compiled once and linked for every DM it runs on; any other is built for its first DM only.
     std::vector<const JitBuildState*> targets;
@@ -1870,15 +1834,13 @@ std::vector<uint32_t> QuasarComputeKernel::get_processor_indices_for_binary(int 
     return indices;
 }
 
-void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) const { this->build_task(device)(); }
-
-std::optional<KernelBuildPlan> QuasarComputeKernel::build_plan(
-    IDevice* device, const DeviceBuildEnv& device_env) const {
-    const auto& hal = MetalContext::instance(this->get_context_id()).hal();
+KernelBuildPlan QuasarComputeKernel::build_plan(
+    BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     const auto core_type = this->get_kernel_programmable_core_type();
     const uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);
     const uint32_t compute_class_idx = enchantum::to_underlying(HalProcessorClassType::COMPUTE);
-    const JitBuildStateSubset states = kernel_build_states_in(device_env, *device, tensix_core_type, compute_class_idx);
+    const JitBuildStateSubset states =
+        kernel_build_states_in(build_env_manager, device_env, tensix_core_type, compute_class_idx);
 
     // One compile/link per TRISC slot (UNPACK/MATH/PACK/ISOLATE_SFPU), shared across all NEOs using that slot.
     std::vector<const JitBuildState*> build_states;

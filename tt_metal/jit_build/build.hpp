@@ -198,8 +198,7 @@ public:
     // `other` as it is, reading `env`, a copy of the environment `other` reads (BuildEnvManager::frozen_build_env).
     JitBuildState(const JitBuildState& other, const JitBuildEnv& env);
 
-    // Returns whether it compiled or linked anything: false when everything was found up to date on disk.
-    bool build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets = {}) const;
+    void build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets = {}) const;
 
     const std::string& get_out_path() const { return this->out_path_; }
     const std::string& get_target_name() const { return this->target_name_; }
@@ -239,13 +238,11 @@ public:
 // Used for parallel building a subset of the builds, builds all members in one call
 using JitBuildStateSubset = std::span<const JitBuildState>;
 
-// Both return whether anything was compiled or linked (JitBuildState::build).
-bool jit_build(const JitBuildState& build, const JitBuildSettings* settings);
-void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* settings);
+void jit_build(const JitBuildState& build, const JitBuildSettings* settings);
 
 // Build for multiple processors that share the same source: the first target compiles,
 // and all targets (including the first) are linked. Writes the success marker once after all succeed.
-bool jit_build_for_processors(std::span<const JitBuildState* const> targets, const JitBuildSettings* settings);
+void jit_build_for_processors(std::span<const JitBuildState* const> targets, const JitBuildSettings* settings);
 
 void launch_build_step(const std::function<void()>& build_func, std::vector<std::shared_future<void>>& events);
 void sync_build_steps(std::vector<std::shared_future<void>>& events);
@@ -278,9 +275,8 @@ struct KernelBuildPlan {
     std::vector<const JitBuildState*> targets;
 };
 
-// Writes the kernel's generated sources and builds every target of the plan. Returns whether a compiler or linker
-// ran: false when every binary was found up to date in the kernel cache on disk.
-bool build_kernel(
+// Writes the kernel's generated sources and builds every target of the plan.
+void build_kernel(
     const JitBuildEnv& env,
     const JitBuildSettings& settings,
     const KernelSource& kernel_src,
