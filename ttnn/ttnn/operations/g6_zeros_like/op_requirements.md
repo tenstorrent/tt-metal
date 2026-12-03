@@ -160,7 +160,7 @@ Rules for every form this refinement adds: the output must equal native ttnn's o
 
 Rules: the output must equal native ttnn's output exactly (values, shape, padded shape, dtype, layout, memory config, tensor topology). Where native serves a call with no device program, this op launches no program either (a tie is the best a creation op can do there; list those forms in the changelog). Where native launches a program, ours must be faster. Do not call the op itself through the public name `ttnn.zeros_like` from inside the op (a model shim may replace that name by this op): reach native through the API it is built on. No case that is faster than stock today may become slower, and the golden suite stays green.
 
-### [ ] Refinement 6 — g6_zeros_like answers every ttnn.zeros_like call itself (no native fallback)
+### [x] Refinement 6 — g6_zeros_like answers every ttnn.zeros_like call itself (no native fallback)
 
 **Type**: feature
 
@@ -174,3 +174,5 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 - The module has no fallback: `grep -n "ttnn\.zeros_like(" ttnn/ttnn/operations/g6_zeros_like/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.zeros_like` pass with the shim that switches `ttnn.zeros_like` to `g6_zeros_like` and every call is answered by `g6_zeros_like` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: 104/104 ttnn unit-test calls answered with 0 refusals under the shim (`shim/g6_zeros_like_shim.py`); no native zeros_like call and no fallback left. Stock's split is mirrored: it host-writes most forms (ROW_MAJOR, integer dtypes, float dtype changes, layout changes, bf4b), so this op host-writes those too with its own host tensor (0 programs on both sides: a tie by construction). It runs its own device program where stock runs one, faster than stock on every such form measured (device ns, median of 12, ours vs stock): production TILE fp32 DRAM 2110 vs 5024, L1 2055 vs 2311; new forms 391–17452 vs 1016–43854 (1.3–3.1x). Remaining headroom: the 1-tile forms (~400 ns) are fixed per-launch cost; nothing to try here.

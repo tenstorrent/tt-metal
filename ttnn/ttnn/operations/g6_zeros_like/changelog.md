@@ -164,3 +164,52 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `zeros_like` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 6 — g6_zeros_like answers every ttnn.zeros_like call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - Probed stock black-box on BH: graph capture on a cleared program cache, both call forms. Stock runs a device program (UnaryDeviceOperation) only for a TILE output of a TILE input whose output dtype is the input's own bf16 / fp32, or bfloat8_b. Every other form is filled on the host and written with `Tensor::to_device` (new output) or `copy_to_device` (into `optional_tensor`): any ROW_MAJOR output, integer dtypes (uint8/16/32, int32), a float dtype change (uint32→bf16, bf16↔fp32), a layout change, and bf4b (packed on the host).
+  - `g6_zeros_like` follows the same split. The host-written forms use the op's own host tensor of zeros (`ttnn.from_torch`, cached per shape/dtype/layout), then `ttnn.to_device` or `ttnn.copy_host_to_device_tensor`. This is the same transfer stock runs; neither side launches a program. The C++ `zeros_like` binding used since Refinement 5 is gone.
+  - Device-program forms use the unchanged kernel and descriptor (same program-cache key). The output spec now carries the dtype / layout / memory_config overrides, and tile padding is zero-filled.
+  - Validation dropped the tile-alignment, rank ≥ 1 and zero-volume refusals. A zero-volume output returns without a program, like stock.
+  - Topology matches stock: a new device-path output keeps the input's topology, except on a dtype override (bf8b), where stock keeps a fresh allocation's.
+  - SUPPORTED["dtype"] widened to float32, bfloat8_b, bfloat16, bfloat4_b, uint8, uint16, uint32 and int32. The output dtype is checked against the same list.
+  - Signature: `g6_zeros_like(tensor, *, dtype, layout, device, memory_config, optional_tensor)`, ttnn's own; `tensor=` is a keyword and `input_tensor=` is still taken. Refused: a sharded output, a ROW_MAJOR block float, and an optional_tensor that does not match the output form.
+  - Fallback removed: `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.zeros_like` call are deleted.
+    - The unit conftest's fallback fixture is gone.
+    - The golden conftest's fixture is a no-op when the attribute is absent (a 3-line guard; the only golden-suite edit, needed because that fixture read `module.NATIVE_FALLBACK`).
+  - Reused: the whole device path (kernel, descriptor, plan, cache), validate(), `_device_zeros_like`.
+  - Added: `OutputForm` / `output_spec`, the host-write branch with its own host tensor, and the topology fix-up.
+- Accuracy achieved: bit-exact. Every element is +0 and byte-equal to stock. Shape, padded shape, dtype, layout, memory config, topology and program count match stock on 33 call forms × 3 call styles (positional, `tensor=`, `optional_tensor`). PCC = 1.0; relative RMS is undefined against an all-zero reference.
+- ttnn's own unit tests under the shim (`tests/ttnn/unit_tests/operations/g6_zeros_like/shim/g6_zeros_like_shim.py`, `-p g6_zeros_like_shim`):
+  - Calls: test_creation, binary_scalar and cumprod made 50; cumsum preallocated/backward made 20; the three sort tests made 34. 104 calls in all, 0 refusals, all passing.
+  - test_comparison_mode_context binds the original op at import, so it makes 0 shim calls.
+- A/B vs stock, device kernel ns, median of 12, same session:
+  - Production: TILE fp32 (1,12,128,128) DRAM 2110 vs 5024; L1 2055 vs 2311. bf8b (5,1,32,256) is 528 (stock n/a). Unchanged from R5.
+  - ROW_MAJOR production forms (Qwen 2244/2246) and every other host-written form: 0 programs on both sides, a tie by construction.
+
+    | ttnn call form (program on both sides) | ours | stock |
+    |---|---|---|
+    | rank0 fp32 | 443 | 1118 |
+    | rank1 fp32 | 442 | 1118 |
+    | (5,5,5,5,1,1,1) bf16 | 3286 | 6844 |
+    | (1,1,20,16) bf16 | 391 | 1024 |
+    | (33,35,37) fp32 | 2322 | 3056 |
+    | (7,13,129,33) fp32 | 8112 | 24508 |
+    | (2,3,5,33,128) fp32 | 2589 | 5742 |
+    | (5,2,3,5,33,128) bf16 | 5566 | 12519 |
+    | (1,4736) fp32 | 2575 | 3546 |
+    | (1,2048,1,64) bf16 | 17452 | 43854 |
+    | (64,64) bf16 → bf8b | 464 | 1016 |
+    | (64,64) bf16 → L1 | 475 | 1055 |
+
+  - No case loses. Ties: the host-written forms only.
+- Golden test progress: 14/14 (suite unchanged apart from the conftest guard).
+- Issues encountered:
+  - Tracy needs `TT_METAL_HOME` set to this checkout; the shell's default points at another tree.
+  - Stock's topology differs by path (input's vs a fresh `[1,1]` on bf8b overrides); mirrored.
+- Tests added:
+  - `test_g6_zeros_like_ttnn_calls.py`: 33 forms × 3 call styles vs `ttnn.zeros_like`, covering attributes, topology, program count and bytes.
+  - `test_g6_zeros_like_perf.py::test_profile_ttnn_calls_vs_stock`.
+  - `shim/g6_zeros_like_shim.py`.
+  - `test_validation_errors` drops the now-legal tile-unaligned and rank-1 cases.

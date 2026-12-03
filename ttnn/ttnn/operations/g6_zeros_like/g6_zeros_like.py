@@ -9,9 +9,11 @@ optional_tensor is given. The input's data is never read: only its metadata shap
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
+
 import ttnn
 
-from ttnn._ttnn.operations.creation import zeros_like as _native_zeros_like
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from . import g6_zeros_like_program_descriptor as _pd
@@ -36,9 +38,20 @@ INPUT_TAGGERS = {
 # 2. SUPPORTED
 # ---------------------------------------------------------------------------
 
+# Every dtype ttnn.zeros_like takes (Refinement 6). Zero is the all-zero bit pattern in each of them, block
+# floats included (exponent 0, mantissa 0), so the device program writes the same bytes whatever the dtype;
+# the dtype only sizes the page. The output dtype (dtype= override) is checked against the same list.
 SUPPORTED = {
-    # bfloat16: the ROW_MAJOR model form (Qwen cases 2244 / 2246, (1, 3, 2560) bf16 RM DRAM).
-    "dtype": [ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat16],
+    "dtype": [
+        ttnn.float32,
+        ttnn.bfloat8_b,
+        ttnn.bfloat16,
+        ttnn.bfloat4_b,
+        ttnn.uint8,
+        ttnn.uint16,
+        ttnn.uint32,
+        ttnn.int32,
+    ],
 }
 
 
@@ -65,46 +78,72 @@ def _is_interleaved_dram_or_l1(memory_config):
     )
 
 
-def _validate_structure(input_tensor, optional_tensor=None):
+_BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+
+
+@dataclass(frozen=True)
+class OutputForm:
+    """What the output is: the input's shape with the (possibly overridden) dtype, layout and placement."""
+
+    dtype: object
+    layout: object
+    memory_config: object
+
+
+def output_form(input_tensor, *, dtype=None, layout=None, memory_config=None):
+    return OutputForm(
+        dtype=input_tensor.dtype if dtype is None else dtype,
+        layout=input_tensor.layout if layout is None else layout,
+        memory_config=input_tensor.memory_config() if memory_config is None else memory_config,
+    )
+
+
+def output_spec(input_tensor, form: OutputForm):
+    """The input's own spec when nothing is overridden (padded shape and tile kept); else a spec on its shape."""
+    if (form.dtype, form.layout, form.memory_config) == (
+        input_tensor.dtype,
+        input_tensor.layout,
+        input_tensor.memory_config(),
+    ):
+        return input_tensor.spec
+    return ttnn.TensorSpec(input_tensor.shape, form.dtype, form.layout, form.memory_config)
+
+
+def _validate_structure(input_tensor, optional_tensor=None, form: OutputForm = None):
     """Checks that hold for every TARGET cell; no SUPPORTED gate.
 
-    The program writes zeros to every page of the output buffer, whatever a page is: one tile (TILE) or one
-    row (ROW_MAJOR), in interleaved DRAM or L1. Rank is free; a TILE tensor keeps the tile-aligned last two
-    dims (the scope of the golden cells; ROW_MAJOR pages carry no tile padding).
+    The input's data is never read: only its shape (any rank, rank 0 included, any extent; a TILE output
+    carries its tile padding, which is zero-filled too) and its device. The output is DRAM or L1
+    interleaved, TILE or ROW_MAJOR; block floats only in TILE.
     """
     if not _is_device_tensor(input_tensor):
         raise ValueError("g6_zeros_like: input_tensor must be a ttnn.Tensor on device")
+    if form is None:
+        form = output_form(input_tensor)
 
-    shape = tuple(input_tensor.shape)
-    if input_tensor.layout not in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT):
-        raise ValueError(f"g6_zeros_like: input_tensor layout must be TILE or ROW_MAJOR, got {input_tensor.layout}")
-    if len(shape) < 1:
-        raise ValueError(f"g6_zeros_like: input_tensor must have rank >= 1, got shape {shape}")
-    if input_tensor.layout == ttnn.TILE_LAYOUT and (len(shape) < 2 or shape[-1] % 32 != 0 or shape[-2] % 32 != 0):
-        raise ValueError(f"g6_zeros_like: last two dims of a TILE input_tensor must be multiples of 32, got {shape}")
-    if input_tensor.logical_volume() == 0:
-        raise ValueError(f"g6_zeros_like: input_tensor has zero volume, shape {shape}")
-
-    if not _is_interleaved_dram_or_l1(input_tensor.memory_config()):
-        raise ValueError(
-            f"g6_zeros_like: input_tensor must be DRAM or L1 interleaved, got {input_tensor.memory_config()}"
-        )
+    if form.layout not in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT):
+        raise ValueError(f"g6_zeros_like: layout must be TILE or ROW_MAJOR, got {form.layout}")
+    if form.dtype in _BLOCK_FLOATS and form.layout != ttnn.TILE_LAYOUT:
+        raise ValueError(f"g6_zeros_like: {form.dtype} exists only in TILE layout, got {form.layout}")
+    if not _is_interleaved_dram_or_l1(form.memory_config):
+        raise ValueError(f"g6_zeros_like: output must be DRAM or L1 interleaved, got {form.memory_config}")
 
     if optional_tensor is not None:
         if not _is_device_tensor(optional_tensor):
             raise ValueError("g6_zeros_like: optional_tensor must be a ttnn.Tensor on device")
         for name, got, want in (
-            ("shape", tuple(optional_tensor.shape), shape),
-            ("dtype", optional_tensor.dtype, input_tensor.dtype),
-            ("layout", optional_tensor.layout, input_tensor.layout),
-            ("memory_config", optional_tensor.memory_config(), input_tensor.memory_config()),
+            ("shape", tuple(optional_tensor.shape), tuple(input_tensor.shape)),
+            ("dtype", optional_tensor.dtype, form.dtype),
+            ("layout", optional_tensor.layout, form.layout),
+            ("memory_config", optional_tensor.memory_config(), form.memory_config),
         ):
             if got != want:
-                raise ValueError(f"g6_zeros_like: optional_tensor {name} {got} != input_tensor {name} {want}")
+                raise ValueError(f"g6_zeros_like: optional_tensor {name} {got} != output {name} {want}")
 
 
-def validate(input_tensor, *, optional_tensor=None):
-    _validate_structure(input_tensor, optional_tensor)
+def validate(input_tensor, *, optional_tensor=None, dtype=None, layout=None, memory_config=None):
+    form = output_form(input_tensor, dtype=dtype, layout=layout, memory_config=memory_config)
+    _validate_structure(input_tensor, optional_tensor, form)
 
     scenario = {
         "input_shape": tuple(input_tensor.shape),
@@ -119,10 +158,13 @@ def validate(input_tensor, *, optional_tensor=None):
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"g6_zeros_like: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+    if form.dtype not in SUPPORTED["dtype"]:
+        raise UnsupportedAxisValue(f"g6_zeros_like: output dtype={form.dtype!r} not in SUPPORTED {SUPPORTED['dtype']}")
 
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_zeros_like: unsupported combination (refinement candidate): {exc}")
+    return form
 
 
 # ---------------------------------------------------------------------------
@@ -155,19 +197,64 @@ def describe_plan(input_tensor):
 
 
 # ---------------------------------------------------------------------------
-# Host-written forms (Refinement 5)
+# Host-written forms (Refinements 5, 6)
 # ---------------------------------------------------------------------------
 #
-# Native zeros_like launches no device program for every ROW_MAJOR call (probed black-box on BH, both call
-# forms, DRAM and L1, bf16 / fp32, ranks 1-4): it fills on the host and writes the bytes in with
-# Tensor::to_device (new output) or copy_to_device (into optional_tensor's own buffer). Every TILE call
-# launches a UnaryDeviceOperation. No device program can beat a host write in device time, so for exactly
-# the host-written forms this op returns native's result through the C++ creation binding that
-# ttnn.zeros_like wraps. It does not use the public name, because a model shim may rebind that name to this op.
+# Native zeros_like launches no device program for most forms (probed black-box on BH with graph capture on a
+# cleared program cache): it fills on the host and writes the bytes in with Tensor::to_device (new output) or
+# copy_to_device (into optional_tensor's own buffer). It launches a device program only for a TILE output of
+# a TILE input whose output dtype is the input's own bf16 / fp32 dtype, or bfloat8_b (bfloat4_b is packed on
+# the host, whatever the input).
+# Every other form is host-written: any ROW_MAJOR output, any integer dtype (uint8/16/32, int32), a float
+# dtype change (bf16 <-> fp32, uint32 -> bf16, ...), a layout change. No device program can beat a host write
+# in device time, so this op host-writes exactly those forms, with its own host tensor of zeros: the same
+# Tensor::to_device / copy_to_device native runs, and no native zeros_like call.
 
 
-def _native_writes_from_host(input_tensor):
-    return input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT
+def _native_writes_from_host(input_tensor, form: OutputForm, optional_tensor=None):
+    if form.layout != ttnn.TILE_LAYOUT or input_tensor.layout != ttnn.TILE_LAYOUT:
+        return True
+    if form.dtype == ttnn.bfloat4_b:
+        return True  # probed: native packs bf4b on the host (to_dtype) for every input dtype and call form
+    if form.dtype == ttnn.bfloat8_b:
+        return False
+    if form.dtype not in (ttnn.bfloat16, ttnn.float32):
+        return True
+    return form.dtype != input_tensor.dtype
+
+
+# Host tensors of zeros, by (shape, dtype, layout): the host fill (and the host tilize of a TILE form) is
+# paid once per form; to_device / copy_host_to_device_tensor copy it, so a cached tensor is never aliased.
+_HOST_ZEROS_CACHE_SIZE = 64
+_host_zeros_cache: "OrderedDict" = OrderedDict()
+
+
+def _host_zeros(shape, form: OutputForm):
+    key = (shape, form.dtype, form.layout)
+    host = _host_zeros_cache.get(key)
+    if host is None:
+        import torch  # ttnn keeps torch out of its module-level imports
+
+        torch_dtype = (
+            torch.float32
+            if form.dtype in (ttnn.float32, *_BLOCK_FLOATS)
+            else (torch.bfloat16 if form.dtype == ttnn.bfloat16 else torch.int32)
+        )
+        host = ttnn.from_torch(torch.zeros(shape, dtype=torch_dtype), dtype=form.dtype, layout=form.layout)
+        _host_zeros_cache[key] = host
+        if len(_host_zeros_cache) > _HOST_ZEROS_CACHE_SIZE:
+            _host_zeros_cache.popitem(last=False)
+    else:
+        _host_zeros_cache.move_to_end(key)
+    return host
+
+
+def _host_zeros_like(input_tensor, form: OutputForm, optional_tensor=None):
+    host = _host_zeros(tuple(input_tensor.shape), form)
+    if optional_tensor is not None:
+        ttnn.copy_host_to_device_tensor(host, optional_tensor)
+        return optional_tensor
+    return ttnn.to_device(host, input_tensor.device(), memory_config=form.memory_config)
 
 
 # ---------------------------------------------------------------------------
@@ -175,23 +262,20 @@ def _native_writes_from_host(input_tensor):
 # ---------------------------------------------------------------------------
 
 
-def _g6_zeros_like_impl(input_tensor: ttnn.Tensor, *, optional_tensor: ttnn.Tensor = None) -> ttnn.Tensor:
-    validate(input_tensor, optional_tensor=optional_tensor)
-
-    if _native_writes_from_host(input_tensor):
-        if optional_tensor is not None:
-            return _native_zeros_like(input_tensor, optional_tensor=optional_tensor)
-        return _native_zeros_like(input_tensor)
-
-    return _device_zeros_like(input_tensor, optional_tensor)
-
-
-def _device_zeros_like(input_tensor, optional_tensor=None):
-    """The device program (any TILE or ROW_MAJOR interleaved form); the public entry uses it for TILE only."""
+def _device_zeros_like(input_tensor, optional_tensor=None, form: OutputForm = None):
+    """The device program (any TILE or ROW_MAJOR interleaved form); the public entry uses it where native does."""
+    if form is None:
+        form = output_form(input_tensor)
     if optional_tensor is not None:
         output_tensor = optional_tensor
     else:
-        output_tensor = ttnn.allocate_tensor_on_device(input_tensor.spec, input_tensor.device())
+        output_tensor = ttnn.allocate_tensor_on_device(output_spec(input_tensor, form), input_tensor.device())
+        # A fresh allocation gets the device's full mesh topology. Native's output keeps the input's topology
+        # when the dtype is the input's, and keeps the fresh one on a dtype override (bf8b; probed).
+        if form.dtype == input_tensor.dtype:
+            output_tensor.update_tensor_topology(input_tensor.tensor_topology())
+    if output_tensor.buffer_num_pages() == 0:
+        return output_tensor  # zero volume: nothing to write (native launches no program either)
 
     descriptor = _pd.get_program_descriptor(output_tensor)
     # The output is the only io tensor: the input's buffer is never bound to the program.
@@ -199,60 +283,26 @@ def _device_zeros_like(input_tensor, optional_tensor=None):
     return output_tensor
 
 
-# --- ttnn call signature (2026-12-03) ---
+def g6_zeros_like(
+    tensor: ttnn.Tensor = None,
+    *,
+    dtype=None,
+    layout=None,
+    device=None,
+    memory_config=None,
+    optional_tensor: ttnn.Tensor = None,
+    input_tensor: ttnn.Tensor = None,
+) -> ttnn.Tensor:
+    """ttnn.zeros_like's call signature (`tensor` positional or keyword; `input_tensor=` also taken)."""
+    if (tensor is None) == (input_tensor is None):
+        raise TypeError("g6_zeros_like: pass exactly one input tensor (positional, tensor= or input_tensor=)")
+    if tensor is None:
+        tensor = input_tensor
+    if device is not None and _is_device_tensor(tensor) and device is not tensor.device():
+        if not hasattr(device, "id") or device.id() != tensor.device().id():
+            raise ValueError(f"g6_zeros_like: device {device} differs from the input's device: not supported")
 
-def _sig_refuse(op, **given):
-    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
-    bad = {k: v for k, v in given.items() if v is not None}
-    if bad:
-        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
-
-
-def _sig_same_placement(op, input_tensor, memory_config):
-    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
-    if memory_config is not None and memory_config != input_tensor.memory_config():
-        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
-
-def _g6_zeros_like_strict(input_tensor, *, dtype=None, layout=None, memory_config=None, optional_tensor=None, device=None):
-    if dtype is not None and dtype != input_tensor.dtype:
-        raise ValueError(f"g6_zeros_like: dtype {dtype} differs from the input's {input_tensor.dtype}: not supported")
-    if layout is not None and layout != input_tensor.layout:
-        raise ValueError(f"g6_zeros_like: layout {layout} differs from the input's {input_tensor.layout}: not supported")
-    _sig_same_placement("g6_zeros_like", input_tensor, memory_config)
-    return _g6_zeros_like_impl(input_tensor, optional_tensor=optional_tensor)
-
-
-# --- native fallback (2026-12-03) ---
-import functools as _functools
-
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
-
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own zeros_like and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
-
-
-@_functools.wraps(_g6_zeros_like_strict)
-def g6_zeros_like(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_zeros_like_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.zeros_like(*args, **kwargs)
-    try:
-        return _g6_zeros_like_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.zeros_like(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.zeros_like(*args, **kwargs)
+    form = validate(tensor, optional_tensor=optional_tensor, dtype=dtype, layout=layout, memory_config=memory_config)
+    if _native_writes_from_host(tensor, form, optional_tensor):
+        return _host_zeros_like(tensor, form, optional_tensor)
+    return _device_zeros_like(tensor, optional_tensor, form)

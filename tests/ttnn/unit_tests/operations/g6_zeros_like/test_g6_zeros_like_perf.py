@@ -244,3 +244,44 @@ def test_profile_rm_bank_run_chunks(device, monkeypatch, chunk_floor, head_pages
         ttnn.synchronize_device(device)
         ttnn.deallocate(out)
     ttnn.ReadDeviceProfiler(device)
+
+
+# Refinement 6: the ttnn unit-test call forms on which native launches a device program (so does this op), each
+# timed against stock in the same session, calls alternating ours / stock.
+_TTNN_CALL_PROGRAM_FORMS = [
+    "rank0_fp32",
+    "rank1_fp32",
+    "rank7_bf16",
+    "unaligned_1x1x20x16_bf16",
+    "unaligned_33x35x37_fp32",
+    "unaligned_7x13x129x33_fp32",
+    "unaligned_2x3x5x33x128_fp32",
+    "unaligned_5x2x3x5x33x128_bf16",
+    "unaligned_1x4736_fp32",
+    "unaligned_1x2048x1x64_bf16",
+    "bf16_to_bf8b",
+    "tile_to_l1",
+]
+
+
+@pytest.mark.parametrize("case", _TTNN_CALL_PROGRAM_FORMS)
+def test_profile_ttnn_calls_vs_stock(device, case):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "_g6zl_ttnn_calls", Path(__file__).with_name("test_g6_zeros_like_ttnn_calls.py")
+    )
+    calls_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(calls_module)
+    CALLS = calls_module.CALLS
+
+    shape, dtype, layout, kwargs = CALLS[case]
+    torch_dtype = torch.int32 if dtype in (ttnn.uint16, ttnn.uint32, ttnn.int32) else torch.float32
+    x = ttnn.from_torch(torch.zeros(shape, dtype=torch_dtype), dtype=dtype, layout=layout, device=device)
+    for _ in range(PROFILE_CALLS):
+        for fn in (g6_zeros_like, ttnn.zeros_like):
+            out = fn(x, **kwargs)
+            ttnn.synchronize_device(device)
+            ttnn.deallocate(out)
+    ttnn.ReadDeviceProfiler(device)

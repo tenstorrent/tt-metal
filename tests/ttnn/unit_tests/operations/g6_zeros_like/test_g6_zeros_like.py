@@ -238,17 +238,15 @@ def _height_sharded_l1():
     )
 
 
+# Refinement 6: tile-unaligned and rank-0/1 TILE inputs are legal now (test_g6_zeros_like_ttnn_calls.py).
 _INVALID_CALLS = {
     "input_on_host": lambda d: (_fp32_host(), None),
-    "input_height_not_multiple_of_32": lambda d: (_fp32(d, shape=(1, 12, 120, 128)), None),
-    "input_width_not_multiple_of_32": lambda d: (_fp32(d, shape=(1, 12, 128, 100)), None),
     "input_height_sharded": lambda d: (_fp32(d, memory_config=_height_sharded_l1()), None),
     "optional_shape": lambda d: (_fp32(d), _fp32(d, shape=(1, 12, 128, 64))),
     "optional_dtype": lambda d: (_fp32(d), _to_device(torch.zeros(FP32_SHAPE), d, ttnn.bfloat16)),
     "optional_layout": lambda d: (_fp32(d), _fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT)),
     "optional_l1_interleaved": lambda d: (_fp32(d), _fp32(d, memory_config=ttnn.L1_MEMORY_CONFIG)),
     "optional_on_host": lambda d: (_fp32(d), _fp32_host()),
-    "input_tile_rank_1": lambda d: (_fp32(d, shape=(1024,)), None),
     "input_row_major_height_sharded": lambda d: (
         _fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=_height_sharded_l1()),
         None,
