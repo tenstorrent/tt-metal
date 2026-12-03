@@ -34,11 +34,11 @@ from typing import Optional
 import pytest
 import torch
 from loguru import logger
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
 from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
