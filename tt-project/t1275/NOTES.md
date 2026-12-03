@@ -55,6 +55,57 @@ Where our code sets it (ltx-rt 51a4e808fa4c, models/tt_dit/pipelines/minimax_h3/
 ## Step 2: rule (done, 14:47)
 RULE.txt written and committed before any clip of this task exists.
 
+## Coordinator update of 14:51 PST (wins over the spec where it differs; acked 14:53)
+- (a) Jobs 477 and 514 both ran shifts 12 / 3: that is 'our shift'. Line S says what the card names for 1344x768
+  and where (the Ref2VA ComfyUI workflow, 1344x768 x 124: 12 / 3; the README's FL2VA 768p rows: 6 / 3).
+- (b) Job 514 ran main with dynamic length off (kwarg bucket_denoise=False), not main's default. Job B's load line
+  equals job 514's own environment in each key that is not a 'set like main' switch, dynamic length included;
+  line T names each key that differs.
+- (c) Job C, third and last, only if A and B leave box-minutes inside 30: tt-metal main at its own default load
+  line (default dynamic length + FSDP), request and start noise of job 514; five-frame luma beside 514's, PSNR-Y.
+  Else 'main at its default: not run'. Line M:.
+- (d) X: says which prebuilt weight leaf each job loaded (477 and 514 loaded the same-named leaf).
+- cells: card-shift-768p, half-size-158, set-like-main-twin, main-default.
+- Obligation o413 (owed to the user): `ttp obligation progress o413 "<evidence>"` at least every 2 h (first 14:55
+  with commit ec3401033d06); `ttp obligation receipt o413 "<evidence>"` once the deliverable exists and is checked.
+
+## Job 514's record (main ef845e9eb28a; /home/smarton/fasth3/data/t1257/out/main-fp-d/setup.jsonl)
+- switches set: only MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 and
+  TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t1257/dit_cache-main. No LTX_TRACED, no
+  MINIMAX_H3_WARMUP_SKIP_DECODE_WARM, no MINIMAX_H3_DYNAMIC_LENGTH.
+- attrs: task ref2va, video_shift 12.0, audio_shift 3.0, coresident True, vae_residency_mode keep, trace_denoise
+  False, bucket_denoise False, dynamic_length False, encoder_dynamic_length False, agmm_mode AgmmMode.BALANCED,
+  trace_audio False, vae_output_type yuv420, dit_fsdp False, max_sequence_length 326656, transformer_subfolder
+  transformer_ref, lora_strength 1.0, bucket_ladder 24064 ... 326656 (17 rungs).
+- kwargs (t1257/drive_main1257.py:128-140): dit_fsdp=None, bucket_denoise=False, trace_audio=False, warmup=False.
+- leaf: transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0/
+  TP4_0_SP8_1_mesh4x8_bf16 (from_leaf True); text encoder text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP.
+- result: frames sha256 971f5508ef7c..., latent sha256 4b2db9d5a670d87f, latent 49392 x 96.
+- Job 477 (ours): same-named transformer leaf (cache read, 53.9 s), dynamic_length False (MINIMAX_H3_DYNAMIC_LENGTH=0,
+  bucketed to rung 55296), trace_denoise False, adaln_curve False, step_cache_serves True, preset lightx2v-ref,
+  pattern dddd, VAE encoder float32, load 98.1 s, latent sha256 c2362982bc53f8e5.
+
+## Finding: the shift is read per request on this tree (no reload needed)
+- `pipeline_minimax_h3_turbo.py:313-332` builds `MiniMaxH3Scheduler(shift=self.video_shift)` on each request.
+- The one load-time use, `MiniMaxH3HyperFlow.from_adapter_metadata` (hyperflow_minimax_h3.py:55-68), returns None
+  for an adapter without the HyperFlow marker; the LightX2V file has none (job 477's sigmas are the plain grid).
+- So arm S = the pipeline loaded at 12 / 3 (job 477's load line), `pipeline.video_shift = 6.0` for that one request,
+  put back after. Proof per clip: the recorded video sigmas (shift 6: 1, 0.94737, 0.85714, 0.66667, 0).
+- AdaLN rows: 2 schedules x 4 forwards x 12 = 96, under 128: both fit one process.
+
+## Decision: job B's VAE encoder leaf
+H3_VAE_ENCODER_BF16=1 asks for leaf dir vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 with a
+hash-suffixed sub-leaf on this tree; t1227's cache has only the float32 one, and the bf16 one in task 1200's cache
+belongs to a variant task (not used). Job B converts this small encoder into t1275's own cache (the driver's
+cache-hit guard covers only transformer* folders).
+
+## Plan
+- Own dirs under /home/smarton/fasth3/data/t1275: tree-51a4e808fa4c (own copy: the driver is copied into it),
+  dit_cache/minimax-h3 (links to t1227's leaves; new leaves land in ours), jit (reflink copy), tmp, out/<label>.
+- Job A, label lxa: job 477's load line, plan s6-d (1344x768 x 158, video 6.0) then hp-d (896x512 x 158, 12.0).
+- Job B, label twin: plan fp-d, T1275_MAIN=1, job 514's environment + the set-like-main switches.
+- Job C: main at its default, if it can fit one 600 s job and box-minutes remain.
+
 ## Jobs
 (none yet)
 
