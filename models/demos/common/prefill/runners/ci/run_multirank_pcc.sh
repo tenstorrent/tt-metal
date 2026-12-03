@@ -305,9 +305,10 @@ case "${MODEL}" in
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_1_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/kimi_k3_1.json"
     if [ "${VARIANT}" = _packed ]; then
-      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; one
-      # slot fewer than kimi_k3_1.json, for the traced packed forward's scratch slot. Same golden and PCC gate. 4x4
-      # only: on the 8x4 layout's 5,120-token chunks the budget would pack two, not the four production runs.
+      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; 90
+      # slots against kimi_k3_1.json's 100, for the traced packed forward's scratch slot and larger activations, sized
+      # by stage 6 (the last 12-layer stage). Same golden and PCC gate. 4x4 only: on the 8x4 layout's 5,120-token
+      # chunks the budget would pack two, not the four production runs.
       case "${CONFIG}" in
         sc1|sc4|sc4_rr) ;;
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
