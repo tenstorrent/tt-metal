@@ -754,6 +754,10 @@
   "cross_branch_mismatch_5120": 0,
   "cross_branch_repeat_mismatch_5120": 0
  },
+ "DS.0": {
+  "cross_branch_entries_8192": 140,
+  "cross_branch_repeat_mismatch_8192": 0
+ },
  "DS.1": {
   "selftest_failed": 0,
   "selftest_passed": 11
