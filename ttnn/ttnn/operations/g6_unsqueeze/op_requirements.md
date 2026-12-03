@@ -258,3 +258,18 @@ Bullet 3 FAIL: golden responsible cells 0/9 below majority threshold.
 ```
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+### [ ] Refinement 5 — g6_unsqueeze answers every ttnn.unsqueeze call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_unsqueeze` must take every call that ttnn's own unit tests make to `ttnn.unsqueeze` and return what `ttnn.unsqueeze` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.unsqueeze` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 6 of 14 calls refused, in 3 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_unsqueeze` entry point only looks complete because it falls back to `ttnn.unsqueeze` when its strict entry point (`_g6_unsqueeze_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*unsqueeze*.py` and every other test that calls `ttnn.unsqueeze`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_unsqueeze` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.unsqueeze` call).
+
+**Done when**:
+- A new unit test `test_g6_unsqueeze_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.unsqueeze` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_unsqueeze` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.unsqueeze(" ttnn/ttnn/operations/g6_unsqueeze/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.unsqueeze` pass with the shim that switches `ttnn.unsqueeze` to `g6_unsqueeze` and every call is answered by `g6_unsqueeze` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
