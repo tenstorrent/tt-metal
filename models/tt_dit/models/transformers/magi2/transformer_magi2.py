@@ -150,6 +150,13 @@ MOE_HEADS = {"on": os.environ.get("MAGI2_MOE_HEADS", "1") != "0"}
 # once instead of three bf16 matmul outputs and two bf16 adds. Lossless path only (bf16 weights); MAGI2_MOE_KCAT=0
 # for the separate linears.
 MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
+# Attention gate projection (linear_g, 32 local columns: a 1-tile-wide matmul, ~37 us at 928 rows) inside the qkv matmul
+# as one extra 128-column q "head" [q | g, 0 | k | v]: one matmul, nlp_create_qkv_heads splits it (hl + 1 q heads),
+# then q and the gate head are sliced apart. The same bf16 weights and outputs (fp32 accumulation, rounded once to
+# bf16); only the K blocking of the gate columns changes. Lossless path (bf16 weights, one modality or
+# K-concatenated); a26 / a33 (ported by a38), MAGI2_GQKV=1, toggled by the pass test's A/B ("gqkv"). Off: on the a36
+# tip it is slower (252603: 0.4415 -> 0.4442 s per CFG step; the two slices cost more than linear_g's matmul).
+GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1"}
 # Column-split mHC residual (PreviewBlock): each TP device keeps only its 768 columns of each of the 4 streams
 # (PreviewLayer._forward_colsplit). Stream mixes on the local columns; row statistics (mHC sum of squares and
 # projection, pre-norm sum of squares) as local partials summed over TP in fp32 (MeshLayout.tp_sum); the normalised
@@ -238,6 +245,8 @@ class PreviewAttention(Module):
         self.compute = hifi4(dev)
         self.head_perm = rope_head_perm(HEAD_DIM, ROPE_DIMS)
         self._qkv_perm: tuple | None = None  # (weight data, q / k columns in head_perm order)
+        self._qkvg: tuple | None = None  # (qkv weight data, g weight data, kcat, [q | g, 0 | k | v] weight) for GQKV
+        self._gate_head: ttnn.Tensor | None = None  # 0/1 [128, hl * 128]: the gate head's columns 0..hl-1 broadcast
         self.lp_fused = False  # low-precision configuration: fused q / k norm + RoPE (as MAGI2_FUSED_QK=1)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -278,6 +287,78 @@ class PreviewAttention(Module):
             out = stacked
         self._qkv_perm = (w, out, kcat)
         return out
+
+    def _gqkv_ok(self, m) -> bool:
+        """GQKV applies: bf16 weights, the gate fits one head, one modality or the K-concatenated layout."""
+        wq, wg = self.linear_qkv.weight.data, self.linear_g.weight.data
+        return (GQKV["on"] and wq.dtype == ttnn.bfloat16 and wg.dtype == ttnn.bfloat16
+                and self.linear_g.local_out <= HEAD_DIM and self.linear_g.bias is None
+                and (self.num_modality == 1 or (self.linear_qkv.uses_kcat(m))))  # fmt: skip
+
+    def _qkvg_weight(self, kcat: bool) -> ttnn.Tensor:
+        """linear_qkv's and linear_g's weights as one, per modality block [q | g, zeros to 128 | k | v] (exact copies,
+        made on device once; the cached parameters keep their own layout). `kcat`: MagiLinear's K-concatenated
+        layout (the qkv parameter's own K-concatenated copy is dropped, DRAM)."""
+        wq, wg = self.linear_qkv.weight.data, self.linear_g.weight.data
+        hit = self._qkvg
+        if hit is not None and hit[0] is wq and hit[1] is wg and hit[2] == kcat:
+            return hit[3]
+        if hit is not None:
+            ttnn.deallocate(hit[3])
+            self._qkvg = None
+        n, lq, lg, rows = self.local_heads * HEAD_DIM, self.linear_qkv.local_out, self.linear_g.local_out, wq.shape[0]
+        zeros = self.layout.replicated(torch.zeros(rows, HEAD_DIM - lg), dtype=ttnn.bfloat16)
+        parts, owned = [], []
+        for mod in range(self.num_modality):
+            q = ttnn.slice(wq, [0, mod * lq], [rows, mod * lq + n])
+            g = ttnn.slice(wg, [0, mod * lg], [rows, (mod + 1) * lg])
+            kv = ttnn.slice(wq, [0, mod * lq + n], [rows, (mod + 1) * lq])
+            parts += [q, g, zeros, kv]
+            owned += [q, kv]  # not g: a full-width slice of linear_g's weight (one modality) is that weight itself
+        out = ttnn.concat(parts, dim=-1)
+        for t in owned + [zeros]:
+            ttnn.deallocate(t)
+        if kcat:
+            stacked = MagiLinear.kcat_blocks(out, self.num_modality)
+            ttnn.deallocate(out)
+            out = stacked
+            old = getattr(self.linear_qkv, "_kcat", None)
+            if old is not None:
+                ttnn.deallocate(old[1])
+                self.linear_qkv._kcat = None
+        self._qkvg = (wq, wg, kcat, out)
+        return out
+
+    def _gate_head_expand(self) -> ttnn.Tensor:
+        """0/1 [1, 1, 128, hl * 128]: gate head column h (< hl) broadcast over head h's 128 columns, the rest zero
+        (the gate head's padding columns: zero weights)."""
+        if self._gate_head is None:
+            hl = self.local_heads
+            e = torch.zeros(HEAD_DIM, hl * HEAD_DIM)
+            for h in range(hl):
+                e[h, h * HEAD_DIM : (h + 1) * HEAD_DIM] = 1.0
+            self._gate_head = self.layout.replicated(e.view(1, 1, HEAD_DIM, hl * HEAD_DIM), dtype=ttnn.bfloat16)
+        return self._gate_head
+
+    def _qkv_gate_heads(self, x: ttnn.Tensor, m):
+        """GQKV: (q, k, v heads [1, hl, R, 128], gate head [1, 1, R, 128]) from one matmul; None if rejected (GQKV off
+        from then on)."""
+        hl = self.local_heads
+        try:
+            w = self._qkvg_weight(self.num_modality > 1 and self.linear_qkv.uses_kcat(m))
+            qkvg = self.linear_qkv(x, m, weight=w)
+            q_all, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkvg, num_heads=hl + 1, num_kv_heads=hl,
+                                                                   transpose_k_heads=False)  # fmt: skip
+            ttnn.deallocate(qkvg)
+            r = q_all.shape[2]
+            q_h = ttnn.slice(q_all, [0, 0, 0, 0], [1, hl, r, HEAD_DIM])
+            g_head = ttnn.slice(q_all, [0, hl, 0, 0], [1, hl + 1, r, HEAD_DIM])
+            ttnn.deallocate(q_all)
+            return q_h, k_h, v, g_head
+        except Exception as e:  # noqa: BLE001 - any rejection: linear_g and the qkv matmul separately
+            GQKV["on"] = False
+            logger.warning(f"qkv + gate as one matmul failed, using separate linears: {type(e).__name__}: {e}")
+            return None
 
     def forward(self, x: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int, *,
                 normed: bool = False) -> ttnn.Tensor:  # fmt: skip
@@ -347,11 +428,17 @@ class PreviewAttention(Module):
         hl = self.local_heads
         if not normed:
             x = self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
-        g = self.linear_g(x, m)
-        qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
+        expand = self.gate_expand
+        heads = self._qkv_gate_heads(x, m) if not fused_qk and self._gqkv_ok(m) else None
+        if heads is not None:  # GQKV: the gate as an extra q head of the qkv matmul
+            q_h, k_h, v, g = heads
+            expand = self._gate_head_expand()
+        else:
+            g = self.linear_g(x, m)
+            qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
+            q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
+                                                                 transpose_k_heads=False)  # fmt: skip
         perm = self.head_perm
-        q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
-                                                             transpose_k_heads=False)  # fmt: skip
         if not fused_qk:
             ref = lambda: (rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16),  # noqa: E731
                            rope.apply(self.k_norm.exact(k_h, m), dtype=ttnn.bfloat16))  # fmt: skip
@@ -369,7 +456,7 @@ class PreviewAttention(Module):
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         out = ttnn.experimental.nlp_concat_heads(self._attend(q, k, v, logical_n))
-        gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
+        gate = ttnn.matmul(g, expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
         got = None
@@ -1393,9 +1480,10 @@ class CoreMultiHeadMoE(Module):
         if sec:
             sec.mark("route_topk_weights")
         # Every row of the ring for this head group; then this device's experts on all of them.
+        from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER
 
-        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
         w_bf16 = to_bf16(weights)
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = self._local_weights(w_bf16) if MOE_A2A["on"] and lay.sp > 1 else None
@@ -1410,7 +1498,7 @@ class CoreMultiHeadMoE(Module):
             combined = self._fused_experts(x_all, wl, mask)
             if sec:
                 sec.mark("combine")
-            out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
             if sec:
                 sec.mark("reduce_scatter")
             return _heads(out, hl, d, False) if merge else out

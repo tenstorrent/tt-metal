@@ -353,6 +353,32 @@ def test_preview_pass_time(mesh_device):
         switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
         switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
         switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
+        # a38: ttnn.reduce_scatter / ttnn.all_gather instead of the *_async ops (a38rs, a38ag), reduce-scatter workers
+        # per link (a38rsw: MAGI2_AB_RSW, default 4, vs the manager's 2), or all of them (a38ccl) vs none
+        ccl_ops = layers_magi2.CCL_OPS
+        rsw = int(os.environ.get("MAGI2_AB_RSW", "4"))
+        switches["a38rs"] = (lambda on: ccl_ops.update(rs=on), lambda: dict(ccl_ops))
+        switches["a38ag"] = (lambda on: ccl_ops.update(ag=on), lambda: dict(ccl_ops))
+        switches["a38rsw"] = (lambda on: ccl_ops.update(rs_workers=rsw if on else 0), lambda: dict(ccl_ops))
+        # a26 / a33: attention gate projection inside the qkv matmul (MAGI2_GQKV)
+        switches["gqkv"] = (lambda on: tm_mod.GQKV.update(on=on), lambda: tm_mod.GQKV["on"])
+        # a38: router pair kernels with the per-step products as one SFPI pass (MAGI2_ROUTER_SFPI)
+        from models.tt_dit.models.transformers.magi2 import router_kernel as rk_mod
+
+        switches["rsfpi"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False), lambda: dict(rk_mod.SFPI))
+        switches["rsfd"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False, dmb=on), lambda: dict(rk_mod.SFPI))
+        switches["rgc"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False, dmb=on, gc=on, xb16=on),
+                           lambda: dict(rk_mod.SFPI))  # fmt: skip
+        # a38's default set together (ttnn.reduce_scatter, all-gather hyperparameters, router SFPI + DMB + GC + XB16)
+        def _a38all(on):
+            ccl_ops.update(rs=on)
+            layers_magi2.CCL_HYPER.update(on=on)
+            rk_mod.SFPI.update(on=on, compact=False, dmb=on, gc=on, xb16=on)
+
+        switches["a38all"] = (_a38all, lambda: [dict(ccl_ops), layers_magi2.CCL_HYPER["on"], dict(rk_mod.SFPI)])
+        switches["rcompact"] = (lambda on: rk_mod.SFPI.update(on=on, compact=on), lambda: dict(rk_mod.SFPI))
+        switches["a38ccl"] = (lambda on: ccl_ops.update(rs=on, ag=on, rs_workers=rsw if on else 0),
+                              lambda: dict(ccl_ops))  # fmt: skip
         # a27: the mHC streams split by columns over TP (MAGI2_COLSPLIT); engaged = still on after the passes (a
         # failure switches it off for good with a warning) and every layer applicable
         colsplit_engaged = lambda: [dict(tm_mod.COLSPLIT), all(layer.colsplit_ok() for layer in model.block.layers)]  # noqa: E731

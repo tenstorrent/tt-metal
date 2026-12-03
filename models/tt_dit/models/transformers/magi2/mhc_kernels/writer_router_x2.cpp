@@ -77,22 +77,104 @@ void kernel_main() {
             noc.async_read_barrier();
             cur = hp;
         }
+#if RT_COMPACT
+        // a38: per 4 steps one compact x tile per row tile (magi_router_sfpu.hpp magi_router_chunk_t): plane
+        // q = 8 s + frb (fr = frb / 4, band = frb % 4), lane (i, c) = x[16 fr + 4 band + i, j_s] for c = 0..7, at
+        // element (q / 8) * 256 + ((q % 8) / 2 * 4 + i) * 16 + 2 c + q % 2 (fp32, exact)
         for (uint32_t lane = 0; lane < LANES; ++lane) {
-            for (uint32_t m = 0; m < STEPS; ++m) {
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbxb.reserve_back(GR);
+                for (uint32_t ri = 0; ri < GR; ++ri) {
+                    volatile tt_l1_ptr uint32_t* dst =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
+                    for (uint32_t s = 0; s < 4; ++s) {
+                        const uint32_t j = lane + LANES * (4 * ch + s);
+                        const uint32_t jc = j & 31;
+                        volatile tt_l1_ptr uint16_t* src =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
+#pragma GCC unroll 1
+                        for (uint32_t frb = 0; frb < 8; ++frb) {
+                            const uint32_t q = 8 * s + frb;
+                            const uint32_t t0 = 16 * (frb >> 2) + 4 * (frb & 3);
+                            volatile tt_l1_ptr uint32_t* d = dst + (q >> 3) * 256 + ((q & 7) >> 1) * 64 + (q & 1);
+#pragma GCC unroll 4
+                            for (uint32_t i = 0; i < 4; ++i) {
+                                const uint32_t v = static_cast<uint32_t>(src[tile_el(t0 + i, jc)]) << 16;
+                                volatile tt_l1_ptr uint32_t* di = d + i * 16;
+                                di[0] = v; di[2] = v; di[4] = v; di[6] = v;
+                                di[8] = v; di[10] = v; di[12] = v; di[14] = v;
+                            }
+                        }
+                    }
+                }
+                cbxb.push_back(GR);
+            }
+        }
+        if (false)
+#endif
+#ifndef RT_B4
+#define RT_B4 0
+#endif
+        // RT_B4 (a38): 4 steps per reserve / push (tile s * GR + ri)
+        constexpr uint32_t SB = RT_B4 ? 4 : 1;
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            for (uint32_t m0 = 0; m0 < STEPS; m0 += SB) {
+              cbxb.reserve_back(SB * GR);
+              for (uint32_t s = 0; s < SB; ++s) {
+                const uint32_t m = m0 + s;
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jc = j & 31;
-                cbxb.reserve_back(GR);
+#if defined(RT_DIAG) && RT_DIAG == 4
+                if (false)  // timing diagnostic: no source building
+#endif
                 for (uint32_t ri = 0; ri < GR; ++ri) {
                     volatile tt_l1_ptr uint16_t* src =
                         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + (ri * DT + (j >> 5)) * x_page);
-                    volatile tt_l1_ptr uint32_t* dst =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_xb) + ri * xb_page);
+                    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        get_write_ptr(cb_xb) + (s * GR + ri) * xb_page);
+#if RT_XB16
+                    // a38: bf16 column-broadcast sources (CB_XB bf16): the raw values as they are
+#pragma GCC unroll 1
+                    for (uint32_t fr = 0; fr < 2; ++fr) {
+                        volatile tt_l1_ptr uint16_t* s = src + (fr * 2 + (jc >> 4)) * 256 + (jc & 15);
+                        volatile tt_l1_ptr uint16_t* dd =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst) + fr * 512;
+                        uint32_t v[16];
+#pragma GCC unroll 16
+                        for (uint32_t tt = 0; tt < 16; ++tt) {
+                            v[tt] = s[tt * 16];
+                        }
+#pragma GCC unroll 16
+                        for (uint32_t tt = 0; tt < 16; ++tt) {
+                            dd[tt * 16] = v[tt];
+                        }
+                    }
+#elif RT_DMB
+                    // a38: 16 loads issued back to back, then 16 stores (volatile accesses keep program order: a
+                    // load-store pair per element waits for every load's L1 latency)
+#pragma GCC unroll 1
+                    for (uint32_t fr = 0; fr < 2; ++fr) {
+                        volatile tt_l1_ptr uint16_t* s = src + (fr * 2 + (jc >> 4)) * 256 + (jc & 15);
+                        volatile tt_l1_ptr uint32_t* dd = dst + fr * 512;
+                        uint32_t v[16];
+#pragma GCC unroll 16
+                        for (uint32_t tt = 0; tt < 16; ++tt) {
+                            v[tt] = s[tt * 16];
+                        }
+#pragma GCC unroll 16
+                        for (uint32_t tt = 0; tt < 16; ++tt) {
+                            dd[tt * 16] = v[tt] << 16;  // bf16 -> fp32, exact
+                        }
+                    }
+#else
 #pragma GCC unroll 8
                     for (uint32_t t = 0; t < 32; ++t) {
                         dst[tile_el(t, 0)] = static_cast<uint32_t>(src[tile_el(t, jc)]) << 16;  // bf16 -> fp32, exact
                     }
+#endif
                 }
-                cbxb.push_back(GR);
+              }
+              cbxb.push_back(SB * GR);
             }
         }
         for (uint32_t ri = 0; ri < GR; ++ri) {

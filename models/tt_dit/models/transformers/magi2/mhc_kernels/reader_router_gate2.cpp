@@ -64,24 +64,110 @@ void kernel_main() {
             noc.async_read_barrier();
             cur = key;
         }
+#if RT_COMPACT
+        // a38: per 4 steps one compact g tile (magi_router_sfpu.hpp magi_router_chunk_t): plane q = 8 s + 4 k + fcp
+        // (fc = fcp / 2, par = fcp % 2), lane (i, c) = g[j_s, expert tile 2 ep + k, column 16 fc + 2 c + par] for
+        // i = 0..3, at element (q / 8) * 256 + ((q % 8) / 2 * 4 + i) * 16 + 2 c + q % 2
         for (uint32_t lane = 0; lane < LANES; ++lane) {
-            for (uint32_t m = 0; m < STEPS; ++m) {
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbgb.reserve_back(1);
+                volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb));
+                for (uint32_t s = 0; s < 4; ++s) {
+                    const uint32_t j = lane + LANES * (4 * ch + s);
+                    const uint32_t jr = j & 31;
+#pragma GCC unroll 1
+                    for (uint32_t kf = 0; kf < 8; ++kf) {
+                        const uint32_t k = kf >> 2, fc = (kf >> 1) & 1, par = kf & 1;
+                        // source: raw tile (k, j / 32) element (row jr, column 16 fc + 2 c + par)
+                        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                            raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2 + fc) * 256 + (jr & 15) * 16 + par;
+                        const uint32_t q = 8 * s + kf;
+                        volatile tt_l1_ptr uint32_t* d = dst + (q >> 3) * 256 + ((q & 7) >> 1) * 64 + (q & 1);
+#pragma GCC unroll 8
+                        for (uint32_t c = 0; c < 8; ++c) {
+                            const uint32_t v = src[2 * c];
+                            d[2 * c] = v;
+                            d[16 + 2 * c] = v;
+                            d[32 + 2 * c] = v;
+                            d[48 + 2 * c] = v;
+                        }
+                    }
+                }
+                cbgb.push_back(1);
+            }
+        }
+        if (false)
+#endif
+#if RT_GC
+        // a38: the unit's precomputed compact g tiles (router_kernel._g_compact: page ((hh * EP + ep) * LANES + lane)
+        // * (STEPS / 4) + ch, one 4 KB page per 4 steps), read as they are
+        {
+            constexpr auto gc_args = TensorAccessorArgs<RT_GC_CTA>();
+            const auto s_gc = TensorAccessor(gc_args, get_common_arg_val<uint32_t>(RT_GC_RTA));
+            const uint32_t gb_page = get_local_cb_interface(cb_gb).fifo_page_size;
+            for (uint32_t lane = 0; lane < LANES; ++lane) {
+                for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                    cbgb.reserve_back(1);
+                    noc.async_read(s_gc, cbgb, gb_page, {.page_id = ((hh * EP + ep) * LANES + lane) * (STEPS / 4) + ch},
+                                   {.offset_bytes = 0});
+                    noc.async_read_barrier();
+                    cbgb.push_back(1);
+                }
+            }
+        }
+        if (false)
+#endif
+        {
+#ifndef RT_B4
+#define RT_B4 0
+#endif
+        constexpr uint32_t SB = RT_B4 ? 4 : 1;  // a38 RT_B4: 4 steps per reserve / push (tile 2 s + k)
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            for (uint32_t m0 = 0; m0 < STEPS; m0 += SB) {
+              cbgb.reserve_back(2 * SB);
+              for (uint32_t s = 0; s < SB; ++s) {
+                const uint32_t m = m0 + s;
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jr = j & 31;
-                cbgb.reserve_back(2);
+#if defined(RT_DIAG) && RT_DIAG == 4
+                if (false)  // timing diagnostic: no source building
+#endif
                 for (uint32_t k = 0; k < 2; ++k) {
                     volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                         raw_base + (k * DT + (j >> 5)) * page) + ((jr >> 4) * 2) * 256 + (jr & 15) * 16;
                     volatile tt_l1_ptr uint32_t* dst =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb) + k * page);
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gb) + (2 * s + k) * page);
+#if RT_DMB
+                    // a38: loads batched before the stores (see writer_router_x2.cpp)
+                    uint32_t a[16], b[16];
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        a[i] = src[i];
+                    }
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        b[i] = src[256 + i];
+                    }
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        dst[i] = a[i];
+                    }
+#pragma GCC unroll 16
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        dst[256 + i] = b[i];
+                    }
+#else
 #pragma GCC unroll 16
                     for (uint32_t i = 0; i < 16; ++i) {
                         dst[i] = src[i];
                         dst[256 + i] = src[256 + i];
                     }
+#endif
                 }
-                cbgb.push_back(2);
+              }
+              cbgb.push_back(2 * SB);
             }
+        }
         }
 #if RT_EPI
         cbbias.reserve_back(2);

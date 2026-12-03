@@ -33,6 +33,64 @@ CB_LANE = 4
 
 
 CB_BIAS, CB_OUT2 = 5, 17
+# a38: the pair kernels' per-step products as one SFPI pass over all accumulators of a unit (mhc_kernels/
+# magi_router_sfpu.hpp) instead of 2 x rows mul_binary_tile / addcmul_tile calls; the same SFPU multiply / SFPMAD per
+# element in the same order (bit-identical). MAGI2_ROUTER_SFPI=1; toggled by the pass test's A/B ("rsfpi").
+# "compact" (MAGI2_ROUTER_SFPI=compact): the data-movement kernels write compact operand tiles (4 steps per tile,
+# each SFPU plane holding its broadcast operand) unpacked as they are, instead of 2 + rows broadcast unpacks per
+# step; the same arithmetic. A/B "rcompact" (rejected: 2.5x slower, the DM kernels' replication).
+# Default on: SFPI + DMB + GC + XB16 (A/B "rgc"): 252698 same-job alternated, CFG step 0.4357 -> 0.4260 s and
+# 0.4364 -> 0.4240 s, outputs bit-identical, the a36 first-call self-checks bitwise at 928 / 960 / 1888 rows; the
+# router kernel alone (test_router_sfpi) 1072 -> 648 us at 1888 rows, 640 -> 432 us at 928. "0" = the tile calls.
+SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
+        "compact": os.environ.get("MAGI2_ROUTER_SFPI", "1") == "compact", "diag": 0,
+        # "dmb" (MAGI2_ROUTER_DMB=1): the pair kernels' data-movement loops with their L1 loads batched before the
+        # stores (the kernel is data-movement bound: test_router_sfpi RT_DIAG); data movement only. A/B "rdmb".
+        "dmb": os.environ.get("MAGI2_ROUTER_DMB", "1") == "1",
+        # "b4" (MAGI2_ROUTER_B4=1, with "on"): 4 steps per circular-buffer transaction (16 source pages)
+        "b4": os.environ.get("MAGI2_ROUTER_B4", "0") == "1",
+        # "gc" (MAGI2_ROUTER_GC=1, with "on"): g from compact tiles precomputed once per gate tensor (_g_compact: 4
+        # steps per tile, one unpack instead of 8 ROW-broadcast unpacks), x by COLUMN broadcast per step. A/B "rgc".
+        "gc": os.environ.get("MAGI2_ROUTER_GC", "1") == "1",
+        # "xb16" (MAGI2_ROUTER_XB16=1, with "gc"): the x broadcast sources as bf16 tiles (exact widening in the dest)
+        "xb16": os.environ.get("MAGI2_ROUTER_XB16", "1") == "1"}  # fmt: skip
+_GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
+
+
+def _g_compact(gate: ttnn.Tensor, lanes: int) -> ttnn.Tensor:
+    """The gate [H, d, E] fp32 (per device) as compact tiles for the RT_GC kernels, made once per gate tensor (host
+    round trip, exact copies): ROW_MAJOR fp32 [H * EP * lanes * C, 1024] per device (EP = E / 64 expert-tile pairs,
+    C = d / lanes / 4 chunks of 4 steps); page ((hh * EP + ep) * lanes + lane) * C + ch holds, for step s of the chunk
+    (j = lane + lanes * (4 ch + s)), expert tile k of the pair and fcp = 2 fc + par: plane q = 8 s + 4 k + fcp with
+    lane (i, c) = g[hh, j, (2 ep + k) * 32 + 16 fc + 2 c + par] (i = 0..3), at element
+    (q // 8) * 256 + ((q % 8) // 2 * 4 + i) * 16 + 2 c + q % 2 (magi_router_sfpu.hpp)."""
+    import torch
+
+    hit = _GC.get((id(gate), lanes))
+    if hit is not None and hit[0] is gate:
+        return hit[1]
+    mesh = gate.device()
+    h, d, e = gate.shape
+    ep_n, steps = e // 64, d // lanes
+    c_n = steps // 4
+    hh, ep, ln, ch, s, k, fcp, i, c = torch.meshgrid(
+        *[torch.arange(n) for n in (h, ep_n, lanes, c_n, 4, 2, 4, 4, 8)], indexing="ij")
+    q = 8 * s + 4 * k + fcp
+    page = ((hh * ep_n + ep) * lanes + ln) * c_n + ch
+    pos = (q // 8) * 256 + ((q % 8) // 2 * 4 + i) * 16 + 2 * c + q % 2
+    j = ln + lanes * (4 * ch + s)
+    col = (2 * ep + k) * 32 + 16 * (fcp // 2) + 2 * c + fcp % 2
+    parts = []
+    for t in ttnn.get_device_tensors(gate):
+        g = ttnn.to_torch(t).float().reshape(h, d, e)
+        out = torch.zeros(h * ep_n * lanes * c_n, 1024)
+        out[page.flatten(), pos.flatten()] = g[hh.flatten(), j.flatten(), col.flatten()]
+        parts.append(out)
+    full = torch.cat(parts)
+    gc = ttnn.from_torch(full, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+    _GC[(id(gate), lanes)] = (gate, gc)
+    return gc
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -66,14 +124,22 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         out2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                               ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = [x_heads, gate, bias, out, out2]
+    sfpi = ("compact" if SFPI["compact"] else SFPI["diag"] or True) if pair and SFPI["on"] else False
+    gc = None
+    if sfpi is True and SFPI["gc"] and (d // lanes) % 4 == 0:
+        sfpi = "gc16" if SFPI["xb16"] else "gc"
+        gc = _g_compact(gate, lanes)
+        io = io[:2] + [gc] + io[2:]
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ())
+        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
+        (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
-                                                            bias=bias, out2=out2)  # fmt: skip
+                                                            bias=bias, out2=out2, sfpi=sfpi, gc=gc)  # fmt: skip
     else:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
-    kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else [])
+    kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else []) + (
+        [gc.buffer_address()] if gc is not None else [])
     kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()] + (
         [out2.buffer_address()] if bias is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -132,7 +198,7 @@ def _build(key, x, gate, out, h, rp, d, e, lanes):
     return _PROGRAMS[key]
 
 
-def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
+def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, sfpi=False, gc=None):
     """router_logits(pair=True): unit = (head, row-tile, expert-tile pair); gr = 2 (pair=4): two row tiles.
     bias / out2 (a36 "rte"): the sigmoid + bias epilogue (RT_EPI)."""
     device = x.device()
@@ -143,7 +209,21 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
     _, cores = _plan(total, grid)
     ncores = min(total, grid.x * grid.y)
     wd = [("RT_TOTAL", str(total)), ("RT_NCORES", str(ncores)), ("RT_GRID_Y", str(grid.y)), ("RT_GR", str(gr)),
-          ("RT_ROWS", str(rt))]  # fmt: skip
+          ("RT_ROWS", str(rt))] + ([("RT_COMPACT", "1")] if sfpi == "compact" else [("RT_SFPI", "1")] if sfpi
+                                   else [])  # fmt: skip
+    if sfpi is not True and isinstance(sfpi, int) and sfpi > 1:  # timing diagnostics (wrong results): RT_DIAG
+        wd.append(("RT_DIAG", str(sfpi - 1)))
+    dmb = ("dmb",) in key
+    if dmb:
+        wd.append(("RT_DMB", "1"))
+    b4 = ("b4",) in key
+    if b4:
+        wd.append(("RT_B4", "1"))
+        dmb = (dmb, "b4")  # (in the program hash)
+    pages = 16 if b4 else SOURCE_PAGES
+    xb16 = sfpi == "gc16"
+    if xb16:
+        wd.append(("RT_XB16", "1"))
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(
@@ -154,9 +234,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
 
     cbs = [
         cb(CB_GRAW, 2 * dt, ttnn.float32, F32_TILE),
-        cb(CB_GB, SOURCE_PAGES, ttnn.float32, F32_TILE),
+        cb(CB_GB, pages, ttnn.float32, F32_TILE),
         cb(CB_XRAW, gr * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_XB, SOURCE_PAGES, ttnn.float32, F32_TILE),
+        cb(CB_XB, pages, ttnn.bfloat16, BF16_TILE) if xb16 else cb(CB_XB, pages, ttnn.float32, F32_TILE),
         cb(CB_LANE, 2 * gr * lanes, ttnn.float32, F32_TILE),
         cb(CB_OUT, 2, ttnn.float32, F32_TILE),
     ]
@@ -169,17 +249,23 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
         writer_ct += ttnn.TensorAccessorArgs(out2).get_compile_time_args()
         cbs += [cb(CB_BIAS, 4, ttnn.float32, F32_TILE), cb(CB_OUT2, 2, ttnn.float32, F32_TILE)]
         wd = wd + [("RT_EPI", "1"), ("RT_CB_BIAS", str(CB_BIAS)), ("RT_CB_OUT2", str(CB_OUT2))]
+    if gc is not None:  # a38 RT_GC: the compact g tensor's accessor after the others, its address last
+        wd = wd + [("RT_GC", "1"), ("RT_GC_CTA", str(len(reader_ct))), ("RT_GC_RTA", "2" if epi else "1")]
+        # two steps per SFPI pass with one row tile (magi_router_gc2_t): no clear gain (a38rt9), opt-in
+        if gr == 1 and os.environ.get("MAGI2_ROUTER_GC2", "0") == "1":
+            wd.append(("RT_GC2", "1"))
+        reader_ct += ttnn.TensorAccessorArgs(gc).get_compile_time_args()
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes, CB_LANE, log_lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     compute_cfg.dst_full_sync_en = True  # 8 fp32 dest tiles
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for index in (CB_GB, CB_XB, CB_LANE) + ((CB_BIAS,) if epi else ()):
+    for index in (CB_GB, CB_LANE) + (() if xb16 else (CB_XB,)) + ((CB_BIAS,) if epi else ()):
         modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_router_gate2.cpp"), core_ranges=cores,
                               compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                              common_runtime_args=[0, 0] if epi else [0],
+                              common_runtime_args=[0] * (1 + int(epi) + int(gc is not None)),
                               config=ttnn.ReaderConfigDescriptor(), defines=wd),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_router_x2.cpp"), core_ranges=cores,
                               compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
@@ -189,7 +275,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                               defines=wd),
     ]  # fmt: skip
-    phash = zlib.crc32(repr(("magi2_router2", gr) + key[1:]).encode()) | (0x6D686342 << 32)
+    phash = zlib.crc32(repr(("magi2_router2", gr, sfpi, dmb) + key[1:]).encode()) | (0x6D686342 << 32)
     _PROGRAMS[key] = (kernels, cbs, phash)
     return _PROGRAMS[key]
 

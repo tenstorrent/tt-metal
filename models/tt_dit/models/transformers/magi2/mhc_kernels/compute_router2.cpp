@@ -24,6 +24,13 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #endif
 #include "api/compute/compute_kernel_hw_startup.h"
+#ifndef RT_DIAG
+#define RT_DIAG 0
+#endif
+#if RT_SFPI || RT_COMPACT
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "magi_router_sfpu.hpp"
+#endif
 #include "api/dataflow/circular_buffer.h"
 
 namespace {
@@ -63,9 +70,121 @@ void kernel_main() {
         cbl.reserve_back(NT * LANES);
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             tile_regs_acquire();
+#if RT_COMPACT
+            // a38: compact operand tiles (writer_router_x3.cpp / reader_router_gate3.cpp): per 4 steps one g tile
+            // (slot 0) and GR x tiles (slots 1, 2) unpacked as they are, one SFPI pass per chunk
+            // (magi_router_sfpu.hpp magi_router_chunk*): the same products / SFPMADs in the same order
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbx.wait_front(GR);
+                cbg.wait_front(1);
+                copy_init(CB_GB);
+                copy_tile(CB_GB, 0, 0);
+                for (uint32_t ri = 0; ri < GR; ++ri) {
+                    copy_tile(CB_XB, ri, 1 + ri);
+                }
+                cbx.pop_front(GR);
+                cbg.pop_front(1);
+                MATH((SFPU_UNARY_INIT(unused)));
+                if (ch == 0) {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_chunk_first, 0, VectorMode::RC_custom)));
+                } else {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_chunk, 0, VectorMode::RC_custom)));
+                }
+            }
+#elif RT_B4
+            // a38: 4 steps per circular-buffer transaction (x tiles s * GR + ri, g tiles 2 s + k), SFPI products
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbx.wait_front(4 * GR);
+                cbg.wait_front(8);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    unary_bcast_init<BroadcastType::COL>(CB_XB);
+                    for (uint32_t ri = 0; ri < GR; ++ri) {
+                        unary_bcast<BroadcastType::COL>(CB_XB, s * GR + ri, D_X + ri);
+                    }
+                    unary_bcast_init<BroadcastType::ROW>(CB_GB);
+                    unary_bcast<BroadcastType::ROW>(CB_GB, 2 * s, D_G0);
+                    unary_bcast<BroadcastType::ROW>(CB_GB, 2 * s + 1, D_G1);
+                    MATH((SFPU_UNARY_INIT(unused)));
+                    if (ch == 0 && s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_first, 0, VectorMode::RC_custom)));
+                    } else {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_mad, 0, VectorMode::RC_custom)));
+                    }
+                }
+                cbx.pop_front(4 * GR);
+                cbg.pop_front(8);
+            }
+#elif RT_GC
+            // a38: g from precomputed compact tiles (one per 4 steps, unpacked as is: slot 0), x by COLUMN
+            // broadcast per step (slots 1 (, 2)); one SFPI pass per step (magi_router_gc_t), the same arithmetic
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbg.wait_front(1);
+#if RT_XB16
+                reconfig_data_format_srca(CB_GB);  // fp32 (unpack to dest) after the bf16 x sources
+#endif
+                copy_init(CB_GB);
+                copy_tile(CB_GB, 0, 0);
+#if RT_XB16
+                reconfig_data_format_srca(CB_XB);  // bf16 x sources (widened exactly into the fp32 dest)
+#endif
+#if RT_GC2
+                // one row tile: two steps per SFPI pass (x of step s in slot 1, s + 1 in slot 2)
+                for (uint32_t s = 0; s < 4; s += 2) {
+                    cbx.wait_front(2);
+                    unary_bcast_init<BroadcastType::COL>(CB_XB);
+                    unary_bcast<BroadcastType::COL>(CB_XB, 0, 1);
+                    unary_bcast<BroadcastType::COL>(CB_XB, 1, 2);
+                    cbx.pop_front(2);
+                    MATH((SFPU_UNARY_INIT(unused)));
+                    if (ch == 0 && s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc2_first, 0, VectorMode::RC_custom)));
+                    } else if (s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc2_0, 0, VectorMode::RC_custom)));
+                    } else {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc2_2, 0, VectorMode::RC_custom)));
+                    }
+                }
+                if (false)
+#endif
+                for (uint32_t s = 0; s < 4; ++s) {
+                    cbx.wait_front(GR);
+                    unary_bcast_init<BroadcastType::COL>(CB_XB);
+                    for (uint32_t ri = 0; ri < GR; ++ri) {
+                        unary_bcast<BroadcastType::COL>(CB_XB, ri, 1 + ri);
+                    }
+                    cbx.pop_front(GR);
+                    MATH((SFPU_UNARY_INIT(unused)));
+                    if (ch == 0 && s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_first, 0, VectorMode::RC_custom)));
+                    } else if (s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_0, 0, VectorMode::RC_custom)));
+                    } else if (s == 1) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_1, 0, VectorMode::RC_custom)));
+                    } else if (s == 2) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_2, 0, VectorMode::RC_custom)));
+                    } else {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_3, 0, VectorMode::RC_custom)));
+                    }
+                }
+                cbg.pop_front(1);
+            }
+#else
             for (uint32_t m = 0; m < STEPS; ++m) {
                 cbx.wait_front(GR);
                 cbg.wait_front(2);
+#if RT_DIAG != 2 && RT_DIAG != 3  // (RT_DIAG: timing only, wrong results: 1 no SFPU, 2 no unpacks, 3 neither)
                 unary_bcast_init<BroadcastType::COL>(CB_XB);
                 for (uint32_t ri = 0; ri < GR; ++ri) {
                     unary_bcast<BroadcastType::COL>(CB_XB, ri, D_X + ri);
@@ -73,8 +192,23 @@ void kernel_main() {
                 unary_bcast_init<BroadcastType::ROW>(CB_GB);
                 unary_bcast<BroadcastType::ROW>(CB_GB, 0, D_G0);
                 unary_bcast<BroadcastType::ROW>(CB_GB, 1, D_G1);
+#endif
                 cbx.pop_front(GR);
                 cbg.pop_front(2);
+#if RT_SFPI
+                // a38: every accumulator of the unit in one SFPI pass (magi_router_sfpu.hpp), same arithmetic
+                if (RT_DIAG != 1 && RT_DIAG != 3) {
+                    MATH((SFPU_UNARY_INIT(unused)));
+                }
+                if (RT_DIAG == 1 || RT_DIAG == 3) {
+                } else if (m == 0) {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_first, 0, VectorMode::RC_custom)));
+                } else {
+                    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                        DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_mad, 0, VectorMode::RC_custom)));
+                }
+#else
                 if (m == 0) {
                     mul_binary_tile_init();
                     for (uint32_t ri = 0; ri < GR; ++ri) {
@@ -88,7 +222,9 @@ void kernel_main() {
                         addcmul_tile<DataFormat::Float32>(D_A + 2 * ri + 1, D_X + ri, D_G1, D_A + 2 * ri + 1, ONE);
                     }
                 }
+#endif
             }
+#endif  // RT_COMPACT
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < NT; ++i) {
@@ -97,6 +233,9 @@ void kernel_main() {
             tile_regs_release();
         }
         cbl.push_back(NT * LANES);
+#if RT_XB16
+        reconfig_data_format_srca(CB_LANE);  // fp32 again for the lane tree (after the bf16 x sources)
+#endif
         // pairwise lane sums per output tile, bit-reversed post-order (compute_router.cpp's stack)
         cbl.wait_front(NT * LANES);
         for (uint32_t k = 0; k < NT; ++k) {
