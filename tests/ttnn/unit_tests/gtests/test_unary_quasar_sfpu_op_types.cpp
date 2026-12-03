@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Host-only checks of the Quasar SFPU op tags of the unary ops, the SFPU_OP_CHAIN_0 text generated with them and
-// the route get_quasar_sfpu_route gives a program.
+// Host-only checks of the Quasar SFPU op tags of the unary ops and the SFPU_OP_CHAIN_0 text generated with them.
 
 #include <gtest/gtest.h>
 
@@ -24,9 +23,6 @@ namespace {
 
 using ::tt::tt_metal::DataType;
 using utils::get_quasar_sfpu_op_tag;
-using utils::get_quasar_sfpu_route;
-using utils::QuasarSfpuRoute;
-using utils::QuasarSfpuRouteInputs;
 
 const std::string kBorrow = "tile_regs_borrow<DstClient::MATH, DstClient::SFPU>(); ";
 const std::string kReturn = " tile_regs_return<DstClient::MATH, DstClient::SFPU>();";
@@ -166,92 +162,6 @@ TEST(UnaryQuasarSfpuOpTypes, BitcastKeepsItsText) {
         std::vector<float>{static_cast<float>(DataType::UINT32), static_cast<float>(DataType::FLOAT32)}};
     EXPECT_EQ(get_quasar_sfpu_op_tag(bitcast, DataType::FLOAT32), std::nullopt);
     EXPECT_EQ(chain_defines({bitcast}, DataType::UINT32, true), chain_defines({bitcast}, DataType::UINT32, false));
-    EXPECT_EQ(
-        get_quasar_sfpu_route(
-            {bitcast}, {.input_dtype = DataType::UINT32, .output_dtype = DataType::FLOAT32, .fp32_dest_acc_en = true}),
-        QuasarSfpuRoute::Dest);
-}
-
-// ---- the route ----
-
-// A lone op on interleaved tensors of one dtype.
-QuasarSfpuRouteInputs bf16_program() { return {.input_dtype = DataType::BFLOAT16, .output_dtype = DataType::BFLOAT16}; }
-QuasarSfpuRouteInputs fp32_program() {
-    return {
-        .input_dtype = DataType::FLOAT32,
-        .output_dtype = DataType::FLOAT32,
-        .fp32_dest_acc_en = true,
-        .preserve_fp32_precision = true};
-}
-
-TEST(UnaryQuasarSfpuRoute, LoneOpWithATagOnItsOwnDfbsIsSrcS) {
-    for (const auto& op : {kExpFast, kExpAccurate, kSquare}) {
-        EXPECT_EQ(get_quasar_sfpu_route({op}, bf16_program()), QuasarSfpuRoute::SrcS);
-        EXPECT_EQ(get_quasar_sfpu_route({op}, fp32_program()), QuasarSfpuRoute::SrcS);
-    }
-    // Packer 1 narrows a 32-bit SrcS tile.
-    auto narrowing = fp32_program();
-    narrowing.output_dtype = DataType::BFLOAT16;
-    EXPECT_EQ(get_quasar_sfpu_route({kSquare}, narrowing), QuasarSfpuRoute::SrcS);
-}
-
-TEST(UnaryQuasarSfpuRoute, ChainOrOpWithoutATagIsDest) {
-    EXPECT_EQ(get_quasar_sfpu_route({kExpFast, kSquare}, bf16_program()), QuasarSfpuRoute::Dest);
-    EXPECT_EQ(get_quasar_sfpu_route({kNeg, kExpFast}, fp32_program()), QuasarSfpuRoute::Dest);
-    EXPECT_EQ(get_quasar_sfpu_route({kRecip}, bf16_program()), QuasarSfpuRoute::Dest);
-    EXPECT_EQ(
-        get_quasar_sfpu_route({EltwiseUnaryWithParam{UnaryOpType::EXP, 2.0f}}, bf16_program()), QuasarSfpuRoute::Dest);
-}
-
-TEST(UnaryQuasarSfpuRoute, FormatsSrcSDoesNotTakeAreDest) {
-    // Packer 1 cannot widen a 16-bit SrcS tile.
-    auto widening = bf16_program();
-    widening.output_dtype = DataType::FLOAT32;
-    widening.fp32_dest_acc_en = true;
-    EXPECT_EQ(get_quasar_sfpu_route({kSquare}, widening), QuasarSfpuRoute::Dest);
-
-    for (const auto dtype : {DataType::MXFP8_E4M3, DataType::MXFP4, DataType::MXINT8}) {
-        auto mx = bf16_program();
-        mx.input_dtype = dtype;
-        mx.output_dtype = dtype;
-        EXPECT_EQ(get_quasar_sfpu_route({kExpFast}, mx), QuasarSfpuRoute::Dest) << dtype;
-        auto mx_output = bf16_program();
-        mx_output.output_dtype = dtype;
-        EXPECT_EQ(get_quasar_sfpu_route({kExpFast}, mx_output), QuasarSfpuRoute::Dest) << dtype;
-    }
-
-    auto int32 = fp32_program();
-    int32.input_dtype = DataType::INT32;
-    int32.output_dtype = DataType::INT32;
-    int32.preserve_fp32_precision = false;
-    EXPECT_EQ(get_quasar_sfpu_route({kSquare}, int32), QuasarSfpuRoute::Dest);
-}
-
-TEST(UnaryQuasarSfpuRoute, DestOfAnotherWidthThanTheInputIsDest) {
-    auto wide_dest = bf16_program();
-    wide_dest.fp32_dest_acc_en = true;
-    EXPECT_EQ(get_quasar_sfpu_route({kExpFast}, wide_dest), QuasarSfpuRoute::Dest);
-
-    auto narrow_dest = fp32_program();
-    narrow_dest.fp32_dest_acc_en = false;
-    EXPECT_EQ(get_quasar_sfpu_route({kExpFast}, narrow_dest), QuasarSfpuRoute::Dest);
-
-    auto through_src = fp32_program();
-    through_src.preserve_fp32_precision = false;
-    EXPECT_EQ(get_quasar_sfpu_route({kExpFast}, through_src), QuasarSfpuRoute::Dest);
-}
-
-TEST(UnaryQuasarSfpuRoute, EachOtherUserOfTheTileIsDest) {
-    for (const auto flag :
-         {&QuasarSfpuRouteInputs::has_sharding,
-          &QuasarSfpuRouteInputs::pack_relu,
-          &QuasarSfpuRouteInputs::needs_tmp0,
-          &QuasarSfpuRouteInputs::dram_flow}) {
-        for (auto program : {bf16_program(), fp32_program()}) {
-            program.*flag = true;
-            EXPECT_EQ(get_quasar_sfpu_route({kSquare}, program), QuasarSfpuRoute::Dest);
-        }
-    }
 }
 
 }  // namespace

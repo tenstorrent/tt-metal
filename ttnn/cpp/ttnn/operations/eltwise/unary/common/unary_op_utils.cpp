@@ -1492,23 +1492,6 @@ std::optional<std::string> get_quasar_sfpu_op_tag(const EltwiseUnaryWithParam& o
     }
 }
 
-QuasarSfpuRoute get_quasar_sfpu_route(
-    const std::vector<EltwiseUnaryWithParam>& op_chain, const QuasarSfpuRouteInputs& program) {
-    const bool lone_op_with_tag = op_chain.size() == 1 &&
-                                  !uses_dedicated_compute_kernel(op_chain[0].type(), program.input_dtype) &&
-                                  get_quasar_sfpu_op_tag(op_chain[0], program.input_dtype).has_value();
-    const bool takes_formats =
-        (program.input_dtype == DataType::BFLOAT16 && program.output_dtype == DataType::BFLOAT16) ||
-        (program.input_dtype == DataType::FLOAT32 &&
-         (program.output_dtype == DataType::FLOAT32 || program.output_dtype == DataType::BFLOAT16));
-    const bool keeps_width = program.input_dtype == DataType::FLOAT32
-                                 ? program.fp32_dest_acc_en && program.preserve_fp32_precision
-                                 : !program.fp32_dest_acc_en;
-    const bool srcs = lone_op_with_tag && takes_formats && keeps_width && !program.has_sharding && !program.pack_relu &&
-                      !program.needs_tmp0 && !program.dram_flow;
-    return srcs ? QuasarSfpuRoute::SrcS : QuasarSfpuRoute::Dest;
-}
-
 std::map<std::string, std::string> get_unary_chain_defines(
     const std::vector<EltwiseUnaryWithParam>& op_chain,
     DataType input_dtype,

@@ -774,17 +774,6 @@ ProgramArtifacts create_native_artifacts(
             tail_tiles);
     }
 
-    if (compute_defines.contains("BINARY_SFPU_OP_TAG")) {
-        log_debug(
-            tt::LogOp,
-            "binary_ng Quasar-native: the SFPU op type {} runs on the {} route, {} tiles per cycle",
-            compute_defines.at("BINARY_SFPU_OP_TAG"),
-            sfpu_route == SfpuRoute::kSrcS    ? "SrcS"
-            : sfpu_route == SfpuRoute::kMixed ? "mixed"
-                                              : "Dest",
-            cfg.tiles_per_cycle);
-    }
-
     // HAS_SHARDING mirrors the descriptor's define for a borrowed shard; kernels_qsr/ does not read it.
     const bool has_sharding = anchor.kind == AnchorKind::kShard;
 

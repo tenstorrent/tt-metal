@@ -37,24 +37,6 @@ constexpr uint32_t in_id = dfb::in;
 constexpr uint32_t out_id = dfb::out;
 #endif
 
-#ifdef SFPU_ROUTE_SRCS
-#ifndef ARCH_QUASAR
-#error "SFPU_ROUTE_SRCS is Quasar-only"
-#endif
-#ifndef SFPU_OP_TAG_0
-#error "SFPU_ROUTE_SRCS needs SFPU_OP_TAG_0, the op to run"
-#endif
-#ifdef SFPU_OP_CHAIN_0
-#error "SFPU_ROUTE_SRCS runs one op from L1 to L1: SFPU_OP_CHAIN_0 has no Dest tile to work on"
-#endif
-#ifdef PACK_RELU_CONFIG
-#error "SFPU_ROUTE_SRCS packs with packer 1, which has no ReLU: PACK_RELU_CONFIG cannot be applied"
-#endif
-#if WORK_QUEUE
-#error "SFPU_ROUTE_SRCS does not take its tiles from the DRAM read work queue"
-#endif
-#endif
-
 void kernel_main() {
     uint32_t num_tiles = get_arg(args::num_tiles);
 

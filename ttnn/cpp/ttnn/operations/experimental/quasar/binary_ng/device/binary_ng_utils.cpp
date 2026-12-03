@@ -1037,10 +1037,6 @@ const NativeTuning& native_tuning() {
         const NativeConfig noc_sfpu = resolve_native_config(t, {.inputs = true, .output = true, .sfpu = true});
         const NativeConfig noc_sfpu_32bit =
             resolve_native_config(t, {.inputs = true, .output = true, .sfpu = true, .dst_32bit = true});
-        // Plain float32 add, the SFPU op type: on SrcS, and with one operand in DST.
-        const NativeConfig noc_srcs =
-            resolve_native_config(t, {.inputs = true, .output = true, .dst_32bit = true, .srcs = true});
-        const NativeConfig noc_mixed = resolve_native_config(t, {.inputs = true, .output = true, .dst_32bit = true});
         log_info(
             tt::LogOp,
             "binary_ng Quasar-native ENABLED. Where the operands move over the NoC: R={} C={} W={} "
@@ -1048,9 +1044,7 @@ const NativeTuning& native_tuning() {
             "R={} W=1 tiles_per_cycle={}. Where the inputs are borrowed and the output moves: R=1 W={} "
             "tiles_per_cycle={}. Where all of them are borrowed: R=1 W=1 tiles_per_cycle={}. Where the SFPU kernel "
             "runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 16-bit DST, "
-            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Where float32 add runs as an SFPU "
-            "op type over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle=1 on SrcS, entries_per_thread={} "
-            "dm_batch={} tiles_per_cycle={} with one operand in DST. Sync is EXPLICIT.",
+            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Sync is EXPLICIT.",
             describe_native_value(t.reader_threads, noc.reader_threads),
             describe_native_value(t.compute_threads, noc.compute_threads),
             describe_native_value(t.writer_threads, noc.writer_threads),
@@ -1067,12 +1061,7 @@ const NativeTuning& native_tuning() {
             describe_native_value(t.tiles_per_cycle, noc_sfpu.tiles_per_cycle),
             describe_native_value(t.entries_per_thread, noc_sfpu_32bit.entries_per_thread),
             describe_native_value(t.dm_batch, noc_sfpu_32bit.dm_batch),
-            describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle),
-            describe_native_value(t.entries_per_thread, noc_srcs.entries_per_thread),
-            describe_native_value(t.dm_batch, noc_srcs.dm_batch),
-            describe_native_value(t.entries_per_thread, noc_mixed.entries_per_thread),
-            describe_native_value(t.dm_batch, noc_mixed.dm_batch),
-            describe_native_value(t.tiles_per_cycle, noc_mixed.tiles_per_cycle));
+            describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle));
         return t;
     }();
     return tuning;

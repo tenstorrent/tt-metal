@@ -575,24 +575,19 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         unary_defines = {{"PACK_RELU_CONFIG", *relu_config}};
         add_input_dtype_defines(input.dtype(), unary_defines);
     }
+    // Quasar: a lone op with an SFPU op tag, not sharded, goes from L1 to L1 on SrcS when the formats and width allow.
     const bool sfpu_route_srcs =
-        quasar_sfpu_op_types && get_quasar_sfpu_route(
-                                    ops_chain,
-                                    {.input_dtype = input.dtype(),
-                                     .output_dtype = output.dtype(),
-                                     .fp32_dest_acc_en = operation_attributes.fp32_dest_acc_en,
-                                     .preserve_fp32_precision = operation_attributes.preserve_fp32_precision,
-                                     .has_sharding = has_sharding,
-                                     .pack_relu = unary_defines.contains("PACK_RELU_CONFIG"),
-                                     .needs_tmp0 = needs_tmp0,
-                                     .dram_flow = dram_flow}) == QuasarSfpuRoute::SrcS;
+        quasar_sfpu_op_types && ops_chain.size() == 1 &&
+        get_quasar_sfpu_op_tag(ops_chain[0], input.dtype()).has_value() && !has_sharding &&
+        (dfb_data_format == DataFormat::Float32
+             ? (dfb_data_format_output == DataFormat::Float32 || dfb_data_format_output == DataFormat::Float16_b) &&
+                   operation_attributes.fp32_dest_acc_en && operation_attributes.preserve_fp32_precision
+             : dfb_data_format == DataFormat::Float16_b && dfb_data_format_output == DataFormat::Float16_b &&
+                   !operation_attributes.fp32_dest_acc_en);
     if (sfpu_route_srcs) {
         unary_defines = {
             {"SFPU_ROUTE_SRCS", "1"}, {"SFPU_OP_TAG_0", *get_quasar_sfpu_op_tag(ops_chain[0], input.dtype())}};
         add_input_dtype_defines(input.dtype(), unary_defines);
-    }
-    if (arch == tt::ARCH::QUASAR) {
-        log_debug(tt::LogOp, "Unary: SFPU route {}", sfpu_route_srcs ? "SrcS" : "Dest");
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 

@@ -63,8 +63,8 @@ def _native_enabled():
 
 # The rule's value of every knob left unset. Mirrors resolve_native_config in binary_ng_utils.cpp: a test whose
 # prediction disagrees with the device is how a change on either side shows up. The DM batch is the max batch size (8
-# on the FPU kernel, 4 and 2 on the SFPU kernel, 4 for plain fp32 add), in rings of twice that; no prediction reads it,
-# and the log test checks it.
+# on the FPU kernel, 4 and 2 on the SFPU kernel), in rings of twice that; no prediction reads it, and the log test
+# checks it.
 _RULE_COMPUTE_THREADS = 4
 # The FPU kernel's rule batch is 8, the tiles that a 16-bit DST section holds, at every ring stride.
 _RULE_TILES_PER_CYCLE = 8
