@@ -1233,6 +1233,10 @@
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/DS.4.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "settings: ttnn/ttnn/bringup/ds41/host/expert_upload.py:48: a fork reads the environment; take it as an op argument (or mark a pure diagnostic knob `diagnostic` on that line)",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md: entry '- **[DS41-479] A new nanobind file in the `ttnn` target shif' is 603 chars (max 600; put the rest in known_issues_detail.md)"
+  ],
   "role": "fix",
   "stamp": {
    "reused": [
@@ -1254,6 +1258,41 @@
    "DS.4#test_tree_imports": "PASS"
   },
   "waiting": null
+ },
+ "DS.4P": {
+  "attempts": 0,
+  "duration_s": 460.0,
+  "history": [
+   {
+    "reused": [
+     "DS.4P#test_determinism"
+    ],
+    "s": 460.0,
+    "status": "PASS",
+    "t": "2026-12-03T14:59:35"
+   }
+  ],
+  "last_run": "2026-12-03T14:59:32",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/DS.4P.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "DS.4P#test_determinism"
+   ],
+   "units": {
+    "DS.4P#test_cross_branch": "885fc578fd18f4cf",
+    "DS.4P#test_cross_branch.2.0": "07044e504d00da41",
+    "DS.4P#test_determinism": "adc0b1793f6959a4"
+   }
+  },
+  "started": "2026-12-03T14:51:52",
+  "status": "PASS",
+  "units": {
+   "DS.4P#test_cross_branch": "PASS",
+   "DS.4P#test_cross_branch.2.0": "PASS",
+   "DS.4P#test_determinism": "PASS"
+  }
  },
  "EH.1": {
   "agent": {
