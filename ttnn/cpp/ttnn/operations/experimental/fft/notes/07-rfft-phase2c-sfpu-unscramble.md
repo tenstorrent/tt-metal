@@ -174,6 +174,121 @@ Writer_rfft phase 2 (NCRISC — scalar writes for 2 elements + DMA):
 
 ---
 
+## ⚠ Critical constraint discovered during 1AM exploration
+
+The existing `cmul(ar, ai, br, bi, outr, outi)` primitive in `spl_compute.cpp`
+**uses `dfb::tmp_r` and `dfb::tmp_i` internally** as scratch for the two
+complex-mul sub-multiplications. This means **you cannot use TMP_R/I for
+your own intermediate A/D/iWD storage** while a `cmul` call is in flight.
+
+Concretely, this sequence is broken:
+
+```cpp
+sfpu_binop_push<OP_ADD>(state_r, mirror_r, tmp_r);  // our A_r intermediate
+cmul(outer_tw_r, outer_tw_i, tmp_r, tmp_i, tw_odd_r, tw_odd_i);  // will clobber tmp_r/i
+```
+
+**Fix options** (ranked by simplicity):
+
+### Option 1 (recommended): add dedicated intermediate CBs
+
+Add 6 more intermediate CBs to the program spec:
+
+| CB name    | Purpose                             | Size per entry |
+|------------|-------------------------------------|----------------|
+| `INT_A_R`  | A_r double (= Z_k_r + Z_mk_r)       | half_tiles × 4 KB |
+| `INT_A_I`  | A_i double (= Z_k_i − Z_mk_i)       | half_tiles × 4 KB |
+| `INT_D_R`  | D_r double (= Z_k_r − Z_mk_r)       | half_tiles × 4 KB |
+| `INT_D_I`  | D_i double (= Z_k_i + Z_mk_i)       | half_tiles × 4 KB |
+| `INT_WD_R` | W_r·D_r − W_i·D_i (= W·D double).re | half_tiles × 4 KB |
+| `INT_WD_I` | W_r·D_i + W_i·D_r (= W·D double).im | half_tiles × 4 KB |
+
+Then `iWD_r = −INT_WD_I`, `iWD_i =  INT_WD_R`. No tmp races.
+
+L1 cost: 6 × 4 KB = 24 KB extra at N=2048. Negligible.
+
+### Option 2: hand-write a custom complex-mul-into-outr that uses NEW
+scratch CBs (not TMP_R/I). Requires reimplementing the cmul choreography.
+
+### Option 3: unroll the entire unscramble sequence manually without any
+cmul call, using the raw `tile_regs_acquire / copy_tile / mul_binary_tile /
+sub_binary_tile / tile_regs_commit / pack_tile / tile_regs_release` ops.
+Lowest intermediate storage but most code.
+
+**Chosen approach for implementation**: Option 1. Simplest and cleanest.
+
+## Updated SFPU op sequence (per output tile)
+
+With the 6 intermediate CBs:
+
+```
+// — A, D doubles (4 ops) —
+sfpu_binop_push_atile<ADD>(state_r, t, mirror_r, INT_A_R)
+sfpu_binop_push_atile<SUB>(state_i, t, mirror_i, INT_A_I)
+sfpu_binop_push_atile<SUB>(state_r, t, mirror_r, INT_D_R)
+sfpu_binop_push_atile<ADD>(state_i, t, mirror_i, INT_D_I)
+
+// — W·D double (uses cmul, which uses TMP_R/I safely since A/D don't live in TMP) —
+cmul(outer_tw_r[t], outer_tw_i[t], INT_D_R, INT_D_I, INT_WD_R, INT_WD_I)
+
+// — X_k double (iWD_r = −INT_WD_I; iWD_i = INT_WD_R) —
+//   X_k_r_dbl = A_r + INT_WD_I   (note: A − iWD, iWD_r = −INT_WD_I ⇒ A − (−INT_WD_I) = A + INT_WD_I)
+//   X_k_i_dbl = A_i − INT_WD_R
+sfpu_binop_push<ADD>(INT_A_R, INT_WD_I, TMP_R)
+sfpu_binop_push<SUB>(INT_A_I, INT_WD_R, TMP_I)
+// Multiply by CONST_HALF to fold the ½ factor.
+sfpu_binop_push<MUL>(TMP_R, const_half, UNSCR_K_R)
+sfpu_binop_push<MUL>(TMP_I, const_half, UNSCR_K_I)
+
+// — X_mk double —
+//   X_mk_r_dbl = A_r − INT_WD_I
+//   X_mk_i_dbl = −A_i − INT_WD_R = −(A_i + INT_WD_R)
+sfpu_binop_push<SUB>(INT_A_R, INT_WD_I, TMP_R)
+sfpu_binop_push<ADD>(INT_A_I, INT_WD_R, TMP_I)
+// For X_mk_i we need unary negate.  Use sub_from_zero via an all-zero CB,
+// OR flip the sign at the writer-DMA stage (writer reads UNSCR_MK_I and
+// writes −value, which is one scalar multiply per output float — fast).
+// Simpler: emit −(A_i + INT_WD_R) directly by using `sub` with swapped args
+// against a zero-filled CB.  Preload a CONST_ZERO tile along with CONST_HALF.
+sfpu_binop_push<MUL>(TMP_R, const_half, UNSCR_MK_R)
+sfpu_binop_push<SUB>(const_zero, TMP_I, TMP_I)  // negate in place (zero − x = −x)
+sfpu_binop_push<MUL>(TMP_I, const_half, UNSCR_MK_I)
+```
+
+**Total ops per tile: 4 (A/D) + 4 (cmul) + 2 (X_k combine) + 2 (X_k scale) +
+2 (X_mk combine) + 1 (negate) + 2 (X_mk scale) = ~17 SFPU tile ops.**
+
+Each SFPU tile op is ~32 cycles (1024 elements / 32 lanes). 17 × 32 = ~540
+cycles per output tile. At 1 GHz, that's ~0.54 μs per output tile. For
+N=2048 (1 output tile per row) × 16 rows ÷ 16 cores = **~0.54 μs added
+latency per batch**. Matches our target.
+
+## Program spec additions (Phase 2c final)
+
+Add 8 new CBs total (not 7 as in the earlier draft):
+
+```cpp
+inline const DFBSpecName MIRROR_R{"rfft_mirror_r"};
+inline const DFBSpecName MIRROR_I{"rfft_mirror_i"};
+inline const DFBSpecName UNSCR_K_R{"rfft_unscr_k_r"};
+inline const DFBSpecName UNSCR_K_I{"rfft_unscr_k_i"};
+inline const DFBSpecName UNSCR_MK_R{"rfft_unscr_mk_r"};
+inline const DFBSpecName UNSCR_MK_I{"rfft_unscr_mk_i"};
+inline const DFBSpecName CONST_HALF{"rfft_const_half"};
+inline const DFBSpecName CONST_ZERO{"rfft_const_zero"};
+
+// Intermediate scratch for the unscramble pass (prevents tmp_r/i races with cmul):
+inline const DFBSpecName INT_A_R{"rfft_int_a_r"};
+inline const DFBSpecName INT_A_I{"rfft_int_a_i"};
+inline const DFBSpecName INT_D_R{"rfft_int_d_r"};
+inline const DFBSpecName INT_D_I{"rfft_int_d_i"};
+inline const DFBSpecName INT_WD_R{"rfft_int_wd_r"};
+inline const DFBSpecName INT_WD_I{"rfft_int_wd_i"};
+```
+
+Total new L1 per core: 8 output/const CBs × 4 KB + 6 intermediate × 4 KB
+= **56 KB** at N=2048. At N=4096 (half_tiles=2): **112 KB**. Still fine.
+
 ## SFPU primitives to use
 
 From `ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/compute/spl_compute.cpp`:
