@@ -27,7 +27,9 @@ class MediaSpliceBuffers:
     because copy_host_to_device_tensor is done with them when it returns.
 
     fixed_height: one table, allocated here, tall enough for any forward of s_total positions, so a trace can capture
-    splice_media: refill then only writes into buffers that never move.
+    splice_media: refill then only writes into buffers that never move, and release_tables keeps that table.
+
+    refill overwrites buffers a queued splice may still read, so it must go on the command queue that runs the splice.
     """
 
     def __init__(
@@ -63,7 +65,6 @@ class MediaSpliceBuffers:
         self.is_img = self._to_device(
             torch.zeros(1, 1, s_total, 1, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
         )
-        self._has_images = False
         self._fixed_height = None
         if fixed_height:
             # Row 0, then at most one slot per position an SP row holds.
@@ -110,19 +111,18 @@ class MediaSpliceBuffers:
         return entry
 
     def release_tables(self) -> None:
-        """Free every height's tables, and with each host table its pin."""
-        for device, _, _ in self._tables.values():
-            ttnn.deallocate(device)
-        self._tables.clear()
-        self.table = None
+        """Free every per-height table, and with each host table its pin. A fixed-height one stays: a captured splice
+        reads it."""
+        for height in [h for h in self._tables if h != self._fixed_height]:
+            ttnn.deallocate(self._tables.pop(height)[0])
+        fixed = self._tables.get(self._fixed_height)
+        self.table = fixed[0] if fixed else None
 
     # TODO(#66176): write each forward's image rows straight to each chip's shard, without the host table.
     def refill(self, plan: SplicePlan) -> None:
         # Without images, where() keeps every token once is_img is all zeros, whatever lookup and the table hold.
         if not plan.runs and self.table is not None:
-            if self._has_images:
-                self._write_is_img(plan.is_img)
-                self._has_images = False
+            self._write_is_img(plan.is_img)
             return
         self.table, host, views = self.table_for(self._fixed_height or plan.height)
         cols = self.hidden // self.tp
@@ -135,7 +135,6 @@ class MediaSpliceBuffers:
             self.lookup,
         )
         self._write_is_img(plan.is_img)
-        self._has_images = bool(plan.runs)
 
     def _write_is_img(self, is_img: torch.Tensor) -> None:
         ttnn.copy_host_to_device_tensor(
