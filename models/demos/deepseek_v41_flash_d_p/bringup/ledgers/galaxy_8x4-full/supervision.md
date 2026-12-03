@@ -1765,3 +1765,11 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 
 ## 23:46 UTC: C++ cleanup's 8192 / batching check passed
 - CU.2P PASS (04690a13b79): 8192 bit-identical, packed fast tier, strict no-rebuild, determinism. Cleanup done. Next: standalone DeepSeek (MN.1).
+
+## 00:10 UTC: standalone DeepSeek passed; commit fixed by hand
+- MN.1 PASS: forks independent of llk_helper_library specifics (rms_norm fork-local reduce + stick staging; mhc_pre matmul without matmul_block_helpers; ckv_bfp4 own packer addrmodes); kernel_lib / LLK untouched. 5120 bit-identical (91 compared), determinism 0, contract 0.
+- git refused the commit: check_redefined_helpers flagged a local round_up in rms_norm_sticks_local.hpp. Swapped it for main's align() (api/alignment.h, identical integer arithmetic), committed with gate --commit-only (F154): d31553afeed. The 8192 / batching check (MN.1P) exercises the edited header on the device next. Resumed --until VF.4.
+
+## 00:23 UTC: hand-off pages published; follow-up fix queued
+- Agent survey of the cleaned tree. Provenance page republished (https://claude.ai/artifact/TSDay446dstciai54qXTbT, org): ckv_bfp4 default-path error fixed (ckv_bfp4_rows + the rounding header are on it; direct ckv_bfp4/bfp_round calls are switch-gated), moe_tail reachable, removed items marked, stock-code-edits table rebuilt. New mainlining hand-off page (private, owner): https://claude.ai/artifact/2fhZB3ujW48n3e7q81Rije.
+- Survey found the standalone step (MN.1) missed two llk_helper_library-only deps: ttnn/up_front_compile.hpp (rotary fork) and ttnn.operations._op_contract (mhc_pre / mhc_post / rms_norm). Verified (absent on origin/main). Queued FIX.49 (gate MN.1's, paths the four forks): guard / fork-local copies, behaviour identical here, helper lib untouched. Placed at the next task boundary, before the final verification.
