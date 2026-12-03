@@ -27,3 +27,21 @@ Next step when chains/chain1261.done exists:
    result folder; write TABLE-REFINE.txt (no row in the old table; VBench not run).
 3. Delete by literal path: the .yuv dumps, /home/smarton/fasth3/data/t1261/h3-layout/v1nm025 and
    /home/smarton/fasth3/data/t1261/dit_cache-v1nm025. Note to sulphur only if an arm reads clean. Obligation receipts.
+
+State, run 4633 (14:35 PST 2026-12-03):
+- Jobs so far: blx04 job 493 expired in the queue with the 13:16 PST host reboot (never ran); job 513 was cancelled in
+  the queue before it started (never ran). No job of this task has run: 0 of 3 jobs, 0 box-minutes used.
+- Clips: none. /home/smarton/fasth3/data/t1261/out is empty; the result folder
+  /home/smarton/fasth3/private/lightx2v-10eros/refine holds no clip of this task yet.
+- On disk: base folder /home/smarton/fasth3/data/t1261/h3-layout/v1nm025 complete (14 safetensors parts read whole by
+  their headers, SOURCE.json has its end line, 62 GiB = 66.3 GB); the cache folder dit_cache-v1nm025 holds only the
+  five links: the adapter leaf is not written yet (the first job writes it and ends by itself).
+- The four script edits of run 4612 are committed (5a4e16f3517d).
+- Relaunched 14:36 PST: chain1261 with plan ex4s-10-f4-b-s44,ex4s-10-f4-d-s44 (arm b first, so the two-pass clip is
+  kept even if only one clip fits; job 450's clip stands in for arm a if d is not kept), no optional arm (arm c is
+  left out by the 14:12 PST update). The chain takes job 513's cancel as no try and submits when no job of tasks
+  1252, 1253, 1257, 1260 waits and no job of 1253 runs. after1261.sh runs the export and measures when it ends.
+- Next wake (after1261's .rc exists): read chains/chain1261.results (tail), then
+  /home/smarton/fasth3/private/lightx2v-10eros/refine/rows-refine.txt (grep '^==' and the rule lines only), look at
+  the fur crops, write TABLE-REFINE.txt, delete the base folder and the leaf by literal path (verdict not clean),
+  hand off with the R:, L:, F:, J:, P:, X: lines.
