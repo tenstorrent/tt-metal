@@ -1,0 +1,34 @@
+LEAVES.txt of FastH3 task 1191 (written 2026-12-02 20:20 PST, before any job): the paths outside this task's own data
+folder that its three blx04 jobs and its pair, table and page scripts read in place. Nothing here is moved, changed
+or deleted by task 1191. A disk cleanup keeps every path below until tt-project/t1191/NOTES.md says the task ended.
+
+Task 1168's data folder (blx04 ledger entry 7007), reused in place:
+/home/smarton/fasth3/data/t1168/tree-9cf21b09f31b            tree copy of ltx-rt 9cf21b09f31b3361769f401d7e3c8fd937c4d8a0 (the served tree)
+/home/smarton/fasth3/data/t1168/jit                          kernel cache of that tree's build (jobs read it and may add kernels)
+/home/smarton/fasth3/data/t1168/cases.json                   the hedgehog case (ex4) prompt
+/home/smarton/fasth3/data/t1168/frames/ex4-first.png         the hedgehog start frame, also method.py's start picture
+/home/smarton/fasth3/data/t1168/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+/home/smarton/fasth3/data/t1168/dit_cache/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP
+/home/smarton/fasth3/data/t1168/dit_cache/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1
+/home/smarton/fasth3/data/t1168/dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7
+/home/smarton/fasth3/data/t1168/dit_cache/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de
+/home/smarton/fasth3/data/t1168/dit_cache/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32
+/home/smarton/fasth3/data/t1168/out                          job records (<label>/<model>-<token>.json, setup.jsonl) the table's proofs read
+
+The weight-cache leaves above are links; what they point to must stay too:
+/home/smarton/fasth3/data/t807/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16   (the v1t DiT leaf, 62-63 G)
+/home/smarton/fasth3/data/t828/dit_cache/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de
+/home/smarton/fasth3/data/t772/dit_cache/all/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7
+/home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP                                (sulphur's, read only)
+/home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1                       (sulphur's, read only)
+/home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32  (sulphur's, read only)
+
+Other inputs read in place:
+/home/sulphur/models/v1/v1t.safetensors                      the low-step ErosMax file (read only)
+/home/smarton/fasth3/data/t1150/out                          task 1150's job records (seed 44's rows of the table)
+/home/smarton/fasth3/private/four-defaults                   RULE.txt (never rewritten), clips/, pairs/, crops/, pages/, TABLE.txt (seed 44's clips and pairs stay)
+/home/smarton/chat-run/method.py                             the measures (read only)
+/home/smarton/fasth3/tt-metal/tt-project/worktrees/t889      the build the jobs run (commit in tt-project/t889/COMMIT.build)
+/home/smarton/fasth3/tt-metal/tt-project/t1150/drive_t1150.py, tt-project/t636/env636.yaml, tt-project/t1168/*.json, tt-project/t1150/*.json
+
+Task 1191's own outputs: /home/smarton/fasth3/data/t1191/ (out/, tmp/, own/; blx04 change ledger) and its rows in the four-defaults folder.
