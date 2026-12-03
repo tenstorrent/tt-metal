@@ -232,17 +232,17 @@ def test_bf16_output_only_rounds_o(device):
         assert torch.equal(ttnn.to_torch(a), ttnn.to_torch(b)), f"{name}: output_dtype changed it"
 
 
-# save_for_backward=False runs ttnn's scan instead of the loop: o and final_state against the reference.
-UNSAVED_CASES = [p for p in CASES if p.id in ("qwen_tp4_c64", "b2_k96_v160", "decay_gate", "scale_0.3")]
+# return_intermediates=False runs ttnn's scan instead of the loop: o and final_state against the reference.
+NO_INTERMEDIATES_CASES = [p for p in CASES if p.id in ("qwen_tp4_c64", "b2_k96_v160", "decay_gate", "scale_0.3")]
 
 
-@pytest.mark.parametrize("case", UNSAVED_CASES)
-def test_save_for_backward_false(case, device):
+@pytest.mark.parametrize("case", NO_INTERMEDIATES_CASES)
+def test_without_intermediates(case, device):
     shape, chunk = case["shape"], case["chunk"]
     B, T, HK, HV, K, V = shape
     x = _build_inputs(shape, case["with_h0"], gate_scale=case["gate_scale"], aligned_keys=case["aligned_keys"])
     outs = _dispatch(
-        _upload(x, shape, case["gate_dtype"], device), K, chunk, scale=case["scale"], save_for_backward=False
+        _upload(x, shape, case["gate_dtype"], device), K, chunk, scale=case["scale"], return_intermediates=False
     )
     assert outs[2] is None and outs[3] is None and outs[4] is None
     assert tuple(outs[0].shape) == (B * HV, 1, T, V) and tuple(outs[1].shape) == (B, HV, K, V)

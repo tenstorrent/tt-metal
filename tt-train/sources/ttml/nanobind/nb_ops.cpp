@@ -578,9 +578,19 @@ void py_module(nb::module_& m) {
                uint32_t chunk_size,
                std::optional<float> scale,
                tt::tt_metal::DataType output_dtype,
-               bool save_for_backward) {
+               bool return_intermediates) {
                 auto r = ttml::ops::chunk_gated_delta_rule_fw_composite(
-                    q, k, v, g, beta, key_head_dim, initial_state, chunk_size, scale, output_dtype, save_for_backward);
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    key_head_dim,
+                    initial_state,
+                    chunk_size,
+                    scale,
+                    output_dtype,
+                    return_intermediates);
                 return std::make_tuple(r.output, r.final_state, r.h, r.v_new, r.a);
             },
             nb::arg("q"),
@@ -593,13 +603,13 @@ void py_module(nb::module_& m) {
             nb::arg("chunk_size") = 64U,
             nb::arg("scale") = nb::none(),
             nb::arg("output_dtype") = tt::tt_metal::DataType::FLOAT32,
-            nb::arg("save_for_backward") = true,
+            nb::arg("return_intermediates") = true,
             "Chunked gated delta rule forward from existing ttnn ops, with the intermediates the backward needs.\n"
             "q, k [B,1,T,HK*K] bf16 (L2-normalized along K); v [B,1,T,HV*V] bf16; g, beta [B,1,T,HV];\n"
             "initial_state [B,HV,K,V] fp32 (optional).\n"
             "Returns (o [B*HV,1,T,V], final_state [B,HV,K,V], h [B*HV,NC,K,V], v_new [B*HV,1,T,V],\n"
             "A [B*HV,1,T,C]).  All fp32 except o, which is output_dtype (float32 or bfloat16).\n"
-            "With save_for_backward=False the h, v_new and A entries are None.");
+            "With return_intermediates=False the h, v_new and A entries are None.");
     }
     {
         auto py_rmsnorm = static_cast<nb::module_>(m.attr("rmsnorm"));

@@ -16,7 +16,7 @@ namespace ttml::ops {
 struct ChunkGatedDeltaRuleCompositeResult {
     ttnn::Tensor output;       // [BH, 1, T, V]
     ttnn::Tensor final_state;  // [B, HV, K, V]
-    // What the backward reads; empty when save_for_backward is false.
+    // What the backward reads; empty when return_intermediates is false.
     std::optional<ttnn::Tensor> h;      // [BH, NC, K, V]  state entering each chunk; h[:, 0] is the initial state
     std::optional<ttnn::Tensor> v_new;  // [BH, 1, T, V]   T_inv @ (v*beta - (k*beta*exp(cumsum g)) @ h)
     std::optional<ttnn::Tensor> a;  // [BH, 1, T, C]   row t of its chunk's UT inverse (I + N)^-1, 0 above the diagonal
@@ -37,11 +37,11 @@ struct ChunkGatedDeltaRuleCompositeResult {
 //
 // The output is head-major, as the backward and the per-head gated RMSNorm after it read it.  All intermediates and
 // the state are fp32.  output_dtype is the dtype of `output` (FLOAT32 or BFLOAT16).
-// save_for_backward = false (inference, or no input requires a gradient) returns h, v_new and a empty.
+// return_intermediates = false (inference, or no input requires a gradient) returns h, v_new and a empty.
 //
 // The state-independent per-chunk terms, (I + N)^-1 included, come from ttnn's chunk_gdn_prep, the first phase of
-// ttnn's chunked forward.  With save_for_backward the loop over the chunks carries the state with ttnn matmuls;
-// without it ttnn's chunk_gdn_scan does, in one launch, so its output differs from the saved path's by rounding.
+// ttnn's chunked forward.  With return_intermediates the loop over the chunks carries the state with ttnn matmuls;
+// without it ttnn's chunk_gdn_scan does, in one launch, so its output differs from the loop's by rounding.
 ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     const ttnn::Tensor& q,
     const ttnn::Tensor& k,
@@ -53,6 +53,6 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     uint32_t chunk_size = 64U,
     std::optional<float> scale = std::nullopt,
     tt::tt_metal::DataType output_dtype = tt::tt_metal::DataType::FLOAT32,
-    bool save_for_backward = true);
+    bool return_intermediates = true);
 
 }  // namespace ttml::ops

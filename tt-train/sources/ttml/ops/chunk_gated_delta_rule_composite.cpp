@@ -192,7 +192,7 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
     uint32_t chunk_size,
     std::optional<float> scale,
     tt::tt_metal::DataType output_dtype,
-    bool save_for_backward) {
+    bool return_intermediates) {
     const uint32_t K = key_head_dim;
     const uint32_t C = chunk_size;
     validate(q, k, v, g, beta, K, initial_state, C, output_dtype);
@@ -241,9 +241,9 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
         return ttnn::reshape(ttnn::multiply(o_chunks, q_scale, output_dtype), ttnn::Shape{BH, 1U, T, V});
     };
 
-    // Without the saved state, ttnn's scan runs the recurrence and the output in one launch.  Its o differs from
-    // the saved path's by rounding.
-    if (!save_for_backward) {
+    // Without the intermediates, ttnn's scan runs the recurrence and the output in one launch.  Its o differs from
+    // the loop's by rounding.
+    if (!return_intermediates) {
         const Tensor s0 = initial_state.has_value() ? ttnn::reshape(*initial_state, ttnn::Shape{BH, K, V})
                                                     : core::zeros(ttnn::Shape{BH, K, V}, device, kF32);
         const auto scan = ttnn::prim::chunk_gdn_scan(
