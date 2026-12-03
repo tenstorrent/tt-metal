@@ -60,33 +60,54 @@ _BLOCKINGS = {
 
 # Per-shape blockings at the production size (refined 1088x1920 on the 4x8 mesh), from test_conv3d_sweep_magi2.py:
 # ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking. Used with MAGI2_VAE_SHAPE_BLK=1 (the
-# default); MAGI2_VAE_BLK="cin,cout,kt,kh,kw@h=cb,ob,t,hb,wb;..." replaces the table (sweeps / A/B). First set: the
-# LTX-2 decoder's swept blockings for the same channel pairs (job 253894: VAE device time 11.9 -> 2.8 s for the clip,
-# frames PCC 0.99991 vs _BLOCKINGS, a different fp32 accumulation order).
+# default); MAGI2_VAE_BLK="cin,cout,kt,kh,kw@h=cb,ob,t,hb,wb;..." replaces the table (sweeps / A/B). The values: the
+# HiFi4 one-chip sweep at the middle-chunk shapes (test_conv3d_sweep_magi2.py, job 254248; one-chip us in the
+# comments, before -> after). The first table (LTX-2's blockings, job 253894/254179) is _SHAPE_BLOCKINGS_LTX.
 _SHAPE_BLOCKINGS: dict = {
-    ((512, 512, (3, 3, 3)), 17): (64, 256, 1, 16, 2),  # mid block
-    ((512, 512, (3, 3, 3)), 34): (64, 256, 1, 16, 2),  # up block 0
-    ((512, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),  # up block 1 conv_in
+    ((512, 512, (3, 3, 3)), 17): (128, 64, 3, 4, 8),  # mid block 1272 -> 664 us
+    ((512, 512, (3, 3, 3)), 34): (128, 64, 6, 4, 8),  # up block 0 4876 -> 4122
+    ((512, 256, (3, 3, 3)), 34): (128, 64, 6, 4, 8),  # up block 1 conv_in 3085 -> 2287
+    ((256, 256, (3, 3, 3)), 34): (128, 64, 6, 4, 8),  # (not swept)
+    ((256, 256, (3, 3, 3)), 68): (128, 64, 3, 8, 4),  # up block 1 8139 -> 6691
+    ((256, 128, (3, 3, 3)), 68): (128, 64, 6, 8, 4),  # up block 2 conv_in 27961 (old table) -> 2886
+    ((128, 128, (3, 3, 3)), 68): (64, 128, 6, 8, 4),  # (not swept; C_in_block shared with the next)
+    ((128, 128, (3, 3, 3)), 136): (64, 128, 6, 8, 4),  # up block 2 5689 -> 5283
+    ((128, 64, (3, 3, 3)), 136): (128, 64, 6, 8, 4),  # up block 3 conv_in 3202 -> 2860
+    ((64, 64, (3, 3, 3)), 136): (64, 64, 6, 2, 16),  # up block 3 2438
+    ((64, 32, (3, 3, 3)), 136): (64, 32, 6, 2, 16),  # conv_out 2401
+    ((64, 512, (3, 3, 3)), 17): (64, 256, 1, 2, 16),  # conv_in 490 -> 91
+    ((512, 512, (1, 3, 3)), 34): (256, 64, 1, 4, 8),  # up block 0 upsampler 2959 (old) -> 1257
+    ((256, 256, (1, 3, 3)), 68): (256, 128, 1, 8, 4),  # up block 1 upsampler 4956 (old) -> 2360
+    ((128, 128, (1, 3, 3)), 136): (128, 128, 1, 2, 16),  # up block 2 upsampler 8552 (old) -> 1855
+    ((512, 1024, (3, 1, 1)), 17): (512, 256, 3, 8, 4),  # up block 0 time conv 1086 (old) -> 176
+    ((256, 512, (3, 1, 1)), 34): (256, 512, 1, 2, 16),  # up block 1 time conv 2396 (old) -> 197
+}
+
+# The previous table (LTX-2's swept blockings + job 254179's spatial / time conv blockings), for A/B.
+_SHAPE_BLOCKINGS_LTX: dict = {
+    ((512, 512, (3, 3, 3)), 17): (64, 256, 1, 16, 2),
+    ((512, 512, (3, 3, 3)), 34): (64, 256, 1, 16, 2),
+    ((512, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),
     ((256, 256, (3, 3, 3)), 34): (64, 256, 1, 16, 2),
-    ((256, 256, (3, 3, 3)), 68): (64, 256, 1, 16, 2),  # up block 1
-    ((128, 128, (3, 3, 3)), 68): (128, 64, 7, 2, 16),  # up block 2 conv_in
-    ((128, 128, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 2
-    ((128, 64, (3, 3, 3)), 136): (128, 64, 7, 2, 16),  # up block 3 conv_in
-    ((64, 64, (3, 3, 3)), 136): (64, 64, 7, 2, 16),  # up block 3
-    ((64, 32, (3, 3, 3)), 136): (64, 32, 7, 2, 16),  # conv_out
-    # job 254179 (bit-identical: same C_in_block): spatial 1x3x3 convs 3.84 -> 3.58 s, time convs -0.09 s
-    ((512, 512, (1, 3, 3)), 34): (256, 128, 2, 8, 4),  # up block 0 upsampler
-    ((256, 256, (1, 3, 3)), 68): (256, 128, 2, 8, 4),  # up block 1 upsampler
-    ((128, 128, (1, 3, 3)), 136): (128, 128, 2, 8, 4),  # up block 2 upsampler
-    ((512, 1024, (3, 1, 1)), 17): (256, 128, 3, 4, 4),  # up block 0 time conv
-    ((256, 512, (3, 1, 1)), 34): (256, 128, 3, 4, 4),  # up block 1 time conv
+    ((256, 256, (3, 3, 3)), 68): (64, 256, 1, 16, 2),
+    ((128, 128, (3, 3, 3)), 68): (128, 64, 7, 2, 16),
+    ((128, 128, (3, 3, 3)), 136): (128, 64, 7, 2, 16),
+    ((128, 64, (3, 3, 3)), 136): (128, 64, 7, 2, 16),
+    ((64, 64, (3, 3, 3)), 136): (64, 64, 7, 2, 16),
+    ((64, 32, (3, 3, 3)), 136): (64, 32, 7, 2, 16),
+    ((512, 512, (1, 3, 3)), 34): (256, 128, 2, 8, 4),
+    ((256, 256, (1, 3, 3)), 68): (256, 128, 2, 8, 4),
+    ((128, 128, (1, 3, 3)), 136): (128, 128, 2, 8, 4),
+    ((512, 1024, (3, 1, 1)), 17): (256, 128, 3, 4, 4),
+    ((256, 512, (3, 1, 1)), 34): (256, 128, 3, 4, 4),
 }
 
 
 def _shape_blockings() -> dict:
     spec = os.environ.get("MAGI2_VAE_BLK")
     if spec is None:
-        return _SHAPE_BLOCKINGS if os.environ.get("MAGI2_VAE_SHAPE_BLK", "1") == "1" else {}
+        choice = os.environ.get("MAGI2_VAE_SHAPE_BLK", "1")  # 1: swept table, ltx: the previous one, 0: none
+        return {"1": _SHAPE_BLOCKINGS, "ltx": _SHAPE_BLOCKINGS_LTX}.get(choice, {})
     table = {}
     spec = spec.replace("/", ";").replace(".", ",")  # sbatch --export splits on commas: "." and "/" also accepted
     for item in filter(None, spec.split(";")):
