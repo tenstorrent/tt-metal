@@ -124,5 +124,5 @@ The 1k and 2k tokens-per-device thresholds come from CP8 on an 8x4 Galaxy (TP4).
 - Causal attention only; a non-causal mask with ZigZag is rejected.
 - The local sequence must split into two tile-aligned halves (S_local % 64 == 0), and S % (2N) == 0.
 - The data loader must deliver tokens in zig-zag order: `cp_global_position` gives the global position of each
-  device-order slot.
+  device-order slot. `train.py` does it through `ttml.core.distributed.shard_sequence`.
 - Not tested with pipeline parallelism.
