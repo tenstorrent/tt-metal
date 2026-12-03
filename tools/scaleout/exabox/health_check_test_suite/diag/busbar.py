@@ -543,6 +543,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             or status == "ok"
             or bad
             or part_fails
+            or ccl_error(tail)
             or (st.argv and link_fault(tail, logs_dir / st.name / "rows.jsonl", gdir))
         )
         gap = None if hw else setup_gap(cmd, proc, text)

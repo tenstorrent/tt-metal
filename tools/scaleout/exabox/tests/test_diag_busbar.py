@@ -455,6 +455,15 @@ class TestStage(BusbarCase):
         self.assertEqual(by["busbar_numeric"].status, FAIL)
         self.assertNotIn("setup_error", by["busbar_numeric"].data)
 
+    def test_a_ccl_error_beside_a_setup_line_is_still_a_fail(self):
+        noise = "ModuleNotFoundError: No module named 'extra'"
+        self.loads[
+            "didt"
+        ] = f"print({noise!r}); print('Timed out while waiting for active ethernet core'); raise SystemExit(1)"
+        _, by = self.run_stage(STEPS[:1])
+        self.assertEqual(by["busbar_burst1"].status, FAIL)
+        self.assertNotIn("setup_error", by["busbar_burst1"].data)
+
     def test_a_step_that_ended_ok_is_never_a_setup_error(self):
         self.loads["didt"] = "print('Failed to compile a spare kernel, retrying')"
         _, by = self.run_stage(STEPS[:1])
