@@ -295,7 +295,7 @@ def _expert_cost(loads: torch.Tensor, wcost: float) -> torch.Tensor:
     return torch.ceil(loads / 32.0) + wcost * (loads > 0).to(loads.dtype)
 
 
-def moe_placement(loads: torch.Tensor, tp: int, sp: int, wcost: float = 2.0, iters: int = 400) -> torch.Tensor:
+def moe_placement(loads: torch.Tensor, tp: int, sp: int, wcost: float = 2.0, iters: int = 200) -> torch.Tensor:
     """Expert placement from routing statistics: loads [C, H, E] (routed rows per call, head, expert; heads over TP in
     blocks of H / tp) -> slot_expert [H, E] (slot j, on SP device j // (E / sp), holds expert slot_expert[h, j]) that
     minimises the summed over calls busiest device cost (`_expert_cost`, summed over a TP device's heads): greedy
@@ -371,8 +371,8 @@ def moe_placements(path: str, tp: int, sp: int, wcost: float = 2.0) -> dict[int,
     out = {}
     for layer, ls in sorted(by_layer.items()):
         stack = torch.stack(ls)
-        if stack.shape[0] > 32:  # at most 32 calls, evenly spaced (the swap search's time)
-            stack = stack[torch.linspace(0, stack.shape[0] - 1, 32).round().long()]
+        if stack.shape[0] > 16:  # at most 16 calls, evenly spaced (the swap search's time)
+            stack = stack[torch.linspace(0, stack.shape[0] - 1, 16).round().long()]
         out[layer] = moe_placement(stack, tp, sp, wcost)
         before = _busiest_ratio(stack, torch.arange(stack.shape[-1]).expand(stack.shape[1], -1), tp, sp, wcost)
         after = _busiest_ratio(stack, out[layer], tp, sp, wcost)
