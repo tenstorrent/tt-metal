@@ -22,8 +22,9 @@ outputs must match (one extra untimed run of each, for triage). GLM-5.3 layers r
 sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
 test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a captured prompt. Galaxy 8x4 gates 64K and 512K
-and reports 128K and 256K. LoudBox reports 64K and 128K when the capture and checkpoint are available. Both use the
-same absolute prompt positions and pretrained indexer layers (median and maximum distinct KV rows on Galaxy).
+and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when the capture and
+checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (median and maximum
+distinct KV rows on Galaxy).
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
 GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse with a BF16 or
