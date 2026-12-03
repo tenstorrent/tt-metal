@@ -75,10 +75,12 @@ def test_vae_decode_time(mesh_device):
             k, v = kv.split("=", 1)
             saved[k] = os.environ.get(k)
             os.environ[k] = v
-        if "BLK" in env or reload_next:  # blockings are fixed when the decoder is built (weights by C_in_block)
+        # blockings and fidelity are fixed when the decoder is built (weights laid out by C_in_block)
+        rebuild = any(s in env for s in ("BLK", "LOW_PRECISION", "FIDELITY"))
+        if rebuild or reload_next:
             pipe.load_vae()
             pipe.vae.sync_stats = True
-        reload_next = "BLK" in env
+        reload_next = rebuild
         runs = []
         for r in range(reps):
             pipe.vae.stats = {}
