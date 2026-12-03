@@ -22,6 +22,9 @@ import urllib.request
 import pytest
 
 MODEL_DIR = os.environ.get("HY4_HF_MODEL", "/path/to/Hy4-preview")
+# the finder of the serving loop (the plugin): a test that starts a server in a process of its own is skipped where
+# the finder does not find it, exactly when that server could not import the loop
+PLUGIN = "models.experimental.hy4_preview.fused.serve._plugin"
 
 DRIVER = """
 import sys, threading
@@ -54,6 +57,7 @@ def free_port():
 
 @pytest.mark.skipif(not os.path.isdir(MODEL_DIR), reason="the tokenizer's directory is not here")
 def test_board_path_with_a_stand_in(tmp_path):
+    pytest.importorskip(PLUGIN, exc_type=ImportError)  # (the server this test starts imports the serving loop)
     port = free_port()
     # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
     # bearer:disable python_lang_os_command_injection
@@ -163,6 +167,7 @@ server.main(sys.argv[1:])
 
 @pytest.mark.skipif(not os.path.isdir(MODEL_DIR), reason="the tokenizer's directory is not here")
 def test_reasoning_split(tmp_path):
+    pytest.importorskip(PLUGIN, exc_type=ImportError)  # (the server this test starts imports the serving loop)
     """ServeConfig.reasoning_split / POST /admin/model?reasoning_split=1 / a request's "reasoning_split": the text up
     to the think-end token is the message's ``reasoning`` (and ``reasoning_content``), the rest its ``content``; an
     answer cut inside its thinking has no content and finish_reason "length"; streaming gives reasoning deltas, then

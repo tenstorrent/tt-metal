@@ -12,7 +12,7 @@
 #                             device) and exits; the lock is free when the process is gone. Never kill -9.
 #
 # What it does, in order (the board side follows $HY4_HOST_ROOT/hy4/tools/run_in_ktree.sh):
-#   1. the environment of a board job: the kernel tree's build (HY4_KBUILD) and JIT cache, the weight caches,
+#   1. the environment of a board job: the kernel tree's build (HY4_KBUILD) and JIT cache, PREFILL_TTNN_CACHE,
 #      TT_METAL_OPERATION_TIMEOUT_SECONDS (default 120: a stuck program raises instead of waiting for ever);
 #      one addition, HY4_ROPE_PAIRING=interleaved (the checkpoint's pairing, REFERENCE_HEALTH.md) unless set
 #   2. the lock every Hy4 device job takes: $HY4_HOST_ROOT/hy4/logs/galaxy.lock, flock on fd 9. If another job holds
@@ -42,7 +42,6 @@ source $HY4_HOST_ROOT/hy4/tt-metal/python_env/bin/activate
 export TT_METAL_HOME=$BUILD TT_METAL_RUNTIME_ROOT=$BUILD PYTHONPATH=$tree:$BUILD/ttnn:$BUILD/tools
 export TT_METAL_CACHE=$HY4_HOST_ROOT/hy4/kernel/jit-cache
 export HY4_HF_MODEL=${HY4_HF_MODEL:-$HY4_HOST_ROOT/models/Hy4-preview}
-export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-$HY4_HOST_ROOT/hy4/decode-cache/weights}
 export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-$HY4_HOST_ROOT/hy4/prefill-cache/weights}
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}

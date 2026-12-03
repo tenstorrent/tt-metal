@@ -205,7 +205,10 @@ def pre_guesses(layer, groups=4, table=None):
     if not path or not isinstance(layer, int):  # (a layer of another kind: the MTP layer's key)
         return None
     if path not in _PRE_TABLES:
-        _PRE_TABLES[path] = torch.load(path).float()
+        from loguru import logger
+
+        _PRE_TABLES[path] = torch.load(path, weights_only=True).float()
+        logger.info(f"HY4_MLP pre table: pick counts {list(_PRE_TABLES[path].shape)} from {path}")
     counts = _PRE_TABLES[path]
     if not 0 <= int(layer) < counts.shape[0] or float(counts[int(layer)].sum()) == 0:
         return None

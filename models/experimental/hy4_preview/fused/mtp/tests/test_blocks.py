@@ -437,8 +437,73 @@ def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
     return same, diverged, min(pccs, default=1.0), hist
 
 
+def check_pass_host(model, label, expect_error):
+    """DecodeModel._check_pass off the board (the mock runs no pass, so the method is called as the pass's forms call
+    it): what ONE status() read is in host calls (its milliseconds are the board's: /stats pass_clock "status read"
+    of a serving life, or this file's board run with check_every=1), and that an id outside the vocabulary and a
+    status that is not at rest raise, on the walk's read too."""
+    names = ("synchronize_device", "get_device_tensors", "to_torch")
+    kept, calls, words = {n: getattr(ttnn, n) for n in names}, {}, [0]
+
+    def counted(name):
+        def call(*a, **k):
+            calls[name] = calls.get(name, 0) + 1
+            out = kept[name](*a, **k)
+            if name == "to_torch":
+                words[0] += out.numel()
+            return out
+
+        return call
+
+    for name in names:
+        # (SAST: the name comes from a fixed list in this file; no outside input reaches it)
+        # bearer:disable python_lang_code_injection
+        setattr(ttnn, name, counted(name))
+    try:
+        status = model.status()
+    finally:
+        for name in names:
+            # bearer:disable python_lang_code_injection
+            setattr(ttnn, name, kept[name])
+    logger.info(
+        f"HY4_G50D {label}: ONE status() read on {model.mesh.get_num_devices()} chips is {calls} host calls, {words[0]} "
+        f"words read; on the mock it says {'at rest' if not status else str(status)[:200]}"
+    )
+    vocab, every, live = model.vocab, model.check_every, [True] * 4 + [False] * 4
+    assert every > 1, every
+    reads = []
+    model.status = lambda: reads.append(1) or {}
+    try:
+        model._check_pass([5] * 4 + [vocab] * 4, live, 0.01, every + 1)  # (an idle row's id is nobody's)
+        assert not reads, "a pass that is neither slow nor the check_every-th reads no status"
+        model._check_pass([5] * 8, live, 0.01, 2 * every)
+        model._check_pass([5] * 8, live, model.slow_pass_s + 0.5, every + 1)
+        model._check_pass([5] * 8, live, model.slow_pass_s + 0.5, every + 1, probed=True)
+        assert len(reads) == 2 == model.status_reads, (reads, model.status_reads)
+        with expect_error(RuntimeError, "outside the vocabulary"):
+            model._check_pass([5, vocab] + [5] * 6, live, 0.01, every + 1)
+        model.status = lambda: {("mlp", "moe", (0, 0), (1, 1)): {5: "0x1"}}
+        with expect_error(RuntimeError, "left a status"):
+            model._check_pass([5] * 8, live, 0.01, 3 * every)
+        with expect_error(RuntimeError, "left a status"):
+            model._check_pass([5] * 8, live, model.slow_pass_s + 0.5, every + 1)
+        if getattr(model, "walk", False):  # (the walk's read: the same checks, nothing queued behind the pass)
+            read, model.feed.read = model.feed.read, lambda: [vocab] * 8
+            h = {"t0": time.perf_counter(), "level": 1, "step": every + 1, "live": 1, "active": [True] + [False] * 7}
+            try:
+                with expect_error(RuntimeError, "outside the vocabulary"):
+                    model.walk_collect(h)
+                model.feed.read = lambda: [5] * 8
+                with expect_error(RuntimeError, "left a status"):
+                    model.walk_collect(dict(h, step=4 * every))
+            finally:
+                model.feed.read = read
+    finally:
+        del model.status
+
+
 @galaxy
-def test_blocks(mesh_device):
+def test_blocks(mesh_device, expect_error):
     label = (
         f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}{'' if FRAMES else ', no frame tables'}{', inputs on the device' if FEED else ', inputs from the host'}"
         f"{'' if SEQS == 'mixed' else ', sequences ' + SEQS}]"
@@ -474,6 +539,7 @@ def test_blocks(mesh_device):
                     out,
                     model.walk_stats(),
                 )
+        check_pass_host(model, label, expect_error)
         logger.info(
             f"HY4_G50D {label}: built {'with' if FRAMES else 'WITHOUT'} the readers' frame tables and compiled on the mock: {len(model.programs) + 2} "
             f"programs a step, L1 tensors {model.st.l1_bytes()} B per core"

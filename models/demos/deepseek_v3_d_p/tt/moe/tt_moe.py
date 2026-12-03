@@ -300,7 +300,7 @@ class TtMoe(LightweightModule):
         sp_axis: int = 0,
         shared_expert_2d_tp: bool = False,
         hy4_shared_experts=None,
-        hy4_shared_capacity_factor: int = 4,
+        hy4_shared_capacity_factor: Optional[int] = None,
     ):
         """
         Initialize TtMoe module.
@@ -424,7 +424,10 @@ class TtMoe(LightweightModule):
                 (Hy4-preview): the routed experts run SLICED over the SP axis on those tensors, which another
                 model shares (tt/hy4/shared_experts.py); this layer's whole-expert weights are not loaded, and
                 dispatch / combine are not used. Needs the 2D-TP shared expert and no latent space.
-            hy4_shared_capacity_factor: rows of a chip's dispatch buffer of a sliced layer, in chunks.
+            hy4_shared_capacity_factor: rows of a chip's dispatch buffer of a sliced layer, in chunks of the pass's
+                tokens (None: tt/hy4/shared_experts.py capacity_factor: num_experts_per_tok, where no pass can
+                overflow the buffer, unless HY4_SHARED_CAPACITY names a smaller one). Below num_experts_per_tok a
+                pass can overflow and overflow is not handled: see TtSlicedRoutedExperts.
             sp_axis: Mesh axis the dispatch groups (SP) run along; TP is the other axis. 0 (default)
                 is the 8x4 Galaxy layout; 1 puts SP on the 4-wide ring axis for the 4x4 prefill
                 stages. Dispatch / combine run on sp_axis; the gate all-reduce, shared expert, latent
@@ -788,7 +791,10 @@ class TtMoe(LightweightModule):
         self.hy4_sliced = None
         if hy4_shared_experts is not None:
             from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import TtSlicedRoutedExperts
+            from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import capacity_factor as hy4_capacity_factor
 
+            if hy4_shared_capacity_factor is None:
+                hy4_shared_capacity_factor = hy4_capacity_factor(num_experts_per_tok)
             assert shared_expert_2d_tp and not self.use_latent_moe, "sliced routed experts: 2D-TP shared expert only"
             self.hy4_sliced = TtSlicedRoutedExperts(
                 mesh_device,

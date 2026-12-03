@@ -4,7 +4,12 @@
 """One chip, stock ops only: what the chip-local back half of a sliced MoE layer costs with ops that exist
 (goal50/SHARED_EXPERTS.md step 2): untilize of the gathered x and of the routed op's bf8 output, the row-indexed
 post_combine_reduce, and the two reshapes between one-page and per-token index tensors. Wall time, launch to
-synchronize, program cache warm. Log lines start with HY4_G50S."""
+synchronize, program cache warm. Log lines start with HY4_G50S.
+
+A TIMING probe, not a check of the sliced layer: its combine runs without indices and group mask (a pick that is
+not local has a zero weight here), which is not the path the sliced layer takes (picks + group mask, the row of a
+pick of another column is the skip value). The sliced layer's checks are test_hy4_sliced_cell.py (one chip, bit for
+bit, an overfull column among the cases), test_hy4_shared_local.py and test_hy4_shared_moe.py."""
 
 import os
 import time

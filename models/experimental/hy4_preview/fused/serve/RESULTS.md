@@ -1567,3 +1567,130 @@ time-out (1,446 prefill passes, 36,000 decode passes); the device closed cleanly
   b1's profiling phase (off the client's cores from 02:38). The decode pass in that window (one conversation alone
   in a 4-row block: 36.8 to 38.3 ms a minute, mean 37.4) is the same as in the same phase of the repeat an hour
   later without it (37.0 to 37.6, mean 37.3): no caveat on the figure.
+
+
+
+## 17. Rounds nine to thirty (2026-11-27 to 2026-12-03): the lives on the board, by round
+
+Every life below is one server process at 78 layers on the board (the standalone server on `BoardEngine`), driven by
+the round's script: the start-up checks (a prompt across a frame boundary, the retrieval pair, the same text at block
+widths 1 / 2 / 4, from r21 on the text check of the row rule), then the AgentX runs (the real client, 8 users, 900 s,
+seed 42, the store cleared before each run), then GPQA where the round ran it. All figures are (M). How to read the
+columns:
+
+- **client's table**: the averages the client prints ("Output Token Throughput Per User" / "E2E Output Token
+  Throughput"), per user / E2E in tokens/s.
+- **full durations**: the same pair with every request's rate taken over its whole stream. The client's table stops a
+  request's decode clock at the last chunk that carries text, so one forced-length answer whose text ends early enters
+  the table's mean at several hundred tokens/s (r14_a: a 15,568-token answer at 507.1; also r24_a, r25_b, r27_a). Where
+  the pair was not worked out for a round, the client's own "Full-Response" per-user average stands in its place and
+  the E2E half reads "not recorded".
+- **first token p50**: the client's "Time to First Token", p50.
+- **decode**: the engine's decode call, mean ms a pass over the run's decode passes (the pass clock), and its least-squares
+  fit by rows in use.
+- Run directories are `serve_runs/<run>`; a life's own directory (start-up checks, server records, `stats_final.json`)
+  is `serve_runs/g50e_rNN`; the server's log is `g50e_serve_rNN.log`; the driver's output is
+  `goal50/engine/rNN/serve_rNN.out`; from r18 on the model-build switches are in `goal50/engine/rNN/set.env` and the
+  launch line in `LAUNCH.txt`. Commit ids are those of the development tree a life ran from. The launch of the last
+  form's switches (r29's) is in this tree: `agentx/` (`r30.env`, `serve_r30.sh`, `run_r30.sh`; its README says
+  where the form of record, r30, differs from what r29 ran).
+- Every life here ran the serving loop as it was in the development tree (`server.py`, `scheduler.py` beside the
+  engine); section 17.3 has the lives through `vllm serve`, whose loop is the plugin's (tenstorrent/vllm-tt-plugin-hy4
+  at 1e677e7dbb5f).
+
+### 17.1 The runs
+
+| run | started (UTC) | rule between prefill and decode; per-run settings | client's table | full durations | first token p50 | decode: ms a pass (fit) | requests |
+|---|---|---|---|---|---|---|---|
+| g50e_r9_a | 11-27 16:05 | few_rows 4 / 5 s | 38.71 / 21.85 | 38.27 / not recorded | 5.66 s | not recorded | 118 |
+| g50e_r9_b | 11-27 16:29 | ratio 1:4 | 36.66 / 25.93 | 36.51 / not recorded | 1.52 s | not recorded | 122 |
+| g50e_r10_a | 11-27 17:56 | guard 512 / 5 s, queue sjf; spin wait on | 43.74 / 28.11 | 42.96 / not recorded | 1.93 s | 35.51 (29.75 + 0.945 x rows) | 126 |
+| g50e_r10_b | 11-27 18:20 | as a; spin wait off | 41.62 / 26.77 | 41.13 / not recorded | 1.95 s | 37.00 (31.21 + 0.946 x rows) | 123 |
+| g50e_r12_a | 11-27 22:03 | guard 512 / 5 s, sjf; prefill grid 4,096 | 44.23 / 27.51 | 43.83 / not recorded | 2.02 s | 34.09 (27.36 + 1.109 x rows) | 127 |
+| g50e_r12_b | 11-27 22:28 | as a; prefill grid 512 | 46.04 / 30.33 | 45.95 / not recorded | 1.30 s | 34.14 (27.59 + 1.076 x rows) | 135 |
+| g50e_r13_a | 11-28 00:03 | guard 512 / 5 s, sjf, grid 512 | 47.69 / 31.03 | 47.66 / 31.01 | 1.49 s | 32.38 (25.91 + 1.064 x rows) | 139 |
+| g50e_r13_b | 11-28 00:27 | guard 256 / 7 s, sjf, grid 512 (every later run) | 47.44 / 32.16 | 47.18 / 31.91 | 1.14 s | 32.32 (25.88 + 1.065 x rows) | 138 |
+| g50e_r14_a | 11-28 04:24 | | 52.55 / 35.67 | 49.47 / 32.70 | 1.15 s | 31.91 (26.12 + 0.953 x rows) | 141 |
+| g50e_r14_b | 11-28 04:48 | | 50.27 / 33.70 | 49.03 / 32.52 | 1.11 s | 31.75 (25.56 + 1.028 x rows) | 142 |
+| g50e_r15_a | 11-28 10:59 | | 51.23 / 34.67 | 51.20 / 34.65 | 1.01 s | 30.42 (24.42 + 0.987 x rows) | 148 |
+| g50e_r15_b | 11-28 11:23 | | 53.37 / 36.47 | 52.23 / 35.38 | 1.05 s | 30.38 (24.29 + 1.013 x rows) | 150 |
+| g50e_r16_a | 11-28 15:03 | | 54.49 / 36.47 | 54.45 / 36.42 | 1.01 s | 28.93 (22.76 + 1.018 x rows) | 153 |
+| g50e_r16_b | 11-28 15:27 | | 55.18 / 37.06 | 53.88 / 35.82 | 1.01 s | 29.05 (23.23 + 0.957 x rows) | 153 |
+| g50e_r17_a | 11-28 19:42 | | 56.12 / 36.71 | 55.87 / 36.47 | 1.05 s | 27.72 (21.73 + 0.991 x rows) | 158 |
+| g50e_r17_b | 11-28 20:06 | | 57.19 / 37.55 | 56.79 / 37.16 | 1.19 s | 27.83 (22.11 + 0.945 x rows) | 154 |
+| g50e_r18_a | 11-29 02:41 | | 58.59 / 38.12 | 58.52 / 38.06 | 1.19 s | 27.00 (20.68 + 1.049 x rows) | 160 |
+| g50e_r18_b | 11-29 03:05 | | 57.85 / 38.36 | 57.44 / 37.99 | 1.18 s | 27.03 (20.67 + 1.056 x rows) | 160 |
+| g50e_r18_c | 11-29 03:28 | probes every 16 passes (not a run of record) | 50.53 / 34.36 | 49.29 / not recorded | 1.04 s | 27.07 (21.04 + 0.998 x rows) | 141 |
+| g50e_r19_a | 11-29 08:17 | | 60.00 / 38.20 | 59.41 / 37.68 | 1.28 s | 26.36 (20.13 + 1.042 x rows) | 159 |
+| g50e_r19_b | 11-29 08:41 | | 59.21 / 38.12 | 58.81 / 37.76 | 1.26 s | 26.36 (20.08 + 1.045 x rows) | 165 |
+| g50e_r20_a | 11-29 11:59 | | 66.15 / 41.16 | 65.12 / 40.23 | 1.29 s | 26.38 (20.44 + 0.992 x rows) | 168 |
+| g50e_r20_b | 11-29 12:23 | | 69.10 / 41.81 | 68.57 / 41.36 | 1.17 s | 26.40 (20.18 + 1.040 x rows) | 163 |
+| g50e_r21_a | 11-29 15:48 | rows kept for short answers: 5 rows, at most 256 tokens, 2 s | 73.39 / 44.62 | 72.99 / 44.30 | 1.01 s | 26.34 (19.99 + 1.060 x rows) | 163 |
+| g50e_r21_b | 11-29 16:12 | the row rule off (control, same life) | 65.85 / 41.35 | 65.60 / 41.17 | 1.10 s | 26.32 (20.28 + 1.016 x rows) | 165 |
+| g50e_r21_c | 11-29 16:35 | as a (every later run) | 72.18 / 42.77 | 72.10 / 42.76 | 1.06 s | 26.35 (20.25 + 1.021 x rows) | 159 |
+| g50e_r22_a | 11-29 18:14 | | 72.77 / 44.51 | 72.19 / 43.99 | 1.05 s | 26.41 (20.31 + 1.018 x rows) | 164 |
+| g50e_r22_b | 11-29 18:38 | | 73.00 / 44.14 | 72.63 / 43.83 | 1.00 s | 26.36 (20.16 + 1.044 x rows) | 161 |
+| g50e_r23_a | 11-30 22:02 | | 73.66 / 47.96 | 73.35 / 47.70 | 0.99 s | 26.32 (20.21 + 1.024 x rows) | 165 |
+| g50e_r23_b | 11-30 22:26 | | 75.41 / 49.54 | 74.79 / 48.97 | 1.00 s | 26.47 (20.34 + 1.015 x rows) | 169 |
+| g50e_r24_a | 12-01 04:18 | | 77.77 / 52.28 | 75.92 / 50.55 | 0.88 s | 26.52 (20.09 + 1.058 x rows) | 167 |
+| g50e_r24_b | 12-01 04:41 | | 75.98 / 51.12 | 74.99 / 50.23 | 0.91 s | 26.40 (19.76 + 1.099 x rows) | 170 |
+| g50e_r25_a | 12-01 11:47 | | 76.57 / 52.68 | 76.06 / 52.27 | 0.81 s | 26.55 (20.52 + 0.989 x rows) | 177 |
+| g50e_r25_b | 12-01 12:09 | | 78.69 / 55.78 | 75.48 / 52.70 | 0.81 s | 26.54 (20.21 + 1.040 x rows) | 171 |
+| g50e_r26_a | 12-01 17:23 | | 77.43 / 53.92 | 77.06 / 53.59 | 0.80 s | 25.95 (19.70 + 1.025 x rows) | 178 |
+| g50e_r26_b | 12-01 17:45 | | 78.63 / 54.41 | 77.90 / 53.76 | 0.79 s | 25.87 (19.61 + 1.031 x rows) | 177 |
+| g50e_r27_a | 12-01 21:19 | | 81.39 / 57.59 | 78.36 / 54.69 | 0.77 s | 25.72 (19.40 + 1.043 x rows) | 175 |
+| g50e_r27_b | 12-01 21:41 | | 78.34 / 54.87 | 77.53 / 54.15 | 0.79 s | 25.66 (19.55 + 1.008 x rows) | 178 |
+| g50e_r28_a | 12-02 01:34 | | 79.07 / 54.90 | 78.25 / 54.18 | 0.78 s | 25.44 (19.02 + 1.054 x rows) | 174 |
+| g50e_r28_b | 12-02 01:56 | | 77.98 / 54.81 | 77.42 / 54.33 | 0.79 s | 25.28 (18.72 + 1.086 x rows) | 180 |
+| g50e_r29_a | 12-02 18:14 | the client's `--max-context-length 1048576` (786432 before) | 79.74 / 56.42 | 79.57 / 56.34 | 0.77 s | 25.49 (18.92 + 1.083 x rows) | 176 |
+| g50e_r29_b | 12-02 18:36 | as a | 78.33 / 54.65 | 78.06 / 54.50 | 0.79 s | 25.45 (19.08 + 1.049 x rows) | 179 |
+| g50e_r30_a | 12-03 01:25 | as r29's, every setting given at the start; the plugin's loop; `check_every` 4096 | 78.29 / 52.82 | 78.06 / 52.68 | 0.81 s | 25.59 (19.50 + 1.006 x rows) | 179 |
+| g50e_r30_b | 12-03 01:48 | as a | 79.33 / 55.58 | 79.12 / 55.45 | 0.79 s | 25.70 (19.37 + 1.043 x rows) | 175 |
+
+The four runs of the form of 11-29 (r21_a, r21_c, r22_a, r22_b: one form, two lives, the second on a tree with a
+host-side fix only) span 72.2 to 73.4 per user, 42.8 to 44.6 E2E and 1.00 to 1.06 s first token p50 (1.014, 1.061,
+1.047, 1.002 s).
+
+### 17.2 The rounds: what changed, the pool, the prefill pass, GPQA
+
+"Prefill" gives the engine's prefill time and pass count over the whole life (start-up checks, runs and GPQA) as
+`stats_final.json` of the life has them, and the ms a pass where the round's record states one. From r23 on a life's
+passes are of two stacks (4,096 and 1,024 rows), so its mean is over both.
+
+| round | life (UTC), commit | changed against the round before | pool frames | prefill | GPQA in the life |
+|---|---|---|---|---|---|
+| r9 | 11-27 16:03 to 16:54, 1452287f24f | The first life with the cross-boundary check before the client. Default ring, shared layers 1 to 45, blocks up to 4, rule short. Run a few_rows, run b ratio 1:4. The host was loaded by other jobs during the life | 391 | 1,436.8 s / 1,538 passes | not run |
+| r10 | 11-27 17:53 to 18:44, 5108cf16a89 | The policy `guard` with the queue order `sjf`; the pass clock; the spin wait (run a on, run b off) | 391 | 1,469.0 s / 1,589 | not run |
+| r11 | 11-27 | `HY4_DM_PACK=1` for the first time. No figures: a device time-out in a prefill pass during run a's warm-up; log `g50e_serve_r11.log` | 391 | not recorded | not run |
+| r12 | 11-27 22:01 to 22:52, 6bb6430db5a | The first completed life with `HY4_DM_PACK=1` (one host write and one host read a pass), spin wait on. Run a prefill grid 4,096, run b grid 512: r12_b is the round's figure | 391 | 1,453.6 s / 1,569; in the runs 934.8 ms a pass (a, 3,653 tokens a pass) and 930.4 (b, 3,511) | not run |
+| r13 | 11-28 00:00 to 01:37, fbb7bda1236 | `HY4_LINK2=2` (the second fabric link). Run b tries guard 256 / 7 s: the policy from here on | 391 | 1,456.9 s / 1,584 | 48 questions at 24,000 tokens: 44 as the runner scores, 40 strict (6 answers reach the limit inside the thinking) |
+| r14 | 11-28 04:21 to 06:00, 5c1c6996d50 | `HY4_ATTN_LIVE=1 HY4_DM_TAIL_SPLIT=1`; the server's reasoning split, on for GPQA. r14_b is the round's figure (r14_a's table carries + 3.2 from one answer) | 391 | 1,465.6 s / 1,594 | 45 of 48 (six at 64,000 tokens: 5 of 6; 42 at 24,000: 40) |
+| r15 | 11-28 10:57 to 12:32, e1d3a20bf8a | `HY4_LINK2=4 HY4_MLP_LINK2=2`, `HY4_SHARED_TRIMS=out,skip`. A first start with `HY4_P1_XA1=1` (ready 10:21) was ended by its own start-up checks (wrong text; no AgentX run; log `g50e_serve_r15_xa1_failed.log`); the cause was fixed in 52232809e45 | 391 | 1,424.6 s / 1,608 | 45 of 48 (5 of 6, 40 of 42): r14's answers |
+| r16 | 11-28 15:01 to 16:33, e3583227d38 | `HY4_P1_XA1=1`; `HY4_MLP2_PRE=6 HY4_MLP2_PRE_TABLE=<the pick-count table> HY4_MLP2_ROOT_PRE=0` | 391 | 1,437.4 s / 1,623 | 42 of 48 (4 of 6, 38 of 42); the first life whose answers differ from r13 to r15 (the early slots move logits) |
+| r17 | 11-28 19:40 to 21:13, 434396043f6 | `HY4_MLP2_XSTREAM=1 HY4_SITE_SPLIT=1 HY4_SITE_SPLIT_OS=np HY4_SITE_PAD_P1=3328 HY4_SITE_PAD_P2=23616` | 391 | 1,455.3 s / 1,642 | 42 of 48 (5 of 6, 37 of 42) |
+| r18 | 11-29 02:39 to 04:36, c42e0ff5dd4 | `HY4_TOPK_HUB2=2 HY4_TAIL_HEADS=1 HY4_TAIL_GATHER=1 HY4_TAIL_P1=1 HY4_SITE_PAD_HEAD=3168 HY4_SITE_PAD_MLPH=3056 HY4_SITE_PAD_HEADR=3024 HY4_SITE_PAD_P1U=3152 HY4_SM_CONVERTERS=2 HY4_SM_K_RELAY=1` (the first `set.env`). Run c carries probes and is not a run of record | 391 | 2,091.3 s / 2,352 (three runs) | 42 of 48; the same text as r17 on 48 of 48 |
+| r19 | 11-29 08:14 to 09:47, e77fd75aa52 | `HY4_DM_WALK=1` (the acceptance walk on the device, the next pass queued ahead). Over the life 146,090 device passes, 842 host-written, 0 mismatches | 391 | 1,481.7 s / 1,672; from the server's request records a request's prefill 0.844 s (r18: 0.842); fit over 1,641 passes 727 ms + 37.3 ms per 1,000 real tokens + 0.267 ms per 1,000 context tokens | 42 of 48; the same text as r18 on 48 of 48 |
+| r20 | 11-29 11:57 to 13:30, 831b874a3b9 | `HY4_PROMPT_ENTRIES=1` (the MTP layer's entries for the prompt); `PREFILL_TTNN_CACHE` = the cache root that holds that level's weight files. Form of record | 374 | 1,509.9 s / 1,678 | 42 of 48; the same text as r19 on 48 of 48 |
+| r21 | 11-29 15:43 to 17:42, f14f4285d78 | `set.env` unchanged. The row rule for short answers (`park_rows=5 park_short=256 park_max_s=2` through `/admin/model`, per run; run b without it). Form of record. Over the life 175,945 device passes, 0 walk mismatches | 374 | 2,233.0 s / 2,497 (three runs); 139 of 168 requests of a run need one pass, 0.82 s | 42 of 48; the same text as r20 on 48 of 48 |
+| r22 | 11-29 18:09 to 19:02, 5622b91944e | r21's form on r21's tree with one host-side fix (the prompt lookup's hash chain, `prompt.py`); two more runs of the form | 374 | 1,528.6 s / 1,713 | not run (model code and tokens unchanged) |
+| r23 | 11-30 21:57 to 23:29, dfcf4a9d20e | The short prefill stack beside the long one: `HY4_PREFILL_SHORT=1024 HY4_SHORT_SCRATCH=shared HY4_SHORT_WORK_MB=350`, `HY4_KBUILD` = a build whose host C++ is 9bb84ba03e2. Form of record; its GPQA texts are the reference from here on | 335 | 1,457.2 s / 1,773 | 42 of 48 (4 of 6, 38 of 42); 0 of 48 texts identical to r21's (a short pass is not bit-equal to a long one) |
+| r24 | 12-01 04:14 to 05:16, e6dbb3ce975 | `HY4_PF_FUSE=ihc,coef`, `HY4_SHARED_TRIMS=out,skip,xg`. Form of record. r24_a's table is lifted by one request (without it 75.86 / 50.27) | 335 | 1,282.1 s / 1,725 = 743 ms a pass | the six long questions only: 4 of 6, texts identical to r23's on 6 of 6 |
+| r25 | 12-01 11:43 to 12:43, 9a3b4c22864 | `HY4_SHARED_TRIMS=out,skip,xg,unit`. A step to r26. r25_b's table is lifted by one request | 335 | 1,184.6 s / 1,746 = 678 ms a pass | six: 4 of 6, texts equal to r23's |
+| r26 | 12-01 17:19 to 18:19, f1e27bb2908 | `HY4_SEL_ONE=1 HY4_DRAFT_HEAD_BFP8=1` (with the router kernels and the prefill stack's capped unit program in the tree). Form of record | 348 | 1,148.0 s / 1,757; 653.4 ms a pass | six: 4 of 6, texts equal to r23's |
+| r27 | 12-01 21:14 to 22:14, 74650b7e6e6 | Six site pads retuned: `HY4_SITE_PAD_P1=3376 HY4_SITE_PAD_MLP=32 HY4_SITE_PAD_MLPH=2960 HY4_SITE_PAD_HEAD=3072 HY4_SITE_PAD_HEADR=2928 HY4_SITE_PAD_P1U=3072`. Form of record. r27_a's table is lifted by one request | 348 | 1,145.2 s / 1,752; 653.7 ms a pass | six: 4 of 6, texts equal to r23's |
+| r28 | 12-02 01:29 to 02:29, 494e822b13b | `HY4_P1_QA2=1 HY4_MLP_RELAY_PAUSE=1`. Form of record | 348 | 1,161.7 s / 1,775; 654.5 ms a pass | six: 4 of 6, texts equal to r23's |
+| r29 | 12-02 18:10 to 19:09, 8828ce5dea7 | `set.env` = r28's. The launch adds `--engine-arg max_positions=1048576 --engine-arg key_slots=auto` (one conversation of 1,048,576 positions); the client's context limit 1,048,576. Form of record | 314 | 1,147.9 s / 1,753; ms a pass not recorded | six: 4 of 6, texts equal to r23's |
+| r30 | 12-03 01:15 to 02:21, this tree's `agentx/serve_r30.sh` | r29's switches; the sliced MoE's dispatch buffer at the picks a token (8, the default now); the pass's checks on the feed and walk paths with `check_every` 4096; the walk's limit by the rows' tables; the scheduler's settings at the start; the serving loop is the plugin's (admission past a request that does not fit, a default limit for a request without one, the queue's aging). Form of record. A first start (00:01 UTC) met the device time-out in a prefill pass 4.5 minutes into run a | 314 | 1,148 s / 1,750; 656.2 ms a pass | six: 4 of 6, texts equal to r23's |
+
+From r19 on every life ended with 0 mismatches of the device's acceptance walk against the host's. None of the lives r12 to
+r29 ended in a device time-out; r11 did.
+
+### 17.3 The same forms through `vllm serve` (the plugin's loop)
+
+| life, form | run | client's table | full durations | first token p50 | decode, ms a pass | requests |
+|---|---|---|---|---|---|---|
+| g50v3_L78_a, r24's form (12-01 23:13 to 12-02 00:21) | g50v3_L78_a_a | 75.12 / 49.95 | 74.91 / 49.80 | 0.90 s | 26.325 | 170 |
+| | g50v3_L78_a_b | 75.01 / 50.31 | 74.88 / 50.25 | 0.89 s | 26.388 | 168 |
+| g50v3_L78_b, r28's form (12-02, ready 03:43) | g50v3_L78_b_a | 79.58 / 55.41 | 79.36 / 55.27 | 0.80 s | 25.332 | 175 |
+
+Run b of g50v3_L78_b did not complete: a device time-out in a long-stack prefill pass's trace replay at 04:18 UTC.
