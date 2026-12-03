@@ -46,7 +46,9 @@ tt::tt_metal::ProgramDescriptor send_program_factory(
     // Note this ID is hardcoded in the reader kernel
     constexpr auto sender_cb_id = tt::CBIndex::c_0;
     constexpr auto cb_num_pages = 2;
-    const uint32_t aligned_input_page_size_bytes = tt::round_up(input_page_size_bytes, l1_alignment);
+    // DRAM transfers need the L1 side aligned like the DRAM side, so a CB slot is padded to the larger alignment.
+    const uint32_t cb_slot_alignment = std::max(l1_alignment, tt::tt_metal::hal::get_dram_alignment());
+    const uint32_t aligned_input_page_size_bytes = tt::round_up(input_page_size_bytes, cb_slot_alignment);
     tt::DataFormat input_dataformat = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = cb_num_pages * aligned_input_page_size_bytes,
