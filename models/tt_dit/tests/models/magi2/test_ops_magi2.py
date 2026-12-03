@@ -456,6 +456,16 @@ PERF_VARIANTS = {
     "ring_q64k256_p1": ("ring", 64, 256, "row", "cond", 24, {"pack": 1}),
     "ring_q64k256_p4": ("ring", 64, 256, "row", "cond", 24, {"pack": 4}),
     "ring_q64k256_p8": ("ring", 64, 256, "row", "cond", 24, {"pack": 8}),
+    # worker grid width = Q chunks per head (one Q chunk per core): every head's cores are one gap-free row, so the
+    # op multicasts each head's K / V along the row instead of the store-and-forward chain (head_chain_mcast)
+    "ring_q128k256_w8": ("ring", 128, 256, "row", "cond", 24, {"width": 8}),
+    "ring_q128k512_w8": ("ring", 128, 512, "row", "cond", 24, {"width": 8}),
+    "ring_q96k256_w10": ("ring", 96, 256, "row", "cond", 24, {"width": 10}),
+    "ring_q96k512_w10": ("ring", 96, 512, "row", "cond", 24, {"width": 10}),
+    "ring_q160k256_w6": ("ring", 160, 256, "row", "cond", 24, {"width": 6}),
+    "ring_q96k256": ("ring", 96, 256, "row", "cond", 24),
+    "ring_q128k256_w8_unc": ("ring", 128, 256, "row", "uncond", 24, {"width": 8}),
+    "ring_q96k256_w10_unc": ("ring", 96, 256, "row", "uncond", 24, {"width": 10}),
 }
 
 
@@ -512,6 +522,11 @@ def test_ring_sdpa_perf(mesh_device):
     n = int(os.environ.get("MAGI2_SDPA_ITERS", "10"))
     # "," or "+" separated ("+" passes through sbatch --export)
     labels = [s for s in os.environ.get("MAGI2_SDPA_SWEEP", ",".join(PERF_VARIANTS)).replace("+", ",").split(",") if s]
+    extra_file = os.path.join(os.path.dirname(__file__), "sdpa_sweep_extra.txt")  # more labels for a queued job
+    if os.path.exists(extra_file):
+        with open(extra_file) as f:
+            labels += [s for s in f.read().replace("+", ",").replace("\n", ",").split(",") if s.strip()]
+        labels = [s.strip() for s in labels]
     sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
     scale = HEAD_DIM**-0.5
     gen = torch.Generator().manual_seed(6)
@@ -562,7 +577,8 @@ def test_ring_sdpa_perf(mesh_device):
         tokens = inputs[case][3]
         grid = mesh_device.compute_with_storage_grid_size()
         if kind == "ring":
-            program_config, compute, _, offset = _sdpa_setup(mesh_device, qc, kc, reserve, "hifi2")
+            worker = (opts["width"], grid.y - 1) if "width" in opts else None
+            program_config, compute, _, offset = _sdpa_setup(mesh_device, qc, kc, reserve, "hifi2", worker)
             if "pack" in opts:
                 program_config.min_blocked_pack_tiles = opts["pack"]
             fn = lambda: ops.ring_attention_with_sink(

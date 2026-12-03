@@ -384,13 +384,16 @@ def test_preview_pass_time(mesh_device):
         sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
         ring_ccls = {}
         for n in ab_names.replace("+", ",").split(","):
-            m_sdpa = re.fullmatch(r"sdpa_q(\d+)k(\d+)(c?)(?:l(\d+))?(?:p(\d+))?", n)
+            m_sdpa = re.fullmatch(r"sdpa_q(\d+)k(\d+)(c?)(?:l(\d+))?(?:p(\d+))?(?:w(\d+))?", n)
             if m_sdpa:
                 # "c": the CCL cores in a column (worker grid x-1 by y) instead of a row; "l<n>": the ring on n links
-                # (its own CCLManager; l0 = all the mesh has); "p<n>": min_blocked_pack_tiles n
-                qc, kc, links, pack = int(m_sdpa[1]), int(m_sdpa[2]), m_sdpa[4], m_sdpa[5]
+                # (its own CCLManager; l0 = all the mesh has); "p<n>": min_blocked_pack_tiles n; "w<n>": worker grid
+                # n wide (row reserve)
+                qc, kc, links, pack, width = int(m_sdpa[1]), int(m_sdpa[2]), m_sdpa[4], m_sdpa[5], m_sdpa[6]
                 reserve = "column" if m_sdpa[3] else "row"
-                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve=reserve)
+                g = attns[0].layout.mesh_device.compute_with_storage_grid_size()
+                worker = (int(width), g.y - 1) if width else None
+                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve=reserve, worker=worker)
                 if pack:
                     alt[0].min_blocked_pack_tiles = int(pack)
                 ring_ccl = None
