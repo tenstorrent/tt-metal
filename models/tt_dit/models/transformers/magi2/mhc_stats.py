@@ -180,7 +180,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
                    post_off: int, n: int = 4, fma: bool = False, gather=None, direct: int = 0,
                    pair: bool = False, defer: bool = False, deep: bool = False,
                    v3ss: bool = False, rbatch: bool = False, rmajor: bool = False,
-                   diag: int = 0, philate: bool = False, rot: bool = False) -> tuple:  # fmt: skip
+                   diag: int = 0, philate: bool = False, rot: bool = False, out_mem=None) -> tuple:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction). `pair` (a36, n = 4):
@@ -215,7 +215,9 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         nq, j = nqd, max(1, min(rt, ncores // nqd))
     cc = ct // nq
     kc = n * cc
-    out = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, s.memory_config())
+    # a42 "sl1": out_mem (e.g. L1 interleaved): the new streams kept in L1 (read by the next pre mix and post)
+    out = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         out_mem if out_mem is not None else s.memory_config())  # fmt: skip
     part, ss, p = _alloc_out(s, phi, nq, wt)
     io = [s, y, h_res, post, phi, part, out]
     key = ("post_stats", id(device), rt, ct, n, wt, post_off, nq) + tuple(t.memory_config().buffer_type for t in io)

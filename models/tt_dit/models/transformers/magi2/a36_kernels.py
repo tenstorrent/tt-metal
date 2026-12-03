@@ -63,7 +63,9 @@ A42_SET = ("presk", "prev3", "postrb")  # (skmx joins once measured in a pass A/
 # per row tile on in-op semaphores signalled by the coefficient cores
 # postpl (opt-in until measured): mhc_post_stats' phi chunk read after the first unit's stream tiles
 # postrot (opt-in until measured): mhc_post_stats' per-core column order rotated (DRAM bank spread)
-A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "pfuse", "postpl", "skmx", "postrot")
+# sl1 (experiment): the post mix writes the new streams to L1 (interleaved) instead of DRAM: the next pre mix and
+# post read them from L1 (the mHC DRAM traffic cut without a fused kernel); needs the L1 room while the sublayer runs
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "pfuse", "postpl", "skmx", "postrot", "sl1")
 # A42_SET (+ router gres) default on since 253568: CFG step 0.4174 -> 0.4004 s, bit-identical; MAGI2_A42=0 turns it off
 _A42 = os.environ.get("MAGI2_A42", "1") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",

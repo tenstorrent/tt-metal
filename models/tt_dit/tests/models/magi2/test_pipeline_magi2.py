@@ -481,7 +481,7 @@ def test_preview_pass_time(mesh_device):
                        ("skq", "skq"), ("pmss", "pmss"), ("rtw", "rtw"), ("emb", "emb"),
                        ("rte", "rte"), ("fincoef", "fincoef"), ("coef3", "coef3"),
                        ("postv3", "postv3"), ("postdeep", "postdeep"), ("presk", "presk"), ("prev3", "prev3"), ("postv3ss", "postv3ss"), ("postrm", "postrm"),
-                       ("postrb", "postrb"), ("skmx", "skmx"), ("pfuse", "pfuse"), ("postrot", "postrot")):  # fmt: skip
+                       ("postrb", "postrb"), ("skmx", "skmx"), ("pfuse", "pfuse"), ("postrot", "postrot"), ("sl1", "sl1")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
         # "a42": a42's whole set (A42_SET: presk, prev3) + the router's rgres vs none
         from models.tt_dit.models.transformers.magi2 import router_kernel as rk42
