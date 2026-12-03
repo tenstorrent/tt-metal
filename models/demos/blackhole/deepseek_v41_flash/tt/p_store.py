@@ -355,9 +355,6 @@ class PagedPStore(Store):
         self.stats["latent_writes"] += 1
 
     def _write_keys_body(self, layer, keys_dev, lo, hi):
-        from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
-
-        ttnn = self.ttnn
         b = self._bound()
         ix = self.owners.get(int(layer))
         if ix is None:  # (no decode key slab for this source: the indexer is off)
@@ -366,7 +363,14 @@ class PagedPStore(Store):
         r = SRC_RATIO[int(layer)]
         n = int(keys_dev.shape[-2])
         assert int(keys_dev.shape[-1]) == KEY_DIM and int(lo) >= b.write_from, (keys_dev.shape, lo, b)
-        tabs = self._key_ids(r, n * r, lo, hi)
+        self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi))
+        self.stats["key_writes"] += 1
+
+    def _key_ops(self, ix, keys_dev, n, tabs):
+        """The device ops of a key write with the given id tables (``write_keys``; ``warm`` with all-SKIP tables)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
+
+        ttnn = self.ttnn
         tmp = []
         if tabs["cs"] is not None:
             tab2 = ttnn.reshape(keys_dev, [n, KEY_DIM])
@@ -381,7 +385,39 @@ class PagedPStore(Store):
             dst = ix.k_head if tabs["target_nat"] == "k_head" else ix.k_cache
             row_copy_raw(dst, src, tabs["nat"], int(tabs["nat"].shape[-1]), dst_page_b=BFP8_TILE, row_b=BFP8_TILE)
         self._free(tmp, keep=(keys_dev,))
-        self.stats["key_writes"] += 1
+
+    def warm(self):
+        """Build every program the writes use, with every id table SKIP (nothing is written): call it before rel7's first trace capture
+        (no program build on the request path, PLAN item D). Unbound only; the tables are left SKIP (the next request refreshes them)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
+
+        ttnn = self.ttnn
+        assert self.binding is None, "warm() before a request is bound"
+        for key, t in self._ids.items():  # (all SKIP, every mesh row)
+            ttnn.copy_host_to_device_tensor(self._host(torch.full((self.rows, int(t.shape[-1])), SKIP), dims=(0, None)), t)
+        self._cur, self._plans = {}, {}
+        tmp = []
+        for S in self.sizes:
+            for r in (2, 1):
+                n = S // r
+                rows = ttnn.zeros([1, 1, n, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+                tmp.append(rows)
+                paged_scatter_rows(self.pool.pool, rows, self._ids[("lat", r, S)], n_cores=self._scatter_cores(), base_offset=0)
+                owners = [ix for ix in self.owners.values() if int(ix.ratio) == r]
+                if owners:
+                    keys = ttnn.zeros([1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+                    tmp.append(keys)
+                    ix = owners[0]
+                    tabs = {"cs": self._ids.get(("kcs", r, S)), "nat": self._ids.get(("knat", r, S))}
+                    tabs["target_nat"] = "k_head" if ix.cs else "k_cache"
+                    if ix.cs and ix.k_head is None:
+                        tabs["nat"] = None
+                    self._key_ops(ix, keys, n, tabs)
+        carry = ttnn.zeros([1, 1, WINDOW, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+        tmp.append(carry)
+        paged_scatter_rows(self.pool.pool, carry, self._ids[("ring", 0, 0)], n_cores=self._scatter_cores(), base_offset=0)
+        paged_scatter_rows(self.pool.pool, self._zeros, self._ids[("ringz", 0, 0)], n_cores=self._scatter_cores(), base_offset=0)
+        self._free(tmp, keep=())
 
     def _key_tiles(self, rows_rm, tmp):
         """[1, 1, m, 128] bf16 ROW_MAJOR -> bfloat8_b TILE (fp4 first under key_fmt fp4); temporaries into ``tmp``."""
@@ -412,9 +448,9 @@ class PagedPStore(Store):
         attns = getattr(self.d, "attns", None)
         slot = int(attns[int(layer)].ring_slot) if attns is not None else int(layer)
         base = int(self.pool.ring_base(slot)) + (b.user % self.U) * R
-        paged_scatter_rows(self.pool.pool, rows, ids_c, base_offset=base)
+        paged_scatter_rows(self.pool.pool, rows, ids_c, n_cores=self._scatter_cores(), base_offset=base)
         if bool((zero >= 0).any()):
-            paged_scatter_rows(self.pool.pool, self._zeros, ids_z, base_offset=base)
+            paged_scatter_rows(self.pool.pool, self._zeros, ids_z, n_cores=self._scatter_cores(), base_offset=base)
         self.stats["carries"] += 1
 
     # host time of each entry point (stats; the device work is enqueued, not waited for)

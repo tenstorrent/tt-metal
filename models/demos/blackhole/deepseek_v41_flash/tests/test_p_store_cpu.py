@@ -649,6 +649,35 @@ def test_paged_store_end_to_end(fk, monkeypatch, cs, key_fmt, S, R):
     assert not (set(fk.live) & own)
 
 
+@pytest.mark.parametrize("cs", [True, False])
+def test_paged_store_warm_writes_nothing(fk, monkeypatch, cs):
+    """warm() runs every write program once with all-SKIP tables: pool / slabs untouched, no temporary left; a request after it is
+    written correctly (its tables refreshed)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    d = _dmodel(fk, 2, cs)
+    st = PS.PagedPStore(d, chunk_sizes=(1024, 2048))
+    alive = set(fk.live)
+    n_calls = len(fk.calls)
+    st.warm()
+    kinds = [c[0] for c in fk.calls[n_calls:]]
+    assert kinds.count("scatter") == 2 * 2 + 2 and kinds.count("row_copy_raw") >= 2 * 2  # (2 sizes x 2 ratios, + rings)
+    assert set(fk.live) == alive  # (no temporary left)
+    for k, t in fk.live.items():
+        if t.dtype in ("fp8", "bfp8"):
+            assert all(bool((x == SENT).all()) for x in t.d.values()), "warm wrote data"
+    # a request after warm: chunk 0 of user 3, latents of source 20 land where rel7's phys_rows says
+    st.bind(3, None, 0, 1024)
+    st.chunk(0, 1024, 1024)
+    x = _lat_rows(20, 0, 1024, 1024, 1)
+    st.write_latents(20, _rep(fk, x, [1, 1, 1024, 512]), 0, 1024)
+    rows = d.pool.phys_rows(3, 20, torch.arange(1024))
+    assert torch.equal(d.pool.pool.d[(1, 0)][rows], x)
+    st.finish()
+
+
 def test_paged_store_refuses_rows_below_write_from_and_wrong_size(fk, monkeypatch):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
 

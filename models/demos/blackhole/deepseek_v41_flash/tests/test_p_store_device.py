@@ -221,6 +221,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     )
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
+    store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
     g = torch.Generator().manual_seed(4321)
     tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
     mrow, u = USER // U, USER % U
@@ -410,6 +411,7 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     settings.refresh()
     d = _D(mesh_device, maxseq=TMAXSEQ, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(cap + 256) // 128))
     store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
+    store.warm()
     res = dict(user=TUSER, n=int(ids.size), cap=cap, chunk=P.chunk, layers=P.n_layers, passes={})
     warm = min(cap, 3 * P.chunk)
     t = P.prefill_store(7399, ids[: warm + 1], warm, store, user=USER)
