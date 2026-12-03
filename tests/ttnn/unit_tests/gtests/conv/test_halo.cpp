@@ -198,7 +198,11 @@ TEST_F(HaloTest, ExternalHaloEqualsTheBorderedImage) {
             device,
             height_sharded(device, x, Layout::TILE, num_cores),
             conv3x3(x, {1, 1, 1, 1}, num_cores),
-            {.halo_boundary = dram(device, boundary, ttnn::Shape({1, 1, boundary.size() / c, c}), Layout::ROW_MAJOR)});
+            {.halo_boundary = dram(
+                 device,
+                 boundary,
+                 ttnn::Shape({1, 1, static_cast<uint32_t>(boundary.size() / c), c}),
+                 Layout::ROW_MAJOR)});
         EXPECT_EQ(actual, expected) << "c " << c;
     }
 }
@@ -211,7 +215,8 @@ TEST_F(HaloTest, ExternalHaloWidthSlicesEqualTheBorderedImage) {
     Image framed = random_image(1, h + 2, w + 2, c, 7);
     Image x = interior(framed);
     const auto border = border_sticks(framed);
-    const Tensor boundary = dram(device, border, ttnn::Shape({1, 1, border.size() / c, c}), Layout::ROW_MAJOR);
+    const Tensor boundary =
+        dram(device, border, ttnn::Shape({1, 1, static_cast<uint32_t>(border.size() / c), c}), Layout::ROW_MAJOR);
 
     for (auto [c0, c1] : {std::array<uint32_t, 2>{0, 8}, {8, 24}, {24, 32}}) {
         const uint32_t pad_left = c0 == 0 ? 1 : 0;
