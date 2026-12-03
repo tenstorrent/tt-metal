@@ -32,9 +32,23 @@ namespace fabric_router {
 // Downstreams of a VC
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The host's downstream args (fabric_erisc_router_ct_args.hpp: DOWNSTREAM_EDM_COUNT_BY_VC, the downstream positions and
-// free-slots registers) exist per VC for the VCs that forward to other routers: VC0, VC1, and VC2 on inter-domain
-// fabrics; and so do the runtime args' per-VC blocks.
+// The host's downstream args exist per VC for the VCs that forward to other routers: VC0, VC1, and VC2 on inter-domain
+// fabrics (VC<n>_DOWNSTREAM_EDM_SIZE, DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY, the runtime args' per-VC blocks).
+constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
+    VC0_DOWNSTREAM_EDM_SIZE, VC1_DOWNSTREAM_EDM_SIZE, VC2_DOWNSTREAM_EDM_SIZE};
+
+// The host's placement of this router's traffic on each downstream router, per VC that forwards to routers: 4 bits per
+// downstream entry (the host's compact order), holding the fabric position of the sender channel there that takes
+// traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement: it
+// reads the channel off the downstream router's own producer-slot mapping, so the router does not derive it.
+using tt::tt_fabric::downstream_sender_position_bits;
+constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
+    NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS"),
+    NAMED_CT_ARG("DOWNSTREAM_VC2_SENDER_POSITIONS")};
+static_assert(
+    MAX_NUM_SENDER_CHANNELS <= (1u << downstream_sender_position_bits),
+    "a fabric position does not fit in a DOWNSTREAM_VC<n>_SENDER_POSITIONS field");
 
 // The downstreams a router can forward to on VC, one bit per name. In 2D, the directions with an entry, but an
 // E/W-facing router inside a mesh never turns a packet onto N/S (Y first); intermesh routers (a landing decodes Y
@@ -114,7 +128,9 @@ struct DownstreamTraits {
     template <size_t ENTRY>
     static constexpr size_t forwarding_position() {
         static_assert(ENTRY * downstream_sender_position_bits < 32, "the host packs the positions in one word");
-        constexpr size_t position = downstream_sender_position(VC, ENTRY);
+        constexpr size_t position =
+            (DOWNSTREAM_SENDER_POSITIONS_BY_VC[VC] >> (ENTRY * downstream_sender_position_bits)) &
+            ((1u << downstream_sender_position_bits) - 1);
         // While every router of a fabric has the same sender layout, the host's placement is the direction ranking
         // (ranked_forwarding_position). This check holds the host to it until routers' layouts differ, when it goes.
         static_assert(
