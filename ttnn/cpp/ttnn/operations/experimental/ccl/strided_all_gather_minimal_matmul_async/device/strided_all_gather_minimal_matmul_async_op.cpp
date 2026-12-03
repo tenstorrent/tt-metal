@@ -33,7 +33,8 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
     TT_FATAL(
         !(attributes.matmul_struct.config.has_value() &&
           attributes.matmul_struct.config->transpose_core_grid.has_value()),
-        "StridedAllGatherMinimalMatmulAsync ignores MinimalMatmulConfig::transpose_core_grid; it chooses its own");
+        "StridedAllGatherMinimalMatmulAsync chooses its own grid orientation, so the config must not set "
+        "transpose_core_grid");
 
     // SwiGLU packs gate/up tile-pairs along the weight's N, so the weight width must be an even
     // number of tiles; each pair collapses to one output tile. Restated here because this op does
