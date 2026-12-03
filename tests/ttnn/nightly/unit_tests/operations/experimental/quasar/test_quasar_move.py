@@ -90,9 +90,8 @@ def test_quasar_move_interleaved_program_cache(device, layout):
     assert device.num_program_cache_entries() == 1
 
 
-def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
-    # The move frees the input before its program is built, so the staging buffer at the bottom of L1 could land on
-    # it. An input that starts within the staging range must be rejected before it is freed, and left intact.
+def _l1_input_at_bottom_of_l1(device):
+    """Fills L1 and puts a random row-major input at its bottom. Returns (fillers, torch input, ttnn input)."""
     page_width = 2048  # bf16 row-major: 4 KB pages, so the staging buffer is 2 x 4 KB
     grid = device.compute_with_storage_grid_size()
     rows = grid.x * grid.y  # about one page per L1 bank
@@ -112,6 +111,13 @@ def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
     torch.manual_seed(0)
     torch_input = torch.randn((1, 1, rows, page_width), dtype=torch.bfloat16)
     tt_input = l1_tensor(torch_input)
+    return fillers, torch_input, tt_input
+
+
+def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
+    # The move frees the input before its program is built, so the staging buffer at the bottom of L1 could land on
+    # it. An input that starts within the staging range must be rejected before it is freed, and left intact.
+    fillers, torch_input, tt_input = _l1_input_at_bottom_of_l1(device)
     for t in fillers:
         ttnn.deallocate(t)
 
@@ -119,3 +125,16 @@ def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
         ttnn.experimental.quasar.move(tt_input, memory_config=DRAM)
     assert tt_input.is_allocated()
     assert torch.equal(ttnn.to_torch(tt_input), torch_input)
+
+
+def test_quasar_move_l1_input_at_bottom_of_full_l1_is_noop(device):
+    # With L1 full, the output can only take the input's own address, so the move copies nothing and must not be
+    # rejected by the staging check.
+    fillers, torch_input, tt_input = _l1_input_at_bottom_of_l1(device)
+    input_address = tt_input.buffer_address()
+
+    tt_output = ttnn.experimental.quasar.move(tt_input)
+    assert tt_output.buffer_address() == input_address
+    assert torch.equal(ttnn.to_torch(tt_output), torch_input)
+    for t in fillers:
+        ttnn.deallocate(t)

@@ -36,11 +36,60 @@ Tensor create_ghost_tensor(const Tensor& input_tensor) {
         std::move(*ghost_mesh_buffer), input_tensor.tensor_spec(), input_tensor.tensor_topology()));
 }
 
+// Whether, once the input is freed, the output would be allocated at the input's address, so move returns without
+// copying. The L1 allocator takes the fitting free block that starts highest and allocates from its top. So the
+// output reuses the input's address only if it is laid out like the input, no free block can hold it while the input
+// is alive, and there is no free space directly above the input.
+static bool output_reuses_input_address(
+    const Tensor& input_tensor, const tt::tt_metal::TensorSpec& output_tensor_spec) {
+    if (output_tensor_spec != input_tensor.tensor_spec()) {
+        return false;
+    }
+    const auto& allocator = *input_tensor.device()->allocator();
+    const auto& mesh_buffer = input_tensor.mesh_buffer();
+    const auto buffer_type = mesh_buffer.device_local_config().buffer_type;
+    const DeviceAddr size_per_bank = tt::tt_metal::detail::calculate_bank_size_spread(
+        mesh_buffer.device_local_size(),
+        mesh_buffer.page_size(),
+        allocator.get_num_banks(buffer_type),
+        mesh_buffer.alignment());
+    if (allocator.get_statistics(buffer_type).largest_free_block_bytes >= size_per_bank) {
+        return false;
+    }
+    const DeviceAddr input_end = mesh_buffer.address() + size_per_bank;
+    if (input_end >= allocator.get_base_allocator_addr(HalMemType::L1) + allocator.get_bank_size(buffer_type)) {
+        return true;
+    }
+    const auto allocated = allocator.get_allocated_buffers();
+    return std::any_of(allocated.begin(), allocated.end(), [&](const tt::tt_metal::Buffer* buffer) {
+        return buffer->buffer_type() == buffer_type && buffer->address() == input_end;
+    });
+}
+
 inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
     TT_ASSERT(input_tensor.is_allocated(), "Expected input tensor to be allocated");
 
-    // Reject an input the MULTI_CORE staging buffer would overwrite while it is still allocated, so it survives.
-    ttnn::prim::qsr::MoveProgramFactory::validate_input_clear_of_staging(input_tensor);
+    tt::tt_metal::TensorSpec output_tensor_spec = input_tensor.tensor_spec();
+    if (mem_config) {
+        output_tensor_spec = tt::tt_metal::TensorSpec(
+            output_tensor_spec.logical_shape(),
+            tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+                output_tensor_spec.tensor_layout().get_data_type(),
+                output_tensor_spec.tensor_layout().get_page_config(),
+                *mem_config,
+                output_tensor_spec.tensor_layout().get_alignment()));
+    }
+
+    // The MULTI_CORE staging buffer would overwrite an input at the bottom of L1 before reading it. Reject such an
+    // input while it is still allocated, so it survives, unless the move will not copy anything.
+    const auto staging_range = ttnn::prim::qsr::MoveProgramFactory::staging_range_over_input(input_tensor);
+    TT_FATAL(
+        !staging_range.has_value() || output_reuses_input_address(input_tensor, output_tensor_spec),
+        "ttnn.move: the L1 input at address {} is too low in L1 to move safely: the move's staging buffer would "
+        "occupy [{}, {}) and overwrite it before it is read. The input was left in place.",
+        input_tensor.mesh_buffer().address(),
+        staging_range.has_value() ? staging_range->first : 0,
+        staging_range.has_value() ? staging_range->second : 0);
 
     // Construct a ghost tensor so we can pass an deallocated tensor through the TTNN infrastructure.
     auto ghost_input_tensor = create_ghost_tensor(input_tensor);
@@ -51,18 +100,7 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
     }
 
     auto input_address = ghost_input_tensor.mesh_buffer().address();
-    tt::tt_metal::TensorSpec output_tensor_spec = ghost_input_tensor.tensor_spec();
     const auto& input_mem_config = ghost_input_tensor.memory_config();
-
-    if (mem_config) {
-        output_tensor_spec = tt::tt_metal::TensorSpec(
-            output_tensor_spec.logical_shape(),
-            tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
-                output_tensor_spec.tensor_layout().get_data_type(),
-                output_tensor_spec.tensor_layout().get_page_config(),
-                *mem_config,
-                output_tensor_spec.tensor_layout().get_alignment()));
-    }
 
     auto output_tensor = create_device_tensor(output_tensor_spec, ghost_input_tensor.device());
     auto output_mem_config = output_tensor.memory_config();
@@ -79,6 +117,13 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
             input_address);
         return output_tensor;
     }
+    // output_reuses_input_address said the output would land on the input; it did not, and the input is gone.
+    TT_FATAL(
+        !staging_range.has_value(),
+        "ttnn.move: the L1 input at address {} was freed, but its new address {} differs from the expected one and "
+        "the move's staging buffer would overwrite it",
+        input_address,
+        output_tensor.mesh_buffer().address());
 
     // Input and output addresses won't overlap if they are in different memory substrates
     bool non_overlap = not move_within_same_mem_space;

@@ -44,10 +44,10 @@ uint32_t MoveProgramFactory::staging_entry_size(
     return tt::align(page_size, std::max({tt::tt_metal::hal::get_l1_alignment(), input_alignment, output_alignment}));
 }
 
-void MoveProgramFactory::validate_input_clear_of_staging(const Tensor& input) {
+std::optional<std::pair<uint64_t, uint64_t>> MoveProgramFactory::staging_range_over_input(const Tensor& input) {
     if (input.memory_config().is_sharded() ||
         input.mesh_buffer().device_local_config().buffer_type != tt::tt_metal::BufferType::L1) {
-        return;
+        return std::nullopt;
     }
     // The staging DFB is the program's only DFB, so it sits at the start of the program-local L1 region. That region
     // starts at the L1 allocator base, aligned to the DRAM alignment (allocate_dfb), unless persistent L1 (e.g.
@@ -62,14 +62,10 @@ void MoveProgramFactory::validate_input_clear_of_staging(const Tensor& input) {
     const uint64_t staging_start =
         tt::align(allocator.get_base_allocator_addr(tt::tt_metal::HalMemType::L1), dram_alignment);
     const uint64_t staging_end = staging_start + (static_cast<uint64_t>(num_staging_entries) * entry_size);
-    const uint64_t input_address = input.mesh_buffer().address();
-    TT_FATAL(
-        input_address >= staging_end,
-        "ttnn.move: the L1 input at address {} is too low in L1 to move safely: the move's staging buffer would "
-        "occupy [{}, {}) and overwrite it before it is read. The input was left in place.",
-        input_address,
-        staging_start,
-        staging_end);
+    if (input.mesh_buffer().address() >= staging_end) {
+        return std::nullopt;
+    }
+    return std::make_pair(staging_start, staging_end);
 }
 
 ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_artifacts(
