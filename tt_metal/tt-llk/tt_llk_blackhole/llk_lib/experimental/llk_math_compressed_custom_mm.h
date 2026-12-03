@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// TTI_ADDRMOD_ONLY is an SFPLOAD, so it stays a raw TTI.
-
 #pragma once
 
 #include <cstdint>
@@ -125,6 +123,7 @@ inline void _llk_math_compressed_custom_mm_(
             }
             else
             {
+                // TTI_ADDRMOD_ONLY is an SFPLOAD, so it stays a raw TTI.
                 TTI_ADDRMOD_ONLY(ADDR_MOD_2);
             }
             index++;

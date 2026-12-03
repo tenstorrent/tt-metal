@@ -54,7 +54,6 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
 {
     LLK_ASSERT(!is_block_float_a || ct_dim == 1 || (tile_size_a > 0 && tile_size_a <= 0xffff), "SrcA tile size must fit the address-step register");
 
-    namespace hcfg   = hal::cfg;
     namespace sync   = hal::sync;
     namespace adc    = hal::counters::adc;
     namespace unpack = hal::unpack;
@@ -93,11 +92,10 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
         }
     }
 
-    constexpr unpack::Transfer unpack_srcb {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
-    constexpr unpack::Transfer unpack_srca {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
+    constexpr unpack::Transfer unpack_tile {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
 
     // Unpack srcB once (it will be reused via broadcast for all srcA tiles)
-    unpack::Unpacker1.transfer<unpack_srcb>();
+    unpack::Unpacker1.transfer<unpack_tile>();
 
     // Unpack srcA tiles sequentially
     for (std::uint32_t i = 0; i < ct_dim; i++)
@@ -113,7 +111,7 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
                 TTI_NOP; // WRCFG takes 2 cycles
             }
         }
-        unpack::Unpacker0.transfer<unpack_srca>();
+        unpack::Unpacker0.transfer<unpack_tile>();
         if constexpr (!is_block_float_a)
         {
             // SrcA ch0_w += 1

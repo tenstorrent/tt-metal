@@ -32,12 +32,10 @@ namespace hal_lib
 namespace fast_untilize_unpack
 {
 
-namespace cfg = hal::cfg;
-
 // One face into SrcA, handed to math.
 inline constexpr std::uint32_t UNPACK_SRCA = hal::unpack::Unpacker0.operation().transfer(hal::unpack::Transfer {
     .increments = {.channel0 = {.z = 1}},
-    .context    = hal::unpack::Context::explicit_context(0, 0),
+    .context    = hal::unpack::Context::explicit_context(0 /*configuration_context*/, 0 /*address_counter_context*/),
     .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
 });
 

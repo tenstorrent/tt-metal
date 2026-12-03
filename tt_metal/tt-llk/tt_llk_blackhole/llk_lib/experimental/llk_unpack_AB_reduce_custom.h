@@ -13,7 +13,6 @@
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cunpack_common.h"
 #include "hal/cfg.h"
 #include "hal/mop.h"
@@ -34,12 +33,12 @@ namespace hal_lib
 namespace reduce_block_max
 {
 
-// ckernel::semaphore::FPU_SFPU / UNPACK_MATH_DONE
-inline constexpr hal::sync::Semaphore FPU_SFPU_SEM         = static_cast<hal::sync::Semaphore>(ckernel::semaphore::FPU_SFPU);
-inline constexpr hal::sync::Semaphore UNPACK_MATH_DONE_SEM = static_cast<hal::sync::Semaphore>(ckernel::semaphore::UNPACK_MATH_DONE);
+// FPU -> SFPU and unpack -> math done handshakes.
+inline constexpr hal::sync::Semaphore FPU_SFPU_SEM         = hal::sync::Semaphore::S0;
+inline constexpr hal::sync::Semaphore UNPACK_MATH_DONE_SEM = hal::sync::Semaphore::S6;
 
 // one whole operand tile (X end is the tile size), handed to math, Z moved to the next tile.
-inline constexpr std::uint32_t unpack_srca_op = reduce_unpack(hal::unpack::Engine::Unpacker0, 1, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+inline constexpr hal::Operation unpack_srca_op = reduce_unpack(hal::unpack::Engine::Unpacker0, 1, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
 // The scaler face.
 inline constexpr hal::Operation unpack_srcb_op = reduce_unpack(hal::unpack::Engine::Unpacker1, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
 
