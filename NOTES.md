@@ -216,3 +216,12 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
   stale comment at models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py lines 721-724; default-on (sulphur
   sends the keys on listed shapes); square luma and portrait motion with native-ratio start pictures or more
   seeds; removal of `/home/smarton/fasth3/data/t1253/jit` and the tree copy.
+
+## Wake of 15:40 PST 12-03 (run 4648): spec change only, jobs not ended yet
+
+- Woken by the coordinator's 15:27 PST update, not by the jobs: acked (`update:` note 15:43 PST). o479 left the open
+  list with a receipt after stage 1; stages 2 and 3 are order entry o483. RECORD NO RECEIPT on any order entry
+  (the coordinator does it from the hand-off). Progress only: `ttp obligation progress o483 "<evidence>"` (sent
+  15:44 PST; next by 17:40 PST). In the wake steps above read 'o479 progress' as 'o483 progress'.
+- At 15:42 PST: job 528 running since 15:38 PST, 529 first in line; chains e, f and post1253b alive in run 4641
+  (rc files not written yet). Nothing else changed; the seven wake steps above stand.
