@@ -1,0 +1,8 @@
+[
+ {"name": "export-alone-still", "what": "step 2: the ex4 start picture as a 25-frame still, exact RGB -> yuv420p, no model, no VAE",
+  "picture": "/home/smarton/fasth3/data/t1185/inputs/ex4-first.png", "fit": "none", "w": 1344, "h": 768,
+  "yuv": "/home/smarton/fasth3/data/t1224/step2/export-alone-still.yuv"},
+ {"name": "authors-vae-still-1344", "what": "step 2: the ex4 start picture as a 22-frame still through the authors' VAE encode (posterior mean) and decode, fp32, CPU, their tiling",
+  "picture": "/home/smarton/fasth3/data/t1185/inputs/ex4-first.png", "fit": "none", "w": 1344, "h": 768,
+  "png": "/home/smarton/fasth3/data/t1224/stage1224/still"}
+]

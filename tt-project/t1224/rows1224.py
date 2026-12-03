@@ -10,6 +10,9 @@ Measures (all in RULE.txt): D = mean((Y0 - (0.859 pic + 16)) / 0.859), full-rang
 under 64 / over 192; D_still on the pixels dark.py calls still (5x5 means, |f24 - f8| < 3 and |fL - f24| < 6, L = 120
 or the clip's last frame); M2 = fit on 32x32 block means, M1 = on 5x5 means (stored levels; distance from the
 faithful line at pic 30 and 220); PSNR of Y0 against the faithful copy.
+A clip under 25 frames uses its last frame for f24.
+  rows1224.py still PICTURE N OUT.yuv      N frames of the picture as the exact yuv420p conversion (the export step
+                                           alone), and the picture's grey level after RGB -> yuv420p -> RGB
 Run with -I from another directory. Nothing is written beside the inputs."""
 import json, math, os, subprocess, sys
 
@@ -97,7 +100,7 @@ def measure(pic, ys, last):
     for name, f in (("m1", blur), ("m2", blocks)):
         a, b = np.polyfit(f(pic).ravel(), f(y0).ravel(), 1)
         out[name] = [float(a), float(b), float(a * 30 + b - (G * 30 + 16)), float(a * 220 + b - (G * 220 + 16))]
-    b8, b24, bl = blur(ys[8]), blur(ys[24]), blur(ys[last])
+    b8, b24, bl = blur(ys[8]), blur(ys[min(24, last)]), blur(ys[last])
     still = (np.abs(b24 - b8) < 3) & (np.abs(bl - b24) < 6)
     out["still"] = float(still.mean())
     out["D_still"] = float(blur(d)[still].mean())
@@ -111,7 +114,31 @@ def line(c, export, n, last, r):
                 r["m2"][0], r["m2"][1], r["m2"][2], r["m2"][3], r["m1"][0], r["m1"][1], r["psnr"]))
 
 
+def still(path, n, out):
+    rgb = np.asarray(Image.open(path).convert("RGB"))
+    h, w = rgb.shape[:2]
+    frame = exact_yuv420(rgb)
+    with open(out + ".tmp", "wb") as f:
+        for _ in range(n):
+            f.write(frame)
+    os.replace(out + ".tmp", out)
+    p = np.frombuffer(frame, np.uint8).astype(np.float64)
+    y = (p[:w * h].reshape(h, w) - 16) / 219
+    cb, cr = ((p[w * h + k * (w * h // 4):w * h + (k + 1) * (w * h // 4)].reshape(h // 2, w // 2).repeat(2, 0).repeat(2, 1) - 128) / 224
+              for k in (0, 1))
+    r, b = y + 1.402 * cr, y + 1.772 * cb
+    back = np.clip(np.rint(255 * np.stack([r, (y - 0.299 * r - 0.114 * b) / 0.587, b], -1)), 0, 255)
+    d = luma601(back) - luma601(rgb)
+    print("%s: %dx%d, %d frames -> %s" % (path, w, h, n, out))
+    print("RGB -> yuv420p (BT.601 limited, rounded, chroma the 2x2 mean) -> RGB (rounded): mean grey level %.2f against the "
+          "picture's %.2f (D %+.3f, mean abs %.2f); R G B minus the picture's %+.2f %+.2f %+.2f" % (
+              luma601(back).mean(), luma601(rgb).mean(), d.mean(), np.abs(d).mean(), *(back - rgb).mean((0, 1))))
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "still":
+        still(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+        sys.exit(0)
     mode, clips, out = sys.argv[1], json.load(open(sys.argv[2])), sys.argv[3]
     os.makedirs(out, exist_ok=True)
     if mode == "export":
@@ -134,7 +161,7 @@ if __name__ == "__main__":
             pic = luma601(picture(c))
             n = count(c)
             last = 120 if n > 120 else n - 1
-            idx = [0, 8, 24, last]
+            idx = sorted({0, 8, min(24, last), last})
             sources = []
             if "yuv" in c:
                 sources.append(("lossless frames (yuv420p)", "yuv"))
