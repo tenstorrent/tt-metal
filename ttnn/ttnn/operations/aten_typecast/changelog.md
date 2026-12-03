@@ -343,6 +343,106 @@ The decode shapes `(1, 1, 1024)` (32 tiles) and `(1, 1, 16, 128)` (4 tiles) are 
     - `assert_values_equal` factored out of `assert_exact`.
   - `test_aten_typecast_perf.py::test_aten_typecast_perf_r4`: the float8 recipes vs `rne_bf16` at 192 / 384 tiles.
 
+## Refinement 5 — Speed up large tensors (multi-block cores)
+- Date: 2026-12-03
+- What was done: a perf refinement on the work split; no SUPPORTED change, and the recipe slot, CBs and blocking are
+  untouched.
+  - **Ceiling first.** The `noc_estimate` CLI is not built in this checkout (tests not configured), so the ceiling
+    came from the DRAM spec plus measured per-stream ablations.
+    - Phase 0 / R4 at `(1, 1, 2048, 2048)`: bf16 → f32 69.2 µs (25.2 MB at 364 GB/s), f32 → bf16 59.9 µs (420 GB/s),
+      against 49–56 µs at 446–512 GB/s.
+    - Per-core writer end times from the raw device log (contiguous ranges) spread 9 → 69 µs by position. Every 38-tile
+      range touches all 8 banks, so every core reads from and writes to both DRAM columns, and half of its routes cross
+      the chip. R3's affinity cannot localize such ranges (every range has the same per-bank mix).
+  - **Reused**:
+    - the reader / compute / writer kernels, the trid reader and per-block chain sync;
+    - `plan_work` (tiles per core, blocks, depths);
+    - R3's `walk_offset` (bank stagger) and `affinity_cores` greedy and its column-distance cost, now fed per-range
+      bank histograms instead of recomputing them from contiguous ranges.
+  - **Added**:
+    - **One page walk for both kernels** (`kernels/aten_typecast_page_walk.hpp`, `PageWalk<group, skip>`): two
+      `(page, count, run_pos)` segments as runtime args; `group` / `skip` as named compile-time args (`walk_ct_args`).
+      R3's rotated contiguous walk is its `group = nb` (skip 0) case, with identical walk words and the same compiled
+      loop (verified offline over 16 shapes: every page exactly once, histograms match).
+    - **`core_segments(num_tiles, tiles_per_core, num_cores, nb, group)`**: ranges cut from the pages ordered by bank
+      group. **`range_group(RANGE_ORDER, ...)`**: the group for this call.
+    - **Knobs**: `RANGE_ORDER = "dram_column"` (alternatives `"page"`, `"bank"`) and `AFFINITY_ROWS = False`
+      (route-length affinity, kept as a knob).
+    - **Gate**: a grouped order applies to DRAM input when `tiles_per_core > group` (the banks per DRAM column, 4 on
+      BH p150b): the multi-block regime, from ~440 tiles. Below it a contiguous range already sits in one DRAM column,
+      so every golden / Qwen3 prefill cell keeps R3's split word for word.
+  - **Measured and rejected (kept as knobs)**:
+    - `RANGE_ORDER = "bank"` (one bank per range, 13 cores per bank): −14 to −18% on write-heavy pairs, but +4 to +17%
+      on equal-page and read-heavy pairs. A bank's whole read stream turns into one or two worker columns.
+    - `AFFINITY_ROWS = True` (route length over rows and columns, byte-weighted, NoC0 and NoC1 anchors): 78 / 93.5 µs
+      vs 58 / 69 µs with bank-major ranges. It packs banks into row bands whose wrapped column routes overlap.
+    - Bank-major without affinity: 107 / 117 µs. Placement is what carries the win.
+    - Block / depth knobs on the new split (`BLOCK_TILES_CAP` 1–4, `BUFFER_DEPTH_BLOCKS` 2–8): all within ±3%, so they
+      stay at R3's values.
+  - **Not built**:
+    - A writer transaction-id ring (the write twin of the trid reader). With the column order the write stream alone
+      already runs at the DRAM rate (39.2 µs, 429 GB/s), and the per-block flush bubble is ~1% of a block's time.
+    - `split_reader`: no data-movement RISC is issue-bound (the ablations are DRAM-rate-bound).
+- Accuracy achieved: exact (bit-equal to torch: PCC = 1.0, relative RMS = 0).
+  - Acceptance file: 464 passed, 9 skipped; it includes `(1, 1, 2048, 2048)` and `(1, 1, 1024, 1024)` on the new split
+    for all recipe families.
+  - The knob sweep: 92 cases, all exact. They cover every range order and both affinity models at 768 / 1024 / 4096 /
+    6144 tiles, for f32 ↔ bf16, f32 → f32, bf16 → bf16, int32 → int32, bf16 → int32, int32 → bf16 and f32 → int32.
+- Device kernel time (Tracy `DEVICE KERNEL DURATION`, BH p150b, µs, measured in one session). The first two rows
+  compare the R4 commit's op files with R5, alternated three times. The other rows compare `RANGE_ORDER = "page"`
+  (R4's contiguous split, on R5's code) with the shipped column order, one fresh run each:
+
+  | Shape (tiles per core) | Pair | R4 | R5 | Change |
+  |------------------------|------|----|----|--------|
+  | (1, 1, 2048, 2048) (38) | bf16 → f32 | 68.1–70.7 (median 69.5) | 58.4–59.7 (median 59.3) | −14.6% |
+  | (1, 1, 2048, 2048) | f32 → bf16 | 59.5–60.8 (median 60.2) | 60.0–60.7 (median 60.2) | 0.0% |
+  | (1, 1, 2048, 2048) | f32 → f32 / bf16 → bf16 / int32 → int32 | 85.3 / 40.8 / 84.4 | 77.3 / 37.0 / 76.9 | −9.4 / −9.4 / −8.9% |
+  | (1, 1, 2048, 2048) | bf16 → int32 / f32 → int32 / int32 → bf16 | 70.0 / 84.3 / 62.9 | 59.2 / 77.6 / 62.1 | −15.4 / −7.9 / −1.3% |
+  | (1, 2048, 3072) (56) | bf16 → f32 / f32 → bf16 / f32 → f32 | 102.5 / 89.0 / 124.8 | 87.8 / 88.3 / 113.2 | −14 / −0.7 / −9% |
+  | (1, 1, 1024, 1024) (10) | bf16 → f32 / f32 → bf16 / f32 → f32 | 18.8 / 17.6 / 21.2 | 15.6 / 16.2 / 20.1 | −17 / −8 / −5% |
+  | (1, 1, 768, 1024) (7) | bf16 → f32 / f32 → bf16 / f32 → f32 | 13.6 / 12.2 / 16.3 | 11.1 / 12.2 / 14.2 | −18 / 0 / −13% |
+
+  - **Ceiling.** SOL (25.2 MB at 446–512 GB/s) is 49–56 µs. R5 is 1.04–1.22× (bf16 → f32) and 1.07–1.24× (f32 → bf16)
+    of it.
+  - **Ablation** (column order, payloads stubbed, CB sync kept):
+    - bf16 → f32: reads only 18.9, writes only 39.2, full 58.5, neither 2.4.
+    - f32 → bf16: reads only 41.3, writes only 22.9, full 60.5, neither 14.8 (the `rne_bf16` compute).
+    - Contiguous order, writes only: 55.9 (bf16 → f32).
+    - Full ≈ reads alone + writes alone. Both streams share one saturated resource, **DRAM at ~416–430 GB/s** (81–84%
+      of the 512 GB/s spec), which is also the rate each stream reaches alone. The op is DRAM-bound in both directions.
+  - **Guard set** (whole perf driver, R4 ↔ R5 alternated twice in one session): R3's prefill targets, the R1 / R2 / R4
+    recipe cells at 192 / 384 tiles, the L1-output cells and non-aligned `(3, 50, 200)` int32 → bf16 all stay within
+    ±4% (noise).
+    - Non-aligned `(3, 50, 200)` bf16 → f32 (1 tile per core) read 1.59–1.73 µs on R4 vs 1.64–1.77 µs on R5 over
+      five pairs. Its per-core medians differ by ≤ 30 ns. The cell is dominated by ~0.5 µs of launch skew. That shape
+      takes the unchanged contiguous split and the same compiled walk.
+- Golden test progress: 35 / 35 expected, unchanged. No golden cell reaches the grouped order (largest: 384 tiles,
+  4 per core), so the golden suite checks the shared walk's contiguous form. Targeted slice:
+  `test_golden.py -k "4096 or 3072 or 200 or 16x128 or 1024"` 6 passed, and `test_regression.py` 10 passed.
+- Issues encountered:
+  - The `--profile` wrapper re-splits a spaced `-k` expression and any env value containing parentheses. Sweeps were
+    selected by node id, and the temporary ablation hook took a `+`-separated string. The hook is reverted, not
+    shipped.
+  - **Findings / headroom (not follow-ups):**
+    - (a) **Load balance.** Per-core finish times still spread 3–5× by position (NoC arbitration is unfair), so the last
+      cores set the makespan. Balancing needs dynamic chunk claiming: a fetch-and-add (`NOC_AT_INS_INCR_GET` exists in
+      hardware but not in the dataflow API), the claimed chunks forwarded to the writer, and a variable block count in
+      compute. That is a scheme change, not taken here.
+    - (b) **DRAM efficiency** above ~430 GB/s. The tech report's 92% recipe uses one DRAM reader / writer core per bank
+      port, adjacent to it, with per-reader VCs, feeding compute cores over L1. Also a scheme change.
+    - (c) **Harvested p150b imbalance.** It has 6 worker columns west of the east DRAM column and 5 east of it. With 54
+      ranges per DRAM column, 6 east-column ranges run west of it; those cores are among the stragglers.
+- Tests added:
+  - `test_aten_typecast_knob_sweep.py`:
+    - `RANGE_ORDER` / `AFFINITY_ROWS` cases in the large sweep;
+    - `test_aten_typecast_knob_sweep_split` (8 pairs × 3 orders at 4096 tiles);
+    - `test_aten_typecast_knob_sweep_regime` (768 / 1024 / 6144 tiles × 3 pairs × 2 orders);
+    - int32 inputs in `_run`.
+    All exact, all opt-in.
+  - `test_aten_typecast_perf.py`: opt-in `ATEN_TYPECAST_PERF_KNOBS="NAME=value,..."` knob override for same-session
+    A/B runs.
+  - `probes/probe_009.py`, `probe_010.py`: the bank / anchor / coordinate topology probes behind the placement analysis.
+
 ## Refinement queue
 
 See `op_requirements.md`:
@@ -350,4 +450,4 @@ See `op_requirements.md`:
 2. R2: int64 / int16 / int8 / uint8 / bool
 3. R3: perf, prefill bf16 ↔ f32
 4. R4: float8_e4m3fn
-5. R5: perf, large tensors
+5. R5: perf, large tensors (done: DRAM-column-major ranges)

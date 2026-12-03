@@ -266,7 +266,7 @@ This moves these cells from `xfail_expected` to passing:
 - every pair with float8_e4m3fn on either side is exact in the acceptance test;
 - `verify_supported` shows SUPPORTED == TARGET with no loud category.
 
-### [ ] Refinement 5 — Speed up large tensors (multi-block cores)
+### [x] Refinement 5 — Speed up large tensors (multi-block cores)
 
 **Type**: perf
 
@@ -305,6 +305,24 @@ No SUPPORTED change.
 - **Correctness.** The golden suite stays green and exact.
 - **No regression** across the config-spanning guard set, including R3's prefill targets and one representative of
   each recipe family.
+
+**Outcome**:
+- **Measured** at `(1, 1, 2048, 2048)` (device kernel µs, BH p150b, R4 ↔ R5 alternated in one session):
+  - bf16 → f32: 69.5 → 59.3 (median of 3), −14.6%.
+  - f32 → bf16: 60.2 → 60.2, unchanged.
+  - Equal-page pairs: −8 to −9% (f32 → f32 85.3 → 77.3).
+  - `(1, 2048, 3072)` bf16 → f32: 102.5 → 87.8.
+  - Guard set within noise.
+- **Lever.** Ranges are cut from the pages grouped by DRAM column (`RANGE_ORDER = "dram_column"`, multi-block regime
+  only), so a core's NoC routes no longer cross between the DRAM columns. The write stream alone went 55.9 → 39.2 µs.
+- **Bound now.** DRAM, in both directions. The full time is about reads alone plus writes alone, at ~416–430 GB/s
+  (81–84% of spec), which is 1.04–1.24× of the 49–56 µs SOL.
+- **Next.**
+  - Dynamic chunk claiming, to even out the 3–5× per-core finish spread from unfair NoC arbitration. It needs a NoC
+    fetch-and-add, which the dataflow API does not expose.
+  - Bank-dedicated DRAM reader / writer cores feeding compute cores, the tech report's 92% recipe.
+  - Both are scheme changes, so neither was taken here. A writer trid ring was not built: the write stream alone is
+    already at the DRAM rate.
 
 **Verifier notes**:
 - **Cadence.** This is the fifth slot on the 2:1 cadence. After R4 no generality candidates remain, so any later

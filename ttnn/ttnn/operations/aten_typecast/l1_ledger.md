@@ -68,3 +68,9 @@ At the target shapes: `(1, 128, 3072)` bfloat16 → float32 is `4 * 1 * (2048 + 
 > range is a bank-affinity permutation (`BANK_AFFINITY`): a range whose pages sit on one DRAM column runs on a core
 > just east of that column, so its read data (NoC0, +x) and write data (NoC1, −x) do not cross the chip; and each core
 > starts its walk at a bank-staggered page (`BANK_STAGGER`). Neither changes the DRAM crossings above (1 / 1).
+>
+> R5 (same bytes, a different page-to-core cut): in the multi-block regime (more tiles per core than banks per DRAM
+> column, DRAM input) the ranges are cut from the pages grouped by DRAM column (`RANGE_ORDER = "dram_column"`), so a
+> core's reads and writes stay on one DRAM column's banks and its NoC routes no longer cross the chip. DRAM crossings
+> stay 1 / 1 per tensor, and the CB inventory, capacities and footprint above are unchanged (the walk only changes
+> which page id lands in each CB slot).

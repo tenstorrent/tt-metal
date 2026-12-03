@@ -191,6 +191,49 @@ That is route congestion on NoC1, not DRAM, and it is what affinity removes.
 
 **Dual-NoC splitting was measured and rejected.** `DM_DYNAMIC_NOC` mode alone costs +50%. See changelog.md, R3.
 
+### Refinement 5 work split (as built): DRAM-column-major ranges
+
+In the multi-block regime (more than 4 tiles per core on the full grid, ~440+ tiles) a contiguous range covers every
+DRAM bank, so every core reads from and writes to both DRAM columns. Half of its NoC routes then cross the chip: NoC1
+writes go north, then west across the other half and the other DRAM column, and NoC0 reads go east around the torus.
+R3's affinity cannot help, because every range has the same per-bank mix.
+
+- **Page order.** The ranges are cut from the pages ordered by bank group (`RANGE_ORDER = "dram_column"`): first the
+  pages on the banks of one DRAM column (BH p150b: banks 0–3, west), ascending, then the other column's. A range
+  stays on one column's banks; it spans two groups only at the group boundary. `affinity_cores` (R3's column-distance
+  cost, now fed per-range bank histograms) runs it just east of that column.
+- **Page walk.** The reader and writer share one page walk (`kernels/aten_typecast_page_walk.hpp`): two segments,
+  each taking runs of `group` consecutive pages and skipping `nb − group`. `group` and `skip` are compile-time;
+  `group = nb` (skip 0) compiles to R3's contiguous, bank-staggered walk exactly.
+- **Gate.** The grouped order applies only to DRAM input, and only when `tiles_per_core > group`, which is where a
+  contiguous range must span several groups. Every shape with ≤ 4 tiles per core (all golden and Qwen3 prefill cells)
+  keeps R3's split word for word.
+- **Rejected orders** (knobs kept):
+  - `"bank"` (one bank per range) ties on write-heavy pairs but is +4–17% elsewhere: a bank's whole read stream turns
+    into one or two columns.
+  - `AFFINITY_ROWS` (route-length placement) is 1.33–1.57× slower: banks get row bands, and their wrapped column routes
+    overlap.
+
+Measured on BH p150b at (1, 1, 2048, 2048), device kernel µs (contiguous → column order):
+
+| Pair | Contiguous | Column-major |
+|------|------------|--------------|
+| bf16 → f32 | 69.2 | 58.1–59.7 |
+| f32 → bf16 | 59.9 | 60.0–60.9 (noise) |
+| f32 → f32 / int32 → int32 / bf16 → bf16 | 85.3 / 84.4 / 40.8 | 77.3 / 76.9 / 37.0 |
+
+**Ablation** (column order, µs, payloads stubbed with the CB sync kept):
+
+| Direction | Reads only | Writes only | Full | Neither stream |
+|-----------|------------|-------------|------|----------------|
+| bf16 → f32 | 18.9 | 39.2 | 58.5 | 2.4 |
+| f32 → bf16 | 41.3 | 22.9 | 60.5 | 14.8 (the `rne_bf16` compute) |
+
+- **Write stream.** Writes alone fell from 55.9 µs (contiguous) to 39.2 µs.
+- **Bound.** The full time is about reads alone plus writes alone. Both streams share one saturated resource: DRAM at
+  ~416–430 GB/s, which is 81–84% of the 512 GB/s spec and the rate each stream reaches alone. The op is DRAM-bound in
+  both directions.
+
 ### Perf lamps
 
 | Lamp | Why the default may be wrong here | Nearby alternative to measure |
@@ -216,7 +259,7 @@ That is route congestion on NoC1, not DRAM, and it is what affinity removes.
 
 | Stage | Format | Mechanism | Notes |
 |-------|--------|-----------|-------|
-| DRAM `x` → L1 | holder(src) tile pages: Float32 4096 B / Float16_b 2048 B / Int32 4096 B | reader (NCRISC, NoC0, `ttnn.ReaderConfigDescriptor()`): TensorAccessor page reads into `cb_input_tiles` | page ids `[start_tile, start_tile + core_tiles)` |
+| DRAM `x` → L1 | holder(src) tile pages: Float32 4096 B / Float16_b 2048 B / Int32 4096 B | reader (NCRISC, NoC0, `ttnn.ReaderConfigDescriptor()`): TensorAccessor page reads into `cb_input_tiles` | page ids from the core's page walk (contiguous, or one DRAM column's banks since R5) |
 | `cb_input_tiles` → DEST | Float32 / Int32: unpacked **straight to DEST** (`UnpackToDestMode.UnpackToDestFp32` on `cb_input_tiles`); Float16_b: unpacker → srcA → datacopy into fp32 DEST (exact) | chain `CopyTile` | `fp32_dest_acc_en = True` for every recipe |
 | DEST → DEST | fp32 / int32 lanes | the recipe's DEST-only chain elements (Phase 0: none for `copy`, `Typecast<Float32, Float16_b>` for `rne_bf16`) | every value is exactly representable in holder(dst) before it is packed |
 | DEST → `cb_output_tiles` | holder(dst) | chain `PackTile` | the packer never has to round: values reaching a Float16_b pack are bf16-exact |
@@ -238,7 +281,7 @@ That is route congestion on NoC1, not DRAM, and it is what affinity removes.
 |-------|-------|
 | Work unit | a block: `block_tiles` consecutive tiles of the flattened `tile` axis |
 | Grid | `grid = device.compute_with_storage_grid_size()`, `grid_cores = grid.x * grid.y`; the core set is `ttnn.num_cores_to_corerangeset(num_cores, grid, row_wise=True)`, iterated with `ttnn.corerange_to_cores(core_set, None, True)` |
-| Per-core work | core *k* (in that order) owns tiles `[start_tile, start_tile + core_tiles)` with `start_tile = k * tiles_per_core` and `core_tiles = min(tiles_per_core, num_tiles - start_tile)` |
+| Per-core work | range *k* is positions `[k * tiles_per_core, ...)` (`core_tiles = min(tiles_per_core, num_tiles - k * tiles_per_core)`) of the page order: contiguous pages, or (R5, multi-block regime, DRAM input) the pages grouped by DRAM column (`core_segments`, `range_group`); `affinity_cores` picks the core that runs it |
 | Remainder | only the last core may be short; `num_blocks_this_core = ceil(core_tiles / block_tiles)`, `last_block_extent = core_tiles - (num_blocks_this_core - 1) * block_tiles` |
 | Tile geometry | `num_tiles = x.buffer_num_pages()`, which equals `prod(shape[:-2]) * ceil(H/32) * ceil(W/32)` per image (rank-1 `(W,)`: `H = 1`). Assert `out.buffer_num_pages() == num_tiles`. Never `floor` and never `batch*H // 32` |
 | Kernel binaries | **one** reader, **one** compute and **one** writer kernel descriptor over the whole core set. Every per-core quantity (`start_tile`, `core_tiles`, `num_blocks_this_core`) is a runtime arg; `block_tiles` is a runtime arg with one value for all cores. Compile-time args are only those uniform across cores (CB indices, the recipe id, accessor args) |
@@ -259,7 +302,10 @@ That is route congestion on NoC1, not DRAM, and it is what affinity removes.
 | `cb_depth_blocks` | `min(BUFFER_DEPTH_BLOCKS, num_blocks_per_core)` |
 | `read_depth` | `cb_depth_blocks` if `num_blocks_per_core ≤ cb_depth_blocks` (all reads up front) else `max(1, cb_depth_blocks − 1)`; ≤ 15 |
 | `walk_offset(k)` | `((k // (nb / g)) % g) % core_tiles`, `g = gcd(tiles_per_core, nb)`, `nb` = DRAM banks (0 with `BANK_STAGGER` off) |
-| range → core | `affinity_cores(...)`: a permutation of the row-major core set (identity with `BANK_AFFINITY` off or below `BANK_AFFINITY_MIN_TILES`) |
+| range → core | `affinity_cores(...)`: a permutation of the row-major core set (identity with `BANK_AFFINITY` off or below `BANK_AFFINITY_MIN_TILES`), from per-range pages per bank |
+| `RANGE_ORDER`, `AFFINITY_ROWS` | constants, R5 = `"dram_column"` (alternatives `"page"`, `"bank"`) and off (column-distance affinity) |
+| `group` | `range_group(...)`: banks per DRAM column (consecutive banks with the same nearest worker column) when `RANGE_ORDER = "dram_column"`, x is in DRAM and `group < tiles_per_core ≤ group * (num_tiles // nb)`; else `nb` (contiguous pages) |
+| page walk | `core_segments(...)`: per range, two `(page, count, run_pos)` segments (runtime args); `group`, `skip = nb - group` are compile-time (`walk_ct_args`) |
 
 **Why not `ttnn.split_work_to_cores`.** It spreads any count over the whole grid in two core groups (q+1 and q
 tiles). The rule above gives the same makespan (`ceil(num_tiles / grid_cores)` tiles on the busiest core) on fewer

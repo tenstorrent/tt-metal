@@ -384,7 +384,6 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
 
     # One worker named nearest to each DRAM bank (the bank count is its length); sets the stagger and the affinity.
     anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)  # nearest the read ports
-    write_anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)  # the write ports
     num_dram_banks = len(anchors)
     group = range_group(
         RANGE_ORDER,
@@ -394,6 +393,10 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
         x.memory_config().buffer_type == ttnn.BufferType.DRAM,
     )
     segments = core_segments(num_tiles, tiles_per_core, num_cores, num_dram_banks, group)
+    rows = AFFINITY_ROWS and group < num_dram_banks
+    # The write ports' anchors only feed the route-length model; the device caches one NoC's anchors at a time, so
+    # they are queried only when that model is on.
+    write_anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1) if rows else anchors
     placed = affinity_cores(
         tuple(pages_per_bank for _, pages_per_bank in segments),
         grid.x,
@@ -403,7 +406,7 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
         in_page,
         out_page,
         BANK_AFFINITY and tiles_per_core >= BANK_AFFINITY_MIN_TILES,
-        AFFINITY_ROWS and group < num_dram_banks,
+        rows,
     )
     cores = [ttnn.CoreCoord(x, y) for x, y in placed]
     core_set = ttnn.num_cores_to_corerangeset(num_cores, grid, True)  # the same row-major cores, permuted above

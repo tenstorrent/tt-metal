@@ -21,3 +21,5 @@
 {"event":"test_run","status":"pass","test":"test_aten_typecast.py","result":"464 passed, 9 skipped","ts":"2026-12-03T23:16:42+00:00"}
 {"event":"test_run","status":"pass","test":"ablation at (1,1,2048,2048)","note":"column order: full 58.5 ~= reads-alone 18.9 + writes-alone 39.2 (bf16->f32); f32->bf16 full 60.5, reads 41.3, writes 22.9, compute-only 14.8: DRAM aggregate ~416-430 GB/s binds both directions","ts":"2026-12-03T23:33:44+00:00"}
 {"event":"fix_applied","text":"walk group/skip as named compile-time args so the contiguous walk compiles to R3 page increment; partition re-verified; acceptance 464 pass, sweep 92 pass, golden slice 6 + regression 10 pass","ts":"2026-12-03T23:33:44+00:00"}
+{"event":"test_run","status":"pass","test":"final: acceptance+precision 496 pass; sweep subset 26 pass; perf large 58.43/60.26, prefill_3072 6.26/6.21","ts":"2026-12-03T23:36:59+00:00"}
+{"event":"outcome","refinement":5,"status":"[x]","summary":"DRAM-column-major ranges: bf16->f32 -14.6%, equal-page -8..9%, f32->bf16 flat; now DRAM-bound (~416-430 GB/s, full = reads-alone + writes-alone)","ts":"2026-12-03T23:36:59+00:00"}
