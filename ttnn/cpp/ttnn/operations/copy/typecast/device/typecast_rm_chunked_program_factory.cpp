@@ -219,51 +219,48 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
     // Field values carried over from the legacy ComputeConfigDescriptor: math_fidelity=HiFi4,
     // fp32_dest_acc_en, bfp8_pack_precise, math_approx_mode=false. dst_full_sync_en was left at its
     // legacy default (false) = double_buffer_dest true, which is also the Metal 2.0 default.
-    const auto make_compute = [&](const KernelSpecName& id) {
-        return KernelSpec{
-            .unique_id = id,
-            .source = path,
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
-                 DFBBinding{
-                     .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-            .compile_time_args =
-                {{"per_core_block_dim", 1u},
-                 {"in_data_format",
-                  typecast_kernel_data_format(
-                      datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
-                 {"out_data_format",
-                  typecast_kernel_data_format(
-                      datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
-            .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
-            // No bfp_pack_precision_mode on Quasar (TT-2.x.x; MXFP replaces BFP). WH/BH keep the
-            // legacy config, with the BFP pack knob in config_1xx.
-            .hw_config = [&]() -> ComputeHardwareConfig {
-                if (device->arch() == tt::ARCH::QUASAR) {
-                    return ComputeHardwareConfig{
-                        .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
-                        .sfpu_precision_mode = tt::tt_metal::Precision::Precise,  // legacy math_approx_mode = false
-                        .enable_32_bit_dest = args.fp32_dest_acc_en,
-                        .unpack_modes = unpack_modes,
-                    };
-                }
+    const KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = path,
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .compile_time_args =
+            {{"per_core_block_dim", 1u},
+             {"in_data_format",
+              typecast_kernel_data_format(
+                  datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
+             {"out_data_format",
+              typecast_kernel_data_format(
+                  datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        // No bfp_pack_precision_mode on Quasar (TT-2.x.x; MXFP replaces BFP). WH/BH keep the
+        // legacy config, with the BFP pack knob in config_1xx.
+        .hw_config = [&]() -> ComputeHardwareConfig {
+            if (device->arch() == tt::ARCH::QUASAR) {
                 return ComputeHardwareConfig{
                     .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
                     .sfpu_precision_mode = tt::tt_metal::Precision::Precise,  // legacy math_approx_mode = false
                     .enable_32_bit_dest = args.fp32_dest_acc_en,
                     .unpack_modes = unpack_modes,
-                    .config_1xx =
-                        ComputeHardwareConfig::Compute1XXConfig{
-                            .bfp_pack_precision_mode = args.bfp8_pack_precise ? tt::tt_metal::Precision::Precise
-                                                                              : tt::tt_metal::Precision::Approximate,
-                        },
                 };
-            }(),
-        };
+            }
+            return ComputeHardwareConfig{
+                .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .sfpu_precision_mode = tt::tt_metal::Precision::Precise,  // legacy math_approx_mode = false
+                .enable_32_bit_dest = args.fp32_dest_acc_en,
+                .unpack_modes = unpack_modes,
+                .config_1xx =
+                    ComputeHardwareConfig::Compute1XXConfig{
+                        .bfp_pack_precision_mode = args.bfp8_pack_precise ? tt::tt_metal::Precision::Precise
+                                                                          : tt::tt_metal::Precision::Approximate,
+                    },
+            };
+        }(),
     };
 
-    Group<KernelSpec> kernels = {reader, writer, make_compute(COMPUTE)};
+    Group<KernelSpec> kernels = {reader, writer, compute};
     Group<WorkUnitSpec> work_units;
     if (!core_group_1.ranges().empty()) {
         work_units.push_back(WorkUnitSpec{
