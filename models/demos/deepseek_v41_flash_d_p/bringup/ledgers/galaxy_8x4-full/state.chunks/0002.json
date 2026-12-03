@@ -2853,6 +2853,40 @@
   },
   "waiting": null
  },
+ "NB.2": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "bff767bb79b4da3cbb1624d807f46137cd43e525",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "ca2ae7ad-174e-4477-9401-788060ba9873"
+  },
+  "attempt": 1,
+  "history": [
+   {
+    "status": "REJECTED",
+    "t": "2026-12-03T19:23:36"
+   }
+  ],
+  "reason": [
+   "rejected by the owner on the A/B report /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/ab/NB.2/table.md; reverted 20 files (old path)"
+  ],
+  "role": "perf",
+  "status": "REJECTED",
+  "waiting": null
+ },
  "NC.1": {
   "agent": {
    "defs": {
