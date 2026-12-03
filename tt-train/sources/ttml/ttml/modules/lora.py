@@ -24,7 +24,7 @@ from .linear import (
     sum_tp_partials,
 )
 from .module_base import AbstractModuleBase, ModuleDict, ModuleList
-from .parameter import Buffer, Parameter
+from .parameter import Parameter
 from _ttml.modules import RunMode
 
 
@@ -38,6 +38,9 @@ class LoraBlocks:
     ``lora_A`` stacks the ``A_i`` (``[n*r, in]``), and ``lora_B`` holds each ``B_i`` in its block's rows
     (``[out, r]``). The rows of the blocks that aren't adapted stay zero. Without blocks, a fused layer gets one
     adapter over all its rows, whose ``A`` its projections share.
+
+    A column-parallel layer splits every block evenly across its TP devices, each device holding its share of each
+    block in order (``[Q_d; K_d; V_d]``), as the layer's ``fused_segments`` declares. Its blocks must be those segments.
     """
 
     rows: tuple[int, ...]
@@ -81,7 +84,8 @@ class LoraConfig:
             match (see ``LoraBlocks``): each adapted block of such a layer gets
             its own adapter, as a separate projection would. A matching layer
             that no pattern here matches gets one adapter over all its rows.
-            Single-device ``LinearLayer`` only.
+            ``LinearLayer`` and ``ColumnParallelLinear`` (whose
+            ``fused_segments`` must be the blocks' rows).
     """
 
     rank: int = 8
@@ -138,6 +142,24 @@ def _create_block_constants(blocks: LoraBlocks, rank: int):
     return _constant(expand), _constant(mask)
 
 
+def _block_constants(blocks: LoraBlocks, rank: int, shared: dict | None) -> tuple:
+    """``_create_block_constants`` for *blocks*, made once per model: *shared* holds them by blocks and rank. A layer
+    keeps them in a tuple, which is neither a parameter nor a buffer, so no checkpoint holds them: they never change,
+    and on a column-parallel layer their shape depends on the TP size."""
+    constants = shared if shared is not None else {}
+    key = (blocks, rank)
+    if key not in constants:
+        constants[key] = _create_block_constants(blocks, rank)
+    return constants[key]
+
+
+def _block_diagonal(lora_B, constants: tuple):
+    """``lora_B`` (``[out, r]``) laid out block-diagonally (``[out, n*r]``): each row keeps only its block's ``r``
+    columns, so it adds up only what its own ``A_i`` produced."""
+    expand, mask = constants
+    return ttml.ops.binary.mul(ttml.ops.linear.linear(lora_B, expand, None), mask)
+
+
 def lora_b_layout(base_weight: Parameter) -> dict:
     """The checkpoint layout declarations of ``base_weight`` that describe its output rows (dim 2): a fused segment
     order and a padded vocab's logical extent. lora_B's rows add onto those rows shard by shard, so lora_B is laid out
@@ -153,9 +175,9 @@ class LoraLinear(AbstractModuleBase):
 
     With ``blocks``, the layer is fused and each adapted block has its own adapter (``LoraBlocks``). The update then
     takes ``lora_B`` laid out block-diagonally (``(out, n*r)``), so that block ``i``'s rows only see the columns of
-    ``linear(x, lora_A)`` that ``A_i`` produces. It's built each forward from two constant buffers, ``lora_expand``
-    and ``lora_mask``, which ``shared`` (a dict) lets the layers of one model share. The masked entries get no
-    gradient, so the rows of blocks that aren't adapted stay zero.
+    ``linear(x, lora_A)`` that ``A_i`` produces. It's built each forward from two constants (``_block_constants``),
+    which ``shared`` (a dict) lets the layers of one model share. The masked entries get no gradient, so the rows of
+    blocks that aren't adapted stay zero.
     """
 
     def __init__(
@@ -187,13 +209,7 @@ class LoraLinear(AbstractModuleBase):
             if sum(blocks.rows) != self.out_features:
                 raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {self.out_features}")
             slots = sum(blocks.adapted)
-            constants = shared if shared is not None else {}
-            key = (blocks, config.rank)
-            if key not in constants:
-                constants[key] = _create_block_constants(blocks, config.rank)
-            expand, mask = constants[key]
-            self.lora_expand = Buffer(expand)
-            self.lora_mask = Buffer(mask)
+            self._block_constants = _block_constants(blocks, config.rank, shared)
 
         self.lora_A = Parameter(_create_lora_A(self.in_features, slots * config.rank))
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features))
@@ -212,8 +228,7 @@ class LoraLinear(AbstractModuleBase):
     def _lora_B(self):
         if self.blocks is None:
             return self.lora_B.tensor
-        expanded = ttml.ops.linear.linear(self.lora_B.tensor, self.lora_expand.tensor, None)
-        return ttml.ops.binary.mul(expanded, self.lora_mask.tensor)
+        return _block_diagonal(self.lora_B.tensor, self._block_constants)
 
 
 class LoraColumnParallelLinear(AbstractModuleBase):
@@ -221,9 +236,19 @@ class LoraColumnParallelLinear(AbstractModuleBase):
 
     lora_A is replicated (full in_features).
     lora_B is column-sharded on dim 2 (out_features split across TP devices).
+
+    With ``blocks`` each adapted block of the fused layer has its own adapter, as ``LoraLinear``'s do. Every device
+    holds its share of each block's rows (``[Q_d; K_d; V_d]``, the layer's ``fused_segments``), so every device lays
+    its rows of ``lora_B`` out block-diagonally with the same constants: those of the blocks divided by the TP size.
     """
 
-    def __init__(self, base_layer: ColumnParallelLinear, config: LoraConfig):
+    def __init__(
+        self,
+        base_layer: ColumnParallelLinear,
+        config: LoraConfig,
+        blocks: LoraBlocks | None = None,
+        shared: dict | None = None,
+    ):
         super().__init__()
 
         self.in_features = base_layer.in_features
@@ -232,6 +257,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.sequence_parallel = base_layer.sequence_parallel
         self.axis_name = base_layer.axis_name
         self.cluster_axis = base_layer.cluster_axis
+        self.blocks = blocks
 
         self.dropout_prob = config.lora_dropout
         self.scaling = config.alpha / math.sqrt(config.rank) if config.use_rslora else config.alpha / config.rank
@@ -244,7 +270,25 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         if self.bias is not None:
             self.bias.tensor.set_requires_grad(config.is_bias_trainable)
 
-        self.lora_A = Parameter(_create_lora_A(self.in_features, config.rank))
+        slots = 1
+        if blocks is not None:
+            if sum(blocks.rows) != self.out_features:
+                raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {self.out_features}")
+            tp = ttml.mesh().axis_size(self.axis_name)
+            declared = (getattr(self.weight, "checkpoint_layout", None) or {}).get("fused")
+            segments = tuple(int(s) for s in declared[1]) if declared is not None else None
+            if tp > 1 and segments != blocks.rows:
+                raise ValueError(
+                    f"LoraBlocks rows {blocks.rows} on a column-parallel layer split over {tp} devices need the layer "
+                    f"to declare the same fused_segments (it declares {segments}): that is how its rows sit per device"
+                )
+            if any(rows % tp for rows in blocks.rows):
+                raise ValueError(f"LoraBlocks rows {blocks.rows} do not split evenly over {tp} devices")
+            slots = sum(blocks.adapted)
+            local = LoraBlocks(tuple(rows // tp for rows in blocks.rows), blocks.adapted)
+            self._block_constants = _block_constants(local, config.rank, shared)
+
+        self.lora_A = Parameter(_create_lora_A(self.in_features, slots * config.rank))
         # Its output feeds only this rank's rows of lora_B, so its gradient is a partial sum across tp.
         mark_partial(self.lora_A, self.axis_name)
         lora_B_mapper = ttml.mesh().axis_mapper(self.axis_name, tdim=2)
@@ -265,7 +309,10 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             lora_input = ttml.ops.dropout.dropout(x, self.dropout_prob)
         h = ttml.ops.linear.linear(lora_input, self.lora_A.tensor, None)
-        lora_update = ttml.ops.linear.linear(h, self.lora_B.tensor, None)
+        lora_B = (
+            self.lora_B.tensor if self.blocks is None else _block_diagonal(self.lora_B.tensor, self._block_constants)
+        )
+        lora_update = ttml.ops.linear.linear(h, lora_B, None)
         if self.gather_output:
             lora_update = gather_features(lora_update, self.cluster_axis)
         return base + lora_update * self.scaling
@@ -412,12 +459,12 @@ class LoraModel(AbstractModuleBase):
                 layer_blocks = next((b for p, b in blocks if p.search(full_name)), None)
                 if layer_blocks is None:
                     lora_layer = lora_cls(child, config)
-                elif type(child) is LinearLayer:
-                    lora_layer = LoraLinear(child, config, layer_blocks, shared)
+                elif type(child) in (LinearLayer, ColumnParallelLinear):
+                    lora_layer = lora_cls(child, config, layer_blocks, shared)
                 else:
                     raise RuntimeError(
-                        f"Cannot give '{full_name}' an adapter per block: target_blocks applies to LinearLayer only, "
-                        f"not '{type(child).__name__}'"
+                        f"Cannot give '{full_name}' an adapter per block: target_blocks applies to LinearLayer and "
+                        f"ColumnParallelLinear, not '{type(child).__name__}'"
                     )
 
                 if isinstance(module, ModuleList):

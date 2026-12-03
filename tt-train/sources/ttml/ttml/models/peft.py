@@ -409,9 +409,10 @@ def lora_targets(
     """``(target_modules, target_blocks)`` for ``ttml.modules.LoraConfig`` that adapt the HF projections named
     *hf_modules* (``q_proj``, ``v_proj``, ...) of a model with HF layout *layout*.
 
-    A fused layer gets ``LoraBlocks``, an adapter per projection as PEFT has, when *per_projection* (single-device
-    ``LinearLayer`` models); otherwise one adapter over all its rows, which then needs every projection it holds
-    named. Module names are relative to the model ``LoraModel`` wraps."""
+    A fused layer gets ``LoraBlocks``, an adapter per projection as PEFT has, when *per_projection* (the default: a
+    single-device ``LinearLayer`` or a tensor-parallel ``ColumnParallelLinear``); otherwise one adapter over all its
+    rows, which then needs every projection it holds named. Module names are relative to the model ``LoraModel``
+    wraps."""
     from ttml.modules import LoraBlocks
 
     wanted = set(hf_modules)
