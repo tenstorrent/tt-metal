@@ -70,12 +70,23 @@ EPILOGUE_BLOCK_TILES = 4
 # one SFPU Addcmul, one pack, at one DEST lane under fp32 half-sync). Calibrated from an epilogue-only ablation
 # (CKL_ELTWISE_CHAIN_SKIP_COMPUTE on vs off).
 EPILOGUE_CYCLES_PER_TILE = 300
+# Split ranking: price the trailing epilogue traffic (the last block's output + its residual rows not prefetched during
+# the walk) on every call (op_design.md, Work-split rule: True). False (measured, the default): only where the seed
+# priced its trailing output (prices_trailing_output: output-heavy, R1g-walkable shapes). Priced everywhere, the term
+# grows with block_m and outweighs the operand line streams the cost model under-prices, so tall splits took 4-row
+# M-blocks that re-deliver B per block: Wan2.2 480p 2597 -> 1934 us, 720p 5872 -> 4395, FLUX.2-dev M = 8192
+# 1806 -> 1358, klein M = 8192 480 -> 466; the other model calls unchanged.
+PRICE_TRAILING_EPILOGUE = False
 # The reader's non-blocking residual prefetch: at most this many residual (+ full gate) tile rows issued after each
 # K delivery, into free slots only (a K delivery never waits on residual space).
 PREFETCH_ROWS_PER_DELIVERY = 1
 
 # ---- Blocking knobs ----
-BLOCK_K_FLOOR = 8  # smallest K-block the solve accepts (clamped to tensor_k_tiles)
+# Smallest K-block the solve accepts (clamped to tensor_k_tiles). 4 (op_design.md lamp "BLOCK_K_FLOOR"): with the
+# residual stream and the always-fp32 cb_partials in L1, a floor of 8 forced Qwen wo 4096^3 (LoFi) into two M-blocks
+# per core (B delivered twice): 654.7 -> 523.0 us at 4 (one 13 x 12 block on 10 x 11); the other model calls within 1%
+# (Wan 480p 1933.8 -> 1955.2, 720p 4395.4 -> 4354.9). 2 is too fine (Wan 480p 3153 us: 54 K-blocks of 3).
+BLOCK_K_FLOOR = 4
 # Precision knob, 16-bit DEST only: the longest K chain accumulated inside DEST before the packer
 # folds it into cb_partials (packer L1 accumulation). A bf16 DEST running sum swamps small addends,
 # so the error grows with the in-DEST chain: K = 16384 as one 171-tile K-block measured rel-RMS 0.185
@@ -1800,8 +1811,10 @@ def plan(a, b, out, fp32_dest_acc_en, device, residual, gate, bias=None, math_fi
     gx, gy = grid_size.x, grid_size.y
     budget = l1_cb_budget(device, [t for t in (a, b, out, residual, gate, bias) if t is not None])
     # The trailing epilogue traffic (the last block's output + the residual rows not prefetched) is priced on every
-    # call of this op (op_design.md, Work-split rule).
-    geom = replace(geom, price_trailing_output=True)
+    # call of this op (op_design.md, Work-split rule); PRICE_TRAILING_EPILOGUE False falls back to the seed's scope
+    # (output-heavy, R1g-walkable shapes only: prices_trailing_output).
+    trailing = PRICE_TRAILING_EPILOGUE or prices_trailing_output(geom, gx, budget)
+    geom = replace(geom, price_trailing_output=trailing)
     grid, blocking = choose_split(geom, gx, gy, budget)
     return geom, grid, blocking, (gx, gy)
 
