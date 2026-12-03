@@ -593,6 +593,32 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
             plan->relay_rings_offset,
             inputs.arena_bytes);
         plan->relay_depth = static_cast<uint32_t>(depth);
+        {  // (pone hang track: combine_program.hpp)
+            auto on = [](const char* name) {
+                const char* e = std::getenv(name);
+                return e != nullptr && std::string(e) == "1";
+            };
+            plan->relay_zero_first = on("DS41_COMBINE_RELAY_ZERO_FIRST");
+            plan->relay_diag = on("DS41_COMBINE_RELAY_DIAG");
+            if (const char* e = std::getenv("DS41_COMBINE_RELAY_PROVOKE_US"); e != nullptr && *e != '\0') {
+                plan->relay_provoke_cycles =
+                    static_cast<uint32_t>(std::atoll(e)) * 1350u;  // (Blackhole AICLK ~1.35 GHz)
+            }
+            if (plan->relay_zero_first && plan->accumulators_on_ports) {
+                log_warning(
+                    tt::LogOp,
+                    "routed_experts_combine: DS41_COMBINE_RELAY_ZERO_FIRST has no effect with the accumulators on the "
+                    "ports (the port writer does not count in on the zero gate there)");
+            }
+            if (plan->relay_zero_first || plan->relay_diag || plan->relay_provoke_cycles) {
+                log_info(
+                    tt::LogOp,
+                    "routed_experts_combine: relay1d zero_first {} diag {} provoke_cycles {}",
+                    plan->relay_zero_first,
+                    plan->relay_diag,
+                    plan->relay_provoke_cycles);
+            }
+        }
         log_info(
             tt::LogOp,
             "routed_experts_combine: relay1d: {} sub-rings x {} slots of {} B a relay port at arena offset {} (arena "
@@ -907,7 +933,11 @@ CombineHandles add_combine_program(
             {names::kOutputCb, kCbOut},
             {names::kRowTiles, row_tiles},
             {names::kRelayDepth, plan.relay_depth},
-            {names::kRelayRingsOffset, plan.relay_rings_offset}};
+            {names::kRelayRingsOffset, plan.relay_rings_offset},
+            {names::kRelayInputsMax, plan.relay_inputs_max},
+            {names::kRelayZeroFirst, plan.relay_zero_first ? 1u : 0u},
+            {names::kRelayDiag, plan.relay_diag ? 1u : 0u},
+            {names::kRelayProvokeCycles, plan.relay_provoke_cycles}};
         // (positional compile-time args: the accessor args - the output's, the device plan's, the routed-header
         // cache's and the per-chip accumulator table's; without per_chip_accumulator_table the plan's stands in,
         // unread)
