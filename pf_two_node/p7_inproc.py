@@ -131,7 +131,10 @@ class PInProc:
         st["after_runtime_weights"] = MP.dram(mesh_device)
         kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=params)
         st["after_kv_slots"] = MP.dram(mesh_device)
-        runtime.compile(kv)
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+        with store_api.paused():  # (pone ST-1: the warm-up chunks are no request; nothing goes to a store)
+            runtime.compile(kv)
         st["after_compile"] = MP.dram(mesh_device)
         self.mem_stages = st
         self.log(f"P7 P memory stages {MP.dumps(st)}")

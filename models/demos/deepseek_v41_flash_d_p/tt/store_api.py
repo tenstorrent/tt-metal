@@ -30,6 +30,8 @@ Nothing here imports ttnn: the store objects are built by the process that owns 
 
 from __future__ import annotations
 
+import contextlib
+
 from .settings import settings
 
 ROLES = ("latents", "keys")
@@ -129,6 +131,17 @@ class SlabStore(Store):
 
 # ---- the process's store (one: P runs one request at a time; ST-5 binds per user)
 _ACTIVE = [None]
+_PAUSED = [0]
+
+
+@contextlib.contextmanager
+def paused():
+    """P chunks that are no request (the runtime's warm-up compile, adapter.compile: junk rows into slot 0) publish nothing."""
+    _PAUSED[0] += 1
+    try:
+        yield
+    finally:
+        _PAUSED[0] -= 1
 
 
 def install(store: Store | None) -> Store | None:
@@ -146,7 +159,7 @@ def publish(role: tuple, rows_dev, lo: int, hi: int) -> bool:
     """tt/compressor.TtServedRows.write's hook: under STORE=paged the chunk's rows of ``role`` = ("latents" | "keys",
     KV source layer) go to the installed store too. -> True when a store took them. STORE=slab: nothing (the default
     path is bit-identical: no op is enqueued)."""
-    if mode() != "paged":
+    if mode() != "paged" or _PAUSED[0]:
         return False
     st = _ACTIVE[0]
     if st is None:

@@ -487,6 +487,8 @@ def test_store_api_slab_default_publishes_nothing(fk, monkeypatch):
     monkeypatch.setenv("DS41_STORE", "paged")
     with pytest.raises(RuntimeError, match="no store is installed"):
         store_api.publish(("latents", 2), object(), 0, 64)
+    with store_api.paused():  # (the runtime's warm-up compile: no request, nothing published, no store needed)
+        assert store_api.publish(("latents", 2), object(), 0, 64) is False
     s = store_api.SlabStore()
     store_api.install(s)
     s.bind(3, 1, 0, 4096)
