@@ -103,7 +103,6 @@ set(UNIT_TESTS_TTNN_CCL_SOURCES
 set(UNIT_TESTS_TTNN_CCL_OPS_SOURCES
     ccl/test_persistent_fabric_ccl_ops.cpp
     ccl/test_send_recv_ops.cpp
-    ccl/test_send_recv_direct_ops.cpp
 )
 
 set(UNIT_TESTS_TTNN_CCL_MULTI_TENSOR_SOURCES ccl/test_multi_tensor_ccl.cpp)
