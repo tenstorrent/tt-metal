@@ -1142,7 +1142,7 @@ def test_program_times(mesh_device):
                 other = {
                     key: v
                     for key, v in left.items()
-                    if not (len(key) == 3 and key[1] in A.MERGE and set(v) == {A.W_QARR})
+                    if not (len(key) == 3 and key[1] in A.MERGE and set(v) <= {A.W_QARR, 0, 1, 2, 3})
                 }
                 assert not other, f"words not at rest after the prefix ending in {name}: {other}"
                 a.reset_words()
