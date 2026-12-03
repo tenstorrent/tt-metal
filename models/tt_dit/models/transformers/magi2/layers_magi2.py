@@ -92,6 +92,48 @@ MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 # The all-gathers of the TP all-reduce and of the MoE rows with tt_dit's row-count hyperparameters (more workers per
 # link, chunked syncs) instead of the op defaults: no gain (job 251199), off; MAGI2_CCL_HYPER=1. Data movement only.
 CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "0") == "1"}
+# a38: the reduce-scatters / all-gathers of the TP all-reduce and of the MoE rows (bf16) as ttnn.reduce_scatter /
+# ttnn.all_gather instead of the experimental *_async ops through the CCLManager. The same ring kernels; the
+# reduce-scatter stages through an input-shaped tiled intermediate (the async op without persistent buffers takes the
+# chunk-paged one, slower for bf16) and the ops own their semaphores. "rs_workers": workers per link of the
+# reduce-scatters (either op; the manager's default 2). Bit-identical (the same per-device sum order: test_ccl_perf).
+# MAGI2_CCL_OPS=rs,ag (or 0), MAGI2_CCL_RS_WORKERS; toggled by the pass test's A/B (a38rs, a38ag, a38ccl, a38rsw).
+_CCL_ENV = os.environ.get("MAGI2_CCL_OPS", "0")
+CCL_OPS = {"rs": "rs" in _CCL_ENV.split(","), "ag": "ag" in _CCL_ENV.split(","),
+           "rs_workers": int(os.environ.get("MAGI2_CCL_RS_WORKERS", "0"))}  # fmt: skip
+
+
+def reduce_scatter(ccl, x: ttnn.Tensor, *, dim: int, mesh_axis: int) -> ttnn.Tensor:
+    """ccl.reduce_scatter(x, dim, mesh_axis) (bf16 sums over the axis), or ttnn.reduce_scatter with CCL_OPS["rs"]."""
+    w = CCL_OPS["rs_workers"] or None
+    if CCL_OPS["rs"] and tuple(ccl.mesh_device.shape)[mesh_axis] > 1 and len(x.shape) == 4:
+        try:
+            return ttnn.reduce_scatter(x, dim, cluster_axis=mesh_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                       num_links=ccl.num_links, topology=ccl.reduce_scatter_topology,
+                                       num_workers_per_link=w)  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - any rejection: the manager's op from then on
+            CCL_OPS["rs"] = False
+            logger.warning(f"ttnn.reduce_scatter failed, using reduce_scatter_minimal_async: {type(e).__name__}: {e}")
+    if w is not None and tuple(ccl.mesh_device.shape)[mesh_axis] > 1 and len(x.shape) == 4:
+        return ttnn.experimental.reduce_scatter_minimal_async(
+            x, persistent_output_buffers=None, barrier_semaphore=ccl.get_barrier_semaphore(mesh_axis), dim=dim,
+            multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(mesh_axis), num_links=ccl.num_links,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=ccl.reduce_scatter_topology, cluster_axis=mesh_axis,
+            **{**ccl.get_rs_hyperparams(x.shape), "num_workers_per_link": w},
+        )  # fmt: skip
+    return ccl.reduce_scatter(x, dim=dim, mesh_axis=mesh_axis)
+
+
+def all_gather(ccl, x: ttnn.Tensor, *, dim: int, mesh_axis: int, use_hyperparams: bool = False) -> ttnn.Tensor:
+    """ccl.all_gather(x, dim, mesh_axis), or ttnn.all_gather with CCL_OPS["ag"] (data movement either way)."""
+    if CCL_OPS["ag"] and tuple(ccl.mesh_device.shape)[mesh_axis] > 1 and len(x.shape) == 4:
+        try:
+            return ttnn.all_gather(x, dim, cluster_axis=mesh_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   num_links=ccl.num_links, topology=ccl.topology)  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - any rejection: the manager's op from then on
+            CCL_OPS["ag"] = False
+            logger.warning(f"ttnn.all_gather failed, using all_gather_async: {type(e).__name__}: {e}")
+    return ccl.all_gather(x, dim=dim, mesh_axis=mesh_axis, use_hyperparams=use_hyperparams)
 
 
 def _narrow_config(x: ttnn.Tensor, w: ttnn.Tensor, dtype):
@@ -224,10 +266,10 @@ class MeshLayout:
         if self.tp == 1:
             return x
         x = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
-        x = self.ccl_manager.reduce_scatter(x, dim=3, mesh_axis=self.tp_axis)
+        x = reduce_scatter(self.ccl_manager, x, dim=3, mesh_axis=self.tp_axis)
         if self.rs_only:
             return x
-        return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
+        return all_gather(self.ccl_manager, x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
     def tp_sum(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """Exact-fp32 sum over the tensor-parallel axis of small fp32 partials x [1, 1, R, W] (row statistics), the
@@ -305,7 +347,7 @@ class MeshLayout:
         )  # fmt: skip
         if self.rs_only:
             return out
-        return ccl.all_gather(out, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
+        return all_gather(ccl, out, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
     def replicated(self, x: torch.Tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
         return tensor.from_torch(x, device=self.mesh_device, dtype=dtype, layout=layout)

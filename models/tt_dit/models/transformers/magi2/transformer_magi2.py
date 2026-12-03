@@ -1388,9 +1388,10 @@ class CoreMultiHeadMoE(Module):
         if sec:
             sec.mark("route_topk_weights")
         # Every row of the ring for this head group; then this device's experts on all of them.
+        from . import layers_magi2 as lm
         from .layers_magi2 import CCL_HYPER
 
-        x_all = lay.ccl_manager.all_gather(x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
+        x_all = lm.all_gather(lay.ccl_manager, x_heads, dim=2, mesh_axis=lay.sp_axis, use_hyperparams=CCL_HYPER["on"])
         w_bf16 = to_bf16(weights)
         mm = lambda t, w, dt=ttnn.float32: ttnn.matmul(t, w, dtype=dt, compute_kernel_config=self.compute)  # noqa: E731
         wl = self._local_weights(w_bf16) if MOE_A2A["on"] and lay.sp > 1 else None
@@ -1405,7 +1406,7 @@ class CoreMultiHeadMoE(Module):
             combined = self._fused_experts(x_all, wl, mask)
             if sec:
                 sec.mark("combine")
-            out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
             if sec:
                 sec.mark("reduce_scatter")
             return _heads(out, hl, d, False) if merge else out
