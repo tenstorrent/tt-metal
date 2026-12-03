@@ -255,17 +255,27 @@ tt-metal pins each device worker thread to one CPU the process may run on, takin
 share a host with the same CPU mask therefore pin their workers onto the same cores: four ranks of eight devices each
 put 32 slow-dispatch write threads on CPUs 0-7.
 
-By default (`--rank-cpu-binding auto`), when MPI leaves ranks unbound, each rank starts through
-`rank_cpu_binding.py`. It splits the host's CPUs into whole physical cores, gives each local rank a disjoint share
-of every NUMA node's cores, and runs the program pinned there. It does not split on a host with one rank, or when the
-ranks would get fewer than two cores each, as in oversubscribed CPU-only runs. When `--mpi-args` already binds ranks
-(`--bind-to core`, rankfile slots), tt-run leaves MPI's binding alone. The script runs with the same Python as
-tt-run, from the same path, so every host needs that path.
+With `--mesh-graph-descriptor`, Phase 1 gives each rank its own cores in the rankfile it writes, and Open MPI binds
+the rank to them in Phase 2. Every Phase 1 process reports the cores it may use on its host; each host's cores are
+split into one equal, contiguous run per rank on that host, so a rank's threads stay together:
 
-- `--rank-cpu-exclude 1,2` keeps every rank off the listed CPUs and their hyperthread siblings, for example cores a
-  storage client keeps busy, also when ranks are not split. Takes a Linux CPU list (`1,2`, `0-3`). It is an error
-  together with `--rank-cpu-binding none` or an MPI binding.
+```
+rank 0=host-a slot=0-7
+rank 1=host-a slot=8-15
+```
+
+A host with one rank gets all its cores. When any host would give its ranks fewer than two cores each, as in
+oversubscribed CPU-only runs, the rankfile names only each rank's index on its host and tt-run passes `--bind-to none`,
+leaving the ranks unbound. A `--bind-to` in `--mpi-args` replaces tt-run's choice, and `--oversubscribe` turns the
+binding off. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI rankfiles use.
+
+- `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
+  host, for example cores a storage client keeps busy. It applies when the rankfile binds the ranks. Takes a Linux
+  CPU list (`1,2`, `0-3`). It is an error together with `--rank-cpu-binding none` or
+  `TT_METAL_NUMA_BASED_AFFINITY=1`.
 - `--rank-cpu-binding none` leaves ranks unbound.
+
+`--rank-binding` runs have no Phase 1, so tt-run does not bind their ranks.
 
 ## Launcher Selection and Exit Codes
 
