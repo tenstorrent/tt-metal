@@ -138,13 +138,13 @@ def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch
     return out
 
 
-def _core(layout: MeshLayout, gen: torch.Generator) -> tm.CoreMultiHeadMoE:
+def _core(layout: MeshLayout, gen: torch.Generator, bias: torch.Tensor | None = None) -> tm.CoreMultiHeadMoE:
     core = tm.CoreMultiHeadMoE(layout)
     h, e, d, inter = core.num_heads, core.num_experts, core.d, core.inter
     t0 = time.time()
     state = {
         "gate": torch.randn(h * e, d, generator=gen) * 0.05,
-        "router.expert_bias": torch.zeros(h * e),
+        "router.expert_bias": torch.zeros(h * e) if bias is None else bias,
         "W_gate": torch.randn(h * e, d, inter, generator=gen, dtype=torch.bfloat16) * d**-0.5,
         "W_up": torch.randn(h * e, d, inter, generator=gen, dtype=torch.bfloat16) * d**-0.5,
         "W_down": torch.randn(h * e, inter, d, generator=gen, dtype=torch.bfloat16) * inter**-0.5,
@@ -271,6 +271,9 @@ def test_moe_kernels_repeat(mesh_device):
     r = Routed(core, x_all, wl)
     loads = ttnn.to_torch(ttnn.get_device_tensors(r.counts)[0]).reshape(-1)
     logger.info(f"routing: rows {int(loads.sum())}, max load {int(loads.max())}, empty experts {int((loads == 0).sum())}")
+    idx = expert_kernel.check_index(wl, r.x_row_index, r.counts, hl, ec, N)
+    logger.info(f"STRESS INDEX CHECK (zipf 1.2): {idx}")
+    assert not (idx["counts_differ"] or idx["ids_wrong"] or idx["ids_out_of_range"]), idx
 
     # References: the ttnn path (fused op + post_combine_reduce), and the kernels' first call
     y_op = r.experts_op()
@@ -365,6 +368,77 @@ def test_moe_kernels_vary(mesh_device):
         if checks.done() or time.time() - t0 > 600:
             break
     logger.info(f"STRESS moe_vary worst rel error vs op path {worst_rel:.4g}")
+    checks.report()
+    assert not checks.fails, checks.fails[:5]
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_moe_router_routing(mesh_device):
+    """The model's own routing path at pipeline shapes: CoreMultiHeadMoE.forward on [1, 1, 14,848, 3,072] rows (7,211
+    cond + 7,622 uncond tokens, 15 zero pad rows at the end, rows over SP, heads over TP), router on device, routing
+    weights by all-to-all, skewed loads (per-head expert bias ~ -0.4 log rank). The fused path's inputs are captured:
+    x_row_index / counts checked on host against the routing on every device (ids >= EX_XN on valid rows and where
+    they come from), then the expert + combine kernels repeated on them (NaN-poisoned memory) vs the first call, and
+    vs the ttnn path."""
+    from models.tt_dit.utils import tensor
+
+    layout = _layout(mesh_device)
+    gen = torch.Generator().manual_seed(777)
+    h, e = 12, 256
+    bias = torch.stack([-0.4 * torch.log(torch.randperm(e, generator=gen).float() + 1.0) for _ in range(h)])
+    core = _core(layout, gen, bias=bias.reshape(-1))
+    hl, ec, d = core.local_heads, core.local_experts, core.d
+    captured = []
+    orig = core._fused_experts
+
+    def spy(x_all, wl, mask):
+        captured.append((x_all, wl))
+        return orig(x_all, wl, mask)
+
+    core._fused_experts = spy
+    n_tok, n_pad = 7211 + 7622, N
+    checks = Checks(mesh_device, "moe_router")
+    for case, scale in (("x1", 1.0), ("x8", 8.0), ("x0.1", 0.1)):
+        x = torch.zeros(1, 1, n_pad, h * d)
+        x[0, 0, :n_tok] = torch.randn(n_tok, h * d, generator=gen) * scale
+        xd = tensor.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=[None, None, SP_AXIS, TP_AXIS])
+        out = core.forward(xd)
+        x_all, wl = captured[-1]
+        r = Routed(core, x_all, wl)
+        idx = expert_kernel.check_index(wl, r.x_row_index, r.counts, hl, ec, x_all.shape[2])
+        loads = ttnn.to_torch(ttnn.get_device_tensors(r.counts)[0]).reshape(-1).float()
+        logger.info(f"STRESS ROUTER {case}: n {x_all.shape[2]}, device 0 loads max {int(loads.max())} min "
+                    f"{int(loads.min())} empty {int((loads == 0).sum())}; index check {idx}")  # fmt: skip
+        if idx["counts_differ"] or idx["ids_wrong"] or idx["ids_out_of_range"] or idx["wl_nonfinite"]:
+            checks.fails.append(("moe_router", "index", case, idx))
+            logger.error(f"STRESS FAIL [moe_router {VARIANT}]: index tables wrong ({case}): {idx}")
+        out_h = _host_all(out)
+        nf = sum(int((~torch.isfinite(t)).sum()) for t in out_h)
+        logger.info(f"STRESS ROUTER {case}: MoE forward output non-finite {nf}")
+        if nf:
+            checks.fails.append(("moe_router", "forward_nonfinite", case, nf))
+        y_op = r.experts_op()
+        ref_op = r.combine_op(y_op)
+        ttnn.deallocate(y_op)
+        y0 = r.experts()
+        ref = r.combine(y0)
+        cmp = _compare_host(f"router {case}: expk+combine vs op path", ref, ref_op)
+        if cmp["nonfinite_a"] or cmp["nonfinite_b"] or cmp["pcc"] < 0.9999:
+            checks.fails.append(("moe_router", "vs_op", case, cmp))
+        inter = Interleave(mesh_device, [([hl * ec * x_all.shape[2], d], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)])
+        for it in range(int(os.environ.get("MAGI2_STRESS_ROUTER_ITERS", "100"))):
+            kind = inter.before(it)
+            y = r.experts()
+            o = r.combine(y)
+            inter.after()
+            ttnn.deallocate(y)
+            checks.add(it, f"router_{case}:differ", kind, _differ(o, ref))
+            checks.add(it, f"router_{case}:nonfinite", kind, _bad(o))
+            ttnn.deallocate(o)
+            if checks.done():
+                break
+        checks.flush()
     checks.report()
     assert not checks.fails, checks.fails[:5]
 

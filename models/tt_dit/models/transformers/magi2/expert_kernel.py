@@ -44,6 +44,46 @@ XN_CHECK = os.environ.get("MAGI2_EXPK_XN_CHECK", "1") != "0"
 LAYOUT_KEY = os.environ.get("MAGI2_EXPK_LAYOUT_KEY", "1") != "0"
 
 
+def check_index(wl: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Tensor, hl: int, ec: int, n: int,
+                devices: int | None = None) -> dict:  # fmt: skip
+    """Diagnostic (host): x_row_index / counts of the fused path against the routing weights wl [1, hl, n, ec] (routed
+    = wl > 0, in token order). Per device (the first `devices`): counts that differ, valid rows (r < count) whose id is
+    >= hl * n (the expert kernel's EX_XN; skipped by its reader) or not the expected token row, non-finite wl."""
+    import torch
+
+    out = {"devices": 0, "counts_differ": 0, "valid_rows": 0, "ids_out_of_range": 0, "ids_wrong": 0,
+           "wl_nonfinite": 0, "first": []}  # fmt: skip
+    trip = zip(ttnn.get_device_tensors(wl), ttnn.get_device_tensors(x_row_index), ttnn.get_device_tensors(counts))
+    for dev, (w, x, c) in enumerate(trip):
+        if devices is not None and dev >= devices:
+            break
+        w = ttnn.to_torch(w).float().reshape(hl, -1, ec)[:, :n]
+        x = ttnn.to_torch(x).to(torch.int64).reshape(hl, ec, n) & 0xFFFFFFFF
+        c = ttnn.to_torch(c).to(torch.int64).reshape(hl, ec) & 0xFFFFFFFF
+        out["devices"] += 1
+        out["wl_nonfinite"] += int((~torch.isfinite(w)).sum())
+        m = w > 0
+        exp_c = m.sum(1)  # [hl, ec]
+        out["counts_differ"] += int((exp_c != c).sum())
+        for h in range(hl):
+            for e in range(ec):
+                k = int(exp_c[h, e])
+                got = x[h, e, :k]
+                want = h * n + torch.nonzero(m[h, :, e]).flatten()
+                out["valid_rows"] += k
+                oor = got >= hl * n
+                wrong = got != want
+                out["ids_out_of_range"] += int(oor.sum())
+                out["ids_wrong"] += int(wrong.sum())
+                if (wrong.any() or int(c[h, e]) != k) and len(out["first"]) < 8:
+                    r = int(torch.nonzero(wrong).flatten()[0]) if wrong.any() else -1
+                    out["first"].append(dict(dev=dev, head=h, expert=e, count=int(c[h, e]), expected_count=k, row=r,
+                                             got=int(got[r]) if r >= 0 else None,
+                                             want=int(want[r]) if r >= 0 else None,
+                                             wrong_rows=int(wrong.sum()), out_of_range=int(oor.sum())))  # fmt: skip
+    return out
+
+
 def _layouts(tensors) -> str:
     return repr([str(t.memory_config()) for t in tensors]) if LAYOUT_KEY else ""
 

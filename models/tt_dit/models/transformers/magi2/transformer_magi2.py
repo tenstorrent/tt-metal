@@ -87,6 +87,10 @@ EXPERT_KERNEL = {"on": os.environ.get("MAGI2_EXPERT_KERNEL", "1") != "0"}
 # The fused path's combine as expert_kernel.combine (reads routed rows only; fp32 routing weights, fp32 sums) instead
 # of post_combine_reduce; MAGI2_COMBINE_KERNEL=0 for the op.
 COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
+# Diagnostic: the first MAGI2_EXPK_CHECK fused-path calls check x_row_index / counts against the routing on host
+# (expert_kernel.check_index; MAGI2_EXPK_CHECK_DEVICES devices, default 1). Off (0) by default.
+EXPK_CHECK = {"calls": int(os.environ.get("MAGI2_EXPK_CHECK", "0")),
+              "devices": int(os.environ.get("MAGI2_EXPK_CHECK_DEVICES", "1"))}  # fmt: skip
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
 # generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
 # a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
@@ -512,6 +516,10 @@ class CoreMultiHeadMoE(Module):
         n = x_all.shape[2]
         rm = ttnn.ROW_MAJOR_LAYOUT
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)
+        if EXPK_CHECK["calls"] > 0:  # diagnostic (MAGI2_EXPK_CHECK=<calls>): the index tables vs the routing, on host
+            EXPK_CHECK["calls"] -= 1
+            res = expert_kernel.check_index(wl, x_row_index, counts, hl, ec, n, EXPK_CHECK["devices"])
+            logger.info(f"EXPK CHECK n={n}: {res}")
         y = self._routed_rows(x_rm, x_row_index, counts, n)
         if self.sections:
             self.sections.mark("fused_experts")
