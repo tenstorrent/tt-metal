@@ -3,12 +3,12 @@
 //
 // spl_reader.cpp — BRISC0 reader for the single-pass-large Stockham FFT.
 //
-// PHASE 3c: IDENTITY PASSTHROUGH.
-//   For each batch row in [base_row_idx, base_row_idx + batch_per_core):
-//     Read num_tiles_per_row tiles of real + imag from DRAM into state CBs.
-//
-// Each tile goes into its own CB slot (one reserve_back(1)/push_back(1)
-// per tile), using Metal 2.0 TensorAccessor + Noc + DataflowBuffer API.
+// PHASE 3c/3d: IDENTITY PASSTHROUGH with sub-page tile reads.
+//   The input tensor is (B, N) ROW_MAJOR, so each DRAM page is one ROW of
+//   N × 4 bytes (8 KB for N=2048, 16 KB for N=4096, 32 KB for N=8192).
+//   The state CB slot is only kTileBytes (= 4 KB) = one tile.
+//   We therefore issue NUM_TILES reads per row, each with a byte offset
+//   inside the page, instead of one page-sized read.
 //
 // Phase 5 will also load the full twiddle table on init, and the compute
 // kernel will consume state tiles to produce FFT output.
@@ -19,6 +19,8 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+
+constexpr uint32_t kTileBytes = 4096u;  // 1024 fp32 elements
 
 void kernel_main() {
     const uint32_t base_row_idx = get_arg(args::base_row_idx);
@@ -34,16 +36,18 @@ void kernel_main() {
     DataflowBuffer cb_state_i(dfb::state_i);
 
     for (uint32_t b = 0; b < batch_per_core; ++b) {
-        const uint32_t base_tile = (base_row_idx + b) * NUM_TILES;
+        const uint32_t row = base_row_idx + b;
 
-        // Pull NUM_TILES tiles per row, one CB slot each.
+        // Per row, issue NUM_TILES tile-sized reads with increasing byte
+        // offset inside the row's DRAM page.  Each CB slot = 1 tile.
         for (uint32_t t = 0; t < NUM_TILES; ++t) {
+            const uint32_t off = t * kTileBytes;
             cb_state_r.reserve_back(1);
             cb_state_i.reserve_back(1);
             noc.async_read(
-                in_r_gen, cb_state_r, in_r_gen.get_aligned_page_size(), {.page_id = base_tile + t}, {});
+                in_r_gen, cb_state_r, kTileBytes, {.page_id = row, .offset_bytes = off}, {});
             noc.async_read(
-                in_i_gen, cb_state_i, in_i_gen.get_aligned_page_size(), {.page_id = base_tile + t}, {});
+                in_i_gen, cb_state_i, kTileBytes, {.page_id = row, .offset_bytes = off}, {});
             noc.async_read_barrier();
             cb_state_r.push_back(1);
             cb_state_i.push_back(1);
