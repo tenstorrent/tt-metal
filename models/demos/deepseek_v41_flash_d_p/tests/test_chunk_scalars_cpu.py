@@ -202,6 +202,21 @@ def test_extension_words(monkeypatch, expect_error):
     CS._BY_MESH.clear()
 
 
+def test_multi_size_words_fit(monkeypatch):
+    """M1 (PONE_P_SIZES): the size-dependent words are named per q_rows (attention: ring_pieces@q, snap_codes@q), so each size has
+    its own; the largest set {5120 (q 160: ring pieces + snap codes), 3072 (q 96), 2048 (q 64), 1024 (q 32): snap codes} plus the
+    shared carry slots fits P's named range (8-31)"""
+    monkeypatch.setitem(sys.modules, "ttnn", _fake_ttnn([]))
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    CS._BY_MESH.clear()
+    cs = CS.instance(object())
+    got = [cs.words_for("ring_pieces@160", 12, lambda c: [0] * 12)]
+    got += [cs.words_for(f"snap_codes@{q}", 2, lambda c: [0, 0]) for q in (160, 96, 64, 32)]
+    got.append(cs.words_for("carry_slots", 2, CS.carry_slots))
+    assert len(set(got)) == 6 and max(got) + 2 <= CS.STORE_FIRST
+    CS._BY_MESH.clear()
+
+
 def test_ring_pieces_and_snap_codes_match_the_recorded_values():
     """[M argdiff mock .46, relpf/pone/trace/runs/g0m_ad2]: chunk 5120 on 4x8 (32 chips, 160 rows a chip)"""
     c = CS.ctx_of(10240, 5120)

@@ -248,6 +248,25 @@ class _HostBook:
                 eng.pop(i)  # (take_engram_rows hands the share buffers out: nothing to free)
 
 
+def _win_sig(st, start: int):
+    """pone perf-trace (audit_trace.md §11, a resume at h): the window caches' host state a chunk's layer code branches on
+    before it runs, as a key part: (layers whose carry is masked at ``start`` (``carry_masked``: missing / cut, carry_class 0),
+    layers whose carry is a kept tail (``_kept``: rtail / tail blocks ending at ``start``)). A capture bakes the ops these
+    choose (index table class, the carry read or not), so a chunk replays only on a trace with the same pattern (a resumed
+    chunk, whose carry ST-3 loaded, need not match a normal continued one). None: a cache without these (not traceable).
+    """
+    masked, kept = [], []
+    for i, c in sorted((getattr(st, "window", None) or {}).items()):
+        try:
+            if c.carry_masked(int(start)):
+                masked.append(int(i))
+            if c._kept(int(start)):
+                kept.append(int(i))
+        except AttributeError:
+            return None
+    return (tuple(masked), tuple(kept))
+
+
 def _bsel_at(model, st, start: int) -> bool:
     """pone perf-trace: whether any index-source layer's indexer takes the block-select path for a chunk at ``start`` (a
     graph change: part of the trace key), decided as TtIndexer.__call__ decides it (tt/indexer.use_block_select)."""
@@ -356,6 +375,7 @@ class DS41PrefillRuntime:
                 or bool(getattr(model, "_engram_share", None))
             ),
             store_plan=store_api.chunk_plan(start),
+            win_sig=_win_sig(st, start),
         )
         if key is None:
             self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1

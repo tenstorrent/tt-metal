@@ -721,7 +721,13 @@ class PagedPStore(Store):
         for v in (self.kv_cache, self.key_block):
             if v is not None:
                 v.prepare(lo, hi, S)
-        self._sig = None if any(x is False for _, x in sig[1:]) else (int(lo), tuple(sig))
+        # (perf-trace §11: the attached views and LAT_ONCE in the plan; a view append under IDS_DATA=0 takes the chunk's start as a
+        # host base offset, which a capture would bake: not traceable)
+        views = tuple(getattr(self, v, None) is not None for v in ("kv_cache", "key_cache", "key_block"))
+        ids_data = os.environ.get("PONE_STORE_IDS_DATA", "0") == "1"
+        baked = any(x is False for _, x in sig[1:]) or (any(views) and not ids_data)
+        sig.append(("views", views, bool(lat_once())))
+        self._sig = None if baked else (int(lo), tuple(sig))
 
     @staticmethod
     def _tabs_sig(tabs):

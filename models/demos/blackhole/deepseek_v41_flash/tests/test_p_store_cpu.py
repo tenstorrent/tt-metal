@@ -912,7 +912,12 @@ def test_paged_store_trace_plan(fk, monkeypatch):
     assert st.trace_plan() is None  # (no chunk yet)
     st.chunk(0, 1024, 1024)
     p0 = st.trace_plan(0)
-    assert p0 == (1024, (2, (True, True, "k_head")), (1, (True, True, "k_head")))
+    assert p0 == (
+        1024,
+        (2, (True, True, "k_head")),
+        (1, (True, True, "k_head")),
+        ("views", (False, False, False), False),
+    )
     assert st.trace_plan(1024) is None  # (the tables are for the chunk at 0)
     store_api.install(st)
     assert store_api.chunk_plan(0) == p0
@@ -3066,5 +3071,155 @@ def test_view_appends_trace_safe(fk, monkeypatch, arm):
     tiles = fk._dev([1, 1, S // 2, 128], {k: torch.zeros(S // 2, 128) for k in fk._keys()}, "bfp8", "tile")
     with pytest.raises(AssertionError, match="not current"):
         kb.append(2, tiles, 2 * S // 2, S // 2)
+    st.finish()
+    store_api.install(None)
+
+
+def _op_sig_request(fk, monkeypatch, st, src, persistent, lo0, n_tok, S, sigs, h2d_in_writes):
+    """One request of the store bound at ``lo0`` (a resume when > 0: the views rebuilt at bind), chunks [lo0, n_tok) of size S. For
+    every chunk P would replay (full, not the request's last), the store's DEVICE-OP SIGNATURE of its writes (each primitive, its
+    scalar args, persistent tables by identity, temporaries by shape) under the key P's runtime gives it ((cold | cont, the store's
+    chunk_plan)) appended to ``sigs[key]``; the h2d calls inside the writes counted into ``h2d_in_writes``."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    store_api.install(st)
+    st.bind(5, None, lo0, n_tok)
+    for lo in range(lo0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for (kind, L), t in src.items():
+            r = PS.SRC_RATIO[L]
+            x = _lat_rows(L, lo, hi, S, r) if kind == "latents" else _key_rows(L, lo, hi, S, r)
+            for k in t.d:
+                t.d[k].copy_(x)
+        rec = []
+        fk._opsig = rec
+        try:
+            for (kind, L), t in src.items():
+                assert store_api.publish((kind, L), t, lo, hi)
+        finally:
+            fk._opsig = None
+        h2d_in_writes.extend((lo, op) for op in rec if op[0] == "h2d")
+        if hi == lo + S and hi < n_tok:
+            plan = store_api.chunk_plan(lo)
+            key = ("cold" if lo == 0 else "cont", plan)
+            sigs.setdefault(key, []).append((lo0, lo, tuple(rec)))
+    st.finish()
+    store_api.install(None)
+
+
+def _op_sig_setup(fk, monkeypatch, S, max_ctx, head_pos):
+    """the store with BOTH Phase B views attached (KVCache + BlockKeyCache, their gathers / broadcast set), the device primitives
+    wrapped to record into fk._opsig; the caller's persistent source rows (P's chunk outputs: same buffers, new contents)
+    """
+    import sys as _sys
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    all_gather = _fake_views(fk, monkeypatch)
+    d = _dmodel(fk, 2, True, num_pages=400, max_ctx=max_ctx, head_pos=head_pos)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc, kb = PV.KVCache(st), PV.BlockKeyCache(st, S, max_ctx)
+    kvc.set_broadcast(_fake_bcast_sp(fk))
+    kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+    kvc.warm()
+    kb.warm()
+    st.attach_kv_cache(kvc)
+    st.attach_key_block(kb)
+    src = {}
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        src[("latents", L)] = _rep(fk, torch.zeros(S // r, 8), [1, 1, S // r, 512])
+        src[("keys", L)] = _rep(fk, torch.zeros(S // r, 128), [1, 1, S // r, 128])
+    persistent = set(fk.live)
+    fk._opsig = None
+
+    def a(x):
+        if isinstance(x, _T):
+            return ("P", x.buf.uid) if x.buf.uid in persistent else ("T", tuple(x.shape), x.dtype, x.layout)
+        if isinstance(x, (int, float, str, bool, type(None))):
+            return x
+        if isinstance(x, (tuple, list)):
+            return tuple(a(y) for y in x)
+        return type(x).__name__
+
+    def wrap(name, fn):
+        def w(*args, **kw):
+            if fk._opsig is not None:
+                fk._opsig.append((name, a(args), tuple(sorted((k, a(v)) for k, v in kw.items()))))
+            return fn(*args, **kw)
+
+        return w
+
+    po = _sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.paged_ops"]
+    kx = _sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy"]
+    f4 = _sys.modules["models.demos.blackhole.deepseek_v41_flash.tt.pf_fp4"]
+    monkeypatch.setattr(po, "paged_scatter_rows", wrap("paged_scatter_rows", po.paged_scatter_rows))
+    monkeypatch.setattr(kx, "row_copy_raw", wrap("row_copy_raw", kx.row_copy_raw))
+    monkeypatch.setattr(f4, "fp4_fused", wrap("fp4_fused", f4.fp4_fused))
+    monkeypatch.setattr(PS, "scatter_lut", wrap("scatter_lut", PS.scatter_lut))
+    for nm in ("embedding", "reshape", "to_layout", "typecast", "copy_host_to_device_tensor", "concat", "slice"):
+        if hasattr(fk, nm):
+            monkeypatch.setattr(fk, nm, wrap("h2d" if nm == "copy_host_to_device_tensor" else nm, getattr(fk, nm)))
+    return st, src, persistent
+
+
+@pytest.mark.parametrize("ids_data", ["1", "0"])
+@pytest.mark.parametrize("S", [1024, 2048])
+def test_views_op_signature_constant_per_trace_key(fk, monkeypatch, S, ids_data):
+    """perf-trace §11, wire's 16:00Z ask (pb2): with BOTH Phase B views attached (KVCache + BlockKeyCache), PONE_STORE_IDS_DATA=1,
+    every chunk P would replay issues, for its trace key, exactly the device ops (and scalar args, and persistent tables) of the
+    key's first chunk, and no h2d inside its writes, across: a cold chunk, continued chunks before / across / past the head slab's
+    end, a request RESUMED at h (bound at h: the views rebuilt at bind), the partial last chunks (eager, not keyed). So a capture of
+    the first chunk of a key replays every later one exactly (its per-chunk inputs are the tables chunk() rewrote). With IDS_DATA=0
+    the views' appends take the chunk's start as a host base offset: chunk_plan is None (eager), and the signature would vary.
+    """
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", "refresh")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", ids_data)
+    head_pos = 2 * S  # (the head slab ends inside the third chunk for ratio 2 and ratio 1)
+    n_tok, h = 6 * S + 640, 3 * S
+    st, src, persistent = _op_sig_setup(fk, monkeypatch, S, 8 * S, head_pos)
+    sigs, h2d = {}, []
+    _op_sig_request(fk, monkeypatch, st, src, persistent, 0, n_tok, S, sigs, h2d)  # (A: cold, cont x 5, partial)
+    _op_sig_request(
+        fk, monkeypatch, st, src, persistent, h, n_tok, S, sigs, h2d
+    )  # (B: resumed at h, cont x 3, partial)
+    if (
+        ids_data == "0"
+    ):  # (the control: host base offsets -> no chunk traceable, and the ops do vary by chunk: the check bites)
+        assert {k[1] for k in sigs} == {None}, list(sigs)
+        lst = sigs[("cont", None)]
+        assert any(sg != lst[0][2] for _, _, sg in lst[1:])
+        return
+    assert not h2d, h2d[:4]
+    assert None not in {k[1] for k in sigs}, "IDS_DATA=1: every keyed chunk traceable"
+    assert sorted(k[0] for k in sigs) == ["cold", "cont"], list(
+        sigs
+    )  # (one cont class: the head end and the resume do not split it)
+    for key, lst in sigs.items():
+        first = lst[0][2]
+        assert first, key
+        for lo0, lo, sg in lst[1:]:
+            assert sg == first, (
+                key,
+                "chunk",
+                lo,
+                "of the request from",
+                lo0,
+                [x for x in zip(first, sg) if x[0] != x[1]][:2],
+            )
+    assert len(sigs[next(k for k in sigs if k[0] == "cont")]) == 5 + 3  # (A's 5 keyed cont chunks + B's 3)
+    # IDS_DATA=0 with the views attached: not traceable (the appends' base offsets are host values)
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "0")
+    store_api.install(st)
+    st.bind(5, None, 0, n_tok)
+    st.chunk(S, 2 * S, S)
+    assert store_api.chunk_plan(S) is None
     st.finish()
     store_api.install(None)
