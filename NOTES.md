@@ -44,3 +44,37 @@ Readers (detached, run 4439): reads2 (386 and 387's clips), reads3 (388's); mark
 
 ## Reading a clip
 fasth3-cpu bash /home/smarton/fasth3/data/t1205/tmp/read-one.sh IN.yuv NAME  -> clips/NAME.mp4, .diff.mp4, meas/NAME.txt, meas/NAME.holds.txt
+
+## State 02:52 PST 12-03 (run 4439, handed off waiting) - MAIN TARGET IS NOW THE CHAIN (user msg 2747, order o469)
+
+Cadence work is finished as findings: `/home/smarton/fasth3/private/lx-fl-pops/repro/PROPOSAL-CADENCE.txt` (final).
+Cadence-only jobs 387, 388 (and resubmits 394, 395) were withdrawn unrun. Job 386 (lengths 6-9 s) ran: figures in
+PROPOSAL-CADENCE.txt, stills not looked at.
+
+Chain target: smallest change that keeps a chained LightX2V stream's detail level over 8 clips with no visibly soft clip.
+- Rule, written before any chain clip, never rewritten: `repro/RULE-CHAIN.txt`.
+- Driver: `tt-project/t1205/drive_t1205.py` (arms a, b06, b09, bf06, c95, c85, d, e9, e3; tokens `<arm>-k<1..8>`, label
+  `lxhc`, outputs `/home/smarton/fasth3/data/t1205/out/lxhc/`).
+- Chain `c` (detached as `chainc`, run 4439): the 4-clip rows of all nine arms, at most 5 jobs, `T1205_CAP=20`.
+  State: `tt-project/t1205/c.{state,log,ran,results,done}`. First job 397, handed in 02:40:09 PST, behind quad's 391 and
+  task #1216's 396 at 02:51 PST.
+- Watcher `chainw` (detached, run 4439): `repro/chainwatch.sh c` runs `chainmeas.py` (through fasth3-cpu) when a clip is
+  kept and `chaininterim.py` every minute -> `repro/CHAIN-INTERIM.txt` (job states, the line, rows). Ends with `c.done`
+  or after 3 h. Static parts: `repro/chain-known.txt`, `repro/chain-expected.txt`; the look column: `repro/chain-looks.json`
+  ({arm: words}), written by hand after the look.
+- Stills for the look: `fasth3-cpu python -I repro/chainlook.py ARM [K ...]` -> `repro/look/chain-ARM-kK.png` (NOT yet
+  run on real clips).
+- Count for this target: 1 of 14 blx04 jobs (397), 0 of 100 box-minutes.
+
+Next steps on the wake (job 397 ended):
+1. Read `repro/meas/chain.txt` and CHAIN-INTERIM.txt; check each clip's record (seed, forwards, chain source).
+2. Stills of a, b06, b09 (clip 1 and last) with chainlook.py; LOOK; write `chain-looks.json`; no number quoted before.
+3. When c95 exists: its record's `keyframe_noise_aug_ran` must read 0.95 (chainmeas prints `aug ran`).
+4. After the 4-clip rows: clips 5-8 of the baseline and of each arm level at 4 (new chain `c2`, plan
+   `a-k5,<arm>-k5,...`; add `c2` is already in chaininterim.py's CHAINS; start a watcher for it).
+5. Pair video (baseline chain beside the arm, difference video under each, recipe of read1205.sh), then the chain
+   PROPOSAL.txt (the old cadence draft in PROPOSAL.txt is superseded by PROPOSAL-CADENCE.txt), the reply to sulphur
+   (`ttp note --reply 66fba9e8d523c0ac`), the marker `/home/smarton/fasth3/private/urgent-2698-answered` only after the
+   remedy (or 'no arm holds') went to the chat and to sulphur.
+6. HyperFlow 8 chain is task #1216's (its job 396); cite its rows, render none.
+One `ttp notify` for the 03:00 PST deadline was queued at 02:46:48 PST (sent when the run ends; cut at 2000 characters).
