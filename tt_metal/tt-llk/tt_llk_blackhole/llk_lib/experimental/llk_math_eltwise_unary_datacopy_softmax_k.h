@@ -45,8 +45,6 @@ inline void _llk_math_eltwise_unary_datacopy_softmax_k_init_()
     constexpr hal_lib::addr_mod::Math step_dest_rows {.dest = {.incr = 8}};
     hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, step_dest_rows>();
 
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f();
 }

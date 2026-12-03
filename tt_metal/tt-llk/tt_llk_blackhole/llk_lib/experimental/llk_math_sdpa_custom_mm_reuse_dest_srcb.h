@@ -15,48 +15,11 @@
 #include "hal/replay.h"
 #include "hal/sync.h"
 #include "hal/tensix_registers.h"
+#include "hal_lib/sdpa_common.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
-
-// Helpers shared by the four SDPA math headers. The block is identical in each of them; the guard keeps a translation
-// unit that includes several to one definition.
-#ifndef HAL_PORT_SDPA_ADDR_MOD_DEFINED_
-#define HAL_PORT_SDPA_ADDR_MOD_DEFINED_
-
-namespace hal_lib
-{
-
-inline void sdpa_post_fpu_sfpu()
-{
-    namespace sync = hal::sync;
-    static_assert(ckernel::semaphore::FPU_SFPU == 0, "FPU_SFPU is semaphore 0");
-    sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle>();
-    sync::semaphore::post<sync::Semaphore::S0>();
-}
-
-// The SDPA preambles' optional dest clear.
-template <DstSync DST, bool IS_FP32_MATH_DEST_EN>
-inline void sdpa_clear_dest()
-{
-    namespace tr                  = hal::tensix_registers;
-    constexpr tr::DestWidth width = IS_FP32_MATH_DEST_EN ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16;
-    if constexpr (DST == DstSync::SyncFull)
-    {
-        tr::Dst
-            .mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .index = 0, .width = width, .address_modifier = hal::AddressModifier::AddrMod1}>();
-    }
-    else
-    {
-        static_assert(DST == DstSync::SyncHalf);
-        tr::Dst.mark_invalid(tr::DstMarkInvalid {
-            .scope = tr::ZeroScope::Half, .index = ckernel::dest_offset_id, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
-    }
-}
-
-} // namespace hal_lib
-#endif // HAL_PORT_SDPA_ADDR_MOD_DEFINED_
 
 namespace hal_lib
 {
@@ -166,8 +129,7 @@ inline void _llk_math_sdpa_custom_mm_reuse_dest_srcb_(
 
     static_assert(output_granularity >= 1, "output_granularity must be >= 1");
     static_assert(input_granularity >= 1, "input_granularity must be >= 1");
-    // SFPU_FPU = ckernel::semaphore::UNPACK_MATH_DONE
-    constexpr sync::Semaphore SFPU_FPU = static_cast<sync::Semaphore>(ckernel::semaphore::UNPACK_MATH_DONE);
+    constexpr sync::Semaphore SFPU_FPU = sync::Semaphore::S6;
     std::uint32_t dest_buffer_base     = get_dest_buffer_base();
     sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SfpuIdle | sync::StallCondition::MathIdle | sync::StallCondition::SrcBValid>();
     for (std::uint32_t i = 0; i < kt_dim; i++)

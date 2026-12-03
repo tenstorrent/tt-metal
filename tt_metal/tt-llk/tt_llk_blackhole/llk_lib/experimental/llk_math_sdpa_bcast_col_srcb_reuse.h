@@ -15,48 +15,11 @@
 #include "hal/mop.h"
 #include "hal/sync.h"
 #include "hal/tensix_registers.h"
+#include "hal_lib/sdpa_common.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
-
-// Helpers shared by the four SDPA math headers. The block is identical in each of them; the guard keeps a translation
-// unit that includes several to one definition.
-#ifndef HAL_PORT_SDPA_ADDR_MOD_DEFINED_
-#define HAL_PORT_SDPA_ADDR_MOD_DEFINED_
-
-namespace hal_lib
-{
-
-inline void sdpa_post_fpu_sfpu()
-{
-    namespace sync = hal::sync;
-    static_assert(ckernel::semaphore::FPU_SFPU == 0, "FPU_SFPU is semaphore 0");
-    sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle>();
-    sync::semaphore::post<sync::Semaphore::S0>();
-}
-
-// The SDPA preambles' optional dest clear.
-template <DstSync DST, bool IS_FP32_MATH_DEST_EN>
-inline void sdpa_clear_dest()
-{
-    namespace tr                  = hal::tensix_registers;
-    constexpr tr::DestWidth width = IS_FP32_MATH_DEST_EN ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16;
-    if constexpr (DST == DstSync::SyncFull)
-    {
-        tr::Dst
-            .mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .index = 0, .width = width, .address_modifier = hal::AddressModifier::AddrMod1}>();
-    }
-    else
-    {
-        static_assert(DST == DstSync::SyncHalf);
-        tr::Dst.mark_invalid(tr::DstMarkInvalid {
-            .scope = tr::ZeroScope::Half, .index = ckernel::dest_offset_id, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
-    }
-}
-
-} // namespace hal_lib
-#endif // HAL_PORT_SDPA_ADDR_MOD_DEFINED_
 
 namespace hal_lib
 {
@@ -233,7 +196,7 @@ inline void sdpa_bcast_col_srcb_reuse_addrmod()
     constexpr bool high_fidelity               = is_high_fidelity(math_fidelity);
     constexpr std::uint32_t num_dest_faces     = dense ? 2 : 4;
     constexpr std::uint32_t face_step =
-        static_cast<std::uint32_t>(16 + (static_cast<std::int32_t>(num_dest_faces) - static_cast<std::int32_t>(num_faces)) * 16);
+        static_cast<std::uint32_t>(16 + (static_cast<std::int32_t>(num_dest_faces) - static_cast<std::int32_t>(num_faces)) * 16) & 0x3FF;
 
     constexpr addr_mod::Math hold {};
     addr_mod::set<hal::AddressModifier::AddrMod1, hold>();
@@ -244,14 +207,14 @@ inline void sdpa_bcast_col_srcb_reuse_addrmod()
         addr_mod::set<hal::AddressModifier::AddrMod0, rewind_dest_next_fidelity>();
         constexpr addr_mod::Math next_dest_face_reset_fidelity {.dest = {.incr = 16, .c2cr = 1}, .fidelity = {.clr = 1}};
         addr_mod::set<hal::AddressModifier::AddrMod2, next_dest_face_reset_fidelity>();
-        constexpr addr_mod::Math next_dest_tile_reset_fidelity {.dest = {.incr = face_step & 0x3FF, .c2cr = 1}, .fidelity = {.clr = 1}};
+        constexpr addr_mod::Math next_dest_tile_reset_fidelity {.dest = {.incr = face_step, .c2cr = 1}, .fidelity = {.clr = 1}};
         addr_mod::set<hal::AddressModifier::AddrMod3, next_dest_tile_reset_fidelity>();
     }
     else
     {
         constexpr addr_mod::Math next_dest_face {.dest = {.incr = 16}};
         addr_mod::set<hal::AddressModifier::AddrMod0, next_dest_face>();
-        constexpr addr_mod::Math next_dest_tile {.dest = {.incr = face_step & 0x3FF}};
+        constexpr addr_mod::Math next_dest_tile {.dest = {.incr = face_step}};
         addr_mod::set<hal::AddressModifier::AddrMod2, next_dest_tile>();
         constexpr addr_mod::Math next_srcb_rows_reset_dest {.srcb = {.incr = 8}, .dest = {.clr = 1}};
         addr_mod::set<hal::AddressModifier::AddrMod3, next_srcb_rows_reset_dest>();
@@ -271,8 +234,7 @@ inline void sdpa_bcast_col_srcb_reuse_configure_addrmod(const std::uint32_t num_
         (eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB) ||
         (eltwise_binary_type == EltwiseBinaryType::ELWMUL))
     {
-        // One arm per num_faces: every addrmod field must be a compile-time constant for the immediate SETC16, as
-        // production's TTI_SETC16 requires (it compiles only where num_faces folds to a constant).
+        // One arm per num_faces: every field is a compile-time constant so the address-mod write stays an immediate SETC16.
         switch (num_faces)
         {
             case 1:
@@ -322,8 +284,7 @@ inline void _llk_math_sdpa_bcast_col_srcb_reuse_init_(const std::uint32_t num_fa
         sdpa_bcast_col_srcb_reuse_configure_mop<eltwise_binary_type, num_tiles, math_fidelity>(num_faces);
     }
 
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     // math::reset_counters(p_setrwc::SET_ABD_F)
     hal_lib::reset_counters_abd_f();

@@ -13,7 +13,6 @@
 #include "hal/fpu.h"
 #include "llk_defs.h"
 #include "llk_math_common.h"
-#include "llk_math_reduce.h"
 #include "tensor_shape.h"
 
 namespace ckernel
@@ -23,9 +22,7 @@ inline void _llk_math_eltwise_mul_scalar_block_init_()
 {
     namespace cfg = hal::cfg;
 
-    // The whole word, both disable bits
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f();
 }
 
