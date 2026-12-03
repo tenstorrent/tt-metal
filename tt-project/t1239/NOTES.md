@@ -11,6 +11,13 @@ keep the chain retrying, change no line and no gate; hand off the K, S, A, P, C,
 The retry_when is now `bash tt-project/t1239/probe1239a.sh` (passes once `c1239a.done` exists, or go1239 ended); arm M
 may still be running at that wake: hand off arm A's read first, wait on `probe1239.sh go1239` for arm M.
 
+Checkpoint 10:25 PST 12-03 (run 4560): woken by the spec's new update (urgent order of message id 2848): no new
+blx04 job of this task until `/home/smarton/fasth3/private/urgent-2848-submitted` exists or 11:45 PST 12-03. Done: the
+hold is a line in `blx04-submit.sh` (exit 75, like a busy box; epoch 1796327100), so arm A's chain `c1239a2` keeps
+retrying behind it and submits by itself afterwards; nothing was stopped or relaunched; acked by note. Job 469 (arm M)
+stays in line (3rd at 10:17 PST, behind jobs 467 and 468); nothing has rendered yet; /home 365 GiB free. 1 of 3 jobs
+used (463). The #1187 record step is done (superseded by 51a4e808fa4c). Probe unchanged: `probe1239b.sh`.
+
 ## Where things are
 - Output folder: `/home/smarton/fasth3/private/sulphur3/tip-vs-main/` (RULE-TVM.txt, never rewrite it;
   TABLE-TVM.txt, TABLE-TVM.notes.txt, INPUTS-TVM.txt, look/, measure/, windows/, pairs/; clips/ comes with the arms).

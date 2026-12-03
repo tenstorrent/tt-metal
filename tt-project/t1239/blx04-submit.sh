@@ -13,6 +13,8 @@ CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
+# urgent order of message id 2848 (coordinator update, 10:16 PST 12-03): no new blx04 job of this task until its jobs are in or 11:45 PST 12-03
+[ -e /home/smarton/fasth3/private/urgent-2848-submitted ] || [ "$(date +%s)" -ge 1796327100 ] || { echo "hold for the urgent order of message id 2848 (until /home/smarton/fasth3/private/urgent-2848-submitted exists or 11:45 PST 12-03): no submit"; exit 75; }
 # task #1239's disk gate (the job script carries none): the 300 G floor, and no new weight leaf unless 372 GiB are free on /home
 $R/bin/fasth3-blx04-disk > /dev/null || { echo "blx04 disk floor not met (fasth3-blx04-disk)"; exit 75; }
 LEAFD=/home/smarton/fasth3/data/t1239/dit_cache/minimax-h3/comfy_pruned_s3_$(stat -Lc %s /home/smarton/models/sulphur-3/s3.safetensors)_resident_adaln
