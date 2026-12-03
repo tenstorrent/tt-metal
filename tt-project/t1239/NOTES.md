@@ -2,6 +2,15 @@
 
 Checkpoint 08:22 PST 12-03 (run 4522). Read this first at a wake; do not redo steps 0 to 2.
 
+Checkpoint 09:20 PST 12-03 (run 4551): nothing redone. Record step for task #1187 re-checked (git patch-id of
+d97529680f5c and 51a4e808fa4c equal, 6c3c26de748f; superseded since 07:28 PST). No Sulphur 3 transformer leaf that
+matches arm A exists under `/home/smarton/fasth3/data` (only ErosMax and Mystic leaves, and task #1200's Sulphur 3 +
+HyperFlow leaf built by tt-metal main), so the first job still rebuilds it. `go1239` unchanged, try 50 at 09:17 PST:
+/home 348 GiB free against 372 GiB (368 at 08:24, 356 at 08:56 PST). 0 of 3 jobs used. Coordinator (08:28 PST digest):
+keep the chain retrying, change no line and no gate; hand off the K, S, A, P, C, X lines as soon as arm A's read is in.
+The retry_when is now `bash tt-project/t1239/probe1239a.sh` (passes once `c1239a.done` exists, or go1239 ended); arm M
+may still be running at that wake: hand off arm A's read first, wait on `probe1239.sh go1239` for arm M.
+
 ## Where things are
 - Output folder: `/home/smarton/fasth3/private/sulphur3/tip-vs-main/` (RULE-TVM.txt, never rewrite it;
   TABLE-TVM.txt, TABLE-TVM.notes.txt, INPUTS-TVM.txt, look/, measure/, windows/, pairs/; clips/ comes with the arms).
@@ -29,7 +38,8 @@ Checkpoint 08:22 PST 12-03 (run 4522). Read this first at a wake; do not redo st
   the jobs left of 3. Chain M is skipped if chain A never got a job in.
 - The submit waits on disk room: blx04-submit.sh exits 75 while the leaf is not built and /home has under 372 GiB free
   (306 GiB at 08:18 PST, 368 GiB at 08:21 PST: the figure moves with other tasks' files). chain_job retries every 60 s, 360 times (about 6 h), then chain A ends rc 11.
-- Probe: `bash tt-project/t1239/probe1239.sh go1239` (exit 1 while it runs, 0 once it ended).
+- Probes: `bash tt-project/t1239/probe1239a.sh` (0 once arm A's chain ended) and `bash tt-project/t1239/probe1239.sh go1239`
+  (0 once the whole step ended).
 
 ## What each result means
 - Arm A (seven-off + H3_VAE_ENCODER_BF16=1): the record's latent hash (out/s3.de/, results rows).
@@ -43,7 +53,7 @@ Checkpoint 08:22 PST 12-03 (run 4522). Read this first at a wake; do not redo st
   switch applied (A: vae_encoder_dtype bfloat16 and the bfloat16 leaf; M: 'denoise path: dynamic length').
 
 ## Next step at the wake
-1. `bash tt-project/t1239/probe1239.sh go1239`; read `t1239/go1239.done`, `c1239a.log`, `c1239m.log`, `*.ran`.
+1. `bash tt-project/t1239/probe1239a.sh`; read `t1239/c1239a.done`, `go1239.done`, `c1239a.log`, `c1239m.log`, `*.ran`.
 2. If jobs ran: `tt-device-mcp status -j <id>`; a failed job: quote its last 20 log lines and first error line.
    Clips are exported by the chain (post1239.py) to `O/clips/` with `index.jsonl` rows (arms A, M).
 3. Measures through `harness/bin/fasth3-cpu`, python `-I` from `/home/smarton/fasth3/data/t1239/tmp`:
