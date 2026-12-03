@@ -334,6 +334,10 @@ def _conv2d_fused(device, x, h, w, padding, slice_config, fused_ops):
         kernel_size=(3, 3),
         padding=padding,
         conv_config=ttnn.Conv2dConfig(shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED),
+        # fp32 dest: each tile's column sum stays fp32 before the stats accumulate (a bf16 dest rounds it)
+        compute_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+        ),
         slice_config=slice_config,
         fused_ops=fused_ops,
     )
