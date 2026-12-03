@@ -907,3 +907,17 @@ def test_the_accept_runs_the_gate_when_the_ab_side_was_timing_only(mk, sandbox):
     assert o.ab_on_reuse(o.led.task("P.1"), rec) is not None  # a full side (no resident runner): reused, as F105
     o.resident_serves = lambda: True  # the side now counts as timing only (the ladder is an accuracy item)
     assert o.ab_on_reuse(o.led.task("P.1"), rec) is None
+
+
+def test_an_ab_side_measures_timing_only_without_a_resident_runner_too(mk, sandbox):
+    """F330 (OWNER 2026-12-03, NB.1): the 'off' side is the committed default path, its accuracy, determinism and bit
+    identity already recorded; an A/B side runs only the timing items (profiles, positions, executed-layer performance
+    tests) whether or not a resident runner serves the spec; the accept gate judges the change once."""
+    gate = (
+        f"BRINGUP_RUNG=last scripts/run_safe_pytest.sh --no-precompile --run-all {LADDER} && TT_METAL_DEVICE_PROFILER=1 "
+        f"scripts/run_safe_pytest.sh --run-all --no-precompile {PROFILE}"
+    )
+    o = mk([pick(gate={"cmd": gate, "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
+    o.resident_serves = lambda: False
+    kinds = {k for _, k, _, _ in o.ab_items(o.led.task("P.1"))}
+    assert "determinism" not in kinds and "ladder" not in kinds and "profile" in kinds, kinds

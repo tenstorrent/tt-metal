@@ -3182,3 +3182,7 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   same-named files at base under ttnn/ttnn/bringup and ttnn/cpp/ttnn/operations as already there (testing/settings_lint.py
   `_copy_origin_lines`); a read the copy adds is still refused.
 - Selftest: test_model_settings.py::test_lint_carries_a_copied_forks_old_env_reads_into_its_namespace_copy.
+
+## F330 (2026-12-03, owner): an A/B side measures timing only, runner or not
+
+- NB.1 ran determinism and the cross-branch identity on the A/B 'off' side: the committed default path, already judged by DS.4P / DS.Z8. A side now runs only the timing items (profiles, positions, executed-layer performance tests) whether a resident runner serves the spec or not; the accept gate judges the change once (orchestrator.py ab_timing_only, the gate-on estimate, the report note). Selftest: test_perf_ab.py::test_an_ab_side_measures_timing_only_without_a_resident_runner_too.

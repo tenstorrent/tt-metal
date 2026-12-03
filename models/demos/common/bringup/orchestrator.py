@@ -1985,9 +1985,9 @@ class Orchestrator:
         """F285 (OWNER 2026-11-19: "accuracy loads the whole model; performance does not"): while a resident runner
         serves the spec, an A/B side measures timing only (profiles, positions, the gate's performance tests: the
         executed layers, in the runner); accuracy (ladders, accuracy tests, determinism) is judged once, by the accept
-        gate's fresh full-model process on the change-on side."""
-        if not self.resident_serves():
-            return items
+        gate's fresh full-model process on the change-on side. F330 (OWNER 2026-12-03, NB.1: "why in the world we run old
+        for determinism and bit identity, we already ran that"): always, runner up or not; the 'off' side is the committed
+        tree, already judged, and the accept gate judges the 'on' side."""
         return [
             x
             for x in items
@@ -2265,7 +2265,7 @@ class Orchestrator:
         limits = gate_limits(task, self.led.tasks())  # FIX.25: with determinism_max_abs_diff == 0
         if not any(k == "determinism" for _, k, _, _ in self.ab_items(task)):  # F281: the accept gate checks it
             limits = {k: v for k, v in limits.items() if not k.startswith("determinism")}
-        if self.resident_serves():  # F285: timing sides; the accept gate's full-model process judges accuracy
+        if True:  # F285 / F330: timing sides always; the accept gate's full-model process judges accuracy
             from models.demos.common.bringup.core.gate import measured_only
 
             got = {}
@@ -2392,7 +2392,7 @@ class Orchestrator:
         from models.demos.common.bringup.core.gate import log_dir, task_accounting_line
 
         out += ["", task_accounting_line(self.spec, log_dir(self.spec, self.led), task["id"]).strip()]  # F286
-        if self.resident_serves():  # F285
+        if True:  # F285 / F330: timing sides always
             out += [
                 "",
                 "Timing only (both sides on the resident runner, the executed layers): accuracy is judged once, by the "
