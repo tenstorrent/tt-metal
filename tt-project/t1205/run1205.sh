@@ -17,8 +17,14 @@ set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1205; D=$P/t1205
-B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build)
+B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1205_INPUT task 1140's build is not finished clean"; exit 3; }
+# the served commit of f202 (sulphur's note d10d59f21569d3c5) runs on its own build: task 889's worktree, as tasks 1168 and
+# 1191 ran it, with a kernel cache of our own copied from task 1168's
+if [ "${SHA:0:12}" = 9cf21b09f31b ]; then
+  B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build); JIT=$R/jit-s
+  [ "$(cat $P/t889/build889.done 2>/dev/null)" = 0 ] || { echo "T1205_INPUT task 889's build is not finished clean"; exit 3; }
+fi
 W=$R/tree-${SHA:0:12}
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1205_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ -n "$want" ] && [ "${want:0:12}" = "${SHA:0:12}" ] || { echo "T1205_INPUT no tree copy of $SHA at $W"; exit 3; }
@@ -26,7 +32,7 @@ git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1205_INPUT build workt
 git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "T1205_INPUT the build $BUILD differs from $want outside kernels"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$R/jit
+export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$JIT
 unset CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
 unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS H3_SOL_POOLED \
   H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
@@ -59,6 +65,8 @@ lx*) export T1205_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetens
 esac
 E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32 (blx04 job 153 wrote it)
+# the served commit's start-frame encoder is the bfloat16 one (float32 came with 07d96d4d2f21)
+[ "${SHA:0:12}" != 9cf21b09f31b ] || ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44
 LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$R/out/$LABEL
 export T1205_ROOT=$O T1205_LABEL=$LABEL T1205_CASES=$R/cases.json T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT=$OPT
