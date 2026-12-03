@@ -9,6 +9,14 @@ import pytest
 import torch
 
 
+def _bridge(name):
+    """pone: the ZC / host hand-off (tt/p7_handoff, tt/two_node_zc) is not in ssinghal/pone (relpf/pone/PLAN.md removes it); the tests that
+    verify PInProc's state through it skip there and run on ssinghal/p1d-s1"""
+    return pytest.importorskip(
+        f"models.demos.blackhole.deepseek_v41_flash.tt.{name}", reason="pone: ZC hand-off not in this tree"
+    )
+
+
 class _FakeWin:
     def __init__(self, L):
         self.L = L
@@ -84,8 +92,8 @@ def fakes(monkeypatch):
 
 @pytest.mark.parametrize("n_ids, cap", [(15785 + 1, 12800), (5121, 5120), (30000, 26624)])
 def test_prefill_state_complete(fakes, n_ids, cap):
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node import p_plan as PL
     from pf_two_node.p7_inproc import PInProc
 
@@ -135,8 +143,8 @@ def test_plan_is_gapfree_and_64_aligned(cap):
 
 def test_decode_21_layers_windows(fakes, monkeypatch):
     """P-in-rel7 builds layers 0-20 only (DECODER_SKIP=decode): halos of layers 0-19 come from P, 20-39 are zero, the state stays complete"""
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node.p7_inproc import PInProc
 
     monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
@@ -154,8 +162,8 @@ def test_decode_21_layers_windows(fakes, monkeypatch):
 @pytest.mark.parametrize("n_ids, cap", [(15785 + 1, 12800), (30000, 26624)])
 def test_async_equals_sync(fakes, monkeypatch, n_ids, cap):
     """P7_P_ASYNC=1 (worker-thread export) gives the same verified state as the synchronous path"""
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node.p7_inproc import PInProc
 
     geom = ZC.default_geometry(users_per_row=2, cols=8, ring_rows=128)
@@ -199,8 +207,8 @@ def test_dev_pages_state(fakes, n_ids, cap):
     """P7_DEVPAGES (P1D S1): with a device page writer the exporter sends no PAGE records, D's assembler expects none (begin dev_pages), the verified state
     has zero pages, and its key columns / halos / rings equal the ZC path's; the writer saw every chunk once, in order, ending at cap
     """
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node.p7_inproc import PInProc
 
     geom = ZC.default_geometry(users_per_row=2, cols=8, ring_rows=128)
@@ -230,8 +238,8 @@ class _FakeWinCarry(_FakeWin):
 def test_dev_windows_state(fakes):
     """P7_DEVWIN (P1D S1c): with device windows the exporter sends no HALO / RING records, the assembler expects none, and the writer receives P's
     carry(cap) of layers 0..19 (decode skip) for D's halos + rings"""
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node.p7_inproc import PInProc
 
     import os
@@ -258,8 +266,8 @@ def test_dev_windows_state(fakes):
 def test_dev_keys_state(fakes):
     """P7_DEVKEYS (P1D S1b): no per-chunk read-backs at all, no KEYCOL records, the assembler expects none, and the writer builds the key slabs once
     after the last chunk"""
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node.p7_inproc import PInProc
 
     class _NoRead(_FakeReader):
@@ -281,8 +289,8 @@ def test_dev_keys_state(fakes):
 def test_t1_zone_chunks(fakes):
     """P7_T1 (P1D T1): P computes to n (not 512-aligned), the chunks reaching past the zone start p0 run last=True with the adapter's t1 flags set and
     hand their layer-20 output to the writer (t1_take); the earlier chunks stay not-last"""
-    from models.demos.blackhole.deepseek_v41_flash.tt import p7_handoff as H
-    from models.demos.blackhole.deepseek_v41_flash.tt import two_node_zc as ZC
+    H = _bridge("p7_handoff")
+    ZC = _bridge("two_node_zc")
     from pf_two_node.p7_inproc import PInProc
 
     class _RT(_FakeRuntime):
