@@ -238,8 +238,7 @@ ChunkGatedDeltaRuleCompositeResult chunk_gated_delta_rule_fw_composite(
         HV);
     // o per chunk [BH, NC, C, V], from the unscaled q -> [BH, 1, T, V] in output_dtype.
     const auto finish_output = [&](const Tensor& o_chunks) {
-        auto out = ttnn::reshape(ttnn::multiply(o_chunks, q_scale), ttnn::Shape{BH, 1U, T, V});
-        return out.dtype() == output_dtype ? out : ttnn::typecast(out, output_dtype);
+        return ttnn::reshape(ttnn::multiply(o_chunks, q_scale, output_dtype), ttnn::Shape{BH, 1U, T, V});
     };
 
     // Without the saved state, ttnn's scan runs the recurrence and the output in one launch.  Its o differs from
