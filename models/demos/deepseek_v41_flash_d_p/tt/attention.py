@@ -94,6 +94,7 @@ from .served import CacheSlab, DeviceScalars, alloc_served
 from .settings import settings
 
 WINDOW = 128  # sliding window (cfg.window); the table's carry region
+_ZERO_HEADS = {}  # pone Ph3 (DENSE_SRC=rel7): (id(mesh), rows, lead) -> (mesh, the shared load-time zero block)
 # WINDOW_KV_FORMAT=bfp8_blocks: one page per 32 consecutive window rows (ttnn.bringup.ckv_bfp4 blocks=True, 512 wide):
 # [32 x 32 shared exponents | a copy 32 B on, at 1056 | 32 x 512 sign-magnitude bytes at 2112]
 WINDOW_BLOCK_BYTES = 18496
@@ -1530,14 +1531,23 @@ class TtWindowAttention:
             tuple(self.wo_b.shape),
         )
         self.hidden = int(self.wo_b.shape[-1])
-        if self.lead:  # (load time: the zero block wo_a's leading rows read; bf16 zeros, exact in any GEMM dtype)
-            self.zero_head = ttnn.zeros(
-                [1, 1, g.chunk // g.sp, self.lead],
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh,
-                memory_config=DRAM,
-            )
+        if (
+            self.lead
+        ):  # (load time: the zero block wo_a's leading rows read; bf16 zeros, exact in any GEMM dtype; one per
+            # mesh and shape, shared by every rel7 layer: read only, never freed)
+            key = (id(mesh), g.chunk // g.sp, self.lead)
+            z = _ZERO_HEADS.get(key)
+            if z is None or z[0] is not mesh:
+                t = ttnn.zeros(
+                    [1, 1, g.chunk // g.sp, self.lead],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=DRAM,
+                )
+                ccl.pin(mesh, t)  # (persistent: dealloc skips it)
+                z = _ZERO_HEADS[key] = (mesh, t)
+            self.zero_head = z[1]
 
     def _own_weights(self, mesh, w: dict, wdim) -> None:
         perm = torch.arange(self.d) if self.stock else deinterleave_perm(self.d, self.rd)
