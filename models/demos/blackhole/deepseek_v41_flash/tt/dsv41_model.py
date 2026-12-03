@@ -3294,6 +3294,11 @@ class Model:
         extra = sorted({int(x) for x in extra_spads if 0 < int(x) < int(s_pad)}) if Up == U else []
         if PSG.enabled():
             extra = []  # ONE chunk trace serves every prompt length: no small-S_pad context
+        # pone (DSV41_PONE=1, tt/pone_wire.py): every prefill runs on P, so rel7's prefill chunk is never compiled or captured (its L1 clashed
+        # with P's at 40 layers, G2 r3b; its DRAM is P's); the decode traces below are unchanged
+        pone = os.environ.get("DSV41_PONE", "0") == "1"
+        if pone:
+            extra = []
         first = []
         if extra and os.environ.get("DSV41_PF_EXTRA_FIRST", "0") == "1":
             # ALLOCATION ORDER: the persistent tables of the small context are allocated BEFORE the max-context ones. Allocated afterwards they land in the holes the max-context compile left
@@ -3312,6 +3317,11 @@ class Model:
             pm.use_dyn(int(s_pad))
             compiled = True
             self.warm_key_export()
+        elif pone:
+            compiled = False
+            self.log(
+                "warm_serving: DSV41_PONE=1: rel7's prefill chunk not compiled / captured (every prefill runs on P)"
+            )
         else:
             compiled = pm.compile_dyn(chunk, s_pad)
             self.warm_key_export()  # (the max-context export first: with the slice_write export its temporaries need a 32 MiB/bank hole that exists only now; the fill_cache export warms every prefix size)
