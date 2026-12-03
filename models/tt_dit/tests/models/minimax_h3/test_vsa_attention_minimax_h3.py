@@ -54,6 +54,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
 )
+from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry, vsa_min_padded_len
 from ....utils.tensor import bf16_tensor_2dshard, from_torch
 from .common import (
@@ -593,6 +594,24 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
     assert worst <= 2.0**-7, worst
 
 
+# SCRATCH: the 12 FastH3-Omni PDD-8 benchmark requests (H3 bench cases x 5/10/15 s) as the pipeline packed them on BH
+# 4x8 (prefix segments and video grid from its log, 2026-12-02). rung -1 = pad each arm the way the pipeline does.
+E2E_LAYOUTS = {
+    "ref2va-l-5s": ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 574), (37, 24, 42)),
+    "ref2va-l-10s": ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 970), (72, 24, 42)),
+    "ref2va-l-15s": ((6, 1010, 17, 1010, 6, 1010, 16, 1008, 162, 12096, 1366), (107, 24, 42)),
+    "ref2va-m-5s": ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 974), (37, 24, 42)),
+    "ref2va-m-10s": ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1370), (72, 24, 42)),
+    "ref2va-m-15s": ((6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096, 402, 32256, 1766), (107, 24, 42)),
+    "ref2va-h-5s": ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 87696, 1388), (37, 24, 42)),
+    "ref2va-h-10s": ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 1934), (72, 24, 42)),
+    "ref2va-h-15s": ((6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330), (107, 24, 42)),
+    "size-v-5s": ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 414, 37296, 414), (37, 24, 42)),
+    "size-v-10s": ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 640, 57456, 810), (72, 24, 42)),
+    "size-v-15s": ((17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 113, 640, 57456, 1206), (107, 24, 42)),
+}  # fmt: skip
+
+
 @GALAXY_RING
 @pytest.mark.parametrize(
     ("prefix_segments", "grid", "rung"),
@@ -607,6 +626,7 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
         pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 0, id="ref2va-h-15s"),
         # 15 s with one dense reference-video segment of N rows: where does VSA start losing?
         *[pytest.param((39, n, 1206), (107, 24, 42), 0, id=f"15s-ref{n // 1000}k") for n in (12096, 32256, 64512, 97776)],
+        *[pytest.param(segs, grid, -1, id=f"e2e-{name}") for name, (segs, grid) in E2E_LAYOUTS.items()],
     ],
 )
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
@@ -634,8 +654,12 @@ def test_vsa_attention(
     tp = tuple(mesh_device.shape)[tp_axis]
     if rung == 0:  # SCRATCH: ref2va layouts pick their rung from the ref2va ladder
         rung = min(r for r in MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 if r >= vsa_min_padded_len(prefix_segments, grid, sp))
-    assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 + MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8
-    assert rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+    if rung == -1:  # SCRATCH: pipeline padding (dynamic length): VSA its tiles' minimum, dense the packed length
+        n = vsa_min_padded_len(prefix_segments, grid, sp) if vsa else sum(prefix_segments) + math.prod(grid)
+        rung = padded_sequence_length(n, sp)
+    else:
+        assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 + MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8
+    assert rung >= (vsa_min_padded_len(prefix_segments, grid, sp) if vsa else sum(prefix_segments) + math.prod(grid))
     logger.info(f"SCRATCH case seq={sum(prefix_segments) + math.prod(grid)} prefix={sum(prefix_segments)} rung={rung}")
     seq_len = sum(prefix_segments) + math.prod(grid)
 
