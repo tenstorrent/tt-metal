@@ -16,6 +16,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "store_fence.hpp"
 
 void kernel_main() {
     const uint32_t y_addr = get_common_arg_val<uint32_t>(0);
@@ -68,6 +69,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < ZERO_BYTES / 4; ++i) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1)[i] = 0;
     }
+    EX_STORE_FENCE();  // the zero rows' stores land in L1 before the NoC reads them
     const uint64_t zero_noc = get_noc_addr(zero_l1);
     uint32_t* rowsv = reinterpret_cast<uint32_t*>(rows_l1);
     uint32_t* tokv = reinterpret_cast<uint32_t*>(tok_l1);
@@ -183,6 +185,7 @@ void kernel_main() {
         const uint32_t kt = npairs == 0 ? 1 : (npairs + 31) >> 5;
         cbm.reserve_back(1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[0] = kt;
+        EX_STORE_FENCE();  // the meta store lands before the push
         cbm.push_back(1);
         // W tiles: zeroed by reads from the zero buffer, the entries written after the barrier
         cbw.reserve_back(KTMAX);
@@ -223,6 +226,7 @@ void kernel_main() {
         for (uint32_t t = 0; t < kt; ++t) {
             cbx.push_back(DT);
         }
+        EX_STORE_FENCE();  // the weight stores land before the push
         cbw.push_back(KTMAX);
     }
 }

@@ -16,6 +16,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "experts_plan.hpp"
+#include "store_fence.hpp"
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -87,6 +88,7 @@ void kernel_main() {
     plan[1 + experts_plan::kUnitWords * EX_PLAN_CAP] = t_start;
     plan[2 + experts_plan::kUnitWords * EX_PLAN_CAP] = get_timestamp_32b();
 #endif
+    EX_STORE_FENCE();  // the plan's stores land in L1 before the compute / writer can see the page
     cbplan.push_back(1);
 
     cbidx.reserve_back(1);

@@ -16,6 +16,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "store_fence.hpp"
 
 void kernel_main() {
     const uint32_t wl_addr = get_common_arg_val<uint32_t>(0);
@@ -123,6 +124,7 @@ void kernel_main() {
     for (uint32_t e = 0; e < 32; ++e) {
         meta[e] = cnt[e];
     }
+    EX_STORE_FENCE();  // the cnt / ltab / mask rows' and lists' stores land in L1 before the NoC reads them
     noc.async_write(CoreLocalMem<uint32_t>(meta_l1), cnt_acc, ROW, {}, {.page_id = me});
     for (uint32_t k = 0; k < nt; ++k) {
         noc.async_write(CoreLocalMem<uint32_t>(meta_l1 + (1 + k) * ROW), ltab_acc, ROW, {}, {.page_id = page0 + k});
