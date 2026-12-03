@@ -277,7 +277,9 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         help="A JSON object of the caller's knobs, each optional (HEALTH_CHECK.md, Stage config).",
     )
     for opt, knob, typ, what in BUSBAR_CLI_KNOBS:
-        ap.add_argument(opt, dest=knob, type=typ, metavar="V", help=f"The bus-bar parts' {what} (busbar_parts knob {knob}).")
+        ap.add_argument(
+            opt, dest=knob, type=typ, metavar="V", help=f"The bus-bar parts' {what} (busbar_parts knob {knob})."
+        )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
     return ap

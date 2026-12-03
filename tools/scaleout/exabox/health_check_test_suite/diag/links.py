@@ -258,7 +258,8 @@ def run_links(
     """The pair test, then, when it failed or *link_fault* (a bus-bar step's link or CCL failure or hang) and *sweep_s* is
     set, the sweep. *reset* runs tt-smi -glx_reset with its rescan and recount: the chips still missing, or None where no
     reset can run (the sweep then runs without one); it raises SweepSkipped when the reset gate refused it. A
-    *link_fault* sweeps even when the first discovery failed (a hang can leave the chips unreadable until that reset)."""
+    *link_fault* sweeps even when the first discovery failed (a hang can leave the chips unreadable until that reset).
+    """
     disc = _discover(phase, LINKS_PAIR, tt_metal, dry_run, find)
     failed = disc is not None and pair_test(phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root)
     if not (sweep_s and (failed or link_fault)):

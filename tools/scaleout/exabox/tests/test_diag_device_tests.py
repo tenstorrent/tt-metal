@@ -295,7 +295,6 @@ class TestPytestEntries(unittest.TestCase):
                 self.assertTrue((REPO_ROOT / spec["target"].split("::")[0]).is_file(), spec["target"])
 
 
-
 # Stands in for tests/didt/didt_runner.py: FAKE_RUNNER picks what it does. It prints the run dir line and writes
 # status.json as the real runner does.
 FAKE_RUNNER = """\

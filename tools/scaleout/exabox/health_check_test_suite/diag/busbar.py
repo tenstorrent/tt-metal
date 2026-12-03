@@ -74,7 +74,9 @@ LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"
 
 
-DIDT_RUNNER_CONFIG = Path("tests/didt/runner_configs/daily.json")  # the DIDT runner's config (device_tests DIDT_RUNNERS)
+DIDT_RUNNER_CONFIG = Path(
+    "tests/didt/runner_configs/daily.json"
+)  # the DIDT runner's config (device_tests DIDT_RUNNERS)
 DIDT_NODE = "tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy]"
 
 

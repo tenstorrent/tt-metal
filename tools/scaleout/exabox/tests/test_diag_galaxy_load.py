@@ -328,7 +328,9 @@ class TestRunStep(_tb.PartCase):
         self.assertFalse((self.dir / "logs" / "qb").exists())  # nothing ran
 
     def test_a_failed_part_does_not_end_the_phase(self):
-        body = "import sys, time; sys.argv[1].endswith('qb') and (time.sleep(30) if 'hang' in sys.argv else sys.exit(1))"
+        body = (
+            "import sys, time; sys.argv[1].endswith('qb') and (time.sleep(30) if 'hang' in sys.argv else sys.exit(1))"
+        )
         want = [f"busbar_{n}" for n in tiers.PARTS]
         steps = lambda *flag: [  # noqa: E731
             tiers.Step(n, 0, "part", 1, None, ("prog.py", "{out}", *flag)) for n in tiers.PARTS
@@ -459,9 +461,7 @@ class TestLinks(unittest.TestCase):
         for fault, want in ((False, []), (True, [links.LINKS_SWEEP])):
             phase, resets, tested = Phase(name="links"), [], []
             find = mock.Mock(side_effect=[RuntimeError("chips unreadable"), after])
-            with mock.patch.object(
-                links, "pair_test", lambda phase, out, name, *a, **kw: tested.append(name) or False
-            ):
+            with mock.patch.object(links, "pair_test", lambda phase, out, name, *a, **kw: tested.append(name) or False):
                 links.run_links(
                     Path("/tt"), phase, Path("/tmp"), links.PAIR_S, links.SWEEP_S, fault,
                     lambda: resets.append(1) or [], False, find=find,
@@ -513,9 +513,7 @@ class TestLinks(unittest.TestCase):
                 self.assertFalse(_beating(beat), beat.name)
 
     def _sweep_reset(self, reset_fails=False, reset_refused=False, skip_reset=False, **kw):
-        return self._run_load(
-            reset_fails=reset_fails, reset_refused=reset_refused, skip_reset=skip_reset, **kw
-        )["why"]
+        return self._run_load(reset_fails=reset_fails, reset_refused=reset_refused, skip_reset=skip_reset, **kw)["why"]
 
     def _run_load(
         self,
@@ -1006,7 +1004,9 @@ class TestLinks(unittest.TestCase):
         self.assertEqual(got["order"], ["links"])
         got = self._run_load("weekly", tests="busbar_burst1")
         self.assertEqual((got["order"], got["steps"]), (["busbar"], ("burst1",)))
-        got = self._run_load("full", tests="busbar_chunk25m, busbar_burst1,links")  # spaces allowed, the tier's order kept
+        got = self._run_load(
+            "full", tests="busbar_chunk25m, busbar_burst1,links"
+        )  # spaces allowed, the tier's order kept
         self.assertEqual((got["order"], got["steps"]), (["busbar", "links"], ("burst1", "chunk25m")))
         self.assertEqual(got["mode"], "full")  # the load length is still the tier's
         got = self._run_load("daily", tests="busbar")

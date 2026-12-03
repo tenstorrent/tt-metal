@@ -142,7 +142,6 @@ PYTESTS = {
 }
 
 
-
 # tests/didt/didt_runner.py, keyed like TESTS: every DIDT ND/hang screen of one runner config, each with its
 # fallbacks (daily: throttle, pin_core; weekly: throttle on a hang, a full-mesh VF sweep of the ND chips), and a
 # status.json naming each failing chip by BDF, tray and ASIC. The runner resets the galaxy before each of its attempts.

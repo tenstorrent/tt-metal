@@ -22,9 +22,7 @@ class KernelWindowJudgementTests(unittest.TestCase):
         hits = [
             n.lineno
             for n in ast.walk(tree)
-            if isinstance(n, ast.Subscript)
-            and isinstance(n.slice, ast.Constant)
-            and n.slice.value == "kernel variant"
+            if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and n.slice.value == "kernel variant"
         ]
         self.assertEqual(len(hits), 3)  # chip-wide vote variant, ELF-code variant (two counters)
 

@@ -60,7 +60,18 @@ class TopUpOptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tel, lim = _files(d)
             ttnn = mock.MagicMock()
-            top = TopUp(ttnn, mock.MagicMock(), mock.MagicMock(), [{"pci": "0000:01:00.0", "metal": 0}], (1, 1), 10, str(tel), str(lim), 1.0, True)
+            top = TopUp(
+                ttnn,
+                mock.MagicMock(),
+                mock.MagicMock(),
+                [{"pci": "0000:01:00.0", "metal": 0}],
+                (1, 1),
+                10,
+                str(tel),
+                str(lim),
+                1.0,
+                True,
+            )
             self.assertIsNone(top.why)
             info = top.plan(0.0, 39.0)
         self.assertGreaterEqual(info["measured"], 1)
@@ -90,8 +101,16 @@ class TopUpOptionTests(unittest.TestCase):
             return t[0]
 
         chunk_sched.run(
-            [], 0.0, lambda k, i: 0, lambda: None, lambda *a, **k: None, lambda **kw: rows.append(kw),
-            clock=clock, sleep=lambda s: None, pre_s=2.0, warm_s=1.0,
+            [],
+            0.0,
+            lambda k, i: 0,
+            lambda: None,
+            lambda *a, **k: None,
+            lambda **kw: rows.append(kw),
+            clock=clock,
+            sleep=lambda s: None,
+            pre_s=2.0,
+            warm_s=1.0,
             pre_done=lambda a, b: seen.append((a, b)) or {"why": None, "chips": [{"bdf": "b", "extra": 3}]},
         )
         self.assertEqual(len(seen), 1)
@@ -107,13 +126,28 @@ class TopUpOptionTests(unittest.TestCase):
             return t[0]
 
         chunk_sched.run(
-            [], 0.0, lambda k, i: 0, lambda: None, lambda *a, **k: None, lambda **kw: rows.append(kw),
-            clock=clock, sleep=lambda s: None, pre_s=1.0, warm_s=1.0,
+            [],
+            0.0,
+            lambda k, i: 0,
+            lambda: None,
+            lambda *a, **k: None,
+            lambda **kw: rows.append(kw),
+            clock=clock,
+            sleep=lambda s: None,
+            pre_s=1.0,
+            warm_s=1.0,
         )
         self.assertNotIn("topup", next(r for r in rows if r.get("event") == "preramp_end"))
 
     def test_topup_text_names_each_chip(self):
-        s = chunk_sched.topup_text({"chips": [{"bdf": "01:00.0", "tray": 1, "extra": 4, "power_w": 300, "tdp_w": 400}], "at_limit": 0, "measured": 1, "steps": 10})
+        s = chunk_sched.topup_text(
+            {
+                "chips": [{"bdf": "01:00.0", "tray": 1, "extra": 4, "power_w": 300, "tdp_w": 400}],
+                "at_limit": 0,
+                "measured": 1,
+                "steps": 10,
+            }
+        )
         self.assertIn("top-up on 1 chip(s)", s)
         self.assertIn("01:00.0 (tray 1) +4", s)
 

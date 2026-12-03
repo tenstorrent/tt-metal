@@ -229,7 +229,10 @@ def reset_loop(
                     f"still missing {', '.join(missing)}" if missing else "all back"
                 )
                 rc_check = recount_check(f"{RECOUNT}{check_name}", answering_bdfs(sys_root))  # the data, per chip
-                rc_check.status, rc_check.details = FAIL if missing else PASS, said  # a KNOWN_DROPPED tray is not missing
+                rc_check.status, rc_check.details = (
+                    FAIL if missing else PASS,
+                    said,
+                )  # a KNOWN_DROPPED tray is not missing
                 rc_check.parts = missing
                 phase.add(rc_check)
         # Post-reset snapshot: validate the unit's state after this iteration.
