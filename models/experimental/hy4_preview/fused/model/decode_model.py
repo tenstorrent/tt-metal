@@ -114,9 +114,9 @@ def mesh_requirements(draft: bool = False) -> dict:
     tt_py_test_utils_common.device_params.get_updated_device_params gives on Blackhole without a
     fabric_tensix_config). worker_l1_size: fused/model/program.py worker_l1_size(): every core's kernel config ring
     16,384 B longer than the device's default (and its allocatable L1 that much shorter): with the default ring
-    about every fourth launch of a pass's trace is recorded with a stall on the program before it (19 us each:
-    goal50/model2/REQUEST_RING.md); HY4_RING_EXTRA=0 gives the default ring. draft: for a model with the draft form
-    (mtp=True, set_draft_input): ring_worker_l1(draft=True)."""
+    about every fourth launch of a pass's trace is recorded with a stall on the program before it (19 us each);
+    HY4_RING_EXTRA=0 gives the default ring. draft: for a model with the draft form (mtp=True, set_draft_input):
+    ring_worker_l1(draft=True)."""
     from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
     return {
@@ -464,8 +464,8 @@ class DecodeModel:
             # chip beside the BF16 stream's 47.2; converted on the host: nearest, ties to even) instead of the BF16
             # stream: half the bytes of the stage that takes a draft head's time (the lists: the stream at the DRAM's
             # rate). Only drafts come from it: a draft is verified by the next pass's HEAD on the BF16 stream, so no
-            # committed token can change; what can change is how many drafts are accepted (goal50/x4/NOTES.md "THE
-            # DRAFT PATH", A: 4 of 1,000 third drafts on the host). The pass's own HEAD is untouched.
+            # committed token can change; what can change is how many drafts are accepted (a host control: 4 of
+            # 1,000 third drafts). The pass's own HEAD is untouched.
             self.draft_head_bfp8 = os.environ.get("HY4_DRAFT_HEAD_BFP8") == "1"
             draft_stream = stream
             if self.draft_head_bfp8:
@@ -1198,7 +1198,7 @@ class DecodeModel:
               (its P1 is built on a positions page that is idle for every row) and reads what its row's fill read:
               the entries up to the row's own position in the verify pass (its P2 IS the fill's P2: the pass's
               positions page), not the entries of the draft positions before it. Only its RoPE tiles are the
-              step's own (position + i). Host control (goal50/draft/NOTES.md, g50d_ctl_appendless): A_2 / A_3
+              step's own (position + i). Host control (the log g50d_ctl_appendless): A_2 / A_3
               1.579 / 2.144 against 1.585 / 2.171 with the reference's chain. No accept kernel, nothing stale in
               the cache, nothing for the host to say per pass (the steps' rows are the pass's rows).
           "last": only the rows ``set_step_rows`` names (a block's last row) run the steps, one position further a
