@@ -3,11 +3,14 @@
 
 // aten_typecast compute (unpack / math / pack TRISCs) — block operation `convert_block`.
 //
-// One eltwise chain call per block of block_tiles tiles: wait the whole input block upfront, unpack each tile into
-// DEST (Float32 / Int32 input raw to DEST via UnpackToDestFp32; Float16_b input widens exactly to fp32 through srcA),
-// apply the recipe's DEST-only elements, pack into cb_output_tiles in holder(dst), pop / push the whole block at the
-// end.
-// The chain owns the DEST groups (<= DEST_AUTO_LIMIT tiles each), per-element init and unpack / pack reconfig.
+// ONE eltwise chain call per core, over its num_blocks blocks of block_tiles tiles, synchronized per block: wait one
+// input block, unpack each tile into DEST (Float32 / Int32 input raw to DEST via UnpackToDestFp32; Float16_b input
+// widens exactly to fp32 through srcA), apply the recipe's DEST-only elements, pack into cb_output_tiles in
+// holder(dst), then pop the input block and publish the output block. One block is one DEST group (the host keeps
+// block_tiles <= the fp32 half-sync DEST capacity, so `BlockTailSync::FullBlock` is a physical CB contract the chain
+// can honour), so the writer starts after the core's first block while the reader's later blocks are still in flight.
+// The chain owns per-element init (once per core, or per DEST group for a non-uniform SFPU cohort), unpack / pack
+// reconfig and the DEST-group handshake.
 //
 // The selected recipe id is positional compile-time arg 2, chosen by the host's single (src, dst) -> recipe table
 // (aten_typecast_program_descriptor.py). The id of every recipe arrives as a named compile-time arg
@@ -110,67 +113,65 @@ void kernel_main() {
     static_assert(
         recipe_id != recipe::NONZERO_I || (in_df == df::INT32 && out_df == df::FLOAT16_B),
         "nonzero_i is Int32 -> bool");
+    // Per-block CB lifecycle on both sides; the walk covers every block of the core at the nominal block_tiles (the
+    // reader pushes and the writer pops the nominal count on a short final block too), so there is no partial block.
     constexpr InputSpec in_block =
-        input(cb_input_tiles, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block);
-    constexpr OutputSpec out_block = output(cb_output_tiles, ReservePolicy::Upfront, PushPolicy::AtEnd);
-    const IterationShape block_shape = IterationShape::tiles(block_tiles).block_size(block_tiles);
+        input(cb_input_tiles, WaitPolicy::PerBlockSize, PopPolicy::PerBlockSize, InputTileMapping::Block);
+    constexpr OutputSpec out_block = output(cb_output_tiles, ReservePolicy::PerBlockSize, PushPolicy::PerBlockSize);
+    const IterationShape core_shape =
+        IterationShape::tiles(num_blocks * block_tiles).block_size(block_tiles, BlockTailSync::FullBlock);
 
-    for (uint32_t block = 0; block < num_blocks; ++block) {
-        if constexpr (recipe_id == recipe::COPY) {
-            copy<in_block, out_block>(block_shape, input_tiles, output_tiles);
-        } else if constexpr (recipe_id == recipe::RNE_BF16) {
-            // Typecast<Float32, Float16_b>: formats derived from the bound CBs.
-            typecast<in_block, out_block>(block_shape, input_tiles, output_tiles);
-        } else if constexpr (recipe_id == recipe::TRUNC) {
-            // Typecast<Float32 | Float16_b, Int32>: both run calculate_typecast_fp32_to_int32 on the fp32 DEST value.
-            typecast<in_block, out_block>(block_shape, input_tiles, output_tiles);
-        } else if constexpr (recipe_id == recipe::I2F) {
-            // Typecast<Int32, Float32>: round to nearest even.
-            typecast<in_block, out_block>(block_shape, input_tiles, output_tiles);
-        } else if constexpr (recipe_id == recipe::I2F_RNE_BF16) {
-            // Never Typecast<Int32, Float16_b>: it rounds once, ties away from zero. The two Typecast inits both
-            // program LREG12 (vConstIntPrgm0), so the SFPU cohort is non-uniform and the chain re-emits each
-            // element's init per DEST group (chain.inl, chain_sfpu_inits_uniform) instead of hoisting them.
-            eltwise_chain(
-                block_shape,
-                CopyTile<in_block>{input_tiles},
-                Typecast<df::INT32, df::FLOAT32>{},
-                Typecast<df::FLOAT32, df::FLOAT16_B>{},
-                PackTile<out_block>{output_tiles});
-        } else if constexpr (Wrap::is_wrap && !Wrap::truncates_first) {
-            // Int32 -> narrow integer: one DEST-only element; the chain hoists its init (uniform SFPU cohort).
-            eltwise_chain(
-                block_shape,
-                CopyTile<in_block>{input_tiles},
-                typename Wrap::Element{},
-                PackTile<out_block>{output_tiles});
-        } else if constexpr (Wrap::is_wrap && Wrap::truncates_first) {
-            // float -> narrow integer: trunc (Typecast<Float32 | Float16_b, Int32>, stores Int32), then wrap on the
-            // Int32 DEST value. Two SFPU element types: the chain emits each init right before its element per group.
-            eltwise_chain(
-                block_shape,
-                CopyTile<in_block>{input_tiles},
-                Typecast<in_df, df::INT32>{},
-                typename Wrap::Element{},
-                PackTile<out_block>{output_tiles});
-        } else if constexpr (recipe_id == recipe::NONZERO_F) {
-            eltwise_chain(
-                block_shape,
-                CopyTile<in_block>{input_tiles},
-                aten_typecast::NonzeroFloat<>{},
-                PackTile<out_block>{output_tiles});
-        } else if constexpr (recipe_id == recipe::NONZERO_I) {
-            eltwise_chain(
-                block_shape,
-                CopyTile<in_block>{input_tiles},
-                aten_typecast::NonzeroInt<>{},
-                PackTile<out_block>{output_tiles});
-        } else {
-            static_assert(
-                recipe_id == recipe::COPY || recipe_id == recipe::RNE_BF16 || recipe_id == recipe::TRUNC ||
-                    recipe_id == recipe::I2F || recipe_id == recipe::I2F_RNE_BF16 || Wrap::is_wrap ||
-                    recipe_id == recipe::NONZERO_F || recipe_id == recipe::NONZERO_I,
-                "aten_typecast: unknown recipe id");
-        }
+    if constexpr (recipe_id == recipe::COPY) {
+        copy<in_block, out_block>(core_shape, input_tiles, output_tiles);
+    } else if constexpr (recipe_id == recipe::RNE_BF16) {
+        // Typecast<Float32, Float16_b>: formats derived from the bound CBs.
+        typecast<in_block, out_block>(core_shape, input_tiles, output_tiles);
+    } else if constexpr (recipe_id == recipe::TRUNC) {
+        // Typecast<Float32 | Float16_b, Int32>: both run calculate_typecast_fp32_to_int32 on the fp32 DEST value.
+        typecast<in_block, out_block>(core_shape, input_tiles, output_tiles);
+    } else if constexpr (recipe_id == recipe::I2F) {
+        // Typecast<Int32, Float32>: round to nearest even.
+        typecast<in_block, out_block>(core_shape, input_tiles, output_tiles);
+    } else if constexpr (recipe_id == recipe::I2F_RNE_BF16) {
+        // Never Typecast<Int32, Float16_b>: it rounds once, ties away from zero. The two Typecast inits both
+        // program LREG12 (vConstIntPrgm0), so the SFPU cohort is non-uniform and the chain re-emits each
+        // element's init per DEST group (chain.inl, chain_sfpu_inits_uniform) instead of hoisting them.
+        eltwise_chain(
+            core_shape,
+            CopyTile<in_block>{input_tiles},
+            Typecast<df::INT32, df::FLOAT32>{},
+            Typecast<df::FLOAT32, df::FLOAT16_B>{},
+            PackTile<out_block>{output_tiles});
+    } else if constexpr (Wrap::is_wrap && !Wrap::truncates_first) {
+        // Int32 -> narrow integer: one DEST-only element; the chain hoists its init (uniform SFPU cohort).
+        eltwise_chain(
+            core_shape, CopyTile<in_block>{input_tiles}, typename Wrap::Element{}, PackTile<out_block>{output_tiles});
+    } else if constexpr (Wrap::is_wrap && Wrap::truncates_first) {
+        // float -> narrow integer: trunc (Typecast<Float32 | Float16_b, Int32>, stores Int32), then wrap on the
+        // Int32 DEST value. Two SFPU element types: the chain emits each init right before its element per group.
+        eltwise_chain(
+            core_shape,
+            CopyTile<in_block>{input_tiles},
+            Typecast<in_df, df::INT32>{},
+            typename Wrap::Element{},
+            PackTile<out_block>{output_tiles});
+    } else if constexpr (recipe_id == recipe::NONZERO_F) {
+        eltwise_chain(
+            core_shape,
+            CopyTile<in_block>{input_tiles},
+            aten_typecast::NonzeroFloat<>{},
+            PackTile<out_block>{output_tiles});
+    } else if constexpr (recipe_id == recipe::NONZERO_I) {
+        eltwise_chain(
+            core_shape,
+            CopyTile<in_block>{input_tiles},
+            aten_typecast::NonzeroInt<>{},
+            PackTile<out_block>{output_tiles});
+    } else {
+        static_assert(
+            recipe_id == recipe::COPY || recipe_id == recipe::RNE_BF16 || recipe_id == recipe::TRUNC ||
+                recipe_id == recipe::I2F || recipe_id == recipe::I2F_RNE_BF16 || Wrap::is_wrap ||
+                recipe_id == recipe::NONZERO_F || recipe_id == recipe::NONZERO_I,
+            "aten_typecast: unknown recipe id");
     }
 }

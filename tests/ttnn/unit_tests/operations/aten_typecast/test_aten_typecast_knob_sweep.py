@@ -3,8 +3,8 @@
 
 """Knob sweep for aten_typecast's blocking knobs (perf driver; opt-in).
 
-Runs the op with the program-descriptor module's single-source knobs (MIN_TILES_PER_CORE, BLOCK_TILES_CAP,
-BUFFER_DEPTH_BLOCKS) overridden per case, and checks the result exactly, so every knob setting is also a correctness
+Runs the op with the program-descriptor module's single-source knobs (MIN_TILES_PER_CORE, MIN_BLOCKS_PER_CORE,
+BLOCK_TILES_CAP, BUFFER_DEPTH_BLOCKS, BANK_STAGGER, BANK_AFFINITY) overridden per case, and checks the result exactly, so every knob setting is also a correctness
 check of its block path (multi-block cores, cb_depth_blocks = 2, ragged final blocks).
 
 Opt-in: set ATEN_TYPECAST_KNOB_SWEEP=1, and run under `scripts/run_safe_pytest.sh --profile` to read device kernel
@@ -32,37 +32,39 @@ SHAPES = [
     pytest.param((1, 128, 1024), id="prefill_1024"),
 ]
 DIRECTIONS = [("bfloat16", "float32"), ("float32", "bfloat16")]
-# (MIN_TILES_PER_CORE, BLOCK_TILES_CAP, BUFFER_DEPTH_BLOCKS); the first is the Phase 0 setting
+
+# Each case overrides some of the module's single-source knobs; unnamed knobs keep their module value. The first case
+# is the shipped setting. Knobs: MIN_TILES_PER_CORE, MIN_BLOCKS_PER_CORE, BLOCK_TILES_CAP, BUFFER_DEPTH_BLOCKS,
+# BANK_STAGGER, BANK_AFFINITY (see aten_typecast_program_descriptor.py).
 KNOBS = [
-    (1, 32, 2),
-    (1, 2, 2),
-    (1, 1, 2),
-    (2, 32, 2),
-    (4, 32, 2),
-    (8, 32, 2),
-    (4, 1, 2),
-    (8, 2, 2),
+    {},
+    {"BANK_AFFINITY": False},
+    {"BANK_STAGGER": False},
+    {"MIN_BLOCKS_PER_CORE": 1},  # one block per core at <= 4 tiles per core: no in-core overlap
+    {"MIN_BLOCKS_PER_CORE": 2},
+    {"MIN_TILES_PER_CORE": 1},  # spread over the most cores: lower device time at 128 tiles, more dispatch per call
+    {"MIN_TILES_PER_CORE": 8},
 ]
 
 
-# Large tensors (> 32 tiles per core on the full grid): BLOCK_TILES_CAP sets the pipeline grain and
-# BUFFER_DEPTH_BLOCKS the CB depth.
+# Large tensors (> 32 tiles per core on the full grid): the block (<= the DEST group) sets the pipeline grain,
+# BUFFER_DEPTH_BLOCKS the CB depth and with it the reader's blocks in flight.
 LARGE_SHAPES = [pytest.param((1, 1, 2048, 2048), id="large_4096_tiles")]
 LARGE_KNOBS = [
-    (1, 32, 2),
-    (1, 8, 2),
-    (1, 16, 2),
-    (1, 64, 2),
-    (1, 8, 3),
-    (1, 16, 3),
+    {},
+    {"BANK_AFFINITY": False},
+    {"BLOCK_TILES_CAP": 2},
+    {"BLOCK_TILES_CAP": 2, "BUFFER_DEPTH_BLOCKS": 8},
+    {"BLOCK_TILES_CAP": 1, "BUFFER_DEPTH_BLOCKS": 8},
+    {"BUFFER_DEPTH_BLOCKS": 2},
+    {"BUFFER_DEPTH_BLOCKS": 8},
 ]
 
 
 def _run(device, monkeypatch, shape, src, dst, knobs):
-    min_tiles, cap, depth = knobs
-    monkeypatch.setattr(pd, "MIN_TILES_PER_CORE", min_tiles)
-    monkeypatch.setattr(pd, "BLOCK_TILES_CAP", cap)
-    monkeypatch.setattr(pd, "BUFFER_DEPTH_BLOCKS", depth)
+    for name, value in knobs.items():
+        assert hasattr(pd, name), f"unknown knob {name}"
+        monkeypatch.setattr(pd, name, value)
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.float32).to(_TORCH[src])
     tx = ttnn.from_torch(
@@ -74,7 +76,7 @@ def _run(device, monkeypatch, shape, src, dst, knobs):
 
 
 def _knob_id(k):
-    return f"min{k[0]}-cap{k[1]}-depth{k[2]}"
+    return "-".join(f"{name}={value}" for name, value in k.items()) or "shipped"
 
 
 @pytest.mark.parametrize("knobs", KNOBS, ids=[_knob_id(k) for k in KNOBS])

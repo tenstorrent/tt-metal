@@ -145,7 +145,7 @@ This moves these cells from `xfail_expected` to passing:
 - all 64 pairs of the square are exact in the acceptance test on at least one aligned and one non-aligned shape;
 - `verify_supported` is clean.
 
-### [ ] Refinement 3 — Speed up the Qwen3 prefill casts (bfloat16 ↔ float32)
+### [x] Refinement 3 — Speed up the Qwen3 prefill casts (bfloat16 ↔ float32)
 
 **Type**: perf
 
@@ -194,6 +194,27 @@ No SUPPORTED change.
   - an L1-interleaved output.
 - **Reporting.** The trace-replay time per call is reported next to the device time, and changelog.md records SOL /
   measured / gap, as the prompt asks.
+
+**Outcome**:
+- **Measured** (device kernel µs, BH p150b, two runs each):
+  - (1, 128, 3072): 8.48 → 5.79 / 6.04 bf16 → f32, and 7.89 → 6.24 / 6.59 f32 → bf16. Target ≤ 6.9 met;
+    1.09–1.24× of the 446 GB/s floor.
+  - (1, 128, 1024): 3.16 → 2.31 / 2.33 and 3.19 → 2.62 / 2.73, below stock.
+  - Trace replay per call: 8.71 / 7.93 → 6.68 / 6.81 at 3072, and 4.76 / 4.75 → 4.78 / 4.77 at 1024 (flat,
+    dispatch-bound).
+  - Guard set: no regression beyond noise. R1 / R2 recipes are 10–35% faster, and L1 output 20–34% faster.
+- **Levers.** A trid reader with all reads up front, one chain call per core with per-block (DEST-group) sync, bank
+  stagger, and a bank-affinity permutation of ranges inside the row-major core set. The last two are the big wins.
+- **Bound now.**
+  - bf16 → f32: the fp32 write stream.
+  - f32 → bf16: the fp32 read stream plus the `rne_bf16` SFPU tail (~1.3 µs per 4 tiles).
+  - 1024 in trace: dispatch for 64 cores.
+- **Next.**
+  - The packer-rounding lever for f32 → bf16. Not taken: targets are met, and the design forbids relying on the packer
+    until the tie-to-±inf case is proven.
+  - A core count that depends on recipe cost: `MIN_TILES_PER_CORE = 4` measured −22–31% per traced call, but +7–69%
+    device time at (3, 50, 200).
+  - Dual-NoC splitting (`DM_DYNAMIC_NOC`) was measured +50% and rejected.
 
 **Verifier notes**:
 - **Cadence and dependencies.** This is the third slot on the 2:1 cadence. Its whole config contract (bf16 ↔ f32, TILE,

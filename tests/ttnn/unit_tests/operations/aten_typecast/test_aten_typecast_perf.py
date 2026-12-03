@@ -121,3 +121,28 @@ def test_aten_typecast_perf_r2(device, src, dst):
     out = aten_typecast(tx, src=src, dst=dst)
     ttnn.synchronize_device(device)
     assert torch.equal(ttnn.to_torch(out).reshape(R1_SHAPE), x.to(_R2_TORCH[dst]).to(_R2_HOLDER[dst]))
+
+
+# R3 guard set, the cells not covered above: the non-aligned (3, 50, 200) golden cell (42 tiles, one per core) and an
+# L1-interleaved output at the prefill shape (writes to L1 banks instead of DRAM).
+GUARD_CASES = [
+    pytest.param((3, 50, 200), "int32", "bfloat16", ttnn.DRAM_MEMORY_CONFIG, id="non_aligned-int32-bfloat16"),
+    pytest.param((3, 50, 200), "bfloat16", "float32", ttnn.DRAM_MEMORY_CONFIG, id="non_aligned-bfloat16-float32"),
+    pytest.param((1, 128, 3072), "bfloat16", "float32", ttnn.L1_MEMORY_CONFIG, id="l1_out-bfloat16-float32"),
+    pytest.param((1, 128, 3072), "float32", "bfloat16", ttnn.L1_MEMORY_CONFIG, id="l1_out-float32-bfloat16"),
+]
+
+
+@pytest.mark.parametrize("shape,src,dst,out_mem", GUARD_CASES)
+def test_aten_typecast_perf_guard(device, shape, src, dst, out_mem):
+    torch.manual_seed(0)
+    if src == "int32":
+        x = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+    else:
+        x = torch.randn(shape, dtype=torch.float32).to(_TORCH[src])
+    tx = ttnn.from_torch(
+        x, dtype=_TTNN[src], layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    out = aten_typecast(tx, src=src, dst=dst, memory_config=out_mem)
+    ttnn.synchronize_device(device)
+    assert torch.equal(ttnn.to_torch(out).reshape(shape), x.to(_TORCH[dst]))

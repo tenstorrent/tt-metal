@@ -189,6 +189,103 @@ The decode shapes `(1, 1, 1024)` (32 tiles) and `(1, 1, 16, 128)` (4 tiles) are 
   - `test_aten_typecast_perf.py`: `test_aten_typecast_perf_r2` (the 6 pairs above at `(2, 3, 64, 512)`).
   - `probes/probe_*.py`: the bfloat16-subnormal experiments behind the finding above.
 
+## Refinement 3 — Speed up the Qwen3 prefill casts (bfloat16 ↔ float32)
+- Date: 2026-12-03
+- What was done: a perf refinement; no SUPPORTED change, and the recipe slot is untouched. Every recipe goes through the
+  same new pipeline.
+  - **Reused**: the two CBs, the `(src, dst)` → recipe table, every chain element list, the contiguous-range work split
+    and its row-major core set, and TensorAccessor page I/O.
+  - **Added**, in `load_block`, `store_block`, the chain's sync policy and the host plan:
+    1. **Transaction-id reader.** The reader keeps `read_depth` blocks in flight, one NoC trid per block (the
+       kernel_lib's `set_read_trid` / `async_read_barrier_with_trid`). It retires the oldest block and pushes it. When
+       the CB holds the core's whole assignment, every read is issued up front. The landing slot is
+       `write_ptr + in_flight` blocks, wrapped (the `trid_double_issue` pattern).
+    2. **Compute.** One chain call per core over `num_blocks × block_tiles`, with
+       `block_size(block_tiles, FullBlock)` and `PerBlockSize` wait / pop / reserve / push. One block is one DEST
+       group, so compute publishes per group and the writer starts after the first block. Init is paid once per core.
+    3. **Bank stagger** (`BANK_STAGGER`). Reader and writer walk the same rotated page order:
+       `start + (offset + i) % core_tiles`, with offset `((k // (nb / g)) % g)`, `g = gcd(tiles_per_core, nb)`. Without
+       it, all 96 cores start on the same two DRAM banks.
+    4. **Bank affinity** (`BANK_AFFINITY`, from `BANK_AFFINITY_MIN_TILES = 2` tiles per core). The ranges stay
+       contiguous, but a cached greedy permutation gives each range the core of the row-major set nearest (eastward)
+       to its banks' DRAM column. Anchors come from `get_optimal_dram_bank_to_logical_worker_assignment`.
+    5. **Knobs.** `MIN_BLOCKS_PER_CORE = 4`, `BLOCK_TILES_CAP = 4`, `BUFFER_DEPTH_BLOCKS = 4`, and
+       `MIN_TILES_PER_CORE = 1` (kept). New mechanism caps: `DEST_GROUP_TILES = 4` (fp32 half-sync) and
+       `MAX_READ_DEPTH = 15`. The L1 worst case drops from 512 KiB to 128 KiB.
+  - **How the bottleneck was found.**
+    - *Ablation* at (1, 128, 3072) bf16 → f32, pipeline without affinity: all payloads stubbed 0.84 µs; writes alone
+      5.83; reads alone 2.67; compute alone 1.11; full 7.17. The fp32 write stream binds.
+    - *Per-core writer end times* (raw device log): a 3.5 → 7.1 µs gradient toward cores far from their banks' DRAM
+      column. That is NoC1 route congestion, not DRAM; affinity removes it.
+    - *f32 → bf16*: fp32 reads alone 4.83; compute alone 2.12 (`rne_bf16` SFPU ≈ 1.3 µs for 4 tiles); full 6.40.
+  - **Measured and rejected, or kept as knobs.**
+    - *Dual-NoC splitting* of reads and/or writes (`DM_DYNAMIC_NOC`): dynamic mode alone was +50% (7.15 → 10.94 µs)
+      and no split beat dedicated NoCs. Removed.
+    - *A column-shaped core set* for affinity: −20% device time at (1, 128, 1024), but +1.7 µs per traced call from
+      dispatch. The core set stays row-major; affinity only permutes ranges within it.
+    - *`MIN_TILES_PER_CORE = 4`*: −22–31% per traced call at 128–192 tiles, but +7–69% device time at (3, 50, 200)
+      (fails the guard). Kept at 1; a live knob.
+    - *Affinity at one tile per core*: +6% at (3, 50, 200). Gated off below 2 tiles per core.
+- Accuracy achieved: exact. Every result is bit-equal to torch (PCC = 1.0, relative RMS = 0) on all 64 pairs and every
+  acceptance shape. The acceptance and precision files: 407 passed, 7 skipped (the refusal items for supported pairs, as
+  before).
+- Device kernel time (Tracy `DEVICE KERNEL DURATION`, BH p150b, production mode, two runs each, µs; Phase 0 re-measured
+  this session):
+
+  | Shape | Direction | Phase 0 | R3 | Target | SOL (446–512 GB/s) | Gap vs 446 GB/s | Trace replay per call (Phase 0 → R3) |
+  |-------|-----------|---------|----|--------|--------------------|-----------------|--------------------------------------|
+  | (1, 128, 3072) | bf16 → f32 | 8.48 | 5.79 / 6.04 | ≤ 6.9 | 4.6–5.3 | 1.09–1.14× | 8.71 → 6.68 |
+  | (1, 128, 3072) | f32 → bf16 | 7.89 | 6.24 / 6.59 | ≤ 6.9 | 4.6–5.3 | 1.18–1.24× | 7.93 → 6.81 |
+  | (1, 128, 1024) | bf16 → f32 | 3.16 | 2.31 / 2.33 | < 3.11 | 1.5–1.8 | 1.28–1.29× | 4.76 → 4.78 |
+  | (1, 128, 1024) | f32 → bf16 | 3.19 | 2.62 / 2.73 | < 3.19 | 1.5–1.8 | 1.46–1.52× | 4.75 → 4.77 |
+  | (1, 1, 2048, 2048) | bf16 → f32 | 69.7 | 68.6 / 69.1 | no regression | 49–56 | — | — |
+  | (1, 1, 2048, 2048) | f32 → bf16 | 60.2 | 58.9 / 61.4 | no regression | 49–56 | — | — |
+
+  The stock op is 8.4 / 8.6 µs per traced call at both prefill shapes. At (1, 128, 1024) the traced call is
+  dispatch-bound (64 cores, ~4.75 µs) and unchanged.
+
+  **Guard set** (µs, Phase 0 pipeline → R3, two runs):
+  - R1 at (2, 3, 64, 512):
+    - f32 → int32: 4.94 → 4.14 / 4.21
+    - bf16 → int32: 5.10 → 3.32 / 3.22
+    - int32 → f32: 4.58 → 4.11 / 4.03
+    - int32 → bf16: 4.11 → 3.58 / 3.59
+    - int32 → int32: 4.63 → 4.14 / 4.23
+  - R2 at (2, 3, 64, 512):
+    - int32 → int16: 4.62 → 3.98 / 4.13
+    - uint8 → int8: 4.53 → 4.07 / 4.22
+    - f32 → int8: 5.45 → 4.25 / 4.25
+    - bf16 → uint8: 5.28 → 3.47 / 3.48
+    - bf16 → bool: 3.02 → 2.30 / 2.30
+    - int64 → bool: 3.95 → 3.70 / 3.72
+  - Non-aligned (3, 50, 200), one tile per core; within noise (≤ 4%) after the affinity gate:
+    - int32 → bf16: 2.02–2.04 → 2.05–2.11
+    - bf16 → f32: 1.54–1.57 → 1.59–1.64
+  - L1-interleaved output at (1, 128, 3072):
+    - bf16 → f32: 4.61 → 3.67 / 3.71
+    - f32 → bf16: 7.30 → 4.85 / 4.82
+- Golden test progress: 30 / 35 expected, unchanged; the 5 float8 cells stay `xfail_expected` for R4. Targeted slice
+  `-k "1x128 or 3x50x200 or 1x1x16x128 or 64x4096 or round_half_to_even or to_integer"`: 12 passed.
+- Issues encountered:
+  - The first affinity placement (cores chosen anywhere on the grid, split into many column ranges) regressed trace
+    replay from 4.76 to 8.25 µs per call at (1, 128, 1024), with no visible change in device time. Fixed by keeping the
+    row-major core set. Lesson: check trace replay, not only device time, whenever the core footprint changes.
+  - The `noc_estimate` CLI is not built in this checkout (tests not configured), so the ceiling used the DRAM-spec cap
+    plus the measured ablation floors.
+  - **Findings / headroom (not follow-ups):**
+    - (a) f32 → bf16 at 3072 is bound by the fp32 read stream plus the `rne_bf16` SFPU tail (~1.3 µs per 4 tiles).
+      The verifier's last-resort packer-rounding lever is the next step there; not taken, since targets are met and the
+      design forbids relying on the packer until the tie-to-±inf case is proven.
+    - (b) At 128–192 tiles the traced call is dispatch-bound. `MIN_TILES_PER_CORE = 4` gives −22–31% per call; a core
+      count that depends on recipe cost could take that win without the (3, 50, 200) device-time loss.
+    - (c) At (1, 1, 2048, 2048) a smaller in-flight window measured 2–4% better: `BLOCK_TILES_CAP = 2` or
+      `BUFFER_DEPTH_BLOCKS = 2`, an 8-tile CB (R5's regime).
+- Tests added:
+  - `test_aten_typecast_trace.py`: opt-in trace-replay driver (`ATEN_TYPECAST_TRACE=1`, prints µs per call; knob
+    overrides; exact).
+  - `test_aten_typecast_perf.py::test_aten_typecast_perf_guard`: the non-aligned and L1-output guard cells.
+  - `test_aten_typecast_knob_sweep.py` generalized to dict knob overrides covering the new knobs (opt-in, exact).
+
 ## Refinement queue
 
 See `op_requirements.md`:

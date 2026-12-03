@@ -109,7 +109,8 @@ collects, coordinates or hands out work; no stage computes on one core while oth
 | Grid size | `num_cores` | `tiles_per_core ≥ ceil(num_tiles / grid_cores)` ⇒ `num_cores ≤ grid_cores`; grid from `device.compute_with_storage_grid_size()`, never a literal | runtime args for cores outside the grid |
 | Last page of the tensor | NoC transfer extent of a core's final block | the final block transfers `last_block_extent` pages; page ids ≥ `start_tile + core_tiles` are never addressed | reads past the last page fetch an unrelated DRAM address; writes past it corrupt a neighbouring buffer |
 | CB ring closure | push / pop quantum | every `cb_push_back` / `cb_pop_front` / `cb_wait_front` / `cb_reserve_back` uses the nominal `block_tiles`, also on a short final block; capacity `cb_depth_blocks × block_tiles` is a multiple of it | a short push followed by a full one straddles `fifo_limit` (blocking-model.md §2) |
-| DEST capacity (fp32 DEST, half-sync: `DEST_AUTO_LIMIT = 4`) | **not a block cap** — it bounds the chain's DEST group inside `convert_block` | the chain clamps its group to `DEST_AUTO_LIMIT / lane_width` (`chain.hpp:504-506`, `chain.inl:1666-1676`) | n/a — helper-owned subblocking |
+| DEST capacity (fp32 DEST, half-sync: `DEST_AUTO_LIMIT = 4`) | `block_tiles` (since R3: one block is one DEST group, synchronized per block with `BlockTailSync::FullBlock`) | `block_tiles ≤ DEST_GROUP_TILES = 4` (host constant) | the chain asserts `block_size ≤ chain_max_block` under FullBlock; a larger block would straddle DEST groups and break the per-block CB contract |
+| NoC transaction ids | `read_depth` (blocks in flight on the reader's trid ring) | `read_depth ≤ min(cb_depth_blocks, MAX_READ_DEPTH = 15)` | ids are 1..15 (0 = untagged); a reused live id would retire the wrong block |
 
 ### Regimes
 
@@ -160,6 +161,35 @@ for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
 | `load_block` | reader | `block_tiles` pages of `tile`; the core's final block transfers `last_block_extent` pages but pushes the nominal `block_tiles` | nothing beyond this block in `cb_input_tiles` (plus the previous block when `cb_depth_blocks = 2`) | per kernel: one TensorAccessor construction. Per block: 1 `cb_reserve_back(block_tiles)`, ≤ `block_tiles` page reads all issued before **one** `noc_async_read_barrier`, then 1 `cb_push_back(block_tiles)` |
 | `convert_block` | compute | `block_tiles` tiles, always the nominal count. On a short final block the pages past `last_block_extent` hold stale L1 and are converted and never written, which costs nothing on the makespan. Inside: DEST groups of ≤ `DEST_AUTO_LIMIT`, helper-owned | the waited input block until its `AtEnd` pop; nothing across blocks | per kernel: 1 `compute_kernel_hw_startup(cb_input_tiles, cb_output_tiles)`. Per block: **one** chain call — 1 wait + 1 pop on `cb_input_tiles`, 1 reserve + 1 push on `cb_output_tiles`, recipe init and unpack/pack reconfig once (= once per kernel at every target shape). Per DEST group: acquire / commit / wait / release |
 | `store_block` | writer | `block_tiles` pages; the final block writes `last_block_extent` pages | — | per block: 1 `cb_wait_front(block_tiles)`, ≤ `block_tiles` page writes, 1 `noc_async_writes_flushed`, 1 `cb_pop_front(block_tiles)`. Per kernel: 1 `noc_async_write_barrier` at the end |
+
+### Refinement 3 pipeline (as built)
+
+The block schedule above still holds per block, but the three block operations now overlap across a core's blocks:
+
+- **`load_block`.** The reader keeps `read_depth` blocks in flight. Block *k* is tagged with NoC transaction id
+  `(k % read_depth) + 1` and retired oldest-first with a per-id barrier, then pushed. When the CB holds the core's whole
+  assignment, every read is issued up front. The landing slot is `get_write_ptr() + in_flight` blocks, wrapped (the
+  `trid_double_issue` pattern).
+- **`convert_block`.** Compute is one chain call per core over `num_blocks × block_tiles` tiles, with
+  `block_size(block_tiles, FullBlock)` and `PerBlockSize` wait / pop / reserve / push, so one block is one DEST group.
+  Init is paid once per core, and the writer starts after the first block instead of after the whole assignment.
+- **`store_block`.** The writer drains per block, as before.
+- **Same page walk in reader and writer.** Walk position *i* is page `start + (walk_offset + i) % core_tiles` (bank
+  stagger). Which core of the row-major set runs which range is a bank-affinity permutation. The core *set* is
+  unchanged on purpose: a column-shaped set of the same cores measured +1.7 µs per traced call from dispatch.
+
+Measured on BH p150b, device kernel µs (bf16 → f32 / f32 → bf16):
+
+| Shape | Phase 0 | R3 |
+|-------|---------|-----|
+| (1, 128, 3072) | 8.48 / 7.89 | 5.79–6.04 / 6.24–6.59 |
+| (1, 128, 1024) | 3.16 / 3.19 | 2.31–2.33 / 2.62–2.73 |
+
+**Ablation at 3072, bf16 → f32.** Without affinity, the fp32 write stream alone took 5.0 µs above the 0.84 µs launch
+floor. The per-core writer end times showed a 3.5 → 7.1 µs gradient toward cores far from their banks' DRAM column.
+That is route congestion on NoC1, not DRAM, and it is what affinity removes.
+
+**Dual-NoC splitting was measured and rejected.** `DM_DYNAMIC_NOC` mode alone costs +50%. See changelog.md, R3.
 
 ### Perf lamps
 
@@ -217,14 +247,19 @@ for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
 
 | Symbol | Definition |
 |--------|------------|
-| `MIN_TILES_PER_CORE` | constant, Phase 0 = 1 |
-| `BLOCK_TILES_CAP` | constant, Phase 0 = 32 |
-| `BUFFER_DEPTH_BLOCKS` | constant, Phase 0 = 2 |
+| `MIN_TILES_PER_CORE` | constant, Phase 0 = R3 = 1 (R3 measured 4: −22–31% per traced call at 128–192 tiles, but +7–69% device time at (3, 50, 200); kept 1) |
+| `MIN_BLOCKS_PER_CORE` | constant, R3 = 4 (pipeline depth inside a core) |
+| `BLOCK_TILES_CAP` | constant, Phase 0 = 32, **R3 = 4** (further capped by `DEST_GROUP_TILES = 4`) |
+| `BUFFER_DEPTH_BLOCKS` | constant, Phase 0 = 2, **R3 = 4** |
+| `BANK_STAGGER`, `BANK_AFFINITY` | constants, R3 = on (walk offset, range → core permutation); affinity from `BANK_AFFINITY_MIN_TILES = 2` tiles per core |
 | `tiles_per_core` | `max(MIN_TILES_PER_CORE, ceil(num_tiles / grid_cores))` |
 | `num_cores` | `max(1, ceil(num_tiles / tiles_per_core))` |
-| `num_blocks_per_core` | `ceil(tiles_per_core / BLOCK_TILES_CAP)` |
+| `num_blocks_per_core` | `ceil(tiles_per_core / min(BLOCK_TILES_CAP, DEST_GROUP_TILES, ceil(tiles_per_core / MIN_BLOCKS_PER_CORE)))` |
 | `block_tiles` | `ceil(tiles_per_core / num_blocks_per_core)` |
 | `cb_depth_blocks` | `min(BUFFER_DEPTH_BLOCKS, num_blocks_per_core)` |
+| `read_depth` | `cb_depth_blocks` if `num_blocks_per_core ≤ cb_depth_blocks` (all reads up front) else `max(1, cb_depth_blocks − 1)`; ≤ 15 |
+| `walk_offset(k)` | `((k // (nb / g)) % g) % core_tiles`, `g = gcd(tiles_per_core, nb)`, `nb` = DRAM banks (0 with `BANK_STAGGER` off) |
+| range → core | `affinity_cores(...)`: a permutation of the row-major core set (identity with `BANK_AFFINITY` off or below `BANK_AFFINITY_MIN_TILES`) |
 
 **Why not `ttnn.split_work_to_cores`.** It spreads any count over the whole grid in two core groups (q+1 and q
 tiles). The rule above gives the same makespan (`ceil(num_tiles / grid_cores)` tiles on the busiest core) on fewer
