@@ -224,14 +224,15 @@ def carry_source() -> str:
     return v
 
 
-def snapshot_carry(wc, cap: int, out, warm: bool = False):
+def snapshot_carry(wc, cap: int, out, warm: bool = False, d0: int = 0):
     """pone D7: window cache ``wc``'s rows of positions [cap - 128, cap) in SNAPSHOT order (row k = the position p
     with p % 128 == k), copied into ``out`` ([1, 1, 128, 512] bf16 ROW_MAJOR on every chip: the store's persistent
     carry buffer) from the cache's served snapshot (WINDOW_KV_KEEP=snapshot128, P.42: written after every chunk by
     write_snapshot; CHEAP_CCL's one prepared program for every cap) by one page copy (tt/page_copy: offsets are runtime
     values, one program per geometry). Nothing is allocated and no program depends on the cap: safe after rel7's
     captures once warmed. The rows equal ``wc.carry(cap)``'s, reordered (the snapshot is read from the same ring).
-    ``warm``: copy whatever the snapshot holds (build the program before any capture). -> ``out``."""
+    ``warm``: copy whatever the snapshot holds (build the program before any capture). ``d0``: the first row of ``out`` written
+    (final_carries: the layer's block of the store's carry_all). -> ``out``."""
     from .attention import WINDOW, snapshot_cap
     from .page_copy import page_copy
 
@@ -246,7 +247,7 @@ def snapshot_carry(wc, cap: int, out, warm: bool = False):
             )
         if wc.snap_missing is not None:
             raise ValueError(f"snapshot_carry: the snapshot misses positions {wc.snap_missing} (truncated window)")
-    page_copy(snap.tensor, out, snap.batch * snap.rows, 0, WINDOW)
+    page_copy(snap.tensor, out, snap.batch * snap.rows, int(d0), WINDOW)
     return out
 
 
@@ -410,6 +411,64 @@ def final_carry(wc, n: int, store, src: str | None = None, scratch=None, batch: 
     return wc.carry(int(n)), "natural", True
 
 
+def carry_batch_on() -> bool:
+    """PONE_STORE_CARRY_BATCH=1 (default off): a request's final carries go through ``final_carries`` (one store.put_carries)."""
+    import os
+
+    return os.environ.get("PONE_STORE_CARRY_BATCH", "0") == "1"
+
+
+def free_carry_rows(wc, rows) -> None:
+    """Free a final carry the caller owns unless it is (or aliases) the window cache's own buffers (its shared zero carry, its ring,
+    a full-range slice of its kept tail: p7_inproc._free_carry's rule)."""
+    import ttnn
+
+    if rows is None or not rows.is_allocated():
+        return
+    own = [getattr(getattr(wc, "tables", None), "zero_carry", None), getattr(getattr(wc, "ring", None), "t", None)]
+    tail = getattr(wc, "_tail", None)
+    if tail is not None:
+        own.append(tail[1])
+    if any(x is not None and x.is_allocated() and x.buffer_address() == rows.buffer_address() for x in own):
+        return
+    ttnn.deallocate(rows)
+
+
+def final_carries(windows, layers, n: int, store, src: str | None = None, fc=None, fc_kw=None, free=None) -> dict:
+    """PONE_STORE_CARRY_BATCH=1: the request's final carries at n of ``layers`` (``windows[L]``: P's window cache of layer L) into the
+    store's ``carry_all`` (layer L at block store.carry_index(L)), then ONE ``store.put_carries`` (one scatter + one zero fill + one
+    switch save for every layer, instead of 2-3 dispatches a layer). The served snapshot is page-copied straight into the block; any
+    other source (select, ring, or the caller's ``fc`` with ``fc_kw(k)`` extra arguments, e.g. wire's snapshot_n) is copied there by
+    one page copy (the same geometry every layer: one prepared program) and freed when owned (``free``, default free_carry_rows).
+    Every program has a fixed shape: warmed by the warm requests like final_carry. -> {layer: order}."""
+    from .attention import WINDOW
+    from .page_copy import page_copy
+
+    src = carry_source() if src is None else src
+    out = store.carry_all
+    assert out is not None, "final_carries: the store has no carry batch (attach_carry_batch)"
+    free = free_carry_rows if free is None else free
+    orders = {}
+    for L in layers:
+        L = int(L)
+        wc = windows[L]
+        k = store.carry_index(L)
+        s = src
+        if fc is None and s == "auto":
+            s = "snapshot" if snapshot_serves(wc, n) else "select"
+        if fc is None and s == "snapshot":
+            snapshot_carry(wc, n, out, d0=k * WINDOW)
+            orders[L] = "snapshot"
+            continue
+        rows, order, owned = (fc or final_carry)(wc, n, store, s, **(fc_kw(k) if fc_kw is not None else {}))
+        page_copy(rows, out, 0, k * WINDOW, WINDOW)
+        if owned:
+            free(wc, rows)
+        orders[L] = order
+    store.put_carries(int(n), orders)
+    return orders
+
+
 # ---- the read side (ST-2, D1 (a)): P's sparse attention reads the store's replicated view
 def view_on() -> bool:
     """HISTORY_SRC=view (STORE=paged): P's compressed layers read their KV source's history from the store's view."""
@@ -462,18 +521,38 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
         raise RuntimeError(
             "load_window_carry: the store has no ring_loader (rel7 p_views.RingCarryLoader, attach_ring_loader)"
         )
+    # (PONE_STORE_LOAD_BATCH=1 + store.attach_load_batch: P's bookkeeping a layer as before, the device writes deferred and issued as
+    # one batched load of the ring layers + one of the switch layers (load_ring_device's write is its only device op))
+    batch = load_batch_on() and getattr(store, "load_nl", None) is not None
+    ring_pairs, sw_pairs = [], []
     n = 0
+    sh = getattr(store, "switch_halos", None)
+    user = store._bound().user if store.binding is not None else None
     for L in layers:
         wc = windows[int(L)]
-        sh = getattr(store, "switch_halos", None)
-        user = store._bound().user if store.binding is not None else None
         if rows is not None and int(L) in rows:  # (an APC hit: the restored bf16 halo records, exact)
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
         elif (
             sh is not None and user is not None and sh.holds(user, int(L), int(h))
         ):  # (a switch back: the bf16 switch halo, exact)
-            wc.load_ring_device(int(h), lambda ring_t, L=int(L): sh.load(user, L, int(h), ring_t))
+            if batch:
+                wc.load_ring_device(int(h), lambda ring_t, L=int(L): sw_pairs.append((L, ring_t)))
+            else:
+                wc.load_ring_device(int(h), lambda ring_t, L=int(L): sh.load(user, L, int(h), ring_t))
+        elif batch:
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): ring_pairs.append((L, ring_t)))
         else:
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
         n += 1
+    if ring_pairs:
+        ld.load_all(ring_pairs, int(h))
+    if sw_pairs:
+        sh.load_all(user, sw_pairs, int(h))
     return n
+
+
+def load_batch_on() -> bool:
+    """PONE_STORE_LOAD_BATCH=1 (default off): load_window_carry batches its ring / switch loads (the store's attach_load_batch)."""
+    import os
+
+    return os.environ.get("PONE_STORE_LOAD_BATCH", "0") == "1"

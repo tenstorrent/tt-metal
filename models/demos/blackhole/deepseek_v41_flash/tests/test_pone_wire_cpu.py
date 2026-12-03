@@ -736,6 +736,42 @@ def test_carries_go_through_the_stores_final_carry(env, monkeypatch):
     assert set(ft.live) == base, f"leaked {sorted(set(ft.live) - base)}"
 
 
+def test_carries_batched_through_final_carries(env, monkeypatch):
+    """PONE_STORE_CARRY_BATCH=1 (composed, store 29223d90bac) and a store with carry_all: the request's final carries are ONE
+    store_api.final_carries over P's layers in layer_ids order (block k = layer k), fc = the store's final_carry with this layer's
+    scratch batch (snapshot_n), the wire's _free_carry; no per-layer put_carry. Without carry_all: the per-layer loop."""
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api as SA
+
+    assert ("PONE_STORE_CARRY_BATCH", "1") in [(k, v) for k, v, _ in PW.composed_flags({})]
+    assert ("PONE_STORE_LOAD_BATCH", "1") in [(k, v) for k, v, _ in PW.composed_flags({})]
+    monkeypatch.setenv("PONE_STORE_CARRY_BATCH", "1")
+    ft, m, p, st, tl, be = mk()
+    be._final_carry = None
+    got = []
+
+    def final_carries(windows, layers, n, store, src=None, fc=None, fc_kw=None, free=None):
+        got.append((list(layers), n, store is st, src, fc is SA.final_carry, free == be._free_carry))
+        assert [fc_kw(k) for k in range(2)] == [{"scratch": be.snap_scratch, "batch": k} for k in range(2)]
+        assert all(int(L) in windows for L in layers)
+        return {int(L): "natural" for L in layers}
+
+    monkeypatch.setattr(SA, "final_carries", final_carries)
+    puts = []
+    st.put_carry = lambda *a, **k: puts.append(a)
+    st.carry_all = object()
+    pp = pp_of(be)
+    n = 2 * CH + 77
+    serve(pp, 0, "b", toks(3, n))
+    layers = list(p.runtime.layer_ids)
+    assert got == [(layers, n, True, SA.carry_source(), True, True)] and puts == []
+    assert be.stats["carries"] == NL and be.stats["carry_natural"] == NL
+    st.carry_all = None  # (no carry batch attached: the per-layer path)
+    be._final_carry = lambda wc, n, store, src, scratch=None, batch=0: ("rows", "natural", False)
+    got.clear()
+    serve(pp, 1, "c", toks(4, n))
+    assert got == [] and len(puts) == NL
+
+
 def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
     """PONE_STORE_SNAP_AT=n: the backend allocates the scratch at construction (before rel7's captures) and hands it to every final carry;
     PONE_WIRE_SNAP_FINAL=1: a zone chunk that is not the final one runs with P's _snapshot replaced by a no-op, every other chunk with P's own

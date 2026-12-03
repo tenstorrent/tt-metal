@@ -51,6 +51,16 @@ SWITCH = (
 RINGLOAD = (
     os.environ.get("PSTORE_RINGLOAD", "0") == "1"
 )  # ST-3: P's carry at h from the rings on device vs load_host + a chunk at h
+assert (
+    not RINGLOAD or NTOK % 512 == 0
+), f"PSTORE_RINGLOAD=1 needs PSTORE_NTOK % 512 == 0 (ST-3 loads P's carry at h = n: h % 32; the chunk at h: h % 512), not {NTOK}"  # (dry run 9bb990f18f3: fail at collection, before the device opens)
+CBATCH = (
+    os.environ.get("PONE_STORE_CARRY_BATCH", "0") == "1"
+)  # run B's final carries: store_api.final_carries + one put_carries
+LBATCH = (
+    os.environ.get("PONE_STORE_LOAD_BATCH", "0") == "1"
+)  # the ST-3 loads: load_all a set of PSTORE_LOAD_NL layers (default all)
+LOAD_NL = int(os.environ.get("PSTORE_LOAD_NL", "0")) or None
 REBUILD = (
     os.environ.get("PSTORE_REBUILD", "0") == "1"
 )  # the views rebuilt at bind (needs PSTORE_VIEW=1 PSTORE_KEYBLOCK=1)
@@ -298,6 +308,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     )
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
+    if CBATCH:  # (PONE_STORE_CARRY_BATCH: carry_all + its id tables, before warm builds their programs)
+        store.attach_carry_batch(LAYERS)
+        res["carry_all_mib_per_chip"] = round(len(LAYERS) * 128 * 1024 / 2**20, 3)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
     g = torch.Generator().manual_seed(4321)
     tokens = torch.randint(100, 120000, (NTOK,), generator=g, dtype=torch.int64)
@@ -419,6 +432,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         ttnn.deallocate(z128)
         ttnn.deallocate(z192)
         store.attach_switch_halos(shalo)
+        if CBATCH:
+            shalo.warm_batch(store.carry_all)
         res["switch_halo_mib_per_chip"] = round(shalo.bytes_per_chip() / 2**20, 3)
     if KBLOCK:
         monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
@@ -440,6 +455,15 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             store_api.snapshot_carry(sb.window[LAYERS[0]], 0, store.carry_buf, warm=True)
         if CSRC in ("select", "auto"):
             ttnn.deallocate(store_api.select_carry(sb.window[LAYERS[0]], 0, store, warm=True))
+        if CBATCH:  # (final_carries' page copies into carry_all: the snapshot's, the select output's)
+            from models.demos.deepseek_v41_flash_d_p.tt.page_copy import page_copy as _pc
+
+            if CSRC in ("snapshot", "auto"):
+                store_api.snapshot_carry(sb.window[LAYERS[0]], 0, store.carry_all, warm=True)
+            if CSRC in ("select", "auto"):
+                _x = store_api.select_carry(sb.window[LAYERS[0]], 0, store, warm=True)
+                _pc(_x, store.carry_all, 0, 0, 128)
+                ttnn.deallocate(_x)
         x_in = ttnn.from_torch(
             torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
         )
@@ -523,7 +547,20 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         monkeypatch.setattr(_att, "dealloc", _spy)
         guard.begin()
-    for L in LAYERS:
+    t_carry = 0.0  # (host: the final carries' calls only, not the reference reads)
+    if CBATCH:  # (one final_carries: every layer's rows into carry_all, one put_carries)
+        _t = time.perf_counter()
+        corders = store_api.final_carries(sb.window, LAYERS, NTOK, store, CSRC)
+        t_carry += time.perf_counter() - _t
+        if MODE != "mock":
+            allx = _dev(store.carry_all, 0, 0).reshape(-1, 512).to(torch.bfloat16)
+            for k, L in enumerate(LAYERS):
+                x = allx[k * 128 : (k + 1) * 128]
+                if corders[L] == "snapshot":
+                    x = x[torch.arange(NTOK - 128, NTOK) % 128]
+                carries[L] = x
+        res["carry_orders"] = {str(L): o for L, o in corders.items()}
+    for L in [] if CBATCH else LAYERS:
         wc = sb.window[L]
         if guard is not None:
             tail = getattr(wc, "_tail", None)
@@ -536,7 +573,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 tail_keep=tail is not None and tail[1] is wc._keep_buf,
                 pending=getattr(wc, "_pending", None) is not None,
             )
+        _t = time.perf_counter()
         c, corder, cowned = store_api.final_carry(wc, NTOK, store, CSRC)
+        t_carry += time.perf_counter() - _t
         if guard is not None:
             d1 = guard.snapshot()
             path["alive_after_carry"] = sorted(set(d1[tid]) - set(d0[tid]))
@@ -546,9 +585,11 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             if corder == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
                 x = x[torch.arange(NTOK - 128, NTOK) % 128]
             carries[L] = x
+        _t = time.perf_counter()
         store.put_carry(L, c, NTOK, order=corder)
         if cowned and c is not wc.tables.zero_carry and c.is_allocated():
             ttnn.deallocate(c)
+        t_carry += time.perf_counter() - _t
         if guard is not None:
             import gc
 
@@ -562,6 +603,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             ]  # (addr, was, still allocated, in _KEEP, in _PINNED)
             cdiag.append(path)
             logger.info(f"PSTORE {ID}: carry diag {path}")
+    res["carry_host_ms"] = round(1e3 * t_carry, 2)
     if guard is not None:
         res["carry_diag"] = cdiag
         res["pinned"] = sorted(_ccl._PINNED)
@@ -660,16 +702,54 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         h = NTOK
         ld = RingCarryLoader(store, lambda t, out: pccl3.all_gather(t, 2, SP3, out=out))
         store.attach_ring_loader(ld)
+        if LBATCH:  # (the batched loads' buffers: the loader's and the switch halos', before their programs are built)
+            store.attach_load_batch(LOAD_NL or len(LAYERS))
+            res["load_batch_mib_per_chip"] = round(ld.batch_bytes_per_chip() / 2**20, 3)
         prev_ring = store_api.install(store)  # (the chunk at h publishes to the store)
         store.bind(USER, None, 0, NTOK)
         ld.warm(sb.window[LAYERS[0]].ring.t)
+        if LBATCH:
+            store.warm_load_batch(sb.window[LAYERS[0]].ring.t)
         sr, sdv = model.new_state(MAXSEQ), model.new_state(MAXSEQ)
         rl = {}
         t_ld = time.perf_counter()
-        for L in LAYERS:
-            sdv.window[L].load_ring_device(h, lambda rt, L=L: ld.load(L, h, rt))
+        if LBATCH:  # (load_window_carry's batched form: P's bookkeeping a layer, the device writes as load_all sets)
+            pairs = []
+            for L in LAYERS:
+                sdv.window[L].load_ring_device(h, lambda rt, L=L: pairs.append((L, rt)))
+            ld.load_all(pairs, h)
+        else:
+            for L in LAYERS:
+                sdv.window[L].load_ring_device(h, lambda rt, L=L: ld.load(L, h, rt))
         model.sync()
         res["ring_load_ms"] = round(1e3 * (time.perf_counter() - t_ld), 2)
+        if LBATCH:  # (both ways on one scratch state, PSTORE_REPS reps: host enqueue and synced)
+            stm = model.new_state(MAXSEQ)
+            lt = {}
+            for _rep_i in range(max(3, int(os.environ.get("PSTORE_REPS", "3")))):
+                for how in ("per_layer", "batch"):
+                    model.sync()
+                    t = time.perf_counter()
+                    if how == "batch":
+                        ld.load_all([(L, stm.window[L].ring.t) for L in LAYERS], h)
+                    else:
+                        for L in LAYERS:
+                            ld.load(L, h, stm.window[L].ring.t)
+                    th = time.perf_counter()
+                    model.sync()
+                    lt.setdefault(how, []).append((1e3 * (th - t), 1e3 * (time.perf_counter() - t)))
+            stm.free()
+            res["ring_load_timing_ms"] = {
+                how: dict(
+                    host=round(sorted(x[0] for x in v)[len(v) // 2], 2),
+                    synced=round(sorted(x[1] for x in v)[len(v) // 2], 2),
+                    reps=[(round(a, 2), round(b, 2)) for a, b in v],
+                )
+                for how, v in lt.items()
+            }
+            logger.info(
+                f"PSTORE {ID}: ring loads ({len(LAYERS)} layers) per layer vs batch {res['ring_load_timing_ms']}"
+            )
         for L in LAYERS:
             sr.window[L].load_host(_fp8_of_bf16(carries[L]).to(torch.bfloat16), h - 128)
             a, bb = sr.window[L].ring.host_rows(), sdv.window[L].ring.host_rows()
@@ -726,9 +806,16 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         ):  # (a switch away (run B's final carries saved) and back: P's ring rows == run B's own (cold) ring rows)
             sw = model.new_state(MAXSEQ)
             swr, swr_diag = {}, {}
-            for L in LAYERS:
-                sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt))
+            if LBATCH:  # (the switch halos' batched load: one copy_multi a set)
+                sw_pairs = []
+                for L in LAYERS:
+                    sw.window[L].load_ring_device(h, lambda rt, L=L: sw_pairs.append((L, rt)))
+                shalo.load_all(USER, sw_pairs, h)
                 model.sync()
+            for L in LAYERS:
+                if not LBATCH:
+                    sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt))
+                    model.sync()
                 a, bb = sb.window[L].ring.host_rows(), sw.window[L].ring.host_rows()
                 rows = torch.tensor([p % 192 for p in range(h - 128, h)])
                 # (cold reference OWNER-aware: a ring block one chip owns (P's write_own) is valid only on that chip, so the cold
@@ -772,6 +859,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
             ids[:CHUNK] = ext
             stt.note_tokens(ids, h, h + CHUNK)
+            model.state = (
+                stt  # (dry run 9bb990f18f3: begin_chunk reads the ACTIVE state (adapter.py sets it before each chunk))
+            )
             model.begin_chunk(ids, h)
             hh = model.embed(ids, h)
             for i in LAYERS:
@@ -784,7 +874,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             if settings.get("TRACE_SAFE") == "on":
                 model.end_chunk(stt)
             model.sync()
-            store.finish()
+            sfin = store.finish()  # (incl. the bind at h's host time: pages, page table, the views' rebuild)
+            res.setdefault("bind_at_h_host_ms", {})[name] = {
+                k: v for k, v in sfin.items() if k.startswith("host_ms_bind")
+            }
         res["chunk_at_h_bit_equal"] = all(torch.equal(x, y) for x, y in zip(outs_h["host"], outs_h["device"]))
         ok_ring &= res["chunk_at_h_bit_equal"]
         res[
@@ -1028,6 +1121,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     store.attach_key_cache(None)  # (latency rows comparable with the runs before the key view cache)
     reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
     lat_ms = {"slab": [], "paged": []}
+    cb_ms = {}  # (CBATCH: the final carries per layer vs batched, host + synced, per rep)
     for _ in range(reps):
         for mode in ("slab", "paged"):
             monkeypatch.setenv("DS41_STORE", mode)
@@ -1043,11 +1137,37 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             t = time.perf_counter()
             _run(model, tokens, st_, store=store if mode == "paged" else None)  # (ends with model.sync())
             lat_ms[mode].append(1e3 * (time.perf_counter() - t) / len(_chunks()))
+            if mode == "paged" and CBATCH:  # (the final carries both ways on this state: host enqueue, then synced)
+                for how in ("per_layer", "batch"):
+                    t = time.perf_counter()
+                    if how == "batch":
+                        store_api.final_carries(st_.window, LAYERS, NTOK, store, CSRC)
+                    else:
+                        for L in LAYERS:
+                            c, corder, cowned = store_api.final_carry(st_.window[L], NTOK, store, CSRC)
+                            store.put_carry(L, c, NTOK, order=corder)
+                            if cowned:
+                                store_api.free_carry_rows(st_.window[L], c)
+                    th = time.perf_counter()
+                    model.sync()
+                    cb_ms.setdefault(how, []).append((1e3 * (th - t), 1e3 * (time.perf_counter() - t)))
             if mode == "paged":
                 store.finish()
                 store_api.install(None)
             st_.free()
     med = {k: round(sorted(v)[len(v) // 2], 2) for k, v in lat_ms.items()}
+    if cb_ms:
+        res["carry_batch_timing_ms"] = {
+            how: dict(
+                host=round(sorted(x[0] for x in v)[len(v) // 2], 2),
+                synced=round(sorted(x[1] for x in v)[len(v) // 2], 2),
+                reps=[(round(a, 2), round(b, 2)) for a, b in v],
+            )
+            for how, v in cb_ms.items()
+        }
+        logger.info(
+            f"PSTORE {ID}: final carries ({len(LAYERS)} layers) per layer vs batch {res['carry_batch_timing_ms']}"
+        )
     res["latency_ms_per_chunk_pipelined"] = dict(
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )

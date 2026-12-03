@@ -148,6 +148,16 @@ def composed_flags(environ=None):
             "refresh",
             "the store's key ids written per chunk into persistent tables (read by address in a replay)",
         ),
+        (
+            "PONE_STORE_CARRY_BATCH",
+            "1",
+            "the final carries of every layer as ONE put_carries (store 29223d90bac, g1_batch1: 10.12 -> 3.39 ms host / 5 layers)",
+        ),
+        (
+            "PONE_STORE_LOAD_BATCH",
+            "1",
+            "a resume's ring / switch carry loads in sets of PONE_WIRE_LOAD_NL layers (store 29223d90bac: 7.91 -> 2.46 ms / 5 layers)",
+        ),
     ]
     if env.get("PONE_WIRE_RESUME", "0") == "1":
         # Phase B (D1 (a)): P reads the store's replicated views (no slab history), a request may begin at an APC hit's h (store ST-2 / ST-3,
@@ -600,6 +610,23 @@ class PoneBackend:
         src = store_api.carry_source()
         st = self.p.runtime.state(self.p.kv, r.slot)
         n = r.total
+        if store_api.carry_batch_on() and getattr(self.store, "carry_all", None) is not None:
+            # (PONE_STORE_CARRY_BATCH=1: every layer's rows into the store's carry_all at block carry_index(L) (= k: attached in
+            # layer_ids order), then ONE put_carries; fc keeps snapshot_n with this layer's scratch batch)
+            orders = store_api.final_carries(
+                st.window,
+                list(self.p.runtime.layer_ids),
+                n,
+                self.store,
+                src,
+                fc=fc,
+                fc_kw=lambda k: {"scratch": self.snap_scratch, "batch": k},
+                free=self._free_carry,
+            )
+            self.stats["carries"] += len(orders)
+            for order in orders.values():
+                self.stats[f"carry_{order}"] = self.stats.get(f"carry_{order}", 0) + 1
+            return
         for k, L in enumerate(self.p.runtime.layer_ids):
             wc = st.window[L]
             rows, order, owned = fc(wc, n, self.store, src, scratch=self.snap_scratch, batch=k)
@@ -946,7 +973,10 @@ def build_backend(m, vision_install=None, log=print):
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
     from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl as PCCL
     from models.demos.deepseek_v41_flash_d_p.tt import weight_source
+    from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
 
     cap = PD.PCapacity.from_env()
     if cap.sizes != (cap.step_tokens,):
@@ -982,14 +1012,14 @@ def build_backend(m, vision_install=None, log=print):
         V.warm()
     tail = PT.PTail(m, p.chunk)
     store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api as _sa
+
+    if _sa.carry_batch_on():  # (carry_all + ids, before store.warm() builds put_carries; block k = layer_ids[k])
+        store.attach_carry_batch(list(p.runtime.layer_ids))
     store.warm()
     if os.environ.get("PONE_WIRE_RESUME", "0") == "1":
         # (Phase B: the store's read views, built + warmed (incl. the rebuild at a resume's bind) before rel7's captures; store's recipe,
         # state/pone_store_to_apc.md 12:41Z)
-        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
-        from models.demos.deepseek_v41_flash_d_p.tt import ccl as PCCL
-        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
-
         kvc = PV.KVCache(store)
         kvc.set_broadcast(lambda t: PCCL.all_gather(t, 2, SP_AXIS))
         kvc.warm()
@@ -1000,6 +1030,30 @@ def build_backend(m, vision_install=None, log=print):
         kb.warm()
         kb.warm_rebuild()
         store.attach_key_block(kb)
+        if os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1":
+            # (exact user switches: per-user bf16 halos of every carried layer, B x NL x 128 KiB a chip; store's device-test recipe)
+            import torch
+            import ttnn
+
+            sh = PV.SwitchHalos(store, layers=list(p.runtime.layer_ids), users=int(m.B))
+            rep = ttnn.ReplicateTensorToMesh(store.md)
+            zs = [
+                ttnn.from_torch(
+                    torch.zeros(1, 1, w, 512),
+                    device=store.md,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    mesh_mapper=rep,
+                )
+                for w in (128, 192)
+            ]
+            sh.warm(*zs)
+            for z in zs:
+                ttnn.deallocate(z)
+            store.attach_switch_halos(sh)
+            if getattr(store, "carry_all", None) is not None:
+                sh.warm_batch(store.carry_all)
+            log(f"pone wire: switch halos attached ({sh.bytes_per_chip() / 2**20:.1f} MiB a chip)")
         for k_, v_ in pb_env.items():  # (the composed Phase B sources back on: P reads the views from here on)
             if v_ is None:
                 os.environ.pop(k_, None)
@@ -1011,14 +1065,13 @@ def build_backend(m, vision_install=None, log=print):
         )
     if os.environ.get("PONE_WIRE_RING_LOADER", "0") == "1" and hasattr(store, "attach_ring_loader"):
         # (store ST-3: P's window carry at a resume point from the user's rings on device; buffers + programs here, before rel7's captures)
-        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
-        from models.demos.deepseek_v41_flash_d_p.tt import ccl as PCCL
-        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS
-
         ld = PV.RingCarryLoader(store, lambda t, out: PCCL.all_gather(t, 2, SP_AXIS, out=out))
         st0 = p.runtime.state(p.kv, 0)
         ld.warm(st0.window[p.runtime.layer_ids[0]].ring.t)
         store.attach_ring_loader(ld)
+        if _sa.load_batch_on():  # (after the loader / halos: their batched buffers, then the programs, before rel7's captures)
+            store.attach_load_batch(int(os.environ.get("PONE_WIRE_LOAD_NL", str(len(p.runtime.layer_ids)))))
+            store.warm_load_batch(st0.window[p.runtime.layer_ids[0]].ring.t)
     inner = PoneBackend(m, p, store, tail, slots=slots, log=log)
     t_w = 0.0
     if os.environ.get("PONE_WIRE_WARM", "1") == "1":
