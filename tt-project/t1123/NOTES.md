@@ -5,6 +5,21 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
+# RUN 4351 (written 19:35 PST 12-02): a wake with nothing new to read; then RUN 4340 below
+
+- Woken while the probe still said not yet (`waitlook1123.sh` exit 1; no `chains/look-v1nhf.rc`). **Nothing was read
+  or judged in this run and no verdict changed.** TABLE.txt, RULE.txt and the clips are untouched.
+- Row v1nhf at 19:32 PST: job 320 (the leaf job) ended `failed exit 7` at 19:13 PST as the leaf job does (job 299
+  the same); the chain's second check says `transformer leaf converted`. The broker refused two submits at
+  19:15-19:16 PST (`blx04-broker-gate`, its hold) and took the render job **329** at 19:18 PST: 3rd in blx04's line at
+  19:32 PST behind jobs 323 (task #1186) and 324 (another project). 13 of 14 jobs are submitted with it.
+- Still running, none restarted: sequence `seq1123w` (run 4287), follower `lookfollow1123b` and the timed progress
+  step `progress1123` (run 4340). The `retry_when` is unchanged.
+- `FINAL-DRAFT.md` (new, this folder): the draft of the last chat message and of the follow-up for rows v1nm025lx and
+  v1nm025hf, with the three read arms filled in from TABLE.txt, so the next wake only adds ARM v1nhf. Check each
+  line of it against TABLE.txt before sending; TABLE.txt wins.
+- Next wake: as written under RUN 4340 ("At the wake for v1nhf"). Likely 20:10-20:30 PST, conservative 21:30 PST.
+
 # RUN 4340 (written 18:50 PST 12-02): read this first, then the sections below
 
 **ARM v1nlx is read** (ErosMax full file + LightX2V, 4 forwards; blx04 job 314, 18:32 PST; its leaf: job 299).
