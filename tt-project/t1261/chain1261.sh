@@ -33,7 +33,7 @@ device_fault_after() {
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 line() {  # the job's place in blx04's line and the FastH3 jobs ahead of it
   tt-device-mcp status 2>/dev/null | awk -v id="$1" '
-    function task(s) { return match(s, /fasth3\/tt-metal\/tt-project\/t[0-9]+/) ? " (FastH3 task " substr(s, RSTART + 29, RLENGTH - 29) ")" : "" }
+    function task(s) { return match(s, /fasth3\/tt-metal\/tt-project\/t[0-9]+/) ? " (FastH3 task " substr(s, RSTART + 28, RLENGTH - 28) ")" : "" }
     /^RUNNING/ { s = "r"; next } /^QUEUED/ { s = "q"; next } /^RECENT/ { s = "" }
     s == "r" && $1 ~ /^[0-9]+$/ { if ($1 == id) { mine = 1 } else { run = $1; if (task($0) != "") ahead = ahead " " $1 task($0) " running;" } }
     s == "q" && $2 ~ /^[0-9]+$/ { if ($2 == id) { pos = $1; f = 1; exit } if (task($0) != "") ahead = ahead " " $2 task($0) " waiting;"; n++ }
