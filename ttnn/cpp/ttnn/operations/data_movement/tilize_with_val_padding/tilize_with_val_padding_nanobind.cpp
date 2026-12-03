@@ -37,8 +37,8 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
                 use_multicore (bool, optional): Whether to use multicore. Defaults to `True`.
                 sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores.
                 runtime_shapes (bool, optional): One program serves every shape with the same last dims and rank,
-                    at more host time per call, for an interleaved input and output of rank 4 or less padded only
-                    in the last two dims, with use_multicore, rows of at most 32 tiles (wider rows can take the
+                    at more host time per call, for an interleaved input and output padded only in the last two
+                    dims (a rank above 4 is folded to 4), with use_multicore, rows of at most 32 tiles (wider rows can take the
                     block factory, depending on the shape) and enough L1 for a tile row. Other calls keep a
                     program per shape. Defaults to `False`.
 
