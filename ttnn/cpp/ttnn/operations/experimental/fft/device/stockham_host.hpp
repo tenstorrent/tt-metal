@@ -189,6 +189,113 @@ inline std::shared_ptr<BatchFFTPlan> get_cached_batch_plan(
     return bp;
 }
 
+// ─── SinglePassLargePlan (multi-tile twiddle, for N in (1024, 8192]) ──
+//
+// For single-pass-large Stockham (Phase 3+), the full twiddle table has
+// N/2 entries per stage.  For N > 1024 this overflows the single-tile
+// layout batch_twiddles() uses, so we store (tiles_per_stage) tiles per
+// stage instead of 1.
+//
+//   tiles_per_stage = max(1, N / 2 / kTileElems)
+//     N=2048 → 1 tile per stage         (N/2 = 1024 = 1 tile exactly)
+//     N=4096 → 2 tiles per stage        (N/2 = 2048 = 2 tiles)
+//     N=8192 → 4 tiles per stage        (N/2 = 4096 = 4 tiles)
+//
+// Shape per component: (log2_N × tiles_per_stage, kTileElems)
+// Total DRAM per component (fp32):
+//     N=2048 → 11 ×  1 × 4 KB =  44 KB
+//     N=4096 → 12 ×  2 × 4 KB =  96 KB
+//     N=8192 → 13 ×  4 × 4 KB = 208 KB
+struct SinglePassLargePlan {
+    ttnn::Tensor tw_r;
+    ttnn::Tensor tw_i;
+    std::weak_ptr<MeshDevice> device_weak;
+};
+
+// Multi-tile Stockham radix-2 twiddle table.  Pure math, no device I/O.
+// Writes N/2 twiddles per stage into (tiles_per_stage) contiguous tiles.
+// Mathematically identical to batch_twiddles(), just spans multiple tiles
+// per stage when N > 1024.
+inline std::pair<std::vector<float>, std::vector<float>> single_pass_large_twiddles(
+    uint32_t N, uint32_t log2_N) {
+    TT_FATAL(
+        is_pow2(N) && N > kTileElems && N <= (1u << 13),
+        "single_pass_large_twiddles: N={} must be a power of two in (1024, 8192].",
+        N);
+
+    const uint32_t num_pairs = N / 2u;
+    // ceil(num_pairs / kTileElems); for N in (1024, 8192] always exact.
+    const uint32_t tiles_per_stage = (num_pairs + kTileElems - 1u) / kTileElems;
+    const size_t stage_elems = static_cast<size_t>(tiles_per_stage) * kTileElems;
+    const size_t total = static_cast<size_t>(log2_N) * stage_elems;
+
+    std::vector<float> r(total, 0.0f), i(total, 0.0f);
+
+    for (uint32_t s = 0; s < log2_N; ++s) {
+        const double M = static_cast<double>(1u << (s + 1));
+        const uint32_t stride_mask = (1u << s) - 1u;
+        float* stage_r = r.data() + static_cast<size_t>(s) * stage_elems;
+        float* stage_i = i.data() + static_cast<size_t>(s) * stage_elems;
+        for (uint32_t p = 0; p < num_pairs; ++p) {
+            const uint32_t k = p & stride_mask;
+            const double angle = -2.0 * M_PI * static_cast<double>(k) / M;
+            stage_r[p] = static_cast<float>(std::cos(angle));
+            stage_i[p] = static_cast<float>(std::sin(angle));
+        }
+    }
+    return {std::move(r), std::move(i)};
+}
+
+// Upload the multi-tile twiddle table to DRAM.  Mirrors make_batch_plan.
+inline std::shared_ptr<SinglePassLargePlan> make_single_pass_large_plan(
+    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    using namespace tt::tt_metal;
+    TT_FATAL(
+        is_pow2(N) && N > kTileElems && N <= (1u << 13),
+        "SinglePassLargePlan: N={} must be in (1024, 8192].",
+        N);
+
+    auto plan = std::make_shared<SinglePassLargePlan>();
+    plan->device_weak = md;
+    const uint32_t log2_N = log2u(N);
+    const uint32_t tiles_per_stage = (N / 2u) / kTileElems;  // exact in supported range
+
+    auto [tw_r_data, tw_i_data] = single_pass_large_twiddles(N, log2_N);
+    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{log2_N * tiles_per_stage, kTileElems}};
+    const TensorSpec spec(
+        shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    plan->tw_r = ttnn::Tensor::from_vector(std::move(tw_r_data), spec, md.get());
+    plan->tw_i = ttnn::Tensor::from_vector(std::move(tw_i_data), spec, md.get());
+    return plan;
+}
+
+namespace detail {
+inline std::unordered_map<uint64_t, std::shared_ptr<SinglePassLargePlan>>&
+single_pass_large_plan_cache() {
+    return ttnn::experimental::prim::fft_cache::leak_static_map<
+        std::unordered_map<uint64_t, std::shared_ptr<SinglePassLargePlan>>>();
+}
+inline uint64_t single_pass_large_plan_key(MeshDevice* md, uint32_t N) {
+    return reinterpret_cast<uint64_t>(md) ^ (uint64_t{N} * 0xA24BAED4963EE407ull);
+}
+}  // namespace detail
+
+inline std::shared_ptr<SinglePassLargePlan> get_cached_single_pass_large_plan(
+    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    const uint64_t key = detail::single_pass_large_plan_key(md.get(), N);
+    auto& cache = detail::single_pass_large_plan_cache();
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        if (it->second->device_weak.lock()) {
+            return it->second;
+        }
+        cache.erase(it);
+    }
+    auto plan = make_single_pass_large_plan(md, N);
+    cache.emplace(key, plan);
+    return plan;
+}
+
 inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag(
     std::shared_ptr<MeshDevice> md, tt::tt_metal::DataType dtype, uint32_t batch) {
     using namespace tt::tt_metal;
@@ -219,6 +326,7 @@ inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag(
 inline void clear_batch_plan_cache() {
     detail::batch_plan_cache().clear();
     detail::zero_imag_cache().clear();
+    detail::single_pass_large_plan_cache().clear();
 }
 
 }  // namespace fft_stockham
