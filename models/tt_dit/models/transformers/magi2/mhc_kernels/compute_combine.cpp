@@ -13,6 +13,7 @@
 #include "api/compute/bcast.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "dest_zero.hpp"
 
 namespace {
 constexpr uint32_t cb_xrm = get_compile_time_arg_val(0);
@@ -27,6 +28,7 @@ constexpr uint32_t X_PAGES = EX_SLOTS * DT;
 
 void kernel_main() {
     compute_kernel_hw_startup(cb_x, cb_w, cb_out);
+    dest_zero_all();  // dest accumulates from the first acquire: no earlier kernel's values (dest_zero.hpp)
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
     const uint32_t count = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
     CircularBuffer cbxrm(cb_xrm), cbw(cb_w), cbm(cb_meta), cbx(cb_x), cbo(cb_out);
@@ -34,6 +36,7 @@ void kernel_main() {
         cbm.wait_front(1);
         uint32_t s_max = 0;
         UNPACK(({
+            asm volatile("fence" ::: "memory");  // Blackhole L1 cache invalidate: the meta page was written by the reader (another RISC)
             s_max = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_local_cb_interface(cb_meta).fifo_rd_ptr << 4)[0];
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, s_max);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, s_max);

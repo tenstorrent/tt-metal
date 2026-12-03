@@ -16,6 +16,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "experts_plan.hpp"
+#include "store_fence.hpp"
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -48,6 +49,9 @@ void kernel_main() {
     const auto gu_acc = TensorAccessor(gu_args, gu_addr, TILE_BYTES);
     const auto dn_acc = TensorAccessor(dn_args, dn_addr, TILE_BYTES);
 
+#if EX_STAMP
+    const uint32_t t_start = get_timestamp_32b();
+#endif
     Noc noc;
     CircularBuffer cbx(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbplan(cb_plan), cbcnt(cb_cnt), cbidx(cb_idx);
 
@@ -56,39 +60,86 @@ void kernel_main() {
     const uint32_t cnt_l1 = cbcnt.get_write_ptr();
     noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(cnt_l1), EX_G * 4, {.page_id = 0}, {});
     noc.async_read_barrier();
+    // Blackhole: the RISC's L1 cache (write-through, 4 x 16 B lines) may still hold these addresses from an earlier
+    // read (an earlier kernel on this core, or the previous unit): NoC writes do not update it, so invalidate before
+    // reading data the NoC just wrote (tt-1xx/cache.h). Without it the plan can be made from stale counts / ids.
+#if EX_INVAL
+    invalidate_l1_cache();
+#endif
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
 
     const uint32_t me = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+#if EX_SCATTER  // the deal's core d runs on core (d * EX_SCATTER) mod ncores (coprime): neighbours in the deal
+                // (pieces of one hot expert, small experts) spread over the grid instead of filling columns
+    const uint32_t deal_me = (me * EX_SCATTER_INV) % EX_NCORES;
+#else
+    const uint32_t deal_me = me;
+#endif
     cbplan.reserve_back(1);
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
-    const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, plan + 1);
+#if EX_DIAG & 4  // diagnostic: plan only
+    const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
+#else
+    const uint32_t units = experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
+#endif
     ASSERT(units <= EX_PLAN_CAP);
     plan[0] = units;
+#if EX_STAMP
+    plan[1 + experts_plan::kUnitWords * EX_PLAN_CAP] = t_start;
+    plan[2 + experts_plan::kUnitWords * EX_PLAN_CAP] = get_timestamp_32b();
+#endif
+    EX_STORE_FENCE();  // the plan's stores land in L1 before the compute / writer can see the page
     cbplan.push_back(1);
 
     cbidx.reserve_back(1);
     const uint32_t idx_l1 = cbidx.get_write_ptr();
 
+    // EX_ROT: each core issues a block's tile reads from a different starting tile (same data, same CB layout), so
+    // the cores running pieces of one expert at the same time do not all hit the same DRAM bank at once.
+#if EX_ROT
+    const uint32_t gu_rot = (me * 11) % GU_TILES, dn_rot = (me * 5) % DN_TILES;
+#else
+    constexpr uint32_t gu_rot = 0, dn_rot = 0;
+#endif
     auto read_block = [&](uint32_t g, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
+#if !EX_DNW  // EX_DNW: the writer reads the down weights
+        cbdn.reserve_back(DN_TILES);
+#endif
+#if !(EX_DIAG & 1)  // diagnostic: no weight reads
         const uint32_t gu_page = (g * EX_J + j) * GU_TILES;
-        for (uint32_t i = 0; i < GU_TILES; ++i) {
+        for (uint32_t k = 0; k < GU_TILES; ++k) {
+            uint32_t i = k + gu_rot;
+            i = i < GU_TILES ? i : i - GU_TILES;
             noc.async_read(gu_acc, cbgu, TILE_BYTES, {.page_id = gu_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
-        cbdn.reserve_back(DN_TILES);
+#if !EX_DNW
         const uint32_t dn_page = (g * HT + j * EX_NB) * EX_DT;
-        for (uint32_t i = 0; i < DN_TILES; ++i) {
+        for (uint32_t k = 0; k < DN_TILES; ++k) {
+            uint32_t i = k + dn_rot;
+            i = i < DN_TILES ? i : i - DN_TILES;
             noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
         }
+#endif
         noc.async_read_barrier();
+#endif
         cbgu.push_back(GU_TILES);
+#if !EX_DNW
         cbdn.push_back(DN_TILES);
+#endif
     };
 
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * experts_plan::kUnitWords;
         const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
-        read_block(g, 0);
+        // EX_JROT: the hidden blocks in a per-core rotated order (the compute only sees "first block" / "next"): the
+        // cores sharing an expert read different blocks at a time; changes the down's fp32 summation order only
+#if EX_JROT
+        const uint32_t jr = (me + 3 * u) % EX_J;
+#else
+        constexpr uint32_t jr = 0;
+#endif
+        read_block(g, jr);
         // this unit's x row ids: entries g * n + row0 ... (+ rows), read from a 64-byte aligned start
         const uint32_t first_byte = (g * EX_N + row0) * 4;
         const uint32_t start = first_byte & ~63u;
@@ -98,6 +149,9 @@ void kernel_main() {
         }
         noc.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
         noc.async_read_barrier();
+#if EX_INVAL
+        invalidate_l1_cache();  // the ids: same L1 page as the previous unit's
+#endif
         volatile tt_l1_ptr uint32_t* ids =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1 + (first_byte - start));
         for (uint32_t m = 0; m < mt; ++m) {
@@ -116,7 +170,20 @@ void kernel_main() {
             cbx.push_back(EX_DT);
         }
         for (uint32_t j = 1; j < EX_J; ++j) {
-            read_block(g, j);
+            const uint32_t jj = j + jr;
+            read_block(g, jj < EX_J ? jj : jj - EX_J);
         }
     }
+#if EX_DIAG & 8
+    // diagnostic (cache test): leave zeros in this RISC's L1 cache for the counts page's first 64 bytes (experts
+    // 0-15), as an earlier kernel's reads at these addresses would: the next call's counts read must not see them
+    for (uint32_t i = 0; i < 16; ++i) {
+        counts[i] = 0;
+    }
+    uint32_t sink = 0;
+    for (uint32_t i = 0; i < 16; ++i) {
+        sink += counts[i];
+    }
+    counts[16] = sink;  // keep the loads (the counts page is not read after the plan)
+#endif
 }

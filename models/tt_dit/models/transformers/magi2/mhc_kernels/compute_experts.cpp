@@ -21,8 +21,57 @@
 #include "api/compute/tilize.h"
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
-#ifdef TRISC_PACK
+#include "dest_zero.hpp"
+#if defined(TRISC_PACK) || defined(TRISC_MATH)
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
+
+// EX_ACTFN 1 / 2: the same SwiGLU-OAI (clamp 7, alpha 1.702, up + 1) with fewer SFPU instructions: clamps by
+// min / max instead of predicated moves, the gate also clamped below at -50 so exp(-alpha gate) <= e^85.1 stays finite
+// and the exp needs no overflow / underflow guards (below -50 the output is ~1e-36 instead of 0), the exp constants
+// log2(e) and -ln2_hi from programmable registers. 1: the same fp32 exp (Juffa) and reciprocal (2 Newton steps) as the
+// op, so the same values; 2: the exp_21f exp (fewer instructions, ~2^-21 relative error).
+namespace ckernel::sfpu {
+template <int ITERATIONS, int MODE>
+inline void calculate_swiglu_oai_lean(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
+    constexpr uint dst_tile_size = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
+        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
+        gate = sfpi::clamp(gate, -50.0f, 7.0f);
+        up = sfpi::clamp(up, -7.0f, 7.0f);
+        up = up + 1.0f;
+        const sfpi::vFloat neg_x = gate * -1.702f;  // -(alpha * gate), exactly
+        sfpi::vFloat e;
+        if constexpr (MODE == 1) {
+            e = _sfpu_exp_fp32_accurate_<true /*unsafe*/>(
+                neg_x, sfpi::vConstFloatPrgm1, sfpi::vConstFloatPrgm2, EXP_FP32_P0, EXP_FP32_P1);
+        } else {
+            e = _sfpu_exp_21f_bf16_unsafe_<true>(neg_x);
+        }
+        const sfpi::vFloat sig = sfpu_reciprocal_iter<2>(1.0f + e);
+        const sfpi::vFloat glu = gate * sig;
+        sfpi::dst_reg[out_tile_idx * dst_tile_size] = up * glu;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+
+FORCE_INLINE void swiglu_act_init() {
+    ckernel::llk_math_eltwise_binary_sfpu_swiglu_init();
+#if EX_ACTFN
+    sfpi::vConstFloatPrgm1 = ckernel::sfpu::EXP_FP32_LOG2E;
+    sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+#endif
+}
+
+FORCE_INLINE void swiglu_act(uint32_t gate, uint32_t up, uint32_t out) {
+#if EX_ACTFN
+    SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_swiglu_oai_lean, (8, EX_ACTFN), gate, up, out,
+                     ckernel::VectorMode::RC);
+#else
+    ckernel::llk_math_eltwise_binary_sfpu_swiglu<true>(gate, up, out);
+#endif
+}
 #endif
 
 namespace {
@@ -46,6 +95,14 @@ constexpr uint32_t H_MAX = EX_MTMAX * NB;
 constexpr uint32_t P_MAX = EX_MTMAX * DT;
 constexpr uint32_t DN_CT = 4;  // down output tiles per dest acquire (fp32 half-sync dest: 4 tiles)
 
+#if EX_DIAG & 2  // diagnostic: no matmuls / activation (data movement and packing only)
+#define EX_MM(...)
+#define EX_ACT 0
+#else
+#define EX_MM(...) matmul_block_k<EX_ROWMOP != 0>(__VA_ARGS__)
+#define EX_ACT !EX_NOACT
+#endif
+
 FORCE_INLINE void drain_packer() { PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK)); }
 
 // broadcast a value read by UNPACK to MATH and PACK
@@ -63,7 +120,12 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gu, cb_h);
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+    dest_zero_all();  // dest accumulates from the first acquire: no earlier kernel's values (dest_zero.hpp)
+#if EX_ACTMATH  // the activation on the math thread (after each gate / up matmul) instead of the pack thread
+    MATH((swiglu_act_init()));
+#else
+    PACK((swiglu_act_init()));
+#endif
 
     CircularBuffer cbxrm(cb_xrm), cbgu(cb_gu), cbdn(cb_dn), cbx(cb_x), cbh(cb_h), cbpart(cb_part), cbout(cb_out),
         cbplan(cb_plan);
@@ -71,6 +133,7 @@ void kernel_main() {
     uint32_t plan_l1 = 0;
     uint32_t units = 0;
     UNPACK(({
+        asm volatile("fence" ::: "memory");  // Blackhole L1 cache invalidate (as invalidate_l1_cache): the plan page was written by the reader (another RISC): no stale cached lines
         plan_l1 = get_local_cb_interface(cb_plan).fifo_rd_ptr << 4;
         units = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1)[0];
     }));
@@ -97,7 +160,157 @@ void kernel_main() {
         cbx.wait_front(X_MAX);
 
         cbpart.reserve_back(P_MAX);
-#if EX_IL
+#if EX_IL == 3
+        // a35 PAIR: hidden blocks in pairs: gate / up + SwiGLU of blocks j and j + 1 (cb_h holds both), then one down
+        // pass over both (K = 2 NB per dest acquire: half the partials' fp32 L1-accumulation packs and down acquires).
+        // The pair's two blocks sit at the front of cb_h / cb_dn unwrapped (both rings hold exactly two blocks and
+        // are consumed in pairs; EX_J even, wbuf 2). Down sums in another fp32 order (dest over 8 tiles, then L1).
+        static_assert(EX_J % 2 == 0, "PAIR needs an even number of hidden blocks");
+        for (uint32_t j = 0; j < EX_J; j += 2) {
+            reconfig_data_format(cb_gu, cb_x);
+            pack_reconfig_data_format(cb_h);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
+            for (uint32_t b = 0; b < 2; ++b) {
+                cbgu.wait_front(GU_TILES);
+                cbh.reserve_back(H_MAX);
+                for (uint32_t m = 0; m < mt; ++m) {
+                    for (uint32_t s = 0; s < NB / 2; ++s) {
+                        tile_regs_acquire();
+                        EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+                        tile_regs_commit();
+                        tile_regs_wait();
+#if EX_ACT
+                        PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                        PACK((swiglu_act(0, 1, 0)));
+                        PACK((swiglu_act(2, 3, 2)));
+                        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
+                        pack_tile<true>(0, cb_h, m * NB + 2 * s);
+                        pack_tile<true>(2, cb_h, m * NB + 2 * s + 1);
+                        tile_regs_release();
+                    }
+                }
+                cbh.push_back(H_MAX);
+                cbgu.pop_front(GU_TILES);
+            }
+            cbh.wait_front(2 * H_MAX);
+            cbdn.wait_front(2 * DN_TILES);
+            drain_packer();  // the hidden packs land before L1 accumulation is turned on
+            reconfig_data_format(cb_dn, cb_h);
+            pack_reconfig_data_format(cb_part);
+            PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
+            matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
+            for (uint32_t m = 0; m < mt; ++m) {
+                for (uint32_t c = 0; c < DT; c += DN_CT) {
+                    tile_regs_acquire();
+                    EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    EX_MM(cb_h, cb_dn, H_MAX + m * NB, DN_TILES + c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < DN_CT; ++i) {
+                        pack_tile<true>(i, cb_part, m * DT + c + i);
+                    }
+                    tile_regs_release();
+                }
+            }
+            drain_packer();  // the next pair's accumulating packs must not overtake these
+            cbh.pop_front(2 * H_MAX);
+            cbdn.pop_front(2 * DN_TILES);
+        }
+#elif EX_IL == 2
+        // a35 IL2: the gate / up of block j + 1 and the down of block j alternate per dest acquire (row tile m: gate /
+        // up acquire s, down acquire s, ...), so the pack thread's SwiGLU of one acquire runs while the math thread
+        // does the next acquire's down matmul. Both matmuls are ct 4 x rt 1 on bf16 operands into the fp32 dest: one
+        // matmul init, no unpack / math reconfiguration between them (the unpacker's kt_dim GPR is used only for
+        // rt > ct). Only the packer switches (hidden: bf16, no accumulation; partials: fp32, L1 accumulation for j >
+        // 0), on the pack thread after its own packs drained. Same operations and order per output as EX_IL 0.
+        uint32_t pk = 0xFFFFFFFFu;  // the packer's current target: 0 hidden, 1 + acc partials (same on all threads)
+        auto pack_to_h = [&]() {
+            if (pk != 0) {
+                drain_packer();
+                pack_reconfig_data_format(cb_h);
+                PACK((llk_pack_reconfig_l1_acc(0)));
+                pk = 0;
+            }
+        };
+        auto pack_to_part = [&](uint32_t j) {
+            const uint32_t want = j == 0 ? 1 : 2;
+            if (pk != want) {
+                drain_packer();
+                pack_reconfig_data_format(cb_part);
+                PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
+                pk = want;
+            }
+        };
+        auto gu_acq = [&](uint32_t m, uint32_t s) {
+            tile_regs_acquire();
+            EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+            tile_regs_commit();
+            tile_regs_wait();
+#if EX_ACT
+            PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+            PACK((swiglu_act(0, 1, 0)));
+            PACK((swiglu_act(2, 3, 2)));
+            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
+            pack_tile<true>(0, cb_h, m * NB + 2 * s);
+            pack_tile<true>(2, cb_h, m * NB + 2 * s + 1);
+            tile_regs_release();
+        };
+        auto dn_acq = [&](uint32_t m, uint32_t c) {
+            tile_regs_acquire();
+            EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < DN_CT; ++i) {
+                pack_tile<true>(i, cb_part, m * DT + c + i);
+            }
+            tile_regs_release();
+        };
+        reconfig_data_format(cb_gu, cb_x);
+        matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
+        cbgu.wait_front(GU_TILES);
+        cbh.reserve_back(H_MAX);
+        pack_to_h();
+        for (uint32_t m = 0; m < mt; ++m) {
+            for (uint32_t s = 0; s < NB / 2; ++s) {
+                gu_acq(m, s);
+            }
+        }
+        cbh.push_back(H_MAX);
+        cbgu.pop_front(GU_TILES);
+        constexpr uint32_t GU_ACQ = NB / 2, DN_ACQ = DT / DN_CT;
+        constexpr uint32_t STEPS = GU_ACQ > DN_ACQ ? GU_ACQ : DN_ACQ;
+        for (uint32_t j = 0; j < EX_J; ++j) {
+            const bool next = j + 1 < EX_J;
+            cbdn.wait_front(DN_TILES);
+            cbh.wait_front(H_MAX);
+            if (next) {
+                cbgu.wait_front(GU_TILES);
+                cbh.reserve_back(H_MAX);
+            }
+            for (uint32_t m = 0; m < mt; ++m) {
+                for (uint32_t q = 0; q < STEPS; ++q) {
+                    if (next && q < GU_ACQ) {
+                        pack_to_h();
+                        gu_acq(m, q);
+                    }
+                    if (q < DN_ACQ) {
+                        pack_to_part(j);
+                        dn_acq(m, q * DN_CT);
+                    }
+                }
+            }
+            drain_packer();  // the partials' accumulating packs land before the next block's
+            if (next) {
+                cbh.push_back(H_MAX);
+                cbgu.pop_front(GU_TILES);
+            }
+            cbh.pop_front(H_MAX);
+            cbdn.pop_front(DN_TILES);
+        }
+#elif EX_IL
         // Interleaved: per row tile, gate / up of block j + 1 (SwiGLU on the pack thread) then the down of block j
         // (math only), so the pack thread's SFPU work overlaps matmuls. cb_h holds two blocks.
         auto gate_up = [&](uint32_t m) {
@@ -105,16 +318,22 @@ void kernel_main() {
             reconfig_data_format(cb_gu, cb_x);
             pack_reconfig_data_format(cb_h);
             PACK((llk_pack_reconfig_l1_acc(0)));
-            matmul_block_init(cb_x, cb_gu, 0, 4, 1, DT);
+            matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
             for (uint32_t s = 0; s < NB / 2; ++s) {
                 tile_regs_acquire();
-                matmul_block_k(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+                EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+#if EX_ACT && EX_ACTMATH
+                MATH((swiglu_act(0, 1, 0)));
+                MATH((swiglu_act(2, 3, 2)));
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
+#if EX_ACT && !EX_ACTMATH
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(0, 1, 0)));
-                PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(2, 3, 2)));
+                PACK((swiglu_act(0, 1, 0)));
+                PACK((swiglu_act(2, 3, 2)));
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
                 pack_tile<true>(0, cb_h, m * NB + 2 * s);
                 pack_tile<true>(2, cb_h, m * NB + 2 * s + 1);
                 tile_regs_release();
@@ -125,10 +344,10 @@ void kernel_main() {
             reconfig_data_format(cb_dn, cb_h);
             pack_reconfig_data_format(cb_part);
             PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
-            matmul_block_init(cb_h, cb_dn, 0, DN_CT, 1, NB);
+            matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
             for (uint32_t c = 0; c < DT; c += DN_CT) {
                 tile_regs_acquire();
-                matmul_block_k(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t i = 0; i < DN_CT; ++i) {
@@ -175,18 +394,22 @@ void kernel_main() {
             reconfig_data_format(cb_gu, cb_x);
             pack_reconfig_data_format(cb_h);
             PACK((llk_pack_reconfig_l1_acc(0)));
-            matmul_block_init(cb_x, cb_gu, 0, 4, 1, DT);
+            matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
             cbh.reserve_back(H_MAX);
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t s = 0; s < NB / 2; ++s) {
                     tile_regs_acquire();
-                    matmul_block_k(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+                    EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+#if EX_ACT && EX_ACTMATH
+                    MATH((swiglu_act(0, 1, 0)));
+                    MATH((swiglu_act(2, 3, 2)));
+#endif
                     tile_regs_commit();
                     tile_regs_wait();
-#if !EX_NOACT  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
+#if EX_ACT && !EX_ACTMATH  // EX_NOACT: diagnostic only (no activation: wrong results), the SFPU's share of the time
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(0, 1, 0)));
-                    PACK((llk_math_eltwise_binary_sfpu_swiglu<true>(2, 3, 2)));
+                    PACK((swiglu_act(0, 1, 0)));
+                    PACK((swiglu_act(2, 3, 2)));
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #endif
                     pack_tile<true>(0, cb_h, m * NB + 2 * s);
@@ -202,11 +425,11 @@ void kernel_main() {
             reconfig_data_format(cb_dn, cb_h);
             pack_reconfig_data_format(cb_part);
             PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
-            matmul_block_init(cb_h, cb_dn, 0, DN_CT, 1, NB);
+            matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t c = 0; c < DT; c += DN_CT) {
                     tile_regs_acquire();
-                    matmul_block_k(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                     tile_regs_commit();
                     tile_regs_wait();
                     for (uint32_t i = 0; i < DN_CT; ++i) {
