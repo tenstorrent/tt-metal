@@ -590,6 +590,9 @@ ExternalHaloSpec external_halo_spec(const SlidingWindowConfig& config, const Ext
     TT_FATAL(!config.is_transpose && !config.is_bilinear, "external halo supports plain convolution windows only");
     TT_FATAL(
         config.get_ceil_pad_h() == 0 && config.get_ceil_pad_w() == 0, "external halo does not support ceil padding");
+    TT_FATAL(
+        config.padding_mode == PaddingMode::Zeros,
+        "external halo takes the border from halo_boundary: replicate padding would replace it");
     ExternalHaloSpec spec{
         .batch = config.batch_size,
         .in_h = config.input_hw.first,
@@ -615,6 +618,15 @@ ExternalHaloSpec external_halo_spec(const SlidingWindowConfig& config, const Ext
             spec.pad_left,
             window.col_offset,
             window.dev_pad_left);
+        const uint32_t right_gap = window.boundary_w - window.col_offset - spec.in_w;
+        TT_FATAL(
+            spec.pad_right <= window.dev_pad_right + right_gap && (right_gap == 0 || spec.pad_right == 0),
+            "external halo window: right pad {} at columns [{}, {}) of {} (device pad {})",
+            spec.pad_right,
+            window.col_offset,
+            window.col_offset + spec.in_w,
+            window.boundary_w,
+            window.dev_pad_right);
     } else {
         TT_FATAL(window.col_offset == 0, "external halo window: col_offset needs boundary_w");
     }
