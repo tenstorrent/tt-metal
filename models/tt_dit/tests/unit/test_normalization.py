@@ -1063,3 +1063,79 @@ def test_distributed_group_norm_sizes_one_program(
 
     for h, w in small_sizes:
         run(h, w)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, h_axis, device_params",
+    [
+        pytest.param(
+            (1, 8),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh1x8_h1",
+        ),
+        pytest.param(
+            (2, 4),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh2x4_h1w0",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h_axis: int) -> None:
+    """An image extended with zeros to split over the devices gives the
+    statistics of the real image with `padded_to_real_ratio`. On 1x8 only the
+    rows pad, and one merge covers them. On 2x4 the sizes pad the rows, the
+    columns or both, and the correction follows the second merge."""
+    torch.manual_seed(0)
+    channels = 128
+    w_axis = 1 - h_axis
+    mesh_shape = tuple(mesh_device.shape)
+    h_parts, w_parts = mesh_shape[h_axis], mesh_shape[w_axis]
+    two_axes = w_parts > 1
+
+    torch_model = torch.nn.GroupNorm(num_groups=32, num_channels=channels)
+    torch.nn.init.normal_(torch_model.weight)
+    torch.nn.init.normal_(torch_model.bias)
+    torch_model.eval()
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, topology=ttnn.Topology.Linear)
+    tt_model = DistributedGroupNorm.from_torch(
+        torch_ref=torch_model,
+        mesh_device=mesh_device,
+        cluster_axis=h_axis,
+        second_cluster_axis=w_axis if two_axes else None,
+        mesh_axis=None,
+        ccl_manager=ccl_manager,
+        activation_fn="silu",
+    )
+
+    # (real H, real W). On 1x8, 15% and 6% of the rows are padding; on 2x4,
+    # 6% of the rows, 6% of the columns, and both. A column of padding is a
+    # share well above the bfloat16 error only in a narrow image.
+    sizes = [(34, 64), (60, 48)] if not two_axes else [(34, 64), (64, 15), (62, 15)]
+    for h, w in sizes:
+        padded_h, padded_w = -(-h // h_parts) * h_parts, -(-w // w_parts) * w_parts
+        ratio = (padded_h * padded_w) / (h * w)
+        # The offset makes padding counted as data shift the statistics well
+        # beyond the bfloat16 error.
+        torch_input = torch.randn((1, channels, h, w), dtype=torch.bfloat16) + 1.0
+        with torch.no_grad():
+            torch_output = torch.nn.functional.silu(torch_model(torch_input.float()))
+        padded = torch.nn.functional.pad(torch_input, (0, padded_w - w, 0, padded_h - h))
+        tt_input = _spatial_chunks_to_mesh(padded, mesh_device, h_axis)
+
+        def real(tt_output: ttnn.Tensor) -> torch.Tensor:
+            return _mesh_to_spatial(tt_output, mesh_device, h_axis, padded_h, padded_w)[:, :, :h, :w]
+
+        uncorrected = real(tt_model(tt_input))
+        corrected = real(tt_model(tt_input, padded_to_real_ratio=ratio))
+        error = (corrected - torch_output).abs().mean().item()
+        uncorrected_error = (uncorrected - torch_output).abs().mean().item()
+        logger.info(
+            f"{h}x{w} padded to {padded_h}x{padded_w} (ratio {ratio:.3f}): mean error {error:.4f}, "
+            f"{uncorrected_error:.4f} without the ratio"
+        )
+        assert_quality(torch_output, corrected, pcc=0.999_300)
+        assert error < uncorrected_error / 4, "the padding still shifts the statistics"
