@@ -366,6 +366,16 @@ def test_preview_pass_time(mesh_device):
             hres=on and all(tm_mod._HRES_CHECKED.values()))), a21_state)  # fmt: skip
         # mhc_post_stats alone (the others on)
         switches["layerfuse"] = (lambda on: (_a21(True, mix=False), tm_mod.LAYERFUSE.update(post=on)), a21_state)
+
+        # a25: the mHC mixes (pre mix, post mix in mhc_post_stats) with one SFPU addcmul per term (bit-identical by
+        # construction; stays off if a first-call bitwise self-check failed or the build failed)
+        def _fma_ok():
+            return (3 not in mix_mod._BAD_MODES and all(mix_mod._FMA_CHECKED.values())
+                    and all(v for (_, f), v in tm_mod._POST_CHECKED.items() if f))  # fmt: skip
+
+        switches["mixfma"] = (lambda on: mix_mod.MIX.update(fma=on and _fma_ok()), lambda: [
+            mix_mod.MIX["fma"], sorted(mix_mod._BAD_MODES), [int(v) for v in mix_mod._FMA_CHECKED.values()],
+            [int(v) for (_, f), v in tm_mod._POST_CHECKED.items() if f]])  # fmt: skip
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
 

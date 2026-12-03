@@ -938,6 +938,71 @@ def test_mhc_mix_fpu_exact(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(900)
+def test_mhc_mix_fma(mesh_device):
+    """a25: mix mode 3 (mode 0 with one SFPU addcmul per term after the first) against mode 0, bitwise, on the model's
+    pre and post mixes, and mhc_post_stats(fma=True) against mhc_post_stats(fma=False) (new streams, ss, p bitwise),
+    at the pass's and the batched-CFG rows, stream values over a wide range (and some zeros). Logs the times."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix
+    from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+
+    gen = torch.Generator().manual_seed(85)
+    c, n = tm.HIDDEN, tm.MHC_STREAMS
+    results = {}
+
+    def dev(a, dtype=ttnn.bfloat16):
+        a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
+        return ttnn.from_torch(a.view(1, 1, *a.shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def host(t):
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+
+    def timed(fn):
+        fn()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(20):
+            fn()
+        ttnn.synchronize_device(mesh_device)
+        return round((time.time() - t0) * 50, 3)
+
+    for t in (928, 1856):
+        x = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen) * 3)
+        x[:, :64] = 0.0
+        y = torch.randn(t, c, generator=gen) * 4
+        hp = torch.rand(t, 2 * n + n * n, generator=gen) * torch.tensor([1.0] * n + [2.0] * n + [1.0] * n * n)
+        hp[:, 1] = -hp[:, 1]
+        res = torch.rand(t, n * n, generator=gen) ** 3 - 0.1
+        phi = torch.randn(n * c, 24, generator=gen) / 100
+        xd, yd, hpd, resd, phid = dev(x), dev(y), dev(hp), dev(res), dev(phi.view(n * c, 24), ttnn.float32)
+        cases = {
+            "pre": lambda m: mhc_mix(xd, hpd, n, mode=m, n_out=1),
+            "post": lambda m: mhc_mix(xd, resd, n, y=yd, post=hpd, mode=m, n_out=n, post_off=n),
+        }
+        for name, fn in cases.items():
+            a, b = host(fn(3)), host(fn(0))
+            r = dict(bitwise=bool((a.view(torch.int16) == b.view(torch.int16)).all()),
+                     bits_differ=int((a.view(torch.int16) != b.view(torch.int16)).sum()),
+                     max_diff=float((a.float() - b.float()).abs().max()), ms_mode0=timed(lambda: fn(0)),
+                     ms_fma=timed(lambda: fn(3)))  # fmt: skip
+            results[f"{name}[{t}]"] = r
+            logger.info(f"MHC MIX FMA {name}[{t}]: {r}")
+        ps = {f: (lambda f=f: mhc_post_stats(xd, resd, yd, hpd, phid, post_off=n, n=n, fma=f)) for f in (False, True)}
+        o0, o1 = ps[False](), ps[True]()
+        same = [bool((host(u).view(torch.int16 if u.dtype == ttnn.bfloat16 else torch.int32) ==
+                      host(v).view(torch.int16 if v.dtype == ttnn.bfloat16 else torch.int32)).all())
+                for u, v in zip(o0, o1)]  # fmt: skip
+        r = dict(bitwise_streams_ss_p=same, ms_off=timed(ps[False]), ms_fma=timed(ps[True]))
+        results[f"post_stats[{t}]"] = r
+        logger.info(f"MHC POST STATS FMA [{t}]: {r}")
+    for k, r in results.items():
+        assert r.get("bitwise", True) and all(r.get("bitwise_streams_ss_p", [True])), (k, r)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 def test_mhc_mix_fpu_exact_coef(mesh_device):
     """mhc_coef (PreviewLayer._h's tail + _hp in one generic_op) against the ttnn ops it replaces, bitwise (h fp32, hp
     bf16), at the pass's and the batched-CFG rows. Logs both times."""

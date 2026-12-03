@@ -48,6 +48,28 @@ constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1;
 constexpr uint32_t D_COEF = 1, D_OPND = 2;
 
+#if MHC_FMA
+// compute_mhc_mix.cpp mode 3, verbatim: mode 0 with each later term acc + c * x as one SFPU addcmul (c, x bf16: the
+// product is exact in fp32, so acc + c * x is rounded once either way; bit-identical to mode 0)
+FORCE_INLINE void output_o(uint32_t o) {
+    copy_tile(CB_BCAST, o * N, D_COEF);
+    copy_tile(CB_X, 0, D_OPND);
+    mul_binary_tile_init();
+    mul_binary_tile(D_COEF, D_OPND, D_ACC);
+    for (uint32_t i = 1; i < N; ++i) {
+        copy_tile(CB_BCAST, o * N + i, D_COEF);
+        copy_tile(CB_X, i, D_OPND);
+        addcmul_tile_init();
+        addcmul_tile<DataFormat::Float32>(D_ACC, D_COEF, D_OPND, D_ACC, ONE);
+    }
+    copy_tile(CB_BCAST, N_COMB + o, D_COEF);
+    copy_tile(CB_Y, 0, D_OPND);
+    addcmul_tile_init();
+    addcmul_tile<DataFormat::Float32>(D_ACC, D_COEF, D_OPND, D_ACC, ONE);
+    typecast_tile_init<F32, BF16>();
+    typecast_tile<F32, BF16>(D_ACC);
+}
+#else
 // compute_mhc_mix.cpp mode 0, verbatim (SFPU multiplies and adds of the broadcast coefficient tiles and the operands)
 FORCE_INLINE void output_o(uint32_t o) {
     for (uint32_t i = 0; i < N; ++i) {
@@ -71,6 +93,7 @@ FORCE_INLINE void output_o(uint32_t o) {
     typecast_tile_init<F32, BF16>();
     typecast_tile<F32, BF16>(D_ACC);
 }
+#endif
 
 }  // namespace
 

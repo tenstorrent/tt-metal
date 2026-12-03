@@ -55,6 +55,7 @@ from .layers_magi2 import (
     to_bf16,
     to_f32,
 )
+from . import mhc_mix as mix_mod
 from .mhc_mix import mhc_mix
 from .mhc_stats import coef_consts, hres_consts, mhc_coef, mhc_hres, mhc_post_stats, mhc_stats
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
@@ -1740,24 +1741,32 @@ class PreviewLayer(Module):
             target = self._stats_target(where)
             if target is not None and LAYERFUSE["post"]:
                 layer, phi = target
+                fma = bool(mix_mod.MIX["fma"]) and 3 not in mix_mod._BAD_MODES
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
-                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n)
-                    shape_key = tuple(s.padded_shape)
-                    if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's
-                        ref = mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
+                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, fma=fma)
+                    shape_key = (tuple(s.padded_shape), fma)
+                    if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
+                        ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
                         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
                         same = bool((dev(s_new).view(torch.int16) == dev(ref).view(torch.int16)).all())
                         _POST_CHECKED[shape_key] = same
                         logger.info(f"mhc_post_stats self-check {shape_key}: bitwise equal to mhc_mix: {same}")
                         if not same:
-                            LAYERFUSE["post"] = False
+                            if fma:
+                                mix_mod.MIX["fma"] = False  # the fused multiply-adds only; post_stats stays on
+                            else:
+                                LAYERFUSE["post"] = False
                             return ref
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
-                    LAYERFUSE["post"] = False
-                    logger.warning(f"mhc_post_stats failed, using mhc_mix: {type(e).__name__}: {e}")
+                    if fma:  # e.g. the MHC_FMA build: post_stats without it from the next call on
+                        mix_mod.MIX["fma"] = False
+                        mix_mod._BAD_MODES.add(3)
+                    else:
+                        LAYERFUSE["post"] = False
+                    logger.warning(f"mhc_post_stats (fma {fma}) failed, using mhc_mix: {type(e).__name__}: {e}")
             return mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
         scale, bias = self.affine[where]["post"]
         h_post = ttnn.slice(h, [0, 0, 0, n], [1, 1, r, 2 * n])
