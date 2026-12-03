@@ -196,10 +196,11 @@ def get_golden(op: "Op", arch: Arch, *args, **kwargs) -> Golden:
     if profile.arch not in archs:
         checked = ", ".join(_PROFILES[a].name for a in archs) or "nothing yet"
         raise ValueError(
-            f"{op.name} has only been modelled and checked on {checked}, not "
-            f"on {profile.name}. The pipeline would run there and hand back "
-            f"numbers nobody has compared against a device, which is why this "
-            f"refuses instead."
+            f"{op.name} is modelled for {checked}, not for {profile.name}. "
+            f"A row means the pipeline is modelled for that architecture and "
+            f"host tests check it against the documented behaviour. It does "
+            f"not claim a comparison against a device. The pipeline would run "
+            f"here and hand back numbers nothing checks, so this refuses."
         )
     pipeline = _ARCH_PIPELINES.get((op, profile.arch), _PIPELINES[op])
     return pipeline(*args, arch=profile, **kwargs)

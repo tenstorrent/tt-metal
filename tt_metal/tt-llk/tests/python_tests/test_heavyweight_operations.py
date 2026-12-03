@@ -250,7 +250,12 @@ def test_get_golden_takes_the_run_time_architecture_handle():
     at_run_time = get_chip_architecture()
     assert isinstance(at_run_time, ChipArchitecture)
     by_handle = get_golden(Op.Matmul, at_run_time, math_fidelity=MathFidelity.LoFi)
-    by_name = get_golden(Op.Matmul, QUASAR, math_fidelity=MathFidelity.LoFi)
+    # profile_for(at_run_time), not a hardcoded QUASAR: with one spelled out
+    # the identity below holds only when the runner happens to be that chip,
+    # and this test is the guard for exactly that mistake.
+    by_name = get_golden(
+        Op.Matmul, profile_for(at_run_time), math_fidelity=MathFidelity.LoFi
+    )
     assert by_handle.arch is by_name.arch
     assert profile_for(ChipArchitecture.BLACKHOLE) is BLACKHOLE
     with pytest.raises(  # allow-pytest.raises: host-only test
@@ -264,7 +269,7 @@ def test_an_operation_with_no_validation_row_is_refused_everywhere(monkeypatch):
     claiming it has been checked on three architectures nobody ran it on."""
     monkeypatch.setattr(arch_module, "_VALIDATED_ON", {})
     with pytest.raises(  # allow-pytest.raises: host-only test
-        ValueError, match="checked on nothing yet"
+        ValueError, match="modelled for nothing yet"
     ):  # allow-pytest.raises: host-only test
         get_golden(Op.DataCopy, QUASAR)
 
