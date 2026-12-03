@@ -167,9 +167,12 @@ def page(root, res):
          "<h2>HyperFlow 8 on base H3: 8-clip start-frame chain on blx04 (task #1216)</h2>",
          "<p>Each clip starts from the last frame of the clip before it, taken from that clip's served export. "
          "Top of each video: the served export. Bottom: the difference between neighbouring frames, x8.</p>",
+         "<h3>Answer</h3><pre>" + text("CONCLUSION.txt") + "</pre>",
          "<h3>Rule (written before any clip)</h3><pre>" + text("RULE.txt") + "</pre>",
          "<h3>D per clip</h3><pre>" + text("d-rows.txt") + "</pre>",
          "<h3>Flicker in the two windows</h3><pre>" + text("flicker.txt") + "</pre>",
+         "<h3>Brightness and colour at each clip's end (luma1216.py)</h3><pre>" + text("luma-rows.txt") + "</pre>",
+         "<h3>Where a hop loses brightness (hop1216.py)</h3><pre>" + text("hop-rows.txt") + "</pre>",
          "<h3>Stills: HyperFlow 8</h3><img src=stills.png>",
          "<h3>Stills: LightX2V as served, the chat's chain (for comparison)</h3><img src=stills-lightx2v.png>",
          "<h3>Clips</h3><div class=g>"]

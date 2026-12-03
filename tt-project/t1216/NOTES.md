@@ -20,9 +20,11 @@ No code lands from this task (renders, measures, notes only).
     from create_pipeline). Cause: this task's own typo in drive_t1216.py's bucket list (121620 for task #1203's
     120320). Fixed 02:57 PST (commit 3b8ee6c52c2a); the 45 sizes checked: all multiples of 256, ascending. No clip.
     0.3 box-minutes.
-  - 403: submitted 02:59 PST 12-03 as hfc.2, in line behind task #1205's job 397 (running) and job 401 (another
-    project). A 10 s start-frame clip should log `packed sequence ... -> bucket 76800`.
-- Count so far: 2 of 6 jobs, 0.3 of 45 box-minutes.
+  - 403: submitted 02:59 PST 12-03 as hfc.2. Waited 1899 s in line (behind task #1205's job 397 and another
+    project's job 401), ran 331.9 s, completed (exit 0): `1 passed in 321.35s`, all 8 clips kept, post-job health
+    gate healthy. Log /var/log/tt-device-broker/2026-12-03_105902_403.log; it shows `packed sequence 75666 -> bucket
+    76800` and `hyperflow: 8 forwards, gate 0.25, both time embedders fused in float32`. 5.5 box-minutes.
+- Final count: 2 of 6 jobs, 5.9 of 45 box-minutes. The chain ended 03:37 PST 12-03 (hfc.results). Nothing is queued.
 
 ## Settings (W)
 - Leaf: the merged HyperFlow v1.0 leaf `transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
@@ -75,7 +77,34 @@ No code lands from this task (renders, measures, notes only).
 - partial1216.sh (detached as hfpartial) rewrites STATE.txt at 02:55:30, 02:57:30 and 02:59:10 PST with the rows of
   the clips kept by then, while the chain's hook has not yet written d-rows.txt.
 
+## Result (run 4462, 03:37-03:55 PST 12-03)
+- Answer file: /home/smarton/fasth3/private/hyperflow-chain8/CONCLUSION.txt; page index.html beside it.
+- D (served export, last frame, clips 1..8): 1.02 1.12 1.20 1.28 1.37 1.46 1.58 1.74; lossless 1.03 1.13 1.21 1.29
+  1.39 1.48 1.59 1.76; LightX2V as served on the same chain 1.40 2.02 2.61 3.31 3.84 4.52 4.67 5.24.
+- By RULE.txt over clips 1..4: 'holds level' (D_4/D_1 = 1.25, served and lossless). Slope +0.097 per clip against
+  LightX2V's +0.55. Over 1..8 D rises at every step and D_8/D_1 = 1.70, past the rule's 1.5 line, but the look at
+  clip 8 shows no halos, so over 1..8 number and look disagree and no verdict is claimed there (the rule's own clause).
+- The look (stills.png, crop-sign-text.png, crop-leaves.png; read twice): clip 1 = the start picture; clip 4 text
+  about as soft, no halos, a little darker; clip 8 letters slightly crisper with a pink edge, no bright halos, camera
+  unmoved, clearly darker and more saturated. LightX2V's clips 4 and 8: hard edges, bright halos, crushed shadows.
+- Flicker (flicker.txt, lossless frames 24..242, grey levels per frame): sign text 0.66 -> 0.80, leaves 0.56 -> 0.69.
+  The centre window's rise from clip 4 (1.0 -> 3.3) is the rabbit moving through it, not flicker.
+- Brightness columns of the 03:08 PST update (luma1216.py -> luma-rows.txt; task #1211's hf_stills.py formulas copied,
+  the script itself not run because it writes into task #1211's folder; the copy reproduces task #1211's LightX2V rows
+  exactly): mean luma at the clips' ends 121.4 116.5 113.6 110.2 106.8 103.4 100.7 98.0 from 127.0 (task #1215's
+  front-door chain: 122 -> 98, the same); spread 51.4 -> 52.1 (LightX2V 53.8 -> 69.1); saturation 98.0 -> 132.4
+  (LightX2V 99.3 -> 115.2); under 24: 3.1% -> 11.2% (LightX2V 4.1% -> 10.1%); over 232: 1.1% -> 0.2% (LightX2V
+  1.7% -> 8.5%). A plain -29 grey offset on the start picture gives luma 98.3, saturation 120.8, under 24 10.1%
+  (offset-sim.json): most of the saturation and near-black rise is the offset itself.
+- Where the 29 grey go (hop1216.py -> hop-rows.txt): 16.5 at the start of each render (first rendered frame about
+  2 grey under the picture given: gain 1.00, offset -2.3 falling to -1.7; task #1203's LightX2V clip k1: gain 1.015,
+  offset -3.3); 10.7 in ffmpeg's default yuv -> RGB conversion of the grabbed last frame (1.3 per hop; 0.0 with
+  `-vf scale=flags=accurate_rnd+full_chroma_int`; the x264 encode loses nothing: Y 122.77 lossless, 122.79 served);
+  2.1 inside clips 1 and 2. Not split: whether the 2 grey at a render's start is the start-frame encode, the model
+  or the decode (needs the device or a CPU VAE round trip).
+- The in-hand-0300 milestone of obligation o469 has no receipt from this task: a chat message cannot be checked from
+  a worker run.
+
 ## Next step
-- When probe1216.sh 4 passes (4 clips kept) or the chain ended: read STATE.txt/d-rows.txt, make the stills of clips
-  1, 4 (and 8 when kept) beside the start picture, look, the page, flicker; then the answer by RULE.txt.
-- If clips 5..8 are still to come: wait on `probe1216.sh 8`.
+- None for this task. Open questions are in the hand-off's follow-ups (the 2 grey step at a render's start; the
+  frame grab's colour conversion in chain scripts).
