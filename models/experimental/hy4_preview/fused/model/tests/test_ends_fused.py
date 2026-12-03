@@ -59,21 +59,35 @@ def root_coef(st, core=0):
 
 
 @galaxy
+@pytest.mark.parametrize("form", ["one", "sharded"])
 @pytest.mark.parametrize("rung", list(RUNGS))
-def test_in(mesh_device, rung):
+def test_in(mesh_device, rung, form):
+    """form "sharded": EndsIn(sharded=True), the table held once on the mesh (chip c the rows of tokens [c V / 32,
+    (c + 1) V / 32)), a launch the gather program and the root's spread. On the root alone ("solo") the tokens are
+    the root's own (its shard), and a token of another chip must give a ZERO row (no chip brings it)."""
     mesh = mesh_device
     coords = RUNGS[rung]
+    sharded = form == "sharded"
     st = build_random(mesh, 2, **({} if coords is None else {"chips": coords}))
     table = random_table(VOCAB)
+    from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+    dram0 = pb.dram(mesh)["allocated_gb"]
     t0 = time.perf_counter()
-    ein = EF.EndsIn(st, table)
+    ein = EF.EndsIn(st, table, sharded=sharded)
     ttnn.synchronize_device(mesh)
+    logger.info(
+        f"HY4_MK11 fused ends IN [{rung} {form}]: the table of {VOCAB} x {C} BF16 takes "
+        f"{(pb.dram(mesh)['allocated_gb'] - dram0) * 1e3:.1f} MB of a chip's DRAM (with the constants and the id page)"
+    )
+    # (sharded on the root alone: only the root's tokens can come)
+    VOCAB_HERE = VOCAB // mesh.get_num_devices() if sharded and coords is not None else VOCAB
     logger.info(
         f"HY4_MK11 fused ends IN [{rung}]: table {VOCAB} x {C} BF16 to the device in {time.perf_counter() - t0:.1f} s; a core "
         f"moves {ein.slice} B of a token's row as {ein.slice // EF.PIECE} pieces to {ein.half} cores; L1 tensors {st.l1_bytes()} B per core"
     )
     g = torch.Generator().manual_seed(21)
-    tokens = [int(v) for v in torch.randint(0, VOCAB, (8,), generator=g)]
+    tokens = [int(v) for v in torch.randint(0, VOCAB_HERE, (8,), generator=g)]
     ids = EF.id_tensor(mesh, tokens)
     force = EF.id_tensor(mesh)
     post = st.layers[-1].mlp.post_program()
@@ -83,7 +97,7 @@ def test_in(mesh_device, rung):
         ein.launch(ids, force)
         Stack.launch([("post", *post)])
         logger.info(
-            f"HY4_MK11 fused ends IN [{rung}]: compiled on the mock; program-cache entries {mesh.num_program_cache_entries()}"
+            f"HY4_MK11 fused ends IN [{rung} {form}]: compiled on the mock; program-cache entries {mesh.num_program_cache_entries()}"
         )
         return
     ttnn.synchronize_device(mesh)
@@ -92,7 +106,7 @@ def test_in(mesh_device, rung):
     streams = st.read_streams()
     pre, coef_post = root_coef(st)
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: F equal to the table's rows {torch.equal(f, want)} (max abs {float((f - want).abs().max()):.3e}); "
+        f"HY4_MK11 fused ends IN [{rung} {form}]: F equal to the table's rows {torch.equal(f, want)} (max abs {float((f - want).abs().max()):.3e}); "
         f"streams zero {not bool(streams.any())}; coefficients post = 1 {bool((coef_post == 1).all())}, pre = 0 {not bool(pre.any())}"
     )
     assert torch.equal(f, want), "F is not the embedding rows"
@@ -104,7 +118,7 @@ def test_in(mesh_device, rung):
     streams = st.read_streams()
     expanded = ihc_expand(want.unsqueeze(0), 4)[0]
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: after the site's post program the 4 streams equal the embedding row: {torch.equal(streams, expanded)}"
+        f"HY4_MK11 fused ends IN [{rung} {form}]: after the site's post program the 4 streams equal the embedding row: {torch.equal(streams, expanded)}"
     )
     assert torch.equal(streams, expanded)
     # forced rows and an id outside the table
@@ -114,7 +128,7 @@ def test_in(mesh_device, rung):
     with pytest.raises(AssertionError):  # allow-pytest.raises: host-side check
         ein.write_ids(ids, fed)
     host = [None] * 8
-    host[2], host[5] = (tokens[2] + 1) % VOCAB, (tokens[5] + 7) % VOCAB
+    host[2], host[5] = (tokens[2] + 1) % VOCAB_HERE, (tokens[5] + 7) % VOCAB_HERE
     ein.write_ids(force, host, forced=True)
     scribble(mesh, st, seed=6)
     ein.launch(ids, force)
@@ -123,7 +137,7 @@ def test_in(mesh_device, rung):
     now[2], now[5], now[6] = host[2], host[5], 0
     f = st.a.read_root()["f"]
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: with rows 2 and 5 forced and row 6's id outside the table: F as expected {torch.equal(f, ein.host_f(table, now))}"
+        f"HY4_MK11 fused ends IN [{rung} {form}]: with rows 2 and 5 forced and row 6's id outside the table: F as expected {torch.equal(f, ein.host_f(table, now))}"
     )
     assert torch.equal(f, ein.host_f(table, now))
     status = st.status()
@@ -133,11 +147,40 @@ def test_in(mesh_device, rung):
         ein.launch(ids)
     ttnn.synchronize_device(mesh)
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: 20 launches back to back, untraced: {(time.perf_counter() - t0) / 20 * 1e6:.0f} us each from the host"
+        f"HY4_MK11 fused ends IN [{rung} {form}]: 20 launches back to back, untraced: {(time.perf_counter() - t0) / 20 * 1e6:.0f} us each from the host"
     )
     f = st.a.read_root()["f"]
     fed[6] = 0
     assert torch.equal(f, ein.host_f(table, fed))
+    if sharded and coords is not None:
+        # a token of another chip's shard on the root alone: nobody holds it here, its row of F is zero
+        other = list(fed)
+        other[3] = VOCAB_HERE + 17
+        EF.write_ids(ids, other)
+        ein.launch(ids)
+        ttnn.synchronize_device(mesh)
+        f = st.a.read_root()["f"]
+        want = ein.host_f(table, other)
+        want[3] = 0.0
+        logger.info(
+            f"HY4_MK11 fused ends IN [{rung} {form}]: row 3 with a token of chip 1's shard on the root alone: its F "
+            f"row zero {not bool(f[3].any())}, the other rows the table's {torch.equal(f, want)}"
+        )
+        assert torch.equal(f, want)
+        EF.write_ids(ids, fed)
+    # the pass's IN as a trace (8 launches a trace, 20 replays, the best of three rounds)
+    from models.experimental.hy4_preview.fused.common import tracing
+
+    eight = tracing.traced_ms(mesh, lambda: ein.launch(ids), calls=8)["replay_ms"] * 1e3
+    one = tracing.traced_ms(mesh, lambda: ein.launch(ids), calls=1)["replay_ms"] * 1e3
+    f = st.a.read_root()["f"]
+    status = st.status()
+    logger.info(
+        f"HY4_MK11 fused ends IN [{rung} {form}] LATENCY: {eight:.1f} us a launch with 8 a trace, {one:.1f} us as a "
+        f"trace of its own; F after the traces the table's rows {torch.equal(f, ein.host_f(table, fed))}; status "
+        f"{status or 'at rest'}"
+    )
+    assert torch.equal(f, ein.host_f(table, fed)) and not status
 
 
 # ------------------------------------------------------------------------------------------------ HEAD
@@ -147,6 +190,17 @@ from models.experimental.hy4_preview.tests.common import pcc  # noqa: E402
 
 LAYERS = 2
 K = int(os.environ.get("HY4_FENDS_K", "1"))
+W_DTYPE = ttnn.bfloat8_b if os.environ.get("HY4_FENDS_W") == "bfp8" else ttnn.bfloat16
+
+
+def stored_head(shard):
+    """The head's shard [ids, hidden] as its stream stores it: the BF16 values, or what the host's BFP8 conversion
+    of the stream's tiles makes of them (HY4_FENDS_W=bfp8)."""
+    if W_DTYPE == ttnn.bfloat16:
+        return shard
+    stream = ttnn.to_torch(EF.head_stream_host(shard, W_DTYPE)).float()[0, 0]
+    wt = stream.reshape(EF.COLS_PER_BANK, EF.HIDDEN, EF.BANKS, 32).permute(1, 2, 0, 3).reshape(EF.HIDDEN, EF.COLS * 32)
+    return wt[:, : shard.shape[0]].T.contiguous()
 
 
 def random_head(seed=31):
@@ -237,7 +291,8 @@ def build_head(mesh, coords, parse_only=False, virtual=None, shard=None):
         kw.update(parse_only=True, attn_kwargs=dict(parse_only=True))
     st = build_random(mesh, LAYERS, extra_sites=[EF.head_site(fn, base, scale)], extra_gammas=[norm_w], **kw)
     t0 = time.perf_counter()
-    stream = EF.head_stream(mesh, shard if shard is not None else random_shard(0))
+    # HY4_FENDS_W=bfp8: the head on a BFP8 stream (DecodeModel's HY4_DRAFT_HEAD_BFP8: the draft head's form)
+    stream = EF.head_stream(mesh, shard if shard is not None else random_shard(0), dtype=W_DTYPE)
     ttnn.synchronize_device(mesh)
     seconds = time.perf_counter() - t0
     head = EF.EndsHead(st, 2 * LAYERS, stream, K=K, virtual=virtual)
@@ -321,10 +376,10 @@ def test_head_solo(mesh_device):
     )
     assert pcc(want_x, x) > 0.99999 and torch.equal(hub["x"], x)
     logits = EF.read_logits(kept, [0])[0]
-    want = (x.double() @ shard.double().T).float()
+    want = (x.double() @ stored_head(shard).double().T).float()
     err = (logits - want).abs()
     logger.info(
-        f"HY4_MK11 fused ends HEAD solo: logits [8, {logits.shape[1]}] against float64 on the device's x and the stored BF16 head: pcc "
+        f"HY4_MK11 fused ends HEAD solo: logits [8, {logits.shape[1]}] against float64 on the device's x and the stored {'BF16' if W_DTYPE == ttnn.bfloat16 else 'BFP8'} head: pcc "
         f"{pcc(want, logits):.8f}, max abs {float(err.max()):.3e}, rms {float(err.pow(2).mean().sqrt()):.3e} (logits rms {float(want.pow(2).mean().sqrt()):.3f}); "
         f"the hub's logits range equal to the kept tensor {torch.equal(hub['logits'], logits)}"
     )
@@ -363,7 +418,7 @@ def log_stamps(st, head, what):
     for coord in sorted(stamps):
         s = stamps[coord] + [int(head.mt.core_words(words[coord], head.hub)[15])]
         d = [((v - s[0]) & 0xFFFFFFFF) / 1000.0 for v in s]
-        mb = EF.COLS * EF.ITEM / 1e6
+        mb = EF.COLS * EF.K_TILES * head.w_tile / 1e6  # (the stream's bytes a chip: 47.2 MB as BF16, 25.1 as BFP8)
         units = d[3] - d[2]
         logger.info(
             f"HY4_MK11 fused ends HEAD {what} stamps chip {coord}: x arrived {d[1]:.1f} us, units released {d[2]:.1f}, every list in "
@@ -656,7 +711,7 @@ def test_head_mesh(mesh_device, rung):
         logits = EF.read_logits(kept, chips)
         worst, rounds = (1.0, 0.0, None), {}
         for n, chip in enumerate(chips):
-            want = (x.double() @ random_shard(chip).double().T).float()
+            want = (x.double() @ stored_head(random_shard(chip)).double().T).float()
             p, e = pcc(want, logits[n]), float((logits[n] - want).abs().max())
             if p < worst[0]:
                 worst = (p, e, chip)
@@ -1027,3 +1082,187 @@ def test_step(mesh_device):
             )
     finally:
         chain.free()
+
+
+# ------------------------------------------------------------------------------------------------ IN with the walk
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_in_walk(mesh_device, rung):
+    """EndsIn.programs(walk=) (kernels/embed_hub.cpp and step_in.cpp under HY4_IN_WALK; fused/model/walk.py is the
+    root's code as a Python function): the IN launch alone, with the pages a DecodeModel(walk=True) has (a write pack
+    of six pages, a read pack of five), the "pass before"'s ids written into the read pack by the host.
+
+        HY4_MOCK=1 pytest <this file> -k in_walk
+        TT_METAL_OPERATION_TIMEOUT_SECONDS=15 pytest <this file> -x -k "in_walk and solo"     ONE chip (the root)
+        pytest <this file> -x -k "in_walk and all"                                            32 chips
+
+    After every launch, element by element against walk.walk on the host's copy of the pages: what the root says it
+    fed (the read pack's fifth page) and wrote back (the walk page's first 64 B), the forced page (cleared behind a
+    pass that took a forced row; kept when sticky), on EVERY chip of the rung the positions in its step page and in
+    the two draft steps' pages (+ 1, + 2; an idle row idle) and what its step kernel made of them behind the hub's
+    count (positions, contexts, RoPE row tiles, cos / sin tiles: StepInputs.expected), the root's F (the table's
+    rows of the walk's tokens), and the words at rest (the count taken). The passes: a host-written one (blocks of
+    4, 2, 1 rows and an unbound row; the first block as a request's first: one row live), then the walk's own for
+    every acceptance pattern (4 rows: 0 .. 3 drafts right; 2 rows: 0, 1), the limit (rows beyond a request's last
+    position idle; a block that idles stays idle), a sticky host-written pass twice, a plain one behind it. Last:
+    IN's time as a trace of its own with and without the walk."""
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.layer_attn import program as AP
+    from models.experimental.hy4_preview.fused.model import walk as W
+    from models.experimental.hy4_preview.fused.model.tests.test_step_inputs import TABLE, targets_of
+
+    mesh, coords = mesh_device, RUNGS[rung]
+    st = build_random(mesh, 2, **({} if coords is None else {"chips": coords}))
+    table = random_table(VOCAB)
+    ein = EF.EndsIn(st, table, sharded=True)
+    here = VOCAB // mesh.get_num_devices() if coords is not None else VOCAB  # (the root alone holds its shard only)
+    g = torch.Generator().manual_seed(77)
+    targets, _, _ = targets_of(mesh, 8, g)
+    wpack = EF.Pack(mesh, slots=6, page_words=EF.PAGE_WORDS)
+    rpack = EF.Pack(mesh, slots=5, page_words=EF.ID_WORDS)
+    sin = EF.StepInputs(mesh, AP.QUERY_HUB, targets, TABLE, chips=list(st.topo.chips), page=wpack.view(0))
+    pages = {"page": wpack.view(5), "steps": [wpack.view(1), wpack.view(2)]}
+    ids, force = rpack.view(0), wpack.view(3)
+    dev = {"page": [0] * 8 + [W.IDLE] * 8 + [0] * 16, "forced": [0] * 16}  # the root's pages by the host's count
+    out = [[0] * 16 for _ in range(4)]  # the read pack's id pages: HEAD's, the fill's, the two steps'
+    wpack.content[3] = lambda: dev["forced"]
+    wpack.content[5] = lambda: dev["page"]
+    for s in range(4):
+        rpack.content[s] = lambda s=s: out[s]
+    sin.write([None] * 8)
+    wpack.touch()
+    rpack.touch()
+    wpack.flush(), rpack.flush()
+    ttnn.synchronize_device(mesh)
+    launch = lambda: ein.launch(ids, force, step=sin, walk=pages)
+    label = f"HY4_MK11 IN with the walk [{rung}]"
+    if is_mock():
+        launch()
+        ein.launch(ids, force, step=sin)
+        logger.info(f"{label}: both forms compiled on the mock; L1 tensors {st.l1_bytes()} B per core")
+        return
+    root = st.topo.chip(st.topo.root)
+    chips = [st.topo.chip(c) for c in st.topo.chips]
+    failed, passes = [], [0]
+
+    def run(what, host=None, sticky=False, outputs=None):
+        """One launch. host: (tokens, positions, wiring, last) of a host-written pass; outputs: the pass before's ids."""
+        if outputs is not None:
+            out[:] = [list(p) + [0] * 8 for p in outputs]
+            rpack.touch()
+            rpack.flush()
+        if host is not None:
+            dev["page"], dev["forced"], _ = W.host_page(*host, sticky=sticky)
+            wpack.touch()
+            wpack.flush()
+        tokens, positions = W.walk(dev["page"], *out, dev["forced"])
+        dev["page"][0:8], dev["page"][8:16] = tokens, positions
+        dev["forced"] = W.forced_after(dev["forced"])
+        launch()
+        ttnn.synchronize_device(mesh)
+        sin.queued()
+        passes[0] += 1
+        read, wrote = rpack.read(root), wpack.read(root)
+        fed = [int(v) for v in read[8 * 4]]
+        if fed != tokens + positions:
+            failed.append(f"{what}: the root says it fed {fed}, the walk gives {tokens + positions}")
+        if [int(v) for v in wrote[8 * 5][:32]] != dev["page"]:
+            failed.append(
+                f"{what}: the walk page holds {[int(v) for v in wrote[8 * 5][:32]]}, the host's count {dev['page']}"
+            )
+        if [int(v) for v in wrote[8 * 3][:16]] != dev["forced"]:
+            failed.append(
+                f"{what}: the forced page holds {[int(v) for v in wrote[8 * 3][:16]]}, expected {dev['forced']}"
+            )
+        at = [None if p >= W.IDLE_FROM else p for p in positions]
+        want = sin.expected(at)
+        for chip in chips:
+            page = wrote if chip == root else wpack.read(chip)
+            for k in range(3):
+                # (the pass's page is written back by the step kernel advanced by its increments: 1 a live row)
+                step = [p if p >= W.IDLE_FROM else p + k + (k == 0) for p in positions]
+                got = [int(v) for v in page[8 * k][:8]]
+                if got != step:
+                    failed.append(f"{what}, chip {chip}: step page {k} holds {got}, expected {step}")
+            got = sin.read_targets(chip)
+            for name in ("positions", "rope", "cs", "contexts"):
+                same = got[name].flatten() == want[name].flatten()
+                if not bool(same.all()):
+                    failed.append(
+                        f"{what}, chip {chip}, the step kernel's {name}: {int((~same).sum())} of {same.numel()} differ"
+                    )
+        f = st.a.read_root()["f"]
+        if not torch.equal(f, ein.host_f(table, tokens)):
+            failed.append(f"{what}: F is not the table's rows of {tokens}")
+        status = st.status()
+        if status:
+            failed.append(f"{what}: words not at rest: {str(status)[:300]}")
+        logger.info(f"{label} {what}: fed {tokens} at {at}")
+        return tokens, positions
+
+    rand = lambda: [int(v) for v in torch.randint(1, here, (8,), generator=g)]
+    wiring = (
+        [W.wiring_word(0, k, 4) for k in range(4)]
+        + [W.wiring_word(4, k, 2) for k in range(2)]
+        + [W.wiring_word(6, 0, 1), 0]
+    )
+    last = [300] * 4 + [1200] * 2 + [W.IDLE_FROM - 1] * 2
+    t0, p0 = rand(), [100, None, None, None, 1000, 1001, 2000, None]
+    t0 = [t if p is not None else None for t, p in zip(t0, p0)]
+    scribble(mesh, st)
+    fed = run("a host-written pass (a first block of one row, a block of 2, a row alone)", host=(t0, p0, wiring, last))
+    assert not failed, failed[:6]
+
+    def outputs(fed, right):
+        """The ids of the pass that fed ``fed``: block (first, width) has its first ``right[first]`` drafts right."""
+        tokens, positions = fed
+        pages = [rand() for _ in range(4)]
+        for first, width in ((0, 4), (4, 2), (6, 1)):
+            for k in range(width - 1):
+                if k < right.get(first, 0) and positions[first + k + 1] < W.IDLE_FROM:
+                    pages[0][first + k] = tokens[first + k + 1]
+                elif pages[0][first + k] == tokens[first + k + 1]:
+                    pages[0][first + k] = pages[0][first + k] % (here - 1) + 1
+        return pages
+
+    patterns = [(0, 0), (3, 1), (2, 0), (1, 1), (0, 0), (3, 0), (3, 1)]
+    for n, (a4, a2) in enumerate(patterns):
+        fed = run(
+            f"the walk's pass {n + 1} ({a4} of 3 and {a2} of 1 drafts right)", outputs=outputs(fed, {0: a4, 4: a2})
+        )
+    assert not failed, failed[:6]
+    # the limit: block 0's request may run to position 300 only, block 4's to 1,200
+    near = (rand(), [297, 298, 299, 300, 1199, 1200, 2100, None], wiring, last)
+    fed = run("a host-written pass near the limits", host=near)
+    fed = run(
+        "the walk's pass behind it, one draft right (rows beyond the last position idle)",
+        outputs=outputs(fed, {0: 1, 4: 0}),
+    )
+    assert fed[1][0:6] == [299, 300, W.IDLE, W.IDLE, 1200, W.IDLE], fed
+    fed = run(
+        "the next, every draft right (block 0 and block 4 end: all their rows idle)", outputs=outputs(fed, {0: 1, 4: 0})
+    )
+    assert fed[1][0:6] == [W.IDLE] * 6, fed
+    fed = run("a block that idled stays idle", outputs=outputs(fed, {}))
+    assert fed[1][0:6] == [W.IDLE] * 6 and fed[1][6] < W.IDLE_FROM, fed
+    # sticky: the same host-written pass at every launch (time_pass's replays)
+    again = (rand(), [500, 501, 502, None, 700, None, 2500, 40], wiring, [900] * 6 + [W.IDLE_FROM - 1] * 2)
+    one = run("a sticky host-written pass", host=again, sticky=True, outputs=[rand() for _ in range(4)])
+    two = run("the sticky pass again", outputs=[rand() for _ in range(4)])
+    assert one == two, (one, two)
+    fed = run("a plain host-written pass behind it (the page is cleared)", host=again)
+    fed = run("the walk's pass behind that", outputs=outputs(fed, {0: 2, 4: 0}))
+    assert fed[1][0:3] == [503, 504, 505], fed
+    assert not failed, f"{label}: {failed[:8]}"
+    # IN as a trace of its own, the sticky host-written pass (every replay the same) against the form without the walk
+    run("sticky again, for the timing", host=again, sticky=True)
+    walked = tracing.traced_ms(mesh, launch, calls=1)["replay_ms"] * 1e3
+    plain = tracing.traced_ms(mesh, lambda: ein.launch(ids, force, step=sin), calls=1)["replay_ms"] * 1e3
+    status = st.status()
+    logger.info(
+        f"{label}: {passes[0]} launches, every one equal to walk.walk on {len(chips)} chip(s): the fed page, the walk "
+        f"page, the forced page (cleared / sticky), the three step pages and the step kernel's targets on every "
+        f"chip, F on the root; words at rest. LATENCY, IN as a trace of its own: {walked:.1f} us with the walk, "
+        f"{plain:.1f} us without; status {status or 'at rest'}"
+    )
+    assert not status
