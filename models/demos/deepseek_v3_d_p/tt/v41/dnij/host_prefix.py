@@ -2,6 +2,7 @@
 """Experimental dnij H2-only retention: each full encoder chunk is an independent restore unit."""
 
 import os
+import time
 
 import torch
 
@@ -24,6 +25,34 @@ ENV_BULK, ENV_GATHER, ENV_CHECK = "DNIJ_RESTORE_BULK", "DNIJ_RESTORE_GATHER", "D
 # ring, all 128 snapshot rows), so its window work is dropped; anything else on the slot materializes it first.
 # DNIJ_RESTORE_DEFER=0: the window work on every restored chunk (lean restore 3).
 ENV_DEFER = "DNIJ_RESTORE_DEFER"
+ENV_PROFILE = (
+    "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
+)
+
+
+class _Stages:
+    """Fenced stage timer (ENV_PROFILE): mark(name) synchronizes the mesh and charges the time since the last mark."""
+
+    def __init__(self, mesh):
+        self.mesh, self.on = mesh, _flag(ENV_PROFILE, "0")
+        self.t, self.spans = None, []
+        if self.on:
+            ttnn.synchronize_device(mesh)
+            self.t = time.perf_counter()
+
+    def mark(self, name):
+        if self.on:
+            ttnn.synchronize_device(self.mesh)
+            now = time.perf_counter()
+            self.spans.append((name, (now - self.t) * 1e3))
+            self.t = now
+
+    def log(self, what):
+        if self.on and self.spans:
+            from loguru import logger
+
+            tot = sum(ms for _, ms in self.spans)
+            logger.info(f"[dnij prof] {what} total {tot:.1f} ms: " + " ".join(f"{n} {ms:.1f}" for n, ms in self.spans))
 
 
 def _flag(name: str, default: str) -> bool:
@@ -44,7 +73,7 @@ def _model_tt():
     return ccl, cores
 
 
-def _replicated(mesh, hosts: list, width: int):
+def _replicated(mesh, hosts: list, width: int, prof=None):
     """Host row blocks [n_i, width] -> ONE device tensor [1, 1, R, width] bf16 ROW_MAJOR, the same rows on every chip,
     and each block's first row. On a mesh with the fabric collectives: a sharded upload (chip (r, c) gets rows
     [(r cs + c) per, + per)) + all_gather over the TP axis then the SP axis (dim 2, a data move: exact)."""
@@ -55,13 +84,16 @@ def _replicated(mesh, hosts: list, width: int):
     gather = tt is not None and rs * cs > 1 and _flag(ENV_GATHER, "1")
     g = rs * cs if gather else 1
     per = -(-total // g)
-    flat = torch.zeros(g * per, width, dtype=torch.bfloat16)
+    flat = torch.empty(g * per, width, dtype=torch.bfloat16)
     offs, o = [], 0
     for h in hosts:
         n = int(h.shape[0])
         flat[o : o + n] = h
         offs.append(o)
         o += n
+    flat[o:].zero_()  # (only the padding: every other row is written above)
+    if prof is not None:
+        prof.mark(f"flat{width}")
     if not gather:
         t = ttnn.from_torch(
             flat.view(1, 1, g * per, width),
@@ -81,6 +113,8 @@ def _replicated(mesh, hosts: list, width: int):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rs, cs), dims=(0, 2)),
     )
+    if prof is not None:
+        prof.mark(f"upload{width}")
     try:
         row = ccl.all_gather(part, dim=2, cluster_axis=1)  # [1, 1, cs per, width]: this mesh row's blocks
     finally:
@@ -89,6 +123,8 @@ def _replicated(mesh, hosts: list, width: int):
         full = ccl.all_gather(row, dim=2, cluster_axis=0)  # [1, 1, rs cs per, width]: every block, in order
     finally:
         ccl.dealloc(row)
+    if prof is not None:
+        prof.mark(f"gather{width}")
     return full, offs
 
 
@@ -155,7 +191,8 @@ class HostPrefix:
         kv, end, wparts = pend["kv"], pend["end"], pend["parts"]
         st = rt.inner.state(kv.their, slot)
         wins = [i for i in rt.layer_ids if i not in rt.decoder_set]
-        dev = self._bulk(st, wparts, 0, wins, end, entries=False) if _flag(ENV_BULK, "1") else None
+        prof = _Stages(rt.mesh_device)
+        dev = self._bulk(st, wparts, 0, wins, end, entries=False, prof=prof) if _flag(ENV_BULK, "1") else None
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
         try:
             for k, i in enumerate(wins):
@@ -165,15 +202,18 @@ class HostPrefix:
                     c.load_host(wparts[k], end - 192, up=dev.pop(k))
                 else:
                     c.load_host(wparts[k], end - 192)
+            prof.mark("rings")
             if xw:
                 rt._export_windows_restored(st, slot, end, kv.export, xw)
             else:
                 rt._export_windows(st, slot, end, True, False, kv.export)
+            prof.mark("export_win")
         finally:
             for t in [*xw.values(), *(dev or {}).values()]:
                 if t.is_allocated():
                     ttnn.deallocate(t)
         self.deferred["materialized"] += 1
+        prof.log(f"materialize end={end}")
 
     def source(self, layer, kind, rows):
         if self.capture is not None:
@@ -305,7 +345,7 @@ class HostPrefix:
                 out += [(("xc", i, 0), halves[0].contiguous()), (("xc", i, 1), halves[1].contiguous())]
         return out
 
-    def _bulk(self, st, parts, nkv, wins, end, entries=True) -> dict:
+    def _bulk(self, st, parts, nkv, wins, end, entries=True, prof=None) -> dict:
         """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
         pieces keep their shape; a window piece becomes its ring's ``ring_upload_rows`` arrangement [1, 1, RING, 512].
         """
@@ -327,7 +367,9 @@ class HostPrefix:
         dev = {}
         try:
             for width, items in groups.items():
-                full, offs = _replicated(self.rt.mesh_device, [h for _, h, _ in items], width)
+                if prof is not None:
+                    prof.mark("prep")
+                full, offs = _replicated(self.rt.mesh_device, [h for _, h, _ in items], width, prof)
                 try:
                     for (k, h, shape), o in zip(items, offs):
                         dev[k] = _rows(full, o, o + int(h.shape[0]), shape)
@@ -342,6 +384,8 @@ class HostPrefix:
                                 ttnn.deallocate(ref)
                 finally:
                     ttnn.deallocate(full)
+                if prof is not None:
+                    prof.mark(f"slices{width}")
         except BaseException:
             for t in dev.values():
                 ttnn.deallocate(t)
@@ -367,6 +411,7 @@ class HostPrefix:
         if len(parts) != nkv + len(wins):
             raise ValueError(f"host prefix: a record of {len(parts)} pieces, the model needs {nkv} + {len(wins)}")
         defer = _flag(ENV_DEFER, "1")
+        prof = _Stages(rt.mesh_device)
         pend = self.pending.pop(slot, None)
         if pend is not None:
             if pend["end"] == start and defer:
@@ -376,25 +421,28 @@ class HostPrefix:
         if defer:  # the window pieces wait in host memory (copied: the store may reuse the record's arena slot)
             self.pending[slot] = {"kv": kv, "end": end, "parts": [p.clone() for p in parts[nkv:]]}
         kparts = parts[:nkv] if defer else parts
-        dev = self._bulk(st, kparts, nkv, wins, end) if _flag(ENV_BULK, "1") else None
+        prof.mark("flush_pending")
+        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof) if _flag(ENV_BULK, "1") else None
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
         xe = {}
         for key in [key for key in xw if key[0] == "xe"]:
             xe.setdefault(key[1], [None, None])[key[2]] = xw.pop(key)
         try:
-            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe, defer)
+            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe, defer, prof)
             if defer:
                 pass  # (window rings, snapshots and the window export: self.pending[slot])
             elif xw:
                 rt._export_windows_restored(st, slot, end, kv.export, xw)
             else:
                 rt._export_windows(st, slot, end, True, False, kv.export)
+            prof.mark("export_win")
         finally:
             for t in [*xw.values(), *(t for pair in xe.values() for t in pair)]:  # (an error part way: not handed over)
                 if t is not None and t.is_allocated():
                     ttnn.deallocate(t)
+        prof.log(f"restore [{start}, {end}) defer={int(defer)}")
 
-    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None, defer=False):
+    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None, defer=False, prof=None):
         from .runtime import _Chunk
 
         try:
@@ -412,6 +460,8 @@ class HostPrefix:
                         finally:
                             ttnn.deallocate(up)
                 rt._check_entries(ctx)
+                if prof is not None:
+                    prof.mark("writes")
             finally:
                 rt._ctx = None
                 for t in ctx.pending.values():
@@ -434,6 +484,10 @@ class HostPrefix:
         finally:
             for t in (dev or {}).values():  # (an error part way: the pieces not handed over yet)
                 ttnn.deallocate(t)
+        if prof is not None:
+            prof.mark("rings")
         # Contiguous hits start at zero. Each hit replaces its range of history before deriving the engram tails.
         previous = st.history[:start] if start else ids[:0]
         st.load_tokens(torch.cat((previous, ids)).long())
+        if prof is not None:
+            prof.mark("history")
