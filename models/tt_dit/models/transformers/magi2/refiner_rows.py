@@ -26,7 +26,7 @@ import torch
 import ttnn
 
 from ....utils import tensor
-from .layers_magi2 import matmul, select_rows, swiglu7_halves, to_bf16, to_f32
+from .layers_magi2 import matmul, swiglu7_halves, to_bf16, to_f32
 
 HEAD_DIM = 128
 
@@ -152,19 +152,33 @@ class RowWeights:
         self.expand = lay.replicated(e.view(1, 1, lay.tp * gl, self.heads * HEAD_DIM), dtype=ttnn.bfloat16)
         self.compute = att.linear_qkv.compute  # the linears' (low precision: its fidelity)
         self.gate_compute = att.compute  # HiFi4 (the 0/1 expand of the gate)
+        if self.m > 1:  # K-concatenated layout [M * K, N] (see _linear)
+            for name in ("qkv", "g", "proj", "up_gate", "down"):
+                setattr(self, name, _kcat(getattr(self, name), self.m))
+
+
+def _kcat(w: ttnn.Tensor, m: int) -> ttnn.Tensor:
+    """[1, 1, K, M * N] (modality blocks side by side) -> [1, 1, M * K, N] (stacked), on device."""
+    k, n = w.shape[2], w.shape[3] // m
+    blocks = [ttnn.slice(w, [0, 0, 0, i * n], [1, 1, k, (i + 1) * n]) for i in range(m)]
+    out = ttnn.concat(blocks, dim=2)
+    for b in blocks + [w]:
+        ttnn.deallocate(b)
+    return out
 
 
 def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool) -> ttnn.Tensor:
-    """x @ w, bf16 out; several modalities: each row its own modality's columns (fp32 select, then bf16)."""
+    """x @ w, bf16 out. Several modalities: one matmul over the K-concatenated masked input [m_0 x | m_1 x | m_2 x]
+    and the stacked weights (MagiLinear's KCAT: each row's sum holds only its modality's products, the others exact
+    zeros; rounded once), no fp32 [R, M * N] intermediate (the per-modality select needed ~10 GB at 16k rows)."""
     if rw.m == 1:
         return matmul(x, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
-    y = matmul(x, w, compute=rw.compute, dtype=ttnn.float32, minimal=minimal)
-    n = w.shape[-1] // rw.m
-    r = y.shape[2]
-    parts = [ttnn.slice(y, [0, 0, 0, i * n], [1, 1, r, (i + 1) * n]) for i in range(rw.m)]
-    out = ttnn.typecast(select_rows(parts, masks), ttnn.bfloat16)
-    ttnn.deallocate(y)
-    return out
+    from .eltwise_kernel import mask_kcat
+
+    xc = mask_kcat(x, list(masks)[: rw.m])
+    y = matmul(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+    ttnn.deallocate(xc)
+    return y
 
 
 def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> ttnn.Tensor:
