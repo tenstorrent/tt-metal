@@ -47,6 +47,9 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET + NEW_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
+# MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first
+# compile and a device-to-host read of device 0's shards; the kernels are bit-identical in test_a36_kernels)
+SELFCHECK = os.environ.get("MAGI2_A36_SELFCHECK", "1") != "0"
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 _PROGRAMS: dict[tuple, tuple] = {}
@@ -393,7 +396,7 @@ def checked(name: str, key, fast, ref, close: bool = False) -> ttnn.Tensor | tup
         A36[name] = False
         logger.warning(f"a36 {name} failed, using the ttnn ops: {type(e).__name__}: {e}")
         return None
-    if ck not in CHECKED:
+    if ck not in CHECKED and SELFCHECK:
         want = ref()
         pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
         if close:
