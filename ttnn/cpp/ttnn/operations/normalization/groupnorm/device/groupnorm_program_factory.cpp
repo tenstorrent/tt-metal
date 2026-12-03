@@ -500,6 +500,11 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         k.core_ranges = merged(role_cores[role]);
         k.compile_time_args = compute_ct(role == 0);
         k.config = compute_config;
+        // A define, not a compile-time arg: tile-aligned shapes keep their compile args and defines, so their compute
+        // binaries are unchanged.
+        if (plan.pad_hr != 0) {
+            k.defines.emplace_back("GN_PAD_HR", std::to_string(plan.pad_hr));
+        }
         compute_kernels.push_back(std::move(k));
     }
 

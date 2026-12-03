@@ -387,6 +387,8 @@ struct ShardGeom {
     bool is_rm, height, col_major;
     int64_t gx = 0, gy = 0;
     bool lrow_along_x = false;
+    // Shard rows per image: HW on ROW_MAJOR, ceil(HW / 32) * 32 on TILE, whose images keep their pad rows.
+    int64_t HWp = 0;
     int64_t NHW = 0;
     std::vector<int64_t> vrows, vcols;
     int64_t W = 0, tr = 0;
@@ -409,8 +411,8 @@ struct ShardGeom {
     }
     std::pair<int64_t, int64_t> band_images(int64_t y) const {
         const int64_t yb = y - (y % bh);
-        const int64_t first = (yb * sh) / HW;
-        const int64_t last = (std::min((yb + bh) * sh, NHW) - 1) / HW;
+        const int64_t first = (yb * sh) / HWp;
+        const int64_t last = (std::min((yb + bh) * sh, NHW) - 1) / HWp;
         return {first, last - first + 1};
     }
 };
@@ -458,7 +460,8 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
         s.gy = s.bh_grid;
         s.lrow_along_x = false;
     }
-    s.NHW = s.N * s.HW;
+    s.HWp = s.is_rm ? s.HW : tt::round_up(s.HW, GN_TILE_DIM);
+    s.NHW = s.N * s.HWp;
     TT_FATAL(s.sh > 0 && s.sw > 0 && s.HW > 0, "group_norm: empty shard or image");
     if (s.height && (s.gy - 1) * s.sh >= s.NHW) {
         refuse(fmt::format(
@@ -483,9 +486,6 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
         k = L / s.sw;
         s.W = L / GN_TILE_DIM;
     } else {
-        if (s.HW % GN_TILE_DIM != 0) {
-            refuse(fmt::format("TILE images of {} rows are not whole tile rows", s.HW));
-        }
         s.W = s.sw / GN_TILE_DIM;
     }
     s.tr = GN_TILE_DIM * k;
@@ -500,7 +500,7 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
     }
     std::vector<int64_t> band_starts{0};
     for (int64_t y = 1; y < s.gy; ++y) {
-        if ((y * s.sh) % s.HW == 0) {
+        if ((y * s.sh) % s.HWp == 0) {
             band_starts.push_back(y);
         }
     }
@@ -508,7 +508,7 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
     for (size_t i = 0; i < band_starts.size(); ++i) {
         const int64_t end = i + 1 < band_starts.size() ? band_starts[i + 1] : s.gy;
         if (end - band_starts[i] != s.bh) {
-            refuse(fmt::format("image bands of unequal height (shard height {}, HW={})", s.sh, s.HW));
+            refuse(fmt::format("image bands of unequal height (shard height {}, {} rows per image)", s.sh, s.HWp));
         }
     }
     s.unit_cores = s.bh * s.cl_cols;
@@ -519,8 +519,8 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
         s.NU = std::max(s.NU, s.band_images(y).second);
         const int64_t r0 = y * s.sh, r1 = (y * s.sh) + s.vrows[y];
         std::vector<Segment> segs;
-        for (int64_t n = r0 / s.HW; n * s.HW < r1; ++n) {
-            segs.push_back({n, std::max(n * s.HW, r0) - r0, std::min((n + 1) * s.HW, r1) - r0});
+        for (int64_t n = r0 / s.HWp; n * s.HWp < r1; ++n) {
+            segs.push_back({n, std::max(n * s.HWp, r0) - r0, std::min((n + 1) * s.HWp, r1) - r0});
         }
         s.NSEG = std::max<int64_t>(s.NSEG, static_cast<int64_t>(segs.size()));
         s.seg_rows.push_back(std::move(segs));
@@ -642,9 +642,10 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift) {
     p.HW = in.HW;
     p.C = in.C;
     p.G = in.G;
-    p.Ht = static_cast<uint32_t>(s.HW / GN_TILE_DIM);
+    p.Ht = static_cast<uint32_t>(s.HWp / GN_TILE_DIM);
     p.Wt = static_cast<uint32_t>(s.C / GN_TILE_DIM);
     p.Cg = static_cast<uint32_t>(s.Cg);
+    p.pad_hr = static_cast<uint32_t>(s.is_rm ? 0 : s.HW % GN_TILE_DIM);
     p.span_tiles = 0;
     p.gps = 0;
     p.S = static_cast<uint32_t>(s.gx);
@@ -904,8 +905,14 @@ std::vector<CoreWork> distribute_work(const Plan& plan, const PlanInputs& inputs
             ops = std::move(pieces.ops);
             staged = std::move(pieces.staged);
         } else {
+            // OP_PAD_END on the segment holding its image's last tile row (pad rows HW % 32..31): an image that
+            // straddles cores is flagged on the core that ends it only.
+            const int64_t r0 = y * s.sh;
             for (const auto& sg : segs) {
-                ops.push_back(static_cast<uint32_t>((sg.b - sg.a) / GN_TILE_DIM) | args::OP_SEG_END);
+                const bool pad_end = plan.pad_hr != 0 && r0 + sg.b == (sg.image + 1) * s.HWp;
+                ops.push_back(
+                    static_cast<uint32_t>((sg.b - sg.a) / GN_TILE_DIM) | args::OP_SEG_END |
+                    (pad_end ? args::OP_PAD_END : 0u));
             }
         }
         const int64_t rows_full = s.vrows[y] / s.tr;

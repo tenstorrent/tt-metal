@@ -64,6 +64,8 @@ constexpr uint32_t OP_ROWS = 0xFFFFu;
 constexpr uint32_t OP_STAGED = 1u << 16;
 constexpr uint32_t OP_SEG_END = 1u << 17;
 constexpr uint32_t OP_SKIP = 1u << 18;
+// TILE: the segment holds its image's last, partly padded tile row (H*W % 32 != 0; compute define GN_PAD_HR).
+constexpr uint32_t OP_PAD_END = 1u << 19;
 
 // Words per entry of the variable per-core tails.
 constexpr uint32_t PILOT_CORE_WORDS = 2;  // reader: virtual (x, y) of a pilot source core

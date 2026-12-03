@@ -230,8 +230,10 @@ GroupNormParams check_support(
     if (placed) {
         const auto& spec = *in_mc.shard_spec();
         const auto bbox = spec.grid.bounding_box();
+        // A TILE image keeps its pad rows in the shard: ceil(HW / 32) * 32 rows each.
+        const uint32_t shard_rows_per_image = is_tile ? tt::round_up(HW, tt::constants::TILE_HEIGHT) : HW;
         const std::string_view fit = shard_fit(
-            N * HW,
+            N * shard_rows_per_image,
             C,
             bbox.end_coord.x - bbox.start_coord.x + 1,
             bbox.end_coord.y - bbox.start_coord.y + 1,
@@ -291,8 +293,9 @@ GroupNormParams check_support(
                 excluded("'affine_layout': TILE");
             }
         }
-        if (std::string_view(alignment) == "hw_non_aligned") {
-            excluded("'alignment': 'hw_non_aligned'");
+        // TILE shards exclude an image's pad rows in compute (GN_PAD_HR); ROW_MAJOR shards are not verified there.
+        if (std::string_view(alignment) == "hw_non_aligned" && !is_tile) {
+            excluded("'alignment': 'hw_non_aligned', 'layout': ROW_MAJOR");
         }
         // C % 32 != 0 runs on ROW_MAJOR shards: compute tilizes lcm(sw, 32) / sw consecutive sticks as one tile row.
         // TILE shards and HW % 32 != 0 images stay refused.

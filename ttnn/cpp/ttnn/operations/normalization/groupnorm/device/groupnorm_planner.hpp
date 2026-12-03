@@ -113,6 +113,9 @@ struct Plan {
     // bf16 k there. Always on for a sharded Float32 input.
     bool sfpu_shift = false;
     uint32_t in_depth = D_IN;  // TILE interleaved: ring chunks behind the resident ones while streaming
+    // TILE sharded with H*W % 32 != 0: the valid rows of an image's last tile row (compute GN_PAD_HR), else 0. The
+    // shard geometry walks the padded rows ceil(HW / 32) * 32; HW stays the logical count the statistics divide by.
+    uint32_t pad_hr = 0;
     Formats fmt;
 };
 

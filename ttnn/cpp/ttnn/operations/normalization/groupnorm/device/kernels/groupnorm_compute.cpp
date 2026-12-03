@@ -175,6 +175,17 @@ constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
 constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
 constexpr uint32_t OP_SEG_END = gn_args::OP_SEG_END;
 constexpr uint32_t OP_SKIP = gn_args::OP_SKIP;
+constexpr uint32_t OP_PAD_END = gn_args::OP_PAD_END;
+// TILE sharded with H*W % 32 != 0: the valid rows of each image's last tile row (0: tile-aligned images). Its rows
+// PAD_HR..31 hold the tensor's padding (not data, possibly not finite), so pass 1 keeps them out of the moments of the
+// segment flagged OP_PAD_END (moments_walk_pad_end, fp32_moments_walk_pad_end). Pass 2 normalizes them like any row
+// (the output's padding is unspecified). A define, so tile-aligned binaries are unchanged.
+#ifndef GN_PAD_HR
+#define GN_PAD_HR 0
+#endif
+constexpr uint32_t PAD_HR = GN_PAD_HR;
+static_assert(PAD_HR < 32, "PAD_HR: valid rows of a partial tile row");
+static_assert(PAD_HR == 0 || (SHARDED && OPS && !IS_RM), "pad rows are excluded on the TILE sharded ops path only");
 constexpr uint32_t T = CHUNK_HT * W;
 // Tiles per DEST window of the pass-2 chain a*x - b': each element runs over the whole window, so its FPU init is paid
 // once per window, not per tile. The chain clamps it to DEST.
@@ -643,6 +654,105 @@ sfpi_inline void fp32_moments_zero_sfpu() {
     }
 }
 
+// PAD_HR. Tile row of the vector at sfpi index 8 * face + 2 * row_group + parity, lane l:
+// 16 * (face >> 1) + 4 * row_group + l / 8. vConstTileId is 2 * l, so "row >= first + m" is vConstTileId >= 16 * m.
+template <int I>
+sfpi_inline void zero_sq_vector_pair() {
+    sfpi::dst_reg[I] = 0.0f;
+    sfpi::dst_reg[I + 1] = 0.0f;
+    sfpi::dst_reg[32 + I] = 0.0f;
+    sfpi::dst_reg[32 + I + 1] = 0.0f;
+}
+// Row group RG of tile half TB (faces 2 TB, 2 TB + 1), both parities, in S (DEST 0) and Q (DEST 1): rows >= HR <- 0.
+template <int HR, int TB, int RG>
+sfpi_inline void zero_pad_row_group() {
+    constexpr int rb = 16 * TB + 4 * RG;
+    constexpr int i = 16 * TB + 2 * RG;
+    if constexpr (rb >= HR) {
+        zero_sq_vector_pair<i>();
+        zero_sq_vector_pair<i + 8>();
+    } else if constexpr (rb + 4 > HR) {
+        v_if(sfpi::vConstTileId >= 16 * (HR - rb)) {
+            zero_sq_vector_pair<i>();
+            zero_sq_vector_pair<i + 8>();
+        }
+        v_endif;
+    }
+}
+// bf16 walk (moments_walk_pad_end): S / Q at tile rows HR..31 <- +0, once the image's last tile row is their only term
+// (it was walked first, onto zero accumulators). So the pad adds exactly nothing, whatever it holds (Inf / NaN
+// included); the other tile rows accumulate on top. Static: (32 - HR) / 4 row groups x 8 stores, one predicated.
+template <int HR>
+sfpi_inline void zero_pad_rows_sfpu() {
+    zero_pad_row_group<HR, 0, 0>();
+    zero_pad_row_group<HR, 0, 1>();
+    zero_pad_row_group<HR, 0, 2>();
+    zero_pad_row_group<HR, 0, 3>();
+    zero_pad_row_group<HR, 1, 0>();
+    zero_pad_row_group<HR, 1, 1>();
+    zero_pad_row_group<HR, 1, 2>();
+    zero_pad_row_group<HR, 1, 3>();
+}
+
+// Float32 walk (fp32_moments_walk_pad_end): fp32_moments_group on the image's last tile row without its pad vectors.
+// Vector J of the group covers tile rows rb..rb + 3; rows >= HR are never loaded into the sums (a row group that
+// straddles HR adds under a lane predicate). The order of the adds is fp32_moments_group's.
+template <int HR, int FC, int PAR, int J>
+sfpi_inline void fp32_moments_pad_vector(
+    [[maybe_unused]] sfpi::vFloat& s, [[maybe_unused]] sfpi::vFloat& q, [[maybe_unused]] const sfpi::vFloat nk) {
+    constexpr int rb = 16 * (J >> 2) + 4 * (J & 3);
+    if constexpr (rb < HR) {
+        const sfpi::vFloat d = sfpi::vFloat(sfpi::dst_reg[64 + 8 * (FC + 2 * (J >> 2)) + 2 * (J & 3) + PAR]) + nk;
+        if constexpr (rb + 4 <= HR) {
+            s = s + d;
+            q = q + d * d;
+        } else {
+            v_if(sfpi::vConstTileId < 16 * (HR - rb)) {
+                s = s + d;
+                q = q + d * d;
+            }
+            v_endif;
+        }
+    }
+}
+template <int HR, int FC, int PAR>
+sfpi_inline void fp32_moments_group_pad() {
+    const sfpi::vFloat nk = sfpi::dst_reg[96 + 8 * FC + PAR];
+    sfpi::vFloat s = sfpi::dst_reg[8 * FC + PAR];
+    sfpi::vFloat q = sfpi::dst_reg[32 + 8 * FC + PAR];
+    fp32_moments_pad_vector<HR, FC, PAR, 0>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 1>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 2>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 3>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 4>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 5>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 6>(s, q, nk);
+    fp32_moments_pad_vector<HR, FC, PAR, 7>(s, q, nk);
+    sfpi::dst_reg[8 * FC + PAR] = s;
+    sfpi::dst_reg[32 + 8 * FC + PAR] = q;
+}
+template <int HR>
+sfpi_inline void fp32_moments_sfpu_pad() {
+    fp32_moments_group_pad<HR, 0, 0>();
+    fp32_moments_group_pad<HR, 0, 1>();
+    fp32_moments_group_pad<HR, 1, 0>();
+    fp32_moments_group_pad<HR, 1, 1>();
+}
+
+// The SFPU step of moments_walk_pad_end, between two FPU tiles of the walk. The SFPU start waits for the FPU's S / Q
+// writes; the STALLWAIT holds the next tile's ELWADD into S until the stores land. The unary SFPU init / done touch
+// the SFPU config, the RWCs, the DEST base and (Wormhole) the addr-mod base, none of which the tile program keeps
+// across tiles: it re-points DEST at S and clears the RWCs here as moments_init does. The SFPU stores use ADDR_MOD_7,
+// outside the program's slots AM_MOM_* (0..5).
+inline void moments_zero_pad_rows() {
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>();
+    _llk_math_eltwise_unary_sfpu_params_(
+        zero_pad_rows_sfpu<static_cast<int>(PAD_HR)>, S_DST, ckernel::VectorMode::None);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(S_DST);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+}
+
 // Pass 2, centred step A on the tile at the SFPU base: d = x + (-k) (-k in the next tile slot), rounded to the
 // implicit + 9 mantissa bits an srcA multiply operand keeps, so step B's MOVD2A (truncating to tf32) and multiply
 // take d exactly as rounded (round half away from zero on the magnitude bits; truncating instead nearly doubles the
@@ -695,6 +805,36 @@ ALWI void fp32_moments_walk(uint32_t row0, uint32_t rows, uint32_t c) {
     }
 }
 
+// fp32_moments_walk of a window whose last tile row ends its image (OP_PAD_END): that row skips its pad vectors.
+ALWI void fp32_moments_walk_pad_end(uint32_t row0, uint32_t rows, uint32_t c) {
+    fp32_shift_init(cb_input_tiles);
+    copy_tile(cb_pilot_rows, c, K_DST);
+    const uint32_t last_row = row0 + rows - 1;
+    for (uint32_t r = row0; r < last_row; ++r) {
+        copy_tile(cb_input_f32, r * W + c, D_DST);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(fp32_moments_sfpu, S_DST, ckernel::VectorMode::None)));
+    }
+    copy_tile(cb_input_f32, last_row * W + c, D_DST);
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        fp32_moments_sfpu_pad<static_cast<int>(PAD_HR)>, S_DST, ckernel::VectorMode::None)));
+}
+
+// The bf16 walk of a window whose last tile row ends its image (OP_PAD_END). That row goes first, onto the zero
+// accumulators, so its pad positions of S / Q hold only the pad's terms when moments_zero_pad_rows clears them; the
+// other rows follow. The capture of -k does not depend on the row. The unpacker issues the same row order.
+ALWI void moments_walk_pad_end(uint32_t row0, uint32_t rows, uint32_t c, bool capture) {
+    constexpr uint32_t x_cb = cb_input_tiles;
+    moments_init(x_cb);
+    const uint32_t last_row = row0 + rows - 1;
+    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, last_row * W + c, c)));
+    MATH((moments_math_tile(capture)));
+    MATH((moments_zero_pad_rows()));
+    for (uint32_t r = row0; r < last_row; ++r) {
+        UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, r * W + c, c)));
+        MATH((moments_math_tile(false)));
+    }
+}
+
 // matmul_block PostComputeFn of the collapse (runs on every thread; the SFPU work is the math thread's).
 struct SplitPartialHiLo {
     ALWI void operator()(uint32_t /* out_subblock_num_tiles: 1 */) const {
@@ -715,9 +855,14 @@ using CollapsePostCompute = std::conditional_t<
 
 // rows tile rows of W tiles from ring tile row row0 of cb_input_tiles (row r, channel tile c at (row0 + r)*W + c).
 // Channel tiles c >= w_valid (a padded TILE slice) contribute nothing (their accumulators stay at DEST's zero).
+// PAD_HR: rows may carry OP_PAD_END (the last row ends its image); the window is then first and last (sharded ops).
 NOINLINE_BLOCK_OP void moments_rows(
     uint32_t row0, uint32_t rows, bool first, bool last, uint32_t w_valid, [[maybe_unused]] uint32_t vc) {
     constexpr uint32_t x_cb = cb_input_tiles;
+    [[maybe_unused]] const bool pad_end = PAD_HR != 0 && (rows & OP_PAD_END) != 0;
+    if constexpr (PAD_HR != 0) {
+        rows &= OP_ROWS;
+    }
     pack_reconfig_data_format(cb_sum_acc);  // every target (7, 8, 9, 10) is Float32
     for (uint32_t c = 0; c < W; ++c) {
         tile_regs_acquire();
@@ -737,8 +882,26 @@ NOINLINE_BLOCK_OP void moments_rows(
         }
         const uint32_t rows_c = c < w_valid ? rows : 0;
         if constexpr (SFPU_SHIFT) {
-            if (rows_c > 0) {
-                fp32_moments_walk(row0, rows_c, c);
+            if constexpr (PAD_HR != 0) {
+                if (rows_c > 0 && pad_end) {
+                    fp32_moments_walk_pad_end(row0, rows_c, c);
+                } else if (rows_c > 0) {
+                    fp32_moments_walk(row0, rows_c, c);
+                }
+            } else {
+                if (rows_c > 0) {
+                    fp32_moments_walk(row0, rows_c, c);
+                }
+            }
+        } else if constexpr (PAD_HR != 0) {
+            if (rows_c > 0 && pad_end) {
+                moments_walk_pad_end(row0, rows_c, c, last);
+            } else {
+                moments_init(x_cb);
+                for (uint32_t r = 0; r < rows_c; ++r) {
+                    UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
+                    MATH((moments_math_tile(last && r == 0)));
+                }
             }
         } else {
             moments_init(x_cb);
@@ -1392,7 +1555,11 @@ void kernel_main() {
                 }
                 seg_rows += op & OP_ROWS;
                 if (op & OP_SEG_END) {
-                    moments_rows(row0, seg_rows, true, true, w_valid, vc);
+                    if constexpr (PAD_HR != 0) {
+                        moments_rows(row0, seg_rows | (op & OP_PAD_END), true, true, w_valid, vc);
+                    } else {
+                        moments_rows(row0, seg_rows, true, true, w_valid, vc);
+                    }
                     if (!map_ready) {
                         // Resident for the whole kernel (matmul in1, NoWaitNoPop); the reader builds it in pass 1's
                         // shadow.
