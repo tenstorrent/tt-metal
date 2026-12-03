@@ -55,7 +55,7 @@ import torch
 
 import ttnn
 
-from . import ccl, history_gather
+from . import ccl, history_gather, store_api
 from .attention import WINDOW, TtWindowAttention, TtWindowCache, WindowTables, _upload, attention_weights
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
@@ -401,6 +401,34 @@ class TtSparseAttention(TtWindowAttention):
         self.rope.free(cos, sin)
         return out
 
+    def _from_view(self, q_resid, start, cache, ckv_cache, topk, window, region, cos, sin) -> ttnn.Tensor:
+        """HISTORY_SRC=view (pone ST-2): the attention over the store's view of the KV source (tt/store_api.kv_view: [1, 1, E, 512]
+        fp8_e4m3, row e = compressed entry e, every chip) read by the sdpa fork's FP8_E4M3 kv_window mode beside the bf16 window
+        (the per-chip region, or the [carry | chunk] rows): index = [window ids | the top-k group ids as they are] (group j is view
+        row j; each part its own sentinel tail, as the ROW_BFP4 / BF16 kv_window lists)."""
+        assert self.INTERLEAVED, "the view holds the rows as stored (interleaved rope tail)"
+        assert (
+            ckv_cache.store_role is not None
+        ), "HISTORY_SRC=view: the KV source's cache has no store role (STORE=paged)"
+        table = store_api.kv_view(ckv_cache.store_role)
+        assert table.dtype == ttnn.fp8_e4m3, table.dtype
+        cls = cache.carry_class(start)  # (DECODER_SKIP=exact, P.30)
+        mine = self._mine(topk)
+        win = self.tables.region_index[cls] if region else self.tables.index[cls]
+        index = ttnn.concat([win, mine], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
+        if mine is not topk:
+            dealloc(mine)
+        q_rm = self._q(q_resid, cos, sin)
+        o = self._sdpa(q_rm, table, index, window=window)
+        dealloc(q_rm)
+        dealloc(index)
+        if not region:
+            dealloc(window)
+        out = self._out(o, cos, sin)
+        dealloc(o)
+        self.rope.free(cos, sin)
+        return out
+
     def __call__(
         self,
         q_resid,
@@ -433,6 +461,10 @@ class TtSparseAttention(TtWindowAttention):
             window = self.region
         else:
             window = self._table(kv, start, end, cache)  # [1, 1, 128 + S, 512], interleaved tail (INTERLEAVED)
+        if (
+            store_api.view_on()
+        ):  # pone ST-2 (D1 (a), D2): the store's replicated fp8 view of the source, no history gather
+            return self._from_view(q_resid, start, cache, ckv_cache, topk, window, region, cos, sin)
         shared = memo is not None and sources is not None
         ckey = (start, id(ckv_cache), ckv_cache.version)
         hit = memo.get(("comp", sources[0]), ckey) if shared else None

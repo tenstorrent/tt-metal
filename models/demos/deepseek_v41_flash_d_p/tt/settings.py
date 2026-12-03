@@ -82,7 +82,11 @@ TABLE = {
     ),
     "DENSE_WEIGHTS": Setting(
         "bfp8",
-        ("bf16", "bfp8", "bfp4"),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
+        (
+            "bf16",
+            "bfp8",
+            "bfp4",
+        ),  # (p7demo: bfp4 = bfloat4_b for P-in-rel7's DRAM headroom; owner decision pending, PCC / evals measured by p7demo)
         "the device format of every dense weight the checkpoint stores in fp8 (e4m3 x ue8m0 per 32 x 32; tt/common.py:"
         "dense_dtype): attention wq_a | wkv (tt/q_a.py), wq_b / wo_a / wo_b (tt/attention.py), the indexer's wq_b "
         "(tt/indexer.py), the engram wkv (tt/engram_kv.py); the shared expert (tt/shared_expert.py) is bfp8 in the flat "
@@ -1480,6 +1484,16 @@ TABLE = {
         "also the installed store (rel7's tt/p_store.PagedPStore: the user's pages of rel7's paged pool through the page "
         "table, rel7's decode key slabs k_cache / k_head; on the device, no host read-back, no sync). ST-1 writes only: "
         "P still reads its own slab",
+    ),
+    "HISTORY_SRC": Setting(
+        "slab",
+        ("slab", "view"),
+        "pone ST-2 (relpf/pone/DECISIONS.md D1 (a) / D2; track store): where a compressed layer's sparse attention reads its KV "
+        "source's history. slab = P's own served slab through the history gather (the path before). view = the installed "
+        "store's replicated natural-order fp8 view of the source (rel7's tt/p_views.KVCache, appended by every chunk's latent "
+        "write before the attention, rel7's own conversion: the pool's bytes), read by the sdpa fork's FP8_E4M3 kv_window mode "
+        "beside the bf16 window, the top-k ids as table rows (no history gather, no id remap). Needs STORE=paged with a KVCache "
+        "attached and STATIC_TABLES=off",
     ),
     "TRACE_SAFE": Setting(
         "off",

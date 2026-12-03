@@ -1545,3 +1545,54 @@ def test_select_carry_refuses_rows_the_ring_lacks(fk, monkeypatch):
     fk.deallocate(store_api.select_carry(wc, 0, st, warm=True))  # (warm: no ring check, junk rows, the same programs)
     assert set(fk.live) == live
     st.finish()
+
+
+# ==================================================================================================== the replicated KV view cache (D1 (a))
+@pytest.mark.parametrize("S", [1024, 2048])
+def test_kv_cache_append_every_chip(fk, monkeypatch, S):
+    """KVCache: every latent write appends the chunk's rows (rel7's fp8 conversion: the store's LUT kernel) to the source's view on
+    EVERY chip at entry lo / r; view(L)[:hi / r] == the request's rows in natural order; nothing new stays allocated; the pool is
+    written as before; kv_view() hands out the view; a rebuild (resume) is refused loudly until Phase B."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    U, b = 2, 5
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kvc = PV.KVCache(st)
+    kvc.warm()
+    st.attach_kv_cache(kvc)
+    persistent = set(fk.live)
+    n_tok = 3 * S + 640
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    caller, want = [], {}
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            la = _lat_rows(L, lo, hi, S, r)
+            want.setdefault(L, []).append(la[: hi // r - lo // r])
+            t = _rep(fk, la, [1, 1, S // r, 512])
+            caller.append(t)
+            store_api.publish(("latents", L), t, lo, hi)
+    assert set(fk.live) - persistent - {t.buf.uid for t in caller} == set()
+    mrow, u = b // U, b % U
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        E = n_tok // r
+        w = torch.cat(want[L])
+        v = st.kv_view(L)
+        assert v is kvc.view(L)
+        for key in v.d:  # (every chip: replicated)
+            assert torch.equal(v.d[key].reshape(-1, 8)[:E], w), (L, key)
+        rows = d.pool.phys_rows(b, L, torch.arange(E))  # (the pool as before: the user's mesh row)
+        for c in range(COLS):
+            assert torch.equal(d.pool.pool.d[(mrow, c)][rows], w), (L, c)
+    st.finish()
+    with pytest.raises(NotImplementedError, match="Phase B"):
+        kvc.rebuild(2)
+    kvc.free()

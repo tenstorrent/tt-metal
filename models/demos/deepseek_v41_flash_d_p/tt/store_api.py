@@ -316,3 +316,23 @@ def final_carry(wc, n: int, store, src: str | None = None):
     if src == "select":
         return select_carry(wc, n, store), "natural", True
     return wc.carry(int(n)), "natural", True
+
+
+# ---- the read side (ST-2, D1 (a)): P's sparse attention reads the store's replicated view
+def view_on() -> bool:
+    """HISTORY_SRC=view (STORE=paged): P's compressed layers read their KV source's history from the store's view."""
+    return settings.get("HISTORY_SRC") == "view"
+
+
+def kv_view(role: tuple):
+    """The installed store's view of KV source ``role`` = ("latents", layer) (tt/compressor.TtServedRows.store_role): [1, 1, E,
+    512] fp8_e4m3 ROW_MAJOR on every chip, row e = compressed entry e (natural order), current through the chunk's complete
+    groups (the chunk's latent write appended them before the attention)."""
+    if mode() != "paged":
+        raise RuntimeError("HISTORY_SRC=view needs DS41_STORE=paged")
+    st = _ACTIVE[0]
+    if st is None:
+        raise RuntimeError("HISTORY_SRC=view but no store is installed (tt/store_api.install)")
+    kind, layer = role
+    assert kind == "latents", role
+    return st.kv_view(int(layer))

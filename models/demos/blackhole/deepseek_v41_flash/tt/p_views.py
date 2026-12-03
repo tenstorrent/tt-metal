@@ -314,3 +314,78 @@ class KeyCache:
             if t.is_allocated():
                 self.ttnn.deallocate(t)
         self.buf, self._load_ids, self._app_ids = {}, {}, {}
+
+
+class KVCache:
+    """D1 (a) (DECISIONS.md: a replicated view cache derived from the store): per KV source a persistent natural-order view
+    ``buf[layer]`` [1, 1, E, 512] fp8_e4m3 ROW_MAJOR on EVERY chip (raw fp8 rows: D2, read by P's sparse_sdpa FP8_E4M3),
+    allocated here before any capture; E = the source's entries at the pool's max context (or ``max_rows[ratio]``).
+
+      append(layer, rows, e0)  the store's latent write (PagedPStore._write_latents_body, every chunk): the chunk's bf16 rows
+                               (natural order, replicated: P's compressor output) converted by rel7's own conversion (the LUT
+                               kernel, bit-exact with the pool's bytes) into entries [e0, e0 + n) on every chip: static ids
+                               (0 .. n - 1), base e0 (one program per chunk size; under ST-T the base is a table word)
+      view(layer)              ``buf[layer]``: entries [0, n) are the request's rows (rows past n: stale / pad)
+      rebuild(layer)           a resume / user switch (write_from > 0): TODO(Phase B) — rows of the pool live on the user's mesh
+                               row only (KVView.build); replicating them to the other rows needs a row -> mesh broadcast
+
+    ``lut``: the store's 32 KiB conversion table (PagedPStore._lut, made when the pool is fp8)."""
+
+    def __init__(self, store, max_rows=None):
+        ttnn = store.ttnn
+        assert store._lut is not None, "KVCache needs the store's fp8 LUT (an fp8_e4m3 pool)"
+        self.ttnn, self.store = ttnn, store
+        max_ctx = int(store.pool.max_pages) * PAGE_TOKENS
+        self.buf, self.E, self._ids = {}, {}, {}
+        for L, r in SRC_RATIO.items():
+            E = int((max_rows or {}).get(r, max_ctx // r))
+            E = -(-E // 32) * 32
+            self.E[L] = E
+            self.buf[L] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, E, ROW_B]),
+                store.pool.pool.dtype,
+                ttnn.ROW_MAJOR_LAYOUT,
+                store.md,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+        for S in store.sizes:
+            for r in sorted(set(SRC_RATIO.values())):
+                n = int(S) // r
+                if n not in self._ids:
+                    self._ids[n] = store._upload(torch.arange(n, dtype=torch.int32).reshape(1, -1), dims=(None, None))
+
+    def view(self, layer):
+        return self.buf[int(layer)]
+
+    def append(self, layer, rows, e0):
+        """``rows``: [1, 1, n, 512] bf16 ROW_MAJOR, the chunk's rows of source ``layer`` from entry ``e0`` (rows past the chunk's
+        complete groups zero: they land on later entries, rewritten before they are read)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import scatter_lut
+
+        layer, e0, n = int(layer), int(e0), int(rows.shape[-2])
+        assert e0 + n <= self.E[layer], (layer, e0, n, self.E[layer])
+        st = self.store
+        scatter_lut(self.buf[layer], rows, self._ids[n], st._lut, n_cores=st._scatter_cores(), base_offset=e0)
+
+    def rebuild(self, layer):
+        raise NotImplementedError(
+            "KVCache.rebuild: TODO(Phase B) a resume / user switch rebuilds the view from the pool (KVView.build on the "
+            "user's mesh row) and replicates it to every mesh row (a row -> mesh broadcast)"
+        )
+
+    def warm(self):
+        """Every append program (each chunk size and ratio: zeros at entry 0), before rel7's first capture."""
+        ttnn, st = self.ttnn, self.store
+        for L in self.buf:
+            for n in sorted({int(S) // int(SRC_RATIO[L]) for S in st.sizes}):
+                if n > self.E[L]:
+                    continue
+                z = ttnn.zeros([1, 1, n, ROW_B], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=st.md)
+                self.append(L, z, 0)
+                st._free([z], keep=(self.buf[L],))
+
+    def free(self):
+        for t in [*self.buf.values(), *self._ids.values()]:
+            if t.is_allocated():
+                self.ttnn.deallocate(t)
+        self.buf, self._ids = {}, {}

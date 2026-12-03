@@ -45,6 +45,9 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+VIEW = (
+    os.environ.get("PSTORE_VIEW", "0") == "1"
+)  # pone ST-2: run B reads the history from the store's KV view (HISTORY_SRC=view)
 TRACE = (
     os.environ.get("PSTORE_TRACE", "0") == "1"
 )  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
@@ -52,6 +55,7 @@ TRACE = (
 CSRC = os.environ.get("PONE_STORE_CARRY_SRC") or "auto"
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
 ID += {"snapshot": "-csnap", "auto": "-cauto", "select": "-csel"}.get(CSRC, "")
+ID += "-view" if VIEW else ""
 PAD_ID = 0xFFFFFFFF
 
 
@@ -204,7 +208,7 @@ def _chunks():
     return [(lo, min(lo + CHUNK, NTOK)) for lo in range(0, NTOK, CHUNK)]
 
 
-def _run(model, tokens, state, store=None, guard=None, replay=None):
+def _run(model, tokens, state, store=None, guard=None, replay=None, outs=None):
     """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end,
     TRACE_SAFE's end_chunk). ``guard`` (pone D7): tracked ids checked after each chunk; ``replay``: rel7's stand-in trace
     replayed between chunks (as rel7's decode runs between P's chunks)."""
@@ -224,6 +228,8 @@ def _run(model, tokens, state, store=None, guard=None, replay=None):
             h2 = model.layer(i, h, lo, state, end=hi)
             model.free(h)
             h = h2
+        if outs is not None:  # (the last layer's output, two chips' rows: run A vs run B, HISTORY_SRC=view)
+            outs.append([ttnn.to_torch(ttnn.get_device_tensors(h)[k]).float() for k in (0, R_ * C_ - 1)])
         model.free(h)
         if settings.get("TRACE_SAFE") == "on":
             model.end_chunk(state)
@@ -273,6 +279,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     d = _D(mesh_device)
     store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))  # (persistent id tables: before any capture)
     store.warm()  # (every write program built with SKIP ids, nothing written: before any capture)
+    kvcache = None
+    if VIEW:  # (the replicated KV view, D1 (a): persistent + warmed before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PVK
+
+        kvcache = PVK.KVCache(store)
+        kvcache.warm()
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -291,7 +303,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("DS41_STORE", "slab")
         settings.refresh()  # (P's load froze the settings: HOST_GLUE snapshot)
         sa = model.new_state(MAXSEQ)
-        _run(model, tokens, sa)
+        outs_a = []
+        _run(model, tokens, sa, outs=outs_a)
         ref = _slab_bytes(sa)
         sa.free()
     # ---- run B: the store
@@ -310,6 +323,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         store.write_keys = write_keys
     prev = store_api.install(store)
     store.attach_key_cache(kcache)  # (run B's key writes append to the view)
+    store.attach_kv_cache(kvcache)  # (run B's latent writes append to the KV view; HISTORY_SRC=view reads it)
+    if VIEW:
+        monkeypatch.setenv("DS41_HISTORY_SRC", "view")
+        settings.refresh()
     if TRACE:  # (TRACE_SAFE at the state's build: its window caches allocate their persistent carry buffers then)
         monkeypatch.setenv("DS41_TRACE_SAFE", "on")
         settings.refresh()
@@ -352,7 +369,19 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
     store.bind(USER, None, 0, NTOK)
     t1 = time.time()
-    _run(model, tokens, sb, store=store, guard=guard, replay=replay)
+    outs_b = []
+    _run(model, tokens, sb, store=store, guard=guard, replay=replay, outs=outs_b)
+    if (
+        MODE != "mock"
+    ):  # (P's last-layer output, run B vs run A: bit-equal with the slab history; HISTORY_SRC=view: PCC, D2's fp8)
+        pa = []
+        for a, bb in zip(outs_a, outs_b):
+            for x, y in zip(a, bb):
+                pa.append(float(torch.corrcoef(torch.stack([x.reshape(-1), y.reshape(-1)]))[0, 1]))
+        res["p_out_b_vs_a"] = dict(
+            pcc_min=round(min(pa), 6),
+            bit_equal=all(torch.equal(x, y) for a, bb in zip(outs_a, outs_b) for x, y in zip(a, bb)),
+        )
     carries = {}
     cdiag = (
         []
@@ -605,6 +634,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     for _ in range(reps):
         for mode in ("slab", "paged"):
             monkeypatch.setenv("DS41_STORE", mode)
+            # (PSTORE_VIEW: the paged reps read the history from the KV view (its appends stay attached), the slab reps as before)
+            monkeypatch.setenv("DS41_HISTORY_SRC", "view" if VIEW and mode == "paged" else "slab")
             settings.refresh()
             st_ = model.new_state(MAXSEQ)
             if mode == "paged":
@@ -631,6 +662,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
     if kcache is not None:
         kcache.free()
+    if kvcache is not None:
+        store.attach_kv_cache(None)
+        kvcache.free()
     store.free()
     assert ok, res
 

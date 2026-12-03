@@ -356,6 +356,7 @@ class PagedPStore(Store):
         self._sel = self._alloc(WINDOW)
         self._sel_cur = None
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
+        self.kv_cache = None  # (D1 (a): attach_kv_cache)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
@@ -564,6 +565,8 @@ class PagedPStore(Store):
             paged_scatter_rows(
                 self.pool.pool, rows_dev, ids, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
             )
+        if self.kv_cache is not None:  # (D1 (a): the replicated view, appended in the same pass, p_views.KVCache)
+            self.kv_cache.append(int(layer), rows_dev, int(lo) // r)
         self.stats["latent_writes"] += 1
 
     def _write_keys_body(self, layer, keys_dev, lo, hi):
@@ -630,6 +633,22 @@ class PagedPStore(Store):
             w[16 + j] = (lo // r) // 32 * TILES_W
         w[18], w[19] = b.user % self.U, int(b.row)
         return w
+
+    def attach_kv_cache(self, kc):
+        """p_views.KVCache (D1 (a)): every latent write also appends the chunk's rows to the source's replicated fp8 view.
+        None: off."""
+        self.kv_cache = kc
+
+    def kv_view(self, layer, lo=0, hi=None):
+        """The KV source ``layer``'s replicated natural-order fp8 view (entries [0, n) current: P's attention reads rows < n by
+        its top-k ids). TODO(D1 rebuild): a resume needs KVCache.rebuild first."""
+        assert self.kv_cache is not None, "kv_view: no KVCache attached (attach_kv_cache)"
+        return self.kv_cache.view(int(layer))
+
+    def key_view(self, layer, lo=0, hi=None):
+        """The index owner ``layer``'s natural-order bfp8 key view (KeyCache)."""
+        assert self.key_cache is not None, "key_view: no KeyCache attached (attach_key_cache)"
+        return self.key_cache.view(int(layer))
 
     def attach_key_cache(self, kc):
         """p_views.KeyCache (PONE_KEYVIEW=cache): every key write also appends the chunk's tiles to the owner's view. None: off."""
