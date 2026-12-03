@@ -170,7 +170,7 @@ Short local sequences are slower: with 1k tokens per device (CP8, 8k) zig-zag ta
 | `RingSDPAScheduleTest` (host) | zig-zag work tables, balance, step-0 and causal-mask guards | 2-8 |
 | `RingSDPAChunkTest` | per-device chunk binding fw/bw on cache miss and hit; contiguous skipped devices keep caller outputs; caller buffers keep their topology; validation | 2, 4, 8 |
 | `Mesh1x2RingSDPATest` | ring attention fw+bw vs host SDPA, contiguous (default re-shift) and zig-zag, GQA zig-zag, reuse vs re-shift bit-exact, zig-zag guards | 2 |
-| `SystemMeshRingSDPATest` | zig-zag fw+bw with re-shifted and kept K/V, contiguous fw+bw, zig-zag reuse vs re-shift bit-exact; skips below CP4, the smallest size where a device switches chunk and the backward re-shifts more than once | 4, 8 |
+| `SystemMeshRingSDPATest` | zig-zag fw+bw with re-shifted and kept K/V, zig-zag GQA at head dim 128 (8 q / 2 kv heads), contiguous fw+bw, zig-zag reuse vs re-shift bit-exact; skips below CP4, the smallest size where a device switches chunk and the backward re-shifts more than once | 4, 8 |
 | `GalaxyRingSDPATest` | contiguous fw+bw on an 8x4 Galaxy (CP8 x TP4), reuse vs re-shift bit-exact; zig-zag at CP8 runs in `SystemMeshRingSDPATest` on the same leg | 8 |
 
 ## 6. Limits and follow-ups

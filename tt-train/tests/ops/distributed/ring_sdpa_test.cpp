@@ -481,6 +481,21 @@ TEST_F(SystemMeshRingSDPATest, ZigZagBackwardWithForwardKV) {
         /*reuse_forward_kv=*/true);
 }
 
+// Llama-8B's per-device attention at TP4: 8 query heads read 2 K/V heads, head dim 128.
+TEST_F(SystemMeshRingSDPATest, ZigZagGroupedQueryHeadDim128Backward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/8,
+        seq_len_with_local(128U),
+        /*head_dim=*/128,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U);
+}
+
 TEST_F(SystemMeshRingSDPATest, ContiguousBackward) {
     TestRingAttention(
         /*batch=*/1,
