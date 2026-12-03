@@ -74,6 +74,8 @@ RECIPE_TRUNC_WRAP8 = 9  # f32 / bf16 -> int8: trunc, then wrap8
 RECIPE_TRUNC_WRAPU8 = 10  # f32 / bf16 -> uint8: trunc, then wrapu8
 RECIPE_NONZERO_F = 11  # f32 / bf16 -> bool: (bits & 0x7FFFFFFF) != 0 -> 1.0 / 0.0 (NaN -> 1, -0.0 -> 0)
 RECIPE_NONZERO_I = 12  # int32 -> bool: v != 0 -> 1.0 / 0.0
+RECIPE_E4M3 = 13  # f32 / bf16 -> float8_e4m3fn: the float8 grid, RNE, integer-only, held as fp32 (exact Float16_b pack)
+RECIPE_I2F_E4M3 = 14  # int32 -> float8_e4m3fn: i2f (RNE) then e4m3, as torch converts the integer to float first
 _RECIPE_IDS = {
     "copy": RECIPE_COPY,
     "rne_bf16": RECIPE_RNE_BF16,
@@ -88,6 +90,8 @@ _RECIPE_IDS = {
     "trunc_wrapu8": RECIPE_TRUNC_WRAPU8,
     "nonzero_f": RECIPE_NONZERO_F,
     "nonzero_i": RECIPE_NONZERO_I,
+    "e4m3": RECIPE_E4M3,
+    "i2f_e4m3": RECIPE_I2F_E4M3,
 }
 assert len(set(_RECIPE_IDS.values())) == len(_RECIPE_IDS), "aten_typecast: recipe ids must be distinct"
 
@@ -103,7 +107,9 @@ _INT_RANGE = {
 }
 # Narrowing to dst (None: dst holds every int32 value, so no wrap).
 _WRAP = {"int64": None, "int32": None, "int16": "wrap16", "int8": "wrap8", "uint8": "wrapu8"}
-_FLOATS = ("float32", "bfloat16")  # float values in the FLOAT32 / BFLOAT16 holders
+# Float values in the FLOAT32 / BFLOAT16 holders. float8_e4m3fn's values are bfloat16 values (its holder is
+# BFLOAT16), so as a src it takes bfloat16's recipes.
+_FLOATS = ("float32", "bfloat16", "float8_e4m3fn")
 
 
 def _recipe_name(src: str, dst: str) -> str:
@@ -112,25 +118,29 @@ def _recipe_name(src: str, dst: str) -> str:
             return "copy"  # f32 -> f32, or the exact bf16 -> f32 widening
         if dst == "bfloat16":
             return "rne_bf16" if src == "float32" else "copy"
+        if dst == "float8_e4m3fn":
+            return "copy" if src == "float8_e4m3fn" else "e4m3"
         if dst == "bool":
             return "nonzero_f"
         wrap = _WRAP[dst]
         return "trunc" if wrap is None else f"trunc_{wrap}"
     if src == "bool":  # 0.0 / 1.0 in BFLOAT16: every float and bool dst keeps it; integers truncate it
-        return "copy" if dst in ("float32", "bfloat16", "bool") else "trunc"
+        return "copy" if dst in ("float32", "bfloat16", "float8_e4m3fn", "bool") else "trunc"
     # integer src (INT32 holder)
     if dst == "float32":
         return "i2f"
     if dst == "bfloat16":
         return "i2f_rne_bf16"
+    if dst == "float8_e4m3fn":
+        return "i2f_e4m3"
     if dst == "bool":
         return "nonzero_i"
     (src_lo, src_hi), (dst_lo, dst_hi) = _INT_RANGE[src], _INT_RANGE[dst]
     return "copy" if dst_lo <= src_lo and src_hi <= dst_hi else _WRAP[dst]
 
 
-# The {float32, bfloat16, bool, int64, int32, int16, int8, uint8} square (Phase 0 + Refinements 1 and 2).
-_RECIPE_DTYPES = ("float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8")
+# All 81 pairs of the nine dtypes (Phase 0 + Refinements 1, 2 and 4).
+_RECIPE_DTYPES = ("float32", "bfloat16", "float8_e4m3fn", "bool", "int64", "int32", "int16", "int8", "uint8")
 _RECIPE = {(s, d): _RECIPE_IDS[_recipe_name(s, d)] for s in _RECIPE_DTYPES for d in _RECIPE_DTYPES}
 
 

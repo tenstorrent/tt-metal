@@ -232,7 +232,7 @@ No SUPPORTED change.
   rounding is allowed only if `test_round_half_to_even[float32-bfloat16]` stays exact, including the tie to ±inf. The
   design's risk table forbids relying on the packer, so try this lever last.
 
-### [ ] Refinement 4 — float8_e4m3fn source and destination
+### [x] Refinement 4 — float8_e4m3fn source and destination
 
 **Goal**: add `"float8_e4m3fn"` to `SUPPORTED["src"]` and to `SUPPORTED["dst"]`, completing all 81 pairs.
 

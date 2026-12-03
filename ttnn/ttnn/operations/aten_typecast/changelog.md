@@ -286,6 +286,63 @@ The decode shapes `(1, 1, 1024)` (32 tiles) and `(1, 1, 16, 128)` (4 tiles) are 
   - `test_aten_typecast_perf.py::test_aten_typecast_perf_guard`: the non-aligned and L1-output guard cells.
   - `test_aten_typecast_knob_sweep.py` generalized to dict knob overrides covering the new knobs (opt-in, exact).
 
+## Refinement 4 — float8_e4m3fn source and destination
+- Date: 2026-12-03
+- What was done:
+  - **Support.** `"float8_e4m3fn"` added to `SUPPORTED["src"]` and `SUPPORTED["dst"]`, so SUPPORTED == TARGET: all 81
+    pairs. The host's single `(src, dst) -> recipe` table covers all nine dtypes (`_RECIPE_DTYPES`).
+  - **Reused.** float8 sources sit in BFLOAT16, so float8 joins `_FLOATS` and takes the bfloat16 recipes: `copy` to
+    float32 / bfloat16 / float8, `nonzero_f` to bool, `trunc`(+`wrap*`) to integers. bool → float8 is a `copy`. Same
+    pipeline, CBs, blocking, compute config and helper chain; no host or dataflow change beyond the table.
+  - **Added.** Two recipe ids (`e4m3`, `i2f_e4m3`), one per `if constexpr` branch, each with a format `static_assert`.
+    One custom DEST-only chain element, `aten_typecast::E4m3`, in `kernels/aten_typecast_elements.hpp`. It is torch's
+    `fp8e4m3fn_from_fp32_value` in integer arithmetic only, on the magnitude bits (`setsgn(x, 0)`):
+    - round to nearest even at bit `p = max(141 − e, 20)`: `(a + 2^(p−1) − 1 + odd) >> p << p`;
+    - `odd` is bit `p` of `a | 0x800000`, which supplies the implicit one at `p = 23` (the binade 2^-9);
+    - `p = 24` (`e = 117`) rounds up correctly through the exponent carry;
+    - two fix-ups only: `|x| ≤ 2^-10 → 0` and `|x| > 464 → NaN`;
+    - the sign is reattached with `copysgn`.
+    `i2f_e4m3` is `Typecast<Int32, Float32>` then `E4m3` in one chain. torch converts the integer to float first; the
+    chain re-emits both inits per DEST group (non-uniform SFPU cohort).
+  - **Leaner element (measured).** The first version (and-mask, two clamps, three fix-ups, `>>` by register, which sfpi
+    negates on every use) was 7–18% slower. The straight-line version keeps the shift amount negated. `#pragma GCC
+    unroll 8` (as the other elements) gave a further 0–6%.
+- Accuracy achieved: exact (PCC = 1.0, relative RMS = 0) on every finite case:
+  - all 17 float8 pairs over (2, 3, 64, 512), (3, 50, 200) and (1,); five recipes at (1, 1, 2048, 2048);
+  - every bfloat16 bit pattern → float8;
+  - every float8 midpoint and its float32 / bfloat16 neighbours (ties to even, sticky bits), both signs;
+  - the design's regression list: 2^-10 → 0, 3·2^-10 → 2^-8, 248 → 256, 464 → 448, 400 → 384, 432 → 448;
+  - every integer in [−464, 464] from each integer dtype; every float8 value into all nine dtypes.
+- Device kernel time (Tracy `DEVICE KERNEL DURATION`, BH p150b, one fresh run each, µs; final element):
+
+  | Shape | f32 → f8 | bf16 → f8 | int32 → f8 | f8 → f32 | f32 → bf16 (reference) |
+  |-------|----------|-----------|------------|----------|------------------------|
+  | (2, 3, 64, 512), 192 tiles | 4.41 | 3.61 | 4.59 | 3.08 | 3.72 |
+  | (1, 128, 3072), 384 tiles | 7.62 | 5.49 | 7.86 | 6.11 | 6.58 |
+
+  First version: 5.29 / 4.50 / 5.52 at 192 tiles and 8.42 / 7.15 / 9.35 at 3072. The `e4m3` recipes are SFPU-bound:
+  bf16 → f8 moves the fewest bytes, yet was slower than f32 → bf16 before the rewrite. At 3072, f32 → f8 still costs
+  ~1 µs more than `rne_bf16` for 4 tiles per core. Float8 sources (`copy`, …) cost what the bfloat16 source does.
+- Golden test progress: 35 / 35 expected (the 5 float8 cells now pass; no `xfail_expected` left). Targeted slice
+  `-k "float8 or round_half_to_even or 3x50x200"`: 11 passed, including all 5 float8 cells and
+  `test_bool_and_float8_edges[float32-float8_e4m3fn]`.
+- Issues encountered:
+  - **NaN in the bfloat16 holder (hardware limit, outside the contract).** torch gives NaN above 464 (and for inf /
+    NaN). `E4m3` writes NaN to DEST, but the Float16_b packer writes any NaN as ±inf. Measured: every NaN pattern packs
+    to 0x7F80 / 0xFF80, and the Float16_b unpack turns a NaN into −inf. So existing `copy` / `rne_bf16` paths do the
+    same for a NaN, and float8 outputs above 464 read back as ±inf. The golden inputs stay within |x| ≤ 464 with no
+    inf / NaN, so no golden cell is affected; the acceptance test pins those inputs as "non-finite". Packing the bf16
+    bits as UInt16 from an integer DEST value would carry the NaN; not taken, since the input contract excludes it.
+  - No hangs, no numerical misses.
+- Tests added:
+  - `test_aten_typecast.py`:
+    - `test_aten_typecast_r4` (17 pairs × 3 shapes) and `test_aten_typecast_r4_multi_block` (5 recipes);
+    - `test_float_to_float8_rounds_half_to_even`, `test_bfloat16_to_float8_every_value`,
+      `test_float32_to_float8_above_464_is_not_finite`, `test_int_to_float8_every_value`,
+      `test_float8_to_every_dtype`, and float8 in `test_copy_is_a_new_buffer`;
+    - `assert_values_equal` factored out of `assert_exact`.
+  - `test_aten_typecast_perf.py::test_aten_typecast_perf_r4`: the float8 recipes vs `rne_bf16` at 192 / 384 tiles.
+
 ## Refinement queue
 
 See `op_requirements.md`:

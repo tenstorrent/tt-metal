@@ -16,8 +16,9 @@
 // (aten_typecast_program_descriptor.py). The id of every recipe arrives as a named compile-time arg
 // "recipe_<name>" from that same module, so no id number is written here.
 //
-// The Refinement 2 elements (WrapInt, NonzeroFloat, NonzeroInt) are custom DEST-only chain elements in
-// aten_typecast_elements.hpp; that header states why no existing LLK API / helper element covers them.
+// The Refinement 2 elements (WrapInt, NonzeroFloat, NonzeroInt) and the Refinement 4 element (E4m3) are custom
+// DEST-only chain elements in aten_typecast_elements.hpp; that header states why no existing LLK API / helper element
+// covers them.
 
 #include <cstdint>
 
@@ -50,6 +51,10 @@ constexpr uint32_t TRUNC_WRAPU8 = get_named_compile_time_arg_val("recipe_trunc_w
 constexpr uint32_t NONZERO_F = get_named_compile_time_arg_val("recipe_nonzero_f");
 // int32 -> bool: v != 0, written as 1.0 / 0.0
 constexpr uint32_t NONZERO_I = get_named_compile_time_arg_val("recipe_nonzero_i");
+// f32 / bf16 -> float8_e4m3fn: the float8 grid, round to nearest even, held as fp32 (the Float16_b pack is then exact)
+constexpr uint32_t E4M3 = get_named_compile_time_arg_val("recipe_e4m3");
+// int32 -> float8_e4m3fn: int32 -> f32 (RNE), then e4m3 (torch converts the integer to float first)
+constexpr uint32_t I2F_E4M3 = get_named_compile_time_arg_val("recipe_i2f_e4m3");
 }  // namespace recipe
 
 namespace df {
@@ -113,6 +118,12 @@ void kernel_main() {
     static_assert(
         recipe_id != recipe::NONZERO_I || (in_df == df::INT32 && out_df == df::FLOAT16_B),
         "nonzero_i is Int32 -> bool");
+    static_assert(
+        recipe_id != recipe::E4M3 || (float_in && out_df == df::FLOAT16_B),
+        "e4m3 is Float32 / Float16_b -> float8_e4m3fn (held in Float16_b)");
+    static_assert(
+        recipe_id != recipe::I2F_E4M3 || (in_df == df::INT32 && out_df == df::FLOAT16_B),
+        "i2f + e4m3 is Int32 -> float8_e4m3fn (held in Float16_b)");
     // Per-block CB lifecycle on both sides; the walk covers every block of the core at the nominal block_tiles (the
     // reader pushes and the writer pops the nominal count on a short final block too), so there is no partial block.
     constexpr InputSpec in_block =
@@ -167,11 +178,25 @@ void kernel_main() {
             CopyTile<in_block>{input_tiles},
             aten_typecast::NonzeroInt<>{},
             PackTile<out_block>{output_tiles});
+    } else if constexpr (recipe_id == recipe::E4M3) {
+        // One DEST-only element on the fp32 DEST value (Float32 raw via UnpackToDestFp32, Float16_b widened exactly).
+        eltwise_chain(
+            core_shape, CopyTile<in_block>{input_tiles}, aten_typecast::E4m3<>{}, PackTile<out_block>{output_tiles});
+    } else if constexpr (recipe_id == recipe::I2F_E4M3) {
+        // i2f (Typecast<Int32, Float32>, RNE) then e4m3 on the fp32 result: two SFPU element types, so the chain
+        // emits each init right before its element per DEST group (Typecast's init programs LREG12 / load macros).
+        eltwise_chain(
+            core_shape,
+            CopyTile<in_block>{input_tiles},
+            Typecast<df::INT32, df::FLOAT32>{},
+            aten_typecast::E4m3<>{},
+            PackTile<out_block>{output_tiles});
     } else {
         static_assert(
             recipe_id == recipe::COPY || recipe_id == recipe::RNE_BF16 || recipe_id == recipe::TRUNC ||
                 recipe_id == recipe::I2F || recipe_id == recipe::I2F_RNE_BF16 || Wrap::is_wrap ||
-                recipe_id == recipe::NONZERO_F || recipe_id == recipe::NONZERO_I,
+                recipe_id == recipe::NONZERO_F || recipe_id == recipe::NONZERO_I || recipe_id == recipe::E4M3 ||
+                recipe_id == recipe::I2F_E4M3,
             "aten_typecast: unknown recipe id");
     }
 }

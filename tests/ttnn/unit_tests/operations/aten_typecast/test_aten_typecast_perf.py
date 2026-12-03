@@ -146,3 +146,40 @@ def test_aten_typecast_perf_guard(device, shape, src, dst, out_mem):
     out = aten_typecast(tx, src=src, dst=dst, memory_config=out_mem)
     ttnn.synchronize_device(device)
     assert torch.equal(ttnn.to_torch(out).reshape(shape), x.to(_TORCH[dst]))
+
+
+# Refinement 4 recipes (e4m3 on Float32 / Float16_b input, i2f + e4m3, and float8 as a bfloat16-holder source) at the
+# pair-grid shape and the prefill width; compare with f32 -> bf16 (rne_bf16) at the same shapes.
+R4_SHAPES = [pytest.param(R1_SHAPE, id="pair_grid_192"), pytest.param((1, 128, 3072), id="prefill_3072")]
+R4_DIRECTIONS = [
+    ("float32", "float8_e4m3fn"),
+    ("bfloat16", "float8_e4m3fn"),
+    ("int32", "float8_e4m3fn"),
+    ("float8_e4m3fn", "float32"),
+    ("float32", "bfloat16"),
+]
+
+
+@pytest.mark.parametrize("src,dst", R4_DIRECTIONS, ids=[f"{s}-{d}" for s, d in R4_DIRECTIONS])
+@pytest.mark.parametrize("shape", R4_SHAPES)
+def test_aten_typecast_perf_r4(device, shape, src, dst):
+    torch.manual_seed(0)
+    if src == "int32":
+        x = torch.randint(-464, 465, shape, dtype=torch.int32)
+    elif src == "float8_e4m3fn":
+        x = torch.randn(shape).mul(64).to(torch.float8_e4m3fn)
+    else:
+        x = (torch.randn(shape) * 64).clamp(-464, 464).to(_TORCH[src])
+    holder = torch.bfloat16 if src == "float8_e4m3fn" else _TORCH[src]
+    tx = ttnn.from_torch(
+        x.to(holder),
+        dtype=ttnn.bfloat16 if src == "float8_e4m3fn" else _TTNN[src],
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = aten_typecast(tx, src=src, dst=dst)
+    ttnn.synchronize_device(device)
+    expected = x.to(torch.float8_e4m3fn if dst == "float8_e4m3fn" else _TORCH[dst])
+    expected = expected.to(torch.bfloat16) if dst == "float8_e4m3fn" else expected
+    assert torch.equal(ttnn.to_torch(out).reshape(shape), expected)

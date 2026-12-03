@@ -61,8 +61,8 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "src": ["float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8"],
-    "dst": ["float32", "bfloat16", "bool", "int64", "int32", "int16", "int8", "uint8"],
+    "src": ["float32", "bfloat16", "float8_e4m3fn", "bool", "int64", "int32", "int16", "int8", "uint8"],
+    "dst": ["float32", "bfloat16", "float8_e4m3fn", "bool", "int64", "int32", "int16", "int8", "uint8"],
     "layout": [ttnn.TILE_LAYOUT],
     "alignment": ["tile_aligned", "non_aligned"],
 }
