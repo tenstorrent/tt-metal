@@ -135,12 +135,16 @@ inline Group<DFBBinding> reader_bindings() {
     };
 }
 
-// Writer bindings — consumer of STATE + OUTER_TW (Phase 2b will use
-// OUTER_TW for unscramble; Phase 2a writer ignores it).
+// Writer bindings — writer is both PRODUCER and CONSUMER of the OUTER_TW
+// CBs because it DMA-reads them from DRAM at kernel start (producer) and
+// then reads the values during the per-row unscramble loop (consumer).
+// Same pattern the SPL reader uses for the inner TWIDDLE CBs.
 inline Group<DFBBinding> writer_bindings() {
     return Group<DFBBinding>{
         {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
         {.dfb_spec_name = OUTER_TW_R_CB, .accessor_name = "outer_tw_r", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = OUTER_TW_I_CB, .accessor_name = "outer_tw_i", .endpoint_type = DFBEndpointType::CONSUMER},
         {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::CONSUMER},
