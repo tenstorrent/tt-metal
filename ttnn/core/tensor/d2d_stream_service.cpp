@@ -991,20 +991,17 @@ RelayPlan make_relay_plan(
         const auto sender_mesh = sender_nodes.begin()->second.mesh_id;
         const auto receiver_mesh = receiver_nodes.begin()->second.mesh_id;
         const uint32_t rows = shape[0];
-        const uint32_t cols = shape[1];
+        // Link tables name chips by id; map them back to coords through the node maps, which cover both meshes.
+        std::map<std::pair<uint32_t, uint32_t>, distributed::MeshCoordinate> coord_of;
         for (const auto& nodes : {&sender_nodes, &receiver_nodes}) {
             for (const auto& [c, node] : *nodes) {
-                TT_FATAL(
-                    node.chip_id == c[0] * cols + c[1],
-                    "D2DStreamService relay: coord {} is chip {}, not row-major",
-                    c,
-                    node.chip_id);
+                coord_of.emplace(std::make_pair(*node.mesh_id, node.chip_id), c);
             }
         }
-        // The landing chip of src's traffic to dst_mesh, when every link of its exit lands in one column.
+        // The coord src's traffic to dst_mesh lands on, when every link of its exit lands in one column.
         std::map<std::pair<uint32_t, uint32_t>, std::map<uint32_t, std::set<uint32_t>>> links_cache;
         const auto landing = [&](const tt::tt_fabric::FabricNodeId& src,
-                                 tt::tt_fabric::MeshId dst_mesh) -> std::optional<uint32_t> {
+                                 tt::tt_fabric::MeshId dst_mesh) -> std::optional<distributed::MeshCoordinate> {
             auto [lit, fresh] = links_cache.try_emplace({*src.mesh_id, *dst_mesh});
             if (fresh) {
                 for (const auto& [exit_node, peer_node] :
@@ -1017,18 +1014,23 @@ RelayPlan make_relay_plan(
             if (exit_node.mesh_id != src.mesh_id || it == lit->second.end()) {
                 return std::nullopt;
             }
-            for (const auto l : it->second) {
-                if (l % cols != *it->second.begin() % cols) {
+            std::optional<distributed::MeshCoordinate> first;
+            for (const auto chip : it->second) {
+                const auto c = coord_of.find({*dst_mesh, chip});
+                if (c == coord_of.end() || (first && c->second[1] != (*first)[1])) {
                     return std::nullopt;
                 }
+                if (!first) {
+                    first = c->second;
+                }
             }
-            return *it->second.begin();
+            return first;
         };
         // X -> Y is legal when X's traffic lands in Y's column and Y's (the entry's credits back) in X's.
         const auto legal = [&](const distributed::MeshCoordinate& x, const distributed::MeshCoordinate& y) {
             const auto fwd = landing(sender_nodes.at(x), receiver_mesh);
             const auto back = landing(receiver_nodes.at(y), sender_mesh);
-            return fwd && back && *fwd % cols == y[1] && *back % cols == x[1];
+            return fwd && back && (*fwd)[1] == y[1] && (*back)[1] == x[1];
         };
         const auto take = [&](const distributed::MeshCoordinate& x, const distributed::MeshCoordinate& y) {
             if (exits.contains(x) || entries.contains(y) || (entries.contains(x) && x != y) ||
@@ -1040,7 +1042,7 @@ RelayPlan make_relay_plan(
             plan.cables.push_back(RelayCable{x, y, {}});
             log_info(
                 tt::LogMetal,
-                "D2DStreamService relay: routed cable {} -> {} (lands c{}, back c{})",
+                "D2DStreamService relay: routed cable {} -> {} (lands {}, back {})",
                 x,
                 y,
                 *landing(sender_nodes.at(x), receiver_mesh),
@@ -1060,14 +1062,14 @@ RelayPlan make_relay_plan(
             if (!l) {
                 continue;
             }
-            const uint32_t landing_row = *l / cols;
+            const uint32_t landing_row = (*l)[0];
             const auto ring = [&](uint32_t r) {
                 const uint32_t d = r > landing_row ? r - landing_row : landing_row - r;
                 return std::min(d, rows - d);
             };
             std::vector<distributed::MeshCoordinate> column;
             for (const auto& [y, node] : receiver_nodes) {
-                if (y[1] == *l % cols) {
+                if (y[1] == (*l)[1]) {
                     column.push_back(y);
                 }
             }
