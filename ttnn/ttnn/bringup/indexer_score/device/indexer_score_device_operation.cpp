@@ -306,11 +306,20 @@ void validate_chunk_start_metadata(const operation_attributes_t& attrs, const te
         attrs.has_block_cyclic(),
         "indexer_score: chunk_start_idx_tensor requires the block-cyclic layout (block_cyclic_chunk_local), "
         "whose sp/chunk_local are what the kernel derives kv_len and the causal rotation from");
+    // Bring-up fork (pone perf-trace): with natural_query_blocks the metadata is in KEY ROWS (chunk_start_idx_tensor =
+    // the chunk's first token / key_compression_ratio, valid_end_tensor = the scored key rows, kv_len), which is
+    // exactly the fused all-gather's kv_actual_isl unit, so any ratio works there (start must be a multiple of
+    // 32 * ratio: the key-row start is tile-aligned, as the all-gather's metadata contract requires).
     TT_FATAL(
-        attrs.key_compression_ratio == 1,
-        "indexer_score: chunk_start_idx_tensor / valid_end_tensor support key_compression_ratio 1 only (got {}); "
-        "the valid_end cap and the fused all-gather extent are still in token units",
+        attrs.key_compression_ratio == 1 || attrs.natural_query_blocks,
+        "indexer_score: chunk_start_idx_tensor / valid_end_tensor support key_compression_ratio 1 only (got {}) "
+        "unless natural_query_blocks (key-row metadata); the valid_end cap and the fused all-gather extent are "
+        "otherwise in token units",
         attrs.key_compression_ratio);
+    TT_FATAL(
+        !attrs.natural_query_blocks || t.has_valid_end_metadata(),
+        "indexer_score: natural_query_blocks with chunk_start_idx_tensor needs valid_end_tensor (the scored key rows, "
+        "kv_len): the derived bound is the KEY layout's chunk, not the queries' (natural_query_rows)");
 
     validate_scalar_metadata_tensor(*t.chunk_start_idx_tensor, t.q, "chunk_start_idx_tensor");
 }
@@ -1207,10 +1216,13 @@ ttnn::Tensor launch_indexer_score(
             block_cyclic.has_value() && cluster_axis.has_value() && !full_mesh,
             "indexer_score: natural_query_blocks needs a block-cyclic key cache on an SP axis ring "
             "(block_cyclic_sp_axis / block_cyclic_chunk_local, cluster_axis set, SP > 1)");
+        // Bring-up fork (pone perf-trace): the metadata path (chunk_start_idx_tensor + valid_end_tensor, in key rows)
+        // is the trace-safe form; the reader then derives the natural geometry on device
+        // (validate_chunk_start_metadata states its contract).
         TT_FATAL(
-            !tensor_args.chunk_start_idx_tensor.has_value() && chunk_start_idx.has_value(),
-            "indexer_score: natural_query_blocks needs the host-scalar chunk_start_idx (the metadata path derives "
-            "the rotated geometry on device)");
+            tensor_args.chunk_start_idx_tensor.has_value() != chunk_start_idx.has_value(),
+            "indexer_score: natural_query_blocks needs the host-scalar chunk_start_idx or chunk_start_idx_tensor "
+            "(+ valid_end_tensor, key rows), exactly one");
     }
     operation_attributes.natural_query_blocks = natural_query_blocks;
     operation_attributes.natural_query_rows = natural_query_rows;

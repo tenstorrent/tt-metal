@@ -122,15 +122,27 @@ class ChunkScalars:
     def scalar(self, name):
         return self._one[name]
 
+    @property
+    def tensor(self):
+        """the table tensor (kern's prepared-program io entry: uint32 [1, 64], one 256 B page, fixed address)"""
+        return self.table
+
     def address(self) -> int:
         return int(self.table.buffer_address())
 
     def write(self, p_values: dict, store_words: list | None = None) -> list:
         """before a P chunk (eager or replay): one h2d of the table + one per declared scalar (CQ0-ordered)"""
+        return self.write_words(pack(p_values, store_words))
+
+    def write_words(self, words: list) -> list:
+        """the 64 raw words (range-checked): one h2d of the table + one per declared scalar, CQ0-ordered"""
         import torch
 
         ttnn = self._ttnn
-        self.words = pack(p_values, store_words)
+        words = [int(v) for v in words]
+        if len(words) != WORDS or any(not 0 <= v <= U32 for v in words):
+            raise ValueError(f"chunk scalar table: {len(words)} words or a value outside uint32")
+        self.words = words
         ttnn.copy_host_to_device_tensor(self._host(torch.tensor([self.words], dtype=torch.int64)), self.table)
         for name, t in self._one.items():
             ttnn.copy_host_to_device_tensor(

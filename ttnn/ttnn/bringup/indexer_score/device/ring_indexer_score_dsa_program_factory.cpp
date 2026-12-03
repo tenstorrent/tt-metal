@@ -485,6 +485,15 @@ ProgramDescriptor build_ring_program_descriptor(
     reader_ct.push_back(static_cast<uint32_t>(indexer_common::reader::ValidEnd));
     tt::tt_metal::TensorAccessorArgs(has_valid_end ? *tensors.valid_end_tensor->buffer() : *q.buffer())
         .append_to(reader_ct);
+    // Bring-up fork (pone perf-trace): natural query blocks on the metadata path, fixed width (both factories push
+    // it): the flag, then the queries' tokens per SP rank (natural_query_rows, else the key cache's chunk_local in
+    // tokens: device_causal_geometry's qrows). Both are already hashed (natural_query_blocks / _rows, block_cyclic).
+    const bool natural_meta = has_meta && args.natural_query_blocks;
+    reader_ct.push_back(natural_meta ? 1u : 0u);
+    reader_ct.push_back(
+        natural_meta ? (args.natural_query_rows != 0 ? args.natural_query_rows
+                                                     : args.block_cyclic->chunk_local * args.key_compression_ratio)
+                     : 0u);
 
     std::vector<uint32_t> writer_ct = common_ct;
     writer_ct.push_back(1u);  // fused_ring on
