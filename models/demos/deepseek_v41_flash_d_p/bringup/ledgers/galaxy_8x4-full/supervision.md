@@ -1895,3 +1895,5 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - 18:2x Cleanup agent: commits 0366f31fe59 (stale paths; no legacy fork deleted: all have users; block_select_ttnn / ckv_bfp4_ttnn only via pre_migration suites + DS41-475 tests) and c91f8cd33d1 (F332-F336) held as refs/pending/cleanup (they touch code under NB.1's A/B); clone deleted; apply after NB.1 / NB.2 with pending/cleanup_offlimits.md.
 - 18:1x OWNER: accept NB.1 (hbag NOC0 sends; device -0.5..-2.6 ms in 3 of 4). Resumed --until PK.1 (accept gate, then NB.2, PK.1).
 - OWNER: no Python versions of ops migrated to C++: delete them (after NB.2, with refs/pending/cleanup).
+- 19:1x OWNER: reject NB.2 (mhc_post feed NOC swap: no measurable gain). Resume --until NB.2 to apply the revert; then cleanup + hand-off for the owner's reset.
+- 19:4x NB.2 rejected and reverted; cleanup applied (1b00e592818, 8c262f5bc8b F332-F336), Python versions of ds41-native ops deleted (8e87688f88e); build OK, selftests 927/0, tree imports 0 errors, fork_scope 0. Hand-off committed (results/HANDOFF_20261203.md); owner resets the node. Not pushed (7 commits since 31ede48ef96).
