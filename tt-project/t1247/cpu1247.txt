@@ -1,0 +1,186 @@
+CHOOSER FORMS (RULE.txt b; labels.txt is the truth; own = score for the frame's own scene when it exists, other = highest
+score for any other scene that exists; '-' = none exists)
+
+ form c1-32
+   ex6 B (as served)  clip 1 mountains opens  own    -    other  0.011   scores wide=0.011
+   ex6 B (as served)  clip 2 building  opens  own    -    other -0.145   scores wide=-0.145 mountains=-0.266
+   ex6 B (as served)  clip 3 mountains joins  own  0.180  other  0.216   scores wide=0.216 mountains=0.180 building=-0.082
+   ex6 B (as served)  clip 4 building  joins  own  0.344  other -0.081   scores wide=-0.081 mountains=-0.118 building=0.344
+   ex6 B (as served)  clip 5 mountains joins  own  0.272  other  0.025   scores wide=-0.111 mountains=0.272 building=0.025
+   ex6 B (as served)  clip 6 building  joins  own  0.052  other  0.060   scores wide=0.014 mountains=0.060 building=0.052
+   ex6 B (as served)  clip 7 mountains joins  own  0.241  other  0.100   scores wide=-0.005 mountains=0.241 building=0.100
+   ex6 C (the pick)   clip 1 mountains opens  own    -    other  0.011   scores wide=0.011   (same frame as B clip 1)
+   ex6 C (the pick)   clip 2 building  opens  own    -    other -0.139   scores wide=-0.139 mountains=-0.236
+   ex6 C (the pick)   clip 3 mountains joins  own  0.094  other  0.133   scores wide=0.133 mountains=0.094 building=-0.083
+   ex6 C (the pick)   clip 4 building  joins  own  0.366  other -0.054   scores wide=-0.054 mountains=-0.128 building=0.366
+   ex6 C (the pick)   clip 5 mountains joins  own  0.443  other  0.057   scores wide=0.057 mountains=0.443 building=-0.020
+   ex6 C (the pick)   clip 6 building  joins  own -0.054  other  0.236   scores wide=0.236 mountains=-0.048 building=-0.054
+   ex6 C (the pick)   clip 7 mountains joins  own  0.465  other  0.011   scores wide=-0.008 mountains=0.465 building=0.011
+   ex4 (the pick)     clip 1 shelf     joins  own  0.847  other    -     scores shelf=0.847
+   ex4 (the pick)     clip 2 shelf     joins  own  0.492  other    -     scores shelf=0.492
+   ex4 (the pick)     clip 3 shelf     joins  own  0.462  other    -     scores shelf=0.462
+   ex4 (the pick)     clip 4 shelf     joins  own  0.462  other    -     scores shelf=0.462
+   ex4 (the pick)     clip 5 shelf     joins  own  0.447  other    -     scores shelf=0.447
+   ex4 (the pick)     clip 6 shelf     joins  own  0.440  other    -     scores shelf=0.440
+   ex4 (the pick)     clip 7 shelf     joins  own  0.442  other    -     scores shelf=0.442
+   lowest own -0.054 (ex6 C (the pick) clip 6; 17 frames have one)   highest other 0.236 (ex6 C (the pick) clip 6; 13 frames have one)   margin -0.290   does not separate (needs +0.10)
+
+ form c1-16
+   ex6 B (as served)  clip 1 mountains opens  own    -    other  0.014   scores wide=0.014
+   ex6 B (as served)  clip 2 building  opens  own    -    other -0.210   scores wide=-0.210 mountains=-0.340
+   ex6 B (as served)  clip 3 mountains joins  own  0.198  other  0.245   scores wide=0.245 mountains=0.198 building=-0.105
+   ex6 B (as served)  clip 4 building  joins  own  0.384  other -0.101   scores wide=-0.101 mountains=-0.136 building=0.384
+   ex6 B (as served)  clip 5 mountains joins  own  0.318  other  0.038   scores wide=-0.126 mountains=0.318 building=0.038
+   ex6 B (as served)  clip 6 building  joins  own  0.074  other  0.071   scores wide=0.026 mountains=0.071 building=0.074
+   ex6 B (as served)  clip 7 mountains joins  own  0.284  other  0.117   scores wide=-0.018 mountains=0.284 building=0.117
+   ex6 C (the pick)   clip 1 mountains opens  own    -    other  0.014   scores wide=0.014   (same frame as B clip 1)
+   ex6 C (the pick)   clip 2 building  opens  own    -    other -0.188   scores wide=-0.188 mountains=-0.279
+   ex6 C (the pick)   clip 3 mountains joins  own  0.101  other  0.153   scores wide=0.153 mountains=0.101 building=-0.116
+   ex6 C (the pick)   clip 4 building  joins  own  0.456  other -0.087   scores wide=-0.087 mountains=-0.148 building=0.456
+   ex6 C (the pick)   clip 5 mountains joins  own  0.518  other  0.050   scores wide=0.050 mountains=0.518 building=-0.033
+   ex6 C (the pick)   clip 6 building  joins  own -0.068  other  0.300   scores wide=0.300 mountains=-0.037 building=-0.068
+   ex6 C (the pick)   clip 7 mountains joins  own  0.530  other  0.018   scores wide=0.005 mountains=0.530 building=0.018
+   ex4 (the pick)     clip 1 shelf     joins  own  0.891  other    -     scores shelf=0.891
+   ex4 (the pick)     clip 2 shelf     joins  own  0.587  other    -     scores shelf=0.587
+   ex4 (the pick)     clip 3 shelf     joins  own  0.578  other    -     scores shelf=0.578
+   ex4 (the pick)     clip 4 shelf     joins  own  0.578  other    -     scores shelf=0.578
+   ex4 (the pick)     clip 5 shelf     joins  own  0.550  other    -     scores shelf=0.550
+   ex4 (the pick)     clip 6 shelf     joins  own  0.526  other    -     scores shelf=0.526
+   ex4 (the pick)     clip 7 shelf     joins  own  0.533  other    -     scores shelf=0.533
+   lowest own -0.068 (ex6 C (the pick) clip 6; 17 frames have one)   highest other 0.300 (ex6 C (the pick) clip 6; 13 frames have one)   margin -0.368   does not separate (needs +0.10)
+
+ form c2-32
+   ex6 B (as served)  clip 1 mountains opens  own    -    other  0.011   scores wide=0.011
+   ex6 B (as served)  clip 2 building  opens  own    -    other -0.145   scores wide=-0.145 mountains=-0.266
+   ex6 B (as served)  clip 3 mountains joins  own  0.180  other  0.216   scores wide=0.216 mountains=0.180 building=-0.082
+   ex6 B (as served)  clip 4 building  joins  own  0.344  other -0.022   scores wide=-0.081 mountains=-0.022 building=0.344
+   ex6 B (as served)  clip 5 mountains joins  own  0.280  other  0.025   scores wide=-0.111 mountains=0.280 building=0.025
+   ex6 B (as served)  clip 6 building  joins  own  0.052  other  0.244   scores wide=0.014 mountains=0.244 building=0.052
+   ex6 B (as served)  clip 7 mountains joins  own  0.579  other  0.375   scores wide=-0.005 mountains=0.579 building=0.375
+   ex6 C (the pick)   clip 1 mountains opens  own    -    other  0.011   scores wide=0.011   (same frame as B clip 1)
+   ex6 C (the pick)   clip 2 building  opens  own    -    other -0.139   scores wide=-0.139 mountains=-0.236
+   ex6 C (the pick)   clip 3 mountains joins  own  0.094  other  0.133   scores wide=0.133 mountains=0.094 building=-0.083
+   ex6 C (the pick)   clip 4 building  joins  own  0.366  other -0.054   scores wide=-0.054 mountains=-0.128 building=0.366
+   ex6 C (the pick)   clip 5 mountains joins  own  0.443  other  0.057   scores wide=0.057 mountains=0.443 building=0.018
+   ex6 C (the pick)   clip 6 building  joins  own -0.038  other  0.236   scores wide=0.236 mountains=-0.048 building=-0.038
+   ex6 C (the pick)   clip 7 mountains joins  own  0.546  other  0.011   scores wide=-0.008 mountains=0.546 building=0.011
+   ex4 (the pick)     clip 1 shelf     joins  own  0.847  other    -     scores shelf=0.847
+   ex4 (the pick)     clip 2 shelf     joins  own  0.584  other    -     scores shelf=0.584
+   ex4 (the pick)     clip 3 shelf     joins  own  0.940  other    -     scores shelf=0.940
+   ex4 (the pick)     clip 4 shelf     joins  own  0.916  other    -     scores shelf=0.916
+   ex4 (the pick)     clip 5 shelf     joins  own  0.907  other    -     scores shelf=0.907
+   ex4 (the pick)     clip 6 shelf     joins  own  0.951  other    -     scores shelf=0.951
+   ex4 (the pick)     clip 7 shelf     joins  own  0.918  other    -     scores shelf=0.918
+   lowest own -0.038 (ex6 C (the pick) clip 6; 17 frames have one)   highest other 0.375 (ex6 B (as served) clip 7; 13 frames have one)   margin -0.413   does not separate (needs +0.10)
+
+ form c2-16
+   ex6 B (as served)  clip 1 mountains opens  own    -    other  0.014   scores wide=0.014
+   ex6 B (as served)  clip 2 building  opens  own    -    other -0.210   scores wide=-0.210 mountains=-0.340
+   ex6 B (as served)  clip 3 mountains joins  own  0.198  other  0.245   scores wide=0.245 mountains=0.198 building=-0.105
+   ex6 B (as served)  clip 4 building  joins  own  0.384  other -0.039   scores wide=-0.101 mountains=-0.039 building=0.384
+   ex6 B (as served)  clip 5 mountains joins  own  0.336  other  0.038   scores wide=-0.126 mountains=0.336 building=0.038
+   ex6 B (as served)  clip 6 building  joins  own  0.074  other  0.282   scores wide=0.026 mountains=0.282 building=0.074
+   ex6 B (as served)  clip 7 mountains joins  own  0.681  other  0.478   scores wide=-0.018 mountains=0.681 building=0.478
+   ex6 C (the pick)   clip 1 mountains opens  own    -    other  0.014   scores wide=0.014   (same frame as B clip 1)
+   ex6 C (the pick)   clip 2 building  opens  own    -    other -0.188   scores wide=-0.188 mountains=-0.279
+   ex6 C (the pick)   clip 3 mountains joins  own  0.101  other  0.153   scores wide=0.153 mountains=0.101 building=-0.116
+   ex6 C (the pick)   clip 4 building  joins  own  0.456  other -0.087   scores wide=-0.087 mountains=-0.148 building=0.456
+   ex6 C (the pick)   clip 5 mountains joins  own  0.518  other  0.050   scores wide=0.050 mountains=0.518 building=0.025
+   ex6 C (the pick)   clip 6 building  joins  own -0.046  other  0.300   scores wide=0.300 mountains=-0.037 building=-0.046
+   ex6 C (the pick)   clip 7 mountains joins  own  0.635  other  0.018   scores wide=0.005 mountains=0.635 building=0.018
+   ex4 (the pick)     clip 1 shelf     joins  own  0.891  other    -     scores shelf=0.891
+   ex4 (the pick)     clip 2 shelf     joins  own  0.695  other    -     scores shelf=0.695
+   ex4 (the pick)     clip 3 shelf     joins  own  0.972  other    -     scores shelf=0.972
+   ex4 (the pick)     clip 4 shelf     joins  own  0.949  other    -     scores shelf=0.949
+   ex4 (the pick)     clip 5 shelf     joins  own  0.948  other    -     scores shelf=0.948
+   ex4 (the pick)     clip 6 shelf     joins  own  0.979  other    -     scores shelf=0.979
+   ex4 (the pick)     clip 7 shelf     joins  own  0.954  other    -     scores shelf=0.954
+   lowest own -0.046 (ex6 C (the pick) clip 6; 17 frames have one)   highest other 0.478 (ex6 B (as served) clip 7; 13 frames have one)   margin -0.524   does not separate (needs +0.10)
+
+MOVES (not part of GO; RULE.txt a: reported, each also as a multiple of the cap 5 levels / 0.9 .. 1.1)
+
+ ex6 B (as served): first picture luma 125.4 spread 72.7 sat 113.4 under24 7.3% over232 7.5%
+   clip 1 mountains as fed back luma  114.5 spread  71.6 sat  119.0 under24  9.2% over232  9.6%
+        per scene: opens the scene, no tone match                         | pick: off +11.40 k 1.028 g 1.142 (x cap 2.28 0.28 1.42)
+   clip 2 building  as fed back luma  111.7 spread  66.4 sat  143.2 under24 11.4% over232  1.9%
+        per scene: opens the scene, no tone match                         | pick: off +14.05 k 1.104 g 0.846 (x cap 2.81 1.04 1.54)
+   clip 3 mountains as fed back luma  104.7 spread  74.7 sat  142.9 under24 11.8% over232  3.2%
+        per scene (to ex6_a-k1        ): off  +9.81 k 0.958 g 0.994 (x cap 1.96 0.42 0.06) | pick: off +20.92 k 0.976 g 1.080 (x cap 4.18 0.24 0.80)
+        a2 after/reference/own: under24 5.9/9.2/11.8%  over232 5.7/9.6/3.2%  MISS
+   clip 4 building  as fed back luma  110.6 spread  65.0 sat  133.7 under24 13.9% over232  0.2%
+        per scene (to ex6_a-k2        ): off  +0.90 k 1.030 g 1.171 (x cap 0.18 0.30 1.71) | pick: off +15.13 k 1.126 g 0.934 (x cap 3.03 1.26 0.66)
+        a2 after/reference/own: under24 14.2/11.4/13.9%  over232 0.4/1.9/0.2%  ok
+   clip 5 mountains as fed back luma  100.9 spread  69.4 sat  141.7 under24 17.4% over232  3.1%
+        per scene (to ex6_a-k1        ): off +13.73 k 1.036 g 1.055 (x cap 2.75 0.36 0.55) | pick: off +25.31 k 1.069 g 1.169 (x cap 5.06 0.69 1.69)
+        a2 after/reference/own: under24 12.3/9.2/17.4%  over232 6.9/9.6/3.1%  MISS
+   clip 6 building  as fed back luma  103.0 spread  71.2 sat  138.6 under24 21.2% over232  0.7%
+        per scene (to ex6_a-k2        ): off  +9.20 k 0.941 g 1.478 (x cap 1.84 0.59 4.78) | pick: off +23.41 k 1.038 g 1.169 (x cap 4.68 0.38 1.69)
+        a2 after/reference/own: under24 13.8/11.4/21.2%  over232 0.8/1.9/0.7%  ok
+   clip 7 mountains as fed back luma  104.3 spread  74.7 sat  136.6 under24 20.3% over232  3.1%
+        per scene (to ex6_a-k1        ): off +10.24 k 0.959 g 1.119 (x cap 2.05 0.41 1.19) | pick: off +21.65 k 0.983 g 1.226 (x cap 4.33 0.17 2.26)
+        a2 after/reference/own: under24 12.0/9.2/20.3%  over232 4.5/9.6/3.1%  ok
+
+ ex6 C (the pick): first picture luma 125.4 spread 72.7 sat 113.4 under24 7.3% over232 7.5%
+   clip 1 mountains as fed back luma  114.5 spread  71.6 sat  119.0 under24  9.2% over232  9.6%
+        per scene: opens the scene, no tone match                         | pick: off +11.40 k 1.028 g 1.142 (x cap 2.28 0.28 1.42)
+   clip 2 building  as fed back luma  117.6 spread  62.8 sat  145.4 under24  8.1% over232  1.6%
+        per scene: opens the scene, no tone match                         | pick: off  +7.93 k 1.173 g 0.726 (x cap 1.59 1.73 2.74)
+   clip 3 mountains as fed back luma  100.5 spread  78.7 sat  133.7 under24 14.9% over232  9.6%
+        per scene (to ex6_a-k1        ): off +14.05 k 0.911 g 1.292 (x cap 2.81 0.89 2.92) | pick: off +25.60 k 0.938 g 1.412 (x cap 5.12 0.62 4.12)
+        a2 after/reference/own: under24 1.7/9.2/14.9%  over232 10.6/9.6/9.6%  MISS
+   clip 4 building  as fed back luma  129.1 spread  58.8 sat  109.4 under24  4.4% over232  0.8%
+        per scene (to ex6_mlev085-k2  ): off -11.99 k 1.080 g 1.250 (x cap 2.40 0.80 2.50) | pick: off  -4.26 k 1.268 g 0.959 (x cap 0.85 2.68 0.41)
+        a2 after/reference/own: under24 10.7/8.1/4.4%  over232 0.5/1.6/0.8%  ok
+   clip 5 mountains as fed back luma  113.1 spread  70.6 sat  132.1 under24 13.5% over232  7.1%
+        per scene (to ex6_a-k1        ): off  +1.38 k 1.016 g 0.857 (x cap 0.28 0.16 1.43) | pick: off +12.99 k 1.049 g 1.008 (x cap 2.60 0.49 0.08)
+        a2 after/reference/own: under24 13.5/9.2/13.5%  over232 7.6/9.6/7.1%  ok
+   clip 6 building  as fed back luma  108.8 spread  74.0 sat  130.2 under24 19.4% over232  3.1%
+        per scene (to ex6_mlev085-k2  ): off  +9.83 k 0.850 g 1.908 (x cap 1.97 1.50 9.08) | pick: off +17.36 k 0.994 g 1.217 (x cap 3.47 0.06 2.17)
+        a2 after/reference/own: under24 0.0/8.1/19.4%  over232 1.6/1.6/3.1%  MISS
+   clip 7 mountains as fed back luma  106.0 spread  74.0 sat  133.0 under24 15.6% over232  6.1%
+        per scene (to ex6_a-k1        ): off  +8.59 k 0.968 g 0.997 (x cap 1.72 0.32 0.03) | pick: off +20.34 k 0.995 g 1.092 (x cap 4.07 0.05 0.92)
+        a2 after/reference/own: under24 0.1/9.2/15.6%  over232 7.9/9.6/6.1%  MISS
+
+ ex4 (the pick): first picture luma 127.0 spread 51.4 sat 91.5 under24 1.5% over232 1.3%
+   clip 1 shelf     as fed back luma  122.7 spread  53.9 sat   99.6 under24  3.9% over232  1.8%
+        per scene (to first picture   ): off  +4.18 k 0.955 g 0.970 (x cap 0.84 0.45 0.30) | pick: off  +4.18 k 0.955 g 0.970 (x cap 0.84 0.45 0.30)
+        a2 after/reference/own: under24 0.9/1.5/3.9%  over232 1.7/1.3/1.8%  ok
+        G3 against lxhc-mlev085-k2.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+   clip 2 shelf     as fed back luma  128.5 spread  56.7 sat   95.4 under24  3.7% over232  5.3%
+        per scene (to first picture   ): off  -1.66 k 0.907 g 0.977 (x cap 0.33 0.93 0.23) | pick: off  -1.66 k 0.907 g 0.977 (x cap 0.33 0.93 0.23)
+        a2 after/reference/own: under24 0.9/1.5/3.7%  over232 1.1/1.3/5.3%  ok
+        G3 against lxhc-mlev085-k3.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+   clip 3 shelf     as fed back luma  123.8 spread  54.9 sat   97.6 under24  3.3% over232  2.4%
+        per scene (to first picture   ): off  +3.14 k 0.936 g 0.985 (x cap 0.63 0.64 0.15) | pick: off  +3.14 k 0.936 g 0.985 (x cap 0.63 0.64 0.15)
+        a2 after/reference/own: under24 0.6/1.5/3.3%  over232 1.4/1.3/2.4%  ok
+        G3 against lxhc-mlev085-k4.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+   clip 4 shelf     as fed back luma  125.5 spread  54.7 sat   97.5 under24  1.7% over232  2.1%
+        per scene (to first picture   ): off  +1.48 k 0.940 g 0.963 (x cap 0.30 0.60 0.37) | pick: off  +1.48 k 0.940 g 0.963 (x cap 0.30 0.60 0.37)
+        a2 after/reference/own: under24 0.5/1.5/1.7%  over232 1.2/1.3/2.1%  ok
+        G3 against lxhc-mlev085-k5.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+   clip 5 shelf     as fed back luma  123.7 spread  54.9 sat   97.8 under24  2.0% over232  1.8%
+        per scene (to first picture   ): off  +3.28 k 0.936 g 0.980 (x cap 0.66 0.64 0.20) | pick: off  +3.28 k 0.936 g 0.980 (x cap 0.66 0.64 0.20)
+        a2 after/reference/own: under24 0.4/1.5/2.0%  over232 0.6/1.3/1.8%  ok
+        G3 against lxhc-mlev085-k6.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+   clip 6 shelf     as fed back luma  125.3 spread  53.6 sat   98.5 under24  1.2% over232  1.4%
+        per scene (to first picture   ): off  +1.68 k 0.960 g 0.944 (x cap 0.34 0.40 0.56) | pick: off  +1.68 k 0.960 g 0.944 (x cap 0.34 0.40 0.56)
+        a2 after/reference/own: under24 0.4/1.5/1.2%  over232 0.3/1.3/1.4%  ok
+        G3 against lxhc-mlev085-k7.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+   clip 7 shelf     as fed back luma  123.8 spread  53.9 sat   97.9 under24  1.7% over232  0.6%
+        per scene (to first picture   ): off  +3.16 k 0.955 g 0.969 (x cap 0.63 0.45 0.31) | pick: off  +3.16 k 0.955 g 0.969 (x cap 0.63 0.45 0.31)
+        a2 after/reference/own: under24 0.5/1.5/1.7%  over232 0.3/1.3/0.6%  ok
+        G3 against lxhc-mlev085-k8.start.png: identical True, luma +0.00, spread x1.000, sat x1.000  ok
+
+GO CHECK (RULE.txt b)
+ c1-32: does not separate (margin -0.290; lowest own -0.054 at ex6 C (the pick) clip 6, highest other 0.236 at ex6 C (the pick) clip 6)
+ c1-16: does not separate (margin -0.368; lowest own -0.068 at ex6 C (the pick) clip 6, highest other 0.300 at ex6 C (the pick) clip 6)
+ c2-32: does not separate (margin -0.413; lowest own -0.038 at ex6 C (the pick) clip 6, highest other 0.375 at ex6 B (as served) clip 7)
+ c2-16: does not separate (margin -0.524; lowest own -0.046 at ex6 C (the pick) clip 6, highest other 0.478 at ex6 B (as served) clip 7)
+ a2 (reported, does not decide alone): missed on 5 joined frames [('ex6 B (as served)', 3), ('ex6 B (as served)', 5), ('ex6 C (the pick)', 3), ('ex6 C (the pick)', 6), ('ex6 C (the pick)', 7)]
+RESULT: NO GO: arm G (mrlev085, reset when far) is the one chain
+Limit: T is fitted to these 20 frames; no stream is held out.
+
+DRIVER CODE CHECK (reset_when_far of drive_t1247.py against tt-project/t1244/cpu1244.json, b2; not a new CPU arm)
+ ex6 B (as served)  resets RRRRRmR (6 of 7): same as task 1244 record
+ ex6 C (the pick)   resets RRRRRRm (6 of 7): same as task 1244 record
+ ex4 (the pick)     resets mmmmmmm (0 of 7): same as task 1244 record
