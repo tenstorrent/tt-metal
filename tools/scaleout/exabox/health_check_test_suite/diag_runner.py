@@ -82,7 +82,15 @@ from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
-from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, TIERS, select_stages, stage_config  # noqa: E402
+from tiers import (  # noqa: E402
+    BUSBAR_STEPS,
+    DEPRECATED_TIER_ALIASES,
+    SMOKE_S,
+    TIERS,
+    select_stages,
+    smoke_cut,
+    stage_config,
+)
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -400,6 +408,10 @@ def run_diag(
     output_dir = output.resolve().parent
     output_dir.mkdir(parents=True, exist_ok=True)
     cfg = stage_config or {}
+    smoke = bool(cfg.get("smoke"))
+    if smoke:
+        plan = smoke_cut(plan)
+        log("smoke: one pre-test reset, no retest, bus-bar quiets capped, links tests limited to their first round")
     bmc = Bmc(dry_run, cfg.get("i2c_lock"))
     # Each stage event and reset also runs the captures into <output dir>/captures (power.tsv, vin.tsv, ...): reads
     # only (the run-start record clears the HSC fault bits once, and only with cfg start_clear_faults); their findings are
@@ -599,7 +611,15 @@ def run_diag(
                 "busbar",
                 FAIL,
                 lambda: run_busbar(
-                    tt_metal_path, steps, busbar_phase, bmc, hook, dry_run, logs_dir, gdir=cfg.get("galaxy_dir")
+                    tt_metal_path,
+                    steps,
+                    busbar_phase,
+                    bmc,
+                    hook,
+                    dry_run,
+                    logs_dir,
+                    gdir=cfg.get("galaxy_dir"),
+                    quiet_cap_s=SMOKE_S if smoke else None,
                 ),
             )
         _finish(report, busbar_phase, t0, summary=True, all_skip_stays_skip=True)
@@ -655,6 +675,7 @@ def run_diag(
                     link_fault,
                     _links_reset,
                     dry_run,
+                    max_rounds=1 if smoke else None,
                 ),
             )
         _finish(report, links_phase, t0, summary=True, all_skip_stays_skip=True)

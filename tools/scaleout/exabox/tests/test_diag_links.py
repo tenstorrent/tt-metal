@@ -235,6 +235,42 @@ class TestSweepCap(unittest.TestCase):
         self.assertEqual(len(phase.checks[0].data["not_reached"]), 2)
 
 
+class TestMaxRounds(unittest.TestCase):
+    def run_rounds(self, max_rounds):
+        rounds_run, phase = [], Phase(name="links")
+
+        def fake_round(d, r, disc_, seconds, tt_metal, sys_root):
+            rounds_run.append(r)
+            return []
+
+        with mock.patch.object(links, "_round", fake_round):
+            pair_test(phase, Path(tempfile.mkdtemp()), LINKS_SWEEP, 10, disc(), Path("/tt"), max_rounds=max_rounds)
+        return phase.checks[0], rounds_run
+
+    def test_max_rounds_runs_the_first_rounds_only_and_the_pairs_left_are_not_a_gap(self):
+        c, rounds_run = self.run_rounds(1)
+        self.assertEqual((len(rounds_run), c.status, c.data["not_reached"]), (1, PASS, []))
+        c, rounds_run = self.run_rounds(None)
+        self.assertEqual(len(rounds_run), 3)  # K4 is three rounds
+
+    def test_run_links_passes_it_to_the_pair_test(self):
+        with PairRun() as run:
+            run_links(
+                Path("/tt"),
+                Phase(name="links"),
+                Path(tempfile.mkdtemp()),
+                10,
+                300,
+                False,
+                lambda: [],
+                False,
+                fake_sys(list(BDFS.values())),
+                lambda _: disc(),
+                max_rounds=1,
+            )
+        self.assertEqual(len(run.started), 2)  # one round of K4 is two pairs
+
+
 class TestRunLinks(unittest.TestCase):
     def setUp(self):
         self.out = Path(tempfile.mkdtemp())
@@ -334,7 +370,7 @@ class TestStartPair(unittest.TestCase):
 class TestRunnerWiring(unittest.TestCase):
     """diag_runner's links phase: the bus-bar link fault that arms the sweep, and its reset."""
 
-    def run_with(self, busbar_checks, reset_checks=(), recount=("32", [])):
+    def run_with(self, busbar_checks, reset_checks=(), recount=("32", []), cfg='{"pair_s": 3}'):
         import diag_runner
         from test_diag_tiers import run_weekly
 
@@ -344,8 +380,8 @@ class TestRunnerWiring(unittest.TestCase):
             for c in busbar_checks:
                 phase.add(c)
 
-        def links_stage(tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run):
-            seen.update(link_fault=link_fault, pair_s=pair_s)
+        def links_stage(tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run, max_rounds=None):
+            seen.update(link_fault=link_fault, pair_s=pair_s, max_rounds=max_rounds)
             try:  # the stage's own call, while the fakes are in place
                 seen["missing"] = reset()
             except SweepSkipped as e:
@@ -363,7 +399,7 @@ class TestRunnerWiring(unittest.TestCase):
         ), mock.patch.object(
             diag_runner, "recount_chips", lambda: recount
         ):
-            run_weekly(stage_config=stage_config('{"pair_s": 3}'))
+            run_weekly(stage_config=stage_config(cfg))
         return seen
 
     def test_a_failed_bus_bar_link_check_arms_the_sweep(self):
@@ -371,6 +407,10 @@ class TestRunnerWiring(unittest.TestCase):
             seen = self.run_with([Check(name=name, status=FAIL, details="x", ip="eth")])
             self.assertEqual((seen["link_fault"], seen["pair_s"]), (fault, 3), name)
         self.assertFalse(self.run_with([])["link_fault"])
+
+    def test_a_smoke_run_limits_the_pair_test_to_its_first_round(self):
+        self.assertIsNone(self.run_with([])["max_rounds"])
+        self.assertEqual(self.run_with([], cfg='{"pair_s": 3, "smoke": true}')["max_rounds"], 1)
 
     def test_the_sweep_reset_has_its_own_check_name_and_returns_the_missing_chips(self):
         seen = self.run_with([], recount=("31", ["0000:03:00.0"]))

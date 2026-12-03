@@ -165,11 +165,13 @@ def pair_test(
     dry_run: bool = False,
     sys_root: Path = Path("/sys"),
     cap_s: float | None = None,
+    max_rounds: int | None = None,
 ) -> bool:
     """One 2-chip all-gather per linked pair, *seconds* each, a round at a time; with *cap_s*, no round starts after
-    cap_s s and its pairs are reported not reached. Adds the check *name* (FAIL on a failed or hung pair, else SKIP when a
-    pair was not reached, else PASS); True when a pair failed or hung."""
-    rounds, failed, missed = pairs(disc["links"]), [], []
+    cap_s s and its pairs are reported not reached; with *max_rounds* (smoke), only the first rounds are the test, so
+    the later pairs are no pairs of it and are not reported. Adds the check *name* (FAIL on a failed or hung pair, else
+    SKIP when a pair was not reached, else PASS); True when a pair failed or hung."""
+    rounds, failed, missed = pairs(disc["links"])[:max_rounds], [], []
     n = sum(len(r) for r in rounds)
     if dry_run:
         cap = f", {cap_s:g} s in total" if cap_s is not None else ""
@@ -224,14 +226,16 @@ def run_links(
     dry_run: bool,
     sys_root: Path = Path("/sys"),
     find: Callable[[Path], dict] = discover,
+    max_rounds: int | None = None,
 ) -> None:
     """The pair test, then, when it failed or *link_fault* (a bus-bar step's link or CCL failure or hang) and *sweep_s* is
-    set, the sweep. *reset* runs tt-smi -glx_reset with its rescan and recount: the chips still missing, or None where no
-    reset can run (the sweep then runs without one); it raises SweepSkipped when the reset gate refused it."""
+    set, the sweep. *max_rounds* limits both tests to their first rounds (smoke). *reset* runs tt-smi -glx_reset with
+    its rescan and recount: the chips still missing, or None where no reset can run (the sweep then runs without one);
+    it raises SweepSkipped when the reset gate refused it."""
     disc = _discover(phase, LINKS_PAIR, tt_metal, dry_run, find)
     if disc is None:
         return
-    failed = pair_test(phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root)
+    failed = pair_test(phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root, max_rounds=max_rounds)
     if not (sweep_s and (failed or link_fault)):
         return
     if dry_run:
@@ -250,4 +254,6 @@ def run_links(
         log("links sweep: no reset can run; the sweep runs on the chips as they are")
     disc = _discover(phase, LINKS_SWEEP, tt_metal, dry_run, find)  # the reset may bring back what the first read lacked
     if disc is not None:
-        pair_test(phase, out, LINKS_SWEEP, pair_s, disc, tt_metal, dry_run, sys_root, cap_s=sweep_s)
+        pair_test(
+            phase, out, LINKS_SWEEP, pair_s, disc, tt_metal, dry_run, sys_root, cap_s=sweep_s, max_rounds=max_rounds
+        )

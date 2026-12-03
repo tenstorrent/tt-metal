@@ -70,6 +70,7 @@ from ub0_repro import heavy_dram_bytes, heavy_op  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rows-n", type=int, default=4)
+ap.add_argument("--calib-reps", type=int, default=3, help="synchronized launches per part in the rate calibration (the minimum is kept)")
 ap.add_argument("--cols-n", type=int, default=8)
 SCHED, GAP = cs.schedule()  # the ramp, or FLEET_CHUNK_MIN / FLEET_GAP_S
 ap.add_argument(
@@ -1139,12 +1140,12 @@ try:
             nb += a.blocks if p == "h3" else 0
         return nb
 
-    # per-unit time share: each part alone (with its check), synchronized, 3 times; the measured seconds per launch
+    # per-unit time share: each part alone (with its check), synchronized, --calib-reps times (3); the measured seconds per launch
     calib = {}
     XT["on"] = False  # calib and the chunks run the main ops; the --heavy-x window turns them back on (step())
     for p in parts:
         ts = []
-        for _ in range(3):
+        for _ in range(max(a.calib_reps, 1)):
             c0 = time.time()
             check(p, FN[p]())
             ttnn.synchronize_device(m)

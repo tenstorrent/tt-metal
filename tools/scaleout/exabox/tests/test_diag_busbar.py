@@ -80,9 +80,9 @@ class BusbarCase(SensorCase):
     def _load(self, kind):
         return lambda _tt_metal, _s: ([sys.executable, "-c", self.loads.get(kind, "print('ok')")], {})
 
-    def run_stage(self, steps, hook=None):
+    def run_stage(self, steps, hook=None, **kw):
         phase = Phase(name="busbar")
-        busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02)
+        busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw)
         return phase, {c.name: c for c in phase.checks}
 
 
@@ -542,6 +542,16 @@ class TestStage(BusbarCase):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
         _, by = self.run_stage(STEPS[:1])
         self.assertEqual(by["busbar_quiet_clock"].parts, [format_bdf(BDFS[2])])
+
+    def test_a_smoke_quiet_cap_replaces_the_long_wait_and_is_logged_not_warned(self):
+        (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
+        with mock.patch.object(busbar, "QUIET_CAP_S", 600), mock.patch.object(busbar, "log") as log:
+            t0 = time.monotonic()
+            phase, by = self.run_stage(STEPS[:1], quiet_cap_s=0.05)
+        self.assertLess(time.monotonic() - t0, 30)  # not the 600 s cap
+        self.assertNotIn("busbar_quiet_clock", by)
+        self.assertIn(format_bdf(BDFS[2]), " ".join(str(c.args[0]) for c in log.call_args_list))
+        self.assertEqual(by["busbar_burst1"].status, PASS)
 
     def test_link_change_is_a_warn(self):
         dev = (self.sys / "bus" / "pci" / "devices" / BDFS[1]).resolve()

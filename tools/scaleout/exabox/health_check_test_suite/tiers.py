@@ -265,7 +265,7 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
 
     def load(parts: str) -> tuple[str, ...]:
         n_ = ("--heavy-n", str(n), "--heavy-pcie-mb", "16", "--pcie-every", "1")
-        return ("--parts", parts, "--cqs", "2", *n_, *burst)
+        return ("--parts", parts, "--cqs", "2", *n_, *burst, *(("--calib-reps", "1") if mode == "smoke" else ()))
 
     def ub0(q: int, b: int, *extra: str) -> tuple[str, ...]:
         quiet = ("--wait-quiet-min", "0", "--idle-s", str(q), "--burst-s", str(b))
@@ -445,6 +445,13 @@ def _validate() -> None:
         raise ValueError("tiers.py: " + "; ".join(problems))
 
 
+def smoke_cut(tier: Tier) -> Tier:
+    """*tier* as a smoke run takes it: its first pre-test reset only (every reset the tier lists is the same
+    tt-smi call, so the tier's three glx_resets and the retest reset repeat one code path), and no retest. The tests,
+    the bus-bar stage, the links stage and the post-test reset stay."""
+    return replace(tier, resets=tier.resets[:1], retest=())
+
+
 STAGE_CONFIG_KEYS = (
     "busbar_steps",
     "busbar_parts",
@@ -461,6 +468,7 @@ STAGE_CONFIG_KEYS = (
     "brick_mux",
     "cpld_dump",
     "galaxy_dir",
+    "smoke",
 )
 
 
@@ -468,8 +476,10 @@ def stage_config(text: str) -> dict:
     """--stage-config's JSON object: a caller's knobs as data, each key optional (HEALTH_CHECK.md, "Stage config").
     busbar_steps (a list of Step fields) replaces the tier's bus-bar steps; busbar_parts ("smoke", "plain" or "full",
     or an object of that "mode" and parts_plan()'s PART_KNOBS) replaces them with parts_plan() of that mode; galaxy_dir
-    (a directory) holds the part programs in place of galaxy/, for a caller that keeps its own copies. A key or value
-    it does not know is a ValueError, so a typo stops the run before any stage."""
+    (a directory) holds the part programs in place of galaxy/, for a caller that keeps its own copies. smoke (true or
+    false; true whenever busbar_parts' mode is "smoke") is the smoke knob: run_diag then takes the tier through
+    smoke_cut(), caps each bus-bar quiet at SMOKE_S, and runs the links stage's tests for their first round only.
+    A key or value it does not know is a ValueError, so a typo stops the run before any stage."""
     cfg = json.loads(text)
     if not isinstance(cfg, dict):
         raise ValueError("--stage-config: not a JSON object")
@@ -505,6 +515,8 @@ def stage_config(text: str) -> dict:
     if "busbar_parts" in cfg:
         bp = cfg.pop("busbar_parts")
         mode, knobs = (bp, {}) if isinstance(bp, str) else (bp.get("mode"), bp) if isinstance(bp, dict) else (None, {})
+        if mode == "smoke":
+            cfg["smoke"] = True
         if "busbar_steps" in cfg or not isinstance(mode, str) or mode not in BUSBAR_STEPS:
             bad.append(
                 f"busbar_parts (one of {', '.join(BUSBAR_STEPS)}, or an object of its mode and knobs; not with busbar_steps)"
@@ -534,6 +546,7 @@ def stage_config(text: str) -> dict:
     bad += [] if isinstance(cfg.get("start_clear_faults", False), bool) else ["start_clear_faults (true or false)"]
     bad += [] if isinstance(cfg.get("ipmitool", ""), str) else ["ipmitool (a command)"]
     bad += [] if isinstance(cfg.get("site_data", ""), str) else ["site_data (a path)"]
+    bad += [] if isinstance(cfg.get("smoke", False), bool) else ["smoke (true or false)"]
     bad += [] if isinstance(cfg.get("brick_mux", False), bool) else ["brick_mux (true or false)"]
     bad += [] if isinstance(cfg.get("cpld_dump", ""), str) else ["cpld_dump (a path)"]
     if bad:

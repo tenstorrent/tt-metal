@@ -317,9 +317,11 @@ def run_busbar(
     sys_root: Path = SYS,
     period: float = sensors.POLL_S,
     gdir: Path | None = None,
+    quiet_cap_s: float | None = None,
 ) -> None:
     """Run the bus-bar steps into ``phase``. The bricks are read once at idle; the poll reads only HSCs. A part step
-    runs its program from ``gdir`` (the caller's stage config galaxy_dir, else galaxy/)."""
+    runs its program from ``gdir`` (the caller's stage config galaxy_dir, else galaxy/). *quiet_cap_s* (smoke) caps
+    each step's clock-checked quiet in place of QUIET_CAP_S: a chip still over QUIET_MHZ then is logged, not a WARN."""
     if dry_run:
         for st in steps:
             _add(phase, BUSBAR + st.name, SKIP, f"(dry) {st.load} {st.load_s} s")
@@ -342,7 +344,7 @@ def run_busbar(
         tp = sensors.read_power(bmc, bricks=False)  # trips already latched before the stage are not new
         pre = {k: set(h.flags) for k, h in tp.hsc.items() if h} if tp else {}
         poller.start()
-        _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir)
+        _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir, quiet_cap_s)
     finally:
         poll_stop.set()
         if poller.is_alive():
@@ -355,7 +357,7 @@ def run_busbar(
         os.kill(os.getpid(), signal.SIGTERM)  # the run was asked to end: pass it on, no later stage starts
 
 
-def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir=None) -> None:
+def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir=None, quiet_cap_s=None) -> None:
     bdfs = sysfs_chip_bdfs(sys_root)
     _, missing0 = recount_chips(sys_root)
     links0, boot0 = links(sys_root), boot_id()
@@ -368,8 +370,13 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             call_hook(hook, "after", st.name, "skip", logs_dir, False, tt_metal)
             continue
         poll.step = f"{st.name} quiet"
-        hot = wait_quiet(stop, sys_root)
-        if hot:
+        hot = wait_quiet(stop, sys_root, quiet_cap_s)
+        if hot and quiet_cap_s is not None:
+            log(
+                f"busbar {st.name}: AICLK over {QUIET_MHZ} MHz at the {quiet_cap_s:g} s quiet cap (smoke): "
+                + ", ".join(hot)
+            )
+        elif hot:
             why = f"AICLK still over {QUIET_MHZ} MHz after {QUIET_CAP_S} s before {st.name}: {', '.join(hot)}"
             _add(phase, BUSBAR_QUIET_CLOCK, WARN, why, parts=hot, ip="asic")
         stop.wait(st.quiet_s)

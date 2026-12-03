@@ -31,7 +31,15 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
-from tiers import DEPRECATED_TIER_ALIASES, TIERS, Step, parts_plan, select_stages, stage_config  # noqa: E402
+from tiers import (  # noqa: E402
+    DEPRECATED_TIER_ALIASES,
+    TIERS,
+    Step,
+    parts_plan,
+    select_stages,
+    smoke_cut,
+    stage_config,
+)
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -279,11 +287,52 @@ class TestStageConfig(unittest.TestCase):
 
     def test_busbar_parts_selects_a_mode_of_the_galaxy_parts(self):
         for mode in ("smoke", "plain", "full"):
-            self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), {"busbar_steps": parts_plan(mode)})
+            want = {"busbar_steps": parts_plan(mode)}
+            want |= {"smoke": True} if mode == "smoke" else {}
+            self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), want)
         cfg = stage_config(
             '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
         )
         self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
+
+    def test_smoke_calibrates_each_load_part_once_and_other_modes_keep_the_default(self):
+        for mode in ("smoke", "plain", "full"):
+            loads = [st.argv for st in parts_plan(mode) if st.argv and st.argv[0] == "chunk_load.py"]
+            self.assertEqual(len(loads), 2, mode)
+            for argv in loads:
+                if mode == "smoke":
+                    self.assertEqual(argv[argv.index("--calib-reps") + 1], "1")
+                else:
+                    self.assertNotIn("--calib-reps", argv, mode)
+
+    def test_smoke_is_derived_from_the_smoke_parts_or_given_directly(self):
+        self.assertTrue(stage_config('{"busbar_parts": {"mode": "smoke", "heavy_s": 5}}')["smoke"])
+        self.assertTrue(stage_config('{"smoke": true}')["smoke"])
+        self.assertNotIn("smoke", stage_config('{"busbar_parts": {"mode": "plain"}}'))
+        with self.assertRaises(ValueError):
+            stage_config('{"smoke": "yes"}')
+
+    def test_smoke_cut_keeps_one_pre_test_reset_and_drops_the_retest(self):
+        weekly = TIERS["weekly"]
+        self.assertGreater(len(weekly.resets), 1)
+        self.assertTrue(weekly.retest)
+        cut = smoke_cut(weekly)
+        self.assertEqual((cut.resets, cut.retest), (weekly.resets[:1], ()))
+        self.assertEqual(cut.post_test_resets, weekly.post_test_resets)  # the end reset stays
+        self.assertEqual((cut.load_mode, cut.links), (weekly.load_mode, weekly.links))
+
+    def test_a_smoke_run_resets_once_and_skips_the_retest(self):
+        import diag_runner
+
+        with mock.patch.object(diag_runner, "reset_loop") as pre, mock.patch.object(
+            diag_runner, "run_retest"
+        ) as retest:
+            run_weekly(stage_config={"smoke": True}, tt_smi_path="/usr/bin/true", skip_triage=True)
+            self.assertEqual(len(pre.call_args.args[1]), 1)
+            retest.assert_not_called()
+            pre.reset_mock()
+            run_weekly(tt_smi_path="/usr/bin/true", skip_triage=True)
+            self.assertEqual(len(pre.call_args.args[1]), len(TIERS["weekly"].resets))
 
     def test_bad_parts_are_refused(self):
         part = '{"name": "p", "quiet_s": 0, "load": "%s", "load_s": 5, "argv": %s}'
