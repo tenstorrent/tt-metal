@@ -522,6 +522,9 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
 
 /**
  * @brief Every Phase 1 host's usable cores on rank 0, keyed by gethostname(); other ranks get an empty map.
+ *
+ * Several Phase 1 processes can share a host, as in mock mode, and each reports that host's cores, so a host keeps
+ * the first report.
  */
 std::map<std::string, std::vector<int>> gather_host_cores(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
@@ -536,10 +539,11 @@ std::map<std::string, std::vector<int>> gather_host_cores(
         std::istringstream fields(entry);
         std::string hostname;
         fields >> hostname;
-        auto& cores = host_cores[hostname];
+        std::vector<int> cores;
         for (int core = 0; fields >> core;) {
             cores.push_back(core);
         }
+        host_cores.emplace(hostname, std::move(cores));
     }
     return host_cores;
 }
