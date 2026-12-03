@@ -45,6 +45,9 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+SWITCH = (
+    os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1"
+)  # exact user switches: run B's final carries kept in bf16 switch halos
 RINGLOAD = (
     os.environ.get("PSTORE_RINGLOAD", "0") == "1"
 )  # ST-3: P's carry at h from the rings on device vs load_host + a chunk at h
