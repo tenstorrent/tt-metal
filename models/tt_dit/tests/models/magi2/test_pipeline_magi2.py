@@ -1455,15 +1455,16 @@ def test_refiner_attn_bench(mesh_device):
     for var in variants:
         h, gx, gy = int(var.get("h", 4)), int(var.get("gx", 8)), int(var.get("gy", 8))
         bm = int(var.get("bm", 8))
-        natural = RefinerWindowLayout(g, lay.sp).bps
-        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm))
+        bs = int(var.get("bs", SPARSE_BLOCK))  # a45: block size (Q chunk); 128 = one block per window
+        natural = RefinerWindowLayout(g, lay.sp, block=bs).bps
+        rows = RefinerWindowLayout(g, lay.sp, blocks_per_shard=bm * math.ceil(natural / bm), block=bs)
         kc = int(var.get("kc", 0)) or max(SPARSE_BLOCK, math.ceil(rows.rows_per_shard / 64 / 64) * 64)
         qbp = int(var["qbp"]) if "qbp" in var else None
         tag = ",".join(f"{a}={b}" for a, b in var.items())
         os.environ["TT_SPARSE_RING_KV_CHAINS"] = var.get("ch", "1")  # a45 op switch (keyed in the program hash)
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
-            pc, comp, off = sdpa_setup(mesh_device, q_chunk=SPARSE_BLOCK, k_chunk=kc, reserve="column", worker=(gx, gy))
+            pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))
             dev = []
             for t in (q_t, k_t, v_t):
                 host = rows.to_rows(t[:h].to(torch.bfloat16))  # [sp, h, rps, D]
@@ -1478,7 +1479,7 @@ def test_refiner_attn_bench(mesh_device):
                       multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(lay.sp_axis),
                       num_links=ccl.num_links, cluster_axis=lay.sp_axis, mesh_device=mesh_device,
                       topology=ccl.topology, subdevice_id=ccl.ccl_sub_device_id, ccl_core_grid_offset=off,
-                      use_column_major_ccl=True, block_counts=routing["block_counts"])  # fmt: skip
+                      use_column_major_ccl=True, block_counts=routing["block_counts"], block_size=bs)  # fmt: skip
             if qbp is not None:
                 kw["q_blocks_per_pass"] = qbp
             call = lambda: ttnn.transformer.sparse_ring_sdpa(dev[0], dev[1], dev[2], routing["block_mask"], **kw)  # noqa: E731

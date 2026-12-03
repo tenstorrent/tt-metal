@@ -327,17 +327,20 @@ class RefinerWindowLayout:
     worker core to hold the same number of Q blocks when only one fits in L1 per pass (the full refiner: 1024-token K
     pieces), so heads x blocks_per_shard must divide evenly over the worker cores."""
 
-    def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None):
-        self.geometry, self.sp = geometry, sp
+    def __init__(self, geometry: RefinerWindowGeometry, sp: int, blocks_per_shard: int | None = None,
+                 block: int = SPARSE_BLOCK):  # fmt: skip
+        """`block`: tokens per sparse block (the op's block_size and Q chunk; a45: 128 = one block per window)."""
+        self.geometry, self.sp, self.block = geometry, sp, block
         g = geometry
-        bpw = math.ceil(int(g.block_len.max()) / SPARSE_BLOCK)
-        n_tail_blocks = math.ceil(g.n_tail / SPARSE_BLOCK)
+        B = block
+        bpw = math.ceil(int(g.block_len.max()) / B)
+        n_tail_blocks = math.ceil(g.n_tail / B)
         n_blocks = g.n_windows * bpw + n_tail_blocks
         self.bps = math.ceil(n_blocks / sp)
         if blocks_per_shard is not None:
             assert blocks_per_shard >= self.bps, f"{blocks_per_shard} blocks per shard < the {self.bps} needed"
             self.bps = blocks_per_shard
-        self.rows_per_shard = self.bps * SPARSE_BLOCK
+        self.rows_per_shard = self.bps * B
         self.nb_pad = TILE * math.ceil(self.bps / TILE)
         self.padded_len = sp * self.rows_per_shard
 
@@ -346,17 +349,17 @@ class RefinerWindowLayout:
         window_of_block = torch.full((sp * self.bps,), -1, dtype=torch.int64)
         for j in range(bpw):
             blk = torch.arange(g.n_windows) * bpw + j
-            start[blk] = g.block_start + j * SPARSE_BLOCK
-            count[blk] = (g.block_len - j * SPARSE_BLOCK).clamp(0, SPARSE_BLOCK)
+            start[blk] = g.block_start + j * B
+            count[blk] = (g.block_len - j * B).clamp(0, B)
             window_of_block[blk] = torch.arange(g.n_windows)
         tail0 = g.n_windows * bpw
         for j in range(n_tail_blocks):
-            start[tail0 + j] = g.n_video + j * SPARSE_BLOCK
-            count[tail0 + j] = min(SPARSE_BLOCK, g.n_tail - j * SPARSE_BLOCK)
+            start[tail0 + j] = g.n_video + j * B
+            count[tail0 + j] = min(B, g.n_tail - j * B)
         self.block_count = count
 
         # Row r (global, shard-major) -> refiner token index, -1 for pad rows.
-        offs = torch.arange(SPARSE_BLOCK)
+        offs = torch.arange(B)
         token = start[:, None] + offs[None, :]
         token[offs[None, :] >= count[:, None]] = -1
         self.token_of_row = token.reshape(-1)
@@ -415,7 +418,7 @@ class RefinerWindowLayout:
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
         )
         counts = _replicated(self.counts, mesh_device, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        return {"block_mask": mask, "block_counts": counts}
+        return {"block_mask": mask, "block_counts": counts, "_block": self.block}
 
 
 def refiner_window_attention(
@@ -457,5 +460,6 @@ def refiner_window_attention(
         subdevice_id=ccl_manager.ccl_sub_device_id,
         ccl_core_grid_offset=ccl_core_grid_offset,
         use_column_major_ccl=True,
+        block_size=routing.get("_block", SPARSE_BLOCK),
         block_counts=routing["block_counts"],
     )
