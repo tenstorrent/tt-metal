@@ -108,7 +108,7 @@ struct Plan {
     uint32_t pilot_cols = 1;
     uint32_t gather_rows = 1;
     bool exact_moments = false;
-    // Float32 input: x - k in fp32 on the SFPU, k with 9 explicit mantissa bits (accurate at any mean). Off on an
+    // Float32 input: x - k in fp32 on the SFPU, k the full Float32 sample (accurate at any mean). Off on an
     // interleaved input where its Float32 pilot rows push the shape off every L1 plan: the FPU shifts x as tf32 by a
     // bf16 k there. Always on for a sharded Float32 input.
     bool sfpu_shift = false;

@@ -9,8 +9,8 @@ The shapes are native's GN_SHARDED_SHAPES (test_group_norm_sharded_all_config), 
 native's grid: shard = (N*H*W / grid_x, C / grid_y), height-sharded when grid_y = 1. Native's grid_x splits the rows
 and grid_y splits C, which is this suite's "COL" placement (grid_x rows, grid_y channels).
 
-The sharded kernels run the interleaved Float32 path on the shard: the SFPU shift (x - k in fp32, the pilot k with 9
-explicit mantissa bits), the exact hi / lo moments, a lossless ROW_MAJOR tilize (UnpackToDestFp32, staged rows too)
+The sharded kernels run the interleaved Float32 path on the shard: the SFPU shift (x - k in fp32, the pilot k the
+full Float32 sample), the exact hi / lo moments, a lossless ROW_MAJOR tilize (UnpackToDestFp32, staged rows too)
 and the centred normalize. The planner must pick that path for every sharded Float32 input (sfpu_shift).
 
 Reference: GroupNorm in fp64 of the quantized input and gamma / beta; bar TOLERANCES[float32] as for the interleaved

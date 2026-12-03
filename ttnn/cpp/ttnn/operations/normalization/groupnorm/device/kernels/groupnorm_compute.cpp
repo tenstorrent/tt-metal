@@ -603,8 +603,8 @@ sfpi_inline void moments_finish_sfpu(const int shift, const int base, const int 
 // Float32 input (SFPU_SHIFT): the shift x - k on the SFPU, in fp32.
 // x is copied to DEST from cb_input_f32 (UnpackToDestFp32: all 23 mantissa bits) and -k from cb_pilot_rows (Float32,
 // UnpackToDestFp32; the reader writes -k into rows 0..3 of faces 0 / 1, so row-group 0 of each face / parity is the
-// -k vector of that face's 8 columns of one parity). k is the pilot sample with 9 explicit mantissa bits
-// (reader K32_MASK): the root's -k matmul reads k as an srcA multiply operand, which keeps implicit + 9 bits.
+// -k vector of that face's 8 columns of one parity). k is the full Float32 pilot sample, so a constant group shifts
+// to exactly 0; the root's -k matmul reads it as tf32, which only reaches mean (b', unused: every group is centred).
 // An SFPU vector at sfpi index 8 * face + 2 * row_group + parity holds 4 rows x 8 columns (one parity) of a face;
 // faces F and F + 2 share columns, so all 8 of their vectors of one parity pair with the same -k vector.
 
@@ -1239,8 +1239,9 @@ constexpr uint32_t E_IDX = 2 * NU;             // e's page
 // RAW LLK (bypasses compute_kernel_lib::matmul_block + a finalize PostComputeFn): the helper acquires DEST
 // itself after its input waits, so nothing can be staged in the DEST window ahead of the gathered partials; the k
 // tile had to be a fully replicated UnpackToDestFp32 copy issued after the matmul. Here the matmul init and the k
-// product (-1 tile x [k row; zero rows] = -k on every row, exact: k is a bf16 value) run before the gather wait, and
-// the sum uses the resident -1 tile as in0 (no ones tiles), so -S1' / -Q2 / -k feed the finalize with -inv_n.
+// product (-1 tile x [k row; zero rows] = -k on every row; exact for a bf16 k, tf32 for the SFPU shift's Float32 k,
+// which only mean / b' sees) run before the gather wait, and the sum uses the resident -1 tile as in0 (no ones
+// tiles), so -S1' / -Q2 / -k feed the finalize with -inv_n.
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
 // in cb_stats_out (2 pages per image, image order).
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {

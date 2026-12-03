@@ -35,8 +35,8 @@
 // Formats: the input is bf16 or Float32 (IN_TILE_BYTES; a sharded Float32 input always has SFPU_SHIFT), gamma /
 // beta bf16 or Float32 (AFF_ELEM), ROW_MAJOR or TILE (AFF_TILE: row 0 of each (1, C) tile carries the values, read
 // as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is bf16, except for a Float32 input with
-// compute's SFPU shift (SFPU_SHIFT): there it is the sample truncated to 9 explicit mantissa bits (K32_MASK), and the
-// pilot rows are Float32 with -k on rows 0..3. The group map and -1 tile stay bf16; the affine maps take gamma /
+// compute's SFPU shift (SFPU_SHIFT): there it is the full Float32 sample, and the pilot rows are Float32 with -k on
+// rows 0..3. The group map and -1 tile stay bf16; the affine maps take gamma /
 // beta's format (cb_gamma_rows page = AMAP_TILE_BYTES).
 //
 // Raw stores: map / affine-map one-hot stores and pilot row-0 copies have no helper
@@ -215,12 +215,14 @@ void kernel_main() {
 
     // Input element bytes (bf16 2, Float32 4; bfloat8_b: its 1-byte mantissa, the exponents sit in the tile header).
     constexpr uint32_t IN_ELEM = IN_BFP8 ? 1 : IN_TILE_BYTES / 1024;
-    // Float32 input with compute's SFPU shift: k keeps the sample's sign, exponent and top 9 mantissa bits, so it is
-    // exact wherever it goes: an srcA multiply operand (the root's -k matmul) keeps implicit + 9 bits, and compute
-    // shifts x by it in fp32 on the SFPU. Without it (a Float32 plan whose Float32 pilot rows miss L1), k is bf16.
+    // Float32 input with compute's SFPU shift: k is the sample itself, all 23 mantissa bits. Compute shifts x by it in
+    // fp32 on the SFPU (pass 1 and the centred pass 2), so x - k is exact near the pilot and 0 on a constant group; a
+    // k truncated by ~2^-10 |x| would leave a constant group a nonzero d whose normalize does not cancel, and Sigma d^2
+    // overflows fp32 for |x| past ~1e20. The root's -k matmul reads k as tf32, which only reaches mean, i.e. b' of the
+    // folded normalize; under the SFPU shift every group is centred (b''), so nothing consumes it. Without the SFPU
+    // shift (a Float32 plan whose Float32 pilot rows miss L1), k is bf16.
     constexpr bool F32_IN = get_compile_time_arg_val(reader_ct::SFPU_SHIFT) != 0;
     static_assert(!F32_IN || (!IN_BFP8 && IN_ELEM == 4), "the SFPU shift runs on Float32 input only");
-    constexpr uint32_t K32_MASK = 0xFFFFC000u;
     constexpr uint32_t IN_HDR_BYTES = IN_BFP8 ? BFP8_EXP_BYTES : 0;  // ahead of face 0's elements
     constexpr uint32_t IN_FACE_BYTES = IN_BFP8 ? BFP8_FACE_BYTES : IN_TILE_BYTES / 4;
     constexpr uint32_t TILE_SEGMENT_BYTES = 32 * IN_ELEM;  // 32 channels of one stick
@@ -289,7 +291,7 @@ void kernel_main() {
     const uint32_t first_resident = num_chunks - K;
     const uint32_t staging = get_write_ptr(cb_affine_staging);
     volatile tt_l1_ptr uint16_t* sv = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(staging);
-    // k per group lane (bf16 bits; Float32 input: K32 bits): pilot rows, group shift and (RM staged) the k stick are
+    // k per group lane (bf16 bits; SFPU shift: Float32 bits): pilot rows, group shift and (RM staged) the k stick are
     // built from it.
     uint32_t kv[MAX_LANES];
 
@@ -637,7 +639,7 @@ void kernel_main() {
         noc_async_read_barrier();
         for (uint32_t l = la; l < lb; ++l) {
             if constexpr (F32_IN) {
-                kv[l] = ((static_cast<uint32_t>(sv[kv[l] + 1]) << 16) | sv[kv[l]]) & K32_MASK;
+                kv[l] = (static_cast<uint32_t>(sv[kv[l] + 1]) << 16) | sv[kv[l]];
             } else {
                 kv[l] = sv[kv[l]];
             }
@@ -748,7 +750,7 @@ void kernel_main() {
                     IS_RM ? c * IN_ELEM
                           : (c >> 5) * PILOT_TILE_STAGE + ((c >> 4) & 1) * ROW0_READ_BYTES + (c & 15) * IN_ELEM;
                 if constexpr (F32_IN) {
-                    kv[l] = ((static_cast<uint32_t>(sv[(byte >> 1) + 1]) << 16) | sv[byte >> 1]) & K32_MASK;
+                    kv[l] = (static_cast<uint32_t>(sv[(byte >> 1) + 1]) << 16) | sv[byte >> 1];
                 } else {
                     kv[l] = sv[(byte + IN_ELEM - 2) >> 1];
                 }
