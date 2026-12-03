@@ -177,3 +177,14 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 
 **Outcome**: `test_flux_noc_trid_hygiene.py` resolved each FLUX form's op as `ttnn.operations.g6_<op>` and failed with `ModuleNotFoundError` when that sibling g6 op is absent from this tree (`g6_fill`, `g6_concat`, ...) or only partly present (`g6_pad.py` / `g6_unsqueeze.py` without their descriptor modules). It now finds `g6_<op>` in the package or its same-name submodule, and skips forms whose op is absent or partial here. The `permute` form still runs and is never skipped. Result: 42 passed, 34 skipped. Full golden suite 39/39.
+
+
+### [ ] Refinement 9 — g6_permute takes a dims list shorter than the tensor rank (last 2 refused calls of ttnn's own tests)
+
+**Type**: feature
+
+**Goal**: after Refinement 8, ttnn's own unit tests that call `ttnn.permute` still make 2 calls that `g6_permute` refuses with `DimsError: g6_permute: The number of dimensions in the tensor input does not match the length of the desired ordering: dims (0, 1, 2) has 3 entries, the tensor has rank 4`, and that `ttnn.permute` answers. Every call must be answered by `g6_permute` itself.
+
+**Task**: find the ttnn tests that call `ttnn.permute` with a dims list whose length differs from the tensor rank (search `tests/ttnn/unit_tests/operations/**` for permute calls whose dims have fewer entries than the input rank), work out from the tests exactly what ttnn returns for them (values, shape, padded shape, dtype, layout, memory config), and make `g6_permute` return the same with its own program. Add the forms to `test_g6_permute_ttnn_calls.py`. Do not call `ttnn.permute` or any other native ttnn op.
+
+**Done when**: those forms are in `test_g6_permute_ttnn_calls.py` and pass against `ttnn.permute`'s output; the golden suite and unit tests of `g6_permute` pass on healthy chips; no case that is faster than stock today becomes slower; `grep -n "ttnn.permute(" ttnn/ttnn/operations/g6_permute/*.py` finds no call.
