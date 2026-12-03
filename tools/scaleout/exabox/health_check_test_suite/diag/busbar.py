@@ -261,6 +261,11 @@ def numeric_pinpoint(tt_metal: Path, bad: dict[str, str], out: Path, gdir: Path 
     return [ln for ln in r.stdout.splitlines() if ln.startswith("NUMERIC-PINPOINT ")]
 
 
+def ccl_error(lines: list[str]) -> bool:
+    """True when a CCL or hang error (not a logged info line) is in *lines*."""
+    return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in lines)
+
+
 def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
     """True when a failed part step is a CCL failure: chunk_sched's per-chip numeric over its rows names CCL parts
     alone on every chip that mismatched, or a CCL or hang error is in the part's own last lines, which count whatever
@@ -271,7 +276,7 @@ def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
     bad = [c for c in sched.numeric(verifies).values() if c["parts"] or c["mismatched"]]
     if bad and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad):
         return True
-    return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in tail)
+    return ccl_error(tail)
 
 
 def _add(phase: Phase, name: str, status: str, details: str, **kw) -> None:
@@ -371,21 +376,22 @@ def boot_time() -> float:
 def check_last_boot(phase: Phase, logs_dir: Path) -> None:
     """A leg file left by another boot that started before the leg's end: the host rebooted during that leg. It is a FAIL
     only when this run (logs_dir) wrote the leg; a leg of an earlier run is reported as carried over (WARN). A later
-    boot: a killed run left the file or the host stayed off past the leg's end (WARN)."""
+    boot (a killed run left the file, or the host stayed off past the leg's end) is a WARN either way."""
     try:
         leg = json.loads(LEG_FILE.read_text())
     except (OSError, ValueError):
         return
     if leg.get("boot_id") and leg["boot_id"] != boot_id():
         name = leg.get("leg", "?")
-        if leg.get("run") != str(logs_dir):
+        if boot_time() > leg.get("until", float("inf")):
+            why = f"host booted after {name}'s window; see SEL"
+            _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
+        elif leg.get("run") != str(logs_dir):
             why = f"host rebooted during {name} of an earlier run (carried over, not this run's power virus); see SEL"
             _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
-        elif boot_time() <= leg.get("until", float("inf")):
+        else:
             why = f"host rebooted during {name} -> POWER: PSU/feed, see SEL"
             _add(phase, BUSBAR_REBOOT, FAIL, why, data=leg, ip="other", cause="POWER")
-        else:
-            _add(phase, BUSBAR_REBOOT, WARN, f"host booted after {name}'s window; see SEL", data=leg, ip="other")
     LEG_FILE.unlink(missing_ok=True)
 
 
@@ -530,8 +536,16 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             _add(phase, BUSBAR + st.name, WARN, f"stopped by SIGTERM at {st.name}")
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
-        gap = None if name or status == "ok" else setup_gap(cmd, proc, text)  # a hook's load has no command of ours
-        bad, fault = {} if gap else numeric_faults(text, bdfs), False
+        bad, fault = numeric_faults(text, bdfs), False
+        # a hardware finding wins over a setup error; a hook's load has no command of ours
+        hw = (
+            name
+            or status == "ok"
+            or bad
+            or part_fails
+            or (st.argv and link_fault(tail, logs_dir / st.name / "rows.jsonl", gdir))
+        )
+        gap = None if hw else setup_gap(cmd, proc, text)
         if gap:
             why = f"{st.load} could not run: {gap}"
             phase.add(setup_error(BUSBAR + st.name, why, **data))

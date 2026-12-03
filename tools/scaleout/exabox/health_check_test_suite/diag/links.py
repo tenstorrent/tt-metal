@@ -23,9 +23,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S
+from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S, ccl_error
 from .common import emit_result, emit_running, kill_process_group, log
-from .eth_status import resolve_triage_python
 from .galaxy import format_bdf
 from .model import FAIL, PASS, SETUP_ERROR, SKIP, Check, Phase
 from .naming import chip, link_end
@@ -43,9 +42,7 @@ print(json.dumps({"bdfs": {int(k): v for k, v in cd.get_chip_pci_bdfs().items()}
 
 def discover(tt_metal: Path) -> dict:
     """UMD's chips and links, read in a child process so this one holds no device: {"bdfs": {chip: bdf}, "links": ...}."""
-    out = subprocess.run(
-        [resolve_triage_python(tt_metal), "-c", DISCOVER], capture_output=True, text=True, timeout=SETUP_S, check=True
-    )
+    out = subprocess.run([sys.executable, "-c", DISCOVER], capture_output=True, text=True, timeout=SETUP_S, check=True)
     d = json.loads(out.stdout.strip().splitlines()[-1])
     return {
         "bdfs": {int(k): v for k, v in d["bdfs"].items()},
@@ -164,12 +161,10 @@ def _round(d: Path, r: list, disc: dict, seconds: int, tt_metal: Path, sys_root:
             if rc is None:
                 failed.append({**fail, "why": "hung"})
             elif rc:
-                # A kernel build error or a missing option is a gap in the install, not a fault of the pair's links.
-                m = (
-                    None
-                    if rc == DATA_MISMATCH_RC
-                    else SETUP_ERR.search((d / f"{fail['pair']}.log").read_text(errors="replace"))
-                )
+                # A kernel build error or a missing option is a gap in the install, not a fault of the pair's links,
+                # unless the log also shows a mismatch, a hang or a CCL error.
+                text = "" if rc == DATA_MISMATCH_RC else (d / f"{fail['pair']}.log").read_text(errors="replace")
+                m = None if ccl_error(text.splitlines()) else SETUP_ERR.search(text)
                 why = "data mismatch" if rc == DATA_MISMATCH_RC else f"rc {rc}"
                 failed.append({**fail, "why": why, **({"setup": m.group(0)[:200]} if m else {})})
     finally:

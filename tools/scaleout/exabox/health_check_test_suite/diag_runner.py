@@ -64,7 +64,7 @@ from diag.firmware import firmware_check  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.hsc import judge_hsc, read_hsc_status  # noqa: E402
 from diag.links import PAIR_S, SWEEP_S, SweepSkipped, name_chips, run_links  # noqa: E402
-from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
+from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
 from diag import common, resets  # noqa: E402
 from diag.resets import (  # noqa: E402
@@ -460,7 +460,7 @@ def overall_status(report: dict) -> str:
     gating = [p for p in report["phases"].values() if p.get("gates", True)]
     if FAIL in [p["status"] for p in gating]:
         return FAIL
-    setup = any((c.get("data") or {}).get("setup_error") for p in gating for c in p["checks"])
+    setup = any((c.get("data") or {}).get(SETUP_ERROR) for p in gating for c in p["checks"])
     return WARN if setup or WARN in [p["status"] for p in gating] else PASS
 
 

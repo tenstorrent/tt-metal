@@ -200,6 +200,17 @@ class TestPartRunner(PartCase):
         self.assertIn("NUMERIC FAIL 81:00.0", by["busbar_p1"].details)
         self.assertEqual(len(by["busbar_p1"].data["fails"]), 1)
 
+    def test_a_fail_line_beside_a_setup_line_is_still_a_fail(self):
+        noise = "ModuleNotFoundError: No module named 'extra'"
+        step = self.prog(
+            "prog.py",
+            f"print({noise!r}); print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched'); raise SystemExit(1)",
+        )
+        _, by = self.run_stage((step,))
+        self.assertEqual(by["busbar_p1"].status, FAIL)
+        self.assertNotIn("setup_error", by["busbar_p1"].data)
+        self.assertIn("NUMERIC FAIL 81:00.0", by["busbar_p1"].details)
+
     def test_the_readback_lines_join_the_log_and_can_fail_the_step(self):
         step = self.prog("prog.py", "print('ok')")
         lines = ["QUIET FAIL tray 3: chip(s) not at idle clock", "NUMERIC PASS tray 1"]
@@ -403,6 +414,12 @@ class TestStage(BusbarCase):
                 self.assertIn("rebooted during pv of an earlier run (carried over", c.details)
                 self.assertNotIn("POWER", c.details + c.cause)
 
+    def test_a_leg_of_an_earlier_run_that_ended_before_the_boot_is_not_a_reboot_during_it(self):
+        leg = {"leg": "pv", "run": str(self.dir / "earlier-logs"), "boot_id": "boot-old", "until": 1}
+        (self.dir / "leg.json").write_text(json.dumps(leg))
+        c = self.run_stage(STEPS)[1]["busbar_reboot"]
+        self.assertEqual((c.status, c.details), (WARN, "host booted after pv's window; see SEL"))
+
     def test_a_missing_tool_is_a_setup_error_not_a_hardware_fail(self):
         gone = str(self.dir / "build_Release" / "unit_tests_didt_max_util")
         for step, load, cmd in (
@@ -428,6 +445,15 @@ class TestStage(BusbarCase):
                 _, by = self.run_stage(STEPS[:1])
                 self.assertEqual((by["busbar_burst1"].status, by["busbar_burst1"].ip), (SKIP, "other"))
                 self.assertIn(named, by["busbar_burst1"].data["setup_error"])
+
+    def test_a_hardware_finding_wins_over_an_incidental_setup_line(self):
+        noise = "ModuleNotFoundError: No module named 'extra'"
+        self.loads[
+            "didt"
+        ] = f"print({noise!r}); print('Device 5 output differs from the other chips'); raise SystemExit(1)"
+        _, by = self.run_stage(STEPS[:1])
+        self.assertEqual(by["busbar_numeric"].status, FAIL)
+        self.assertNotIn("setup_error", by["busbar_numeric"].data)
 
     def test_a_step_that_ended_ok_is_never_a_setup_error(self):
         self.loads["didt"] = "print('Failed to compile a spare kernel, retrying')"

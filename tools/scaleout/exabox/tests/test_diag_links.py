@@ -161,6 +161,20 @@ class TestPairTest(unittest.TestCase):
         self.assertIn("router_init.hpp", c.data["setup_error"])
         self.assertEqual(c.data["failed"], [])
 
+    def test_a_ccl_error_beside_a_setup_line_is_still_a_link_fault(self):
+        log = "ModuleNotFoundError: No module named 'extra'\nTimed out while waiting for active ethernet core"
+
+        def start(d, lab, idx, seconds, tt_metal):
+            (d / f"{lab}.log").write_text(log)
+            return FakeProc(1)
+
+        phase = Phase(name="links")
+        with mock.patch.object(links, "_start_pair", start):
+            failed = pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), sys_root=self.sys)
+        self.assertTrue(failed)
+        self.assertEqual(phase.checks[0].status, FAIL)
+        self.assertNotIn("setup_error", phase.checks[0].data)
+
     def test_a_data_mismatch_fails_naming_the_pair_and_both_chips(self):
         c, failed, _ = self.run_pairs({"02:00.0-03:00.0": 4})
         self.assertTrue(failed)
