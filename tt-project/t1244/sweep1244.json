@@ -1,0 +1,204 @@
+{
+ "note": "after the go check; not a candidate of RULE-1244.txt",
+ "rows": [
+  {
+   "cap": [
+    5.0,
+    0.9,
+    1.1
+   ],
+   "ex6_f1_missed": 11,
+   "ex6_frames": 14,
+   "ex6_misses": [
+    "B2: over232 +4.7pt",
+    "B3: sat x0.83, under24 -3.5pt",
+    "B4: sat x0.88",
+    "B6: sat x0.86",
+    "B7: sat x0.83, under24 -4.4pt",
+    "C2: over232 +4.2pt",
+    "C3: sat x0.85, under24 -5.8pt, over232 -4.1pt",
+    "C4: under24 +4.9pt",
+    "C5: sat x0.89",
+    "C6: sat x0.87, under24 -4.3pt",
+    "C7: sat x0.87, under24 -7.2pt"
+   ],
+   "ex6_largest_move": {
+    "luma": 5.324714660644531,
+    "spread": 0.09757788818103497,
+    "sat": -0.1694660228342999,
+    "dark": -7.155645461309524,
+    "bright": 4.682171533978175
+   },
+   "ex4_clamp_bites": 0,
+   "ex4_f2_missed": 0,
+   "ex4_frames": 7,
+   "ex4_moved": []
+  },
+  {
+   "cap": [
+    4.0,
+    0.92,
+    1.08
+   ],
+   "ex6_f1_missed": 9,
+   "ex6_frames": 14,
+   "ex6_misses": [
+    "B2: over232 +3.9pt",
+    "B3: sat x0.86, under24 -3.1pt",
+    "B6: sat x0.89",
+    "B7: sat x0.83, under24 -3.8pt",
+    "C2: over232 +3.4pt",
+    "C3: sat x0.85, under24 -5.3pt, over232 -4.3pt",
+    "C4: under24 +4.2pt",
+    "C6: sat x0.87, under24 -3.7pt",
+    "C7: sat x0.90, under24 -5.6pt"
+   ],
+   "ex6_largest_move": {
+    "luma": 4.264076232910156,
+    "spread": 0.07862803834964405,
+    "sat": -0.16650034578803363,
+    "dark": -5.632188585069443,
+    "bright": -4.29290287078373
+   },
+   "ex4_clamp_bites": 2,
+   "ex4_f2_missed": 1,
+   "ex4_frames": 7,
+   "ex4_moved": [
+    "clip 1: luma -0.21, spread x1.000, sat x1.000",
+    "clip 2: luma -0.00, spread x1.013, sat x0.999"
+   ]
+  },
+  {
+   "cap": [
+    3.0,
+    0.94,
+    1.06
+   ],
+   "ex6_f1_missed": 6,
+   "ex6_frames": 14,
+   "ex6_misses": [
+    "B3: sat x0.88",
+    "B7: sat x0.86, under24 -3.0pt",
+    "C3: sat x0.85, under24 -4.4pt, over232 -3.7pt",
+    "C4: under24 +3.5pt",
+    "C6: sat x0.87, under24 -3.3pt",
+    "C7: under24 -4.4pt"
+   ],
+   "ex6_largest_move": {
+    "luma": 3.2021026611328125,
+    "spread": -0.05999415409060971,
+    "sat": -0.15127266301958853,
+    "dark": -4.437449621775794,
+    "bright": -3.6614312065972223
+   },
+   "ex4_clamp_bites": 5,
+   "ex4_f2_missed": 2,
+   "ex4_frames": 7,
+   "ex4_moved": [
+    "clip 1: luma -1.22, spread x1.000, sat x1.000",
+    "clip 2: luma -0.01, spread x1.033, sat x0.998",
+    "clip 3: luma -0.14, spread x1.004, sat x1.000",
+    "clip 5: luma -0.27, spread x1.004, sat x1.000",
+    "clip 7: luma -0.17, spread x1.000, sat x1.000"
+   ]
+  },
+  {
+   "cap": [
+    2.5,
+    0.95,
+    1.05
+   ],
+   "ex6_f1_missed": 5,
+   "ex6_frames": 14,
+   "ex6_misses": [
+    "B3: sat x0.89",
+    "B7: sat x0.87",
+    "C3: sat x0.85, under24 -3.7pt",
+    "C6: sat x0.88",
+    "C7: under24 -3.5pt"
+   ],
+   "ex6_largest_move": {
+    "luma": 2.6870269775390625,
+    "spread": -0.05023962896410583,
+    "sat": -0.14706950949587616,
+    "dark": -3.719850570436508,
+    "bright": -2.8795030381944446
+   },
+   "ex4_clamp_bites": 7,
+   "ex4_f2_missed": 4,
+   "ex4_frames": 7,
+   "ex4_moved": [
+    "clip 1: luma -1.70, spread x1.000, sat x0.999",
+    "clip 2: luma +0.01, spread x1.044, sat x0.997",
+    "clip 3: luma -0.61, spread x1.013, sat x0.999",
+    "clip 4: luma +0.00, spread x1.010, sat x1.000",
+    "clip 5: luma -0.79, spread x1.013, sat x0.999",
+    "clip 6: luma +0.01, spread x1.000, sat x1.006",
+    "clip 7: luma -0.66, spread x1.000, sat x1.000"
+   ]
+  },
+  {
+   "cap": [
+    2.0,
+    0.96,
+    1.04
+   ],
+   "ex6_f1_missed": 4,
+   "ex6_frames": 14,
+   "ex6_misses": [
+    "B7: sat x0.88",
+    "C3: sat x0.88, under24 -3.1pt",
+    "C6: sat x0.90",
+    "C7: under24 -3.3pt"
+   ],
+   "ex6_largest_move": {
+    "luma": 2.1388092041015625,
+    "spread": -0.040002501234863486,
+    "sat": -0.12026551675685437,
+    "dark": -3.3245752728174587,
+    "bright": 2.096799820188492
+   },
+   "ex4_clamp_bites": 7,
+   "ex4_f2_missed": 7,
+   "ex4_frames": 7,
+   "ex4_moved": [
+    "clip 1: luma -2.20, spread x1.005, sat x1.013",
+    "clip 2: luma -0.02, spread x1.054, sat x1.003",
+    "clip 3: luma -1.14, spread x1.023, sat x0.999",
+    "clip 4: luma +0.02, spread x1.019, sat x1.002",
+    "clip 5: luma -1.26, spread x1.023, sat x1.000",
+    "clip 6: luma +0.00, spread x1.001, sat x1.016",
+    "clip 7: luma -1.16, spread x1.005, sat x1.004"
+   ]
+  },
+  {
+   "cap": [
+    1.0,
+    0.98,
+    1.02
+   ],
+   "ex6_f1_missed": 0,
+   "ex6_frames": 14,
+   "ex6_misses": [],
+   "ex6_largest_move": {
+    "luma": 1.1103439331054688,
+    "spread": -0.02030508279038923,
+    "sat": -0.0765031165612916,
+    "dark": -2.8326125372023814,
+    "bright": -1.252383277529761
+   },
+   "ex4_clamp_bites": 7,
+   "ex4_f2_missed": 7,
+   "ex4_frames": 7,
+   "ex4_moved": [
+    "clip 1: luma -3.15, spread x1.024, sat x1.048",
+    "clip 2: luma +0.69, spread x1.074, sat x1.022",
+    "clip 3: luma -2.09, spread x1.043, sat x1.029",
+    "clip 4: luma -0.42, spread x1.039, sat x1.030",
+    "clip 5: luma -2.24, spread x1.043, sat x1.031",
+    "clip 6: luma -0.64, spread x1.019, sat x1.042",
+    "clip 7: luma -2.15, spread x1.024, sat x1.034"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,82 @@
+the capped match at tighter caps: computed after the go check, not a candidate of RULE-1244.txt, judged by no rule here
+
+cap offset +-5.0, gains 0.90 .. 1.10: F1 misses on 11 of 14 ex6 frames; largest move luma +5.3, spread +10%, sat -17%, under24 -7.2pt, over232 +4.7pt
+    B2: over232 +4.7pt
+    B3: sat x0.83, under24 -3.5pt
+    B4: sat x0.88
+    B6: sat x0.86
+    B7: sat x0.83, under24 -4.4pt
+    C2: over232 +4.2pt
+    C3: sat x0.85, under24 -5.8pt, over232 -4.1pt
+    C4: under24 +4.9pt
+    C5: sat x0.89
+    C6: sat x0.87, under24 -4.3pt
+    C7: sat x0.87, under24 -7.2pt
+  ex4: a clamp bites on 0 of 7 frames; F2 misses on 0 (the fed picture against the pick's kept start picture)
+
+cap offset +-4.0, gains 0.92 .. 1.08: F1 misses on 9 of 14 ex6 frames; largest move luma +4.3, spread +8%, sat -17%, under24 -5.6pt, over232 -4.3pt
+    B2: over232 +3.9pt
+    B3: sat x0.86, under24 -3.1pt
+    B6: sat x0.89
+    B7: sat x0.83, under24 -3.8pt
+    C2: over232 +3.4pt
+    C3: sat x0.85, under24 -5.3pt, over232 -4.3pt
+    C4: under24 +4.2pt
+    C6: sat x0.87, under24 -3.7pt
+    C7: sat x0.90, under24 -5.6pt
+  ex4: a clamp bites on 2 of 7 frames; F2 misses on 1 (the fed picture against the pick's kept start picture)
+    clip 1: luma -0.21, spread x1.000, sat x1.000
+    clip 2: luma -0.00, spread x1.013, sat x0.999
+
+cap offset +-3.0, gains 0.94 .. 1.06: F1 misses on 6 of 14 ex6 frames; largest move luma +3.2, spread -6%, sat -15%, under24 -4.4pt, over232 -3.7pt
+    B3: sat x0.88
+    B7: sat x0.86, under24 -3.0pt
+    C3: sat x0.85, under24 -4.4pt, over232 -3.7pt
+    C4: under24 +3.5pt
+    C6: sat x0.87, under24 -3.3pt
+    C7: under24 -4.4pt
+  ex4: a clamp bites on 5 of 7 frames; F2 misses on 2 (the fed picture against the pick's kept start picture)
+    clip 1: luma -1.22, spread x1.000, sat x1.000
+    clip 2: luma -0.01, spread x1.033, sat x0.998
+    clip 3: luma -0.14, spread x1.004, sat x1.000
+    clip 5: luma -0.27, spread x1.004, sat x1.000
+    clip 7: luma -0.17, spread x1.000, sat x1.000
+
+cap offset +-2.5, gains 0.95 .. 1.05: F1 misses on 5 of 14 ex6 frames; largest move luma +2.7, spread -5%, sat -15%, under24 -3.7pt, over232 -2.9pt
+    B3: sat x0.89
+    B7: sat x0.87
+    C3: sat x0.85, under24 -3.7pt
+    C6: sat x0.88
+    C7: under24 -3.5pt
+  ex4: a clamp bites on 7 of 7 frames; F2 misses on 4 (the fed picture against the pick's kept start picture)
+    clip 1: luma -1.70, spread x1.000, sat x0.999
+    clip 2: luma +0.01, spread x1.044, sat x0.997
+    clip 3: luma -0.61, spread x1.013, sat x0.999
+    clip 4: luma +0.00, spread x1.010, sat x1.000
+    clip 5: luma -0.79, spread x1.013, sat x0.999
+    clip 6: luma +0.01, spread x1.000, sat x1.006
+    clip 7: luma -0.66, spread x1.000, sat x1.000
+
+cap offset +-2.0, gains 0.96 .. 1.04: F1 misses on 4 of 14 ex6 frames; largest move luma +2.1, spread -4%, sat -12%, under24 -3.3pt, over232 +2.1pt
+    B7: sat x0.88
+    C3: sat x0.88, under24 -3.1pt
+    C6: sat x0.90
+    C7: under24 -3.3pt
+  ex4: a clamp bites on 7 of 7 frames; F2 misses on 7 (the fed picture against the pick's kept start picture)
+    clip 1: luma -2.20, spread x1.005, sat x1.013
+    clip 2: luma -0.02, spread x1.054, sat x1.003
+    clip 3: luma -1.14, spread x1.023, sat x0.999
+    clip 4: luma +0.02, spread x1.019, sat x1.002
+    clip 5: luma -1.26, spread x1.023, sat x1.000
+    clip 6: luma +0.00, spread x1.001, sat x1.016
+    clip 7: luma -1.16, spread x1.005, sat x1.004
+
+cap offset +-1.0, gains 0.98 .. 1.02: F1 misses on 0 of 14 ex6 frames; largest move luma +1.1, spread -2%, sat -8%, under24 -2.8pt, over232 -1.3pt
+  ex4: a clamp bites on 7 of 7 frames; F2 misses on 7 (the fed picture against the pick's kept start picture)
+    clip 1: luma -3.15, spread x1.024, sat x1.048
+    clip 2: luma +0.69, spread x1.074, sat x1.022
+    clip 3: luma -2.09, spread x1.043, sat x1.029
+    clip 4: luma -0.42, spread x1.039, sat x1.030
+    clip 5: luma -2.24, spread x1.043, sat x1.031
+    clip 6: luma -0.64, spread x1.019, sat x1.042
+    clip 7: luma -2.15, spread x1.024, sat x1.034

@@ -74,3 +74,10 @@ that changes during the stream. (b1) needs a new reference picture on every hop.
 PICK = the smallest candidate that fits. No candidate fits: no device job, and this is the hand-off.
 If the pick misses on ex6 after its render and another candidate fits, that candidate may be rendered on ex6 inside
 the task's cap (4 blx04 jobs, 40 box-minutes in all), and on ex4 only if it holds on ex6; whether it was is said.
+
+Remark, 08:45 PST 2026-12-03 (after the CPU step; changes no clause): the go check ran (cpu1244.py, rows-1244.txt). No
+candidate fits. F1 misses on ex6 for (0), (a), (b2) and (b1): on 13, 11, 1 and 11 of the 13 different kept frames. The
+table in rows-1244.txt counts 14 hops (14, 11, 1 and 12 of 14), because the frame that ends clip 1 is the same file in
+chains B and C. F2 holds for (0), (a) and (b2) (7 of 7 ex4 pictures identical to the pick's kept start pictures) and
+misses for (b1) on 6 of 7. So, by "No candidate fits: no device job", nothing was rendered. after1244.py and
+sweep1244.py ran after this check; they are not candidates of this rule and nothing here judges them.
