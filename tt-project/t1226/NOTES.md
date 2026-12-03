@@ -39,9 +39,42 @@ Rule written before any clip: `RULE-EXT.txt` (04:33 PST 12-03, sha256 3a00bdcc82
 - Task 1205's notes to sulphur went out (0518899e14029d27, f3feedce75cff822): mine is the second, with only the new rows,
   the pair and the proposal (or what fails).
 
-## Next step
-1. When `/home/smarton/fasth3/data/t1226/out/lxhc/lxhc-mlev085-k16.json` exists: fold (a) on CPU, look at stills 8/12/16
-   and the joins, `ttp note` rows first, ONE `ttp notify` starting 'pick over 16 clips:'.
-2. When `chain1226a.done` exists: fold ex6's two rows, the same-noise pair, 1220's refold, REPORT.md line P and STATE.txt.
-3. The second note to sulphur (reply to fd77ed7fa3f37dac): proposal if both hold, else the rows and what fails.
-4. `ttp obligation receipt o473`, result.json.
+## State at 05:26 PST 12-03 (run 4472)
+- Jobs: 418 (chain1226a.1, exit 7 = resumable, 474.2 s = 7.9 box-minutes, 19 clips kept: A 9-16, B 1-8, C 2);
+  423 (chain1226a.2, queued 05:14 PST behind jobs of tasks 1200 and the quad run: renders C 3-8). Used 2 of 6 jobs.
+- (a) DONE and judged: A holds. Rows in `<report>/t1226/rows-a.txt`. D 1.45 1.28 1.18 1.34 1.35 1.38 1.39 1.47 1.41 1.42
+  1.26 1.57 1.57 1.40 1.40 1.36; RULE-EXT 1 yes (last/first 0.94, top 1.57), 2 yes (luma 122.7 -> 124.3, spread 53.9 ->
+  54.0, saturation 99.6 -> 99.5, raw = net), 4 yes (joins 1.29-1.35 against 2.01), 3 by my look (stills of clips 8, 12,
+  16, whole frame, 1:1 crops, frame 12 and frame 121; both sides of joins 9-16): no soft clip, no step at a join.
+  Also seen, to report: fine speckle on the wall and the sign from clip 8 on, about the same at 12 and 16; the green hose
+  reel gets a mottled texture by clips 12-16; the sign's text drifts; clips 2 and 12 end brighter (spread 56.7 / 57.4,
+  over-232 5.3% / 4.5%, flicker on the sign 2.38 / 1.67) and come back at the next clip; frame 12 after joins reads
+  0.71 at clips 13 and 16 (back above 0.85 by frame 24, not soft by the look).
+  The note, the ONE notify 'pick over 16 clips:' and the o473 line went out by `aftera` at 05:14 PST (never again).
+- Clip 8 provenance: clips 1-7 of A are task 1205's files; clip 8's client export is this task's in-job one (x264
+  threads=24 against 1205's threads=12: coding noise only, 40.24 dB, no mean offset, D 1.474 against 1.475).
+- (d) NOT run: A does not pass 1.6.
+- (b) DONE: B rows in `<report>/t1226/rows-b.txt` (block from line 42). D 0.42 0.92 0.40 1.06 0.56 1.11 1.14 1.29, middle
+  frame 0.64 0.78 1.11 1.08 0.98 1.00 1.32 1.45, saturation 119.0 -> 137.7 (first picture 113.4), under-24 9.2 -> 17.6%,
+  over-232 9.6 -> 1.5%, joins 1.21-1.33 (median 1.26 -> limit for C 1.89). RULE-EXT 5: as served runs away on ex6 by the
+  rule, BUT the camera swings between the mountains (clips 1, 3, 5, 7) and the stone building (2, 4, 6, 8), so D against
+  the first picture mixes content with detail level, and the flicker windows are not static. Tone columns and the look
+  carry more weight there. Sheets `sheets/t1226-ex6-a-*.jpg` and `t1226-ex6-a-all8.jpg`.
+- (c) waits on job 423. `afterbc` (detached) then exports, measures all chains into `rows-all.txt`, makes C's sheets,
+  the pairs and 1220's refold. To check on C: the match gains in each clip json (`luma_gain`, `luma_offset`,
+  `colour_gain`): on a scene change the tone match pulls the fed-back picture to the first picture's numbers (REPORT.md
+  line 167's untested risk); `level_detail` only lowers detail (gain <= 1).
+- (e) launcher `run-e.sh` detached as `chain1226e` at 05:25 PST: waits for `chain1226a.done` = 0 with B's and C's clip 8
+  kept, then `chain1226.sh chain1226e` (plan-e, at most 2 jobs), then export of clip 8, `rows-e.txt`, sheets
+  `sheets/t1226-ex4-s2-mlev085-*`. Log and rc: `tt-project/state/runs/4472/chain1226e.{log,rc}`. plan-e passed the
+  driver's input check at 05:23 PST. Judge by `RULE-EXT-E.txt`.
+
+## Next step (the wake reads and judges)
+1. `afterbc.rc` exists: read `<report>/t1226/rows-all.txt` (C) and `refold1226.log`; look at
+   `sheets/t1226-ex6-mlev085-*` beside B's; read C's match gains; check the three pair files and a frame of the pair.
+2. `chain1226e.rc` exists: read `rows-e.txt`, look at clips 1 and 8 and the joins; judge by RULE-EXT-E.txt.
+3. Fold: REPORT.md (line P's limits, a task 1226 section) and STATE.txt (limits, 'not run by anyone').
+4. The second note to sulphur (`ttp note --reply fd77ed7fa3f37dac`, else `--to sulphur`): only the new rows, the pair and
+   the proposal if A and C hold (and E, where rendered, passes); else the rows and what fails. Demo 11:00 PST: do not
+   hold the note long for E; if E is not rendered, say the second seed list is not run.
+5. `ttp obligation receipt o473`, commit chain files with tp-commit, result.json (first lines P, Q, T, L, S, X).
