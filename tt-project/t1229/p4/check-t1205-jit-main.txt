@@ -1,0 +1,36 @@
+CHECK /home/smarton/fasth3/data/t1205/jit-main at 2026-12-03 07:31:52 PST, /home free 380162 M
+drwxrwxr-x 1 smarton smarton 92 2026-12-02 08:26 /home/smarton/fasth3/data/t1205/jit-main
+tt-metal-cache
+tt-metal-cache721253017192913126
+du: 6253M; files 43280; hard-linked files 0
+btrfs (total exclusive shared, bytes): 6491500544  6491500544           0  /home/smarton/fasth3/data/t1205/jit-main
+-- lines of open tasks' files naming t1205 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1200/s3hfc.log:4:T1200 main: inputs ok for s3hf.leaf (seed 44, leaf only '1') at ef845e9eb28a, build t1205-main, kernels 2 entries, own transformer leaf 0
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runm1200.sh:9:# else task 1205's (worktrees/t1205-main; task 1108's, used until 12-02, is gone). Nothing is written there: python
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runm1200.sh:27:for cand in "$P/worktrees/t1200-main $D/build1200.done $D/COMMIT.main-build" "$P/worktrees/t1205-main $P/t1205/build1205.done $P/t1205/COMMIT.build"; do
+/home/smarton/fasth3/tt-metal/tt-project/t1200/runtw1200.sh:27:  for cand in "$P/worktrees/t1200-main $D/build1200.done $D/COMMIT.main-build" "$P/worktrees/t1205-main $P/t1205/build1205.done $P/t1205/COMMIT.build"; do
+/home/smarton/fasth3/tt-metal/tt-project/t1200/NOTES.md:88:  `tt-project/t1205/build1205.sh` if needed), else task 1205's `worktrees/t1205-main` (read only). Python comes
+/home/smarton/fasth3/tt-metal/tt-project/t1200/NOTES.md:91:  Checked on CPU: `runm1200.sh $MAIN check leaf` says inputs ok (build t1205-main), collect-only finds 1 test,
+/home/smarton/fasth3/tt-metal/tt-project/t1224/clips1224.json:5: {"name": "main-lx4-10s", "what": "tt-metal main ef845e9eb28a, LightX2V 4, start frame, 10 s, seed 44, the same start noise as ltx-rt (blx04 job 370, task 1205)", "picture": "/home/smarton/fasth3/
+/home/smarton/fasth3/tt-metal/tt-project/t1226/prep1226.sh:17:R=/home/smarton/fasth3/data/t1226; Q=/home/smarton/fasth3/data/t1205
+/home/smarton/fasth3/tt-metal/tt-project/t1226/prep1226.sh:29:diff -rq -x '__pycache__' -x 'drive_t1205_*' -x '.pytest_cache' -x build $Q/tree-${SHA:0:12} $T || { echo "PREP1226 our tree differs from task 1205's"; exit 3; }
+/home/smarton/fasth3/tt-metal/tt-project/t1226/prep1226.sh:50:Q = "/home/smarton/fasth3/data/t1205"
+/home/smarton/fasth3/tt-metal/tt-project/t1226/refold1226.sh:2:# refold1226.sh: task 1220's refold.sh (read only on task 1205's kept clips, writes the report folder's t1205/ rows) run with
+/home/smarton/fasth3/tt-metal/tt-project/t1226/drive_t1226.py:2:Task #1226's copy of task #1205's drive_t1205.py (project root commit 7af26d75549d), names 1205 -> 1226. What differs:
+/home/smarton/fasth3/tt-metal/tt-project/t1226/fold1226.py:292:    old = P / "t1205" / "rows.json"
+/home/smarton/fasth3/tt-metal/tt-project/t1227/prep1227.sh:13:A=/home/smarton/fasth3/data/t1205; C=/home/smarton/fasth3/data/t1115
+   (29 lines in all; 0 name t1205/jit-main itself)
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  440         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  2  441         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  442         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  4  443         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  5  444         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+  6  445         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+   job of task 1123: files naming t1205/jit-main: none; variables set to /home/smarton/fasth3/data/t1205: none
+   job of task 1200: files naming t1205/jit-main: none; variables set to /home/smarton/fasth3/data/t1205: none
+   job of task 1227: files naming t1205/jit-main: none; variables set to /home/smarton/fasth3/data/t1205: /home/smarton/fasth3/tt-metal/tt-project/t1227/prep1227.sh:13:A=/home/smarton/fasth3/data/t1205; C=/home/smarton/fasth3/data/t1115
+   job of task 1236: files naming t1205/jit-main: none; variables set to /home/smarton/fasth3/data/t1205: none
+CHECK STOP: /home/smarton/fasth3/data/t1205/jit-main is named

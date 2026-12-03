@@ -1,0 +1,13 @@
+     Total   Exclusive  Set shared  Filename
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1tm025/v1tm025-ex4s-10-f8-eu-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1tm025/v1tm025-ex4s-10-f8-lcm-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1tref/v1tref-ex4r-10-f4-eu-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1tref/v1tref-ex4r-10-f4-lcm-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4fl-10-f4-eu-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4fl-10-f4-lcm-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4s-10-f4-eu-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4s-10-f4-lcm-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4s-10-f6-eu-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4s-10-f6-lcm-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4s-10-f8-eu-s44.yuv
+ 376233984   376233984           0  /home/smarton/fasth3/data/t1230/out/v1t/v1t-ex4s-10-f8-lcm-s44.yuv

@@ -1,0 +1,22 @@
+CHECK /home/smarton/fasth3/data/t1196/out at 2026-12-03 07:32:03 PST, /home free 380162 M
+drwxr-xr-x 1 smarton ttdev 8 2026-12-03 05:56 /home/smarton/fasth3/data/t1196/out
+lx.d
+du: 17511M; files 358; hard-linked files 0
+btrfs (total exclusive shared, bytes): 18361475072  18361475072           0  /home/smarton/fasth3/data/t1196/out
+-- lines of open tasks' files naming t1196 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1197/NOTES.md:79:- `tp-commit --check` lists `tt-project/t1196/rows1196.py`: task #1196's file, not mine, not touched.
+   (1 lines in all; 0 name t1196/out itself)
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  440         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  2  441         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  442         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  4  443         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  5  444         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+  6  445         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+   job of task 1123: files naming t1196/out: none; variables set to /home/smarton/fasth3/data/t1196: none
+   job of task 1200: files naming t1196/out: none; variables set to /home/smarton/fasth3/data/t1196: none
+   job of task 1227: files naming t1196/out: none; variables set to /home/smarton/fasth3/data/t1196: none
+   job of task 1236: files naming t1196/out: none; variables set to /home/smarton/fasth3/data/t1196: none
+CHECK ok: /home/smarton/fasth3/data/t1196/out

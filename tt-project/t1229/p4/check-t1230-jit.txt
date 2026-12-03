@@ -1,0 +1,26 @@
+CHECK /home/smarton/fasth3/data/t1230/jit at 2026-12-03 07:24:42 PST, /home free 377977 M
+drwxrwxr-x 1 smarton smarton 96 2026-12-02 16:59 /home/smarton/fasth3/data/t1230/jit
+tt-metal-cache
+tt-metal-cache13535927564808533182
+du: 7372M; files 49233; hard-linked files 0
+btrfs (total exclusive shared, bytes): 7656620032           0  7656620032  /home/smarton/fasth3/data/t1230/jit
+-- lines of open tasks' files naming t1230 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:14:R=/home/smarton/fasth3/data/t1236; Q=/home/smarton/fasth3/data/t1230; J=/home/smarton/fasth3/data/t1230/jit
+/home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:37:Q = "/home/smarton/fasth3/data/t1230"
+/home/smarton/fasth3/tt-metal/tt-project/t1236/drive_t1236.py:17:A structure copy of task 1230's drive_t1230.py with task 1106's two-pass request.
+   (3 lines in all; 1 name t1230/jit itself)
+   NAMED: /home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:14:R=/home/smarton/fasth3/data/t1236; Q=/home/smarton/fasth3/data/t1230; J=/home/smarton/fasth3/data/t1230/jit
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  440         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  2  441         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  442         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  4  443         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  5  444         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+  6  445         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+   job of task 1123: files naming t1230/jit: none; variables set to /home/smarton/fasth3/data/t1230: none
+   job of task 1200: files naming t1230/jit: none; variables set to /home/smarton/fasth3/data/t1230: none
+   job of task 1227: files naming t1230/jit: none; variables set to /home/smarton/fasth3/data/t1230: none
+   job of task 1236: files naming t1230/jit: /home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh; variables set to /home/smarton/fasth3/data/t1230: /home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:14:R=/home/smarton/fasth3/data/t1236; Q=/home/smarton/fasth3/data/t1230; J=/home/smarton/fasth3/data/t1230/jit
+CHECK STOP: /home/smarton/fasth3/data/t1230/jit is named

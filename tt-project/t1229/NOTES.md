@@ -1,5 +1,7 @@
 # Task #1229: blx04 data folder, sixth pass (2026-12-03, times PST)
 
+**07:36 PST 12-03: the newest state is the last section, 'Wake of 07:23 PST and the 07:28 PST urgent update': 4.2 G more freed (21 deletes, 77.0 G by du, about 53.4 G real), /home 371.3 G free, about 63 G missing for task #1197's second leaf; proposal with the coordinator.**
+
 ## Where it stands (06:10 PST 12-03, after the urgent update)
 
 G here is df's and du's G (1024 M), the unit of the submit check.
@@ -231,3 +233,52 @@ the JIT caches are the next room if the coordinator says so (a tree's first devi
 
 The 06:10 PST update on tracked files: `tt-project/t1147/deleted.log` was this task's change (the two 06:04 PST
 rows) and is committed; `tp-commit --check` at 07:04 PST lists only files of tasks #1226 and #1230.
+
+## Wake of 07:23 PST 12-03 (fourth look, out dir `p4`) and the 07:28 PST urgent update
+
+Totals at 07:32 PST: /home 371.3 G free (380,162 M), data folder 1040 G (the probe's du at 07:30 PST). Freed in
+this pass 4.2 G (df 367.2 G before, 371.5 G after); in the whole task 77.0 G by du, about 53.4 G real, in 21
+deletes. Still missing: about 63 G. Task #1197's first leaf (blx04 job 440, in the line, up to 63 G) takes
+/home to about 309 G; its gate wants 372 G before the second leaf. After both leaves the data folder holds
+about 1165 G, about 15 G over the 1150 G line. Once the first leaf is written /home is under 330 G: the probe
+wakes a run once for the 'blx04 disk:' notify.
+
+Deleted (07:30 PST, 12 rows in `tt-project/t1147/deleted.log`): the 12 lossless frame dumps (`.yuv`, 358 M
+each) of done task #1230 under `/home/smarton/fasth3/data/t1230/out/v1t` (8), `out/v1tm025` (2) and
+`out/v1tref` (2). Each clip's mp4 is in `/home/smarton/fasth3/private/lcm-erosmax/clips/`, its `.json` (crc32
+of the frames, latent hash, step times) stays beside it, its measure rows are in
+`/home/smarton/fasth3/private/lcm-erosmax/rows/`. A re-render is about 40 s of device time a clip. The check
+stopped only on `tt-project/t1236/prep1236.sh:14` (Q set to the whole folder); read by hand, the script uses
+`dit_cache`, `jit`, `frames` and `cases.json`, never `out` (`p4/check-t1230-out.txt`). Nothing had the files
+open. The `.json`, `.aud.npy` and logs stay, so the folder stays and machine change #7176 stays open.
+
+Kept in t1230: `jit` (7.2 G by du, 0 on disk only there; running task #1236's prep names it as its JIT
+source), `dit_cache` (links), `tree-51a4e808fa4c` (0.2 G, a tree copy), `frames` and `cases.json` (task
+#1236's prep reads them). Id 1230 is in `seen-ended.txt`.
+
+### Candidates no open task reads (item 1 of the 07:28 PST order); G = on disk only there (btrfs Exclusive)
+
+| candidate | G | made by | kept outside the data folder | rebuild | why it is still there |
+|---|---|---|---|---|---|
+| t1230/out, 12 frame dumps | 4.2 | done task #1230 | mp4 and rows in /home/smarton/fasth3/private/lcm-erosmax/ | 40 s of device time a clip | deleted 07:30 PST |
+| t1196/out | 17.1 | done task #1196 | its results and tables in tt-project/t1196/ | task #1196's device jobs again, each at most 600 s; only if the rows are needed again | per-forward row dumps (.pt), not an allowed class; check ok, no reader (`p4/check-t1196-out.txt`) |
+| t1189/out | 11.6 | done task #1189 | job1.results and joba2.results in tt-project/t1189/ | 2 device jobs, at most 20 min of device time | same class; check ok, no reader (`p4/check-t1189-out.txt`) |
+| t1205/jit-main, jit-s, jit | 6.0 + 1.6 + 0.9 = 8.5 (17.4 by du) | failed task #1205 | nothing to keep | none of its own: the first device job of each tree compiles again (minutes inside that job) | failed is not done or cancelled; the check stops only on `tt-project/t1226/prep1226.sh:50` and `tt-project/t1227/prep1227.sh:13`, which set a variable to the whole folder data/t1205 (0 lines name the jit folders; uses of its jit there: tt-project/t1227/prep1227.sh:33:    nice -n 19 cp -a --reflink=auto $A/jit $R/jit.new
+tt-project/t1226/prep1226.sh:38:if [ -z "$(ls -A $R/jit)" ]; then cp -a --reflink=auto $Q/jit/. $R/jit/; echo "PREP1226 jit copied: $(find $R/jit -typ) |
+| t1125/comfy-models | 53.4 | done task #1125 | the files are public on Hugging Face | one download, CPU only, no device job; time not on record | never-list and the coordinator's keep word of 01:41 PST; no file of an open task named data/t1125 at 05:22 PST |
+| t1081/exports | 9.4 | done task #1081 | nothing: these 144 mp4 are the kept clips | its device jobs again | not proposed |
+
+Read by an open task, so not candidates: t1205/out (29.9 G of lossless frames; tasks #1224 and #1226),
+t1200/dit_cache-main-s3hf (62.1 G; running task #1200, jobs 441 and 442 in the line), t1123/h3-layout (61.7 G;
+task #1197 builds its leaves from it), t1187/jit-tip (task #1194), the shared ErosMax + Mystic leaves (77.2 G;
+never-list, the variant tasks read them).
+
+### Proposal (item 3), cheapest rebuild first; about 63 G is needed
+
+1. t1205's three JIT caches: 8.5 G at least. No job of its own to rebuild.
+2. t1196/out and t1189/out: 28.7 G. No reader; a rebuild only if the rows are wanted again.
+3. t1125/comfy-models: 53.4 G. A download, no device job.
+- 2 + 3 = 82.1 G: /home about 391 G before the second leaf, data folder about 1083 G after both leaves. This
+  is the only set that makes the room within the hour without stopping an open task: my pick, with 1 as margin.
+- 1 + 2 = 37.2 G keeps t1125 and is about 26 G short: the second leaf then waits until running task #1200
+  gives up its 62.1 G leaf.

@@ -1,0 +1,27 @@
+CHECK /home/smarton/fasth3/data/t1230/out at 2026-12-03 07:25:35 PST, /home free 377742 M
+drwxrwxr-x 1 smarton smarton 32 2026-12-03 15:11 /home/smarton/fasth3/data/t1230/out
+v1t
+v1tm025
+v1tref
+du: 4387M; files 93; hard-linked files 0
+btrfs (total exclusive shared, bytes): 4599119872  4599119872           0  /home/smarton/fasth3/data/t1230/out
+-- lines of open tasks' files naming t1230 (this task's own left out):
+/home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:14:R=/home/smarton/fasth3/data/t1236; Q=/home/smarton/fasth3/data/t1230; J=/home/smarton/fasth3/data/t1230/jit
+/home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:37:Q = "/home/smarton/fasth3/data/t1230"
+/home/smarton/fasth3/tt-metal/tt-project/t1236/drive_t1236.py:17:A structure copy of task 1230's drive_t1230.py with task 1106's two-pass request.
+   (3 lines in all; 0 name t1230/out itself)
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  440         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  2  441         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  442         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  4  443         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  5  444         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+  6  445         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+   job of task 1123: files naming t1230/out: none; variables set to /home/smarton/fasth3/data/t1230: none
+   job of task 1200: files naming t1230/out: none; variables set to /home/smarton/fasth3/data/t1230: none
+   job of task 1227: files naming t1230/out: none; variables set to /home/smarton/fasth3/data/t1230: none
+   job of task 1236: files naming t1230/out: none; variables set to /home/smarton/fasth3/data/t1230: /home/smarton/fasth3/tt-metal/tt-project/t1236/prep1236.sh:14:R=/home/smarton/fasth3/data/t1236; Q=/home/smarton/fasth3/data/t1230; J=/home/smarton/fasth3/data/t1230/jit
+CHECK STOP: /home/smarton/fasth3/data/t1230/out is named
+-- stop read by hand (task #1229, 07:30 PST 12-03): the only stop is tt-project/t1236/prep1236.sh:14 setting Q to the whole folder data/t1230; that script uses Q only as $Q/dit_cache/minimax-h3 (line 26), $Q/jit (J, line 14), {Q}/frames/ex4-*.png (line 54) and {Q}/cases.json (line 66); no file of an open task names t1230/out, and task #1236 renders both of its arms into data/t1236/out. Target is only the 12 .yuv lossless frame dumps under out/v1t, out/v1tm025 and out/v1tref of done task #1230 (each has its x264 crf 17 mp4 in /home/smarton/fasth3/private/lcm-erosmax/clips/, its .json with crc32 and latent hash beside it, and its measure rows in /home/smarton/fasth3/private/lcm-erosmax/rows/); the .json, .aud.npy and logs stay, the folder stays, machine change #7176 stays open. Taken as ok for those 12 files.
