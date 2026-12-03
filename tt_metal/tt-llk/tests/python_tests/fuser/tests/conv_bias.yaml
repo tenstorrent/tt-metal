@@ -1,3 +1,6 @@
+# skip_for_perf: profiler builds poison PACK_DONE, which a multi-stage fuser pipeline uses (tt-llk#1727).
+skip_for_perf: true
+
 # Convolution + bias: matmul followed by element-wise add with broadcast.
 # Models conv2d with per-channel bias: row broadcast repeats one bias vector
 # down the spatial rows, and broadcast_tile reuses it across all output tiles.
