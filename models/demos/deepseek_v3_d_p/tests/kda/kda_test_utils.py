@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""KDA test helpers: convolution-tail layouts, qkv inputs and references, and device setup.
+"""KDA test helpers: convolution-tail layouts, qkv inputs and references, device setup, and the op runtime contract.
 
 Accuracy assertions live in ``models/demos/deepseek_v3_d_p/tests/measure/accuracy.py``."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+
 import torch
 import torch.nn.functional as F
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 
 
 def encode_tail(rows: torch.Tensor, page_channels: int | None) -> torch.Tensor:
@@ -130,3 +133,31 @@ def make_actual_start(device: ttnn.MeshDevice, actual_start: int = 0) -> ttnn.Te
         layout=ttnn.ROW_MAJOR_LAYOUT,
         mesh_mapper=ttnn.ReplicateTensorToMesh(device),
     )
+
+
+def assert_runtime_contract(
+    inputs: Sequence[ttnn.Tensor],
+    run: Callable[[], list[ttnn.Tensor]],
+    *,
+    dtypes: Sequence[ttnn.DataType],
+    shapes: Sequence[tuple[int, ...]],
+    expected_memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+) -> list[ttnn.Tensor]:
+    """Check the outputs' dtype, layout, memory config and shape, that no output aliases an input or another output,
+    and that the inputs are unchanged. Values are the accuracy test's."""
+    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in inputs)
+    first = run()
+    assert len(first) == len(dtypes)
+    input_addresses = {tensor.buffer_address() for tensor in inputs}
+    output_addresses = set()
+    for output, dtype, shape in zip(first, dtypes, shapes, strict=True):
+        assert output.dtype == dtype
+        assert output.layout == ttnn.TILE_LAYOUT
+        assert output.memory_config() == expected_memory_config
+        assert tuple(output.shape) == shape
+        assert output.buffer_address() not in input_addresses
+        output_addresses.add(output.buffer_address())
+    assert len(output_addresses) == len(first)
+    for index, (snapshot, tensor) in enumerate(zip(snapshots, inputs, strict=True)):
+        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"input {index} immutability", bitwise=True)
+    return first

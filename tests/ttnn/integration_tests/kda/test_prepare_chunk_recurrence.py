@@ -13,6 +13,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
+    assert_runtime_contract,
     make_actual_start,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
@@ -375,30 +376,24 @@ def _run_case(device: ttnn.Device, inputs: tuple[ttnn.Tensor, ...], case: str) -
 def test_prepare_chunk_recurrence_contract(device: ttnn.Device, case: str) -> None:
     shape = _CASES[case]
     inputs = _device_inputs(_case_host_inputs(shape, seed=52797), device)
-    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in inputs)
-
-    outputs = _run_case(device, inputs, case)
-    assert len(outputs) == 7
     heads_chunks = (shape.num_heads, shape.num_chunks)
-    expected_shapes = (
-        (*heads_chunks, CHUNK_SIZE, shape.value_dim),
-        (*heads_chunks, CHUNK_SIZE, shape.key_dim),
-        (*heads_chunks, CHUNK_SIZE, shape.key_dim),
-        (*heads_chunks, CHUNK_SIZE, CHUNK_SIZE),
-        (*heads_chunks, shape.key_dim, CHUNK_SIZE),
-        (*heads_chunks, shape.key_dim, 1),
-        (*heads_chunks, CHUNK_SIZE, CHUNK_SIZE),
+    assert_runtime_contract(
+        inputs,
+        lambda: _run_case(device, inputs, case),
+        dtypes=tuple(
+            ttnn.bfloat16 if _PRODUCTION_OUTPUT_BF16_MASK & (1 << index) else ttnn.float32
+            for index in range(len(OUTPUT_NAMES))
+        ),
+        shapes=(
+            (*heads_chunks, CHUNK_SIZE, shape.value_dim),
+            (*heads_chunks, CHUNK_SIZE, shape.key_dim),
+            (*heads_chunks, CHUNK_SIZE, shape.key_dim),
+            (*heads_chunks, CHUNK_SIZE, CHUNK_SIZE),
+            (*heads_chunks, shape.key_dim, CHUNK_SIZE),
+            (*heads_chunks, shape.key_dim, 1),
+            (*heads_chunks, CHUNK_SIZE, CHUNK_SIZE),
+        ),
     )
-    input_addresses = {tensor.buffer_address() for tensor in inputs}
-    for index, (output, expected_shape) in enumerate(zip(outputs, expected_shapes, strict=True)):
-        assert output.dtype == (ttnn.bfloat16 if _PRODUCTION_OUTPUT_BF16_MASK & (1 << index) else ttnn.float32)
-        assert output.layout == ttnn.TILE_LAYOUT
-        assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-        assert tuple(output.shape) == expected_shape
-        assert output.buffer_address() not in input_addresses
-    assert len({output.buffer_address() for output in outputs}) == 7
-    for name, snapshot, tensor in zip(("q", "k", "v", "g", "beta_logits"), snapshots, inputs, strict=True):
-        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
 
 
 @pytest.mark.parametrize("case", list(_CASES))
