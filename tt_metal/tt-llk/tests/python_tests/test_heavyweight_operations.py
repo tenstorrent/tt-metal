@@ -224,6 +224,43 @@ def test_whole_tiles_still_run_on_both_paths():
 
 
 # ---------------------------------------------------------------------------
+# Building a chain versus running one
+
+
+def _int8_config(golden, tiles_per_output=1):
+    _, cfg = golden._make_config(
+        DataFormat.Int8,
+        DataFormat.Int8,
+        operands=2,
+        geometry=dict(num_faces=4, face_r_dim=16),
+        tiles_per_output=tiles_per_output,
+        dest_format=None,
+        dest_acc=True,
+        pack_effects={},
+    )
+    return cfg
+
+
+def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
+    """`last_chain` invites rebuilding a chain to look at it, which should be free.
+
+    The warning also used to sit inside the per-tile loop, so a four-tile fold
+    raised it four times for one run.
+    """
+    golden = EltwiseBinaryGolden(MathOperation.Elwmul, MathFidelity.HiFi4, arch=QUASAR)
+    said = []
+    monkeypatch.setattr(
+        golden.blocks, "fpu_warn_split_unmodelled", lambda label: said.append(label)
+    )
+    cfg = _int8_config(golden, tiles_per_output=4)
+    golden.build_chain(cfg)
+    golden.build_chain(cfg)
+    assert said == []
+    golden.chain_for(cfg)
+    assert said == ["eltwise:elwmul"]
+
+
+# ---------------------------------------------------------------------------
 # Golden.l1_to_dest
 
 

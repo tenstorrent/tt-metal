@@ -144,8 +144,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
             dest_acc=dest_acc,
             pack_effects=pack_effects,
         )
-        chain = self.build_chain(cfg)
-        self.last_chain = chain
+        chain = self.chain_for(cfg)
 
         # The fold indexes inputs by block, so a short block would skip tiles
         # or read past the end rather than fail.

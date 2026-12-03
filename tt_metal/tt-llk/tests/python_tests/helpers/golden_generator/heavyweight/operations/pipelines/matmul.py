@@ -149,6 +149,11 @@ class MatmulGolden(Golden):
         """
         return self.blocks.fpu_models_fidelity(cfg.in_formats[0])
 
+    def warn_unmodelled(self, cfg: OpConfig) -> None:
+        """A product the FPU does not decompose is computed exactly here."""
+        if not self.models_fidelity(cfg):
+            self.blocks.fpu_warn_split_unmodelled(self.op_name)
+
     def build_chain(self, cfg: OpConfig) -> Chain:
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
         chain = Chain(
@@ -178,7 +183,6 @@ class MatmulGolden(Golden):
                         )
                     )
         else:
-            self.blocks.fpu_warn_split_unmodelled(self.op_name)
             # Still one step per K face: the missing mantissa split is a
             # separate gap from the missing Dest rounding, and modelling only
             # the exact product here would hide the second one too.

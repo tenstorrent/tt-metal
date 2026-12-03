@@ -165,6 +165,27 @@ class Golden:
     # What an operation declares
     # ------------------------------------------------------------------
 
+    def chain_for(self, cfg: OpConfig) -> Chain:
+        """The chain a run goes through, recorded and warned about once.
+
+        :meth:`build_chain` is left free of side effects so that anything
+        wanting to look at a chain, which `last_chain` invites, can build one
+        without warning the caller again. Everything that runs a chain comes
+        through here instead.
+        """
+        chain = self.build_chain(cfg)
+        self.last_chain = chain
+        self.warn_unmodelled(cfg)
+        return chain
+
+    def warn_unmodelled(self, cfg: OpConfig) -> None:
+        """Say what this operation cannot model on this architecture.
+
+        Called once per run. The base operation models everything it claims to,
+        so this is where a pipeline with a gap puts the warning rather than in
+        the middle of building its chain.
+        """
+
     def build_chain(self, cfg: OpConfig) -> Chain:
         """The pipeline this operation runs. Every op declares its own."""
         raise NotImplementedError
@@ -647,7 +668,7 @@ class Golden:
                 for i, (t, f) in enumerate(zip(stimuli, in_formats))
             }
         )
-        self.last_chain = self.build_chain(cfg)
+        self.chain_for(cfg)
         ignored = self.last_chain.unread([self.source(i) for i in range(len(stimuli))])
         if ignored:
             raise ValueError(
@@ -682,8 +703,7 @@ class Golden:
             )
 
         check_source_layout(total_tiles, cfg.geometry, dense_layout)
-        chain = self.build_chain(cfg)
-        self.last_chain = chain
+        chain = self.chain_for(cfg)
 
         staged = [
             self.source(operand, tile)
@@ -743,7 +763,7 @@ class Golden:
             regs = Registers(l1_buffers)
         else:
             regs = Registers({In(i): b for i, b in enumerate(l1_buffers)})
-        chain = self.build_chain(cfg)
+        chain = self.chain_for(cfg)
 
         # The chain's inputs: what a step reads before any earlier step wrote it.
         inputs, written = [], set()
@@ -761,7 +781,6 @@ class Golden:
                 + "Pass the buffers as a mapping keyed by register name."
             )
 
-        self.last_chain = chain
         # run_l1 takes a prebuilt cfg, so _make_config never ran for it.
         self.last_dest_format = cfg.dest_format
         return chain.run(regs, result=Reg.OUT, trace=trace)

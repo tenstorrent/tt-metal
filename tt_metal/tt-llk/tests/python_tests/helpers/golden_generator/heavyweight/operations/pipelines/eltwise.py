@@ -56,6 +56,11 @@ class EltwiseBinaryGolden(Golden):
             and self.blocks.fpu_models_fidelity(cfg.in_formats[0])
         )
 
+    def warn_unmodelled(self, cfg: OpConfig) -> None:
+        """A multiply the FPU does not decompose is computed exactly here."""
+        if self.operation is MathOperation.Elwmul and not self.models_fidelity(cfg):
+            self.blocks.fpu_warn_split_unmodelled(self.op_name)
+
     def build_chain(self, cfg: OpConfig) -> Chain:
         chain = Chain()
         for tile in range(cfg.tiles_per_output):
@@ -87,8 +92,6 @@ class EltwiseBinaryGolden(Golden):
                     )
                 )
         else:
-            if self.operation is MathOperation.Elwmul:
-                self.blocks.fpu_warn_split_unmodelled(self.op_name)
             chain.then(
                 self.src_to_dest(
                     cfg,
