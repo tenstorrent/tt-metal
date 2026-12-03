@@ -15,7 +15,7 @@ namespace reader_common_arg {
 enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, END };
 }
 namespace writer_common_arg {
-enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, END };
+enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, END };
 }
 
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
@@ -71,7 +71,8 @@ constexpr uint32_t packed_kv_payload_bytes(uint32_t k_dim, uint32_t latent_width
     return latent_width + scaled_kv_scale_bytes(latent_width) + (k_dim - latent_width) * sizeof(uint16_t);
 }
 
-// Reader -> writer dual-NoC gather request. SCALE_DST_L1 is used only by the scaled-cache path.
+// Reader -> writer dual-NoC gather request. SCALE_DST_L1 is used only by the scaled-cache path. IS_Q: instead of keys,
+// rows [16, 32) of the Q tile row of heads [BASE, BASE + 32) into DST_L1 (the core's first Q fetch, see the reader).
 namespace gather_request {
 constexpr uint32_t BASE = 0;
 constexpr uint32_t SPLIT = 1;
@@ -79,7 +80,8 @@ constexpr uint32_t IS_LAST = 2;
 constexpr uint32_t DST_L1 = 3;
 constexpr uint32_t SCALE_DST_L1 = 4;
 constexpr uint32_t EMPTY = 5;  // split-K: the segment has no active chunk (no gather, no ack)
-constexpr uint32_t WORD_COUNT = 6;
+constexpr uint32_t IS_Q = 6;
+constexpr uint32_t WORD_COUNT = 7;
 constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
 }  // namespace gather_request
 
@@ -197,6 +199,7 @@ enum : uint32_t {
     PAGED_POOL,    // as reader_ct_arg::PAGED_POOL
     PAGED_BLOCKS,  // as reader_ct_arg::PAGED_BLOCKS
     K_CHUNK,       // keys per gathered chunk (the paged gather's K^T layout)
+    Q_ELEM_BYTES,  // q's element size (the writer reads half of the core's first Q fetch)
     END,
 };
 }  // namespace writer_ct_arg

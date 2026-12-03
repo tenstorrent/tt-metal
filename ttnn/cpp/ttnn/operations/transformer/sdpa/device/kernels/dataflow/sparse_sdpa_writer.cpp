@@ -44,6 +44,7 @@ void kernel_main() {
     constexpr uint32_t paged_pool = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::PAGED_POOL);
     constexpr uint32_t paged_blocks = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::PAGED_BLOCKS);
     constexpr uint32_t paged_k_chunk = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::K_CHUNK);
+    constexpr uint32_t q_row_bytes = k_dim * get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::Q_ELEM_BYTES);
     constexpr auto out_args =
         TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
     // kv carries a RUNTIME tensor shape (T dim in common runtime args), so its accessor spans both arg streams.
@@ -77,6 +78,12 @@ void kernel_main() {
     constexpr uint32_t latent_row_bytes = vDHt * tt::constants::TILE_WIDTH;
     constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_row_bytes);
     const auto kv = TensorAccessor(kv_args, kv_addr);
+    constexpr auto sink_args =
+        TensorAccessorArgs<kv_args.next_compile_time_args_offset(), kv_args.next_common_runtime_args_offset()>();
+    // Q: rows [16, 32) of each Q tile row of the core's first fetch, on this NoC (the reader's IS_Q requests).
+    constexpr auto q_args =
+        TensorAccessorArgs<sink_args.next_compile_time_args_offset(), sink_args.next_common_runtime_args_offset()>();
+    const auto q = TensorAccessor(q_args, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::Q_ADDRESS));
     experimental::CB idx_cb(cb::idx), kreq_cb(cb::kreq), kack_cb(cb::kack);
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_cb.get_write_ptr());
 
@@ -90,8 +97,6 @@ void kernel_main() {
     generate_bcast_col_scalar_zeroed(CircularBuffer(recipe_ring_cb::col_identity), 0x3f803f80);
 
     if constexpr (use_attention_sink) {
-        constexpr auto sink_args =
-            TensorAccessorArgs<kv_args.next_compile_time_args_offset(), kv_args.next_common_runtime_args_offset()>();
         const auto sink = TensorAccessor(
             sink_args, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS));
         experimental::CB sink_cb(cb::sink), scratch(cb::sink_scratch);
@@ -149,6 +154,7 @@ void kernel_main() {
             while (!last) {
                 kreq_cb.wait_front(1);
                 uint32_t base, split, dst_l1, scale_dst_l1 = 0;
+                bool is_q;
                 {
                     volatile tt_l1_ptr uint32_t* request =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_read_ptr());
@@ -157,6 +163,7 @@ void kernel_main() {
                     last = request[sparse_sdpa::gather_request::IS_LAST] != 0;
                     dst_l1 = request[sparse_sdpa::gather_request::DST_L1];
                     empty = request[sparse_sdpa::gather_request::EMPTY] != 0;
+                    is_q = request[sparse_sdpa::gather_request::IS_Q] != 0;
                     if constexpr (scaled_kv) {
                         scale_dst_l1 = request[sparse_sdpa::gather_request::SCALE_DST_L1];
                     }
@@ -165,7 +172,14 @@ void kernel_main() {
                 if (empty) {
                     break;  // empty HEAD segment: no gather, no ack
                 }
-                if constexpr (paged_pool != 0) {
+                if (is_q) {
+                    const UnicastEndpoint local_l1;
+                    for (uint32_t r = tt::constants::TILE_HEIGHT / 2; r < tt::constants::TILE_HEIGHT; ++r) {
+                        noc.async_read(
+                            q, local_l1, q_row_bytes, {.page_id = (base + r) * S + tok}, {.addr = dst_l1 + r * q_row_bytes});
+                    }
+                    noc.async_read_barrier();
+                } else if constexpr (paged_pool != 0) {
                     // Paged TILE cache: the odd head-dim tiles of the request's pools (`split` = pool count).
                     sparse_sdpa::paged_pool_gather<
                         paged_pool,
