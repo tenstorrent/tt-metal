@@ -63,6 +63,8 @@ class FakeTtnn(types.ModuleType):
         self._rec("copy", d.addr, cq_id)
 
     def record_event(self, mesh, cq):
+        if cq >= mesh.cqs:
+            raise RuntimeError(f"CQ {cq} not open")
         self._ev += 1
         self._rec("record", cq, self._ev)
         return ("ev", cq, self._ev)
@@ -97,9 +99,6 @@ class FakeMesh:
 
     def __init__(self, cqs=2):
         self.cqs = cqs
-
-    def num_hw_cqs(self):
-        return self.cqs
 
 
 @pytest.fixture
@@ -141,18 +140,19 @@ def test_upload_on_cq1_from_the_worker_ordered_by_events(vp):
     worker = [e for e in log if e[0]]
     main = [e for e in log if not e[0]]
     # the worker: three copies on CQ 1 (no free event yet: the first upload), then the ready event on CQ 1
-    assert [e[1:] for e in worker] == [
+    assert [e[1:] for e in worker][:3] == [
         ("copy", d_idx.addr, 1),
         ("copy", d_idx2.addr, 1),
         ("copy", tables[128].addr, 1),
-        ("record", 1, 1),
     ]
+    assert len(worker) == 4 and worker[3][1:3] == ("record", 1)
+    ready = ("ev", 1, worker[3][3])
     # the main thread: only the selector, on CQ 0
     assert [e[1:] for e in main] == [("copy", sel, None)]
     k1 = len(fake.log)
     V.override(_T("e"))
     ov = [e[1:] for e in _from(fake.log, k1)]
-    assert ov[0] == ("wait", 0, ("ev", 1, 1))  # (CQ0 waits for the upload's ready event)
+    assert ov[0] == ("wait", 0, ready)  # (CQ0 waits for the upload's ready event)
     assert ov[1][0] == "embedding" and ov[2][0] == "embedding"
     assert ov[3][:2] == ("record", 0)  # (free: after the two reads)
     free = ("ev", 0, ov[3][2])

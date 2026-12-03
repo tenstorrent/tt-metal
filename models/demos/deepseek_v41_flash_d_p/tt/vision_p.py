@@ -555,11 +555,12 @@ class VisionP:
         v = os.environ.get("P_VIS_UPLOAD_CQ", "1")
         if v == "0":
             return None
-        try:
-            n = int(self.mesh.num_hw_cqs())
-        except Exception:  # noqa: BLE001 (no query on this mesh: stay on CQ0)
-            n = 1
-        return int(v) if int(v) < n else None
+        cq = int(v)
+        try:  # (MeshDevice has no CQ-count query in Python: an event on that queue throws when it is not open)
+            self.ttnn.record_event(self.mesh, cq)
+        except Exception:  # noqa: BLE001 (a mesh opened with one CQ: the upload stays on CQ0, from the worker)
+            return None
+        return cq
 
     def _upload_job(self, vc, free_ev):
         """worker thread: the chunk's override index / keep index / table (+ flat-router vl) -> their device buffers on
