@@ -1785,3 +1785,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - The gate still said FAIL: the fix job inherited VF.1's full metric limits (accuracy, cross-branch), which this asserting test never records. Two agent attempts started for nothing (aborted OV-117 / OV-118; the first abort did not pause the run, logged as open). Set FIX.48's metrics to determinism only and committed with gate --continue (no re-run): e04998af51a.
 - Framework F324 + selftest: a unit that ran but recorded no metrics claims no limits.
 - Next: the final verification VF.1 -> VF.4. RAM avail ~300 GB.
+
+## 02:12 UTC: final verification part 1 (5120, 40 layers) PASS (518f19d20ad)
+- 14/14: err_final_hidden 0.1334 (limit 0.2422; was 0.1362 on 2026-11-19), top-5 1.0, determinism 0, contract 0, outside history, cross-branch vs old model_bringup 0 mismatches, served compressed KV, KV layout, adapter acks, test_cache_starts (updated), runner contract / smoke, tt-d-gen jazpur/dsv4-disag runner. 13 device opens (11 safe-runner: contract tests not BATCH_SHARED, framework item). RAM avail 282 GB. Next: part 2 (8192).

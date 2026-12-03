@@ -5807,6 +5807,47 @@
   },
   "waiting": null
  },
+ "VF.2": {
+  "attempts": 0,
+  "duration_s": 1928.0,
+  "history": [
+   {
+    "reused": [
+     "VF.2#test_determinism"
+    ],
+    "s": 1928.0,
+    "status": "PASS",
+    "t": "2026-12-03T02:47:21"
+   }
+  ],
+  "last_run": "2026-12-03T02:47:18",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/VF.2.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "VF.2#test_determinism"
+   ],
+   "units": {
+    "VF.2#test_chunk8192_reference": "8618a0fa4f28200c",
+    "VF.2#test_cross_branch": "abe254018d92f3ad",
+    "VF.2#test_cross_branch.3.0": "68d7bc2f8de592c1",
+    "VF.2#test_determinism": "9ffecd52f23cca47",
+    "VF.2#test_header_tail": "71278f70a4266189",
+    "VF.2#test_stateless": "257fd4709451ecb6"
+   }
+  },
+  "started": "2026-12-03T02:15:10",
+  "status": "PASS",
+  "units": {
+   "VF.2#test_chunk8192_reference": "PASS",
+   "VF.2#test_cross_branch": "PASS",
+   "VF.2#test_cross_branch.3.0": "PASS",
+   "VF.2#test_determinism": "PASS",
+   "VF.2#test_header_tail": "PASS",
+   "VF.2#test_stateless": "PASS"
+  }
+ },
  "WA.0": {
   "attempts": 0,
   "duration_s": 35.5,
