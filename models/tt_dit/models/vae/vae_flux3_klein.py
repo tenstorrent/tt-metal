@@ -16,7 +16,6 @@ import torch
 
 import ttnn
 
-from ...layers.conv2d import configure_conv2d
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
@@ -31,35 +30,6 @@ LATENT_CHANNELS = 128
 BLOCK_OUT_CHANNELS = (128, 256, 512, 512)
 Z_CHANNELS = 32
 
-CONV_SLICES_PER_LEVEL = (
-    {(3, 128): 16, (128, 128): 16, (128, 3): 8, (256, 128): 16, (256, 256): 16},
-    {(128, 256): 8, (256, 256): 4, (512, 256): 16, (512, 512): 16},
-    {(256, 512): 8, (512, 512): 8},
-    {(512, 512): 4, (512, 64): 4, (32, 512): 1},
-)
-PARTITIONED_DECODER_CONVS_PER_LEVEL = (
-    ((256, 256), (256, 128), (128, 128), (128, 3)),
-    ((512, 512), (512, 256), (256, 256)),
-    ((512, 512),),
-    ((32, 512), (512, 512)),
-)
-
-
-def decoder_slice_params(sizes, h_factor: int) -> dict[tuple[int, int, int, int], int]:
-    """The decoder's conv slice table for square outputs of each size (the H-partitioned convs: 0, ttnn picks)."""
-    table = {}
-    for size in sizes:
-        h = w = size
-        for level, partitioned in zip(CONV_SLICES_PER_LEVEL, PARTITIONED_DECODER_CONVS_PER_LEVEL):
-            for (cin, cout), slices in level.items():
-                table.setdefault((h, w, cin, cout), min(slices, max(1, ttnn.core.divup(w, 32))))
-            if h_factor > 1:
-                for cin, cout in partitioned:
-                    table.setdefault((h // h_factor + 2, w, cin, cout), 0)
-            h, w = (h - 2) // 2 + 1, (w - 2) // 2 + 1
-    return table
-
-
 # Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
 GROUP_NORM_MAX_BLOCK_ROWS = 64
 
@@ -73,7 +43,6 @@ class Flux3KleinVae:
         ccl_manager: CCLManager,
         dit_ccl_manager: CCLManager,
         dit_sp_axis: int,
-        sizes: tuple[int, ...],
         tp_axis: int = 0,
         h_axis: int = 1,
     ) -> None:
@@ -119,17 +88,12 @@ class Flux3KleinVae:
         self._decoder = Flux2VaeDecoder(
             parallel_config=decoder_parallel, use_conv3d=False, local_query_attention=True, **common
         )
-        configure_conv2d(
-            self._decoder, slice_params={mesh_shape: decoder_slice_params(sizes, int(device.shape[h_axis]))}
-        )
         load(self._decoder, decoder_parallel, SUBFOLDER)
 
         encoder_parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=tp_axis, h_axis=None, w_axis=None)
         self._encoder = Flux2VaeEncoder(
             parallel_config=encoder_parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
         )
-        # ttnn picks the encoder's conv slicing (a reference can have any 16-px shape), not the shared table
-        configure_conv2d(self._encoder, slice_params={mesh_shape: {}}, replace=True)
         load(self._encoder, encoder_parallel, "vae_encoder_main")
 
         state = state_dict()
