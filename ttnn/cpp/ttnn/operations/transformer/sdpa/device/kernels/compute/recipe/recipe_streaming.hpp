@@ -753,7 +753,8 @@ template <
     uint32_t cb_recip_scratch,
     uint32_t cb_normalized_out,
     bool independent_q_release = false>
-ALWI void sdpa_recipe_segment(RecipeAccumulatorState& state, uint32_t k_num_chunks, bool final_segment, bool release_q) {
+ALWI void sdpa_recipe_segment(
+    RecipeAccumulatorState& state, uint32_t k_num_chunks, bool final_segment, bool release_q) {
     if constexpr (recipe::fused_active) {
         recipe_cold_step::sdpa_recipe_segment<
             Sq_chunk_t,

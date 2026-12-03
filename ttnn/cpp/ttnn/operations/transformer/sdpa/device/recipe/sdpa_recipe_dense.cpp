@@ -37,11 +37,7 @@ DenseRecipeCall dense_recipe_call(const SDPAParams& attrs, const SDPAInputs& ten
 
 PrecisionPolicy dense_recipe_policy(const SDPAParams& attrs, const SDPAInputs& tensors) {
     return resolve_recipe_policy(
-        tensors.q,
-        tensors.k,
-        attrs.precision.value_or(SDPAPrecision::STANDARD),
-        attrs.scale,
-        attrs.program_config);
+        tensors.q, tensors.k, attrs.precision.value_or(SDPAPrecision::STANDARD), attrs.scale, attrs.program_config);
 }
 
 namespace {
