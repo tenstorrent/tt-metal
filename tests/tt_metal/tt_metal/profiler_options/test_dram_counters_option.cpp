@@ -2,19 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <fmt/format.h>
 #include <gtest/gtest.h>
 
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <cstdlib>
-#include <filesystem>
-#include <optional>
-#include <set>
-#include <string>
 
-#include "impl/profiler/dram_controller.hpp"
 #include "impl/profiler/dram_counters.hpp"
 #include "llrt/rtoptions.hpp"
 
@@ -22,17 +13,14 @@ namespace tt::llrt {
 namespace {
 
 constexpr const char* kEnvDram = "TT_METAL_PROFILE_DRAM_COUNTERS";
-constexpr const char* kEnvController = "TT_METAL_PROFILE_DRAM_CONTROLLER";
 
 class DramCountersOptionTest : public ::testing::Test {
 protected:
     void SetUp() override {
         unsetenv(kEnvDram);
-        unsetenv(kEnvController);
     }
     void TearDown() override {
         unsetenv(kEnvDram);
-        unsetenv(kEnvController);
     }
 
     static RunTimeOptions with(const char* value) {
@@ -68,31 +56,7 @@ TEST_F(DramCountersOptionTest, AnyOtherValueIsRejected) {
     }
 }
 
-TEST_F(DramCountersOptionTest, ControllerValueIsZeroOrOne) {
-    setenv(kEnvDram, "1", 1);
-    setenv(kEnvController, "on", 1);
-    EXPECT_ANY_THROW(RunTimeOptions{});
-    setenv(kEnvController, "0", 1);
-    EXPECT_FALSE(RunTimeOptions{}.get_profiler_dram_controller_enabled());
-}
-
 TEST_F(DramCountersOptionTest, DoesNotForceTheDeviceProfiler) { EXPECT_FALSE(with("1").get_profiler_enabled()); }
-
-TEST_F(DramCountersOptionTest, ControllerOffByDefault) {
-    EXPECT_FALSE(with("1").get_profiler_dram_controller_enabled());
-}
-
-TEST_F(DramCountersOptionTest, ControllerRidesOnTheTileCapture) {
-    setenv(kEnvController, "1", 1);
-    RunTimeOptions opts = with("raw");
-    EXPECT_TRUE(opts.get_profiler_dram_controller_enabled());
-    EXPECT_TRUE(opts.get_profiler_dram_counters_enabled());
-}
-
-TEST_F(DramCountersOptionTest, ControllerAloneIsRejected) {
-    setenv(kEnvController, "1", 1);
-    EXPECT_ANY_THROW(RunTimeOptions{});
-}
 
 }  // namespace
 }  // namespace tt::llrt
@@ -219,105 +183,6 @@ TEST(DramCountersDiff, WriteCountersNeverGetSelfCorrection) {
     ASSERT_EQ(deltas.size(), 1u);
     EXPECT_EQ(deltas[0].words, 9u);
     EXPECT_EQ(deltas[0].self_words, 0u);
-}
-
-TEST(DramCountersController, OnlyBlackholeHasAMap) {
-    EXPECT_TRUE(controller_layout(dc::Arch::BLACKHOLE).has_value());
-    EXPECT_GT(controller_table(dc::Arch::BLACKHOLE).size(), 0u);
-    EXPECT_FALSE(controller_layout(dc::Arch::WORMHOLE).has_value());
-    EXPECT_TRUE(controller_table(dc::Arch::WORMHOLE).empty());
-    EXPECT_TRUE(controller_table(dc::Arch::QUASAR).empty());
-}
-
-TEST(DramCountersController, CountersAreDistinctMonitorRegisters) {
-    const auto table = controller_table(dc::Arch::BLACKHOLE);
-    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
-    std::set<uint32_t> seen;
-    std::set<std::string> names;
-    for (const ControllerEntry& entry : table) {
-        EXPECT_TRUE(seen.insert(entry.address).second) << entry.name;
-        EXPECT_TRUE(names.insert(entry.name).second) << entry.name;
-        EXPECT_EQ(entry.address & 3u, 0u);
-        EXPECT_NE(entry.address, l.interval);
-    }
-}
-
-TEST(DramCountersController, ShortestIntervalIsFlaggedFromTheBound) {
-    // The interval cannot run out before this long at the fastest clock the bound allows.
-    EXPECT_EQ(CONTROLLER_INTERVAL_MIN_NS, CONTROLLER_INTERVAL / CONTROLLER_MAX_CLOCK_GHZ);
-}
-
-TEST(DramCountersController, FirstPortWithEveryAxiResetReleasedAnswers) {
-    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
-    EXPECT_EQ(
-        answering_port({0u, l.axi_reset_bits | l.axi_dynamic_gate_bits, l.axi_reset_bits}, l),
-        std::optional<size_t>(1));
-    EXPECT_EQ(answering_port({l.axi_reset_bits}, l), std::optional<size_t>(0));
-    EXPECT_FALSE(answering_port({0u, l.axi_reset_bits & ~1u, l.axi_dynamic_gate_bits}, l).has_value());
-    EXPECT_FALSE(answering_port({}, l).has_value());
-}
-
-TEST(DramCountersController, ARecoveryFileIsAppliedOnlyWhenTheGatingBitsAloneDiffer) {
-    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
-    const uint32_t saved = l.axi_reset_bits | l.axi_dynamic_gate_bits;
-    EXPECT_TRUE(axi_control_matches_saved(saved, l.axi_reset_bits, l));
-    EXPECT_TRUE(axi_control_matches_saved(saved, saved, l));
-    EXPECT_FALSE(axi_control_matches_saved(saved, l.axi_reset_bits ^ 1u, l));
-    EXPECT_FALSE(axi_control_matches_saved(saved, saved | (1u << 8), l));
-}
-
-class PrivateFileTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        dir_ = std::filesystem::temp_directory_path() / fmt::format("dram_controller_test_{}", getpid());
-        std::filesystem::remove_all(dir_);
-        std::filesystem::create_directories(dir_);
-    }
-    void TearDown() override { std::filesystem::remove_all(dir_); }
-    std::filesystem::path dir_;
-};
-
-TEST_F(PrivateFileTest, ARoundTripKeepsTheBytesAndTheFileIsPrivate) {
-    write_private_file(dir_ / "a", "abc\n");
-    EXPECT_EQ(read_private_file(dir_ / "a", 16), std::optional<std::string>("abc\n"));
-    struct stat st{};
-    ASSERT_EQ(stat((dir_ / "a").c_str(), &st), 0);
-    EXPECT_EQ(st.st_mode & 0777, 0600u);
-}
-
-TEST_F(PrivateFileTest, AnExistingFileIsNeverOverwritten) {
-    write_private_file(dir_ / "a", "first");
-    EXPECT_ANY_THROW(write_private_file(dir_ / "a", "second"));
-    EXPECT_EQ(read_private_file(dir_ / "a", 16), std::optional<std::string>("first"));
-}
-
-TEST_F(PrivateFileTest, ALinkIsNeitherWrittenThroughNorRead) {
-    write_private_file(dir_ / "target", "secret");
-    std::filesystem::create_symlink(dir_ / "target", dir_ / "link");
-    EXPECT_ANY_THROW(write_private_file(dir_ / "link", "clobber"));
-    EXPECT_FALSE(read_private_file(dir_ / "link", 16).has_value());
-    EXPECT_EQ(read_private_file(dir_ / "target", 16), std::optional<std::string>("secret"));
-}
-
-TEST_F(PrivateFileTest, AFileOthersCanWriteOrThatIsTooLongIsNotTrusted) {
-    write_private_file(dir_ / "a", "abcdef");
-    EXPECT_FALSE(read_private_file(dir_ / "a", 5).has_value());
-    ASSERT_EQ(chmod((dir_ / "a").c_str(), 0666), 0);
-    EXPECT_FALSE(read_private_file(dir_ / "a", 16).has_value());
-}
-
-TEST(DramCountersController, OnlyTheGatingBitsAreHandedBack) {
-    const auto l = *controller_layout(dc::Arch::BLACKHOLE);
-    const uint32_t saved = l.axi_reset_bits | l.axi_dynamic_gate_bits;
-    const uint32_t firmware_bit = 1u << 8;
-    EXPECT_EQ(axi_control_to_restore(saved, l.axi_reset_bits | firmware_bit, l), saved | firmware_bit);
-    EXPECT_EQ(axi_control_to_restore(saved, l.axi_reset_bits, l), saved);
-}
-
-TEST(DramCountersController, AnyIntervalButTheCapturesBelongsToTheFirmware) {
-    EXPECT_TRUE(capture_owns_interval(CONTROLLER_INTERVAL));
-    EXPECT_TRUE(capture_owns_interval(0));
-    EXPECT_FALSE(capture_owns_interval(12345u));
 }
 
 TEST(DramCountersIdleFit, ConstantRateRecoversBothTerms) {

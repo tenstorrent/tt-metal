@@ -18,7 +18,6 @@
 #include <tt-metalium/workload/program.hpp>
 
 #include "impl/context/metal_context.hpp"
-#include "impl/profiler/dram_controller.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -56,7 +55,6 @@ std::optional<dc::Arch> arch_of(tt::ARCH arch) {
 struct DeviceState {
     bool disabled = false;
     bool initialized = false;
-    ControllerCapture controller;  // empty unless the controller capture is on and found its registers
     Plan plan;
     Coupling coupling;
     std::vector<std::pair<uint32_t, uint32_t>> tiles;  // translated x, y
@@ -224,15 +222,6 @@ void write_idle_log(ChipId chip, const DeviceState& st) {
     });
 }
 
-std::vector<ChannelTile> channel_tiles(const DeviceState& st) {
-    std::vector<ChannelTile> out;
-    out.reserve(st.tiles.size());
-    for (size_t t = 0; t < st.tiles.size(); t++) {
-        out.push_back({st.tile_channel[t], st.tiles[t].first, st.tiles[t].second});
-    }
-    return out;
-}
-
 bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     if (st.disabled) {
         return false;
@@ -271,17 +260,6 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
     st.tile_noc0_y = std::move(noc0_y);
     st.tile_channel = std::move(channel);
     st.tile_reads.assign(st.tiles.size(), 0);
-    if (controller_layout(st.plan.arch)) {
-        try {
-            st.controller.recover(ctx, chip, st.plan.arch, channel_tiles(st));
-        } catch (const std::exception& e) {
-            log_warning(
-                tt::LogMetal,
-                "TT_METAL_PROFILE_DRAM_COUNTERS: restoring the memory controllers of device {} failed ({})",
-                chip,
-                e.what());
-        }
-    }
     try {
         st.coupling = measure_coupling(ctx, chip, st);
         if (rt.get_profiler_dram_counters_calibrate()) {
@@ -297,29 +275,14 @@ bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
         st.disabled = true;
         return false;
     }
-    if (rt.get_profiler_dram_controller_enabled()) {
-        try {
-            st.controller.find(ctx, chip, st.plan.arch, channel_tiles(st));
-        } catch (const std::exception& e) {
-            st.controller.disable(e);
-        }
-        if (st.controller.empty()) {
-            log_warning(
-                tt::LogMetal,
-                "TT_METAL_PROFILE_DRAM_CONTROLLER: no memory controller registers answer on device {}, only the DRAM "
-                "tile counters are captured",
-                chip);
-        }
-    }
     st.initialized = true;
     return true;
 }
 
-// Writes the traffic rows of one launch and closes its controller interval under the same sequence number.
+// Writes the traffic rows of one launch.
 void close_launch(
-    MetalContext& ctx,
     ChipId chip,
-    DeviceState& st,
+    const DeviceState& st,
     const Reading& before,
     const host_capture::Launch& launch,
     const Reading& after,
@@ -338,12 +301,6 @@ void close_launch(
                 << ",-1,-1,-1,-1,NONE,0,0\n";
         }
     });
-    try {
-        st.controller.close(ctx, chip, st.plan.arch, launch.program_id, launch.seq, flags, elapsed_ns);
-    } catch (const std::exception& e) {
-        st.controller.abandon(ctx, chip, st.plan.arch);
-        st.controller.disable(e);
-    }
 }
 
 void disable_after_failure(DeviceState& st, const std::exception& e) {
@@ -447,18 +404,8 @@ void begin(MetalContext& ctx, ChipId chip, const host_capture::Launch&) {
         if (!prepare(ctx, chip, st)) {
             return;
         }
-        // The controller register writes go before the tile snapshot so the tile counters never see them.
-        if (!st.controller.empty()) {
-            try {
-                st.controller.open(ctx, chip, st.plan.arch);
-            } catch (const std::exception& e) {
-                st.controller.abandon(ctx, chip, st.plan.arch);
-                st.controller.disable(e);
-            }
-        }
         st.before = read_all(ctx, chip, st);
     } catch (const std::exception& e) {
-        st.controller.abandon(ctx, chip, st.plan.arch);
         disable_after_failure(st, e);
     }
 }
@@ -487,9 +434,8 @@ void end(MetalContext& ctx, ChipId chip, const host_capture::Launch& launch, hos
         }
         const uint32_t profiler = ctx.rtoptions().get_profiler_enabled() ? FLAG_DEVICE_PROFILER : 0u;
         close_launch(
-            ctx, chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags | profiler));
+            chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags | profiler));
     } catch (const std::exception& e) {
-        st.controller.abandon(ctx, chip, st.plan.arch);
         disable_after_failure(st, e);
     }
 }
