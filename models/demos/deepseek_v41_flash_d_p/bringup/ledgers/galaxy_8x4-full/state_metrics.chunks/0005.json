@@ -2941,6 +2941,22 @@
   "steady_tok_s_p524288_tagentic_cc": 84193.2,
   "steady_tok_s_p786432_tagentic_cc": 74881.2
  },
+ "PL.4": {
+  "resumed_tok_s_p1024000_tagentic_cc": 63350.3,
+  "resumed_tok_s_p131072_tagentic_cc": 70508.5,
+  "resumed_tok_s_p139264_tagentic_cc": 71930.8,
+  "resumed_tok_s_p262144_tagentic_cc": 70409.0,
+  "resumed_tok_s_p51200_tagentic_cc": 74842.6,
+  "resumed_tok_s_p524288_tagentic_cc": 68950.3,
+  "resumed_tok_s_p786432_tagentic_cc": 64412.9,
+  "steady_tok_s_p1024000_tagentic_cc": 65979.4,
+  "steady_tok_s_p131072_tagentic_cc": 74853.8,
+  "steady_tok_s_p139264_tagentic_cc": 75964.4,
+  "steady_tok_s_p262144_tagentic_cc": 74202.9,
+  "steady_tok_s_p51200_tagentic_cc": 78167.9,
+  "steady_tok_s_p524288_tagentic_cc": 72214.4,
+  "steady_tok_s_p786432_tagentic_cc": 66753.6
+ },
  "PM.1": {
   "contract_checks_failed": 0,
   "contract_checks_failed_decoder_skip": 0,
