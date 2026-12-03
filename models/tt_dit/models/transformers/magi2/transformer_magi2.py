@@ -90,8 +90,8 @@ EXPERT_KERNEL = {"on": os.environ.get("MAGI2_EXPERT_KERNEL", "1") != "0"}
 COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # Routing index of the fused MoE path as two generic_ops plus a combine that derives its rows from the routing weights
 # (expert_kernel.routing_index / combine_idx), instead of _fused_inputs' index ops and the combine row index; needs
-# both kernels above. Bit-identical. MAGI2_EXPIDX=1 to turn on.
-EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "0") == "1"}
+# both kernels above. Bit-identical; 0.560-0.584 -> 0.508-0.510 s per CFG step (job 251657). MAGI2_EXPIDX=0 to turn off.
+EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
 # generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
 # a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
