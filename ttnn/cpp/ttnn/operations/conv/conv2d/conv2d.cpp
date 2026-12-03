@@ -788,7 +788,7 @@ Result conv2d_DRAM(
 
     // Fixed slices serve every input size with one program set per layer.
     // Folding and the matmul path run on the whole image, so their programs
-    // follow its size; They are rejected rather than having the fixed config
+    // follow its size. They are rejected rather than having the fixed config
     // silently ignored.
     const bool fixed_slices = dram_slice_config_.has_value() && dram_slice_config_->is_fixed();
     TT_FATAL(
