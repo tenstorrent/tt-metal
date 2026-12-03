@@ -134,11 +134,15 @@ _PIPELINES: Mapping["Op", type] = {
     Op.EltwiseBinaryReuseDest: EltwiseBinaryReuseDestGolden,
 }
 
-#: Architectures an operation has actually been checked on. Absent means all
-#: of them. This is a statement about validation, not about what the pipeline
-#: is capable of running: every pipeline will run anywhere and hand back
-#: numbers, which is exactly why an unchecked pair has to be refused here.
+#: Architectures an operation has been modelled and checked on. An allowlist,
+#: not a denylist: an operation missing from this table, or an architecture
+#: missing from its row, is refused. Every pipeline will run anywhere and hand
+#: back numbers, so the claim has to be made here deliberately rather than
+#: inherited by a new operation that nobody has compared against anything.
 _VALIDATED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
+    Op.DataCopy: tuple(_PROFILES),
+    Op.EltwiseBinary: tuple(_PROFILES),
+    Op.Matmul: tuple(_PROFILES),
     Op.EltwiseBinaryReuseDest: (ChipArchitecture.QUASAR,),
 }
 
@@ -166,9 +170,9 @@ def get_golden(op: "Op", arch: Arch, *args, **kwargs) -> Golden:
             f"{', '.join(member.name for member in _PIPELINES)}."
         )
     profile = profile_for(arch)
-    archs = _VALIDATED_ON.get(op)
-    if archs is not None and profile.arch not in archs:
-        checked = ", ".join(_PROFILES[a].name for a in archs)
+    archs = _VALIDATED_ON.get(op, ())
+    if profile.arch not in archs:
+        checked = ", ".join(_PROFILES[a].name for a in archs) or "nothing yet"
         raise ValueError(
             f"{op.name} has only been modelled and checked on {checked}, not "
             f"on {profile.name}. The pipeline would run there and hand back "

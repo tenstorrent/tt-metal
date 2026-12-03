@@ -11,6 +11,7 @@ harness programs or the golden computes on values the kernel never saw.
 import itertools
 import warnings
 
+import helpers.golden_generator.heavyweight.operations.arch as arch_module
 import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
@@ -253,6 +254,16 @@ def test_get_golden_takes_the_run_time_architecture_handle():
         ValueError, match="not an architecture this package models"
     ):  # allow-pytest.raises: host-only test
         profile_for("quasar")
+
+
+def test_an_operation_with_no_validation_row_is_refused_everywhere(monkeypatch):
+    """The table is an allowlist. A new operation starts refused rather than
+    claiming it has been checked on three architectures nobody ran it on."""
+    monkeypatch.setattr(arch_module, "_VALIDATED_ON", {})
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="checked on nothing yet"
+    ):  # allow-pytest.raises: host-only test
+        get_golden(Op.DataCopy, QUASAR)
 
 
 # ---------------------------------------------------------------------------
