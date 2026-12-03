@@ -160,20 +160,80 @@ inline void llk_sfpu_srcs_binary_impl(
 
     const std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK1;
 
-    for (std::uint32_t i = 0; i < num_tiles; ++i) {
-        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, i * slice_count);
+    if (num_tiles == 0) {
+        return;
+    }
 
+    // Software pipeline across tiles: the unpack of the next slice (possibly slice 0 of the next tile) is issued
+    // before per_slice() of the current slice, never more than one unpack MOP ahead of the SFPU work.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
+    _llk_unpack_srcs_binary_();  // tile 0, slice 0
+
+    for (std::uint32_t i = 0; i < num_tiles; ++i) {
         // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
         _llk_pack_srcs_<INSTRN_COUNT>(bfd_pack, i * slice_count);  // Sets dvalid for SFPU to write
 
         for (std::uint32_t slice = 0; slice < slice_count; slice++) {
-            _llk_unpack_srcs_binary_();
+            if (slice + 1 < slice_count) {
+                _llk_unpack_srcs_binary_();  // next slice of this tile
+            } else if (i + 1 < num_tiles) {
+                // In-order unpack thread: this SET follows the last UNPACR2 of tile i, so it cannot retarget it.
+                TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, (i + 1) * slice_count);
+                _llk_unpack_srcs_binary_();  // slice 0 of next tile
+            }
             per_slice();
             if constexpr (CLEAR_VALIDS) {
                 _llk_math_eltwise_sfpu_srcs_clear_vlds_<
                     true /*SRCS_RD_DONE*/,
                     true /*SRCS_WR_DONE*/>();  // Clears dvalid for SFPU read and write
             }
+        }
+    }
+}
+
+// Internal: binary SrcS path with split read-bank release. Slice g's load phase (done=1 on its last SFPLOAD) frees the
+// SrcS read bank, the unpack of slice g+2 is issued right after it, then the op+store phase runs; the unpack runs two
+// slices ahead (two banks). g runs over num_tiles * slice_count.
+template <std::uint8_t INSTRN_COUNT, typename Load, typename OpStore>
+inline void llk_sfpu_srcs_binary_split_impl(
+    const std::uint32_t num_tiles, const DataFormat unpack_S_dst_format, Load&& load, OpStore&& op_store) {
+    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(unpack_S_dst_format);
+    const std::uint32_t slice_count = ckernel::trisc::srcs_dims::slice_count(srcs_32bit_mode);
+
+    const std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK1;
+
+    if (num_tiles == 0) {
+        return;
+    }
+    const std::uint32_t total = num_tiles * slice_count;
+
+    // Prologue: slices 0 and 1.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
+    _llk_unpack_srcs_binary_();  // g = 0
+    if (total > 1) {
+        if (slice_count == 1) {
+            // g = 1 starts tile 1; in-order unpack thread: this SET follows the last UNPACR2 of tile 0.
+            TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 1);
+        }
+        _llk_unpack_srcs_binary_();  // g = 1
+    }
+
+    std::uint32_t g = 0;
+    for (std::uint32_t i = 0; i < num_tiles; ++i) {
+        // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
+        _llk_pack_srcs_<INSTRN_COUNT>(bfd_pack, i * slice_count);  // Sets dvalid for SFPU to write
+
+        for (std::uint32_t slice = 0; slice < slice_count; slice++, g++) {
+            load();  // last SFPLOAD has done=1: SrcS read bank released
+            if (g + 2 < total) {
+                if ((g + 2) % slice_count == 0) {
+                    // Slice g+2 is slice 0 of the next tile; follows the last UNPACR2 of the previous tile in order.
+                    TT_SET_SRC_TILE_FACE_ROW_IDX(
+                        p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + 2) / slice_count) * slice_count);
+                }
+                _llk_unpack_srcs_binary_();  // slice g+2 into the bank just released
+            }
+            op_store();  // last SFPSTORE has done=1: SrcS write bank handed to the packer
         }
     }
 }
@@ -218,8 +278,14 @@ inline void SfpuSrcsBinaryOp<Op>::init(
 template <typename Op>
 template <std::uint8_t INSTRN_COUNT>
 inline void SfpuSrcsBinaryOp<Op>::run(const std::uint32_t num_tiles) {
-    llk_sfpu_srcs_binary_impl<INSTRN_COUNT, !Op::hw_clears_valids>(
-        num_tiles, Op::Layout::format, [] { Op::calculate(); });
+    if constexpr (Op::split_release) {
+        static_assert(Op::hw_clears_valids, "split_release ops release both SrcS banks with the done bits");
+        llk_sfpu_srcs_binary_split_impl<INSTRN_COUNT>(
+            num_tiles, Op::Layout::format, [] { Op::load(); }, [] { Op::op_store(); });
+    } else {
+        llk_sfpu_srcs_binary_impl<INSTRN_COUNT, !Op::hw_clears_valids>(
+            num_tiles, Op::Layout::format, [] { Op::calculate(); });
+    }
 }
 
 }  // namespace ckernel::sfpu
