@@ -309,3 +309,134 @@ def test_prepare_conv_weights_rejects_zero_params(device, override, field, expec
             input_dtype=ttnn.bfloat16,
             **_conv_zero_param_kwargs(device, override),
         )
+
+
+_FUSED_H, _FUSED_W, _FUSED_C = 16, 64, 64
+_FUSED_PATHS = {
+    "l1": ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dL1Full),
+    "dram_width": ttnn.Conv2dSliceConfig(slice_type=SliceWidth, num_slices=2),
+    "auto": None,
+}
+
+
+def _conv2d_fused(device, x, h, w, padding, slice_config, fused_ops):
+    torch.manual_seed(7)
+    weight = ttnn.from_torch(torch.rand(_FUSED_C, _FUSED_C, 3, 3, dtype=torch.bfloat16) - 0.5, dtype=ttnn.bfloat16)
+    out = ttnn.conv2d_fused(
+        input_tensor=ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+        weight_tensor=weight,
+        device=device,
+        in_channels=_FUSED_C,
+        out_channels=_FUSED_C,
+        batch_size=1,
+        input_height=h,
+        input_width=w,
+        kernel_size=(3, 3),
+        padding=padding,
+        conv_config=ttnn.Conv2dConfig(shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED),
+        slice_config=slice_config,
+        fused_ops=fused_ops,
+    )
+    return ttnn.to_torch(out).float().reshape(-1, _FUSED_C)
+
+
+def _run_twice(device, run):
+    """The second call must hit the program cache and give the same result."""
+    first = run()
+    entries = device.num_program_cache_entries()
+    second = run()
+    assert device.num_program_cache_entries() == entries
+    return first, second
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("path", ["l1", "dram_width"])
+def test_conv2d_fused_halo_boundary(device, path):
+    """conv2d_fused of an image whose border comes from halo_boundary == conv2d (no padding) of the bordered image."""
+    h, w, c = _FUSED_H, _FUSED_W, _FUSED_C
+    torch.manual_seed(0)
+    framed = torch.rand(1, h + 2, w + 2, c, dtype=torch.bfloat16) * 4 - 2
+    # Boundary sticks: the top row, the bottom row, then the left and the right column.
+    sticks = [framed[0, 0], framed[0, h + 1], framed[0, 1 : h + 1, 0], framed[0, 1 : h + 1, w + 1]]
+    boundary = ttnn.from_torch(
+        torch.cat(sticks).reshape(1, 1, -1, c),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    slice_config = _FUSED_PATHS[path]
+    expected = _conv2d_fused(device, framed, h + 2, w + 2, (0, 0), slice_config, ttnn.Conv2dFusedOps())
+    first, second = _run_twice(
+        device,
+        lambda: _conv2d_fused(
+            device,
+            framed[:, 1 : h + 1, 1 : w + 1].contiguous(),
+            h,
+            w,
+            (1, 1),
+            slice_config,
+            ttnn.Conv2dFusedOps(halo_boundary=boundary),
+        ),
+    )
+    assert torch.allclose(first, expected, atol=0.06, rtol=0.01)
+    assert torch.equal(first, second)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fused_halo_boundary_needs_explicit_slices(device):
+    """halo_boundary on the DRAM path needs an explicit DRAM_WIDTH slice config: automatic slicing is refused."""
+    h, w, c = _FUSED_H, _FUSED_W, _FUSED_C
+    boundary = ttnn.from_torch(
+        torch.zeros(1, 1, 2 * (w + 2 + h), c, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with pytest.raises(RuntimeError):
+        _conv2d_fused(
+            device,
+            torch.zeros(1, h, w, c, dtype=torch.bfloat16),
+            h,
+            w,
+            (1, 1),
+            None,
+            ttnn.Conv2dFusedOps(halo_boundary=boundary),
+        )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("path", ["l1", "dram_width", "auto"])
+def test_conv2d_fused_epilogue_stats(device, path):
+    """epilogue_stats holds the per-channel sum and sum of squares of the output, and leaves the output unchanged."""
+    h, w, c = _FUSED_H, _FUSED_W, _FUSED_C
+    torch.manual_seed(1)
+    x = torch.rand(1, h, w, c, dtype=torch.bfloat16) * 4 - 2
+    slice_config = _FUSED_PATHS[path]
+    num_slices = 2 if path == "dram_width" else 1
+    plain = _conv2d_fused(device, x, h, w, (1, 1), slice_config, ttnn.Conv2dFusedOps())
+    stats = []
+
+    def run():
+        pages = ttnn.conv2d_epilogue_stats_num_pages(device, c, num_slices)
+        stats.append(
+            ttnn.from_torch(
+                torch.zeros(1, 1, 32, 32 * pages),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        )
+        return _conv2d_fused(device, x, h, w, (1, 1), slice_config, ttnn.Conv2dFusedOps(epilogue_stats=stats[-1]))
+
+    first, second = _run_twice(device, run)
+    assert torch.equal(first, plain) and torch.equal(second, plain)
+    # Page p is tile column p: row 0 of the sum tiles, then of the square tiles, per core and slice; add them all up.
+    pages = [ttnn.to_torch(s).float()[0, 0, 0].reshape(-1, 2, c) for s in stats]
+    assert torch.equal(pages[0], pages[1])
+    sums, squares = pages[0].sum(0)
+    o = plain.double()
+    assert torch.allclose(sums.double(), o.sum(0), atol=0.05, rtol=3e-3)
+    assert torch.allclose(squares.double(), (o * o).sum(0), atol=0.05, rtol=3e-3)
