@@ -23,6 +23,12 @@
 //     Measured (t2_raw_kwalk_hxw, isolated K-walk, 110 cores, no NoC): 16x5 block, 4 x 1, HiFi2, bf16 x bfp8,
 //     fp32 DEST 35.63 -> 33.06 cycles per tile-K (-7.2%); 3 x 1 HiFi2 bf16 -8.5%; 2 x 2 LoFi bfp4 -7.7%;
 //     2 x 4 / 8 x 1 16-bit DEST -9.3% / -8.4%; HiFi4 4 x 1 bf16 -4.9%; 1 x 4 LoFi bfp4 (Perf 1) unchanged.
+//     Row-end release folded into the MVMUL (round 2, perf_experiments/kwalk_pass_overhead): the reuse row's last
+//     MVMUL clears both source banks' dvalid (clr_tile | clr_row) instead of a separate SETRWC after it -- one fewer
+//     FPU-pipe instruction per row per K-step (~0.9 cycle each, measured). The stock _llk_math_matmul_ MOP ends every
+//     row with that SETRWC; no LLK entry point folds it. Bit-identical (same MVMULs, same order). Measured whole op,
+//     median of 3: FLUX.2 to_out 2048x6144x3072 HiFi2 2x2 327.4 -> 322.8 us (compute-only walk 281.0 -> 276.9 us
+//     against a 273 us FPU floor); Qwen wo 1x4 LoFi flat (the 1x4 LoFi walk is srcA-unpack-bound, not FPU-issue-bound).
 //  2. One reserve / one push of the partials block (the helper's caller_owns_pack_target protocol):
 //     no per-row-group reserve/push and no per-K-block drain wait/pop on the UNPACK thread (which made
 //     the unpacker wait for the packer to finish each K-block before unpacking the next).
@@ -119,17 +125,17 @@ ALWI void math_call(uint32_t in0_cb, uint32_t in1_cb) {
                 TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM_PHASE, 0);
             }
             lltt::replay(ckernel::math::replay_buf_offset, 15);
-            if (u + 1 == W::rut_dim && t + 1 == W::t_dim) {
-                TTI_MVMUL(clr_tile, 0, AM_RESET, 0);
-            } else {
+            if (u + 1 < W::rut_dim) {
                 TTI_MVMUL(clr_tile, 0, AM_ADVANCE, 0);
+            } else if (t + 1 < W::t_dim) {
+                // end of a reuse row: this MVMUL also releases the reused operand; AM_ADVANCE keeps the DEST
+                // counter moving to the next tile base
+                TTI_MVMUL(clr_tile | clr_row, 0, AM_ADVANCE, 0);
+            } else {
+                // last tile of the K-step: release both operands; AM_RESET clears every counter (what the
+                // stock row-end SETRWC SET_ABD_F did)
+                TTI_MVMUL(clr_tile | clr_row, 0, AM_RESET, 0);
             }
-        }
-        if (t + 1 == W::t_dim) {
-            TTI_SETRWC(clr_row, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
-        } else {
-            // end of a reuse row: release the reused operand, keep the DEST counter (= the next tile base)
-            TTI_SETRWC(clr_row, 0, 0, 0, 0, 0);
         }
     }
 }
@@ -176,9 +182,11 @@ ALWI void subblock_pass(
 
 // Accumulate one (in0_num_subblocks x sb_h) x block_n block over the gm_ks K deliveries into partials_cb (fp32, packer
 // L1 acc), tile row-major, row stride block_n. Waits / pops in0 and in1 per K-block; reserves the whole block in
-// partials_cb before and pushes it after (it ends fronted there for the epilogue). `ragged`: mixed-width 1-row
-// subblocks (NSplit).
-// Leaves packer L1 accumulation enabled (caller disables it, as with the helper).
+// partials_cb up front. The LAST K-block is walked row group by row group (Perf 2, perf_experiments/
+// epilogue_in_last_kblock): row group m is pushed as soon as its packs are final and `last_row_hook(m)` runs (the op's
+// epilogue for those rows) before row group m + 1, so the block ends fronted in partials_cb with every row group's
+// epilogue already done. `ragged`: mixed-width 1-row subblocks (NSplit).
+// Leaves packer L1 accumulation set by the hook (the op's hook turns it off).
 template <
     uint32_t sb_h,
     uint32_t sb_w,
@@ -187,9 +195,10 @@ template <
     uint32_t block_k,
     uint32_t num_k_blocks,
     uint32_t last_block_k,
-    bool ragged = false,
-    uint32_t block_n_arg = in1_num_subblocks * sb_w>
-ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb) {
+    bool ragged,
+    uint32_t block_n_arg,
+    typename LastRowHook>
+ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb, LastRowHook last_row_hook) {
     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
     constexpr uint32_t block_n = block_n_arg;
     using NS = NSplit<block_n, in1_num_subblocks, sb_w, ragged>;
@@ -209,32 +218,87 @@ ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t pa
     cb_reserve_back(partials_cb, block_tiles);
 
     using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
-    for (uint32_t kb = 0; kb < KS::n; ++kb) {
+    // epilogue_in_last_kblock: the first KS::n - 1 K-blocks are the plain walk (one cmp_matmul zone); the last one
+    // (below) is walked row group by row group with the epilogue of each row group right after its passes.
+    constexpr uint32_t plain_kblocks = KS::n - 1;
+    {
+        MaybeDeviceZoneScope("cmp_matmul");
+        for (uint32_t kb = 0; kb < plain_kblocks; ++kb) {
+            const uint32_t inner = KS::kv(kb);
+            const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
+            const uint32_t a_cb = in0_cb;
+            cb_wait_front(a_cb, in0_block_tiles);
+            cb_wait_front(in1_cb, in1_block_tiles);
+            if (kb == 1) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+            for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+                const uint32_t in0_index = m * sb_h * a_stride;
+                for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+                    const uint32_t col0 = NS::offset(n);
+                    if (n < NS::n_first) {
+                        subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
+                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
+                    } else {
+                        subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
+                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
+                    }
+                }
+            }
+            cb_pop_front(a_cb, in0_block_tiles);
+            cb_pop_front(in1_cb, in1_block_tiles);
+        }
+    }
+    {
+        // The last K-block, row group by row group. Row group m's L1-acc packs make its partials final, so it is
+        // pushed right away (one rg_tiles push; the pack index is relative to the CB write pointer, which every push
+        // advances: row group m packs at col0) and its epilogue runs before row group m + 1's passes. The hook
+        // reprograms unpack / math / pack / SFPU state and address modifiers 6 / 7 (shared with the SFPLOADMACRO
+        // pass), so the matmul state is re-armed after it (the 15-MVMUL replay at replay_buf_offset 16 does not overlap
+        // the epilogue's replay slots 0..5, but matmul_block_init re-records it anyway).
+        // One device zone over the whole last K-block, named for the epilogue it carries: "cmp_epilogue" = the last
+        // K-block's passes (~1 / KS::n of the walk) + every row group's epilogue. Per-row-group zones would cost
+        // 2 markers x row groups x blocks per TRISC and silently overrun the 250-marker budget on multi-block cores.
+        MaybeDeviceZoneScope("cmp_epilogue");
+        constexpr uint32_t kb = KS::n - 1;
         const uint32_t inner = KS::kv(kb);
-        const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
+        const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;
         const uint32_t a_cb = in0_cb;
         cb_wait_front(a_cb, in0_block_tiles);
         cb_wait_front(in1_cb, in1_block_tiles);
-        if (kb == 1) {
+        if constexpr (kb == 1) {
             PACK((llk_pack_reconfig_l1_acc(1)));
         }
         for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
-            const uint32_t in0_index = m * sb_h * a_stride;
-            for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
-                const uint32_t col0 = NS::offset(n);
-                if (n < NS::n_first) {
-                    subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
-                        a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
-                } else {
-                    subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
-                        a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
+            {
+                if (m != 0) {
+                    reconfig_data_format(in1_cb, in0_cb);
+                    PACK((pack_reconfig_data_format(partials_cb)));
+                    matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
+                    MATH((set_addrmods()));
+                    PACK((llk_pack_reconfig_l1_acc(kb >= 1 ? 1 : 0)));
+                }
+                const uint32_t in0_index = m * sb_h * a_stride;
+                for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+                    const uint32_t col0 = NS::offset(n);
+                    if (n < NS::n_first) {
+                        subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
+                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, col0);
+                    } else {
+                        subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
+                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, col0);
+                    }
+                }
+                cb_push_back(partials_cb, rg_tiles);
+                if (m + 1 == in0_num_subblocks) {
+                    // the operands are dead: free their ring slots before the last row group's epilogue
+                    cb_pop_front(a_cb, in0_block_tiles);
+                    cb_pop_front(in1_cb, in1_block_tiles);
                 }
             }
+            last_row_hook(m);
         }
-        cb_pop_front(a_cb, in0_block_tiles);
-        cb_pop_front(in1_cb, in1_block_tiles);
     }
-    cb_push_back(partials_cb, block_tiles);
 }
 
 }  // namespace kw

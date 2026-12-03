@@ -15,6 +15,9 @@
 //     FPU row-broadcast add) -> slot 0, R -> slot 1, one SFPU pass R = R + scalar * Z * gate (gate in LREGs, SFPU load
 //     macros under fp32 DEST), pack slot 1 -> cb_output_tiles, one push per tile row.
 //   The evaluation order is the task's: bias first, then gate * scalar, then the residual.
+//   Raw walk (Perf 2, perf_experiments/epilogue_in_last_kblock): the epilogue rides the walk's LAST K-block -- row
+//   group m's epilogue runs right after its last passes (EpilogueRowHook), so its output reaches the writers about one
+//   K-block before the walk ends. The helper walk keeps the whole-block epilogue after the walk.
 //   cb_partials, cb_bias_row and cb_gate_row are fronted by the caller across the loop; cb_residual_tiles /
 //   cb_gate_tiles stream one tile per step.
 //
@@ -30,9 +33,11 @@
 // `act_resident` (the twin): each M-block's A is pushed once and reused by its nb_n N-blocks, popped after the last.
 //
 // Per-stage device zones (PERMANENT -- free with the profiler off). OCCUPANCY, recorded on all three TRISCs:
-//   cmp_matmul    the block's whole K-walk (includes the per-K-block waits on A / B)
-//   cmp_epilogue  the fused addcmul pass over the block (includes the waits on the rows / residual stream and the
-//                 writer's back-pressure on cb_output_tiles). Ablate (CKL_ELTWISE_CHAIN_SKIP_COMPUTE: the operand
+//   cmp_matmul    the block's K-walk (includes the per-K-block waits on A / B). Raw walk: every K-block but the last.
+//   cmp_epilogue  the fused addcmul pass (includes the waits on the rows / residual stream and the writer's
+//                 back-pressure on cb_output_tiles). Raw walk: the whole last K-block, its passes (~1 / num_k_blocks of
+//                 the walk) interleaved with every row group's epilogue; helper walk: the epilogue after the walk.
+//                 Two zones per block either way (marker budget). Ablate (CKL_ELTWISE_CHAIN_SKIP_COMPUTE: the operand
 //                 copies and the SFPU pass stubbed, every CB handshake and the pack kept) before ranking.
 
 #include <cstdint>
@@ -202,8 +207,8 @@ ALWI void epi_sfpu_pass(uint32_t scalar_bits) {
 }
 
 template <bool SCALE>
-ALWI void addcmul_epilogue_fast_loop(uint32_t scalar_bits) {
-    for (uint32_t i = 0; i < block_m_tiles; ++i) {
+ALWI void addcmul_epilogue_fast_loop(uint32_t scalar_bits, uint32_t row_lo, uint32_t row_hi) {
+    for (uint32_t i = row_lo; i < row_hi; ++i) {
         cb_reserve_back(cb_output_tiles, block_n_tiles);
         for (uint32_t j = 0; j < block_n_tiles; ++j) {
             const uint32_t zi = i * block_n_tiles + j;
@@ -264,7 +269,7 @@ ALWI void addcmul_epilogue_fast_loop(uint32_t scalar_bits) {
     }
 }
 
-ALWI void addcmul_epilogue_fast(uint32_t scalar_bits) {
+ALWI void addcmul_epilogue_fast(uint32_t scalar_bits, uint32_t row_lo = 0, uint32_t row_hi = block_m_tiles) {
     // Block entry: the K-walk left its own formats / MOPs / address modifiers; set ours (old -> new pairs in the loop
     // assume srcA last held the residual, srcB the gate (or bias)).
     constexpr uint32_t srca0 = gate_full ? cb_gate_tiles : (gate_row_to_dest ? cb_gate_row : cb_residual_tiles);
@@ -281,11 +286,35 @@ ALWI void addcmul_epilogue_fast(uint32_t scalar_bits) {
     }
 #endif
     if (scalar_bits == FP32_ONE_BITS) {
-        addcmul_epilogue_fast_loop<false>(scalar_bits);
+        addcmul_epilogue_fast_loop<false>(scalar_bits, row_lo, row_hi);
     } else {
-        addcmul_epilogue_fast_loop<true>(scalar_bits);
+        addcmul_epilogue_fast_loop<true>(scalar_bits, row_lo, row_hi);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// epilogue_in_last_kblock (Perf 2, perf_experiments/epilogue_in_last_kblock): the raw K-walk calls this after
+// each row group of its LAST K-block (the row group's L1-acc packs are final and pushed), so row group m's output
+// reaches the writers about one K-block earlier, and its residual slots free earlier. Same math, same instruction
+// sequence per tile as the whole-block epilogue (bit-identical); only the order of the last K-block's passes and the
+// epilogue rows changes. The partials block is waited cumulatively (still read at block-relative indices) and popped
+// after the walk. RAW-LLK: extends the justified raw walk (kw::matmul_accumulate_interm) and raw epilogue;
+// compute_kernel_lib:: matmul_block has no per-row-group hook in its last K-block (its NoPostKBlock hook runs after a
+// whole K-block).
+struct EpilogueRowHook {
+    uint32_t scalar_bits;
+    ALWI void operator()(uint32_t m) const {  // inside the walk's cmp_epilogue zone (the whole last K-block)
+        PACK((llk_pack_reconfig_l1_acc(0)));
+        cb_wait_front(cb_partials, (m + 1) * sb_h * block_n_tiles);
+        if constexpr (has_bias) {
+            cb_wait_front(cb_bias_row, block_n_tiles);
+        }
+        if constexpr (!gate_full) {
+            cb_wait_front(cb_gate_row, block_n_tiles);
+        }
+        addcmul_epilogue_fast(scalar_bits, m * sb_h, (m + 1) * sb_h);
+    }
+};
 
 void kernel_main() {
     const uint32_t num_blocks = get_arg_val<uint32_t>(0);
@@ -304,23 +333,34 @@ void kernel_main() {
 
     const auto shape =
         ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, 1);
+    // The epilogue rides the raw walk's last K-block wherever the raw walk runs; the helper walk (operand residency,
+    // a multi-column column walk) has no per-row-group hook and keeps the whole-block epilogue after it.
     for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+        if constexpr (kwalk_expressible) {
+            kw::matmul_accumulate_interm<
+                sb_h,
+                sb_w,
+                in0_num_subblocks,
+                in1_num_subblocks,
+                block_k_tiles,
+                num_k_blocks,
+                last_block_k_tiles,
+                ragged_n,
+                block_n_tiles,
+                EpilogueRowHook>(cb_act_tiles, cb_weight_tiles, cb_partials, EpilogueRowHook{scalar_bits});
+            pack_reconfig_l1_acc(0);
+            partials_buf.pop_front(block_tiles);
+            if constexpr (has_bias) {
+                bias_buf.pop_front(block_n_tiles);
+            }
+            if constexpr (!gate_full) {
+                gate_row_buf.pop_front(block_n_tiles);
+            }
+            continue;
+        }
         {
             MaybeDeviceZoneScope("cmp_matmul");
-            if constexpr (!kwalk_expressible) {
-                run_matmul_helper(act_buf, weight_buf, out_buf, partials_buf, shape);
-            } else {
-                kw::matmul_accumulate_interm<
-                    sb_h,
-                    sb_w,
-                    in0_num_subblocks,
-                    in1_num_subblocks,
-                    block_k_tiles,
-                    num_k_blocks,
-                    last_block_k_tiles,
-                    ragged_n,
-                    block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials);
-            }
+            run_matmul_helper(act_buf, weight_buf, out_buf, partials_buf, shape);
         }
         // The walk leaves packer L1 accumulation on after a multi-K-block walk; the epilogue packs fresh tiles.
         pack_reconfig_l1_acc(0);

@@ -1,0 +1,764 @@
+SAFE_PYTEST: precompile off for a -k selection (its size is unknown from the command line); pass --precompile when the slice covers more than a few tests
+SAFE_PYTEST: Waiting for device lock (card 2)...
+SAFE_PYTEST: Device lock acquired (card 2)
+SAFE_PYTEST: dispatch_timeout=5s
+PRECOMPILE: off (narrow) — kernels compile on demand
+SAFE_PYTEST: env TT_TRACY_CHILD_PYTHON=python3\ /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/scripts/safe_pytest_warm.py\ run python3 /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/scripts/safe_pytest_warm.py run -m tracy -r -p -m pytest -x /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/test_kwp.py::test_walk -k M4096_K4096_N4096 --rootdir=/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead --confcutdir=/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal -s
+========================================
+SAFE_PYTEST_WARM: reusing warm server
+2026-12-03 08:48:43.090 | INFO     | __main__:main:381 - Using port 8086
+2026-12-03 08:48:43.091 | INFO     | tracy:run_report_setup:91 - Verifying tracy profiling tools
+2026-12-03 08:48:43.104 | INFO     | __main__:run_workload:420 - Test process started
+SAFE_PYTEST_WARM: reusing warm server
+2026-12-03 08:48:43.681 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/avelickov/.cache/ttnn,model_cache_path=/home/avelickov/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+============================= test session starts ==============================
+platform linux -- Python 3.10.21, pytest-9.0.3, pluggy-1.7.0 -- /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/python_env/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead
+configfile: ../../../../../../pytest.ini
+plugins: split-0.11.0, github-actions-annotate-failures-0.3.0, cov-7.0.0, benchmark-5.2.3, timeout-2.4.0, anyio-4.16.0, repeat-0.9.4, xdist-3.8.0, dash-2.15.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 10 items / 9 deselected / 1 selected
+
+ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/test_kwp.py::test_walk[M4096_K4096_N4096] 2026-12-03 08:48:43.864 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:252)
+2026-12-03 08:48:43.864 | info     |             UMD | Cluster constructor started. (cluster.cpp:434)
+2026-12-03 08:48:43.864 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:137)
+2026-12-03 08:48:43.864 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:156)
+2026-12-03 08:48:43.866 | info     |             UMD | Established firmware bundle version: 19.13.2 (topology_discovery.cpp:700)
+2026-12-03 08:48:43.867 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:161)
+2026-12-03 08:48:43.867 | warning  |             UMD | Board 0x4613193410a has 1 chips, but expected 2 chips for board type p300. (cluster_descriptor.cpp:1299)
+2026-12-03 08:48:43.921 | info     |             UMD | Opening local chip ids/PCIe ids: {0}/[2] and remote chip ids {} (cluster.cpp:174)
+2026-12-03 08:48:43.921 | info     |             UMD | IOMMU: enabled (cluster.cpp:148)
+2026-12-03 08:48:43.921 | info     |             UMD | KMD version: 2.11.1 (cluster.cpp:151)
+2026-12-03 08:48:43.921 | info     |             UMD | Cluster constructor completed. (cluster.cpp:893)
+2026-12-03 08:48:43.921 | warning  |          Device | Using CUSTOM cluster type for P300 board with 1 chips (tt_cluster.cpp:226)
+2026-12-03 08:48:43.922 | info     |             UMD | Starting devices in cluster (cluster.cpp:1482)
+2026-12-03 08:48:44.014 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1491)
+2026-12-03 08:48:44.341 | info     |     Distributed | Using custom mesh graph descriptor: /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto (metal_env.cpp:567)
+2026-12-03 08:48:44.342 | warning  |          Always | Unknown motherboard 'B850M-C' for chip_id=0 (bus_id=0x3) — falling back to bus_id as tray_id. Add this motherboard and its bus IDs to mobo_to_bus_ids in physical_system_discovery.cpp. (physical_system_discovery.cpp:159)
+2026-12-03 08:48:44.381 | info     |           Metal | Profiler started on device 0 (profiler_initializer.cpp:49)
+Building trisc0, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hostdevcommon/api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/api/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels -include /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache/pch/97ff3b0fd90e7265/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=2 -DUCK_CHLKC_UNPACK -DCOMPILE_FOR_TRISC=0 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/" -DKERNEL_COMPILE_TIME_ARGS=0,1,16,24,13,3,1,4,4,32,4,12,0,2,13,0,0,0,3,5,4 -c -o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/trisc0/trisck.1954137371170202470_4039534.o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/trisc0/trisck.1954137371170202470_4039534.d
+In file included from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h:13,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/compute/cb_api.h:15,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/compute/common.h:11,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/compute/matmul.h:8,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:39,
+                 from ../chlkc_unpack.cpp:4,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:26,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h: In function 'void llk_wait_tiles(int, int32_t)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: CB-COMPUTE-WAIT-FRONT,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h,19,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1077:5: note: in expansion of macro 'DO_PRAGMA'
+ 1077 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h:19:5: note: in expansion of macro 'DeviceZoneScopedSumN1'
+   19 |     DeviceZoneScopedSumN1("CB-COMPUTE-WAIT-FRONT");
+      |     ^~~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp: In function 'void kernel_main()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: cmp_matmul,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp,309,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:309:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  309 |             MaybeDeviceZoneScope("cmp_matmul");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: cmp_epilogue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp,328,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:328:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  328 |             MaybeDeviceZoneScope("cmp_epilogue");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: TRISC-KERNEL,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,91,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:91:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   91 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc2, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hostdevcommon/api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/api/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels -include /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache/pch/97ff3b0fd90e7265/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=4 -DUCK_CHLKC_PACK -DCOMPILE_FOR_TRISC=2 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/" -DKERNEL_COMPILE_TIME_ARGS=0,1,16,24,13,3,1,4,4,32,4,12,0,2,13,0,0,0,3,5,4 -c -o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/trisc2/trisck.1954137371170202470_4039534.o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/trisc2/trisck.1954137371170202470_4039534.d
+In file included from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h:14,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/compute/cb_api.h:12,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/compute/common.h:11,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/compute/matmul.h:8,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:39,
+                 from ../chlkc_pack.cpp:4,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:21,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h: In function 'void llk_wait_for_free_tiles(int32_t, int32_t)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: CB-COMPUTE-RESERVE-BACK,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h,21,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1082:5: note: in expansion of macro 'DO_PRAGMA'
+ 1082 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h:21:5: note: in expansion of macro 'DeviceZoneScopedSumN2'
+   21 |     DeviceZoneScopedSumN2("CB-COMPUTE-RESERVE-BACK");
+      |     ^~~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp: In function 'void kernel_main()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: cmp_matmul,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp,309,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:309:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  309 |             MaybeDeviceZoneScope("cmp_matmul");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: cmp_epilogue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp,328,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:328:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  328 |             MaybeDeviceZoneScope("cmp_epilogue");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: TRISC-KERNEL,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,91,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:91:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   91 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building ncrisc, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hostdevcommon/api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/api/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels -include /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache/pch/3c1b34ba11ab95c4/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DGM_BANK_PERM=3 -DGM_COMPACT_A=1 -DGM_K_RAMP=1 -DGM_LINE_CHUNKS=2 -DGM_LINE_STAGE_CB=16 -DGM_LINE_STAGGER=12 -DGM_LINE_STARTUP=1 -DGM_LINE_WINDOW=2 -DGM_PERM_BN=12 -DGM_PERM_LROT=1 -DGM_PERM_NB=8 -DGM_PERM_OWNS_NAT=1 -DGM_PERM_PIECE=64 -DGM_PERM_ROT=1 -DGM_PREFETCH_FROM=5 -DGM_PREFETCH_SPREAD=1 -DGM_R1A_DEPTH=2 -DGM_R1A_SPLIT=1 -DKWPX_NO_PACK=1 -DTAIL_NC_PCT=36 -DTAIL_OUT_BLOCK_N=12 -DTAIL_O_PAGE_BYTES=2048 -DTAIL_O_TILE_BYTES=2048 -DTAIL_SEM_DONE=6 -DTAIL_SEM_MBOX=4 -DTAIL_SEM_POST=5 -DTAIL_SPLIT_BLOCKS=1 -DTAIL_SPLIT_MODE=1 -DTAIL_WRITE_BATCH=1 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="gen_dit_minimal_matmul_addcmul_fused_reader/8078602846569295625/" -DKERNEL_COMPILE_TIME_ARGS=0,1,13,12,4,32,4,2048,2048,2048,2048,0,0,2,1,2048,2048,0,0,3,4,5,2048,2048,2048,2048,11,1,0,0,2,2048,2,2048,2,2048,2,2048,2,2048,2,2048,0,3005153,2,3,9,10,1,10,1,1 -include named_ct_arg_map_generated.h -c -o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_reader/8078602846569295625/ncrisc/ncrisck.1954137371170202470_4039534.o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_reader/8078602846569295625/ncrisc/ncrisck.1954137371170202470_4039534.d
+In file included from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/dataflow/dataflow_api_raw.h:8,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/dataflow/dataflow_api.h:16,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp: In function 'void kernel_profiler::quick_push()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: PROFILER-NOC-QUICK-PUSH,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp,650,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:42:5: note: in expansion of macro 'DO_PRAGMA'
+   42 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name))); \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:650:5: note: in expansion of macro 'SrcLocNameToHash'
+  650 |     SrcLocNameToHash("PROFILER-NOC-QUICK-PUSH");
+      |     ^~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp: In member function 'void gm_line::Stream<CB, BLOCK_TILES, BLOCK_BYTES, DEPTH, SPAN, TRID, K_ROWS, WINDOW, STARTUP_SHARE, CHUNKS, SLOTS>::round(Noc, Sender&, Receiver&, ReadFn&, uint32_t, UnitBytes)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: line_send,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp,112,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp:112:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  112 |                 MaybeDeviceZoneScope("line_send");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: line_recv,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp,139,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp:139:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  139 |             MaybeDeviceZoneScope("line_recv");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp: In member function 'void gm_line::Stream<CB, BLOCK_TILES, BLOCK_BYTES, DEPTH, SPAN, TRID, K_ROWS, WINDOW, STARTUP_SHARE, CHUNKS, SLOTS>::issue(Noc, ReadFn&, UnitBytes, uint32_t)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: line_issue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp,164,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp:164:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+  164 |         MaybeDeviceZoneScope("line_issue");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp: In function 'void kernel_main()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_reserve,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,875,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:875:25: note: in expansion of macro 'MaybeDeviceZoneScope'
+  875 |                         MaybeDeviceZoneScope("rd_reserve");
+      |                         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_reserve,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,887,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:887:25: note: in expansion of macro 'MaybeDeviceZoneScope'
+  887 |                         MaybeDeviceZoneScope("rd_reserve");
+      |                         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_barrier,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,899,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:899:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  899 |                             MaybeDeviceZoneScope("rd_barrier");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_b_issue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,910,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:910:33: note: in expansion of macro 'MaybeDeviceZoneScope'
+  910 |                                 MaybeDeviceZoneScope("rd_b_issue");
+      |                                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_issue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,929,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:929:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  929 |                             MaybeDeviceZoneScope("rd_issue");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_barrier,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,948,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:948:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  948 |                             MaybeDeviceZoneScope("rd_barrier");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_b_round,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,953,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:953:33: note: in expansion of macro 'MaybeDeviceZoneScope'
+  953 |                                 MaybeDeviceZoneScope("rd_b_round");
+      |                                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_mcast_a,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,965,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:965:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  965 |                             MaybeDeviceZoneScope("rd_mcast_a");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_mcast_b,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,974,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:974:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  974 |                             MaybeDeviceZoneScope("rd_mcast_b");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_row,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1002,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1002:21: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1002 |                     MaybeDeviceZoneScope("rd_row");
+      |                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_row,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1008,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1008:21: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1008 |                     MaybeDeviceZoneScope("rd_row");
+      |                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_row,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1023,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1023:21: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1023 |                     MaybeDeviceZoneScope("rd_row");
+      |                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_row,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1033,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1033:21: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1033 |                     MaybeDeviceZoneScope("rd_row");
+      |                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_residual,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1045,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1045:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1045 |                 MaybeDeviceZoneScope("rd_residual");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_split_write,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1051,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1051:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1051 |                 MaybeDeviceZoneScope("rd_split_write");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: rd_tail_write,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp,1059,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp:1059:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+ 1059 |         MaybeDeviceZoneScope("rd_tail_write");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc: In function 'uint32_t _start()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: NCRISC-KERNEL,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc,70,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:70:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   70 |     DeviceZoneScopedMainChildN("NCRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building brisc, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hostdevcommon/api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/api/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels -include /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache/pch/3c1b34ba11ab95c4/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DGM_BANK_PERM=3 -DGM_COMPACT_A=1 -DGM_K_RAMP=1 -DGM_LINE_CHUNKS=2 -DGM_LINE_STAGE_CB=6 -DGM_LINE_STAGGER=13 -DGM_LINE_STARTUP=1 -DGM_LINE_WINDOW=2 -DGM_PERM_BN=12 -DGM_PERM_LROT=1 -DGM_PERM_NB=8 -DGM_PERM_OWNS_NAT=1 -DGM_PERM_PIECE=64 -DGM_PERM_ROT=1 -DKWPX_NO_PACK=1 -DTAIL_NC_PCT=36 -DTAIL_SEM_DONE=6 -DTAIL_SEM_MBOX=4 -DTAIL_SEM_POST=5 -DTAIL_SPLIT_BLOCKS=1 -DTAIL_SPLIT_MODE=1 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="gen_dit_minimal_matmul_addcmul_fused_writer/906022229402527601/" -DKERNEL_COMPILE_TIME_ARGS=16,13,12,1,2048,2048,2,0,4,32,2048,2,1,4,2048,0,1,2,2048,2,2048,3005157,0,1,10,11,11,1,2,1,0,0 -include named_ct_arg_map_generated.h -c -o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_writer/906022229402527601/brisc/brisck.1954137371170202470_4039534.o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_writer/906022229402527601/brisc/brisck.1954137371170202470_4039534.d
+In file included from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/dataflow/dataflow_api_raw.h:8,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/dataflow/dataflow_api.h:16,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp: In function 'void kernel_profiler::finish_profiler(bool)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: PROFILER-NOC-FLUSH,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp,495,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:42:5: note: in expansion of macro 'DO_PRAGMA'
+   42 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name))); \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:495:17: note: in expansion of macro 'SrcLocNameToHash'
+  495 |                 SrcLocNameToHash("PROFILER-NOC-FLUSH");
+      |                 ^~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: PROFILER-DRAM-PUSH,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp,504,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:42:5: note: in expansion of macro 'DO_PRAGMA'
+   42 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name))); \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:504:17: note: in expansion of macro 'SrcLocNameToHash'
+  504 |                 SrcLocNameToHash("PROFILER-DRAM-PUSH");
+      |                 ^~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp: In function 'void kernel_profiler::quick_push()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: PROFILER-NOC-QUICK-PUSH,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp,650,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:42:5: note: in expansion of macro 'DO_PRAGMA'
+   42 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name))); \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:650:5: note: in expansion of macro 'SrcLocNameToHash'
+  650 |     SrcLocNameToHash("PROFILER-NOC-QUICK-PUSH");
+      |     ^~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp: In member function 'void gm_line::Stream<CB, BLOCK_TILES, BLOCK_BYTES, DEPTH, SPAN, TRID, K_ROWS, WINDOW, STARTUP_SHARE, CHUNKS, SLOTS>::round(Noc, Sender&, Receiver&, ReadFn&, uint32_t, UnitBytes)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: line_send,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp,112,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp:112:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  112 |                 MaybeDeviceZoneScope("line_send");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: line_recv,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp,139,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp:139:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  139 |             MaybeDeviceZoneScope("line_recv");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp: In member function 'void gm_line::Stream<CB, BLOCK_TILES, BLOCK_BYTES, DEPTH, SPAN, TRID, K_ROWS, WINDOW, STARTUP_SHARE, CHUNKS, SLOTS>::issue(Noc, ReadFn&, UnitBytes, uint32_t)':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: line_issue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp,164,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/line_stream.hpp:164:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+  164 |         MaybeDeviceZoneScope("line_issue");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp: In function 'void kernel_main()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_rotate,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,429,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:429:25: note: in expansion of macro 'MaybeDeviceZoneScope'
+  429 |                         MaybeDeviceZoneScope("wr_a_rotate");
+      |                         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_issue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,451,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:451:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  451 |                                     MaybeDeviceZoneScope("wr_a_issue");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_issue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,455,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:455:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  455 |                                     MaybeDeviceZoneScope("wr_a_issue");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_barrier,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,460,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:460:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  460 |                                     MaybeDeviceZoneScope("wr_a_barrier");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_send,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,465,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:465:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  465 |                                     MaybeDeviceZoneScope("wr_a_send");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_recv1,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,483,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:483:33: note: in expansion of macro 'MaybeDeviceZoneScope'
+  483 |                                 MaybeDeviceZoneScope("wr_a_recv1");
+      |                                 ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_wait,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,494,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:494:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  494 |                                     MaybeDeviceZoneScope("wr_a_wait");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_inject,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,508,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:508:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  508 |                             MaybeDeviceZoneScope("wr_a_inject");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_barrier,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,540,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:540:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  540 |                                     MaybeDeviceZoneScope("wr_a_barrier");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_send,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,545,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:545:37: note: in expansion of macro 'MaybeDeviceZoneScope'
+  545 |                                     MaybeDeviceZoneScope("wr_a_send");
+      |                                     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_a_receive,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,558,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:558:29: note: in expansion of macro 'MaybeDeviceZoneScope'
+  558 |                             MaybeDeviceZoneScope("wr_a_receive");
+      |                             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_wait_out,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,573,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:573:25: note: in expansion of macro 'MaybeDeviceZoneScope'
+  573 |                         MaybeDeviceZoneScope("wr_wait_out");
+      |                         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_write,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,583,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:583:25: note: in expansion of macro 'MaybeDeviceZoneScope'
+  583 |                         MaybeDeviceZoneScope("wr_write");
+      |                         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_tail_wait_reader,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,608,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:608:25: note: in expansion of macro 'MaybeDeviceZoneScope'
+  608 |                         MaybeDeviceZoneScope("wr_tail_wait_reader");
+      |                         ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: wr_final_barrier,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp,617,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp:617:5: note: in expansion of macro 'MaybeDeviceZoneScope'
+  617 |     MaybeDeviceZoneScope("wr_final_barrier");
+      |     ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc: In function 'uint32_t _start()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: BRISC-KERNEL,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc,77,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:77:9: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   77 |         DeviceZoneScopedMainChildN("BRISC-KERNEL");
+      |         ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc1, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hostdevcommon/api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/api/ -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/runtime/sfpi/include -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels -include /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache/pch/97ff3b0fd90e7265/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=3 -DUCK_CHLKC_MATH -DCOMPILE_FOR_TRISC=1 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/" -DKERNEL_COMPILE_TIME_ARGS=0,1,16,24,13,3,1,4,4,32,4,12,0,2,13,0,0,0,3,5,4 -c -o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/trisc1/trisck.1954137371170202470_4039534.o /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/built/tt-metal-cache9957800640679114378/kernels/gen_dit_minimal_matmul_addcmul_fused_compute/7826045381698987104/trisc1/trisck.1954137371170202470_4039534.d
+In file included from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:22,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:44,
+                 from ../chlkc_math.cpp:4,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:16,
+                 from /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp: In function 'void kernel_main()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: cmp_matmul,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp,309,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:309:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  309 |             MaybeDeviceZoneScope("cmp_matmul");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: cmp_epilogue,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp,328,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1013:5: note: in expansion of macro 'DO_PRAGMA'
+ 1013 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/kwalk_pass_overhead/op_copy/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:328:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  328 |             MaybeDeviceZoneScope("cmp_epilogue");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: TRISC-KERNEL,/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,91,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:91:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   91 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+KWPCASE M4096_K4096_N4096 op=copy knobs=ABLATE_DEFINES=KWPX_NO_PACK pcc=nan grid=10x11 blk=13x12x4 nkb=32 sb=1x4
+PASSED2026-12-03 08:48:46.849 | info     |           Metal | Device kernel duration perf summary (device=0): count=1, min=387046ns, avg=387046.0ns, max=387046ns (profiler_analysis.cpp:729)
+2026-12-03 08:48:46.849 | info     |           Metal | Device kernel duration perf histogram (device=0): (buckets=10, bucket_size=100ns, range=[387000..388000), underflow(<387000ns)=0, overflow(>=388000ns)=0) (profiler_analysis.cpp:772)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387000 ..       387100) |########################################|        1 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387100 ..       387200) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387200 ..       387300) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387300 ..       387400) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387400 ..       387500) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387500 ..       387600) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387600 ..       387700) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387700 ..       387800) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387800 ..       387900) |                                        |        0 (profiler_analysis.cpp:777)
+2026-12-03 08:48:46.849 | info     |           Metal |   [      387900 ..       388000) |                                        |        0 (profiler_analysis.cpp:777)
+
+
+- generated xml file: /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+1.77s call     test_kwp.py::test_walk[M4096_K4096_N4096]
+1.19s setup    test_kwp.py::test_walk[M4096_K4096_N4096]
+0.05s teardown test_kwp.py::test_walk[M4096_K4096_N4096]
+======================= 1 passed, 9 deselected in 3.03s ========================
+2026-12-03 08:48:47.055 | info     |    BuildKernels | JIT cache stats: 19/24 hits (79.2%) [11 cached, 0 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:362)
+2026-12-03 08:48:47.055 | info     |    BuildKernels | JIT telemetry: 48 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-12-03 08:48:47.059 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:605)
+2026-12-03 08:48:47.059 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-12-03 08:48:47.115 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-12-03 08:48:47.115 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-12-03 08:48:47.115 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
+2026-12-03 08:48:47.230 | INFO     | __main__:main:494 - Copying /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/profiler/.logs/tracy_profile_log_host.tracy to /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/build/profiler/build_wasm/traces/-s_2026_12_03_08_48_47.tracy
+2026-12-03 08:48:47.230 | INFO     | __main__:main:497 - Copied /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/profiler/.logs/tracy_profile_log_host.tracy to /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/build/profiler/build_wasm/traces/-s_2026_12_03_08_48_47.tracy
+2026-12-03 08:48:47.231 | INFO     | __main__:main:506 - embed.tracy -> traces/-s_2026_12_03_08_48_47.tracy
+2026-12-03 08:48:47.231 | INFO     | tracy.serve_wasm:launch_server_subprocess:310 - Launching tracy web app GUI server subprocess...
+2026-12-03 08:48:47.231 | INFO     | tracy.serve_wasm:launch_server_subprocess:313 - Tracy WASM web UI (open in browser): http://localhost:8080/ (WebSocket for live reload: ws://localhost:8081/)
+2026-12-03 08:48:47.231 | INFO     | tracy.serve_wasm:launch_server_subprocess:320 - Tracy WASM server already serving port 8080; reusing it (live-reload refreshes the browser).
+2026-12-03 08:48:47.260 | INFO     | tracy:generate_report:162 - Host side ops time report generated at /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/profiler/.logs/tracy_ops_times.csv
+2026-12-03 08:48:47.263 | INFO     | tracy:generate_report:173 - Host side ops data report generated at /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/profiler/.logs/tracy_ops_data.csv
+2026-12-03 08:48:47.264 | INFO     | tracy.process_ops_logs:import_tracy_op_logs:430 - Importing ops logs
+2026-12-03 08:48:47.319 | INFO     | tracy.perf_counter_analysis:get_device_op_data:420 - Getting device ops
+2026-12-03 08:48:47.319 | INFO     | tracy.process_ops_logs:append_device_data:995 - Appending device data
+2026-12-03 08:48:47.367 | INFO     | tracy.process_ops_logs:generate_reports:1323 - OPs' perf analysis is finished! Generating reports ...
+2026-12-03 08:48:47.367 | INFO     | tracy.process_ops_logs:generate_reports:1343 - Copying runtime artifacts
+2026-12-03 08:48:47.376 | INFO     | tracy.process_ops_logs:generate_reports:1352 - Generating OPs CSV
+2026-12-03 08:48:47.377 | INFO     | tracy.process_ops_logs:generate_reports:1814 - OPs csv generated at: /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/profiler/reports/2026_12_03_08_48_47/ops_perf_results_2026_12_03_08_48_47.csv
+========================================
+SAFE_PYTEST: PROFILER CSV: /localdev/avelickov/2026_12_03/0039_avelickov_gen-dit-minimal-matmul-addcmul-fused/clones/gen_dit_minimal_matmul_addcmul_fused_run1/tt-metal/generated/profiler/reports/2026_12_03_08_48_47/ops_perf_results_2026_12_03_08_48_47.csv
+SAFE_PYTEST_RESULT: PASS
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m05s (5s total, device-lock-acquired -> exit)

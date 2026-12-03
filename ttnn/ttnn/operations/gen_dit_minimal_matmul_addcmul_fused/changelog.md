@@ -2738,3 +2738,147 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
 |---|---|---|---|---|---|
 | `compute_kernel_lib::eltwise_chain` (with `CopyTile`, `UnaryBcast<Row>`, `BinaryFpu<Add, Row>` elements) | capability | the chain re-runs every element's unpack + math MOP init on every tile when the elements' math setups differ (copy / row-broadcast / bcast add), so heterogeneous inits cannot be hoisted out of the tile loop; and it cannot reuse one copy init for two CBs that differ only in srcA data format (Z fp32, R bf16) — ~300 of the 393 cycles per tile were inits / format switches, not math | 45,400 (392.6 cyc/tile, 156-tile block, bench) | 39,700 (343.5 cyc/tile: raw loop, library `addcmul_tile`) | `gen_dit_minimal_matmul_addcmul_fused_compute.cpp:205` (`addcmul_epilogue_fast_loop`) |
 | `Addcmul` element / `addcmul_tile` (SFPU) | capability | no way to declare an operand row-constant within a face (a row-broadcast gate), so it re-loads the gate from DEST on every SFPU row and multiplies by the scalar per row (6 issued instructions per row); no SFPLOADMACRO / replay-buffer pass. Raw: gate (pre-scaled once) in LREGs, one SFPLOAD + one SFPLOADMACRO per row | 34,000 (294.6 cyc/tile, raw loop with the per-row sfpi pass) | 26,200 (226.5 cyc/tile) | `kernels/epi_sfpu.hpp:144` (`addcmul_macro`), `:184` (`addcmul_macro_full`) |
+
+## Perf 2 — perf tournament round 2 (PERF FOCUS: Qwen-Image 2.1 wo, 4096 × 4096 × 4096, LoFi, fp32 DEST)
+- Date: 2026-12-03. BH p300c 11 × 10, 1350 MHz. Exact focus config: LOOSE_CASES[0] (bf16 A / B / residual / gate in
+  DRAM, broadcast gate, scalar 1.0, LoFi, fp32_dest_acc_en, packer_l1_acc), all in SUPPORTED. The 2nd flagged case,
+  FLUX.2-dev to_out (LOOSE_CASES[1], HiFi2), was measured alongside. Only cells > 32 tiles measured.
+- **Measured breakdown** (round 1's graduations in; plan unchanged: R1a split lines 10 × 11, one 13 × 12 block per
+  core, block_k 4, 32 K-blocks, sb 1 × 4, 11 of 13 residual rows prefetched, 2-chunk line staging; existing permanent
+  zones; one fresh-cache run per variant, peeled cumulatively; logs in `perf_experiments/r2_breakdown/logs/`):
+  | variant (`ABLATE_DEFINES`) | whole op µs | walk (`cmp_matmul`) | tail (`cmp_epilogue` min / p50 / max) |
+  |---|---|---|---|
+  | full | 409.1 (405.6 in the all-cases run) | 311 | 26.5 / 61.5 / 96.6 |
+  | output writes stubbed | 348.1 | 312 | 26.4 / 31.9 / 35.1 |
+  | + residual reads | 337.0 | 309 | 26.4 |
+  | + epilogue math | 316.7 | 308.5 | 3.0 |
+  | + operand DM (compute walk alone) | 276.7 | **269.5** | 3.0 |
+  | residual reads stubbed (alone) | 398.3 | 308.5 | 26.5 / 51.6 / 87.6 |
+  | compute stubbed (DM only) | 340.1 | 208 (TRISC1) | — |
+  | compute + out + res stubbed (walk DM + pack) | 217.9 | 208.5 | — |
+  | everything stubbed | 191.0 | 183.5 (the fp32 L1-acc pack: 49.6 cycles / tile) | — |
+  - Math floor of the walk: 19,968 tile-K × 16 LoFi cycles = 236.7 µs. Per subblock pass (1248 per core): math 256
+    cycles, compute-only 291.5, with DM 336.
+  - The tail has a smooth spatial gradient. Bottom grid row (y = 11) finishes at ~340 µs; top-left (x = 1, y = 2) at
+    ~409. There the reader (NoC0) streams the 2 trailing residual rows (~49 µs), then writes its output share
+    (~53 µs), while the writer idles in `wr_tail_wait_reader` (up to 72 µs).
+  - FLUX.2 to_out: 326.8 µs. Walk 292, compute-only walk 280.6 against a ~273 µs HiFi2 math floor (math-bound,
+    0.90x its roofline). Tail ~25 µs, output writes only (all residual rows prefetched).
+  - Knob probe: `BLOCK_K_FLOOR` 5 / 6 flips the focus to fixed lines at block_k 6 (513–515 µs). Bigger K-blocks are
+    not reachable at this L1.
+  - **Ranked headroom:**
+    1. The walk, 311 µs: 33 µs of compute overhead (269.5 vs 236.7) plus 41.5 µs of DM interference (311 vs 269.5).
+       Not DM-bound (DM-only 208 < compute 269.5).
+    2. The tail's output writes, ~60 µs on the critical path at the DRAM write rate (~414 GB/s). The tail knobs were
+       exhausted in Refinements 4–5 / Perf 1. The only lever left is starting the writes earlier.
+    3. The trailing residual, ≤ 9 µs.
+    4. The epilogue compute, 26 µs per core, hidden behind the writes except row 0.
+- **Portfolio (3 experiments, hard cap)**, one perf-part-optimizer each, `perf_experiments/<slug>/`:
+  1. `kwalk_pass_overhead`: trim the raw K-walk's per-pass / per-K-step fixed costs at the same blocking.
+     **NULL on the focus** (a small FLUX win, inside the noise band alone).
+  2. `kwalk_unpack_balance`: mix 1 × 4 row-walk and 4 × 1 column-walk passes so both unpackers stream. **NULL.**
+  3. `epilogue_in_last_kblock`: run row group m's epilogue right after its last-K-block passes. **WIN off-focus**
+     (focus flat).
+- **Verdicts** (the subagents' own runs, whole op through op copies; the graduated numbers are re-measured below):
+  - **kwalk_pass_overhead — NULL on the focus.**
+    - Attribution: per pass, 23.7 fixed cycles (commit drain ~7.4, pack alongside ~7.4, ZEROACC ~1.8, semaphores and
+      config ~7) plus ~3 cycles per K-step. The per-K-step cost is srcA data, not call overhead: zero-filling the srcA
+      unpack saves 10.9 µs compute-only, while dropping the per-tile address bump or the replay changed nothing.
+    - In the full op, zero-filling srcA recovers **39.5 of the 41.5 µs DM interference**: the walk is bound by
+      unpacker 0's L1 reads of bf16 B. The packer's L1-acc read costs 17.3 µs under DM.
+    - Menu (Qwen wo / FLUX to_out µs):
+      | option | Qwen wo | FLUX to_out | note |
+      |---|---|---|---|
+      | baseline | 407.0 / 407.1 / 408.1 | 327.4 (median of 3) | — |
+      | fold the reuse row's SETRWC into its last MVMUL (`clr_tile \| clr_row`) | 406.7 / 405.8 (flat) | 322.8 (median of 3, −1.4 %) | bit-identical |
+      | commit without the drain stall | 406.0 (flat) | — | bit-identical only by timing margin, no sync guarantee: rejected |
+      | merged commit stall + no redundant SETC16 | flat (compute-only 270.3) | 326.6 | — |
+      | one 4-tile pack MOP per pass | — | — | compute-only 285.2 µs vs 269.8: regression |
+    - Out of contract: 8 K-steps per pass (two K-blocks per DEST accumulation) would save ~12 cycles per pass and
+      halve the L1-acc reads, but it needs both K-blocks' A and B resident (no L1). Not built.
+  - **kwalk_unpack_balance — NULL.**
+    - Isolated bench (110 cores, operands resident, focus block), cycles per tile-K:
+      | | compute-only | under 16 B/cycle loopback NoC writes |
+      |---|---|---|
+      | full walk | 18.22 | 21.72 |
+      | unpack only | 17.13 | 21.39 |
+      | math only | 17.17 | 17.18 |
+      | bfp8 B (diagnostic only) | 17.18 | 17.19 |
+    - So the walk is partly unpack-bound. The streamed unpacker is the only unit that L1 contention slows, and fewer
+      B bytes remove both the compute-only excess and the contention.
+    - Mixing shapes cannot use this: every pass shape streams one tile per MVMUL tile through one unpacker, and each
+      source register has only 2 banks, so the idle unpacker cannot prefetch for a later pass.
+    - Mixes of 4 / 8 / 12 rows as 4 × 1 column passes measured 18.18–18.32 (±0.5 %), bit-identical. The column
+      walk alone was +1.6–1.9 %.
+    - Lever left (not tested): fewer L1 port conflicts between landing multicast writes and unpacker 0.
+  - **epilogue_in_last_kblock — WIN off-focus, focus flat.**
+    - Pure reordering, bit-identical on 28 cases. They cover all LOOSE, the 7 guard paths, ragged N, multi-M-block,
+      R1b, sb 3 × 1 / 4 × 1 / 2 × 4 / 2 × 2, one-K-block walks, bias with scalar ≠ 1, full / fp32 gate, fp32
+      residual, 16-bit DEST and bfp8. `--dev` is clean on 3 of them.
+    - Qwen wo: 405.3 → 403.3 (median of 3, −0.5 %). The first output write moves from 314.6 to 309.2 µs, but the
+      top-left core's tail is the reader's residual-then-output chain, which an earlier start does not shorten.
+    - FLUX to_out: 326.7 / 326.7 / 327.1 → 317.7 / 317.7 / 318.0 (−2.75 %). Klein to_out: −2.7 %. Every other LOOSE
+      case was flat.
+    - The DEST-fed variant (b) is infeasible: the 1 × 4 subblock fills the 4-tile fp32 half-DEST, and an FPU
+      accumulate onto unpacked partials is not bit-identical.
+- **Aggregation.** Ideas 1 and 3 do not conflict (an MVMUL flag vs the last K-block's sequencing). Measured together
+  (`combo_all`): FLUX to_out 326.9 → 313.9 (−4.0 %), past the noise band, where each alone sits at its edge. Both
+  graduate as one change. Idea 2 is null.
+- **Graduated: both, as the op's one raw-walk path. No knob, no define, no carve-out.**
+  1. **Row-end release folded into the MVMUL** (`kernels/..._kwalk.hpp` `math_call`). The reuse row's last MVMUL
+     carries `clr_tile | clr_row` (`AM_ADVANCE` mid-pass, `AM_RESET` at the pass end); the two `TTI_SETRWC` row ends
+     are deleted. Domain: every raw K-walk (row walks and one-column walks, every fidelity and DEST mode). The
+     dynamic-throttle fallback is untouched.
+  2. **The epilogue rides the last K-block** (`kw::matmul_accumulate_interm`'s required `LastRowHook`; compute
+     `EpilogueRowHook`). The walk runs K-blocks 0 … n−2 as before. In the last K-block, each row group is walked,
+     pushed (`rg_tiles`) and handed to the epilogue (`addcmul_epilogue_fast` over that row range) before the next one.
+     The matmul state is re-armed per row group. The operand rings pop before the last row group's epilogue.
+     Domain: every raw-walk block, including one-K-block walks and multi-block cores.
+     - **Deleted**: the unhooked raw-walk call in the compute kernel, and the subagent's
+       `EPI_IN_LAST_KBLOCK` / `GM_EPI_IN_LAST_KB` knob and define (never committed).
+     - The `matmul_block` helper walk (operand-resident R1e / R1g, sb_h > sb_w > 1) keeps the whole-block epilogue
+       after the walk. That is a **cannot**, not a carve-out: the helper has no per-row-group hook inside its last
+       K-block.
+  - **Instrumentation.** Still two zones per block on every path. `cmp_matmul` covers K-blocks 0 … n−2. On the raw
+    walk, `cmp_epilogue` covers the whole last K-block (its passes, ~1/n of the walk) plus every row group's epilogue.
+    The subagent's per-row-group zones (2 × row groups × blocks markers per TRISC) were collapsed, because they would
+    silently overrun the 250-marker budget on multi-block cores. Wan 720p (6 blocks): 28 markers per TRISC.
+    Pre-existing and unchanged: BRISC / NCRISC sit at the 254-marker cap on that walk (the per-K-block `line_recv`
+    zones), so their late zones are dropped there.
+- **Whole op, same session, old (HEAD adaf943f215, stashed) → new, µs, every LOOSE model case (all > 32 tiles):**
+  | case | old | new | |
+  |---|---|---|---|
+  | **Qwen-Image wo 4096³ LoFi (focus)** | 406.1 | **404.0** | flat (−0.5 %; fresh zone run 406.7) |
+  | **FLUX.2-dev to_out 2048 × 6144 × 3072 (2nd focus)** | 327.2 | **314.4** | **−3.9 %** (combo run 313.9) |
+  | FLUX.2-dev prompt 256 (R1b-bank) | 98.8 | 100.8 | flat (+2.0 %, a jittery cell; combo run 99.1) |
+  | FLUX.2-dev to_out 8192 | 1268.8 | 1254.4 | −1.1 %, flat |
+  | klein to_out 2048 | 103.7 | **99.2** | **−4.3 %** (combo run 100.6) |
+  | klein prompt 256 | 46.7 | 46.6 | flat |
+  | klein to_out 8192 | 382.6 | 380.2 | flat |
+  | Wan2.2 480p | 1900.1 | 1886.2 | flat |
+  | Wan2.2 720p | 4223.5 | 4209.7 | flat |
+  | Qwen w_down 4096 × 12288 × 4096 | 1213.5 | 1218.7 | flat |
+  - FLUX to_out is now 0.87x its 363.1 µs roofline and 0.55x stock (570.8). The focus is unchanged at 1.25x its
+    322.8 µs roofline.
+  - Focus zones after: `cmp_matmul` (31 K-blocks) 305.3; `cmp_epilogue` (last K-block + epilogue)
+    37.2 / 64.7 / 100.5.
+- **Guard set** (`test_..._guard_perf.py`, one per kernel path × layout × placement, same session, old → new µs):
+  wo_dest16 455.1 → 456.9, wo_full_gate 623.3 → 625.4, a_l1_1024 172.2 → 172.1, mid_full_bias 88.7 → 88.2,
+  r1b_bank 98.2 → 100.8 (+2.6 %, a known jittery cell), r1e_tall 87.1 → 88.2, r1g_shortk 189.1 → 190.1 (helper path).
+  **No regression beyond the noise band. No carve-out.** The guard PCC asserts pass.
+- **Accuracy**: bit-identical to the previous op (subagents: `torch.equal` on 10 + 6 and 28 cases).
+- **Tests**: unit + regime + precision-baseline files pass (`--run-all`). Golden suite
+  (`eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/`, 9 slices): **2179 passed, 0 failed** (test_op 2048,
+  feature + loose 81, regression + translated 50).
+- **Open**:
+  - The focus walk is bound by unpacker 0 streaming bf16 B from L1, and it loses ~40 µs to multicast writes landing
+    in L1 while it reads. Untested lever: when / where the payload lands relative to the unpacker's reads.
+  - The focus tail is the top-row readers' residual-then-output chain on NoC0.
+  - A two-K-block DEST accumulation would halve the L1-acc pack reads, but needs ring L1 that the residual
+    prefetch currently holds.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::matmul_block` (and the LLK `_llk_math_matmul_` MOP under it) | capability | the row end of a reuse walk is a separate `SETRWC` after the row's last MVMUL; nothing folds the operand release into that MVMUL's clear bits. The helper / LLK also still write the DEST offset (SETC16) per output tile (the seed's bypass reason) | — (the walk was already raw; seed: helper 466,300 vs raw 441,500 on its focus). This round, previous raw walk: FLUX to_out 327,400 | 322,800 (fold alone, median of 3) | `kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp:133` (`math_call`) |
+| `compute_kernel_lib::matmul_block` (`LastBlockTarget::Interm`) | capability | no hook per row group inside the LAST K-block: `NoPostKBlock` runs only after a whole K-block, so the caller cannot consume a row group's final partials (and run its epilogue) while the rest of the block is still being walked | — (helper path not measured: the walk was already raw). Previous raw walk with the whole-block epilogue: FLUX to_out 327,200 | 314,400 (with the fold, same session) | `kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp:201` (`matmul_accumulate_interm` last K-block), `kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp:303` (`EpilogueRowHook`) |

@@ -279,6 +279,7 @@ for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {   
 - **The bias and broadcast-gate rows** are likewise independent of the K-sum and are read with the block's first K-delivery, never on the epilogue's critical path.
 - **The output write of block b overlaps the K-walk of block b+1** when a core has more than one block (S3 shrinks, R1e, R1g): the writer drains b while compute walks b+1, and the reader lands b+1's R rows as b's epilogue frees them.
 - **The epilogue's compute cannot hide under the K-walk on the same core**: both run on the same three TRISCs, and nothing in the epilogue is independent of the last K-block. It is made cheap instead (one FPU add + one SFPU ternary per tile, no L1 round trip).
+- **Perf 2: the epilogue rides the last K-block** (raw walk; `kw::matmul_accumulate_interm`'s last-row-group hook): row group m's epilogue runs right after its last-K-block passes make its partials final, so its output reaches the writers about one K-block before the walk ends and the DRAM-write tail starts earlier (FLUX.2 to_out −3.9 %, klein to_out −4.3 %; Qwen wo flat: its tail is bound by the top-row readers' residual-then-output chain). Bit-identical. The `matmul_block` helper walk (operand residency, multi-column column walks) has no such hook and keeps the epilogue after the walk.
 - **The epilogue's evaluation order is fixed by the task** (bias, then gate·scalar, then residual); no algebraic reordering is used.
 
 ### Perf lamps

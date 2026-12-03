@@ -1,0 +1,6 @@
+KWB row                 269517 ns   18.22 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB row_unp             253381 ns   17.13 cyc/tile-K  pcc=0.249638  bit_identical_vs_ref=n/a
+KWB row_math            254011 ns   17.17 cyc/tile-K  pcc=nan  bit_identical_vs_ref=n/a
+KWB row_nopack          262304 ns   17.73 cyc/tile-K  pcc=nan  bit_identical_vs_ref=n/a
+KWB row12               249950 ns   18.31 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB col12               254102 ns   18.61 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=True

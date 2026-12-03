@@ -1,0 +1,7 @@
+KWB row_noise           321260 ns   21.72 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB row_unp_noise       316339 ns   21.39 cyc/tile-K  pcc=0.249638  bit_identical_vs_ref=n/a
+KWB row_math_noise      254076 ns   17.18 cyc/tile-K  pcc=nan  bit_identical_vs_ref=n/a
+KWB row_bfp8b_noise     254252 ns   17.19 cyc/tile-K  pcc=0.999914  bit_identical_vs_ref=n/a
+KWB row12_noise         296608 ns   21.72 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB col12_noise         302247 ns   22.14 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=True
+KWB col12_unp_noise     299471 ns   21.93 cyc/tile-K  pcc=0.249779  bit_identical_vs_ref=n/a

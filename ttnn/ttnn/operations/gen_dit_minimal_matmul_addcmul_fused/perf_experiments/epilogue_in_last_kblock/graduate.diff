@@ -1,0 +1,287 @@
+--- a/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp
++++ b/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/kernels/gen_dit_minimal_matmul_addcmul_fused_kwalk.hpp
+@@ -143,6 +143,12 @@
+ // tile-K (1 x 4 walk).
+ using gm_ks::NSplit;
+
++// The default (no hook): the whole block is pushed after the walk, as before.
++struct NoLastRowHook {
++    static constexpr bool active = false;
++    ALWI void operator()(uint32_t) const {}
++};
++
+ // One subblock pass: sb_h x W output tiles over `inner` K steps from (in0_index, in1_index), packed (L1 acc) at
+ // partials tile pack0 + r * row_stride + c.
+ template <uint32_t sb_h, uint32_t W, uint32_t row_stride, uint32_t block_n, uint32_t block_k>
+@@ -188,8 +194,11 @@
+     uint32_t num_k_blocks,
+     uint32_t last_block_k,
+     bool ragged = false,
+-    uint32_t block_n_arg = in1_num_subblocks * sb_w>
+-ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb) {
++    uint32_t block_n_arg = in1_num_subblocks * sb_w,
++    typename LastRowHook = NoLastRowHook>
++ALWI void matmul_accumulate_interm(
++    uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb, LastRowHook last_row_hook = LastRowHook{}) {
++    constexpr bool hooked = LastRowHook::active;
+     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
+     constexpr uint32_t block_n = block_n_arg;
+     using NS = NSplit<block_n, in1_num_subblocks, sb_w, ragged>;
+@@ -209,32 +218,89 @@
+     cb_reserve_back(partials_cb, block_tiles);
+
+     using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
+-    for (uint32_t kb = 0; kb < KS::n; ++kb) {
++    // epilogue_in_last_kblock: the first KS::n - 1 K-blocks are the plain walk (one cmp_matmul zone); the last one
++    // (below) is walked row group by row group with the epilogue of each row group right after its passes.
++    constexpr uint32_t plain_kblocks = hooked ? KS::n - 1 : KS::n;
++    {
++        MaybeDeviceZoneScope("cmp_matmul");
++        for (uint32_t kb = 0; kb < plain_kblocks; ++kb) {
++            const uint32_t inner = KS::kv(kb);
++            const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
++            const uint32_t a_cb = in0_cb;
++            cb_wait_front(a_cb, in0_block_tiles);
++            cb_wait_front(in1_cb, in1_block_tiles);
++            if (kb == 1) {
++                PACK((llk_pack_reconfig_l1_acc(1)));
++            }
++            for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
++                const uint32_t in0_index = m * sb_h * a_stride;
++                for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
++                    const uint32_t col0 = NS::offset(n);
++                    if (n < NS::n_first) {
++                        subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
++                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
++                    } else {
++                        subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
++                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
++                    }
++                }
++            }
++            cb_pop_front(a_cb, in0_block_tiles);
++            cb_pop_front(in1_cb, in1_block_tiles);
++        }
++    }
++    if constexpr (!hooked) {
++        cb_push_back(partials_cb, block_tiles);
++    } else {
++        // The last K-block, row group by row group. Row group m's L1-acc packs make its partials final, so it is
++        // pushed right away (one rg_tiles push; the pack index is relative to the CB write pointer, which every push
++        // advances: row group m packs at col0) and its epilogue runs before row group m + 1's passes. The hook
++        // reprograms unpack / math / pack / SFPU state and address modifiers 6 / 7 (shared with the SFPLOADMACRO
++        // pass), so the matmul state is re-armed after it (the 15-MVMUL replay at replay_buf_offset 16 does not overlap
++        // the epilogue's replay slots 0..5, but matmul_block_init re-records it anyway).
++        constexpr uint32_t kb = KS::n - 1;
+         const uint32_t inner = KS::kv(kb);
+-        const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
++        const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;
+         const uint32_t a_cb = in0_cb;
+-        cb_wait_front(a_cb, in0_block_tiles);
+-        cb_wait_front(in1_cb, in1_block_tiles);
+-        if (kb == 1) {
+-            PACK((llk_pack_reconfig_l1_acc(1)));
++        {
++            MaybeDeviceZoneScope("cmp_matmul");
++            cb_wait_front(a_cb, in0_block_tiles);
++            cb_wait_front(in1_cb, in1_block_tiles);
++            if constexpr (kb == 1) {
++                PACK((llk_pack_reconfig_l1_acc(1)));
++            }
+         }
+         for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+-            const uint32_t in0_index = m * sb_h * a_stride;
+-            for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+-                const uint32_t col0 = NS::offset(n);
+-                if (n < NS::n_first) {
+-                    subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
+-                        a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
+-                } else {
+-                    subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
+-                        a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0);
++            {
++                MaybeDeviceZoneScope("cmp_matmul");
++                if (m != 0) {
++                    reconfig_data_format(in1_cb, in0_cb);
++                    PACK((pack_reconfig_data_format(partials_cb)));
++                    matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
++                    MATH((set_addrmods()));
++                    PACK((llk_pack_reconfig_l1_acc(kb >= 1 ? 1 : 0)));
++                }
++                const uint32_t in0_index = m * sb_h * a_stride;
++                for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
++                    const uint32_t col0 = NS::offset(n);
++                    if (n < NS::n_first) {
++                        subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
++                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, col0);
++                    } else {
++                        subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
++                            a_cb, in1_cb, partials_cb, inner, in0_index, col0, col0);
++                    }
++                }
++                cb_push_back(partials_cb, rg_tiles);
++                if (m + 1 == in0_num_subblocks) {
++                    // the operands are dead: free their ring slots before the last row group's epilogue
++                    cb_pop_front(a_cb, in0_block_tiles);
++                    cb_pop_front(in1_cb, in1_block_tiles);
+                 }
+             }
++            last_row_hook(m);
+         }
+-        cb_pop_front(a_cb, in0_block_tiles);
+-        cb_pop_front(in1_cb, in1_block_tiles);
+     }
+-    cb_push_back(partials_cb, block_tiles);
+ }
+
+ }  // namespace kw
+--- a/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp
++++ b/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/kernels/gen_dit_minimal_matmul_addcmul_fused_compute.cpp
+@@ -202,8 +202,8 @@
+ }
+
+ template <bool SCALE>
+-ALWI void addcmul_epilogue_fast_loop(uint32_t scalar_bits) {
+-    for (uint32_t i = 0; i < block_m_tiles; ++i) {
++ALWI void addcmul_epilogue_fast_loop(uint32_t scalar_bits, uint32_t row_lo, uint32_t row_hi) {
++    for (uint32_t i = row_lo; i < row_hi; ++i) {
+         cb_reserve_back(cb_output_tiles, block_n_tiles);
+         for (uint32_t j = 0; j < block_n_tiles; ++j) {
+             const uint32_t zi = i * block_n_tiles + j;
+@@ -264,7 +264,7 @@
+     }
+ }
+
+-ALWI void addcmul_epilogue_fast(uint32_t scalar_bits) {
++ALWI void addcmul_epilogue_fast(uint32_t scalar_bits, uint32_t row_lo = 0, uint32_t row_hi = block_m_tiles) {
+     // Block entry: the K-walk left its own formats / MOPs / address modifiers; set ours (old -> new pairs in the loop
+     // assume srcA last held the residual, srcB the gate (or bias)).
+     constexpr uint32_t srca0 = gate_full ? cb_gate_tiles : (gate_row_to_dest ? cb_gate_row : cb_residual_tiles);
+@@ -281,12 +281,40 @@
+     }
+ #endif
+     if (scalar_bits == FP32_ONE_BITS) {
+-        addcmul_epilogue_fast_loop<false>(scalar_bits);
++        addcmul_epilogue_fast_loop<false>(scalar_bits, row_lo, row_hi);
+     } else {
+-        addcmul_epilogue_fast_loop<true>(scalar_bits);
++        addcmul_epilogue_fast_loop<true>(scalar_bits, row_lo, row_hi);
+     }
+ }
+
++// ---------------------------------------------------------------------------------------------------------------------
++// epilogue_in_last_kblock (perf_experiments/epilogue_in_last_kblock, GM_EPI_IN_LAST_KB): the raw K-walk calls this after
++// each row group of its LAST K-block (the row group's L1-acc packs are final and pushed), so row group m's output reaches
++// the writers about one K-block earlier, and its residual slots free earlier. Same math, same instruction sequence per
++// tile as the whole-block epilogue (bit-identical); only the order of the last K-block's passes and the epilogue rows
++// changes. The partials block is waited cumulatively (still read at block-relative indices) and popped after the walk.
++// RAW-LLK: extends the justified raw walk (kw::matmul_accumulate_interm) and raw epilogue; compute_kernel_lib::
++// matmul_block has no per-row-group hook in its last K-block (its NoPostKBlock hook runs after a whole K-block).
++#ifndef GM_EPI_IN_LAST_KB
++#define GM_EPI_IN_LAST_KB 0
++#endif
++struct EpilogueRowHook {
++    static constexpr bool active = true;
++    uint32_t scalar_bits;
++    ALWI void operator()(uint32_t m) const {
++        MaybeDeviceZoneScope("cmp_epilogue");
++        PACK((llk_pack_reconfig_l1_acc(0)));
++        cb_wait_front(cb_partials, (m + 1) * sb_h * block_n_tiles);
++        if constexpr (has_bias) {
++            cb_wait_front(cb_bias_row, block_n_tiles);
++        }
++        if constexpr (!gate_full) {
++            cb_wait_front(cb_gate_row, block_n_tiles);
++        }
++        addcmul_epilogue_fast(scalar_bits, m * sb_h, (m + 1) * sb_h);
++    }
++};
++
+ void kernel_main() {
+     const uint32_t num_blocks = get_arg_val<uint32_t>(0);
+     // A residency: blocks per M-block (N-blocks, n fastest); A is popped after each group.
+@@ -304,23 +332,47 @@
+
+     const auto shape =
+         ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, 1);
++    // The epilogue rides the raw walk's last K-block wherever the raw walk runs (GM_EPI_IN_LAST_KB); the helper walk
++    // keeps the whole-block epilogue after it.
++    constexpr bool epi_in_walk = GM_EPI_IN_LAST_KB != 0 && kwalk_expressible;
+     for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+-        {
+-            MaybeDeviceZoneScope("cmp_matmul");
+-            if constexpr (!kwalk_expressible) {
+-                run_matmul_helper(act_buf, weight_buf, out_buf, partials_buf, shape);
+-            } else {
+-                kw::matmul_accumulate_interm<
+-                    sb_h,
+-                    sb_w,
+-                    in0_num_subblocks,
+-                    in1_num_subblocks,
+-                    block_k_tiles,
+-                    num_k_blocks,
+-                    last_block_k_tiles,
+-                    ragged_n,
+-                    block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials);
++        if constexpr (epi_in_walk) {
++            kw::matmul_accumulate_interm<
++                sb_h,
++                sb_w,
++                in0_num_subblocks,
++                in1_num_subblocks,
++                block_k_tiles,
++                num_k_blocks,
++                last_block_k_tiles,
++                ragged_n,
++                block_n_tiles,
++                EpilogueRowHook>(cb_act_tiles, cb_weight_tiles, cb_partials, EpilogueRowHook{scalar_bits});
++            pack_reconfig_l1_acc(0);
++            partials_buf.pop_front(block_tiles);
++            if constexpr (has_bias) {
++                bias_buf.pop_front(block_n_tiles);
++            }
++            if constexpr (!gate_full) {
++                gate_row_buf.pop_front(block_n_tiles);
+             }
++            continue;
++        }
++        if constexpr (!kwalk_expressible) {
++            MaybeDeviceZoneScope("cmp_matmul");
++            run_matmul_helper(act_buf, weight_buf, out_buf, partials_buf, shape);
++        } else {
++            // (the raw walk opens its own cmp_matmul zone)
++            kw::matmul_accumulate_interm<
++                sb_h,
++                sb_w,
++                in0_num_subblocks,
++                in1_num_subblocks,
++                block_k_tiles,
++                num_k_blocks,
++                last_block_k_tiles,
++                ragged_n,
++                block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials);
+         }
+         // The walk leaves packer L1 accumulation on after a multi-K-block walk; the epilogue packs fresh tiles.
+         pack_reconfig_l1_acc(0);
+--- a/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/gen_dit_minimal_matmul_addcmul_fused_program_descriptor.py
++++ b/ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/gen_dit_minimal_matmul_addcmul_fused_program_descriptor.py
+@@ -111,6 +111,10 @@
+ # Staging is dead after the reader's last B turn, and compute packs the first output tile only after the last round
+ # landed, so the two lifetimes never overlap. The L1 it frees goes to S5 (more residual rows read during the walk).
+ STAGE_IN_OUTPUT_CB = True
++# perf_experiments/epilogue_in_last_kblock: the raw K-walk runs each row group's addcmul epilogue right after that row
++# group's passes in the LAST K-block (compute GM_EPI_IN_LAST_KB), so the output starts draining ~one K-block before the
++# walk ends. Bit-identical. The matmul_block helper walk keeps the whole-block epilogue after the walk.
++EPI_IN_LAST_KBLOCK = True
+ # Perf 1 (tournament round 1, perf_experiments/residual_whole_block; kernels/line_stream.hpp CHUNKS): a split-lines
+ # turn may multicast its K-block in LINE_CHUNKS chunks (A: chunks of M rows, B: chunks of K rows) through one
+ # chunk-sized staging slot, halving both lines' staging. S5 takes it only when the freed L1 buys residual rows
+@@ -2369,6 +2373,8 @@
+         runtime_args=compute_rt,
+         config=_epilogue_compute_config(compute_config, residual_to_dest, gate_to_dest, geom.gate_full),
+     )
++    if EPI_IN_LAST_KBLOCK:
++        compute.defines = list(compute.defines) + [("GM_EPI_IN_LAST_KB", "1")]
+     if residual_to_dest:
+         compute.defines = list(compute.defines) + [("GM_RESIDUAL_TO_DEST", "1")]
+     if gate_to_dest and not geom.gate_full:

@@ -1,0 +1,10 @@
+KWB mix8                269687 ns   18.23 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=False
+KWB row                 269574 ns   18.23 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB row_noise           321236 ns   21.72 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB mix8_noise          324931 ns   21.97 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=True
+KWB row_noise64         332902 ns   22.51 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=n/a
+KWB mix8_noise64        336117 ns   22.72 cyc/tile-K  pcc=0.999901  bit_identical_vs_ref=True
+KWB row_hifi2           245740 ns   33.23 cyc/tile-K  pcc=0.999996  bit_identical_vs_ref=n/a
+KWB mix8_hifi2          245796 ns   33.24 cyc/tile-K  pcc=0.999996  bit_identical_vs_ref=True
+KWB row_d16             269810 ns   18.24 cyc/tile-K  pcc=0.999895  bit_identical_vs_ref=n/a
+KWB mix8_d16            267579 ns   18.09 cyc/tile-K  pcc=0.999895  bit_identical_vs_ref=True
