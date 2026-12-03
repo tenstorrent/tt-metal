@@ -28,6 +28,17 @@ constexpr uint32_t cb_scores = 17;  // scores, one BF16 tile per 32 blocks: row 
 constexpr uint32_t cb_send = 18;    // this core's fused survivor on its way to its partner (compute -> writer)
 constexpr uint32_t cb_out = 19;     // a root's fused survivor on its way to DRAM (compute -> writer)
 
+// Measurement (indexer_scan.py Scan.stamps; the define's value is the address of 16 words of a persistent L1 buffer
+// on every core): the wall clock's low word, on the data-movement side only. Scan reader: 0 its start, 1 its last
+// key block pushed. Scan writer: 2 its start, 3 the partners' survivors landed, 4 its survivor sent to its partner,
+// 5 (a user's root core) the user's survivor seen, 6 the survivor written to DRAM. Cut: 8 its start, 9 the survivor
+// and the cut word read, 10 its end.
+#ifdef HY4_SEL_STAMPS
+#define HY4_SEL_STAMP(i) (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_SEL_STAMPS)[i] = get_timestamp_32b())
+#else
+#define HY4_SEL_STAMP(i)
+#endif
+
 // Words of the meta page.
 constexpr uint32_t meta_blocks = 0;  // 32-position blocks of this bank that hold a visible position
 constexpr uint32_t meta_valid = 1;   // visible positions of this bank, a prefix of its stream

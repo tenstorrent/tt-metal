@@ -71,6 +71,7 @@ sender ops  2 x users (one per user and round): 16 of the collective sender's 16
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -86,7 +87,16 @@ LIST = 2048
 BANKS = 8
 KEY_REAL_MIN = 0x0F80
 FLAG_ALL, FLAG_TIMEOUT, FLAG_RECOUNT = 1, 2, 4
+FLAG_COARSE = 8  # the windowed first round: the cut lies outside the windows (kernels/topk_merge.hpp)
+# The windowed first round (TopkMergeHub(windows=(neg, pos)); kernels/topk_merge.hpp): the first keys of the two
+# windows of 2048 keys. Default: magnitudes [2^-7, 2^9) of either sign (keys 0x3C00.. and 0xBC00..).
+WINDOWS = (0x3C00, 0xBC00)
+WIN_BUCKETS, WIN_SHIFT, WIN_N = 32, 6, 67
+WIN_DEFAULT = os.environ.get("HY4_TOPK_WIN") == "1"  # every hub merge with the windowed first round
+WIN_HUBS = []  # the windowed hub merges built in this process
 CB_SURVIVOR, CB_PAYLOAD, CB_PAGE = 0, 1, 2
+# words of a USER core's state tile in the one-program form (kernels/topk_user.cpp HY4_SEL_ONE; zero at rest)
+W_SURV, W_CUT_GO = 40, 41
 SENDER_CORE = (0, 0)
 USER_CORE = (1, 0)  # user u on (1 + u, 0)
 NEG_BITS, NINF_BITS = 0xF180, 0xFF80
@@ -171,6 +181,103 @@ def simulate(words: torch.Tensor, topk: int = LIST, bits=(8, 8)) -> dict:
             keep[:, u] = a + torch.minimum(e, torch.clamp(left - before, min=0))
             key[u], above_all[u], before_all[:, u] = base, a.sum(), before
     return {"keep": keep, "key": key, "flags": flags, "above": above_all, "before": before_all}
+
+
+def win_thresholds(windows=WINDOWS) -> torch.Tensor:
+    """The WIN_N + 1 thresholds of the windowed first round (kernels/topk_merge.hpp win_threshold)."""
+    neg, pos = windows
+    fine = torch.arange(WIN_BUCKETS + 1) << WIN_SHIFT
+    return torch.cat([torch.tensor([0]), neg + fine, pos + fine, torch.tensor([0x10000])])
+
+
+def win_shift(j: int) -> int:
+    return 9 if j == WIN_BUCKETS + 1 else (8 if j in (0, 2 * WIN_BUCKETS + 2) else 0)
+
+
+def simulate_windows(words: torch.Tensor, topk: int = LIST, windows=WINDOWS) -> dict:
+    """The hub form's two rounds with the windowed first round on the host: what every chip must end with. Equal to
+    ``golden`` wherever the flags are without FLAG_COARSE."""
+    chips, users, _ = words.shape
+    keys = keys_of(words)
+    th = win_thresholds(windows)
+    keep = torch.zeros(chips, users, dtype=torch.int64)
+    key, flags = torch.zeros(users, dtype=torch.int64), torch.zeros(users, dtype=torch.int64)
+    for u in range(users):
+        v = count_ge(keys[:, u], th)
+        v[:, WIN_N] = 0
+        total = v.sum(0)
+        if int(total[0]) < topk:
+            keep[:, u], flags[u] = v[:, 0], FLAG_ALL
+            continue
+        j = int((total[:WIN_N] >= topk).nonzero().max())
+        base, shift = int(th[j]), win_shift(j)
+        lo, hi = v[:, j + 1], v[:, j]
+        # (round 1 counts within the bucket's ranks [lo, hi) only: thresholds beyond the bucket's end give lo)
+        w = count_ge(keys[:, u], base + (torch.arange(65) << shift))
+        w = torch.minimum(torch.maximum(w, lo[:, None]), hi[:, None])
+        w[:, 0], w[:, 64] = hi, lo
+        i = int((w.sum(0)[:64] >= topk).nonzero().max())
+        a, e = w[:, i + 1], w[:, i] - w[:, i + 1]
+        left = topk - int(a.sum())
+        before = torch.cumsum(e, 0) - e
+        keep[:, u] = a + torch.minimum(e, torch.clamp(left - before, min=0))
+        key[u] = base + (i << shift)
+        flags[u] = FLAG_COARSE if shift else 0
+    return {"keep": keep, "key": key, "flags": flags}
+
+
+def count_vector_win_reference(keys, hi: int, windows=WINDOWS) -> list:
+    """kernels/topk_merge.hpp count_vector_win statement for statement, on a python list of keys."""
+    neg, pos = windows
+    th = win_thresholds(windows).tolist()
+    keys_n = WIN_BUCKETS << WIN_SHIFT
+
+    def bucket_of(key):
+        if key < neg:
+            return 0
+        if key < neg + keys_n:
+            return 1 + ((key - neg) >> WIN_SHIFT)
+        if key < pos:
+            return WIN_BUCKETS + 1
+        if key < pos + keys_n:
+            return WIN_BUCKETS + 2 + ((key - pos) >> WIN_SHIFT)
+        return 2 * WIN_BUCKETS + 2
+
+    def gallop(t, lo, hi):
+        step = 1
+        while lo < hi:
+            probe = min(lo + step - 1, hi - 1)
+            if keys[probe] >= t:
+                lo, step = probe + 1, step << 1
+            else:
+                hi = probe
+                break
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if keys[mid] >= t:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    out = [0] * (WIN_N + 1)
+    r, i = 0, WIN_N - 1
+    while i >= 1:
+        if r >= hi:
+            out[i] = r
+            i -= 1
+            continue
+        bucket = bucket_of(keys[r])
+        while i > bucket:
+            out[i] = r
+            i -= 1
+        if i == 0:
+            break
+        r = gallop(th[i], r, hi)
+        out[i] = r
+        i -= 1
+    out[0] = hi
+    return out
 
 
 def count_vector_reference(keys, base: int, shift: int, n: int, lo: int, hi: int) -> list:
@@ -513,8 +620,25 @@ class TopkMergeHub(TopkMerge):
         cuts=None,
         wait_limit: int = cl.DEFAULT_WAIT_LIMIT,
         timing: bool = False,
+        windows=None,
+        one=None,
     ):
         rows, cols = tuple(mesh_device.shape)
+        # one (fused/model Stack(sel_one)): the merge as a part of ONE program with the scan and the cut. ``one``:
+        # the users' ROOT scan cores (logical). A user core then reads its survivor from its user's root core's L1
+        # (the root counts the address of its output buffer into word W_SURV of the user core's state tile) instead
+        # of reading it from DRAM at its start, and counts word W_CUT_GO for the cut kernel on its other processor
+        # (kernels/topk_user.cpp HY4_SEL_ONE). No L1 of its own. The cores must lie outside the scan's.
+        self.one = None if one is None else [tuple(c) for c in one]
+        assert self.one is None or len(self.one) == users
+        # windows (neg, pos), or True for WINDOWS (default: off, unless HY4_TOPK_WIN=1): TWO rounds, the first at the
+        # thresholds of two windows of 2048 keys, the second the 64 keys of the bucket: exact wherever the cut is a
+        # score of a magnitude inside the windows, FLAG_COARSE otherwise. ``bits`` is then not used.
+        if windows is None and WIN_DEFAULT:
+            windows = True
+        self.windows = None if not windows else (WINDOWS if windows is True else tuple(int(w) for w in windows))
+        if self.windows is not None:
+            bits = (10, 6)  # (nominal: the kernels take round 0's thresholds from the windows)
         self.mesh_device, self.users, self.topk, self.bits = mesh_device, users, topk, tuple(bits)
         self.all_coords = [(r, c) for r in range(rows) for c in range(cols)]
         self.coords = list(self.all_coords) if coords is None else [tuple(c) for c in coords]
@@ -525,6 +649,8 @@ class TopkMergeHub(TopkMerge):
         self.wait_limit, self.timing = wait_limit, timing
         assert sum(self.bits) == 16 and 1 <= len(self.bits) <= 4 and 1 <= topk <= LIST and users <= 8
         self.vector_bytes = -(-2 * ((1 << max(self.bits)) + 2) // 16) * 16
+        if self.windows is not None:  # round 0: WIN_N + 2 counts; round 1: 64 + 2
+            self.vector_bytes = -(-2 * (WIN_N + 2) // 16) * 16
         self.part_bytes = users * self.vector_bytes
         self.site = MeshSite(
             mesh_device,
@@ -563,6 +689,8 @@ class TopkMergeHub(TopkMerge):
         )
         ttnn.synchronize_device(mesh_device)
         self._descriptors = {}
+        if self.windows is not None:
+            WIN_HUBS.append(self)  # (tests/win_stats.py reads their counters after a test)
 
     def _kernel(self, source, cores, ct, rt, defines):
         return ttnn.KernelDescriptor(
@@ -599,7 +727,17 @@ class TopkMergeHub(TopkMerge):
             cb(hub_range, 0, 128, 1),
         ]
         uses = [] if nop else [frag.add(self.site) for _ in self.bits]
+        # hub2 (HY4_TOPK_HUB2=1 or 2; off by default): the hub's decisions on the hub core's two data-movement
+        # processors; 1: the helper takes the upper half of the users, 2: the odd ones (a block of 4 rows gains too)
+        hub2 = os.environ.get("HY4_TOPK_HUB2", "0")
+        hub2 = hub2 if hub2 in ("1", "2") and not nop and users >= 2 and users % 2 == 0 else ""
         defines = frag.defines + ([("HY4_MERGE_NOP", "1")] if nop else [])
+        if self.windows is not None:
+            defines = defines + [
+                ("HY4_TOPK_WIN", "1"),
+                ("HY4_TOPK_WIN_NEG", f"{self.windows[0]}u"),
+                ("HY4_TOPK_WIN_POS", f"{self.windows[1]}u"),
+            ]
         state = on_chip(self.state).buffer_address()
         bits4 = list(self.bits) + [0] * (4 - len(self.bits))
         user_rt, hub_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -613,7 +751,7 @@ class TopkMergeHub(TopkMerge):
                 xy(self.sender_core),
                 self.site.staging_address + user * self.vector_bytes,
                 self.vector_bytes,
-            ]
+            ] + ([xy(self.one[user])] if self.one is not None else [])
         hx, hy = self.hub_core
         hub_rt[hx][hy] = (
             [self.coords.index(tuple(coord)), state, on_chip(self.cuts).buffer_address(), self.vector_bytes]
@@ -627,10 +765,32 @@ class TopkMergeHub(TopkMerge):
                 user_range,
                 [len(self.bits), *bits4, self.topk, len(self.coords), CB_SURVIVOR, CB_PAYLOAD],
                 user_rt,
-                defines,
+                defines + ([("HY4_SEL_ONE", "1")] if self.one is not None else []),
             ),
-            self._kernel("topk_hub.cpp", hub_range, [len(self.bits), *bits4, self.topk, users, 0], hub_rt, defines),
+            self._kernel(
+                "topk_hub.cpp",
+                hub_range,
+                [len(self.bits), *bits4, self.topk, users, 0],
+                hub_rt,
+                defines + ([("HY4_TOPK_HUB2", hub2)] if hub2 else []),
+            ),
         ]
+        if hub2:
+            # (the hub's decisions on both processors of its core: kernels/topk_hub.cpp HY4_TOPK_HUB2; the helper is
+            # the same source with the same arguments on the core's first processor and the other NoC)
+            desc.kernels = list(desc.kernels) + [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "topk_hub.cpp"),
+                    core_ranges=hub_range,
+                    compile_time_args=[len(self.bits), *bits4, self.topk, users, 0],
+                    defines=defines + [("HY4_TOPK_HUB2", hub2), ("HY4_TOPK_HELPER", "1")],
+                    runtime_args=hub_rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                    ),
+                    compiler_include_paths=[str(KERNEL_DIR), str(cl.KERNEL_DIR)],
+                )
+            ]
         return uses
 
     def descriptor(self, nop: bool = False):
@@ -688,6 +848,22 @@ class TopkMergeHub(TopkMerge):
     def bytes_moved(self) -> dict:
         per_use = self.site.bytes_per_use()
         return {k: len(self.bits) * v if k != "routes" else v for k, v in per_use.items()}
+
+    def read_stats(self) -> dict:
+        """The windowed first round's counters since the state was last zeroed (kernels/topk_hub.cpp), per chip:
+        ``merges`` [members], ``coarse`` [members, users] (merges whose cut lay outside the windows), ``all``
+        [members, users] (merges in which everything was kept)."""
+        assert self.windows is not None
+        ttnn.synchronize_device(self.mesh_device)
+        state = ttnn.get_device_tensors(self.state)
+        out = {"merges": [], "coarse": [], "all": []}
+        for coord in self.coords:
+            hub = ttnn.to_torch(state[self.device_index[coord]]).reshape(1 + self.users, TILE, TILE)[0]
+            hub = hub.to(torch.int64) & 0xFFFFFFFF
+            out["merges"].append(hub[3, 8])
+            out["coarse"].append(hub[3, : self.users])
+            out["all"].append(hub[4, : self.users])
+        return {k: torch.stack(v) for k, v in out.items()}
 
 
 def last_reaching_reference(total, n: int, want: int, hint: int):
