@@ -975,6 +975,11 @@ void FDMeshCommandQueue::read_shard_from_device(
     if (tt::tt_metal::GraphTracker::instance().hook_read_from_device(&buffer)) {
         return;
     }
+    // A mock has no device to answer a read: nothing would drain its read descriptors, and once their queue is full
+    // the next read waits for ever. Its destination is left as it is, as for a core read (enqueue_read_shard_from_core).
+    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
+        return;
+    }
 
     in_use_ = true;
     TT_FATAL(!trace_id_.has_value(), "Reads are not supported during trace capture.");
