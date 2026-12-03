@@ -70,3 +70,17 @@ No chain job was in line before 00:13:38 PST: 16 submits were refused by the TTP
    `ttp obligation receipt o463 "<evidence>"`; hand off done with no_push.
 4. Only if jobs are left inside 10 jobs / 90 box-minutes: the LightX2V chain on tt-metal main (built tree ef845e9eb28a
    under /home/smarton/fasth3/data/t1186, read-only; check its commit first).
+
+## Run 4435 (01:15-01:25 PST 12-03): an early wake, job 377 still in line
+- At 01:16 PST blx04 job 375 (another project's, 25 min, began 01:05:36 PST) was running, job 377 next. Nothing to read.
+- Added the model-free tail: post1203.sh (detached `post1203`, run 4435, rc state/runs/4435/post1203.rc; gives up
+  04:30 PST) waits for finish1203.done, then snap.sh erd er (hedgehog tiles of frames 0-15, h3-10eros arm),
+  flip1203.py > X/read/flip.txt (frame change of frames 0-15 per clip, both arms, raw and pin-x264; transitions over 3x
+  the inside median; leaves flicker first 24 against the rest; change by frame number mod 8), and t1203/jobs.txt (the
+  broker rows of jobs 371, 372, 377). Touches post1203.done.
+- LightX2V rows of flip.txt already seen: clip 2 has 15 of its first 24 transitions over 3x the inside median (max 7.49
+  at frame 9>10 = 9.2x), clip 4 has 14 (max 6.76 at 21>22 = 9.5x), clip 1 has 2, clip 3 has 5. Near-duplicate frames
+  (d 0.2-0.3) inside the first 16 frames of clips 1 and 3 (1>2, 6>7, 10>11, 14>15).
+- Job times so far (PST): 371 queued 00:13:37, ran 00:54:41-00:59:23 (282 s); 372 queued 00:20:36, ran
+  00:59:26-01:03:52 (266 s); 377 queued 00:40:20.
+- The wake after it: steps 1-3 of "Next" above; X/read/flip.txt and the er-snap tiles are then already there.
