@@ -1,0 +1,61 @@
+{
+ "_what": "static part of task 1229's final hand-off; end1229.sh adds status, summary and the end readings. A run that deletes more updates freed_line and the freed metrics here.",
+ "freed_line": "72.8 G by du, about 49.2 G real, in 9 deletes",
+ "no_push": "clean-up and notes only",
+ "outcome": "kept",
+ "cells": {
+  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2)",
+  "deletes": "done as far as the rules allow: 9 deletes, 72.8 G by du, about 49.2 G real; the 130 G goal was not reached; step 4's proposal is in NOTES.md and in proposal_over_20g",
+  "watch": "done: kept until 12:00 PST 12-03 by wake1229.sh; the end read is in NOTES.md 'End of the watch'"
+ },
+ "proposal_over_20g": [
+  "t1060/dit_cache 114.1 G | task #1060 done | never-list; base H3 LightX2V and HyperFlow leaves that open tasks #1200 and #1205 link to | one device job a leaf",
+  "shared/v1tm025 + shared/v1nm025 77.2 G | never-list; the ErosMax + Mystic leaves task #1230 reads | one device job each",
+  "t772/dit_cache 66.8 G | task #772 failed | never-list; about 28 folders link in (open tasks #1200, #1205, #1226 among them) | one device job a leaf",
+  "ltx25 66.2 G | LTX work, stopped | not ours to change under the LTX stop",
+  "t1200/dit_cache-main-s3hf 62.1 G | task #1200 open | its owner removes it when its main-tree renders end",
+  "t1123/h3-layout 61.7 G | task #1123 done | task #1197 builds its leaves from it | CPU conversion from the model files",
+  "t1125/comfy-models 53.4 G | task #1125 done | never-list and the coordinator's keep word of 01:41 PST 12-03 | one Hugging Face download, CPU only",
+  "t1205/out 31.4 G | task #1205 open | 29.9 G lossless frames; tasks #1224 and #1226 read its clips",
+  "t875/jit 27.9 G | never-list; queued task #925 copies from it | recompiled by a tree's first device job",
+  "t498/text_encoders 24.5 G | LTX; hard-linked with ltx25/text_encoders",
+  "gemma-3-12b-it 22.7 G | never-list | gated download",
+  "under 20 G, the next real room: t1196/out 17.1 G and t1189/out 11.6 G | per-forward row dumps of done tasks #1196 and #1189 that no open task names | not one of the allowed classes | a device job each"
+ ],
+ "artifacts": [
+  "tt-project/t1229/NOTES.md",
+  "tt-project/t1229/p1/",
+  "tt-project/t1229/p2/",
+  "tt-project/t1229/wake1229.sh",
+  "tt-project/t1229/end1229.sh",
+  "tt-project/t1147/deleted.log"
+ ],
+ "metrics": {
+  "freed_by_du_g": 72.8,
+  "freed_real_g": 49.2,
+  "deletes": 9,
+  "goal_g": 130,
+  "home_free_g_low_0604_pst": 345.1,
+  "notify_sent": 0
+ },
+ "tried": [
+  {
+   "title": "second inventory of ended tasks' JIT caches, weight leaves and frame dumps (05:57 PST)",
+   "outcome": "kept",
+   "result": "only t1151/out/mhf/frames and t1151/out/mlx/frames were deletable: 0.7 G"
+  },
+  {
+   "title": "frame dumps with no encoded clip beside them (t792 seam planes 3.5 G, t1136 1.1 G, t1104 0.7 G)",
+   "outcome": "rejected",
+   "result": "kept: not rebuildable from kept files"
+  },
+  {
+   "title": "watch wakes once under 330 G instead of 300 G",
+   "outcome": "kept",
+   "result": "wake1229.sh changed and tested (exit 1 at 385 G free)"
+  }
+ ],
+ "context_gaps": [
+  "The spec's 130 G goal could not be met from the allowed classes: after five earlier passes almost all remaining size is on the never-list or read by open tasks; the coordinator's word on the over-20 G list is what frees more."
+ ]
+}
