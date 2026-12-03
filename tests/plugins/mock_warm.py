@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mock warm: a plain pytest run on a mock cluster that fills the kernel cache for the board. Load it with
+"""Mock warm: a plain pytest run on a mock cluster that fills the kernel cache for the board. Opt in with
 -p tests.plugins.mock_warm (the driver, tests/plugins/mock_warm_driver.py, does this in its warm process).
 
 On a MOCK cluster it turns the run into a cache warm:
@@ -18,8 +18,8 @@ On a MOCK cluster it turns the run into a cache warm:
                    real pass
 Without a mock every hook returns at once (one line says the plugin is inert), so a failing test still fails.
 Mock detection: ttnn exposes no target-device type, so a mock is TT_METAL_MOCK_CLUSTER_DESC_PATH set and not empty
-(the switch Metal's runtime options read, llrt/rtoptions.cpp). Off switch: MOCK_WARM=0.
-MOCK_WARM_TIMES=<file> writes the counts and times as JSON.
+(the switch Metal's runtime options read, llrt/rtoptions.cpp). --mock-warm-report=<file> writes the counts and times as
+JSON.
 """
 
 import collections
@@ -31,7 +31,7 @@ import traceback
 
 import pytest
 
-MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH")) and os.environ.get("MOCK_WARM", "1") != "0"
+MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 _caught = collections.Counter()
 _gc = {"calls": 0, "seconds": 0.0}
 _body = {"seconds": 0.0, "tests": 0}
@@ -41,9 +41,15 @@ def _say(text):
     print(f"\nMOCK_WARM: {text}", flush=True)
 
 
+def pytest_addoption(parser):
+    parser.getgroup("mock warm").addoption(
+        "--mock-warm-report", help="write the warm's counts and times to this file as JSON (on a mock)"
+    )
+
+
 def pytest_configure(config):
     if not MOCK:
-        _say("inert (no mock cluster: TT_METAL_MOCK_CLUSTER_DESC_PATH unset, or MOCK_WARM=0); tests run as usual")
+        _say("inert (no mock cluster: TT_METAL_MOCK_CLUSTER_DESC_PATH unset); tests run as usual")
 
 
 def pytest_sessionstart(session):
@@ -109,7 +115,7 @@ def pytest_sessionfinish(session, exitstatus):
         f"caught in test bodies (NOT real outcomes): {dict(_caught)}; bodies {_body['tests']} in "
         f"{_body['seconds']:.1f} s; gc.collect(1) {_gc['calls']} calls {_gc['seconds']:.2f} s"
     )
-    out = os.environ.get("MOCK_WARM_TIMES")
+    out = session.config.getoption("mock_warm_report")
     if out:
         with open(out, "w") as f:
             json.dump(
