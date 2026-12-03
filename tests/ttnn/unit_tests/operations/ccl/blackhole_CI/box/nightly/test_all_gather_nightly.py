@@ -235,21 +235,22 @@ def test_all_gather_linear_4D_nightly(
     ttnn.ReadDeviceProfiler(submesh_device)
 
 
-# A ring of every device in the box: multicast, then unicast with short row-major rows (256 B per device, so packets of
-# 4 KB or less and 5 workers) and with 1 tile per device per output row. Each device's input shape is fixed; the
-# output is [1, 1, rows, width * N] for the ring's N devices.
+# A ring of every device in the box. The fixed output shapes (ag_output_shape) run multicast on rings of 4 and 8
+# devices. The unicast rows fix each device's input instead (ag_input_shape, 1.25 MB; the output grows with the ring),
+# so they run unicast on rings of 4, 8 and 32 devices with up to 4 links: short row-major rows (256 B per device) and
+# 1 tile per device per output row.
 @skip_for_wormhole_b0()
 @skip_for_n_or_less_dev(2)
 @pytest.mark.parametrize(
-    "input_rows, input_width, layout",
-    # Per device: 4 KB for multicast, 1.25 MB for unicast. Each row stays on its factory, with at least 2x margin, on
-    # rings of 4, 8 and 32 devices with up to 4 links.
+    "ag_output_shape, ag_input_shape, dim, layout",
     [
-        (32, 64, ttnn.TILE_LAYOUT),
-        (5120, 128, ttnn.ROW_MAJOR_LAYOUT),
-        (20480, 32, ttnn.TILE_LAYOUT),
+        ([1, 1, 128, 2048], None, 3, ttnn.TILE_LAYOUT),
+        ([1, 1, 256, 512], None, 3, ttnn.TILE_LAYOUT),
+        ([1, 1, 256, 768], None, 3, ttnn.TILE_LAYOUT),
+        (None, [1, 1, 5120, 128], 3, ttnn.ROW_MAJOR_LAYOUT),
+        (None, [1, 1, 20480, 32], 3, ttnn.TILE_LAYOUT),
     ],
-    ids=["multicast", "unicast_rm_short_rows", "unicast_narrow_tile_rows"],
+    ids=["4_device_test", "2_device_test", "4_device_large_test", "unicast_rm_short_rows", "unicast_narrow_tile_rows"],
 )
 @pytest.mark.parametrize(
     "ag_input_dtype",
@@ -291,10 +292,11 @@ def test_all_gather_linear_4D_nightly(
 @pytest.mark.parametrize("cluster_axis", [0])
 def test_all_gather_ring_nightly(
     bh_1d_mesh_device,
-    input_rows,
-    input_width,
-    layout,
+    ag_output_shape,
+    ag_input_shape,
+    dim,
     ag_input_dtype,
+    layout,
     mem_config_input,
     mem_config_ag,
     enable_trace,
@@ -302,6 +304,9 @@ def test_all_gather_ring_nightly(
     cluster_axis,
 ):
     num_devices = bh_1d_mesh_device.shape[0]
+    if ag_output_shape is None:
+        ag_output_shape = list(ag_input_shape)
+        ag_output_shape[dim] *= num_devices
     validate_test(num_devices, None, bh_1d_mesh_device.shape, cluster_axis, mesh_device=bh_1d_mesh_device)
     if cluster_axis == 0:
         submesh_device = bh_1d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
@@ -309,8 +314,8 @@ def test_all_gather_ring_nightly(
         submesh_device = bh_1d_mesh_device.create_submesh(ttnn.MeshShape((1, num_devices)))
     run_all_gather_impl(
         submesh_device,
-        [1, 1, input_rows, input_width * num_devices],
-        3,
+        ag_output_shape,
+        dim,
         ag_input_dtype,
         layout,
         mem_config_input,
