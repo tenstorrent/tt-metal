@@ -286,6 +286,8 @@ class DS41PrefillRuntime:
             ),
         )
         ttnn.copy_host_to_device_tensor(host, self._ptrace_ids)
+        if hasattr(model, "wait_engram"):  # (ENGRAM_ASYNC: the rows' h2d copy runs on a worker thread; it must land
+            model.wait_engram()  # before the capture / replay: no write may happen during a capture)
         buf, layers = self._ptrace_ids, list(self.layer_ids)
 
         def device_half():
