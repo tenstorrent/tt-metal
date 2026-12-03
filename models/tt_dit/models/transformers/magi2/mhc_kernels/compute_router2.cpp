@@ -199,13 +199,21 @@ void kernel_main() {
 #endif
                 for (uint32_t s = 0; s < 4; ++s) {
                     cbx.wait_front(GR);
-                    unary_bcast_init<BroadcastType::COL>(CB_XB);
-                    for (uint32_t ri = 0; ri < GR; ++ri) {
-                        unary_bcast<BroadcastType::COL>(CB_XB, ri, 1 + ri);
+#ifndef RT_DIAGB
+#define RT_DIAGB 0  // a42 timing diagnostics (wrong results): 1 no SFPU, 2 no x broadcast unpacks
+#endif
+                    if (!(RT_DIAGB & 2)) {
+                        unary_bcast_init<BroadcastType::COL>(CB_XB);
+                        for (uint32_t ri = 0; ri < GR; ++ri) {
+                            unary_bcast<BroadcastType::COL>(CB_XB, ri, 1 + ri);
+                        }
                     }
                     cbx.pop_front(GR);
-                    MATH((SFPU_UNARY_INIT(unused)));
-                    if (ch == 0 && s == 0) {
+                    if (!(RT_DIAGB & 1)) {
+                        MATH((SFPU_UNARY_INIT(unused)));
+                    }
+                    if (RT_DIAGB & 1) {
+                    } else if (ch == 0 && s == 0) {
                         MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                             DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_first, 0, VectorMode::RC_custom)));
                     } else if (s == 0) {

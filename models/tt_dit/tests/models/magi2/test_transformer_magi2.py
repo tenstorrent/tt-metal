@@ -2946,7 +2946,16 @@ def test_a42_dm(mesh_device):
                 rk.SFPI.update(old)
 
         if rows == 928:  # (a42dm2-4: rgc4 bitwise, 0.385 -> 0.381 ms; with rgres 0.335)
-            cmp(f"rgc4gres[{rows}]", lambda: run(True, True), lambda: run(False, False))
+            # router timing diagnostics (rgres on; wrong results): which part bounds the kernel
+            t = {}
+            for dg in (0, 1, 2, 4, 3, 5, 6, 7):
+                old = dict(rk.SFPI)
+                rk.SFPI.update(gres=True, diagb=dg)
+                try:
+                    t[f"diag{dg}"] = _traced_ms(mesh_device, lambda: rk.router_logits(xh, gate, 16, pair=True, bias=bias))
+                finally:
+                    rk.SFPI.update(old)
+            logger.info(f"A42 router_diag[{rows}]: {t}")
     for name, r in results.items():
         assert r["bitwise"], (name, r)
 

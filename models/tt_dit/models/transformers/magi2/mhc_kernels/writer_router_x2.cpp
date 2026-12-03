@@ -132,7 +132,7 @@ void kernel_main() {
                 const uint32_t m = m0 + s;
                 const uint32_t j = lane + LANES * m;
                 const uint32_t jc = j & 31;
-#if defined(RT_DIAG) && RT_DIAG == 4
+#if (defined(RT_DIAG) && RT_DIAG == 4) || (defined(RT_DIAGB) && (RT_DIAGB & 4))
                 if (false)  // timing diagnostic: no source building
 #endif
                 for (uint32_t ri = 0; ri < GR; ++ri) {
