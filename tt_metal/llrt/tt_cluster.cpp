@@ -86,7 +86,11 @@ std::unordered_set<ChipId> Cluster::simulator_target_devices(const std::filesyst
     // Open every chip UMD discovery finds for wh/bh.
     const bool umd_discovers_topology = simulator_dir.extension() == ".so" && arch != tt::ARCH::QUASAR;
     std::error_code error;  // An unreadable directory counts as no layout, rather than throwing.
-    if (umd_discovers_topology || std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
+    // A simulation server's directory (UMD sim_server) serves every chip of its host's cluster: open them all, as the
+    // host process would.
+    const bool simulation_server = std::filesystem::exists(simulator_dir / "tt-umd-sim-0.sock", error);
+    if (umd_discovers_topology || simulation_server ||
+        std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
         return {};
     }
     return {0};

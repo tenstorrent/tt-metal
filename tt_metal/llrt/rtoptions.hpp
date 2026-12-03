@@ -954,7 +954,12 @@ public:
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
     // UMD picks ttsim over RTL emulation by the .so extension.
-    bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
+    // A libttsim image, or a simulation server's directory (UMD sim_server) attached as a client.
+    bool is_ttsim_simulator() const {
+        std::error_code error;
+        return get_simulator_enabled() && (simulator_path.extension() == ".so" ||
+                                           std::filesystem::exists(simulator_path / "tt-umd-sim-0.sock", error));
+    }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
