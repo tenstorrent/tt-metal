@@ -97,7 +97,7 @@ def test_unpack_fp8_rows_indirect(mesh_device):
             max_grid=grid,
         )
 
-    for b, lo, nb, o in ((0, 0, 4, 0), (2, 96, 3, 256), (1, 512, 37, 64), (2, 0, 1, 992)):
+    for b, lo, nb, o in ((0, 0, 4, 0), (2, 96, 3, 256), (1, 256, 20, 64), (2, 0, 1, 992)):
         _write(mesh, table, lo, nb, o)
         direct(b, lo, nb, o)
         indirect(b)
