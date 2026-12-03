@@ -16,6 +16,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "store_fence.hpp"
 
 void kernel_main() {
     const uint32_t wl_addr = get_common_arg_val<uint32_t>(0);
@@ -82,28 +83,62 @@ void kernel_main() {
         }
         volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_l1 + (k & 1) * TILE_BYTES);
         const uint32_t tok0 = h * IX_N + (t0 + k) * 32;
+#if IX_MASK  // mtab row of the tile: token i's routed experts as bits (meta rows after the ltab rows)
+        volatile tt_l1_ptr uint32_t* mrow = meta + 32 + (IX_NTMAX + k) * 32;
+#endif
         for (uint32_t i = 0; i < 32; ++i) {
+#if IX_MASK
+            uint32_t mask = 0;
+#endif
             // row i of the tile: faces (i / 16) * 2 + 0 / 1, row i % 16 (16 x 16 row-major faces)
             volatile tt_l1_ptr uint32_t* row = tile + (i >> 4) * 512 + (i & 15) * 16;
             for (uint32_t half = 0; half < 2; ++half) {
+#if IX_FASTSCAN  // most weights are 0: skip a face row whose 16 words are all 0 (the same lists)
+                const uint32_t* rw = const_cast<const uint32_t*>(row + half * 256);
+                uint32_t any = 0;
+#pragma GCC unroll 16
+                for (uint32_t q = 0; q < 16; ++q) {
+                    any |= rw[q];
+                }
+                if (any == 0) {
+                    continue;
+                }
+#endif
                 for (uint32_t j = 0; j < 16; ++j) {
                     const uint32_t bits = row[half * 256 + j];
                     if (bits - 1u < 0x7F800000u) {  // > 0 (positive, nonzero, not NaN)
                         const uint32_t e = half * 16 + j;
                         list[e * IX_LMAX + cnt[e]] = tok0 + i;
                         cnt[e]++;
+#if IX_MASK
+                        mask |= 1u << e;
+#endif
                     }
                 }
             }
+#if IX_MASK
+            mrow[i] = mask;
+#endif
         }
     }
     for (uint32_t e = 0; e < 32; ++e) {
         meta[e] = cnt[e];
     }
+    EX_STORE_FENCE();  // the cnt / ltab / mask rows' and lists' stores land in L1 before the NoC reads them
     noc.async_write(CoreLocalMem<uint32_t>(meta_l1), cnt_acc, ROW, {}, {.page_id = me});
     for (uint32_t k = 0; k < nt; ++k) {
         noc.async_write(CoreLocalMem<uint32_t>(meta_l1 + (1 + k) * ROW), ltab_acc, ROW, {}, {.page_id = page0 + k});
     }
+#if IX_MASK
+    {
+        const uint32_t mtab_addr = get_common_arg_val<uint32_t>(4);
+        const auto mtab_acc = TensorAccessor(ltab_args, mtab_addr, ROW);  // same shape / layout as ltab
+        for (uint32_t k = 0; k < nt; ++k) {
+            noc.async_write(
+                CoreLocalMem<uint32_t>(meta_l1 + (1 + IX_NTMAX + k) * ROW), mtab_acc, ROW, {}, {.page_id = page0 + k});
+        }
+    }
+#endif
     for (uint32_t e = 0; e < 32; ++e) {
         if (cnt[e] > 0) {
             const uint32_t bytes = (cnt[e] * 4 + 63) & ~63u;  // <= LMAX * 4 (a multiple of 64)

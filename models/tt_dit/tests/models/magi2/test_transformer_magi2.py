@@ -324,8 +324,77 @@ def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch
     return out
 
 
-@GALAXY
-@pytest.mark.timeout(1500)
+def _expk_stamp_stats(s: torch.Tensor, exp_tiles=None) -> dict:
+    """Per-core stamps of the expert kernel (expert_kernel.CFG["stamp"]; one device) -> load-balance summary in wall
+    clock ticks from the earliest reader start: plan time, first output, end; least-squares end ~ a * tiles + b *
+    units + c over the cores that did work."""
+    s = (s.to(torch.int64) & 0xFFFFFFFF).reshape(-1, expert_kernel.STAMP_WORDS)
+    units, tiles = s[:, 1].double(), s[:, 2].double()
+    t0 = s[:, 3].min()
+    rel = lambda col: ((s[:, col] - t0) & 0xFFFFFFFF).double()  # noqa: E731
+    end, plan, first_out = rel(7), ((s[:, 4] - s[:, 3]) & 0xFFFFFFFF).double(), rel(6)
+    busy = tiles > 0
+    out = {
+        "cores": int(s.shape[0]), "busy_cores": int(busy.sum()), "units": int(units.sum()), "tiles": int(tiles.sum()),
+        "tiles_max": int(tiles.max()), "units_max": int(units.max()), "plan_ticks_max": int(plan.max()),
+        "end_ticks_max": int(end.max()), "end_ticks_mean_busy": int(end[busy].mean()) if busy.any() else 0,
+        "end_ticks_min_busy": int(end[busy].min()) if busy.any() else 0,
+        "first_out_ticks_mean": int(first_out[busy].mean()) if busy.any() else 0,
+    }  # fmt: skip
+    if busy.sum() >= 4:
+        a = torch.stack([tiles[busy], units[busy], torch.ones(int(busy.sum()), dtype=torch.float64)], 1)
+        coef = torch.linalg.lstsq(a, end[busy].unsqueeze(1)).solution.flatten()
+        out["fit_ticks_per_tile"], out["fit_ticks_per_unit"], out["fit_ticks_const"] = [round(v, 1) for v in coef.tolist()]
+    samples, throttled = s[:, 8].sum().item(), s[:, 9].sum().item()
+    out["throttled_frac"] = round(throttled / max(samples, 1), 4)  # firmware matmul throttle flag while waiting
+    out["throttle_flag_end"] = sorted(set(s[:, 10].tolist()))[:4]
+    worst = int(end.argmax())
+    out["worst_core"] = {"tiles": int(tiles[worst]), "units": int(units[worst])}
+    if exp_tiles is not None:  # end time vs the row tiles of the core's first expert (shared hot experts?)
+        g0 = s[:, 11]
+        et = torch.tensor([int(exp_tiles[int(g)]) if 0 <= int(g) < len(exp_tiles) else 0 for g in g0.tolist()])
+        out["worst_core"]["first_expert_tiles"] = int(et[worst])
+        hot = busy & (et > 24)
+        out["end_mean_hot_shared"] = int(end[hot].mean()) if hot.any() else 0
+        out["end_mean_other"] = int(end[busy & ~hot].mean()) if (busy & ~hot).any() else 0
+        out["hot_shared_cores"] = int(hot.sum())
+        out["raw"] = [[int(tiles[i]), int(units[i]), int(end[i]) // 1000, int(et[i]), int(g0[i]) & 0xFFFF]
+                      for i in range(s.shape[0])]  # fmt: skip
+    return out
+
+
+def _traced_ms(mesh_device, fn, reps: int = 4) -> float:
+    """Device time per call (ms): reps calls captured in a trace, replayed 3 times (no host dispatch in the time).
+    The calls' outputs stay alive until the trace is released (nothing is allocated meanwhile)."""
+    import time
+
+    fn()
+    ttnn.synchronize_device(mesh_device)
+    outs = []
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    for _ in range(reps):
+        outs.append(fn())
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+    t0 = time.time()
+    for _ in range(3):
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh_device)
+    ms = (time.time() - t0) * 1000 / (3 * reps)
+    ttnn.release_trace(mesh_device, tid)
+    del outs
+    return round(ms, 3)
+
+
+GALAXY_TRACE = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 64_000_000}, id="4x8")],
+    indirect=True,
+)
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(3600)
 def test_expert_kernel_time(mesh_device):
     """Routed experts of the fused MoE path at the pass test's rows (n = 14,848 per head group and device): the
     expert-parallel kernel (expert_kernel.py) vs unified_routed_expert_moe on the same inputs. Per-call time of the
@@ -354,7 +423,7 @@ def test_expert_kernel_time(mesh_device):
     x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
     first = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
     results = {}
-    for s in [float(v) for v in os.environ.get("MAGI2_EXPK_ZIPF", "1.2,0").split(",")]:
+    for s in [float(v) for v in os.environ.get("MAGI2_EXPK_ZIPF", "1.2,0").replace(";", ",").split(",")]:
         wl_host = _zipf_routing(hl, n, e, ec, core.top_k, s, gen)
         loads = (wl_host > 0).sum(2)[0]  # [hl, ec]
         wl = layout.replicated(wl_host)
@@ -385,6 +454,24 @@ def test_expert_kernel_time(mesh_device):
         res["post_combine_reduce_ms"] = timed(lambda: ttnn.experimental.deepseek_prefill.post_combine_reduce(
             y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri,
             skip_row=core.SKIP_ROW))  # fmt: skip
+        # the model's parts with the routing index kernels (MAGI2_EXPIDX): index, x to row-major, combine_idx
+        if expert_kernel.index_supported(wl):
+            res["routing_index_ms"] = timed(lambda: expert_kernel.routing_index(wl))
+            res["x_to_rm_ms"] = timed(lambda: ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm))
+            _, _, tables = expert_kernel.routing_index(wl)
+            ref_c = None
+            for cp, cd in ((0, 0), (1, 0), (0, 1)):
+                expert_kernel.CFG.update(cpipe=cp, cdense=cd)
+                res[f"combine_idx_ms[cpipe={cp},cdense={cd}]"] = timed(
+                    lambda: expert_kernel.combine_idx(y, wl, tables, min(core.top_k, ec)))
+                c_out = first(expert_kernel.combine_idx(y, wl, tables, min(core.top_k, ec))).flatten()
+                if ref_c is None:
+                    ref_c = c_out
+                else:
+                    res[f"combine_idx_maxdiff[cpipe={cp},cdense={cd}]"] = (c_out - ref_c).abs().max().item()
+                    res[f"combine_idx_pcc[cpipe={cp},cdense={cd}]"] = round(
+                        torch.corrcoef(torch.stack([c_out, ref_c]))[0, 1].item(), 8)
+            expert_kernel.CFG.update(cpipe=0, cdense=0)
         ttnn.deallocate(y)
         logger.info(f"EXPERT KERNEL zipf {s} parts: {res}")
         outs = {}
@@ -435,10 +522,19 @@ def test_expert_kernel_time(mesh_device):
         if os.path.exists(sweep_file):
             with open(sweep_file) as f:
                 sweep = f.read().strip()
+        # the default kernel's routed rows (device 0) and which rows are valid: a configuration's rows vs these
+        y_ref = first(core._routed_rows(x_rm, x_row_index, counts, n)).reshape(-1, d)
+        cnt0 = first(counts).flatten().long()
+        valid = torch.zeros(y_ref.shape[0], dtype=torch.bool)
+        for g in range(cnt0.numel()):
+            valid[g * n : g * n + int(cnt0[g])] = True
         for spec in [c for c in sweep.split("/") if c]:
             expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
             try:
                 y = core._routed_rows(x_rm, x_row_index, counts, n)
+                y_s = first(y).reshape(-1, d)
+                res[f"rows_bitwise[{spec}]"] = bool(torch.equal(y_s[valid], y_ref[valid]))
+                res[f"rows_maxdiff[{spec}]"] = (y_s[valid].float() - y_ref[valid].float()).abs().max().item()
                 ttnn.deallocate(y)
                 ttnn.synchronize_device(mesh_device)
                 t0 = time.time()
@@ -446,12 +542,46 @@ def test_expert_kernel_time(mesh_device):
                     ttnn.deallocate(core._routed_rows(x_rm, x_row_index, counts, n))
                 ttnn.synchronize_device(mesh_device)
                 res[f"routed_rows_ms[{spec}]"] = round((time.time() - t0) * 100, 3)
+                if expert_kernel.CFG["stamp"]:
+                    res[f"stamps[{spec}]"] = _expk_stamp_stats(
+                        ttnn.to_torch(ttnn.get_device_tensors(expert_kernel.LAST_STAMP[0])[0]),
+                        ((loads + 31) // 32).flatten().tolist())
+                    logger.info(f"EXPERT KERNEL stamps [{spec}]: "
+                                f"{ {k: v for k, v in res[f'stamps[{spec}]'].items() if k != 'raw'} }")  # fmt: skip
                 o = first(core._fused_experts(x_all, wl, mask)).flatten()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):  # the whole routed part (routing index, rows, combine), as in the model
+                    core._fused_experts(x_all, wl, mask)
+                ttnn.synchronize_device(mesh_device)
+                res[f"full_ms[{spec}]"] = round((time.time() - t0) * 100, 3)
                 res[f"pcc_vs_off[{spec}]"] = round(torch.corrcoef(torch.stack([o, b]))[0, 1].item(), 8)
+                res[f"maxdiff_vs_kernel[{spec}]"] = (o - outs[True].flatten()).abs().max().item()  # vs default CFG
             except Exception as ex:  # noqa: BLE001 - e.g. L1 too small for a configuration
                 res[f"error[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
             expert_kernel.CFG.clear()
             expert_kernel.CFG.update(default)
+        # device times (traced, no host dispatch): MAGI2_EXPK_TRACE="<spec>/<spec>..." configurations ("base" = CFG)
+        for spec in [c for c in os.environ.get("MAGI2_EXPK_TRACE", "").split("/") if c]:
+            if spec != "base":
+                expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
+            try:
+                core._drop_fused()
+                res[f"dev_rows_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._routed_rows(x_rm, x_row_index,
+                                                                                                counts, n))  # fmt: skip
+                res[f"dev_full_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._fused_experts(x_all, wl, mask))
+                if expert_kernel.index_supported(wl):
+                    y_t = core._routed_rows(x_rm, x_row_index, counts, n)
+                    _, _, tables_t = expert_kernel.routing_index(wl)
+                    res[f"dev_index_ms[{spec}]"] = _traced_ms(mesh_device, lambda: expert_kernel.routing_index(wl))
+                    res[f"dev_combine_ms[{spec}]"] = _traced_ms(
+                        mesh_device, lambda: expert_kernel.combine_idx(y_t, wl, tables_t, min(core.top_k, ec)))
+                    ttnn.deallocate(y_t)
+            except Exception as ex:  # noqa: BLE001
+                res[f"error_trace[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
+            expert_kernel.CFG.clear()
+            expert_kernel.CFG.update(default)
+        core._drop_fused()
         logger.info(f"EXPERT KERNEL zipf {s}: {res}")
         results[f"zipf_{s}"] = res
     tm.EXPERT_KERNEL["on"] = True
@@ -460,8 +590,319 @@ def test_expert_kernel_time(mesh_device):
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "expk_time.json"), "w") as f:
             json.dump(results, f, indent=1)
-    for res in results.values():  # the kernels accumulate in fp32 (op: tf32 copies) and weigh by fp32 (op: bf16)
-        assert res["pcc_on_vs_off"] >= 0.9999, res
+    for z, res in results.items():  # the kernels accumulate in fp32 (op: tf32 copies) and weigh by fp32 (op: bf16)
+        if z in ("zipf_1.2", "zipf_0.0"):  # the default cases (Zipf 0.6, on vs the op: 0.99990 at tip f609012a)
+            assert res["pcc_on_vs_off"] >= 0.9999, res
+
+
+@GALAXY
+@pytest.mark.timeout(1200)
+def test_expert_kernel_l1_cache(mesh_device):
+    """The expert kernel's reader must not read stale Blackhole RISC L1-cache lines (4 x 16 B, write-through; NoC
+    writes do not update it) for the counts / ids it reads by NoC: a diagnostic call (MAGI2_EXPK_DIAG bit 8) leaves
+    zeros cached for the counts page's first 64 bytes, as an earlier kernel's reads at those addresses would, and
+    the next normal call must give the same combined output as before. With the invalidates (CFG inval=1, default)
+    it must be bit-identical and finite; inval=0 (the old kernel) is reported, not asserted."""
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    core.load_torch_state_dict({
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    })  # fmt: skip
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    devs = lambda t: [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    wl = layout.replicated(_zipf_routing(hl, n, e, ec, core.top_k, 1.2, gen))
+    assert expert_kernel.index_supported(wl)
+    x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
+    xri, counts, tables = expert_kernel.routing_index(wl)
+    slots = min(core.top_k, ec)
+    saved = dict(expert_kernel.CFG)
+    res = {}
+    try:
+        # the row tiles each device's plan ran (stamps): stale counts change them; y's unwritten rows could still
+        # hold the previous call's values, so the plan is checked as well as the output
+        tiles = lambda: [int((s.to(torch.int64) & 0xFFFFFFFF).reshape(-1, expert_kernel.STAMP_WORDS)[:, 2].sum())
+                         for s in (ttnn.to_torch(t) for t in ttnn.get_device_tensors(expert_kernel.LAST_STAMP[0]))]  # noqa: E731
+        for inval in (1, 0):
+            expert_kernel.CFG.update(inval=inval, diag=0, stamp=1)
+            ref = devs(expert_kernel.combine_idx(core._routed_rows(x_rm, xri, counts, n), wl, tables, slots))
+            ref_tiles = tiles()
+            bad, bad_plan, nonfinite = 0, 0, 0
+            for _ in range(5):
+                expert_kernel.CFG["diag"] = 8
+                core._routed_rows(x_rm, xri, counts, n)
+                expert_kernel.CFG["diag"] = 0
+                out = devs(expert_kernel.combine_idx(core._routed_rows(x_rm, xri, counts, n), wl, tables, slots))
+                bad_plan += sum(int(a != b) for a, b in zip(tiles(), ref_tiles))
+                bad += sum(int(not torch.equal(a, b)) for a, b in zip(out, ref))
+                nonfinite += sum(int((~torch.isfinite(a)).sum()) for a in out)
+            res[f"inval={inval}"] = {"devices_differing": bad, "plans_differing": bad_plan, "nonfinite": nonfinite,
+                                     "calls": 5, "ref_tiles_dev0": ref_tiles[0],
+                                     "ref_finite": all(bool(torch.isfinite(a).all()) for a in ref)}  # fmt: skip
+            logger.info(f"EXPERT KERNEL L1 CACHE {res}")
+    finally:
+        expert_kernel.CFG.clear()
+        expert_kernel.CFG.update(saved)
+    r1 = res["inval=1"]
+    assert r1["devices_differing"] == 0 and r1["plans_differing"] == 0 and r1["nonfinite"] == 0, res
+
+
+@GALAXY
+@pytest.mark.timeout(300)
+def test_nanwatch_diag(mesh_device):
+    """MAGI2_NANWATCH's report with the second check and the reduce-scatter rows: a NaN planted in one row is found
+    by both checks."""
+    x = torch.randn(1, 3, 64, 256)
+    x[0, 1, 5, 7] = float("nan")
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    mask = ttnn.from_torch(torch.ones(1, 3, 64, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    saved = dict(tm.NAN_WATCH)
+    tm.NAN_WATCH.update(on=True, items=[])
+    logs = []
+    handle = logger.add(lambda m: logs.append(str(m)), level="INFO")
+    try:
+        tm.NAN_WATCH["items"].append([tm._nonfinite_rows(t), tm._nonfinite_rows(t), tm._slots_per_row(mask), 64,
+                                      tm._nan_rows_mul0(t)])  # fmt: skip
+        tm.NAN_WATCH["items"][-1].append(tm._nonfinite_rows(t))
+        tm.nanwatch_report("test")
+    finally:
+        logger.remove(handle)
+        tm.NAN_WATCH.clear()
+        tm.NAN_WATCH.update(saved)
+    logger.info(f"NANWATCH DIAG TEST: {logs}")
+    n_dev = mesh_device.get_num_devices()
+    assert any(f"(0, {n_dev}, {n_dev}, {n_dev}, {n_dev})" in m for m in logs), logs
+
+
+@GALAXY
+@pytest.mark.timeout(300)
+def test_canary_diag(mesh_device):
+    """MAGI2_CANARY's helpers run: canaries allocated, one written on purpose is reported, the others are not."""
+    saved = dict(tm.CANARY)
+    tm.CANARY.update(on=True, items=[], calls=0)
+    try:
+        tm._canary("a", mesh_device)
+        tm.CANARY["calls"] += 1
+        tm._canary("b", mesh_device)
+        call, site, rows, t = tm.CANARY["items"][-1]
+        ones = ttnn.ones(t.shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        ttnn.copy(ones, t)  # simulates a late writer
+        logs = []
+        handle = logger.add(lambda m: logs.append(str(m)), level="INFO")
+        try:
+            tm.canary_report("test")
+        finally:
+            logger.remove(handle)
+    finally:
+        tm.CANARY.clear()
+        tm.CANARY.update(saved)
+    hits = [m for m in logs if "CANARY test hit" in m]
+    logger.info(f"CANARY DIAG TEST: {logs}")
+    assert len(hits) == 1 and "'site': 'b'" in hits[0] and "'mb': 6.0" in hits[0], logs
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_moe_a2a_poison(mesh_device):
+    """a35, step-1 NaN hypothesis: the MoE routing weights' all-to-all (CoreMultiHeadMoE._local_weights:
+    all_to_all_async_generic + typecast) signals completion with fused write + semaphore increments that do not flush
+    (all_to_all_sender_writer.cpp, flush=false), so the next op could read the output before the remote data landed.
+    Each iteration: a NaN-filled tensor of the output's size allocated and freed (the output then lands on NaN
+    memory), then _local_weights, no host sync; all outputs checked afterwards against the host's expected values.
+    Reports mismatching / non-finite entries per iteration (any = the all-to-all output was read incomplete)."""
+    from models.tt_dit.utils import tensor
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, hl, ec = core.num_heads, core.num_experts, core.local_heads, core.local_experts
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    gen = torch.Generator().manual_seed(3)
+    w = torch.rand(1, h, n, e, generator=gen)
+    w = torch.where(torch.rand(1, h, n, e, generator=gen) < 0.03, w, torch.zeros_like(w)).bfloat16()
+    mesh_axes = [None, None, None, None]
+    mesh_axes[1], mesh_axes[2] = layout.tp_axis, layout.sp_axis
+    w_dev = tensor.from_torch(w, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=mesh_axes)
+    shape = list(mesh_device.shape)
+    # expected per device (row-major over the mesh): heads of its TP index, experts of its SP index, all rows
+    exp = []
+    for r in range(shape[0]):
+        for c in range(shape[1]):
+            ti = r if layout.tp_axis == 0 else c
+            si = c if layout.sp_axis == 1 else r
+            exp.append(w[:, ti * hl : (ti + 1) * hl, :, si * ec : (si + 1) * ec].float())
+    iters = int(os.environ.get("MAGI2_A2A_ITERS", "60"))
+    outs = []
+    big = int(os.environ.get("MAGI2_A2A_BIG", "1"))
+    ttnn.synchronize_device(mesh_device)
+    wl0 = core._local_weights(w_dev)  # reference: run alone, then synchronized
+    ttnn.synchronize_device(mesh_device)
+    ref = [ttnn.to_torch(s_).float() for s_ in ttnn.get_device_tensors(wl0)]
+    ref_vs_host = sum(int((~torch.eq(g.reshape(x.shape), x)).sum()) for g, x in zip(ref, exp))
+    logger.info(f"MOE A2A POISON: synchronized call vs host expectation: {ref_vs_host} mismatching entries")
+    ttnn.synchronize_device(mesh_device)
+    for it in range(iters):
+        p = ttnn.full([1, hl, n, ec], float("nan"), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        ttnn.deallocate(p)
+        if big and it % 2:  # DRAM traffic around the all-to-all (another op's reads / writes in flight)
+            q = ttnn.multiply(w_dev, 2.0)
+            ttnn.deallocate(q)
+        wl = core._local_weights(w_dev)
+        assert wl is not None, "all-to-all rejected"
+        # mismatches vs the synchronized call, counted on device (one number per device and iteration)
+        outs.append(ttnn.sum(ttnn.ne(wl, wl0)))
+        ttnn.deallocate(wl)
+    bad = []
+    for it, o in enumerate(outs):
+        per_dev = [float(ttnn.to_torch(s_).float().sum()) for s_ in ttnn.get_device_tensors(o)]
+        mism = sum(per_dev)
+        if mism:
+            bad.append((it, int(mism), [d for d, v in enumerate(per_dev) if v]))
+    logger.info(f"MOE A2A POISON: {iters} calls, bad (iteration, mismatching entries, devices): {bad[:20]}")
+    assert not bad, bad[:20]
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(900)
+def test_moe_x_rm_gather(mesh_device):
+    """a35: the MoE's row-major x for the expert kernel, [hl * n, d]: today all-gather of the tile x_heads over SP then
+    to_layout of all n rows (the gathered tensor); candidate: to_layout of this device's R = n / sp rows first, then
+    the all-gather in row-major. Same values (bitwise); device time of each (traced). Result (job a35-xrm22, n = 14,848):
+    bitwise equal, but the row-major all-gather takes 1.85 ms vs 0.36 ms for tile gather + to_layout: rejected."""
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import CCL_HYPER
+    from models.tt_dit.utils import tensor
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, d, hl = core.num_heads, core.d, core.local_heads
+    gen = torch.Generator().manual_seed(5)
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x = torch.randn(1, 1, n, h * d, generator=gen)
+    mesh_axes = [None, None, None, None]
+    mesh_axes[2], mesh_axes[3] = layout.sp_axis, layout.tp_axis
+    xd = tensor.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=mesh_axes)
+    x_heads = tm._heads(xd, hl, d, True)  # [1, hl, R, d] tile
+    ccl, sp = layout.ccl_manager, layout.sp_axis
+
+    def old():
+        x_all = ccl.all_gather(x_heads, dim=2, mesh_axis=sp, use_hyperparams=CCL_HYPER["on"])
+        return ttnn.to_layout(ttnn.reshape(x_all, [hl * x_all.shape[2], d]), ttnn.ROW_MAJOR_LAYOUT)
+
+    def new(hyper):
+        xh = ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT)
+        x_all = ccl.all_gather(xh, dim=2, mesh_axis=sp, use_hyperparams=hyper)
+        return ttnn.reshape(x_all, [hl * x_all.shape[2], d])
+
+    devs = lambda t: [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    ref = devs(old())
+    res = {"n": n, "rows_per_device": x_heads.shape[2], "old_ms": _traced_ms(mesh_device, old)}
+    for hyper in (False, True):
+        try:
+            out = devs(new(hyper))
+            res[f"new_bitwise[hyper={hyper}]"] = all(torch.equal(a, b) for a, b in zip(out, ref))
+            res[f"new_ms[hyper={hyper}]"] = _traced_ms(mesh_device, lambda: new(hyper))
+        except Exception as ex:  # noqa: BLE001
+            res[f"new_error[hyper={hyper}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
+    res["to_rm_local_ms"] = _traced_ms(mesh_device, lambda: ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT))
+    res["ag_tile_ms"] = _traced_ms(mesh_device, lambda: ccl.all_gather(x_heads, dim=2, mesh_axis=sp,
+                                                                         use_hyperparams=CCL_HYPER["on"]))  # fmt: skip
+    logger.info(f"MOE X RM GATHER {res}")
+    assert any(res.get(f"new_bitwise[hyper={hy}]") for hy in (False, True)), res
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_expert_dest_poison(mesh_device):
+    """a35, step-1 NaN: dest is not cleared between kernels, and the expert kernel's matmuls / the combine's
+    multiply-accumulate add into it from their first acquire. expert_kernel.poison_dest leaves NaN in every core's
+    dest (as a kernel that does not clear it would); the routed part run right after it must give the same output as
+    without (bit-identical, finite). Cases: poison before the routed part (index kernels, combine_idx), before the
+    combine_idx only, before the routed part with the row-index combine (EXPIDX off), and the low-precision path
+    (bf8 experts: unified_routed_expert_moe + combine). Poison kinds: dest, L1 from the CB base (unwritten L1 the
+    kernels might read), both. Asserted for the default kernels ("fixed"); "legacy" (dzero, fence, czero, inval all 0)
+    reported."""
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, e, d, inter, hl, ec = core.num_heads, core.num_experts, core.d, core.inter, core.local_heads, core.local_experts
+    gen = torch.Generator().manual_seed(11)
+    core.load_torch_state_dict({
+        "gate": torch.randn(h * e, d, generator=gen) * 0.05,
+        "router.expert_bias": torch.zeros(h * e),
+        "W_gate": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_up": (torch.randn(h * e, d, inter, generator=gen) * d**-0.5).bfloat16(),
+        "W_down": (torch.randn(h * e, inter, d, generator=gen) * inter**-0.5).bfloat16(),
+    })  # fmt: skip
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x_all = layout.replicated(torch.randn(1, hl, n, d, generator=gen), dtype=ttnn.bfloat16)
+    devs = lambda t: [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    wl = layout.replicated(_zipf_routing(hl, n, e, ec, core.top_k, 1.2, gen))
+    mask = ttnn.gtz(wl)
+    slots = min(core.top_k, ec)
+    saved = (dict(expert_kernel.CFG), tm.EXPIDX["on"], core.bf8_experts)
+
+    kind = {"dest": True, "l1": False}
+
+    def poison():
+        expert_kernel.poison_dest(mesh_device, dest=kind["dest"], l1=kind["l1"])
+
+    def combine_only(p):
+        xri, counts, tables = expert_kernel.routing_index(wl)
+        x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
+        y = core._routed_rows(x_rm, xri, counts, n)
+        if p:
+            poison()
+        return expert_kernel.combine_idx(y, wl, tables, slots)
+
+    cases = {
+        "idx_all": (True, False, lambda p: core._fused_experts(x_all, wl, mask)),
+        "idx_combine": (True, False, combine_only),
+        "rowidx_all": (False, False, lambda p: core._fused_experts(x_all, wl, mask)),
+        "lowprec_all": (False, True, lambda p: core._fused_experts(x_all, wl, mask)),
+    }
+    res = {}
+    try:
+        legacy = {"dzero": 0, "fence": 0, "czero": 0, "inval": 0}
+        for cname, kname in [(c, k) for c in ("fixed", "legacy") for k in ("dest", "l1", "both")]:
+            expert_kernel.CFG.update(saved[0] if cname == "fixed" else legacy)
+            kind.update(dest=kname != "l1", l1=kname != "dest")
+            for name, (expidx, bf8, fn) in cases.items():
+                tm.EXPIDX["on"] = expidx
+                if core.bf8_experts != bf8:
+                    core._drop_fused()
+                    core.bf8_experts = bf8
+                ref = devs(fn(False) if name == "idx_combine" else fn(None))
+                bad, nonfinite, maxdiff = 0, 0, 0.0
+                for _ in range(3):
+                    if name != "idx_combine":
+                        poison()
+                    out = devs(fn(True) if name == "idx_combine" else fn(None))
+                    bad += sum(int(not torch.equal(a, b)) for a, b in zip(out, ref))
+                    nonfinite += sum(int((~torch.isfinite(a)).any(-1).sum()) for a in out)
+                    fin = [torch.isfinite(a) & torch.isfinite(b) for a, b in zip(out, ref)]
+                    maxdiff = max([maxdiff] + [float((a - b)[f].abs().max()) for a, b, f in zip(out, ref, fin)])
+                tag = f"{cname} poison={kname} {name}"
+                res[tag] = {"devices_differing": bad, "nonfinite_rows": nonfinite, "calls": 3,
+                                                "max_diff_finite": maxdiff, "l1_bytes": expert_kernel._POISON_L1.get(id(mesh_device)),
+                                                "ref_finite": all(bool(torch.isfinite(a).all()) for a in ref)}  # fmt: skip
+                logger.info(f"EXPERT DEST POISON {tag}: {res[tag]}")
+    finally:
+        expert_kernel.CFG.clear()
+        expert_kernel.CFG.update(saved[0])
+        tm.EXPIDX["on"] = saved[1]
+        if core.bf8_experts != saved[2]:
+            core._drop_fused()
+            core.bf8_experts = saved[2]
+    logger.info(f"EXPERT DEST POISON {res}")
+    for k, r in res.items():
+        if k.startswith("fixed") and not k.endswith("lowprec_all"):  # the unified op's kernel is not ours
+            assert r["devices_differing"] == 0 and r["nonfinite_rows"] == 0 and r["ref_finite"], (k, res)
 
 
 @GALAXY

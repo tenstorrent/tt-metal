@@ -215,8 +215,14 @@ def _low_precision_compare(model, batched_pass) -> dict:
             out_all["lossless_batched_cfg_pass_s"] = lossless
             for m in model.moes():  # the old op's weights (DRAM)
                 m._drop_fused()
+        from models.tt_dit.models.transformers.magi2 import expert_kernel as expk_mod
+
+        fast_saved = expk_mod.FAST["on"]
         for name, spec in sweep:
             try:
+                # a39: EXPK_FAST=0 / 1 in a sweep item sets the expert kernel's FAST preset (not an LP key)
+                fast = dict(kv.split("=", 1) for kv in spec.replace("+", ",").split(",") if "=" in kv).get("EXPK_FAST")
+                expk_mod.FAST["on"] = fast_saved if fast is None else fast == "1"
                 model.set_low_precision(**model.low_precision_env(spec))
                 batched_pass()
                 lp = [batched_pass()[0] for _ in range(3)]
@@ -236,6 +242,7 @@ def _low_precision_compare(model, batched_pass) -> dict:
                 out_all.update(res)
             else:
                 out_all.setdefault("lp_sweep", {})[name] = res
+        expk_mod.FAST["on"] = fast_saved
         return out_all
     except Exception as e:  # noqa: BLE001
         logger.warning(f"low-precision comparison failed: {type(e).__name__}: {e}")
@@ -405,6 +412,22 @@ def test_preview_pass_time(mesh_device):
                 m._drop_fused()
 
         switches["expk"] = (_set_expk, lambda: [tm_mod.EXPERT_KERNEL["on"], tm_mod.COMBINE_KERNEL["on"]])
+        from models.tt_dit.models.transformers.magi2 import expert_kernel as expk_mod
+
+        # a35: the expert kernel's faster configuration (expert_kernel.FAST) off vs on
+        switches["expkfast"] = (lambda on: expk_mod.FAST.update(on=on), lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
+        # FAST with the exp_21f SwiGLU exp (~2^-21 relative error in an fp32 intermediate): off = FAST, on = + act 2
+        switches["expkact2"] = (lambda on: (expk_mod.FAST.update(on=True), expk_mod.FAST["cfg"].update(act=2 if on else 1)),
+                                lambda: [expk_mod.FAST["on"], expk_mod.cfg()])  # fmt: skip
+        # a39: FAST vs FAST + DUO (core pairs share the weight reads; rows bit-identical)
+        fast_cfg0 = dict(expk_mod.FAST["cfg"])
+
+        def _set_duo(on):
+            expk_mod.FAST["on"] = True
+            expk_mod.FAST["cfg"].clear()
+            expk_mod.FAST["cfg"].update({**fast_cfg0, **(expk_mod.DUO_CFG if on else {})})
+
+        switches["expkduo"] = (_set_duo, lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])

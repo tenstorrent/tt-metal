@@ -13,6 +13,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "store_fence.hpp"
 
 void kernel_main() {
     const uint32_t cnt_addr = get_common_arg_val<uint32_t>(0);
@@ -66,6 +67,7 @@ void kernel_main() {
                 run[h * 32 + e] = s;
             }
         }
+        EX_STORE_FENCE();  // the counts' stores land in L1 before the NoC reads them
         noc.async_write(CoreLocalMem<uint32_t>(run_l1), counts_acc, G * 4, {}, {.page_id = 0});
         noc.async_write_barrier();
         return;
@@ -100,9 +102,18 @@ void kernel_main() {
         }
         pos += k;
     }
+#if IX_NOPAD  // the expert kernel reads only the first counts[g] entries: write those (64-byte rounded) only
+    const uint32_t nbytes = pos == 0 ? 64 : (pos * 4 + 63) & ~63u;
+    for (uint32_t q = pos; q < nbytes / 4; ++q) {
+        run[q] = IX_HL * IX_N;
+    }
+#else
     for (; pos < IX_N; ++pos) {
         run[pos] = IX_HL * IX_N;
     }
-    noc.async_write(CoreLocalMem<uint32_t>(run_l1), xri_acc, IX_N * 4, {}, {.page_id = 0, .offset_bytes = me * IX_N * 4});
+    constexpr uint32_t nbytes = IX_N * 4;
+#endif
+    EX_STORE_FENCE();  // the row ids' stores land in L1 before the NoC reads them
+    noc.async_write(CoreLocalMem<uint32_t>(run_l1), xri_acc, nbytes, {}, {.page_id = 0, .offset_bytes = me * IX_N * 4});
     noc.async_write_barrier();
 }

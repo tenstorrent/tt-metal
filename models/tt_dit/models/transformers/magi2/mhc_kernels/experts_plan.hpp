@@ -17,6 +17,20 @@
 
 #include <cstdint>
 
+#ifndef EX_DUO
+#define EX_DUO 0
+#endif
+// EX_DUO (a39): the deal runs over core pairs (deal cores EX_NCORES / 2); a pair's unit holds up to 2 EX_MTMAX row
+// tiles, split between the two cores, which share the unit's weight reads (each reads half a block, sends it to the
+// other). Deal row tiles per unit / deal cores:
+#if EX_DUO
+#define EX_UNIT_TILES (2 * EX_MTMAX)
+#define EX_DEAL_CORES (EX_NCORES / 2)
+#else
+#define EX_UNIT_TILES EX_MTMAX
+#define EX_DEAL_CORES EX_NCORES
+#endif
+
 namespace experts_plan {
 
 constexpr uint32_t kUnitWords = 4;  // g, first row (in the expert's region), row tiles, valid rows
@@ -34,10 +48,13 @@ uint32_t deal(
     uint32_t budget,
     uint32_t me,
     volatile tt_l1_ptr uint32_t* out,
-    uint32_t* nunits) {
+    uint32_t* nunits,
+    uint32_t* stats = nullptr) {  // !record: [most row tiles on a core, total units] of the deal
     uint32_t core = 0, rem = budget, units = 0;
+    uint32_t core_tiles = 0, tiles_max = 0, units_all = 0;
     // a piece of k row tiles runs as ceil(k / mt_max) units, each reading the expert's weights once
-    const auto cost = [&](uint32_t k) { return k + wcost * ((k + mt_max - 1) / mt_max); };
+    // (mt_max == EX_MTMAX: the compile-time value, so the division is by a constant; the deal runs ~12 times)
+    const auto cost = [&](uint32_t k) { return k + wcost * ((k + EX_UNIT_TILES - 1) / EX_UNIT_TILES); };
     for (uint32_t g = 0; g < num_experts; ++g) {
         uint32_t t = tiles[g];
         uint32_t off = 0;
@@ -53,9 +70,17 @@ uint32_t deal(
             } else {
                 ++core;
                 rem = budget;
+                core_tiles = 0;
                 if (budget < wcost + 1) {
                     return 0xFFFFFFFFu;  // a budget below one piece's cost never fits
                 }
+#if EX_GALLOP
+                if constexpr (!record) {
+                    if (core >= EX_DEAL_CORES) {  // a piece needs core index EX_NCORES: does not fit, stop here
+                        return EX_DEAL_CORES + 1;
+                    }
+                }
+#endif
                 continue;
             }
             if constexpr (record) {
@@ -78,17 +103,26 @@ uint32_t deal(
                     return core;
                 }
             }
+            if constexpr (!record) {
+                core_tiles += take;
+                tiles_max = core_tiles > tiles_max ? core_tiles : tiles_max;
+                units_all += (take + EX_UNIT_TILES - 1) / EX_UNIT_TILES;
+            }
             off += take;
             t -= take;
             rem -= cost(take);
             if (rem <= wcost) {
                 ++core;
                 rem = budget;
+                core_tiles = 0;
             }
         }
     }
     if constexpr (record) {
         *nunits = units;
+    } else if (stats != nullptr) {
+        stats[0] = tiles_max;
+        stats[1] = units_all;
     }
     return core + (rem < budget ? 1 : 0);
 }
@@ -116,21 +150,47 @@ FORCE_INLINE uint32_t make_plan(
         return 0;
     }
     uint32_t dummy = 0;
-    uint32_t lo = (total + pieces * wcost + ncores - 1) / ncores, hi = total + pieces * wcost + wcost + 1;
-    while (lo < hi) {
-        const uint32_t mid = (lo + hi) / 2;
-        if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, wcost, mid, 0, out, &dummy) <= ncores) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+    // smallest budget for a weight cost w (binary search); stats: the deal's [max row tiles per core, units]
+    const auto search = [&](uint32_t w, uint32_t* stats) {
+        uint32_t lo = (total + pieces * w + ncores - 1) / ncores, hi = total + pieces * w + w + 1;
+#if EX_GALLOP
+        // the answer is usually a few above the lower bound: gallop up from it (lo + 1, 3, 7, ...), then bisect
+        for (uint32_t step = 1; lo + step < hi; step = 2 * step + 1) {
+            if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, lo + step - 1, 0, out, &dummy) <= ncores) {
+                hi = lo + step - 1;
+                break;
+            }
+            lo = lo + step;
         }
-    }
-    // the deal is not strictly monotonic in the budget: never return one that needs more cores than there are
-    while (deal<false>(tiles, counts, num_experts, max_rows, mt_max, wcost, lo, 0, out, &dummy) > ncores) {
-        ++lo;
-    }
+#endif
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) / 2;
+            if (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, mid, 0, out, &dummy) <= ncores) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        // the deal is not strictly monotonic in the budget: never return one that needs more cores than there are
+        while (deal<false>(tiles, counts, num_experts, max_rows, mt_max, w, lo, 0, out, &dummy, stats) > ncores) {
+            ++lo;
+        }
+        return lo;
+    };
+    uint32_t budget = 0;
+#if EX_WAUTO
+    // EX_WAUTO = k: deal with weight cost 0 (row tiles balanced, more weight reads) or wcost (whole experts, fewer
+    // reads), whichever has the lower k * (most row tiles on a core) + (units: weight reads, the DRAM traffic)
+    uint32_t s0[2], s1[2];
+    const uint32_t b0 = search(0, s0), b1 = search(wcost, s1);
+    const bool pick0 = EX_WAUTO * s0[0] + s0[1] <= EX_WAUTO * s1[0] + s1[1];
+    budget = pick0 ? b0 : b1;
+    wcost = pick0 ? 0 : wcost;
+#else
+    budget = search(wcost, nullptr);
+#endif
     uint32_t units = 0;
-    deal<true>(tiles, counts, num_experts, max_rows, mt_max, wcost, lo, me, out, &units);
+    deal<true>(tiles, counts, num_experts, max_rows, mt_max, wcost, budget, me, out, &units);
     return units;
 }
 

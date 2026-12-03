@@ -101,6 +101,106 @@ COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # (expert_kernel.routing_index / combine_idx), instead of _fused_inputs' index ops and the combine row index; needs
 # both kernels above. Bit-identical; 0.560-0.584 -> 0.508-0.510 s per CFG step (job 251657). MAGI2_EXPIDX=0 to turn off.
 EXPIDX = {"on": os.environ.get("MAGI2_EXPIDX", "1") != "0"}
+# Diagnostic (a30's, copied by a35): MAGI2_NANWATCH=1 keeps per fused-path call device-side per-row non-finite flags
+# of x_all and the output, read at the pipeline's per-step diag (steps 1-3), no host syncs in the pass.
+NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
+
+
+# Diagnostic (a35): MAGI2_CANARY=1 allocates zero-filled canary tensors (1 MB and 6 MB per device) at points of the
+# fused MoE path (after the routing weights, after the routed part, after the reduce-scatter) and keeps them until the
+# pipeline's per-step diag (steps 1-3) reads them: a canary that is no longer all zero was written by something else
+# after its allocation (a late writer into memory freed before it). Reports the hit canaries (call, site, size,
+# devices, first / last nonzero byte offset). No host syncs in the pass.
+CANARY = {"on": os.environ.get("MAGI2_CANARY", "0") == "1", "items": [], "calls": 0}
+_CANARY_ROWS = (16, 96)  # x 32 rows x 1024 bf16: 1 MB, 6 MB
+
+
+def _canary(site: str, device) -> None:
+    if not CANARY["on"]:
+        return
+    for rows in _CANARY_ROWS:
+        t = ttnn.zeros([1, 1, rows * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        CANARY["items"].append((CANARY["calls"], site, rows, t))
+
+
+def canary_report(label: str) -> None:
+    """Reads and frees the canaries kept since the last report; logs the ones that are no longer all zero."""
+    items, CANARY["items"] = CANARY["items"], []
+    CANARY["calls"] = 0
+    if not items:
+        return
+    hits = []
+    for call, site, rows, t in items:
+        devs = [ttnn.to_torch(d).reshape(-1) for d in ttnn.get_device_tensors(t)]
+        bad = []
+        for i, v in enumerate(devs):
+            nz = torch.nonzero(v.view(torch.int16) != 0).flatten()
+            if nz.numel():
+                bad.append((i, int(nz.numel()), int(nz[0]) * 2, int(nz[-1]) * 2))
+        if bad:
+            hits.append(dict(call=call, site=site, mb=rows * 32 * 1024 * 2 / 2**20, devices=bad[:6], ndev=len(bad)))
+        ttnn.deallocate(t)
+    logger.info(f"CANARY {label}: {len(items)} canaries, {len(hits)} hit")
+    for h in hits[:24]:
+        logger.info(f"CANARY {label} hit: {h}")
+
+
+def _nonfinite_rows(t: ttnn.Tensor) -> ttnn.Tensor:
+    """[.., R, C] -> [1, 1, R', 1] fp32: per row (heads flattened into rows), the count of non-finite values."""
+    t = t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+    t = ttnn.reshape(t, [1, 1, t.shape[-2] * (t.shape[1] if len(t.shape) == 4 else 1), t.shape[-1]])
+    bad = ttnn.typecast(ttnn.logical_not(ttnn.isfinite(t)), ttnn.float32)
+    return ttnn.sum(bad, dim=3, keepdim=True)
+
+
+def _nan_rows_mul0(t: ttnn.Tensor) -> ttnn.Tensor:
+    """A second, independent non-finite row check (a35): per row sum of t * 0 (non-finite values give NaN, finite
+    rows 0), [1, 1, R', 1] fp32; for telling real non-finite values from artifacts of one check."""
+    t = ttnn.reshape(t, [1, 1, t.shape[-2] * (t.shape[1] if len(t.shape) == 4 else 1), t.shape[-1]])
+    return ttnn.sum(ttnn.multiply(ttnn.typecast(t, ttnn.float32), 0.0), dim=3, keepdim=True)
+
+
+def _slots_per_row(mask: ttnn.Tensor) -> ttnn.Tensor:
+    """mask [1, hl, n, ec] -> [1, 1, hl * n, 1] fp32: this device's routed experts per (head, token)."""
+    m = ttnn.sum(ttnn.typecast(mask, ttnn.float32) if mask.dtype != ttnn.float32 else mask, dim=3, keepdim=True)
+    return ttnn.reshape(m, [1, 1, m.shape[1] * m.shape[2], 1])
+
+
+def nanwatch_report(label: str) -> None:
+    """Logs per call kept since the last report the devices with non-finite input rows / output and, for the first
+    bad calls, the bad rows (head, token) per device with their routed-slot counts."""
+    items, NAN_WATCH["items"] = NAN_WATCH["items"], []
+    if not items:
+        return
+    host = lambda s: [ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(s)]  # noqa: E731
+    summary, details = [], []
+    for i, (xr, orow, slots, n, *more) in enumerate(items):
+        xs, os_ = host(xr), host(orow)
+        dx = [d for d, v in enumerate(xs) if v.gt(0).any()]
+        do = [d for d, v in enumerate(os_) if v.gt(0).any()]
+        if more:  # a35: second check of the output (t * 0), and the reduce-scatter's output rows
+            o2, rs = host(more[0]), host(more[1])
+            do2 = [d for d, v in enumerate(o2) if (~torch.isfinite(v)).any()]
+            drs = [d for d, v in enumerate(rs) if v.gt(0).any()]
+            summary.append((i, len(dx), len(do), len(do2), len(drs)))
+        else:
+            summary.append((i, len(dx), len(do)))
+        if do and len(details) < 6:
+            sl = host(slots)
+            for d in do[:3]:
+                bad = torch.nonzero(os_[d].gt(0)).flatten()
+                hd, tk = (bad // n).tolist(), (bad % n).tolist()
+                details.append(dict(call=i, dev=d, bad_rows=int(len(bad)), x_bad_rows=int(xs[d].gt(0).sum()),
+                                    first=list(zip(hd[:8], tk[:8])), token_min=min(tk), token_max=max(tk),
+                                    slots=[int(sl[d][r]) for r in bad[:8].tolist()],
+                                    bad_rows_unrouted=int((sl[d][bad] == 0).sum()), n=n))  # fmt: skip
+    bad_calls = [s for s in summary if any(s[1:])]
+    logger.info(f"NANWATCH {label}: {len(summary)} MoE calls; (call, devices with non-finite x, devices with "
+                f"non-finite out[, by the second check, devices with non-finite reduce-scatter output]): "
+                f"{bad_calls[:16]}")  # fmt: skip
+    for dd in details:
+        logger.info(f"NANWATCH {label} detail: {dd}")
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
 # generic_op over all cores (mhc_stats.py) instead of row_sumsq (one core per row-tile) + the narrow matmul;
 # a different fp32 summation order only. MAGI2_LAYERFUSE=0 restores the separate ops; "on" is toggled by the A/B.
@@ -678,7 +778,7 @@ class CoreMultiHeadMoE(Module):
         dtype = ttnn.bfloat8_b if self.bf8_experts else ttnn.bfloat16
         if self.bf8_experts and self.lp_expk_bf4:
             dtype = ttnn.bfloat4_b
-        if self._expk_w is not None and (self._expk_w[0].shape[-1] != 64 * expert_kernel.CFG["nb"]
+        if self._expk_w is not None and (self._expk_w[0].shape[-1] != 64 * expert_kernel.cfg()["nb"]
                                          or self._expk_w[0].dtype != dtype):  # fmt: skip
             for t in self._expk_w:  # made for another hidden block size / dtype
                 ttnn.deallocate(t)
@@ -725,7 +825,7 @@ class CoreMultiHeadMoE(Module):
             for t in (x_row_index, counts):
                 ttnn.deallocate(t)
             combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, ec))
-            for t in (y, tables[0], tables[1]):
+            for t in (y, tables[0], tables[1], *tables[3:]):  # tables[3]: the combine's mask rows (a35 cmask)
                 ttnn.deallocate(t)
             return ttnn.reshape(combined, [1, hl, n, d])
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)
@@ -1495,10 +1595,19 @@ class CoreMultiHeadMoE(Module):
         n, ec, inter = x_all.shape[2], self.local_experts, self.inter
         mask = ttnn.gtz(wl)
         if self.fused_experts:  # one fused expert op, counts on device (no host read)
+            _canary("weights", wl.device())
             combined = self._fused_experts(x_all, wl, mask)
+            _canary("routed", wl.device())
+            if NAN_WATCH["on"]:
+                NAN_WATCH["items"].append([_nonfinite_rows(x_all), _nonfinite_rows(combined), _slots_per_row(mask),
+                                           x_all.shape[2], _nan_rows_mul0(combined)])  # fmt: skip
             if sec:
                 sec.mark("combine")
             out = lm.reduce_scatter(lay.ccl_manager, combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            if NAN_WATCH["on"]:
+                NAN_WATCH["items"][-1].append(_nonfinite_rows(out))
+            _canary("reduce_scatter", wl.device())
+            CANARY["calls"] += int(CANARY["on"])
             if sec:
                 sec.mark("reduce_scatter")
             return _heads(out, hl, d, False) if merge else out

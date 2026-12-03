@@ -62,7 +62,11 @@ void kernel_main() {
         const uint32_t r = p / Ct;
         const uint32_t c = p - r * Ct;
         cbo.wait_front(n_out);
+#if defined(CDIAG) && (CDIAG & 4)  // diagnostic (combine): no output writes
+        for (uint32_t o = 0; o < 0; ++o) {
+#else
         for (uint32_t o = 0; o < n_out; ++o) {
+#endif
             noc.async_write(cbo, s_out, out_page, {.offset_bytes = o * out_page}, {.page_id = (r * n_out + o) * Ct + c});
         }
         noc.async_write_barrier();
