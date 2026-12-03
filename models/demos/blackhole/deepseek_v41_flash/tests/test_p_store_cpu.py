@@ -812,6 +812,9 @@ def test_inproc_store_steps(fk, monkeypatch):
     from pf_two_node import p7_inproc as PI
 
     monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv(
+        "PONE_STORE_CARRY_SRC", "ring"
+    )  # (the ring path through _Win.carry; snapshot: test_inproc_store_steps_carry_source)
     monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
     fk.synchronize_device = lambda md: fk.calls.append(("sync",))
     C = types.ModuleType("caches")
@@ -925,6 +928,9 @@ def test_inproc_store_steps_unbinds_on_error(fk, monkeypatch):
     from pf_two_node import p7_inproc as PI
 
     monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv(
+        "PONE_STORE_CARRY_SRC", "ring"
+    )  # (the ring path through _Win.carry; snapshot: test_inproc_store_steps_carry_source)
     base = "models.demos.deepseek_v41_flash_d_p.tests.bringup.contract"
     C = types.ModuleType("caches")
     C.payload_tensor = lambda md, p: _rep(fk, torch.zeros(1, 8), [1, 8])
@@ -989,6 +995,9 @@ def test_inproc_store_guard_and_warm(fk, monkeypatch):
     from pf_two_node import p7_inproc as PI
 
     monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv(
+        "PONE_STORE_CARRY_SRC", "ring"
+    )  # (the ring path through _Win.carry; snapshot: test_inproc_store_steps_carry_source)
     monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
     monkeypatch.setenv("DS41_P_TRACE_GUARD", "1")
     fk.synchronize_device = lambda md: None
@@ -1262,8 +1271,18 @@ def test_snapshot_carry_to_ring(fk, monkeypatch, end, R):
 
 def test_carry_source_env(monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     monkeypatch.delenv("PONE_STORE_CARRY_SRC", raising=False)
-    assert store_api.carry_source() == "ring"  # (default: as before)
+    monkeypatch.setenv("DS41_STORE", "slab")
+    settings.refresh()
+    assert store_api.carry_source() == "ring"  # (no store: as before)
+    monkeypatch.setenv("DS41_STORE", "paged")
+    settings.refresh()
+    assert store_api.carry_source() == "snapshot"  # (the store active: snapshot by default, DECISIONS.md)
+    monkeypatch.setenv("PONE_STORE_CARRY_SRC", "ring")
+    assert store_api.carry_source() == "ring"  # (ring stays selectable)
     monkeypatch.setenv("PONE_STORE_CARRY_SRC", "snapshot")
     assert store_api.carry_source() == "snapshot"
+    monkeypatch.delenv("DS41_STORE", raising=False)
+    settings.refresh()

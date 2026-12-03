@@ -188,14 +188,15 @@ CARRY_SOURCES = ("ring", "snapshot")
 
 
 def carry_source() -> str:
-    """PONE_STORE_CARRY_SRC (env, read per call; default ring = TtWindowCache.carry as before): where the request's
-    end-of-prefill window carry handed to ``put_carry`` comes from. ring: ``wc.carry(cap)``, the ring path (a slice /
-    tilize / gather / slice / untilize chain whose slices take the cap's ring slot and owner chip as compile-time
-    values: new programs per cap pattern, built on the request path; a program built after rel7's trace capture leaves
-    its binary buffer alive across the replays, g1_t3 [M .32]). snapshot: ``snapshot_carry``."""
+    """PONE_STORE_CARRY_SRC (env, read per call): where the request's end-of-prefill window carry handed to
+    ``put_carry`` comes from. snapshot (the default whenever the store is active, STORE=paged: DECISIONS.md, g1_t4
+    [M .32] bit-equal + trace-clean): ``snapshot_carry``. ring (the default otherwise, and selectable): ``wc.carry(cap)``,
+    the ring path (a slice / tilize / gather / slice / untilize chain whose slices take the cap's ring slot and owner
+    chip as compile-time values: new programs per cap pattern, built on the request path; a program built after rel7's
+    trace capture leaves a buffer alive across the replays, g1_t3 / F-S10)."""
     import os
 
-    v = os.environ.get("PONE_STORE_CARRY_SRC", "ring")
+    v = os.environ.get("PONE_STORE_CARRY_SRC") or ("snapshot" if mode() == "paged" else "ring")
     assert v in CARRY_SOURCES, v
     return v
 

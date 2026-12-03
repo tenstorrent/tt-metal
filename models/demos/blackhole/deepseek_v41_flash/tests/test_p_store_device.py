@@ -48,7 +48,9 @@ HEAD_POS = int(
 TRACE = (
     os.environ.get("PSTORE_TRACE", "0") == "1"
 )  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
-CSRC = os.environ.get("PONE_STORE_CARRY_SRC", "ring")  # the carry hand-off's source (tt/store_api.carry_source)
+CSRC = (
+    os.environ.get("PONE_STORE_CARRY_SRC") or "snapshot"
+)  # the carry hand-off's source (store active: snapshot by default)
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
 ID += "-csnap" if CSRC == "snapshot" else ""
 PAD_ID = 0xFFFFFFFF
