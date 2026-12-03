@@ -17,7 +17,8 @@ void kernel_main() {
     constexpr uint32_t aligned_page_bytes = get_compile_time_arg_val(3);
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(4);
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(5);  // bytes of one output pseudo-tile
-    constexpr auto output_args = TensorAccessorArgs<6>();
+    constexpr uint32_t chunks_per_page = get_compile_time_arg_val(6);  // units per page (long rows split)
+    constexpr auto output_args = TensorAccessorArgs<7>();
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_page = get_arg_val<uint32_t>(0);
@@ -32,7 +33,15 @@ void kernel_main() {
         G6_ZONE("WRITE_BLOCK");
         uint32_t l1 = get_read_ptr(cb_output_tiles);
         for (uint32_t p = 0; p < extent; ++p) {
-            noc_async_write(l1, output_accessor.get_noc_addr(first + p), page_bytes);
+            if constexpr (chunks_per_page == 1) {
+                noc_async_write(l1, output_accessor.get_noc_addr(first + p), page_bytes);
+            } else {
+                const uint32_t unit = first + p;
+                const uint32_t page = unit / chunks_per_page;
+                const uint32_t off = (unit - page * chunks_per_page) * slot_bytes;
+                const uint32_t bytes = (page_bytes - off < slot_bytes) ? (page_bytes - off) : slot_bytes;
+                noc_async_write(l1, output_accessor.get_noc_addr(page, off), bytes);
+            }
             l1 += slot_bytes;
         }
         noc_async_writes_flushed();

@@ -63,6 +63,10 @@ RM_WRITE_GRANULE = 0
 RM_RUN_STAGGER = 0
 # R3 `rm_page_stream` (Refinement 6): pages per block (single source; clamped to the L1 grant in plan_page_blocks).
 RM_PAGE_BLOCK_PAGES = 4
+# R3: pseudo-tiles per unit slot at most (a longer page is split into chunks of this many pseudo-tiles).
+RM_PAGE_CHUNK_TILES = 8
+# R3: CB budget per core when the input or output lives in L1 (see _create_page_program_descriptor).
+RM_PAGE_L1_CB_BYTES = 48 * 1024
 L1_OP_BUDGET_BYTES = 1347776
 L1_SLACK_BYTES = 65536
 
@@ -87,9 +91,14 @@ STAGING_ALIGN = 64
 _SRC_32BIT = (ttnn.float32, ttnn.int32, ttnn.uint32)
 # Integer sources (any width) also unpack straight to DEST: SRCA would reinterpret them as floats.
 _SRC_UNPACK_TO_DEST = _SRC_32BIT + (ttnn.uint16, ttnn.uint8, ttnn.int8)
-_DST_32BIT_DEST = (ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint8, ttnn.uint16, ttnn.int8)
+_DST_32BIT_DEST = (ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint8, ttnn.uint16, ttnn.int8, ttnn.fp8_e4m3)
 # Integer sources need 32-bit DEST too (typecast.h: Int8 arms static_assert it; the integer arms read 32-bit DEST).
-_SRC_32BIT_DEST = _SRC_32BIT + (ttnn.uint16, ttnn.uint8, ttnn.int8)
+_SRC_32BIT_DEST = _SRC_32BIT + (
+    ttnn.uint16,
+    ttnn.uint8,
+    ttnn.int8,
+    ttnn.fp8_e4m3,
+)  # fp8: program.cpp requires 32-bit DEST
 _NUM_CBS = 64
 _UINT16_TO_16BIT_FLOAT = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
 # Block-float formats: 16 values of a tile face row share one exponent (no ROW_MAJOR representation).
@@ -237,6 +246,16 @@ def _shard_resident(input_tensor, output_tensor):
     return ttnn.int8 not in (input_tensor.dtype, output_tensor.dtype)
 
 
+def _rm_row_fits(input_tensor, output_tensor):
+    """R2 stages whole rows (one row = at least one staging slot per direction plus its pseudo-tiles); a row longer
+    than the L1 grant allows goes to R3, which splits a page into chunks."""
+    values = tuple(input_tensor.shape)[-1] if len(input_tensor.shape) else 1
+    tiles = _div_up(values, PSEUDO_TILE_VALUES)
+    cost = STAGING_DEPTH * (input_tensor.buffer_aligned_page_size() + output_tensor.buffer_aligned_page_size())
+    cost += tiles * PSEUDO_TILE_VALUES * (ELEMENT_BYTES[input_tensor.dtype] + ELEMENT_BYTES[output_tensor.dtype])
+    return 4 * cost <= L1_OP_BUDGET_BYTES - L1_SLACK_BYTES
+
+
 def bit_identical(in_dtype, out_dtype):
     return in_dtype == out_dtype or (in_dtype, out_dtype) in BIT_IDENTICAL_ARMS
 
@@ -249,7 +268,7 @@ def create_program_descriptor(input_tensor, output_tensor, sub_core_grids=None):
     if sub_core_grids is None and _shard_resident(input_tensor, output_tensor):
         return _create_shard_program_descriptor(input_tensor, output_tensor)
     if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
-        if production:
+        if production and _rm_row_fits(input_tensor, output_tensor):
             return _create_rm_program_descriptor(input_tensor, output_tensor)
         return _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids)
     if not production:
@@ -916,10 +935,9 @@ def _create_copy_program_descriptor(input_tensor, output_tensor):
     return program_descriptor, plan
 
 
-def plan_page_blocks(core_pages_max, slot_tiles, in_tile_bytes, out_tile_bytes):
+def plan_page_blocks(core_pages_max, slot_tiles, in_tile_bytes, out_tile_bytes, budget):
     """R3 block plan -> (block_pages, effective_depth): pages per block capped by RM_PAGE_BLOCK_PAGES (single source),
-    clamped to the L1 grant."""
-    budget = L1_OP_BUDGET_BYTES - L1_SLACK_BYTES
+    clamped to the CB budget."""
     block = max(1, min(core_pages_max, RM_PAGE_BLOCK_PAGES))
     while True:
         depth = min(BUFFER_DEPTH, _div_up(core_pages_max, block))
@@ -949,12 +967,23 @@ def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=
     for d in shape[:-1]:
         rows *= d
     num_pages = rows * _div_up(shape[-1] if shape else 1, values)
-    slot_tiles = _div_up(values, PSEUDO_TILE_VALUES)
+    # A unit is one page, or one chunk of RM_PAGE_CHUNK_TILES pseudo-tiles of a long page.
     in_tile = in_e * PSEUDO_TILE_VALUES
     out_tile = out_e * PSEUDO_TILE_VALUES
+    # CB budget: the L1 grant, or RM_PAGE_L1_CB_BYTES when a tensor lives in L1 (an L1 page of a long row can fill most
+    # of a bank, leaving little room under it for the CBs of the core that bank sits on).
+    l1_tensor = ttnn.BufferType.L1 in (
+        input_tensor.memory_config().buffer_type,
+        output_tensor.memory_config().buffer_type,
+    )
+    budget = RM_PAGE_L1_CB_BYTES if l1_tensor else L1_OP_BUDGET_BYTES - L1_SLACK_BYTES
+    page_tiles = _div_up(values, PSEUDO_TILE_VALUES)
+    slot_tiles = max(1, min(page_tiles, RM_PAGE_CHUNK_TILES, budget // (2 * (in_tile + out_tile))))
+    chunks_per_page = _div_up(page_tiles, slot_tiles)
+    num_units = num_pages * chunks_per_page
 
-    cores, counts, all_cores = split_over_cores(core_pool(device, sub_core_grids), num_pages)
-    block_pages, depth = plan_page_blocks(counts[0], slot_tiles, in_tile, out_tile)
+    cores, counts, all_cores = split_over_cores(core_pool(device, sub_core_grids), num_units)
+    block_pages, depth = plan_page_blocks(counts[0], slot_tiles, in_tile, out_tile, budget)
     cb_tiles = depth * block_pages * slot_tiles
 
     def _cb(index, dtype, tile_bytes):
@@ -973,12 +1002,12 @@ def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=
         writer_rt[core.x][core.y] = [start, count]
         compute_rt[core.x][core.y] = [count * slot_tiles]
         start += count
-    assert start == num_pages
+    assert start == num_units
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_typecast_page_reader.cpp"),
         core_ranges=all_cores,
         compile_time_args=[CB_INPUT_TILES, block_pages, in_page, input_tensor.buffer_aligned_page_size(), slot_tiles]
-        + [in_tile]
+        + [in_tile, chunks_per_page]
         + list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()),
         runtime_args=reader_rt,
         common_runtime_args=[input_tensor.buffer_address()],
@@ -989,7 +1018,7 @@ def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=
         kernel_source=str(KERNEL_DIR / "g6_typecast_page_writer.cpp"),
         core_ranges=all_cores,
         compile_time_args=[CB_OUTPUT_TILES, block_pages, out_page, output_tensor.buffer_aligned_page_size(), slot_tiles]
-        + [out_tile]
+        + [out_tile, chunks_per_page]
         + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()),
         runtime_args=writer_rt,
         common_runtime_args=[output_tensor.buffer_address()],
@@ -1013,6 +1042,7 @@ def _create_page_program_descriptor(input_tensor, output_tensor, sub_core_grids=
         "regime": "rm_page_stream",
         "num_cores": len(cores),
         "num_pages": num_pages,
+        "chunks_per_page": chunks_per_page,
         "slot_tiles": slot_tiles,
         "block_pages": block_pages,
         "effective_depth": depth,

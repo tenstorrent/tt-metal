@@ -185,6 +185,13 @@ last_plan = None
 _PROGRAM_CACHE = {}
 
 
+def _placement_key(mem):
+    # Interleaved placements are fully named by (layout, buffer type): no string build on the production path.
+    if mem.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+        return (mem.memory_layout, mem.buffer_type)
+    return str(mem)
+
+
 def _cache_key(input_tensor, output_tensor, sub_core_grids):
     device = input_tensor.device()
     return (
@@ -195,9 +202,9 @@ def _cache_key(input_tensor, output_tensor, sub_core_grids):
         output_tensor.dtype,
         input_tensor.layout,
         # Placements (shard specs included): the TensorAccessor CT args and the regime depend on them.
-        str(input_tensor.memory_config()),
-        str(output_tensor.memory_config()),
-        str(sub_core_grids),
+        _placement_key(input_tensor.memory_config()),
+        _placement_key(output_tensor.memory_config()),
+        None if sub_core_grids is None else str(sub_core_grids),
         # Block knobs change CT args / CB sizes: part of the key so a turned knob never replays a stale program.
         _pd.BUFFER_DEPTH,
         _pd.BLOCK_TILES_CAP,
@@ -208,6 +215,8 @@ def _cache_key(input_tensor, output_tensor, sub_core_grids):
         _pd.RM_WRITE_GRANULE,
         _pd.RM_RUN_STAGGER,
         _pd.RM_PAGE_BLOCK_PAGES,
+        _pd.RM_PAGE_CHUNK_TILES,
+        _pd.RM_PAGE_L1_CB_BYTES,
         _pd.L1_OP_BUDGET_BYTES,
         _pd.L1_SLACK_BYTES,
         _pd.COPY_BUF_BYTES,
@@ -237,9 +246,19 @@ def _host_typecast(input_tensor, dtype):
         ttnn.int8: torch.int8,
         ttnn.fp8_e4m3: torch.float32,
     }
+    int_range = {
+        ttnn.int32: (-(2**31), 2**31 - 1),
+        ttnn.uint32: (0, 2**32 - 1),
+        ttnn.uint16: (0, 2**16 - 1),
+        ttnn.uint8: (0, 2**8 - 1),
+        ttnn.int8: (-(2**7), 2**7 - 1),
+    }
     values = ttnn.to_torch(input_tensor)
-    if dtype in (ttnn.uint32, ttnn.uint16, ttnn.uint8, ttnn.int32, ttnn.int8) and values.is_floating_point():
-        values = values.to(torch.float64).trunc()
+    if dtype in int_range:
+        # ttnn's host conversion: truncate toward zero, then saturate to the destination's range.
+        lo, hi = int_range[dtype]
+        values = values.to(torch.float64).trunc() if values.is_floating_point() else values.to(torch.int64)
+        values = values.clamp(lo, hi).to(torch.int64)
     values = values.to(torch_dtype[dtype])
     return ttnn.from_torch(values, dtype=dtype, layout=input_tensor.layout)
 
@@ -282,7 +301,9 @@ def g6_typecast(input_tensor, *args, dtype=None, memory_config=None, output_tens
     dtype = _resolve_dtype(input_tensor, args, dtype)
     if output_tensor is not None:
         if output_tensor.dtype != dtype:
-            raise ValueError(f"g6_typecast: output_tensor dtype {output_tensor.dtype} does not match {dtype}")
+            raise RuntimeError(
+                f"g6_typecast: output_tensor dtype should match the destination dtype ({output_tensor.dtype} vs {dtype})"
+            )
         memory_config = output_tensor.memory_config()
 
     if input_tensor.storage_type() != ttnn.StorageType.DEVICE:
@@ -302,6 +323,14 @@ def g6_typecast(input_tensor, *args, dtype=None, memory_config=None, output_tens
             device,
             out_memory_config,
         )
+
+    volume = 1
+    for d in tuple(input_tensor.shape):
+        volume *= d
+    if volume == 0:
+        # An empty tensor: nothing to convert, no program (ttnn.typecast skips the launch too).
+        last_plan = {"regime": "empty", "num_cores": 0}
+        return output_tensor
 
     key = _cache_key(input_tensor, output_tensor, sub_core_grids)
     cached = _PROGRAM_CACHE.get(key)

@@ -84,6 +84,14 @@ def pytest_configure(config):
                 with open(log_path, "a") as fh:
                     fh.write(json.dumps(form, default=str) + "\n")
 
+    # Keep the registered op's metadata reachable (ttnn.get_golden_function(ttnn.typecast), comparison mode, ...).
+    for attr in dir(native):
+        if not attr.startswith("__"):
+            try:
+                setattr(shim, attr, getattr(native, attr))
+            except Exception:  # noqa: BLE001
+                pass
+    shim.__wrapped__ = native
     ttnn.typecast = shim
 
 
