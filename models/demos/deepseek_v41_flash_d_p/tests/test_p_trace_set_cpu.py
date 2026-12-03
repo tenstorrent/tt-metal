@@ -115,3 +115,13 @@ def test_chunk_key_reasons():
     assert PT.chunk_key(5120, 32, 10240, 15360, False, None, **ok) == (None, "block-select undecided")
     assert PT.chunk_key(5120, 32, 10240, 12000, False, False, **ok)[0] is None  # (partial)
     assert PT.chunk_key(5120, 32, 10240, 15360, None, False, **ok)[0] is None  # (the tail zone: not told / every layer)
+
+
+def test_vis_rows_only_image_chunks():
+    """P_VIS: an installed VisionP alone no longer makes a chunk eager (the 12-03 vm1 mock: capture_traces got
+    {'vision chunk': 14}, no trace); only a chunk whose begin set up image rows (cur: host or device path) is eager"""
+    V = types.SimpleNamespace(cur=None)
+    assert PT.vis_rows(None) is False and PT.vis_rows(V) is False
+    assert PT.vis_rows(types.SimpleNamespace(cur=("dev", 160, [])))
+    assert PT.vis_rows(types.SimpleNamespace(cur=(160, object(), object())))
+    assert PT.vis_rows(object()) is False  # (no ``cur``: not a VisionP)

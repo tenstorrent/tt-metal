@@ -55,6 +55,14 @@ def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: boo
     return TraceKey(chunk, "cold" if start == 0 else "cont", bool(bsel), ring)
 
 
+def vis_rows(vision) -> bool:
+    """P_VIS: does the chunk that ``VisionP.begin`` just set up carry image rows (its override, vl and Engram sentinel live: eager)?
+    A text chunk under an installed VisionP is traceable: it reads only the persistent selector page (zeros for text, written by
+    ``begin`` outside any trace) and its override / vl are no-ops. (The installed VisionP itself made every chunk eager before.)
+    """
+    return vision is not None and getattr(vision, "cur", None) is not None
+
+
 def chunk_key(
     chunk: int,
     n_chips: int,
