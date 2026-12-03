@@ -1,0 +1,31 @@
+# Task #1247, labels by look at stills (an AI looked, at 448x256 thumbnails of the kept frames, 09:33 PST 2026-12-03),
+# written and committed before any chooser score or tone number of this task was computed (RULE.txt b, "Labels first").
+# A label says what the frame shows. Columns: case chain clip label file | remark
+# ex6 files are under /home/smarton/fasth3/data/t1226/out/lxhc (first picture: /home/smarton/fasth3/data/t1226/frames),
+# ex4 files under /home/smarton/fasth3/data/t1205/out/lxhc.
+ex6 - 0 wide ex6-first.png | the start picture: wide shot, woman sitting on a rock, the whole yak, mountains and sky on the left, a stone building with a turquoise window and yellow awning on the right third. No fed-back frame shows this shot.
+ex6 B 1 mountains lxhc-ex6_a-k1.client.png | closer shot, woman facing the camera, the yak's back on the right, snow mountains behind; no building. Shared by B and C.
+ex6 B 2 building lxhc-ex6_a-k2.client.png | red door, yellow awning with prayer flags, green slope; woman from the side at the yak
+ex6 B 3 mountains lxhc-ex6_a-k3.client.png | close on the woman, mountains behind, horn and blanket on the right
+ex6 B 4 building lxhc-ex6_a-k4.client.png | stone building with window and awning, woman from the side at the yak
+ex6 B 5 mountains lxhc-ex6_a-k5.client.png | woman, yak's head on the right, snow mountains, meadow with stones
+ex6 B 6 building lxhc-ex6_a-k6.client.png | stone building, red door, awning; a little mountain in the top left corner
+ex6 B 7 mountains lxhc-ex6_a-k7.client.png | woman, yak's head, snow mountains; an awning corner in the top right (small)
+ex6 C 2 building lxhc-ex6_mlev085-k2.client.png | red door, awning with flags, green slope; woman from the side at the yak
+ex6 C 3 mountains lxhc-ex6_mlev085-k3.client.png | close on the woman, dark green mountain slope, horn and blanket on the right
+ex6 C 4 building lxhc-ex6_mlev085-k4.client.png | stone building on the left, awning, green slope on the right; woman from the side at the yak
+ex6 C 5 mountains lxhc-ex6_mlev085-k5.client.png | woman, yak's head on the right, snow mountains, meadow
+ex6 C 6 building lxhc-ex6_mlev085-k6.client.png | stone building, red door, awning; woman in front, yak with saddle
+ex6 C 7 mountains lxhc-ex6_mlev085-k7.client.png | woman, yak's head, snow mountains; an awning corner in the top right (small)
+ex4 - 0 shelf ex4-first.png | the start picture: shop shelf, hedgehog, hose reel, rabbit, green "Greenfield" sign
+ex4 P 1 shelf lxhc-a-k1.client.png | same shot as the start picture
+ex4 P 2 shelf lxhc-mlev085-k2.client.png | same shelf, camera closer
+ex4 P 3 shelf lxhc-mlev085-k3.client.png | same
+ex4 P 4 shelf lxhc-mlev085-k4.client.png | same
+ex4 P 5 shelf lxhc-mlev085-k5.client.png | same
+ex4 P 6 shelf lxhc-mlev085-k6.client.png | same
+ex4 P 7 shelf lxhc-mlev085-k7.client.png | same
+# mixed frames: none (0 of 13 ex6 frames, 0 of 7 ex4 frames).
+# What follows for the truth of RULE.txt b: on ex6 no fed-back frame shows the first picture's shot, so by these labels
+# clip 1's frame opens "mountains" and clip 2's frame opens "building" (each as sent, no tone match on that hop); clips
+# 3, 5, 7 belong to "mountains" and 4, 6 to "building". On ex4 all 7 frames belong to the first picture's scene.
