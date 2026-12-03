@@ -483,7 +483,7 @@ def gate_params():
 
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
-    if BOX is None or BOX.name not in ("Galaxy", "LoudBox"):
+    if BOX is None or BOX.name not in ("Galaxy", "Galaxy 4x4 subtorus", "LoudBox"):
         return [
             pytest.param(
                 (8, 4),
@@ -493,7 +493,7 @@ def real_data_params():
                 next(iter(REAL_DATA_LAYERS)),
                 next(iter(REAL_DATA_CASES)),
                 marks=pytest.mark.skip(
-                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4 or LoudBox 2x4"
+                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4, its 4x4 subtorus or a LoudBox 2x4"
                 ),
             )
         ]
