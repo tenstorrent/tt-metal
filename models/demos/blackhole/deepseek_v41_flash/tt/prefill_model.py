@@ -26,7 +26,20 @@ if os.environ.get("PONE_TRACE_OVERLAP", "off") != "off":
     #  for every trace of the process (rel7's and P's): wraps ttnn.begin/end_trace_capture and execute_trace at import, before any capture)
     from models.demos.deepseek_v41_flash_d_p.tt import trace_overlap as _tov  # noqa: E402
 
-    _tov.install()
+    if _tov.install():
+        # (the totals: scratch ranges per trace, checks, reports; at the 1st replay and every 500th, so a trace with no report shows it was checked)
+        _tov_exec, _tov_n = ttnn.execute_trace, [0]
+
+        def _tov_execute(*a, **k):
+            _tov_n[0] += 1
+            if _tov_n[0] % 500 == 1:
+                s_ = _tov.summary()
+                s_["kept"] = {t: len(v) for t, v in (s_.get("kept") or {}).items()}
+                s_["scratch_per_trace"] = {t: len(v) for (_, t), v in _tov._STATE["scratch"].items()}
+                print(f"PONE_TRACE_OVERLAP summary after {_tov_n[0]} replays: {s_}", flush=True)
+            return _tov_exec(*a, **k)
+
+        ttnn.execute_trace = _tov_execute
 from models.demos.blackhole.deepseek_v41_flash.tt import prefill_single as _PS
 from models.demos.blackhole.deepseek_v41_flash.tt import trace_dump as _TD  # noqa: E402
 from models.demos.blackhole.deepseek_v41_flash.tt.h2d import h2d, recording, replay
