@@ -1,2 +1,3 @@
 {"event":"test_run","status":"pass","test":"probe: 26 forms vs native (rank1/2/5, unaligned W, int32/uint32, RM W, many inputs, zero-size, bfp8 h-unaligned, height/width sharded tile+RM, groups 2/4 incl bfp8, sub_core_grids, production fp)","result":"all bit-exact","ts":"2026-12-03T19:06:32+01:00"}
 {"event":"test_run","status":"pass","test":"ttnn concat tests (8 files) via tests/plugins/g6_concat_shim.py strict","result":"752 calls, 0 refused, 0 failures; g6 unit 130 passed; golden slice 18/18","ts":"2026-12-03T19:29:35+01:00"}
+{"event":"fix_applied","detail":"first_transfer_args rotation over block-0 first run (matches kernel per-run rotation)","tests":"unit 227/227, golden 176/176","ts":"2026-12-03T19:34:25+01:00"}

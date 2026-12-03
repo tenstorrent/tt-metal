@@ -694,10 +694,15 @@ def trimmed_span_bytes(plan, valid_rows):
 
 def first_transfer_args(plan, work, stagger):
     """[input, input page, bytes, CB slot offset] of a core's first transfer in sweep order: page
-    `rotation` of block 0, piece 0 (g6_concat_page_sweep.hpp), or its trimmed span. The page reader
-    issues it before the rest of its setup."""
+    `rotation` of the first run of block 0, piece 0 (g6_concat_page_sweep.hpp), or its trimmed span.
+    The page reader issues it before the rest of its setup.
+
+    The kernel rotates each run (consecutive pages of one input) by stagger % run_pages, so the
+    rotation is taken over block 0's first run, which ends early when block 0 crosses an input."""
     block0_pages = min(plan.block_pages, work.num_pages)
-    j0 = stagger % block0_pages if plan.bank_stagger else 0
+    _, start_input, start_page_in_slice = _page_copy_start_cursor(plan, work.start_page)
+    run0_pages = min(block0_pages, plan.pages_per_slice[start_input] - start_page_in_slice)
+    j0 = stagger % run0_pages if plan.bank_stagger else 0
     out_page = work.start_page + j0
     slice_idx, input_idx, page_in_slice = _page_copy_start_cursor(plan, out_page)
     tile_row = (out_page // plan.out_wt) % plan.out_ht

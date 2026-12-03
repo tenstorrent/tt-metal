@@ -132,4 +132,20 @@ The golden suite of this branch fails four tests. Two are real bit-exactness fai
 - ttnn's own unit tests that call `ttnn.concat` pass with the shim that switches `ttnn.concat` to `g6_concat` and every call is answered by `g6_concat` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
 
-**Outcome**: native fallback removed; calls outside the page regimes run the new assemble regime. ttnn's own concat tests through `tests/plugins/g6_concat_shim.py` (strict): 752 calls, 0 refused, all pass (was 662 refused). `test_g6_concat_ttnn_calls.py` replays 33 forms bit-exact. Production calls dispatch the unchanged page-regime programs (tie by construction; no Tracy build here to re-measure). One deliberate refusal: bfloat8_b joins off the tile grid along a tile dim, where ttnn returns bfloat16 (no ttnn test makes that call). Pre-existing, untouched: the non-default `BANK_STAGGER=True` page_copy path loses one 2048 B piece on fp32 RM sticks (changelog).
+**Outcome**: native fallback removed; calls outside the page regimes run the new assemble regime. ttnn's own concat tests through `tests/plugins/g6_concat_shim.py` (strict): 752 calls, 0 refused, all pass (was 662 refused). `test_g6_concat_ttnn_calls.py` replays 33 forms bit-exact. Production calls dispatch the unchanged page-regime programs (tie by construction; no Tracy build here to re-measure). One deliberate refusal: bfloat8_b joins off the tile grid along a tile dim, where ttnn returns bfloat16 (no ttnn test makes that call). The non-default `BANK_STAGGER=True` page_copy stale-piece bug is fixed in 5b.
+
+
+### [x] Refinement 5b — g6_concat answers every ttnn.concat call itself (no native fallback) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 5 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 2 FAIL: acceptance/refinement tests failing:
+  - tests/ttnn/unit_tests/operations/g6_concat/test_g6_concat_perf_sweep.py::test_g6_concat_knob_pins[fp32_rm_outer-stagger] - assert False
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: root cause was a host/kernel mismatch in the page reader's ahead-of-setup first transfer: the kernel rotates each input run by `stagger % run_pages`, the host used `stagger % block0_pages`, so when block 0 crossed an input boundary the reader skipped a piece it never issued (stale bytes). `first_transfer_args` now takes the rotation over block 0's first run. Unit dir 227/227, full golden suite 176/176.

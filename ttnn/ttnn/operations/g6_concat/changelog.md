@@ -303,3 +303,11 @@
 - Issues encountered:
   - `test_g6_concat_perf_sweep.py::test_g6_concat_knob_pins[fp32_rm_outer-stagger]` fails when it runs after any other BANK_STAGGER program in the same session (passes alone). Pre-existing in the page_copy path, which this refinement does not touch: with `BANK_STAGGER=True` and 5120 B sticks (three 2048 B pieces), core 4's first page keeps its first piece stale (row 116, columns 0-511); a repeat of the same program hides it because the slot still holds the previous run's correct bytes. BANK_STAGGER defaults to False, so no default call is affected. Next lever: the reader's pre-issued first transfer vs the sweep's skip of piece 0 when `j0 = stagger % block_extent ≠ 0` (`first_transfer_args`, `g6_concat_page_sweep.hpp`).
 - Tests added: `tests/ttnn/unit_tests/operations/g6_concat/test_g6_concat_ttnn_calls.py` (33 replay forms + groups ≤ 0, DRAM-sharded groups, bfp8 off-grid refusal, production routing); `tests/plugins/g6_concat_shim.py` (the ttnn.concat → g6_concat shim, counts refusals). `test_g6_concat.py` validation cases rank_2/rank_5 → rank_9/groups_zero; `test_g6_concat_row_major.py` RM last-dim exclusion → bit-exact assemble check.
+
+## Refinement 5 — g6_concat answers every ttnn.concat call itself (no native fallback) — gate retry (5b)
+- Date: 2026-12-03
+- What was done: fixed `test_g6_concat_knob_pins[fp32_rm_outer-stagger]`. With `BANK_STAGGER=True` the page reader pre-issues its first transfer from host-computed args (`first_transfer_args`) and skips the first transfer of the block-0 sweep. The kernel rotates each run of one input by `stagger % run_pages`; the host computed `stagger % block0_pages`. When block 0 crosses an input boundary (core 4 of fp32_rm_outer) these name different pages, so one piece was never read and kept stale L1 bytes (only visible after another program left different bytes there). The host now takes the rotation over block 0's first run (`min(block0_pages, pages left in the start input)`), mirroring `sweep_run`. Kernels unchanged; default (`BANK_STAGGER=False`) calls unaffected (j0 = 0).
+- Accuracy achieved: bit-exact on all perf-sweep settings and knob pins.
+- Golden test progress: 176/176 passing (full suite).
+- Issues encountered: None.
+- Tests added: none (the existing knob pins cover it when run in-session order).
