@@ -99,3 +99,20 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
   Outputs in `/home/smarton/fasth3/data/t1188/out/s3.d/` (lat, kf, yuv, aud, json). No frame opened yet.
 - Next steps: as the list above, with run dir 4394 in place of 4370. The CPU run's wall time for the sizing line is
   the sum of the starts (first run 6257 s to forward 23, plus the lost part-forward, plus the resumed run's log).
+
+## State at 23:12 PST 2026-12-02 (hand-off of run 4406: waiting, nothing changed in the plan)
+
+- Run 4406 was woken while the wait's probe still said not yet (`wake1188b.sh` exit 1); it started nothing and
+  changed no script. The coordinator's update on the start rule (start at 240 GB without waiting for the base-H3
+  pair, keep the 60 GB floor) was already in force and is acked by `ttp note`.
+- Reference: `resume1188.sh` started it again at 22:40:31 PST 12-02 on 361 GB available (start 1 of at most 6);
+  the 23 kept forwards were replayed in 26 s. At 23:06:35 PST: 29 of 49 forwards kept, 213-295 s a forward since the
+  restart, 75.6 GB steady, 112.8 GB peak in this start (115.5 GB in the first), 280 GB available.
+  Likely end of the reference about 00:40 PST 12-03, `after1188` (table, VBench lines) about 00:50 PST;
+  conservative 01:30 PST without another floor stop; the driver gives up at 08:20 PST.
+- Twin record read (numbers only, no frame opened): `out/s3.d/s3.d-ex4r-r-f49-t-s44.json` shows 49 forwards,
+  pattern all `d`, `sigmas_ref.max_abs_diff` 0.0, noise `result: replaced` (R's video, audio and start-frame
+  latent), `four_off: true`, HiFi4 on ff1, qkv and sdpa, step cache 0, 0 low-resolution and 0 sparse forwards.
+- Wall time for the sizing line so far: first run 6257 s to forward 23 (plus about 240 s of the lost forward),
+  second start from 22:40:31 PST.
+- Next steps: the list above (1-7), run dir 4394 for the logs; the hand-off goes to the waking run's own run dir.
