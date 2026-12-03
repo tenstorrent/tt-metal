@@ -1,0 +1,129 @@
+1242	running	PR 66680: after head 44ff323320e6 is published, correct the description and say 
+1239	running	Sulphur 3 at 50 steps: why the tip's seven-off render differs from job 142's and
+1238	queued	Class-fix link for correction #2802 (a relayed new order read as a repeat)
+1236	running	ErosMax one pass against the card's two-pass recipe on blx04: cost per 10 s clip
+1233	queued	harness: link correction #2779 (relayed LCM sampler order flagged as a repeat of
+1229	running	blx04 data folder, sixth pass: free room for the resumed weight builds (data fol
+1227	queued	LightX2V reference-mode clip with two anchored pictures goes dark in the middle 
+1225	failed	PR 66680 (draft, FastH3's own): merge tt-metal main into its branch to clear the
+1224	queued	Find and fix the 2 grey level drop at a render's first frame on base H3 (HyperFl
+1217	queued	harness: link correction #2747 (relayed re-target of the LightX2V remedy, tagged
+1207	queued	harness: class fix for correction #2698, correction #2700, correction #2706 (rel
+1205	failed	LightX2V first+last-frame job (ex4, seed 44, 10 s, 1344x768): reproduce the pops
+1200	queued	Sulphur 3 + HyperFlow 8: name what in our branch dissolves the banner that tt-me
+1197	queued	ErosMax full + Mystic 0.25 on LightX2V (4 forwards) and on HyperFlow (8): the tw
+1195	queued	Mystic fuses (v1tm, v1tm025), reference jobs: Sol on the last forward against ev
+1194	queued	Authors' code on CPU at 1344x768, 39 frames, resumed from task 1185's saved forw
+1181	queued	The 6 s step-cache entry of Mystic full 0.75 (v1nm): remove it if no box serves 
+1152	queued	Harness: class fix for correction #2483: an arm labelled every-change-off is che
+1144	queued	Harness: FastH3's blx04 disk gate must not pass when its size scan times out (ke
+1142	queued	harness: link correction #2385 (relayed order for full-steps baselines of the fi
+1139	queued	harness: link correction #2377 (relayed order on the sulphur variants as stackab
+1137	queued	harness: link correction #2375 (relayed order on first-frame blur, sharpness and
+1134	queued	harness: class fix for correction #2337 - pair tables take each clip's attention
+1133	queued	Class fix for correction #2332, correction #2334: base models are proved first; 
+1130	queued	Class fix for correction #2323, correction #2327, correction #2328, correction #
+1126	queued	Class fix for correction #2312, correction #2316: a shimmer measure is no verdic
+1116	queued	harness: link correction #2263 (relayed order for start and last frame with refe
+1107	queued	Harness: the exabox-conn watcher keeps one episode per outage (no new issue on e
+1095	queued	harness: class fix for correction #2109 (a relayed two-pass order tagged as a re
+1088	queued	Class fix for correction #2086: playable clips for the user's look use the serve
+1084	queued	Class fix for correction #2073, correction #2074: a cut's hit condition on the a
+1069	queued	harness: link correction #2011 (relayed streaming order flagged as a repeat) to 
+1061	queued	Class fix for correction #1948, correction #1953, correction #1956: bisect where
+1058	queued	Class fix for correction #1905: a quality table of a served model starts from th
+1056	queued	Class fix for correction #1875: a shimmer or quality table names its export (pat
+1050	queued	Class fix for correction #1862, correction #1863: a comparison against a referen
+1042	queued	Harness: correction #1837 - independent steps of an urgent order start side by s
+1040	queued	Class fix for correction #1829: a lead in our own rows gets its confirm-and-land
+1038	queued	Class fix for correction #1795: a measure is compared only between like clips (p
+1034	queued	Class fix for correction #1773, correction #1774: card rows for reference arms, 
+1032	queued	Class fix (correction #1761, correction #1763): a relayed reorder reaches runnin
+1031	queued	Class fix (correction #1743, correction #1747): after a host reboot, urgent chai
+1027	queued	Harness: an urgent render reuses an existing driver, is queued first and sized f
+1024	queued	correction #1701: a look's pass/miss rule is fixed before the result; a miss goe
+1021	queued	Harness: reference arm proved dense in quality specs (correction #1656)
+1012	queued	Terminal-Bench pre-flight: docker compose plugin missing for the bench this proj
+1011	queued	Class fix for correction #1613: a small-sample miss on a large gain gets a 20-se
+1004	queued	fasth3-landed-watch: one stable key with episodes instead of a key per commit
+1002	queued	Class fix for correction #1574: a passing, reversible default lands at once; a t
+1000	queued	Class fix for correction #1552: ask the other side for its numbers before a spec
+992	queued	Review #901: Sparse ring attention: keep each layer's plan across steps when the
+991	queued	Harness: background-stability line lint for speed-default landings (correction #
+989	queued	Fix the ponytail lane's findings on #960
+976	queued	Re-planned review of task 791's row-parallel to_out: read job 076, one arm-pair 
+968	queued	Push checks run the MiniMax H3 unit tests under models/tt_dit/tests/unit (review
+958	superseded	Review #908: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s
+954	superseded	Review #900: 10Eros-Max Sol at 10% kept on 10 s clips, with and without the pool
+952	queued	Review #913: H3 VAE decode: same-output cuts (matmul blocking, head split and La
+950	queued	Harness: correction #1382, correction #1388, correction #1392: a turn lists newe
+948	queued	continue: #893 4-forward verdict on 10Eros-Max, relaunch after the 23:15 PST reb
+947	superseded	Review #906: H3 ref2va set-up: cut the token refiner's 0.63 s of host time per r
+942	queued	Harness: sort work by what reaches serving; served-commit lag check (correction 
+937	queued	waste: cut coordinator wakes over the limit ($514.61 in 24 h)
+936	queued	Harness: class fix for correction #1346: a gain accepted on one model is sized a
+935	queued	Harness: device job scripts must not cut python's exit after a passed test (each
+931	queued	Review #912: continue: per-step marks for the K/Q wait floor (0.79 ms a call) in
+928	queued	Harness: class fix for correction #1320, correction #1332: a gap left gets its s
+926	queued	Sparse ring attention: plan per head on the head's own cores and tune the fixed-
+925	queued	Find the 0.7-1.0 s missing to 3.7 s beyond today's cut list: text encode, set-up
+924	queued	Port Sol-H3-VAE's decoder to the 4x8 Blackhole mesh behind a switch (o93; VAE de
+923	queued	FastH3 Preview with NVIDIA's exact Sol settings: 10 s like-for-like time and qua
+921	superseded	Review #880: Ship the Sol preset that keeps audio level with dense (o93, message
+915	queued	Sol-H3-VAE (NVIDIA's distilled H3 decoder): CPU reference decode, quality first 
+911	superseded	Review #774: Step cache (First Block Cache) for 50-step MiniMax H3 (user #971/#9
+905	queued	Sparse ring attention: check the load model on a device, then deal a head's work
+904	queued	Sparse ring attention: cheaper member-table build in the compute kernel (cut C1;
+901	queued	Sparse ring attention: keep each layer's plan across steps when the mask is held
+896	changes_needed	Re-review #887: Review #847: continue: folded #806 items not done in #808 (the s
+890	queued	A/B at 10 s: Sol against held masks against a host-delay control, held clips sco
+888	superseded	Review #864: H3 VAE decode: join the decoded chunks through reused buffers, bit-
+887	failed	Review #847: continue: folded #806 items not done in #808 (the small-kernel prof
+882	queued	Trim the worker prompt to within 1.5x of its template (39 KB against 24 KB)
+868	failed	Review #840: Sparse ring attention call: device profile breakdown, then size a s
+855	superseded	Review #790: NVIDIA's sparse-trained 4-step H3 checkpoint on TT (o93, plan #775 
+852	superseded	Review #769: 10Eros-Max non-attention matmuls (user #971): Blackhole balanced AG
+836	failed	Re-review #827: Review #789: Low-res first steps on H3 alone (o93, plan #775 tas
+831	failed	Review #820: Sparse ring SDPA at 10 s: redesign to remove the fixed floor (secon
+827	failed	Review #789: Low-res first steps on H3 alone (o93, plan #775 task E; continues #
+817	failed	throughput: worker_slots waits over threshold; budget.max_parallel_workers not r
+813	superseded	Review #792: H3 VAE decode and the stages outside the steps (o93, plan #775 task
+809	failed	Review #791: row-parallel to_out for MiniMax H3 (MINIMAX_H3_TO_OUT_ROW_PARALLEL,
+772	failed	Sol on H3 as served (user #971/#975): dense-step and layer schedule, quality gat
+767	failed	Sparse ring SDPA kernel efficiency (user #971/#975): cost that follows kept bloc
+753	superseded	Review #752: continue #745: confirm the MINIMAX_H3_SDPA_MM_FIDELITY draft PR to 
+738	failed	Re-review #734: Review #729: 10Eros H3 fl2v: find and fix why host stages are 1.
+734	failed	Review #729: 10Eros H3 fl2v: find and fix why host stages are 1.4 s slower per c
+728	superseded	Review #721: 10Eros H3: LoFi A/B for the FF up and to_qkv matmuls (follow-up 352
+715	superseded	Review #711: draft PR to tt-metal main: H3 denoise preamble reuse (user #494)
+705	superseded	Review #702: 10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_S
+691	superseded	Review #689: PR-2b-d2s: own draft PR from main for LTX_VAE_FOLD_D2S (conv3d dept
+687	failed	Re-review #685: Review #675: PR-2b (65295) second lean pass: drop FUSE_UNPATCH, 
+685	failed	Review #675: PR-2b (65295) second lean pass: drop FUSE_UNPATCH, keep FUSE_RESIDU
+682	superseded	Review #674: PR-2a (65294) second lean pass: flags per device evidence, replace 
+679	superseded	Review #676: PR-2c (65339) second lean pass: one encode loop, one flag (ponytail
+668	superseded	Review #667: PR 60209 readiness: replace the brittle rope source-slicing test an
+651	superseded	Review #646: PR-2b (65295): port #645's conv3d fused-residual fit fallback onto 
+625	superseded	Review #622: Draft PR-2b part 2 to main: port the remaining t372 conv VAE fusion
+614	superseded	Review #611: Draft PR-3 to main: fused RMSNorm+AdaLN opt-in plus latent-stats fl
+597	failed	Review: PR 56035 readiness work (main merged in as 66adebebed6, conflict resolut
+583	failed	continue: publish #581's merged PR 60209 head
+581	failed	PR 60209 readiness: merge origin/main into ttp/ltx23-main-pr, resolve the 7 conf
+566	failed	Review #503: continue: t498 Gemma-4 encoder A/B on blx01/blx03, then make it def
+537	failed	Review #498: LTX-2.5: switch to the Aug-17 Gemma-4 text encoder (HF rev 1b92891c
+505	failed	Review t447 for PR 60209: on-device YUV export default-on + wide_rows T>32 fix
+472	failed	Review #471: Turbo: make ring-joint SDPA LoFi default-on
+437	failed	Review #426: t420 device upscale blx01 jobs (cold fill, then A/B)
+358	failed	Review #357: Force-push rebased PR 60209 branch (2981ef5d2a9) and update its bod
+288	failed	Device A/B: precomputed vs on-device AdaLN, FastH3 HyperFlow 8-step (follow-up o
+286	failed	FastH3 baseline on 4x8: hyperflow-turbo branch e2e timing + reference video (blx
+266	failed	Review #253: DiffVAE next lever: profile stage-5 and try fused stage-5 blocks or
+262	failed	R3: fused DiffVAE stage-5 block (non-NA parts)
+245	failed	Review #244: DiffVAE A/B of DIFFVAE_NA_APPROX_EXP=1 and DIFFVAE_NA_FIDELITY=lofi
+220	failed	Answer user #148/#151: LTX-2.3 (the 2.3 model itself) 8-bit e2e time, 4x8 1080p 
+141	failed	Confirm 6.238 s warm e2e with a 5-seed 4x8 run plus partial VBench on blx03
+140	failed	Run the t95 eval pack as separate full 4x8 1080p jobs on blx03 (one config per j
+98	failed	t93-3: port fused neighbor_pad+conv3d onto t48 halo-only path (build off-device 
+54	failed	Push t48 fix commits (65dd8677ca5) to origin/ttp/t48-ltx25-integrated
+41	failed	Sparse/windowed S2 video self-attention for LTX-2.5 (CPU prototype, then A/B on 
+10	failed	T2 Port LTX-2.5 onto ltx-rt and measure baseline

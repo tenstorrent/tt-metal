@@ -1,6 +1,6 @@
 # Task #1229: blx04 data folder, sixth pass (2026-12-03, times PST)
 
-**07:45 PST 12-03: the newest state is the last section, 'Wake of 07:34 PST (fifth look)': 1.1 G more freed (22 deletes, 84.1 G by du, about 54.5 G real), /home 372.0 G free, about 62 G missing for task #1197's second leaf; the proposal of the fourth look stands and is with the coordinator.**
+**08:02 PST 12-03: the newest state is the last section, 'Wake of 07:53 PST (sixth look)': nothing more could be deleted (22 deletes, 84.1 G by du, about 54.5 G real, unchanged), /home 306 G free (the 300 G refusal line is 6 G away), data folder 1099 G; tasks #1197 and #1200 each hold a new 62 G leaf; the 'blx04 disk:' notify is sent; the proposal stands and is with the coordinator.**
 
 ## Where it stands (06:10 PST 12-03, after the urgent update)
 
@@ -324,4 +324,52 @@ The proposal of the fourth look stands unchanged (no decision on record at 07:45
 2. t1196/out and t1189/out: 28.7 G (row dumps of done tasks #1196 and #1189; no reader).
 3. t1125/comfy-models: 53.4 G (done task #1125; never-list; one download rebuilds it).
 2 + 3 = 82.1 G is the only set that covers the 62 G without stopping an open task: my pick, with 1 as margin.
+The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).
+
+## Wake of 07:53 PST 12-03 (sixth look, out dir `p6`): /home under 330 G, nothing deletable, notify sent
+
+Woken by the probe's "under 330 G" line (/home 323 G free at 07:53 PST). Readings 07:54-08:00 PST:
+- /home free: 308.8 G at 07:54, 303.8-308.5 G at 07:58, 306.2 G at 07:59 PST (it moves by about 5 G with the
+  frames the running render job writes). `fasth3-blx04-disk` exit 0. The 300 G refusal line is about 6 G away.
+- Data folder: 1099.2 G by du at 07:55 PST (1032 G at 07:41 PST).
+- Cause of the drop: task #1197's first leaf is written, `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025`,
+  63,578 M (62.1 G), by job 440 (ended). Task #1200's leaf `t1200/dit_cache-main-s3hf` (62.1 G, job 417 at
+  04:54 PST) is there as well. Both are leaves of open tasks: not mine to touch. By their own notes both go
+  again: task #1197's sequence removes lx's leaf when lx's clips are kept and only then asks for the second
+  leaf (`tt-project/t1197/NOTES.md`, run 4512); task #1200 deletes its leaf after the last render that needs it
+  (`tt-project/t1200/NOTES.md`, step 5).
+- Broker line at 07:58 PST: 441 running and 442 queued (task #1200), 443 (task #1227), 444 and 445 (task #1236).
+- Ended since the fifth look: tasks #1240 and #1241, no data folder. New open task #1242 (a PR description):
+  names no data folder. Every data folder not in `seen-ended.txt` belongs to an open task.
+
+The look (same as "repeat step 2"; lists in `p6/du-top.txt`, `p6/big-files.tsv`, `p6/open-ids.txt`):
+- JIT caches left of ended tasks: all on the never-list (t875, t1029, t1101, t1094, t940, t1140/jit-tip, t1060)
+  or named by an open task (t1123/jit by task #1197, t1230/jit by task #1236, t1187/jit-tip by task #1194,
+  t1177/jit-main by task #1200, t1205/jit by tasks #1226 and #1227).
+- Lossless dumps left: t1205/out 29.2 G (failed task; task #1224 reads), t1226/out 11.6 G (follow-up 11048),
+  t1136/out 4.2 G of .yuv in 5.8 G (done task #1136; `check1229.sh` ends `CHECK ok`, but no encoded clip is
+  kept anywhere for these dumps and failed task #1205's read-pre.log names `t1136/out/lx`: kept, offered below),
+  t1216/out and t1203/out (task #1224 reads), t1227/out (open), t1060/out (never-list).
+- Weight leaves: only never-list ones and the two new leaves of open tasks #1197 and #1200.
+Deleted in this look: nothing. Totals unchanged: 22 deletes, 84.1 G by du, about 54.5 G real.
+
+What is missing:
+- Against the spec's 130 G: 45.9 G by du (75.5 G real).
+- For task #1197's second leaf (372 G free before it): 66 G now; 0-4 G once its first leaf is removed
+  (306.2 + 62.1 = 368.3 G); nothing once task #1200's leaf is gone too.
+- With both of task #1197's leaves at once the data folder would hold about 1161 G (over the watcher's 1150 G
+  text, under the script's 1300 G): the sequence writes one leaf at a time, so this does not happen.
+
+Sent at 08:00 PST: one `ttp notify --severity normal "blx04 disk: ..."` with these figures (the update orders
+it when /home is under 330 G after the look), and a `ttp note` with the totals and the candidates.
+`tt-project/t1229/low-seen` is written: the probe does not fire on "under 330 G" again.
+
+Proposal to the coordinator, cheapest rebuild first (no decision on record at 08:00 PST):
+1. t1205/jit-main + t1205/jit-s: 7.6 G. Failed task #1205; no reader; the next job of each tree compiles again.
+2. t1196/out 17.1 G + t1189/out 11.6 G: per-forward row dumps (.pt) of done tasks #1196 and #1189; no reader;
+   tables kept under `tt-project/t1196` and `tt-project/t1189`; a CPU reference run each rebuilds them.
+3. t1125/comfy-models: 53.4 G. Done task #1125; never-list; no reader; one Hugging Face download rebuilds it.
+4. t1136/out: 5.8 G. Done task #1136; no reader on record but no encoded clip kept; a device render rebuilds it.
+My pick: 1 now (it alone closes the 0-4 G the second leaf misses after the first leaf goes), 2 + 3 (82.1 G)
+if the 300 G line should have real distance again while both leaves stand.
 The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).
