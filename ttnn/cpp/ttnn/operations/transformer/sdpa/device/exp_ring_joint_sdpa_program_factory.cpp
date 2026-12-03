@@ -247,6 +247,10 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     // and the state-FIFO spare (resolves to "no one-chunk iter", the ANTI-worst case). CB geometry is
     // fixed at program creation, so all three are forced whenever the tensor is present.
     const bool has_logical_n_tensor = tensor_args.has_logical_n_tensor();
+    // Attention sink (as ring_joint): the reader loads one [1, NH, 1, 1] tile per Q chunk for the final
+    // normalization into c_18; compute applies it in sdpa_ring_v2's normalize.
+    const bool use_attention_sink = tensor_args.attention_sink.has_value();
+    constexpr auto cb_attention_sink_index = tt::CBIndex::c_18;
 
     // Lightweight mask: only needed when any K/joint dimension has padding that doesn't fill a chunk.
     const bool local_n_has_padding = (local_padded_Nt % Sk_chunk_t) != 0;
@@ -637,6 +641,10 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
     reader_compile_time_args.push_back(static_cast<uint32_t>(has_logical_n_tensor));
     TensorAccessorArgs(has_logical_n_tensor ? tensor_args.logical_n_tensor->buffer() : nullptr)
         .append_to(reader_compile_time_args);
+    // Attention sink: presence flag, then its accessor block (nullptr when absent; layout never shifts).
+    reader_compile_time_args.push_back(static_cast<uint32_t>(use_attention_sink));
+    TensorAccessorArgs(use_attention_sink ? tensor_args.attention_sink->buffer() : nullptr)
+        .append_to(reader_compile_time_args);
 
     std::vector<uint32_t> writer_compile_time_args = {
         B,
@@ -701,6 +709,7 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
         (num_passes > 1) ? 1u : 0u,  // use_l1_state_fifo
         // Trace-safe logical_n: compute reads the live values from the reader's derived CB.
         static_cast<uint32_t>(has_logical_n_tensor),
+        static_cast<uint32_t>(use_attention_sink),  // 23
     };
 
     std::map<std::string, std::string> defines;
@@ -1012,6 +1021,23 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
                 .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_13),
                 .data_format = tt::DataFormat::UInt32,
                 .page_size = kDerivedPageBytes,
+            }}},
+        });
+    }
+
+    // Attention sink: one tile per Q chunk (pass), double-buffered so the reader can stage the next
+    // pass's tile while compute normalizes the current one.
+    if (use_attention_sink) {
+        const tt::DataFormat sink_df =
+            tt::tt_metal::datatype_to_dataformat_converter(tensor_args.attention_sink->dtype());
+        const uint32_t sink_tile_size = tt::tile_size(sink_df);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = 2 * sink_tile_size,
+            .core_ranges = sdpa_grid_set,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_attention_sink_index),
+                .data_format = sink_df,
+                .page_size = sink_tile_size,
             }}},
         });
     }
@@ -1591,9 +1617,19 @@ tt::tt_metal::ProgramDescriptor build_exp_ring_joint_sdpa_program_descriptor(
             args_list.push_back(logical_n_buffer);
             return args_list;
         };
-        reader_kernel.emplace_common_runtime_args(logical_n_common_args());
         writer_kernel.emplace_common_runtime_args(logical_n_common_args());
         writer_fabric_kernel.emplace_common_runtime_args(logical_n_common_args());
+    }
+    // Reader common args: [logical_n buffer if present][attention sink buffer if present].
+    if (has_logical_n_tensor || use_attention_sink) {
+        KernelDescriptor::RTArgList reader_common;
+        if (has_logical_n_tensor) {
+            reader_common.push_back(tensor_args.logical_n_tensor->buffer());
+        }
+        if (use_attention_sink) {
+            reader_common.push_back(tensor_args.attention_sink->buffer());
+        }
+        reader_kernel.emplace_common_runtime_args(std::move(reader_common));
     }
 
     // Build backward and forward termination master core sets (1 per link per direction)

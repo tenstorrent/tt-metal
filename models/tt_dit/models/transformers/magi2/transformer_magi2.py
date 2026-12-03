@@ -61,7 +61,7 @@ from . import mhc_mix as mix_mod
 from .mhc_mix import mhc_mix
 from .mhc_stats import (PendingStats, coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_fincoef, mhc_hres,
                         mhc_post_stats, mhc_stats)  # fmt: skip
-from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
+from .ops_magi2 import MHCSinkhorn, exp_sdpa_config, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
 
@@ -83,6 +83,10 @@ FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + Ro
 # Default "auto" (a34, job 252346: q chunk and grid width from the local rows, k 512; CFG step -0.8 % test size,
 # -4.4 % full size; more accurate vs fp32 at 58k tokens). MAGI2_SDPA= (empty) for the old 128,256.
 SDPA_CHUNKS = os.environ.get("MAGI2_SDPA", "auto")
+# a43: attention by exp_ring_joint_scaled_dot_product_attention (K / V forwarded core to core along each head's row,
+# gathered through a fabric MUX; sink support added to the op) where ops_magi2.exp_sdpa_config has a config (small
+# local row counts; full size keeps ring_joint_sdpa). Same dtypes / fidelity, online-softmax order only.
+SDPA_EXP = os.environ.get("MAGI2_SDPA_EXP", "0") == "1"
 QK_BATCHED = os.environ.get("MAGI2_QK_BATCHED", "1") != "0"  # one-modality q / k norm on the head-split [1, H, R, D]
 # MoE layer output: merge linear + shared + modality shared expert partial sums added before one all-reduce (a
 # different summation order of the same bf16 partials); MAGI2_MOE_SUM_AR=0: three all-reduces, then the adds.
@@ -335,6 +339,7 @@ class PreviewAttention(Module):
         self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
         self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 512
         self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
+        self._exp_configs = {}  # local rows -> ExpSDPAConfig | None (MAGI2_SDPA_EXP=1)
         sdpa_env = [] if self.sdpa_auto else [int(v) for v in SDPA_CHUNKS.split(",") if v]
         if sdpa_env:
             q_chunk, k_chunk = sdpa_env[0], sdpa_env[1]
@@ -503,6 +508,18 @@ class PreviewAttention(Module):
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
+    def _exp_config(self, rows: int, heads: int, ccl):
+        """MAGI2_SDPA_EXP=1 (a43): the exp_ring_joint config for these local rows (None: ring_joint_sdpa, e.g. at
+        full size); needs a 2-link Ring CCL manager. Cached per row count."""
+        if not SDPA_EXP or ccl.num_links != 2 or ccl.topology != ttnn.Topology.Ring:
+            return None
+        cache = self._exp_configs
+        if rows not in cache:
+            g = self.layout.mesh_device.compute_with_storage_grid_size()
+            cache[rows] = exp_sdpa_config(rows, heads, g.x, g.y)
+            logger.info(f"attention: {rows} local rows -> {cache[rows] or 'ring_joint_sdpa'}")
+        return cache[rows]
+
     def _attend(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, logical_n) -> ttnn.Tensor:
         """Ring attention of q / k / v [1, H, R, D] bf16 -> [1, H, R, D] bf16."""
         hl, r = q.shape[1], q.shape[2]
@@ -518,6 +535,7 @@ class PreviewAttention(Module):
                 part(q), part(k), part(v), self.sink, ccl_manager=ccl,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
                 compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
+                exp=self._exp_config(b - a, hl, ccl),
             ))  # fmt: skip
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 

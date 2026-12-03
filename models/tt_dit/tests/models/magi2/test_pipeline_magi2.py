@@ -547,6 +547,14 @@ def test_preview_pass_time(mesh_device):
                 switches[n] = (_set_auto, lambda: {r: (pc.q_chunk_size, pc.k_chunk_size,
                                                        str(pc.compute_with_storage_grid_size))
                                                    for r, (pc, _) in attns[0]._sdpa_configs.items()})  # fmt: skip
+        # "sdpa_exp" (a43): exp_ring_joint SDPA with the sink where exp_sdpa_config has a config (MAGI2_SDPA_EXP=1)
+        def _set_exp(on):
+            tm_mod.SDPA_EXP = on
+            for a in attns:
+                a._exp_configs = {}
+
+        sdpa_exp_default = tm_mod.SDPA_EXP
+        switches["sdpa_exp"] = (_set_exp, lambda: (tm_mod.SDPA_EXP, {r: repr(c) for r, c in attns[0]._exp_configs.items()}))
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -595,6 +603,7 @@ def test_preview_pass_time(mesh_device):
             a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
             a.ring_ccl = None
             a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = tm_mod.SDPA_CHUNKS.startswith("auto"), a.sdpa_auto_k, {}
+        _set_exp(sdpa_exp_default)
         if any(n.startswith("colsplit") for n in ab_list):  # opt-in: back to its defaults for the traced runs below
             tm_mod.COLSPLIT.update(tm_mod.COLSPLIT_DEFAULTS)
         if ab_fused:

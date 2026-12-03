@@ -153,6 +153,46 @@ def sink_tensor(sink: torch.Tensor, scale: float, mesh_device, tp_axis: int | No
     )
 
 
+class ExpSDPAConfig:
+    """exp_ring_joint_scaled_dot_product_attention settings for one local row count (a43). The op puts one Q chunk
+    per SDPA column and one head per SDPA row (its last grid column runs the fabric MUX), forwards each row's K / V
+    core to core and gathers K / V through the MUX: at ~930 rows per device 265-275 us per call vs 338-346 us for
+    ring_joint_sdpa's best config (6 heads, ring 8, shared host op sweep); at full size (7,232 rows) only 0.8 %
+    faster, so it is used for small row counts only (`exp_sdpa_config`)."""
+
+    def __init__(self, q_chunk: int, k_chunk: int, columns: int, rows: int, buffers_per_channel: int = 32):
+        self.q_chunk, self.k_chunk, self.columns, self.rows = q_chunk, k_chunk, columns, rows
+        self.workers_per_link = rows // 2  # the op splits the rows into a backward and a forward half
+        self.buffers_per_channel = buffers_per_channel
+        self.program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(columns + 1, rows),
+            q_chunk_size=q_chunk,
+            k_chunk_size=k_chunk,
+            exp_approx_mode=False,
+        )
+
+    def __repr__(self) -> str:
+        return f"exp(q {self.q_chunk}, k {self.k_chunk}, {self.columns}x{self.rows})"
+
+
+def exp_sdpa_config(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 256,
+                    max_q_tiles: int = 4) -> ExpSDPAConfig | None:  # fmt: skip
+    """The exp-ring config for `rows` local rows and `heads` local heads, or None (use ring_joint_sdpa): the
+    smallest Q chunk (<= max_q_tiles tiles) whose chunk count fits one grid row next to the MUX column; one head per
+    grid row (an even row count, at most 3 heads per row)."""
+    nt = rows // TILE
+    sdpa_cols = grid_x - 1
+    q_tiles = -(-nt // sdpa_cols)
+    if q_tiles > max_q_tiles or rows % TILE:
+        return None
+    chunks = -(-nt // q_tiles)
+    grid_rows = min(heads, grid_y)
+    grid_rows -= grid_rows % 2
+    if grid_rows < 2 or -(-heads // grid_rows) > 3 or chunks < 2:
+        return None
+    return ExpSDPAConfig(q_tiles * TILE, k_chunk, chunks, grid_rows)
+
+
 def ring_attention_with_sink(
     q: ttnn.Tensor,
     k: ttnn.Tensor,
@@ -166,10 +206,37 @@ def ring_attention_with_sink(
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
+    exp: "ExpSDPAConfig | None" = None,
 ) -> ttnn.Tensor:
     """Non-causal ring attention over the sequence-parallel axis, no joint tokens, with a per-head sink from
-    `sink_tensor` (None: no sink). q / k / v [B, H, N/sp, D]. Needs fp32_dest_acc_en=False (streaming compute)."""
+    `sink_tensor` (None: no sink). q / k / v [B, H, N/sp, D]. Needs fp32_dest_acc_en=False (streaming compute).
+    `exp` (a43): run exp_ring_joint_scaled_dot_product_attention with that config instead (`program_config` and
+    `ccl_core_grid_offset` unused)."""
     mesh_device = q.device()
+    if exp is not None:
+        out, _, _ = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis),
+            persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis),
+            joint_strategy="rear",
+            logical_n=logical_n,
+            program_config=exp.program_config,
+            scale=scale,
+            compute_kernel_config=compute_kernel_config,
+            dim=2,
+            multi_device_global_semaphore=ccl_manager.get_exp_ring_ping_pong_semaphore(sp_axis),
+            num_links=ccl_manager.num_links,
+            cluster_axis=sp_axis,
+            mesh_device=mesh_device,
+            topology=ccl_manager.topology,
+            subdevice_id=ccl_manager.ccl_sub_device_id,
+            num_workers_per_link=exp.workers_per_link,
+            num_buffers_per_channel=exp.buffers_per_channel,
+            attention_sink=sink,
+        )
+        return out
     out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         q,
         k,

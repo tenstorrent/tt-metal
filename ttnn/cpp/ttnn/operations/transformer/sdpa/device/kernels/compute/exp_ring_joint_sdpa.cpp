@@ -50,6 +50,9 @@ void kernel_main() {
     // reader's derived CB.
     constexpr bool has_logical_n_tensor = get_compile_time_arg_val(22) == 1;
     constexpr uint32_t cb_derived = tt::CBIndex::c_13;
+    // Attention sink: the reader stages one tile per pass in c_18 on the last active ring iteration.
+    constexpr bool use_attention_sink = get_compile_time_arg_val(23) == 1;
+    constexpr uint32_t cb_attention_sink = use_attention_sink ? (uint32_t)tt::CBIndex::c_18 : INVALID_CB;
 
     // Lightweight mask: all mask tiles live in cb_mask_in (c_3).
     // Layout: [neginf(0)] [global_n_partial?(1)] [joint_l_partial?(1 or 2)]
@@ -270,8 +273,17 @@ void kernel_main() {
                 global_n_has_padding,
                 local_n_has_padding,
                 joint_has_padding,
-                false,            // straddle_mask_enabled
-                use_state_fifo>(  // use_l1_state_fifo — single-pass programs keep the scratch path
+                false,           // straddle_mask_enabled
+                use_state_fifo,  // use_l1_state_fifo — single-pass programs keep the scratch path
+                false,           // kv_pad_rotation_enabled
+                DHt,             // v_cb_physical_width_t (= vDHt)
+                false,           // v_shares_k_buffer
+                false,           // kt_inplace_v
+                0,               // sliding_window_size
+                0,               // circular_kv_slab_count
+                1,               // ring_size (default; packed KV only)
+                use_attention_sink,
+                cb_attention_sink>(
                 global_q_chunk,
                 global_q_chunk + 1,
                 num_kv_chunks,

@@ -188,6 +188,19 @@ void ExpRingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(NQH == NKH, "Q num_heads must be equal to K num_heads. Got Q: {}, K: {}", NQH, NKH);
 
+    if (tensor_args.attention_sink.has_value()) {
+        const auto& sink = tensor_args.attention_sink.value();
+        const auto& sink_shape = sink.logical_shape();
+        TT_FATAL(sink.storage_type() == StorageType::DEVICE && sink.is_allocated(), "attention_sink must be on device");
+        TT_FATAL(sink.layout() == Layout::TILE, "attention_sink must be tilized");
+        TT_FATAL(
+            sink_shape.rank() == 4 && sink_shape[0] == 1 && sink_shape[1] == NQH && sink_shape[2] == 1 &&
+                sink_shape[3] == 1,
+            "attention_sink must be [1, NH, 1, 1] with NH = {}. Got {}",
+            NQH,
+            sink_shape);
+    }
+
     // Validate chunk sizes if program config is provided
     auto q_chunk_size = args.get_q_chunk_size();
     auto k_chunk_size = args.get_k_chunk_size();
@@ -471,7 +484,8 @@ ExpRingJointSDPAResult exp_ring_joint_scaled_dot_product_attention(
     const std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     const uint32_t num_workers_per_link,
     const uint32_t num_buffers_per_channel,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    const std::optional<ttnn::Tensor>& attention_sink) {
     using OperationType = ttnn::prim::ExpRingJointSDPADeviceOperation;
 
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
@@ -519,7 +533,8 @@ ExpRingJointSDPAResult exp_ring_joint_scaled_dot_product_attention(
         .joint_v = joint_tensor_v,
         .gathered_k = persistent_output_buffer_k,
         .gathered_v = persistent_output_buffer_v,
-        .logical_n_tensor = logical_n_tensor};
+        .logical_n_tensor = logical_n_tensor,
+        .attention_sink = attention_sink};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

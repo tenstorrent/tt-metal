@@ -119,6 +119,9 @@ struct ExpRingJointSDPAInputs {
     // (padded_N) and every kernel reads the live value instead. Presence (not the value) enters the
     // program hash, so one captured program serves every live length.
     std::optional<Tensor> logical_n_tensor;
+    // Per-head attention sink [1, NH, 1, 1] (sink logit / scale), applied once at the final normalization
+    // (as ring_joint). Presence enters the program hash with the tensor args.
+    std::optional<Tensor> attention_sink;
 
     bool has_logical_n_tensor() const { return logical_n_tensor.has_value(); }
 };

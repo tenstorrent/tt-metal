@@ -118,6 +118,10 @@ void kernel_main() {
     constexpr bool has_logical_n_tensor =
         get_compile_time_arg_val(joint_v_args.next_compile_time_args_offset() + 8) == 1;
     constexpr auto logical_n_args = TensorAccessorArgs<joint_v_args.next_compile_time_args_offset() + 9>();
+    // Attention sink [1, NH, 1, 1]: one tile per Q chunk, consumed by compute's final normalization.
+    constexpr bool use_attention_sink = get_compile_time_arg_val(logical_n_args.next_compile_time_args_offset()) == 1;
+    constexpr auto attention_sink_args = TensorAccessorArgs<logical_n_args.next_compile_time_args_offset() + 1>();
+    constexpr uint32_t cb_attention_sink = tt::CBIndex::c_18;
 
     constexpr uint32_t cb_derived = tt::CBIndex::c_13;
 
@@ -207,6 +211,10 @@ void kernel_main() {
 
     uint32_t chunks_signaled_by_remote = 0;
 
+    // The ring iteration whose passes normalize (compute applies the sink there, once per pass).
+    const uint32_t last_active_ring_iter =
+        find_last_active_ring_iter(fused_op_indexer.seq, local_padded_Nt, logical_nt, L);
+
     /**
      * Iterate over ring indices.
      * On the first iteration, read from local K, V.
@@ -267,6 +275,27 @@ void kernel_main() {
                 // Index into the Q input tensor
                 q_slice = Slice(nb, nq, q_row_start_tile, q_row_start_tile + Sq_chunk_t, 0, DHt);
                 q_end_seq_tile = local_padded_Nt;
+            }
+
+            // Attention sink: one tile of this pass's head, on the last active ring iteration (compute
+            // pops it after this pass's final normalization; the 2-deep CB lets the next pass stage
+            // its tile without waiting on that pop).
+            if constexpr (use_attention_sink) {
+                if (ring_iter == last_active_ring_iter) {
+                    const uint32_t sink_addr = get_common_arg_val<uint32_t>(has_logical_n_tensor ? 1 : 0);
+                    const auto attention_sink_reader = TensorAccessor(attention_sink_args, sink_addr);
+                    const auto attention_sink_tile_shape = TensorTileShape(1, NH, 1, 1);
+                    CircularBuffer cb_attn_sink(cb_attention_sink);
+                    cb_attn_sink.reserve_back(1);
+                    noc.async_read(
+                        attention_sink_reader,
+                        CoreLocalMem<uint32_t>(cb_attn_sink.get_write_ptr()),
+                        get_tile_size(cb_attention_sink),
+                        {.page_id = attention_sink_tile_shape.id_of(0, nq, 0, 0)},
+                        {});
+                    noc.async_read_barrier();
+                    cb_attn_sink.push_back(1);
+                }
             }
 
             // Every chunk this core owns is on its row's chain, so participation alone decides.

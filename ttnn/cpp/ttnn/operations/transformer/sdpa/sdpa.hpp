@@ -197,7 +197,9 @@ struct ExecuteExpRingJointAttention {
         std::optional<float> scale = std::nullopt,
         std::optional<DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
         uint32_t num_workers_per_link = 1,
-        uint32_t num_buffers_per_channel = 8);
+        uint32_t num_buffers_per_channel = 8,
+        // Per-head sink logit (divided by the softmax scale) [1, NH, 1, 1]: one virtual key in the softmax.
+        const std::optional<ttnn::Tensor>& attention_sink = std::nullopt);
 };
 
 ttnn::Tensor flash_mla_prefill(

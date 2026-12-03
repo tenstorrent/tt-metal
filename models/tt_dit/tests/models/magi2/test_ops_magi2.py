@@ -317,11 +317,14 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
     program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, qc, kc, "row", "hifi2", worker)
     if len(sdpa_env) > 2 and sdpa_env[2]:
         program_config.min_blocked_pack_tiles = sdpa_env[2]
-    logger.info(f"ring attention sink test: q {qc} k {kc}, worker {worker or 'full'}")
+    # MAGI2_SDPA_EXP=1 (the model's switch, a43): exp_ring_joint SDPA where exp_sdpa_config has a config
+    exp = (ops.exp_sdpa_config(padded // sp, heads // tp, grid.x, grid.y)
+           if os.environ.get("MAGI2_SDPA_EXP", "0") == "1" else None)  # fmt: skip
+    logger.info(f"ring attention sink test: q {qc} k {kc}, worker {worker or 'full'}, exp {exp}")
     run = lambda s, cfg=compute: tensor.to_torch(
         ops.ring_attention_with_sink(
             tq, tk, tv, s, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
-            program_config=program_config, compute_kernel_config=cfg, ccl_core_grid_offset=offset,
+            program_config=program_config, compute_kernel_config=cfg, ccl_core_grid_offset=offset, exp=exp,
         ),
         mesh_axes=axes,
     ).float()[:, :heads, rows]  # fmt: skip
@@ -593,10 +596,10 @@ def test_ring_sdpa_perf(mesh_device):
         sync>[_full][_unc] (a43: the K / V all-gather with these hyperparameters)."""
         if label in PERF_VARIANTS:
             return PERF_VARIANTS[label]
-        m = re.fullmatch(r"exp_q(\d+)k(\d+)_c(\d+)_r(\d+)((?:_(?:n\d+|b\d+|fix|full|unc))*)", label)
+        m = re.fullmatch(r"exp_q(\d+)k(\d+)_c(\d+)_r(\d+)((?:_(?:n\d+|b\d+|fix|sink|full|unc))*)", label)
         if m:
             parts = [p for p in m[5].split("_") if p]
-            opts = {"cols": int(m[3]), "rows": int(m[4]), "fix": "fix" in parts}
+            opts = {"cols": int(m[3]), "rows": int(m[4]), "fix": "fix" in parts, "sink": "sink" in parts}
             opts.update({{"n": "workers", "b": "buffers"}[p[0]]: int(p[1:]) for p in parts if p[0] in "nb"})
             case = ("full_" if "full" in parts else "") + ("uncond" if "unc" in parts else "cond")
             return ("exp", int(m[1]), int(m[2]), "none", case, 24, opts)
@@ -656,6 +659,7 @@ def test_ring_sdpa_perf(mesh_device):
                 topology=ccl_manager.topology, subdevice_id=ccl_manager.ccl_sub_device_id,
                 num_workers_per_link=opts.get("workers", max(1, opts["rows"] // 2)),
                 num_buffers_per_channel=opts.get("buffers", 32),
+                **({"attention_sink": sink} if opts["sink"] else {}),
             )  # fmt: skip
 
             def exp_fn(fix=opts["fix"]):
