@@ -876,7 +876,8 @@ class VisionP:
     def wave_sink(self, out, metas, nt_pad):
         """the tower's wave output ``out`` (each chip of mesh row i: image i's aligner rows [1, 1, nt_pad, dim], every
         column the whole dim) -> a free wave slot on every chip: the zero row, the delimiters, then image i at rows
-        WAVE_HEAD + i NT (its column slice; NT = the largest bucket, the tower rows padded to it). Bit-identical to the rows
+        WAVE_HEAD + i NT (its column slice; NT = the largest bucket, the tower rows padded to it; ttnn.copy into the slot).
+        Bit-identical to the rows
         the host reads back (a slice and copies). No free slot: nothing kept, the chunks take the host path (counted).
         """
         ttnn = self.ttnn
@@ -895,7 +896,7 @@ class VisionP:
         w = self.dim // self.tp
         src = out
         if int(nt_pad) < self.nt_max:  # (one slot shape: every wave padded to the largest aligner bucket)
-            src = ttnn.pad(out, padding=((0, 0), (0, 0), (0, self.nt_max - int(nt_pad)), (0, 0)), value=0.0)
+            src = ttnn.pad(out, [(0, 0), (0, 0), (0, self.nt_max - int(nt_pad)), (0, 0)], value=0.0)
         part = ttnn.mesh_partition(src, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         if src is not out:
             ttnn.deallocate(src)
@@ -904,11 +905,15 @@ class VisionP:
         rm = ttnn.to_layout(g, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(g)
         rm2 = ttnn.reshape(rm, [self.sp * self.nt_max, w])
-        ttnn.concat([self.delim4, rm2], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG, output_tensor=self._slots[sl])
+        # (concat's output_tensor is unsupported on this tree - concat.cpp TT_FATAL, G1 04:27Z: the table goes into the
+        # slot with ttnn.copy, a preallocated ROW_MAJOR output of the same shape)
+        table = ttnn.concat([self.delim4, rm2], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         if rm2.is_allocated():
             ttnn.deallocate(rm2)
         if rm.is_allocated():
             ttnn.deallocate(rm)
+        ttnn.copy(table, self._slots[sl])
+        ttnn.deallocate(table)
         self._waves[sl] = self._slots[sl]
         for i, key, _nt in metas:
             old = self._rows_of.get(key)

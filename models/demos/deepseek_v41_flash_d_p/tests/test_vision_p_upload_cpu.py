@@ -85,7 +85,8 @@ class FakeTtnn(types.ModuleType):
     def allocate_tensor_on_device(self, shape, dtype, layout, mesh, memory_config=None):
         return _T(("slot", tuple(shape)), tuple(shape))
 
-    def pad(self, t, padding=None, value=0.0):
+    def pad(self, t, padding, value=0.0):
+        assert isinstance(padding, list), "ttnn.pad takes a list of (before, after) pairs"
         self._rec("pad", tuple(padding[2]))
         return _T("padded")
 
@@ -101,8 +102,13 @@ class FakeTtnn(types.ModuleType):
         return _T("rm")
 
     def concat(self, ts, dim=0, memory_config=None, output_tensor=None):
-        self._rec("concat", len(ts), None if output_tensor is None else output_tensor.addr)
-        return output_tensor if output_tensor is not None else _T("wave")
+        assert output_tensor is None, "concat's output_tensor is unsupported on this tree (concat.cpp TT_FATAL)"
+        self._rec("concat", len(ts))
+        return _T("wave")
+
+    def copy(self, a, b):
+        self._rec("copy_into", b.addr)
+        return b
 
     def multiply(self, a, b, memory_config=None):
         self._rec("multiply")
@@ -254,7 +260,7 @@ def test_device_path_uploads_only_index_maps_on_the_main_thread(vp, monkeypatch)
     k0 = len(fake.log)
     V.wave_sink(_T("tower_out"), [(0, "imgA", 40), (2, "imgB", 10)], 64)
     sink = [e[1:] for e in _from(fake.log, k0)]
-    assert sink == [("mesh_partition", 3, 1), ("all_gather", 2, 0), ("concat", 2, V._slots[0].addr)]  # (into slot 0)
+    assert sink == [("mesh_partition", 3, 1), ("all_gather", 2, 0), ("concat", 2), ("copy_into", V._slots[0].addr)]
     assert V._rows_of == {"imgA": (0, VP.WAVE_HEAD), "imgB": (0, VP.WAVE_HEAD + 2 * 64)}
     m = torch.zeros(1024, dtype=torch.bool)
     m[100:142] = True  # (image A: start, 40 aligner rows, end)
