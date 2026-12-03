@@ -9,6 +9,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.tt_transformers.tt.common import Mode
 from models.tt_transformers.tt.model_config import OpGroup, TensorGroup
+from models.common.sdpa_precision import sdpa_precision_for
 
 
 class VisionAttention(LightweightModule):
@@ -465,6 +466,7 @@ class VisionAttention(LightweightModule):
                 chunk_start_idx,
                 scale=self.scale,
                 compute_kernel_config=self.compute_kernel_config_hifi4,
+                precision=sdpa_precision_for(self.compute_kernel_config_hifi4),
                 program_config=self.configuration.get_attn_sdpa_program_config(
                     Mode.PREFILL, seq_len, chunk_start_idx, None
                 ),
@@ -477,6 +479,7 @@ class VisionAttention(LightweightModule):
                 is_causal=False,
                 scale=self.scale,
                 compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                precision=sdpa_precision_for(self.sdpa_prefill_compute_kernel_cfg),
                 program_config=self.configuration.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, None, None),
             )
 

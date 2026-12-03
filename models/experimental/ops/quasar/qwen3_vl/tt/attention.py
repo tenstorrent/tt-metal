@@ -10,6 +10,7 @@ from loguru import logger
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.tt_transformers.tt.ccl import tt_all_gather, tt_all_reduce
+from models.common.sdpa_precision import sdpa_precision_for
 
 # Potential warning that we don't want to show for every layer and token
 global_padded_head_warning_shown = False
@@ -774,6 +775,7 @@ class Attention(LightweightModule):
                 chunk_start_idx,
                 scale=self.scale,
                 compute_kernel_config=self.compute_kernel_config_hifi4,
+                precision=sdpa_precision_for(self.compute_kernel_config_hifi4),
                 program_config=self.model_config["SDPA_PROGCFG"](seq_len),
             )
         else:
@@ -785,6 +787,7 @@ class Attention(LightweightModule):
                 attn_mask=mask,
                 scale=self.scale,
                 compute_kernel_config=self.compute_kernel_config_hifi4,
+                precision=sdpa_precision_for(self.compute_kernel_config_hifi4),
                 program_config=self.model_config["SDPA_PROGCFG"](seq_len),
             )
 
