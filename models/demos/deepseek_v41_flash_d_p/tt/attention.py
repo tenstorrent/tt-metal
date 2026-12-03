@@ -218,6 +218,12 @@ class WindowTables:
             mesh, torch.arange(chunk, dtype=torch.float32).view(1, 1, chunk, 1), ttnn.float32, ttnn.TILE_LAYOUT
         )
         self.zero_carry = _upload(mesh, torch.zeros(1, 1, WINDOW, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        # pone F-S10 (ring_carry_fixed_on): the carry rows' ids into the gathered ring (written per call, h2d) and the zero block the
+        # ids of rows below lo point at; load time (before rel7's first capture), persistent
+        self.carry_ids = _upload(mesh, torch.zeros(1, WINDOW, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self.carry_zero = _upload(mesh, torch.zeros(32, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        self.carry_fixed_warm = False
+        self.carry_ids_cur = None  # (the ids the table holds: h2d only when they change)
         self._scalars = {}
         self._rings = {}  # WINDOW_KV_KEEP=none (P.32): {layer: the working WindowRing every slot's cache shares}
         self._snap_buf = None  # WINDOW_KV_KEEP=snapshot128 (P.42): the snapshot gather's load-time output
@@ -529,6 +535,31 @@ def _ring_pieces_ind(mesh, g, pieces):
     return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
 
 
+def ring_carry_fixed_on() -> bool:
+    """pone F-S10 (wire pb6: _ring_carry's ring slices / owner-run slices / concat, offsets by position and owner chip, built at serve
+    time after rel7's capture): DS41_RING_CARRY_FIXED=1 (default) = the direct carry read as ONE fixed-shape program set (ring_carry_ids)
+    """
+    return os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"
+
+
+def ring_carry_ids(ring, start: int, lo: int, chips: int) -> torch.Tensor:
+    """int64 [WINDOW] (host): for carry row i (position p = start - WINDOW + i) the row of the mesh-gathered ring plus one zero block
+    ([chips x RING + 32, width], chip-linear) holding p: owner x RING + p % RING (a block every chip holds, owner None: chip 0's copy, as
+    _ring_carry's owner runs take it), the first zero row chips x RING for p < max(0, lo) (the old path's leading zeros).
+    """
+    out = torch.full((WINDOW,), int(chips) * RING, dtype=torch.long)
+    lo = max(0, int(lo))
+    for i in range(WINDOW):
+        p = int(start) - WINDOW + i
+        if p < lo:
+            continue
+        o = ring.own[(p // 32) % ring.BLOCKS]
+        c = 0 if o is None else int(o)
+        assert 0 <= c < chips, (c, chips)
+        out[i] = c * RING + p % RING
+    return out
+
+
 def _ring_carry_ind(mesh, ring, start: int, n: int, width: int):
     """pone perf-trace (PONE_P_IND_FABRIC): the carry's ring rows [start - 128, start) as two 64-row page copies whose
     ring rows are P's words "carry_slots" (tt/chunk_scalars.carry_slots), into a new [1, 1, 128, width] bf16 ROW_MAJOR
@@ -803,6 +834,8 @@ class TtWindowCache:
         if self.ring is not None and os.environ.get("DS41_RING_WARM_SLICES", "1") == "1":
             # (pone F-S10: write_own's / the pin's put slices of the chip's own rows, every bound, before rel7's capture)
             self.ring.warm_slices(g.q_rows)
+        if self.ring is not None:  # (pone F-S10: the fixed-shape carry read's programs, once per geometry)
+            self.warm_ring_carry()
         # GLUE_FOLD=on (P.19): the previous chunk's kv rows (next start, [1, 1, S, 512] bf16 ROW_MAJOR) when it was
         # whole: the next chunk's carry is their last 128 rows (one slice instead of the cache read). Dropped by any
         # other write (another start, a host load) and by free().
@@ -1180,6 +1213,8 @@ class TtWindowCache:
         local = _ring_carry_ind(
             self.mesh, ring, start, n, self.WIDTH
         )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+        if local is None and ring_carry_fixed_on():
+            return self._ring_carry_fixed(ring, start, lo)
         pieces, p = [], (start if local is not None else p0)
         while p < start:  # (the ring rows in position order: one or two slices, the wrap)
             slot = p % RING
@@ -1248,6 +1283,53 @@ class TtWindowCache:
         dealloc(zeros)
         dealloc(out)
         return res
+
+    def _ring_carry_fixed(self, ring: "WindowRing", start: int, lo: int, warm: bool = False) -> ttnn.Tensor:
+        """pone F-S10: _ring_carry's direct case in ONE fixed-shape program set: the 192-row ring tilized, gathered over the mesh (TP then
+        SP, chip-linear), untilized, a zero block appended, the 128 carry rows picked by one embedding through the persistent id table
+        (ring_carry_ids, h2d per call; ``warm``: ids 0, builds the programs, output junk). The same rows as the slices / owner runs /
+        concat it replaces (bf16 moved, never computed): bit-exact. -> [1, 1, 128, 512] bf16 ROW_MAJOR (the caller frees it).
+        """
+        g, tb = self.geo, self.tables
+        chips = int(g.tp) * int(g.sp)
+        ids = torch.zeros(WINDOW, dtype=torch.long) if warm else ring_carry_ids(ring, start, lo, chips)
+        key = tuple(int(v) for v in ids)
+        if key != tb.carry_ids_cur:
+            host = from_torch(
+                ids.to(torch.int32).reshape(1, WINDOW), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )  # fmt: skip
+            ttnn.copy_host_to_device_tensor(host, tb.carry_ids)
+            tb.carry_ids_cur = key
+        tl = ttnn.to_layout(ring.t, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(ring.t))
+        gat = self._gather_all(tl)  # [1, 1, chips x 192, 512] TILE, chip-linear
+        rm = to_rm(gat, memory_config=DRAM)
+        table = ttnn.reshape(rm, [chips * RING, self.WIDTH], sub_core_grids=sub_cores(rm))
+        full = ttnn.concat([table, tb.carry_zero], dim=0, memory_config=DRAM, sub_core_grids=sub_cores())
+        rows = ttnn.bringup.embedding(
+            tb.carry_ids,
+            full,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=DRAM,
+            max_grid=max_grid(),
+        )  # [1, 128, 512]
+        out = ttnn.reshape(rows, [1, 1, WINDOW, self.WIDTH], sub_core_grids=sub_cores(rows))
+        seen = {out.buffer_address(), ring.t.buffer_address(), tb.carry_zero.buffer_address()}
+        for t in (tl, gat, rm, table, full, rows):  # (each distinct buffer once; a reshape / layout no-op may alias)
+            if t.is_allocated() and t.buffer_address() not in seen:
+                seen.add(t.buffer_address())
+                dealloc(t)
+        return out
+
+    def warm_ring_carry(self) -> bool:
+        """pone F-S10: build _ring_carry_fixed's programs once per WindowTables (every layer and slot of the geometry shares them), at
+        load time before rel7's first capture"""
+        if self.ring is None or self.tables.carry_fixed_warm or not ring_carry_fixed_on():
+            return False
+        dealloc(self._ring_carry_fixed(self.ring, WINDOW, 0, warm=True))
+        self.tables.carry_fixed_warm = True
+        return True
 
     def served_bytes(self) -> int:
         """Window KV bytes a chip this slot keeps (WINDOW_KV_KEEP: full the served slab, ring its ring, none 0: the
