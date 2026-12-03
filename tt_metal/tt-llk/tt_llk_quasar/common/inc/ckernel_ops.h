@@ -4,6 +4,40 @@
 
 #pragma once
 
+// Layout of the FLAGS operand of the ttinsn builtin:
+//   [0]      SETCC   insn may set the lane flags (CC)
+//   [1]      PUSHCC  insn pushes the CC stack
+//   [2]      POPCC   insn pops the CC stack
+//   [3]      LV      destination's prior value is (known to be) live
+//   [4]      UNKNOWN_MOD   MOD is not a compile-time constant
+//   [5]      UNKNOWN_DST   DST is not a compile-time constant
+//   [6]      UNKNOWN_SRC   SRC is not a compile-time constant
+//   [11:8]   MOD     instruction modifier (low 4 bits of the insn's MOD field)
+//   [19:12]  OP      the insn's 8-bit opcode
+#define TT_IP_FLAGS_SETCC_SHIFT        0
+#define TT_IP_FLAGS_PUSHCC_SHIFT       1
+#define TT_IP_FLAGS_POPCC_SHIFT        2
+#define TT_IP_FLAGS_LV_SHIFT           3
+#define TT_IP_FLAGS_UNKNOWN_MOD_SHIFT  4
+#define TT_IP_FLAGS_UNKNOWN_DST_SHIFT  5
+#define TT_IP_FLAGS_UNKNOWN_SRC_SHIFT  6
+#define TT_IP_FLAGS_MOD_SHIFT          8
+#define TT_IP_FLAGS_OP_SHIFT           12
+
+// DST_MASK and SRC_MASK are bitmaps of lregs (bit N is LReg[N]) that are
+// written / read.  LReg[8-15] are the read-only constants, and are only valid as sources.
+
+#define TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV)                                                                                  \
+    ((unsigned(OP) << TT_IP_FLAGS_OP_SHIFT) | (unsigned(MOD) << TT_IP_FLAGS_MOD_SHIFT) | (unsigned(SETCC) << TT_IP_FLAGS_SETCC_SHIFT) | \
+     (unsigned(PUSHCC) << TT_IP_FLAGS_PUSHCC_SHIFT) | (unsigned(POPCC) << TT_IP_FLAGS_POPCC_SHIFT) | (unsigned(LV) << TT_IP_FLAGS_LV_SHIFT))
+
+// True if bit MOD is set in SYNDROME, i.e. if the MOD value is one of those selected by SYNDROME.
+#define TT_IP_IF(MOD, SYNDROME) bool((1u << unsigned(MOD)) & (SYNDROME))
+// Mask for an lreg, whether it is a source or a destination.
+#define TT_IP_REG(LREG) (1u << unsigned(LREG))
+// Mask for LREG if MOD is selected by SYNDROME, otherwise nothing.
+#define TT_IP_REG_IF(LREG, MOD, SYNDROME) (TT_IP_IF(MOD, SYNDROME) << unsigned(LREG))
+
 #if __riscv_xtttensixqsr || (__clang__ && defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC))
 #if __clang__
 // User is likely using static analysis tool. Provide declarations.
@@ -666,73 +700,146 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TTI_SET_SRC_TILE_FACE_ROW_IDX(Tile_Face_Row_Sel, EngineSel, Value)   TTI_INSN(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(Tile_Face_Row_Sel, EngineSel, Value))
 
 #define TT_OP_SFPABS(lreg_c, lreg_dest, instr_mod1) TT_OP(0x7d, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPABS(lreg_c, lreg_dest, instr_mod1)                             TT_INSN(TT_OP_SFPABS(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPABS(lreg_c, lreg_dest, instr_mod1)                            TTI_INSN(TT_OP_SFPABS(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPABS(IP, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPABS(lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x7d, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPABS(lreg_c, lreg_dest, instr_mod1)        TT_IP_SFPABS(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPABS(lreg_c, lreg_dest, instr_mod1)       TT_IP_SFPABS(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x85, (((lreg_a) << 16) + ((lreg_b) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPADD(IP, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                         \
+        IP,                                                             \
+        TT_OP_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x85, (instr_mod1), false, false, false, false),    \
+        0 /*DST_MASK*/,                                                 \
+        0 /*SRC_MASK*/)
+#define TT_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPADD(::ckernel::instrn_buffer, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPADD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPADD(nullptr, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1)     TT_OP(0x75, (((imm16_math) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPADDI(imm16_math, lreg_dest, instr_mod1)             TT_INSN(TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1))
-#define TTI_SFPADDI(imm16_math, lreg_dest, instr_mod1)            TTI_INSN(TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1))
+#define TT_IP_SFPADDI(IP, imm16_math, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                              \
+        IP, TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1), TT_IP_FLAGS(0x75, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPADDI(imm16_math, lreg_dest, instr_mod1)  TT_IP_SFPADDI(::ckernel::instrn_buffer, imm16_math, lreg_dest, instr_mod1)
+#define TTI_SFPADDI(imm16_math, lreg_dest, instr_mod1) TT_IP_SFPADDI(nullptr, imm16_math, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPAND(lreg_c, lreg_dest)                      TT_OP(0x7e, (((lreg_c) << 8) + ((lreg_dest) << 4)))
-#define TT_SFPAND(lreg_c, lreg_dest)                              TT_INSN(TT_OP_SFPAND(lreg_c, lreg_dest))
-#define TTI_SFPAND(lreg_c, lreg_dest)                             TTI_INSN(TT_OP_SFPAND(lreg_c, lreg_dest))
+#define TT_IP_SFPAND(IP, lreg_c, lreg_dest) \
+    TT_IP_INSN(IP, TT_OP_SFPAND(lreg_c, lreg_dest), TT_IP_FLAGS(0x7e, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPAND(lreg_c, lreg_dest)                         TT_IP_SFPAND(::ckernel::instrn_buffer, lreg_c, lreg_dest)
+#define TTI_SFPAND(lreg_c, lreg_dest)                        TT_IP_SFPAND(nullptr, lreg_c, lreg_dest)
 
 #define TT_OP_SFPCAST(lreg_c, lreg_dest, instr_mod1)         TT_OP(0x90, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPCAST(lreg_c, lreg_dest, instr_mod1)                 TT_INSN(TT_OP_SFPCAST(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPCAST(lreg_c, lreg_dest, instr_mod1)                TTI_INSN(TT_OP_SFPCAST(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPCAST(IP, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPCAST(lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x90, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPCAST(lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPCAST(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPCAST(lreg_c, lreg_dest, instr_mod1) TT_IP_SFPCAST(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPCOMPC                                       TT_OP(0x8b, 0)
-#define TT_SFPCOMPC                                               TT_INSN(TT_OP_SFPCOMPC)
-#define TTI_SFPCOMPC                                              TTI_INSN(TT_OP_SFPCOMPC)
+#define TT_IP_SFPCOMPC(IP)                                   TT_IP_INSN(IP, TT_OP_SFPCOMPC, TT_IP_FLAGS(0x8b, 0, true, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPCOMPC                                          TT_IP_SFPCOMPC(::ckernel::instrn_buffer)
+#define TTI_SFPCOMPC                                         TT_IP_SFPCOMPC(nullptr)
 
 #define TT_OP_SFPCONFIG(imm16_math, config_dest, instr_mod1) TT_OP(0x91, (((imm16_math) << 8) + ((config_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPCONFIG(imm16_math, config_dest, instr_mod1)         TT_INSN(TT_OP_SFPCONFIG(imm16_math, config_dest, instr_mod1))
-#define TTI_SFPCONFIG(imm16_math, config_dest, instr_mod1)        TTI_INSN(TT_OP_SFPCONFIG(imm16_math, config_dest, instr_mod1))
+#define TT_IP_SFPCONFIG(IP, imm16_math, config_dest, instr_mod1) \
+    TT_IP_INSN(                                                  \
+        IP, TT_OP_SFPCONFIG(imm16_math, config_dest, instr_mod1), TT_IP_FLAGS(0x91, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPCONFIG(imm16_math, config_dest, instr_mod1)  TT_IP_SFPCONFIG(::ckernel::instrn_buffer, imm16_math, config_dest, instr_mod1)
+#define TTI_SFPCONFIG(imm16_math, config_dest, instr_mod1) TT_IP_SFPCONFIG(nullptr, imm16_math, config_dest, instr_mod1)
 
 #define TT_OP_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x76, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPDIVP2(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                       \
+        IP,                                                           \
+        TT_OP_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x76, (instr_mod1), false, false, false, false),  \
+        0 /*DST_MASK*/,                                               \
+        0 /*SRC_MASK*/)
+#define TT_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPDIVP2(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPDIVP2(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPENCC(imm12_math, instr_mod1)                   TT_OP(0x8a, (((imm12_math) << 12) + ((instr_mod1) << 0)))
-#define TT_SFPENCC(imm12_math, instr_mod1)                      TT_INSN(TT_OP_SFPENCC(imm12_math, instr_mod1))
-#define TTI_SFPENCC(imm12_math, instr_mod1)                     TTI_INSN(TT_OP_SFPENCC(imm12_math, instr_mod1))
+#define TT_IP_SFPENCC(IP, imm12_math, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPENCC(imm12_math, instr_mod1), TT_IP_FLAGS(0x8a, (instr_mod1), true, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPENCC(imm12_math, instr_mod1)                      TT_IP_SFPENCC(::ckernel::instrn_buffer, imm12_math, instr_mod1)
+#define TTI_SFPENCC(imm12_math, instr_mod1)                     TT_IP_SFPENCC(nullptr, imm12_math, instr_mod1)
 
 #define TT_OP_SFPEXEXP(lreg_c, lreg_dest, instr_mod1)           TT_OP(0x77, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPEXEXP(lreg_c, lreg_dest, instr_mod1)              TT_INSN(TT_OP_SFPEXEXP(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPEXEXP(lreg_c, lreg_dest, instr_mod1)             TTI_INSN(TT_OP_SFPEXEXP(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPEXEXP(IP, lreg_c, lreg_dest, instr_mod1)                                     \
+    TT_IP_INSN(                                                                               \
+        IP,                                                                                   \
+        TT_OP_SFPEXEXP(lreg_c, lreg_dest, instr_mod1),                                        \
+        TT_IP_FLAGS(0x77, (instr_mod1), TT_IP_IF((instr_mod1), 0xffcc), false, false, false), \
+        0 /*DST_MASK*/,                                                                       \
+        0 /*SRC_MASK*/)
+#define TT_SFPEXEXP(lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPEXEXP(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPEXEXP(lreg_c, lreg_dest, instr_mod1) TT_IP_SFPEXEXP(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPEXMAN(lreg_c, lreg_dest, instr_mod1)           TT_OP(0x78, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPEXMAN(lreg_c, lreg_dest, instr_mod1)              TT_INSN(TT_OP_SFPEXMAN(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPEXMAN(lreg_c, lreg_dest, instr_mod1)             TTI_INSN(TT_OP_SFPEXMAN(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPEXMAN(IP, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPEXMAN(lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x78, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPEXMAN(lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPEXMAN(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPEXMAN(lreg_c, lreg_dest, instr_mod1) TT_IP_SFPEXMAN(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_OP(0x97, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1)     TT_INSN(TT_OP_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1)    TTI_INSN(TT_OP_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPGT(IP, imm12_math, lreg_c, lreg_dest, instr_mod1)                            \
+    TT_IP_INSN(                                                                               \
+        IP,                                                                                   \
+        TT_OP_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1),                               \
+        TT_IP_FLAGS(0x97, (instr_mod1), TT_IP_IF((instr_mod1), 0xeeee), false, false, false), \
+        0 /*DST_MASK*/,                                                                       \
+        0 /*SRC_MASK*/)
+#define TT_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPGT(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPGT(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPGT(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x79, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPIADD(IP, imm12_math, lreg_c, lreg_dest, instr_mod1)                          \
+    TT_IP_INSN(                                                                               \
+        IP,                                                                                   \
+        TT_OP_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1),                             \
+        TT_IP_FLAGS(0x79, (instr_mod1), TT_IP_IF((instr_mod1), 0xff0f), false, false, false), \
+        0 /*DST_MASK*/,                                                                       \
+        0 /*SRC_MASK*/)
+#define TT_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPIADD(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPIADD(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_OP(0x96, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1)    TT_INSN(TT_OP_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1)   TTI_INSN(TT_OP_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPLE(IP, imm12_math, lreg_c, lreg_dest, instr_mod1)                            \
+    TT_IP_INSN(                                                                               \
+        IP,                                                                                   \
+        TT_OP_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1),                               \
+        TT_IP_FLAGS(0x96, (instr_mod1), TT_IP_IF((instr_mod1), 0xeeee), false, false, false), \
+        0 /*DST_MASK*/,                                                                       \
+        0 /*SRC_MASK*/)
+#define TT_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPLE(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPLE(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPLE(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
     TT_OP(0x70, (((lreg_ind) << 20) + ((instr_mod0) << 16) + ((sfpu_addr_mode) << 13) + ((done) << 11) + ((dest_reg_addr) << 0)))
-#define TT_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) TT_INSN(TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr))
-#define TTI_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
-    TTI_INSN(TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr))
+#define TT_IP_SFPLOAD(IP, lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr)          \
+    TT_IP_INSN(                                                                               \
+        IP,                                                                                   \
+        TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr),             \
+        TT_IP_FLAGS(0x70, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0xc000)), \
+        0 /*DST_MASK*/,                                                                       \
+        0 /*SRC_MASK*/)
+#define TT_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
+    TT_IP_SFPLOAD(::ckernel::instrn_buffer, lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr)
+#define TTI_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) TT_IP_SFPLOAD(nullptr, lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr)
 
 #define TT_OP_SFPLOADI(lreg_ind, instr_mod0, imm16) TT_OP(0x71, (((lreg_ind) << 20) + ((instr_mod0) << 16) + ((imm16) << 0)))
-#define TT_SFPLOADI(lreg_ind, instr_mod0, imm16)    TT_INSN(TT_OP_SFPLOADI(lreg_ind, instr_mod0, imm16))
-#define TTI_SFPLOADI(lreg_ind, instr_mod0, imm16)   TTI_INSN(TT_OP_SFPLOADI(lreg_ind, instr_mod0, imm16))
+#define TT_IP_SFPLOADI(IP, lreg_ind, instr_mod0, imm16)                                      \
+    TT_IP_INSN(                                                                              \
+        IP,                                                                                  \
+        TT_OP_SFPLOADI(lreg_ind, instr_mod0, imm16),                                         \
+        TT_IP_FLAGS(0x71, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0x500)), \
+        0 /*DST_MASK*/,                                                                      \
+        0 /*SRC_MASK*/)
+#define TT_SFPLOADI(lreg_ind, instr_mod0, imm16)        TT_IP_SFPLOADI(::ckernel::instrn_buffer, lreg_ind, instr_mod0, imm16)
+#define TTI_SFPLOADI(lreg_ind, instr_mod0, imm16)       TT_IP_SFPLOADI(nullptr, lreg_ind, instr_mod0, imm16)
 
 #define TT_OP_SFPLOADMACRO(seq_id, lreg_ind_lo, instr_mod0, sfpu_addr_mode, done, dest_reg_addr, lreg_ind_hi)                                   \
     TT_OP(                                                                                                                                      \
@@ -745,118 +852,230 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
     TTI_INSN(TT_OP_SFPLOADMACRO(seq_id, lreg_ind_lo, instr_mod0, sfpu_addr_mode, done, dest_reg_addr, lreg_ind_hi))
 
 #define TT_OP_SFPLUT(lreg_ind, instr_mod0)         TT_OP(0x73, (((lreg_ind) << 20) + ((instr_mod0) << 16)))
-#define TT_SFPLUT(lreg_ind, instr_mod0)            TT_INSN(TT_OP_SFPLUT(lreg_ind, instr_mod0))
-#define TTI_SFPLUT(lreg_ind, instr_mod0)           TTI_INSN(TT_OP_SFPLUT(lreg_ind, instr_mod0))
+#define TT_IP_SFPLUT(IP, lreg_ind, instr_mod0) \
+    TT_IP_INSN(IP, TT_OP_SFPLUT(lreg_ind, instr_mod0), TT_IP_FLAGS(0x73, (instr_mod0), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPLUT(lreg_ind, instr_mod0)            TT_IP_SFPLUT(::ckernel::instrn_buffer, lreg_ind, instr_mod0)
+#define TTI_SFPLUT(lreg_ind, instr_mod0)           TT_IP_SFPLUT(nullptr, lreg_ind, instr_mod0)
 
 #define TT_OP_SFPLUTFP32(lreg_dest, instr_mod1)    TT_OP(0x95, (((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPLUTFP32(lreg_dest, instr_mod1)       TT_INSN(TT_OP_SFPLUTFP32(lreg_dest, instr_mod1))
-#define TTI_SFPLUTFP32(lreg_dest, instr_mod1)      TTI_INSN(TT_OP_SFPLUTFP32(lreg_dest, instr_mod1))
+#define TT_IP_SFPLUTFP32(IP, lreg_dest, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPLUTFP32(lreg_dest, instr_mod1), TT_IP_FLAGS(0x95, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPLUTFP32(lreg_dest, instr_mod1)        TT_IP_SFPLUTFP32(::ckernel::instrn_buffer, lreg_dest, instr_mod1)
+#define TTI_SFPLUTFP32(lreg_dest, instr_mod1)       TT_IP_SFPLUTFP32(nullptr, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPLZ(lreg_c, lreg_dest, instr_mod1) TT_OP(0x81, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPLZ(lreg_c, lreg_dest, instr_mod1)    TT_INSN(TT_OP_SFPLZ(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPLZ(lreg_c, lreg_dest, instr_mod1)   TTI_INSN(TT_OP_SFPLZ(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPLZ(IP, lreg_c, lreg_dest, instr_mod1)                                        \
+    TT_IP_INSN(                                                                               \
+        IP,                                                                                   \
+        TT_OP_SFPLZ(lreg_c, lreg_dest, instr_mod1),                                           \
+        TT_IP_FLAGS(0x81, (instr_mod1), TT_IP_IF((instr_mod1), 0xffcc), false, false, false), \
+        0 /*DST_MASK*/,                                                                       \
+        0 /*SRC_MASK*/)
+#define TT_SFPLZ(lreg_c, lreg_dest, instr_mod1)        TT_IP_SFPLZ(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPLZ(lreg_c, lreg_dest, instr_mod1)       TT_IP_SFPLZ(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x84, (((lreg_a) << 16) + ((lreg_b) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPMAD(IP, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                         \
+        IP,                                                             \
+        TT_OP_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x84, (instr_mod1), false, false, false, false),    \
+        0 /*DST_MASK*/,                                                 \
+        0 /*SRC_MASK*/)
+#define TT_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPMAD(::ckernel::instrn_buffer, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPMAD(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPMAD(nullptr, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPMOV(lreg_c, lreg_dest, instr_mod1) TT_OP(0x7c, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPMOV(lreg_c, lreg_dest, instr_mod1)                  TT_INSN(TT_OP_SFPMOV(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPMOV(lreg_c, lreg_dest, instr_mod1)                 TTI_INSN(TT_OP_SFPMOV(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPMOV(IP, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPMOV(lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x7c, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPMOV(lreg_c, lreg_dest, instr_mod1)        TT_IP_SFPMOV(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPMOV(lreg_c, lreg_dest, instr_mod1)       TT_IP_SFPMOV(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x86, (((lreg_a) << 16) + ((lreg_b) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPMUL(IP, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                         \
+        IP,                                                             \
+        TT_OP_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x86, (instr_mod1), false, false, false, false),    \
+        0 /*DST_MASK*/,                                                 \
+        0 /*SRC_MASK*/)
+#define TT_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPMUL(::ckernel::instrn_buffer, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPMUL(nullptr, lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1) TT_OP(0x98, (((lreg_a) << 16) + ((lreg_b) << 12) + (9 << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1)        TT_INSN(TT_OP_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1))
-#define TTI_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1)       TTI_INSN(TT_OP_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1))
+#define TT_IP_SFPMUL24(IP, lreg_a, lreg_b, lreg_dest, instr_mod1)    \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1),       \
+        TT_IP_FLAGS(0x98, (instr_mod1), false, false, false, false), \
+        0 /*DST_MASK*/,                                              \
+        0 /*SRC_MASK*/)
+#define TT_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1)  TT_IP_SFPMUL24(::ckernel::instrn_buffer, lreg_a, lreg_b, lreg_dest, instr_mod1)
+#define TTI_SFPMUL24(lreg_a, lreg_b, lreg_dest, instr_mod1) TT_IP_SFPMUL24(nullptr, lreg_a, lreg_b, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1)      TT_OP(0x74, (((imm16_math) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPMULI(imm16_math, lreg_dest, instr_mod1)             TT_INSN(TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1))
-#define TTI_SFPMULI(imm16_math, lreg_dest, instr_mod1)            TTI_INSN(TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1))
+#define TT_IP_SFPMULI(IP, imm16_math, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                              \
+        IP, TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1), TT_IP_FLAGS(0x74, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPMULI(imm16_math, lreg_dest, instr_mod1)  TT_IP_SFPMULI(::ckernel::instrn_buffer, imm16_math, lreg_dest, instr_mod1)
+#define TTI_SFPMULI(imm16_math, lreg_dest, instr_mod1) TT_IP_SFPMULI(nullptr, imm16_math, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1)     TT_OP(0x99, (((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1)            TT_INSN(TT_OP_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1)           TTI_INSN(TT_OP_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPNONLINEAR(IP, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                               \
+        IP, TT_OP_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x99, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPNONLINEAR(::ckernel::instrn_buffer, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPNONLINEAR(lreg_c, lreg_dest, instr_mod1) TT_IP_SFPNONLINEAR(nullptr, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done)   TT_OP(0x8f, (((srcs_wr_done) << 2) + ((srcs_rd_done) << 1) + ((dest_done) << 0)))
-#define TT_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done)          TT_INSN(TT_OP_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done))
-#define TTI_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done)         TTI_INSN(TT_OP_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done))
+#define TT_IP_SFPNOP(IP, srcs_wr_done, srcs_rd_done, dest_done) \
+    TT_IP_INSN(IP, TT_OP_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done), TT_IP_FLAGS(0x8f, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done)  TT_IP_SFPNOP(::ckernel::instrn_buffer, srcs_wr_done, srcs_rd_done, dest_done)
+#define TTI_SFPNOP(srcs_wr_done, srcs_rd_done, dest_done) TT_IP_SFPNOP(nullptr, srcs_wr_done, srcs_rd_done, dest_done)
 
 #define TT_OP_SFPNOT(lreg_c, lreg_dest)                       TT_OP(0x80, (((lreg_c) << 8) + ((lreg_dest) << 4)))
-#define TT_SFPNOT(lreg_c, lreg_dest)                              TT_INSN(TT_OP_SFPNOT(lreg_c, lreg_dest))
-#define TTI_SFPNOT(lreg_c, lreg_dest)                             TTI_INSN(TT_OP_SFPNOT(lreg_c, lreg_dest))
+#define TT_IP_SFPNOT(IP, lreg_c, lreg_dest) \
+    TT_IP_INSN(IP, TT_OP_SFPNOT(lreg_c, lreg_dest), TT_IP_FLAGS(0x80, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPNOT(lreg_c, lreg_dest)                          TT_IP_SFPNOT(::ckernel::instrn_buffer, lreg_c, lreg_dest)
+#define TTI_SFPNOT(lreg_c, lreg_dest)                         TT_IP_SFPNOT(nullptr, lreg_c, lreg_dest)
 
 #define TT_OP_SFPOR(lreg_c, lreg_dest)                        TT_OP(0x7f, (((lreg_c) << 8) + ((lreg_dest) << 4)))
-#define TT_SFPOR(lreg_c, lreg_dest)                               TT_INSN(TT_OP_SFPOR(lreg_c, lreg_dest))
-#define TTI_SFPOR(lreg_c, lreg_dest)                              TTI_INSN(TT_OP_SFPOR(lreg_c, lreg_dest))
+#define TT_IP_SFPOR(IP, lreg_c, lreg_dest) \
+    TT_IP_INSN(IP, TT_OP_SFPOR(lreg_c, lreg_dest), TT_IP_FLAGS(0x7f, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPOR(lreg_c, lreg_dest)                           TT_IP_SFPOR(::ckernel::instrn_buffer, lreg_c, lreg_dest)
+#define TTI_SFPOR(lreg_c, lreg_dest)                          TT_IP_SFPOR(nullptr, lreg_c, lreg_dest)
 
 #define TT_OP_SFPPOPC(instr_mod1)                             TT_OP(0x88, (((instr_mod1) << 0)))
-#define TT_SFPPOPC(instr_mod1)                                    TT_INSN(TT_OP_SFPPOPC(instr_mod1))
-#define TTI_SFPPOPC(instr_mod1)                                   TTI_INSN(TT_OP_SFPPOPC(instr_mod1))
+#define TT_IP_SFPPOPC(IP, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPPOPC(instr_mod1), TT_IP_FLAGS(0x88, (instr_mod1), true, false, TT_IP_IF((instr_mod1), 0x1), false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPPOPC(instr_mod1)                                TT_IP_SFPPOPC(::ckernel::instrn_buffer, instr_mod1)
+#define TTI_SFPPOPC(instr_mod1)                               TT_IP_SFPPOPC(nullptr, instr_mod1)
 
 #define TT_OP_SFPPUSHC(instr_mod1)                            TT_OP(0x87, (((instr_mod1) << 0)))
-#define TT_SFPPUSHC(instr_mod1)                                   TT_INSN(TT_OP_SFPPUSHC(instr_mod1))
-#define TTI_SFPPUSHC(instr_mod1)                                  TTI_INSN(TT_OP_SFPPUSHC(instr_mod1))
+#define TT_IP_SFPPUSHC(IP, instr_mod1) \
+    TT_IP_INSN(                        \
+        IP, TT_OP_SFPPUSHC(instr_mod1), TT_IP_FLAGS(0x87, (instr_mod1), false, TT_IP_IF((instr_mod1), 0x1), false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPPUSHC(instr_mod1)                               TT_IP_SFPPUSHC(::ckernel::instrn_buffer, instr_mod1)
+#define TTI_SFPPUSHC(instr_mod1)                              TT_IP_SFPPUSHC(nullptr, instr_mod1)
 
 #define TT_OP_SFPSETCC(imm12_math, lreg_c, instr_mod1)        TT_OP(0x7b, (((imm12_math) << 12) + ((lreg_c) << 8) + ((instr_mod1) << 0)))
-#define TT_SFPSETCC(imm12_math, lreg_c, instr_mod1)               TT_INSN(TT_OP_SFPSETCC(imm12_math, lreg_c, instr_mod1))
-#define TTI_SFPSETCC(imm12_math, lreg_c, instr_mod1)              TTI_INSN(TT_OP_SFPSETCC(imm12_math, lreg_c, instr_mod1))
+#define TT_IP_SFPSETCC(IP, imm12_math, lreg_c, instr_mod1) \
+    TT_IP_INSN(IP, TT_OP_SFPSETCC(imm12_math, lreg_c, instr_mod1), TT_IP_FLAGS(0x7b, (instr_mod1), true, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPSETCC(imm12_math, lreg_c, instr_mod1)  TT_IP_SFPSETCC(::ckernel::instrn_buffer, imm12_math, lreg_c, instr_mod1)
+#define TTI_SFPSETCC(imm12_math, lreg_c, instr_mod1) TT_IP_SFPSETCC(nullptr, imm12_math, lreg_c, instr_mod1)
 
 #define TT_OP_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x82, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPSETEXP(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                        \
+        IP,                                                            \
+        TT_OP_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x82, (instr_mod1), false, false, false, false),   \
+        0 /*DST_MASK*/,                                                \
+        0 /*SRC_MASK*/)
+#define TT_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSETEXP(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSETEXP(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x83, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPSETMAN(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                        \
+        IP,                                                            \
+        TT_OP_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x83, (instr_mod1), false, false, false, false),   \
+        0 /*DST_MASK*/,                                                \
+        0 /*SRC_MASK*/)
+#define TT_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSETMAN(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSETMAN(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x89, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPSETSGN(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                        \
+        IP,                                                            \
+        TT_OP_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x89, (instr_mod1), false, false, false, false),   \
+        0 /*DST_MASK*/,                                                \
+        0 /*SRC_MASK*/)
+#define TT_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSETSGN(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSETSGN(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x7a, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPSHFT(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x7a, (instr_mod1), false, false, false, false), \
+        0 /*DST_MASK*/,                                              \
+        0 /*SRC_MASK*/)
+#define TT_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSHFT(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSHFT(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x94, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPSHFT2(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                       \
+        IP,                                                           \
+        TT_OP_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x94, (instr_mod1), false, false, false, false),  \
+        0 /*DST_MASK*/,                                               \
+        0 /*SRC_MASK*/)
+#define TT_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSHFT2(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPSHFT2(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSHFT2(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
     TT_OP(0x72, (((lreg_ind) << 20) + ((instr_mod0) << 16) + ((sfpu_addr_mode) << 13) + ((done) << 11) + ((dest_reg_addr) << 0)))
+#define TT_IP_SFPSTORE(IP, lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
+    TT_IP_INSN(                                                                       \
+        IP,                                                                           \
+        TT_OP_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr),    \
+        TT_IP_FLAGS(0x72, (instr_mod0), false, false, false, false),                  \
+        0 /*DST_MASK*/,                                                               \
+        0 /*SRC_MASK*/)
 #define TT_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
-    TT_INSN(TT_OP_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr))
+    TT_IP_SFPSTORE(::ckernel::instrn_buffer, lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr)
 #define TTI_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr) \
-    TTI_INSN(TT_OP_SFPSTORE(lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr))
+    TT_IP_SFPSTORE(nullptr, lreg_ind, instr_mod0, sfpu_addr_mode, done, dest_reg_addr)
 
 #define TT_OP_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x92, (((imm12_math) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
-#define TT_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_INSN(TT_OP_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1))
-#define TTI_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1) TTI_INSN(TT_OP_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1))
+#define TT_IP_SFPSWAP(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x92, (instr_mod1), false, false, false, false), \
+        0 /*DST_MASK*/,                                              \
+        0 /*SRC_MASK*/)
+#define TT_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSWAP(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
+#define TTI_SFPSWAP(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSWAP(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPTRANSP                                        TT_OP(0x8c, 0)
-#define TT_SFPTRANSP                                           TT_INSN(TT_OP_SFPTRANSP)
-#define TTI_SFPTRANSP                                          TTI_INSN(TT_OP_SFPTRANSP)
+#define TT_IP_SFPTRANSP(IP)                                    TT_IP_INSN(IP, TT_OP_SFPTRANSP, TT_IP_FLAGS(0x8c, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPTRANSP                                           TT_IP_SFPTRANSP(::ckernel::instrn_buffer)
+#define TTI_SFPTRANSP                                          TT_IP_SFPTRANSP(nullptr)
 
 #define TT_OP_SFPXOR(lreg_c, lreg_dest)                        TT_OP(0x8d, (((lreg_c) << 8) + ((lreg_dest) << 4)))
-#define TT_SFPXOR(lreg_c, lreg_dest)                           TT_INSN(TT_OP_SFPXOR(lreg_c, lreg_dest))
-#define TTI_SFPXOR(lreg_c, lreg_dest)                          TTI_INSN(TT_OP_SFPXOR(lreg_c, lreg_dest))
+#define TT_IP_SFPXOR(IP, lreg_c, lreg_dest) \
+    TT_IP_INSN(IP, TT_OP_SFPXOR(lreg_c, lreg_dest), TT_IP_FLAGS(0x8d, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_SFPXOR(lreg_c, lreg_dest)                           TT_IP_SFPXOR(::ckernel::instrn_buffer, lreg_c, lreg_dest)
+#define TTI_SFPXOR(lreg_c, lreg_dest)                          TT_IP_SFPXOR(nullptr, lreg_c, lreg_dest)
 
 #define TT_OP_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1) \
     TT_OP(0x8e, (((rnd_mode) << 21) + ((imm8_math) << 16) + ((lreg_b) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
+#define TT_IP_SFP_STOCH_RND(IP, rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1) \
+    TT_IP_INSN(                                                                             \
+        IP,                                                                                 \
+        TT_OP_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x8e, (instr_mod1), false, false, false, false),                        \
+        0 /*DST_MASK*/,                                                                     \
+        0 /*SRC_MASK*/)
 #define TT_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1) \
-    TT_INSN(TT_OP_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1))
+    TT_IP_SFP_STOCH_RND(::ckernel::instrn_buffer, rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1) \
-    TTI_INSN(TT_OP_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1))
+    TT_IP_SFP_STOCH_RND(nullptr, rnd_mode, imm8_math, lreg_b, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SHIFTGPR(OpB_is_Const, OpSel, Result_GPR_Index, OpB_GPR_Index, OpA_GPR_Index) \
     TT_OP(0x5c, (((OpB_is_Const) << 23) + ((OpSel) << 18) + ((Result_GPR_Index) << 12) + ((OpB_GPR_Index) << 6) + ((OpA_GPR_Index) << 0)))
