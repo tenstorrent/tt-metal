@@ -26,7 +26,7 @@ from .eth_status import read_pcie_functions
 from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_physical
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
-from .snapshot_checks import validate_snapshot
+from .snapshot_checks import pcie_enum_check, validate_snapshot
 
 # The tt-smi flags a tier's reset plan may name. Only the Galaxy reset: `tt-smi -r`
 # is not used on Galaxy units, it can leave chips that re-enumerate but read
@@ -75,9 +75,22 @@ def rescan_root_ports(ports: set[str], sys_root: Path = Path("/sys")) -> list[st
 KNOWN_DROPPED: set[int] = set()
 
 
+def answering_bdfs(sys_root: Path = Path("/sys")) -> list[str]:
+    """The BDFs of the chips on PCIe that answer."""
+    return sorted({f.bdf for f in read_pcie_functions(sys_root) if not f.unverified and not f.dropped})
+
+
+def recount_check(name: str, bdfs: list[str] | None) -> Check:
+    """The chip recount after a reset, from the PCIe listing: how many of the 32 are back, each missing one by BDF, tray
+    and ASIC. *bdfs* None means the listing failed."""
+    if bdfs is None:
+        return Check(name=name, status=FAIL, details="chips could not be listed (lspci failed)", ip="pcie")
+    return pcie_enum_check([{"board_info": {"bus_id": b}} for b in bdfs], name)
+
+
 def recount_chips(sys_root: Path = Path("/sys")) -> tuple[int, list[str]]:
     """Chips on PCIe that answer, and the expected BDFs missing (not a KNOWN_DROPPED tray's), named by tray and ASIC."""
-    answering = {f.bdf for f in read_pcie_functions(sys_root) if not f.unverified and not f.dropped}
+    answering = set(answering_bdfs(sys_root))
     expected = [b for b in EXPECTED_BDFS if parse_bdf_physical(b)[0] not in KNOWN_DROPPED]
     return len(answering), [format_bdf(b) for b in expected if b not in answering]
 
@@ -215,9 +228,13 @@ def reset_loop(
                 said = f"after the hook (rc {rc}): " + (
                     f"still missing {', '.join(missing)}" if missing else "all back"
                 )
-                phase.add(
-                    Check(name=f"{RECOUNT}{check_name}", status=FAIL if missing else PASS, details=said, parts=missing)
-                )
+                rc_check = recount_check(f"{RECOUNT}{check_name}", answering_bdfs(sys_root))  # the data, per chip
+                rc_check.status, rc_check.details = (
+                    FAIL if missing else PASS,
+                    said,
+                )  # a KNOWN_DROPPED tray is not missing
+                rc_check.parts = missing
+                phase.add(rc_check)
         # Post-reset snapshot: validate the unit's state after this iteration.
         # Skipped on dry-run / offline.
         label = f"r{i+1}_{flag.lstrip('-')}"

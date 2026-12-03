@@ -75,14 +75,18 @@ def run_group(
             f.write(f"{e}\n")
             return "fail", None
     deadline = time.monotonic() + timeout_s
-    while p.poll() is None:
-        if stop.is_set():
-            kill_process_group(p, grace_s)
-            return "stopped", p
-        if time.monotonic() > deadline:
-            return "hang", p
-        tick()
-        stop.wait(1)
+    try:
+        while p.poll() is None:
+            if stop.is_set():
+                kill_process_group(p, grace_s)
+                return "stopped", p
+            if time.monotonic() > deadline:
+                return "hang", p
+            tick()
+            stop.wait(1)
+    except BaseException:  # an interrupt or a failing tick: nothing of the command keeps running
+        kill_process_group(p, grace_s)
+        raise
     return ("ok" if p.returncode == 0 else "fail"), p
 
 
@@ -184,6 +188,23 @@ def run_with_timeout(cmd: list[str], timeout_s: float, **kw) -> tuple[int, str, 
     except subprocess.TimeoutExpired as e:
         return 124, as_text(e.stdout), as_text(e.stderr), True
     return cp.returncode, cp.stdout or "", cp.stderr or "", False
+
+
+def start_group(argv: list[str], **kw) -> subprocess.Popen:
+    """Start argv in a process group of its own, so stop_group() takes its whole tree. A group of its own is out of
+    reach of a signal to this process's group (the whole-run timeout's), so every caller stops it on its way out,
+    an exception included; diag_runner turns SIGTERM into one."""
+    return subprocess.Popen(argv, start_new_session=True, **kw)
+
+
+def stop_group(p: subprocess.Popen) -> None:
+    """SIGKILL p's process group if p is still running, then reap p."""
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    p.wait()
 
 
 def write_command_log(path: Path, cmdline: str, rc: int, duration_s: float, stdout: str, stderr: str) -> bool:

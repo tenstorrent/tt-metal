@@ -15,8 +15,10 @@ After a quiet taken with the mesh open, busy() asks every chip for its busy cloc
 tt-metal's mesh open sends), so the next load runs at full clock, and logs every chip's clock at the load start.
 Nothing here reads or changes a power limit: only the two clock-state messages and sysfs clock reads.
 """
+import json
 import os
-import threading
+import subprocess
+import sys
 import time
 
 from chunk_sched import tray_of  # noqa: E402  the one tray_of, bus & 0xF0 -> tray 1-4
@@ -44,32 +46,52 @@ def sysfs_aiclk(cid):
         return None
 
 
+def send_batch(cids, code):
+    """The sender arc_send starts (quiet_clock.py send): ARC message `code` (no args) to each chip, each through its own
+    short-lived tt-umd device (go_long_idle's way), one 'ARC {json}' line per chip as it goes."""
+    import tt_umd
+
+    for c in cids:
+        r = dict(chip=c)
+        try:
+            d = tt_umd.TTDevice.create(c)
+            d.init_tt_device()
+            rc = d.arc_msg(code, True, [], 1000)
+            del d
+            if rc[0]:
+                r["error"] = f"exit code {rc[0]:#x}"
+        except Exception as e:  # noqa: BLE001
+            r["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        print("ARC " + json.dumps(r), flush=True)
+
+
 def arc_send(cids, code, timeout_s=SEND_TIMEOUT_S):
-    """ARC message `code` (no args) to each chip, each through its own short-lived tt-umd device (go_long_idle's way),
-    under a timeout: a chip that stops answering never blocks the quiet. Returns dict(sent, failed[, error])."""
+    """ARC message `code` (no args) to each chip (send_batch) in a child process, under a timeout: a chip that stops
+    answering never blocks the quiet. A sender past the timeout is killed and reaped before this returns, so none of
+    its requests can reach a chip after the next one (a late GO_LONG_IDLE after busy()'s GO_BUSY). Returns
+    dict(sent, failed[, error]); the chips the sender reported before an error are counted."""
     rec = dict(sent=0, failed=[])
-
-    def go():
-        import tt_umd
-
-        for c in cids:
-            try:
-                d = tt_umd.TTDevice.create(c)
-                d.init_tt_device()
-                rc = d.arc_msg(code, True, [], 1000)
-                del d
-                if rc[0] == 0:
-                    rec["sent"] += 1
-                else:
-                    rec["failed"].append(dict(chip=c, error=f"exit code {rc[0]:#x}"))
-            except Exception as e:  # noqa: BLE001
-                rec["failed"].append(dict(chip=c, error=f"{type(e).__name__}: {str(e)[:120]}"))
-
-    th = threading.Thread(target=go, name="quiet-clock-arc", daemon=True)
-    th.start()
-    th.join(timeout_s)
-    if th.is_alive():
-        rec["error"] = f"timeout: ARC {code:#x} did not finish within {timeout_s:g} s"
+    argv = [sys.executable, os.path.realpath(__file__), "send", str(code), *map(str, cids)]
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        rec["error"] = f"timeout: ARC {code:#x} did not finish within {timeout_s:g} s; the sender was stopped"
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    for line in out.splitlines():
+        if line.startswith("ARC "):
+            r = json.loads(line[4:])
+            if "error" in r:
+                rec["failed"].append(r)
+            else:
+                rec["sent"] += 1
+    if p.returncode and "error" not in rec:
+        rec["error"] = f"sender exit code {p.returncode}: {err.strip()[-200:]}"
     return rec
 
 
@@ -270,9 +292,11 @@ def pcie_lines(rs, floor, frac, host, sysfs="/sys"):
 
 
 if __name__ == "__main__":
-    # quiet_clock.py settle <label>: the clock check on every chip of this host (before each try)
-    import sys
-
+    # quiet_clock.py settle <label>: the clock check on every chip of this host (run.sh's idle_clocks, before each try)
+    # quiet_clock.py send <code> <chip>...: arc_send's sender
+    if len(sys.argv) >= 3 and sys.argv[1] == "send":
+        send_batch([int(c) for c in sys.argv[3:]], int(sys.argv[2], 0))
+        sys.exit(0)
     if len(sys.argv) < 3 or sys.argv[1] != "settle":
         sys.exit("usage: quiet_clock.py settle <label>")
     QuietClock(kmd_pci(), say=lambda s: print(s, flush=True)).settle(" ".join(sys.argv[2:]))

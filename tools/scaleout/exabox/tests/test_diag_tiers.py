@@ -34,6 +34,7 @@ sys.path.insert(0, str(SUITE_DIR))
 from diag import resets  # noqa: E402
 from tiers import (
     BUSBAR_STEPS,
+    default_steps,
     DEPRECATED_TIER_ALIASES,
     STEPS,
     TIERS,
@@ -54,6 +55,25 @@ TIER_ARM_RE = re.compile(r"^\s*((?:[a-z_]+\|)+[a-z_]+)\)", re.MULTILINE)
 def tier_arms(script: str) -> list[set[str]]:
     text = (SUITE_DIR / script).read_text()
     return [set(m.group(1).split("|")) for m in TIER_ARM_RE.finditer(text) if "daily" in m.group(1)]
+
+
+class TestDidtRunnerTiers(unittest.TestCase):
+    def test_every_tier_with_the_didt_runner_runs_it_after_the_other_device_tests(self):
+        for name, tier in TIERS.items():
+            didt = [t for t in tier.tests if t.startswith("didt_runner_")]
+            if didt:
+                with self.subTest(name):
+                    self.assertEqual(list(tier.tests[-len(didt) :]), didt)
+
+    def test_daily_runs_the_daily_config_after_the_other_device_tests(self):
+        self.assertEqual(TIERS["daily"].tests[-1], "didt_runner_daily")
+
+    def test_weekly_and_full_run_the_weekly_config(self):
+        for tier in ("weekly", "full"):
+            with self.subTest(tier):
+                self.assertIn("didt_runner_weekly", TIERS[tier].tests)
+                self.assertNotIn("didt_runner_daily", TIERS[tier].tests)
+                self.assertNotIn("didt_matmul_galaxy", TIERS[tier].tests)
 
 
 class TestShellWrappersAgree(unittest.TestCase):
@@ -103,6 +123,9 @@ class TestShellWrappersAgree(unittest.TestCase):
         text = (SUITE_DIR / "run_diag_docker.sh").read_text()
         self.assertIn("[[ ${TIER} != flash ]]", text)
 
+    def test_only_flash_prints_the_eth_summary(self):
+        self.assertEqual({name for name, tier in TIERS.items() if tier.eth_summary}, {"flash"})
+
     def test_every_tier_ends_with_the_erisc_debug_dump(self):
         self.assertEqual({name for name, tier in TIERS.items() if not tier.erisc_debug}, set())
 
@@ -119,6 +142,44 @@ class TestShellWrappersAgree(unittest.TestCase):
         kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in calls[0].keywords if kw.arg in ("choices", "default")}
         self.assertEqual(set(kwargs["choices"]), ACCEPTED)
         self.assertIn(kwargs["default"], TIERS)
+
+    def test_run_health_check_times_out_each_load_tier_on_its_own(self):
+        # The galaxy load adds tens of minutes; a load tier left on the default
+        # timeout is killed mid-run and loses its report.
+        tree = ast.parse((SUITE_DIR / "test_infrastructure" / "run_health_check.py").read_text())
+        (node,) = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "TIER_TIMEOUT_MINUTES" for t in n.targets)
+        ]
+        timeouts = ast.literal_eval(node.value)
+        load = {n for n, t in TIERS.items() if t.load_mode}
+        load |= {old for old, new in DEPRECATED_TIER_ALIASES.items() if new in load}
+        self.assertEqual(set(timeouts), load)
+        for old, new in DEPRECATED_TIER_ALIASES.items():
+            if new in load:
+                self.assertEqual(timeouts[old], timeouts[new], old)
+
+    def test_run_health_check_passes_tests_on(self):
+        # --tests picks the tests in diag_runner; the entry point only forwards it.
+        tree = ast.parse((SUITE_DIR / "test_infrastructure" / "run_health_check.py").read_text())
+        flags = {
+            n.args[0].value
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Constant)
+        }
+        self.assertIn("--tests", flags)
+        (call,) = [
+            n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "run_diag_subprocess"
+        ]
+        extra = [kw.value for kw in call.keywords if kw.arg == "extra_args"]
+        self.assertEqual(len(extra), 1)
+        self.assertIn(
+            '"--tests", args.tests',
+            ast.get_source_segment(
+                (SUITE_DIR / "test_infrastructure" / "run_health_check.py").read_text(), extra[0]
+            ).replace("'", '"'),
+        )
 
 
 class TestDiagRunnerCli(unittest.TestCase):
@@ -559,7 +620,7 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(run_busbar.call_args.args[1], (Step("mu", 5, "max_util", 60),))
         with mock.patch.object(diag_runner, "run_busbar") as run_busbar:
             run_weekly()
-        self.assertEqual(run_busbar.call_args.args[1], diag_runner.BUSBAR_STEPS[TIERS["weekly"].load_mode])
+        self.assertEqual(run_busbar.call_args.args[1], default_steps(TIERS["weekly"].load_mode))
 
     def test_live_end_delay_sleeps_end_delay_s(self):
         import diag_runner
@@ -737,11 +798,24 @@ class TestSelectTests(unittest.TestCase):
         self.assertIn("not in this tier", str(cm.exception))
 
     def test_another_modes_bus_bar_step_is_refused(self):
-        cross = next(s for s in STEPS if s not in [x.name for x in BUSBAR_STEPS["smoke"]])
+        cross = next(s for s in STEPS if s not in [x.name for x in default_steps("smoke")])
         with self.assertRaises(ValueError) as cm:
             select_tests(TIERS["daily"], f"busbar_{cross}")
         self.assertIn("not in this tier", str(cm.exception))
         self.assertNotIn(f"busbar_{cross}", str(cm.exception).split("it runs:")[1])
+
+    def test_every_loaded_tier_runs_the_galaxy_parts_by_default(self):
+        from tiers import PARTS, parts_plan
+
+        for name, tier in TIERS.items():
+            if not tier.load_mode:
+                continue
+            steps = default_steps(tier.load_mode)
+            self.assertEqual(steps[: len(BUSBAR_STEPS[tier.load_mode])], BUSBAR_STEPS[tier.load_mode])
+            self.assertEqual([s.name for s in steps[-len(PARTS) :]], [f"part_{p}" for p in PARTS], name)
+            self.assertEqual([s.argv for s in steps[-len(PARTS) :]], [s.argv for s in parts_plan(tier.load_mode)])
+            _, picked = select_tests(tier, "busbar_part_mix")
+            self.assertEqual([s for s in picked], ["part_mix"])
 
 
 if __name__ == "__main__":

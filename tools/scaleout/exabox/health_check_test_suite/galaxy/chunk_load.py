@@ -23,8 +23,12 @@ RUN_AHEAD_OPS launches and the LOAD line names that fallback. One launch, its pa
   pcie  a host -> device write of a replicated --pcie-mb MB tensor into a DRAM tensor (copy_host_to_device_tensor), on
         command queue 1 when the mesh opens with 2: PCIe and DRAM writes run beside cq 0's
         matmul instead of after it; with one queue it runs in line and the LOAD line names that fallback
-Pre-ramp: --pre-ramp-s s of the same full load right before chunk 1, not counted in its minutes (chunk_sched.run's pre_s), then
---pre-warm-s more s of load. Its launches count as chunk 1's (one numeric check).
+Pre-ramp: --pre-ramp-s s of the same full
+load right before chunk 1, not counted in its minutes (chunk_sched.run's pre_s). Its C8 telemetry picks the chips whose mean
+power and current sat below 97% of their own limits (read, never written); TopUp gives each of them more
+16k bf8 LoFi matmuls per burst on its own 1x1 submesh (no sync or readback inside a burst), then --pre-warm-s more s of
+load run before chunk 1 starts. The top-up is off unless FLEET_TOPUP=1 (the device hung at its plan() on 2/2
+default runs; with it off the same load ran chunks 1-5). Its launches count as chunk 1's (one numeric check); its top-up ops do not.
 Numeric check on the device, no host readback in the hot loop: every launch adds ne(out, ref) of each part into a
 per-part counter tensor on each chip (ref = launch 0's output, kept on the device). At the chunk end, before the
 quiet, the counters and the replicated parts' last outputs are read back: a chip fails a part on any counted
@@ -231,9 +235,19 @@ ap.add_argument(
     "--pre-ramp-s",
     type=float,
     default=0.0,
-    help="full load before chunk 0, not counted in the chunks; 0 = none",
+    help="full load before chunk 0, measured for the top-up, not " "counted in the chunks; 0 = none",
 )
-ap.add_argument("--pre-warm-s", type=float, default=0.0, help="more full load after the pre-ramp, before chunk 0")
+ap.add_argument("--pre-warm-s", type=float, default=0.0, help="more full load after the top-up is set, before chunk 0")
+ap.add_argument(
+    "--topup-telem", default=None, help="C8 telemetry file (c8_telemetry.txt of the fleet run) for the top-up"
+)
+ap.add_argument("--topup-limits", default=None, help="C8 limits file (c8_limits.txt), read only")
+ap.add_argument(
+    "--topup-gain",
+    type=float,
+    default=float(os.environ.get("FLEET_TOPUP_GAIN") or 1.0),
+    help="extra heavy ops per burst = ceil(burst-steps * gain * the chip's shortfall to 97%% of its limit)",
+)
 ap.add_argument(
     "--fast-poll-s",
     type=float,
@@ -350,6 +364,9 @@ HEAVY_CHECKS = a.heavy_n if a.heavy_check_each else 1  # checked outputs per hea
 rows = open(a.rows, "a")
 
 
+TU = []  # the TopUp, once made: its op count restarts when the pre-ramp ends (its ops are not chunk 1's TFLOP/s)
+
+
 def h3_dims(sp_w, rows_n):
     """(sp_w, w2's width) for the h3 block on a mesh of rows_n rows. Its residual add r + a1 needs the
     reduce-scatter of y over the rows to come out sp_w wide, so y = hg @ w2 is rows_n * sp_w wide. The w2 of 5376 x 5376
@@ -395,6 +412,8 @@ def heavy_blocks(names, ops):
 
 
 def row(**kw):
+    if kw.get("event") == "preramp_end" and TU:
+        TU[0].n.clear()
     kw = {"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **kw}
     rows.write(json.dumps(kw) + "\n")
     rows.flush()
@@ -414,6 +433,177 @@ def kmd_pci():
     for d in glob.glob("/sys/class/tenstorrent/tenstorrent!*"):
         out[int(d.rsplit("!", 1)[1])] = os.path.basename(os.path.realpath(os.path.join(d, "device")))
     return out
+
+
+class TopUp:
+    """The per-chip top-up after the pre-ramp. plan(p0, p1) reads the C8 telemetry of the pre-ramp [p0, p1] and the chips' own limits (read only, never
+    written) and picks, by load_line.topup_plan, each chip whose mean power and current sat below 97% of
+    its limits; each such chip gets `extra` more 16k bf8 LoFi matmuls per burst on its own 1x1 submesh. after(pos)
+    enqueues them while the burst runs (heavy op `pos` of it): no sync and no readback inside a burst; their
+    outputs are freed unread; sync() waits for them at the burst end, beside BurstGap's synchronize. Chips at their
+    limit get nothing. Any refusal turns it off and says why (the LOAD line's fallback, the PRERAMP line)."""
+
+    S = 16384
+
+    def __init__(self, ttnn, torch, mesh, chips, shape, steps, telem=None, limits=None, gain=1.0, on=True):
+        self.ttnn, self.mesh, self.chips, self.shape, self.steps = ttnn, mesh, chips, shape, steps
+        self.telem, self.limits, self.gain = telem, limits, gain
+        self.plan_, self.subs, self.k, self.n, self.res = [], [], 0, {}, None
+        self.why = None if on else "off by default (FLEET_TOPUP=1 turns it on)"
+        if self.why is None and not (telem and limits):
+            self.why = "no C8 telemetry or limits file given"
+        self.host = None
+        if self.why is None:
+            try:  # the host tensors once, before the load starts: plan() then only uploads them
+
+                def h(seed, scale):
+                    torch.manual_seed(seed)
+                    return ttnn.from_torch(
+                        torch.randn(1, 1, self.S, self.S, dtype=torch.bfloat16) * scale,
+                        dtype=ttnn.bfloat8_b,
+                        layout=ttnn.TILE_LAYOUT,
+                    )
+
+                self.host = (h(2, 1.0), h(3, 0.02))
+            except Exception as e:  # noqa: BLE001
+                self.why = f"host tensors refused ({type(e).__name__}: {str(e)[:120]})"
+
+    def coord(self, metal):
+        """The mesh coordinate (r, c) of a chip's metal id; row-major order when the mesh cannot say."""
+        R, C = self.shape
+        try:
+            for r in range(R):
+                for c in range(C):
+                    if self.mesh.get_device_id(self.ttnn.MeshCoordinate(r, c)) == metal:
+                        return r, c
+        except Exception:  # noqa: BLE001
+            pass
+        i = [ch["metal"] for ch in self.chips].index(metal)
+        return i // C, i % C
+
+    def plan(self, p0, p1):
+        """Called once, between the pre-ramp's measured part and its warm-up lap: pick the chips, upload their inputs.
+        Returns info() for the preramp_end row."""
+        if self.why is not None:
+            return self.info()
+        try:
+            import load_line as ll
+
+            self.res, picked = ll.topup_plan(
+                ll.c8_rows(self.telem), ll.c8_limits(self.limits), p0, p1, self.steps, self.gain
+            )
+            if self.res is None:
+                self.why = "no C8 samples or limits over the pre-ramp"
+                return self.info()
+            t, by = self.ttnn, {ll.short(ch["pci"]): ch for ch in self.chips if ch.get("pci")}
+            # the parent mesh still has pre-lap ops in flight here; submeshes over the same chips need a
+            # barrier between the phases (tt-metal mesh_device.hpp quiesce_devices), once, outside the counted chunks
+            self.quiesce()
+            ck = t.init_device_compute_kernel_config(
+                self.mesh.arch(),
+                math_fidelity=t.MathFidelity.LoFi,
+                math_approx_mode=False,
+                fp32_dest_acc_en=False,
+                packer_l1_acc=True,
+            )
+            mm = getattr(getattr(t, "experimental", None), "minimal_matmul", None)
+            for p in picked:
+                ch = by.get(p["bdf"])
+                if ch is None:
+                    continue
+                r, c = self.coord(ch["metal"])
+                sub = self.mesh.create_submesh(t.MeshShape(1, 1), t.MeshCoordinate(r, c))
+                try:
+                    A, B = (t.to_device(x, sub, memory_config=t.DRAM_MEMORY_CONFIG) for x in self.host)
+                except Exception:  # noqa: BLE001
+                    A, B = (
+                        t.from_torch(
+                            t.to_torch(x),
+                            dtype=t.bfloat8_b,
+                            layout=t.TILE_LAYOUT,
+                            device=sub,
+                            memory_config=t.DRAM_MEMORY_CONFIG,
+                            mesh_mapper=t.ReplicateTensorToMesh(sub),
+                        )
+                        for x in self.host
+                    )
+                g = sub.compute_with_storage_grid_size()
+                cfg = (
+                    t.MinimalMatmulConfig(
+                        M_block_size=8,
+                        K_block_size=16,
+                        N_block_size=8,
+                        subblock_h=2,
+                        subblock_w=4,
+                        compute_with_storage_grid_size=g,
+                    )
+                    if mm is not None
+                    else None
+                )
+                self.subs.append(dict(p, sub=sub, A=A, B=B, ck=ck, cfg=cfg, mm=mm))
+            self.sync()  # the uploads done before the warm lap puts parent-mesh work back on the same chips
+            self.host = None
+        except Exception as e:  # noqa: BLE001
+            self.why, self.subs = f"{type(e).__name__}: {str(e)[:160]}", []
+        return self.info()
+
+    def op(self, s):
+        t = self.ttnn
+        if s["mm"] is not None:
+            try:
+                return s["mm"](s["A"], s["B"], config=s["cfg"], compute_kernel_config=s["ck"])
+            except Exception:  # noqa: BLE001
+                s["mm"] = None  # refused on the host before anything is queued: plain matmul, same fidelity
+        return t.matmul(s["A"], s["B"], compute_kernel_config=s["ck"])
+
+    def after(self, pos):
+        """Heavy op `pos` (0-based) of the burst was just enqueued: one more matmul on each chip whose extra > pos."""
+        if self.why is not None:
+            return
+        for s in self.subs:
+            if pos < s["extra"]:
+                try:
+                    self.ttnn.deallocate(self.op(s))
+                except Exception as e:  # noqa: BLE001
+                    self.why = f"top-up op refused on {s['bdf']} ({type(e).__name__}: {str(e)[:120]})"
+                    return
+                self.n[self.k] = self.n.get(self.k, 0) + 1
+
+    def quiesce(self):
+        """Every queued op of the parent mesh done (quiesce_devices, else synchronize_device)."""
+        q = getattr(self.mesh, "quiesce_devices", None)
+        q() if q is not None else self.ttnn.synchronize_device(self.mesh)
+
+    def sync(self):
+        """The burst end (or a chunk end): wait for the submeshes' queued top-up ops."""
+        for s in self.subs:
+            self.ttnn.synchronize_device(s["sub"])
+
+    def flops(self, k):
+        """Top-up FLOPs of chunk k averaged over every chip (the LOAD line's TFLOP/s per chip)."""
+        return 2 * self.S**3 * self.n.get(k, 0) / max(1, len(self.chips))
+
+    def info(self):
+        r = self.res or {}
+        return dict(
+            why=self.why,
+            steps=self.steps,
+            op="16k bf8 LoFi matmul",
+            measured=r.get("chips"),
+            at_limit=r.get("at_limit"),
+            chips=[
+                {k: v for k, v in s.items() if k in ("bdf", "tray", "extra", "power_w", "tdp_w", "current_a", "tdc_a")}
+                for s in self.subs
+            ],
+        )
+
+    def desc(self, k):
+        if self.why is not None or not self.subs:
+            return None
+        return (
+            f"top-up {sum(s['extra'] for s in self.subs)} matmuls per burst on {len(self.subs)} chip(s) below their "
+            f"limit, {self.n.get(k, 0)} this chunk"
+        )
 
 
 import stop_signal as ss  # noqa: E402
@@ -797,6 +987,28 @@ try:
         return [T["pw"]]
 
     gap, nhv = BurstGap(ttnn, m, a.burst_steps, a.burst_gap_ms, ra), [0]
+    # the per-chip top-up: only with a pre-ramp to measure, and only with bursts (their end is its sync)
+    tu = (
+        TopUp(
+            ttnn,
+            torch,
+            m,
+            chipinfo,
+            (R, C),
+            a.burst_steps,
+            a.topup_telem,
+            a.topup_limits,
+            a.topup_gain,
+            on=os.environ.get("FLEET_TOPUP", "0") == "1",
+        )
+        if a.pre_ramp_s > 0 and "heavy" in parts
+        else None
+    )
+    if tu is not None and tu.why is None and not gap.on():
+        tu.why = "no burst gap (--burst-gap-ms 0): no burst end to wait for its ops at"
+    if tu is not None and TRAYS:
+        tu.why = "off under --trays (its 1x1 submeshes hang off the parent mesh)"
+    TU[:] = [tu] if tu is not None else []
 
     def p_heavy():
         outs = []
@@ -820,7 +1032,11 @@ try:
                     "heavy", j, o
                 )  # readback or sync; the last goes through check() as before; launch 0 makes the reference
             ra.queued(0)  # an event after each heavy op; the host waits on the one RUN_AHEAD_OPS back
+            if tu is not None:
+                tu.after(nhv[0] % a.burst_steps if a.burst_steps > 0 else 0)  # chips below their limit: more, no sync
             nhv[0] += 1
+            if tu is not None and gap.on() and nhv[0] % a.burst_steps == 0:
+                tu.sync()  # the burst end: the top-up's ops too, beside gap.after's synchronize
             if gap.after(nhv[0]):  # the end of a burst: synchronize, then --burst-gap-ms of quiet
                 first_bad_probe()  # the device is synchronized and idle here: the heavy counters, at most every 30 s
                 gap.resume()  # that read kept the chips idle, so it counts as the pause
@@ -1062,6 +1278,8 @@ try:
             for j, svr in enumerate(SV["ref"]):
                 for s, t in enumerate(svr):
                     sv_outs = [ttnn.to_torch(x) for x in ttnn.get_device_tensors(t)]
+                    # TRAY_INJECT (test-only): the target chip's read-back flipped in its core's shard; a no-op when unset
+                    sv_outs, _inj = nck.sfpu_inject(sv_outs, [c.get("pci") for c in chipinfo], g.x, sv_label(j, s))
                     bad = nck.sfpu_vote(torch, sv_outs, g.x)
                     for i, b in bad.items():
                         r = res0[str(i)]
@@ -1247,7 +1465,7 @@ try:
     def util(k, n, blocks, secs):
         if secs <= 0:
             return {}
-        f = sum(fl[p] for p in parts) * n / secs
+        f = (sum(fl[p] for p in parts) * n + (TU[0].flops(k) if TU else 0)) / secs  # the top-up's ops count too
         return dict(
             launch_per_s=round(n / secs, 3),
             tflops_chip=round(f * 1e-12, 2),
@@ -1303,6 +1521,63 @@ try:
         w = w[0] if isinstance(w, list) else w
         return w.x, w.y
 
+    INJ, INJ_K = {}, set()  # TRAY_INJECT (test only): (part, output j, chip) -> the spec verify flipped; (chip, chunk)
+
+    def inj_check(p, j):
+        """TRAY_INJECT's check name for output j of part p: N5 the --heavy-x extra formats, DIDT the heavy chunk's
+        --heavy ops (--parts heavy), mix every part of a CCL-mix chunk."""
+        if p == "heavy" and j >= NMAIN:
+            return "N5"
+        return "DIDT" if p == "heavy" and a.parts.split(",") == ["heavy"] else "mix"
+
+    def inj_rc(x, y, H, W, elt=False):
+        """TRAY_INJECT (test only): (row, col) of the first element of an H x W output that core (x, y) of GRID computes
+        (chunk_sched.core_of); (0, 0) when that core computes none."""
+        gx, gy = GRID
+        mt, nt = -(-H // 32), -(-W // 32)
+        if elt:
+            q, nb = divmod(mt * nt, gx * gy)
+            ci = y * gx + x
+            tr, tc = divmod(ci * (q + 1) if ci < nb else nb * (q + 1) + (ci - nb) * q, nt)
+        else:
+            tr, tc = y * -(-mt // gy), x * -(-nt // gx)
+        r, c = tr * 32, tc * 32
+        return (r, c) if r < H and c < W and cs.core_of(r, c, H, W, GRID, elt)["core"] == [x, y] else (0, 0)
+
+    def inj_read(p, j, i, v, k):
+        """TRAY_INJECT (test only, tray_inject.py): chip i's read-back counter v of output j of part p at chunk k's
+        verify, one bit flipped when a spec names this check and chip (the first part and output compared, per chunk);
+        v itself otherwise (always with TRAY_INJECT unset)."""
+        import tray_inject
+
+        if not tray_inject.active():
+            return v
+        name = inj_check(p, j)
+        s = tray_inject.want(name, chipinfo[i].get("pci") or "", n=k)
+        if s is None or (i, k) in INJ_K:
+            return v
+        INJ_K.add((i, k))
+        INJ[(p, j, i)] = s
+        core = (
+            (s["core"] or (0, 0)) if p == "heavy" else None
+        )  # heavy's counter names a core (loc_probe); the rest none
+        h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
+        tray_inject.applied(s, core=core, where=f"chunk {k + 1} {p}" + (f":{h}" if h else ""))
+        return tray_inject.flip_tensor(s, v, 0)
+
+    def inj_loc(p, j, i, c):
+        """TRAY_INJECT (test only): chip i's 2-D counter c with verify's flip in the spec's core (default 0,0), so the
+        FAIL line names that core; c itself when verify flipped nothing here."""
+        s = INJ.pop((p, j, i), None)
+        if s is None:
+            return c
+        import tray_inject
+
+        x, y = s["core"] or (0, 0)
+        h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
+        r, col = inj_rc(x, y, int(c.shape[0]), int(c.shape[1]), h in HEAVY_ELTWISE)
+        return tray_inject.flip_tensor(s, c, r * int(c.shape[1]) + col)
+
     def loc_probe(p, t, res, j=0):
         """at the chunk-end verify only, for each chip whose part p counter was non-zero, read that
         chip's 2-D mismatch counter (heavy: the 16k x 16k one, before it is zeroed) or re-read the probe's got/want, and
@@ -1313,6 +1588,7 @@ try:
         for i in [i for i, r in res.items() if p in r["bad_parts"] and not r.get("loc")][:6]:
             try:
                 c = ttnn.to_torch(ttnn.get_device_tensors(t)[int(i)]).reshape(-1, t.shape[-1])
+                c = inj_loc(p, j, int(i), c)  # TRAY_INJECT (test only): verify's flip, in the spec's core
                 nz = torch.nonzero(c)
                 h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
                 res[i]["loc"] = cs.add_phys(
@@ -1345,6 +1621,7 @@ try:
                 for j, t in enumerate(acc[p]):
                     rt, red = reduce(t, p != "heavy")
                     for i, v in enumerate(to_host(rt)):
+                        v = inj_read(p, j, i, v, k)  # TRAY_INJECT (test only): v itself unless a spec names this chip
                         r = res[str(i)]
                         try:  # one chip's bad counter stays on that chip (an inf here failed all 32)
                             # heavy under --heavy-check-each: up to HEAVY_CHECKS mismatching outputs per launch
@@ -1405,7 +1682,9 @@ try:
                 try:
                     rt, red = reduce(t)
                     bad = []
-                    for i, v in enumerate(to_host(rt)):
+                    # TRAY_INJECT (test-only): the target chip's counter read-back flipped; a no-op when unset
+                    hs, inj = nck.sfpu_inject(to_host(rt), [c.get("pci") for c in chipinfo], SV["gx"], lab)
+                    for i, v in enumerate(hs):
                         r = res[str(i)]
                         n, sat = cs.mismatch_count(v.max().item(), SV["n"].get((j, s), 0)) if v.numel() else (0, False)
                         if n:
@@ -1418,6 +1697,8 @@ try:
                         free(rt)
                     for i in bad[:6]:
                         cnt = ttnn.to_torch(ttnn.get_device_tensors(t)[i])
+                        if i in inj:  # TRAY_INJECT: the same flip in the counter the cores are read from
+                            cnt = nck.sfpu_flip(inj[i], cnt, SV["gx"])
                         res[str(i)].setdefault("sfpu", {})[lab] = nck.cores_from_counter(torch, cnt, SV["gx"])
                 except Exception as e:  # noqa: BLE001
                     if last:  # after the turn-off: say these counts were dropped, the heavy check stands
@@ -1531,6 +1812,8 @@ try:
         nl[k] = nl.get(k, 0) + 1
         if fbp.k != k and nl[k] == 1:
             fbp.start(k, time.time())  # chunk k's first launch: its first-wrong-output windows count from here
+        if tu is not None:
+            tu.k = k
         t0 = (
             time.time()
         )  # --heavy-x: on when this launch ends inside the chunk's last --heavy-x-s s (last launch's length ahead)
@@ -1546,6 +1829,8 @@ try:
         return nb
 
     def sync():
+        if tu is not None:
+            tu.sync()
         ttnn.synchronize_device(m)
         ra.evs = []
 
@@ -1564,6 +1849,8 @@ try:
             fb.append(f"synchronize every {RUN_AHEAD_OPS} launches ({ra.why})")
         if "pcie" in parts and (cq_why or fell.get("pcie")):
             fb.append(f"pcie in line on cq 0: {fell.get('pcie') or cq_why}")
+        if tu is not None and tu.why is not None:
+            fb.append(f"top-up off: {tu.why}")
         fb += [f"part {p} off" for p in FN if p not in parts and p in a.parts.split(",") and p != "heavy"] + COLS_OFF
         gap.end(nhv[0])  # after the chunk's sync(): its last burst, if ops ran since the last pause
         return dict(
@@ -1579,6 +1866,7 @@ try:
             ),
             concurrent=("pcie on cq 1 beside cq 0" if "pcie" in parts and CQ1 is not None else None),
             pcie_every=(a.pcie_every if "pcie" in parts else None),
+            topup=(tu.desc(k) if tu is not None else None),
             checks_per_launch=check_count(ref, parts, a.pcie_every, 0, HEAVY_CHECKS)[0],
             checks=check_count(ref, parts, a.pcie_every, nl.get(k, 0), HEAVY_CHECKS)[1],
             heavy_blocks=(heavy_blocks(HEAVY_OPS, [x[0] for x in HVS]) if "heavy" in parts else []),
@@ -1752,6 +2040,7 @@ try:
             qc=qc,
             pre_s=a.pre_ramp_s,
             warm_s=a.pre_warm_s,
+            pre_done=(tu.plan if tu is not None else None),
             after=(rw_after if a.rw_after > 0 else None),
             fast=FP,
             hang_stop=os.environ.get("HOLD_ACTIVE", "0") != "1",

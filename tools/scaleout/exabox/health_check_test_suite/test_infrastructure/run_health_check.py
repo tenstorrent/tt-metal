@@ -45,8 +45,10 @@ from utils.jira_client import (
     attach_log_to_jira,
     build_failure_body,
     build_recovery_body,
+    can_close,
     create_jira_ticket,
     find_open_ticket_for_node,
+    tier_label,
     transition_jira_ticket,
     update_jira_versions,
 )
@@ -75,11 +77,20 @@ log = logging.getLogger(__name__)
 # key is loaded — dispatch on this. Default preserves the Slurm behavior.
 LAUNCH_MODES = ("slurm", "orchestration")
 
-# Expiry kills the suite before it writes diag_report.json, so these sit well
-# above a clean run: weekly runs the GDDR ACT screen twice (~21 min), and a
-# clean full run measured 66 min. The bus-bar stage adds about 30 min weekly and 55 min full.
+# Expiry kills the suite before it writes diag_report.json, so these sit above
+# the worst case, not a clean run. Each of daily, weekly and full runs the DIDT
+# runner, which may use its whole step timeout (45 min daily, 120 min weekly and
+# full, +2 min grace) when its fallbacks or a VF sweep run, then the galaxy load
+# at smoke, plain or full length (~1, 19 or 56 min of bus-bar steps, plus ~10 min
+# of mesh open, compile and the links test), and a fault in it adds the links
+# sweep (300 s cap). weekly's other steps take ~51 min (the GDDR ACT screen runs
+# twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage and the QSFP phase
+# ~7 min each); full adds ~30 min of GDDR ACT patterns. daily fits in ~45 min on a
+# healthy unit. Worst cases add up to ~230 min weekly and ~320 min full, so the
+# limits leave about 40 min of margin. The deprecated names map to daily (light,
+# medium) and weekly (deploy).
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"daily": 45, "weekly": 105, "deploy": 105, "full": 175}
+TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 270, "deploy": 270, "full": 360}
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +158,10 @@ def parse_args() -> argparse.Namespace:
         "--timeout-minutes",
         type=int,
         default=None,
-        help=f"Timeout for the diag run (default: {TIER_TIMEOUT_MINUTES} by tier, else {DEFAULT_TIMEOUT_MINUTES})",
+        help=(
+            f"Timeout for the diag run. Default: daily {TIER_TIMEOUT_MINUTES['daily']}, weekly "
+            f"{TIER_TIMEOUT_MINUTES['weekly']}, full {TIER_TIMEOUT_MINUTES['full']}, else {DEFAULT_TIMEOUT_MINUTES}."
+        ),
     )
     p.add_argument(
         "--telemetry-port",
@@ -559,14 +573,14 @@ def main() -> int:
             # inline with the comment/description.
             result_files, attachment_names = collect_run_artifacts(results_dir, node=node, slurm_job_id=slurm_job_id)
 
-            existing_key = find_open_ticket_for_node(
+            existing = find_open_ticket_for_node(
                 node=node,
                 jira_base_url=args.jira_base_url,
                 jira_project_key=args.jira_project_key,
                 jira_bearer_token=jira_bearer_token,
             )
 
-            if existing_key:
+            if existing:
                 # Recurring failure while a ticket is still open: append the new
                 # failure as a comment instead of opening a duplicate ticket.
                 comment_body = (
@@ -583,22 +597,26 @@ def main() -> int:
                         restart_count=restart_count,
                         reboot_failure=reboot_failure,
                         grafana_base_url=args.grafana_base_url,
+                        tier=args.tier,
                     )
                 )
                 add_comment_to_jira(
-                    ticket_key=existing_key,
+                    ticket_key=existing.key,
                     body=comment_body,
                     jira_base_url=args.jira_base_url,
                     jira_bearer_token=jira_bearer_token,
                 )
-                # Keep the mandatory version fields current with this run.
+                # Keep the mandatory version fields current with this run, and
+                # tag the tier so a pass of a narrower tier can't close it.
+                label = tier_label(args.tier)
                 update_jira_versions(
-                    ticket_key=existing_key,
+                    ticket_key=existing.key,
                     versions=versions,
                     jira_base_url=args.jira_base_url,
                     jira_bearer_token=jira_bearer_token,
+                    add_label=label if label not in existing.labels else None,
                 )
-                ticket_key = existing_key
+                ticket_key = existing.key
             else:
                 ticket_key = create_jira_ticket(
                     node=node,
@@ -616,6 +634,7 @@ def main() -> int:
                     restart_count=restart_count,
                     reboot_failure=reboot_failure,
                     grafana_base_url=args.grafana_base_url,
+                    tier=args.tier,
                 )
                 if ticket_key:
                     transition_jira_ticket(
@@ -650,13 +669,22 @@ def main() -> int:
         # Clean run: if this node has an open failure ticket, it just recovered
         # — close it so machines that are fine don't accumulate stale tickets.
         if args.create_jira and jira_bearer_token and args.jira_base_url:
-            recovered_key = find_open_ticket_for_node(
+            recovered = find_open_ticket_for_node(
                 node=node,
                 jira_base_url=args.jira_base_url,
                 jira_project_key=args.jira_project_key,
                 jira_bearer_token=jira_bearer_token,
             )
-            if recovered_key:
+            if recovered and not can_close(recovered, args.tier):
+                log.info(
+                    "Node %s passed tier %s but open ticket %s (labels %s) needs a wider tier; leaving it open",
+                    node,
+                    args.tier,
+                    recovered.key,
+                    sorted(recovered.labels),
+                )
+            elif recovered:
+                recovered_key = recovered.key
                 log.info(
                     "Node %s passed with open ticket %s; closing it (recovered)",
                     node,
@@ -682,6 +710,7 @@ def main() -> int:
                             attachment_names=attachment_names,
                             restart_count=restart_count,
                             grafana_base_url=args.grafana_base_url,
+                            tier=args.tier,
                         )
                     ),
                     jira_base_url=args.jira_base_url,

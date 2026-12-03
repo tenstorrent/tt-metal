@@ -9,11 +9,11 @@ the chips under test only (the mesh opens over exactly those chips).
 Link data: each chip sends its own host-built bit pattern (link_pattern.py: walking ones and
 zeros, seeded by mesh index). Launch 0 and the last launch are compared bit for bit with it on the host, every slab on
 every chip; each other launch is compared on the device with launch 0's checked output, and read back bit for bit only
-when that differs. A mismatch writes a 'linkdata' row: sender and receiver mesh index, words wrong, the flipped bits
-and their place in a 32 B chunk.
-Runs launches until --seconds. One JSON row per launch (fsync) in --rows (this process never returns while a chip is
-hung; the caller's deadline kills it); --beat holds 'launch i' / 'done i' for an outside
-watchdog. Exit 0 done, 4 data mismatch, 1 setup error."""
+when that differs. A device compare that raises turns it off ('devcmp_off' row): that launch and every later one are
+then checked bit for bit on the host. A mismatch writes a 'linkdata' row: sender and receiver mesh index, words wrong,
+the flipped bits and their place in a 32 B chunk.
+Runs launches until --seconds. One JSON row per launch (fsync) in --rows; --beat holds 'launch i' / 'done i'
+for an outside watchdog (this process never returns while a chip is hung). Exit 0 done, 4 data mismatch, 1 setup error."""
 import argparse
 import json
 import os
@@ -127,7 +127,7 @@ try:
         ttnn.deallocate(mx)
         return out
 
-    devcmp, ref = True, None
+    devcmp, hostcmp, ref = True, False, None
     per = H * W * 2
     row(
         event="setup",
@@ -151,9 +151,7 @@ try:
         last = time.time() >= t_end
         outs = [(j, t, list(range(N))) for j, t in enumerate(ttnn.get_device_tensors(y))]  # slab k is chip k's pattern
         mism = None
-        if i == 0 or last:
-            mism = host_check(i, outs)
-        elif devcmp:
+        if devcmp and i > 0 and not last:
             try:
                 fl = dev_flags(y, ref)
                 want = [o for o in outs if fl[o[0]]]
@@ -162,8 +160,10 @@ try:
                     row(event="linkdata_transient", i=i, recv=[o[0] for o in want])
                     mism = 1
             except Exception as e:  # noqa: BLE001
-                devcmp = False
+                devcmp, hostcmp = False, True
                 row(event="devcmp_off", i=i, error=f"{type(e).__name__}: {str(e)[:300]}")
+        if mism is None and (i == 0 or last or hostcmp):
+            mism = host_check(i, outs)
         if mism is not None:
             r.update(verify="ok" if mism == 0 else "MISMATCH", mismatches=mism)
             bad += mism > 0
@@ -180,7 +180,7 @@ try:
         i += 1
     if ref is not None:
         ttnn.deallocate(ref)
-    row(event="end", iters=i, verify_failures=bad, devcmp=devcmp)
+    row(event="end", iters=i, verify_failures=bad, devcmp=devcmp, hostcmp=hostcmp)
 finally:
     with ss.closing():  # a TERM during the close waits for it
         beat("close")

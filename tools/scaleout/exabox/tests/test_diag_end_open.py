@@ -86,7 +86,7 @@ class TestJudgeOpen(unittest.TestCase):
         self.assertEqual(end_open.open_timeout_chips(out, root), [format_bdf("0000:43:00.0")])
 
     def test_fabric_open_chip_label_maps_through_the_same_gap_numbering(self):
-        import fabric_open
+        from diag import fabric_open
 
         root = self.aux / "gap"
         for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
@@ -110,10 +110,10 @@ class TestOpenCmd(unittest.TestCase):
         self.assertEqual(
             cmd[1:], [str(SUITE_DIR / "diag" / "fabric_open.py"), "--dbi-wall-s", "10", "--noc-wall-s", "10"]
         )
-        self.assertEqual(bound, 380)
+        self.assertEqual(bound, 390)  # the NOC wall and the per-core NOC walk each get the cap
         self.assertIn(str(SUITE_DIR), env["PYTHONPATH"])
         cmd, _, bound = open_cmd(Path("/nonexistent"), {"end_dbi_wall_s": 0, "end_noc_wall_s": 30})
-        self.assertEqual((cmd[-3:], bound), (["0", "--noc-wall-s", "30"], 390))
+        self.assertEqual((cmd[-3:], bound), (["0", "--noc-wall-s", "30"], 420))
 
 
 class TestRunEndOpen(unittest.TestCase):
@@ -213,7 +213,7 @@ class TestFabricOpenPatterns(unittest.TestCase):
             import torch
         except ImportError:
             self.skipTest("no torch")
-        import fabric_open
+        from diag import fabric_open
 
         self.torch, self.fo = torch, fabric_open
 

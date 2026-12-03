@@ -1430,7 +1430,7 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
         _bricks(bmc, d, "at run start", args, idle=True)
     if event == "before" and "stage" in st:
         st["stage"]["part"] = [step, time.time()]
-    if event == "before" and step == "heavy":  # the heavy step's core voltage, read through it only
+    if event == "before" and step in ("heavy", "part_heavy"):  # the heavy step's core voltage, read through it only
         _poll_start(st, d, args, "vcore")
     elif fn := dict(zip(EVENTS, (_stage_start, None, _after, _stage_end, _reset))).get(event):
         out += fn(bmc, st, d, step, status, args)

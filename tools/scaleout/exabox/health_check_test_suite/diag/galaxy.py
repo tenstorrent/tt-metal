@@ -164,7 +164,7 @@ def format_link_end(bdf: str, channel: int) -> str:
 
 # BH Galaxy board ID prefixes → hardware revision.
 # board_id source: tt-smi -s `device_info[].board_info.board_id` (hex string).
-# Spec: BH Galaxy Revisions Comparison Table (Confluence SYS-4055).
+# Spec: BH Galaxy Revisions Comparison Table.
 # RevA/B silicon: GDDR runs at 14G, host-PCIe at Gen4.
 # RevC silicon:   GDDR runs at 16G, host-PCIe at Gen5.
 # Mixing the wrong expected values on the wrong rev is unsafe (RevC commands

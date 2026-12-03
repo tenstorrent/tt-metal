@@ -27,7 +27,7 @@ from .busbar import (
 )
 from .captures import PSU_AC_LOST, SEL_THERMAL
 from .device_tests import (
-    DIDT_MATMUL_GALAXY,
+    DIDT_RUNNERS,
     ETH_BANDWIDTH,
     ETH_DATA_INTEGRITY,
     GDDR_ACT_ALL,
@@ -289,7 +289,7 @@ ROWS: dict[str, Row] = {
     # F19 also covers numeric errors at Vmin (F17): same compare, same vdd_min repair.
     "F19": Row(
         "bf16/bf8 DIDT numeric errors",
-        _tests(DIDT_MATMUL_GALAXY) + (BUSBAR_NUMERIC,),
+        _tests(*DIDT_RUNNERS) + (BUSBAR_NUMERIC,),
         "CHIP/BOARD",
         _VMIN,
         why="the chip computed wrong at stock voltage: its margin, not its neighbour's",

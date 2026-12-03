@@ -179,7 +179,7 @@ class TestThermalPrecheck(unittest.TestCase):
 
     def test_implausible_readings_are_ignored(self):
         c = self.check({BDFS[4]: 0.0, BDFS[5]: 4000.0})
-        self.assertEqual((c.status, c.data["ignored"]), (PASS, [BDFS[4], BDFS[5]]))
+        self.assertEqual((c.status, [i["bdf"] for i in c.data["ignored"]]), (PASS, [BDFS[4], BDFS[5]]))
         self.assertIn("2 implausible readings ignored", c.details)
         self.assertNotIn(BDFS[5], c.data["all_temps_c"])
 

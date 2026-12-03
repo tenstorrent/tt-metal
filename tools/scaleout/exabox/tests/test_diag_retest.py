@@ -51,6 +51,7 @@ class TestRetest(unittest.TestCase):
         boots=None,
         reset_statuses=(),
         failing=(),
+        around_reset=lambda reset: reset(),
     ):
         """reset_statuses: per round, overriding reset_status. failing: (test, suffix) pairs whose rerun fails."""
         phase = Phase(name="retest")
@@ -94,6 +95,7 @@ class TestRetest(unittest.TestCase):
                 self.logs,
                 self.logs / "snap.json",
                 boots=boots,
+                around_reset=around_reset,
             )
         return phase, snaps, reset, tests
 
@@ -110,6 +112,20 @@ class TestRetest(unittest.TestCase):
         self.assertEqual(snaps[0].status, PASS)
         ok = next(c for c in phase.checks if c.name == "retest_reset_ok")
         self.assertEqual(ok.status, PASS)
+
+    def test_around_reset_wraps_every_round_reset(self):
+        resets_seen = []
+
+        def around(reset):
+            resets_seen.append(retest.reset_loop.call_count)
+            reset()
+            resets_seen.append(retest.reset_loop.call_count)
+
+        _, _, reset, _ = self._run(
+            first_run(gddr_act_c3=PASS, gddr_act_all=PASS), boots={"gddr_act_c3": 4}, around_reset=around
+        )
+        self.assertEqual(reset.call_count, 3)
+        self.assertEqual(resets_seen, [0, 1, 1, 2, 2, 3])
 
     def test_only_the_tests_that_passed_rerun(self):
         phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS, gddr_act_all=FAIL))
