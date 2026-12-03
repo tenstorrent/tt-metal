@@ -48,7 +48,9 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
         "b4": os.environ.get("MAGI2_ROUTER_B4", "0") == "1",
         # "gc" (MAGI2_ROUTER_GC=1, with "on"): g from compact tiles precomputed once per gate tensor (_g_compact: 4
         # steps per tile, one unpack instead of 8 ROW-broadcast unpacks), x by COLUMN broadcast per step. A/B "rgc".
-        "gc": os.environ.get("MAGI2_ROUTER_GC", "0") == "1"}  # fmt: skip
+        "gc": os.environ.get("MAGI2_ROUTER_GC", "0") == "1",
+        # "xb16" (MAGI2_ROUTER_XB16=1, with "gc"): the x broadcast sources as bf16 tiles (exact widening in the dest)
+        "xb16": os.environ.get("MAGI2_ROUTER_XB16", "0") == "1"}  # fmt: skip
 _GC: dict = {}  # id(gate) -> (gate, compact tensor)
 
 
@@ -122,7 +124,7 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
     sfpi = ("compact" if SFPI["compact"] else SFPI["diag"] or True) if pair and SFPI["on"] else False
     gc = None
     if sfpi is True and SFPI["gc"] and (d // lanes) % 4 == 0:
-        sfpi = "gc"
+        sfpi = "gc16" if SFPI["xb16"] else "gc"
         gc = _g_compact(gate, lanes)
         io = io[:2] + [gc] + io[2:]
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
@@ -216,6 +218,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         wd.append(("RT_B4", "1"))
         dmb = (dmb, "b4")  # (in the program hash)
     pages = 16 if b4 else SOURCE_PAGES
+    xb16 = sfpi == "gc16"
+    if xb16:
+        wd.append(("RT_XB16", "1"))
 
     def cb(index, tiles, dtype, page):
         return ttnn.CBDescriptor(
@@ -228,7 +233,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         cb(CB_GRAW, 2 * dt, ttnn.float32, F32_TILE),
         cb(CB_GB, pages, ttnn.float32, F32_TILE),
         cb(CB_XRAW, gr * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_XB, pages, ttnn.float32, F32_TILE),
+        cb(CB_XB, pages, ttnn.bfloat16, BF16_TILE) if xb16 else cb(CB_XB, pages, ttnn.float32, F32_TILE),
         cb(CB_LANE, 2 * gr * lanes, ttnn.float32, F32_TILE),
         cb(CB_OUT, 2, ttnn.float32, F32_TILE),
     ]
@@ -251,7 +256,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     compute_cfg.dst_full_sync_en = True  # 8 fp32 dest tiles
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for index in (CB_GB, CB_XB, CB_LANE) + ((CB_BIAS,) if epi else ()):
+    for index in (CB_GB, CB_LANE) + (() if xb16 else (CB_XB,)) + ((CB_BIAS,) if epi else ()):
         modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = modes
     kernels = [

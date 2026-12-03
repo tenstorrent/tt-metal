@@ -123,8 +123,14 @@ void kernel_main() {
             // broadcast per step (slots 1 (, 2)); one SFPI pass per step (magi_router_gc_t), the same arithmetic
             for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
                 cbg.wait_front(1);
+#if RT_XB16
+                reconfig_data_format_srca(CB_GB);  // fp32 (unpack to dest) after the bf16 x sources
+#endif
                 copy_init(CB_GB);
                 copy_tile(CB_GB, 0, 0);
+#if RT_XB16
+                reconfig_data_format_srca(CB_XB);  // bf16 x sources (widened exactly into the fp32 dest)
+#endif
 #if RT_GC2
                 // one row tile: two steps per SFPI pass (x of step s in slot 1, s + 1 in slot 2)
                 for (uint32_t s = 0; s < 4; s += 2) {
@@ -227,6 +233,9 @@ void kernel_main() {
             tile_regs_release();
         }
         cbl.push_back(NT * LANES);
+#if RT_XB16
+        reconfig_data_format_srca(CB_LANE);  // fp32 again for the lane tree (after the bf16 x sources)
+#endif
         // pairwise lane sums per output tile, bit-reversed post-order (compute_router.cpp's stack)
         cbl.wait_front(NT * LANES);
         for (uint32_t k = 0; k < NT; ++k) {
