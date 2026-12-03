@@ -12,6 +12,10 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
+# Hold for the order of 05:12 PST 12-03 (message id 2779, the LCM sampler): no new blx04 job of this task while the
+# LCM device task has not written its last row (task spec update). A job already queued stays. The chains retry a
+# refused submit every minute (CHAIN_SUBMIT_TRIES=1000), so they wait here by themselves.
+[ -e /home/smarton/fasth3/private/urgent-2779-rows-out ] || { echo "hold for message id 2779: /home/smarton/fasth3/private/urgent-2779-rows-out absent"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
