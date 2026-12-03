@@ -16,9 +16,6 @@
 
 namespace sparse_sdpa {
 
-static_assert(kv_stage::L1_ALIGN % NOC_L1_WRITE_ALIGNMENT_BYTES == 0, "sample slots and the list are NoC writes");
-static_assert(kv_stage::ROWS_ALIGN % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "staged rows are DRAM read destinations");
-
 // Offset, in tile elements, of column zero for a logical row in the four-face tile layout.
 FORCE_INLINE uint32_t tile_col0_offset(uint32_t row) {
     const uint32_t face_row = row % tt::constants::FACE_HEIGHT;
@@ -380,10 +377,10 @@ __attribute__((noinline)) void broadcast(uint32_t l1, uint32_t bytes, bool linke
 }
 
 // Core 0: write the staged block list (staged > 0) on every staging core, ahead of the PLAN semaphore.
-template <uint32_t NumCores, uint32_t Rect>
+template <uint32_t NumCores, uint32_t Rect, uint32_t L1Align>
 FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32_t* coord) {
     stores_processed(list_l1 + (staged - 1) * sizeof(kv_stage::BlockId));
-    broadcast<NumCores, Rect>(list_l1, kv_stage::list_bytes(staged), true, coord);
+    broadcast<NumCores, Rect>(list_l1, kv_stage::list_bytes(staged, L1Align), true, coord);
 }
 
 // Set the semaphore at `sem_l1` to `value` on every staging core (the caller waits for the writes).
@@ -394,8 +391,8 @@ FORCE_INLINE void broadcast_value(uint32_t sem_l1, uint32_t value, const uint32_
     broadcast<NumCores, Rect>(sem_l1, sizeof(uint32_t), false, coord);
 }
 
-// The blocks of the first token's picks a sampler sends core 0 (a kv_stage::SLOT_BYTES slot): [0] the count, then the
-// kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
+// The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
+// then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
 template <uint32_t TopK>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
@@ -420,7 +417,7 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
 // sampled coverage) (sparse_sdpa_tuning.hpp), at most CapBlocks. Pass 1 counts each block's samples and how many blocks
 // have each count; whole count levels are taken from the top. Pass 2 lists the blocks above the cut level, then fills
 // up from the cut level. Returns the staged block count. The counts live in the RISC's local memory (zeroed at launch).
-template <uint32_t Samplers, uint32_t CapBlocks>
+template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks>
 struct BlockPlan {
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
@@ -450,7 +447,7 @@ struct BlockPlan {
             }
         };
         for (uint32_t c = 0; c < Samplers; ++c) {
-            const uint32_t* slot = reinterpret_cast<const uint32_t*>(meta + c * kv_stage::SLOT_BYTES);  // landed
+            const uint32_t* slot = reinterpret_cast<const uint32_t*>(meta + c * SlotBytes);  // landed
             total += slot[0];
             const kv_stage::BlockId* blocks = reinterpret_cast<const kv_stage::BlockId*>(slot + 1);
             for (uint32_t j = 0; j < slot[0]; ++j) {

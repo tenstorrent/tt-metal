@@ -6,6 +6,7 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>  // NUM_CIRCULAR_BUFFERS
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -233,6 +234,10 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
 
 // CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
 // alignment, not the L1 one).
+::sparse_sdpa::kv_stage::Alignment stage_alignment() {
+    return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
+}
+
 uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs, uint64_t cb_align) {
     uint64_t bytes = 0;
     for (const auto& c : cbs) {
@@ -325,7 +330,8 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         const auto pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
         const uint32_t stage_pages = pages / STAGE_PAGE_STEP * STAGE_PAGE_STEP;
         if (ks::supported(bc, chunk_local, banks) &&
-            ks::cap_blocks(stage_pages, slot_bytes, num_cores, ks::run_rows(bc, chunk_local, banks)) > 0) {
+            ks::cap_blocks(
+                stage_pages, slot_bytes, num_cores, ks::run_rows(bc, chunk_local, banks), stage_alignment()) > 0) {
             plan.stage_pages = stage_pages;
         }
     }
@@ -381,7 +387,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         packed_page_bytes,
         num_cores,
         cb_stage,
-        static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM))};
+        static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
+        stage_alignment().l1,
+        stage_alignment().dram};
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's

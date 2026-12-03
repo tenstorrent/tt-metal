@@ -141,8 +141,12 @@ constexpr uint32_t run_rows(bool block_cyclic, uint32_t chunk_local, uint32_t nu
 constexpr uint32_t align_up(uint32_t n, uint32_t a) {  // allow-redefined-helper: header shared by host and kernels
     return (n + a - 1) / a * a;
 }
-constexpr uint32_t L1_ALIGN = 16;    // NoC L1 transfer alignment: sample slots and the list broadcast
-constexpr uint32_t ROWS_ALIGN = 64;  // DRAM read alignment: the staged rows after the metadata are read destinations
+// L1 and DRAM alignment: hal::get_l1_alignment() / hal::get_dram_alignment() on the host, compile-time args in the
+// kernels. Sample slots and the list are NoC writes; the staged rows after the metadata are DRAM read destinations.
+struct Alignment {
+    uint32_t l1;
+    uint32_t dram;
+};
 constexpr uint32_t BLOCK = 1u << tuning::BLOCK_SHIFT;  // logical rows per staged block
 constexpr uint32_t MAX_BLOCKS = 1024;                  // KvStage::table entries (a power of two)
 constexpr uint8_t NOT_STAGED = 0xff;  // table entry of a block in DRAM (NOT_STAGED * BLOCK is past any staging)
@@ -157,32 +161,40 @@ constexpr bool supported(bool block_cyclic, uint32_t chunk_local, uint32_t num_b
 }
 // Front of the staging CB: a sample slot per sampler and a scratch one (a uint32_t count, then that many BlockIds;
 // written by sample_picks, read by BlockPlan::plan), then the staged block list; the staged rows follow.
-constexpr uint32_t SLOT_BYTES = align_up(sizeof(uint32_t) + tuning::SAMPLES * sizeof(BlockId), L1_ALIGN);
+constexpr uint32_t sample_slot_bytes(Alignment a) {
+    return align_up(sizeof(uint32_t) + tuning::SAMPLES * sizeof(BlockId), a.l1);
+}
 constexpr uint32_t sampling_cores(uint32_t num_cores) {
     return (num_cores + tuning::SAMPLER_STRIDE - 1) / tuning::SAMPLER_STRIDE;
 }
 // A sampler builds its slot in the scratch slot; after sampling it holds the L1 address of the reader's coordinate
 // table (its common args), for the writer.
-constexpr uint32_t scratch_offset(uint32_t num_cores) { return sampling_cores(num_cores) * SLOT_BYTES; }
-constexpr uint32_t list_offset(uint32_t num_cores) { return scratch_offset(num_cores) + SLOT_BYTES; }
-constexpr uint32_t meta_bytes(uint32_t num_cores) {
-    return align_up(list_offset(num_cores) + MAX_STAGED_BLOCKS * sizeof(BlockId), ROWS_ALIGN);
+constexpr uint32_t scratch_offset(uint32_t num_cores, Alignment a) {
+    return sampling_cores(num_cores) * sample_slot_bytes(a);
+}
+constexpr uint32_t list_offset(uint32_t num_cores, Alignment a) {
+    return scratch_offset(num_cores, a) + sample_slot_bytes(a);
+}
+constexpr uint32_t meta_bytes(uint32_t num_cores, Alignment a) {
+    return align_up(list_offset(num_cores, a) + MAX_STAGED_BLOCKS * sizeof(BlockId), a.dram);
 }
 // Bytes core 0 broadcasts for a list of `staged` blocks.
-constexpr uint32_t list_bytes(uint32_t staged) { return align_up(staged * sizeof(BlockId), L1_ALIGN); }
+constexpr uint32_t list_bytes(uint32_t staged, uint32_t l1_align) {
+    return align_up(staged * sizeof(BlockId), l1_align);
+}
 // Staging rows per core that a CB of `pages` slots holds after the metadata, whole runs only.
-constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
+constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run, Alignment a) {
     if (pages == 0 || slot_bytes == 0 || run == 0) {
         return 0;
     }
-    const uint32_t meta_pages = (meta_bytes(num_cores) + slot_bytes - 1) / slot_bytes;
+    const uint32_t meta_pages = (meta_bytes(num_cores, a) + slot_bytes - 1) / slot_bytes;
     return pages > meta_pages ? (pages - meta_pages) / run * run : 0;
 }
 // Whole blocks of a cache of kv_rows rows (0 when it has too many to stage: the partial last block and the sentinel
 // entry MAX_BLOCKS - 1 must stay in the table).
 constexpr uint32_t blocks_of(uint32_t kv_rows) { return kv_rows / BLOCK + 2 <= MAX_BLOCKS ? kv_rows / BLOCK : 0; }
-constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
-    const uint32_t b = core_rows(pages, slot_bytes, num_cores, run) * num_cores / BLOCK;
+constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run, Alignment a) {
+    const uint32_t b = core_rows(pages, slot_bytes, num_cores, run, a) * num_cores / BLOCK;
     return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
 }
 // The staging cores' NoC coordinates in the reader's common runtime args: one Xy (x | y << COORD_BITS) per core,
@@ -246,14 +258,16 @@ enum : uint32_t {
     CB_KREQ,
     CB_KACK,
     SPLIT_K,
-    FUSED_DEQUANT,     // scaled KV without sink: compute fuses tilize x scale (FP16 scale tiles)
-    STAGE_PAGES,       // KV staging CB pages per core, metadata included (0: no staging; see kv_stage)
-    STAGE_SLOT_BYTES,  // L1 stride of the staging slots
-    STAGE_NUM_CORES,   // cores holding staged rows (all of the op's cores)
-    CB_STAGE,          // the staging slots
-    STAGE_NUM_BANKS,   // kv's DRAM banks (its pages are dealt round-robin over them)
-    GATHER_SLABS,      // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
-    STAGE_RECT,        // the staging cores' NoC rectangle (kv_stage::pack_rect), 0 when they are not one
+    FUSED_DEQUANT,       // scaled KV without sink: compute fuses tilize x scale (FP16 scale tiles)
+    STAGE_PAGES,         // KV staging CB pages per core, metadata included (0: no staging; see kv_stage)
+    STAGE_SLOT_BYTES,    // L1 stride of the staging slots
+    STAGE_NUM_CORES,     // cores holding staged rows (all of the op's cores)
+    CB_STAGE,            // the staging slots
+    STAGE_NUM_BANKS,     // kv's DRAM banks (its pages are dealt round-robin over them)
+    STAGE_L1_ALIGNMENT,  // kv_stage::Alignment
+    STAGE_DRAM_ALIGNMENT,
+    GATHER_SLABS,  // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
+    STAGE_RECT,    // the staging cores' NoC rectangle (kv_stage::pack_rect), 0 when they are not one
     END,
 };
 }  // namespace reader_ct_arg
@@ -300,6 +314,8 @@ enum : uint32_t {
     STAGE_NUM_CORES,
     CB_STAGE,
     STAGE_NUM_BANKS,
+    STAGE_L1_ALIGNMENT,
+    STAGE_DRAM_ALIGNMENT,
     END,
 };
 }  // namespace writer_ct_arg

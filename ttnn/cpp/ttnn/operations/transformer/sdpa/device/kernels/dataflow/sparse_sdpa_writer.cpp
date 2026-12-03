@@ -63,6 +63,9 @@ void kernel_main() {
     constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_CORES);
     constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_STAGE);
     constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_BANKS);
+    constexpr sparse_sdpa::kv_stage::Alignment stage_align{
+        get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_L1_ALIGNMENT),
+        get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_DRAM_ALIGNMENT)};
     constexpr auto out_args =
         TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
     // kv carries a RUNTIME tensor shape (T dim in common runtime args), so its accessor spans both arg streams.
@@ -198,9 +201,9 @@ void kernel_main() {
             namespace ks = sparse_sdpa::kv_stage;
             const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
             const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
-            const auto* list =
-                reinterpret_cast<const volatile tt_l1_ptr ks::BlockId*>(meta + ks::list_offset(stage_num_cores));
-            stage.slots = meta + ks::meta_bytes(stage_num_cores);
+            const auto* list = reinterpret_cast<const volatile tt_l1_ptr ks::BlockId*>(
+                meta + ks::list_offset(stage_num_cores, stage_align));
+            stage.slots = meta + ks::meta_bytes(stage_num_cores, stage_align);
             const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
             sparse_sdpa::wait_sem_at_least(plan_l1, 1);
             const uint32_t staged = sparse_sdpa::sem_value(plan_l1) - 1;
@@ -219,8 +222,9 @@ void kernel_main() {
                 // The staged gathers read other cores' copies: their coordinates, from the reader's common args (the
                 // reader left their address in the scratch slot before LIVE).
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::LIVE_SEMAPHORE_ID), 1);
-                Stage::init_coords(reinterpret_cast<const ks::Xy*>(
-                    *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta + ks::scratch_offset(stage_num_cores))));
+                Stage::init_coords(
+                    reinterpret_cast<const ks::Xy*>(*reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+                        meta + ks::scratch_offset(stage_num_cores, stage_align))));
             }
             stage.rows = staged * ks::BLOCK;
         }();

@@ -96,6 +96,9 @@ void kernel_main() {
     constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_CORES);
     constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_STAGE);
     constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_BANKS);
+    constexpr sparse_sdpa::kv_stage::Alignment stage_align{
+        get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_L1_ALIGNMENT),
+        get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_DRAM_ALIGNMENT)};
     constexpr uint32_t gather_slabs = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::GATHER_SLABS);
     constexpr uint32_t stage_rect = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_RECT);
 
@@ -151,20 +154,23 @@ void kernel_main() {
         [&]() __attribute__((cold, noinline)) {
             namespace ks = sparse_sdpa::kv_stage;
             constexpr uint32_t samplers = ks::sampling_cores(stage_num_cores);
-            using Plan = sparse_sdpa::
-                BlockPlan<samplers, ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run)>;
+            constexpr uint32_t sample_slot = ks::sample_slot_bytes(stage_align);
+            using Plan = sparse_sdpa::BlockPlan<
+                samplers,
+                sample_slot,
+                ks::cap_blocks(stage_pages, stage_slot_bytes, stage_num_cores, stage_run, stage_align)>;
             const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
             const uint32_t nblocks =
                 ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS));
             const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
-            const uint32_t list_l1 = meta + ks::list_offset(stage_num_cores);
+            const uint32_t list_l1 = meta + ks::list_offset(stage_num_cores, stage_align);
             volatile tt_l1_ptr ks::BlockId* list = reinterpret_cast<volatile tt_l1_ptr ks::BlockId*>(list_l1);
-            stage.slots = meta + ks::meta_bytes(stage_num_cores);
+            stage.slots = meta + ks::meta_bytes(stage_num_cores, stage_align);
             const uint32_t xy_l1 = get_common_arg_addr(stage_xy_arg);
             Stage::init_coords(reinterpret_cast<const ks::Xy*>(xy_l1));
             const uint64_t core0 = sparse_sdpa::noc_addr_at(Stage::coord[0], 0);
             if (core % sparse_sdpa::tuning::SAMPLER_STRIDE == 0) {
-                const uint32_t scratch = meta + ks::scratch_offset(stage_num_cores);
+                const uint32_t scratch = meta + ks::scratch_offset(stage_num_cores, stage_align);
                 volatile tt_l1_ptr uint32_t* slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
                 slot[0] = 0;
                 const uint32_t first = tok_start - (head_c0 != 0 ? 1u : 0u);
@@ -175,9 +181,7 @@ void kernel_main() {
                 }
                 sparse_sdpa::stores_processed(scratch);  // slot[0] is stored last
                 noc_async_write(
-                    scratch,
-                    core0 | (meta + (core / sparse_sdpa::tuning::SAMPLER_STRIDE) * ks::SLOT_BYTES),
-                    ks::SLOT_BYTES);
+                    scratch, core0 | (meta + (core / sparse_sdpa::tuning::SAMPLER_STRIDE) * sample_slot), sample_slot);
                 noc_async_write_barrier();
                 sparse_sdpa::inc_remote_sem(core0, ks::SAMPLES_SEMAPHORE_ID);
             }
@@ -186,7 +190,8 @@ void kernel_main() {
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), samplers);
                 const uint32_t staged = Plan::plan(meta, nblocks, list);
                 if (staged != 0) {
-                    sparse_sdpa::broadcast_plan<stage_num_cores, stage_rect>(list_l1, staged, Stage::coord);
+                    sparse_sdpa::broadcast_plan<stage_num_cores, stage_rect, stage_align.l1>(
+                        list_l1, staged, Stage::coord);
                 }
                 sparse_sdpa::broadcast_value<stage_num_cores, stage_rect>(plan_l1, staged + 1, Stage::coord);
             }
@@ -203,8 +208,9 @@ void kernel_main() {
                     stage_num_cores>(stage, kv, kv_batch_page_offset, list, staged, core, 0);
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
                 // For the writer, which builds its coordinates after LIVE.
-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + ks::scratch_offset(stage_num_cores)) = xy_l1;
-                sparse_sdpa::stores_processed(meta + ks::scratch_offset(stage_num_cores));
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    meta + ks::scratch_offset(stage_num_cores, stage_align)) = xy_l1;
+                sparse_sdpa::stores_processed(meta + ks::scratch_offset(stage_num_cores, stage_align));
                 sparse_sdpa::inc_remote_sem(core0, ks::STAGED_SEMAPHORE_ID);
                 const uint32_t live_l1 = get_semaphore(ks::LIVE_SEMAPHORE_ID);
                 if (core == 0) {
