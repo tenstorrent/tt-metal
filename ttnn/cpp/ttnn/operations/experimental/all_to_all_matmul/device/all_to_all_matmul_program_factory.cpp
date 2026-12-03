@@ -378,6 +378,20 @@ ProgramDescriptor build_chip_program(
             const CoreCoord rope_core = virt(topology.chips.at(dest.coord).ports[0]);
             rec[port_sender_dest::ROPE_X] = rope_core.x;
             rec[port_sender_dest::ROPE_Y] = rope_core.y;
+            if (dest.via.has_value()) {
+                const auto via_node = mesh_device->get_fabric_node_id(*dest.via);
+                const auto dir_in = tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_node, via_node);
+                const auto dir_on = tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, via_node, node);
+                TT_FATAL(
+                    via_node.mesh_id == node.mesh_id && dir_in.has_value() && dir_in == dir_on,
+                    "all_to_all_matmul: the long-way route {}->{}->{} does not continue straight ({} then {})",
+                    src_node.chip_id,
+                    via_node.chip_id,
+                    node.chip_id,
+                    dir_in.has_value() ? static_cast<int>(*dir_in) : -1,
+                    dir_on.has_value() ? static_cast<int>(*dir_on) : -1);
+                rec[port_sender_dest::VIA] = 1u + static_cast<uint32_t>(via_node.chip_id);
+            }
             args.insert(args.end(), rec.begin(), rec.end());
         }
         args.push_back(static_cast<uint32_t>(pw.readies.size()));

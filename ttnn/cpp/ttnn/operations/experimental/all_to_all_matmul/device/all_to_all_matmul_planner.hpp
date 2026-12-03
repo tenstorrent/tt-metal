@@ -60,6 +60,8 @@ struct ChipRoute {
     tt::tt_metal::distributed::MeshCoordinate prev{0, 0};
     std::array<bool, 2> has_peer{true, true};    // per direction: a neighbour exists (false only at the ends of a line)
     std::vector<int32_t> route;                  // per position t: kFwd / kBwd first-hop port, -1 at t == p
+    // Straight ring of 4: the antipode's position, whose heads are split over both directions (send_dir). -1: none.
+    int32_t anti = -1;
     std::array<std::vector<uint32_t>, 2> links;  // per direction: the first num_links forwarding link indices
     std::vector<tt::tt_metal::CoreCoord> ports;  // logical port core, by port_index(d, l); a direction without a
                                                  // neighbour keeps idle port cores so every chip has 2 * num_links
@@ -114,6 +116,8 @@ struct CoreWork {
 struct PortDest {
     tt::tt_metal::distributed::MeshCoordinate coord{0, 0};
     std::optional<uint32_t> ready_index;  // ready counter of this port for that chip (none: no data to it)
+    // split antipode, against the routing table: first hop to this neighbour, then on in the same direction
+    std::optional<tt::tt_metal::distributed::MeshCoordinate> via;
 };
 struct PortReady {
     uint32_t dest_index = 0;  // into PortWork::dests

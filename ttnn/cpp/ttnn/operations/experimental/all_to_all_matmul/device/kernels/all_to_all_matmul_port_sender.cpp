@@ -133,7 +133,27 @@ void kernel_main() {
             const uint32_t drec = dest_idx + DEST_WORDS * d;
             const uint16_t chip = static_cast<uint16_t>(get_arg_val<uint32_t>(drec + port_sender_dest::CHIP_ID));
             const uint16_t mesh = static_cast<uint16_t>(get_arg_val<uint32_t>(drec + port_sender_dest::MESH_ID));
-            route_to(img_hdr, chip, mesh);
+            const uint32_t via = get_arg_val<uint32_t>(drec + port_sender_dest::VIA);
+            if (via == 0) {
+                route_to(img_hdr, chip, mesh);
+            } else {
+                // Two hops straight on through the neighbour via - 1: route to it, then make its byte forward the
+                // way this chip's does and move the delivery to the destination's byte.
+                route_to(img_hdr, static_cast<uint16_t>(via - 1), mesh);
+                tt_l1_ptr routing_l1_info_t* rt = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+                const uint32_t xs = rt->mesh_x_size;
+                const uint32_t ys = rt->mesh_y_size;
+                volatile uint8_t* rb = img_hdr->route_buffer;
+                const uint8_t act_y = rb[rt->my_mesh_coord_y];
+                if (act_y != 0) {
+                    rb[(via - 1) / xs] = act_y;
+                    rb[chip / xs] = 0;
+                } else {
+                    rb[ys + (via - 1) % xs] = rb[ys + rt->my_mesh_coord_x];
+                    rb[ys + chip % xs] = Routing2DCodec::ACTION_LOCAL_DELIVER;
+                }
+                img_hdr->dst_start_node_id = (static_cast<uint32_t>(mesh) << 16) | chip;
+            }
             for (uint32_t i = 0; i < hdrs_per_dest; ++i) {
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* h = PacketHeaderPool::allocate_header();
                 hdrs[d * hdrs_per_dest + i] = h;
