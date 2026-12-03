@@ -465,9 +465,29 @@ def do_look():
           "crops/text.mp4 crops/leaves.mp4 crops/text-frames.png crops/leaves-frames.png crops/text-slices.png")
 
 
+def do_brief():  # one compact line of the first rows, for a progress note (numbers only)
+    res = json.loads((X / "rows" / "rows-split.json").read_text())
+    arms = {k: v for k, v in res["arms"].items() if "missing" not in v}
+    one = arms.get("one pass 4")
+    j = lambda f: "; ".join(f"{k} {f(a)}" for k, a in arms.items())  # noqa: E731
+    four = lambda a, b, r: "/".join(f"{a['export'][str(t)][b][r]:.2f}" for t in FRAMES)  # noqa: E731
+    out = ["task #1249 first rows, numbers only, before the look (every time is blx04's; none measured on a Beanfield box). "
+           "Seconds per clip: " + j(lambda a: f"{a['cost']['render_s']} ({a['cost']['line']})") + ".",
+           "Hair-scale share of the start picture, fur window, frames 0/8/24/120: " + j(lambda a: four(a, "hair", "fur")) + ".",
+           "Whole frame: " + j(lambda a: four(a, "hair", "whole")) + ".",
+           "Edge-scale share, fur window: " + j(lambda a: four(a, "edge", "fur")) + ".",
+           "Luma offset (grey levels): " + j(lambda a: "/".join(f"{a['luma'][str(t)]:+.1f}" for t in FRAMES)) + ".",
+           "Sign-text flicker: " + j(lambda a: f"{a['text']['static']}" + (f" (x{a['text']['static'] / one['text']['static']:.2f})" if one and a is not one else "")) + ".",
+           "Last frame against the last picture: " + j(lambda a: f"{a['last'][str(a['last']['last_frame'])]['psnr']} dB, {a['last'][str(a['last']['last_frame'])]['offset']:+.1f}") + ".",
+           "Missing: " + (", ".join(k for k, v in res["arms"].items() if "missing" in v) or "none") + ". The look and the pick follow."]
+    print(" ".join(out))
+
+
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
     if what in ("rows", "all"):
         do_rows()
     if what in ("look", "all"):
         do_look()
+    if what == "brief":
+        do_brief()
