@@ -7,6 +7,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <cstdint>
 
@@ -100,7 +101,7 @@ bool socket_is_fully_per_core(const SocketConfig& config);
 // MeshBuffer::create does. TT_FATALs when this rank does not drive that device, since it could not resolve the
 // buffer's address.
 std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
-    const MeshBufferConfig& mesh_buffer_config,
+    const ReplicatedBufferConfig& replicated_config,
     const DeviceLocalBufferConfig& device_local_config,
     MeshDevice& mesh_device,
     const MeshCoordinate& device_coord);
