@@ -5,6 +5,69 @@ clip; never rewritten). Working data: `/home/smarton/fasth3/data/t1123/` (ledger
 Tree: ltx-rt `2c54fa19e0ee180289df918657bcdc39161b0286` (copy `data/t1123/tree-2c54fa19e0ee`), build
 `637749d9365e50e6d6606036abca19e6577b39b5`.
 
+# RUN 4368 (written 20:45 PST 12-02): ARM v1nhf read, the page, the add-on answer; the task ends here
+
+**State: done. Nothing of this task runs (`ttp detach --list`: every job ended). Two rows are not rendered and go to
+a follow-up task (below).**
+
+- **ARM v1nhf (ErosMax full file v1n + HyperFlow v1.0, 8 forwards, all dense, four speed defaults off): not clean by
+  RULE.txt, on the hedgehog cell's blur only.** Clips written 20:13 PST 12-02, blx04 job 329 (device files job
+  320; the notify's "20:10 PST" is 3 minutes early). The reading is in TABLE.txt, ARM v1nhf (lines 302-380); TABLE.txt wins over this note.
+  - Hedgehog (ex4, seed 44): region A change / detail 2.60 / 150 (clean end 6.48 / 412; shimmer end 2.09 / 156; the
+    same stack at 49 forwards 0.56 / 147; v1nlx 1.26 / 200). Region B 0.27 / 113 (clean end 0.18 / 208; shimmer end
+    0.53 / 115; full steps 0.18 / 115; v1nlx 0.25 / 164). The fur is as soft as ErosMax at full steps: the adapter
+    does not add the softness. No shimmer seen on the still sign; no flicker in the crop frames. The start scene and
+    the readable sign hold all 243 frames. Mean luma -4.7 at frame 120 (full steps -2.9; v1nlx -6.0); the highlights
+    are 7.8 grey levels darker at frame 120 (with LightX2V it was the shadows). Device: 28.6 s of denoise,
+    3.50-3.74 s a forward.
+  - Alley (text, seed 6): not blurry (A 6.89 / 398, B 4.65 / 149; full steps A 5.94 / 232, B 3.44 / 125). Shimmer
+    unclear: the camera moves; the blue door's planks show thin lines in |f121 - f120| (the place to watch in the
+    pair, with the balcony). It is the plain white alley of full steps, without v1nlx's pale relief-textured walls.
+    Mean luma -4.6 at frame 120 (full steps +2.2). Device: 30.5 s of denoise.
+  - The numbers picked no verdict; the verdict is from the crops (`crops/adapters/v1n-*.png`, `chains/look-v1nhf.log`).
+    An AI read stills and crops; nobody watched the clips in motion.
+- **All four adapter arms are now read and none is clean** (s3m025lx, s3m025hf, v1nlx, v1nhf). So no note went to
+  sulphur in this run or any earlier one: an arm is told to sulphur only on the verdict `clean`.
+- Files changed in the output folder: TABLE.txt (ARM v1nhf added, NOT RENDERED YET rewritten; the copy from before is
+  `/home/smarton/fasth3/data/t1123/TABLE.before-run4368.txt`; sha256 now e14923dab1da447b...), README.txt (lists the
+  page, the add-on answer and the `beside` copies; ae9a05f7df93fdbd...), SPEED-DEFAULTS.txt (the v1n rows, by
+  `speed1123.py --write`; 245ec8b7378145dc...), numbers-adapters-v1n.json.
+- **The page [cell `page`]:** `/home/smarton/fasth3/private/lightx2v-10eros/pages/index.html` (770266a35e78f051...),
+  built by `tt-project/t1123/page1123.py`: 34 cards, 0 missing files; per scene every stack at full steps, with
+  LightX2V at 4 and with HyperFlow at 8; each clip has its difference video directly below it and its render date,
+  box, release and source (the model accuracy method). It judges nothing. Clips of tasks #1140 and #1143 and the chat
+  agent's front-door clips are copies under `clips/beside/` (135 M) and `diff/beside/` (400 M); they were not rendered
+  or judged here. Rebuild: `cd <a scratch dir> && tt-project/harness/bin/fasth3-cpu python3 -I
+  /home/smarton/fasth3/tt-metal/tt-project/t1123/page1123.py`.
+- **ErosMax as an add-on to Sulphur 3 [cell `erosmax-on-s3`]:** `ADDON-EROSMAX.txt` (f96ea94416824954...), from
+  `tt-project/t1123/addon1123.py` (record `/home/smarton/fasth3/data/t1123/check/addon-erosmax.json`): headers of
+  `s3.safetensors` (532 tensors) and `v1n.safetensors` (534) and 4 blocks of up to 262144 values a shared tensor.
+  All 532 shared tensors differ; sampled |ErosMax - Sulphur 3| / |Sulphur 3| is 2.2 % outside the AdaLN linear
+  weights (MLP 2.5 %, attention 2.4 %); the AdaLN columns as stored are 1.9 times their own size apart while their
+  answers differ 3.3 % in the median (`check/adaln1123.json`); ErosMax alone has `adaln_basis` and `adaln_mean`.
+  So ErosMax is a second whole model, not a small add-on like Mystic: a checkbox "ErosMax" means loading its file.
+  **No difference file was built and no partial strength was rendered**; low rank was not measured.
+- Told: `ttp note` at 20:39 PST, `ttp notify` (normal) at 20:39 PST (queued; it goes out when the run ends),
+  obligation progress on o408, o379, o426, o425, o423 at 20:40 PST. No receipt on any: no arm is clean, so the
+  orders they track are not met. The stamps written inside those texts (20:42, 20:45 PST) and TABLE.txt's "20:25 PST"
+  run up to 5 minutes ahead of the host clock; the times in this line are the clock's.
+- Clean-up: `progress1123` stopped by `ttp detach --stop` about 20:27 PST (it was mine). The sequence itself removed
+  at 20:14 PST the v1n HyperFlow weight-cache leaf (63 G), `h3-layout/v1n` (62 G) and `dit_cache-v1n` (see
+  `chains/seq.log`). `/home` had 557 G free after. The scratch dir `/tmp/t1123-r4368.7sHvNw` is removed at hand-off.
+- Device jobs: 13 of the cap of 14, all on blx04's broker, each `--preemptable`, 600 s: 160, 183, 228 (Mystic 1.0 on
+  Sulphur 3), 172, 194 (Mystic 0.25 on Sulphur 3), 242, 268 (s3m025lx), 257, 287 (s3m025hf), 299, 314 (v1nlx), 320,
+  329 (v1nhf).
+- **Cells of the spec's last `cells:` line.** Finished: erosmax-8-ex4, erosmax-4-ex4, erosmax-8-text, erosmax-4-text
+  (rows v1nhf, v1nlx; the low-step file's front-door clips are shown beside, not rendered again), h3-lx4-ex4,
+  h3-hf8-ex4, h3-lx4-text, h3-hf8-text (front-door clips shown beside on the page, not rendered again, per the
+  03:10 PST update), mystic-on-s3 (s3m025lx, s3m025hf), mystic-full-on-s3-ex4, mystic-full-on-s3-alley, page,
+  erosmax-on-s3. Not run: erosmax-mystic-8-ex4, erosmax-mystic-4-ex4, erosmax-mystic-8-text, erosmax-mystic-4-text,
+  both-on-s3 (rows v1nm025hf, v1nm025lx: they need 4 device jobs and 1 was left under the cap), sulphur-note (no arm
+  is clean).
+- **Left for the follow-up task** (its spec is in FINAL-DRAFT.md and in this run's result.json): rows v1nm025lx and
+  v1nm025hf, ErosMax full + Mystic 0.25 (`/home/sulphur/models/v1/v1nm025.safetensors`) with LightX2V at 4 and
+  HyperFlow at 8. `chains/hybrid-v1nm025.rc` is 1 on purpose: the base for that row must be built first.
+
 # RUN 4356 (written 19:45 PST 12-02): a second wake with nothing new to read; then RUN 4351 and RUN 4340 below
 
 - Woken at 19:37 PST while the probe still said not yet (no `chains/look-v1nhf.rc`). **Nothing was read or judged in
