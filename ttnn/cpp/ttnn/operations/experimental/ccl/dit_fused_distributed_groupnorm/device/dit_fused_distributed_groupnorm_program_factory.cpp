@@ -100,15 +100,16 @@ constexpr const char* BETA_TENSOR = "beta";
 constexpr const char* INPUT_MASK_TENSOR = "input_mask";
 constexpr const char* STATS_DRAM_TENSOR = "stats_dram";
 
-// Sets every run arg that depends on the input's spatial size, at program creation and on every
-// program cache hit. Each group column's Ht tile rows are split over its num_virtual_rows cores in
-// order, the first Ht % num_virtual_rows of them taking one row more than the others. The first
-// core of each column, which holds tile-row slot 0, runs the sender reader, the others the
-// receiver reader.
+// Sets every run arg that depends on the input's spatial size, and the caller's
+// padded_to_real_ratio, at program creation and on every program cache hit. Each group column's Ht
+// tile rows are split over its num_virtual_rows cores in order, the first Ht % num_virtual_rows of
+// them taking one row more than the others. The first core of each column, which holds tile-row
+// slot 0, runs the sender reader, the others the receiver reader.
 void set_size_run_args(
     const DitFusedDistributedGroupnormGrid& grid,
     const Tensor& input,
     uint32_t num_channels_per_group,
+    float padded_to_real_ratio,
     KernelRunArgs& reader_sender,
     KernelRunArgs& reader_receiver,
     KernelRunArgs& writer,
@@ -153,6 +154,10 @@ void set_size_run_args(
     reader_sender.common_runtime_arg_values["num_tall_cores"] = num_tall_cores;
     reader_sender.common_runtime_arg_values["num_mcast_cores"] = num_virtual_rows;
     reader_sender.common_runtime_arg_values["pad_stats_scale"] = pad_stats_scale;
+    // When the caller padded the spatial extent with zeros of its own, such as an image extended to
+    // split evenly over the devices, the statistics merged over all devices cover the padded extent.
+    // The sender corrects them once, after the last merge.
+    reader_sender.common_runtime_arg_values["mesh_pad_stats_scale"] = std::bit_cast<uint32_t>(padded_to_real_ratio);
 
     const uint32_t num_reduction_cores = grid.num_virtual_cols * num_virtual_rows;
     const std::vector<CoreCoord> cores = grid_to_cores(
@@ -579,7 +584,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
     const std::vector<std::string> reader_common_size_args = {"pad_row_first_page", "pad_row_valid_rows"};
     const std::vector<std::string> sender_common_size_args = {
-        "base_rows", "num_tall_cores", "num_mcast_cores", "pad_stats_scale"};
+        "base_rows", "num_tall_cores", "num_mcast_cores", "pad_stats_scale", "mesh_pad_stats_scale"};
     const std::vector<std::string> reader_core_size_args = {
         "per_core_M", "block_h", "num_tiles_per_batch", "num_rows_per_group"};
     const std::vector<std::string> writer_core_size_args = {"block_h", "num_tiles_per_batch"};
@@ -1147,6 +1152,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         grid_choice,
         input_tensor,
         num_channels_per_group,
+        args.padded_to_real_ratio,
         reader_sender_run_args,
         reader_receiver_run_args,
         writer_run_args,
@@ -1380,6 +1386,7 @@ ProgramRunArgs DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime
         grid,
         input,
         input.padded_shape()[-1] / operation_attributes.num_groups,
+        operation_attributes.padded_to_real_ratio,
         reader_sender,
         reader_receiver,
         writer,
