@@ -91,6 +91,7 @@ struct CombinePlan {
     uint32_t row_elements = 0;    // row width, bf16 elements (W)
     uint32_t top_k = 0;           // the router's top-k: the rows every real token gets (written out after the last)
     RowSlot row_slot;
+    uint32_t row_pieces = 1;  // fabric packets a row (split rows: 2 when the payload holds half a row + the trailer)
     StateLayout state;
     uint32_t accumulator_count = 0;              // accumulators a chip (A)
     uint32_t max_tokens_per_accumulator = 0;     // home tokens an accumulator sums at most (ceil(S / A))
