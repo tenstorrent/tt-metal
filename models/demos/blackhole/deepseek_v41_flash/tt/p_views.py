@@ -825,3 +825,100 @@ class RingCarryLoader:
         for t in (self.st8, self.st16, self.gath, self.ids_g, self.ids_w):
             if t is not None and t.is_allocated():
                 self.ttnn.deallocate(t)
+
+
+def switch_halo_on() -> bool:
+    """PONE_STORE_SWITCH_HALO=1 (coordinator 12-03, default off; wire turns it on in the PONE composition after its G1): a request's
+    final carry is also kept in the store's per-user bf16 switch halos, and a resume of that user at that point (a user switch back)
+    loads P's window from them exactly instead of the fp8 rings."""
+    import os
+
+    return os.environ.get("PONE_STORE_SWITCH_HALO", "0") == "1"
+
+
+class SwitchHalos:
+    """Per-user bf16 window halos for exact user switches (coordinator 12-03 (b)): one slot per user (B users) x layer, the 128 window
+    rows [c - 128, c) of a suspended request in natural order (P's carry format, bf16: exact), [1, 1, B x NL x 128, 512] bf16
+    ROW_MAJOR on every chip, allocated here (before rel7's capture). save: the final carry's rows (natural or snapshot order: the
+    rows land at their natural place) -> the slot (copy_offs, ids as data); load: the slot -> P's ring rows p % 192 (copy_offs, the
+    slot's start in the id header). Host bookkeeping ``held[(user, layer)] = c``. Size: B x NL x 128 KiB a chip (B 16, NL 21: 42 MiB).
+    """
+
+    W = 128
+
+    def __init__(self, store, layers, users, p_ring=192):
+        ttnn = store.ttnn
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import HDR
+
+        self.ttnn, self.store, self.HDR, self.P = ttnn, store, HDR, int(p_ring)
+        self.layers = [int(L) for L in layers]
+        self.li = {L: i for i, L in enumerate(self.layers)}
+        self.B = int(users)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.buf = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, self.B * len(self.layers) * self.W, ROW_B]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            store.md,
+            dram,
+        )
+        self.ids_s = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, HDR + self.W]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, store.md, dram
+        )
+        self.ids_l = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, HDR + self.W]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, store.md, dram
+        )
+        self.held = {}
+
+    def bytes_per_chip(self):
+        return self.B * len(self.layers) * self.W * 2 * ROW_B
+
+    def _base(self, user, layer):
+        return (int(user) * len(self.layers) + self.li[int(layer)]) * self.W
+
+    def _put(self, t, src0, dst):
+        w = torch.cat([torch.zeros(self.HDR, dtype=torch.long), dst])
+        w[0] = int(src0)
+        self.ttnn.copy_host_to_device_tensor(self.store._host(w.reshape(1, -1).to(torch.int32), dims=(None, None)), t)
+
+    def save(self, user, layer, rows_t, end, order="natural"):
+        """``rows_t`` [1, 1, 128, 512] bf16 on every chip: positions [end - 128, end) in ``order`` (p_store.carry_positions)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import carry_positions, copy_offs
+
+        if int(layer) not in self.li:
+            return False
+        pos = carry_positions(int(end), order)
+        nat = pos - (int(end) - self.W)  # (each row's natural index)
+        dst = torch.where(pos >= 0, self._base(user, layer) + nat, torch.full_like(pos, SKIP))
+        self._put(self.ids_s, 0, dst)
+        copy_offs(self.buf, rows_t, self.ids_s, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
+        self.held[(int(user), int(layer))] = int(end)
+        return True
+
+    def holds(self, user, layer, h):
+        return self.held.get((int(user), int(layer))) == int(h)
+
+    def load(self, user, layer, h, ring_t):
+        """the slot of (user, layer) holding [h - 128, h) -> P's ring rows p % 192 (every chip)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_offs
+
+        assert self.holds(user, layer, h), (user, layer, h, self.held.get((int(user), int(layer))))
+        p = int(h) - self.W + torch.arange(self.W)
+        dst = torch.where(p >= 0, p % self.P, torch.full_like(p, SKIP))
+        self._put(self.ids_l, self._base(user, layer), dst)
+        copy_offs(ring_t, self.buf, self.ids_l, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
+
+    def warm(self, rows_t, ring_t):
+        """save / load programs (all ids SKIP: nothing moves), before rel7's first capture."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import copy_offs
+
+        skip = torch.full((self.W,), SKIP, dtype=torch.long)
+        self._put(self.ids_s, 0, skip)
+        copy_offs(self.buf, rows_t, self.ids_s, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
+        self._put(self.ids_l, 0, skip)
+        copy_offs(ring_t, self.buf, self.ids_l, self.W, base=0, n_cores=min(64, self.W), row_b=2 * ROW_B)
+
+    def free(self):
+        for t in (self.buf, self.ids_s, self.ids_l):
+            if t is not None and t.is_allocated():
+                self.ttnn.deallocate(t)

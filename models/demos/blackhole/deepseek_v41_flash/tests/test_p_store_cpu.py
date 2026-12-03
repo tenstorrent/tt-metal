@@ -2047,3 +2047,47 @@ def test_ring_carry_loader_exact_rows(fk, monkeypatch, h):
         got = ring.d[k].reshape(192, 8)
         for i, p in enumerate(range(h - 128, h)):
             assert torch.equal(got[p % 192], nat[i]), (k, p)
+
+
+@pytest.mark.parametrize("order", ["natural", "snapshot"])
+@pytest.mark.parametrize("h", [512, 6144 + 512, 100 * 64])
+def test_switch_halos_exact(fk, monkeypatch, order, h):
+    """PONE_STORE_SWITCH_HALO=1: put_carry (natural or snapshot order) also keeps the bf16 rows in the user's switch halo slot; a switch
+    back loads P's ring rows p % 192 from it exactly (every chip); other users' / layers' slots untouched; nothing allocated
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    _stub_p_window(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_offs", _fake_copy_offs(fk))
+    monkeypatch.setenv("PONE_STORE_SWITCH_HALO", "1")
+    U, b, L = 2, 5, 7
+    d = _dmodel(fk, U, True, R=288)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    sh = PV.SwitchHalos(st, layers=list(range(21)), users=8)
+    assert sh.bytes_per_chip() == 8 * 21 * 128 * 1024
+    ring = fk._dev([1, 1, 192, 512], {k: torch.full((192, 8), -9.0) for k in fk._keys()}, "bf16", "rm")
+    sh.warm(_rep(fk, torch.zeros(128, 8), [1, 1, 128, 512]), ring)
+    st.attach_switch_halos(sh)
+    nat = torch.stack([torch.full((8,), float(p) + 0.375) for p in range(h - 128, h)])
+    rows = nat.clone()
+    if order == "snapshot":
+        for i, p in enumerate(range(h - 128, h)):
+            rows[p % 128] = nat[i]
+    st.bind(b, None, 0, h)
+    st.put_carry(L, _rep(fk, rows, [1, 1, 128, 512]), h, order=order)
+    st.put_carry(30, _rep(fk, rows, [1, 1, 128, 512]), h, order=order)  # (a layer outside the halos' list: not kept)
+    st.finish()
+    assert sh.holds(b, L, h) and not sh.holds(b, L, h + 64) and (b, 30) not in sh.held
+    live = set(fk.live)
+    sh.load(b, L, h, ring)
+    assert set(fk.live) == live
+    for k in ring.d:
+        got = ring.d[k].reshape(192, 8)
+        for i, p in enumerate(range(h - 128, h)):
+            if p >= 0:
+                assert torch.equal(got[p % 192], nat[i]), (k, p)
+    base = sh._base(b, L)
+    other = torch.ones(sh.buf.d[(0, 0)].reshape(-1, 8).shape[0], dtype=torch.bool)
+    other[base : base + 128] = False
+    assert bool((sh.buf.d[(0, 0)].reshape(-1, 8)[other] != nat[0]).all())

@@ -373,8 +373,14 @@ def load_window_carry(windows, layers, h: int, store, rows=None) -> int:
     n = 0
     for L in layers:
         wc = windows[int(L)]
-        if rows is not None and int(L) in rows:
+        sh = getattr(store, "switch_halos", None)
+        user = store._bound().user if store.binding is not None else None
+        if rows is not None and int(L) in rows:  # (an APC hit: the restored bf16 halo records, exact)
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load_rows(rows[L], int(h), ring_t))
+        elif (
+            sh is not None and user is not None and sh.holds(user, int(L), int(h))
+        ):  # (a switch back: the bf16 switch halo, exact)
+            wc.load_ring_device(int(h), lambda ring_t, L=int(L): sh.load(user, L, int(h), ring_t))
         else:
             wc.load_ring_device(int(h), lambda ring_t, L=int(L): ld.load(L, int(h), ring_t))
         n += 1

@@ -390,6 +390,31 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     store.attach_key_block(
         kblock
     )  # (run B's key writes place rel7's keys in P's block layout; INDEX_K_SOURCE=store reads it)
+    shalo = None
+    if SWITCH:  # (one slot a user: U x rows users, every layer P computes; persistent + warmed before any capture)
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import SwitchHalos
+
+        shalo = SwitchHalos(store, layers=LAYERS, users=U * R_)
+        rep = ttnn.ReplicateTensorToMesh(mesh_device)
+        z128 = ttnn.from_torch(
+            torch.zeros(1, 1, 128, 512),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep,
+        )
+        z192 = ttnn.from_torch(
+            torch.zeros(1, 1, 192, 512),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep,
+        )
+        shalo.warm(z128, z192)
+        ttnn.deallocate(z128)
+        ttnn.deallocate(z192)
+        store.attach_switch_halos(shalo)
+        res["switch_halo_mib_per_chip"] = round(shalo.bytes_per_chip() / 2**20, 3)
     if KBLOCK:
         monkeypatch.setenv("DS41_INDEX_K_SOURCE", "store")
         settings.refresh()
@@ -612,6 +637,20 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             rows = torch.tensor([p % 192 for p in range(h - 128, h)])
             ex[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
         res["ring_load_exact_rows"] = {str(k): v for k, v in ex.items()}
+        if (
+            shalo is not None
+        ):  # (a switch away (run B's final carries saved) and back: P's ring rows == run B's own (cold) ring rows)
+            sw = model.new_state(MAXSEQ)
+            swr = {}
+            for L in LAYERS:
+                sw.window[L].load_ring_device(h, lambda rt, L=L: shalo.load(USER, L, h, rt))
+                model.sync()
+                a, bb = sb.window[L].ring.host_rows(), sw.window[L].ring.host_rows()
+                rows = torch.tensor([p % 192 for p in range(h - 128, h)])
+                swr[L] = all(bool(torch.equal(a[k][rows], bb[k][rows])) for k in (0, R_ * C_ - 1))
+            res["switch_back_eq_cold"] = {str(k): v for k, v in swr.items()}
+            ex.update({f"switch{k}": v for k, v in swr.items()})
+            sw.free()
         sx.free()
         sxr.free()
         store.finish()
@@ -976,6 +1015,9 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if kblock is not None:
         store.attach_key_block(None)
         kblock.free()
+    if shalo is not None:
+        store.attach_switch_halos(None)
+        shalo.free()
     store.free()
     assert ok, res
 

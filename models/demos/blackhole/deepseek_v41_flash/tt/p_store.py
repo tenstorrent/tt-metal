@@ -407,6 +407,7 @@ class PagedPStore(Store):
         self.kv_cache = None  # (D1 (a): attach_kv_cache)
         self.key_block = None  # (ST2-P3: attach_key_block)
         self.ring_loader = None  # (ST-3: attach_ring_loader)
+        self.switch_halos = None  # (exact user switches: attach_switch_halos)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
@@ -775,6 +776,11 @@ class PagedPStore(Store):
         assert self.key_cache is not None, "key_view: no KeyCache attached (attach_key_cache)"
         return self.key_cache.view(int(layer))
 
+    def attach_switch_halos(self, sh):
+        """p_views.SwitchHalos (PONE_STORE_SWITCH_HALO=1): every put_carry also keeps the bf16 rows per user, and a resume of that user at
+        that point loads P's window from them (store_api.load_window_carry). None: off."""
+        self.switch_halos = sh
+
     def attach_ring_loader(self, ld):
         """p_views.RingCarryLoader (ST-3): P's window carry at a resume point read from the user's rings on device. None: off."""
         self.ring_loader = ld
@@ -931,6 +937,12 @@ class PagedPStore(Store):
     def put_carry(self, layer, rows, end, order="natural"):
         t = time.perf_counter()
         try:
+            sh = self.switch_halos  # (PONE_STORE_SWITCH_HALO: the same bf16 rows kept for an exact switch back)
+            if sh is not None:
+                from models.demos.blackhole.deepseek_v41_flash.tt.p_views import switch_halo_on
+
+                if switch_halo_on():
+                    sh.save(self._bound().user, int(layer), rows, int(end), order)
             return self._put_carry_body(layer, rows, end, order)
         finally:
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
