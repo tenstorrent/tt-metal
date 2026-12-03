@@ -2334,7 +2334,8 @@ class PreviewLayer(Module):
                     s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
                                                   gather=self.layout.tp_gather_cols if fin else None,
                                                   direct=COLSPLIT["direct"], pair=pair, defer=defer,
-                                                  deep=deep, v3ss=bool(a36k.A36["postv3ss"]))  # fmt: skip
+                                                  deep=deep, v3ss=bool(a36k.A36["postv3ss"]),
+                                                  rbatch=bool(a36k.A36["postrb"]))  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma) + ((pair,) if pair in ("v2", "v3") else
                                                                 ("pair",) if pair else ())  # fmt: skip
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
@@ -2372,7 +2373,9 @@ class PreviewLayer(Module):
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
-                    if deep:  # a42: the deep CBs off first
+                    if a36k.A36["postrb"]:  # a42: the batched data movement off first
+                        a36k.A36["postrb"] = False
+                    elif deep:  # a42: the deep CBs off first
                         a36k.A36["postdeep"] = False
                     elif pair:  # a36: that variant off from then on
                         a36k.A36[{"v2": "postv2", "v3": "postv3"}.get(pair, "postpair")] = False

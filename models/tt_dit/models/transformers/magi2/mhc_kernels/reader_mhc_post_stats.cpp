@@ -157,6 +157,23 @@ void kernel_main() {
         cbcol.push_back(N_COEF);
 #endif
 
+#if MHC_PRB
+        // a42 "postrb": the unit's CC column positions under one read barrier (CB_X / CB_Y hold two units)
+        cbx.reserve_back(CC * N);
+        cby.reserve_back(CC);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            const uint32_t c = q * CC + cl;
+            for (uint32_t i = 0; i < N; ++i) {
+                noc.async_read(s_x, cbx, x_page, {.page_id = (r * N + i) * CT + c},
+                               {.offset_bytes = (cl * N + i) * x_page});
+            }
+            noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = cl * y_page});
+        }
+        noc.async_read_barrier();
+        cbx.push_back(CC * N);
+        cby.push_back(CC);
+        if (false)
+#endif
         for (uint32_t cl = 0; cl < CC; ++cl) {
             const uint32_t c = q * CC + cl;
             cbx.reserve_back(N);

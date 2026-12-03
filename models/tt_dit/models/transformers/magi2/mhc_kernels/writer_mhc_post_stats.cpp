@@ -37,6 +37,20 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out), cbp(cb_part);
     for (uint32_t r = j; r < RT; r += J) {
+#if MHC_PRB
+        // a42 "postrb": the unit's CC x N new tiles under one write barrier (CB_OUT holds two units)
+        cbo.wait_front(CC * N);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            const uint32_t c = q * CC + cl;
+            for (uint32_t o = 0; o < N; ++o) {
+                noc.async_write(cbo, s_out, out_page, {.offset_bytes = (cl * N + o) * out_page},
+                                {.page_id = (r * N + o) * CT + c});
+            }
+        }
+        noc.async_write_barrier();
+        cbo.pop_front(CC * N);
+        if (false)
+#endif
         for (uint32_t cl = 0; cl < CC; ++cl) {
             const uint32_t c = q * CC + cl;
             cbo.wait_front(N);
