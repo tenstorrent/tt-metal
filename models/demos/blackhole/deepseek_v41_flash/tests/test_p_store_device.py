@@ -496,6 +496,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
             kblock.set_gathers(lambda t: pccl2.all_gather(t, 2, TP2), lambda t: pccl2.all_gather(t, 2, SP2))
             kblock.warm_rebuild()
+            if RBATCH:
+                kblock.warm_rebuild_all()
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -1258,7 +1260,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         ):  # (the KV views both ways, the keys alone: host enqueue and synced, PSTORE_REPS reps; the store still bound at h)
             rt_ = {}
             for _rep_i in range(max(3, int(os.environ.get("PSTORE_REPS", "3")))):
-                for how in ("kv_per_source", "kv_batch", "keys_per_owner"):
+                for how in ("kv_per_source", "kv_batch", "keys_per_owner", "keys_batch"):
                     model.sync()
                     t = time.perf_counter()
                     if how == "kv_batch":
@@ -1266,6 +1268,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                     elif how == "kv_per_source":
                         for L in sorted(kvcache.buf):
                             kvcache.rebuild(L, h)
+                    elif how == "keys_batch":
+                        kblock.rebuild_all(h)
                     else:
                         for L in sorted(kblock.buf):
                             kblock.rebuild(L, h)
@@ -1283,7 +1287,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             logger.info(f"PSTORE {ID}: rebuild at h={h} timing {res['rebuild_timing_ms']}")
         sfin = store.finish()
         res["rebuild_stats"] = {
-            k: v for k, v in sfin.items() if k.startswith("host_ms_") and "rebuild" in k or k == "rebuild_kv_pieces"
+            k: v for k, v in sfin.items() if k.startswith("host_ms_") and "rebuild" in k or k.endswith("_pieces")
         }
         res["rebuild_equal"] = rb
         ok &= all(rb.values())

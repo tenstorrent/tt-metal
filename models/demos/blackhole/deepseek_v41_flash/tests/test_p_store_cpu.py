@@ -1903,6 +1903,76 @@ def test_block_key_cache_rebuild_at_bind(fk, monkeypatch, h):
     st.finish()
 
 
+@pytest.mark.parametrize("cap", [None, "1024"])
+@pytest.mark.parametrize("pieces", [None, "512,1024"])
+@pytest.mark.parametrize("h", [1024, 3072, 6144 + 512])
+def test_block_key_cache_rebuild_all_equal_rebuild(fk, monkeypatch, h, pieces, cap):
+    """PONE_STORE_REBUILD_BATCH=1: BlockKeyCache.rebuild_all (a ratio's owners together, pieces sized to what is left, groups capped by
+    PONE_STORE_REBUILD_KEY_CAP) leaves every owner's rows of entries < h / r EXACTLY as rebuild an owner does (through the store's bind
+    at h); one copy_multi a group piece; nothing stays allocated; warm_rebuild_all moves nothing"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    for k_, v_ in (("PONE_STORE_REBUILD_KEY_PIECES", pieces), ("PONE_STORE_REBUILD_KEY_CAP", cap)):
+        if v_ is None:
+            monkeypatch.delenv(k_, raising=False)
+        else:
+            monkeypatch.setenv(k_, v_)
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    U, b, S, S_g = 2, 5, 1024, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    kb = PV.BlockKeyCache(st, S_g, 8192)
+    kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+    kb.warm()
+    kb.warm_rebuild()
+    snap = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
+    kb.warm_rebuild_all()
+    assert all(torch.equal(kb.view(L).d[k], snap[L][k]) for L in kb.buf for k in snap[L])  # (warm: nothing moves)
+    st.attach_key_block(kb)
+    n_tok = 8 * S
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            t = _rep(fk, _key_rows(L, lo, lo + S, S, r), [1, 1, S // r, 128])
+            store_api.publish(("keys", L), t, lo, lo + S)
+            fk.deallocate(t)
+    st.finish()
+    want = {L: {k: v.clone() for k, v in kb.view(L).d.items()} for L in kb.buf}
+    for L in kb.buf:
+        for k in kb.view(L).d:
+            kb.view(L).d[k].fill_(SENT)
+    live = set(fk.live)
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    fk.calls.clear()
+    st.bind(
+        b, None, h, n_tok
+    )  # (the resume: rebuild_views -> rebuild_all of both view kinds; no KVCache attached here)
+    assert set(fk.live) == live
+    cm = [c for c in fk.calls if c[0] == "copy_multi"]
+    stats = st.finish()
+    assert stats["rebuild_key_pieces"] == len(cm) >= 1, (stats, cm)
+    if cap is None:  # (the 3 ratio-2 owners share their pieces: K = 3 at least once)
+        assert any(c[1] == 3 for c in cm), cm
+    else:
+        assert all(c[1] == 1 for c in cm), cm
+    for L in kb.buf:
+        r = PS.SRC_RATIO[L]
+        E = h // r
+        q, row = PV.block_rows(torch.arange(E), S_g, ROWS, r)
+        for k in kb.view(L).d:
+            got, w = kb.view(L).d[k].reshape(-1, 128), want[L][k].reshape(-1, 128)
+            rows = row[q == k[0]]
+            assert torch.equal(got[rows], w[rows]), (L, k)
+
+
 def test_bind_at_h_rebuilds_views_and_resume_gate(fk, monkeypatch):
     """bind(write_from = h > 0) rebuilds every attached view before P's first chunk; resume_ok() needs both read views with their
     gathers set and PONE_STORE_RESUME=1 (P's ST-3 / tail state pending)"""
@@ -2387,16 +2457,22 @@ def _fake_copy_multi(fk):
         assert int(ids.shape[-1]) == PS.HDR + 2 * N
         d0 = dsts[0]
         assert all(tuple(t.shape) == tuple(d0.shape) for t in dsts)
+        tiles = int(row_b) == 1088  # (bfloat8_b tile pages: page = flat tile row x 4 + tile column)
         for key in src.d:
             w = ids.d[key].reshape(-1).long()
             sids, dids = w[PS.HDR : PS.HDR + N], w[PS.HDR + N : PS.HDR + 2 * N]
-            S_ = src.d[key].reshape(-1, src.d[key].shape[-1])
+            S_ = _pages(src.d[key]) if tiles else src.d[key].reshape(-1, src.d[key].shape[-1])
             for k, t in enumerate(dsts):
                 dk_, sk = dids[k * W : (k + 1) * W], sids[k * W : (k + 1) * W]
                 m = dk_ != -1
                 if bool(m.any()):
-                    D = t.d[key].reshape(-1, t.d[key].shape[-1])
-                    D[dk_[m] + int(base)] = S_[sk[m]]
+                    if tiles:
+                        D = _pages(t.d[key])
+                        D[dk_[m] + int(base)] = S_[sk[m]]
+                        t.d[key].copy_(_unpages(D, t.d[key].shape))
+                    else:
+                        D = t.d[key].reshape(-1, t.d[key].shape[-1])
+                        D[dk_[m] + int(base)] = S_[sk[m]]
         fk.calls.append(("copy_multi", K, W))
 
     return copy_multi

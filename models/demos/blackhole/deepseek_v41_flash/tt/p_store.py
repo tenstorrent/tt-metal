@@ -668,8 +668,11 @@ class PagedPStore(Store):
                     self.kv_cache.rebuild(L, h)
         t1 = time.perf_counter()
         if self.key_block is not None:
-            for L in sorted(self.key_block.buf):
-                self.key_block.rebuild(L, h)
+            if rebuild_batch_on():  # (the owners of a ratio together, pieces sized to what is left)
+                self.stats["rebuild_key_pieces"] = self.key_block.rebuild_all(h)
+            else:
+                for L in sorted(self.key_block.buf):
+                    self.key_block.rebuild(L, h)
         t2 = time.perf_counter()
         if self.key_cache is not None:
             for L in sorted(self.key_cache.buf):

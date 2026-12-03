@@ -750,8 +750,9 @@ def test_p_store_dry(dk, monkeypatch, tmp_path, env, mode):
         assert "rebuild_equal" in res and "run_a_after_warm_vs_before" in res
         assert "host_ms_rebuild_kv" in res["rebuild_stats"], res["rebuild_stats"]
         if mod.RBATCH:
-            assert sorted(res["rebuild_timing_ms"]) == ["keys_per_owner", "kv_batch", "kv_per_source"]
+            assert sorted(res["rebuild_timing_ms"]) == ["keys_batch", "keys_per_owner", "kv_batch", "kv_per_source"]
             assert res["rebuild_stats"]["rebuild_kv_pieces"] >= 1 and any(c[0] == "copy_runs" for c in dk.calls)
+            assert res["rebuild_stats"]["rebuild_key_pieces"] >= 1
     if mod.TRACED_LAT:
         tl = res["traced_chunk_ms"]
         assert sorted(tl) == ["paged", "slab"] and "traced_store_overhead_pct" in res, tl
