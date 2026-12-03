@@ -148,8 +148,8 @@ inline constexpr uint32_t kNativeUserDmCores = 6;
 
 // The max batch size of a native compute kernel: the tiles that one DST section holds at the factory's compute
 // config, 8 slots in a 16-bit DST and 4 in a 32-bit DST. The FPU kernel takes one slot per tile, and the SFPU kernel
-// two, the copies of the two operands. The legacy binary_ng runs the SFPU kernel at 2 in a 16-bit DST, as 4 fails on
-// Blackhole for a reason not yet known.
+// two, the copies of the two operands (`sfpu`); with one operand in DST it takes one. The legacy binary_ng runs the
+// SFPU kernel at 2 in a 16-bit DST, as 4 fails on Blackhole for a reason not yet known.
 uint32_t native_max_tiles_per_cycle(bool sfpu, bool dst_32bit);
 
 // What a program moves over the NoC, and which compute kernel it runs in which DST mode. A borrowed operand moves
@@ -157,8 +157,9 @@ uint32_t native_max_tiles_per_cycle(bool sfpu, bool dst_32bit);
 struct NativeMoves {
     bool inputs = false;     // a or b is read over the NoC
     bool output = false;     // c is written over the NoC
-    bool sfpu = false;       // the SFPU compute kernel runs the op
+    bool sfpu = false;       // the SFPU compute kernel runs the op with both operands in DST
     bool dst_32bit = false;  // the DST is 32-bit (fp32_dest_acc_en)
+    bool srcs = false;       // the SFPU compute kernel runs the op on SrcS, one tile at a time
 };
 
 // The values one program runs with.
@@ -176,7 +177,7 @@ uint32_t native_compute_threads(const NativeTuning& tuning);
 
 // Each set knob, else the rule's value: C = 4; R = C where an input moves, else 1; W = min(C, 6 - R) where the output
 // moves, else 1, whatever is set. The DM batch is native_max_tiles_per_cycle, and so is the compute batch where R <= C
-// and W <= C, else 1; ring depth is two batches per thread.
+// and W <= C, else 1; on SrcS the compute batch is 1, whatever is set. Ring depth is two batches per thread.
 NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves);
 
 // "8 (rule)" or "8 (TTNN_QSR_DM_BATCH)": a value the knob or the rule gave, with its source, for messages.

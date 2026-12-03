@@ -82,10 +82,37 @@ std::map<std::string, std::string> get_block_defines(
 // Name of the unary compute kernel's common arg that holds runtime scalar `index` of its op chain.
 std::string unary_runtime_scalar_name(uint32_t index);
 
+// The Quasar SFPU op tag (ckernel::op) that computes `op` on tiles of `dtype`, or none.
+std::optional<std::string> get_quasar_sfpu_op_tag(const EltwiseUnaryWithParam& op, DataType dtype);
+
+// The register eltwise_sfpu_metal2.cpp runs its SFPU op types on, on Quasar.
+enum class QuasarSfpuRoute { Dest, SrcS };
+
+// The inputs of get_quasar_sfpu_route.
+struct QuasarSfpuRouteInputs {
+    DataType input_dtype = DataType::INVALID;
+    DataType output_dtype = DataType::INVALID;
+    bool fp32_dest_acc_en = false;
+    bool preserve_fp32_precision = false;
+    bool has_sharding = false;
+    bool pack_relu = false;  // PACK_RELU_CONFIG is set
+    bool needs_tmp0 = false;
+    bool dram_flow = false;
+};
+
+// SrcS: a lone op with a tag, from L1 to L1, when that computes what the Dest route computes. Dest: every other
+// program.
+QuasarSfpuRoute get_quasar_sfpu_route(
+    const std::vector<EltwiseUnaryWithParam>& op_chain, const QuasarSfpuRouteInputs& program);
+
 // The unary program's SFPU_OP_CHAIN_0 defines, with the chain's scalars read from the compute kernel's common args
 // named by unary_runtime_scalar_name. `scalars` receives their values, in index order.
+// `quasar_sfpu_op_types`: an op with a tag (get_quasar_sfpu_op_tag) runs as an SfpuOp on Dest, not as its *_tile call.
 std::map<std::string, std::string> get_unary_chain_defines(
-    const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars);
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    DataType input_dtype,
+    std::vector<uint32_t>& scalars,
+    bool quasar_sfpu_op_types = false);
 
 // The packer ReLU configuration that computes a lone op as its tile is packed, as a
 // ckernel::ReluConfig expression, or none when the op runs on the SFPU. `sharded`: the input and

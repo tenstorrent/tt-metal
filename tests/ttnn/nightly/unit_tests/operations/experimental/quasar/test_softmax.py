@@ -11,14 +11,16 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 QUASAR_ONLY = "Quasar-native kernels (DFB implicit sync, multi-hart DM / NEO threading)"
 
 
-def _run_softmax(device, shape, numeric_stable):
+def _run_softmax(device, shape, numeric_stable, compute_kernel_config=None):
     x = torch.randn(shape, dtype=torch.bfloat16)
     if not numeric_stable:
         x = x.clamp(-4, 4)  # keep exp(x) in range without the max subtraction
     ref = torch.softmax(x.float(), dim=-1)
 
     tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
-    out = ttnn.experimental.quasar.softmax(tx, dim=-1, numeric_stable=numeric_stable)
+    out = ttnn.experimental.quasar.softmax(
+        tx, dim=-1, compute_kernel_config=compute_kernel_config, numeric_stable=numeric_stable
+    )
     out = ttnn.to_torch(out).float()
     assert_with_pcc(ref, out, 0.999)
     # PCC is blind to a uniform scale (e.g. a wrong row-sum), so also bound the error.
@@ -56,6 +58,18 @@ def test_quasar_softmax_multiple_rounds(device, numeric_stable):
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
     _run_softmax(device, (1, 1, 32 * 5 * grid.x * grid.y, 96), numeric_stable)
+
+
+# 16-bit Dest: exp blocks and row statistics in Float16_b; Wt=8 gives two blocks of four tiles.
+@pytest.mark.parametrize("numeric_stable", [True, False])
+def test_quasar_softmax_bf16_dest(device, numeric_stable):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=False
+    )
+    _run_softmax(device, (1, 1, 64, 256), numeric_stable, compute_kernel_config=compute_kernel_config)
 
 
 def test_quasar_softmax_program_cache_reuse(device):
