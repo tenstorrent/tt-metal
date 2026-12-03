@@ -505,6 +505,77 @@ int guard(int argc, char** argv) {
     return 1;
 }
 
+// ---- this host's MPI install, as the rank will load it -----------------------------------------------------------
+// The Open MPI library this host resolves (dlopen, the same lookup the program's own link will do) and the PMIx library
+// this wrapper is running on. The version token after "Open MPI v" (e.g. 5.0.7rc2), empty when there is no libmpi here.
+std::string host_open_mpi_version() {
+    for (const char* name : {"libmpi.so.40", "libmpi.so"}) {
+        void* lib = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+        if (lib == nullptr) {
+            continue;
+        }
+        using get_version_t = int (*)(char*, int*);
+        auto get_version = reinterpret_cast<get_version_t>(::dlsym(lib, "MPI_Get_library_version"));
+        std::string out;
+        if (get_version != nullptr) {
+            char buf[512] = {};
+            int len = 0;
+            if (get_version(buf, &len) == 0) {
+                const std::string text(buf, static_cast<size_t>(std::max(0, std::min(len, 511))));
+                const auto at = text.find("Open MPI v");
+                if (at != std::string::npos) {
+                    const auto end = text.find_first_of(", \n", at + 10);
+                    out = text.substr(at + 10, end == std::string::npos ? std::string::npos : end - (at + 10));
+                }
+            }
+        }
+        ::dlclose(lib);
+        if (!out.empty()) {
+            return out;
+        }
+    }
+    return "";
+}
+
+std::string host_pmix_version() {
+#ifdef TT_RUN_RANK_HAS_PMIX
+    const char* v = PMIx_Get_version();
+    return v != nullptr ? v : "";
+#else
+    return "";
+#endif
+}
+
+// One line with this host's versions, and a HARD warning when its Open MPI differs from the launch host's
+// (TT_RUN_LAUNCH_MPI, set by tt-run from its own mpirun --version). The job goes on: a mixed install may work, and the
+// warning is what names the host when it does not.
+void say_versions(const std::string& host) {
+    const std::string mpi = host_open_mpi_version();
+    const std::string pmix = host_pmix_version();
+    if (mpi.empty() && pmix.empty()) {
+        return;
+    }
+    std::fprintf(
+        stderr,
+        "[rank %s] mpi: Open MPI v%s, PMIx %s (on %s)\n",
+        rank_name(),
+        mpi.empty() ? "?" : mpi.c_str(),
+        pmix.empty() ? "?" : pmix.c_str(),
+        host.c_str());
+    const char* launch = std::getenv("TT_RUN_LAUNCH_MPI");
+    if (launch != nullptr && *launch != '\0' && !mpi.empty() && mpi != launch) {
+        std::fprintf(
+            stderr,
+            "[rank %s] WARNING: this host runs Open MPI v%s but the launch host runs Open MPI v%s: a mixed MPI install "
+            "is unsupported and may fail or hang later; the job goes on (on %s)\n",
+            rank_name(),
+            mpi.c_str(),
+            launch,
+            host.c_str());
+    }
+    std::fflush(stderr);
+}
+
 // ---- tt-run-rank -- <program>: running one rank -----------------------------------------------------------------
 struct Job {
     int me = -1;
@@ -1070,8 +1141,12 @@ int main(int argc, char** argv) {
     ::signal(SIGPIPE, SIG_IGN);  // a dead daemon's pipe must not kill this wrapper before it stops its program
     int status_pipe[2] = {-1, -1};
     int events_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};  // the child's errno if its exec fails; closed by a successful exec (O_CLOEXEC)
     if (::pipe2(status_pipe, O_CLOEXEC) != 0) {
         status_pipe[0] = status_pipe[1] = -1;
+    }
+    if (::pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        exec_pipe[0] = exec_pipe[1] = -1;
     }
     if (::pipe2(events_pipe, O_CLOEXEC) != 0) {
         events_pipe[0] = events_pipe[1] = -1;
@@ -1156,11 +1231,35 @@ int main(int argc, char** argv) {
             }
         }
         ::execvp(argv[first], argv + first);
-        std::fprintf(stderr, "tt-run-rank: cannot run %s: %s\n", argv[first], std::strerror(errno));
+        const int err = errno;
+        if (exec_pipe[1] >= 0) {
+            (void)!::write(exec_pipe[1], &err, sizeof err);
+        }
         ::_exit(127);
     }
     g_child = child;
     ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);  // a signal held since startup is forwarded now
+    // The program is up (its exec closed the pipe), or it could not be run on this host: say which, so tt-run can
+    // count the ranks that started and name a host where the program, its environment or the build is missing.
+    std::string exec_error;
+    if (exec_pipe[0] >= 0) {
+        ::close(exec_pipe[1]);
+        int err = 0;
+        ssize_t n = 0;
+        do {
+            n = ::read(exec_pipe[0], &err, sizeof err);
+        } while (n < 0 && errno == EINTR);
+        ::close(exec_pipe[0]);
+        if (n == static_cast<ssize_t>(sizeof err)) {
+            exec_error = std::string("cannot run ") + argv[first] + ": " + std::strerror(err);
+        }
+    }
+    if (exec_error.empty()) {
+        std::fprintf(
+            stderr, "[rank %s] up (on %s, pid %d)\n", rank_name(), host_name().c_str(), static_cast<int>(child));
+        std::fflush(stderr);
+        say_versions(host_name());
+    }
     for (const int fd : {status_pipe[1], events_pipe[0]}) {
         if (fd >= 0) {
             ::close(fd);
@@ -1175,6 +1274,10 @@ int main(int argc, char** argv) {
     g_job.events_fd = events_pipe[1];
     if (!checking) {
         connect_tool(daemon);
+    }
+    if (!exec_error.empty()) {
+        report(
+            exec_error, 127, 0, child);  // the program is not on this host (its environment, the checkout, the build)
     }
 
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core

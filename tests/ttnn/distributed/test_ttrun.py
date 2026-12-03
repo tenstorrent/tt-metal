@@ -2103,6 +2103,47 @@ class TestJobOwnership:
         assert rc == 1, text
         assert "lost its daemon on h4" in text and "job end: outcome=failed exit=1" in text, text
 
+    def test_run_launcher_names_a_host_that_cannot_take_part(self):
+        from ttnn.distributed.ttrun import run_launcher
+
+        # A daemon came up on h4 but could not run the program there (no checkout, no build, no environment):
+        # prterun's banner, exit 183. tt-run names the host, the program and what to sync there.
+        banner = (
+            "prterun was unable to launch the specified application as it lacked permissions to execute an "
+            "executable:\n\nExecutable: /work/build/tools/scaleout/tt-run-rank\nNode: h4\n\nwhile attempting to "
+            "start process rank 2.\n"
+        )
+        script = f"printf %s {shlex.quote(banner)} >&2; exit 183"
+        text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
+        assert rc == 183, text
+        assert "host h4 cannot take part: the program could not be started there" in text, text
+        assert (
+            "/work/build/tools/scaleout/tt-run-rank" in text and "rank 2" in text and "Sync the checkout" in text
+        ), text
+
+    def test_run_launcher_ends_a_launch_that_never_completes(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        # Two of three wrappers said "up"; the third host's daemon never completes the launch (PRRTE has no clock for
+        # it). At --launch-timeout tt-run stops the job, names the rank and the hosts, returns 242. The fake launcher
+        # is one process: the stop reaches it directly.
+        monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "1")
+        script = (
+            "echo '[rank 0] up (on h0, pid 11)' >&2; echo '[rank 1] up (on h0, pid 12)' >&2; "
+            "echo '[rank 0] mpi: Open MPI v5.0.7rc2, PMIx 5.0.5 (on h0)' >&2; "
+            "echo '[rank 1] WARNING: this host runs Open MPI v4.1.6 but the launch host runs Open MPI v5.0.7rc2: a "
+            "mixed MPI install is unsupported and may fail or hang later; the job goes on (on h0)' >&2; sleep 30"
+        )
+        text, rc = self._logged_rc(
+            lambda: m.run_launcher(
+                ["bash", "-c", script], cwd=Path.cwd(), direct=True, launch_timeout=1.5, expected_ranks=3
+            )
+        )
+        assert rc == m.LAUNCH_TIMEOUT_EXIT_CODE == 242, text
+        assert "1 of 3 ranks never started within --launch-timeout 1.5 s (ranks 2; started: 0 on h0, 1 on h0)" in text
+        assert "the launch did not complete: ranks 2 never started" in text, text
+        assert text.count("MPI versions differ across the job's hosts (h0") == 1, text
+
     @pytest.mark.parametrize("case", ["done", "ttrun_died", "ranks_ignore_the_stop", "no_helper"])
     def test_rank_wrapper_guard_stops_the_job_when_tt_run_dies(self, case, tmp_path, monkeypatch):
         import glob
@@ -2461,10 +2502,16 @@ class TestJobOwnership:
         program = 'echo "failed 3 RuntimeError: boom" >&"$TT_RUN_RANK_FD"; sleep 2; exit 3'
         t0 = time.monotonic()
         p = subprocess.Popen([wrapper, "--", "bash", "-c", program], stderr=subprocess.PIPE, text=True)
-        line = p.stderr.readline()
+        lines = [p.stderr.readline()]  # the "up" line, the host's MPI versions, then the report
+        while lines[-1] and "stopping the job" not in lines[-1]:
+            lines.append(p.stderr.readline())
         took = time.monotonic() - t0
         p.communicate(timeout=30)
-        assert re.match(r"\[rank \S+\] RuntimeError: boom \(on \S+, pid \d+\); stopping the job \(exit 3\)", line), line
+        assert re.match(r"\[rank \S+\] up \(on \S+, pid \d+\)", lines[0]), lines
+        line = lines[-1]
+        assert re.match(
+            r"\[rank \S+\] RuntimeError: boom \(on \S+, pid \d+\); stopping the job \(exit 3\)", line
+        ), lines
         assert took < 1.5, f"reported only at the exit ({took:.1f} s)"
         assert p.returncode == 3
 
@@ -2812,7 +2859,8 @@ class TestJobOwnership:
         monkeypatch.setenv("OMPI_MCA_btl_tcp_if_include", "eth0")
         assert "OMPI_MCA_btl_tcp_if_include" not in launch_env(["mpirun", "--mca", "btl_tcp_if_exclude", "lo", "p"])
 
-    def test_launch_presets_the_variables_mpi_init_would_add(self):
+    def test_launch_presets_the_variables_mpi_init_would_add(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
         from ttnn.distributed.ttrun import MPI_INIT_PRESET_ENV, LaunchedJob
 
         launch_env, with_mpi_init_preset_env = LaunchedJob.launch_env, LaunchedJob.with_mpi_init_preset_env
@@ -2820,6 +2868,7 @@ class TestJobOwnership:
         # tt-metal #64717: MPI_Init adding these to the environment races Tracy's getenv. Every rank gets them already
         # set, through -x on the launch line and in the launcher's own environment (CI crashed in a Phase 1 rank with
         # the -x copy alone), and a value the user set is left alone.
+        monkeypatch.setattr(m, "_get_openmpi_version_token", lambda launcher: "")
         line = with_mpi_init_preset_env(["mpirun", "--tag-output", "-np", "1", "prog"])
         assert line[:7] == [
             "mpirun",
@@ -2837,6 +2886,10 @@ class TestJobOwnership:
         )
         env = launch_env(["mpirun", "prog"])
         assert all(env[k] == v for k, v in MPI_INIT_PRESET_ENV.items())
+        # The launch host's Open MPI version rides along (TT_RUN_LAUNCH_MPI): tt-run-rank compares it with its host's.
+        monkeypatch.setattr(m, "_get_openmpi_version_token", lambda launcher: "5.0.7rc2")
+        assert "TT_RUN_LAUNCH_MPI=5.0.7rc2" in with_mpi_init_preset_env(["mpirun", "prog"])
+        assert launch_env(["mpirun", "prog"])["TT_RUN_LAUNCH_MPI"] == "5.0.7rc2"
 
     @pytest.mark.parametrize("where", ["tt_run", "mpi_args"])
     def test_a_timeout_is_tt_runs_graceful_one_or_prrtes_own(self, where, sample_rank_binding_yaml, monkeypatch):

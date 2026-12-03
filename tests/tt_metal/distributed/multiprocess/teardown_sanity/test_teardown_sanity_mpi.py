@@ -733,6 +733,9 @@ def test_remote_host_through_agent_runs():
     r = run_case("remote_agent_ok", {**NP, "PROBE_SCENARIO": "clean"}, DEADLINE_END, cmd=remote_cmd("ssh_local"))
     ended(r)
     assert r.exit == 0, str(r)
+    # every wrapper said its program is up and which Open MPI its host runs; the versions match the launch host's
+    assert all(f"[rank {n}] up (on " in r.log for n in range(3)), r.log[-3000:]
+    assert "[rank 0] mpi: Open MPI v" in r.log and "WARNING: this host runs" not in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -744,7 +747,8 @@ def test_remote_host_without_pmix_fails_fast():
     ended(r)
     nonzero(r)
     assert r.wall_s < 30, str(r)
-    assert "could not start its daemon on nowhere" in r.log and "libpmix.so.2" in r.log, r.log[-3000:]
+    assert "host nowhere cannot take part: its MPI daemon could not start" in r.log, r.log[-3000:]
+    assert "libpmix.so.2" in r.log and "Install Open MPI and PMIx on nowhere" in r.log, r.log[-3000:]
     assert "No rank ran" in r.log and "tt-smi" not in r.log, r.log[-3000:]
     clean(r)
 
@@ -763,6 +767,55 @@ def test_remote_daemon_never_starts_ends_at_the_clock():
     assert "reached its --job-timeout" in r.log, r.log[-3000:]
     assert r.exit == 241, str(r)
     assert "Traceback" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_remote_daemon_never_completes_the_launch_ends_at_the_launch_clock():
+    """The same wedged host with no --job-timeout: --launch-timeout (120 s by default) counts the wrappers' "up"
+    lines; none of the three arrives, so tt-run stops the job at that clock, names the ranks that never started and
+    what to check on the host, ends what the launcher left and returns 242 with nothing left."""
+    r = run_case(
+        "remote_launch_never_completes",
+        {**NP, "PROBE_SCENARIO": "clean", "TT_RUN_STOP_GRACE_S": "4"},
+        DEADLINE_END,
+        cmd=remote_cmd("ssh_prted_hangs", ttrun_extra=("--launch-timeout", "8")),
+    )
+    ended(r)
+    assert "3 of 3 ranks never started within --launch-timeout 8 s (ranks 0, 1, 2; started: none)" in r.log, r.log[
+        -3000:
+    ]
+    assert "the launch did not complete: ranks 0, 1, 2 never started (hosts of the job: nowhere:3)" in r.log, r.log[
+        -3000:
+    ]
+    assert r.exit == 242, str(r)
+    assert "Traceback" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_host_with_another_open_mpi_warns_and_runs():
+    """A host whose Open MPI differs from the launch host's: tt-run-rank compares its libmpi with the version tt-run
+    forwards (TT_RUN_LAUNCH_MPI, here faked) and prints a hard warning naming both; tt-run repeats it once per host;
+    the job goes on and ends normally."""
+    env = {**JOB, "PROBE_SCENARIO": "clean", "TT_RUN_LAUNCH_MPI": "9.9.9"}
+    r = run_case("mpi_version_differs", env, DEADLINE_END, cmd=launcher_cmd("mpirun", env, 3))
+    ended(r)
+    assert r.exit == 0, str(r)
+    assert "WARNING: this host runs Open MPI v" in r.log and "launch host runs Open MPI v9.9.9" in r.log, r.log[-3000:]
+    assert "the job goes on" in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_program_missing_on_a_host_stops_the_job():
+    """The checkout, the build or the Python environment is missing where a rank lands: the wrapper's exec fails. It
+    reports "cannot run <program>: <why>" as the rank's stop line with code 127 and the launcher returns 127; the
+    other ranks are stopped, nothing is left."""
+    env = {**JOB, "PROBE_SCENARIO": "clean"}
+    cmd = launcher_cmd("mpirun", env, 3)[:-1] + ["/no/such/program"]
+    r = run_case("program_missing", env, DEADLINE_END, cmd=cmd)
+    ended(r)
+    assert r.exit == 127, str(r)
+    assert "cannot run /no/such/program: No such file or directory" in r.log, r.log[-3000:]
+    assert "stopping the job (exit 127)" in r.log, r.log[-3000:]
     clean(r)
 
 

@@ -343,7 +343,7 @@ def launcher_cmd(launcher: str, env: dict, np=3, wrapper_args=(), ttrun_extra=()
     cmd = [mpirun_path(), "--mca", "mpi_ft_enable", "1", "--mca", "btl", "self,tcp", "-np", str(np), "--oversubscribe"]
     cmd += ["--bind-to", "none", "--allow-run-as-root", "--tag-output", *mpi_extra.split()]
     for v in sorted({*env, "PROBE_PIDDIR"}):
-        cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) else []
+        cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) or v == "TT_RUN_LAUNCH_MPI" else []
     return cmd + [str(TT_RUN_RANK), *wrapper_args, "--", mpi_probe_path()]
 
 

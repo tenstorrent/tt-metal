@@ -14,7 +14,7 @@ daemon signals its own ranks, the job is not aborted and no SIGKILL clock starts
 
 | Who | When |
 |---|---|
-| tt-run | Ctrl-C or SIGTERM at tt-run, or the job's `--job-timeout` |
+| tt-run | Ctrl-C or SIGTERM at tt-run, the job's `--job-timeout`, or its `--launch-timeout` (a host whose daemon never completes the launch) |
 | `tt-run-rank`, the rank's wrapper | its rank failed (wrote `failed <code> <reason>` on the pipe, or exited non-zero without a stop having reached it) or died (SIGKILL, segfault) |
 
 The wrappers of the failed and the stopped ranks hold their exits until every rank has exited, so the launcher never
