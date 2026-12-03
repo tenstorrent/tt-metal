@@ -1,0 +1,51 @@
+GRID-NOTES.txt of task #1249: how the tree builds the sigma grid of each split (ltx-rt 51a4e808fa4c, read from
+/home/smarton/fasth3/data/t1236/tree-51a4e808fa4c; paths below are under models/tt_dit/pipelines/minimax_h3/).
+Written 2026-12-03 10:32 PST from the code, before the job ran; the grids were computed with the tree's own
+scheduler.py functions on the host (no device). The job's records (video_sigmas, refine_video_sigmas) are set beside
+them at the end of this file once they exist.
+
+First pass (a small forwards)
+- The driver asks num_inference_steps = forwards + 1 (tt-project/t1249/drive_t1249.py:318): the tree counts grid
+  points, "num_inference_steps counts grid points and drives num_inference_steps - 1 model evaluations"
+  (scheduler.py:13-15).
+- pipeline_minimax_h3.py:2976-2992 _build_schedulers: one scheduler with the video shift (12.0 for this file) and one
+  with the audio shift (3.0), each set_timesteps(num_inference_steps).
+- scheduler.py:85-112 set_timesteps: linspace(1, 0, num_inference_steps) (line 103), pushed through shift_sigmas and
+  unique_consecutive (line 106); scheduler.py:27-34 shift_sigmas: shift * s / (1 + (shift - 1) * s). Terminal 0 is
+  in the grid.
+- So the first pass's grid depends only on the number of small forwards; it is the same grid a one-pass clip of that
+  many forwards runs, at the small size (896x512, latent 32x56). With MINIMAX_H3_LOWRES_STEPS = all the forwards of
+  the first pass, its last step lands on the clean estimate (sigma 0) at the small size
+  (pipeline_minimax_h3.py:4153-4160, the low-res first stage; _lowres_stage at 4105-4121 reads the two switches).
+  video, shift 12:
+    3 forwards: 1.0, 0.96, 0.85714, 0.0
+    4 forwards: 1.0, 0.97297, 0.92308, 0.8, 0.0        (one pass 4 as served runs this same grid at full size, Euler)
+    6 forwards: 1.0, 0.98361, 0.96, 0.92308, 0.85714, 0.70588, 0.0
+  audio, shift 3:
+    3 forwards: 1.0, 0.85714, 0.6, 0.0
+    4 forwards: 1.0, 0.9, 0.75, 0.5, 0.0
+    6 forwards: 1.0, 0.9375, 0.85714, 0.75, 0.6, 0.375, 0.0
+  The sampler is LCM in the splits (MINIMAX_H3_SAMPLER=lcm): each step takes the clean estimate and re-noises it to
+  the next sigma with fresh noise; the last step ends on the clean estimate.
+
+Refine pass (b full forwards)
+- pipeline_minimax_h3.py:3003-3015 _refine_schedulers: sigmas = refine_sigmas(steps, refine_denoise(env)); the video
+  scheduler takes them as they are; the audio scheduler takes shift_sigmas(sigmas, audio shift / video shift).
+- policy.py:333-358: MINIMAX_H3_REFINE_STEPS is the number of forwards; MINIMAX_H3_REFINE_DENOISE defaults to 0.3
+  (above 0, at most 0.5). This task leaves it at the default.
+- scheduler.py:37-53 refine_sigmas(steps, denoise): ComfyUI's BasicScheduler("linear_quadratic", steps, denoise):
+  the last `steps` points of a linear-quadratic grid of total = int(steps / denoise) points (threshold_noise 0.025,
+  linear = total // 2), then 0.
+    3 forwards at 0.3: total 10 -> 0.813, 0.618, 0.347, 0.0   (the card's refine pass; task 1236 ran this one)
+    2 forwards at 0.3: total int(6.67) = 6 -> 0.86111, 0.53611, 0.0
+  So the two refine grids are not the same pass cut short: 2 forwards start HIGHER (0.861 against 0.813: the
+  upscaled picture is re-noised more) and take two larger steps; 3 forwards start at 0.813 and end with a small
+  step from 0.347.
+- pipeline_minimax_h3.py:4057-4094, the refine pass: the upscaled rows go back to the grid's first sigma under fresh
+  noise (seed + a fixed offset) and are denoised from there at full size, every forward dense, no step cache, LCM
+  noise from the same refine seed. The sound stays the first pass's.
+
+What differs between the three splits, then
+  4+2: first pass 1.0 > 0.973 > 0.923 > 0.8 > 0 at 896x512; refine 0.861 > 0.536 > 0 at 1344x768.
+  3+3: first pass 1.0 > 0.96 > 0.857 > 0 at 896x512; refine 0.813 > 0.618 > 0.347 > 0 at 1344x768.
+  6+2: first pass 1.0 > 0.984 > 0.96 > 0.923 > 0.857 > 0.706 > 0 at 896x512; refine 0.861 > 0.536 > 0 at 1344x768.
