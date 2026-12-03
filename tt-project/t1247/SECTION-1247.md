@@ -1,6 +1,7 @@
 ## N3 (task #1247: a tone reference per scene, and reset when far as a guard; one ex6 chain rendered)
 State at 11:05 PST 12-03: finished. The CPU check of the per-scene reference failed, so the one device chain this task had went to
-the guard (reset when far). Nothing is proposed for serving.
+the guard (reset when far). Nothing is proposed for serving. The rows went to sulphur as a note, data only
+(94db6e8490c476a3, 11:15 PST 12-03; text: t1247/note-sulphur.txt).
 
 **Reading: no change found here keeps a chained LightX2V stream level when the stream changes scene. A per-scene tone reference
 could not be built: no simple chooser tells the two ex6 scenes apart from the frames, so that arm was not rendered and its pick is none.
