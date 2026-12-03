@@ -24,13 +24,15 @@ class _Plugin:
     def __init__(self, mesh):
         self._mesh = mesh
 
+    # (both take device_params, as the repo's do: a test's indirect device_params parametrization needs the fixture in
+    # its closure)
     @pytest.fixture
-    def mesh_device(self, request):
+    def mesh_device(self, request, device_params):
         yield self._mesh
         ttnn.synchronize_device(self._mesh)
 
     @pytest.fixture
-    def device(self, request):
+    def device(self, request, device_params):
         yield self._mesh
         ttnn.synchronize_device(self._mesh)
 
@@ -55,8 +57,9 @@ class _Plugin:
 def main(files):
     r, c = (int(v) for v in os.environ.get("OO_MESH", "1x1").split("x"))
     trace = int(os.environ.get("OO_TRACE_BYTES", str(8 << 20)))
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(r, c), trace_region_size=trace)
-    print(f"ONE_OPEN mesh {r}x{c} trace_region {trace} ttnn {ttnn.__file__}", flush=True)
+    l1s = int(os.environ.get("OO_L1_SMALL", "0"))  # (l1_small_size: P runs 20480, the fp8_rows tests 24576)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(r, c), trace_region_size=trace, l1_small_size=l1s)
+    print(f"ONE_OPEN mesh {r}x{c} trace_region {trace} l1_small {l1s} ttnn {ttnn.__file__}", flush=True)
     try:
         rc = int(
             pytest.main(
