@@ -2899,6 +2899,6 @@ def test_a42_kernels(mesh_device):
                                                            nn=16, half=True))  # fmt: skip
 
                     cmp(f"presk[{rows},sk{skc},m{md}]", presk_new, presk_ref, time_ref=(skc, md) == (58, 0))
-    for name, r in results.items():
-        if isinstance(r, dict):
+    for name, r in results.items():  # postv3* (rejected, off): reported only
+        if isinstance(r, dict) and not name.startswith("postv3"):
             assert r["bitwise"], (name, r)
