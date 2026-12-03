@@ -101,7 +101,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
             {.tensor_parameter_name = spec::TW_I, .accessor_name = "tw_i"}},
         .compile_time_args = {{"N", N}, {"num_tiles_per_row", num_tiles}, {"log2_N", log2_N}},
         .runtime_arg_schema =
-            {.runtime_arg_names = {"base_row_idx", "batch_per_core"}},
+            {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
         .hw_config = ttnn::create_reader_datamovement_config(device->arch())};
 
     KernelSpec writer{
@@ -125,10 +125,16 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeStockhamFactory::create_
     for (uint32_t c = 0; c < num_cores; ++c) {
         const CoreCoord logical = fft_stockham::batch_logical_core(c, grid_cols);
         const uint32_t base_row = c * batch_per_core;
+        // Reader uses noc_x/noc_y to issue L1↔L1 DMA via the NoC loopback
+        // for the scatter/gather fast path (block_bytes >= 64).
+        const auto physical = device->worker_core_from_logical_core(logical);
         AddRuntimeArgsForNode(
             reader_args.runtime_arg_values,
             logical,
-            {{"base_row_idx", base_row}, {"batch_per_core", batch_per_core}});
+            {{"base_row_idx", base_row},
+             {"batch_per_core", batch_per_core},
+             {"noc_x", static_cast<uint32_t>(physical.x)},
+             {"noc_y", static_cast<uint32_t>(physical.y)}});
         AddRuntimeArgsForNode(
             writer_args.runtime_arg_values,
             logical,
