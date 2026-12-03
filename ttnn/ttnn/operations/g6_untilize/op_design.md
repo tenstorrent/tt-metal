@@ -323,3 +323,27 @@ cases. That overrides the generic "≥ 4 shapes" rule: every value test runs `(1
 | stale address on a cache hit | the descriptor is cached and the addresses live only in common runtime args | patch both addresses on every call before `generic_op`; `test_repeat_and_program_cache` uses fresh buffers on the second call |
 | writer zone granularity (BB-21) | the helper's write barrier sits inside the `G6U-store` zone | an explicit pre-wait zone separates the CB wait. If the zone audit needs the barrier in its own zone, realize `store_row_block` as a thin custom block op with the helper's contract |
 | `to_torch` readback dtype for uint32 | torch may return `uint32` or `int32` | tests compare 32-bit patterns through an `int32` view |
+
+## Refinement 1 — every ttnn.untilize call form (no native fallback)
+
+The op now takes every call ttnn's own tests make to `ttnn.untilize`. That covers all dtypes, ranks 2–5,
+interleaved / legacy-sharded / ND-sharded inputs and outputs in DRAM or L1, `memory_config`, `use_multicore`
+and `sub_core_grids`. Each call is still exactly one `generic_op` dispatch, or none for a zero-volume input,
+which returns an empty ROW_MAJOR tensor as ttnn does. `select_regime` picks one of three programs:
+
+| Regime | When | Kernels | Why |
+|--------|------|---------|-----|
+| `row_gather` | 4-byte dtype, ≤ `GATHER_MAX_TILES` (16) valid tiles | reader + writer (Phase 0 gather), `store_row_block` | 64-B face rows keep NoC alignment; it wins below the measured crossover (16–32 tiles) |
+| `local_shard` | input and output share one legacy L1 shard spec with whole-tile shards that tile the tensor exactly | compute only, CBs backed on both shards | native sharding: each core untilizes its own resident shard, no NoC traffic |
+| `tile_untilize` | everything else | tile reader + compute `untilize` helper + writer `store_row_block` | whole-tile reads (any placement, TensorAccessor) + pack_untilize; bfp8_b unpacks to bf16; uint8 and the 4-byte dtypes unpack to a 32-bit DEST (`UnpackToDestFp32`, `fp32_dest_acc_en`), which is bit-exact |
+
+Work split: `row_gather` splits rows, `tile_untilize` splits units (tile row × col block, col-block fastest), each
+as contiguous balanced ranges in per-core runtime args. The cores are a rectangle at (0,0) or the caller's
+`sub_core_grids`. `tile_untilize` keeps blocks as wide as possible (up to 32 tiles). It splits a row into col
+blocks only as far as needed to give every core a unit. A balanced-busiest-core alternative was measured and
+lost up to 1.8×, because every block pays a fixed handshake and init cost.
+
+Host contract: the call-level preconditions mirror ttnn.untilize's errors with the same messages (host tensor,
+non-TILE input, `sub_core_grids` without multicore or on a tensor taller than one tile row, DRAM block-sharded
+output, a narrow shard width with `use_multicore=False`). The output memory config is the requested one (default:
+the input's). A WIDTH_SHARDED shard height is set to the output's physical height.

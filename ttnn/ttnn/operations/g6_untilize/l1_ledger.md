@@ -63,3 +63,32 @@ L1 copies 0 B (no byte is moved within L1).
 > writes), moves the same bytes. It is a `deferred` regime row because `row_gather` covers every INPUTS
 > shape with identical traffic and writes every output page whole from one core. The shared rectangle, CB
 > and row ranges keep it reachable.
+
+## Refinement 1 (no native fallback): three regimes, live-L1 budget
+
+`cb_row_block` above is unchanged in size and role for `row_gather`, which now serves 4-byte dtypes up to
+`GATHER_MAX_TILES = 16` valid tiles. Its consumer is now `g6_untilize::store_row_block`
+(`kernels/g6_untilize_store.hpp`) instead of `write_sticks_after_untilize`: same 32-row slot quantum,
+explicit `cb_wait_front` / `cb_pop_front` of `block_tile_cols` pages around it. The helper cannot map a row onto
+several output pages (sharded output) or skip padded page rows.
+
+The budget the block shape is derived against is now `min(L1_OP_BUDGET_BYTES, lowest allocated L1 address −
+allocator base)`, read per call from `ttnn.get_memory_view(device, L1)`. The CB region starts at the allocator
+base and buffers grow down from the top, so a resident sharded tensor or an L1 output can leave only a few KB
+(measured: 12352 B for a `[4,4,256,512]` bf16 ND shard on 3 cores plus an L1-interleaved output). The derived
+`(block_tile_cols, buffer_depth)` is part of the descriptor cache key. If a block does not fit at full depth,
+`_fit_block` falls back to `buffer_depth = 1`.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_tiles` (index 0), `tile_untilize` | `block_tile_cols · buffer_depth` input tile pages (`buffer_depth = TILE_BLOCK_DEPTH = 2`, or 1 if L1 is short) | one block = 1 tile row × `block_tile_cols` tiles | `{tile_rows: streams (one per block), tile_cols: spans → block_tile_cols ≤ TILE_BLOCK_MAX_COLS = 32, blocks-per-core: streams → buffer_depth}` | input dtype (bf16, bfp8_b, uint16, uint8, and 4-byte dtypes above the gather threshold, unpacked to a 32-bit DEST) | tile reader (NCRISC) | compute `untilize` helper | per block: reserve → read barrier → push; helper pops | Cannot share with `cb_rows`: pack_untilize reads tile order and writes row order, and the two blocks are live at the same time inside the helper |
+| `cb_rows` (index 16), `tile_untilize` | `block_tile_cols · buffer_depth` output tile pages | 32 rows × `block_tile_cols · 32` elements | same as `cb_tiles` | output dtype (bf16 for bfp8_b input) | compute `untilize` helper | tile writer → `store_row_block` | per block: helper push; writer pops after its write barrier | Pack-into-destination is impossible: the destination is DRAM/remote L1, reached over the NoC |
+| `cb_tiles`, `local_shard` | the whole input shard (`cb_descriptor_from_sharded_tensor`, zero copy) | the shard | `{shard: resident}` | input dtype | none (resident; helper `WaitMode::NoWait`) | compute | whole kernel | It *is* the input buffer: no bytes allocated |
+| `cb_rows`, `local_shard` | the whole output shard, tile-sized pages | the shard | `{shard: resident}` | output dtype | compute (pack_untilize straight into the output shard) | none | whole kernel | It *is* the output buffer: no bytes allocated |
+
+Data-movement budget per regime (each tensor crosses its memory once in all three):
+- `row_gather`: as above, one 64-B read per face row and one write per row segment (one per output page the row spans).
+- `tile_untilize`: one whole-tile read per valid tile, then one write per row and per output page segment of a block.
+  Pure-padding tile rows and tile columns are never read.
+- `local_shard`: zero NoC bytes. The compute kernel unpacks from the resident input shard and packs into the
+  resident output shard.

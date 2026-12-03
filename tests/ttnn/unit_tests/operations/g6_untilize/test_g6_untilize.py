@@ -192,3 +192,32 @@ def test_accepts_former_refusals(device, case):
     out = g6_untilize(x_tt, **PRODUCTION_KWARGS)
     assert out.memory_config() == x_tt.memory_config()
     _assert_bits_equal(ttnn.to_torch(out), torch_g6_untilize(x), "g6_untilize vs torch.clone")
+
+
+def _height_sharded(cores, shard):
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cores - 1, 0))])
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, shard, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+@pytest.mark.parametrize(
+    "shape, memory_config, regime",
+    [
+        ((1, 1, 32, 128), ttnn.DRAM_MEMORY_CONFIG, "row_gather"),
+        ((1, 1, 256, 256), ttnn.DRAM_MEMORY_CONFIG, "tile_untilize"),
+        ((1, 1, 256, 256), _height_sharded(8, [32, 256]), "local_shard"),
+    ],
+    ids=["small_gather", "large_tile_untilize", "sharded_local_shard"],
+)
+def test_regime_selection_bit_exact(device, shape, memory_config, regime):
+    """Small 4-byte tensors gather, large ones untilize whole tiles, same-spec sharded calls stay on their cores."""
+    torch.manual_seed(42)
+    x = _random_uint32(shape)
+    x_tt = _to_device(x, device, memory_config=memory_config)
+    assert describe_plan(x_tt)["regime"] == regime
+    out = g6_untilize(x_tt)
+    assert out.memory_config() == x_tt.memory_config()
+    _assert_bits_equal(ttnn.to_torch(out), torch_g6_untilize(x), f"{regime} vs torch.clone")

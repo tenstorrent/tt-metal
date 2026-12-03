@@ -47,6 +47,9 @@ L1_OP_BUDGET_BYTES = 1347776
 # tile_untilize: CB depth (blocks) of cb_tiles and cb_rows, and the cap on one block's width in tiles.
 TILE_BLOCK_DEPTH = 2
 TILE_BLOCK_MAX_COLS = 32
+# A 4-byte tensor of at most this many valid tiles takes row_gather; a larger one tile_untilize (the face-row
+# gather issues one 64-B NoC read per face row, which loses to whole-tile reads + pack_untilize at scale).
+GATHER_MAX_TILES = 16
 
 CB_ROW_BLOCK = 0
 CB_TILES = 0
@@ -54,6 +57,9 @@ CB_ROWS = 16
 
 REGIME_ROW_GATHER = "row_gather"
 REGIME_TILE_UNTILIZE = "tile_untilize"
+REGIME_LOCAL_SHARD = "local_shard"
+# Off: every sharded call takes the NoC paths above (A/B switch for the zero-copy regime).
+LOCAL_SHARD = True
 
 # Element sizes the face-row gather keeps NoC-aligned (64-B face rows).
 _GATHER_DTYPES = (ttnn.uint32, ttnn.int32, ttnn.float32)
@@ -65,8 +71,57 @@ def output_dtype(input_dtype):
     return OUTPUT_DTYPE.get(input_dtype, input_dtype)
 
 
-def select_regime(input_tensor) -> str:
-    return REGIME_ROW_GATHER if input_tensor.dtype in _GATHER_DTYPES else REGIME_TILE_UNTILIZE
+def _valid_tiles(input_tensor):
+    shape = tuple(input_tensor.shape)
+    batch = 1
+    for d in shape[:-2]:
+        batch *= d
+    rows = shape[-2] if len(shape) >= 2 else 1
+    return batch * -(-rows // 32) * -(-shape[-1] // 32)
+
+
+_LEGACY_SHARDED = (
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+)
+
+
+def local_shard_fits(input_tensor, output_mc) -> bool:
+    """True when every core can untilize its own resident shard into its own output shard (zero copy).
+
+    Input and output share one legacy L1 shard spec whose shards are whole tiles and tile the tensor exactly
+    (no tile padding, no partial or missing shard). Then a core's input shard holds (h/32) x (w/32) tiles in
+    row-major tile order, and pack_untilize of each tile row writes exactly the rows of its output shard.
+    """
+    in_mc = input_tensor.memory_config()
+    if not LOCAL_SHARD or output_mc is None or not in_mc.is_sharded() or not output_mc.is_sharded():
+        return False
+    if in_mc.memory_layout not in _LEGACY_SHARDED or output_mc.memory_layout != in_mc.memory_layout:
+        return False
+    if in_mc.buffer_type != ttnn.BufferType.L1 or output_mc.buffer_type != ttnn.BufferType.L1:
+        return False
+    a, b = in_mc.shard_spec, output_mc.shard_spec
+    if a is None or b is None or a.grid != b.grid or list(a.shape) != list(b.shape) or a.orientation != b.orientation:
+        return False
+    shape = tuple(input_tensor.shape)
+    if len(shape) < 2 or shape != tuple(input_tensor.padded_shape):
+        return False
+    h, w = a.shape
+    height = 1
+    for d in shape[:-1]:
+        height *= d
+    if h % 32 or w % 32 or height % h or shape[-1] % w:
+        return False
+    return (height // h) * (shape[-1] // w) == a.grid.num_cores()
+
+
+def select_regime(input_tensor, output_mc=None) -> str:
+    if local_shard_fits(input_tensor, output_mc):
+        return REGIME_LOCAL_SHARD
+    if input_tensor.dtype in _GATHER_DTYPES and _valid_tiles(input_tensor) <= GATHER_MAX_TILES:
+        return REGIME_ROW_GATHER
+    return REGIME_TILE_UNTILIZE
 
 
 def choose_core_rectangle(num_units, grid, core_limit=None):
@@ -187,10 +242,26 @@ def _store_ct_args(input_tensor, output_tensor, geo):
     return [geo["rows_per_image"], out_rows_per_image, page_elems, pages_per_row, elem_bytes, contiguous]
 
 
-def _plan(input_tensor, sub_core_grids=None, budget=None):
+def _plan(input_tensor, sub_core_grids=None, budget=None, output_mc=None):
     geo = _geometry(input_tensor)
-    regime = select_regime(input_tensor)
+    regime = select_regime(input_tensor, output_mc)
     device = input_tensor.device()
+    if regime == REGIME_LOCAL_SHARD:
+        spec = input_tensor.memory_config().shard_spec
+        cores = [(c.x, c.y) for c in ttnn.corerange_to_cores(spec.grid, row_wise=True)]
+        h, w = spec.shape
+        return {
+            "regime": regime,
+            "cores": cores,
+            "num_cores": len(cores),
+            "num_units": len(cores) * (h // 32),
+            "tensor_rows": geo["batch"] * geo["rows_per_image"],
+            "block_tile_cols": w // 32,
+            "num_col_blocks": geo["valid_tile_cols"] // (w // 32),
+            "buffer_depth": h // 32,  # the whole shard is resident: every tile row of it at once
+            "shard_tile_rows": h // 32,
+            **geo,
+        }
     if budget is None:
         budget = l1_cb_budget(device)
     if regime == REGIME_ROW_GATHER:
@@ -208,7 +279,9 @@ def _plan(input_tensor, sub_core_grids=None, budget=None):
         row_units = geo["batch"] * -(-geo["rows_per_image"] // 32)
         grid = device.compute_with_storage_grid_size()
         max_cores = len(_core_list(device, 1 << 30, sub_core_grids)) if sub_core_grids is not None else grid.x * grid.y
-        # Split the row into col blocks only as far as needed to give every core a unit.
+        # Split the row into col blocks only as far as needed to give every core a unit; otherwise keep blocks
+        # wide (each block pays a fixed handshake + pack_untilize init cost; measured: balancing the busiest
+        # core with narrower blocks loses up to 1.8x on [4,4,256,512] bf16).
         want_col_blocks = max(1, -(-max_cores // max(1, row_units)))
         width_cap = max(1, -(-geo["valid_tile_cols"] // want_col_blocks))
         block_tile_cols, buffer_depth = _fit_block(
@@ -235,13 +308,16 @@ def _plan(input_tensor, sub_core_grids=None, budget=None):
     }
 
 
-def describe_plan(input_tensor, sub_core_grids=None) -> dict:
+def describe_plan(input_tensor, sub_core_grids=None, memory_config=None) -> dict:
     """Report the plan a call on this input selects. Dispatches nothing."""
-    plan = _plan(input_tensor, sub_core_grids)
+    output_mc = memory_config if memory_config is not None else input_tensor.memory_config()
+    plan = _plan(input_tensor, sub_core_grids, output_mc=output_mc)
     roles = {}
     for idx, core in enumerate(plan["cores"]):
         start, count = _core_rows(idx, plan["num_units"], plan["num_cores"])
-        if plan["regime"] == REGIME_ROW_GATHER:
+        if plan["regime"] == REGIME_LOCAL_SHARD:
+            roles[core] = {"reader": None, "compute": "untilize_resident_shard", "writer": None}
+        elif plan["regime"] == REGIME_ROW_GATHER:
             roles[core] = {
                 "reader": "gather_row_block",
                 "writer": "gather_row_block+store_row_block" if GATHER_RISCS == 2 else "store_row_block",
@@ -333,9 +409,9 @@ def _build_row_gather(input_tensor, output_tensor, plan) -> ttnn.ProgramDescript
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=[cb_row_block])
 
 
-# Integer formats the unpacker only moves losslessly straight into a 32-bit DEST (UnpackToDestFp32);
-# through srcA, uint8 tiles come out as zeros.
-_UNPACK_TO_DEST_DTYPES = (ttnn.uint8,)
+# Formats the unpacker only moves losslessly straight into a 32-bit DEST (UnpackToDestFp32): through srcA,
+# uint8 tiles come out as zeros and 32-bit values are narrowed.
+_UNPACK_TO_DEST_DTYPES = (ttnn.uint8, ttnn.uint32, ttnn.int32, ttnn.float32)
 
 
 def _compute_config(input_dtype):
@@ -403,11 +479,36 @@ def _build_tile_untilize(input_tensor, output_tensor, plan) -> ttnn.ProgramDescr
     compute = ttnn.KernelDescriptor(
         kernel_source=str(TILE_COMPUTE_KERNEL),
         core_ranges=core_ranges,
-        compile_time_args=[CB_TILES, CB_ROWS, bt],
+        compile_time_args=[CB_TILES, CB_ROWS, bt, 0],
         runtime_args=_runtime_args([(core, [values[1]]) for core, values in per_core]),
         config=_compute_config(input_tensor.dtype),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=[cb_tiles, cb_rows])
+
+
+def _shard_cbs(input_tensor, output_tensor):
+    """cb_tiles on the input shard and cb_rows on the output shard, both with tile-sized pages."""
+    cb_tiles = ttnn.cb_descriptor_from_sharded_tensor(CB_TILES, input_tensor)
+    cb_rows = ttnn.cb_descriptor_from_sharded_tensor(CB_ROWS, output_tensor)
+    out_tile_bytes = input_tensor.tile.get_tile_size(output_tensor.dtype)
+    cb_rows.format_descriptors = [
+        ttnn.CBFormatDescriptor(buffer_index=CB_ROWS, data_format=output_tensor.dtype, page_size=out_tile_bytes)
+    ]
+    return [cb_tiles, cb_rows]
+
+
+def _build_local_shard(input_tensor, output_tensor, plan) -> ttnn.ProgramDescriptor:
+    """One compute kernel per shard core; no data-movement kernel (input and output are the CBs)."""
+    core_ranges = input_tensor.memory_config().shard_spec.grid
+    bt = plan["block_tile_cols"]
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(TILE_COMPUTE_KERNEL),
+        core_ranges=core_ranges,
+        compile_time_args=[CB_TILES, CB_ROWS, bt, 1],
+        runtime_args=_runtime_args([(ttnn.CoreCoord(x, y), [plan["shard_tile_rows"]]) for x, y in plan["cores"]]),
+        config=_compute_config(input_tensor.dtype),
+    )
+    return ttnn.ProgramDescriptor(kernels=[compute], semaphores=[], cbs=_shard_cbs(input_tensor, output_tensor))
 
 
 READER_IDX, WRITER_IDX = 0, 1
@@ -433,6 +534,8 @@ def _knob_key():
         L1_OP_BUDGET_BYTES,
         TILE_BLOCK_DEPTH,
         TILE_BLOCK_MAX_COLS,
+        GATHER_MAX_TILES,
+        LOCAL_SHARD,
     )
 
 
@@ -458,6 +561,7 @@ def get_program_descriptor(input_tensor, output_tensor, sub_core_grids=None) -> 
         output_tensor.dtype,
         str(output_tensor.memory_config()),
         _crs_key(sub_core_grids),
+        select_regime(input_tensor, output_tensor.memory_config()),
         _device_key(device),
         grid.x,
         grid.y,
@@ -467,14 +571,24 @@ def get_program_descriptor(input_tensor, output_tensor, sub_core_grids=None) -> 
     budget = l1_cb_budget(device)
     plan = _PLAN_CACHE.get((static_key, budget))
     if plan is None:
-        plan = _plan(input_tensor, sub_core_grids, budget)
+        plan = _plan(input_tensor, sub_core_grids, budget, output_tensor.memory_config())
         _PLAN_CACHE[(static_key, budget)] = plan
     key = (static_key, plan["block_tile_cols"], plan["buffer_depth"])
     descriptor = _DESCRIPTOR_CACHE.get(key)
     if descriptor is None:
-        build = _build_row_gather if plan["regime"] == REGIME_ROW_GATHER else _build_tile_untilize
+        build = {
+            REGIME_ROW_GATHER: _build_row_gather,
+            REGIME_TILE_UNTILIZE: _build_tile_untilize,
+            REGIME_LOCAL_SHARD: _build_local_shard,
+        }[plan["regime"]]
         descriptor = build(input_tensor, output_tensor, plan)
         _DESCRIPTOR_CACHE[key] = descriptor
+        return descriptor
+    if plan["regime"] == REGIME_LOCAL_SHARD:
+        # The shard CBs carry the buffers: rebind them to this call's tensors.
+        cbs = descriptor.cbs
+        for i, fresh in enumerate(_shard_cbs(input_tensor, output_tensor)):
+            cbs[i].set_buffer_from_cb(fresh)
         return descriptor
     # Elements of descriptor.kernels alias the stored C++ descriptors, so these writes persist.
     kernels = descriptor.kernels

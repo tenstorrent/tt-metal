@@ -57,7 +57,7 @@ threshold is lifted for this op or the model trace becomes the measurement:
 - fused single-kernel gather+store
 - rectangle aspect / origin (`noc_placement`)
 
-### [ ] Refinement 1 — g6_untilize answers every ttnn.untilize call itself (no native fallback)
+### [x] Refinement 1 — g6_untilize answers every ttnn.untilize call itself (no native fallback)
 
 **Type**: feature
 
@@ -71,3 +71,11 @@ threshold is lifted for this op or the model trace becomes the measurement:
 - The module has no fallback: `grep -n "ttnn\.untilize(" ttnn/ttnn/operations/g6_untilize/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.untilize` pass with the shim that switches `ttnn.untilize` to `g6_untilize` and every call is answered by `g6_untilize` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+- **Outcome**: done. 1141 ttnn test calls are answered, 0 refused (2017 ttnn tests pass with the shim), and all
+  966 recorded forms replay bit-exact against `ttnn.untilize`, except the padded shape of 2 ND→interleaved forms
+  (see changelog). SUPPORTED dtype now holds uint32, int32, float32, bfloat16, bfloat8_b, uint16 and uint8.
+  The fallback is gone. Regimes: `row_gather` (≤ 16 tiles, 4-byte), `tile_untilize`, and zero-copy `local_shard`.
+  Production case `[1,1,32,128]` uint32: 1393 ns vs stock 2170 ns (Phase 0: 1601 ns). Remaining losses vs stock
+  (non-production): bf16 `[1,1,32,8192]` 1.15×, local-shard bf16 hs×8 1.06× and ws×8 1.11×. Next levers, not
+  tried here: a fused single-kernel local-shard path to find the ~160 ns fixed gap, and a width split of a single
+  tile row that keeps ≥ 4-tile blocks.
