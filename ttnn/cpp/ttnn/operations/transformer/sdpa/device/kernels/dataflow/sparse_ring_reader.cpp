@@ -274,6 +274,13 @@ void kernel_main() {
     // by multicast), valid = the producer's local source word for that set. Off when the factory builds no head
     // chains; the pieces then go over the chain or are read by each core.
     constexpr bool group_mcast = get_named_compile_time_arg_val("group_mcast") == 1;
+    // The producer's multicast runs on its writer (the other NoC): this reader only streams the pieces from DRAM,
+    // counting them in group_posted_sem; the writer counts the pieces it has sent in group_done_sem. Piece p uses the
+    // K/V pages piece p - kv_cb_pages used, so the reader fills them only once the writer has sent that piece.
+    constexpr bool writer_mcast = get_named_compile_time_arg_val("writer_mcast") == 1;
+    [[maybe_unused]] constexpr uint32_t kv_cb_pages = get_named_compile_time_arg_val("kv_cb_pages");
+    [[maybe_unused]] constexpr uint32_t group_posted_sem = get_named_compile_time_arg_val("group_posted_sem");
+    [[maybe_unused]] constexpr uint32_t group_done_sem = get_named_compile_time_arg_val("group_done_sem");
     // With group delivery every head chain member is a group member (checked by the factory), so the head chain never
     // moves a piece: its transfers are left out (kernel config buffer). A shared-K chain would still move K.
     constexpr bool v_chain_moves = !group_mcast;
@@ -914,6 +921,12 @@ void kernel_main() {
                 const uint32_t row0 = (source_is_local ? 0 : source_start_tile) + k * Sk_chunk_t;
                 const Slice k_slice(nb, nk, row0, row0 + Sk_chunk_t, 0, DHt);
                 const Slice v_slice(nb, nv, row0, row0 + Sk_chunk_t, v_col_offset_t, v_col_offset_t + vDHt);
+                if constexpr (writer_mcast) {
+                    // The pages this piece reuses must have been multicast by the writer.
+                    if (res_group_pieces >= kv_cb_pages) {
+                        Semaphore<>(group_done_sem).wait_min(res_group_pieces + 1 - kv_cb_pages);
+                    }
+                }
                 cb_k.reserve_back(k_chunk_tiles);
                 cb_v.reserve_back(v_chunk_tiles);
                 const uint32_t k_addr = cb_k.get_write_ptr();
@@ -932,6 +945,10 @@ void kernel_main() {
                 cb_k.push_back(k_chunk_tiles);
                 cb_v.push_back(v_chunk_tiles);
                 ++res_group_pieces;
+                if constexpr (writer_mcast) {
+                    Semaphore<>(group_posted_sem).set(res_group_pieces);
+                    return;
+                }
                 const uint32_t n_recv = get_arg_val<uint32_t>(g_base + 3);
                 const uint32_t n_rects = get_arg_val<uint32_t>(g_base + 4);
                 {
@@ -1121,6 +1138,12 @@ void kernel_main() {
             }
 
             pooled_pending = false;
+        }
+    }
+    if constexpr (writer_mcast) {
+        // The producer's writer sends every posted piece, then stops at this flag.
+        if (get_arg_val<uint32_t>(pooled_bias_table_base + pooled_bias_gen::kTableWords) == 1) {
+            Semaphore<>(group_posted_sem).set(res_group_pieces | 0x80000000u);
         }
     }
 }
