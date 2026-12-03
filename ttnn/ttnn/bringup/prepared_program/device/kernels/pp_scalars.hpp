@@ -23,6 +23,20 @@
 
 #include <stdint.h>
 
+// (debug: -DPP_SCALARS_DPRINT prints the resolve's checkpoints with DPRINT; off by default, no code)
+#if defined(PP_SCALARS_DPRINT)
+#include "api/debug/dprint.h"
+#define PP_DBG(...) DPRINT(__VA_ARGS__)
+#define PP_DBG_UNPACK(...) DPRINT_UNPACK(__VA_ARGS__)
+#define PP_DBG_MATH(...) DPRINT_MATH(__VA_ARGS__)
+#define PP_DBG_PACK(...) DPRINT_PACK(__VA_ARGS__)
+#else
+#define PP_DBG(...)
+#define PP_DBG_UNPACK(...)
+#define PP_DBG_MATH(...)
+#define PP_DBG_PACK(...)
+#endif
+
 #if defined(COMPILE_FOR_TRISC)
 // (compute: the runtime-arg accessors and the CB calls; compute_kernel_api.h does not bring them)
 #include "api/compute/common.h"
@@ -58,6 +72,12 @@ FORCE_INLINE void pp_resolve_scalars() {
     cb_reserve_back(PP_TABLE_CB, 1);
 #endif
     volatile tt_l1_ptr uint32_t* table = pp_scalars::load(table_addr, get_write_ptr(PP_TABLE_CB));
+    PP_DBG(
+        "pp dm: table loaded at {} (cb {}), w0 {} w1 {}\n",
+        get_write_ptr(PP_TABLE_CB),
+        PP_TABLE_CB,
+        table[0],
+        table[1]);
 #if PP_IND_N > 0
     constexpr uint32_t args[] = {PP_IND_ARGS};
     for (uint32_t j = 0; j < PP_IND_N; ++j) {
@@ -74,6 +94,7 @@ FORCE_INLINE void pp_resolve_scalars() {
 #endif
 #ifdef PP_TABLE_STAGE
     cb_push_back(PP_TABLE_CB, 1);  // (the compute kernel on these cores reads the page, then pops it)
+    PP_DBG("pp dm: table page pushed (cb {})\n", PP_TABLE_CB);
 #endif
 }
 #define PP_RESOLVE_SCALARS() pp_resolve_scalars()
@@ -100,7 +121,9 @@ constexpr int index_of(uint32_t a) {
 }
 }  // namespace pp_scalars
 ALWI void pp_resolve_scalars() {
+    PP_DBG_UNPACK("pp cmp: wait cb {}\n", PP_TABLE_CB);
     cb_wait_front(PP_TABLE_CB, 1);
+    PP_DBG_UNPACK("pp cmp: page in\n");
 #if PP_IND_N > 0
     for (uint32_t j = 0; j < PP_IND_N; ++j) {
         const uint32_t a = pp_scalars::ind_args[j];
@@ -112,7 +135,10 @@ ALWI void pp_resolve_scalars() {
         pp_scalars::vals[j] = ((t >> (spec >> pp_scalars::SHIFT_POS)) * mul) + add;
     }
 #endif
+    PP_DBG_MATH("pp cmp: math has its values\n");
+    PP_DBG_PACK("pp cmp: pack has its values\n");
     cb_pop_front(PP_TABLE_CB, 1);
+    PP_DBG_UNPACK("pp cmp: popped\n");
 }
 namespace pp_scalars {
 ALWI uint32_t arg(uint32_t i) {

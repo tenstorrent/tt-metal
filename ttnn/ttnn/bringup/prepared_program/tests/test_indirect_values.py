@@ -41,7 +41,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < NU; ++i) { w[i] = get_arg_val<uint32_t>(1 + i); }
     for (uint32_t i = 0; i < NCM; ++i) { w[16 + i] = get_common_arg_val<uint32_t>(i); }
     if constexpr (FROM_CMP > 0) {
+        PP_DBG("toy dm: wait for compute (cb 1)\n");
         cb_wait_front(1, 1);
+        PP_DBG("toy dm: compute page in\n");
         volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(1));
         for (uint32_t i = 0; i < FROM_CMP; ++i) { w[32 + i] = r[i]; }
         cb_pop_front(1, 1);
@@ -59,16 +61,20 @@ _CMP = r"""
 constexpr uint32_t NA = get_compile_time_arg_val(0);  // unique args (all value slots)
 void kernel_main() {
     PP_RESOLVE_SCALARS();
+    PP_DBG_PACK("toy pack: reserve cb 1\n");
     cb_reserve_back(1, 1);
     PACK({
         volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(1).fifo_wr_ptr << 4);
         for (uint32_t i = 0; i < NA; ++i) { p[i] = PP_ARG(i); }
     });
     cb_push_back(1, 1);
+    PP_DBG_PACK("toy pack: pushed cb 1\n");
 }
 """
 
 _PARAMS = {"trace_region_size": 1 << 20}
+if os.environ.get("KERN_PP_DPRINT", "0") == "1":  # (DPRINT checkpoints; also set TT_METAL_DPRINT_CORES)
+    _DM, _CMP = "#define PP_SCALARS_DPRINT 1\n" + _DM, "#define PP_SCALARS_DPRINT 1\n" + _CMP
 
 
 def _rep(mesh):
@@ -253,29 +259,6 @@ def test_trace_replay_follows_the_table(mesh_device):
 
 @pytest.mark.parametrize("device_params", [_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
-def test_compute_kernel_values(mesh_device):
-    """a compute kernel's indirect args: PP_ARG over the table page the data-movement kernel stages (PP_TABLE_STAGE)"""
-    mesh = mesh_device
-    out, table = _out(mesh), _table(mesh, _words(6))
-    io = [out, table]
-    slots = _slots() + [(1, i) for i in range(3)]
-    pc = ttnn.bringup.prepare_program(_program(mesh, out, n_cmp=3), io, slots, indirect=[6, 7, 8], scalar_table=1)
-    d0, d1 = dict(pc.kernel_setup[0][0]), dict(pc.kernel_setup[1][0])
-    assert d0.get("PP_TABLE_STAGE") == "1" and d0["PP_IND_N"] == "0", d0
-    assert d1["PP_IND_N"] == "3" and "PP_TABLE_STAGE" not in d1, d1
-    cspecs = [_ind(9), _ind(10, shift=3, mul=5, add=2), (0, (0, 1234))]
-    ttnn.bringup.run_prepared(pc, io, [1, 2, 3, 4, 5, 6] + [s for s, _ in cspecs], affine=[a for _, a in cspecs])
-    e = _expect(_words(6), cspecs)
-    _check(mesh, out, {0: 1, 3: 4, 16: 5, 17: 6, 32: e[0], 33: e[1], 34: e[2]})
-    w = _words(7)
-    _write_table(mesh, table, w)
-    ttnn.bringup.run_prepared(pc, io, [1, 2, 3, 4, 5, 6] + [s for s, _ in cspecs], affine=[a for _, a in cspecs])
-    e = _expect(w, cspecs)
-    _check(mesh, out, {32: e[0], 33: e[1], 34: e[2]})
-
-
-@pytest.mark.parametrize("device_params", [_PARAMS], indirect=True)
-@pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 def test_refusals(mesh_device, expect_error):
     mesh = mesh_device
     out, table = _out(mesh), _table(mesh, [0] * WORDS)
@@ -313,3 +296,26 @@ def test_refusals(mesh_device, expect_error):
         ttnn.bringup.run_prepared(pi, io, [0 | (32 << 16), 0, 0, 0, 0, 0])
     with expect_error(RuntimeError, r"\(mul, add\) pairs"):
         ttnn.bringup.run_prepared(pi, io, [0] * 6, affine=[(1, 0)])
+
+
+@pytest.mark.parametrize("device_params", [_PARAMS], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
+def test_compute_kernel_values(mesh_device):
+    """a compute kernel's indirect args: PP_ARG over the table page the data-movement kernel stages (PP_TABLE_STAGE)"""
+    mesh = mesh_device
+    out, table = _out(mesh), _table(mesh, _words(6))
+    io = [out, table]
+    slots = _slots() + [(1, i) for i in range(3)]
+    pc = ttnn.bringup.prepare_program(_program(mesh, out, n_cmp=3), io, slots, indirect=[6, 7, 8], scalar_table=1)
+    d0, d1 = dict(pc.kernel_setup[0][0]), dict(pc.kernel_setup[1][0])
+    assert d0.get("PP_TABLE_STAGE") == "1" and d0["PP_IND_N"] == "0", d0
+    assert d1["PP_IND_N"] == "3" and "PP_TABLE_STAGE" not in d1, d1
+    cspecs = [_ind(9), _ind(10, shift=3, mul=5, add=2), (0, (0, 1234))]
+    ttnn.bringup.run_prepared(pc, io, [1, 2, 3, 4, 5, 6] + [s for s, _ in cspecs], affine=[a for _, a in cspecs])
+    e = _expect(_words(6), cspecs)
+    _check(mesh, out, {0: 1, 3: 4, 16: 5, 17: 6, 32: e[0], 33: e[1], 34: e[2]})
+    w = _words(7)
+    _write_table(mesh, table, w)
+    ttnn.bringup.run_prepared(pc, io, [1, 2, 3, 4, 5, 6] + [s for s, _ in cspecs], affine=[a for _, a in cspecs])
+    e = _expect(w, cspecs)
+    _check(mesh, out, {32: e[0], 33: e[1], 34: e[2]})
