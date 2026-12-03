@@ -131,10 +131,10 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
     constexpr hal::unpack::ClearValue data_clear_val = is_max ? hal::unpack::ClearValue::NegativeInfinity : hal::unpack::ClearValue::Zero;
 
     // One face into its 16-row slot, bank kept; an operand's last UNPACR hands the bank to math.
-    static constexpr hal::Operation unpack_data_face    = hal_lib::reduce_unpack(data_unpacker, 1, 1, hal::unpack::SrcHandoff::Keep);
-    static constexpr hal::Operation unpack_data_last    = hal_lib::reduce_unpack(data_unpacker, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
-    static constexpr hal::Operation unpack_scaler_face  = hal_lib::reduce_unpack(scaler_unpacker, 1, 1, hal::unpack::SrcHandoff::Keep);
-    static constexpr hal::Operation unpack_scaler_last  = hal_lib::reduce_unpack(scaler_unpacker, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+    static constexpr hal::Operation unpack_data_face    = hal_lib::reduce_unpack(data_unpacker, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+    static constexpr hal::Operation unpack_data_last    = hal_lib::reduce_unpack(data_unpacker, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+    static constexpr hal::Operation unpack_scaler_face  = hal_lib::reduce_unpack(scaler_unpacker, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+    static constexpr hal::Operation unpack_scaler_last  = hal_lib::reduce_unpack(scaler_unpacker, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
     static constexpr hal::Operation clear_srca          = hal_lib::reduce_clear_src(hal::unpack::Engine::Unpacker0, hal::unpack::ClearValue::Zero);
     static constexpr hal::Operation clear_data          = hal_lib::reduce_clear_src(data_unpacker, data_clear_val);
     static constexpr hal::Operation scaler_to_face0 =
@@ -212,7 +212,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
             }
         });
 
-    hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, hal::replay::get_operation(replay_range))));
+    hal::mop::program(hal::mop::loop(1 /*count*/, hal::mop::loop(1 /*count*/, hal::replay::get_operation(replay_range))));
 }
 
 /**
