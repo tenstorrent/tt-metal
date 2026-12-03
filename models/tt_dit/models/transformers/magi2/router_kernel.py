@@ -32,9 +32,18 @@ _PROGRAMS: dict[tuple, tuple] = {}
 CB_LANE = 4
 
 
-def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False) -> ttnn.Tensor:
+CB_BIAS, CB_OUT2 = 5, 17
+
+
+def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
+                  bias: ttnn.Tensor | None = None):  # fmt: skip
     """x_heads [1, H, R, d] bf16, gate [H, d, E] fp32 (both TILE, interleaved) -> logits [1, H, R, E] fp32 in DRAM.
-    pair (a36): two expert tiles per work unit sharing each step's x operand (compute_router2.cpp), bit-identical."""
+    pair (a36): two expert tiles per work unit sharing each step's x operand (compute_router2.cpp), bit-identical.
+    bias (a36 "rte", with pair): the expert bias [1, H, 1, E] fp32 -> (sigmoid(logits), sigmoid(logits) + bias)
+    instead of the logits (route()'s sigmoid and bias add in the kernel's epilogue, the same SFPU ops)."""
+    if bias is not None:
+        assert pair and bias.dtype == ttnn.float32 and bias.layout == ttnn.TILE_LAYOUT, (pair, bias.dtype)
+        assert list(bias.padded_shape) == [1, x_heads.shape[1], TILE, gate.shape[-1]], bias.padded_shape
     assert x_heads.dtype == ttnn.bfloat16 and gate.dtype == ttnn.float32, (x_heads.dtype, gate.dtype)
     for t in (x_heads, gate):
         assert t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
@@ -51,17 +60,26 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
     io = [x_heads, gate, out]
     gr = 2 if pair == 4 else 1  # pair=4: 2 row tiles x 2 expert tiles per unit (a36 router4)
     pair = bool(pair) and (e // TILE) % 2 == 0
+    assert bias is None or pair, "rte needs the pair kernels"
+    out2 = None
+    if bias is not None:
+        out2 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
+                                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        io = [x_heads, gate, bias, out, out2]
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
-        (("pair", gr),) if pair else ())
+        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ())
     if pair:
-        kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr)
+        kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
+                                                            bias=bias, out2=out2)  # fmt: skip
     else:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
-    kernels[0].common_runtime_args = [gate.buffer_address()]
-    kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()]
+    kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else [])
+    kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()] + (
+        [out2.buffer_address()] if bias is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    ttnn.generic_op(io, program)
+    return (out, out2) if bias is not None else out
 
 
 def _build(key, x, gate, out, h, rp, d, e, lanes):
@@ -114,8 +132,9 @@ def _build(key, x, gate, out, h, rp, d, e, lanes):
     return _PROGRAMS[key]
 
 
-def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1):
-    """router_logits(pair=True): unit = (head, row-tile, expert-tile pair); gr = 2 (pair=4): two row tiles."""
+def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None):
+    """router_logits(pair=True): unit = (head, row-tile, expert-tile pair); gr = 2 (pair=4): two row tiles.
+    bias / out2 (a36 "rte"): the sigmoid + bias epilogue (RT_EPI)."""
     device = x.device()
     dt, et, rt = d // TILE, e // TILE, rp // TILE
     log_lanes = lanes.bit_length() - 1
@@ -144,19 +163,27 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1):
     reader_ct = [CB_GRAW, CB_GB, dt, et, rt, lanes, log_lanes] + ttnn.TensorAccessorArgs(gate).get_compile_time_args()
     writer_ct = [CB_XRAW, CB_XB, CB_OUT, dt, et, lanes, log_lanes]
     writer_ct += ttnn.TensorAccessorArgs(x).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    epi = bias is not None
+    if epi:
+        reader_ct += ttnn.TensorAccessorArgs(bias).get_compile_time_args()
+        writer_ct += ttnn.TensorAccessorArgs(out2).get_compile_time_args()
+        cbs += [cb(CB_BIAS, 4, ttnn.float32, F32_TILE), cb(CB_OUT2, 2, ttnn.float32, F32_TILE)]
+        wd = wd + [("RT_EPI", "1"), ("RT_CB_BIAS", str(CB_BIAS)), ("RT_CB_OUT2", str(CB_OUT2))]
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes, CB_LANE, log_lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     compute_cfg.dst_full_sync_en = True  # 8 fp32 dest tiles
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for index in (CB_GB, CB_XB, CB_LANE):
+    for index in (CB_GB, CB_XB, CB_LANE) + ((CB_BIAS,) if epi else ()):
         modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_cfg.unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_router_gate2.cpp"), core_ranges=cores,
-                              compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
+                              compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                              common_runtime_args=[0, 0] if epi else [0],
                               config=ttnn.ReaderConfigDescriptor(), defines=wd),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_router_x2.cpp"), core_ranges=cores,
-                              compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0, 0],
+                              compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                              common_runtime_args=[0, 0, 0] if epi else [0, 0],
                               config=ttnn.WriterConfigDescriptor(), defines=wd),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_router2.cpp"), core_ranges=cores,
                               compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,

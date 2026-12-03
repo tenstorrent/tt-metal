@@ -35,7 +35,8 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # pmss (not in the set: rejected, job 252232): the pre mix also makes its output's partial row sums of squares and
 # the pre-norm folds them (no row_sumsq); another fp32 order: the norm differs by 1 bf16 ulp in ~1e-5 of the values,
 # which after 40 layers' routing gave PCC 0.986 vs off in the pass, and no measurable gain
-NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb")
+# rte: route()'s sigmoid and bias add in the router kernel's epilogue (router2 / router4)
+NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte")
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call

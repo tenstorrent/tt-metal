@@ -2163,6 +2163,13 @@ def test_a36_kernels(mesh_device):
             return a36k.route_divide(pr, ttnn.clamp(ttnn.sum(pr, dim=-1, keepdim=True), min=1e-12), 4.9)
 
         cmp(f"rtw[{rows}]", rt_fast, rt_ref)
+
+        def rte_ref():
+            s_ = ttnn.sigmoid(router_logits(xh, gt, 16))
+            return s_, ttnn.add(s_, rb)
+
+        cmp(f"rte2[{rows}]", lambda: router_logits(xh, gt, 16, pair=True, bias=rb), rte_ref)
+        cmp(f"rte4[{rows}]", lambda: router_logits(xh, gt, 16, pair=4, bias=rb), rte_ref)
         ok, st = a36k.close_enough(a36k.route_weights(sc, ti, 6, 4.9), rt_ref())  # the one-op variant: close only
         logger.info(f"A36 rtw_one_op[{rows}]: close {ok} {st}")
         # post mix + stats, two outputs per dest acquire vs the default (streams, ss, p)

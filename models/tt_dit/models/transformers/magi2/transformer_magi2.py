@@ -1216,12 +1216,27 @@ class CoreMultiHeadMoE(Module):
     def route(self, x_heads: ttnn.Tensor) -> ttnn.Tensor:
         """x_heads [1, h, S, d] bf16 -> dense routing weights [1, h, S, E] fp32 (zero off the top-k)."""
         h, s = x_heads.shape[1], x_heads.shape[2]
-        logits = self.router_logits(x_heads)
-        if self.sections:
-            self.sections.mark("route_logits")
-        scores = ttnn.sigmoid(logits)
         bias = ttnn.reshape(self.expert_bias.data, [1, h, 1, self.num_experts])
-        _, indices = ttnn.topk(ttnn.add(scores, bias), k=self.top_k, dim=-1, sorted=True)
+        scores = sb = None
+        if a36k.A36["rte"] and self.router_kernel and not self.router_matmul:
+            # a36: sigmoid and the bias add in the router kernel's epilogue (router2 / router4), checked bitwise
+            mode = 4 if a36k.A36["router4"] and self._router4_balanced(x_heads) else True if a36k.A36["router2"] else None
+            if mode is not None:
+                def ref():
+                    sc = ttnn.sigmoid(self.router_logits(x_heads))
+                    return sc, ttnn.add(sc, bias)
+
+                got = a36k.checked("rte", tuple(x_heads.padded_shape), lambda: router_kernel_logits(
+                    x_heads, self.gate.data, self.router_lanes, pair=mode, bias=bias), ref)  # fmt: skip
+                if got is not None:
+                    scores, sb = got
+        if scores is None:
+            logits = self.router_logits(x_heads)
+            if self.sections:
+                self.sections.mark("route_logits")
+            scores = ttnn.sigmoid(logits)
+            sb = ttnn.add(scores, bias)
+        _, indices = ttnn.topk(sb, k=self.top_k, dim=-1, sorted=True)
         self.last_indices = indices  # [1, h, S, top_k], read by the tests
         if a36k.A36["rtw"]:  # a36: the tail below in 4 ops instead of 9 (the same ttnn.sum: checked bitwise)
             def fast():

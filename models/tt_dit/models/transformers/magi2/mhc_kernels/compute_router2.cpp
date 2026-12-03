@@ -20,6 +20,9 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/copy_dest_values.h"
+#if RT_EPI
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#endif
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
 
@@ -52,6 +55,9 @@ void kernel_main() {
     const uint32_t count = RT_TOTAL / RT_NCORES + (core_i < RT_TOTAL % RT_NCORES ? 1 : 0);
 
     CircularBuffer cbx(CB_XB), cbg(CB_GB), cbo(CB_OUT), cbl(CB_LANE);
+#if RT_EPI
+    CircularBuffer cbbias(RT_CB_BIAS), cbo2(RT_CB_OUT2);
+#endif
     for (uint32_t t = 0; t < count; ++t) {
         // lanes in natural order; each lane's NT accumulators packed to CB_LANE (index NT * lane + tile)
         cbl.reserve_back(NT * LANES);
@@ -114,12 +120,36 @@ void kernel_main() {
                     --depth;
                 }
             }
+#if RT_EPI
+            // a36 "rte": scores = sigmoid(logits) (ttnn.sigmoid's precise mode) and scores + bias (row-broadcast
+            // expert bias, fp32 SFPU add as ttnn.add) -> CB_OUT / CB_OUT2
+            if (k == 0) {
+                cbbias.wait_front(2);
+            }
+            sigmoid_tile_init<false>();
+            sigmoid_tile<VectorMode::RC, false>(SLOTS[0]);
+            unary_bcast_init<BroadcastType::ROW>(RT_CB_BIAS);
+            unary_bcast<BroadcastType::ROW>(RT_CB_BIAS, k & 1, D_U);
+            unary_bcast_uninit<BroadcastType::ROW>(RT_CB_BIAS);
+            add_binary_tile_init();
+            add_binary_tile(SLOTS[0], D_U, D_U);
+#endif
             tile_regs_commit();
             tile_regs_wait();
             cbo.reserve_back(1);
             pack_tile(SLOTS[0], CB_OUT);
             cbo.push_back(1);
+#if RT_EPI
+            cbo2.reserve_back(1);
+            pack_tile(D_U, RT_CB_OUT2);
+            cbo2.push_back(1);
+#endif
             tile_regs_release();
+#if RT_EPI
+            if (k + 1 == NT) {
+                cbbias.pop_front(2);
+            }
+#endif
         }
         cbl.pop_front(NT * LANES);
     }
