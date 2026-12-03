@@ -1,0 +1,45 @@
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 44f3bf5d9f5d..c45ba723edf5 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -125,7 +125,7 @@ EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6e
+ #: listed under both names it may be served by.
+ #: The low-step ErosMax file (`v1t`) lists no weights, so on a t2va pipeline it runs dense with `H3_SOL_ATTN` unset:
+ #: on the one start-frame clip it was judged on, Sol-Attn made the still background flicker more than dense did. Its
+-#: reference jobs keep their `SOL_DEFAULT_ON_REF` entry.
++#: reference jobs run dense too: it has no `SOL_DEFAULT_ON_REF` entry.
+ _MYSTIC_FUSES = (EROS_MAX_V1_TURBO_MYSTIC, EROS_MAX_V1_TURBO_MYSTIC_025)
+ SOL_DEFAULT_ON_WEIGHTS = {"v1t": (), "v1tm": _MYSTIC_FUSES, "v1tm025": _MYSTIC_FUSES}
+ 
+@@ -165,8 +165,7 @@ SOL_DEFAULT_ON_REF = {
+         ("text", 8): get_num_frames(6),
+         ("image", 4): get_num_frames(10),
+     },
+-    # Turbo's reference jobs at 4 steps, 6 s and 10 s: VBench not under dense on 4 of 4 dimensions, the look level.
+-    EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},
++    # The low-step ErosMax file (`v1t`) has no entry: PLACEHOLDER
+ }
+ 
+ #: Jobs of a t2va pipeline whose default does not stop at its preset's clip length (`SOL_DEFAULT_ON`): per weights,
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py
+index 36f2dc7b6fd3..22757a46a5ae 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py
+@@ -53,7 +53,7 @@ _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA
+         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
+         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2)),
+         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
+-        ("/models/v1/v1t.safetensors", "ref2va", {}, _EROS_DEFAULT),
++        ("/models/v1/v1t.safetensors", "ref2va", {}, None),  # and on a ref2va pipeline: no job of it is listed
+         ("/models/v1/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
+         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
+         ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
+@@ -209,7 +209,7 @@ def test_hyperflow_runs_full_attention_unless_the_request_asks_for_sol_attn(
+         ("v1tm025", {}, "image", 8, 158, False),
+         ("v1tm025", {"H3_SOL_ATTN": "1"}, "image", 8, 243, True),
+         ("v1tm025", {}, "last-frame", 4, 243, False),
+-        ("v1t", {}, "reference", 4, 243, True),  # Turbo
++        ("v1t", {}, "reference", 4, 243, False),  # Turbo: no listed job, its reference jobs at 4 steps run dddd
+         ("v1t", {}, "reference", 4, 362, False),
+         ("v1t", {}, "reference", 8, 243, False),
+         ("v1t", {}, "text", 4, 243, False),

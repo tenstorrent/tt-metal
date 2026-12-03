@@ -30,10 +30,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-OUT = Path("/home/smarton/fasth3/private/v1t-ref-sol")
 DATA = Path("/home/smarton/fasth3/data/t1180")
-SRC = DATA / "out-pair"
-TMP = DATA / "tmp"
+SMOKE = os.environ.get("POST1180_SMOKE")  # a scratch folder of made-up clips, to try the stages before the job is over
+OUT = Path(SMOKE) / "page" if SMOKE else Path("/home/smarton/fasth3/private/v1t-ref-sol")
+SRC = Path(SMOKE) / "out-pair" if SMOKE else DATA / "out-pair"
+TMP = Path(SMOKE) / "tmp" if SMOKE else DATA / "tmp"
 FF, FP = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
 W, H = 1344, 768
 X264 = "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv"
@@ -269,7 +270,7 @@ def measure():
         da = np.mean([cur["a"][k] for k in use], 0) - np.mean([cur["b"][k] for k in use], 0) if use else np.zeros(1)
         worst = [int(i) + 25 for i in np.argsort(-da)[:3]]  # curve index i is frame 25 + i minus frame 24 + i
         out["seeds"][f"s{seed}"] = {
-            "windows": rows, "static_listed": listed, "dropped_as_moving_B_over_1.5": moving, "static_used": use, "median_r": med,
+            "windows": rows, "static_listed": listed, "dropped_as_moving_B_over_1.5": moving, "static_used": use, "median_r": None if med is None else round(med, 4),
             "windows_r>=1.30_and_A-B>=0.05": big, "numbers": numbers, "largest_r_window": top, "median_r_window": mid,
             "frames_A_furthest_above_B": worst, "curve_A_minus_B_at_those": [round(float(da[n - 25]), 4) for n in worst],
             "mean_A_static": round(float(np.mean([rows[k]["A"] for k in use])), 4) if use else None,
