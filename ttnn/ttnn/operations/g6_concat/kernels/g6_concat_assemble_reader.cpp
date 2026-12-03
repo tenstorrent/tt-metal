@@ -11,7 +11,7 @@
 // at the same geometry is one NoC read straight into the slot; any other run stages its source page
 // in cb_source_page and is copied element run by element run (within face rows for tiles) by the
 // RISC. bfloat8_b runs move whole face rows with their shared exponent (the host refuses a bfloat8_b
-// join whose runs are not face-row aligned). The shared writer (g6_concat_writer.cpp, trim off)
+// join whose runs are not face-row aligned). The assemble writer (g6_concat_assemble_writer.cpp)
 // stores the slots. No compute kernel: values never pass through DEST, so every copy is bit exact.
 //
 // Raw NoC + RISC copies: no kernel_lib helper moves element runs between L1 pages.
@@ -139,7 +139,9 @@ void kernel_main() {
     constexpr uint32_t mode = get_compile_time_arg_val(4);
     constexpr bool is_bfp8 = get_compile_time_arg_val(5) != 0;
     constexpr bool zero_padding = get_compile_time_arg_val(6) != 0;
-    constexpr auto class0 = TensorAccessorArgs<7>();
+    // RM_W over column segments: page q is segment q / rows of row q % rows (out_pw = segment width).
+    constexpr bool segment_major = get_compile_time_arg_val(7) != 0;
+    constexpr auto class0 = TensorAccessorArgs<8>();
     constexpr auto class1 = TensorAccessorArgs<class0.next_compile_time_args_offset()>();
     constexpr auto class2 = TensorAccessorArgs<class1.next_compile_time_args_offset()>();
     constexpr auto class3 = TensorAccessorArgs<class2.next_compile_time_args_offset()>();
@@ -324,8 +326,8 @@ void kernel_main() {
                     c += n;
                 }
             } else {  // MODE_RM_W
-                const uint32_t seg = page % out_wt;
-                const uint32_t row = page / out_wt;
+                const uint32_t seg = segment_major ? page / out_h : page % out_wt;
+                const uint32_t row = segment_major ? page % out_h : page / out_wt;
                 const uint32_t c0 = seg * out_pw;
                 const uint32_t c_end = c0 + out_pw < out_w ? c0 + out_pw : out_w;
                 for (uint32_t c = c0; c < c_end;) {

@@ -6,8 +6,8 @@
 Sharded inputs or output (height, width, block; L1 or DRAM), ranks 1..8, groups, last-dim joins that cut
 inside a tile or a row-major stick, integer dtypes, more inputs than K_MAX, zero-size inputs and
 sub_core_grids. The output is split by page over the cores (or sub_core_grids); each core's reader
-(kernels/g6_concat_assemble_reader.cpp) builds its pages from runs of source elements and the shared
-writer (kernels/g6_concat_writer.cpp, trim off) stores them. One program, one dispatch.
+(kernels/g6_concat_assemble_reader.cpp) builds its pages from runs of source elements and its writer
+(kernels/g6_concat_assemble_writer.cpp) stores them. One program, one dispatch.
 
 Why a reader of its own: page_copy / row_gather move whole pages or face rows of one page geometry and
 take every input in common runtime args (K <= K_MAX, one accessor per buffer type). A sharded input
@@ -27,6 +27,7 @@ import ttnn
 from . import g6_concat_program_descriptor as pd
 
 ASSEMBLE_READER_SOURCE = pd.KERNEL_DIR / "g6_concat_assemble_reader.cpp"
+ASSEMBLE_WRITER_SOURCE = pd.KERNEL_DIR / "g6_concat_assemble_writer.cpp"
 
 # --- Knobs ---------------------------------------------------------------------------------------
 # Bytes of output pages one block holds per core (block_pages = min(core pages, this // page bytes)).
@@ -40,7 +41,11 @@ NUM_CLASSES = 4
 ENTRY_WORDS = 4
 # Unique runtime words of a core: 3 + ENTRY_WORDS per input entry; the common words take the rest of 341.
 MAX_ENTRIES = 78
+# Segment mode (row-major last-dim join whose output rows hold more inputs than a core's entries): a
+# segment starts at a multiple of this many bytes (the DRAM write alignment covers L1 too).
+SEGMENT_ALIGN_BYTES = 64
 CB_SOURCE_PAGE = 1
+ASSEMBLE_WRITER_OUTPUT_BASE = 0  # writer common args: output base, block_pages, rows, segment bytes, row bytes
 
 MODE_TILE_W, MODE_TILE_H, MODE_TILE_OUTER, MODE_RM_W, MODE_RM_ROWS = range(5)
 
@@ -73,6 +78,9 @@ def _rm_page_width(t_or_mc, width):
 class AssemblePlan:
     regime: str
     mode: int
+    segment_major: bool
+    slot_bytes: int
+    writer_common: list
     out_shape: list
     num_out_pages: int
     out_page_bytes: int
@@ -90,6 +98,7 @@ class AssemblePlan:
         return {
             "regime": self.regime,
             "mode": self.mode,
+            "segment_major": self.segment_major,
             "num_cores": self.num_cores,
             "core_ranges": str(self.all_cores),
             "block_pages": self.block_pages,
@@ -155,6 +164,25 @@ def build_assemble_plan(tensors, out_shape_logical, d, groups, output, sub_core_
         chunk = 0
         sizes = [s[d] for s in shapes]
     cums = [sum(sizes[:k]) for k in range(len(sizes))]
+    rows = math.prod(out[:-1])
+
+    # Segment mode: every output stick holds every input, more than a core's entries take. Work items
+    # become column segments of segment_w elements, ordered segment-major so a core's items stay in one
+    # or two segments.
+    segment_major = False
+    segment_w = pw
+    if mode == MODE_RM_W and groups == 1 and len(tensors) > MAX_ENTRIES // 2 and pw == W:
+        align = SEGMENT_ALIGN_BYTES // math.gcd(SEGMENT_ALIGN_BYTES, eb)
+
+        def most_inputs(width):
+            return max(len(_inputs_touched([(lo, min(lo + width, W) - 1)], cums, sizes)) for lo in range(0, W, width))
+
+        segment_w = -(-W // align) * align
+        while segment_w > align and most_inputs(segment_w) > MAX_ENTRIES // 2 - 1:
+            segment_w = max(align, (segment_w // 2) // align * align)
+        segment_major = True
+        Wt = -(-W // segment_w)
+        num_out_pages = rows * Wt
     inner, out_x = 1, 0
     if mode == MODE_TILE_OUTER:
         inner, out_x = math.prod(out[d + 1 : r - 2]), out[d]
@@ -213,7 +241,11 @@ def build_assemble_plan(tensors, out_shape_logical, d, groups, output, sub_core_
     start = 0
     for core, n in cores:
         p0, p1 = start, start + n - 1
-        if mode in (MODE_TILE_W, MODE_RM_W):
+        if segment_major:
+            lo = (p0 // rows) * segment_w
+            hi = min((p1 // rows + 1) * segment_w, W) - 1
+            ks = _inputs_touched([(lo, hi)], cums, sizes)
+        elif mode in (MODE_TILE_W, MODE_RM_W):
             if groups > 1:
                 ks = list(range(len(tensors)))
             else:
@@ -235,9 +267,10 @@ def build_assemble_plan(tensors, out_shape_logical, d, groups, output, sub_core_
         start += n
     assert start == num_out_pages
 
+    slot_bytes = -(-segment_w * eb // SEGMENT_ALIGN_BYTES) * SEGMENT_ALIGN_BYTES if segment_major else out_page_bytes
     max_core_pages = max(n for _, _, n, _ in core_work)
-    block_pages = min(max_core_pages, max(1, ASSEMBLE_BLOCK_BYTES // out_page_bytes))
-    cb_output_bytes = ASSEMBLE_DEPTH * block_pages * out_page_bytes
+    block_pages = min(max_core_pages, max(1, ASSEMBLE_BLOCK_BYTES // slot_bytes))
+    cb_output_bytes = ASSEMBLE_DEPTH * block_pages * slot_bytes
     cb_source_bytes = max(t.buffer_aligned_page_size() for t in tensors)
     l1 = cb_output_bytes + cb_source_bytes
     if output.memory_config().buffer_type == ttnn.BufferType.L1 and not output.memory_config().is_sharded():
@@ -245,11 +278,15 @@ def build_assemble_plan(tensors, out_shape_logical, d, groups, output, sub_core_
     if l1 > pd.L1_OP_BUDGET:
         raise RuntimeError(f"g6_concat: {l1} B of L1 per core exceeds the op budget of {pd.L1_OP_BUDGET} B")
 
-    common = [block_pages, W, H, Wt, Ht, pw, inner, out_x, groups, chunk] + class_align
+    common = [block_pages, W, H if is_tile else rows, Wt, Ht, segment_w, inner, out_x, groups, chunk] + class_align
+    writer_common = [0, block_pages, rows, segment_w * eb, W * eb]
     classes = classes + [classes[0]] * (NUM_CLASSES - len(classes))
     return AssemblePlan(
         regime="assemble",
         mode=mode,
+        segment_major=segment_major,
+        slot_bytes=slot_bytes,
+        writer_common=writer_common,
         out_shape=list(out_shape_logical),
         num_out_pages=num_out_pages,
         out_page_bytes=out_page_bytes,
@@ -285,7 +322,7 @@ class AssembleProgram:
 
     def bind(self, tensors, output):
         self.reader.runtime_args = self._reader_rt(tensors)
-        self.writer_common_args[pd.WRITER_COMMON_OUTPUT_BASE] = output.buffer_address()
+        self.writer_common_args[ASSEMBLE_WRITER_OUTPUT_BASE] = output.buffer_address()
         self.writer.common_runtime_args = self.writer_common_args
         self.descriptor.kernels = [self.reader, self.writer]
         return self.descriptor
@@ -297,20 +334,22 @@ def build_assemble_program(plan, tensors, output, program_hash):
     reader_ct = [
         pd.CB_OUTPUT_PAGES,
         CB_SOURCE_PAGE,
-        plan.out_page_bytes,
+        plan.slot_bytes,
         ELEM_BYTES[tensors[0].dtype],
         plan.mode,
         int(is_bfp8),
         int(is_tile),
+        int(plan.segment_major),
     ]
     for cls in plan.classes:
         reader_ct += cls
-    writer_ct = [pd.CB_OUTPUT_PAGES, plan.out_page_bytes, 0, 0, plan.out_page_bytes, 0]
+    writer_ct = [pd.CB_OUTPUT_PAGES, plan.slot_bytes, int(plan.segment_major), plan.out_page_bytes]
     writer_ct += ttnn.TensorAccessorArgs(output).get_compile_time_args()
     writer_rt = ttnn.RuntimeArgs()
     for core, start, n, _ in plan.core_work:
-        writer_rt[core.x][core.y] = [start, n, 0]
-    writer_common = [output.buffer_address(), plan.block_pages, 1, 1, pd.TILE_DIM]
+        writer_rt[core.x][core.y] = [start, n]
+    writer_common = list(plan.writer_common)
+    writer_common[ASSEMBLE_WRITER_OUTPUT_BASE] = output.buffer_address()
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(ASSEMBLE_READER_SOURCE),
@@ -321,7 +360,7 @@ def build_assemble_program(plan, tensors, output, program_hash):
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
-        kernel_source=str(pd.WRITER_SOURCE),
+        kernel_source=str(ASSEMBLE_WRITER_SOURCE),
         core_ranges=plan.all_cores,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
@@ -334,9 +373,7 @@ def build_assemble_program(plan, tensors, output, program_hash):
             total_size=plan.cb_output_bytes,
             core_ranges=plan.all_cores,
             format_descriptors=[
-                ttnn.CBFormatDescriptor(
-                    buffer_index=pd.CB_OUTPUT_PAGES, data_format=dtype, page_size=plan.out_page_bytes
-                )
+                ttnn.CBFormatDescriptor(buffer_index=pd.CB_OUTPUT_PAGES, data_format=dtype, page_size=plan.slot_bytes)
             ],
         ),
         ttnn.CBDescriptor(

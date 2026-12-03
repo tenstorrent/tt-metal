@@ -136,8 +136,12 @@ _GROUPS_DIM_ERROR = "g6_concat: groups > 1 joins along the last dim only"
 
 
 def _canonical_groups(groups):
-    """ttnn treats groups <= 1 (and None) as a plain concat."""
-    return 1 if groups is None or groups <= 1 else int(groups)
+    """ttnn refuses groups <= 0; None and 1 are a plain concat."""
+    if groups is None:
+        return 1
+    if groups <= 0:
+        raise RuntimeError(f"g6_concat: groups must be greater than 0, got {groups}")
+    return int(groups)
 
 
 def _validate_structure(tensors, dim, memory_config, groups=1):
