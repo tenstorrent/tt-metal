@@ -187,7 +187,8 @@ def traced_device_ns(mesh_device, run_once, kernel, label):
         for record in records:
             if any(kernel in source.replace("\\", "/") for source in record["kernel_sources"]):
                 per_chip.setdefault(record["chip_id"], []).append(record["duration_ns"])
-        num_chips = mesh_device.get_num_devices()
+        # The chips this process drives: all of them, except on a mesh two hosts share.
+        num_chips = sum(1 for _ in mesh_device.get_view().get_local_mesh_coord_range())
         assert len(per_chip) == num_chips and all(REPLAYS <= len(d) <= REPLAYS + 1 for d in per_chip.values()), (
             f"expected {REPLAYS} all_to_all_matmul records on each of {num_chips} devices, got "
             f"{ {chip: len(d) for chip, d in per_chip.items()} }"

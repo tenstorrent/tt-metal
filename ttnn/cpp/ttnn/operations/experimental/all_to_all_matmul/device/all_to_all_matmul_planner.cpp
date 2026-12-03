@@ -23,6 +23,7 @@
 #include <tt_stl/indestructible.hpp>
 
 #include "kernels/all_to_all_matmul_args.hpp"
+#include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 #include "ttnn/global_semaphore.hpp"
 
 namespace ttnn::operations::experimental::all_to_all_matmul {
@@ -34,6 +35,8 @@ using tt::tt_metal::distributed::MeshCoordinate;
 using tt::tt_metal::distributed::MeshDevice;
 
 namespace {
+
+namespace ccl_common = ttnn::operations::ccl::common;
 
 // CoreRangeSet of the given cells as merged rectangles.
 CoreRangeSet planner_rects(const std::vector<CoreCoord>& cells) {
@@ -915,20 +918,50 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
             }
             ch.links[d] = std::move(li);
         }
-        // Port cores next to their link's Ethernet core are a perf choice only: if they cannot be placed, fall back
-        // to the first row (correct, slower), and say so.
-        try {
-            ch.ports = planner_place_ports(mesh_device, coord, ch, num_links, grid);
-        } catch (const std::exception& e) {
-            log_warning(
-                tt::LogOp,
-                "all_to_all_matmul: port placement next to the Ethernet cores failed on chip {} ({}); using the first "
-                "row, which is slower",
-                coord,
-                e.what());
-            ch.ports.clear();
-        }
-        if (ch.ports.empty()) {
+    }
+    // Port cores next to their link's Ethernet core are a perf choice only: if they cannot be placed, fall back to the
+    // first row (correct, slower), and say so. Placing a chip's ports reads that chip's own cores, which only the host
+    // driving it can do, so on a mesh several hosts share each host places its own chips and the hosts swap the
+    // results: every host must build the same topology, as a chip's program names its peers' ports.
+    const uint32_t num_ports = 2 * num_links;
+    const auto records = ccl_common::exchange_chip_records(
+        *mesh_device,
+        ccl_common::mesh_distributed_context(*mesh_device),
+        1 + 2 * num_ports,
+        [&](const MeshCoordinate& coord) {
+            std::vector<CoreCoord> ports;
+            try {
+                ports = planner_place_ports(mesh_device, coord, topo.chips.at(coord), num_links, grid);
+            } catch (const std::exception& e) {
+                log_warning(
+                    tt::LogOp,
+                    "all_to_all_matmul: port placement next to the Ethernet cores failed on chip {} ({}); using the "
+                    "first row, which is slower",
+                    coord,
+                    e.what());
+            }
+            ccl_common::RecordWriter writer(1 + 2 * num_ports);
+            writer.put(ports.empty() ? 0u : 1u);
+            for (const CoreCoord& core : ports) {
+                writer.put_core(core);
+            }
+            return writer.finish();
+        },
+        fmt::format(
+            "all_to_all_matmul ports axis={} links={} ring={} grid={}x{}",
+            cluster_axis,
+            num_links,
+            ring,
+            grid.x,
+            grid.y));
+    for (auto& [coord, ch] : topo.chips) {
+        ccl_common::RecordReader reader(records.at(coord[0] * cols + coord[1]));
+        if (reader.get() != 0) {
+            ch.ports.resize(num_ports);
+            for (CoreCoord& core : ch.ports) {
+                core = reader.get_core();
+            }
+        } else {
             ch.ports = planner_fallback_ports(grid, num_links);
         }
         port_set.insert(ch.ports.begin(), ch.ports.end());

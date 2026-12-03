@@ -13,6 +13,9 @@ Each test runs the exchange along cluster_axis 0 and 1 (four groups of four side
 wrapped axis and Linear on the other, at the 2560-token stage chunk: q-stem S = 640 rows per chip in, T = 160 rows per
 chip after the exchange, the Kimi K3.1 and GLM-5.3 shapes. Accuracy against the torch reference on all 16 chips, then
 the device time of back-to-back traced replays (logged where the real-time profiler is active; no gate yet). Without a 4x4 descriptor every test skips.
+
+A 4x4 split over two Galaxies (a seam stage of the SC4 [RING,RING] carve: one host holds rows 0-1, the other rows 2-3)
+runs the same tests under tt-run, one process per host (run_seam_4x4.sh): each process checks the chips it drives.
 """
 
 from __future__ import annotations
@@ -83,19 +86,28 @@ def mesh_device():
     try:
         yield mesh
     finally:
+        barrier()
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+def barrier():
+    if ttnn.using_distributed_env():
+        ttnn.distributed_context_barrier()
+
+
+def local_shards(tensor, mesh_device):
+    """`[(coord, torch tensor)]` for the chips this process drives: every chip on one host, half a seam stage's."""
+    view = mesh_device.get_view()
+    coords = [c for c in tensor.device_coords() if view.is_local(c)]
+    assert coords, "this process drives no chip of the mesh"
+    return [(c, ttnn.to_torch(s)) for c, s in zip(coords, tensor.cpu_shards(coords))]
 
 
 def mapper(mesh_device, axis, dim):
     """Shard `dim` along cluster axis `axis`, replicated along the other axis (every group gets the same data)."""
     dims = (dim, None) if axis == 0 else (None, dim)
     return ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=dims)
-
-
-def position(i, axis):
-    """Position along `axis` of the i-th device of get_device_tensors (row-major over the 4x4 mesh)."""
-    return i // MESH[1] if axis == 0 else i % MESH[1]
 
 
 def traced(mesh_device, run_once, kernel, label):
@@ -125,7 +137,8 @@ def log_time(what, times):
 
 def tag(axis):
     dims = layout()
-    return f"galaxy 4x4 {dims[0].lower()}-{dims[1].lower()} axis{axis} {TOPOLOGY[dims[axis]].name.lower()}"
+    where = f"seam rank {int(ttnn.distributed_context_get_rank())}" if ttnn.using_distributed_env() else "galaxy"
+    return f"{where} 4x4 {dims[0].lower()}-{dims[1].lower()} axis{axis} {TOPOLOGY[dims[axis]].name.lower()}"
 
 
 _blackhole = skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
@@ -165,12 +178,11 @@ def test_qstem_4x4(mesh_device, axis, case, buf):
     ref = fwd.qstem_reference(q, w, shape)
 
     def check(prefix, rope_seq, what):
-        for i, (p, r) in enumerate(zip(ttnn.get_device_tensors(prefix), ttnn.get_device_tensors(rope_seq))):
-            want_p, want_r = ref[position(i, axis)]
-            got_r = ttnn.to_torch(r)
-            assert torch.equal(got_r.view(torch.int16), want_r.view(torch.int16)), f"{what} device {i}: rope_seq"
-            ok, pcc = comp_pcc(want_p, ttnn.to_torch(p).float(), fwd.PCC[ttnn.bfloat16])
-            assert ok, f"{what} device {i}: prefix PCC {pcc}"
+        for (coord, got_p), (_, got_r) in zip(local_shards(prefix, mesh_device), local_shards(rope_seq, mesh_device)):
+            want_p, want_r = ref[coord[axis]]
+            assert torch.equal(got_r.view(torch.int16), want_r.view(torch.int16)), f"{what} chip {coord}: rope_seq"
+            ok, pcc = comp_pcc(want_p, got_p.float(), fwd.PCC[ttnn.bfloat16])
+            assert ok, f"{what} chip {coord}: prefix PCC {pcc}"
 
     prefix, rope_seq = run_once()
     ttnn.synchronize_device(mesh_device)
@@ -202,7 +214,7 @@ def test_converse_4x4(mesh_device, axis, case, buf):
         mesh_mapper=mapper(mesh_device, axis, 2),
     )
     w_tt = fwd.weight_to_mesh(w, mesh_device, ttnn.bfloat8_b)
-    w_dev = ttnn.to_torch(ttnn.get_device_tensors(w_tt)[0]).to(torch.float64)
+    w_dev = local_shards(w_tt, mesh_device)[0][1].to(torch.float64)
     hpc = H // G
     expected = [
         torch.matmul(
@@ -224,9 +236,9 @@ def test_converse_4x4(mesh_device, axis, case, buf):
         return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, **kw)
 
     def check(out, what):
-        for i, t in enumerate(ttnn.get_device_tensors(out)):
-            ok, pcc = comp_pcc(expected[position(i, axis)], ttnn.to_torch(t).float(), 0.9995)
-            assert ok, f"{what} device {i}: PCC {pcc}"
+        for coord, got in local_shards(out, mesh_device):
+            ok, pcc = comp_pcc(expected[coord[axis]], got.float(), 0.9995)
+            assert ok, f"{what} chip {coord}: PCC {pcc}"
 
     out = run_once()
     ttnn.synchronize_device(mesh_device)
