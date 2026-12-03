@@ -1,0 +1,9 @@
+OPC L0_M4096_K4096_N4096 copy ns=421516 pcc=0.999885 rel_rms=0.01886 maxd=0.0
+OPC L1_M2048_K6144_N3072 copy ns=326252 pcc=0.999995 rel_rms=0.00345 maxd=0.0
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC L0_M4096_K4096_N4096         real     433743 ns  pcc=0.999885 rel_rms=0.01886 maxdiff_vs_real=nan
+OPC L0_M4096_K4096_N4096         copy     421516 ns  pcc=0.999885 rel_rms=0.01886 maxdiff_vs_real=0.0
+OPC L1_M2048_K6144_N3072         real     329417 ns  pcc=0.999995 rel_rms=0.00345 maxdiff_vs_real=nan
+OPC L1_M2048_K6144_N3072         copy     326252 ns  pcc=0.999995 rel_rms=0.00345 maxdiff_vs_real=0.0
+======================= 4 passed, 34 deselected in 7.06s =======================
+SAFE_PYTEST_RESULT: PASS

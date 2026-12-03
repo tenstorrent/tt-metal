@@ -1,0 +1,39 @@
+OPC x_bias_scalar real ns=21704 pcc=0.999999 rel_rms=0.00168 maxd=nan
+OPC x_bias_scalar copy ns=21392 pcc=0.999999 rel_rms=0.00168 maxd=0.0
+OPC x_full_gate real ns=22320 pcc=0.999999 rel_rms=0.00169 maxd=nan
+OPC x_full_gate copy ns=21758 pcc=0.999999 rel_rms=0.00169 maxd=0.0
+OPC x_full_bias_s real ns=22853 pcc=0.999999 rel_rms=0.00167 maxd=nan
+OPC x_full_bias_s copy ns=22755 pcc=0.999999 rel_rms=0.00167 maxd=0.0
+OPC x_dest16 real ns=19731 pcc=0.999988 rel_rms=0.00490 maxd=nan
+OPC x_dest16 copy ns=19327 pcc=0.999988 rel_rms=0.00490 maxd=0.0
+OPC x_dest16_bias_s real ns=20081 pcc=0.999989 rel_rms=0.00492 maxd=nan
+OPC x_dest16_bias_s copy ns=20576 pcc=0.999989 rel_rms=0.00492 maxd=0.0
+OPC x_fp32_gate real ns=10504 pcc=0.999999 rel_rms=0.00169 maxd=nan
+OPC x_fp32_gate copy ns=10243 pcc=0.999999 rel_rms=0.00169 maxd=0.0
+OPC x_bfp8_gate real ns=18287 pcc=0.999999 rel_rms=0.00168 maxd=nan
+OPC x_bfp8_gate copy ns=18048 pcc=0.999999 rel_rms=0.00168 maxd=0.0
+OPC x_multiblock real ns=192121 pcc=0.999995 rel_rms=0.00347 maxd=nan
+OPC x_multiblock copy ns=195685 pcc=0.999995 rel_rms=0.00347 maxd=0.0
+OPC x_odd real ns=8499 pcc=0.999999 rel_rms=0.00168 maxd=nan
+OPC x_odd copy ns=8583 pcc=0.999999 rel_rms=0.00168 maxd=0.0
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC x_bias_scalar                real      21704 ns  pcc=0.999999 rel_rms=0.00168 maxdiff_vs_real=nan
+OPC x_bias_scalar                copy      21392 ns  pcc=0.999999 rel_rms=0.00168 maxdiff_vs_real=0.0
+OPC x_full_gate                  real      22320 ns  pcc=0.999999 rel_rms=0.00169 maxdiff_vs_real=nan
+OPC x_full_gate                  copy      21758 ns  pcc=0.999999 rel_rms=0.00169 maxdiff_vs_real=0.0
+OPC x_full_bias_s                real      22853 ns  pcc=0.999999 rel_rms=0.00167 maxdiff_vs_real=nan
+OPC x_full_bias_s                copy      22755 ns  pcc=0.999999 rel_rms=0.00167 maxdiff_vs_real=0.0
+OPC x_dest16                     real      19731 ns  pcc=0.999988 rel_rms=0.00490 maxdiff_vs_real=nan
+OPC x_dest16                     copy      19327 ns  pcc=0.999988 rel_rms=0.00490 maxdiff_vs_real=0.0
+OPC x_dest16_bias_s              real      20081 ns  pcc=0.999989 rel_rms=0.00492 maxdiff_vs_real=nan
+OPC x_dest16_bias_s              copy      20576 ns  pcc=0.999989 rel_rms=0.00492 maxdiff_vs_real=0.0
+OPC x_fp32_gate                  real      10504 ns  pcc=0.999999 rel_rms=0.00169 maxdiff_vs_real=nan
+OPC x_fp32_gate                  copy      10243 ns  pcc=0.999999 rel_rms=0.00169 maxdiff_vs_real=0.0
+OPC x_bfp8_gate                  real      18287 ns  pcc=0.999999 rel_rms=0.00168 maxdiff_vs_real=nan
+OPC x_bfp8_gate                  copy      18048 ns  pcc=0.999999 rel_rms=0.00168 maxdiff_vs_real=0.0
+OPC x_multiblock                 real     192121 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=nan
+OPC x_multiblock                 copy     195685 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=0.0
+OPC x_odd                        real       8499 ns  pcc=0.999999 rel_rms=0.00168 maxdiff_vs_real=nan
+OPC x_odd                        copy       8583 ns  pcc=0.999999 rel_rms=0.00168 maxdiff_vs_real=0.0
+====================== 18 passed, 20 deselected in 27.67s ======================
+SAFE_PYTEST_RESULT: PASS

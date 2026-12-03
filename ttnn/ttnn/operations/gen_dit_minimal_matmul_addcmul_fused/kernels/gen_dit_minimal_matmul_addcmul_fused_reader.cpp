@@ -760,6 +760,12 @@ void kernel_main() {
                 block_extent(cols_valid, c0, block_n_tiles));
         }
     };
+#ifndef GM_LINE_CHUNKS
+#define GM_LINE_CHUNKS 1
+#endif
+#ifndef GM_LINE_SLOTS
+#define GM_LINE_SLOTS 1
+#endif
     using BLine = gm_line::Stream<
         cb_weight_tiles,
         weight_block_tiles,
@@ -769,7 +775,9 @@ void kernel_main() {
         1,
         block_k_tiles,
         GM_LINE_WINDOW,
-        GM_LINE_STARTUP>;
+        GM_LINE_STARTUP,
+        GM_LINE_CHUNKS,
+        GM_LINE_SLOTS>;
     // Injector stagger (GM_LINE_STAGGER = the core's column-region width in tiles, 0 = off): a B column line's
     // virtual round offset is its column-region index (every core of the line shares col0).
 #ifndef GM_LINE_STAGGER
@@ -827,7 +835,8 @@ void kernel_main() {
                         b_line_sender,
                         b_line_receiver,
                         b_line_read,
-                        (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) * b_tile_bytes);
+                        (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) * b_tile_bytes,
+                        [](uint32_t) { return block_n_tiles * b_tile_bytes; });  // a B unit: one K row
                     epi_prefetch(kb, a_row_base, blk_rows, out_col, blk_cols);
                 } else {
                     // B residency: the core's one B block (one K-block, its whole column range)

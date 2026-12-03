@@ -1,0 +1,7 @@
+OPCPLAN x_multiblock grid=10x11 blk=1x9x32 nkb=1 sb=1x3 wres=True ares=False rows=2 split=False
+OPC x_multiblock copy ns=186749 pcc=0.999995 rel_rms=0.00347 maxd=0.0
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC x_multiblock                 real     194633 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=nan
+OPC x_multiblock                 copy     186749 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=0.0
+======================= 2 passed, 36 deselected in 2.97s =======================
+SAFE_PYTEST_RESULT: PASS

@@ -1,0 +1,472 @@
+diff -ru a/gen_dit_minimal_matmul_addcmul_fused_program_descriptor.py b/gen_dit_minimal_matmul_addcmul_fused_program_descriptor.py
+--- a/gen_dit_minimal_matmul_addcmul_fused_program_descriptor.py	2026-12-03 06:26:38.580660207 +0000
++++ b/gen_dit_minimal_matmul_addcmul_fused_program_descriptor.py	2026-12-03 06:26:38.580660207 +0000
+@@ -116,6 +116,18 @@
+ # Staging is dead after the reader's last B turn, and compute packs the first output tile only after the last round
+ # landed, so the two lifetimes never overlap. The L1 it frees goes to S5 (more residual rows read during the walk).
+ STAGE_IN_OUTPUT_CB = True
++# ---- EXPERIMENT (perf_experiments/residual_whole_block) ----
++# Chunked line staging (kernels/line_stream.hpp CHUNKS / SLOTS): a split-lines turn multicasts its K-block in
++# RWB_*_CHUNKS chunks through RWB_*_SLOTS chunk-sized staging slots (A: chunks of M rows, B: chunks of K rows).
++# 1 / 1 = the op's one-K-block staging, byte-identical.
++RWB_A_CHUNKS = 1
++RWB_A_SLOTS = 1
++RWB_B_CHUNKS = 1
++RWB_B_SLOTS = 1
++# Output packed in place over the residual (cb_output_tiles aliases cb_residual_tiles' memory): only when the core
++# walks one block, the WHOLE block's residual fits (rows == block_m) and o_tile <= r_tile. The B staging then needs
++# its own CB (it cannot live in residual memory being filled during the walk).
++RWB_OUT_IN_RESIDUAL = False
+
+ # ---- Blocking knobs ----
+ # Smallest K-block the solve accepts (clamped to tensor_k_tiles). 4 (op_design.md lamp "BLOCK_K_FLOOR"): with the
+@@ -650,6 +662,8 @@
+     # S5: residual (+ full gate) tile rows held in cb_residual_tiles / cb_gate_tiles (0 = not solved yet: the
+     # ADDCMUL_MIN_ROWS minimum); residual_rows >= block_m means the whole block is prefetched during the K-walk.
+     residual_rows: int = 0
++    # EXPERIMENT: cb_output_tiles aliases cb_residual_tiles (RWB_OUT_IN_RESIDUAL).
++    out_in_residual: bool = False
+
+     # One K-block of each operand and one output block, in tiles: the single source for every CB page count, the
+     # staging price and the kernels' per-K-block push / pop counts derived from the extents above.
+@@ -1021,10 +1035,42 @@
+     return _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles) == 1
+
+
++def _staged_units(units, chunks, slots):
++    chunks = max(1, min(chunks, units))
++    cu = _cdiv(units, chunks)
++    return min(slots, _cdiv(units, cu)) * cu
++
++
++def a_line_chunks(blk: "Blocking"):
++    return max(1, min(RWB_A_CHUNKS, blk.block_m_tiles))
++
++
++def b_line_chunks(blk: "Blocking"):
++    return max(1, min(RWB_B_CHUNKS, blk.block_k_tiles))
++
++
++def a_stage_tiles(blk: "Blocking"):
++    if a_line_chunks(blk) <= 1:
++        return blk.act_kblock_tiles
++    return _staged_units(blk.block_m_tiles, RWB_A_CHUNKS, RWB_A_SLOTS) * blk.block_k_tiles
++
++
++def b_stage_tiles(blk: "Blocking"):
++    if b_line_chunks(blk) <= 1:
++        return blk.weight_kblock_tiles
++    return _staged_units(blk.block_k_tiles, RWB_B_CHUNKS, RWB_B_SLOTS) * blk.block_n_tiles
++
++
+ def stage_in_output(grid: GridChoice, blk: "Blocking"):
+     """STAGE_IN_OUTPUT_CB: the B line's staging buffer is aliased into cb_output_tiles (split lines, one block per
+     core -- a second block's walk would still stage B while the first block's output packs -- and unbatched writes)."""
+-    return STAGE_IN_OUTPUT_CB and blk.line_staging and blk.write_batch == 1 and _one_block_per_core(grid, blk)
++    return (
++        STAGE_IN_OUTPUT_CB
++        and blk.line_staging
++        and blk.write_batch == 1
++        and _one_block_per_core(grid, blk)
++        and not blk.out_in_residual
++    )
+
+
+ def output_cb_pages(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+@@ -1033,7 +1079,7 @@
+     quantum = blk.write_batch * blk.sb_h * blk.block_n_tiles
+     pages = DEPTH_OUT * quantum
+     if stage_in_output(grid, blk):
+-        stage = blk.weight_kblock_tiles * geom.b_tile_bytes
++        stage = b_stage_tiles(blk) * geom.b_tile_bytes
+         pages = max(pages, _cdiv(stage, quantum * geom.o_tile_bytes) * quantum)
+     return pages
+
+@@ -1041,11 +1087,11 @@
+ def staging_bytes(geom: Geometry, blk: "Blocking", grid: GridChoice = None):
+     """The split lines' staging buffers: one K-block of each operand. Under stage_in_output (needs `grid`) the B line's
+     costs only what it grows cb_output_tiles past its nominal DEPTH_OUT batches."""
+-    a_stage = blk.act_kblock_tiles * geom.a_tile_bytes
++    a_stage = a_stage_tiles(blk) * geom.a_tile_bytes
+     if grid is not None and stage_in_output(grid, blk):
+         nominal = DEPTH_OUT * blk.write_batch * blk.sb_h * blk.block_n_tiles
+         return a_stage + (output_cb_pages(geom, grid, blk) - nominal) * geom.o_tile_bytes
+-    return a_stage + blk.weight_kblock_tiles * geom.b_tile_bytes
++    return a_stage + b_stage_tiles(blk) * geom.b_tile_bytes
+
+
+ def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+@@ -1761,7 +1807,40 @@
+             blk = replace(blk, write_batch=batch)
+             base += DEPTH_OUT * (batch - 1) * row_group_bytes
+             break
+-    return _residual_first(geom, grid, _solve_residual_rows(geom, grid, blk, base, budget), budget)
++    blk = _residual_first(geom, grid, _solve_residual_rows(geom, grid, blk, base, budget), budget)
++    return _try_out_in_residual(geom, grid, blk, budget)
++
++
++def allocated_bytes(geom: Geometry, grid: GridChoice, blk: Blocking):
++    """EXPERIMENT: the per-core CB bytes _build_program allocates for this plan (mirrors its CB list)."""
++    bn = blk.block_n_tiles
++    b_mcast = r1_b_mcast(geom, grid, blk)
++    row_tail = r1e_row_tail(geom, bn) if b_rows_ride_tail(geom, grid, blk) else 0
++    total = blk.depth_act * blk.act_kblock_tiles * geom.a_tile_bytes
++    total += ((1 if b_mcast else blk.depth_weight) * blk.weight_kblock_tiles + row_tail) * geom.b_tile_bytes
++    if not blk.out_in_residual:
++        total += output_cb_pages(geom, grid, blk) * geom.o_tile_bytes
++    total += blk.block_tiles * geom.p_tile_bytes
++    total += blk.rows_resident * bn * geom.row_bytes_per_col
++    total += bn * geom.rows_tile_bytes
++    if blk.line_staging and r1a_split(geom, grid, blk):
++        total += a_stage_tiles(blk) * geom.a_tile_bytes
++        if not stage_in_output(grid, blk):
++            total += b_stage_tiles(blk) * geom.b_tile_bytes
++    return total
++
++
++def _try_out_in_residual(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int) -> Blocking:
++    """EXPERIMENT (RWB_OUT_IN_RESIDUAL): the whole block's residual resident and the output packed over it, when it
++    fits; else `blk` unchanged."""
++    if not RWB_OUT_IN_RESIDUAL or blk.r1g or not _one_block_per_core(grid, blk):
++        return blk
++    if geom.o_tile_bytes > geom.r_tile_bytes:
++        return blk
++    cand = replace(blk, out_in_residual=True, residual_rows=max(blk.block_m_tiles, blk.min_residual_rows))
++    if cand.rows_resident != blk.block_m_tiles:
++        return blk
++    return cand if allocated_bytes(geom, grid, cand) <= budget else blk
+
+
+ def _residual_first(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int) -> Blocking:
+@@ -2172,12 +2251,29 @@
+             (1 if b_mcast else blk.depth_weight) * blk.weight_kblock_tiles + row_tail,
+             core_ranges,
+         ),
+-        _cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, out_pages, core_ranges),
+         # Exactly one block (mechanism cap: in-place packer L1 accumulation); always (the epilogue reads it).
+         _cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges),
+-        # The residual's tile rows (S5: `rows` of block_n tiles), streamed per block.
+-        _cb(CB_RESIDUAL_TILES, residual.dtype, geom.r_tile_bytes, rows * bn, core_ranges),
+     ]
++    if blk.out_in_residual:
++        # EXPERIMENT: one region, two CB indices -- compute packs output tile i over the residual tile i it just read.
++        cbs.append(
++            ttnn.CBDescriptor(
++                total_size=rows * bn * geom.r_tile_bytes,
++                core_ranges=core_ranges,
++                format_descriptors=[
++                    ttnn.CBFormatDescriptor(
++                        buffer_index=CB_RESIDUAL_TILES, data_format=residual.dtype, page_size=geom.r_tile_bytes
++                    ),
++                    ttnn.CBFormatDescriptor(
++                        buffer_index=CB_OUTPUT_TILES, data_format=out.dtype, page_size=geom.o_tile_bytes
++                    ),
++                ],
++            )
++        )
++    else:
++        cbs.append(_cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, out_pages, core_ranges))
++        # The residual's tile rows (S5: `rows` of block_n tiles), streamed per block.
++        cbs.append(_cb(CB_RESIDUAL_TILES, residual.dtype, geom.r_tile_bytes, rows * bn, core_ranges))
+     if bias is not None:
+         # One N-block row of the bias, refreshed once per block.
+         cbs.append(_cb(CB_BIAS_ROW, bias.dtype, geom.row_tile_bytes, bn, core_ranges))
+@@ -2208,9 +2304,9 @@
+     split = r1a_split(dg, grid, blk)  # R1a split lines: A row lines on the writer, both lines rotating
+     if split:
+         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
+-        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.act_kblock_tiles, core_ranges))
++        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, a_stage_tiles(blk), core_ranges))
+         if not stage_in_output(grid, blk):  # else the B line stages in cb_output_tiles (dead until the epilogue)
+-            cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.weight_kblock_tiles, core_ranges))
++            cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, b_stage_tiles(blk), core_ranges))
+     act_offset, weight_offset = injector_offsets(grid)
+     writer_ct = _writer_ct(
+         blk,
+@@ -2338,11 +2434,15 @@
+                 ("GM_LINE_STAGE_CB", str(CB_OUTPUT_TILES if stage_in_output(grid, blk) else CB_WEIGHT_STAGE)),
+                 ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
+                 ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
++                ("GM_LINE_CHUNKS", str(b_line_chunks(blk))),
++                ("GM_LINE_SLOTS", str(RWB_B_SLOTS)),
+             ]
+         writer.defines = list(writer.defines) + [
+             ("GM_LINE_STAGE_CB", str(CB_ACT_STAGE)),
+             ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
+             ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
++            ("GM_LINE_CHUNKS", str(a_line_chunks(blk))),
++            ("GM_LINE_SLOTS", str(RWB_A_SLOTS)),
+         ]
+         if R1A_LINE_STAGGER:  # a line's offset = its region index: col0 / core_n (B lines), row0 / core_m (A lines)
+             for k in readers:
+diff -ru a/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp b/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp
+--- a/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp	2026-12-03 06:26:38.580660207 +0000
++++ b/kernels/gen_dit_minimal_matmul_addcmul_fused_reader.cpp	2026-12-03 06:26:38.584660333 +0000
+@@ -760,6 +760,12 @@
+                 block_extent(cols_valid, c0, block_n_tiles));
+         }
+     };
++#ifndef GM_LINE_CHUNKS
++#define GM_LINE_CHUNKS 1
++#endif
++#ifndef GM_LINE_SLOTS
++#define GM_LINE_SLOTS 1
++#endif
+     using BLine = gm_line::Stream<
+         cb_weight_tiles,
+         weight_block_tiles,
+@@ -769,7 +775,9 @@
+         1,
+         block_k_tiles,
+         GM_LINE_WINDOW,
+-        GM_LINE_STARTUP>;
++        GM_LINE_STARTUP,
++        GM_LINE_CHUNKS,
++        GM_LINE_SLOTS>;
+     // Injector stagger (GM_LINE_STAGGER = the core's column-region width in tiles, 0 = off): a B column line's
+     // virtual round offset is its column-region index (every core of the line shares col0).
+ #ifndef GM_LINE_STAGGER
+@@ -827,7 +835,8 @@
+                         b_line_sender,
+                         b_line_receiver,
+                         b_line_read,
+-                        (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) * b_tile_bytes);
++                        (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) * b_tile_bytes,
++                        [](uint32_t) { return block_n_tiles * b_tile_bytes; });  // a B unit: one K row
+                     epi_prefetch(kb, a_row_base, blk_rows, out_col, blk_cols);
+                 } else {
+                     // B residency: the core's one B block (one K-block, its whole column range)
+diff -ru a/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp b/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp
+--- a/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp	2026-12-03 06:26:38.580660207 +0000
++++ b/kernels/gen_dit_minimal_matmul_addcmul_fused_writer.cpp	2026-12-03 06:26:38.584660333 +0000
+@@ -336,6 +336,38 @@
+             }
+         }
+     };
++#ifndef GM_LINE_CHUNKS
++#define GM_LINE_CHUNKS 1
++#endif
++#ifndef GM_LINE_SLOTS
++#define GM_LINE_SLOTS 1
++#endif
++    // EXPERIMENT (residual_whole_block): a chunked A line (GM_LINE_CHUNKS > 1) cuts the K-block into M-row units (an
++    // A slot is [m][a_stride] row-major, so an M-row range is contiguous; a K range is not): rows [m_lo, m_hi) of
++    // round r, all its valid K tiles, unit v at l1 + v * a_stride * tile.
++    [[maybe_unused]] auto a_line_read_rows = [&](uint32_t r, uint32_t l1, uint32_t m_lo, uint32_t m_hi) {
++        uint32_t blk_r0, blk_rows;
++        round_rows(r, blk_r0, blk_rows);
++        const uint32_t d = r % k_deliveries;
++        const uint32_t kv = KS::kv(d);
++        const uint32_t k0 = KS::k0(d);
++        const uint32_t a_stride = gm_ks::compact_a ? kv : block_k_tiles;
++        m_hi = m_hi < blk_rows ? m_hi : blk_rows;
++        for (uint32_t rr = m_lo; rr < m_hi; ++rr) {
++            const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
++            uint32_t dst = l1 + rr * a_stride * a_tile_bytes;
++            for (uint32_t k = 0; k < kv; ++k) {
++#ifndef GM_ABLATE_A
++                noc_async_read(a_acc.get_noc_addr(page + k), dst, a_tile_bytes);
++#endif
++                dst += a_tile_bytes;
++            }
++        }
++    };
++    [[maybe_unused]] auto a_line_ub = [&](uint32_t r) {
++        return (gm_ks::compact_a ? KS::kv(r % k_deliveries) : block_k_tiles) * a_tile_bytes;
++    };
++    constexpr bool a_rows_units = GM_LINE_CHUNKS > 1;
+     using ALine = gm_line::Stream<
+         cb_act_tiles,
+         act_block_tiles,
+@@ -343,9 +375,11 @@
+         act_cb_blocks,
+         a_line_span,
+         1,
+-        block_k_tiles,
++        a_rows_units ? block_m_tiles : block_k_tiles,
+         GM_LINE_WINDOW,
+-        GM_LINE_STARTUP>;
++        GM_LINE_STARTUP,
++        GM_LINE_CHUNKS,
++        GM_LINE_SLOTS>;
+     // Injector stagger (GM_LINE_STAGGER = the core's row-region height in tiles, 0 = off): an A row line's virtual
+     // round offset is its row-region index (every core of the line shares row0).
+ #ifndef GM_LINE_STAGGER
+@@ -379,7 +413,12 @@
+                         // Only the delivery's valid A tiles go on the wire under GM_COMPACT_A (else the full slot).
+                         const uint32_t bytes =
+                             (gm_ks::compact_a ? block_m_tiles * KS::kv(d) : act_block_tiles) * a_tile_bytes;
+-                        gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
++                        if constexpr (a_rows_units) {
++                            gm_line::round_if<act_line>(
++                                a_line, noc, a_sender, a_receiver, a_line_read_rows, bytes, a_line_ub);
++                        } else {
++                            gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
++                        }
+                     }
+                 }
+                 if constexpr (act_stream) {
+diff -ru a/kernels/line_stream.hpp b/kernels/line_stream.hpp
+--- a/kernels/line_stream.hpp	2026-12-03 06:26:38.580660207 +0000
++++ b/kernels/line_stream.hpp	2026-12-03 06:26:38.584660333 +0000
+@@ -43,6 +43,14 @@
+
+ namespace gm_line {
+
++// EXPERIMENT (perf_experiments/residual_whole_block): chunked staging. A turn's K-block is cut into CHUNKS contiguous
++// chunks of CU = ceil(UNITS / CHUNKS) units each (a unit is a contiguous run of `ub(r)` bytes of the slot: a K row of
++// B, an M row of A), staged through NSLOT = min(SLOTS, CHUNKS) chunk-sized staging slots, and multicast chunk by chunk
++// -- one full pipe send (handshake + payload + flag) per chunk, so every receiver calls receive() CHUNKS times per
++// round. Before the turn only the first NSLOT chunks are read (paced as before); chunk c + NSLOT is read into chunk c's
++// staging slot right after chunk c's send fenced (its own trid TRID + slot). Staging shrinks to NSLOT / CHUNKS of a
++// K-block; the cost is the in-turn reads of the chunks past the first NSLOT (on the turn's critical path when the
++// ring slot frees late). CHUNKS = SLOTS = 1 is the original stream exactly (bytes sent as given, one send).
+ template <
+     uint32_t CB,
+     uint32_t BLOCK_TILES,
+@@ -52,10 +60,19 @@
+     uint32_t TRID,
+     uint32_t K_ROWS,
+     uint32_t WINDOW,
+-    uint32_t STARTUP_SHARE = 1>
++    uint32_t STARTUP_SHARE = 1,
++    uint32_t CHUNKS = 1,
++    uint32_t SLOTS = 1>
+ class Stream {
+ public:
+     static_assert(DEPTH >= 1 && SPAN >= 1 && TRID >= 1 && K_ROWS >= 1 && WINDOW >= 1);
++    static_assert(CHUNKS >= 1 && CHUNKS <= K_ROWS && SLOTS >= 1);
++    static constexpr uint32_t CU = (K_ROWS + CHUNKS - 1) / CHUNKS;     // units per chunk
++    static constexpr uint32_t NCH = (K_ROWS + CU - 1) / CU;            // chunks actually used
++    static constexpr uint32_t NSLOT = SLOTS < NCH ? SLOTS : NCH;       // staging slots
++    static constexpr uint32_t PRE = NSLOT * CU < K_ROWS ? NSLOT * CU : K_ROWS;  // units readable before the turn
++    static constexpr uint32_t SLOT_BYTES = (BLOCK_BYTES / K_ROWS) * CU;  // one staging slot (nominal unit bytes)
++    static_assert(TRID + NSLOT - 1 <= 2, "line trids 1, 2");
+
+     // `phase`: this core's first turn (< SPAN), or SPAN when it never sends.
+     // `off`: the line's virtual round offset (injector stagger), the same on every core of the line.
+@@ -69,46 +86,87 @@
+     FORCE_INLINE uint32_t slot(uint32_t r) const { return ring_base_ + (r % DEPTH) * BLOCK_BYTES; }
+
+     // One round (the next one): send it on this core's turn, else ack the reserved slot and wait for it.
+-    template <typename Sender, typename Receiver, typename ReadFn>
+-    FORCE_INLINE void round(Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes) {
++    // `ub(r)`: round r's unit bytes (only read when CHUNKS > 1).
++    template <typename Sender, typename Receiver, typename ReadFn, typename UnitBytes>
++    FORCE_INLINE void round(Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes, UnitBytes ub) {
+         const uint32_t r = seq_++;
+ #ifdef GM_ABLATE_DM
+-        // Perf tooling (/perf-measure): the line's reads and multicasts are stubbed (reserve / push only).
+         cb_reserve_back(CB, BLOCK_TILES);
+         cb_push_back(CB, BLOCK_TILES);
+         return;
+ #endif
+-        if (pending_ < total_ && done_ < K_ROWS && pending_ - r <= WINDOW) {
+-            // This round's share of the pending turn: the rest over the rounds left before it (all of it on the turn).
+-            // At round 0 a later turn takes only the share it would over one more round, so round 0's own read is
+-            // not queued behind whole later turns (STARTUP_SHARE).
++        if (pending_ < total_ && done_ < PRE && pending_ - r <= WINDOW) {
+             const uint32_t rounds_left = pending_ == r ? 1 : pending_ - r + (r == 0 ? STARTUP_SHARE : 0);
+-            issue(noc, read, done_ + (K_ROWS - done_ + rounds_left - 1) / rounds_left);
++            issue(noc, read, ub, done_ + (PRE - done_ + rounds_left - 1) / rounds_left);
+         }
+         cb_reserve_back(CB, BLOCK_TILES);
+         if (r == pending_) {
+             {
+                 MaybeDeviceZoneScope("line_send");
+-                dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID);
+-                sender->send(stage_, slot(r), bytes);
++                if constexpr (NCH == 1) {
++                    dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID);
++                    sender->send(stage_, slot(r), bytes);
++                } else {
++                    const uint32_t u = ub(r);
++                    for (uint32_t c = 0; c < NCH; ++c) {
++                        const uint32_t s = c % NSLOT;
++                        const uint32_t lo = c * CU;
++                        const uint32_t hi = lo + CU < K_ROWS ? lo + CU : K_ROWS;
++                        uint32_t cb = bytes > lo * u ? bytes - lo * u : 0;
++                        cb = cb < (hi - lo) * u ? cb : (hi - lo) * u;
++                        if (cb == 0) {
++                            cb = 32;  // a chunk past the round's valid bytes: a token payload (compute ignores it)
++                        }
++                        dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID + s);
++                        sender->send(stage_ + s * SLOT_BYTES, slot(r) + lo * u, cb);
++                        if (c + NSLOT < NCH) {
++                            issue_chunk(noc, read, u, c + NSLOT, (c + NSLOT) * CU, (c + NSLOT + 1) * CU);
++                        }
++                    }
++                }
+             }
+             cb_push_back(CB, BLOCK_TILES);
+             pending_ += SPAN;
+             done_ = 0;  // staging is free again
+         } else {
+             MaybeDeviceZoneScope("line_recv");
+-            receiver->receive(r + off_);
++            for (uint32_t c = 0; c < NCH; ++c) {
++                receiver->receive(r + off_);
++            }
+             cb_push_back(CB, BLOCK_TILES);
+         }
+     }
+
+ private:
++    // Units [lo, hi) (within chunk c) of the pending turn into chunk c's staging slot, under its trid.
+     template <typename ReadFn>
+-    FORCE_INLINE void issue(Noc noc, ReadFn& read, uint32_t k_hi) {
+-        MaybeDeviceZoneScope("line_issue");
+-        dataflow_kernel_lib::set_read_trid(noc, TRID);
+-        read(pending_, stage_, done_, k_hi);
++    FORCE_INLINE void issue_chunk(Noc noc, ReadFn& read, uint32_t u, uint32_t c, uint32_t lo, uint32_t hi) {
++        hi = hi < K_ROWS ? hi : K_ROWS;
++        if (lo >= hi) {
++            return;
++        }
++        const uint32_t s = c % NSLOT;
++        dataflow_kernel_lib::set_read_trid(noc, TRID + s);
++        // A slot-shaped virtual base: unit v lands at stage slot s + (v - c * CU) * u.
++        read(pending_, stage_ + s * SLOT_BYTES - c * CU * u, lo, hi);
+         dataflow_kernel_lib::set_read_trid(noc, 0);
++    }
++
++    template <typename ReadFn, typename UnitBytes>
++    FORCE_INLINE void issue(Noc noc, ReadFn& read, UnitBytes ub, uint32_t k_hi) {
++        MaybeDeviceZoneScope("line_issue");
++        if constexpr (NCH == 1) {
++            dataflow_kernel_lib::set_read_trid(noc, TRID);
++            read(pending_, stage_, done_, k_hi);
++            dataflow_kernel_lib::set_read_trid(noc, 0);
++        } else {
++            const uint32_t u = ub(pending_);
++            for (uint32_t c = done_ / CU; c * CU < k_hi; ++c) {
++                const uint32_t lo = done_ > c * CU ? done_ : c * CU;
++                const uint32_t hi = k_hi < (c + 1) * CU ? k_hi : (c + 1) * CU;
++                issue_chunk(noc, read, u, c, lo, hi);
++            }
++        }
+         done_ = k_hi;
+     }
+
+@@ -118,14 +176,18 @@
+     uint32_t off_;
+     uint32_t seq_ = 0;   // rounds walked
+     uint32_t pending_;   // this core's next turn (>= seq_), or >= total_
+-    uint32_t done_ = 0;  // K rows of pending_ issued so far
++    uint32_t done_ = 0;  // units of pending_ issued so far (before the turn: < PRE)
+ };
+
+ // `line.round(...)` when ON (a template, so a regime without the stream never instantiates it on its absent faces).
+-template <bool ON, typename Line, typename Sender, typename Receiver, typename ReadFn>
+-FORCE_INLINE void round_if(Line& line, Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes) {
++struct NoUnitBytes {
++    FORCE_INLINE uint32_t operator()(uint32_t) const { return 0; }
++};
++template <bool ON, typename Line, typename Sender, typename Receiver, typename ReadFn, typename UnitBytes = NoUnitBytes>
++FORCE_INLINE void round_if(
++    Line& line, Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes, UnitBytes ub = {}) {
+     if constexpr (ON) {
+-        line.round(noc, sender, receiver, read, bytes);
++        line.round(noc, sender, receiver, read, bytes, ub);
+     }
+ }

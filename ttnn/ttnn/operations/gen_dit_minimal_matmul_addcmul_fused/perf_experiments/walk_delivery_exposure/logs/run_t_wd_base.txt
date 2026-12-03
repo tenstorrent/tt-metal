@@ -1,0 +1,3 @@
+WDECASE M4096_K12288_N4096 op=copy knobs= pcc=0.999876 rel_rms=0.02305 grid=8x11 blk=8x12x6 nkb=64 sb=2x2 rows=8 split=True
+PASSED2026-12-03 06:35:11.181 | info     |           Metal | Device kernel duration perf summary (device=0): count=1, min=1222873ns, avg=1222873.0ns, max=1222873ns (profiler_analysis.cpp:729)
+SAFE_PYTEST_RESULT: PASS

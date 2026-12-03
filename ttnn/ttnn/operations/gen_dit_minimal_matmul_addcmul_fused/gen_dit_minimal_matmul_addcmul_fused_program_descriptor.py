@@ -63,13 +63,8 @@ DEPTH_OUT = 2  # output row groups in flight
 # The residual / full-gate stream's minimum depth in row groups: ADDCMUL_MIN_ROWS = DEPTH_ADDCMUL * sb_h tile rows
 # (the epilogue consumes row group g while the reader lands g + 1); S5 raises it into the leftover L1.
 DEPTH_ADDCMUL = 2
-# Epilogue chain DEST lanes per acquire (eltwise_chain block_size; the chain clamps it to DEST and to 1 lane for its
-# streaming inputs). Upper bound only.
-EPILOGUE_BLOCK_TILES = 4
-# Refinement 4 (op_design.md perf lamp "Epilogue DEST lanes"; compute GM_EPI_TWO_SLOT): under fp32 DEST, the 2-slot
-# epilogue chain (gate multiply, scalar, residual add as SFPU binaries) with the residual / full gate synchronized per
-# lane group, so the chain runs 2 lanes per DEST window instead of Addcmul's 1. Even block_n only. False: Addcmul.
-EPILOGUE_TWO_SLOT = False
+# The fused epilogue (compute addcmul_epilogue_fast, Perf 1): a raw per-tile loop with the gate held in SFPU LREGs and
+# an SFPLOADMACRO pass, on every path (it replaced the eltwise_chain epilogue and Refinement 4's parked 2-slot chain).
 # Split-ranking price of the fused epilogue per output tile (one FPU bias add / copy, the gate and residual unpacks,
 # one SFPU Addcmul, one pack, at one DEST lane under fp32 half-sync). Calibrated from the epilogue-only ablation
 # (CKL_ELTWISE_CHAIN_SKIP_COMPUTE on vs off, whole op): Qwen wo -10 us over 192 tiles per core (~70 cycles / tile, mostly
@@ -116,6 +111,12 @@ MIN_M_BLOCKS = 1
 # Staging is dead after the reader's last B turn, and compute packs the first output tile only after the last round
 # landed, so the two lifetimes never overlap. The L1 it frees goes to S5 (more residual rows read during the walk).
 STAGE_IN_OUTPUT_CB = True
+# Perf 1 (tournament round 1, perf_experiments/residual_whole_block; kernels/line_stream.hpp CHUNKS): a split-lines
+# turn may multicast its K-block in LINE_CHUNKS chunks (A: chunks of M rows, B: chunks of K rows) through one
+# chunk-sized staging slot, halving both lines' staging. S5 takes it only when the freed L1 buys residual rows
+# (Blocking.line_chunks): Qwen wo 7 -> 11 rows, 431 -> 415 us; where the whole residual already fits it would only
+# slow the walk (klein to_out 104.7 -> 107.4, Qwen w_down 1221.8 -> 1250.7 us, medians of 3), so it stays 1 there.
+LINE_CHUNKS = 2
 
 # ---- Blocking knobs ----
 # Smallest K-block the solve accepts (clamped to tensor_k_tiles). 4 (op_design.md lamp "BLOCK_K_FLOOR"): with the
@@ -650,6 +651,9 @@ class Blocking:
     # S5: residual (+ full gate) tile rows held in cb_residual_tiles / cb_gate_tiles (0 = not solved yet: the
     # ADDCMUL_MIN_ROWS minimum); residual_rows >= block_m means the whole block is prefetched during the K-walk.
     residual_rows: int = 0
+    # Split lines' chunked staging (LINE_CHUNKS, kernels/line_stream.hpp): 1 = one K-block staging per line; > 1 =
+    # each turn multicast in that many chunks through one chunk-sized slot. Chosen by S5 (_chunk_line_staging).
+    line_chunks: int = 1
 
     # One K-block of each operand and one output block, in tiles: the single source for every CB page count, the
     # staging price and the kernels' per-K-block push / pop counts derived from the extents above.
@@ -1021,6 +1025,36 @@ def _one_block_per_core(grid: GridChoice, blk: "Blocking"):
     return _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles) == 1
 
 
+def _staged_units(units, chunks):
+    """Units held by one chunk-sized staging slot (a turn of `units` cut into `chunks` chunks)."""
+    chunks = max(1, min(chunks, units))
+    return _cdiv(units, chunks)
+
+
+def a_line_chunks(blk: "Blocking"):
+    """The A row line's chunk count (chunks of M rows; GM_LINE_CHUNKS on the writer)."""
+    return max(1, min(blk.line_chunks, blk.block_m_tiles))
+
+
+def b_line_chunks(blk: "Blocking"):
+    """The B column line's chunk count (chunks of K rows; GM_LINE_CHUNKS on the reader)."""
+    return max(1, min(blk.line_chunks, blk.block_k_tiles))
+
+
+def a_stage_tiles(blk: "Blocking"):
+    """cb_act_stage's pages: one K-block of A, or one chunk of M rows under chunked staging."""
+    if a_line_chunks(blk) <= 1:
+        return blk.act_kblock_tiles
+    return _staged_units(blk.block_m_tiles, blk.line_chunks) * blk.block_k_tiles
+
+
+def b_stage_tiles(blk: "Blocking"):
+    """The B line's staging pages: one K-block of B, or one chunk of K rows under chunked staging."""
+    if b_line_chunks(blk) <= 1:
+        return blk.weight_kblock_tiles
+    return _staged_units(blk.block_k_tiles, blk.line_chunks) * blk.block_n_tiles
+
+
 def stage_in_output(grid: GridChoice, blk: "Blocking"):
     """STAGE_IN_OUTPUT_CB: the B line's staging buffer is aliased into cb_output_tiles (split lines, one block per
     core -- a second block's walk would still stage B while the first block's output packs -- and unbatched writes)."""
@@ -1033,7 +1067,7 @@ def output_cb_pages(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     quantum = blk.write_batch * blk.sb_h * blk.block_n_tiles
     pages = DEPTH_OUT * quantum
     if stage_in_output(grid, blk):
-        stage = blk.weight_kblock_tiles * geom.b_tile_bytes
+        stage = b_stage_tiles(blk) * geom.b_tile_bytes
         pages = max(pages, _cdiv(stage, quantum * geom.o_tile_bytes) * quantum)
     return pages
 
@@ -1041,11 +1075,11 @@ def output_cb_pages(geom: Geometry, grid: GridChoice, blk: "Blocking"):
 def staging_bytes(geom: Geometry, blk: "Blocking", grid: GridChoice = None):
     """The split lines' staging buffers: one K-block of each operand. Under stage_in_output (needs `grid`) the B line's
     costs only what it grows cb_output_tiles past its nominal DEPTH_OUT batches."""
-    a_stage = blk.act_kblock_tiles * geom.a_tile_bytes
+    a_stage = a_stage_tiles(blk) * geom.a_tile_bytes
     if grid is not None and stage_in_output(grid, blk):
         nominal = DEPTH_OUT * blk.write_batch * blk.sb_h * blk.block_n_tiles
         return a_stage + (output_cb_pages(geom, grid, blk) - nominal) * geom.o_tile_bytes
-    return a_stage + blk.weight_kblock_tiles * geom.b_tile_bytes
+    return a_stage + b_stage_tiles(blk) * geom.b_tile_bytes
 
 
 def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
@@ -1761,7 +1795,22 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
             blk = replace(blk, write_batch=batch)
             base += DEPTH_OUT * (batch - 1) * row_group_bytes
             break
-    return _residual_first(geom, grid, _solve_residual_rows(geom, grid, blk, base, budget), budget)
+    blk = _residual_first(geom, grid, _solve_residual_rows(geom, grid, blk, base, budget), budget)
+    return _chunk_line_staging(geom, grid, blk, base, budget)
+
+
+def _chunk_line_staging(geom: Geometry, grid: GridChoice, blk: Blocking, base: int, budget: int) -> Blocking:
+    """Perf 1 (LINE_CHUNKS): a split-lines walk whose residual is not whole in L1 re-runs S5 with the lines' staging
+    chunked; kept only when that buys residual rows (else chunking only adds per-turn handshakes to the walk).
+    `base`: F(S1-S4) of `blk` with full staging (the S5 input)."""
+    if LINE_CHUNKS <= 1 or not blk.line_staging or blk.rows_resident >= blk.block_m_tiles:
+        return blk
+    if not r1a_split(geom, grid, blk):
+        return blk
+    cand = replace(blk, line_chunks=LINE_CHUNKS, residual_rows=0)
+    used = base - staging_bytes(geom, blk, grid) + staging_bytes(geom, cand, grid)
+    cand = _solve_residual_rows(geom, grid, cand, used, budget)
+    return cand if cand.rows_resident > blk.rows_resident else blk
 
 
 def _residual_first(geom: Geometry, grid: GridChoice, blk: Blocking, budget: int) -> Blocking:
@@ -2109,7 +2158,6 @@ def _compute_ct(geom, blk):
         int(geom.has_bias),
         CB_BIAS_ROW,
         blk.block_m_tiles,
-        EPILOGUE_BLOCK_TILES,
         int(blk.weight_resident),  # B fronted once, retained across the core's blocks, popped after them
         int(blk.act_resident),  # A fronted once per M-block, retained across its N-blocks
         int(geom.gate_full),
@@ -2208,9 +2256,9 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
     split = r1a_split(dg, grid, blk)  # R1a split lines: A row lines on the writer, both lines rotating
     if split:
         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
-        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.act_kblock_tiles, core_ranges))
+        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, a_stage_tiles(blk), core_ranges))
         if not stage_in_output(grid, blk):  # else the B line stages in cb_output_tiles (dead until the epilogue)
-            cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.weight_kblock_tiles, core_ranges))
+            cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, b_stage_tiles(blk), core_ranges))
     act_offset, weight_offset = injector_offsets(grid)
     writer_ct = _writer_ct(
         blk,
@@ -2321,8 +2369,8 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
         runtime_args=compute_rt,
         config=_epilogue_compute_config(compute_config, residual_to_dest, gate_to_dest, geom.gate_full),
     )
-    if EPILOGUE_TWO_SLOT and compute_config.fp32_dest_acc_en and blk.block_n_tiles % 2 == 0:
-        compute.defines = list(compute.defines) + [("GM_EPI_TWO_SLOT", "1")]
+    if residual_to_dest:
+        compute.defines = list(compute.defines) + [("GM_RESIDUAL_TO_DEST", "1")]
     if gate_to_dest and not geom.gate_full:
         # The broadcast gate row at fp32: the reader replicates row 0 over each tile, compute copies it to DEST.
         for k in readers:
@@ -2338,11 +2386,13 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
                 ("GM_LINE_STAGE_CB", str(CB_OUTPUT_TILES if stage_in_output(grid, blk) else CB_WEIGHT_STAGE)),
                 ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
                 ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
+                ("GM_LINE_CHUNKS", str(b_line_chunks(blk))),
             ]
         writer.defines = list(writer.defines) + [
             ("GM_LINE_STAGE_CB", str(CB_ACT_STAGE)),
             ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
             ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
+            ("GM_LINE_CHUNKS", str(a_line_chunks(blk))),
         ]
         if R1A_LINE_STAGGER:  # a line's offset = its region index: col0 / core_n (B lines), row0 / core_m (A lines)
             for k in readers:

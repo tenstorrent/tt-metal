@@ -1,0 +1,15 @@
+OPCPLAN L4_M2048_K3072_N1536 grid=11x10 blk=6x5x12 nkb=8 sb=3x1 wres=False ares=False rows=6 split=True
+OPC L4_M2048_K3072_N1536 copy ns=102448 pcc=0.999995 rel_rms=0.00348 maxd=0.0
+OPCPLAN L6_M8192_K3072_N1536 grid=11x10 blk=24x5x4 nkb=24 sb=4x1 wres=False ares=False rows=20 split=True
+OPC L6_M8192_K3072_N1536 copy ns=391119 pcc=0.999995 rel_rms=0.00342 maxd=0.0
+OPCPLAN x_multiblock grid=10x11 blk=1x9x32 nkb=1 sb=1x3 wres=True ares=False rows=2 split=False
+OPC x_multiblock copy ns=198365 pcc=0.999995 rel_rms=0.00347 maxd=0.0
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC L4_M2048_K3072_N1536         real     105253 ns  pcc=0.999995 rel_rms=0.00348 maxdiff_vs_real=nan
+OPC L4_M2048_K3072_N1536         copy     102448 ns  pcc=0.999995 rel_rms=0.00348 maxdiff_vs_real=0.0
+OPC L6_M8192_K3072_N1536         real     400933 ns  pcc=0.999995 rel_rms=0.00342 maxdiff_vs_real=nan
+OPC L6_M8192_K3072_N1536         copy     391119 ns  pcc=0.999995 rel_rms=0.00342 maxdiff_vs_real=0.0
+OPC x_multiblock                 real     196063 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=nan
+OPC x_multiblock                 copy     198365 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=0.0
+======================= 6 passed, 32 deselected in 4.10s =======================
+SAFE_PYTEST_RESULT: PASS

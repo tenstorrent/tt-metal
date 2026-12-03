@@ -43,6 +43,17 @@
 
 namespace gm_line {
 
+// Perf 1 (tournament round 1, perf_experiments/residual_whole_block): chunked staging. A turn's K-block is cut into
+// CHUNKS contiguous chunks of CU = ceil(UNITS / CHUNKS) units each (a unit is a contiguous run of `ub(r)` bytes of the
+// slot: a K row of B, an M row of A), staged through NSLOT = min(SLOTS, CHUNKS) chunk-sized staging slots, and
+// multicast chunk by chunk
+// -- one full pipe send (handshake + payload + flag) per chunk, so every receiver calls receive() CHUNKS times per
+// round. Before the turn only the first NSLOT chunks are read (paced as before); chunk c + NSLOT is read into chunk c's
+// staging slot right after chunk c's send fenced (its own trid TRID + slot). Staging shrinks to NSLOT / CHUNKS of a
+// K-block; the cost is the in-turn reads of the chunks past the first NSLOT (on the turn's critical path when the
+// ring slot frees late). CHUNKS = SLOTS = 1 is the original stream exactly (bytes sent as given, one send).
+// The host picks CHUNKS (Blocking.line_chunks, S5): 2 when the halved staging buys residual rows, else 1 (where the
+// whole residual already fits, chunking only costs the walk: klein to_out +2.6 %, Qwen w_down +2.4 %, measured).
 template <
     uint32_t CB,
     uint32_t BLOCK_TILES,
@@ -52,10 +63,19 @@ template <
     uint32_t TRID,
     uint32_t K_ROWS,
     uint32_t WINDOW,
-    uint32_t STARTUP_SHARE = 1>
+    uint32_t STARTUP_SHARE = 1,
+    uint32_t CHUNKS = 1,
+    uint32_t SLOTS = 1>
 class Stream {
 public:
     static_assert(DEPTH >= 1 && SPAN >= 1 && TRID >= 1 && K_ROWS >= 1 && WINDOW >= 1);
+    static_assert(CHUNKS >= 1 && CHUNKS <= K_ROWS && SLOTS >= 1);
+    static constexpr uint32_t CU = (K_ROWS + CHUNKS - 1) / CHUNKS;              // units per chunk
+    static constexpr uint32_t NCH = (K_ROWS + CU - 1) / CU;                     // chunks actually used
+    static constexpr uint32_t NSLOT = SLOTS < NCH ? SLOTS : NCH;                // staging slots
+    static constexpr uint32_t PRE = NSLOT * CU < K_ROWS ? NSLOT * CU : K_ROWS;  // units readable before the turn
+    static constexpr uint32_t SLOT_BYTES = (BLOCK_BYTES / K_ROWS) * CU;         // one staging slot (nominal unit bytes)
+    static_assert(TRID + NSLOT - 1 <= 2, "line trids 1, 2");
 
     // `phase`: this core's first turn (< SPAN), or SPAN when it never sends.
     // `off`: the line's virtual round offset (injector stagger), the same on every core of the line.
@@ -69,8 +89,9 @@ public:
     FORCE_INLINE uint32_t slot(uint32_t r) const { return ring_base_ + (r % DEPTH) * BLOCK_BYTES; }
 
     // One round (the next one): send it on this core's turn, else ack the reserved slot and wait for it.
-    template <typename Sender, typename Receiver, typename ReadFn>
-    FORCE_INLINE void round(Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes) {
+    // `ub(r)`: round r's unit bytes (only read when CHUNKS > 1).
+    template <typename Sender, typename Receiver, typename ReadFn, typename UnitBytes>
+    FORCE_INLINE void round(Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes, UnitBytes ub) {
         const uint32_t r = seq_++;
 #ifdef GM_ABLATE_DM
         // Perf tooling (/perf-measure): the line's reads and multicasts are stubbed (reserve / push only).
@@ -78,37 +99,81 @@ public:
         cb_push_back(CB, BLOCK_TILES);
         return;
 #endif
-        if (pending_ < total_ && done_ < K_ROWS && pending_ - r <= WINDOW) {
-            // This round's share of the pending turn: the rest over the rounds left before it (all of it on the turn).
-            // At round 0 a later turn takes only the share it would over one more round, so round 0's own read is
-            // not queued behind whole later turns (STARTUP_SHARE).
+        if (pending_ < total_ && done_ < PRE && pending_ - r <= WINDOW) {
+            // This round's share of the pending turn's pre-turn units: the rest over the rounds left before it (all
+            // of it on the turn). At round 0 a later turn takes only the share it would over one more round, so
+            // round 0's own read is not queued behind whole later turns (STARTUP_SHARE).
             const uint32_t rounds_left = pending_ == r ? 1 : pending_ - r + (r == 0 ? STARTUP_SHARE : 0);
-            issue(noc, read, done_ + (K_ROWS - done_ + rounds_left - 1) / rounds_left);
+            issue(noc, read, ub, done_ + (PRE - done_ + rounds_left - 1) / rounds_left);
         }
         cb_reserve_back(CB, BLOCK_TILES);
         if (r == pending_) {
             {
                 MaybeDeviceZoneScope("line_send");
-                dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID);
-                sender->send(stage_, slot(r), bytes);
+                if constexpr (NCH == 1) {
+                    dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID);
+                    sender->send(stage_, slot(r), bytes);
+                } else {
+                    const uint32_t u = ub(r);
+                    for (uint32_t c = 0; c < NCH; ++c) {
+                        const uint32_t s = c % NSLOT;
+                        const uint32_t lo = c * CU;
+                        const uint32_t hi = lo + CU < K_ROWS ? lo + CU : K_ROWS;
+                        uint32_t cb = bytes > lo * u ? bytes - lo * u : 0;
+                        cb = cb < (hi - lo) * u ? cb : (hi - lo) * u;
+                        if (cb == 0) {
+                            cb = 32;  // a chunk past the round's valid bytes: a token payload (compute ignores it)
+                        }
+                        dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID + s);
+                        sender->send(stage_ + s * SLOT_BYTES, slot(r) + lo * u, cb);
+                        if (c + NSLOT < NCH) {
+                            issue_chunk(noc, read, u, c + NSLOT, (c + NSLOT) * CU, (c + NSLOT + 1) * CU);
+                        }
+                    }
+                }
             }
             cb_push_back(CB, BLOCK_TILES);
             pending_ += SPAN;
             done_ = 0;  // staging is free again
         } else {
             MaybeDeviceZoneScope("line_recv");
-            receiver->receive(r + off_);
+            for (uint32_t c = 0; c < NCH; ++c) {
+                receiver->receive(r + off_);
+            }
             cb_push_back(CB, BLOCK_TILES);
         }
     }
 
 private:
+    // Units [lo, hi) (within chunk c) of the pending turn into chunk c's staging slot, under its trid.
     template <typename ReadFn>
-    FORCE_INLINE void issue(Noc noc, ReadFn& read, uint32_t k_hi) {
-        MaybeDeviceZoneScope("line_issue");
-        dataflow_kernel_lib::set_read_trid(noc, TRID);
-        read(pending_, stage_, done_, k_hi);
+    FORCE_INLINE void issue_chunk(Noc noc, ReadFn& read, uint32_t u, uint32_t c, uint32_t lo, uint32_t hi) {
+        hi = hi < K_ROWS ? hi : K_ROWS;
+        if (lo >= hi) {
+            return;
+        }
+        const uint32_t s = c % NSLOT;
+        dataflow_kernel_lib::set_read_trid(noc, TRID + s);
+        // A slot-shaped virtual base: unit v lands at stage slot s + (v - c * CU) * u.
+        read(pending_, stage_ + s * SLOT_BYTES - c * CU * u, lo, hi);
         dataflow_kernel_lib::set_read_trid(noc, 0);
+    }
+
+    template <typename ReadFn, typename UnitBytes>
+    FORCE_INLINE void issue(Noc noc, ReadFn& read, UnitBytes ub, uint32_t k_hi) {
+        MaybeDeviceZoneScope("line_issue");
+        if constexpr (NCH == 1) {
+            dataflow_kernel_lib::set_read_trid(noc, TRID);
+            read(pending_, stage_, done_, k_hi);
+            dataflow_kernel_lib::set_read_trid(noc, 0);
+        } else {
+            const uint32_t u = ub(pending_);
+            for (uint32_t c = done_ / CU; c * CU < k_hi; ++c) {
+                const uint32_t lo = done_ > c * CU ? done_ : c * CU;
+                const uint32_t hi = k_hi < (c + 1) * CU ? k_hi : (c + 1) * CU;
+                issue_chunk(noc, read, u, c, lo, hi);
+            }
+        }
         done_ = k_hi;
     }
 
@@ -118,14 +183,18 @@ private:
     uint32_t off_;
     uint32_t seq_ = 0;   // rounds walked
     uint32_t pending_;   // this core's next turn (>= seq_), or >= total_
-    uint32_t done_ = 0;  // K rows of pending_ issued so far
+    uint32_t done_ = 0;  // units of pending_ issued so far (before the turn: < PRE)
 };
 
 // `line.round(...)` when ON (a template, so a regime without the stream never instantiates it on its absent faces).
-template <bool ON, typename Line, typename Sender, typename Receiver, typename ReadFn>
-FORCE_INLINE void round_if(Line& line, Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes) {
+struct NoUnitBytes {
+    FORCE_INLINE uint32_t operator()(uint32_t) const { return 0; }
+};
+template <bool ON, typename Line, typename Sender, typename Receiver, typename ReadFn, typename UnitBytes = NoUnitBytes>
+FORCE_INLINE void round_if(
+    Line& line, Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes, UnitBytes ub = {}) {
     if constexpr (ON) {
-        line.round(noc, sender, receiver, read, bytes);
+        line.round(noc, sender, receiver, read, bytes, ub);
     }
 }
 

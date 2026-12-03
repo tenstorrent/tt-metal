@@ -1,0 +1,7 @@
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC L3_M8192_K6144_N3072         real    1324387 ns  pcc=0.999995 rel_rms=0.00346 maxdiff_vs_real=nan
+OPC L3_M8192_K6144_N3072         copy    1308470 ns  pcc=0.999995 rel_rms=0.00346 maxdiff_vs_real=0.0
+OPC x_multiblock                 real     190550 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=nan
+OPC x_multiblock                 copy     193524 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=0.0
+======================= 4 passed, 34 deselected in 5.81s =======================
+SAFE_PYTEST_RESULT: PASS

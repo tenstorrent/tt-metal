@@ -2635,3 +2635,106 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
   the one-block split-lines walk, the small split-lines case and the fixed-line full-gate walk) and
   `test_regime_stage_in_output` (the alias is on for the 4096³ plan, the output CB holds the B staging, and it is
   priced below separate staging), in `test_gen_dit_minimal_matmul_addcmul_fused_regimes.py`.
+
+## Perf 1 — perf tournament round 1 (PERF FOCUS: Qwen-Image 2.1 wo, 4096 × 4096 × 4096, LoFi, fp32 DEST)
+- Date: 2026-12-03. BH p300c 11 × 10, 1350 MHz. Exact focus config: LOOSE_CASES[0] (bf16 A / B / residual / gate in
+  DRAM, broadcast gate, scalar 1.0, LoFi, fp32_dest_acc_en, packer_l1_acc). All in SUPPORTED.
+- **Measured breakdown** (plan R1a split lines 10 × 11, one 13 × 12 block per core, block_k 4, 32 K-blocks, sb 1 × 4,
+  7 of 13 residual rows prefetched; existing permanent zones; one fresh run per variant, cumulative peel):
+  | variant | whole op µs | walk (cmp_matmul) | tail (cmp_epilogue min / p50 / max) |
+  |---|---|---|---|
+  | full | 432.8 | 305 | 46 / 83 / 127 |
+  | residual reads stubbed (GM_ABLATE_RES) | 400.9 | 304 | 46 / 46 / 97 |
+  | output writes stubbed (GM_ABLATE_OUT) | 373.6 | 306 | 46 / 57 / 68 |
+  | out + res stubbed | 351.7 | 305 | 46 / 46 / 46 |
+  | out + res + epilogue math stubbed | 308.0 | 304 | 3 |
+  | epilogue math stubbed (solo) | 415.7 | 306 | 6 / 55 / 103 |
+  | operand DM stubbed (GM_ABLATE_DM, solo) | 399.2 | 270 | 46 / 85 / 127 |
+  | GM_ABLATE_DM + epilogue math stubbed | 382.3 | 270 | 8 / 53 / 102 |
+  | GM_ABLATE_DM + out + res | 316.6 | 270 | 46 |
+  | compute stubbed (DM only) | 321.0 | 200 | 15 / 62 / 104 |
+  | everything stubbed (whole op) | 187.6 | — | the fp32 L1-accumulation pack alone (183 µs on TRISC1/2: SKIP_COMPUTE keeps the packs) |
+  Ranked by measured headroom: (1) the tail's DRAM bytes — the output (33.5 MB) + 6/13 of R at ~430 GB/s, chip-wide
+  DRAM-bound (no per-core lever); only moving R into the walk (DRAM runs ~210 GB/s there) can shrink it: ceiling −32 µs;
+  (2) the walk's exposed operand delivery, 33.6 µs (walk 305 vs 270 compute-only; DM alone 200); (3) the epilogue's
+  compute, 46 µs per core, 17 µs of it on the critical path. Roofline gate: the walk's DM is not saturated (200 < 270);
+  the tail is at the DRAM bound, so its output part cannot move at this blocking.
+- **Portfolio (3 experiments, hard cap)**, one perf-part-optimizer each, `perf_experiments/<slug>/`:
+  1. `residual_whole_block` — reclaim L1 so more residual rows prefetch during the walk (output packed over the
+     consumed residual, chunked line staging, …). **WIN.**
+  2. `epilogue_sfpu_fast` — a faster fp32 addcmul epilogue at identical precision. **WIN.**
+  3. `walk_delivery_exposure` — attribute and remove the walk's 33.6 µs of exposed delivery. **NULL.**
+- **Verdicts** (each subagent's own runs; the op numbers are theirs, re-measured below after graduation):
+  - residual_whole_block, WIN. Options (residual rows of 13, whole op µs vs op 430.4–432.6): 2-chunk A and B turns,
+    1 staging slot: 11 rows, 415.2 / 416.3 (walk 305 -> 310, tail max 125 -> 105); 4-chunk 2-slot: 11 rows, 413.6;
+    output packed over the residual (`cb_output_tiles` aliasing the consumed residual slots) + 4 chunks: 13 rows,
+    413.5 (walk 332: the 4-chunk turns cost what the tail saves); 13-chunk A: 440.2 (regression). Output-over-residual
+    alone buys 0 rows (B staging then needs its own CB). Chunking where the whole residual already fits is a measured
+    regression: klein to_out 104.7 -> 107.4, Qwen w_down 1221.8 -> 1250.7 (medians of 3). Bit-identical outputs.
+  - epilogue_sfpu_fast, WIN. The epilogue was **not SFPU-bound** (Refinement 4's note was a misdiagnosis): the chain
+    costs 392.6 cycles/tile and still 320 with no SFPU pass at all — the per-tile re-init of three heterogeneous chain
+    elements plus two srcA format switches. Menu (single-core bench, 13 × 12 fp32 block, cycles / tile; precision
+    PCC / rel RMS vs fp64): chain 392.6; raw loop + library addcmul_tile 343.5; + gate in LREGs 334.8; + R reusing Z's
+    copy init 294.6; **+ SFPLOADMACRO pass (mode 1) 226.5**; + reader-materialized bf16 gate row (mode 2) 201.9 — all
+    0.9999986 / 0.00168, max diff 0 vs the chain; FPU ELWMUL accumulate HiFi4 169.6 (rel RMS 0.00175, max diff
+    0.0625) / HiFi2 159.5 (0.00364) — precision-trading, **not graduated** (the FPU product is not exact). Whole op
+    (mode 2): Qwen wo 432.6 -> 421.7, FLUX to_out 329.2 -> 326.5; mode 1: Qwen wo 431.0 -> 423.5.
+  - walk_delivery_exposure, NULL. Attribution (temporary per-delivery zones in its copy): round 0 ~8.2 µs (the first
+    delivery's A column sits in one DRAM bank because K = 128 tiles is a multiple of the 8 banks; ~1.5 µs recoverable);
+    the remaining ~26 µs is compute running slower while operands land (each full delivery 9.02–9.15 µs vs 8.19
+    compute-only: ~0.65 µs per delivery from the multicast payload landing in L1, ~0.2 µs from the DRAM reads), on
+    every core alike — not a delivery-latency problem. Six delivery variants (serial head, poll backoff, head-ramp
+    widths, deferred startup reads, B ack delay) were flat or worse (B ack delay +10 µs). Only levers left: fewer operand
+    bytes per FLOP (bigger blocks: L1) or compute-side changes.
+- **Graduated (both, non-conflicting: L1 / data movement vs the compute epilogue):**
+  1. **Chunked line staging** (`kernels/line_stream.hpp` CHUNKS / SLOTS; writer `a_line_read_rows` with M-row units,
+     reader K-row units; host `Blocking.line_chunks`, `a_stage_tiles` / `b_stage_tiles`, `_chunk_line_staging`,
+     `LINE_CHUNKS = 2`). Domain: every split-lines walk. The chunk count is part of the S5 solve, not a shape guard:
+     the walk takes 2 chunks exactly when the halved staging buys residual rows; where the whole residual already fits
+     it stays at 1 chunk — the carve-out earned by the measured regression above (klein to_out +2.6 %, w_down +2.4 %).
+     `CHUNKS = 1` compiles to the previous stream byte for byte. The output-over-residual alias was not graduated (ties
+     2 chunks and adds a CB alias). Not applicable (no line staging): R1, fixed-line R1a, R1b, R1b-bank, R1e, R1g.
+  2. **Raw-loop epilogue, mode 1** (`addcmul_epilogue_fast` in the compute kernel, `kernels/epi_sfpu.hpp`) as the
+     op's **one** epilogue on every path: bias / no bias, broadcast / full gate, fp32 gate (GM_GATE_ROW_TO_DEST), fp32
+     residual, 16-bit DEST (sfpi LREG-gate pass with RNE stores), any scalar. **Deleted**: the eltwise_chain epilogue,
+     Refinement 4's parked `EPILOGUE_TWO_SLOT` 2-slot chain (and its compute define), `EPILOGUE_BLOCK_TILES` (compute
+     CT args renumbered). Mode 2 (reader-replicated bf16 gate row, 201.9 vs 226.5 cycles / tile, whole op ~2 µs, inside
+     the noise band) was not graduated: one path over a second gate layout for a noise-band gain. `CKL_ELTWISE_CHAIN_SKIP_COMPUTE`
+     still ablates the epilogue (copies + SFPU stubbed, handshakes and pack kept); `cmp_epilogue` zone unchanged.
+  - Graduation fix: the subagent's loop reused Z's srcA copy init for R, which hangs when the residual's CB is
+    `UnpackToDestFp32` (fp32 residual under fp32 DEST: `test_precision_baseline[fp32_all_full_gate]`, untested in the
+    bench). Host define `GM_RESIDUAL_TO_DEST` makes R take its own copy init there.
+- **Whole op, same session, old (HEAD 05d16e825bb) -> new, µs** — every LOOSE model case (all > 32 tiles):
+  | case | old | new | |
+  |---|---|---|---|
+  | **Qwen-Image wo 4096³ LoFi (focus)** | 431.2 | **405.1** | −6.0 % (fresh-cache run: 406.0; rows 7 -> 11) |
+  | FLUX.2-dev to_out 2048 × 6144 × 3072 | 329.9 | 327.0 | flat |
+  | FLUX.2-dev prompt 256 | 106.1 | 101.1 | −4.7 % (a jittery cell) |
+  | FLUX.2-dev to_out 8192 | 1319.6 | 1270.3 | −3.7 % |
+  | klein to_out 2048 | 104.7 | 102.8 | flat |
+  | klein prompt 256 | 47.4 | 46.5 | flat |
+  | klein to_out 8192 | 398.7 | 383.2 | −3.9 % |
+  | Wan2.2 480p | 1902.4 | 1898.6 | flat |
+  | Wan2.2 720p | 4248.8 | 4227.2 | flat |
+  | Qwen w_down 4096 × 12288 × 4096 | 1225.7 | 1209.7 | flat (−1.3 %) |
+  Focus now 1.25x its 322.8 µs roofline, 0.56x stock (719.8). Focus zones after: walk 311 µs (chunked turns +6),
+  epilogue min 26 (was 46) / p50 67 / max 93 (was 127).
+- **Guard set** (`test_..._guard_perf.py`, one per kernel path × layout × placement, same session, old -> new µs):
+  wo_dest16 473.8 -> 453.9, wo_full_gate 623.5 -> 625.9 (flat), a_l1_1024 181.1 -> 171.9, mid_full_bias 88.7 -> 88.6,
+  r1b_bank 101.1 -> 99.0, r1e_tall 95.6 -> 87.6, r1g_shortk 234.6 -> 190.4. **No regression.**
+- Accuracy: both graduations are bit-identical to the previous op on every shape the subagents compared (focus PCC
+  0.999885 / rel RMS 0.01886 on their inputs). Precision baseline 16/16, unit + regime tests 92/92.
+- Golden suite (12 slices of `eval/golden_tests/gen_dit_minimal_matmul_addcmul_fused/`): **2179 passed, 0 failed.**
+- Tests: `test_regime_line_chunks` (the solved 2-chunk plan, `LINE_CHUNKS = 1` on the same regime, and the
+  block-sharded residual whose chunked plan now holds the whole residual); `test_regime_sharded_addcmul` pins
+  `LINE_CHUNKS = 1` for its rows < block_m case (chunking would fit the whole sharded residual: 8 -> 13 rows);
+  `test_regime_r4_knobs` drops the removed `EPILOGUE_TWO_SLOT`.
+- Open: `EPILOGUE_CYCLES_PER_TILE` (180, split pricing) was calibrated on the chain epilogue; the epilogue is now ~1.7x
+  cheaper — re-calibrate before trusting the split ranking's epilogue term. Next lever on the focus: the walk's compute
+  slowdown under operand traffic (~26 µs) and the fp32 L1-accumulation pack (183 µs pack-only floor at block_k 4).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::eltwise_chain` (with `CopyTile`, `UnaryBcast<Row>`, `BinaryFpu<Add, Row>` elements) | capability | the chain re-runs every element's unpack + math MOP init on every tile when the elements' math setups differ (copy / row-broadcast / bcast add), so heterogeneous inits cannot be hoisted out of the tile loop; and it cannot reuse one copy init for two CBs that differ only in srcA data format (Z fp32, R bf16) — ~300 of the 393 cycles per tile were inits / format switches, not math | 45,400 (392.6 cyc/tile, 156-tile block, bench) | 39,700 (343.5 cyc/tile: raw loop, library `addcmul_tile`) | `gen_dit_minimal_matmul_addcmul_fused_compute.cpp:205` (`addcmul_epilogue_fast_loop`) |
+| `Addcmul` element / `addcmul_tile` (SFPU) | capability | no way to declare an operand row-constant within a face (a row-broadcast gate), so it re-loads the gate from DEST on every SFPU row and multiplies by the scalar per row (6 issued instructions per row); no SFPLOADMACRO / replay-buffer pass. Raw: gate (pre-scaled once) in LREGs, one SFPLOAD + one SFPLOADMACRO per row | 34,000 (294.6 cyc/tile, raw loop with the per-row sfpi pass) | 26,200 (226.5 cyc/tile) | `kernels/epi_sfpu.hpp:144` (`addcmul_macro`), `:184` (`addcmul_macro_full`) |

@@ -199,20 +199,24 @@ def _shard_mc(shape, strategy, grid):
     SHARD_CASES,
     ids=[f"{c}-r_{r}-g_{g}" for c, r, g in SHARD_CASES],
 )
-def test_regime_sharded_addcmul(device, case, r_strategy, g_strategy):
+def test_regime_sharded_addcmul(device, monkeypatch, case, r_strategy, g_strategy):
+    if case == "r1a_multi_kblock_rows_lt_block":
+        # Keep this case's streamed residual tail (rows < block_m) gathering from the shards: Perf 1's chunked line
+        # staging would hold the whole sharded residual here (test_regime_line_chunks covers that plan).
+        monkeypatch.setattr(pd, "LINE_CHUNKS", 1)
     _run_regime(device, case, r_shard=r_strategy, g_shard=g_strategy)
 
 
 # Refinement 4: the walk-fill and tail knobs, at their defaults off (the pre-Refinement-4 programs) and at their parked
-# settings on (correct, not yet winning: TAIL_BANK_ROUTE, EPILOGUE_TWO_SLOT, RESIDUAL_PREFETCH_SPREAD), on the R1a
+# settings on (correct, not yet winning: TAIL_BANK_ROUTE, RESIDUAL_PREFETCH_SPREAD; Perf 1 removed EPILOGUE_TWO_SLOT
+# with the eltwise-chain epilogue it parked), on the R1a
 # split lines (the line stagger and the prefetch schedule), the fixed-line full-gate walk and a multi-K-block walk
 # whose residual partly trails it.
 KNOB_CASES = [
     ("r1a_split_lines", {"RESIDUAL_PREFETCH_FROM": 0, "R1A_LINE_STAGGER": False}),
     ("r1a_split_lines", {"TAIL_BANK_ROUTE": True}),
-    ("r1a_split_lines", {"EPILOGUE_TWO_SLOT": True}),
-    ("r1a_full_gate_deep_k", {"EPILOGUE_TWO_SLOT": True, "TAIL_BANK_ROUTE": True}),
-    ("r1a_multi_kblock_rows_lt_block", {"RESIDUAL_PREFETCH_SPREAD": True, "EPILOGUE_TWO_SLOT": True}),
+    ("r1a_full_gate_deep_k", {"TAIL_BANK_ROUTE": True}),
+    ("r1a_multi_kblock_rows_lt_block", {"RESIDUAL_PREFETCH_SPREAD": False}),
 ]
 
 
@@ -258,12 +262,34 @@ def test_regime_stage_in_output(device):
     residual rows over the separate-staging plan."""
     geom, g, blk = _run_regime(device, "r1a_multi_kblock_rows_lt_block")
     assert blk.line_staging and pd.stage_in_output(g, blk), f"alias off: grid {g.grid_m}x{g.grid_n}, blk {blk}"
-    stage = blk.weight_kblock_tiles * geom.b_tile_bytes
+    stage = pd.b_stage_tiles(blk) * geom.b_tile_bytes
     assert pd.output_cb_pages(geom, g, blk) * geom.o_tile_bytes >= stage
     assert pd.staging_bytes(geom, blk, g) < pd.staging_bytes(geom, blk)
 
 
-def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_shard=None, g_shard=None):
+@pytest.mark.parametrize(
+    "line_chunks,r_shard,g_shard",
+    [(None, None, None), (1, None, None), (None, "block", "width")],
+    ids=["solved", "one_chunk", "solved_sharded_residual"],
+)
+def test_regime_line_chunks(device, monkeypatch, line_chunks, r_shard, g_shard):
+    """Perf 1: the 4096^3 one-block split-lines walk (residual not whole in L1) takes chunked line staging -- each turn
+    multicast in LINE_CHUNKS chunks through a half-size staging slot -- because it buys residual rows; LINE_CHUNKS = 1
+    runs the one-K-block staging on the same regime. With the residual block-sharded the chunked plan holds the whole
+    residual (rows == block_m). All correct."""
+    if line_chunks is not None:
+        monkeypatch.setattr(pd, "LINE_CHUNKS", line_chunks)
+    geom, g, blk = _run_regime(
+        device, "r1a_multi_kblock_rows_lt_block", r_shard=r_shard, g_shard=g_shard, check_rows=r_shard is None
+    )
+    if line_chunks is None:
+        assert blk.line_chunks == pd.LINE_CHUNKS > 1, f"chunking off: blk {blk}"
+        assert pd.a_stage_tiles(blk) < blk.act_kblock_tiles and pd.b_stage_tiles(blk) < blk.weight_kblock_tiles
+    else:
+        assert blk.line_chunks == 1
+
+
+def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_shard=None, g_shard=None, check_rows=True):
     a_shape, b_shape, g_shape, has_bias, wdt, fid, want, rows_check = CASES[case]
     wdt = wdt_override or wdt
     grid = device.compute_with_storage_grid_size()
@@ -292,7 +318,7 @@ def _run_regime(device, case, gate_dtype=ttnn.bfloat16, wdt_override=None, r_sha
     ttnn.deallocate(out_probe)
     tags = _tags(geom, g, blk)
     assert want <= tags, f"{case}: plan {tags} (grid {g.grid_m}x{g.grid_n} {g.placement}, blk {blk}) misses {want}"
-    if rows_check == "lt_block":
+    if rows_check == "lt_block" and check_rows:
         assert blk.rows_resident < blk.block_m_tiles, f"{case}: residual_rows {blk.rows_resident} >= block_m"
 
     out = gen_dit_minimal_matmul_addcmul_fused(tA, tB, scalar, tR, tG, tZ, compute_kernel_config=cfg)

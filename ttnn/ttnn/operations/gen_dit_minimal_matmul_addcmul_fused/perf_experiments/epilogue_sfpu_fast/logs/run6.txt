@@ -1,0 +1,8 @@
+EPI focus_mat matnosfpu ns=149423 cyc/tile=161.6 pcc=0.0221859 rms=1.21398 maxd=nan
+EPI diag_zbf16_mat lreg2mat ns=191699 cyc/tile=207.4 pcc=0.9999986 rms=0.00166 maxd=nan
+EPI diag_zbf16_mat matnosfpu ns=128464 cyc/tile=139.0 pcc=0.0221826 rms=1.21398 maxd=nan
+EPI focus_mat      matnosfpu     149423 ns   161.6 cyc/tile  pcc=0.0221859 rel_rms=1.21398 maxdiff_vs_base=nan
+EPI diag_zbf16_mat lreg2mat      191699 ns   207.4 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=nan
+EPI diag_zbf16_mat matnosfpu     128464 ns   139.0 cyc/tile  pcc=0.0221826 rel_rms=1.21398 maxdiff_vs_base=nan
+============================== 3 passed in 3.16s ===============================
+SAFE_PYTEST_RESULT: PASS

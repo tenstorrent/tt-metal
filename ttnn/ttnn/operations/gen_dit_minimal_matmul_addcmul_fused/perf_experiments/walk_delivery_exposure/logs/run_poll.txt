@@ -1,0 +1,5 @@
+WDECASE M4096_K4096_N4096 op=copy knobs=ABLATE_DEFINES=WDE_ZONES+GM_ABLATE_DM+WDE_POLL_ITERS:2000 pcc=0.293899 rel_rms=2.54560 grid=10x11 blk=13x12x4 nkb=32 sb=1x4 rows=7 split=True
+FAILED2026-12-03 06:24:29.949 | info     |           Metal | Device kernel duration perf summary (device=0): count=1, min=656523ns, avg=656523.0ns, max=656523ns (profiler_analysis.cpp:729)
+            f"WDECASE {_case_id(case)} op={os.environ.get('WDE_OP', 'copy')} knobs={os.environ.get('WDE_KNOBS', '')} "
+ttnn/ttnn/operations/gen_dit_minimal_matmul_addcmul_fused/perf_experiments/walk_delivery_exposure/test_walk_exposure.py:124: AssertionError
+SAFE_PYTEST_RESULT: PASS

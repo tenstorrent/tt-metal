@@ -1,0 +1,22 @@
+EPI focus sfpuonly ns=143794 cyc/tile=155.5 pcc=nan rms=inf maxd=nan
+EPI focus nopack ns=312978 cyc/tile=338.6 pcc=nan rms=inf maxd=nan
+EPI focus nogate ns=277872 cyc/tile=300.6 pcc=0.5750596 rms=0.93837 maxd=nan
+EPI focus noZ ns=238487 cyc/tile=258.0 pcc=nan rms=inf maxd=nan
+EPI focus noR ns=240687 cyc/tile=260.4 pcc=0.5015763 rms=0.99910 maxd=nan
+EPI focus_u2dZ base ns=508767 cyc/tile=550.3 pcc=0.9999986 rms=0.00166 maxd=0.0
+EPI focus_u2dZ lreg2 ns=406639 cyc/tile=439.9 pcc=0.9999986 rms=0.00166 maxd=0.0
+EPI focus_u2dZ nosfpu ns=319240 cyc/tile=345.3 pcc=0.0221859 rms=1.21398 maxd=11.03125
+EPI focus_u2dZR base ns=508767 cyc/tile=550.3 pcc=0.9999986 rms=0.00166 maxd=0.0
+EPI focus_u2dZR lreg2 ns=406654 cyc/tile=439.9 pcc=0.9999986 rms=0.00166 maxd=0.0
+EPI focus          sfpuonly      143794 ns   155.5 cyc/tile  pcc=nan rel_rms=inf maxdiff_vs_base=nan
+EPI focus          nopack        312978 ns   338.6 cyc/tile  pcc=nan rel_rms=inf maxdiff_vs_base=nan
+EPI focus          nogate        277872 ns   300.6 cyc/tile  pcc=0.5750596 rel_rms=0.93837 maxdiff_vs_base=nan
+EPI focus          noZ           238487 ns   258.0 cyc/tile  pcc=nan rel_rms=inf maxdiff_vs_base=nan
+EPI focus          noR           240687 ns   260.4 cyc/tile  pcc=0.5015763 rel_rms=0.99910 maxdiff_vs_base=nan
+EPI focus_u2dZ     base          508767 ns   550.3 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=0.0
+EPI focus_u2dZ     lreg2         406639 ns   439.9 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=0.0
+EPI focus_u2dZ     nosfpu        319240 ns   345.3 cyc/tile  pcc=0.0221859 rel_rms=1.21398 maxdiff_vs_base=11.03125
+EPI focus_u2dZR    base          508767 ns   550.3 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=0.0
+EPI focus_u2dZR    lreg2         406654 ns   439.9 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=0.0
+============================== 10 passed in 8.31s ==============================
+SAFE_PYTEST_RESULT: PASS

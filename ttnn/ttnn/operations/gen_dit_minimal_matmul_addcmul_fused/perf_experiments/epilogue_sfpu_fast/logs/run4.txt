@@ -1,0 +1,10 @@
+EPI focus lreg2ni ns=272315 cyc/tile=294.6 pcc=0.9999986 rms=0.00168 maxd=nan
+EPI diag_zbf16 base ns=339900 cyc/tile=367.7 pcc=0.9999986 rms=0.00166 maxd=0.0
+EPI diag_zbf16 lreg2 ns=258453 cyc/tile=279.6 pcc=0.9999986 rms=0.00166 maxd=0.0
+EPI diag_zbf16 nosfpu ns=257662 cyc/tile=278.7 pcc=0.0221826 rms=1.21398 maxd=11.03125
+EPI focus          lreg2ni       272315 ns   294.6 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=nan
+EPI diag_zbf16     base          339900 ns   367.7 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=0.0
+EPI diag_zbf16     lreg2         258453 ns   279.6 cyc/tile  pcc=0.9999986 rel_rms=0.00166 maxdiff_vs_base=0.0
+EPI diag_zbf16     nosfpu        257662 ns   278.7 cyc/tile  pcc=0.0221826 rel_rms=1.21398 maxdiff_vs_base=11.03125
+============================== 4 passed in 4.00s ===============================
+SAFE_PYTEST_RESULT: PASS

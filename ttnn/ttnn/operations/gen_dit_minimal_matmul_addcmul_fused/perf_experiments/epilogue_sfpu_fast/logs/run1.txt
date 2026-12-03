@@ -1,0 +1,24 @@
+EPI focus base ns=362964 cyc/tile=392.6 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus cust3 ns=317550 cyc/tile=343.5 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus imm3 ns=335380 cyc/tile=362.8 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus lreg ns=313158 cyc/tile=338.8 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus lreg2 ns=309500 cyc/tile=334.8 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus nosfpu ns=295984 cyc/tile=320.2 pcc=0.0221859 rms=1.21398 maxd=11.03125
+2026-12-03 06:21:17.016 | ERROR    | ttnn.device:close_device:71 - close_device: synchronize_device failed. Continuing with device close.
+    │       │            │    │       └ <Session  exitstatus=<ExitCode.OK: 0> testsfailed=1 testscollected=7>
+    └ <Session  exitstatus=<ExitCode.OK: 0> testsfailed=1 testscollected=7>
+    │      │    │                          └ <Session  exitstatus=<ExitCode.OK: 0> testsfailed=1 testscollected=7>
+           │    │               │          │        └ {'session': <Session  exitstatus=<ExitCode.OK: 0> testsfailed=1 testscollected=7>}
+          │         │         └ [<Session  exitstatus=<ExitCode.OK: 0> testsfailed=1 testscollected=7>]
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+EPI focus          base          362964 ns   392.6 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          cust3         317550 ns   343.5 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          imm3          335380 ns   362.8 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          lreg          313158 ns   338.8 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          lreg2         309500 ns   334.8 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          nosfpu        295984 ns   320.2 cyc/tile  pcc=0.0221859 rel_rms=1.21398 maxdiff_vs_base=11.03125
+            logger.exception("close_device: synchronize_device failed. Continuing with device close.")
+E        --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+==================== 1 failed, 6 passed, 1 error in 14.15s =====================
+SAFE_PYTEST_RESULT: HANG (exit code: 1)

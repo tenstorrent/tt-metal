@@ -1,0 +1,32 @@
+OPC L2_M256_K6144_N3072 real ns=98818 pcc=0.999995 rel_rms=0.00346 maxd=nan
+OPC L2_M256_K6144_N3072 copy ns=98510 pcc=0.999995 rel_rms=0.00346 maxd=0.0
+OPC L3_M8192_K6144_N3072 real ns=1433455 pcc=0.999995 rel_rms=0.00346 maxd=nan
+OPC L3_M8192_K6144_N3072 copy ns=1312076 pcc=0.999995 rel_rms=0.00346 maxd=0.0
+OPC L4_M2048_K3072_N1536 copy ns=102174 pcc=0.999995 rel_rms=0.00348 maxd=0.0
+OPC L5_M256_K3072_N1536 real ns=47277 pcc=0.999995 rel_rms=0.00348 maxd=nan
+OPC L5_M256_K3072_N1536 copy ns=46598 pcc=0.999995 rel_rms=0.00348 maxd=0.0
+OPC L6_M8192_K3072_N1536 copy ns=389196 pcc=0.999995 rel_rms=0.00342 maxd=0.0
+OPC L7_M16384_K5120_N2560 real ns=1920694 pcc=0.999996 rel_rms=0.00299 maxd=nan
+OPC L7_M16384_K5120_N2560 copy ns=1908610 pcc=0.999996 rel_rms=0.00299 maxd=0.0
+OPC L8_M37824_K5120_N2560 real ns=4256728 pcc=0.999996 rel_rms=0.00294 maxd=nan
+OPC L8_M37824_K5120_N2560 copy ns=4230284 pcc=0.999996 rel_rms=0.00294 maxd=0.0
+OPC L9_M4096_K12288_N4096 copy ns=1211193 pcc=0.999884 rel_rms=0.01894 maxd=0.0
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC L2_M256_K6144_N3072          real      98818 ns  pcc=0.999995 rel_rms=0.00346 maxdiff_vs_real=nan
+OPC L2_M256_K6144_N3072          copy      98510 ns  pcc=0.999995 rel_rms=0.00346 maxdiff_vs_real=0.0
+OPC L3_M8192_K6144_N3072         real    1433455 ns  pcc=0.999995 rel_rms=0.00346 maxdiff_vs_real=nan
+OPC L3_M8192_K6144_N3072         copy    1312076 ns  pcc=0.999995 rel_rms=0.00346 maxdiff_vs_real=0.0
+OPC L4_M2048_K3072_N1536         real     105884 ns  pcc=0.999995 rel_rms=0.00348 maxdiff_vs_real=nan
+OPC L4_M2048_K3072_N1536         copy     102174 ns  pcc=0.999995 rel_rms=0.00348 maxdiff_vs_real=0.0
+OPC L5_M256_K3072_N1536          real      47277 ns  pcc=0.999995 rel_rms=0.00348 maxdiff_vs_real=nan
+OPC L5_M256_K3072_N1536          copy      46598 ns  pcc=0.999995 rel_rms=0.00348 maxdiff_vs_real=0.0
+OPC L6_M8192_K3072_N1536         real     400587 ns  pcc=0.999995 rel_rms=0.00342 maxdiff_vs_real=nan
+OPC L6_M8192_K3072_N1536         copy     389196 ns  pcc=0.999995 rel_rms=0.00342 maxdiff_vs_real=0.0
+OPC L7_M16384_K5120_N2560        real    1920694 ns  pcc=0.999996 rel_rms=0.00299 maxdiff_vs_real=nan
+OPC L7_M16384_K5120_N2560        copy    1908610 ns  pcc=0.999996 rel_rms=0.00299 maxdiff_vs_real=0.0
+OPC L8_M37824_K5120_N2560        real    4256728 ns  pcc=0.999996 rel_rms=0.00294 maxdiff_vs_real=nan
+OPC L8_M37824_K5120_N2560        copy    4230284 ns  pcc=0.999996 rel_rms=0.00294 maxdiff_vs_real=0.0
+OPC L9_M4096_K12288_N4096        real    1223835 ns  pcc=0.999884 rel_rms=0.01894 maxdiff_vs_real=nan
+OPC L9_M4096_K12288_N4096        copy    1211193 ns  pcc=0.999884 rel_rms=0.01894 maxdiff_vs_real=0.0
+====================== 16 passed, 22 deselected in 39.04s ======================
+SAFE_PYTEST_RESULT: PASS

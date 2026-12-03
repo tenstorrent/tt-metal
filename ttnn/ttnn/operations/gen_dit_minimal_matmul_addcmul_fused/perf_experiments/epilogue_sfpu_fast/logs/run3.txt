@@ -1,0 +1,14 @@
+EPI focus base ns=362924 cyc/tile=392.6 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus lreg2 ns=309469 cyc/tile=334.8 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus fpumul4 ns=288718 cyc/tile=312.3 pcc=0.9999985 rms=0.00175 maxd=0.0625
+EPI focus fpumul2 ns=267184 cyc/tile=289.0 pcc=0.9999949 rms=0.00364 maxd=0.0625
+EPI focus fpuacc4 ns=156801 cyc/tile=169.6 pcc=0.9999985 rms=0.00175 maxd=0.0625
+EPI focus fpuacc2 ns=147427 cyc/tile=159.5 pcc=0.9999949 rms=0.00364 maxd=0.0625
+EPI focus          base          362924 ns   392.6 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          lreg2         309469 ns   334.8 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus          fpumul4       288718 ns   312.3 cyc/tile  pcc=0.9999985 rel_rms=0.00175 maxdiff_vs_base=0.0625
+EPI focus          fpumul2       267184 ns   289.0 cyc/tile  pcc=0.9999949 rel_rms=0.00364 maxdiff_vs_base=0.0625
+EPI focus          fpuacc4       156801 ns   169.6 cyc/tile  pcc=0.9999985 rel_rms=0.00175 maxdiff_vs_base=0.0625
+EPI focus          fpuacc2       147427 ns   159.5 cyc/tile  pcc=0.9999949 rel_rms=0.00364 maxdiff_vs_base=0.0625
+============================== 6 passed in 5.59s ===============================
+SAFE_PYTEST_RESULT: PASS

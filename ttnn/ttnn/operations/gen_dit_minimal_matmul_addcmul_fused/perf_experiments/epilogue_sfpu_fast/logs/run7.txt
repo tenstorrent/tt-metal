@@ -1,0 +1,10 @@
+EPI focus_mat base ns=362986 cyc/tile=392.7 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus_mat lreg2mat ns=236149 cyc/tile=255.4 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus_mat macromat ns=186671 cyc/tile=201.9 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus_mat macro ns=209411 cyc/tile=226.5 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI focus_mat      base          362986 ns   392.7 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus_mat      lreg2mat      236149 ns   255.4 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus_mat      macromat      186671 ns   201.9 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI focus_mat      macro         209411 ns   226.5 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+============================== 4 passed in 4.57s ===============================
+SAFE_PYTEST_RESULT: PASS

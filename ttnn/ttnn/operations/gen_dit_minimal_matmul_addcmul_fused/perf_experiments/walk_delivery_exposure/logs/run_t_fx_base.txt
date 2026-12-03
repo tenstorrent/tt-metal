@@ -1,0 +1,3 @@
+WDECASE M2048_K6144_N3072 op=copy knobs= pcc=0.999995 rel_rms=0.00370 grid=11x10 blk=6x10x10 nkb=20 sb=2x2 rows=6 split=True
+PASSED2026-12-03 06:34:54.011 | info     |           Metal | Device kernel duration perf summary (device=0): count=1, min=329940ns, avg=329940.0ns, max=329940ns (profiler_analysis.cpp:729)
+SAFE_PYTEST_RESULT: PASS

@@ -336,6 +336,38 @@ void kernel_main() {
             }
         }
     };
+#ifndef GM_LINE_CHUNKS
+#define GM_LINE_CHUNKS 1
+#endif
+#ifndef GM_LINE_SLOTS
+#define GM_LINE_SLOTS 1
+#endif
+    // Perf 1 (perf_experiments/residual_whole_block): a chunked A line (GM_LINE_CHUNKS > 1) cuts the K-block into M-row
+    // units (an A slot is [m][a_stride] row-major, so an M-row range is contiguous; a K range is not): rows [m_lo,
+    // m_hi) of round r, all its valid K tiles, unit v at l1 + v * a_stride * tile.
+    [[maybe_unused]] auto a_line_read_rows = [&](uint32_t r, uint32_t l1, uint32_t m_lo, uint32_t m_hi) {
+        uint32_t blk_r0, blk_rows;
+        round_rows(r, blk_r0, blk_rows);
+        const uint32_t d = r % k_deliveries;
+        const uint32_t kv = KS::kv(d);
+        const uint32_t k0 = KS::k0(d);
+        const uint32_t a_stride = gm_ks::compact_a ? kv : block_k_tiles;
+        m_hi = m_hi < blk_rows ? m_hi : blk_rows;
+        for (uint32_t rr = m_lo; rr < m_hi; ++rr) {
+            const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
+            uint32_t dst = l1 + rr * a_stride * a_tile_bytes;
+            for (uint32_t k = 0; k < kv; ++k) {
+#ifndef GM_ABLATE_A
+                noc_async_read(a_acc.get_noc_addr(page + k), dst, a_tile_bytes);
+#endif
+                dst += a_tile_bytes;
+            }
+        }
+    };
+    [[maybe_unused]] auto a_line_ub = [&](uint32_t r) {
+        return (gm_ks::compact_a ? KS::kv(r % k_deliveries) : block_k_tiles) * a_tile_bytes;
+    };
+    constexpr bool a_rows_units = GM_LINE_CHUNKS > 1;
     using ALine = gm_line::Stream<
         cb_act_tiles,
         act_block_tiles,
@@ -343,9 +375,11 @@ void kernel_main() {
         act_cb_blocks,
         a_line_span,
         1,
-        block_k_tiles,
+        a_rows_units ? block_m_tiles : block_k_tiles,
         GM_LINE_WINDOW,
-        GM_LINE_STARTUP>;
+        GM_LINE_STARTUP,
+        GM_LINE_CHUNKS,
+        GM_LINE_SLOTS>;
     // Injector stagger (GM_LINE_STAGGER = the core's row-region height in tiles, 0 = off): an A row line's virtual
     // round offset is its row-region index (every core of the line shares row0).
 #ifndef GM_LINE_STAGGER
@@ -379,7 +413,12 @@ void kernel_main() {
                         // Only the delivery's valid A tiles go on the wire under GM_COMPACT_A (else the full slot).
                         const uint32_t bytes =
                             (gm_ks::compact_a ? block_m_tiles * KS::kv(d) : act_block_tiles) * a_tile_bytes;
-                        gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
+                        if constexpr (a_rows_units) {
+                            gm_line::round_if<act_line>(
+                                a_line, noc, a_sender, a_receiver, a_line_read_rows, bytes, a_line_ub);
+                        } else {
+                            gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
+                        }
                     }
                 }
                 if constexpr (act_stream) {

@@ -1,0 +1,6 @@
+OPC x_multiblock copy ns=190339 pcc=0.999995 rel_rms=0.00347 maxd=0.0
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC x_multiblock                 real     186292 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=nan
+OPC x_multiblock                 copy     190339 ns  pcc=0.999995 rel_rms=0.00347 maxdiff_vs_real=0.0
+======================= 2 passed, 36 deselected in 3.17s =======================
+SAFE_PYTEST_RESULT: PASS

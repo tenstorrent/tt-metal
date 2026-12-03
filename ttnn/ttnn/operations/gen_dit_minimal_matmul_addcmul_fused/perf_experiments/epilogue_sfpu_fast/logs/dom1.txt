@@ -1,0 +1,51 @@
+EPI scalar base ns=362976 cyc/tile=392.6 pcc=0.9999986 rms=0.00167 maxd=0.0
+EPI scalar macro ns=221881 cyc/tile=240.0 pcc=0.9999986 rms=0.00167 maxd=0.0078125
+EPI scalar macromat ns=200363 cyc/tile=216.7 pcc=0.9999986 rms=0.00167 maxd=0.0078125
+EPI bias base ns=317527 cyc/tile=372.1 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI bias macro ns=196685 cyc/tile=230.5 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI bias macromat ns=217928 cyc/tile=255.4 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI flux base ns=140798 cyc/tile=396.0 pcc=0.9999986 rms=0.00169 maxd=0.0
+EPI flux macro ns=81690 cyc/tile=229.8 pcc=0.9999986 rms=0.00169 maxd=0.0
+EPI flux macromat ns=72883 cyc/tile=205.0 pcc=0.9999986 rms=0.00169 maxd=0.0
+EPI small base ns=15833 cyc/tile=445.3 pcc=0.9999985 rms=0.00174 maxd=0.0
+EPI small macro ns=10450 cyc/tile=293.9 pcc=0.9999985 rms=0.00174 maxd=0.0
+EPI small macromat ns=8809 cyc/tile=247.8 pcc=0.9999985 rms=0.00174 maxd=0.0
+EPI odd_n base ns=66713 cyc/tile=402.1 pcc=0.9999986 rms=0.00167 maxd=0.0
+EPI odd_n macro ns=39097 cyc/tile=235.6 pcc=0.9999986 rms=0.00167 maxd=0.0
+EPI odd_n macromat ns=34909 cyc/tile=210.4 pcc=0.9999986 rms=0.00167 maxd=0.0
+EPI full_gate base ns=165836 cyc/tile=388.7 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI full_gate macro ns=133943 cyc/tile=313.9 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI full_gate imm3 ns=158629 cyc/tile=371.8 pcc=0.9999986 rms=0.00168 maxd=0.0
+EPI fp32_gate_row base ns=372773 cyc/tile=524.2 pcc=0.9999986 rms=0.00167 maxd=0.0
+EPI fp32_gate_row macro ns=276702 cyc/tile=389.1 pcc=0.9999986 rms=0.00167 maxd=0.0
+EPI dest16 base ns=393447 cyc/tile=425.6 pcc=0.9999969 rms=0.00283 maxd=0.0
+EPI dest16 lreg2ni ns=288015 cyc/tile=311.6 pcc=0.9999969 rms=0.00283 maxd=0.0
+EPI dest16 lreg2mat ns=263345 cyc/tile=284.9 pcc=0.9999969 rms=0.00283 maxd=0.0
+EPI scalar         base          362976 ns   392.6 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI scalar         macro         221881 ns   240.0 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0078125
+EPI scalar         macromat      200363 ns   216.7 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0078125
+EPI bias           base          317527 ns   372.1 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI bias           macro         196685 ns   230.5 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI bias           macromat      217928 ns   255.4 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI bias_scalar    base          317524 ns   372.1 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI bias_scalar    macro         211147 ns   247.4 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI bias_scalar    macromat      217927 ns   255.4 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI flux           base          140798 ns   396.0 cyc/tile  pcc=0.9999986 rel_rms=0.00169 maxdiff_vs_base=0.0
+EPI flux           macro          81690 ns   229.8 cyc/tile  pcc=0.9999986 rel_rms=0.00169 maxdiff_vs_base=0.0
+EPI flux           macromat       72883 ns   205.0 cyc/tile  pcc=0.9999986 rel_rms=0.00169 maxdiff_vs_base=0.0
+EPI small          base           15833 ns   445.3 cyc/tile  pcc=0.9999985 rel_rms=0.00174 maxdiff_vs_base=0.0
+EPI small          macro          10450 ns   293.9 cyc/tile  pcc=0.9999985 rel_rms=0.00174 maxdiff_vs_base=0.0
+EPI small          macromat        8809 ns   247.8 cyc/tile  pcc=0.9999985 rel_rms=0.00174 maxdiff_vs_base=0.0
+EPI odd_n          base           66713 ns   402.1 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI odd_n          macro          39097 ns   235.6 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI odd_n          macromat       34909 ns   210.4 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI full_gate      base          165836 ns   388.7 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI full_gate      macro         133943 ns   313.9 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI full_gate      imm3          158629 ns   371.8 cyc/tile  pcc=0.9999986 rel_rms=0.00168 maxdiff_vs_base=0.0
+EPI fp32_gate_row  base          372773 ns   524.2 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI fp32_gate_row  macro         276702 ns   389.1 cyc/tile  pcc=0.9999986 rel_rms=0.00167 maxdiff_vs_base=0.0
+EPI dest16         base          393447 ns   425.6 cyc/tile  pcc=0.9999969 rel_rms=0.00283 maxdiff_vs_base=0.0
+EPI dest16         lreg2ni       288015 ns   311.6 cyc/tile  pcc=0.9999969 rel_rms=0.00283 maxdiff_vs_base=0.0
+EPI dest16         lreg2mat      263345 ns   284.9 cyc/tile  pcc=0.9999969 rel_rms=0.00283 maxdiff_vs_base=0.0
+============================= 26 passed in 17.78s ==============================
+SAFE_PYTEST_RESULT: PASS

@@ -1,0 +1,7 @@
+OPC_REPORT arch=BH clock=1350MHz (one fresh launch per variant)
+OPC L0_M4096_K4096_N4096         copy     421835 ns  pcc=0.999885 rel_rms=0.01886 maxdiff_vs_real=nan
+OPC L0_M4096_K4096_N4096         real     431499 ns  pcc=0.999885 rel_rms=0.01886 maxdiff_vs_real=nan
+OPC L1_M2048_K6144_N3072         copy     326746 ns  pcc=0.999995 rel_rms=0.00345 maxdiff_vs_real=nan
+OPC L1_M2048_K6144_N3072         real     329047 ns  pcc=0.999995 rel_rms=0.00345 maxdiff_vs_real=nan
+======================= 4 passed, 34 deselected in 4.52s =======================
+SAFE_PYTEST_RESULT: PASS
