@@ -409,6 +409,9 @@ class Fragment:
         timing=False,
     ):
         self.mesh_device, self.coord, self.desc = mesh_device, tuple(coord), desc
+        # (HY4_COLLECTIVE_LINK: the fabric link index (routing plane) of every connection of this collective's sender,
+        # for the link probe; default: the argument, 0)
+        link = int(os.environ.get("HY4_COLLECTIVE_LINK", link))
         self.sender_core, self.wait_limit, self.link = tuple(sender_core), int(wait_limit), link
         self.defines = kernel_defines(wait_limit, timing)
         self.landing_cores = {tuple(c) for c in landing_cores}
@@ -525,7 +528,22 @@ class Fragment:
 def kernel_defines(wait_limit=DEFAULT_WAIT_LIMIT, timing=False) -> list:
     """The defines of a kernel that includes collective.hpp: the wait bound, and whether it leaves timing stamps.
     A program's sender and landing kernels should agree on them (``Fragment.defines``)."""
-    return [("HY4_COLLECTIVE_WAIT_LIMIT", str(int(wait_limit))), ("HY4_COLLECTIVE_TIMING", "1" if timing else "0")]
+    return [
+        ("HY4_COLLECTIVE_WAIT_LIMIT", str(int(wait_limit))),
+        ("HY4_COLLECTIVE_TIMING", "1" if timing else "0"),
+    ] + interleave_defines()
+
+
+def interleave_defines(interleave=None) -> list:
+    """The sender's define for serving its ready ops packet by packet in turn (kernels/collective_sender.cpp
+    HY4_COLLECTIVE_INTERLEAVE): off unless asked for, or HY4_COLLECTIVE_INTERLEAVE=1 in the environment (then every
+    sender built through kernel_defines: a Fragment's and fused/layer_common's Sender). HY4_COLLECTIVE_BURST: the
+    packets an op sends in one turn (default 1). The other kernels that get the define ignore it."""
+    if interleave is None:
+        interleave = os.environ.get("HY4_COLLECTIVE_INTERLEAVE") == "1"
+    if not interleave:
+        return []
+    return [("HY4_COLLECTIVE_INTERLEAVE", "1"), ("HY4_COLLECTIVE_BURST", os.environ.get("HY4_COLLECTIVE_BURST", "1"))]
 
 
 def append_all_gather(frag: Fragment, site: Site, cb_parity0=None, cb_parity1=None) -> Use:
@@ -564,7 +582,9 @@ class Collective:
     unpacked to dest, so no mantissa bit is lost); a BFloat16 stage packs its Float32 sum once.
     """
 
-    def __init__(self, mesh_device, sites, mode="reduce", wait_limit=DEFAULT_WAIT_LIMIT, timing=False):
+    def __init__(self, mesh_device, sites, mode="reduce", wait_limit=DEFAULT_WAIT_LIMIT, timing=False, link=0):
+        # link: the fabric link index (routing plane) its sender's connections use (the link probe; 0: as ever)
+        self.link = int(link)
         sites = list(sites) if isinstance(sites, (list, tuple)) else [sites]
         assert mode in MODES and 1 <= len(sites) <= (MAX_STAGES if mode == "reduce" else 1)
         first = sites[0]
@@ -596,7 +616,7 @@ class Collective:
         """Overwrite an input tensor made by new_input with new per-chip values (the mesh must be idle)."""
         write_tile_column(self.mesh_device, input_tensor, data)
 
-    def descriptor(self, input_tensor):
+    def descriptor(self, input_tensor, into=None):
         """The MeshProgramDescriptor: one program per member chip."""
         mesh, sites, stages = self.mesh_device, self.sites, len(self.sites)
         inputs = ttnn.get_device_tensors(input_tensor)
@@ -607,12 +627,19 @@ class Collective:
         mesh_desc = ttnn.MeshProgramDescriptor()
         for coord in sorted(sites[0].where):
             chip = sites[0].chip(coord)
-            desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
-            desc.cbs = [
+            # (into: {coord: a ProgramDescriptor another collective of the same program has filled}: this one's
+            # kernels, buffers and sender are added to it; its cores must be other cores. joint_descriptor below)
+            desc = None if into is None else into.get(coord)
+            if desc is None:
+                desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+            before = list(desc.kernels)
+            desc.cbs = list(desc.cbs) + [
                 ttnn.cb_descriptor_from_sharded_tensor(CB_IN, inputs[chip]),
                 ttnn.cb_descriptor_from_sharded_tensor(CB_OUT, outputs[chip]),
             ]
-            frag = Fragment(mesh, coord, desc, sites[0].sender_core, self.cores, self.wait_limit, timing=self.timing)
+            frag = Fragment(
+                mesh, coord, desc, sites[0].sender_core, self.cores, self.wait_limit, link=self.link, timing=self.timing
+            )
             uses, seen = [], set()
             for site in sites:
                 # A site's landing buffers are added with its first use; later uses read the same two.
@@ -657,8 +684,10 @@ class Collective:
                         compiler_include_paths=[str(KERNEL_DIR)],
                     )
                 )
-            desc.kernels = kernels
+            desc.kernels = before + kernels
             frag.finish()
+            if into is not None:
+                into[coord] = desc
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         return mesh_desc
 
@@ -723,6 +752,27 @@ class Collective:
                 landed[coord] = landing[:, parity]
         # device order: landing core, then slot; reference order: slot (member), then landing core
         return {c: t.permute(1, 0, 2, 3).reshape(members * parts * rows, TILE) for c, t in landed.items()}
+
+
+def joint_descriptor(pairs):
+    """ONE program of several collectives on the same chips, each with its own sender core, landing cores and site
+    (and its own fabric link): ``pairs`` = [(collective, its input tensor), ...]. Returns (the MeshProgramDescriptor,
+    the io tensors). For the link probe: two senders of one chip on two routing planes side by side."""
+    links = [collective.link for collective, _ in pairs]
+    assert len(set(links)) == len(
+        links
+    ), f"two senders of one program on one link: {links} (a router channel serves one)"
+    into, cores = {}, set()
+    for collective, _ in pairs:
+        mine = {collective.sites[0].sender_core, *collective.cores}
+        assert not (mine & cores), f"two collectives of one program share a core: {sorted(mine & cores)}"
+        cores |= mine
+    for collective, x in pairs:
+        collective.descriptor(x, into=into)
+    mesh_desc = ttnn.MeshProgramDescriptor()
+    for coord, desc in into.items():
+        mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+    return mesh_desc, [t for collective, x in pairs for t in collective._io(x)]
 
 
 def to_bf16(x: torch.Tensor, rounding: str = "away") -> torch.Tensor:
