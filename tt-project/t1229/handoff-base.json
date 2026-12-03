@@ -1,15 +1,15 @@
 {
  "_what": "static part of task 1229's final hand-off; end1229.sh adds status, summary and the end readings. A run that deletes more updates freed_line and the freed metrics here.",
- "freed_line": "77.0 G by du, about 53.4 G real, in 21 deletes",
+ "freed_line": "84.1 G by du, about 54.5 G real, in 22 deletes",
  "no_push": "clean-up and notes only",
  "outcome": "kept",
  "cells": {
-  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3); fourth look 07:25 PST with the candidate list of the 07:28 PST order (tt-project/t1229/p4)",
-  "deletes": "done as far as the rules allow: 21 deletes, 77.0 G by du, about 53.4 G real; the 130 G goal was not reached; the proposal for the rest is in NOTES.md (last section) and in proposal_over_20g",
+  "inventory": "done: first inventory 05:05 PST 12-03 (tt-project/t1229/p1), second 05:57 PST for the urgent update (tt-project/t1229/p2); third look 07:05 PST at the tasks ended since (tt-project/t1229/p3); fourth look 07:25 PST with the candidate list of the 07:28 PST order (tt-project/t1229/p4); fifth look 07:38 PST at done task #1226's folder (tt-project/t1229/p5)",
+  "deletes": "done as far as the rules allow: 22 deletes, 84.1 G by du, about 54.5 G real; the 130 G goal was not reached; the proposal for the rest is in NOTES.md (last section) and in proposal_over_20g",
   "watch": "done: kept until 12:00 PST 12-03 by wake1229.sh; the end read is in NOTES.md 'End of the watch'"
  },
  "proposal_over_20g": [
-  "07:40 PST proposal for the about 63 G task #1197's second leaf misses, cheapest rebuild first: t1205/jit-main + t1205/jit-s 7.6 G real (failed task #1205; t1205/jit stays, tasks #1226 and #1227 copy from it) | t1196/out 17.1 G + t1189/out 11.6 G (row dumps of done tasks #1196, #1189; no reader) | t1125/comfy-models 53.4 G (done task #1125; never-list, a download rebuilds it)",
+  "07:40 PST proposal for the about 62 G task #1197's second leaf misses (unchanged at 07:45 PST), cheapest rebuild first: t1205/jit-main + t1205/jit-s 7.6 G real (failed task #1205; t1205/jit stays, tasks #1226 and #1227 copy from it) | t1196/out 17.1 G + t1189/out 11.6 G (row dumps of done tasks #1196, #1189; no reader) | t1125/comfy-models 53.4 G (done task #1125; never-list, a download rebuilds it)",
   "t1060/dit_cache 114.1 G | task #1060 done | never-list; base H3 LightX2V and HyperFlow leaves that tasks #1200 (open) and #1205 (failed) link to | one device job a leaf",
   "shared/v1tm025 + shared/v1nm025 77.2 G | never-list; the ErosMax + Mystic leaves task #1230 reads | one device job each",
   "t772/dit_cache 66.8 G | task #772 failed | never-list; about 28 folders link in (open tasks #1200 and #1226 and failed task #1205 among them) | one device job a leaf",
@@ -29,14 +29,15 @@
   "tt-project/t1229/p2/",
   "tt-project/t1229/p3/",
   "tt-project/t1229/p4/",
+  "tt-project/t1229/p5/",
   "tt-project/t1229/wake1229.sh",
   "tt-project/t1229/end1229.sh",
   "tt-project/t1147/deleted.log"
  ],
  "metrics": {
-  "freed_by_du_g": 77.0,
-  "freed_real_g": 53.4,
-  "deletes": 21,
+  "freed_by_du_g": 84.1,
+  "freed_real_g": 54.5,
+  "deletes": 22,
   "goal_g": 130,
   "home_free_g_low_0604_pst": 345.1,
   "notify_sent": 0
@@ -66,6 +67,11 @@
    "title": "fourth look (07:23 PST wake) and the 07:28 PST urgent order",
    "outcome": "kept",
    "result": "12 lossless frame dumps of done task #1230 deleted, 4.2 G; candidate list and proposal written; about 63 G still missing for the second leaf"
+  },
+  {
+   "title": "fifth look (07:34 PST wake): data of done task #1226 (21.0 G)",
+   "outcome": "kept",
+   "result": "t1226/jit deleted: 7.1 G by du, 1.1 G real (a reflink copy of t1205/jit); t1226/out/lxhc (12.1 G real) kept: follow-up 11048 of task #1226 names it as input and the report folder links to its clips"
   }
  ],
  "context_gaps": [

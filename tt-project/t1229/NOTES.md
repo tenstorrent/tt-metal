@@ -1,6 +1,6 @@
 # Task #1229: blx04 data folder, sixth pass (2026-12-03, times PST)
 
-**07:36 PST 12-03: the newest state is the last section, 'Wake of 07:23 PST and the 07:28 PST urgent update': 4.2 G more freed (21 deletes, 77.0 G by du, about 53.4 G real), /home 371.3 G free, about 63 G missing for task #1197's second leaf; proposal with the coordinator.**
+**07:45 PST 12-03: the newest state is the last section, 'Wake of 07:34 PST (fifth look)': 1.1 G more freed (22 deletes, 84.1 G by du, about 54.5 G real), /home 372.0 G free, about 62 G missing for task #1197's second leaf; the proposal of the fourth look stands and is with the coordinator.**
 
 ## Where it stands (06:10 PST 12-03, after the urgent update)
 
@@ -283,3 +283,45 @@ never-list, the variant tasks read them).
   gives up its 62.1 G leaf.
 
 Correction at 07:40 PST: the first note of this proposal (07:36 PST) counted all three JIT caches of task #1205 (8.5 G). `t1205/jit` is the JIT source of tasks #1226 and #1227 (their prep scripts, lines 38 and 33), so only jit-main and jit-s count: 7.6 G. The table and the list above carry the corrected figures (table fix matched: 1).
+
+## Wake of 07:34 PST 12-03 (fifth look, out dir `p5`; runs 4530 and 4531)
+
+Totals at 07:41 PST: /home 372.0 G free (380,906 M), data folder 1032 G (the probe's du). Freed in this look
+7.1 G by du, 1.1 G on disk (the rest was shared with reflink copies); in the whole task 84.1 G by du, about
+54.5 G real, in 22 deletes. Still missing: about 62 G. Task #1197's first leaf (blx04 job 440, up to 63 G)
+takes /home to about 309 G and its gate wants 372 G before the second leaf. After both leaves the data folder
+holds about 1157 G, about 7 G over the 1150 G line.
+
+The probe had passed because task #1226 ended (done after the read of its last job, blx04 job 438, at 07:19 PST) with 21.0 G in
+`/home/smarton/fasth3/data/t1226`.
+
+Deleted (07:40 PST, 1 row in `tt-project/t1147/deleted.log`): `/home/smarton/fasth3/data/t1226/jit`, the JIT
+kernel cache of done task #1226 (7.1 G by du, 48,899 files, 1.1 G on disk only there). It was a reflink copy
+of `data/t1205/jit`, which stays. Check `p5/check-t1226-jit.txt`: no open task's file names t1226, no symlink
+into it, nothing had it open, no broker job reads it. The folder t1226 stays, so machine change #7162 stays open.
+
+Kept in t1226:
+- `out/lxhc` (12.8 G by du, 12.1 G on disk only there; 33 lossless frame dumps of 0.35 G each = 11.6 G, with
+  the clips, `.json`, `.pin.png` and `.npy` files). The check stops (`p5/check-t1226-lxhc.txt`): the task's own
+  `tmp/chainmeas` links to its dumps, the report folder `/home/smarton/fasth3/private/lx-chain-runaway/t1226/`
+  links to its clips, and follow-up 11048 that task #1226 proposed ('Chained LightX2V stream remedy that
+  survives a change of scene') names the folder as its read-only input. 5 dumps have no mp4 beside them. Not
+  offered while that follow-up is open.
+- `tree-51a4e808fa4c` (0.2 G), `dit_cache` (links, 0.2 G), `tmp` (0.1 G), `frames`, `cases.json`: not an allowed
+  class, small.
+Id 1226 is in `seen-ended.txt`. Done tasks #1234, #1235, #1237, #1240 and #1241 have no data folder.
+
+Run 4530 (07:35-07:37 PST, ended without a hand-off: its budget ran out): its record lists /home,
+`data/t1226`, `data/t1226/out/lxhc` and `data/t1226/jit` as touched. Read from its command record
+(`tt-project/state/runs/4530/output.jsonl`): the commands on those paths were du, find, `check1229.sh` and
+`lsof`, all read-only; its one command holding the `rm -rf` of `data/t1226/jit` was refused whole by the tool
+guard, and at 07:38 PST the folder was still there with all 7,307 M. It wrote only `tt-project/t1229/p5/`
+(copies of the link scan, the open-id list). Nothing was deleted or changed in the data folder by it. Run 4531
+did the delete above, as its own plain command.
+
+The proposal of the fourth look stands unchanged (no decision on record at 07:45 PST), now for about 62 G:
+1. t1205/jit-main and t1205/jit-s: 7.6 G (failed task #1205; no reader; the next device job of each tree compiles again).
+2. t1196/out and t1189/out: 28.7 G (row dumps of done tasks #1196 and #1189; no reader).
+3. t1125/comfy-models: 53.4 G (done task #1125; never-list; one download rebuilds it).
+2 + 3 = 82.1 G is the only set that covers the 62 G without stopping an open task: my pick, with 1 as margin.
+The watch goes on until 12:00 PST 12-03 (`wake1229.sh`, `end1229.sh`).

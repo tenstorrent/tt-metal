@@ -1,0 +1,38 @@
+CHECK /home/smarton/fasth3/data/t1226/out/lxhc at 2026-12-03 07:40:36 PST, /home free 380495 M
+drwxrwxr-x 1 smarton smarton 14002 2026-12-03 15:19 /home/smarton/fasth3/data/t1226/out/lxhc
+done
+generated
+home
+lxhc-a-k1.aud.npy
+lxhc-a-k1.enc.npy
+lxhc-a-k1.json
+lxhc-a-k1.pin.png
+lxhc-a-k1.rows.npy
+du: 13143M; files 306; hard-linked files 0
+btrfs (total exclusive shared, bytes): 13781053440  12962283520   818769920  /home/smarton/fasth3/data/t1226/out/lxhc
+-- lines of open tasks' files naming t1226 (this task's own left out):
+   (0 lines in all; 0 name t1226/out/lxhc itself)
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-mlev085-k8.yuv -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-mlev085-k8.yuv
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-mlev085-k8.pin.png -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-mlev085-k8.pin.png
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-mlev085-k16.yuv -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-mlev085-k16.yuv
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-mlev085-k16.pin.png -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-mlev085-k16.pin.png
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-ex6_a-k8.yuv -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-ex6_a-k8.yuv
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-ex6_a-k8.pin.png -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-ex6_a-k8.pin.png
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-ex6_mlev085-k8.yuv -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-ex6_mlev085-k8.yuv
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-ex6_mlev085-k8.pin.png -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-ex6_mlev085-k8.pin.png
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-s2_mlev085-k8.yuv -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-s2_mlev085-k8.yuv
+   LINK: /home/smarton/fasth3/data/t1226/tmp/chainmeas/lxhc-s2_mlev085-k8.pin.png -> /home/smarton/fasth3/data/t1226/out/lxhc/lxhc-s2_mlev085-k8.pin.png
+-- symlinks into it: 8 in the scan of 12-03 06:00:32 PST, 10 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  440         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  2  441         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  442         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  4  443         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  5  444         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+  6  445         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+   job of task 1123: files naming t1226/out/lxhc: none; variables set to /home/smarton/fasth3/data/t1226: none
+   job of task 1200: files naming t1226/out/lxhc: none; variables set to /home/smarton/fasth3/data/t1226: none
+   job of task 1227: files naming t1226/out/lxhc: none; variables set to /home/smarton/fasth3/data/t1226: none
+   job of task 1236: files naming t1226/out/lxhc: none; variables set to /home/smarton/fasth3/data/t1226: none
+CHECK STOP: /home/smarton/fasth3/data/t1226/out/lxhc is named

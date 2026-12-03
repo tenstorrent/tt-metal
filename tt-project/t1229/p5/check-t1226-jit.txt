@@ -1,0 +1,22 @@
+CHECK /home/smarton/fasth3/data/t1226/jit at 2026-12-03 07:38:20 PST, /home free 379826 M
+drwxrwxr-x 1 smarton smarton 96 2026-12-02 16:59 /home/smarton/fasth3/data/t1226/jit
+tt-metal-cache
+tt-metal-cache13535927564808533182
+du: 7307M; files 48899; hard-linked files 0
+btrfs (total exclusive shared, bytes): 7588679680  1208078336  6380601344  /home/smarton/fasth3/data/t1226/jit
+-- lines of open tasks' files naming t1226 (this task's own left out):
+   (0 lines in all; 0 name t1226/jit itself)
+-- symlinks into it: 0 in the scan of 12-03 06:00:32 PST, 0 made since (depth 4)
+-- processes naming it: none
+-- open files under it: none
+-- running or queued FastH3 broker jobs:   1  440         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1123/run1123s
+  2  441         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  3  442         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1200/runo1200
+  4  443         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1227/run1227.
+  5  444         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+  6  445         👤 smarton  bash /home/smarton/fasth3/tt-metal/tt-project/t1236/run1236.
+   job of task 1123: files naming t1226/jit: none; variables set to /home/smarton/fasth3/data/t1226: none
+   job of task 1200: files naming t1226/jit: none; variables set to /home/smarton/fasth3/data/t1226: none
+   job of task 1227: files naming t1226/jit: none; variables set to /home/smarton/fasth3/data/t1226: none
+   job of task 1236: files naming t1226/jit: none; variables set to /home/smarton/fasth3/data/t1226: none
+CHECK ok: /home/smarton/fasth3/data/t1226/jit
