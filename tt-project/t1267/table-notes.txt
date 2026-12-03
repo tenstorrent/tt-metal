@@ -1,0 +1,32 @@
+Notes (task 1267)
+
+HyperFlow CPU/twin pair in the cadence table (task 1194's clips, base H3, 1344x768, 39 frames, 8 forwards; rows added to
+/home/smarton/fasth3/private/lightx2v-cadence-cpu/TABLE.txt):
+  H1.cpu   R 0.25 uneven (weakest phases 7 and 5); on the served export R 0.23
+  H1.twin  R 0.28 uneven (weakest phases 7 and 5); on the served export R 0.26
+  The two series correlate 0.996: the same cadence on CPU and on the device, as the LightX2V start-picture pair showed
+  (CPU R 0.24, twin R 0.19). 39 frames is thin for this measure.
+
+Model card beside what we run (LightX2V first+last-frame adapter, file minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors):
+  pages read on 12-03: https://github.com/ModelTC/Minimax-H3-Turbo and https://huggingface.co/lightx2v/Minimax-h3-Turbo
+  card, row "FL2VA Turbo 4-step v1.0 768p" (the pages have no row for v1.3): recommended inference steps (NFE) 4; training
+    shifts video / audio 6 / 3; training resolution 768p 1344x768; first_frame with last_frame optional.
+    Not stated there: adapter strength, guidance, sampler, frame counts, a second pass, an upscaler, sparsity.
+  both sides here: 4 forwards; shift 6 video and 3 audio (the recipe the authors' pipeline holds for this adapter, 5 sigma
+    points); adapter at strength 1.0 (rank 128, alpha 8; unmerged on CPU, folded into the weights on the device); no
+    guidance; one pass; no upscaler.
+  differences from the card, each with its reason: v1.3 instead of v1.0 (the file serving uses; no card row for it);
+    448x256 is not a card size (this task's small-size check; the serving-size pair is at the card's 1344x768); 124 and 39
+    frames (the card names no frame count; 39 frames keeps the CPU run to hours). Attention switches and the bucket
+    ladder on the device are the tree's defaults (the twin's record lines are printed in each part); the card names none.
+  HyperFlow (8 forwards, shift 12 in the authors' pipeline) is not on the two pages read; its pair was rendered by task
+    1194 and only its cadence rows are added here.
+
+Sources: the reference is the authors' Diffusers pipeline minimax_h3 (diffusers 0.40.0), run as it is on CPU in fp32;
+the two pages above give the vendor's settings. No vendor claim about quality or speed is used in this table.
+
+Placement: both sides place the pictures as the authors' code does (first picture resized to the canvas with no crop,
+last picture cover-cropped). Serving cover-crops the first picture before the pipeline call (the 1920x1088 picture is
+1.765:1, the canvas 1.75:1); each measure against a picture prints that placement beside.
+
+Not covered: motion, audio, other seeds, scenes and lengths, and whether the authors' code itself renders this job well.

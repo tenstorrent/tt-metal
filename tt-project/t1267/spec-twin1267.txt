@@ -1,0 +1,7 @@
+ID=t1267-twin1267
+TASK=t1267
+CONFIG=t1267-lx
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1267
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1267/run1267.sh 51a4e808fa4cca47283d69986316456cc35e3467 lx 570 ex4s-w448x256-n124-f4-e-s44,ex4s-w1344x768-n39-f4-e-s44 -

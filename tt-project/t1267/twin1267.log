@@ -1,0 +1,2 @@
+T1267 check ok: lx on 51a4e808fa4cca47283d69986316456cc35e3467, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-w448x256-n124-f4-e-s44,ex4s-w1344x768-n39-f4-e-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, load switches 
+[chain] 2026-12-03 22:00:56 twin1267.1: submitted job 519

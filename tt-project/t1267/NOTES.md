@@ -1,31 +1,34 @@
-# Task 1267 notes (the one state file; after a compact read only this)
+# t1267 notes (state at 14:35 PST 12-03, written in run 4613)
 
-Run 4607 started 12:46 PST 2026-12-03. Output: /home/smarton/fasth3/private/lx-fl-cpu/ ; data: /home/smarton/fasth3/data/t1267.
+Read this first. Output /home/smarton/fasth3/private/lx-fl-cpu (RULE.txt sha256 1910cbd1..., never rewrite; later text
+only appended under a dated line). Data /home/smarton/fasth3/data/t1267. Budget is short: read little.
 
-## State
-- [x] rule: RULE.txt written 12:58 PST before any clip; sha256 in RULE.sha256 (copy in this folder, in git).
-- [ ] hf-cadence: 1194's HyperFlow 1344x768 CPU/twin pair appended to 1213's TABLE.txt as a dated block.
-- [ ] cpu448 / cpu1344: detached CPU chain (ref1267.py), 448x256 x 124 frames, then 1344x768 x 39 frames.
-- [ ] twin448 / twin1344: one blx04 broker job (600 s, preemptable), drive_t1267.py, noise from the CPU runs.
-- [ ] read / table: post1267.py, TABLE.txt, CONCLUSION.txt, pairs/.
+Done: rule (commit 35ab030c43c4), hf-cadence (commit 381f66f73d4a; rows in table-notes.txt).
 
-## Facts
-- Pictures: /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/{first,last}.jpg, both 1920x1088; prompt.txt beside.
-- Authors' code: first picture stretched (LANCZOS), last picture cover-cropped (before_encoder.py 139-158).
-- 1194's inputs and paths: tt-project/t1194/refrun1194.sh (venv /home/smarton/fasth3/data/t1124/venv-ref,
-  hyperflow src under data/t1124, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors).
-- ground.py: frame 0 PSNR against the start picture on 1194's pairs: LX 36.35 (CPU) / 36.05 (twin), HF 34.80 / 34.25.
-- Python for reads: python_env/bin/python -I through tt-project/harness/bin/fasth3-cpu.
+Running:
+- CPU chain `chain1267` (detached; the harness resumed it at 13:20 PST after the 13:16 PST reboot; log and rc are
+  tt-project/state/runs/4607/chain1267.log and .rc). Steps: cpu448 (4 forwards of about 20 min; forward 2 ended 14:20 PST)
+  -> read A (only if the 448x256 twin is on disk then) -> cpu1344 (about 72 min a forward, each saved and replayed after
+  a reboot; 8 h cap) -> read all (post1267.sh all: both parts, VBench's three fast dimensions, TABLE.txt). End about
+  20:30-21:00 PST. Exit 0 ok, 3 cap, 4 memory floor, 6 failed twice, 75 no room. An arm is complete when its
+  record.json exists.
+- Twin chain `twin1267` (detached 13:58 PST; rc tt-project/state/runs/4613/twin1267.rc; log t1267/twin1267.log; results
+  t1267/twin1267.results, last line "chain done fail=<n> jobs=<n>"). blx04 job 519 submitted 14:00:56 PST: both sizes in
+  one 600 s preemptable job on ltx-rt tip 51a4e808fa4c; if it keeps only part, the chain itself submits the second and
+  last allowed job. At most 2 jobs and 20 box-minutes. Clips: data/t1267/out/lx/lx-ex4s-w448x256-n124-f4-e-s44.{yuv,json}
+  and lx-ex4s-w1344x768-n39-f4-e-s44.{yuv,json}. The record's noise.result must be "equal" or "replaced by the
+  reference's", else the pair is VOID. Its timing fields are never reported (optimization pause).
 
-## 13:08 PST: CPU chain started (cells cpu448, cpu1344)
-- hf-cadence cell done (commit 381f66f73d4a): H1 rows in the cadence table, R 0.25 CPU / 0.28 twin, both uneven, weakest phases 7,5.
-- Inputs copied read-only to /home/smarton/fasth3/data/t1267/inputs (first.jpg, last.jpg 1920x1088, ex4-prompt.txt = the plain
-  scene prompt of the earlier references, sha256 f5588a0c87f7..., not the ex4 folder's ref2va-form prompt.txt). Say so in TABLE.
-- ref1267.py = ref1194.py + --last-image + --noise-only (stops before forward 1; a later full run must draw equal noise).
-- refrun1267.sh <name> <w> <h> <frames> [lift]; chain1267.sh: noise1344 -> cpu448 -> read A (post1267.sh A, if present and
-  executable) -> cpu1344 (8 h cap) -> read all (post1267.sh all). Detached as chain1267 from run 4607:
-  log tt-project/state/runs/4607/chain1267.log, rc .../chain1267.rc; data /home/smarton/fasth3/data/t1267/{cpu448,cpu1344}.
-  retry_when: tt-project/harness/bin/ttp detach --check tt-project/state/runs/4607/chain1267.rc
-- Expected: cpu448 about 1.8 h, cpu1344 about 5 h; chain end about 20:15 PST.
-- Next: device twin of both sizes (one blx04 job, 600 s, preemptable) once cpu448/noise-audio.pt and cpu1344/noise-audio.pt
-  exist and the broker has no queued job of tasks 1253 and 1260; then post1267.py (the read by RULE.txt).
+Noise files are positional, do not rename: noise-condition.pt = draw 1 (keyframe 1), noise-video.pt = draw 2
+(keyframe 2), noise-audio.pt = draw 3 (video latents), noise-draw4.pt = draw 4 (audio rows).
+
+Read: post1267.sh <A|B|all> (post1267.py). Self-tested 14:25 PST on a synthetic pair; the PNG to YUV step has no luma
+bias (0.001 level). Writes pairs/<X>/part.txt, numbers.json, pictures, vb-*.log, and TABLE.txt (parts, VBench lines,
+table-notes.txt). Logs: data/t1267/post-A.log and post-all.log. By hand: `nice -n 19 tt-project/t1267/post1267.sh all`
+(fasth3-cpu's per-task lock is held while an arm runs).
+
+Left for the final wake: twin records (warnings empty, noise line), the VERDICT lines of both parts, VBench lines,
+TABLE.txt; a look at stills and crops; CONCLUSION.txt; commit t1267 files (tp-commit: the chains' logs changed);
+`ttp obligation receipt o413`; hand-off with the V/B/S/E/C/J/P/X lines, cells rule, hf-cadence, cpu448, twin448,
+cpu1344, twin1344, read, table, and no_push. If a twin job failed: its last 20 log lines and first error line before a
+cause. CPU hours for the J line: the forwards' seconds in cpu448/progress.jsonl and cpu1344/progress.jsonl (cost only).
