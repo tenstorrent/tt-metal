@@ -500,5 +500,17 @@ def test_prefill_wide_progcfg_host(monkeypatch):
         assert (not exact) or (n // TILE_SIZE) % cols == 0
     kw = dict(grid=(12, 10), weight_tile_bytes=1088, fp32_acc=True, budget=budget, exact_n=True)
     assert pm.planned_linear(None, None, 512, 3840, 7680, compute_kernel_config=None, memory_config=None, **kw) is None
+    # on by default for Blackhole, off elsewhere; GEMMA4_PREFILL_MM_PLAN overrides both ways
+    monkeypatch.delenv(pm.PREFILL_MM_PLAN_ENV, raising=False)
+    monkeypatch.setattr(pm, "is_blackhole", lambda: True)
+    assert pm.prefill_mm_plan_enabled()
+    monkeypatch.setattr(pm, "is_blackhole", lambda: False)
+    assert not pm.prefill_mm_plan_enabled()
+    monkeypatch.setenv(pm.PREFILL_MM_PLAN_ENV, "1")
+    assert pm.prefill_mm_plan_enabled()
+    monkeypatch.setattr(pm, "is_blackhole", lambda: True)
+    monkeypatch.setenv(pm.PREFILL_MM_PLAN_ENV, "0")
+    assert not pm.prefill_mm_plan_enabled()
+    monkeypatch.delenv(pm.PREFILL_MM_PLAN_ENV)
     monkeypatch.setenv(PREFILL_WIDE_GRID_ENV, "1")
     assert prefill_wide_grid_default(mesh, 5376, 10752) is True
