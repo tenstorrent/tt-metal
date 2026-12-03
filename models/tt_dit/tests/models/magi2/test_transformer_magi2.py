@@ -2856,10 +2856,14 @@ def test_a42_dm(mesh_device):
             phi = dev(torch.randn(n4 * c, wcols, generator=gen) / 100, ttnn.float32)
             post = lambda **kw: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, **kw)  # noqa: E731
             cmp(f"postrb[{rows},w{wcols}]", lambda: post(rbatch=True), lambda: post(), time_ref=True)
-            cmp(f"postrm[{rows},w{wcols}]", lambda: post(rmajor=True), lambda: post())
-            # the model's fincoef path: deferred partials, compared before the finish
-            cmp(f"postrm_defer[{rows},w{wcols}]", lambda: post(rmajor=True, defer=True)[1].part,
-                lambda: post(defer=True)[1].part)
+            # (postrm, the row-major deal, was rejected: a42dm4 0.263 -> 0.388 ms, every core reads 6 phi chunks)
+            # timing diagnostics of the deferred post (no finish op): which part of the stats costs
+            t = {"base": _traced_ms(mesh_device, lambda: post(defer=True)[0])}
+            for dg in (1, 2, 3):
+                t[f"diag{dg}"] = _traced_ms(mesh_device, lambda dg=dg: post(defer=True, diag=dg)[0])
+            t["rb"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True)[0])
+            t["rb_diag3"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True, diag=3)[0])
+            logger.info(f"A42 post_diag[{rows},w{wcols}]: {t}")
     # rgc4: router2 with 4 steps per SFPI pass (accumulators in LREGs), alone and with rgres
     from models.tt_dit.models.transformers.magi2 import router_kernel as rk
 
@@ -2880,8 +2884,8 @@ def test_a42_dm(mesh_device):
             finally:
                 rk.SFPI.update(old)
 
-        cmp(f"rgc4[{rows}]", lambda: run(True, False), lambda: run(False, False), time_ref=True)
-        cmp(f"rgc4gres[{rows}]", lambda: run(True, True), lambda: run(False, False))
+        if rows == 928:  # (a42dm2-4: rgc4 bitwise, 0.385 -> 0.381 ms; with rgres 0.335)
+            cmp(f"rgc4gres[{rows}]", lambda: run(True, True), lambda: run(False, False))
     for name, r in results.items():
         assert r["bitwise"], (name, r)
 

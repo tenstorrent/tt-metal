@@ -29,6 +29,9 @@
 #if MHC_V3 || MHC_V3SS
 #include "magi_post_v3_sfpu.hpp"
 #endif
+#ifndef MHC_DIAG
+#define MHC_DIAG 0  // a42 timing diagnostics (wrong statistics): 1 no sum of squares, 2 no projection matmul
+#endif
 
 namespace {
 
@@ -336,7 +339,8 @@ void kernel_main() {
         MATH((SFPU_UNARY_INIT(unused)));
         MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_ss_m2, 0, VectorMode::RC_custom)));
 #else
-        for (uint32_t k = 0; k < KC; ++k) {
+        // (MHC_DIAG, timing only, wrong statistics: 1 no sum of squares, 2 no projection matmul)
+        for (uint32_t k = 0; k < ((MHC_DIAG & 1) ? 0 : KC); ++k) {
             copy_init(CB_SN);
             copy_tile(CB_SN, k, D_X);
             if (k == 0) {
@@ -355,7 +359,7 @@ void kernel_main() {
         reconfig_data_format_srca(CB_SN, CB_PHI);
         tile_regs_acquire();
         matmul_init(CB_SN, CB_PHI);
-        for (uint32_t k = 0; k < KC; ++k) {
+        for (uint32_t k = 0; k < ((MHC_DIAG & 2) ? 0 : KC); ++k) {
             for (uint32_t w = 0; w < WT; ++w) {
                 matmul_tiles(CB_SN, CB_PHI, k, phi_off + k * WT + w, w);
             }
