@@ -386,7 +386,7 @@ def test_preview_pass_time(mesh_device):
 
         a36_state = lambda: (dict(a36_mod.A36), {f"{k}{list(s)}": v for (k, s), v in a36_mod.CHECKED.items()})  # noqa: E731
         for sw, nm in (("qkfuse", "qk"), ("swigluk", "swiglu"), ("gatek", "gate"), ("coefres", "coefres"),
-                       ("postpair", "postpair"), ("router2", "router2")):  # fmt: skip
+                       ("postpair", "postpair"), ("router2", "router2"), ("a36dm", "dm")):  # fmt: skip
             switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
         switches["a36"] = (lambda on: _a36(list(a36_mod.A36), on), a36_state)
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named

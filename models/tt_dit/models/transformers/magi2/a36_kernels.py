@@ -26,7 +26,7 @@ from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
 _ALL = os.environ.get("MAGI2_A36", "0") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL else "0") == "1"
-       for k in ("swiglu", "gate", "qk", "coefres", "postpair", "router2")}  # fmt: skip
+       for k in ("swiglu", "gate", "qk", "coefres", "postpair", "router2", "dm")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2

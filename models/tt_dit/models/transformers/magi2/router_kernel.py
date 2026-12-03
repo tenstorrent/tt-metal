@@ -176,12 +176,16 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
         rows *= s
     assert rows % TILE == 0, x.padded_shape
     wt, rt = w // TILE, rows // TILE
-    block = next(b for b in (8, 4, 2, 1) if wt % b == 0)
+    from .a36_kernels import A36
+
+    # a36 ("dm"): up to 32 tiles per read barrier (data movement only; the same summation order)
+    block = next(b for b in ((32, 24, 16, 12, 8, 4, 2, 1) if A36["dm"] else (8, 4, 2, 1)) if wt % b == 0)
     device = x.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [1]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                          x.memory_config())  # fmt: skip
     io = [x, out]
-    key = ("sumsq", id(device), rt, wt) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("sumsq", id(device), rt, wt) + tuple(t.memory_config().buffer_type for t in io) + (
+        (("block", block),) if block > 8 else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()

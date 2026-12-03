@@ -2128,5 +2128,24 @@ def test_a36_kernels(mesh_device):
             cmp(f"postpair[{rows},w{wcols}]",
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4, pair=True),
                 lambda: mhc_post_stats(xs, res4, ys, hps, phi, post_off=n4, n=n4))
+        # data-movement batching ("dm"): norm_apply (pre-norm width, one modality) and row_sumsq, on vs off
+        xn = dev(torch.randn(rows, c, generator=gen) * 3)
+        wn = dev((1 + torch.randn(c, generator=gen) * 0.1).view(1, c).expand(32, c).contiguous(), ttnn.float32)
+        rsn = dev(torch.rand(rows, 1, generator=gen) + 0.5, ttnn.float32)
+
+        def with_dm(on, fn):
+            def run():
+                old = a36k.A36["dm"]
+                a36k.A36["dm"] = on
+                try:
+                    return fn()
+                finally:
+                    a36k.A36["dm"] = old
+            return run
+
+        cmp(f"dm_norm[{rows}]", with_dm(True, lambda: ek.norm_apply(xn, rsn, wn, None, dtype=ttnn.bfloat16)),
+            with_dm(False, lambda: ek.norm_apply(xn, rsn, wn, None, dtype=ttnn.bfloat16)))
+        cmp(f"dm_sumsq[{rows}]", with_dm(True, lambda: lm.sumsq(xn)), with_dm(False, lambda: lm.sumsq(xn)))
+        cmp(f"dm_sumsq12k[{rows}]", with_dm(True, lambda: lm.sumsq(xs)), with_dm(False, lambda: lm.sumsq(xs)))
     for name, r in results.items():
         assert r["bitwise"], (name, r)

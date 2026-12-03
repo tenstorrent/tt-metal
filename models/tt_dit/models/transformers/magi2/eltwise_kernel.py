@@ -82,8 +82,11 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     out = ttnn.allocate_tensor_on_device(x.shape, dtype, ttnn.TILE_LAYOUT, device, x.memory_config())
     io = [x, rs, wb, *mlist[:M if has_masks else 0], out]
     wrow = bool(WROW["on"])
+    from .a36_kernels import A36
+
+    batch = 4 if A36["dm"] else 1  # a36: positions per read / write barrier (data movement only)
     key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16, wrow) + tuple(
-        t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
+        t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out]) + ((("batch", batch),) if batch > 1 else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -93,12 +96,12 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         wd = _work_defines(total, grid)
         out_page = BF16_TILE if dtype == ttnn.bfloat16 else F32_TILE
         cbs = [
-            _cb(cores, NA_X, 2, ttnn.bfloat16, BF16_TILE),
+            _cb(cores, NA_X, 2 * batch, ttnn.bfloat16, BF16_TILE),
             _cb(cores, NA_RB, 2, ttnn.float32, F32_TILE),
-            _cb(cores, NA_W, 2, ttnn.float32, F32_TILE),
+            _cb(cores, NA_W, 2 * batch, ttnn.float32, F32_TILE),
             _cb(cores, NA_RAW, 8, ttnn.float32, F32_TILE),
             _cb(cores, NA_FLAG, 2, ttnn.uint32, 32),
-            _cb(cores, NA_OUT, 2, dtype, out_page),
+            _cb(cores, NA_OUT, 2 * batch, dtype, out_page),
         ]
         reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, rtm, int(has_masks)]
         for t in [x, rs, wb, *mlist]:
@@ -106,6 +109,10 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16), NA_FLAG]
         nd = wd + [("NA_WROW", str(int(wrow))), ("NA_CB_FLAG", str(NA_FLAG))]
+        wdw = wd
+        if batch > 1:
+            nd = nd + [("NA_BATCH", str(batch))]
+            wdw = wd + [("WR_BATCH", str(batch))]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for index in (NA_RB, NA_W):
@@ -117,7 +124,7 @@ def norm_apply(x: ttnn.Tensor, rs: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
                                   common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=nd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wdw),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_norm_apply.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                                   defines=nd),
