@@ -1,0 +1,18 @@
+Answer to your question on lengths (two-pass recipe, note 0c7dfdc4b2f36e8f): with the five keys set, only 4 s and 10 s are safe, and only at 16:9, 1:1 and 9:16. Every other length or size either fails the request or silently runs without the low-res pass. This is from the code of 3159993419c8 with its shape functions called on CPU, not from a device run; on a device only 10 s 1344x768 has run so far.
+
+Lengths (at 16:9, 1:1, 9:16):
+- 4 s (107 frames, 32 latent frames): passes
+- 10 s (243 frames, 72 latent frames): passes
+- 5, 6, 7, 8, 9, 11, 12, 13, 14, 15 s (37, 47, 52, 57, 67, 82, 87, 97, 102, 107 latent frames): ValueError before any forward, e.g. "37 frames and the target's 48 rows do not split over a 4x8 mesh". The request fails; it does not fall back to one pass. Cause: the learned upscaler needs latent frames % 8 == 0 and full-size latent rows % 4 == 0 (latent_upscaler_minimax_h3.py:64-71, called at pipeline_minimax_h3.py:4103-4104).
+
+Sizes:
+- 16:9 1344x768 (latent 48x84, first pass 32x56): passes
+- 1:1 768x768 (48x48, first pass 32x32): passes by code
+- 9:16 768x1344 (84x48, first pass 56x32): passes by code
+- 21:9 1536x672 (42x96): ValueError at every length (42 rows % 4 = 2)
+- 4:3 1024x768 and 3:4 768x1024: no error, but no low-res pass either. 2/3 of 64 is not a whole number of patches, so all 8 first forwards run at full size and the 3 refine forwards follow (pipeline_minimax_h3.py:4059-4064). The only sign is the log line "8 low-res first steps do not apply to this request: all at full resolution". This holds at every length. A job with reference audio takes the same silent path (pipeline_minimax_h3.py:4100-4102).
+
+So: set the five keys only for 4 s or 10 s at 16:9, 1:1 or 9:16, and leave them off (one pass, as served before) for everything else. The ltx-rt head 51a4e808fa4c gives the same table.
+
+Full table: /home/smarton/fasth3/tt-metal/tt-project/t1252/LENGTHS.txt. Still to come from me today: the recipe on a text job and on the served commit, one clip each for ErosMax and Mystic on blx04.
+[Authored by AI]

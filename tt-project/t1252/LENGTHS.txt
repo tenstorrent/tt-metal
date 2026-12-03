@@ -1,0 +1,78 @@
+Task 1252, step 1: which clip lengths and picture sizes the two-pass recipe takes (written 2026-12-03 11:40 PST)
+
+Question (sulphur's note ca203fcad80790a4): with the recipe's five per-request keys set
+(MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_LOWRES_STEPS=8, MINIMAX_H3_LOWRES_SCALE=2/3, MINIMAX_H3_LOWRES_UPSCALE=learned,
+MINIMAX_H3_REFINE_STEPS=3) and the upscaler loaded, which lengths besides 10 s and which sizes are safe?
+
+Answer: only 4 s and 10 s, and only 16:9, 1:1 and 9:16. Everything else either fails the request or silently runs
+without the low-res pass.
+
+From code and a CPU call, not from a device run. The shape functions of commit 3159993419c8 (the served tree) were
+cut from its source and called on CPU by tt-project/t1252/lengths1252.py (no device, no ttnn, no pipeline load) for
+every length the web offers (4 to 15 s, sulphur ltx_server/h3.py:25-26) and every size (h3.py:41), on the 4x8 mesh.
+On a device only 10 s 1344x768 has run (jobs 444, 445, 453 of task 1236, on ltx-rt head 51a4e808fa4c).
+
+Lengths (frames = 24 fps snapped up to 17n+5, policy.py:47; latent frames = 5n+2, packing.py:145)
+  length  frames  latent frames  result for 16:9, 1:1 and 9:16
+   4 s     107        32         passes
+   5 s     124        37         ValueError
+   6 s     158        47         ValueError
+   7 s     175        52         ValueError
+   8 s     192        57         ValueError
+   9 s     226        67         ValueError
+  10 s     243        72         passes
+  11 s     277        82         ValueError
+  12 s     294        87         ValueError
+  13 s     328        97         ValueError
+  14 s     345       102         ValueError
+  15 s     362       107         ValueError
+  Why: the learned upscaler splits the latent frames over the mesh's 8 columns and the full-size latent rows over its
+  4 rows; chip_shapes raises unless latent frames % 8 == 0 and latent rows % 4 == 0
+  (models/tt_dit/models/vae/minimax_h3/latent_upscaler_minimax_h3.py:64-71, called at
+  models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py:4103-4104, before any forward). The request fails with
+  "37 frames and the target's 48 rows do not split over a 4x8 mesh" (5 s 16:9); it does not fall back to one pass.
+
+Sizes (canvas from packing.py:116: 768 short edge, area capped at 768x1344, both rounded to 32; latent = pixels / 16)
+  aspect  canvas WxH  latent HxW  first-pass latent HxW  result at 4 s and 10 s
+  16:9    1344x768    48x84       32x56                  passes (the only size run on a device, at 10 s)
+  1:1     768x768     48x48       32x32                  passes by code
+  9:16    768x1344    84x48       56x32                  passes by code
+  21:9    1536x672    42x96       28x64                  ValueError at every length: 42 latent rows % 4 = 2
+  4:3     1024x768    48x64       32x42.67               silently one resolution at every length
+  3:4     768x1024    64x48       42.67x32               silently one resolution at every length
+  Silently one resolution: 2/3 of 64 is not a whole number of patches (patch 2), so _lowres_stage returns None
+  (pipeline_minimax_h3.py:4059-4064): no error, no low-res pass and no upscaler; all 8 first forwards run at full
+  size and the 3 refine forwards follow. The only sign is the log line
+  "8 low-res first steps do not apply to this request: all at full resolution". This test comes before the mesh
+  test, so 4:3 and 3:4 never raise, at any length.
+  A job with reference audio rows takes the same silent path (pipeline_minimax_h3.py:4100-4102).
+
+Safe for the recipe's keys: 4 s and 10 s at 16:9, 1:1, 9:16 (6 of the 72 length x size cells).
+Fail (ValueError, the request is lost): 5-9 s and 11-15 s at 16:9, 1:1, 9:16; 21:9 at every length (42 cells).
+Silently one resolution (8 + 3 full-size forwards): 4:3 and 3:4 at every length (24 cells).
+For any cell outside the safe 6, leave the five keys off (one pass as served today).
+
+The same table for the ltx-rt head 51a4e808fa4c: identical (lengths1252.py 51a4e808fa4c).
+The run on 3159993419c8:
+  commit 3159993419c8, mesh 4x8, scale 2/3, patch (1, 2, 2)
+  length  frames  latent frames  21:9  16:9  4:3  1:1  3:4  9:16
+     4 s     107             32  ValueError  PASS  FULL-SIZE  PASS  FULL-SIZE  PASS
+     5 s     124             37  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+     6 s     158             47  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+     7 s     175             52  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+     8 s     192             57  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+     9 s     226             67  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+    10 s     243             72  ValueError  PASS  FULL-SIZE  PASS  FULL-SIZE  PASS
+    11 s     277             82  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+    12 s     294             87  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+    13 s     328             97  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+    14 s     345            102  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+    15 s     362            107  ValueError  ValueError  FULL-SIZE  ValueError  FULL-SIZE  ValueError
+  
+  size (aspect: canvas WxH, latent HxW, first-pass latent HxW, at 4 s and 10 s)
+  21:9: 1536x672, latent 42x96, first pass 28x64: 4 s ValueError, 10 s ValueError (72 frames and the target's 42 rows do not split over a 4x8 mesh)
+  16:9: 1344x768, latent 48x84, first pass 32x56: 4 s PASS, 10 s PASS
+  4:3: 1024x768, latent 48x64, first pass 32.0x42.666666666666664: 4 s FULL-SIZE, 10 s FULL-SIZE (no low-res stage: every forward at full size, a log line only)
+  1:1: 768x768, latent 48x48, first pass 32x32: 4 s PASS, 10 s PASS
+  3:4: 768x1024, latent 64x48, first pass 42.666666666666664x32.0: 4 s FULL-SIZE, 10 s FULL-SIZE (no low-res stage: every forward at full size, a log line only)
+  9:16: 768x1344, latent 84x48, first pass 56x32: 4 s PASS, 10 s PASS
