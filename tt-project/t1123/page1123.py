@@ -35,8 +35,14 @@ VERDICT = {
     "s3m025hf": "not clean (hedgehog: blur); shimmer unclear on both clips",
     "v1nlx": "not clean (hedgehog: blur); no shimmer seen on the hedgehog's still sign, unclear on the alley",
     "v1nhf": "not clean (hedgehog: blur); no shimmer seen on the hedgehog's still sign, unclear on the alley",
+    "v1nm025lx": "not read yet",  # task #1197's two rows: TABLE.txt's verdict goes here once the row is read
+    "v1nm025hf": "not read yet",
 }
-SHEETS = {"s3m025lx": "s3m025", "s3m025hf": "s3m025", "v1nlx": "v1n", "v1nhf": "v1n"}
+SHEETS = {"s3m025lx": "s3m025", "s3m025hf": "s3m025", "v1nlx": "v1n", "v1nhf": "v1n",
+          "v1nm025lx": "v1nm025", "v1nm025hf": "v1nm025"}
+TASKOF = {"v1nm025lx": 1197, "v1nm025hf": 1197}  # the task that rendered an arm, where it is not #1123
+LATER = (("v1nm025lx", "f4", "ErosMax full + Mystic 0.25 + LightX2V, 4 forwards"),
+         ("v1nm025hf", "f8", "ErosMax full + Mystic 0.25 + HyperFlow, 8 forwards"))
 
 
 def pst(path):
@@ -54,9 +60,22 @@ def beside(src, kind):
     return f"../{kind}/beside/{src.name}"
 
 
+def index_job(name):
+    """The blx04 job of one of our clips: the last record of that name in clips/index.jsonl."""
+    job = "not recorded"
+    for line in (OUT / "clips" / "index.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        if r.get("name") == name and r.get("job"):
+            job = str(r["job"])
+    return job
+
+
 def mine(arm, case, tail, label):
     name = f"{arm}-{case}-10-{tail}"
-    job, when = MINE.get(arm) or MINE[f"{arm}-{case}"]
+    if arm in MINE or f"{arm}-{case}" in MINE:
+        job, when = MINE.get(arm) or MINE[f"{arm}-{case}"]
+    else:  # a row of task #1197: the job from the clip's record, the time the exported file's
+        job, when = index_job(name), pst(OUT / "clips" / f"{name}.mp4")
     extra = [f"verdict of the arm (TABLE.txt): {VERDICT[arm]}"]
     if arm in SHEETS:
         st = SHEETS[arm]
@@ -67,7 +86,7 @@ def mine(arm, case, tail, label):
     else:
         extra.append(f"<a href='../pairs/{name}-vs-s3.mp4'>pair (plain Sulphur 3 left)</a>")
     return dict(label=label, name=name, clip=f"../clips/{name}.mp4", diff=f"../diff/{name}-diff.mp4",
-                meta=f"rendered {when} on blx04, job {job}, {TREE}; {DENSE}; task #1123", extra=extra)
+                meta=f"rendered {when} on blx04, job {job}, {TREE}; {DENSE}; task #{TASKOF.get(arm, 1123)}", extra=extra)
 
 
 def sibling(root, name, dname, label, job, task, when=None):
@@ -128,22 +147,31 @@ def main():
                mine("v1nhf", case, f"f8-d-{s}", "ErosMax full + HyperFlow, 8 forwards"),
                front(f"{fdir}/erosmax8-{fcase}-{s}.mp4", f"{k}-erosmax8", "ErosMax low-step file, 8 forwards (the shimmer end)", rel_e, meta),
                front(f"{fdir}/mystic8-{fcase}-{s}.mp4", f"{k}-mystic8", "ErosMax low-step file + Mystic 0.25, 8 forwards", rel_e, meta)]
+        for (arm, f, label), cards in zip(LATER, (lx, hf)):  # after the ErosMax full arm, before the front-door clips
+            if (OUT / "clips" / f"{arm}-{case}-10-{f}-d-{s}.mp4").exists():
+                cards.insert(len(cards) - 2, mine(arm, case, f"{f}-d-{s}", label))
         scenes.append((title, kind, full, lx, hf))
+    absent = [label for arm, f, label in LATER if not any((OUT / "clips").glob(f"{arm}-*.mp4"))]
+    clean = [arm for arm in SHEETS if VERDICT[arm].startswith("clean")]
 
-    out = ["<!doctype html><meta charset=utf-8><title>Task #1123: finetunes on the step adapters</title>",
+    out = ["<!doctype html><meta charset=utf-8><title>Tasks #1123 and #1197: finetunes on the step adapters</title>",
            "<style>body{font:14px sans-serif;background:#111;color:#ddd;margin:16px;max-width:2000px}"
            "video{width:640px;display:block;margin:2px 0}.c{display:inline-block;vertical-align:top;width:650px;"
            "margin:0 10px 24px 0}small{color:#aaa}h2{margin-top:28px}a{color:#8bf}</style>",
-           "<h1>Task #1123: Sulphur 3 + Mystic and ErosMax on LightX2V (4 forwards) and HyperFlow (8 forwards)</h1>",
+           "<h1>Tasks #1123 and #1197: Sulphur 3 + Mystic, ErosMax and ErosMax + Mystic on LightX2V (4 forwards) and "
+           "HyperFlow (8 forwards)</h1>",
            "<p>Under each clip is its difference video: each frame minus the one before, absolute value per colour "
            "channel, times 8. Shimmer shows there as lit texture on things that stand still.</p>",
-           "<p>Verdicts are TABLE.txt's, read by RULE.txt, which was written before the clips. No adapter arm is "
-           "clean. An AI read stills, strips and crops. Nobody watched the clips in motion, and nobody judged these "
+           "<p>Verdicts are TABLE.txt's, read by RULE.txt, which was written before the clips. "
+           + ("Clean by the rule: " + ", ".join(clean) + "." if clean else "No adapter arm is clean.")
+           + " An AI read stills, strips and crops. Nobody watched the clips in motion, and nobody judged these "
            "difference videos: they are here for your own look.</p>",
            "<p>All clips: 10 s (243 frames), 1344x768. Our driver's clips ran with every forward dense and the four "
            "speed defaults off. The front-door clips are the chat agent's, rendered as served (serving pins frame 0 "
-           "to the start picture), copied here unchanged. Not rendered: ErosMax full + Mystic 0.25 with LightX2V "
-           "(4 forwards) and with HyperFlow (8). Files: <a href='../TABLE.txt'>TABLE.txt</a>, "
+           "to the start picture), copied here unchanged. "
+           + ("Not rendered: " + "; ".join(absent) + ". " if absent else "The ErosMax full + Mystic 0.25 arms "
+              "are task #1197's. ")
+           + "Files: <a href='../TABLE.txt'>TABLE.txt</a>, "
            "<a href='../RULE.txt'>RULE.txt</a>, <a href='../BESIDE-ARMS.txt'>BESIDE-ARMS.txt</a>, "
            "<a href='../ADDON-EROSMAX.txt'>ADDON-EROSMAX.txt</a>.</p>"]
     n = 0
