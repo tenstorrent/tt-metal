@@ -40,3 +40,18 @@ Revisit if any of these happen:
 - TARGET gains a value (e.g. `/golden-tests` adds a dtype or a memory placement).
 - A production shape of more than 32 tiles enters INPUTS or LOOSE_CASES. The first perf lever to file would be the read/write overlap for multi-unit cores: co-tune `staging_budget_bytes` with `max_staging_depth`, catalog `double_buffer`. That is a knob-turn; both knobs already exist in `PLAN_CAPS`.
 - A large-K caller appears. The `ids_mcast` deferred row (scheme-change, multicast helper) and a cheaper `select_block` scan become candidates.
+
+### [ ] Refinement 1 — g6_indexed_fill answers every ttnn.indexed_fill call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_indexed_fill` must take every call that ttnn's own unit tests make to `ttnn.indexed_fill` and return what `ttnn.indexed_fill` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.indexed_fill` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 65 of 65 calls refused, in 19 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_indexed_fill` entry point only looks complete because it falls back to `ttnn.indexed_fill` when its strict entry point (`_g6_indexed_fill_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*indexed_fill*.py` and every other test that calls `ttnn.indexed_fill`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_indexed_fill` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.indexed_fill` call).
+
+**Done when**:
+- A new unit test `test_g6_indexed_fill_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.indexed_fill` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_indexed_fill` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.indexed_fill(" ttnn/ttnn/operations/g6_indexed_fill/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.indexed_fill` pass with the shim that switches `ttnn.indexed_fill` to `g6_indexed_fill` and every call is answered by `g6_indexed_fill` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
