@@ -1,0 +1,19 @@
+{
+  "dtype": [
+    "BFLOAT16"
+  ],
+  "layout": [
+    "TILE"
+  ],
+  "rank": [
+    2,
+    4
+  ],
+  "alignment": [
+    "h_non_aligned"
+  ],
+  "out_scheme": [
+    "height_sharded",
+    "width_sharded"
+  ]
+}
