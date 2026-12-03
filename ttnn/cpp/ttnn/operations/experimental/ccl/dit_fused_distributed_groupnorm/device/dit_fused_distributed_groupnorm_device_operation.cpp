@@ -273,7 +273,8 @@ Tensor dit_fused_distributed_groupnorm(
     const std::optional<Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis) {
+    std::optional<uint32_t> second_cluster_axis,
+    float padded_to_real_ratio) {
     using OperationType = ttnn::experimental::prim::DitFusedDistributedGroupnormDeviceOperation;
 
     const auto arch = mesh_device.arch();
@@ -298,6 +299,7 @@ Tensor dit_fused_distributed_groupnorm(
         !second_cluster_axis.has_value() || (*second_cluster_axis < 2 && *second_cluster_axis != cluster_axis),
         "second_cluster_axis must be the other mesh axis than cluster_axis ({})",
         cluster_axis);
+    TT_FATAL(padded_to_real_ratio >= 1.0f, "padded_to_real_ratio ({}) must be at least 1", padded_to_real_ratio);
     const uint32_t second_ring_size = second_cluster_axis.has_value() ? axis_width(*second_cluster_axis) : 1u;
     const uint32_t second_axis = second_cluster_axis.value_or(0);
     tt::tt_fabric::Topology second_topology =
@@ -316,6 +318,7 @@ Tensor dit_fused_distributed_groupnorm(
         .second_cluster_axis = second_axis,
         .second_ring_size = second_ring_size,
         .second_topology = second_topology,
+        .padded_to_real_ratio = padded_to_real_ratio,
         .multi_device_global_semaphore = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };
