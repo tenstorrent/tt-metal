@@ -59,8 +59,18 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
         int(os.environ.get("P_MAXSEQ", "0")) or -(-max(cap + chunk, 131072) // chunk) * chunk
     )  # (a whole number of chunks)
     assert max_seq % chunk == 0, (max_seq, chunk)
-    if os.environ.get("PT_ART"):
+    if os.environ.get("PT_ART"):  # (the runtime loads its own spec (adapter.bringup_spec): the same art override there)
+        from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
         S.data.setdefault("paths", {})["art"] = os.environ["PT_ART"]
+        orig = AD.bringup_spec
+
+        def _spec_art():
+            s = orig()
+            s.data.setdefault("paths", {})["art"] = os.environ["PT_ART"]
+            return s
+
+        monkeypatch.setattr(AD, "bringup_spec", _spec_art)
     monkeypatch.setitem(S.data["target"], "seq", max_seq)
     t0 = time.time()
     P = PInProc(md, nslot=int(os.environ.get("RT_SLOTS", "1")), max_seq=max_seq)
