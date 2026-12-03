@@ -665,8 +665,9 @@ def _patch(desc, patches, addr, fill_bits):
 
 
 def g6_pad(input_tensor, *args, **kwargs):
-    """ttnn.pad(input_tensor, padding, value, *, use_multicore, memory_config, sub_core_grids) and
-    ttnn.pad(input_tensor, output_padded_shape, input_tensor_start, value, *, ...), positional or keyword.
+    """The two call forms of ttnn.pad: g6_pad(input_tensor, padding, value, *, use_multicore, memory_config,
+    sub_core_grids) and g6_pad(input_tensor, output_padded_shape, input_tensor_start, value, *, ...), any argument
+    positional or keyword.
     use_multicore is accepted and ignored (every program spreads over the grid / sub_core_grids)."""
     global last_plan
     pairs, value, use_multicore, memory_config, sub_core_grids = _parse_call(input_tensor, args, kwargs)

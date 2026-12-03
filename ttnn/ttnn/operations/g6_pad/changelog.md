@@ -128,3 +128,53 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `pad` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 4 — g6_pad answers every ttnn.pad call itself (no native fallback)
+- Date: 2026-12-03
+- What was done: the native fallback is gone. `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the call to the native op are deleted, and the public `g6_pad` is the strict entry point. Every one of the 42 refusal reasons is now answered, each call with at most one device program:
+  - **Call forms:** `g6_pad(t, *args, **kwargs)` parses both ttnn.pad forms, any argument positional or keyword. The form `(t, output_padded_shape, input_tensor_start, value=...)` was the 225 "multiple values for 'value'" refusals.
+  - **Arguments:** `use_multicore` is accepted, `sub_core_grids` restricts the worker cores, and `memory_config` sets the output placement.
+  - **Same errors as ttnn.pad:** front padding in TILE layout, padding longer than the rank, `sub_core_grids` without multicore, and the shard-fit error (raised by output allocation, as natively).
+  - **Default output placement** follows ttnn.pad: the input's memory config. A height-sharded input whose last dim grows gets a new shard spec.
+  - **Rank 1–8 (N-dim walk):** `NdWalker` in `g6_pad_common.hpp` walks up to 8 dims (CT geometry block) with per-dim low padding. The host merges unpadded leading dims first, so production shapes keep 2–3 walk dims.
+  - **dtypes:** uint16 and bfloat8_b added. For bfloat8_b, `patch_tile` re-quantises partly padded face rows to the shared exponent, rounding to nearest; wholly padded rows take (e_c, m_c).
+  - **Any placement:** interleaved, height / width / block / ND sharded, DRAM or L1, for input and output independently. Every page goes through TensorAccessor.
+  - **ROW_MAJOR rewritten:** new `g6_pad_rows_reader.cpp` / `g6_pad_rows_writer.cpp`. A unit is (row, output page, chunk), so sharded rows can span several pages. Low padding of the last dim and misaligned source offsets go through a staging slot, moved into place with `copy_l1`.
+  - **In-place view (native-style):** extension_band now covers any growth inside the input's exact tile grid, as ttnn.pad does. That includes the last tile column, done in rmw mode (read, patch, write back) and rank 1. bfloat8_b never takes the view, as natively.
+  - **No program:** all padding zero returns the input; a zero-volume output returns a fresh tensor.
+  - **Reused / added.** Reused: the tile reader/writer pair, the cursors, the knobs, the fill-page doubling and the program cache. Added: the N-dim walker, `patch_tile` / `make_fill_page` helpers (shared by the tile writer and the band writer), the rows kernel pair, and the band rmw mode.
+- Accuracy achieved: bit-exact (PCC 1.0, relative RMS 0) against torch on every non-bf8b case of `test_g6_pad_ttnn_calls.py` (101 cases) and the 63 production scenarios. bfloat8_b is within ttnn's own tolerance (rtol 0.05, atol 0.025–0.03).
+- Golden test progress: 88/88 (63 production cells and the loose cases, including the 5 refusal cases: the height-sharded input still raises, through the same shard-fit error as stock).
+- ttnn's own tests through the shim (`-p tests.ttnn.unit_tests.operations.g6_pad.g6_pad_shim`): 0 refusals.
+
+  Counts per chunk:
+  - test_pad.py, test_pad_tile: 324/324.
+  - test_pad.py, the other non-codegen tests: 344 passed, 2 failed.
+  - test_pad.py codegen tests, test_pad_subcoregrids.py and test_fold_op.py: 293 passed, 5 failed.
+  - nightly test_pad_universal_input.py and test_pad_codegen_routing.py: 200 passed, 22 failed.
+
+  Every failure asserts a native internal or compares against a native result that is not torch's. g6_pad matches torch in each one:
+  - **Program-cache counts of native's codegen routing:** `auto routed ... to codegen`, `forced codegen compiled new programs`, and `auto_keeps_execution_controls` (sub_core_grids).
+  - **bf8b nonzero-value cache count:** `assert 1 == 3`. Native runs 3 programs (typecast, pad, typecast); the single-dispatch rule gives 1.
+  - **Strict xfail XPASS:** native's single-core row-major front padding is wrong (#56323); g6_pad is right.
+  - **Goldens from native outputs that differ from torch:**
+    - bfloat8_b with a nonzero value: native leaves 0 in the input's tile-padding columns.
+    - Input padded past the tile grid: native leaves stale 7.0.
+    - fp32 single-core value packing (#54223).
+- Production A/B against stock (real-time program profiler, second call; `test_g6_pad_vs_stock.py`; Tracy tools are not in this build): **no case ties or loses**. Every one of the 63 scenarios is faster than stock:
+  - g6/stock is 0.10–0.49 on every extension and new-storage TILE case.
+  - RM: 0.86–0.95 (cases 260/263/264/265, about 1.2 vs 1.35 µs).
+  - p1 (case 266): 26.6–26.9 vs 29.3–29.7 µs (0.91). Refinement 3 measured 26.8.
+- Finding (perf, vs this op's own earlier Tracy numbers; the instrument differs, so treat as indicative):
+  - Extension cases are faster: p2 11.9 → 11.4 µs, p3 5.0 → 4.4, p4 9.8 → 9.4, `[1,3844,1536]` 1.97 → 1.52. The band writer's fill page is now NoC-grown.
+  - Small new-storage cases read 0.1–0.35 µs higher: case 63 2.67 → 2.75, `[1,1,196,196]` 2.24 → 2.44, RM `[5,8192]` 2.05 → 2.40, RM `[5,3,2560]` 1.40 → 1.65. Plausible causes: the larger kernel binaries (N-dim walker, page-split row units) and the extra staging CB on 1–2 µs kernels. Not isolated, because the pre-refinement code cannot be rebuilt for a same-instrument A/B. Next lever: a CT fast path for page == row with lw == 0 in the rows kernels, and dropping the staging CB when no piece can be misaligned.
+- Issues encountered:
+  - The golden conftest's `_strict_no_native_fallback` fixture read `module.NATIVE_FALLBACK`. That fixture (only that fixture) was removed from `eval/golden_tests/g6_pad/conftest.py` and from the unit conftest; nothing else in the golden suite changed.
+  - Sharded inputs are read through TensorAccessor rather than a zero-copy shard CB. A pad changes the shard geometry, so a core's local input shard is generally not its output block.
+  - Behaviour outside ttnn's tests:
+    - A zero-volume input padded to a non-empty output is refused (ValueError).
+    - An input padded past its tile grid takes new storage instead of the view.
+- Tests added:
+  - `test_g6_pad_ttnn_calls.py`: 103 call forms. Metadata (shape, padded shape, dtype, layout, memory config, view vs new storage) must match ttnn.pad; values must match torch; refusals must match.
+  - `g6_pad_shim.py`: pytest plugin that swaps ttnn.pad for g6_pad and counts refusals.
+  - `test_g6_pad_vs_stock.py`: production A/B.

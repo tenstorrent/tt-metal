@@ -105,7 +105,7 @@ No SUPPORTED change.
 - **What binds now.** Ablation shows the bound is the DRAM write stream, not the copy/fill split. Write-only (reads stubbed) is 22.5 µs. Read-only (writes stubbed) is 11.4 µs. Write-only does not move under cost or position weighting (22.7 µs). The write-only end-time skew (8 µs west, 25 µs east) is arbitration order, not per-core work. Writes on NoC0 cost 38 µs, so moving fills to the reader RISC or NoC0 is not viable. The remaining ~4 µs over the write-only floor is read/write interference in DRAM.
 - **What would be next, and why not here.** Next would be fewer write bytes in flight from congested positions, or DRAM-bank-aware write ordering, i.e. per-bank write queues. Neither is a load-balance change, and the write-only floor (22.5 µs) is already roughly the 22.19 µs roofline.
 
-### [ ] Refinement 4 — g6_pad answers every ttnn.pad call itself (no native fallback)
+### [x] Refinement 4 — g6_pad answers every ttnn.pad call itself (no native fallback)
 
 **Type**: feature
 
@@ -119,3 +119,5 @@ No SUPPORTED change.
 - The module has no fallback: `grep -n "ttnn\.pad(" ttnn/ttnn/operations/g6_pad/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.pad` pass with the shim that switches `ttnn.pad` to `g6_pad` and every call is answered by `g6_pad` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: done. Through the shim, ttnn's pad tests (test_pad.py, test_pad_subcoregrids.py, test_fold_op.py, nightly test_pad_universal_input.py / test_pad_codegen_routing.py) make 0 refusals. Every call is answered by g6_pad, or g6_pad raises the same error ttnn.pad raises. The failures that remain assert native internals: program-cache entry counts of native's codegen routing and 3-program bf8b round trip, a strict xfail on a native single-core bug, and goldens taken from native outputs that differ from torch (bf8b tile padding, input padded past the tile grid, fp32 single-core value packing). g6_pad matches torch in all of them. All 63 production scenarios are faster than stock (worst: case 260, 1.27 vs 1.36 µs; p1 26.6–26.9 vs 29.3–29.7 µs).
