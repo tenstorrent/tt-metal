@@ -8,18 +8,22 @@
 // the recipe's DEST-only elements, pack into cb_output_tiles in holder(dst), pop / push the whole block at the end.
 // The chain owns the DEST groups (<= DEST_AUTO_LIMIT tiles each), per-element init and unpack / pack reconfig.
 //
-// The recipe id is a compile-time arg chosen by the host's single (src, dst) -> recipe table
-// (aten_typecast_program_descriptor.py, RECIPE_*); the ids below must match it.
+// The selected recipe id is positional compile-time arg 2, chosen by the host's single (src, dst) -> recipe table
+// (aten_typecast_program_descriptor.py). The id of every recipe arrives as a named compile-time arg
+// "recipe_<name>" from that same module, so no id number is written here.
 
 #include <cstdint>
 
+#include "api/compile_time_args.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
 namespace recipe {
-constexpr uint32_t COPY = 0;      // identity in DEST; unpack / pack formats do the (exact) widening
-constexpr uint32_t RNE_BF16 = 1;  // f32 -> bf16, round to nearest even in DEST; the Float16_b pack is then exact
+// identity in DEST; unpack / pack formats do the (exact) widening
+constexpr uint32_t COPY = get_named_compile_time_arg_val("recipe_copy");
+// f32 -> bf16, round to nearest even in DEST; the Float16_b pack is then exact
+constexpr uint32_t RNE_BF16 = get_named_compile_time_arg_val("recipe_rne_bf16");
 }  // namespace recipe
 
 void kernel_main() {

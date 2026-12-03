@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Perf-measurement driver for aten_typecast (run under scripts/run_safe_pytest.sh --profile --no-py-zones).
+"""Perf-measurement driver for aten_typecast (run under scripts/run_safe_pytest.sh --profile; this
+checkout's script does not accept --no-py-zones).
 
 One call per (shape, direction): device kernel time has no warm-up transient. Correctness is still asserted
 (exact), so a profiled run cannot report a number for a wrong kernel; but the --profile wrapper masks the exit code,
@@ -17,12 +18,12 @@ from ttnn.operations.aten_typecast import aten_typecast
 _TORCH = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 _TTNN = {"float32": ttnn.float32, "bfloat16": ttnn.bfloat16}
 
+# Only cells of more than 32 tiles are measured (eval/prompts/perf_rules.txt); the decode calls (1, 1, 1024) and
+# (1, 1, 16, 128) are 32 and 4 tiles, so they only have to pass the golden suite and are not timed here.
 PERF_SHAPES = [
-    pytest.param((1, 128, 3072), id="prefill_3072"),
-    pytest.param((1, 128, 1024), id="prefill_1024"),
-    pytest.param((1, 1, 1024), id="decode_hidden"),
-    pytest.param((1, 1, 16, 128), id="decode_heads"),
-    pytest.param((1, 1, 2048, 2048), id="large_4096_tiles"),
+    pytest.param((1, 128, 3072), id="prefill_3072"),  # 384 tiles
+    pytest.param((1, 128, 1024), id="prefill_1024"),  # 128 tiles
+    pytest.param((1, 1, 2048, 2048), id="large_4096_tiles"),  # 4096 tiles, multi-block cores
 ]
 DIRECTIONS = [("bfloat16", "float32"), ("float32", "bfloat16")]
 

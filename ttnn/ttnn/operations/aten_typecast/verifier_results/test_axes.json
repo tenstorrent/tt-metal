@@ -1,0 +1,212 @@
+{
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=bfloat16-layout=TILE-src=float32]": {
+    "src": "float32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float32-layout=TILE-src=bfloat16]": {
+    "src": "bfloat16",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[1x128x1024-alignment=tile_aligned-dst=bfloat16-layout=TILE-src=float32]": {
+    "src": "float32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[1x128x3072-alignment=tile_aligned-dst=float32-layout=TILE-src=bfloat16]": {
+    "src": "bfloat16",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[1x1x1024-alignment=non_aligned-dst=bfloat16-layout=TILE-src=float32]": {
+    "src": "float32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "non_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[1x1x16x128-alignment=non_aligned-dst=float32-layout=TILE-src=bfloat16]": {
+    "src": "bfloat16",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "non_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[64x4096-alignment=tile_aligned-dst=float32-layout=TILE-src=float32]": {
+    "src": "float32",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int32-layout=TILE-src=float32]": {
+    "src": "float32",
+    "dst": "int32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int32-layout=TILE-src=bfloat16]": {
+    "src": "bfloat16",
+    "dst": "int32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float32-layout=TILE-src=int32]": {
+    "src": "int32",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=bfloat16-layout=TILE-src=int32]": {
+    "src": "int32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[3x50x200-alignment=non_aligned-dst=bfloat16-layout=TILE-src=int32]": {
+    "src": "int32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "non_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int16-layout=TILE-src=int32]": {
+    "src": "int32",
+    "dst": "int16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int8-layout=TILE-src=int16]": {
+    "src": "int16",
+    "dst": "int8",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=uint8-layout=TILE-src=int8]": {
+    "src": "int8",
+    "dst": "uint8",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int8-layout=TILE-src=uint8]": {
+    "src": "uint8",
+    "dst": "int8",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=bool-layout=TILE-src=int64]": {
+    "src": "int64",
+    "dst": "bool",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float32-layout=TILE-src=bool]": {
+    "src": "bool",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int64-layout=TILE-src=bfloat16]": {
+    "src": "bfloat16",
+    "dst": "int64",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=int32-layout=TILE-src=int64]": {
+    "src": "int64",
+    "dst": "int32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[1-alignment=non_aligned-dst=float32-layout=TILE-src=int64]": {
+    "src": "int64",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "non_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float8_e4m3fn-layout=TILE-src=float32]": {
+    "src": "float32",
+    "dst": "float8_e4m3fn",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float8_e4m3fn-layout=TILE-src=bfloat16]": {
+    "src": "bfloat16",
+    "dst": "float8_e4m3fn",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float8_e4m3fn-layout=TILE-src=int32]": {
+    "src": "int32",
+    "dst": "float8_e4m3fn",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_golden.py::test_op_loose[2x3x64x512-alignment=tile_aligned-dst=float32-layout=TILE-src=float8_e4m3fn]": {
+    "src": "float8_e4m3fn",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_round_half_to_even[float32-bfloat16]": {
+    "src": "float32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_round_half_to_even[int32-bfloat16]": {
+    "src": "int32",
+    "dst": "bfloat16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_round_half_to_even[int32-float32]": {
+    "src": "int32",
+    "dst": "float32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_to_integer[float32-int32]": {
+    "src": "float32",
+    "dst": "int32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_to_integer[bfloat16-int32]": {
+    "src": "bfloat16",
+    "dst": "int32",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_to_integer[int32-int8]": {
+    "src": "int32",
+    "dst": "int8",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_to_integer[int32-uint8]": {
+    "src": "int32",
+    "dst": "uint8",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_bool_and_float8_edges[float32-bool]": {
+    "src": "float32",
+    "dst": "bool",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_bool_and_float8_edges[bfloat16-bool]": {
+    "src": "bfloat16",
+    "dst": "bool",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/aten_typecast/test_regression.py::test_bool_and_float8_edges[float32-float8_e4m3fn]": {
+    "src": "float32",
+    "dst": "float8_e4m3fn",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  }
+}

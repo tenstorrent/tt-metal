@@ -33,10 +33,17 @@ CB_INPUT_TILES = 0  # holder(src) tiles read from x
 CB_OUTPUT_TILES = 1  # holder(dst) tiles packed for out
 NUM_CIRCULAR_BUFFERS = 64  # length of the per-CB unpack_to_dest_mode vector
 
-# ---- convert_block recipes (the id is the compute kernel's compile-time switch; keep in sync with
-# kernels/aten_typecast_compute.cpp's Recipe enum) ---------------------------------------------------------------
+# ---- convert_block recipes ----------------------------------------------------------------------------------------
+# The ids are defined only here. The compute kernel gets every id as a named compile-time arg
+# ("recipe_<name>", see _recipe_named_ct_args) plus the selected id as positional CT arg 2, and switches on the names.
+# So a new recipe is a new entry here plus one `if constexpr` branch in the kernel, and the numbers cannot drift.
 RECIPE_COPY = 0  # identity in DEST; unpack / pack formats do any (exact) widening
 RECIPE_RNE_BF16 = 1  # f32 -> bf16, round to nearest, ties to even, in DEST (the Float16_b pack is then exact)
+_RECIPE_IDS = {
+    "copy": RECIPE_COPY,
+    "rne_bf16": RECIPE_RNE_BF16,
+}
+assert len(set(_RECIPE_IDS.values())) == len(_RECIPE_IDS), "aten_typecast: recipe ids must be distinct"
 
 # The one (src, dst) -> recipe table. Phase 0: the float32 / bfloat16 square.
 _RECIPE = {
@@ -52,6 +59,11 @@ def select_recipe(src: str, dst: str) -> int:
         return _RECIPE[(src, dst)]
     except KeyError:
         raise NotImplementedError(f"aten_typecast: no convert_block recipe for {src} -> {dst}") from None
+
+
+def _recipe_named_ct_args() -> list:
+    """Every recipe id as a named compile-time arg, so the compute kernel's switch never restates a number."""
+    return [(f"recipe_{name}", rid) for name, rid in _RECIPE_IDS.items()]
 
 
 def _div_up(a: int, b: int) -> int:
@@ -163,6 +175,7 @@ def create_program_descriptor(x: ttnn.Tensor, out: ttnn.Tensor, recipe: int) -> 
         kernel_source=str(KERNEL_DIR / "aten_typecast_compute.cpp"),
         core_ranges=core_set,
         compile_time_args=[CB_INPUT_TILES, CB_OUTPUT_TILES, recipe],
+        named_compile_time_args=_recipe_named_ct_args(),
         runtime_args=compute_rt,
         config=compute_config,
     )
