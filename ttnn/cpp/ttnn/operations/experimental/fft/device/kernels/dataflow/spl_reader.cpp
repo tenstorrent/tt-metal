@@ -212,25 +212,30 @@ void kernel_main() {
         // for k=0..1023 — exactly 1024 unique values fitting one tile.
         for (uint32_t cs = 0; cs < CROSS_TILE_STAGES; ++cs) {
             const uint32_t s = IN_TILE_STAGES + cs;
-            const uint32_t stride_tiles = 1u << cs;     // 1 tile for s=10, 2 for s=11, etc.
+            const uint32_t stride_tiles = 1u << cs;     // 1 tile for s=10, 2 for s=11, 4 for s=12.
             const uint32_t group_tiles = stride_tiles << 1;
-
-            const uint32_t tw_tile = s * TILES_PER_STAGE;
-            cb_tw_r.reserve_back(1);
-            cb_tw_i.reserve_back(1);
-            noc.async_read(tw_r_gen, cb_tw_r, kTileBytes, {.page_id = tw_tile}, {});
-            noc.async_read(tw_i_gen, cb_tw_i, kTileBytes, {.page_id = tw_tile}, {});
-            noc.async_read_barrier();
-            cb_tw_r.push_back(1);
-            cb_tw_i.push_back(1);
-
-            // Phase 5b.1 (N=2048): one group, one pair (tile_a=0, tile_b=1).
-            // Generalised: num_groups = NUM_TILES / group_tiles pairs per group = stride_tiles.
             const uint32_t num_groups = NUM_TILES / group_tiles;
+
             for (uint32_t g = 0; g < num_groups; ++g) {
                 for (uint32_t pi = 0; pi < stride_tiles; ++pi) {
                     const uint32_t tile_a = g * group_tiles + pi;
                     const uint32_t tile_b = tile_a + stride_tiles;
+
+                    // Each pi within a stage uses a DIFFERENT twiddle tile.
+                    // Within the first group, tile_a = pi (at offset pi*1024
+                    // in the row) uses row twiddle indices (pi*1024 ..
+                    // pi*1024 + 1023), which is the (s*TILES_PER_STAGE + pi)-th
+                    // tile of the global twiddle table.  For pi=0 this
+                    // reduces to the previous Phase 5b.1 code.
+                    const uint32_t tw_tile = s * TILES_PER_STAGE + pi;
+                    cb_tw_r.reserve_back(1);
+                    cb_tw_i.reserve_back(1);
+                    noc.async_read(tw_r_gen, cb_tw_r, kTileBytes, {.page_id = tw_tile}, {});
+                    noc.async_read(tw_i_gen, cb_tw_i, kTileBytes, {.page_id = tw_tile}, {});
+                    noc.async_read_barrier();
+                    cb_tw_r.push_back(1);
+                    cb_tw_i.push_back(1);
+
                     volatile tt_l1_ptr float* const a_r = state_r + tile_a * kTileElems;
                     volatile tt_l1_ptr float* const a_i = state_i + tile_a * kTileElems;
                     volatile tt_l1_ptr float* const b_r = state_r + tile_b * kTileElems;
