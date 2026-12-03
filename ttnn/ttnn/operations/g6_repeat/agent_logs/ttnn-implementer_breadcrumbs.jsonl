@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"tests/ttnn/unit_tests/operations/g6_repeat/ (43) + test_g6_repeat_ttnn_calls.py (134 pass, 255 skip as ttnn skips)","ts":"2026-12-03T16:01:06+01:00"}

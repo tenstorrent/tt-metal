@@ -3,8 +3,17 @@
 
 """g6_repeat: out = x.repeat(reps), materialized bit for bit in one device program.
 
-Phase 0 contract: x (1, 1, 1, W), W % 32 == 0, reps [1, 1, R, 1], 1 <= R < 32,
-bfloat16, TILE, DRAM interleaved. out is (1, 1, R, W): one partial tile row.
+Contract (every call form ttnn.repeat takes in ttnn's own tests): x of any rank on a device,
+INTERLEAVED in DRAM or L1, TILE or ROW_MAJOR, dtype bfloat16 / float32 / int32 / uint32 /
+uint16 (both layouts) or bfloat8_b (TILE); reps a list / tuple / ttnn.Shape of non-negative
+ints. A reps shorter than x's rank is padded with 1s at the front, a longer one adds leading
+dims. Keywords: memory_config (interleaved DRAM or L1; None keeps x's) and
+optional_output_tensor (the out shape, dtype and layout).
+
+Returns what ttnn.repeat returns: an empty out (a 0 in reps or in x's shape) is allocated with
+no program; every rep 1 with x's placement returns x itself (same rank) or a view of its buffer
+(more dims); every other call launches exactly one program (regimes in
+g6_repeat_program_descriptor.py).
 """
 
 from __future__ import annotations
@@ -18,18 +27,29 @@ from .g6_repeat_program_descriptor import get_program, plan_report as _plan_repo
 TILE_DIM = 32
 
 
+def canonical_call(shape, reps):
+    """(x shape, reps) padded with leading 1s to one rank, as ints."""
+    shape = [int(d) for d in shape]
+    reps = [int(r) for r in reps]
+    n = max(len(shape), len(reps))
+    return [1] * (n - len(shape)) + shape, [1] * (n - len(reps)) + reps
+
+
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS
 # ---------------------------------------------------------------------------
 
 
 def tag_alignment(inputs, axes):
-    """Alignment of the OUTPUT shape (x's shape times reps, dim by dim)."""
+    """Alignment of the OUTPUT shape (x's shape times reps, dim by dim, after padding the
+    shorter of the two with leading 1s)."""
     scenario = inputs[0]
-    out = [int(d) * int(r) for d, r in zip(scenario["shape"], scenario["reps"])]
+    shape, reps = canonical_call(scenario["shape"], scenario["reps"])
+    out = [d * r for d, r in zip(shape, reps)]
+    h_out = out[-2] if len(out) > 1 else 1
     if out[-1] % TILE_DIM:
         return "w_non_aligned"
-    if out[-2] % TILE_DIM:
+    if h_out % TILE_DIM:
         return "h_non_aligned"
     return "tile_aligned"
 
@@ -44,9 +64,9 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
-    "layout": [ttnn.TILE_LAYOUT],
-    "alignment": ["h_non_aligned"],
+    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.bfloat8_b],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
+    "alignment": ["tile_aligned", "h_non_aligned", "w_non_aligned"],
 }
 
 
@@ -66,45 +86,52 @@ def _refuse(message):
     raise ValueError(f"g6_repeat: {message}")
 
 
-def _check_contract(input_tensor, reps):
-    """Phase 0 contract checks; they raise ValueError and run before the SUPPORTED
-    gate so that e.g. reps[2] = 32 (tagged "tile_aligned") is refused as outside the
-    contract rather than as a missing feature."""
+_PLACEMENTS = (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
+
+
+def _check_placement(what, mc):
+    if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or mc.buffer_type not in _PLACEMENTS:
+        _refuse(f"{what} must be interleaved in DRAM or L1, got {mc.memory_layout} in {mc.buffer_type}")
+
+
+def _check_contract(input_tensor, reps, memory_config=None):
+    """Contract checks (ValueError) that run before the SUPPORTED gate. Returns the canonical
+    (x shape, reps)."""
+    if isinstance(reps, ttnn.Shape):
+        reps = list(reps)
     if not isinstance(reps, (list, tuple)):
-        _refuse(f"reps must be a list or tuple of ints, got {type(reps).__name__}")
+        _refuse(f"reps must be a list, tuple or ttnn.Shape of ints, got {type(reps).__name__}")
     try:
         reps = [int(r) for r in reps]
     except (TypeError, ValueError):
         _refuse(f"reps must hold ints, got {reps!r}")
+    if len(reps) == 0:
+        _refuse("reps must hold at least one repetition count")
+    if any(r < 0 for r in reps):
+        _refuse(f"every repetition count must be non-negative, got {reps}")
     shape = list(input_tensor.shape)
-    if len(shape) != 4:
-        _refuse(f"input must have rank 4, got rank {len(shape)} (shape {shape})")
-    if len(reps) != len(shape):
-        _refuse(f"reps {reps} must have the rank of the input ({len(shape)})")
-    if any(r <= 0 for r in reps):
-        _refuse(f"every repetition count must be positive, got {reps}")
+    if len(shape) == 0:
+        _refuse("input must have rank >= 1")
     if not ttnn.is_tensor_storage_on_device(input_tensor):
         _refuse("input must be on a device")
-    mc = input_tensor.memory_config()
-    if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or mc.buffer_type != ttnn.BufferType.DRAM:
-        _refuse(f"input must be DRAM interleaved, got {mc.memory_layout} in {mc.buffer_type}")
-    if shape[:3] != [1, 1, 1]:
-        _refuse(f"input shape must be (1, 1, 1, W), got {tuple(shape)}")
-    if reps[0] != 1 or reps[1] != 1 or reps[3] != 1:
-        _refuse(f"only dim 2 may be repeated, got reps {reps}")
-    if reps[2] >= TILE_DIM:
-        _refuse(f"reps[2] must be < {TILE_DIM} (out must stay one partial tile row), got {reps[2]}")
-    return reps
+    _check_placement("input", input_tensor.memory_config())
+    if memory_config is not None:
+        _check_placement("memory_config", memory_config)
+    if input_tensor.layout == ttnn.TILE_LAYOUT and tuple(input_tensor.tile.tile_shape) != (TILE_DIM, TILE_DIM):
+        _refuse(f"TILE input must use {TILE_DIM}x{TILE_DIM} tiles, got {tuple(input_tensor.tile.tile_shape)}")
+    if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT and input_tensor.dtype == ttnn.bfloat8_b:
+        _refuse("bfloat8_b has no ROW_MAJOR form")
+    return canonical_call(shape, reps)
 
 
-def validate(input_tensor, reps):
-    reps = _check_contract(input_tensor, reps)
+def validate(input_tensor, reps, memory_config=None):
+    shape, reps = _check_contract(input_tensor, reps, memory_config)
 
     axes = {
         "dtype": input_tensor.dtype,
         "layout": input_tensor.layout,
     }
-    scenario = {"shape": list(input_tensor.shape), "reps": reps}
+    scenario = {"shape": shape, "reps": reps}
     for axis_name, tagger in INPUT_TAGGERS.items():
         axes[axis_name] = tagger((scenario,), axes)
 
@@ -116,7 +143,7 @@ def validate(input_tensor, reps):
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_repeat: unsupported combination (refinement candidate): {exc}")
 
-    return reps
+    return shape, reps
 
 
 # ---------------------------------------------------------------------------
@@ -124,86 +151,71 @@ def validate(input_tensor, reps):
 # ---------------------------------------------------------------------------
 
 
-def _g6_repeat_impl(input_tensor: ttnn.Tensor, reps) -> ttnn.Tensor:
-    """out = input_tensor.repeat(*reps), a new tensor in input_tensor's dtype,
-    layout and memory placement, every logical element bit-identical."""
-    reps = validate(input_tensor, reps)
+def _check_output_tensor(output_tensor, out_shape, input_tensor):
+    if list(output_tensor.shape) != list(out_shape):
+        _refuse(f"optional_output_tensor has shape {list(output_tensor.shape)}, the out shape is {out_shape}")
+    if output_tensor.dtype != input_tensor.dtype or output_tensor.layout != input_tensor.layout:
+        _refuse("optional_output_tensor must have the input's dtype and layout")
+    if not ttnn.is_tensor_storage_on_device(output_tensor):
+        _refuse("optional_output_tensor must be on a device")
+    _check_placement("optional_output_tensor", output_tensor.memory_config())
 
-    out_shape = [int(d) * r for d, r in zip(input_tensor.shape, reps)]
+
+def g6_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None, optional_output_tensor=None):
+    """out = input_tensor.repeat(*reps) with ttnn.repeat's call forms and returns: dtype and
+    layout of the input; memory_config (None: the input's); optional_output_tensor."""
+    reps = repeat_dims if reps is None else reps
+    if reps is not None and not isinstance(reps, (list, tuple, ttnn.Shape)):
+        try:
+            reps = [int(r) for r in reps]  # other sequences of ints
+        except (TypeError, ValueError):
+            _refuse(f"reps must be a sequence of ints, got {type(reps).__name__}")
+    if reps is None:
+        _refuse("reps (repeat_dims) is required")
+    shape, reps = validate(input_tensor, reps, memory_config)
+    out_shape = [d * r for d, r in zip(shape, reps)]
+
+    if optional_output_tensor is not None:
+        _check_output_tensor(optional_output_tensor, out_shape, input_tensor)
+        output_mc = optional_output_tensor.memory_config()
+    else:
+        output_mc = memory_config if memory_config is not None else input_tensor.memory_config()
+
+    if 0 in out_shape:
+        # Nothing to move: native allocates the empty out and launches no program.
+        if optional_output_tensor is not None:
+            return optional_output_tensor
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape(out_shape), input_tensor.dtype, input_tensor.layout, input_tensor.device(), output_mc
+        )
+
+    if all(r == 1 for r in reps) and optional_output_tensor is None and output_mc == input_tensor.memory_config():
+        # Native returns the input's buffer: the input itself, or a view when reps adds dims.
+        if len(out_shape) == len(input_tensor.shape):
+            return input_tensor
+        return ttnn.view(input_tensor, ttnn.Shape(out_shape))
+
+    if optional_output_tensor is not None:
+        output_tensor = optional_output_tensor
+    else:
+        output_tensor = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(out_shape), input_tensor.dtype, input_tensor.layout, input_tensor.device(), output_mc
+        )
+
+    program_descriptor = get_program(input_tensor, output_tensor, shape, reps)
+    return ttnn.generic_op([input_tensor, output_tensor], program_descriptor)
+
+
+def plan_report(input_tensor: ttnn.Tensor, reps, memory_config=None) -> dict:
+    """The plan a program-launching call with these inputs selects (BB-08): regime, cores,
+    block sizes and every core's work range."""
+    shape, reps = validate(input_tensor, reps, memory_config)
+    out_shape = [d * r for d, r in zip(shape, reps)]
     output_tensor = ttnn.allocate_tensor_on_device(
         ttnn.Shape(out_shape),
         input_tensor.dtype,
         input_tensor.layout,
         input_tensor.device(),
-        input_tensor.memory_config(),
+        memory_config if memory_config is not None else input_tensor.memory_config(),
     )
-
-    program_descriptor = get_program(input_tensor, output_tensor, reps)
-    return ttnn.generic_op([input_tensor, output_tensor], program_descriptor)
-
-
-def plan_report(input_tensor: ttnn.Tensor, reps) -> dict:
-    """The plan a call with these inputs selects (BB-08): regime, cores, block size,
-    and each core's (start_tile_col, core_w_tiles) range — every active core has role
-    "repeat"."""
-    reps = validate(input_tensor, reps)
-    return _plan_report(input_tensor, reps)
-
-
-# --- ttnn call signature (2026-12-03) ---
-
-def _sig_refuse(op, **given):
-    """ValueError for every argument given a value that is not its default and that this op cannot honour."""
-    bad = {k: v for k, v in given.items() if v is not None}
-    if bad:
-        raise ValueError(f"%s: {', '.join(bad)} not supported (ttnn takes them; this op keeps the input's placement and dtype)" % op)
-
-
-def _sig_same_placement(op, input_tensor, memory_config):
-    """memory_config None or equal to the input's: the placement every one of this op's programs writes."""
-    if memory_config is not None and memory_config != input_tensor.memory_config():
-        raise ValueError(f"{op}: memory_config {memory_config} differs from the input's {input_tensor.memory_config()}: not supported")
-
-def _g6_repeat_strict(input_tensor, reps=None, *, repeat_dims=None, memory_config=None, optional_output_tensor=None):
-    reps = repeat_dims if reps is None else reps
-    if reps is not None and not isinstance(reps, (list, tuple)):
-        reps = [int(r) for r in reps]  # ttnn.Shape and other sequences of ints
-    _sig_same_placement("g6_repeat", input_tensor, memory_config)
-    _sig_refuse("g6_repeat", optional_output_tensor=optional_output_tensor)
-    return _g6_repeat_impl(input_tensor, reps)
-
-
-# --- native fallback (2026-12-03) ---
-import functools as _functools
-
-from ttnn.operations._op_contract import ExcludedCell as _ExcludedCell, UnsupportedAxisValue as _UnsupportedAxisValue
-
-# True: a call this op cannot take (refused before any program is built: unsupported dtype, layout, rank, placement, an argument it does not
-# have, ...) runs ttnn's own repeat and returns what ttnn returns, so the op takes every call ttnn takes. False: the strict contract of the
-# golden suite, a refusal raises (the golden suites and the unit tests of this op set it).
-NATIVE_FALLBACK = True
-FALLBACK_CALLS = 0  # calls that ran ttnn's own op
-_FALLBACK_ERRORS = (_ExcludedCell, _UnsupportedAxisValue, ValueError, TypeError, NotImplementedError, AttributeError, KeyError, IndexError)
-
-def _prefer_native(args, kwargs):
-    return False
-
-
-@_functools.wraps(_g6_repeat_strict)
-def g6_repeat(*args, **kwargs):
-    global FALLBACK_CALLS
-    if not NATIVE_FALLBACK:
-        return _g6_repeat_strict(*args, **kwargs)
-    if _prefer_native(args, kwargs):
-        FALLBACK_CALLS += 1
-        return ttnn.repeat(*args, **kwargs)
-    try:
-        return _g6_repeat_strict(*args, **kwargs)
-    except _FALLBACK_ERRORS:
-        FALLBACK_CALLS += 1
-        return ttnn.repeat(*args, **kwargs)
-    except RuntimeError as exc:  # a refusal of this op's own validation, raised before any program is built
-        if not str(exc).startswith("g6_"):
-            raise
-        FALLBACK_CALLS += 1
-        return ttnn.repeat(*args, **kwargs)
+    return _plan_report(input_tensor, output_tensor, shape, reps)

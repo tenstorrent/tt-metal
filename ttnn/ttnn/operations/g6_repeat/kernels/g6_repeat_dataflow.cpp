@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_repeat: out tile (t, w) = x tile w with row 0 copied into rows 0..rows_to_fill-1.
+// g6_repeat row_broadcast regime: out tile (t, w) = x tile (w mod Wt_x) with row 0 copied into
+// rows 0..rows_to_fill-1 (x has one row and a single outer slice; every out tile row is the same).
 //
 // One data-movement kernel per active core owns cb_repeat_tiles as workspace: no
 // other thread touches it, so there is no CB handshake, only NoC barriers.
@@ -34,7 +35,8 @@ void kernel_main() {
     constexpr uint32_t face_bytes = get_compile_time_arg_val(10);
     constexpr uint32_t face_cols = get_compile_time_arg_val(11);
     constexpr uint32_t face_h = get_compile_time_arg_val(12);
-    constexpr auto x_args = TensorAccessorArgs<13>();
+    constexpr uint32_t x_wt_tiles = get_compile_time_arg_val(13);  // out tile col c reads x tile col c % x_wt_tiles
+    constexpr auto x_args = TensorAccessorArgs<14>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t slot_set_bytes = block_width_tiles * out_page_size;
@@ -69,7 +71,7 @@ void kernel_main() {
             // DRAM-read aligned.
             uint32_t slot = slot_set_base;
             for (uint32_t j = 0; j < block_extent; ++j) {
-                noc_async_read(x_accessor.get_noc_addr(block_start_col + j, 0), slot, row0_faces_bytes);
+                noc_async_read(x_accessor.get_noc_addr((block_start_col + j) % x_wt_tiles, 0), slot, row0_faces_bytes);
                 slot += out_page_size;
             }
             noc_async_read_barrier();

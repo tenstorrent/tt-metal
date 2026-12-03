@@ -5,9 +5,9 @@
 
 The op moves values and computes nothing, so every case compares the int16 bit
 patterns of the bfloat16 readback (helpers.TOLERANCES is ("exact", None)).
-Shapes stay inside the Phase 0 contract, x (1, 1, 1, W) with W % 32 == 0 and
-reps [1, 1, R, 1] with 1 <= R < 32; each extra shape reaches a kernel branch
-the production case does not (see op_design.md, "Acceptance test scope").
+Most shapes stay inside the Phase 0 contract, x (1, 1, 1, W) with W % 32 == 0
+and reps [1, 1, R, 1] with 1 <= R < 32; test_g6_repeat_beyond_phase0 covers the
+calls Refinement 1 opened. ttnn's own call forms live in test_g6_repeat_ttnn_calls.py.
 """
 
 import importlib
@@ -56,14 +56,18 @@ def _special_values_row(w):
     return flat.view(torch.bfloat16).reshape(x.shape)
 
 
-def _assert_bit_exact(ttnn_out, expected, ttnn_in):
+def _assert_bit_exact(ttnn_out, expected, ttnn_in, expect_view=False):
     assert list(ttnn_out.shape) == list(expected.shape), f"shape {list(ttnn_out.shape)} != {list(expected.shape)}"
     assert ttnn_out.dtype == ttnn.bfloat16
     assert ttnn_out.layout == ttnn.TILE_LAYOUT
     mc = ttnn_out.memory_config()
     assert mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
     assert mc.buffer_type == ttnn.BufferType.DRAM
-    assert ttnn_out.buffer_address() != ttnn_in.buffer_address(), "out must be a new tensor, not a view of x"
+    if expect_view:
+        # Every rep 1: native ttnn.repeat returns the input's buffer, and so does g6_repeat.
+        assert ttnn_out.buffer_address() == ttnn_in.buffer_address(), "all-ones reps must return x's buffer"
+    else:
+        assert ttnn_out.buffer_address() != ttnn_in.buffer_address(), "out must be a new tensor, not a view of x"
 
     actual = ttnn.to_torch(ttnn_out)
     assert actual.dtype == torch.bfloat16
@@ -102,7 +106,7 @@ def test_g6_repeat(device, w, r):
 
     ttnn_x = _to_device(torch_x, device)
     ttnn_out = g6_repeat(ttnn_x, reps)
-    _assert_bit_exact(ttnn_out, expected, ttnn_x)
+    _assert_bit_exact(ttnn_out, expected, ttnn_x, expect_view=r == 1)
 
 
 def test_g6_repeat_reps_tuple(device):
@@ -188,33 +192,46 @@ def test_g6_repeat_multi_block(device, monkeypatch):
 @pytest.mark.parametrize(
     "shape, reps",
     [
-        ((1, 1, 1, 256), [1, 16, 1]),  # reps rank differs from the input's
+        ((1, 1, 1, 256), [1, 16, 1]),  # reps shorter than the input's rank (padded with 1s)
         ((1, 1, 256), [1, 16, 1]),  # rank 3
-        ((1, 1, 1, 256), [1, 1, 0, 1]),  # zero count
-        ((1, 1, 1, 256), [1, 1, -2, 1]),  # negative count
-        ((1, 1, 1, 256), [1, 1, 16, 2]),  # dim 3 repeated
-        ((1, 1, 1, 256), [2, 1, 16, 1]),  # dim 0 repeated
-        ((1, 1, 1, 256), [1, 2, 16, 1]),  # dim 1 repeated
+        ((1, 1, 1, 256), [1, 1, 16, 2]),  # dim 3 repeated too (row broadcast, x col = out col mod Wt)
+        ((1, 1, 1, 256), [2, 1, 16, 1]),  # dim 0 repeated too
+        ((1, 1, 1, 256), [1, 2, 16, 1]),  # dim 1 repeated too
         ((1, 1, 1, 256), [1, 1, 32, 1]),  # out spans a whole tile row
-        ((1, 1, 2, 256), [1, 1, 16, 1]),  # x has more than one row
-        ((2, 1, 1, 256), [1, 1, 16, 1]),  # multi-batch x
+        ((1, 1, 1, 256), [1, 1, 40, 1]),  # out spans two tile rows
+        ((1, 1, 2, 256), [1, 1, 16, 1]),  # x has more than one row (tile gather)
+        ((2, 1, 1, 256), [1, 1, 16, 1]),  # multi-batch x (tile gather)
     ],
     ids=[
-        "reps_rank_mismatch",
+        "reps_rank_short",
         "rank3",
-        "zero_rep",
-        "negative_rep",
         "dim3_repeated",
         "dim0_repeated",
         "dim1_repeated",
         "r32",
+        "r40",
         "x_two_rows",
         "multi_batch",
     ],
 )
-def test_g6_repeat_rejects_outside_contract(device, expect_error, shape, reps):
+def test_g6_repeat_beyond_phase0(device, shape, reps):
+    """Calls the Phase 0 contract refused; Refinement 1 answers them (no native fallback)."""
     torch.manual_seed(42)
-    ttnn_x = _to_device(torch.randn(shape, dtype=torch.float32).to(torch.bfloat16), device)
+    torch_x = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+    ttnn_x = _to_device(torch_x, device)
+    torch_reps = [1] * (torch_x.dim() - len(reps)) + list(reps)
+    _assert_bit_exact(g6_repeat(ttnn_x, reps), torch_x.repeat(*torch_reps), ttnn_x)
+
+
+def test_g6_repeat_zero_rep_is_empty(device):
+    ttnn_x = _to_device(_randn_row(256), device)
+    out = g6_repeat(ttnn_x, [1, 1, 0, 1])
+    assert list(out.shape) == [1, 1, 0, 256]
+
+
+@pytest.mark.parametrize("reps", [[1, 1, -2, 1], "abc"], ids=["negative_rep", "not_ints"])
+def test_g6_repeat_rejects_outside_contract(device, expect_error, reps):
+    ttnn_x = _to_device(_randn_row(256), device)
     with expect_error((ValueError, RuntimeError), REFUSAL_MESSAGE):
         g6_repeat(ttnn_x, reps)
 
@@ -226,11 +243,13 @@ def test_g6_repeat_rejects_host_tensor(expect_error):
         g6_repeat(host_x, [1, 1, 16, 1])
 
 
-def test_g6_repeat_rejects_l1_interleaved(device, expect_error):
+def test_g6_repeat_l1_interleaved(device):
     torch.manual_seed(42)
-    ttnn_x = _to_device(_randn_row(256), device, memory_config=ttnn.L1_MEMORY_CONFIG)
-    with expect_error((ValueError, RuntimeError), REFUSAL_MESSAGE):
-        g6_repeat(ttnn_x, [1, 1, 16, 1])
+    torch_x = _randn_row(256)
+    ttnn_x = _to_device(torch_x, device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    out = g6_repeat(ttnn_x, [1, 1, 16, 1])
+    assert out.memory_config().buffer_type == ttnn.BufferType.L1
+    assert torch.equal(_bits(ttnn.to_torch(out)), _bits(torch_x.repeat(1, 1, 16, 1)))
 
 
 @pytest.mark.parametrize(
@@ -248,19 +267,7 @@ def test_tag_alignment(shape, reps, expected):
     assert tag == expected
 
 
-def test_g6_repeat_rank_3_runs_native_fallback(device):
-    """The strict contract refuses rank 3; the public entry point (native fallback on) answers it with ttnn's own repeat."""
-    import importlib
-
+def test_g6_repeat_module_has_no_native_fallback():
     module = importlib.import_module("ttnn.operations.g6_repeat.g6_repeat")
-    torch.manual_seed(42)
-    x = torch.randn((1, 1, 256), dtype=torch.float32).to(torch.bfloat16)
-    ttnn_x = _to_device(x, device)
-    previous, calls = module.NATIVE_FALLBACK, module.FALLBACK_CALLS
-    module.NATIVE_FALLBACK = True
-    try:
-        out = ttnn.to_torch(g6_repeat(ttnn_x, [1, 16, 1]))
-    finally:
-        module.NATIVE_FALLBACK = previous
-    assert module.FALLBACK_CALLS == calls + 1
-    assert out.equal(x.repeat(1, 16, 1))
+    assert not hasattr(module, "NATIVE_FALLBACK")
+    assert not hasattr(module, "FALLBACK_CALLS")
