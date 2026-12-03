@@ -9,7 +9,8 @@ then CALLS calls. test_device_perf_fused_recurrent_gdn (the gate, collected by t
 under the device profiler and checks, per shape, the recurrence program's device kernel time (median of launches 2..CALLS),
 the device kernel time of the whole call (every device op the wrapper issues, same median) and the device-op count per
 call against the values stored in EXPECTED. Both bounds are enforced: a faster result also fails until the stored
-values are updated, so a PR that moves the numbers states them.
+values are updated, so a PR that moves the numbers states them. The gate writes one row per shape for the device-perf
+report, in that report's columns.
 
 test_traced_replay_time (not collected by the marker) reports the host-side cost of a traced replay of the call; it is
 logged, not gated."""
@@ -24,7 +25,7 @@ import pytest
 from loguru import logger
 from tracy import signpost
 from tracy.common import clear_profiler_runtime_artifacts
-from tracy.process_model_log import get_latest_ops_log_filename, run_device_profiler
+from tracy.process_model_log import get_latest_ops_log_filename, get_samples_per_s, run_device_profiler
 from tt_py_test_utils_common.perf.device_perf_utils import check_device_perf, prep_device_perf_report
 
 import ttnn
@@ -37,6 +38,7 @@ K = V = 128
 CALLS = 6  # calls between the signposts; launch 1 is dropped, the median of 2..CALLS is the measurement
 MARGIN = 0.05  # applied to both bounds of the two time gates
 TARGET = "tests/ttnn/perf_tests/operations/transformers/test_fused_recurrent_gdn_device_perf.py::test_run_fused_recurrent_gdn"
+REPORT_COLS = ("DEVICE FW", "DEVICE KERNEL", "DEVICE BRISC KERNEL")  # the durations the device-perf report takes
 
 
 @dataclass(frozen=True)
@@ -148,7 +150,8 @@ def test_run_fused_recurrent_gdn(device):
 
 
 def _ops_between_signposts(csv_path):
-    """{row name: [(op code, device kernel duration in ns), ...]} for the device ops between each signpost pair."""
+    """{row name: [(op code, {REPORT_COLS entry: duration in ns}), ...]} for the device ops between each signpost
+    pair."""
     df = pd.read_csv(csv_path)
     regions, current = {}, None
     for _, r in df.iterrows():
@@ -160,7 +163,7 @@ def _ops_between_signposts(csv_path):
             elif code.endswith("-end"):
                 current = None
         elif current is not None and pd.notna(r["DEVICE KERNEL DURATION [ns]"]):
-            regions[current].append((r["OP CODE"], float(r["DEVICE KERNEL DURATION [ns]"])))
+            regions[current].append((r["OP CODE"], {col: float(r[f"{col} DURATION [ns]"]) for col in REPORT_COLS}))
     return regions
 
 
@@ -175,7 +178,8 @@ def _median(values):
 
 
 def _summarize(ops):
-    """program_us, chain_us (medians over calls 2..CALLS) and ops_per_call from one row's region."""
+    """From one row's region: program_us, chain_us (medians over calls 2..CALLS) and ops_per_call, and the recurrence
+    program's durations in calls 2..CALLS."""
     assert len(ops) % CALLS == 0, f"{len(ops)} device ops between the signposts is not a multiple of {CALLS} calls"
     per_call = len(ops) // CALLS
     program, chain = [], []
@@ -184,12 +188,29 @@ def _summarize(ops):
         rec = [d for code, d in call if _is_recurrence(code)]
         assert len(rec) == 1, f"call {c + 1}: {len(rec)} recurrence programs among {[code for code, _ in call]}"
         program.append(rec[0])
-        chain.append(sum(d for _, d in call))
-    return {
-        "program_us": _median(program[1:]) / 1000.0,
+        chain.append(sum(d["DEVICE KERNEL"] for _, d in call))
+    measured = {
+        "program_us": _median([d["DEVICE KERNEL"] for d in program[1:]]) / 1000.0,
         "chain_us": _median(chain[1:]) / 1000.0,
         "ops_per_call": float(per_call),
     }
+    return measured, program[1:]
+
+
+def _report_row(calls, batch):
+    """The recurrence program in the columns of the device-perf report, in its order (merge_device_perf_results.py
+    copies a row by position)."""
+    row = {}
+    for col in REPORT_COLS:
+        ns = [d[col] for d in calls]
+        avg = sum(ns) / len(ns)
+        row[f"AVG {col} SAMPLES/S"] = get_samples_per_s(avg, batch)
+        row[f"MIN {col} SAMPLES/S"] = get_samples_per_s(max(ns), batch)
+        row[f"MAX {col} SAMPLES/S"] = get_samples_per_s(min(ns), batch)
+        row[f"AVG {col} DURATION [ns]"] = avg
+        row[f"MIN {col} DURATION [ns]"] = min(ns)
+        row[f"MAX {col} DURATION [ns]"] = max(ns)
+    return row
 
 
 @pytest.mark.models_device_performance_bare_metal
@@ -210,7 +231,7 @@ def test_device_perf_fused_recurrent_gdn():
         if name not in regions:
             failures.append(f"{name}: no signposted region in the ops report")
             continue
-        measured = _summarize(regions[name])
+        measured, calls = _summarize(regions[name])
         logger.info(
             f"{name}: program {measured['program_us']:.2f} us (expected {expected.program_us}), chain "
             f"{measured['chain_us']:.2f} us (expected {expected.chain_us}), {int(measured['ops_per_call'])} device ops "
@@ -227,7 +248,14 @@ def test_device_perf_fused_recurrent_gdn():
             failures.append(
                 f"{name}: {int(measured['ops_per_call'])} device ops per call, expected {expected.ops_per_call}"
             )
-        prep_device_perf_report("fused_recurrent_gdn", ROWS[name].B, measured, bounds, comments=name)
+        # The report's check takes samples per second: the program gate's bounds, inverted.
+        batch = ROWS[name].B
+        expected_sps = get_samples_per_s(expected.program_us * 1000.0, batch)
+        report_bounds = {
+            "Lower Threshold AVG DEVICE KERNEL SAMPLES/S": expected_sps / (1 + MARGIN),
+            "Upper Threshold AVG DEVICE KERNEL SAMPLES/S": expected_sps / (1 - MARGIN),
+        }
+        prep_device_perf_report("fused_recurrent_gdn", batch, _report_row(calls, batch), report_bounds, comments=name)
     if failures:
         pytest.fail(
             "device time outside the stored bounds (update EXPECTED when the change is intended):\n"
