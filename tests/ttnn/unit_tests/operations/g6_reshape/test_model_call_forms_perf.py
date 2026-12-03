@@ -55,9 +55,106 @@ PERF_FORMS = [
 
 @pytest.mark.parametrize("form", PERF_FORMS, ids=[f[0] for f in PERF_FORMS])
 def test_ab_native_vs_g6(device, form):
-    _, in_shape, dtype, layout, placement, shape = form
+    import json
+    import os
+
+    name, in_shape, dtype, layout, placement, shape = form
     x = _input(device, in_shape, dtype, layout, placement)
-    refs = [ttnn.reshape(x, list(shape)) for _ in range(2)]
-    gots = [g6_reshape(x, list(shape)) for _ in range(2)]
+    spans, refs, gots = [], [], []
+    for impl, fn, outs in (("native", ttnn.reshape, refs), ("g6", g6_reshape, gots)):
+        for _ in range(2):
+            ttnn.synchronize_device(device)
+            first = ttnn._ttnn.get_device_operation_id()
+            outs.append(fn(x, list(shape)))
+            ttnn.synchronize_device(device)
+            spans.append((impl, first, ttnn._ttnn.get_device_operation_id()))
     for got in gots:
         assert torch.equal(_bits(got), _bits(refs[0]))
+    if os.environ.get("G6_AB_OUT"):
+        with open(os.environ["G6_AB_OUT"], "a") as fh:
+            fh.write(json.dumps({"form": name, "spans": spans}) + "\n")
+
+
+# Refinement 7: the copy forms g6_reshape takes from ttnn's own tests (output placement, sub_core_grids, pad_value,
+# ROW_MAJOR sharded, uint16, ranks 5 / 6) and the relabel / prefix copies that stand in for native's views. Each call's
+# device-op id range goes to $G6_AB_OUT (JSON lines) so a profiler run can be joined on GLOBAL CALL COUNT.
+from .test_g6_reshape_ttnn_calls import FORMS as _TTNN_FORMS, _args, _input as _ttnn_input, _kwargs
+
+R7_PERF_FORMS = [
+    f
+    for f in _TTNN_FORMS
+    if f[0]
+    in (
+        "sub-tile-rows",
+        "sub-lcm-fp32",
+        "sub-rm-split",
+        "one-core-wrap",
+        "uint16-lcm",
+        "rank6-out",
+        "rank5-rm-oob",
+        "pad-rank1",
+        "pad-rank2-h50",
+        "bs-1024x32x4",
+        "ws-tile",
+        "ws-rm",
+        "dram-to-l1-rm",
+        "l1-to-dram-rm",
+        "dram-to-l1-tile",
+        "same-shape-new-placement",
+        "hs-rm-copy",
+        "prefix-b1",
+        "prefix-lcm-fp32",
+        "prefix-rm-50",
+        "dram-ws-relabel",
+        "relabel-1x90",
+    )
+]
+R7_PERF_FORMS += [
+    # Qwen3.8-27B's relabel views (test_model_call_forms): native launches no program, g6_reshape copies.
+    (
+        "qwen-relabel-16x32to1",
+        (16, 32, 1536),
+        BF16,
+        TILE,
+        ttnn.DRAM_MEMORY_CONFIG,
+        [("Shape", [16, 1, 1536])],
+        {"padded_shape": [16, 32, 1536]},
+    ),
+    (
+        "qwen-relabel-3872to3844",
+        (1, 3872, 1536),
+        BF16,
+        TILE,
+        ttnn.DRAM_MEMORY_CONFIG,
+        [("Shape", [1, 3844, 1536])],
+        {"padded_shape": [1, 3872, 1536]},
+    ),
+]
+
+
+def _op_id():
+    return ttnn._ttnn.get_device_operation_id()
+
+
+@pytest.mark.parametrize("form", R7_PERF_FORMS, ids=[f[0] for f in R7_PERF_FORMS])
+def test_ab_r7_native_vs_g6(device, form):
+    import json
+    import os
+
+    name, in_shape, dtype, layout, placement, args, kwargs = form
+    x = _ttnn_input(device, in_shape, dtype, layout, placement)
+    args, kwargs = _args(args), _kwargs(kwargs)
+    spans = []
+    for impl, fn in (("native", ttnn.reshape), ("g6", g6_reshape)):
+        for _ in range(2):
+            ttnn.synchronize_device(device)
+            first = _op_id()
+            out = fn(x, *args, **kwargs)
+            ttnn.synchronize_device(device)
+            spans.append((impl, first, _op_id()))
+            if impl == "native":
+                ref = out
+    assert torch.equal(_bits(out), _bits(ref))
+    if os.environ.get("G6_AB_OUT"):
+        with open(os.environ["G6_AB_OUT"], "a") as fh:
+            fh.write(json.dumps({"form": name, "spans": spans}) + "\n")
