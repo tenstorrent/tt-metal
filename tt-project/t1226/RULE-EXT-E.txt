@@ -1,0 +1,22 @@
+RULE-EXT-E.txt (task #1226, written 05:02 PST 2026-12-03, before any clip of this task's own jobs exists: blx04 job 418 has not
+started. RULE-EXT.txt is not changed by this file.)
+
+Arm E, added by the coordinator's update of 05:00 PST: the pick (mlev085) on the hedgehog picture (ex4) with a second seed
+list, 8 clips. Clip 1 is as served with seed 144; clips 2-8 are the pick with seeds 145-151 (plan token
+s2_<arm>-k<clip>, seed 143 + k). Everything else is arm A's: LightX2V 4 forwards on base H3, served settings, 10 s,
+1344x768, the same frame grab, the same export.
+
+E is rendered only if A holds by RULE-EXT.txt (clauses 1-4), after jobs (a)-(c).
+
+E is read by RULE-EXT.txt's clauses 1-4 with N = 8:
+1 LEVEL: the last clip's D within 0.8..1.25 of clip 1's and no clip above 1.6.
+2 TONE: RULE-TONE.txt's g on raw luma, clip 1's last frame to clip 8's; net of the grab beside it.
+3 VISIBLY SOFT: my look at stills (whole frame and 1:1 crops) of clips 1 and 8 and both sides of each join; a clip whose
+  first 25 frames or middle frame read under 0.8 is looked at first.
+4 JOINS: each join at most 2.01 (the ex4 limit of RULE.txt f).
+There is no as-served chain on this seed list, so E has no control of its own: it is read against the limits and beside
+A's clips 1-8.
+
+The proposal to sulphur goes only if A and C hold (RULE-EXT.txt). If E was rendered and misses a clause: no proposal, the
+rows and what fails. If E was not rendered before the note is due, the note says the second seed list is not run.
+A miss is reported with its numbers, never rounded into a pass.
