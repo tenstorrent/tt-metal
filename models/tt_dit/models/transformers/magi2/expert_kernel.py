@@ -53,7 +53,11 @@ CFG = {
 }
 
 # a35: the faster kernel configuration as one switch (pass A/B name "expkfast"), default off: its values override CFG
-FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1", "cfg": {}}
+# (a35, timing test at 160 W: routed rows 1.65 -> 1.25 / 1.39 / 1.22 ms at Zipf 1.2 / 0.6 / uniform, bit-identical):
+# SwiGLU in fewer SFPU instructions (same values), down weights read by the writer (both NoCs), the deal choosing
+# its weight cost per call, the cheaper budget search.
+FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1",
+        "cfg": {"act": 1, "dnw": 1, "wcost": 6, "wauto": 20, "gallop": 1}}  # fmt: skip
 
 
 def cfg() -> dict:
