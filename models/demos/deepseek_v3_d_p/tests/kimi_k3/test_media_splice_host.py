@@ -927,6 +927,35 @@ def test_enable_traced_media_hands_the_runtime_reader_to_the_model(monkeypatch):
     assert seen == [reader]
 
 
+def test_the_transformer_keeps_the_axes_its_media_splices_read(monkeypatch, expect_error):
+    """Both splices are built from the model's sp_axis and tp_axis (_splice_media, enable_traced_media); __init__
+    must store both. Stopped at the layer schedule, past the attributes, before any device work."""
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config, kimi_k3_hf_config
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3 import transformer
+
+    class Stop(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Stop("past the attributes")
+
+    monkeypatch.setattr(transformer.KimiK3LayerSchedule, "build", stop)
+    model = object.__new__(transformer.TtKimiK3Transformer)
+    with expect_error(Stop, "past the attributes"):
+        model.__init__(
+            None,
+            kimi_k3_hf_config(),
+            KimiK3Config,
+            {},
+            num_layers=1,
+            seq_len=5120,
+            topology=object(),
+            sp_axis=1,
+            tp_axis=0,
+        )
+    assert (model.sp_axis, model.tp_axis) == (1, 0)
+
+
 # --- The runner side: the import gate, and the first rank's ack record. ------------------------------------------
 
 
