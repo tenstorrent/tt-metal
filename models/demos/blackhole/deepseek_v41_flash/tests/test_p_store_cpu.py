@@ -1355,3 +1355,39 @@ def test_key_cache_append_and_load(fk, monkeypatch, S):
             2, fk._dev([1, 1, S // 2, 128], {k: torch.zeros(S // 2, 128) for k in fk._keys()}, "bfp8", "tile"), kc.E[2]
         )
     kc.free()
+
+
+# ==================================================================================================== the store's scalar-table words (ST-T interface)
+@pytest.mark.parametrize("cs", [True, False])
+def test_scalar_words_match_the_writes(fk, monkeypatch, cs):
+    """scalar_words(lo, hi, S): the KVView / key entries, the KC-1 key bases the static-id writes use (SKIP_U32 exactly where a
+    chunk needs exact ids), the KeyCache append bases, the user / row; 32 words, unsigned"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEY_IDS", "static")
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, cs, max_ctx=8192, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    n_tok = 5 * S + 384
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        w = st.scalar_words(lo, hi, S)
+        assert len(w) == 32 and all(0 <= x <= PS.SKIP_U32 for x in w)
+        for i, L in enumerate(PS.SRC_ORDER):
+            r = PS.SRC_RATIO[L]
+            assert w[i] == hi // r and w[4 + i] == (hi // r if L in d.index_owner else 0)
+            if L not in d.index_owner:
+                continue
+            tabs = st._key_ids(r, S, lo, hi)  # (what the chunk's key write uses)
+            for j, name in enumerate(("cs", "nat")):
+                if tabs[name] is None:
+                    assert w[8 + 2 * i + j] == PS.SKIP_U32
+                    continue
+                ids_t, base = tabs[name]
+                static = st._is_static(ids_t.d[(b // U, 0)].reshape(-1)[: int(ids_t.shape[-1])].long())
+                assert w[8 + 2 * i + j] == (base if static else PS.SKIP_U32), (lo, L, name, w[8 + 2 * i + j], base)
+        assert w[16] == (lo // 2) // 32 * 4 and w[17] == lo // 32 * 4
+        assert (w[18], w[19]) == (b % U, b // U) and w[20:] == [0] * 12
+    st.finish()

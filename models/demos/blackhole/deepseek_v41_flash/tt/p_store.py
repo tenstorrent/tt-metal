@@ -52,6 +52,10 @@ KEY_DIM = 128
 BFP8_TILE = 1088  # bytes of one 32 x 32 bfloat8_b tile page
 TILES_W = KEY_DIM // 32
 SKIP = -1  # 0xFFFFFFFF as int32 (uint32 on the device): the kernels leave that row / page alone
+# perf-trace's chunk scalar table (state/pone_trace_to_store.md, store's reply (a)): the store's words 32-63
+SRC_ORDER = (2, 8, 14, 20)
+W_VIEW_N, W_KEYS_N, W_KEY_BASE, W_CACHE_BASE, W_USER, W_ROW = 32, 36, 40, 48, 50, 51
+SKIP_U32 = 0xFFFFFFFF
 WINDOW = 128
 
 
@@ -349,6 +353,7 @@ class PagedPStore(Store):
         # (the carry hand-off's source buffer: P copies a layer's snapshot rows here, store_api.snapshot_carry; persistent,
         # made before any capture)
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
+        self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -575,6 +580,42 @@ class PagedPStore(Store):
         app = (lambda t: kc.append(int(layer), t, int(lo) // r)) if kc is not None else None
         self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi), append=app)
         self.stats["key_writes"] += 1
+
+    def attach_scalars(self, table):
+        """perf-trace's chunk scalar table (uint32 [1, 64] on the device, allocated by P's load before rel7's capture): the store's
+        kernels will read their per-chunk values from words 32-63 (``scalar_words``) once perf-trace's ``pone_word`` header lands.
+        """
+        self.scalars = table
+
+    def scalar_words(self, lo, hi, chunk_size):
+        """The store's 32 words (table words 32-63) for the bound request's chunk [lo, hi) of ``chunk_size``: host only (perf-trace
+        merges them into its one h2d a chunk). word - 32:
+          0-3    KVView entries n of source SRC_ORDER[i]: hi // r (the entries complete by the chunk's end)
+          4-7    key entries of that source (0: no index owner)
+          8-15   (cs, nat) key write base of that source's owner: KC-1's base_offset (tile pages) when the static ids apply,
+                 SKIP_U32 when the chunk needs exact ids (a chunk at the slab / head end) or the slab is not written
+          16-17  KeyCache append base, ratio 2 / ratio 1: (lo / r) / 32 x 4 tile pages
+          18-19  the local user, the mesh row;  20-31  0 (reserved)"""
+        b = self._bound()
+        lo, hi, S = int(lo), int(hi), int(chunk_size)
+        w = [0] * 32
+        for i, L in enumerate(SRC_ORDER):
+            r = SRC_RATIO[L]
+            w[i] = hi // r
+            ix = self.owners.get(L)
+            if ix is None:
+                w[8 + 2 * i] = w[9 + 2 * i] = SKIP_U32
+                continue
+            w[4 + i] = hi // r
+            e0 = lo // r
+            kp = key_plan(ix, b.user % self.U, e0, S // r, hi // r - e0, self.cols, static=True)
+            for j, name in enumerate(("cs", "nat")):
+                v = kp[name]
+                w[8 + 2 * i + j] = int(v[1]) if v is not None and self._is_static(v[0]) else SKIP_U32
+        for j, r in enumerate((2, 1)):
+            w[16 + j] = (lo // r) // 32 * TILES_W
+        w[18], w[19] = b.user % self.U, int(b.row)
+        return w
 
     def attach_key_cache(self, kc):
         """p_views.KeyCache (PONE_KEYVIEW=cache): every key write also appends the chunk's tiles to the owner's view. None: off."""
