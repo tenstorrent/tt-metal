@@ -12,7 +12,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[4]
+
+# Each case runs pytest in a process of its own: the mock cache warm gains no kernel from it.
+pytestmark = pytest.mark.mock_warm(skip=True)
 N150 = REPO / "tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/wormhole_N150.yaml"
 
 FAILING_TEST = """
