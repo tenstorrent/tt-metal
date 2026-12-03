@@ -7,7 +7,10 @@
 //   1. Pre-fill phase: BRISC runs on each core to read 2 DRAM buffers into L1
 //      - Buffer 0: 8 tiles of bfloat16 from DRAM
 //      - Buffer 1: 8 tiles of bfloat16 from DRAM
-//   2. Main phase: TRISC compute and active-ETH DRAM streaming run concurrently.
+//   2. Main phase: TRISC compute and DRAM streaming run concurrently. The DRAM
+//      streaming kernel runs on the second data-movement processor of up to
+//      eight Tensix cores (one per DRAM bank). It is on Tensix rather than on
+//      active-ETH cores because fast dispatch cannot program active-ETH cores.
 //      An optional BRISC kernel synchronizes TRISC launch across worker cores.
 //   No CB dependencies between DRAM streaming and compute.
 
@@ -35,7 +38,6 @@
 #include <tt_metal/test_utils/stimulus.hpp>
 #include <distributed/mesh_device_impl.hpp>
 #include "multi_device_fixture.hpp"
-#include "tt_metal/tt_metal/eth/eth_test_common.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"
 #include "impl/context/metal_context.hpp"
@@ -53,7 +55,7 @@ using namespace tt;
 namespace unit_tests::didt::max_util_workload {
 
 static constexpr uint32_t kOutputSentinel = 0xFFFFFFFFu;
-static constexpr uint32_t kEthL1StagingHeaderBytes = 64;
+static constexpr uint32_t kDramL1StagingHeaderBytes = 64;
 
 // ---------------------------------------------------------------------------
 // Test configuration
@@ -89,24 +91,24 @@ struct MaxUtilConfig {
     // Passed to the compute kernel as compile-time arg 5.
     uint32_t fpu_utilization_pct = 92;
 
-    // ETH DRAM streaming fields (filled by setup_eth_stream_config before build_program).
-    uint32_t eth_dram_buffer_addr = 0;  // DRAM src base address for ETH streaming
-    uint32_t eth_pages_per_bank = 0;    // pages per bank read per iteration
-    uint32_t eth_l1_staging_addr = 0;   // ETH L1 unreserved base (64-byte header, first 16 bytes = timing scratch)
+    // DRAM streaming fields (filled by setup_dram_stream_config before build_program).
+    uint32_t dram_stream_buffer_addr = 0;  // DRAM src base address for streaming
+    uint32_t dram_pages_per_bank = 0;      // pages per bank read per iteration
+    uint32_t dram_l1_staging_addr = 0;     // reader L1 staging base (64-byte header, first 16 bytes = timing scratch)
     // DRAM read transaction size. Larger values generally amortize NOC command
     // overhead better; Blackhole supports bursts up to 16 KiB.
-    uint32_t eth_page_size = 1024;
-    // ETH loop count: 8x fewer loops than compute to match kernel duration.
-    uint32_t eth_num_wl_loops = 0;  // set by setup_eth_stream_config
+    uint32_t dram_page_size = 1024;
+    // DRAM streaming loop count: 8x fewer loops than compute to match kernel duration.
+    uint32_t dram_num_wl_loops = 0;  // set by setup_dram_stream_config
 
     // DRAM utilization target percentage [1, 100].
     // 100 = maximum utilization (no wait between NOC page issues).
     // Lower values insert busy-wait cycles between individual page-read commands
     // to throttle the effective DRAM bandwidth.
-    uint32_t eth_dram_util_pct = 100;
+    uint32_t dram_util_pct = 100;
     // Cycles to busy-wait between consecutive NOC page issues; derived from
-    // eth_dram_util_pct by setup_eth_stream_config via kDramUtilToCyclesMap.
-    uint32_t eth_noc_wait_cycles = 0;
+    // dram_util_pct by setup_dram_stream_config via kDramUtilToCyclesMap.
+    uint32_t dram_noc_wait_cycles = 0;
 
     // When true, compute kernels perform a super-sync barrier at program start.
     bool super_sync = false;
@@ -222,8 +224,8 @@ static MaxUtilConfig full_grid_config(
     cfg.num_wl_loops = num_wl_loops;
     cfg.num_slow_wl_loops = num_slow_wl_loops;
     cfg.fpu_utilization_pct = get_fpu_utilization_pct();
-    cfg.eth_dram_util_pct = get_dram_utilization_pct();
-    cfg.eth_page_size = get_dram_page_size_bytes();
+    cfg.dram_util_pct = get_dram_utilization_pct();
+    cfg.dram_page_size = get_dram_page_size_bytes();
     cfg.super_sync = super_sync;
     return cfg;
 }
@@ -232,7 +234,7 @@ static MaxUtilConfig full_grid_config(
 // DRAM utilization throttle map
 //
 // Maps DRAM utilization percentage → noc_wait_cycles inserted between
-// consecutive NOC page-read issues in the ETH DRAM streaming kernel.
+// consecutive NOC page-read issues in the DRAM streaming kernel.
 // noc_wait_cycles == 0 means no throttle (maximum DRAM utilization).
 //
 // Values are calibrated on Blackhole p300c against the measured four-bank
@@ -275,16 +277,16 @@ static uint32_t dram_pct_to_noc_wait_cycles(uint32_t pct) {
 }
 
 // ---------------------------------------------------------------------------
-// eth_noc0_coord – translates a logical ETH core to its NOC0 physical
+// tensix_noc0_coord – translates a logical Tensix core to its NOC0 physical
 //   coordinate via the SoC descriptor.
 // dram_noc0_coord – returns the NOC0 physical coordinate of a DRAM bank
 //   (channel) via the SoC descriptor (subchannel 0).
 // ---------------------------------------------------------------------------
 
-static CoreCoord eth_noc0_coord(IDevice* device, const CoreCoord& logical_eth) {
+static CoreCoord tensix_noc0_coord(IDevice* device, const CoreCoord& logical_core) {
     const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(device->id());
     tt::umd::CoreCoord noc0 = soc_desc.translate_coord_to(
-        {logical_eth.x, logical_eth.y, tt::CoreType::ETH, tt::CoordSystem::LOGICAL}, tt::CoordSystem::NOC0);
+        {logical_core.x, logical_core.y, tt::CoreType::TENSIX, tt::CoordSystem::LOGICAL}, tt::CoordSystem::NOC0);
     return {noc0.x, noc0.y};
 }
 
@@ -296,28 +298,24 @@ static CoreCoord dram_noc0_coord(IDevice* device, uint32_t bank_id) {
 }
 
 // ---------------------------------------------------------------------------
-// assign_eth_cores_to_banks – partitions active ETH cores by NOC0 x-coordinate
-// and assigns each to one DRAM bank. NOC0 x < 8 maps to banks 0-3 and NOC0
-// x >= 8 maps to banks 4-7. At most four cores are selected per side.
+// assign_reader_cores_to_banks – picks the Tensix cores that run the DRAM
+// streaming kernel and assigns each to one DRAM bank. Readers come from the
+// first row of the workload grid, partitioned by NOC0 x-coordinate: NOC0 x < 8
+// maps to banks 0-3 and NOC0 x >= 8 maps to banks 4-7. At most four cores are
+// selected per side.
 // ---------------------------------------------------------------------------
 
-static std::vector<std::pair<CoreCoord, uint32_t>> assign_eth_cores_to_banks(IDevice* device) {
-    auto active_eth = device->get_active_ethernet_cores(/*skip_reserved_tunnel_cores=*/true);
+static std::vector<std::pair<CoreCoord, uint32_t>> assign_reader_cores_to_banks(
+    IDevice* device, const MaxUtilConfig& cfg) {
     std::vector<CoreCoord> left_cores;
     std::vector<CoreCoord> right_cores;
-    for (const auto& core : active_eth) {
-        if (eth_noc0_coord(device, core).x < 8) {
-            left_cores.push_back(core);
-        } else {
-            right_cores.push_back(core);
+    for (auto x = cfg.grid_start.x; x <= cfg.grid_end.x; ++x) {
+        const CoreCoord core{x, cfg.grid_start.y};
+        auto& side = tensix_noc0_coord(device, core).x < 8 ? left_cores : right_cores;
+        if (side.size() < 4) {
+            side.push_back(core);
         }
     }
-
-    auto cmp = [](const CoreCoord& a, const CoreCoord& b) { return a.x < b.x || (a.x == b.x && a.y < b.y); };
-    std::sort(left_cores.begin(), left_cores.end(), cmp);
-    std::sort(right_cores.begin(), right_cores.end(), cmp);
-    left_cores.resize(std::min<size_t>(left_cores.size(), 4));
-    right_cores.resize(std::min<size_t>(right_cores.size(), 4));
 
     std::vector<std::pair<CoreCoord, uint32_t>> assignments;
     assignments.reserve(left_cores.size() + right_cores.size());
@@ -331,77 +329,77 @@ static std::vector<std::pair<CoreCoord, uint32_t>> assign_eth_cores_to_banks(IDe
 }
 
 // ---------------------------------------------------------------------------
-// setup_eth_stream_config – configures DRAM buffer and ETH L1 addresses for
-//   the ETH DRAM streaming kernel.
+// setup_dram_stream_config – configures the DRAM buffer and reader L1 staging
+//   address for the DRAM streaming kernel. Must run after
+//   build_prefill_program, which lays out the L1 buffers the staging area
+//   follows.
 //
-// Each selected active ETH core reads from exactly one DRAM bank so that
-// summing per-core bandwidths gives the aggregate ETH-to-DRAM bandwidth.
+// Each reader core reads from exactly one DRAM bank so that summing per-core
+// bandwidths gives the aggregate DRAM read bandwidth.
 //
 // Returns a shared_ptr<Buffer> holding the DRAM staging buffer; the caller
-// must keep this alive until the program finishes.  Returns nullptr when no
-// active Ethernet cores are assignable.
+// must keep this alive until the program finishes.
 // ---------------------------------------------------------------------------
 
-static shared_ptr<Buffer> setup_eth_stream_config(IDevice* device, MaxUtilConfig& cfg) {
-    auto active_eth = device->get_active_ethernet_cores(/*skip_reserved_tunnel_cores=*/true);
-    auto inactive_eth = device->get_inactive_ethernet_cores();
-
-    log_info(
-        LogTest,
-        "Device {}: ETH cores available: {} active (connected), {} inactive (idle); using active only",
-        device->id(),
-        active_eth.size(),
-        inactive_eth.size());
-
-    auto assignments = assign_eth_cores_to_banks(device);
-    if (assignments.empty()) {
-        log_warning(
-            LogTest, "Device {}: no active ETH cores available – skipping ETH DRAM streaming kernel", device->id());
-        return nullptr;
-    }
+static shared_ptr<Buffer> setup_dram_stream_config(IDevice* device, MaxUtilConfig& cfg) {
+    auto assignments = assign_reader_cores_to_banks(device, cfg);
 
     const auto& hal = MetalContext::instance().hal();
-    cfg.eth_l1_staging_addr = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
-    uint32_t eth_l1_size = hal.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
+    // The staging area follows the buffers build_prefill_program packs from the Tensix L1 unreserved base
+    // (the last one is the 16-byte FPU timing block), aligned to a 64-byte NOC word.
+    TT_FATAL(cfg.l1_fpu_timing_addr != 0, "setup_dram_stream_config must run after build_prefill_program");
+    cfg.dram_l1_staging_addr = (cfg.l1_fpu_timing_addr + 16 + 63) & ~63u;
+    // Same size as the active-ETH L1 region this stream used to stage into, so the DRAM traffic per pass
+    // (and the 1/8 loop ratio below) is unchanged.
+    uint32_t l1_staging_size = hal.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
+    const uint64_t tensix_l1_end =
+        hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED) +
+        hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    TT_FATAL(
+        static_cast<uint64_t>(cfg.dram_l1_staging_addr) + l1_staging_size <= tensix_l1_end,
+        "DRAM streaming L1 staging area [0x{:x}, +{} B) does not fit in Tensix L1 (ends at 0x{:x})",
+        cfg.dram_l1_staging_addr,
+        l1_staging_size,
+        tensix_l1_end);
 
     uint32_t num_banks = static_cast<uint32_t>(device->num_dram_channels());
-    uint32_t page_size_bytes = cfg.eth_page_size;
+    uint32_t page_size_bytes = cfg.dram_page_size;
 
-    cfg.eth_pages_per_bank = (eth_l1_size - kEthL1StagingHeaderBytes) / page_size_bytes;
+    cfg.dram_pages_per_bank = (l1_staging_size - kDramL1StagingHeaderBytes) / page_size_bytes;
 
-    // ETH kernel runs 8x fewer loops than the compute kernel to match duration.
+    // The DRAM streaming kernel runs 8x fewer loops than the compute kernel to match duration.
     // Also scale by utilization percentage to match the compute kernel duration.
-    const uint32_t eth_max_util_loops = std::max(1u, cfg.num_wl_loops / 8);
-    cfg.eth_num_wl_loops = std::max(
+    const uint32_t dram_max_util_loops = std::max(1u, cfg.num_wl_loops / 8);
+    cfg.dram_num_wl_loops = std::max(
         1u,
         static_cast<uint32_t>(
-            static_cast<uint64_t>(eth_max_util_loops) * static_cast<uint64_t>(cfg.eth_dram_util_pct) / 100));
+            static_cast<uint64_t>(dram_max_util_loops) * static_cast<uint64_t>(cfg.dram_util_pct) / 100));
 
-    cfg.eth_noc_wait_cycles = dram_pct_to_noc_wait_cycles(cfg.eth_dram_util_pct);
-    const uint32_t matched_dram_pct = nearest_calibration_pct(kDramUtilToCyclesMap, cfg.eth_dram_util_pct);
+    cfg.dram_noc_wait_cycles = dram_pct_to_noc_wait_cycles(cfg.dram_util_pct);
+    const uint32_t matched_dram_pct = nearest_calibration_pct(kDramUtilToCyclesMap, cfg.dram_util_pct);
     log_info(
         LogTest,
         "DRAM utilization: requested={}%  matched={}%  noc_wait_cycles={}",
-        cfg.eth_dram_util_pct,
+        cfg.dram_util_pct,
         matched_dram_pct,
-        cfg.eth_noc_wait_cycles);
+        cfg.dram_noc_wait_cycles);
 
     log_info(
         LogTest,
-        "Device {}: ETH DRAM streaming – {} active cores (1 bank each), pages_per_bank={}, "
-        "page_size={} B ({}KB), eth_l1_staging_addr=0x{:x}, eth_l1_size={} B",
+        "Device {}: DRAM streaming – {} Tensix reader cores (1 bank each), pages_per_bank={}, "
+        "page_size={} B ({}KB), dram_l1_staging_addr=0x{:x}, l1_staging_size={} B",
         device->id(),
         assignments.size(),
-        cfg.eth_pages_per_bank,
+        cfg.dram_pages_per_bank,
         page_size_bytes,
         page_size_bytes / 1024,
-        cfg.eth_l1_staging_addr,
-        eth_l1_size);
+        cfg.dram_l1_staging_addr,
+        l1_staging_size);
 
     // Buffer spans all 8 banks so every assigned bank_id has pages_per_bank pages.
-    uint32_t total_size = num_banks * cfg.eth_pages_per_bank * page_size_bytes;
+    uint32_t total_size = num_banks * cfg.dram_pages_per_bank * page_size_bytes;
     auto dram_buffer = BufferImpl::create(device, total_size, page_size_bytes, BufferType::DRAM);
-    cfg.eth_dram_buffer_addr = dram_buffer->address();
+    cfg.dram_stream_buffer_addr = dram_buffer->address();
 
     // Populate with a recognisable pattern so DRAM contains live data.
     std::vector<uint32_t> pattern(total_size / sizeof(uint32_t), 0xDEADBEEFu);
@@ -712,54 +710,57 @@ static Program build_program(distributed::MeshDevice& mesh_device, IDevice* devi
         }
     }
 
-    // -- ETH DRAM streaming kernel (one active core per bank) --
-    // Guard: skip when setup_eth_stream_config was not called.
-    if (cfg.eth_dram_buffer_addr != 0) {
-        auto assignments = assign_eth_cores_to_banks(device);
-        if (!assignments.empty()) {
-            std::set<CoreRange> eth_ranges;
-            for (const auto& [core, bank_id] : assignments) {
-                eth_ranges.insert(CoreRange(core, core));
-            }
+    // -- DRAM streaming kernel (one Tensix reader core per bank, second DM processor) --
+    // Guard: skip when setup_dram_stream_config was not called.
+    if (cfg.dram_stream_buffer_addr != 0) {
+        auto assignments = assign_reader_cores_to_banks(device, cfg);
+        std::set<CoreRange> reader_ranges;
+        for (const auto& [core, bank_id] : assignments) {
+            reader_ranges.insert(CoreRange(core, core));
+        }
 
-            EthernetConfig eth_cfg{
-                .eth_mode = Eth::SENDER,
-                .noc = NOC::NOC_0,
-                .processor = DataMovementProcessor::RISCV_0,
+        // RISCV_1 is free in this program (compute is on TRISC, the optional barrier on RISCV_0), and its
+        // default NOC keeps the reader off the NOC the barrier kernel uses.
+        auto reader_kernel = CreateKernel(
+            program,
+            "tests/didt/max_util_workload/kernels/dram_reader.cpp",
+            CoreRangeSet(reader_ranges),
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_1,
+                .noc = NOC::RISCV_1_default,
                 .compile_args =
                     {
-                        cfg.eth_num_wl_loops,
-                        cfg.eth_pages_per_bank,
-                        cfg.eth_page_size,
-                        cfg.eth_noc_wait_cycles,  // 3: noc_wait_cycles (0 = max DRAM util)
+                        cfg.dram_num_wl_loops,
+                        cfg.dram_pages_per_bank,
+                        cfg.dram_page_size,
+                        cfg.dram_noc_wait_cycles,  // 3: noc_wait_cycles (0 = max DRAM util)
                     },
-            };
-            eth_test_common::set_arch_specific_eth_config(eth_cfg);
-            auto eth_kernel = CreateKernel(
-                program, "tests/didt/max_util_workload/kernels/eth_dram_reader.cpp", CoreRangeSet(eth_ranges), eth_cfg);
+            });
 
-            for (uint32_t stream = 0; stream < assignments.size(); ++stream) {
-                const auto& [core, bank_id] = assignments[stream];
-                // Spread concurrent read requests across VCs, matching the
-                // DRAM bandwidth microbenchmark's contention-avoidance strategy.
-                const uint32_t read_vc = stream & 0x3;
-                SetRuntimeArgs(
-                    program, eth_kernel, core, {cfg.eth_dram_buffer_addr, cfg.eth_l1_staging_addr, bank_id, read_vc});
-            }
-
-            log_info(
-                LogTest,
-                "ETH DRAM streaming: {} bank streams, {} enqueues × {} inner iterations "
-                "(compute loops={}, base ratio=1/8, scaled by DRAM utilization), "
-                "{} pages/bank × {} B/page ({}KB)",
-                assignments.size(),
-                cfg.num_iterations,
-                cfg.eth_num_wl_loops,
-                cfg.num_wl_loops,
-                cfg.eth_pages_per_bank,
-                cfg.eth_page_size,
-                cfg.eth_page_size / 1024);
+        for (uint32_t stream = 0; stream < assignments.size(); ++stream) {
+            const auto& [core, bank_id] = assignments[stream];
+            // Spread concurrent read requests across VCs, matching the
+            // DRAM bandwidth microbenchmark's contention-avoidance strategy.
+            const uint32_t read_vc = stream & 0x3;
+            SetRuntimeArgs(
+                program,
+                reader_kernel,
+                core,
+                {cfg.dram_stream_buffer_addr, cfg.dram_l1_staging_addr, bank_id, read_vc});
         }
+
+        log_info(
+            LogTest,
+            "DRAM streaming: {} bank streams, {} enqueues × {} inner iterations "
+            "(compute loops={}, base ratio=1/8, scaled by DRAM utilization), "
+            "{} pages/bank × {} B/page ({}KB)",
+            assignments.size(),
+            cfg.num_iterations,
+            cfg.dram_num_wl_loops,
+            cfg.num_wl_loops,
+            cfg.dram_pages_per_bank,
+            cfg.dram_page_size,
+            cfg.dram_page_size / 1024);
     }
 
     return program;
@@ -971,44 +972,41 @@ static bool log_fpu_utilization(IDevice* device, const MaxUtilConfig& cfg) {
 }
 
 // ---------------------------------------------------------------------------
-// log_eth_bw – reads per-core timing persisted in DRAM and logs bandwidth
+// log_dram_bw – reads per-core timing persisted in DRAM and logs bandwidth
 // ---------------------------------------------------------------------------
 
-static bool log_eth_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_ptr<Buffer>& dram_buffer) {
-    if (cfg.eth_dram_buffer_addr == 0 || dram_buffer == nullptr) {
-        log_info(LogTest, "Device {}: ETH DRAM bandwidth validation skipped (no active ETH streams)", device->id());
+static bool log_dram_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_ptr<Buffer>& dram_buffer) {
+    if (cfg.dram_stream_buffer_addr == 0 || dram_buffer == nullptr) {
+        log_info(LogTest, "Device {}: DRAM bandwidth validation skipped (no DRAM streams)", device->id());
         return true;
     }
 
-    auto assignments = assign_eth_cores_to_banks(device);
-    if (assignments.empty()) {
-        return true;
-    }
+    auto assignments = assign_reader_cores_to_banks(device, cfg);
 
     std::vector<uint32_t> readback;
     slow_dispatch::ReadFromBuffer(*dram_buffer, readback);
 
-    // Each stream reads cfg.eth_pages_per_bank pages from 1 bank per iteration.
+    // Each stream reads cfg.dram_pages_per_bank pages from 1 bank per iteration.
     uint64_t bytes_per_stream =
-        static_cast<uint64_t>(cfg.eth_num_wl_loops) * cfg.eth_pages_per_bank * cfg.eth_page_size;
+        static_cast<uint64_t>(cfg.dram_num_wl_loops) * cfg.dram_pages_per_bank * cfg.dram_page_size;
 
-    // Blackhole's active-ETH wall-clock counter runs in the device AICLK domain.
+    // Blackhole's Tensix wall-clock counter runs in the device AICLK domain.
     // Use the live clock rate because AICLK is DVFS-controlled (800 MHz idle,
     // nominally 1.35 GHz while busy).
-    const double eth_wall_clock_ghz = static_cast<double>(device->get_clock_rate_mhz()) / 1000.0;
+    const double wall_clock_ghz = static_cast<double>(device->get_clock_rate_mhz()) / 1000.0;
 
     double total_bw_bpc = 0.0;  // bytes/cycle
     uint32_t reported = 0;
 
-    for (const auto& [eth_core, bank_id] : assignments) {
-        const size_t timing_offset = static_cast<size_t>(bank_id) * cfg.eth_page_size / sizeof(uint32_t);
+    for (const auto& [reader_core, bank_id] : assignments) {
+        const size_t timing_offset = static_cast<size_t>(bank_id) * cfg.dram_page_size / sizeof(uint32_t);
         if (readback.size() < timing_offset + 4) {
             log_warning(
                 LogTest,
-                "Device {} ETH core ({},{}) bank {} – timing readback too short ({}), skipping",
+                "Device {} reader core ({},{}) bank {} – timing readback too short ({}), skipping",
                 device->id(),
-                eth_core.x,
-                eth_core.y,
+                reader_core.x,
+                reader_core.y,
                 bank_id,
                 readback.size());
             continue;
@@ -1019,10 +1017,10 @@ static bool log_eth_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_p
         if (t1 <= t0) {
             log_warning(
                 LogTest,
-                "Device {} ETH core ({},{}) bank {} – invalid timing (t0={}, t1={}), skipping",
+                "Device {} reader core ({},{}) bank {} – invalid timing (t0={}, t1={}), skipping",
                 device->id(),
-                eth_core.x,
-                eth_core.y,
+                reader_core.x,
+                reader_core.y,
                 bank_id,
                 t0,
                 t1);
@@ -1030,21 +1028,21 @@ static bool log_eth_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_p
         }
         uint64_t cycles = t1 - t0;
         double bw_bpc = static_cast<double>(bytes_per_stream) / static_cast<double>(cycles);
-        double bw_gbps = bw_bpc * eth_wall_clock_ghz;
+        double bw_gbps = bw_bpc * wall_clock_ghz;
         total_bw_bpc += bw_bpc;
         ++reported;
 
-        auto eth_noc0 = eth_noc0_coord(device, eth_core);
+        auto reader_noc0 = tensix_noc0_coord(device, reader_core);
         auto dram_noc0 = dram_noc0_coord(device, bank_id);
         log_info(
             LogTest,
-            "Device {} ETH ({},{}) [NOC0 ({},{})] → bank {} [NOC0 ({},{})] "
+            "Device {} reader ({},{}) [NOC0 ({},{})] → bank {} [NOC0 ({},{})] "
             "BW: {:.3f} bytes/cycle  {:.2f} GB/s  ({} bytes, {} cycles)",
             device->id(),
-            eth_core.x,
-            eth_core.y,
-            eth_noc0.x,
-            eth_noc0.y,
+            reader_core.x,
+            reader_core.y,
+            reader_noc0.x,
+            reader_noc0.y,
             bank_id,
             dram_noc0.x,
             dram_noc0.y,
@@ -1057,13 +1055,13 @@ static bool log_eth_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_p
     if (reported > 0) {
         log_info(
             LogTest,
-            "Device {}: aggregate ETH-to-DRAM BW ({} banks): {:.3f} bytes/cycle  {:.2f} GB/s  "
-            "(@ {:.2f} GHz ETH wall clock)",
+            "Device {}: aggregate DRAM read BW ({} banks): {:.3f} bytes/cycle  {:.2f} GB/s  "
+            "(@ {:.2f} GHz wall clock)",
             device->id(),
             reported,
             total_bw_bpc,
-            total_bw_bpc * eth_wall_clock_ghz,
-            eth_wall_clock_ghz);
+            total_bw_bpc * wall_clock_ghz,
+            wall_clock_ghz);
     }
     return reported == assignments.size();
 }
@@ -1091,8 +1089,8 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
 
     log_info(LogTest, "Pre-fill phase complete");
 
-    // Set up ETH DRAM streaming (active ETH cores only); keep buffer alive until Finish.
-    auto eth_dram_buf = setup_eth_stream_config(device, cfg);
+    // Set up DRAM streaming; keep buffer alive until Finish.
+    auto dram_stream_buf = setup_dram_stream_config(device, cfg);
 
     // Phase 2: Build and run main program, optionally interleaved with slow cos.
     auto mesh_workload = distributed::MeshWorkload();
@@ -1122,8 +1120,8 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
     log_output_hashes(device, cfg);
     bool valid_fpu_timing = log_fpu_utilization(device, cfg);
 
-    // Report per-ETH-core DRAM bandwidth after the program completes.
-    bool valid_eth_timing = log_eth_bw(device, cfg, eth_dram_buf);
+    // Report per-reader-core DRAM bandwidth after the program completes.
+    bool valid_dram_timing = log_dram_bw(device, cfg, dram_stream_buf);
 
     log_info(
         LogTest,
@@ -1139,12 +1137,10 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
         cfg.num_wl_loops,
         cfg.num_slow_wl_loops);
 
-    return valid_compute_output && valid_fpu_timing && valid_eth_timing;
+    return valid_compute_output && valid_fpu_timing && valid_dram_timing;
 }
 
-/// Runs the workload on every unit-mesh device simultaneously. Active Ethernet
-/// link cores are reserved by a full-system mesh, so each device must use the
-/// same isolated unit-mesh setup as the active-ETH API tests.
+/// Runs the workload on every unit-mesh device simultaneously.
 static bool run_all_devices(
     const std::vector<shared_ptr<distributed::MeshDevice>>& mesh_devices,
     uint32_t num_tiles,
@@ -1156,7 +1152,7 @@ static bool run_all_devices(
         shared_ptr<distributed::MeshDevice> mesh_device;
         IDevice* device;
         MaxUtilConfig cfg;
-        shared_ptr<Buffer> eth_dram_buffer;
+        shared_ptr<Buffer> dram_stream_buffer;
         std::unique_ptr<distributed::MeshWorkload> main_workload;
         std::unique_ptr<distributed::MeshWorkload> slow_workload;
     };
@@ -1179,7 +1175,7 @@ static bool run_all_devices(
         distributed::Finish(cq);
         log_info(LogTest, "Pre-fill complete: device={}", device->id());
 
-        auto eth_dram_buffer = setup_eth_stream_config(device, cfg);
+        auto dram_stream_buffer = setup_dram_stream_config(device, cfg);
         auto main_workload = std::make_unique<distributed::MeshWorkload>();
         main_workload->add_program(target, build_program(*mesh_device, device, cfg));
         std::unique_ptr<distributed::MeshWorkload> slow_workload;
@@ -1188,7 +1184,12 @@ static bool run_all_devices(
             slow_workload->add_program(target, build_slow_cos_program(*mesh_device, cfg));
         }
         runs.push_back(DeviceRun{
-            mesh_device, device, cfg, std::move(eth_dram_buffer), std::move(main_workload), std::move(slow_workload)});
+            mesh_device,
+            device,
+            cfg,
+            std::move(dram_stream_buffer),
+            std::move(main_workload),
+            std::move(slow_workload)});
         log_info(LogTest, "Main program ready: device={}", device->id());
     }
 
@@ -1218,18 +1219,18 @@ static bool run_all_devices(
         distributed::Finish(run.mesh_device->mesh_command_queue());
     }
 
-    // Report FPU utilization and per-ETH-core DRAM bandwidth for every device.
+    // Report FPU utilization and per-reader-core DRAM bandwidth for every device.
     bool valid_compute_output = true;
     bool valid_fpu_timing = true;
-    bool valid_eth_timing = true;
+    bool valid_dram_timing = true;
     for (const auto& run : runs) {
         valid_compute_output &= validate_compute_output(run.device, run.cfg);
         log_output_hashes(run.device, run.cfg);
         valid_fpu_timing &= log_fpu_utilization(run.device, run.cfg);
-        valid_eth_timing &= log_eth_bw(run.device, run.cfg, run.eth_dram_buffer);
+        valid_dram_timing &= log_dram_bw(run.device, run.cfg, run.dram_stream_buffer);
     }
 
-    return valid_compute_output && valid_fpu_timing && valid_eth_timing;
+    return valid_compute_output && valid_fpu_timing && valid_dram_timing;
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,8 +1273,8 @@ void max_util_smoke(const shared_ptr<distributed::MeshDevice>& mesh_device) {
     cfg.num_iterations = 1;
     cfg.num_wl_loops = 1;
     cfg.fpu_utilization_pct = get_fpu_utilization_pct();
-    cfg.eth_dram_util_pct = get_dram_utilization_pct();
-    cfg.eth_page_size = get_dram_page_size_bytes();
+    cfg.dram_util_pct = get_dram_utilization_pct();
+    cfg.dram_page_size = get_dram_page_size_bytes();
     cfg.super_sync = get_super_sync();
     EXPECT_TRUE(run_single_device(mesh_device, cfg));
 }

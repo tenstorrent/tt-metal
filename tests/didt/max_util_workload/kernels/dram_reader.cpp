@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// ETH DRAM streaming kernel: each ETH core reads from exactly ONE assigned DRAM
-// bank into ETH L1, times the run, and writes start/end wall-clock timestamps
-// to the first 16 bytes of the assigned bank's DRAM region. Persisting the
-// timing in DRAM is necessary because active-ETH L1 is reclaimed by firmware
-// after the kernel exits.
+// DRAM streaming kernel: runs on the second data-movement processor of a
+// Tensix core, next to the compute kernel. Each reader core reads from exactly
+// ONE assigned DRAM bank into its own L1, times the run, and writes start/end
+// wall-clock timestamps to the first 16 bytes of the assigned bank's DRAM
+// region, where the host reads them back.
 //
 // One bank per core means summing per-core bandwidths gives total DRAM bandwidth.
 //
@@ -18,14 +18,13 @@
 //                          0 = no throttle (maximum DRAM utilization)
 //
 // Runtime args (indices 0..3):
-//   0: dram_src_addr       – base DRAM buffer address (interleaved across banks)
-//   1: eth_l1_staging_addr – ETH L1 unreserved base; first 64 bytes are reserved
-//   2: bank_id             – which DRAM bank this core is assigned to
-//   3: read_vc             – static NOC request VC for this stream
+//   0: dram_src_addr   – base DRAM buffer address (interleaved across banks)
+//   1: l1_staging_addr – L1 staging base; first 64 bytes are reserved
+//   2: bank_id         – which DRAM bank this core is assigned to
+//   3: read_vc         – static NOC request VC for this stream
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "internal/ethernet/tt_eth_api.h"
 
 void kernel_main() {
     constexpr uint32_t num_loops = get_compile_time_arg_val(0);
@@ -34,16 +33,16 @@ void kernel_main() {
     constexpr uint32_t noc_wait_cycles = get_compile_time_arg_val(3);
 
     const uint32_t dram_src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t eth_l1_staging_addr = get_arg_val<uint32_t>(1);
+    const uint32_t l1_staging_addr = get_arg_val<uint32_t>(1);
     const uint32_t bank_id = get_arg_val<uint32_t>(2);
     const uint32_t read_vc = get_arg_val<uint32_t>(3);
 
     // The first 16 bytes hold timing output. Start data at the next 64-byte
     // NOC-word boundary; unaligned Blackhole read destinations truncate the
     // tail of each transaction.
-    volatile tt_l1_ptr uint32_t* timing_out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eth_l1_staging_addr);
+    volatile tt_l1_ptr uint32_t* timing_out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_staging_addr);
     constexpr uint32_t l1_staging_header_bytes = 64;
-    const uint32_t l1_data_addr = eth_l1_staging_addr + l1_staging_header_bytes;
+    const uint32_t l1_data_addr = l1_staging_addr + l1_staging_header_bytes;
 
     // Compute the NOC address for this core's assigned DRAM bank once.
     // bank_to_dram_offset[bank_id] is added inside get_noc_addr_from_bank_id.
@@ -53,7 +52,7 @@ void kernel_main() {
     // the state only needs to be re-set if the source NOC address changes.
     noc_async_read_one_packet_set_state<true>(bank_noc_base, page_size_bytes, read_vc);
 
-    uint64_t t0 = eth_read_wall_clock();
+    uint64_t t0 = get_timestamp();
 
     for (uint32_t iter = 0; iter < num_loops; iter++) {
         uint32_t dst = l1_data_addr;
@@ -70,18 +69,16 @@ void kernel_main() {
                 }
             }
         }
-        // Active-ETH kernels must service base-firmware routing while waiting.
-        eth_noc_async_read_barrier();
+        noc_async_read_barrier();
     }
 
-    uint64_t t1 = eth_read_wall_clock();
+    uint64_t t1 = get_timestamp();
 
     // Persist t0 and t1 as lo/hi uint32_t pairs in the assigned DRAM bank.
-    // The host cannot read these reliably from active-ETH L1 after completion.
     timing_out[0] = static_cast<uint32_t>(t0 & 0xFFFFFFFFu);
     timing_out[1] = static_cast<uint32_t>(t0 >> 32);
     timing_out[2] = static_cast<uint32_t>(t1 & 0xFFFFFFFFu);
     timing_out[3] = static_cast<uint32_t>(t1 >> 32);
-    noc_async_write(eth_l1_staging_addr, bank_noc_base, 16);
-    eth_noc_async_write_barrier();
+    noc_async_write(l1_staging_addr, bank_noc_base, 16);
+    noc_async_write_barrier();
 }
