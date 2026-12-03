@@ -186,6 +186,14 @@ def composed_flags(environ=None):
                 "Phase B: a resumed zone at the request's start reads the restored decoder carry (tail row 6)",
             ),
             (
+                "DSV41_APC_PAGED_XROW",
+                "1",
+                "Phase B: cross-row hits (PoneXrow, d2d rows mode, built by PoneApc.build before rel7's capture); apc 12-03 23:19Z: g4b lost "
+                "5.71 % of prompt tokens to busy home rows with them off (replay 94.82 -> 97.40 % on)",
+            ),
+            ("DSV41_APC_PAGED_XROW_MIN", "2048", "Phase B: the catalog's cross-row minimum hit"),
+            ("DSV41_APC_PAGED_XROW_MAX", "1048576", "Phase B: the catalog's cross-row maximum hit (1M per user)"),
+            (
                 "PONE_WIRE_RESUME_EAGER_CHUNKS",
                 "0",
                 "Phase B: a resumed / unparked request's chunks replay from h + 1 (TraceKey.win keys the chunk at h apart; pb6 / pb7 [M .46]: "
@@ -214,9 +222,14 @@ def composed_flags(environ=None):
 # (PoneXrow and rel7's d2d buffers are not composed yet); rel7's prefill-only unified expert copy costs DRAM P needs (P reads the decode
 # ring tensors: audit-base's single-process config).
 PHASE_A_FORCE = (
+    # (Phase A only: dropped under PONE_WIRE_RESUME=1, where cross-row hits are composed on (apc 12-03 23:19Z: g4b's busy-row losses))
     ("DSV41_APC_PAGED_XROW", "0", "Phase A plans no hits: no cross-row copies"),
     ("DSV41_UNI_COPY_LAYERS", "", "rel7's prefill-only expert copy off (P reads the decode ring tensors)"),
 )
+
+
+# forces of PHASE_A_FORCE that Phase B (PONE_WIRE_RESUME=1) does not apply
+PHASE_B_DROPS_FORCE = ("DSV41_APC_PAGED_XROW",)
 
 
 # a value the composed path cannot run with (refused when set explicitly)
@@ -240,7 +253,10 @@ def compose_env(environ=None, log=print):
             env[name] = val
             done[name] = val
     forced = {}
+    phase_b = env.get("PONE_WIRE_RESUME", "0") == "1"
     for name, val, why in PHASE_A_FORCE:
+        if phase_b and name in PHASE_B_DROPS_FORCE:
+            continue
         if env.get(name, val) != val:
             forced[name] = (env[name], val)
         env[name] = val
@@ -995,8 +1011,11 @@ class PoneBackend:
         n = self.TRACE_REQUEST or 3 * self.csize + self.csize // 2
         rt.ptrace_capture = True
         p0 = self.stats.get("parks", 0)
+        # (PONE_WIRE_CAPTURE_RESUME=1, default off until its device check: the capture's junk request parks / unparks so the resumed class
+        # is captured too)
+        cap_resume = os.environ.get("PONE_WIRE_CAPTURE_RESUME", "0") == "1"
         try:
-            self.warm(user, sizes=(n,), park=True)
+            self.warm(user, sizes=(n,), park=cap_resume)
         finally:
             rt.ptrace_capture = False
             pt.freeze()

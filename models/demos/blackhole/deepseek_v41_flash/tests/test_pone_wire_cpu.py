@@ -494,6 +494,14 @@ def test_compose_env_off_and_on(env):
     e4 = {"DSV41_APC_PAGED_XROW": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
     PW.compose_env(e4, log=lines.append)
     assert e4 == {"DSV41_APC_PAGED_XROW": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
+    # Phase B (apc 12-03 23:19Z): the XROW=0 force is dropped, cross-row hits composed on with the catalog's bounds (an explicit value wins)
+    e5 = {"DSV41_PONE": "1", "PONE_WIRE_RESUME": "1", "DSV41_UNI_COPY_LAYERS": "auto"}
+    PW.compose_env(e5, log=lambda s: None)
+    assert (e5["DSV41_APC_PAGED_XROW"], e5["DSV41_APC_PAGED_XROW_MIN"], e5["DSV41_APC_PAGED_XROW_MAX"]) == ("1", "2048", "1048576")
+    assert e5["DSV41_UNI_COPY_LAYERS"] == ""  # (the other Phase A force stays)
+    e6 = {"DSV41_PONE": "1", "PONE_WIRE_RESUME": "1", "DSV41_APC_PAGED_XROW": "1", "DSV41_APC_PAGED_XROW_MAX": "65536"}
+    PW.compose_env(e6, log=lambda s: None)
+    assert e6["DSV41_APC_PAGED_XROW"] == "1" and e6["DSV41_APC_PAGED_XROW_MAX"] == "65536"
 
 
 def test_compose_images_on_p(env, expect_error):
@@ -1096,6 +1104,7 @@ def test_capture_traces_captures_the_resumed_class_in_phase_b(env, monkeypatch):
     runs while the runtime captures, not eager; out["resumed_class"] says so. Phase A: no park (unchanged)."""
     monkeypatch.setenv("PONE_WIRE_RESUME", "1")
     monkeypatch.setenv("PONE_WIRE_RESUME_EAGER_CHUNKS", "0")
+    monkeypatch.setenv("PONE_WIRE_CAPTURE_RESUME", "1")  # (default off until its device check)
     ft, m, p, st, tl, be = mk()
     st.resume_ok = lambda: True
     st.switch_halos = type("H", (), {"held": {}})()
