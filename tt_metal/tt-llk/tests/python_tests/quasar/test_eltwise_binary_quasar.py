@@ -301,6 +301,7 @@ def test_eltwise_binary(
         "test_name": "sources/quasar/eltwise_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop),
             DEST_SYNC(dest_sync),
@@ -329,7 +330,6 @@ def test_eltwise_binary(
                 input_num_tiles_in_block=input_tiles_in_block,
                 output_num_tiles_in_block=output_tiles_in_block,
             ),
-            LOOP_FACTOR(loop_factor),
             UNPACK_TRANS_FACES(Transpose.No),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
         ],

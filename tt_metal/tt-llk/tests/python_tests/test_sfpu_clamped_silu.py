@@ -144,6 +144,7 @@ def _run(
             test_name="sources/sfpu_clamped_silu_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 CLAMPED_SILU_PARAMS(
                     clamped_silu_op=op,
                     clamped_silu_scalar0=scalar0,
@@ -151,7 +152,6 @@ def _run(
                 ),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(1),
             ],
             variant_stimuli=StimuliConfig(

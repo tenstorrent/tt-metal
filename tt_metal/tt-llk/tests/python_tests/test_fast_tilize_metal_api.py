@@ -65,11 +65,10 @@ def _run_fast_tilize_metal_api(
         test_config_kwargs=dict(
             test_name="sources/fast_tilize_metal_api_test.cpp",
             formats=formats,
-            templates=[],
+            templates=[LOOP_FACTOR(1)],
             runtimes=[
                 generate_input_dim(input_dimensions, input_dimensions),
                 TILE_COUNT(tile_count),
-                LOOP_FACTOR(1),
                 NUM_FACES(4),
             ],
             variant_stimuli=StimuliConfig(

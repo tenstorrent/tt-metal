@@ -318,6 +318,7 @@ def test_transpose_dest_quasar(
         "test_name": "sources/quasar/transpose_dest_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             DATA_COPY_TYPE(data_copy_type),
             UNPACKER_ENGINE_SEL(
                 UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
@@ -343,7 +344,6 @@ def test_transpose_dest_quasar(
             NUM_FACES_R_DIM(num_faces_r_dim),
             NUM_FACES_C_DIM(num_faces_c_dim),
             DEST_INDEX(),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

@@ -421,8 +421,8 @@ def test_execute_llk_canonicalizes_loop_factor(monkeypatch):
     )
 
     assert outcome == "outcome"
-    assert not any(isinstance(param, LOOP_FACTOR) for param in captured["templates"])
     loop_factors = [
-        param for param in captured["runtimes"] if isinstance(param, LOOP_FACTOR)
+        param for param in captured["templates"] if isinstance(param, LOOP_FACTOR)
     ]
     assert [param.loop_factor for param in loop_factors] == [7]
+    assert not any(isinstance(param, LOOP_FACTOR) for param in captured["runtimes"])

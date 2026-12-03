@@ -109,7 +109,6 @@ def _run_block_max8(
         params.BLOCK_MAX8_FPU_PARAMS(
             0 if fpu_calls is None else fpu_calls, int(pattern == "denormal")
         ),
-        params.LOOP_FACTOR(loop_factor),
     ]
     config = create_test_or_perf_config(
         is_perf=is_perf,
@@ -117,7 +116,7 @@ def _run_block_max8(
         test_config_kwargs=dict(
             test_name=source,
             formats=formats,
-            templates=[],
+            templates=[params.LOOP_FACTOR(loop_factor)],
             runtimes=runtimes,
             variant_stimuli=StimuliConfig(
                 src,

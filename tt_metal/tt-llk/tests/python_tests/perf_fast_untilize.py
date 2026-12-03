@@ -33,7 +33,7 @@ from helpers.test_variant_parameters import (
     rt_dim=FAST_UNTILIZE_RT_DIMS,
     ct_dim=FAST_UNTILIZE_CT_DIMS,
     dest_sync=FAST_UNTILIZE_DEST_SYNC_MODES,
-    loop_factor=[8, 32, 128],
+    loop_factor=[32],
 )
 def test_perf_fast_untilize(
     perf_report, formats, dest_acc, rt_dim, ct_dim, dest_sync, loop_factor
@@ -45,10 +45,13 @@ def test_perf_fast_untilize(
         "sources/fast_untilize_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
-        templates=[generate_input_dim(dimensions, dimensions), DEST_SYNC(dest_sync)],
+        templates=[
+            LOOP_FACTOR(loop_factor),
+            generate_input_dim(dimensions, dimensions),
+            DEST_SYNC(dest_sync),
+        ],
         runtimes=[
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(loop_factor),
             NUM_GUARD_TILES(0),
         ],
         variant_stimuli=StimuliConfig(

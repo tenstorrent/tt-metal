@@ -238,6 +238,7 @@ def _run_reduce_test(
         "test_name": "sources/reduce_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop_mapping[reduce_dim], pool_type=pool_type),
             MATH_FIDELITY(math_fidelity),
         ],
@@ -254,7 +255,6 @@ def _run_reduce_test(
             REDUCE_TO_ONE(is_reduce_to_one),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim, scaler_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim, scaler_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

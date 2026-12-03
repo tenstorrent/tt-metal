@@ -150,6 +150,7 @@ def test_perf_matmul(
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
+            LOOP_FACTOR(64),
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
@@ -157,7 +158,6 @@ def test_perf_matmul(
         runtimes=[
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
-            LOOP_FACTOR(64),
             TILE_COUNT(variant_tile_count),
             CRK_TILE_DIMM(dims.ct_dim, dims.rt_dim, dims.kt_dim),
         ],

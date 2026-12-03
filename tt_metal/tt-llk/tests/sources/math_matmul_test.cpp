@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool PARTIAL_FACE_A = params.PARTIAL_FACE_A;
     const bool PARTIAL_FACE_B = params.PARTIAL_FACE_B;
 
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const std::uint32_t num_faces_A        = params.num_faces_A;
@@ -138,7 +137,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const bool PARTIAL_FACE_MATH = params.PARTIAL_FACE_MATH;
 
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const int DST_INDEX                    = params.DST_INDEX;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
 
@@ -235,7 +233,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t in0_tile_r_dim     = params.in0_tile_r_dim;
     const bool PARTIAL_FACE_PACK           = params.PARTIAL_FACE_PACK;
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_PACK     = params.TILE_SIZE_PACK;
     const int num_faces                    = params.num_faces;
     const int DST_INDEX                    = params.DST_INDEX;

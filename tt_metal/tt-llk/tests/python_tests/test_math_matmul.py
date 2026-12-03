@@ -402,6 +402,7 @@ def run_math_matmul(
             "sources/math_matmul_test.cpp",
             formats,
             templates=[
+                LOOP_FACTOR(1),
                 STOCHASTIC_ROUNDING(matmul_config.stochastic_rnd),
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle),
@@ -412,7 +413,6 @@ def run_math_matmul(
             runtimes=[
                 TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
                 NUM_BLOCKS(num_blocks),
-                LOOP_FACTOR(1),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
                 UNPACK_TRANS_FACES(transpose),

@@ -202,6 +202,7 @@ def test_pack_l1_acc_quasar(
         "test_name": "sources/quasar/pack_l1_acc_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             DEST_SYNC(dest_sync),
         ],
         "runtimes": [
@@ -220,7 +221,6 @@ def test_pack_l1_acc_quasar(
             ),
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=FACE_C_DIM),
             RELU_CONFIG(ReluConfig.NoRelu.value),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

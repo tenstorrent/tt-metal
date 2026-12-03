@@ -286,6 +286,7 @@ def test_perf_math_matmul(
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
+            LOOP_FACTOR(128),
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
@@ -325,7 +326,6 @@ def test_perf_math_matmul(
             # TILE_LOOP mean/median/max on a WH card (counters off).  Every
             # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
             # factoring path remains exercised.
-            LOOP_FACTOR(128),
         ],
         variant_stimuli=StimuliConfig(
             None,

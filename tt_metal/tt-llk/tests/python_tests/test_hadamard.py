@@ -108,11 +108,12 @@ def _config(
         test_name="sources/hadamard_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(1),
             HADAMARD(hadamard_normalize=normalize, h16_tile_index=h16_tile_index),
             MATH_FIDELITY(fidelity),
             DEST_SYNC(dest_sync),
         ],
-        runtimes=[LOOP_FACTOR(1), TILE_COUNT(num_tiles), NUM_FACES(1, 1, 1)],
+        runtimes=[TILE_COUNT(num_tiles), NUM_FACES(1, 1, 1)],
         variant_stimuli=StimuliConfig(
             torch.cat(h16_tiles),
             formats.input_format,
