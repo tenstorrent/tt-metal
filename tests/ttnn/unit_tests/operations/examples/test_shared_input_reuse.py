@@ -13,6 +13,12 @@ ttnn/ttnn/operations/examples/shared_input_reuse/README.md.
         tests/ttnn/unit_tests/operations/examples/test_shared_input_reuse.py::test_shared_input_reuse_correctness
     scripts/run_safe_pytest.sh --run-all \\
         tests/ttnn/unit_tests/operations/examples/test_shared_input_reuse.py::test_shared_input_reuse_device_perf
+
+test_shared_input_reuse_device_perf only logs its table unless SIR_REPORT names a Markdown file to write.
+The resident-window sweep is an opt-in measurement sweep:
+
+    SIR_SWEEPS=1 scripts/run_safe_pytest.sh --run-all \\
+        tests/ttnn/unit_tests/operations/examples/test_shared_input_reuse.py::test_shared_input_reuse_window_sweep
 """
 
 import os
@@ -31,8 +37,20 @@ import torch
 import ttnn
 from ttnn.operations.examples.shared_input_reuse import shared_input_reuse, VARIANTS
 from ttnn.operations.examples.shared_input_reuse.shared_input_reuse import create_program_descriptor
+from ttnn.operations.examples.shared_input_reuse import WINDOW_VARIANTS
+from ttnn.operations.examples.shared_input_reuse.resident_window import (
+    create_window_program_descriptor,
+    window_rectangle,
+)
 
 from loguru import logger
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
+    check_regime,
+    interleaved_ns,
+    read_kernel_ns,
+    require_cores,
+    sweep_gate,
+)
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
 TILE = 32
@@ -46,12 +64,10 @@ NUM_CHUNKS = int(os.environ.get("SIR_CHUNKS", "19"))
 N_WARMUP = 3
 N_PROFILE_ITERS = int(os.environ.get("SIR_TRIALS", "10"))
 _INNER = 5
-REPORT_PATH = os.environ.get(
-    "SIR_REPORT",
-    str(Path(__file__).resolve().parents[5] / "ttnn/ttnn/operations/examples/shared_input_reuse/report.md"),
-)
+# test_shared_input_reuse_device_perf writes its Markdown report only when SIR_REPORT names a path (the CLI's
+# --report); by default it only logs, so a plain run never rewrites the committed report.md.
+REPORT_PATH = os.environ.get("SIR_REPORT", "")
 PCC = 0.99
-_DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 
 
 def _num_cores(device):
@@ -80,31 +96,16 @@ def _make_output(device, n):
     )
 
 
-def _read_kernel_ns(device):
-    ttnn.ReadDeviceProfiler(device)
-    per_chip = ttnn.get_latest_programs_perf_data()
-    total, found = 0.0, False
-    for programs in (per_chip or {}).values():
-        for program in programs:
-            results = getattr(program, "program_analyses_results", None) or {}
-            entry = results.get(_DURATION_KEY)
-            if entry is None:
-                continue
-            total += float(entry.duration)
-            found = True
-    return total if found else None
-
-
 def _measure_ns(device, run_fn):
     for _ in range(N_WARMUP):
         run_fn()
     ttnn.synchronize_device(device)
-    _read_kernel_ns(device)
+    read_kernel_ns(device)
     samples = []
     for _ in range(N_PROFILE_ITERS):
         for _ in range(_INNER):
             run_fn()
-        total = _read_kernel_ns(device)
+        total = read_kernel_ns(device)
         if total is None:
             return None, None
         samples.append(total / _INNER)
@@ -183,8 +184,8 @@ def test_shared_input_reuse_device_perf(device):
         assert med is not None, f"profiler produced no data for {variant}"
         ns[variant] = (med, std)
 
-    (bm, bs) = ns["per_core_dram"]
-    (mm, msd) = ns["mcast"]
+    bm, bs = ns["per_core_dram"]
+    mm, msd = ns["mcast"]
     ratio = bm / mm if mm else float("nan")
     lines = [
         "",
@@ -217,8 +218,320 @@ def test_shared_input_reuse_device_perf(device):
         f"| per_core_dram | {bm:.1f} | {bs:.1f} | 1.00x |",
         f"| mcast | {mm:.1f} | {msd:.1f} | {ratio:.2f}x |",
     ]
+    if not REPORT_PATH:
+        return
     try:
         Path(REPORT_PATH).write_text("\n".join(md) + "\n")
         logger.info(f"[shared_input_reuse] wrote {REPORT_PATH}")
     except OSError as e:
         logger.warning(f"[shared_input_reuse] could not write report: {e}")
+
+
+# Regimes: interleaved A,B,A,B... trials per variant (each trial = _INNER launches), verdict from
+# `perf_test_utils.check_regime`.
+_REGIME_TRIALS = max(7, N_PROFILE_ITERS)
+
+# Streamed shared input: ("stream", chunk_rows, d_cols, num_chunks). All shapes are bf16 tiles; the worker
+# rectangle is 2 x grid_x Tensix cores (16 on Wormhole B0 n150, 22 on Blackhole p150b 11x10), injector at (0,0),
+# so these regimes build on any grid.
+#   helps:          64-tile chunks (131072 B per multicast), 1216 tiles total
+#   measure:        16-tile chunks, same 1216 tiles: loses on WH B0, wins on BH, so only logged
+#   8-tile chunks (16384 B per multicast): does_not_help on BH p150b 11x10 (0.85x); logged on WH B0 (0.82x),
+#                   where it keeps the "measure" kind its id carries
+#   does_not_help:  1-tile chunks (2048 B per multicast, d_cols = 1), SAME 1216 tiles total
+# Resident window: ("window", num_cores, window_tiles, tile_rows_per_core, chunk_tiles, lever). num_cores None =
+# the whole compute grid (110 Tensix cores on BH p150b 11x10); a fixed count skips on a grid with fewer Tensix
+# cores.
+# The baseline is always `per_core`; r = window bytes / x bytes per Tensix core = 1 / tile_rows_per_core.
+#   helps:          full grid, 128-tile (256 KB) window, 2 tile-rows of x per Tensix core (r = 0.5)
+#   does_not_help:  full grid, 8-tile (16 KB) window, 8 tile-rows per Tensix core (r = 0.125)
+#   does_not_help:  32 Tensix cores, 128-tile window, 8 tile-rows per Tensix core (r = 0.125)
+#   does_not_help:  lockstep_mcast with 1-tile chunks (a handshake per tile), where oneshot_mcast helps
+# The last field is the speedup (baseline ns / lever ns) measured per architecture, from the comment beside
+# the regime, README.md and report.md; a (low, high) pair spans the runs measured (BH: BH p150b, 11x10 = 110
+# Tensix cores, bh-50-special-adamjanovic-for-reservation-188663, 1350 MHz, min-max over 3 passes of this
+# test; WH: the runs in README.md). The bound
+# each regime is asserted against is derived from the number for the architecture it runs on
+# (`perf_test_utils.regime_bound`): "helps" asserts half the measured gain but never closer than 10% to the
+# measurement; "does_not_help" asserts <= max(1.0, 1.10 x the highest measured value). An architecture with no
+# number (Wormhole for every window regime) is logged, not asserted; `measure` regimes always only log. A missed
+# bound is re-measured once and re-checked on the pooled samples.
+_REGIME_CASES = [
+    pytest.param(
+        ("stream", 16, 4, 19), "helps", {"wh": (1.32, 1.34), "bh": (1.75, 1.76)}, id="helps_chunk64tiles_1216tiles"
+    ),  # WH 1.34x, BH 1.75x
+    pytest.param(
+        ("stream", 4, 4, 76), "measure", {"wh": 0.93, "bh": (1.22, 1.23)}, id="measure_chunk16tiles_1216tiles"
+    ),  # WH 0.93x, BH 1.22x
+    pytest.param(
+        ("stream", 2, 4, 152),
+        {"bh": "does_not_help", "wh": "measure"},
+        {"wh": 0.82, "bh": (0.85, 0.86)},
+        id="measure_chunk8tiles_1216tiles",
+    ),  # WH 0.82x, BH 0.85x
+    pytest.param(
+        ("stream", 1, 1, 1216), "does_not_help", {"wh": 0.70, "bh": 0.63}, id="does_not_help_chunk1tile_1216tiles"
+    ),  # WH 0.70x, BH 0.63x
+    pytest.param(
+        ("window", None, 128, 2, 32, "oneshot_mcast"),
+        "helps",
+        {"bh": 1.16, "wh": 1.12},
+        id="window_helps_fullgrid_w128_r050",
+    ),  # BH 1.16x
+    pytest.param(
+        ("window", None, 8, 8, 32, "oneshot_mcast"),
+        "does_not_help",
+        {"bh": 0.97, "wh": (0.98, 1.00)},
+        id="window_does_not_help_fullgrid_w8_r0125",
+    ),  # BH 0.97x
+    pytest.param(
+        ("window", 32, 128, 8, 32, "oneshot_mcast"),
+        "does_not_help",
+        {"bh": (1.00, 1.01), "wh": 1.06},
+        id="window_does_not_help_32cores_w128_r0125",
+    ),  # BH 1.01x
+    pytest.param(
+        ("window", None, 32, 2, 1, "lockstep_mcast"),
+        "does_not_help",
+        {"bh": 0.73, "wh": 0.87},
+        id="window_does_not_help_lockstep_chunk1",
+    ),  # BH 0.73x
+]
+
+
+def _stream_regime(device, chunk_rows, d_cols, num_chunks):
+    n = _num_cores(device)
+    s_kv = num_chunks * chunk_rows * TILE
+    x = torch.ones(s_kv, d_cols * TILE, dtype=torch.float32)
+    tt_x = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    tt_out = _make_output(device, n)
+
+    # Correctness: both variants must deliver identical per-Tensix-core sums.
+    outs = {}
+    fns = {}
+    for variant in VARIANTS:
+        desc = create_program_descriptor(tt_x, tt_out, variant=variant, chunk_rows=chunk_rows)
+        fns[variant] = lambda x=tt_x, o=tt_out, d=desc: ttnn.generic_op([x, o], d)
+        outs[variant] = ttnn.to_torch(fns[variant]() or tt_out).to(torch.float32)
+    assert_with_pcc(outs["per_core_dram"], outs["mcast"], 0.9999)
+
+    chunk_tiles = chunk_rows * d_cols
+    desc = (
+        f"{n} Tensix cores, {num_chunks * chunk_tiles} tiles total in {num_chunks} chunks of {chunk_tiles} tiles "
+        f"({chunk_tiles * 2048} B/chunk)"
+    )
+    return fns, "per_core_dram", "mcast", desc
+
+
+def _window_regime(device, num_cores, window_tiles, tile_rows_per_core, chunk_tiles, lever):
+    if num_cores is not None:
+        require_cores(device, num_cores, what=f"a {num_cores}-Tensix-core window regime")
+    cols, rows_grid = window_rectangle(device, num_cores)
+    n = cols * rows_grid
+    rows = n * tile_rows_per_core * TILE
+    tt_x, tt_w, tt_out, expected = _window_tensors(device, rows, window_tiles)
+    fns = _window_fns(device, tt_x, tt_w, tt_out, ["per_core", lever], num_cores, chunk_tiles)
+    for fn in fns.values():
+        _check_window(fn, tt_out, expected)
+    xbytes = rows * window_tiles * TILE * 2
+    desc = (
+        f"{n} Tensix cores ({cols}x{rows_grid}), window {window_tiles} tiles ({window_tiles * 2048} B) in "
+        f"{chunk_tiles}-tile chunks, x [{rows}, {window_tiles * TILE}] = {xbytes / 2**20:.1f} MiB "
+        f"({tile_rows_per_core} tile-rows per Tensix core, r = {1 / tile_rows_per_core:.3f})"
+    )
+    return fns, "per_core", lever, desc
+
+
+@pytest.mark.parametrize("case,kind,measured", _REGIME_CASES)
+def test_shared_input_reuse_regimes(request, device, case, kind, measured):
+    """When reading a shared input once and multicasting it pays, and when it does not.
+
+    Streamed input (same total stream, different chunk size): the per-chunk mcast handshake (wait for all
+    receivers' acks, then broadcast) has a fixed cost per chunk. With few large chunks it is amortized and the
+    DRAM-read saving wins; with many small chunks the handshake dominates and `mcast` loses to per-Tensix-core
+    reads.
+
+    Resident window (x * w, every Tensix core streams its own rows and needs all of w): a one-shot multicast of
+    w removes (N - 1) copies of the window from DRAM. It pays when the window is a large share of each core's
+    own x bytes (r >= 0.5) and not when it is small (r <= 0.125), whatever the Tensix-core count; a per-chunk
+    handshake (lockstep, 1-tile chunks) costs more than the reads it saves.
+    Asserts against a bound derived from the speedup measured on this architecture (`check_regime`);
+    `measure` regimes and architectures with no measured number are logged only.
+    """
+    if case[0] == "stream":
+        fns, base_name, lever, desc = _stream_regime(device, *case[1:])
+    else:
+        fns, base_name, lever, desc = _window_regime(device, *case[1:])
+
+    def measure():
+        samples = interleaved_ns(device, fns, trials=_REGIME_TRIALS, launches=_INNER, warmup=N_WARMUP)
+        return samples[base_name], samples[lever]
+
+    check_regime(
+        device,
+        request.node.callspec.id,
+        kind,
+        measured,
+        measure,
+        detail=f"{desc} | {base_name} vs {lever}, {_INNER} launches per trial",
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Resident window: every Tensix core streams its OWN rows of x (DRAM-bound read + write) and also needs the
+# same small vector w resident in L1: out = x * w. per_core reads w from DRAM on every Tensix core;
+# oneshot_mcast reads it once and multicasts it (no handshake); lockstep_mcast adds a per-chunk handshake and
+# fetches the whole window before streaming. See README.md, "Second situation".
+# ---------------------------------------------------------------------------------------------------------
+
+
+def _window_tensors(device, rows, window_tiles, seed=0):
+    torch.manual_seed(seed)
+    wdim = window_tiles * TILE
+    x = torch.randn(rows, wdim, dtype=torch.float32).to(torch.bfloat16)
+    w = torch.randn(1, wdim, dtype=torch.float32).to(torch.bfloat16)
+    kw = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    tt_x, tt_w = ttnn.from_torch(x, **kw), ttnn.from_torch(w, **kw)
+    tt_out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([rows, wdim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    return tt_x, tt_w, tt_out, (x.float() * w.float())
+
+
+def _window_rows(stream_bytes, window_tiles, num_cores):
+    """Rows of x (multiple of 32, at least one tile-row per Tensix core) for a stream of ~stream_bytes of x."""
+    tile_rows = max(num_cores, round(stream_bytes / (window_tiles * 2048)))
+    return tile_rows * TILE
+
+
+def _window_fns(device, tt_x, tt_w, tt_out, variants, num_cores, chunk_tiles):
+    fns = {}
+    for variant in variants:
+        desc = create_window_program_descriptor(
+            tt_x, tt_w, tt_out, variant=variant, num_cores=num_cores, chunk_tiles=chunk_tiles
+        )
+        fns[variant] = lambda x=tt_x, w=tt_w, o=tt_out, d=desc: ttnn.generic_op([x, w, o], d)
+    return fns
+
+
+def _check_window(fn, tt_out, expected):
+    fn()
+    got = ttnn.to_torch(tt_out).float()
+    assert_with_pcc(expected, got, 0.999)
+    assert torch.allclose(got, expected, rtol=2e-2, atol=2e-2), f"max abs err {(got - expected).abs().max()}"
+
+
+@pytest.mark.parametrize("variant", WINDOW_VARIANTS)
+@pytest.mark.parametrize(
+    "num_cores,window_tiles,tile_rows_per_core,chunk_tiles",
+    [(None, 40, 2, 32), (16, 1, 3, 32), (32, 256, 1, 32), (64, 33, 5, 8)],
+    ids=["fullgrid_w40_c32", "c16_w1", "c32_w256", "c64_w33_c8"],
+)
+def test_shared_input_reuse_window_correctness(
+    device, variant, num_cores, window_tiles, tile_rows_per_core, chunk_tiles
+):
+    """Every variant computes x * w exactly as torch does, on every Tensix core, including partial chunks."""
+    if num_cores is not None:
+        require_cores(device, num_cores, what=f"window correctness on {num_cores} Tensix cores")
+    cols, rows_grid = window_rectangle(device, num_cores)
+    n = cols * rows_grid
+    rows = (tile_rows_per_core * n + 1) * TILE  # +1 tile-row: an uneven split
+    tt_x, tt_w, tt_out, expected = _window_tensors(device, rows, window_tiles)
+    fns = _window_fns(device, tt_x, tt_w, tt_out, [variant], num_cores, chunk_tiles)
+    _check_window(fns[variant], tt_out, expected)
+    _check_window(fns[variant], tt_out, expected)  # second launch: semaphores and the window start over
+
+
+def _env_list(name, default):
+    return [None if v in ("full", "all") else int(v) for v in os.environ.get(name, default).split(",")]
+
+
+def _measure_window_case(device, num_cores, window_tiles, stream_bytes, variants, chunk, trials, repeats):
+    """Median ns per variant over `repeats` DRAM placements (a pad tensor shifts x/w/out by a different number
+    of pages, one 2048-byte tile each, every time; the A/B windows are interleaved within each placement). Returns
+    ({variant: median ns}, {variant: (min, max) speedup vs variants[0] over placements}, rows)."""
+    cols, rows_grid = window_rectangle(device, num_cores)
+    rows = _window_rows(stream_bytes, window_tiles, cols * rows_grid)
+    per_rep = []
+    for rep in range(repeats):
+        pad = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([TILE * (1 + 37 * rep), TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        tt_x, tt_w, tt_out, expected = _window_tensors(device, rows, window_tiles, seed=rep)
+        fns = _window_fns(device, tt_x, tt_w, tt_out, variants, num_cores, chunk)
+        for fn in fns.values():
+            _check_window(fn, tt_out, expected)  # correctness gate for every variant at every point
+        samples = interleaved_ns(device, fns, trials=trials, launches=_INNER, warmup=N_WARMUP)
+        per_rep.append({k: statistics.median(v) for k, v in samples.items()})
+        for t in (tt_x, tt_w, tt_out, pad):
+            ttnn.deallocate(t)
+    med = {v: statistics.median(r[v] for r in per_rep) for v in variants}
+    spread = {
+        v: (min(r[variants[0]] / r[v] for r in per_rep), max(r[variants[0]] / r[v] for r in per_rep))
+        for v in variants[1:]
+    }
+    return med, spread, rows
+
+
+def _rectangle_fits(device, num_cores):
+    try:
+        window_rectangle(device, num_cores)
+    except ValueError:
+        return False
+    return True
+
+
+@sweep_gate("SIR_SWEEPS")
+def test_shared_input_reuse_window_sweep(device):
+    """Log-only sweep: Tensix cores x window tiles x stream bytes (env SIR_WIN_*; the CLI's --window mode).
+
+    A measurement sweep: skipped unless SIR_SWEEPS=1 (the CLI's --window sets it) or EXAMPLES_SWEEPS=1.
+    Tensix-core counts that do not form a rectangle on this compute grid are left out (and logged)."""
+    cores_list = _env_list("SIR_WIN_CORES", "16,32,64,full")
+    too_big = [c for c in cores_list if not _rectangle_fits(device, c)]
+    if too_big:
+        logger.warning(
+            f"[shared_input_reuse] window sweep: skipping Tensix-core counts {too_big} (do not fit the grid)"
+        )
+    cores_list = [c for c in cores_list if c not in too_big]
+    windows = _env_list("SIR_WIN_TILES", "1,8,32,128,256")
+    streams = [int(float(v) * 2**20) for v in os.environ.get("SIR_WIN_STREAM_MB", "16,64").split(",")]
+    variants = os.environ.get("SIR_WIN_VARIANTS", ",".join(WINDOW_VARIANTS)).split(",")
+    chunk = int(os.environ.get("SIR_WIN_CHUNK", "32"))
+    trials = int(os.environ.get("SIR_TRIALS", "3"))
+    repeats = int(os.environ.get("SIR_WIN_REPEATS", "3"))
+    arch = str(device.arch()).rsplit(".", 1)[-1]
+    lines = [
+        "",
+        f"=== shared_input_reuse resident-window sweep  box={socket.gethostname()}  arch={arch}  chunk={chunk} tiles  "
+        f"median of {repeats} DRAM placements x {trials}x{_INNER} launches  (cores = Tensix cores) ===",
+        f"    {'cores':>5} {'window':>16} {'x MB':>6} {'rows':>8}  "
+        + "  ".join(f"{v:>15}" for v in variants)
+        + "   speedup vs "
+        + variants[0]
+        + " [min-max over placements]   "
+        + variants[0]
+        + " GB/s (x rd+wr)",
+    ]
+    for num_cores in cores_list:
+        cols, rows_grid = window_rectangle(device, num_cores)
+        n = cols * rows_grid
+        for wtiles in windows:
+            for stream in streams:
+                med, spread, rows = _measure_window_case(
+                    device, num_cores, wtiles, stream, variants, chunk, trials, repeats
+                )
+                base = med[variants[0]]
+                xbytes = rows * wtiles * TILE * 2
+                line = (
+                    f"    {n:>5} {wtiles:>5} t {wtiles * 2048:>8} B {xbytes / 2**20:>6.1f} {rows:>8}  "
+                    + "  ".join(f"{med[v]:>12.0f} ns" for v in variants)
+                    + "   "
+                    + " ".join(f"{base / med[v]:.2f}x [{spread[v][0]:.2f}-{spread[v][1]:.2f}]" for v in variants[1:])
+                    + f"   {2 * xbytes / base:.0f}"
+                )
+                lines.append(line)
+                logger.info(line)
+    logger.info("\n".join(lines))
