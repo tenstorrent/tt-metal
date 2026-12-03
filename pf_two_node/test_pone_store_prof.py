@@ -127,6 +127,8 @@ def test_pone_store_prof(mesh_device, device_params, monkeypatch):
         finally:
             store_api.install(prev)
             if arm == "store":
+                if getattr(store, "binding", None) is not None:
+                    store.finish()  # (the request's binding ends, as prefill_store's)
                 store.pool.release(int(user))
                 store.pool.sync_page_table()
             state.free()
