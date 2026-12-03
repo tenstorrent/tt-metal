@@ -14,7 +14,7 @@ from ..chain import Chain, Reg, Registers
 from ..golden import Golden, OpConfig
 
 if TYPE_CHECKING:
-    # Borrowed for the annotation only, since arch imports this module.
+    # Annotation only, since arch imports this module.
     from ..arch import Arch
 
 
@@ -42,18 +42,17 @@ class EltwiseBinaryGolden(Golden):
     def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
         """The src format each operand lands in, as the chain loads it.
 
-        The phase schedule reads these, so it has to agree with the steps the
-        chain actually builds rather than with the L1 formats.
+        The phase schedule reads these, so they have to match the steps the
+        chain builds, not the L1 formats.
         """
         return self._default_src_format(cfg, 0), self._default_src_format(cfg, 1)
 
     def models_fidelity(self, cfg: OpConfig) -> bool:
-        """Whether this op runs the multiply as accumulated partial products.
+        """Whether the multiply runs as accumulated partial products.
 
-        Two questions. Whether the operation is a multiply at all is this
-        op's, since add and subtract are exact. Whether a multiply on these
-        datums decomposes is the FPU's, which needs the input format because
-        an integer datum has no mantissa to slice.
+        Add and subtract are exact, so only a multiply can decompose, and
+        whether it does is the FPU's call: an integer datum has no mantissa
+        to slice.
         """
         return (
             self.operation is MathOperation.Elwmul
@@ -78,8 +77,8 @@ class EltwiseBinaryGolden(Golden):
     def _math_steps(self, chain: Chain, cfg: OpConfig, *, accumulate: bool) -> Chain:
         """The maths for one input tile, appended to `chain`.
 
-        Accumulates into Dest when this tile is not the first of its block, or
-        when a fidelity phase has already written Dest.
+        Accumulates into Dest when this is not the block's first tile, or when
+        a phase has already written Dest.
         """
         if self.models_fidelity(cfg):
             srcA_format, srcB_format = self.src_formats(cfg)
@@ -114,22 +113,21 @@ class EltwiseBinaryGolden(Golden):
     def partial_product(
         self, regs: Registers, *, phase: int, dest_format: Optional[DataFormat] = None
     ) -> torch.Tensor:
-        """One fidelity phase, which the FPU computes whole.
+        """One fidelity phase, computed whole by the FPU.
 
-        All this op contributes is `dest_format`: each product here is a lane
-        result written to Dest, which is why the pre-carry flush applies. A
-        matmul's products never become lane results, so it arranges the halves
-        itself rather than calling this.
+        This op supplies only `dest_format`. Each product here is a lane
+        result written to Dest, so the pre-carry flush applies. A matmul's
+        products never become lane results, so it does not call this.
         """
         return self.blocks.fpu_partial_product(
             regs[Reg.SRC_A], regs[Reg.SRC_B], phase, dest_format
         )
 
     def apply(self, regs: Registers) -> torch.Tensor:
-        """The whole operation in one FPU step, the step that does not split.
+        """The whole operation in one FPU step, with no split.
 
-        Add and subtract always come here, as does a multiply the FPU does not
-        decompose, which today means an integer one.
+        Add and subtract always come here, and so does a multiply the FPU does
+        not decompose, which today means an integer one.
         """
         return self.blocks.fpu_elementwise(
             self.operation, regs[Reg.SRC_A], regs[Reg.SRC_B]

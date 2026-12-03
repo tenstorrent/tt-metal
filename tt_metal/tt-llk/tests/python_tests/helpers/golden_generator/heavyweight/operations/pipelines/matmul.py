@@ -36,9 +36,9 @@ K_FACES = DEFAULT_TILE_R_DIM // K_FACE_DIM
 def _face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
     """``(to_logical, to_face_order)``, each the inverse of the other.
 
-    Captured from an ``arange`` rather than the data, because the helpers cast
-    to the ``stimuli_format``'s dtype and none is wide enough for an integer
-    matmul's accumulator.
+    Built from an ``arange``, not the data. The helpers cast to the
+    ``stimuli_format`` dtype, and none is wide enough for an integer matmul's
+    accumulator.
     """
     index = torch.arange(TILE_DATUMS)
     to_logical = untilize_block(
@@ -55,8 +55,8 @@ def _k_face_indices(k_face: int) -> Tuple[torch.Tensor, torch.Tensor]:
     """Flat indices of the slice each operand contributes to one MVMUL.
 
     ``(srcB columns, srcA rows)``, read straight from the face-ordered
-    register. Slicing the permutation per K face touches half the datums that
-    permuting the whole tile would, for the same result.
+    register. Slicing per K face touches half the datums that permuting the
+    whole tile would.
     """
     to_logical, _ = _face_order_permutation()
     rows = to_logical.reshape(TILE_DIM, TILE_DIM)
@@ -68,8 +68,8 @@ def _k_face_indices(k_face: int) -> Tuple[torch.Tensor, torch.Tensor]:
 def tilize_kwargs() -> dict:
     """Shape arguments for the tilize/untilize helpers, for one full tile.
 
-    Takes no geometry: a matmul here is always one 32x32 tile, and
-    :meth:`MatmulGolden._face_slice` rejects any other shape first.
+    No geometry argument, since a matmul here is always one 32x32 tile and
+    :meth:`MatmulGolden._face_slice` rejects anything else first.
     """
     return dict(
         dimensions=[TILE_DIM, TILE_DIM],
@@ -78,28 +78,26 @@ def tilize_kwargs() -> dict:
 
 
 if TYPE_CHECKING:
-    # Borrowed for the annotation only, since arch imports this module.
+    # Annotation only, since arch imports this module.
     from ..arch import Arch
 
 
 class MatmulGolden(Golden):
     """L1 -> SrcA, L1 -> SrcB -> product -> Dest -> L1.
 
-    A matmul decomposes into fidelity phases like an element-wise multiply,
-    except the partial product is a matrix product. Accumulation is exact
-    within one MVMUL and rounded at every Dest write, and one MVMUL covers
-    only ``D[8,16] += B[8,16] * A[16,16]``, so a 32-wide inner dimension takes
-    two. The chain emits one ``src_to_dest`` per (phase, K face) pair for that
-    reason. See `README.md`, "Accumulation: exact within one MVMUL, rounded at
-    every Dest write".
+    Decomposes into fidelity phases like an element-wise multiply, except the
+    partial product is a matrix product. Accumulation is exact within one
+    MVMUL and rounded at every Dest write, and one MVMUL covers only
+    ``D[8,16] += B[8,16] * A[16,16]``, so a 32-wide K takes two. Hence one
+    ``src_to_dest`` per (phase, K face). See `README.md`, "Accumulation: exact
+    within one MVMUL, rounded at every Dest write".
     """
 
     op_name = "matmul"
 
-    #: Which src register each stimulus lands in, in argument order, so that
-    #: ``run([arg0, arg1])`` gives ``arg0 @ arg1``. Every architecture routes
-    #: the first operand to SrcB and the second to SrcA. See `README.md`,
-    #: "Operand order".
+    #: Which src register each stimulus lands in, so ``run([arg0, arg1])``
+    #: gives ``arg0 @ arg1``. Every architecture puts the first operand in
+    #: SrcB. See `README.md`, "Operand order".
     OPERAND_REGISTERS: Tuple[Reg, Reg] = (Reg.SRC_B, Reg.SRC_A)
 
     def __init__(
@@ -114,8 +112,8 @@ class MatmulGolden(Golden):
     def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
         """The src format each register holds, as ``(srcA, srcB)``.
 
-        The phase schedule is per register, so the operand routing in
-        :attr:`OPERAND_REGISTERS` has to be undone here rather than assumed.
+        The phase schedule is per register, so :attr:`OPERAND_REGISTERS` has
+        to be undone here rather than assumed.
         """
         by_register = {
             register: self._default_src_format(cfg, operand)
@@ -124,10 +122,10 @@ class MatmulGolden(Golden):
         return by_register[Reg.SRC_A], by_register[Reg.SRC_B]
 
     def models_fidelity(self, cfg: OpConfig) -> bool:
-        """Whether this runs the product as accumulated partial products.
+        """Whether the product runs as accumulated partial products.
 
-        The FPU's answer, which needs the input format, since an integer
-        datum has no mantissa to slice.
+        The FPU's call, and it needs the input format: an integer datum has
+        no mantissa to slice.
         """
         return self.blocks.fpu_models_fidelity(cfg.in_formats[0])
 
@@ -168,7 +166,7 @@ class MatmulGolden(Golden):
                         )
                     )
         else:
-            # Still one step per K face: the missing mantissa split is a
+            # Still one step per K face. The missing mantissa split is a
             # separate gap from the Dest rounding between faces.
             for k_face in range(K_FACES):
                 chain.then(
@@ -190,15 +188,14 @@ class MatmulGolden(Golden):
     ) -> torch.Tensor:
         """One operand's window of a K face, as the logical matrix to multiply.
 
-        A src register holds its tile face-ordered, so a plain
-        ``reshape(32, 32)`` is not the logical matrix: row 0 is logical row 0
-        columns 0-15 followed by logical row 1 columns 0-15. The leading
-        entries line up, which is why the wrong answer looks plausible.
-        `index` carries both the rearrangement and the window.
-
-        Rearranges without converting, so an integer register stays integer.
+        A src register holds its tile face-ordered, so ``reshape(32, 32)`` is
+        not the logical matrix: row 0 is logical row 0 columns 0-15 then
+        logical row 1 columns 0-15. The leading entries line up, which is why
+        the wrong answer looks plausible. `index` carries both the
+        rearrangement and the window, and converts nothing, so an integer
+        register stays integer.
         """
-        # Against the full tile, not datums_per_tile(**geometry): the product
+        # Against the full tile, not datums_per_tile(**geometry). The product
         # is 32x32 whatever geometry says, so a partial-face tile fails here
         # rather than deeper inside untilize_block.
         if values.numel() != TILE_DATUMS:
@@ -216,9 +213,9 @@ class MatmulGolden(Golden):
         """The logical result back in face order, which is how Dest holds it.
 
         Keeps the product's own type. An integer matmul accumulates in int64
-        and reaches 2**35, so casting to ``Int32`` here would wrap to a
-        negative before :func:`..storage.to_dest_storage` could saturate it,
-        turning a clamp into a sign flip.
+        and reaches 2**35, so casting to ``Int32`` here would wrap negative
+        before :func:`..storage.to_dest_storage` could saturate it, turning a
+        clamp into a sign flip.
         """
         _, to_face_order = _face_order_permutation()
         return matrix.reshape(-1)[to_face_order]
@@ -230,13 +227,13 @@ class MatmulGolden(Golden):
 
         ``Dest = SrcB @ SrcA``, which with :attr:`OPERAND_REGISTERS` putting
         the first operand in SrcB gives ``arg0 @ arg1``. Both halves have to
-        agree: either one alone transposes the result into something wrong
+        agree, since either alone transposes the result into something wrong
         everywhere but still plausible.
 
-        The one place operand order lives, so a subclass that diverges does
-        not override both the exact and the per-phase paths. `k_face` selects
-        the 16-wide slice of the inner dimension: columns of SrcB, rows of
-        SrcA.
+        The one place operand order lives, so a diverging subclass overrides
+        this rather than both the exact and the per-phase paths. `k_face`
+        picks the 16-wide slice of the inner dimension: columns of SrcB, rows
+        of SrcA.
         """
         b_index, a_index = _k_face_indices(k_face)
         product = self.blocks.fpu_sum_of_products(
@@ -252,11 +249,11 @@ class MatmulGolden(Golden):
     def partial_product(
         self, regs: Registers, *, phase: int, k_face: int, geometry: Dict
     ) -> torch.Tensor:
-        """One fidelity phase: the matrix product of the chosen operand halves.
+        """One fidelity phase, the matrix product of the chosen operand halves.
 
-        The FPU picks the windows. It carries non-finite operands on the
-        first phase and zeroes them on the rest, so an infinity reaches each
-        output position exactly once.
+        The FPU picks the windows. It carries non-finite operands on the first
+        phase and zeroes them on the rest, so an infinity reaches each output
+        position exactly once.
         """
         a, b = self.blocks.fpu_operand_halves(regs[Reg.SRC_A], regs[Reg.SRC_B], phase)
         return self._product(a, b, geometry, k_face)
