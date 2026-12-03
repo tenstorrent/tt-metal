@@ -88,6 +88,7 @@
 #include "tt_metal/jit_build/genfiles.hpp"
 #include "tt_metal/jit_build/jit_build_utils.hpp"
 #include "impl/jit_server/remote_compile_coordinator.hpp"
+#include "common/executor.hpp"
 #include "impl/program/queued_builds.hpp"
 #include "kernel_compile_utils.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
@@ -433,6 +434,46 @@ void submit_remote_kernel_build(RemoteCompileCoordinator& coordinator, const Rem
     });
 }
 
+// The kernels of a stage, prepared for the server on all CPUs: each one's generated files are written and its
+// descriptor is made, which preprocesses every source when TT_METAL_JIT_PREPROCESS is set (~0.1 s a source). Made one
+// at a time, this is most of a stage: the server receives nothing until every kernel is prepared. Each entry holds the
+// kernel's descriptor or the error that stopped it. Runners take the kernels in order, as build_queued_kernels does.
+std::vector<std::variant<KernelCompileDescriptor, std::string>> prepare_remote_kernel_builds(
+    const std::vector<RemoteKernelBuild>& builds) {
+    std::vector<std::variant<KernelCompileDescriptor, std::string>> prepared(builds.size(), std::string{});
+    if (builds.empty()) {
+        return prepared;
+    }
+    std::atomic<size_t> next{0};
+    const auto run = [&]() noexcept {
+        for (size_t i = next.fetch_add(1); i < builds.size(); i = next.fetch_add(1)) {
+            try {
+                generate_kernel_source_files(builds[i]);
+                prepared[i] = build_kernel_descriptor(builds[i]);
+            } catch (const std::exception& e) {
+                prepared[i] = std::string(e.what());
+            } catch (...) {
+                prepared[i] = std::string("an exception that is not a std::exception");
+            }
+        }
+    };
+    const size_t runners = std::min(builds.size() - 1, std::max<size_t>(1, detail::GetExecutor().num_workers()));
+    std::vector<std::shared_future<void>> on_executor;
+    on_executor.reserve(runners);
+    try {
+        for (size_t i = 0; i < runners && next.load() < builds.size(); i++) {
+            on_executor.push_back(detail::async(run));
+        }
+    } catch (...) {
+        // The executor took no more: the runners it has, and this thread, prepare the rest.
+    }
+    run();
+    for (auto& runner : on_executor) {
+        runner.wait();
+    }
+    return prepared;
+}
+
 // The precompiled-kernel policy, for compile() and for a dry run's listing: the directory to load the kernel's
 // binaries from, or nothing when it is to be built. Throws when the policy makes missing binaries an error.
 std::optional<std::string> precompiled_kernel_binaries(
@@ -505,9 +546,9 @@ RemoteKernelBuild remote_build_of(const KernelBuildJob& job) {
         .targets = job.plan.targets};
 }
 
-// The stage of queued builds on the remote compile server, one coordinator per build key. Everything runs on the
-// calling thread: a coordinator's RPC sessions belong to the thread that creates them. A job that cannot be
-// submitted fails alone. finish() throws at the first kernel that failed and drops the binaries of the kernels after
+// The stage of queued builds on the remote compile server, one coordinator per build key. The kernels are prepared on
+// all CPUs (prepare_remote_kernel_builds); the sends and finish() run on the calling thread: a coordinator's RPC
+// sessions belong to the thread that creates them. A job that cannot be prepared or submitted fails alone. finish() throws at the first kernel that failed and drops the binaries of the kernels after
 // it, so after a batch error each job is asked for again, alone: a kernel the batch got is not sent twice, one it
 // dropped comes from the server's cache, and one that does not compile fails with its own message. A retry that fails
 // for another reason than a compile ends the retries, and the jobs left are reported failed with that error.
@@ -523,14 +564,33 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
         std::string batch_error;
         try {
             RemoteCompileCoordinator coordinator(endpoints, build_key, firmware_sources_of(*batch.front()->env));
+            std::vector<const KernelBuildJob*> to_send;
+            std::vector<RemoteKernelBuild> builds;
             for (const KernelBuildJob* job : batch) {
                 try {
-                    const RemoteKernelBuild build = remote_build_of(*job);
+                    RemoteKernelBuild build = remote_build_of(*job);
                     if (remote_kernel_cached(build)) {
                         end_kernel_build(*job, QueuedBuildState::Built, {}, /*built_here=*/false);
                         continue;
                     }
-                    submit_remote_kernel_build(coordinator, build);
+                    to_send.push_back(job);
+                    builds.push_back(std::move(build));
+                } catch (const std::exception& e) {
+                    end_kernel_build(*job, QueuedBuildState::Failed, e.what());
+                } catch (...) {
+                    end_kernel_build(*job, QueuedBuildState::Failed, "an exception that is not a std::exception");
+                }
+            }
+            auto prepared = prepare_remote_kernel_builds(builds);
+            for (size_t i = 0; i < to_send.size(); ++i) {
+                const KernelBuildJob* job = to_send[i];
+                if (const auto* error = std::get_if<std::string>(&prepared[i])) {
+                    end_kernel_build(*job, QueuedBuildState::Failed, *error);
+                    continue;
+                }
+                try {
+                    coordinator.submit(
+                        job->kernel_hash, [&] { return std::move(std::get<KernelCompileDescriptor>(prepared[i])); });
                     submitted.push_back(job);
                 } catch (const std::exception& e) {
                     end_kernel_build(*job, QueuedBuildState::Failed, e.what());
