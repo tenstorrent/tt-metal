@@ -18,13 +18,14 @@
 #include <random>
 #include <set>
 #include <stdexcept>
-#include <tuple>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt_stl/reflection.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/tensor/shape/shape.hpp>
 #include <ttnn/tensor/tensor.hpp>
+#include <tuple>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
