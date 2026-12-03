@@ -945,6 +945,16 @@ def build_backend(m, vision_install=None, log=print):
     max_seq = int(os.environ.get("P7_P_MAXSEQ", "1044480"))
     Cls = _pinproc_cls()
     Cls.vision_install = vision_install
+    # (Phase B: P's own build compiles / warms its chunk with no store installed and no views yet: it runs on its slab history and served
+    # keys; the store's views are attached below and the composed view / store sources switched on before PoneBackend.warm, which builds
+    # the store-path programs (before rel7's captures). pb1 [M .32 15:16Z]: "INDEX_K_SOURCE=store but no store is installed" in compile)
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings as PSET
+
+    phase_b = os.environ.get("PONE_WIRE_RESUME", "0") == "1"
+    pb_env = {k: os.environ.get(k) for k in ("DS41_HISTORY_SRC", "DS41_INDEX_K_SOURCE")} if phase_b else {}
+    if phase_b:
+        os.environ["DS41_HISTORY_SRC"], os.environ["DS41_INDEX_K_SOURCE"] = "slab", "served"
+        PSET.refresh()
     p = Cls(m.md, nslot=slots, max_seq=max_seq, log=log, n_layers=nl)
     if os.environ.get("PONE_P_TRACE_RUN", "0") == "1":
         # (perf-trace: the trace set + the pinned persistent ids input: a persistent allocation, before the warm and rel7's captures;
@@ -976,7 +986,15 @@ def build_backend(m, vision_install=None, log=print):
         kb.warm()
         kb.warm_rebuild()
         store.attach_key_block(kb)
-        log(f"pone wire: Phase B store views attached (KVCache + BlockKeyCache); store resume_ok {store.resume_ok()}")
+        for k_, v_ in pb_env.items():  # (the composed Phase B sources back on: P reads the views from here on)
+            if v_ is None:
+                os.environ.pop(k_, None)
+            else:
+                os.environ[k_] = v_
+        PSET.refresh()
+        log(
+            f"pone wire: Phase B store views attached (KVCache + BlockKeyCache); store resume_ok {store.resume_ok()}; P reads {pb_env}"
+        )
     if os.environ.get("PONE_WIRE_RING_LOADER", "0") == "1" and hasattr(store, "attach_ring_loader"):
         # (store ST-3: P's window carry at a resume point from the user's rings on device; buffers + programs here, before rel7's captures)
         from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
