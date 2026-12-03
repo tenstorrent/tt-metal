@@ -38,6 +38,7 @@ Host id math (``pool_row_ids``, ``tile_row_ids``, ``deinterleave_ids``, ``ring_i
 from __future__ import annotations
 
 import os
+import time
 
 import torch
 
@@ -218,7 +219,7 @@ class PagedPStore(Store):
             device=self.md,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        self.stats.update(h2d=0, key_skipped=0)
+        self.stats.update(h2d=0, key_skipped=0, host_ms_chunk=0.0, host_ms_latents=0.0, host_ms_keys=0.0, host_ms_carry=0.0)
 
     # ---- device helpers
     def _key_pages(self, r, n):
@@ -302,9 +303,9 @@ class PagedPStore(Store):
         self._cur, self._plans = {}, {}  # (the id tables hold another request's rows)
         return b
 
-    def chunk(self, lo, hi, chunk_size):
+    def _chunk_body(self, lo, hi, chunk_size):
         """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
-        super().chunk(lo, hi, chunk_size)
+        Store.chunk(self, lo, hi, chunk_size)
         S = int(chunk_size)
         assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
         for r in (2, 1):
@@ -337,7 +338,7 @@ class PagedPStore(Store):
         out["nat"] = None if plan["nat"] is None else self._refresh(("knat", r, S), lambda: plan["nat"], tag)
         return out
 
-    def write_latents(self, layer, rows_dev, lo, hi):
+    def _write_latents_body(self, layer, rows_dev, lo, hi):
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
 
         b = self._bound()
@@ -353,7 +354,7 @@ class PagedPStore(Store):
         )
         self.stats["latent_writes"] += 1
 
-    def write_keys(self, layer, keys_dev, lo, hi):
+    def _write_keys_body(self, layer, keys_dev, lo, hi):
         from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 
         ttnn = self.ttnn
@@ -396,7 +397,7 @@ class PagedPStore(Store):
         tmp.append(out)
         return out
 
-    def put_carry(self, layer, rows, end):
+    def _put_carry_body(self, layer, rows, end):
         """A layer's window rows of positions [end - 128, end) ([1, 1, 128, 512] bf16 ROW_MAJOR on every chip, rows of
         positions < 0 ignored) -> the user's ring slots of that layer; every other slot zero."""
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
@@ -416,9 +417,41 @@ class PagedPStore(Store):
             paged_scatter_rows(self.pool.pool, self._zeros, ids_z, base_offset=base)
         self.stats["carries"] += 1
 
+    # host time of each entry point (stats; the device work is enqueued, not waited for)
+    def chunk(self, lo, hi, chunk_size):
+        t = time.perf_counter()
+        try:
+            return self._chunk_body(lo, hi, chunk_size)
+        finally:
+            self.stats["host_ms_chunk"] += 1e3 * (time.perf_counter() - t)
+
+    def write_latents(self, layer, rows_dev, lo, hi):
+        t = time.perf_counter()
+        try:
+            return self._write_latents_body(layer, rows_dev, lo, hi)
+        finally:
+            self.stats["host_ms_latents"] += 1e3 * (time.perf_counter() - t)
+
+    def write_keys(self, layer, keys_dev, lo, hi):
+        t = time.perf_counter()
+        try:
+            return self._write_keys_body(layer, keys_dev, lo, hi)
+        finally:
+            self.stats["host_ms_keys"] += 1e3 * (time.perf_counter() - t)
+
+    def put_carry(self, layer, rows, end):
+        t = time.perf_counter()
+        try:
+            return self._put_carry_body(layer, rows, end)
+        finally:
+            self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
+
     def finish(self):
         out = super().finish()
         self._pages = None
+        for k in ("host_ms_chunk", "host_ms_latents", "host_ms_keys", "host_ms_carry"):
+            out[k] = round(out[k], 2)
+            self.stats[k] = 0.0
         return out
 
     def free(self):
