@@ -187,6 +187,14 @@ def snap_codes(ctx: dict, q_rows: int, kv_block: int = 64, owned: bool = True) -
     return [rrp, cp]
 
 
+def carry_slots(ctx: dict) -> list:
+    """the window carry [start - 128, start) as two 64-row ring reads (attention._ring_carry, PONE_P_IND_FABRIC): their
+    ring rows (start - 128) mod 192 and (start - 64) mod 192. A 64-aligned start never splits a 64-row read at the ring's
+    wrap (192 = 3 x 64), so the read is the same two page copies at every start mod 192 (only the words differ)."""
+    s = int(ctx["start"])
+    return [(s - 128) % RING, (s - 64) % RING]
+
+
 def start_ind(mesh, pos: int, extra_shift: int, mul: int, expect: int):
     """kern's Ind(0, k + extra_shift, mul) = ((S >> (k + extra_shift)) * mul) for a position ``pos`` = S / 2^k of the chunk
     whose start S the table holds (a token or compressed position), checked == ``expect``; None (the caller's direct int)
@@ -205,7 +213,9 @@ def start_ind(mesh, pos: int, extra_shift: int, mul: int, expect: int):
         return None
     v = indirect.Ind(0, k + int(extra_shift), int(mul))
     if v.value(cs.words) != int(expect):
-        raise AssertionError(f"start_ind: pos {pos} of the chunk at {cs.ctx['start']}: {v} gives {v.value(cs.words)}, not {expect}")
+        raise AssertionError(
+            f"start_ind: pos {pos} of the chunk at {cs.ctx['start']}: {v} gives {v.value(cs.words)}, not {expect}"
+        )
     return v
 
 
@@ -300,7 +310,8 @@ class ChunkScalars:
     def words_for(self, name, count: int, fn) -> int:
         """``count`` consecutive table words for ``name`` in P's named range (8-31), filled by
         ``fn(ctx)`` (a list of ``count`` ints) at every begin_chunk; returns the first word's index (load time; re-asking
-        returns the same words). The non-affine values of kern's indirect slots (ring pieces, snapshot codes) live here."""
+        returns the same words). The non-affine values of kern's indirect slots (ring pieces, snapshot codes) live here.
+        """
         hit = self._ext.get(name)
         if hit is not None:
             if hit[1] != count:
@@ -352,7 +363,9 @@ class ChunkScalars:
         for name, (base, n, fn) in self._ext.items():
             try:
                 vals = [int(v) for v in fn(ctx)]
-            except ValueError:  # (a context the function does not model: zeros; the call site compares, then goes direct)
+            except (
+                ValueError
+            ):  # (a context the function does not model: zeros; the call site compares, then goes direct)
                 vals = [0] * n
             if len(vals) != n:
                 raise ValueError(f"chunk words {name!r}: {len(vals)} values, {n} expected")

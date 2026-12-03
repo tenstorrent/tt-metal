@@ -527,6 +527,38 @@ def _ring_pieces_ind(mesh, g, pieces):
     return None if iv is None else [tuple(iv[3 * j : 3 * j + 3]) for j in range(chunk_scalars.RING_PIECES)]
 
 
+def _ring_carry_ind(mesh, ring, start: int, n: int, width: int):
+    """pone perf-trace (PONE_P_IND_FABRIC): the carry's ring rows [start - 128, start) as two 64-row page copies whose
+    ring rows are P's words "carry_slots" (tt/chunk_scalars.carry_slots), into a new [1, 1, 128, width] bf16 ROW_MAJOR
+    tensor (the caller's ``local``); the direct path's slices depend on start mod 192 (one or two slices, their offsets:
+    a graph bucket). None (direct): off, a partial carry, a start not 64-aligned, no chunk context at ``start``.
+    Its own bring-up switch, PONE_P_IND_CARRY=1 (with PONE_P_IND_FABRIC=1), until its device gate."""
+    import os
+
+    from . import chunk_scalars
+
+    if (
+        os.environ.get("PONE_P_IND_CARRY", "0") != "1"
+        or int(n) != WINDOW
+        or int(start) % 64
+        or tuple(ring.t.shape)[-2:] != (RING, width)
+    ):
+        return None
+    iv = chunk_scalars.indirect_values(
+        mesh, "carry_slots", chunk_scalars.carry_slots, chunk_scalars.carry_slots({"start": start})
+    )
+    if iv is None:
+        return None
+    from .page_copy import page_copy
+
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, WINDOW, width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
+    )
+    page_copy(ring.t, out, iv[0], 0, WINDOW // 2)
+    page_copy(ring.t, out, iv[1], WINDOW // 2, WINDOW // 2)
+    return out
+
+
 def _snap_codes_ind(mesh, g, send, blocks):
     """pone perf-trace: the snapshot send's (rrp, cp) as kern's Ind values of P's words "snap_codes"
     (tt/chunk_scalars.snap_codes), or None (direct)"""
@@ -1104,7 +1136,10 @@ class TtWindowCache:
                 f"{[p for p in ring.pos if p is not None]}, last write ending at {ring.end}); begin_chunk truncates the "
                 "window at such a start under DECODER_SKIP=exact / replay128 and refuses it under off"
             )
-        pieces, p = [], p0
+        local = _ring_carry_ind(
+            self.mesh, ring, start, n, self.WIDTH
+        )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+        pieces, p = [], (start if local is not None else p0)
         while p < start:  # (the ring rows in position order: one or two slices, the wrap)
             slot = p % RING
             take = min(RING - slot, start - p)
@@ -1118,11 +1153,12 @@ class TtWindowCache:
                 )
             )
             p += take
-        local = (
-            pieces[0]
-            if len(pieces) == 1
-            else ttnn.concat(pieces, dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
-        )
+        if local is None:
+            local = (
+                pieces[0]
+                if len(pieces) == 1
+                else ttnn.concat(pieces, dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
+            )
         if len(pieces) > 1:
             for t in pieces:
                 dealloc(t)
@@ -1213,7 +1249,9 @@ class TtWindowCache:
                     o = ring.own[(p // 32) % ring.BLOCKS]
                     blocks.append(("local" if o is None else int(o), p % RING))
             snap = self.snap
-            iv = _snap_codes_ind(self.mesh, self.geo, send, blocks)  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
+            iv = _snap_codes_ind(
+                self.mesh, self.geo, send, blocks
+            )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
             if iv is not None:
                 send.call_ind(ring.t, snap.tensor, snap.batch * snap.rows, iv[0], iv[1])
             else:

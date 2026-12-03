@@ -223,6 +223,17 @@ def test_ring_pieces_and_snap_codes_match_the_recorded_values():
         CS.ring_pieces(CS.ctx_of(4096, 1024), 32, 32)
 
 
+def test_carry_slots_read_the_same_rows_as_the_direct_slices():
+    """attention._ring_carry: the direct path slices the ring at (start - 128) mod 192 (one or two slices by class);
+    the indirect one reads two 64-row pages runs at carry_slots: same rows, in order, never across the wrap"""
+    for start in range(128, 40 * 192, 64):
+        a, b = CS.carry_slots(CS.ctx_of(start, 5120))
+        assert a + 64 <= CS.RING and b + 64 <= CS.RING
+        rows = [(a + i) for i in range(64)] + [(b + i) for i in range(64)]
+        assert rows == [p % CS.RING for p in range(start - 128, start)]
+    assert {tuple(CS.carry_slots(CS.ctx_of(s, 5120))) for s in (10240, 15360, 128000)} == {(128, 0), (64, 128), (0, 64)}
+
+
 def test_pow2_ratio():
     assert CS.pow2_ratio(10240, 10240) == 0 and CS.pow2_ratio(10240, 5120) == 1 and CS.pow2_ratio(10240, 2560) == 2
     assert CS.pow2_ratio(0, 0) == 0 and CS.pow2_ratio(5120, 0) is None and CS.pow2_ratio(0, 64) is None
