@@ -31,15 +31,25 @@ may still be running at that wake: hand off arm A's read first, wait on `probe12
   main's job 163 ran dynamic length, balanced, HiFi2, bfloat16 start-frame encode. Seven-off is not main's
   configuration. Task #1200's records (base H3 + HyperFlow): the tip set like main is main bit for bit (job 422).
 
-## Running: detached step `go1239` (started 08:18 PST, pid 1197252)
-- `ttp detach go1239 --resumable --idle-ok "waits on the blx04 broker" -- bash tt-project/t1239/go1239.sh`
-- Log and rc: `tt-project/state/runs/4522/go1239.log`, `go1239.rc`. Chain files here: `c1239a.*` (arm A), `c1239m.*` (arm M).
-- It runs chain A (label s3.de, plan ex4s-10-f49-de-s44, at most 2 jobs), then chain M (s3.lm, ex4s-10-f49-lm-s44) with
-  the jobs left of 3. Chain M is skipped if chain A never got a job in.
-- The submit waits on disk room: blx04-submit.sh exits 75 while the leaf is not built and /home has under 372 GiB free
-  (306 GiB at 08:18 PST, 368 GiB at 08:21 PST: the figure moves with other tasks' files). chain_job retries every 60 s, 360 times (about 6 h), then chain A ends rc 11.
-- Probes: `bash tt-project/t1239/probe1239a.sh` (0 once arm A's chain ended) and `bash tt-project/t1239/probe1239.sh go1239`
-  (0 once the whole step ended).
+## Device jobs so far (3 allowed in all; checkpoint of run 4558, 09:58 PST 12-03)
+- Job 463 (arm A, chain `c1239a`, queued 09:26 PST, ran 09:40 PST): FAILED in 17.7 s, exit 6. Cause: my driver bug.
+  The mesh parametrize decorator sat on the helper `_encoder_leaves()` instead of on the test, so the test ran as
+  `test_t1187[blackhole]` on a 1x32 mesh: `ValueError: no MiniMax-H3 preset for mesh shape (1, 32) on Blackhole`.
+  Nothing rendered, no leaf built. Fixed in commit 3446512ad33b (decorator on `test_t1187`); the CPU collect-only check
+  shows `test_t1187[NOTSET-4x8]`. Log: `/var/log/tt-device-broker/2026-12-03_172630_463.log`. Not a box fault.
+- Job 469 (arm M, chain `c1239m` under the old step `go1239` of run 4522, pid 1197252): queued 09:42 PST, 3rd in line
+  at 09:53 PST. It copies the fixed driver at its start, builds the shared Sulphur 3 transformer leaf (62-63 G) and can
+  render its one clip in the same job (task #1187's job 330 did: load 223 s, clip about 187 s).
+- Third job, arm A again: chain `c1239a2` (label s3.de, plan ex4s-10-f49-de-s44, at most 1 job), detached by run 4558:
+  `ttp detach c1239a2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1239/chain1239.sh c1239a2 s3.de ex4s-10-f49-de-s44 - 1`
+  (pid 1321906; log and rc `tt-project/state/runs/4558/c1239a2.log`, `.rc`; chain files here `c1239a2.*`).
+  At 09:53 PST its submit is refused by the disk gate (366 GiB free, 372 needed while the leaf is not built); it
+  retries every minute, 360 times. It passes once job 469 has built the leaf or the room is back. No gate was changed.
+- `reserve-armA.ran` (one line, no job id): makes the task's count 3 once job 469 ends, so the old arm M chain
+  (started with 2 jobs) cannot take the third job from arm A. The old step `go1239` was left running: stopping it
+  with `ttp detach --stop` would have cancelled job 469 and lost its place in line.
+- Probe (retry_when): `bash tt-project/t1239/probe1239b.sh`: 0 once `c1239a2.done` exists, its step is gone, or at
+  15:00 PST 12-03 (the order is due 18:00 PST: report what is in then). probe1239.sh and probe1239a.sh are the old ones.
 
 ## What each result means
 - Arm A (seven-off + H3_VAE_ENCODER_BF16=1): the record's latent hash (out/s3.de/, results rows).
@@ -53,7 +63,8 @@ may still be running at that wake: hand off arm A's read first, wait on `probe12
   switch applied (A: vae_encoder_dtype bfloat16 and the bfloat16 leaf; M: 'denoise path: dynamic length').
 
 ## Next step at the wake
-1. `bash tt-project/t1239/probe1239a.sh`; read `t1239/c1239a.done`, `go1239.done`, `c1239a.log`, `c1239m.log`, `*.ran`.
+1. `bash tt-project/t1239/probe1239b.sh`; read `c1239a2.done`, `c1239a2.results`, `c1239m.results`, `c1239a2.log`,
+   `c1239m.log`, `*.ran` (job ids only; the reserve line is no job). Arm M's clip may be in before arm A's.
 2. If jobs ran: `tt-device-mcp status -j <id>`; a failed job: quote its last 20 log lines and first error line.
    Clips are exported by the chain (post1239.py) to `O/clips/` with `index.jsonl` rows (arms A, M).
 3. Measures through `harness/bin/fasth3-cpu`, python `-I` from `/home/smarton/fasth3/data/t1239/tmp`:
@@ -61,5 +72,8 @@ may still be running at that wake: hand off arm A's read first, wait on `probe12
    frame compare with main's clip (max abs difference). Add the arms' rows and reads to TABLE-TVM.txt / the notes file.
 4. Remove the transformer leaf (`/home/smarton/fasth3/data/t1239/dit_cache/minimax-h3/comfy_pruned_s3_*_resident_adaln`)
    and close the ledger entry; `ttp obligation progress o426`; hand off `done` with the final K line.
-5. If the disk room never came (chain A rc 11, no job id): report the arms as not run, cells flip-encode and
-   flip-other unrunnable, with the follow-up in the hand-off; the K line from existing clips stands.
+5. If arm A never got its job in (15:00 PST wake, or chain rc 11/12): report arm A as not run (cell flip-encode
+   unrunnable or still queued), judge arm M if its clip is in, keep the K line from existing clips. If its job is
+   still in line, leave the chain running and hand off `waiting` on the same probe only if 18:00 PST can still be met.
+6. If `go1239` or `c1239a2` still runs with nothing left to do, stop it with `ttp detach --stop <name>` (it also
+   cancels that chain's broker job: only once the job ended). Delete `reserve-armA.ran` at the task's end.
