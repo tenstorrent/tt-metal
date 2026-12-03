@@ -250,17 +250,21 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
                 ref = json.load(open(hp))
                 bad = sorted(k for k in ref if hs.get(k) != ref[k])
                 rec["vs_single_size"] = dict(equal=not bad and set(ref) == set(hs), differ=bad[:24], n=len(ref))
-        rt.enable_ptraces()
-        rt.ptrace_capture = True
-        t1, rec["t1_ms"] = run("T1", 7502)
-        rt.ptrace_capture = False
-        rt.ptraces.freeze()
-        rec["t1_vs_eager"] = diff(t1, e2)
-        t2, rec["traced_ms"] = run("T2", 7503)
-        rec["t2_vs_eager"] = diff(t2, e2)
-        rec["keys"] = [str(k) for k in rt.ptraces.traces]
-        rec["stats"] = dict(rt.ptraces.stats)
-        rec["why_eager"] = dict(rt.ptrace_why)
+        if (
+            os.environ.get("ST_NO_TRACE", "0") != "1"
+        ):  # (ST_NO_TRACE=1: the eager passes only; a MOCK cannot capture traces: the
+            # simulated device segfaults in begin_trace_capture [M g0m_lane .46 12-03])
+            rt.enable_ptraces()
+            rt.ptrace_capture = True
+            t1, rec["t1_ms"] = run("T1", 7502)
+            rt.ptrace_capture = False
+            rt.ptraces.freeze()
+            rec["t1_vs_eager"] = diff(t1, e2)
+            t2, rec["traced_ms"] = run("T2", 7503)
+            rec["t2_vs_eager"] = diff(t2, e2)
+            rec["keys"] = [str(k) for k in rt.ptraces.traces]
+            rec["stats"] = dict(rt.ptraces.stats)
+            rec["why_eager"] = dict(rt.ptrace_why)
     except Exception as e:  # noqa: BLE001 - a blocker is a finding
         import traceback
 
