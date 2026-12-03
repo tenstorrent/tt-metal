@@ -568,11 +568,31 @@ void kernel_main() {
                 // the reader has pushed its final K-block, so the reader is free to serve it.
                 // (TAIL_SPLIT_BLOCKS = 0, R1g: every block of the core is split.)
                 const bool tail = tail_split::active && mb * nb_n + nbk >= tail_split::first_split_block(nb_m * nb_n);
+#ifdef GM_OUT_PACE_CYCLES
+                // Refinement 7 (host OUT_PACE_SHARE): an overlapped block that is not the core's last drains under the
+                // next block's walk, one write batch per GM_OUT_PACE_CYCLES from its first batch, instead of one
+                // chip-wide burst while the next walk's operand rings fill. The last block drains unpaced.
+                const bool paced = mb * nb_n + nbk + 1 < nb_m * nb_n;
+                uint32_t pace_t0 = 0;
+#endif
                 for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
                     {
                         MaybeDeviceZoneScope("wr_wait_out");
                         cb_wait_front(cb_output_tiles, batch_tiles);
                     }
+#ifdef GM_OUT_PACE_CYCLES
+                    if (paced) {
+                        volatile uint32_t tt_reg_ptr* clock_lo =
+                            reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+                        if (g == 0) {
+                            pace_t0 = clock_lo[0];
+                        } else {
+                            const uint32_t due = (g / write_batch) * uint32_t(GM_OUT_PACE_CYCLES);
+                            while (uint32_t(clock_lo[0] - pace_t0) < due) {
+                            }
+                        }
+                    }
+#endif
 #if TAIL_SPLIT_MODE != 0
                     if (tail) {
                         ++tail_seq;

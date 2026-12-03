@@ -37,7 +37,7 @@ Every regime (R1, R1a, R1b, R1b-bank, R1e, R1g; parked R1f; deferred R1c) uses t
 | `cb_gate_tiles` (5) | `residual_rows · block_n` (iff full gate) | as `cb_residual_tiles` | as `cb_residual_tiles` | gate dtype; `UnpackToDestFp32` iff float32 under fp32 DEST (consumed by `CopyTile` only) | reader | compute | kernel | **None.** Same lifetime as `cb_residual_tiles` (lockstep rows) and read in the same window; different dtype. Mutually exclusive with `cb_gate_row`. |
 | `cb_act_stage` (6) | `block_m · block_k` (R1a split lines only); Perf 1 chunked staging (`line_chunks` > 1): `ceil(block_m / line_chunks) · block_k` | this core's next A-line turn | `{lead: folded, m: spans → block_m, n: streams, k: spans → block_k}` | A dtype | writer (scratch) | writer (multicast source) | kernel | **None.** A ring slot frees only when compute pops the round `depth_act` earlier, which put the read on the critical path (seed Refinement 16, 84 → 75.6 µs). |
 | `cb_weight_stage` (7) | `block_k · block_n` (R1a split lines only); Perf 1 chunked staging: `ceil(block_k / line_chunks) · block_n` | this core's next B-line turn | `{lead: folded, m: streams, n: spans → block_n, k: spans → block_k}` | B dtype | reader (scratch) | reader (multicast source) | kernel | **`cb_output_tiles` (Refinement 5, `STAGE_IN_OUTPUT_CB`)** on a split-lines walk of one block per core with unbatched writes (`stage_in_output`): disjoint lifetimes, since staging is dead after the reader's last B turn and compute packs the first output tile only after the last round landed; the CB is not allocated then. Elsewhere none: both lines' turns are in flight at once on different RISCs, so it cannot alias `cb_act_stage`, and a second block's walk would still stage B while the first block's output packs. |
-| `cb_output_tiles` (16) | `DEPTH_OUT · OUT_WRITE_BATCH_ROW_GROUPS · sb_h · block_n` | one row-group batch being packed + one draining | `{lead: folded, m: streams (row groups of sb_h), n: spans → block_n, k: streams (written once per block)}` | output dtype | compute | writer (the reader's tail share reads its L1 under the post / done handshake, never popping) | kernel | **`cb_weight_stage`** under `stage_in_output` (Refinement 5): sized `output_cb_pages`, the larger of `DEPTH_OUT` batches and the B staging rounded up to whole batches (Qwen wo before Perf 1: 48 pages = 4 row groups, 96 KB; with Perf 1's 2-chunk staging the half B staging fits the nominal 24 pages, 48 KB). Already pattern 1 (the epilogue packs straight here). Cannot alias `cb_partials` (format; both live during the epilogue). Depth is double buffering against the writer. |
+| `cb_output_tiles` (16) | `out_depth · write_batch · sb_h · block_n`; `out_depth` = `DEPTH_OUT`, or (Refinement 7, `OVERLAP_EPILOGUE`) the whole block's row groups `block_m / sb_h` on a multi-M-block walk | one row-group batch being packed + one draining; overlapped: the whole block, packed by the epilogue and drained under the next block's walk | `{lead: folded, m: streams (row groups of sb_h), n: spans → block_n, k: streams (written once per block)}` | output dtype | compute | writer (the reader's tail share reads its L1 under the post / done handshake, never popping) | kernel | **`cb_weight_stage`** under `stage_in_output` (Refinement 5): sized `output_cb_pages`, the larger of `DEPTH_OUT` batches and the B staging rounded up to whole batches (Qwen wo before Perf 1: 48 pages = 4 row groups, 96 KB; with Perf 1's 2-chunk staging the half B staging fits the nominal 24 pages, 48 KB). Already pattern 1 (the epilogue packs straight here). Cannot alias `cb_partials` (format; both live during the epilogue). Depth is double buffering against the writer. Overlapped (Refinement 7): cannot alias the consumed `cb_residual_tiles` slots either — the next block's residual prefetch refills them during the walk this output drains under, so their lifetimes overlap. |
 | `cb_partials` (24) | `block_m · block_n` **exactly** (packer L1 accumulation needs the ring to return to the block base); **always allocated** (every call has the epilogue pass) | the whole block: every output tile's running sum across all K-blocks, then the epilogue's Z source | `{lead: folded, m: spans → block_m, n: spans → block_n, k: streams (accumulated in place)}` | `Float32` if `fp32_dest_acc_en`, else `Float16_b` (audit 2: matches DEST width) | compute | compute | one block | **None.** Cannot fold into DEST (a block of up to ~200 tiles vs 4–8 DEST tiles); cannot share with `cb_output_tiles` (format, concurrency). |
 
 **Removed from the seed's inventory:** `cb_xchg` (25, swiglu partner exchange). The seed's one-K-block "no `cb_partials`" plans are gone: the epilogue always reads the accumulated block.
@@ -75,7 +75,7 @@ F(block_m, block_n, block_k, residual_rows) =
       depth_act    · block_m · block_k · a_tile                         # m·k
     + depth_weight · block_k · block_n · b_tile                         # k·n   (+ R1e row_tail · b_tile)
     + block_m · block_n · p_tile                                        # m·n   cb_partials, always
-    + DEPTH_OUT · OUT_WRITE_BATCH_ROW_GROUPS · sb_h · block_n · o_tile  # n
+    + out_depth · write_batch · sb_h · block_n · o_tile                # n     (overlapped: block_m · block_n · o_tile)
     + block_n · (has_bias · bias_tile + gate_bcast · g_tile)            # n     the two rows
     + residual_rows · block_n · (r_tile + gate_full · g_tile)           # m·n   (m only through residual_rows)
     + S · block_k · (block_m · a_tile + block_n · b_tile)               # m·k + k·n  split-line staging
@@ -97,7 +97,7 @@ S1–S4 solve with `residual_rows = ADDCMUL_MIN_ROWS`; S5 then raises `residual_
 | Tensor | DRAM crossings | Why that many | Cross-core traffic added |
 |--------|----------------|---------------|--------------------------|
 | A | R1: `grid_n' · nb_n` (`act_resident`: `grid_n'`). R1a: `nb_n`. R1b / R1b-bank / R1e / R1g: 1. R1f: 1 per zone. | A is reuse-shared along n; a row line reads it once | R1a: each delivery to `grid_n' − 1` line receivers; R1b: to the whole split |
-| B | R1: `grid_m' · nb_m`. R1a: `nb_m`. R1b / R1b-bank / R1g: 1. R1e: one per rectangle (≤ 2). | B is reuse-shared along m (leading dims 1) | R1a: each delivery to `grid_m' − 1` receivers; R1e / R1g: one multicast per line / rectangle |
+| B | R1: `grid_m' · nb_m`. R1a: `nb_m` (Refinement 7's overlapped re-block raises `nb_m`: Wan2.2 480p 2 -> 4, 720p 6 -> 9 crossings of a 26 MB B, priced in `_overlap_estimate`). R1b / R1b-bank / R1g: 1. R1e: one per rectangle (≤ 2). | B is reuse-shared along m (leading dims 1) | R1a: each delivery to `grid_m' − 1` receivers; R1e / R1g: one multicast per line / rectangle |
 | residual R | **1** | each R tile feeds exactly one output tile, read by the core that owns it; prefetched into `cb_residual_tiles` during the walk up to `residual_rows`, streamed after it for the rest | none |
 | full gate G | **1** | as R (lockstep) | none |
 | broadcast gate row | `grid_m'` (once per core per block; `nb_n == 1` re-pushes without re-reading); R1e: once per rectangle | reuse-shared along m and one tile row (≤ 256 KB); the multicast alternative is the deferred row-operands regime | R1e: rides B's multicast tail |
@@ -169,3 +169,18 @@ lines' staging cut to one chunk of `LINE_CHUNKS` (2): `cb_act_stage` = `ceil(blo
 `ceil(block_k / 2) · block_n` (in `cb_output_tiles` under `stage_in_output`). Kept only when it buys residual rows.
 Qwen wo 4096³: staging 104 + 96 KB -> 56 + 48 KB (the output CB back to its nominal 24 pages), residual rows 7 -> 11.
 No new CB; `F` keeps its form with the staging term scaled by the chunk fraction.
+
+## Refinement 7 reconciliation (2026-12-03): overlapped epilogue on multi-M-block walks
+
+New `Blocking.out_depth` (cb_output_tiles' depth in write batches; `DEPTH_OUT` by default), set by one post-solve step
+on the chosen split (`_overlap_epilogue`, `OVERLAP_EPILOGUE`): a raw K-walk of more than one M-block per core is
+re-blocked along M so that `F` with `residual_rows = block_m` **and** `cb_output_tiles = block_m · block_n` fits at
+`block_k >= OVERLAP_BLOCK_K_MIN` (6). `block_m` is the cheapest `_overlap_estimate` (padded walk + one B column line
+per M-block + the epilogue traffic all cores wait on), kept only if it beats the solved blocking's own estimate.
+No new CB; the residual and output CBs just hold a whole block. Wan2.2 480p (47 × 8 per core): two 24-row blocks
+(`cb_partials` 768 KB, 5 residual rows, 2-row output CB) -> four 12-row blocks at `block_k` 7: `cb_partials` 384 KB,
+`cb_residual_tiles` 192 KB (whole), `cb_output_tiles` 192 KB (whole). 720p (108 × 8): 6 × 18 rows (3 residual rows)
+-> 9 × 12. FLUX.2-dev M = 8192 and Qwen w_down keep their solved blocking (whole residual already; the estimate
+prefers fewer B crossings). Data movement: B crosses DRAM `nb_m` times on R1a (480p 2 -> 4, 720p 6 -> 9; +52 / +78 MB
+over a compute-bound walk), R and the output still once; the trailing traffic drops from every block's output + the
+unprefetched residual to the last block's output.

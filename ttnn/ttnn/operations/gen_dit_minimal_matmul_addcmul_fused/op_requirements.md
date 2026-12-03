@@ -241,7 +241,7 @@ No SUPPORTED change.
 `expect_error`-style check: `pytest.raises(RuntimeError, match="fused_ternary_input_b broadcasts over the rows only when every upper dim is 1")`),
 the translated refusal test still passes, and the golden suite is green.
 
-### [ ] Refinement 7 — Wan2.2 self-attention to_out: at or below stock's device time
+### [x] Refinement 7 — Wan2.2 self-attention to_out: at or below stock's device time
 
 **Type**: perf
 
@@ -274,3 +274,15 @@ FPU floor for this shape (record the numbers in the changelog); the precision ga
 bit-identical repeat calls still hold (`test_regression.py`); and no other LOOSE_CASE is slower beyond noise than its
 current time: FLUX.2-dev to_out 314 / 99 / 1253 us (M 2048 / 256 / 8192), FLUX.2-klein 100 / 46 / 380 us, Qwen-Image
 wo 404 us and w_down 1205 us.
+
+**Outcome**: Wan2.2 480p 1888 -> 1721 µs (target 1748; runs 1718-1727) and 720p 4207-4224 -> 3840 µs (target 3968),
+device kernel time, PCC 0.99999, repeat calls bit-identical. The FPU was not the limit: the compute-only walk is at
+~94 % of the HiFi2 floor. Every block's epilogue waited on DRAM: two 24-row (480p) or six 18-row (720p) M-blocks left
+room for only 5 or 3 residual rows and a 2-row output CB, and all 110 cores finish a block together (output writes
+stubbed: 1819 -> 1610 µs). `OVERLAP_EPILOGUE` re-blocks a multi-M-block raw walk on the chosen split so each block holds
+its whole residual and output (four or nine 12-row blocks at block_k 7). `block_m` comes from `_overlap_estimate`,
+which keeps FLUX.2-dev M = 8192 and Qwen w_down on their solved plans. Every other LOOSE case and guard path is
+unchanged. Measured null, parked: pacing the drain (`OUT_PACE_SHARE`). The output drain still costs the next walk
+~43 µs, because its traffic, not its timing, interferes. Left on 480p: that ~43 µs, one padded row (~30 µs; needs a
+ragged last M-block in all three kernels, not attempted since the target was met), the last block's ~38 µs output tail,
+and ~27 µs of block-0 operand DM.

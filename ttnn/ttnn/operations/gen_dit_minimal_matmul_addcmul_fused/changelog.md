@@ -2901,3 +2901,85 @@ Tests (bh-qbge-20, tt-metal 33bde179040 with the four ops placed):
   this op, checked with `expect_error(RuntimeError, "fused_ternary_input_b broadcasts over the rows only when every
   upper dim is 1")`. The existing `test_contract_refusals[gate_per_batch]` (accepts ValueError or RuntimeError with the
   op-name prefix) still passes.
+
+## Refinement 7 — Wan2.2 self-attention to_out: at or below stock's device time
+- Date: 2026-12-03. BH p300c 11 × 10, 1350 MHz. Cases: LOOSE_CASES Wan2.2 480p (A 1×1×16384×5120) and 720p
+  (1×1×37824×5120) @ B 5120×2560 + bias, broadcast gate, bf16, HiFi2, approx, fp32 DEST, packer_l1_acc. Logs and
+  scripts: `perf_experiments/wan_to_out/` (`run.sh`, `run_guard.sh`, `per_block.py`, `fw_skew.py`).
+- **Measured breakdown (before)**: 480p ran R1a fixed lines on 11 × 10, 47 × 8 tiles per core as **two 24 × 8 M-blocks**
+  at block_k 4 (40 K-blocks, sb 1 × 4). `cb_partials` (24 × 8 fp32, 768 KB) left room for only 5 of 24 residual rows
+  and a 2-row output CB. 720p ran six 18-row blocks at block_k 7, with 3 residual rows prefetched. 480p zones: walk
+  (`cmp_matmul`) 1569 µs p50, `cmp_epilogue` (last K-block + epilogue) 258 p50 / 325 max for 2 blocks, of which only
+  ~36 µs is the last K-blocks and ~64 µs the epilogue math. The rest is the epilogue waiting on DRAM: all 110 cores
+  finish a block together, then stream its 19 unprefetched residual rows and drain its output through a 2-row CB.
+  - Ablations on a 3 × 16-row plan: output writes stubbed 1819 → 1610 µs; + residual 1598; + operand DM (compute
+    alone) 1578.
+  - The compute-only walk is at 93.5–95.7 % of the HiFi2 FPU floor (48 padded rows × 8 × 160 tile-K × 32 cycles).
+    The FPU itself was not what kept the op at ~75 %.
+  - Stock's plan (8 × 8 blocks, 6 per core) keeps every block's epilogue small and its traffic under the next block's
+    walk.
+- **What was done — `OVERLAP_EPILOGUE`** (host only; knob-turn on exposed parameters, no kernel or CB changes):
+  - A post-solve step (`_overlap_epilogue`) re-blocks the chosen split's raw K-walk along M whenever it has more than
+    one M-block per core. Each block then holds its whole residual (`residual_rows = block_m`) and its whole output
+    (new `Blocking.out_depth` = `block_m / sb_h` row groups, `cb_output_tiles`' depth; `DEPTH_OUT` elsewhere), at
+    `block_k >= OVERLAP_BLOCK_K_MIN` (6).
+  - The epilogue no longer waits on DRAM, and block b's output drains under block b + 1's walk.
+  - `block_m` is chosen by `_overlap_estimate`: the padded walk + one B column line per M-block at
+    `LINE_INGEST_BYTES_PER_CYCLE` + the epilogue traffic all cores wait on together. The re-block is kept only when
+    it beats the solved blocking's own estimate.
+  - It runs on the chosen split only (`_split_and_overlap`, inside the `choose_split` memo). Run inside the split
+    search, it moved the ranking by noise-level terms: 480p took 10 × 10 (1874 µs), Qwen w_down two N-blocks
+    (+2.6 %).
+  - The estimate reproduces every measured 480p ordering: 12-row blocks 1718 µs vs 8-row 1905, 10-row (50 padded
+    rows) 1832, 16-row at block_k 4 1979. It also reproduces keeping FLUX.2-dev M = 8192 and Qwen w_down as solved
+    (re-blocked they measured 1274 vs 1255 and 1393 vs 1221 µs). Ranking on padded rows alone picked 1-row blocks
+    (6233 µs).
+  - New plans: 480p → four 12 × 8 blocks at block_k 7 (23 K-blocks); 720p → nine 12 × 8 blocks at block_k 7.
+  - Reused: S2 / S3 / S5, the residual prefetch, the generic `cb_output_tiles` paging, `blk_tile_k_cycles`.
+    Added: `out_depth`, `_overlap_estimate`, `_overlap_epilogue`, `_split_and_overlap`, `out_pace_cycles`; knobs
+    `OVERLAP_EPILOGUE`, `OVERLAP_BLOCK_K_MIN`, `OUT_PACE_SHARE`.
+- **Measured null, parked — `OUT_PACE_SHARE`** (writer `GM_OUT_PACE_CYCLES`, compiled out at 0, the default):
+  - The idea: pace every non-last block's drain over a share of the next walk.
+  - Per-block walks on 480p are 391 / 398 / 391 / 380 µs, against 390 / 380 / 379 / 367 with the output writes
+    stubbed. So the drain costs blocks 1–3 about 43 µs.
+  - Spreading it did not recover that: share 0.3 gave 1721 µs (walk 392 / 400 / 395 / 378), share 0.6 1739 µs. The
+    cost is the drain's total L1 / NoC traffic during the walk, not its burst.
+- **Whole op, device kernel µs** (one fresh-cache run each; old = HEAD 570f6992930, same session):
+
+  | case | old | new | target / stock |
+  |---|---|---|---|
+  | **Wan2.2 480p** | 1888.0 | **1721.2** (runs: 1718.1, 1724.4, 1727.2) | **1748** |
+  | **Wan2.2 720p** | 4223.6 (4207.0) | **3839.9** (3850.8, 3837.7) | **3968** |
+  | Qwen-Image wo | 405.2 | 406.8 | flat |
+  | FLUX.2-dev to_out 2048 / 256 / 8192 | 314.0 / 99.2 / 1255.3 | 315.0 / 100.8 / 1256.6 | flat (plans unchanged) |
+  | klein to_out 2048 / 256 / 8192 | 99.6 / 46.7 / 381.5 | 99.9 / 46.8 / 382.1 | flat (plans unchanged) |
+  | Qwen w_down | 1220.8 | 1206.7 | flat (plan unchanged) |
+
+- Guard set (`test_..._guard_perf.py`, `OVERLAP_EPILOGUE` False → True, same session):
+  - Every existing path is unchanged: wo_dest16 456.9 / 457.0, wo_full_gate 620.4 / 621.3, a_l1_1024 172.5 / 172.8,
+    mid_full_bias 89.8 / 90.1, r1b_bank 99.5 / 98.4, r1e_tall 86.4 / 86.7, r1g_shortk 189.9 / 189.7.
+  - New overlap cases: `overlap_fixed` (16384 × 2560 × 2560, fixed lines) 1149.5 → 1091.8; `overlap_split`
+    (12288 × 5120 × 2560, split lines, same blocks, whole output CB) 1315.6 → 1287.2. PCC asserts pass.
+- **After**: 480p walk 1561 µs (per block 391 / 398 / 391 / 380). Compute-only walk 1455; the walk's own floor at
+  48 padded rows is ~1393. Epilogue zone 118 µs for 4 blocks (last K-blocks + epilogue math). Trailing output ~38 µs.
+- Accuracy achieved: PCC = 0.99999 / relative RMS = 0.00315 (480p) and PCC = 1.00000 / 0.00312 (720p) against fp32
+  torch, with Wan's operands (bias, broadcast gate, HiFi2, approx). Repeat calls are bit-identical on both.
+- Golden test progress:
+  - Both Wan `test_op_loose` cells pass. The other LOOSE cells' plans are unchanged.
+  - `test_regression.py` (12) passes, together with the unit `regimes` / main / `precision_baseline` files: 121
+    passed.
+  - Full golden suite not re-run: no other cell's plan reaches the new step unless it is a multi-M-block raw walk the
+    estimate re-blocks. The harness's full run is the record.
+- Issues encountered:
+  - Ranking `block_m` on padded rows alone picked 1-row blocks (6233 µs). It is now the estimate above.
+  - Re-blocking inside the split search changed the chosen split. It now runs after the search.
+  - The ops-CSV duration of one ablation run (`GM_ABLATE_OUT` on the 4 × 12 plan, 1777.8 µs) disagreed with that
+    run's device log (kernels end at 1652). Ablation totals were read from the device log's zones, not the CSV.
+- Tests added: guard cases `overlap_fixed` and `overlap_split` in `test_gen_dit_minimal_matmul_addcmul_fused_guard_perf.py`
+  (the overlapped plan on fixed and split lines, PCC-checked; the print now shows `out_depth`).
+- **Remaining headroom on 480p** (a finding, not a follow-up):
+  - ~43 µs: the output drain's interference with the next walk (pacing does not remove it).
+  - ~30 µs: one padded row. 47 rows walk as 4 × 12; a ragged last M-block would need nominal-count changes in all
+    three kernels.
+  - ~38 µs: the last block's trailing output.
+  - ~27 µs: operand DM on block 0's walk.

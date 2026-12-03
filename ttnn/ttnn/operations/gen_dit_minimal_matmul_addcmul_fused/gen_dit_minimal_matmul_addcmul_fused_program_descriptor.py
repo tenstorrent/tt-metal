@@ -122,6 +122,12 @@ MIN_M_BLOCKS = 1
 # (_split_and_overlap). False: S1-S5 as solved (a DEPTH_OUT-row-group output CB).
 OVERLAP_EPILOGUE = True
 OVERLAP_BLOCK_K_MIN = 6
+# ... and the writer's drain of every overlapped block but the core's last, paced (writer GM_OUT_PACE_CYCLES) so it is
+# spread over this share of the next block's estimated walk instead of leaving as one chip-wide burst while the next
+# walk's operand rings fill. 0: unpaced (the writer drains as fast as compute packs). Measured on Wan2.2 480p (four
+# 12-row blocks): the burst costs blocks 1-3 of the walk 12-18 us each (391 / 398 / 391 / 380 us vs 390 / 380 / 379 /
+# 367 with the output writes stubbed).
+OUT_PACE_SHARE = 0.0
 # Refinement 5 (op_design.md perf lamp "Overlap (epilogue tail)"): on a split-lines walk of ONE block per core, the
 # reader's B-line staging buffer lives inside cb_output_tiles (sized to the larger of the two) instead of its own CB.
 # Staging is dead after the reader's last B turn, and compute packs the first output tile only after the last round
@@ -1828,6 +1834,17 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     return _chunk_line_staging(geom, grid, blk, base, budget)
 
 
+def out_pace_cycles(geom: Geometry, grid: GridChoice, blk: Blocking):
+    """OUT_PACE_SHARE: the writer's cycles between two write batches of an overlapped block that is not the core's last
+    (that block's estimated walk share over its write batches); 0 = unpaced (the knob off, one block per core, or a
+    block whose output CB does not hold the whole block)."""
+    groups = _cdiv(blk.block_m_tiles, blk.sb_h * blk.write_batch)
+    if OUT_PACE_SHARE <= 0 or _one_block_per_core(grid, blk) or blk.out_depth < groups:
+        return 0
+    walk = blk.block_m_tiles * blk.block_n_tiles * geom.tensor_k_tiles * blk_tile_k_cycles(geom, blk)
+    return int(OUT_PACE_SHARE * walk / groups)
+
+
 def _overlap_estimate(geom: Geometry, grid: GridChoice, blk: Blocking, overlapped: bool):
     """OVERLAP_EPILOGUE's ranking, in cycles per core: the padded walk, one B column line ingested per M-block
     (LINE_INGEST_BYTES_PER_CYCLE), and the epilogue traffic every core waits on together at the DRAM rate -- per block
@@ -2578,6 +2595,9 @@ def _build_program(tensors, compute_config, scalar_bits, device, geom, grid, blk
     if perm:
         for k in (*readers, writer):
             k.defines = list(k.defines) + perm
+    pace = out_pace_cycles(geom, grid, blk)
+    if pace:
+        writer.defines = list(writer.defines) + [("GM_OUT_PACE_CYCLES", str(pace))]
     for k in (*readers, writer, compute):
         k.defines = list(k.defines) + [
             ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in ABLATE_DEFINES.split("+") if d
