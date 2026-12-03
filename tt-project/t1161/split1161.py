@@ -59,6 +59,7 @@ for name, load, path in (
     ("device input rows, authors' blocks 0-49", cpu, R / "cpu-force/sw00"),
     *((f"device blocks 0-{k - 1}, authors' blocks {k}-49", cpu, R / f"cpu-force/sw{k}") for k in (12, 24, 36, 48)),
     ("device blocks 0-49, authors' output head", cpu, R / "cpu-force"),
+    ("device, own encode, host float32 time embedding (job 301)", device, R / "out/lx.d/lx.d-c4-s42-fix"),
 ):
     probe = path / "forward00.pt" if load is cpu else path.with_name(path.name + ".fwd.pt")
     if probe.exists():
