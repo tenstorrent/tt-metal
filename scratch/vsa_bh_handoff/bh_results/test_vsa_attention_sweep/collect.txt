@@ -1,0 +1,182 @@
+2026-12-02 19:45:19.881 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/jameslee/.cache/ttnn,model_cache_path=/home/jameslee/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-02 19:45:22.757 | INFO     | models.tt_dit.tests.conftest:<module>:54 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.22, pytest-9.0.3, pluggy-1.7.0 -- /opt/venv/bin/python3
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /tmp/jameslee/tt-metal-vsa-bh-floor
+configfile: pytest.ini
+plugins: github-actions-annotate-failures-0.3.0, benchmark-5.2.3, timeout-2.4.0, cov-7.0.0, split-0.11.0, dash-2.15.0, anyio-4.16.0, repeat-0.9.4
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-02 19:45:26.854 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 193 items / 132 deselected / 61 selected
+
+<Dir tt-metal-vsa-bh-floor>
+  <Dir models>
+    <Dir tt_dit>
+      <Dir tests>
+        <Dir models>
+          <Dir minimax_h3>
+            <Module test_vsa_attention_minimax_h3.py>
+              VSA attention on device vs the torch VSA oracle, in a 4x8 ladder rung.
+              
+              `test_vsa_fine_attention`: `ttnn.transformer.sparse_ring_sdpa` computes exactly the blocks the VSA pre-pass selects.
+              Synthetic Q/K/V (pad rows repeat a real row of their tile, as in the model), the device VSAPrepass mask, and the op
+              without pooled K/V (exact step only) at `logical_n` = rung, against the torch block-sparse reference fed the same mask.
+              The ragged geometry runs in a rung whose shards end in a 32-row straggler, and also without `block_counts`, which
+              must miss the bar: that proves the counts reach the kernel. The `check` case also rewrites the pre-pass in place for
+              another request, eagerly and under one traced capture. The `logical_n_ab` case runs the op at `logical_n` = rung
+              and at the geometry's real length and compares output and traced time.
+              
+              `test_sparse_ring_sdpa_l1_top`: pins the omni pipeline's L1 clash at rung 147712 and asserts that the op's CBs fit
+              both when built at each L1 top around it and when the cached program launches under a top lowered by the headroom.
+              
+              `test_vsa_attention`: MiniMaxH3Attention on the VSA path: pre-pass, coarse branch, gate and fine attention. The torch
+              reference is the diffusers attention with dense SDPA swapped for the oracle in device row order. The check case
+              reports three numbers:
+              - `pcc_given_mask` (gates): module output vs the reference driven by the device's own block selection, captured from
+                the module's call into the fine op. It measures the module's numerics with routing held equal.
+              - `selection_agreement` (gates): fraction of (head, scored query block, candidate key block) entries where the device
+                keeps the same block as the oracle's fp32 top-k. Exempt and pad blocks are forced on both sides, so excluded.
+                Near-ties at the k-th score flip between bf16 device scores and fp32 oracle scores; this bounds how many.
+              - `pcc_independent` (logged only): module output vs the reference with the oracle's own selection, i.e. both effects.
+              <Function test_vsa_fine_attention[blackhole-check-quick-aligned-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_sparse_ring_sdpa_l1_top[blackhole-ref2va-m-5s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `sparse_ring_sdpa` sizes its Q-block slots to the L1 top it is built under, and the top is not in the program
+                hash. Part 1 (rung 147712): built fresh at each top around the omni pipeline's clash, the CBs must fit. Part 2:
+                built at the pipeline's CB end, then launched with the top lowered by the op's headroom, the cached program must
+                still fit. The pipeline's heads per device; Q/K/V values do not matter here.
+              <Function test_vsa_attention[blackhole-dense-check-quick-aligned-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_fine_attention[blackhole-check-quick-ragged-straggler-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_sparse_ring_sdpa_l1_top[blackhole-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `sparse_ring_sdpa` sizes its Q-block slots to the L1 top it is built under, and the top is not in the program
+                hash. Part 1 (rung 147712): built fresh at each top around the omni pipeline's clash, the CBs must fit. Part 2:
+                built at the pipeline's CB end, then launched with the top lowered by the op's headroom, the cached program must
+                still fit. The pipeline's heads per device; Q/K/V values do not matter here.
+              <Function test_vsa_fine_attention[blackhole-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_sparse_ring_sdpa_l1_top[blackhole-ref2va-m-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `sparse_ring_sdpa` sizes its Q-block slots to the L1 top it is built under, and the top is not in the program
+                hash. Part 1 (rung 147712): built fresh at each top around the omni pipeline's clash, the CBs must fit. Part 2:
+                built at the pipeline's CB end, then launched with the top lowered by the op's headroom, the cached program must
+                still fit. The pipeline's heads per device; Q/K/V values do not matter here.
+              <Function test_vsa_fine_attention[blackhole-check-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_sparse_ring_sdpa_l1_top[blackhole-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `sparse_ring_sdpa` sizes its Q-block slots to the L1 top it is built under, and the top is not in the program
+                hash. Part 1 (rung 147712): built fresh at each top around the omni pipeline's clash, the CBs must fit. Part 2:
+                built at the pipeline's CB end, then launched with the top lowered by the op's headroom, the cached program must
+                still fit. The pipeline's heads per device; Q/K/V values do not matter here.
+              <Function test_vsa_fine_attention[blackhole-check-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_sparse_ring_sdpa_l1_top[blackhole-ref2va-top-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `sparse_ring_sdpa` sizes its Q-block slots to the L1 top it is built under, and the top is not in the program
+                hash. Part 1 (rung 147712): built fresh at each top around the omni pipeline's clash, the CBs must fit. Part 2:
+                built at the pipeline's CB end, then launched with the top lowered by the op's headroom, the cached program must
+                still fit. The pipeline's heads per device; Q/K/V values do not matter here.
+              <Function test_vsa_attention[blackhole-dense-check-quick-ragged-straggler-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_fine_attention[blackhole-check-ref2va-top-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_fine_attention[blackhole-logical_n_ab-quick-aligned-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_fine_attention[blackhole-logical_n_ab-quick-ragged-straggler-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_fine_attention[blackhole-logical_n_ab-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_attention[blackhole-dense-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_fine_attention[blackhole-logical_n_ab-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_fine_attention[blackhole-logical_n_ab-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_fine_attention[blackhole-logical_n_ab-ref2va-top-4x8sp1tp0nl2_ring_is_fsdp0]>
+              <Function test_vsa_attention[blackhole-dense-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-check-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-quick-aligned-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-quick-ragged-straggler-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-dense-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-quick-aligned-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-quick-ragged-straggler-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-check-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-quick-aligned-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-quick-ragged-straggler-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+              <Function test_vsa_attention[blackhole-vsa-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]>
+                `dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /tmp/jameslee/tt-metal-vsa-bh-floor/generated/test_reports/most_recent_tests.xml -
+=============== 61/193 tests collected (132 deselected) in 4.12s ===============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute

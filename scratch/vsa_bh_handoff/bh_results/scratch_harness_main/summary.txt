@@ -1,0 +1,60 @@
+### uc6_kernels rc=1
+RESULT variant=dense_q256k512 op_ms=413.94 min=404.50 max=414.06 rows/dev=30080 module_default=q256k512
+RESULT variant=dense_q128k512 op_ms=477.24 min=466.30 max=477.69 rows/dev=30080 module_default=q256k512
+RESULT variant=dense_q64k512 op_ms=869.75 min=850.75 max=870.55 rows/dev=30080 module_default=q256k512
+RESULT variant=sparse_main_s0.9 op_ms=516.42 min=507.24 max=516.63 rows/dev=30080 q64k512 exempt=1946 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.8101 kept_token_frac~=nan per_dev_min/max=19697930/19721941
+RESULT variant=sparse_ref_s0.9 op_ms=310.49 min=309.37 max=314.04 rows/dev=30080 q64k512 exempt=418 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.2939 kept_token_frac~=nan per_dev_min/max=7136724/7179999
+RESULT variant=sparse_all_s0.9 op_ms=143.11 min=141.36 max=143.41 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.1001 kept_token_frac~=nan per_dev_min/max=2433452/2433453
+RESULT variant=sparse_all_s0.99 op_ms=115.86 min=115.72 max=115.96 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+
+### floor rc=0
+RESULT variant=sparse_s0.99 rung=65280 rows/dev=8160 op_ms=8.25 min=8.23 max=8.27 q64k256 seq=58778 kept_blocks/qblock=10 q_blocks/dev/head=127 pieces/head=256
+RESULT variant=sparse_s0.99 rung=106496 rows/dev=13312 op_ms=18.90 min=18.89 max=18.97 q64k256 seq=99098 kept_blocks/qblock=17 q_blocks/dev/head=208 pieces/head=416
+RESULT variant=sparse_s0.99 rung=147712 rows/dev=18464 op_ms=34.72 min=34.68 max=34.75 q64k320 seq=139418 kept_blocks/qblock=23 q_blocks/dev/head=288 pieces/head=464
+RESULT variant=sparse_s0.99 rung=204544 rows/dev=25568 op_ms=76.67 min=76.60 max=76.72 q64k448 seq=191834 kept_blocks/qblock=32 q_blocks/dev/head=399 pieces/head=464
+RESULT variant=sparse_s0.99 rung=240640 rows/dev=30080 op_ms=115.66 min=115.52 max=115.76 q64k512 seq=228122 kept_blocks/qblock=38 q_blocks/dev/head=470 pieces/head=472
+RESULT variant=sparse_s0.999 rung=65280 rows/dev=8160 op_ms=8.16 min=8.15 max=8.19 q64k256 seq=58778 kept_blocks/qblock=1 q_blocks/dev/head=127 pieces/head=256
+RESULT variant=sparse_s0.999 rung=106496 rows/dev=13312 op_ms=18.65 min=18.62 max=18.70 q64k256 seq=99098 kept_blocks/qblock=2 q_blocks/dev/head=208 pieces/head=416
+RESULT variant=sparse_s0.999 rung=147712 rows/dev=18464 op_ms=32.93 min=32.91 max=32.94 q64k320 seq=139418 kept_blocks/qblock=3 q_blocks/dev/head=288 pieces/head=464
+RESULT variant=sparse_s0.999 rung=204544 rows/dev=25568 op_ms=72.32 min=72.25 max=72.40 q64k448 seq=191834 kept_blocks/qblock=4 q_blocks/dev/head=399 pieces/head=464
+RESULT variant=sparse_s0.999 rung=240640 rows/dev=30080 op_ms=107.33 min=107.16 max=107.40 q64k512 seq=228122 kept_blocks/qblock=4 q_blocks/dev/head=470 pieces/head=472
+RESULT variant=allgather_kv rung=65280 rows/dev=8160 op_ms=4.79 min=4.78 max=4.79 gathered_MB/dev=409
+RESULT variant=allgather_kv rung=106496 rows/dev=13312 op_ms=7.75 min=7.72 max=7.79 gathered_MB/dev=668
+RESULT variant=allgather_kv rung=147712 rows/dev=18464 op_ms=10.71 min=10.69 max=10.72 gathered_MB/dev=926
+RESULT variant=allgather_kv rung=204544 rows/dev=25568 op_ms=14.83 min=14.79 max=14.91 gathered_MB/dev=1283
+RESULT variant=allgather_kv rung=240640 rows/dev=30080 op_ms=17.39 min=17.37 max=17.41 gathered_MB/dev=1509
+
+### uc6_qbpp rc=0
+RESULT variant=sparse_all_s0.99_qbpp8 op_ms=115.91 min=115.82 max=116.05 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+RESULT variant=sparse_all_s0.99_qbpp6 op_ms=126.73 min=126.61 max=126.87 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+RESULT variant=sparse_all_s0.99_qbpp4 op_ms=180.64 min=180.60 max=180.82 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+RESULT variant=sparse_all_s0.99_qbpp2 op_ms=341.42 min=341.36 max=341.45 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+
+### ref_policy rc=0
+RESULT case=uc6_15s mode=dense_own seq=230849 rung=240640 own_rung=240640 work=1.000 attention_ms=451.38
+RESULT case=uc5_10s mode=dense_own seq=132191 rung=147712 own_rung=147712 work=1.000 attention_ms=168.57
+RESULT case=uc7_15s mode=dense_own seq=175410 rung=204544 own_rung=204544 work=1.000 attention_ms=298.33
+RESULT case=uc4_15s mode=dense_own seq=125563 rung=147712 own_rung=147712 work=1.000 attention_ms=163.56
+RESULT case=uc5_15s mode=dense_own seq=167867 rung=173824 own_rung=173824 work=1.000 attention_ms=232.71
+RESULT case=uc6_15s mode=dense_vsa seq=230849 rung=240640 own_rung=240640 work=1.000 attention_ms=451.43
+RESULT case=uc5_10s mode=dense_vsa seq=132191 rung=147712 own_rung=147712 work=1.000 attention_ms=168.60
+RESULT case=uc7_15s mode=dense_vsa seq=175410 rung=204544 own_rung=204544 work=1.000 attention_ms=298.37
+RESULT case=uc4_15s mode=dense_vsa seq=125563 rung=147712 own_rung=147712 work=1.000 attention_ms=163.54
+RESULT case=uc5_15s mode=dense_vsa seq=167867 rung=204544 own_rung=173824 work=1.000 attention_ms=287.41
+RESULT case=uc6_15s mode=vsa_main seq=230849 rung=240640 own_rung=240640 work=0.804 attention_ms=573.33
+RESULT case=uc5_10s mode=vsa_main seq=132191 rung=147712 own_rung=147712 work=0.729 attention_ms=190.00
+RESULT case=uc7_15s mode=vsa_main seq=175410 rung=204544 own_rung=204544 work=0.660 attention_ms=343.12
+RESULT case=uc4_15s mode=vsa_main seq=125563 rung=147712 own_rung=147712 work=0.336 attention_ms=105.61
+RESULT case=uc5_15s mode=vsa_main seq=167867 rung=204544 own_rung=173824 work=0.629 attention_ms=314.80
+RESULT case=uc6_15s mode=vsa_ref seq=230849 rung=240640 own_rung=240640 work=0.286 attention_ms=365.44
+RESULT case=uc5_10s mode=vsa_ref seq=132191 rung=147712 own_rung=147712 work=0.296 attention_ms=104.44
+RESULT case=uc7_15s mode=vsa_ref seq=175410 rung=204544 own_rung=204544 work=0.201 attention_ms=172.57
+RESULT case=uc4_15s mode=vsa_ref seq=125563 rung=147712 own_rung=147712 work=0.165 attention_ms=74.24
+RESULT case=uc5_15s mode=vsa_ref seq=167867 rung=204544 own_rung=173824 work=0.231 attention_ms=175.91
+RESULT case=uc6_15s mode=vsa_sub seq=230849 rung=240640 own_rung=240640 work=0.804 attention_ms=573.61 prepass_ms=7.60 sparse_op_ms=516.48
+RESULT case=uc5_10s mode=vsa_sub seq=132191 rung=147712 own_rung=147712 work=0.729 attention_ms=190.11 prepass_ms=4.01 sparse_op_ms=162.60
+RESULT case=uc7_15s mode=vsa_sub seq=175410 rung=204544 own_rung=204544 work=0.660 attention_ms=340.32 prepass_ms=5.81 sparse_op_ms=296.37
+RESULT case=uc4_15s mode=vsa_sub seq=125563 rung=147712 own_rung=147712 work=0.336 attention_ms=105.80 prepass_ms=4.01 sparse_op_ms=76.65
+RESULT case=uc5_15s mode=vsa_sub seq=167867 rung=204544 own_rung=173824 work=0.629 attention_ms=315.22 prepass_ms=5.78 sparse_op_ms=270.98
+
+STACK_OK=0

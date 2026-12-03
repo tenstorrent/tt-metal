@@ -1,0 +1,7 @@
+BH stack check for the sum-zone profiling patch (mock compile on single_bh_galaxy, job 249527; margins computed on the
+login node because the container's mawk lacks strtonum). Local-memory tops: TRISC 0xffb01000 (4 KB), BRISC/NCRISC 0xffb02000 (8 KB).
+sparse_ring_reader/ncrisc chain=1808 usable=4896 spare=3088
+sparse_ring_sdpa/trisc0   chain=992  usable=1660 spare=668
+sparse_ring_sdpa/trisc1   chain=896  usable=4016 spare=3120
+sparse_ring_sdpa/trisc2   chain=976  usable=1856 spare=880
+sparse_ring_writer/brisc  chain=128  usable=4912 spare=4784

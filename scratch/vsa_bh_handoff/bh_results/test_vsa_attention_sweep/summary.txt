@@ -1,0 +1,186 @@
+### 5s rc=0 (-k test_vsa_attention and 5s-1344x768 and not 15s-1344x768 and 4x8sp1tp0nl2_ring_is_fsdp0)
+[33mSKIPPED[0m
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+[33mSKIPPED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 19:46:42.714 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=37749 prefix=453 rung=45312
+2026-12-02 19:46:58.308 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                       13.954 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 19:47:05.099 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=37749 prefix=453 rung=45312
+2026-12-02 19:47:24.467 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                      598.976 ms
+2026-12-02 20:03:02.948 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:780 - 668 tiles at rung 45312: pcc_given_mask 0.999678, selection_agreement 0.998772 (29958 of 24393600 entries differ, 14123 of 36960 scored rows have a flip), pcc_independent
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:03:09.824 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=37749 prefix=453 rung=45312
+2026-12-02 20:03:14.265 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                        9.643 ms
+[32mPASSED[0m
+958.51s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+15.76s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+6.48s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+6.13s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+6.05s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+5.02s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+4.60s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.17s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.15s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.00s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-5s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+[33mSKIPPED[0m [1] models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py:287: 5 s runs the A/B case only
+[33mSKIPPED[0m [1] models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py:630: the oracle is VSA; dense attention correctness is test_minimax_h3_attention
+### 15s rc=0 (-k test_vsa_attention and 15s-1344x768 and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+[33mSKIPPED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:03:39.773 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=109101 prefix=1245 rung=120320
+2026-12-02 20:03:53.888 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                       97.159 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:03:59.279 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=109101 prefix=1245 rung=120320
+2026-12-02 20:04:47.623 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                     4086.138 ms
+2026-12-02 20:52:22.663 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:780 - 1802 tiles at rung 120320: pcc_given_mask 0.999740, selection_agreement 0.998865 (201760 of 177829344 entries differ, 75398 of 99792 scored rows have a flip), pcc_indepen
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:52:30.360 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=109101 prefix=1245 rung=120320
+2026-12-02 20:52:37.868 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                       39.956 ms
+[32mPASSED[0m
+2905.33s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+14.41s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+9.37s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+7.85s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+5.75s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+5.43s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+4.95s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.32s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.15s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+0.00s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-check-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]
+[33mSKIPPED[0m [1] models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py:630: the oracle is VSA; dense attention correctness is test_minimax_h3_attention
+### 15s-1img rc=0 (-k test_vsa_attention and perf_only and 15s-1img and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:52:57.178 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=111202 prefix=3346 rung=125440
+2026-12-02 20:53:11.812 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      103.698 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:53:16.974 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=111202 prefix=3346 rung=125440
+2026-12-02 20:53:27.882 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                       47.908 ms
+[32mPASSED[0m
+14.94s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]
+11.25s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]
+9.15s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]
+4.71s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-1img-4x8sp1tp0nl2_ring_is_fsdp0]
+### ref2va-m-10s rc=0 (-k test_vsa_attention and perf_only and ref2va-m-10s and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:53:46.968 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=132191 prefix=59615 rung=147712
+2026-12-02 20:54:01.704 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      150.442 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:54:06.881 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=132191 prefix=59615 rung=147712
+2026-12-02 20:54:20.299 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                      157.809 ms
+[32mPASSED[0m
+15.05s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]
+13.79s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]
+9.09s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]
+4.72s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-m-10s-4x8sp1tp0nl2_ring_is_fsdp0]
+### ref2va-h-15s rc=0 (-k test_vsa_attention and perf_only and ref2va-h-15s and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:54:39.406 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=230849 prefix=122993 rung=240640
+2026-12-02 20:54:55.737 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      434.903 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:55:01.202 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=230849 prefix=122993 rung=240640
+2026-12-02 20:55:17.413 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                      550.692 ms
+[32mPASSED[0m
+16.93s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]
+16.75s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]
+9.16s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]
+4.73s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-ref2va-h-15s-4x8sp1tp0nl2_ring_is_fsdp0]
+### 15s-ref12k rc=0 (-k test_vsa_attention and perf_only and 15s-ref12k and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:55:36.779 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=121197 prefix=13341 rung=147712
+2026-12-02 20:55:44.680 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      148.085 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:55:49.892 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=121197 prefix=13341 rung=147712
+2026-12-02 20:55:57.953 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                       74.426 ms
+[32mPASSED[0m
+9.18s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]
+8.37s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]
+8.24s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]
+4.74s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.15s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref12k-4x8sp1tp0nl2_ring_is_fsdp0]
+### 15s-ref32k rc=0 (-k test_vsa_attention and perf_only and 15s-ref32k and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:56:17.102 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=141357 prefix=33501 rung=173824
+2026-12-02 20:56:31.191 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      182.196 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:56:36.427 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=141357 prefix=33501 rung=173824
+2026-12-02 20:56:48.654 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                      189.070 ms
+[32mPASSED[0m
+14.44s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]
+12.58s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]
+9.13s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]
+4.73s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.15s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref32k-4x8sp1tp0nl2_ring_is_fsdp0]
+### 15s-ref64k rc=0 (-k test_vsa_attention and perf_only and 15s-ref64k and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:57:07.843 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=173613 prefix=65757 rung=204544
+2026-12-02 20:57:21.674 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      269.968 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:57:26.985 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=173613 prefix=65757 rung=204544
+2026-12-02 20:57:40.736 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                      303.592 ms
+[32mPASSED[0m
+14.28s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]
+14.18s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]
+9.14s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]
+4.72s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref64k-4x8sp1tp0nl2_ring_is_fsdp0]
+### 15s-ref97k rc=0 (-k test_vsa_attention and perf_only and 15s-ref97k and 4x8sp1tp0nl2_ring_is_fsdp0)
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:58:00.012 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=206877 prefix=99021 rung=240640
+2026-12-02 20:58:11.795 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - dense host times:
+warm run                      397.887 ms
+[32mPASSED[0m
+models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0] 
+2026-12-02 20:58:17.174 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=206877 prefix=99021 rung=240640
+2026-12-02 20:58:29.353 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:753 - vsa host times:
+warm run                      470.320 ms
+[32mPASSED[0m
+12.63s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]
+12.28s call     models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]
+9.20s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]
+4.74s setup    models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.14s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-dense-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]
+0.13s teardown models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention[blackhole-vsa-perf_only-15s-ref97k-4x8sp1tp0nl2_ring_is_fsdp0]

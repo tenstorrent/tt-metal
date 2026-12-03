@@ -1,0 +1,67 @@
+### dense rc=1
+[
+  {
+    "case": "REF2VA-H",
+    "ok": true,
+    "num_frames": 362,
+    "references": 12,
+    "cold_s": 1228.04,
+    "warm_s": 862.46,
+    "denoise_s": 134.65,
+    "files": [
+      "/home/jameslee/h3_pdd_bench/REF2VA-H_dense_362f.mp4",
+      "/home/jameslee/h3_pdd_bench/REF2VA-H_dense_362f.wav",
+      "/home/jameslee/h3_pdd_bench/REF2VA-H_dense_362f_silent.mp4"
+    ]
+  },
+  {
+    "case": "REF2VA-L",
+    "ok": false,
+    "error": "ModuleNotFoundError: No module named 'torchaudio'"
+  }
+][1,0]<stderr>: 2026-12-02 16:28:27.172 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - denoise path: dynamic length; dit_fsdp: on (dynamic ref2va)
+[1,0]<stderr>: 2026-12-02 16:35:43.724 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_pdd:__init__:76 - PDD export FastH3-Omni-8-Step-V1: 8 forwards over a 32-head grid, blocks [0, 4, 8, 12, 16, 20, 24, 28, 32], shifts 12/3
+[1,0]<stdout>: [90m2026-12-02 16:49:48.523[0m | info     | [35m   BuildKernels[0m | [37mcompiled dit_fused_norm_forwarder/10219464420714314563/ in 792 ms[0m [90m(build.cpp:1177)[0m
+[1,0]<stdout>: [90m2026-12-02 16:49:48.527[0m | info     | [35m   BuildKernels[0m | [37mcompiled dit_fused_norm_forwarder/16700060318738559014/ in 796 ms[0m [90m(build.cpp:1177)[0m
+[1,0]<stdout>: [90m2026-12-02 16:50:26.557[0m | info     | [35m   BuildKernels[0m | [37mcompiled dit_fused_norm_forwarder/17164245010863572818/ in 772 ms[0m [90m(build.cpp:1177)[0m
+[1,0]<stdout>: [90m2026-12-02 16:50:26.563[0m | info     | [35m   BuildKernels[0m | [37mcompiled dit_fused_norm_forwarder/15764750620032461054/ in 778 ms[0m [90m(build.cpp:1177)[0m
+[1,0]<stderr>: 2026-12-02 17:07:00.529 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - packed sequence 230849 -> bucket 230912, 28864 rows/device, 97776 condition rows
+[1,0]<stderr>: 2026-12-02 17:09:15.083 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - denoise breakdown: preamble 1.2s (rope 0.3s) | first step 16.6s | steady 116.8s over 7 steps (16683 ms/step)
+[1,0]<stderr>: Inference Steps: 9 (8 denoise steps)
+[1,0]<stderr>: 2026-12-02 17:10:52.367 | INFO     | models.tt_dit.tests.models.minimax_h3.test_pdd_bench_samples_minimax_h3:test_pdd_bench_samples:162 - BENCH_RESULT {"case": "REF2VA-H", "ok": true, "num_frames": 362, "references": 12, "cold_s": 1228.04, "warm_s": 862.46, "denoise_s": 134.65, "files": ["/home/jameslee/h3_pdd_bench/REF2VA-H_dense_362f.mp4", "/home/jameslee/h3_pdd_bench/REF2VA-H_dense_362f.wav", "/home/jameslee/h3_pdd_bench/REF2VA-H_dense_362f_silent.mp4"]}
+[1,0]<stdout>:         steps = pipeline.pdd.num_forwards + [94m1[39;49;00m[90m[39;49;00m
+[1,0]<stdout>:                     num_forwards=pipeline.pdd.num_forwards,[90m[39;49;00m
+[1,0]<stdout>:                         denoise_s=[96mround[39;49;00m(profiler.get_duration([33m"[39;49;00m[33mdenoising[39;49;00m[33m"[39;49;00m, [94m0[39;49;00m), [94m2[39;49;00m),[90m[39;49;00m
+### vsa rc=1
+[
+  {
+    "case": "REF2VA-H",
+    "ok": true,
+    "num_frames": 362,
+    "references": 12,
+    "cold_s": 582.45,
+    "warm_s": 1020.24,
+    "denoise_s": 152.28,
+    "files": [
+      "/home/jameslee/h3_pdd_bench/REF2VA-H_vsa_362f.mp4",
+      "/home/jameslee/h3_pdd_bench/REF2VA-H_vsa_362f.wav",
+      "/home/jameslee/h3_pdd_bench/REF2VA-H_vsa_362f_silent.mp4"
+    ]
+  },
+  {
+    "case": "REF2VA-L",
+    "ok": false,
+    "error": "ModuleNotFoundError: No module named 'torchaudio'"
+  }
+][1,0]<stderr>: 2026-12-02 17:11:12.878 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - denoise path: dynamic length; dit_fsdp: on (dynamic ref2va)
+[1,0]<stderr>: 2026-12-02 17:11:46.003 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_pdd:__init__:76 - PDD export FastH3-Omni-8-Step-V1: 8 forwards over a 32-head grid, blocks [0, 4, 8, 12, 16, 20, 24, 28, 32], shifts 12/3
+[1,0]<stderr>: 2026-12-02 17:18:12.079 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_vsa_geometry:1862 - SCRATCH vsa prefix_segments=(6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330) grid=(107, 24, 42) min_len=238592 rung=238592
+[1,0]<stderr>: 2026-12-02 17:35:30.863 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - VSA geometry: 3728 tiles in 3728 blocks at rung 238592
+[1,0]<stderr>: 2026-12-02 17:35:30.864 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_vsa_geometry:1862 - SCRATCH vsa prefix_segments=(6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330) grid=(107, 24, 42) min_len=238592 rung=238592
+[1,0]<stderr>: 2026-12-02 17:35:30.864 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - packed sequence 230849 -> bucket 238592, 29824 rows/device, 97776 condition rows
+[1,0]<stderr>: 2026-12-02 17:38:02.989 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1113 - denoise breakdown: preamble 1.3s (rope 0.3s) | first step 18.9s | steady 131.9s over 7 steps (18849 ms/step)
+[1,0]<stderr>: Inference Steps: 9 (8 denoise steps)
+[1,0]<stderr>: 2026-12-02 17:38:39.709 | INFO     | models.tt_dit.tests.models.minimax_h3.test_pdd_bench_samples_minimax_h3:test_pdd_bench_samples:162 - BENCH_RESULT {"case": "REF2VA-H", "ok": true, "num_frames": 362, "references": 12, "cold_s": 582.45, "warm_s": 1020.24, "denoise_s": 152.28, "files": ["/home/jameslee/h3_pdd_bench/REF2VA-H_vsa_362f.mp4", "/home/jameslee/h3_pdd_bench/REF2VA-H_vsa_362f.wav", "/home/jameslee/h3_pdd_bench/REF2VA-H_vsa_362f_silent.mp4"]}
+[1,0]<stdout>:         steps = pipeline.pdd.num_forwards + [94m1[39;49;00m[90m[39;49;00m
+[1,0]<stdout>:                     num_forwards=pipeline.pdd.num_forwards,[90m[39;49;00m
+[1,0]<stdout>:                         denoise_s=[96mround[39;49;00m(profiler.get_duration([33m"[39;49;00m[33mdenoising[39;49;00m[33m"[39;49;00m, [94m0[39;49;00m), [94m2[39;49;00m),[90m[39;49;00m

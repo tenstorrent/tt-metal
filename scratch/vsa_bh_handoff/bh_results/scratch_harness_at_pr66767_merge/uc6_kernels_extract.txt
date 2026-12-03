@@ -1,0 +1,8 @@
+2026-12-02 07:15:32.676 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:212 - RESULT variant=dense_q256k512 op_ms=412.75 min=406.57 max=412.81 rows/dev=30080 module_default=q256k512
+[32mPASSED[0m
+2026-12-02 07:16:29.085 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:212 - RESULT variant=sparse_main_s0.9 op_ms=516.57 min=501.34 max=516.77 rows/dev=30080 q64k512 exempt=1946 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.8101 kept_token_frac~=nan per_dev_min/max=19697930/19721941
+[32mPASSED[0m
+2026-12-02 07:17:20.676 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:212 - RESULT variant=sparse_ref_s0.9 op_ms=306.11 min=304.99 max=307.38 rows/dev=30080 q64k512 exempt=418 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.2939 kept_token_frac~=nan per_dev_min/max=7136724/7179999
+[32mPASSED[0m
+2026-12-02 07:18:12.093 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_uc6_kernels:test_scratch_vsa_uc6_kernels:212 - RESULT variant=sparse_all_s0.99 op_ms=115.72 min=115.65 max=115.90 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+[32mPASSED[0m

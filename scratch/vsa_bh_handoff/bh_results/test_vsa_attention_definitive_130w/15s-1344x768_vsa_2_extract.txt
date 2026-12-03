@@ -1,0 +1,36 @@
+[90m2026-12-03 00:40:51.958[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 0 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.958[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 1 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.958[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 2 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 3 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 4 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 5 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 6 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 7 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 8 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.959[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 9 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 10 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 11 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 12 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 13 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 14 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 15 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.960[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 16 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.961[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 17 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.961[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 18 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.961[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 19 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.961[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 20 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 21 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 22 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 23 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 24 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 25 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 26 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 27 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 28 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 29 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 30 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+[90m2026-12-03 00:40:51.962[0m | info     | [35m         Device[0m | [37mTT_METAL_TDP_LIMIT_WATTS: firmware TDP limit on chip 31 is now 130 W[0m [90m(tt_cluster.cpp:408)[0m
+2026-12-03 00:40:57.352 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:639 - SCRATCH case seq=109101 prefix=1245 rung=120320
+2026-12-03 00:41:04.965 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:763 - SCRATCH_REPEATS vsa n=10 median=38.052 ms min=37.695 max=38.116 all=37.69 38.10 38.05 38.05 38.12 38.05 38.06 38.00 38.05 37.87
+warm run                       37.781 ms
+[32mPASSED[0m

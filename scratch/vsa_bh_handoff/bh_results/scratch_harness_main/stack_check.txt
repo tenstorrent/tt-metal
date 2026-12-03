@@ -1,0 +1,3 @@
+RESULT PASS
+awk: line 2: function strtonum never defined
+awk: line 2: function strtonum never defined

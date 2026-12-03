@@ -1,0 +1,27 @@
+2026-12-02 07:18:32.912 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:19:00.394 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=uc6_15s mode=dense_own seq=230849 rung=240640 own_rung=240640 work=1.000 attention_ms=449.70
+[32mPASSED[0m
+2026-12-02 07:19:05.634 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:19:21.617 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=uc4_15s mode=dense_own seq=125563 rung=147712 own_rung=147712 work=1.000 attention_ms=164.88
+[32mPASSED[0m
+2026-12-02 07:19:26.812 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:19:37.761 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=pdd_1img_15s mode=dense_own seq=111202 rung=125440 own_rung=125440 work=1.000 attention_ms=126.24
+[32mPASSED[0m
+2026-12-02 07:19:43.546 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:20:03.656 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=uc6_15s mode=vsa_main seq=230849 rung=240640 own_rung=240640 work=0.804 attention_ms=572.60
+[32mPASSED[0m
+2026-12-02 07:20:08.882 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:20:22.830 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=uc4_15s mode=vsa_main seq=125563 rung=147712 own_rung=147712 work=0.336 attention_ms=141.66
+[32mPASSED[0m
+2026-12-02 07:20:28.040 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:20:38.971 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=pdd_1img_15s mode=vsa_main seq=111202 rung=125440 own_rung=125440 work=0.154 attention_ms=63.61
+[32mPASSED[0m
+2026-12-02 07:20:44.797 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:21:41.689 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=uc6_15s mode=vsa_sub seq=230849 rung=240640 own_rung=240640 work=0.804 attention_ms=572.72 prepass_ms=7.63 sparse_op_ms=516.87
+[32mPASSED[0m
+2026-12-02 07:21:47.531 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:22:21.731 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=uc4_15s mode=vsa_sub seq=125563 rung=147712 own_rung=147712 work=0.336 attention_ms=142.21 prepass_ms=4.01 sparse_op_ms=115.32
+[32mPASSED[0m
+2026-12-02 07:22:26.933 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:170 - use_exp_ring_sdpa=False grid=(11, 10)
+2026-12-02 07:22:55.728 | INFO     | models.tt_dit.tests.models.minimax_h3.test_scratch_vsa_ref_policy:test_scratch_vsa_ref_policy:247 - RESULT case=pdd_1img_15s mode=vsa_sub seq=111202 rung=125440 own_rung=125440 work=0.154 attention_ms=64.12 prepass_ms=2.06 sparse_op_ms=38.88
+[32mPASSED[0m

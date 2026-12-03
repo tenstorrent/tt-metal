@@ -1,0 +1,15 @@
+### uc6_kernels rc=0
+RESULT variant=dense_q256k512 op_ms=412.75 min=406.57 max=412.81 rows/dev=30080 module_default=q256k512
+RESULT variant=sparse_main_s0.9 op_ms=516.57 min=501.34 max=516.77 rows/dev=30080 q64k512 exempt=1946 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.8101 kept_token_frac~=nan per_dev_min/max=19697930/19721941
+RESULT variant=sparse_ref_s0.9 op_ms=306.11 min=304.99 max=307.38 rows/dev=30080 q64k512 exempt=418 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.2939 kept_token_frac~=nan per_dev_min/max=7136724/7179999
+RESULT variant=sparse_all_s0.99 op_ms=115.72 min=115.65 max=115.90 rows/dev=30080 q64k512 exempt=0 mask(1, 14, 480, 3840) max=1 kept_block_frac=0.0102 kept_token_frac~=nan per_dev_min/max=247912/247913
+### ref_policy rc=0
+RESULT case=uc6_15s mode=dense_own seq=230849 rung=240640 own_rung=240640 work=1.000 attention_ms=449.70
+RESULT case=uc4_15s mode=dense_own seq=125563 rung=147712 own_rung=147712 work=1.000 attention_ms=164.88
+RESULT case=pdd_1img_15s mode=dense_own seq=111202 rung=125440 own_rung=125440 work=1.000 attention_ms=126.24
+RESULT case=uc6_15s mode=vsa_main seq=230849 rung=240640 own_rung=240640 work=0.804 attention_ms=572.60
+RESULT case=uc4_15s mode=vsa_main seq=125563 rung=147712 own_rung=147712 work=0.336 attention_ms=141.66
+RESULT case=pdd_1img_15s mode=vsa_main seq=111202 rung=125440 own_rung=125440 work=0.154 attention_ms=63.61
+RESULT case=uc6_15s mode=vsa_sub seq=230849 rung=240640 own_rung=240640 work=0.804 attention_ms=572.72 prepass_ms=7.63 sparse_op_ms=516.87
+RESULT case=uc4_15s mode=vsa_sub seq=125563 rung=147712 own_rung=147712 work=0.336 attention_ms=142.21 prepass_ms=4.01 sparse_op_ms=115.32
+RESULT case=pdd_1img_15s mode=vsa_sub seq=111202 rung=125440 own_rung=125440 work=0.154 attention_ms=64.12 prepass_ms=2.06 sparse_op_ms=38.88

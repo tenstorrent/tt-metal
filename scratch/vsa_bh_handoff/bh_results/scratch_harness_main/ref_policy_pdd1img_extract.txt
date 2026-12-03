@@ -1,0 +1,3 @@
+RESULT case=pdd_1img_15s mode=dense_own seq=111202 rung=125440 own_rung=125440 work=1.000 attention_ms=85.18
+RESULT case=pdd_1img_15s mode=vsa_main seq=111202 rung=125440 own_rung=125440 work=0.154 attention_ms=45.35
+RESULT case=pdd_1img_15s mode=vsa_sub seq=111202 rung=125440 own_rung=125440 work=0.154 attention_ms=45.34 prepass_ms=2.05 sparse_op_ms=26.12

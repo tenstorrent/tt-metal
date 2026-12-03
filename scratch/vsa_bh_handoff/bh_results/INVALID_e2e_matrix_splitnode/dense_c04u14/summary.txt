@@ -1,0 +1,37 @@
+### dense rc=0
+BENCH_RESULT {"case": "REF2VA-L", "seconds": 5, "ok": true, "num_frames": 124, "references": 3, "cold_s": 928.51, "warm_s": 73.62, "denoise_s": 18.23, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-L", "seconds": 10, "ok": true, "num_frames": 243, "references": 3, "cold_s": 157.87, "warm_s": 110.19, "denoise_s": 35.75, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-L", "seconds": 15, "ok": true, "num_frames": 362, "references": 3, "cold_s": 192.28, "warm_s": 119.82, "denoise_s": 60.66, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-M", "seconds": 5, "ok": true, "num_frames": 124, "references": 7, "cold_s": 134.1, "warm_s": 112.94, "denoise_s": 42.39, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-M", "seconds": 10, "ok": true, "num_frames": 243, "references": 7, "cold_s": 142.12, "warm_s": 145.95, "denoise_s": 68.72, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-M", "seconds": 15, "ok": true, "num_frames": 362, "references": 7, "cold_s": 183.73, "warm_s": 183.38, "denoise_s": 101.65, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-H", "seconds": 5, "ok": true, "num_frames": 124, "references": 12, "cold_s": 192.47, "warm_s": 174.21, "denoise_s": 82.77, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-H", "seconds": 10, "ok": true, "num_frames": 243, "references": 12, "cold_s": 243.51, "warm_s": 235.68, "denoise_s": 135.88, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-H", "seconds": 15, "ok": true, "num_frames": 362, "references": 12, "cold_s": 283.31, "warm_s": 283.37, "denoise_s": 180.71, "files": "..."}
+BENCH_RESULT {"case": "SIZE-V", "seconds": 5, "ok": true, "num_frames": 124, "references": 1, "cold_s": 116.2, "warm_s": 120.59, "denoise_s": 32.42, "files": "..."}
+BENCH_RESULT {"case": "SIZE-V", "seconds": 10, "ok": true, "num_frames": 243, "references": 1, "cold_s": 163.15, "warm_s": 150.4, "denoise_s": 73.02, "files": "..."}
+BENCH_RESULT {"case": "SIZE-V", "seconds": 15, "ok": true, "num_frames": 362, "references": 1, "cold_s": 188.21, "warm_s": 184.32, "denoise_s": 106.65, "files": "..."}
+packed sequence 54211 -> bucket 54272, 6784 rows/device, 13104 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 2.3s | steady 14.5s over 7 steps (2071 ms/step)
+packed sequence 89887 -> bucket 90112, 11264 rows/device, 13104 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 4.5s | steady 29.8s over 7 steps (4260 ms/step)
+packed sequence 125563 -> bucket 125696, 15712 rows/device, 13104 condition rows
+denoise breakdown: preamble 1.4s (rope 0.2s) | first step 7.6s | steady 51.5s over 7 steps (7362 ms/step)
+packed sequence 96515 -> bucket 96768, 12096 rows/device, 47376 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 5.3s | steady 35.7s over 7 steps (5097 ms/step)
+packed sequence 132191 -> bucket 132352, 16544 rows/device, 47376 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 8.6s | steady 58.7s over 7 steps (8383 ms/step)
+packed sequence 167867 -> bucket 167936, 20992 rows/device, 47376 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 12.7s | steady 87.4s over 7 steps (12492 ms/step)
+packed sequence 147235 -> bucket 147456, 18432 rows/device, 87696 condition rows
+denoise breakdown: preamble 1.2s (rope 0.2s) | first step 10.4s | steady 71.1s over 7 steps (10154 ms/step)
+packed sequence 195173 -> bucket 195328, 24416 rows/device, 97776 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 17.0s | steady 117.5s over 7 steps (16785 ms/step)
+packed sequence 230849 -> bucket 230912, 28864 rows/device, 97776 condition rows
+denoise breakdown: preamble 1.2s (rope 0.2s) | first step 22.6s | steady 156.7s over 7 steps (22387 ms/step)
+packed sequence 81640 -> bucket 81664, 10208 rows/device, 37296 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 4.1s | steady 26.9s over 7 steps (3845 ms/step)
+packed sequence 139734 -> bucket 139776, 17472 rows/device, 57456 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 9.2s | steady 62.5s over 7 steps (8925 ms/step)
+packed sequence 175410 -> bucket 175616, 21952 rows/device, 57456 condition rows
+denoise breakdown: preamble 1.2s (rope 0.2s) | first step 13.4s | steady 91.9s over 7 steps (13130 ms/step)

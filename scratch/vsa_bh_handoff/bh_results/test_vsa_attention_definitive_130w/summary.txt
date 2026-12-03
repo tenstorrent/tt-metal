@@ -1,0 +1,33 @@
+TDP preflight: 32 chips at 130 W
+### ref2va-h-15s_dense_1 rc=0 tdp130_chips=32 SCRATCH case seq=230849 prefix=122993 rung=240640
+SCRATCH_REPEATS dense n=10 median=379.981 ms min=377.594 max=380.634 all=377.59 379.11 379.06 380.06 379.97 380.24 379.99 379.87 380.63 380.20
+warm run 353.232 ms
+PASSED
+### ref2va-h-15s_vsa_1 rc=0 tdp130_chips=32 SCRATCH case seq=230849 prefix=122993 rung=240640
+SCRATCH_REPEATS vsa n=10 median=387.039 ms min=386.824 max=388.075 all=387.60 387.06 386.86 387.01 387.36 388.08 387.64 386.82 387.01 386.86
+warm run 381.596 ms
+PASSED
+### ref2va-h-15s_dense_2 rc=0 tdp130_chips=32 SCRATCH case seq=230849 prefix=122993 rung=240640
+SCRATCH_REPEATS dense n=10 median=377.414 ms min=375.059 max=378.410 all=375.06 376.24 377.34 376.81 377.50 377.63 377.27 378.41 377.49 378.04
+warm run 352.045 ms
+PASSED
+### ref2va-h-15s_vsa_2 rc=0 tdp130_chips=32 SCRATCH case seq=230849 prefix=122993 rung=240640
+SCRATCH_REPEATS vsa n=10 median=387.535 ms min=386.606 max=388.142 all=386.61 387.04 387.00 386.92 387.95 387.28 388.14 387.92 387.95 387.79
+warm run 380.814 ms
+PASSED
+### 15s-1344x768_dense_1 rc=0 tdp130_chips=32 SCRATCH case seq=109101 prefix=1245 rung=120320
+SCRATCH_REPEATS dense n=10 median=93.581 ms min=84.692 max=94.028 all=84.69 88.99 91.63 92.81 93.31 93.88 93.94 94.03 93.86 94.00
+warm run 76.929 ms
+PASSED
+### 15s-1344x768_vsa_1 rc=0 tdp130_chips=32 SCRATCH case seq=109101 prefix=1245 rung=120320
+SCRATCH_REPEATS vsa n=10 median=37.853 ms min=37.611 max=38.010 all=37.85 37.85 37.61 37.74 37.80 37.77 37.90 38.01 37.96 37.97
+warm run 37.720 ms
+PASSED
+### 15s-1344x768_dense_2 rc=0 tdp130_chips=32 SCRATCH case seq=109101 prefix=1245 rung=120320
+SCRATCH_REPEATS dense n=10 median=93.277 ms min=85.248 max=94.038 all=85.25 88.67 91.21 92.36 93.20 93.38 93.35 93.94 94.04 93.72
+warm run 76.805 ms
+PASSED
+### 15s-1344x768_vsa_2 rc=0 tdp130_chips=32 SCRATCH case seq=109101 prefix=1245 rung=120320
+SCRATCH_REPEATS vsa n=10 median=38.052 ms min=37.695 max=38.116 all=37.69 38.10 38.05 38.05 38.12 38.05 38.06 38.00 38.05 37.87
+warm run 37.781 ms
+PASSED

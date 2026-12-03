@@ -1,0 +1,51 @@
+TDP preflight: 32 chips at 130 W
+### vsa rc=0
+TDP in run: 32 chip reports at 130 W; others: 0
+BENCH_RESULT {"case": "REF2VA-L", "seconds": 5, "ok": true, "num_frames": 124, "references": 3, "cold_s": 456.04, "warm_s": 65.72, "denoise_s": 13.71, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-L", "seconds": 10, "ok": true, "num_frames": 243, "references": 3, "cold_s": 86.51, "warm_s": 77.92, "denoise_s": 22.52, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-L", "seconds": 15, "ok": true, "num_frames": 362, "references": 3, "cold_s": 99.97, "warm_s": 92.88, "denoise_s": 34.34, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-M", "seconds": 5, "ok": true, "num_frames": 124, "references": 7, "cold_s": 111.52, "warm_s": 108.19, "denoise_s": 37.39, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-M", "seconds": 10, "ok": true, "num_frames": 243, "references": 7, "cold_s": 133.14, "warm_s": 127.93, "denoise_s": 54.67, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-M", "seconds": 15, "ok": true, "num_frames": 362, "references": 7, "cold_s": 168.89, "warm_s": 167.38, "denoise_s": 88.86, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-H", "seconds": 5, "ok": true, "num_frames": 124, "references": 12, "cold_s": 177.22, "warm_s": 171.04, "denoise_s": 81.77, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-H", "seconds": 10, "ok": true, "num_frames": 243, "references": 12, "cold_s": 225.53, "warm_s": 221.05, "denoise_s": 125.66, "files": "..."}
+BENCH_RESULT {"case": "REF2VA-H", "seconds": 15, "ok": true, "num_frames": 362, "references": 12, "cold_s": 268.98, "warm_s": 278.99, "denoise_s": 168.41, "files": "..."}
+BENCH_RESULT {"case": "SIZE-V", "seconds": 5, "ok": true, "num_frames": 124, "references": 1, "cold_s": 107.64, "warm_s": 88.81, "denoise_s": 28.02, "files": "..."}
+BENCH_RESULT {"case": "SIZE-V", "seconds": 10, "ok": true, "num_frames": 243, "references": 1, "cold_s": 136.12, "warm_s": 132.35, "denoise_s": 61.47, "files": "..."}
+BENCH_RESULT {"case": "SIZE-V", "seconds": 15, "ok": true, "num_frames": 362, "references": 1, "cold_s": 172.77, "warm_s": 169.67, "denoise_s": 96.95, "files": "..."}
+VSA geometry: 929 tiles in 936 blocks at rung 59904
+packed sequence 54211 -> bucket 59904, 7488 rows/device, 13104 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 1.8s | steady 10.6s over 7 steps (1512 ms/step)
+VSA geometry: 1464 tiles in 1464 blocks at rung 93696
+packed sequence 89887 -> bucket 93696, 11712 rows/device, 13104 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 2.9s | steady 18.2s over 7 steps (2605 ms/step)
+VSA geometry: 2064 tiles in 2064 blocks at rung 132096
+packed sequence 125563 -> bucket 132096, 16512 rows/device, 13104 condition rows
+denoise breakdown: preamble 1.4s (rope 0.2s) | first step 4.3s | steady 28.5s over 7 steps (4075 ms/step)
+VSA geometry: 1599 tiles in 1600 blocks at rung 102400
+packed sequence 96515 -> bucket 102400, 12800 rows/device, 47376 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 4.7s | steady 31.3s over 7 steps (4472 ms/step)
+VSA geometry: 2133 tiles in 2136 blocks at rung 136704
+packed sequence 132191 -> bucket 136704, 17088 rows/device, 47376 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 6.8s | steady 46.4s over 7 steps (6628 ms/step)
+VSA geometry: 2733 tiles in 2736 blocks at rung 175104
+packed sequence 167867 -> bucket 175104, 21888 rows/device, 47376 condition rows
+denoise breakdown: preamble 1.3s (rope 0.3s) | first step 11.1s | steady 76.3s over 7 steps (10898 ms/step)
+VSA geometry: 2400 tiles in 2400 blocks at rung 153600
+packed sequence 147235 -> bucket 153600, 19200 rows/device, 87696 condition rows
+denoise breakdown: preamble 1.2s (rope 0.2s) | first step 10.2s | steady 70.3s over 7 steps (10039 ms/step)
+VSA geometry: 3128 tiles in 3128 blocks at rung 200192
+packed sequence 195173 -> bucket 200192, 25024 rows/device, 97776 condition rows
+denoise breakdown: preamble 1.2s (rope 0.3s) | first step 15.6s | steady 108.7s over 7 steps (15531 ms/step)
+VSA geometry: 3728 tiles in 3728 blocks at rung 238592
+packed sequence 230849 -> bucket 238592, 29824 rows/device, 97776 condition rows
+denoise breakdown: preamble 1.3s (rope 0.3s) | first step 20.9s | steady 146.2s over 7 steps (20879 ms/step)
+VSA geometry: 1361 tiles in 1368 blocks at rung 87552
+packed sequence 81640 -> bucket 87552, 10944 rows/device, 37296 condition rows
+denoise breakdown: preamble 1.2s (rope 0.2s) | first step 3.5s | steady 23.1s over 7 steps (3304 ms/step)
+VSA geometry: 2247 tiles in 2248 blocks at rung 143872
+packed sequence 139734 -> bucket 143872, 17984 rows/device, 57456 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 7.7s | steady 52.4s over 7 steps (7486 ms/step)
+VSA geometry: 2847 tiles in 2848 blocks at rung 182272
+packed sequence 175410 -> bucket 182272, 22784 rows/device, 57456 condition rows
+denoise breakdown: preamble 1.3s (rope 0.2s) | first step 12.1s | steady 83.4s over 7 steps (11919 ms/step)

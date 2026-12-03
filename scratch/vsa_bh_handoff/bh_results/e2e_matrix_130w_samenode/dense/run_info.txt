@@ -1,0 +1,6 @@
+bh-glx-120-c04u14
+ATT=dense CASES=REF2VA-L,REF2VA-M,REF2VA-H,SIZE-V SECONDS=5,10,15
+torch 2.11.0+cpu torchaudio 2.11.0+cpu
+TDP preflight: 32 chips at 130 W
+      1 TDP_OPEN_OK
+     32 firmware TDP limit on chip N is now 130 W (tt_cluster.cpp:408)

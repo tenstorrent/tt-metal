@@ -1,0 +1,10 @@
+2026-12-02 20:03:39.773 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=109101 prefix=1245 rung=120320
+warm run                       97.159 ms
+[32mPASSED[0m
+2026-12-02 20:03:59.279 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=109101 prefix=1245 rung=120320
+warm run                     4086.138 ms
+2026-12-02 20:52:22.663 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:780 - 1802 tiles at rung 120320: pcc_given_mask 0.999740, selection_agreement 0.998865 (201760 of 177829344 entries differ, 75398 of 99792 scored rows have a flip), pcc_independent 0.996604
+[32mPASSED[0m
+2026-12-02 20:52:30.360 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=109101 prefix=1245 rung=120320
+warm run                       39.956 ms
+[32mPASSED[0m

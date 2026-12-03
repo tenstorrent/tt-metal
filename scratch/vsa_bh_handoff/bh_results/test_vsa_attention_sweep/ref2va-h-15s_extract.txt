@@ -1,0 +1,6 @@
+2026-12-02 20:54:39.406 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=230849 prefix=122993 rung=240640
+warm run                      434.903 ms
+[32mPASSED[0m
+2026-12-02 20:55:01.202 | INFO     | models.tt_dit.tests.models.minimax_h3.test_vsa_attention_minimax_h3:test_vsa_attention:638 - SCRATCH case seq=230849 prefix=122993 rung=240640
+warm run                      550.692 ms
+[32mPASSED[0m
