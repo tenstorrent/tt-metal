@@ -1,10 +1,36 @@
 """CPU tests of DSV41_IDLE_POS_NEG=1 (pone audit-base E2 fix): rows NOT in a spec verify call that belong to a prompt in progress run the block at their parked
 position (``end``), not at position 0, so the verify writes never land on that user's already-prefilled positions. Live rows and the plain decode step are unchanged.
     PYTHONPATH=<tree> pytest --noconftest models/demos/blackhole/deepseek_v41_flash/tests/test_idle_park_cpu.py"""
+import ast
+import pathlib
+
+import pytest
 import torch
 
 from models.demos.blackhole.deepseek_v41_flash.tt import generator_vllm as G
 from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
+
+
+def test_register_mm_decorates_the_model_class_only():
+    # regression of 95194e57da9: the new helpers sat between `@_register_mm` and the class, so the decorator wrapped
+    # _idle_park_on and DeepseekV41ForCausalLM lost its vLLM multimodal processor registration (any flags).
+    # Source check: runs without vLLM.
+    tree = ast.parse(pathlib.Path(G.__file__).read_text())
+    decorated = [
+        n.name
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.ClassDef))
+        and any(isinstance(d, ast.Name) and d.id == "_register_mm" for d in n.decorator_list)
+    ]
+    assert decorated == ["DeepseekV41ForCausalLM"]
+
+
+def test_model_class_keeps_its_processor_factory():
+    # with vLLM importable, MULTIMODAL_REGISTRY.register_processor sets model_cls._processor_factory
+    # (vllm/multimodal/registry.py, wrapper of register_processor)
+    pytest.importorskip("vllm.multimodal")
+    assert "_processor_factory" in G.DeepseekV41ForCausalLM.__dict__
+    assert "_processor_factory" not in G._idle_park_on.__dict__
 
 
 def test_flag_default_off_and_live_switch(monkeypatch):
