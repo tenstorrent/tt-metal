@@ -421,6 +421,10 @@ def create_group_norm_weight_bias_rm(input_tensor, num_channels, num_cores_x):
     - Splits channels into num_cores_x equal chunks
     - Pads each chunk to a multiple of 32 (tile width).
     - Returns a tensor reshaped to [1, 1, tiles_per_core_total, 32].
+
+    Deprecated for ttnn.group_norm, which takes plain (1, 1, 1, C) weight and bias and unpacks this layout with extra
+    device ops on every call. ttnn.experimental.dit_fused_distributed_groupnorm still reads this layout, so the helper
+    does not warn.
     """
     import torch
 
