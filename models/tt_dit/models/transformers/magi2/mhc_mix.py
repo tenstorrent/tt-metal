@@ -217,7 +217,7 @@ SK_IN_MM, SK_IN_CP, SK_K, SK_A_MM, SK_A_CP, SK_OUT = 0, 1, 2, 3, 4, 16
 
 def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tensor, iters: int,
                        eps: float, mx: ttnn.Tensor | None = None, nn: int = 16,
-                       half: bool | None = None) -> ttnn.Tensor:  # fmt: skip
+                       half: bool | None = None, mxk: bool = False) -> ttnn.Tensor:  # fmt: skip
     """The Sinkhorn normalisations of ops_magi2.MHCSinkhorn as one generic_op: m [.., T, 32] fp32 (exp of the
     logits, one tile wide) -> iters x (m /= m @ col_sum + eps; m /= m @ row_sum + eps), fp32, same shape. One
     token-tile per core.
@@ -225,8 +225,12 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
     the kernel starts from exp(h - mx) and ends with the bf16 rounding: returns bf16 [.., T, nn] (MHCSinkhorn.
     from_affine + to_bf16 in one op, the same SFPU ops).
     half (a36 "skq"; None: A36["skq"]): half a token-tile (16 rows) per work unit, SFPU ops on one face: twice the
-    cores, a quarter of the SFPU work per unit; the same per-element ops (rows are independent)."""
-    logits = mx is not None
+    cores, a quarter of the SFPU work per unit; the same per-element ops (rows are independent).
+    mxk (a42 "skmx", with logits): mx=None, the row maxima made in the kernel (no ttnn.max op; a max is exact)."""
+    logits = mx is not None or mxk
+    if mxk:
+        assert mx is None and half is not None, "skmx: no mx tensor, half given"
+        mx = m  # (placeholder for the checks below; not read)
     for name, t in (("m", m), ("col_sum", col_sum), ("row_sum", row_sum)) + ((("mx", mx),) if logits else ()):
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT, f"mhc_sinkhorn: {name} must be fp32 TILE"
         assert not t.memory_config().is_sharded(), f"mhc_sinkhorn: {name} must be interleaved"
@@ -238,7 +242,7 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
         assert mx.memory_config().buffer_type == m.memory_config().buffer_type  # the reader uses m's accessor for mx
         out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(m.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                              device, m.memory_config())  # fmt: skip
-        io = [m, mx, col_sum, row_sum, out]
+        io = [m, col_sum, row_sum, out] if mxk else [m, mx, col_sum, row_sum, out]
     else:
         out = ttnn.allocate_tensor_on_device(m.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, m.memory_config())
         io = [m, col_sum, row_sum, out]
@@ -254,9 +258,9 @@ def mhc_sinkhorn_steps(m: ttnn.Tensor, col_sum: ttnn.Tensor, row_sum: ttnn.Tenso
             if got is not None:
                 return got
         half = False
-    kernels, cbs, phash = _sk_build(device, T, io, iters, eps, logits, half)
+    kernels, cbs, phash = _sk_build(device, T, io, iters, eps, logits, half, mxk=mxk)
     kernels[0].common_runtime_args = [m.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address()] + (
-        [mx.buffer_address()] if logits else [])
+        [mx.buffer_address()] if logits and not mxk else [])
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
@@ -287,11 +291,13 @@ def _split_defines(units: int, ncores: int, off: int, grid) -> tuple[ttnn.CoreRa
                                           ("MHC_GRID_Y", str(grid.y)), ("MHC_CORE_OFF", str(off))]  # fmt: skip
 
 
-def _sk_build(device, T, io, iters, eps, logits, half, split=None):
-    """mhc_sinkhorn_steps' kernel and CB descriptors (cached); split = (ncores, first core) or None (whole grid)."""
+def _sk_build(device, T, io, iters, eps, logits, half, split=None, mxk=False):
+    """mhc_sinkhorn_steps' kernel and CB descriptors (cached); split = (ncores, first core) or None (whole grid);
+    mxk (a42 "skmx"): the row maxima made in the kernel (logits only)."""
     m, col_sum, row_sum, out = io[0], io[-3], io[-2], io[-1]
     key =("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + (
-        ("logits",) if logits else ()) + (("half",) if half else ()) + ((("split",) + tuple(split)) if split else ())
+        ("logits",) if logits else ()) + (("half",) if half else ()) + ((("split",) + tuple(split)) if split else ()) + (
+        ("mxk",) if mxk else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -328,12 +334,13 @@ def _sk_build(device, T, io, iters, eps, logits, half, split=None):
         for index in (SK_IN_CP, SK_A_CP) + ((SK_IN_MM,) if logits else ()):
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
         compute_cfg.unpack_to_dest_mode = modes
-        kd = wd + ([("SK_LOGITS", "1")] if logits else []) + ([("SK_HALF", "1")] if half else [])
+        kd = wd + ([("SK_LOGITS", "1")] if logits else []) + ([("SK_HALF", "1")] if half else []) + (
+            [("SK_MXK", "1")] if mxk else [])
         writer = "writer_mhc_sinkhorn_half.cpp" if half else "writer_mhc_mix.cpp"
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_sinkhorn.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=rts[0],
-                                  common_runtime_args=[0, 0, 0, 0] if logits else [0, 0, 0],
+                                  common_runtime_args=[0, 0, 0, 0] if logits and not mxk else [0, 0, 0],
                                   config=ttnn.ReaderConfigDescriptor(), defines=kd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, writer), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=rts[1], common_runtime_args=[0],
@@ -355,14 +362,16 @@ def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: tt
     h_res bf16 [.., T, nn]); both bit-identical to the separate ops (per-element work, no reduction across cores)."""
     _check("x", x)
     _check("comb", comb)
-    for name, t in (("h", h), ("mx", mx), ("col_sum", col_sum), ("row_sum", row_sum)):
+    mxk = mx is None  # a42 "skmx": the row maxima made in the Sinkhorn kernel
+    for name, t in (("h", h), ("mx", h if mxk else mx), ("col_sum", col_sum), ("row_sum", row_sum)):
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), name
     T, Cn = x.padded_shape[-2], x.padded_shape[-1]
     C = Cn // n
     assert T % TILE == 0 and C % TILE == 0 and Cn == n * C, x.padded_shape
     assert comb.padded_shape[-2] == T and comb.padded_shape[-1] == TILE and comb.shape[-1] >= n, comb.shape
-    assert h.padded_shape[-1] == TILE and h.padded_shape[-2] == T and list(mx.padded_shape) == list(h.padded_shape)
-    assert mx.memory_config().buffer_type == h.memory_config().buffer_type
+    assert h.padded_shape[-1] == TILE and h.padded_shape[-2] == T
+    assert mxk or (list(mx.padded_shape) == list(h.padded_shape)
+                   and mx.memory_config().buffer_type == h.memory_config().buffer_type)  # fmt: skip
     device = x.device()
     grid = device.compute_with_storage_grid_size()
     n_mix = grid.x * grid.y - sk_cores
@@ -376,16 +385,17 @@ def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: tt
     mkey = (id(device), T, C, n, 1, False, mode) + tuple(t.memory_config().buffer_type for t in mio) + (
         ("split", n_mix),)
     mk, mcbs, mhash = _PROGRAMS.get(mkey) or _build(mkey, x, x, comb, comb, out, n, 1, False, mode, split=(n_mix, 0))
-    sio = [h, mx, col_sum, row_sum, sk_out]
-    sk, scbs, shash = _sk_build(device, T, sio, iters, eps, True, half, split=(sk_cores, n_mix))
+    sio = [h, col_sum, row_sum, sk_out] if mxk else [h, mx, col_sum, row_sum, sk_out]
+    sk, scbs, shash = _sk_build(device, T, sio, iters, eps, True, half, split=(sk_cores, n_mix), mxk=mxk)
     mk[0].common_runtime_args = [x.buffer_address(), x.buffer_address(), comb.buffer_address(), comb.buffer_address()]
     mk[1].common_runtime_args = [out.buffer_address()]
-    sk[0].common_runtime_args = [h.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address(),
-                                 mx.buffer_address()]  # fmt: skip
+    sk[0].common_runtime_args = [h.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address()] + (
+        [] if mxk else [mx.buffer_address()])
     sk[1].common_runtime_args = [sk_out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=list(mk) + list(sk), semaphores=[], cbs=list(mcbs) + list(scbs))
     program.custom_program_hash = (zlib.crc32(repr((mhash, shash)).encode()) | (0x6D686342 << 32)) & ((1 << 64) - 1)
-    ttnn.generic_op([x, comb, h, mx, col_sum, row_sum, sk_out, out], program)
+    ttnn.generic_op([x, comb, h, col_sum, row_sum, sk_out, out] if mxk else
+                    [x, comb, h, mx, col_sum, row_sum, sk_out, out], program)  # fmt: skip
     return out, sk_out
 
 

@@ -2864,6 +2864,29 @@ def test_a42_dm(mesh_device):
             t["rb"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True)[0])
             t["rb_diag3"] = _traced_ms(mesh_device, lambda: post(defer=True, rbatch=True, diag=3)[0])
             logger.info(f"A42 post_diag[{rows},w{wcols}]: {t}")
+    # skmx: the Sinkhorn kernel making its row maxima (vs ttnn.max + the kernel), whole / half tiles, and in presk
+    from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    sk = MHCSinkhorn(mesh_device, 1.3, torch.randn(16, generator=gen) * 0.5, 1.0 / math.sqrt(n4 * c))
+    for rows in (928, 1888):
+        hr_h = torch.zeros(rows, 32)
+        hr_h[:, :16] = torch.randn(rows, 16, generator=gen) * 3
+        hr_h[::5, :16] = -hr_h[::5, :16].abs() - 0.1  # rows whose max is a zero pad column
+        hr = dev(hr_h, ttnn.float32)
+        xs = dev(torch.randn(rows, n4 * c, generator=gen))
+        hpre = dev(torch.rand(rows, 24, generator=gen) * 2)
+        for half in (True, False):
+            cmp(f"skmx[{rows},half{int(half)}]",
+                lambda half=half: mix_mod.mhc_sinkhorn_steps(hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, nn=16,
+                                                             half=half, mxk=True),
+                lambda half=half: mix_mod.mhc_sinkhorn_steps(hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps,
+                                                             mx=ttnn.max(hr, dim=-1, keepdim=True), nn=16, half=half),
+                time_ref=True)  # fmt: skip
+        cmp(f"presk_skmx[{rows}]",
+            lambda: mix_mod.mhc_mix_sk(xs, hpre, n4, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, 16, 29),
+            lambda: mix_mod.mhc_mix_sk(xs, hpre, n4, hr, ttnn.max(hr, dim=-1, keepdim=True), sk.col_sum, sk.row_sum,
+                                       sk.num_iters, sk.eps, 16, 29), time_ref=True)  # fmt: skip
     # rgc4: router2 with 4 steps per SFPI pass (accumulators in LREGs), alone and with rgres
     from models.tt_dit.models.transformers.magi2 import router_kernel as rk
 

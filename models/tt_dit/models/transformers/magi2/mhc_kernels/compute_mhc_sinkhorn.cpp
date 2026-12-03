@@ -20,6 +20,12 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
+#if SK_LOGITS && SK_MXK
+#include "api/compute/binary_max_min.h"
+#include "api/compute/transpose_dest.h"
+#include "api/compute/copy_dest_rows.h"
+#include "api/compute/copy_dest_values.h"
+#endif
 #if SK_LOGITS
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/exp.h"
@@ -107,6 +113,55 @@ FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t
     tile_regs_release();
 }
 
+#if SK_LOGITS && SK_MXK
+// a42 "skmx": the row maxima of the logits tile made here (ttnn.max(h, -1, keepdim=True)'s values: a max is exact in
+// any order): h copied to dest, transposed (exact), its rows folded pairwise by SFPU max (as compute_sumsq.cpp's
+// adds), transposed back (column 0 = each row's max over the 32 columns), packed to CB_IN_MM for logits_to_m.
+FORCE_INLINE void max_scratch() {
+    binary_max_tile_init();
+    binary_max_tile(D_S, 2, D_S);
+}
+FORCE_INLINE void row_max_to_mm() {
+    constexpr uint32_t D_T = 2;
+    CircularBuffer cbh(CB_IN_CP), cbmx(CB_IN_MM);
+    cbh.wait_front(1);
+    tile_regs_acquire();
+    reconfig_data_format_srca(CB_IN_CP);
+    copy_init(CB_IN_CP);
+    copy_tile(CB_IN_CP, 0, D_S);
+    transpose_dest_init<true, true>();
+    transpose_dest<true, true>(D_S);
+    copy_dest_values_init();
+    for (uint32_t band = 0; band < 4; ++band) {
+        copy_dest_rows(D_T, band, D_S, band + 4);  // rows 16-31 -> 0-15
+    }
+    max_scratch();
+    copy_dest_values_init();
+    copy_dest_rows(D_T, 0, D_S, 2);  // rows 8-15 -> 0-7
+    copy_dest_rows(D_T, 1, D_S, 3);
+    max_scratch();
+    copy_dest_values_init();
+    copy_dest_rows(D_T, 0, D_S, 1);  // rows 4-7 -> 0-3
+    max_scratch();
+    copy_dest_values_init();
+    copy_dest_row(D_T, 0, D_S, 2);  // rows 2-3 -> 0-1
+    copy_dest_row(D_T, 1, D_S, 3);
+    max_scratch();
+    copy_dest_values_init();
+    copy_dest_row(D_T, 0, D_S, 1);  // row 1 -> 0
+    max_scratch();
+    transpose_dest_init<true, true>();
+    transpose_dest<true, true>(D_S);
+    tile_regs_commit();
+    tile_regs_wait();
+    cbmx.reserve_back(1);
+    pack_reconfig_data_format(CB_IN_MM);
+    pack_tile(D_S, CB_IN_MM);
+    cbmx.push_back(1);
+    tile_regs_release();
+}
+#endif
+
 #if SK_LOGITS
 // a36 "hsk" (MHCSinkhorn.from_affine's ttnn ops before the steps): m = exp(h - mx), h (CB_IN_CP) and the row maxima
 // mx (CB_IN_MM, column 0, broadcast over the columns) unpacked to dest exactly, fp32 SFPU subtract and exp (as
@@ -159,6 +214,9 @@ void kernel_main() {
     cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
     for (uint32_t t = 0; t < count; ++t) {
 #if SK_LOGITS
+#if SK_MXK
+        row_max_to_mm();
+#endif
         logits_to_m();
         constexpr bool from_reader = false;
 #else

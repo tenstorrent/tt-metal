@@ -47,9 +47,15 @@ void kernel_main() {
     noc.async_read_barrier();
     cbk.push_back(2);
 
-#if SK_LOGITS
+#if SK_LOGITS && SK_MXK
+    // a42 "skmx": the row maxima are made by the compute kernel (into cb_mm): only h is read
+    constexpr bool READ_MM = false;
+    const auto& s_mm = s_m;
+#elif SK_LOGITS
+    constexpr bool READ_MM = true;
     const auto s_mm = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
 #else
+    constexpr bool READ_MM = true;
     const auto& s_mm = s_m;
 #endif
 
@@ -67,22 +73,30 @@ void kernel_main() {
     }
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t r = u >> 1, off = (u & 1) * 2 * FACE;
-        cbmm.reserve_back(1);
+        if constexpr (READ_MM) {
+            cbmm.reserve_back(1);
+            noc_async_read(s_mm.get_noc_addr(r, off), get_write_ptr(cb_mm), FACE);
+        }
         cbcp.reserve_back(1);
-        noc_async_read(s_mm.get_noc_addr(r, off), get_write_ptr(cb_mm), FACE);
         noc_async_read(s_m.get_noc_addr(r, off), get_write_ptr(cb_cp), FACE);
         noc_async_read_barrier();
-        cbmm.push_back(1);
+        if constexpr (READ_MM) {
+            cbmm.push_back(1);
+        }
         cbcp.push_back(1);
     }
 #else
     for (uint32_t r = start; r < start + count; ++r) {
-        cbmm.reserve_back(1);
+        if constexpr (READ_MM) {
+            cbmm.reserve_back(1);
+            noc.async_read(s_mm, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
+        }
         cbcp.reserve_back(1);
-        noc.async_read(s_mm, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read(s_m, cbcp, page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read_barrier();
-        cbmm.push_back(1);
+        if constexpr (READ_MM) {
+            cbmm.push_back(1);
+        }
         cbcp.push_back(1);
     }
 #endif

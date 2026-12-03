@@ -128,8 +128,12 @@ class MHCSinkhorn:
     def from_affine_bf16(self, h: ttnn.Tensor) -> ttnn.Tensor:
         """bf16(`from_affine(h)`) in two ops (a36 "hsk"): the row max, then subtract, exp, the steps, the column
         slice and the bf16 rounding in the Sinkhorn kernel."""
+        from . import a36_kernels as a36k
         from .mhc_mix import mhc_sinkhorn_steps
 
+        if a36k.A36["skmx"]:  # a42: the row maxima in the Sinkhorn kernel (no ttnn.max op; exact)
+            return mhc_sinkhorn_steps(h, self.col_sum, self.row_sum, self.num_iters, self.eps, nn=self.n * self.n,
+                                      half=bool(a36k.A36["skq"]), mxk=True)  # fmt: skip
         mx = ttnn.max(h, dim=-1, keepdim=True)
         return mhc_sinkhorn_steps(h, self.col_sum, self.row_sum, self.num_iters, self.eps, mx=mx, nn=self.n * self.n)
 

@@ -2222,7 +2222,7 @@ class PreviewLayer(Module):
         sk = self.affine[where]["res"]
         try:
             hr = hr_hit[2]
-            mx = ttnn.max(hr, dim=-1, keepdim=True)
+            mx = None if a36k.A36["skmx"] else ttnn.max(hr, dim=-1, keepdim=True)  # a42 skmx: max in the kernel
             out, h_res = mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
                                     PRESK_CORES, half=bool(a36k.A36["skq"]),
                                     mode=4 if a36k.A36["prev3"] else 0)  # fmt: skip
