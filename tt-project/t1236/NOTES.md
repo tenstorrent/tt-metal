@@ -52,3 +52,30 @@
 3. One `ttp notify --severity normal "Two-pass: ..."` with C and W once the ErosMax row exists; then
    `ttp obligation receipt o475 "<evidence>"`; the Mystic row (rows-v1tm025.txt, table-v1tm025.txt) by the same rule;
    commit the generated files with tp-commit; result.json with the C, W, D, P, M, X lines in `message`.
+
+## State at 08:13 PST 12-03 (run 4517): updates taken, job 444 rendered, follow-up ready
+- Coordinator update 07:28 PST: set my rows beside task #1235's records (job 155 arm "k" of task #1125: sign text 0.28
+  two-pass against 0.59 one pass 8 forwards and 0.90 as served; leaves 0.24 against 0.42 and 0.60-0.65; luma +0.5 at
+  frame 120 against -1.0 to -1.4; first frames 0.81 of later sharpness against 1.03-1.09; cost 14.66 s two passes
+  (job 951, Mystic first+last), 12.70 s 6 forwards (job 155), 10.00 s 4 forwards, 16.57 s 8 forwards (job 171)); name a
+  gap without a guessed reason. Limit now: at most 6 blx04 jobs and 60 box-minutes in all, each 600 s, never 1200.
+  Follow-up 11030 folded in: after the "Two-pass:" notify, cells seed2 (ex4, seed 42), scene2 (ex1, seed 44), first-last
+  (ex4 first.jpg + last.jpg, seed 44), each two-pass against its 6-forward one-pass twin; a cell not run = "not run".
+- Coordinator update 08:02 PST (order o476, user message id 2825): no MINIMAX_H3_DYNAMIC_LENGTH arms here (a separate
+  task has them); TABLE-2P.txt names the switch's value per clip (0 for every clip: run1236.sh line 47; setup.jsonl
+  `dynamic_length: false`; run.log "denoise path: bucketed (from MINIMAX_H3_DYNAMIC_LENGTH)") and sets my as-served
+  one-pass figure beside 0.90 (task #1235, job 155), 0.42-0.50 (the chat) and 0.37-0.41 (task #1230, 8 forwards) with
+  what differs. The hand-off says what changed for the order.
+- RULE-2P.txt: paragraph (vi) added 08:01 PST before any follow-up clip (sha256 23b7ef04...dbcfd; the first 4848
+  bytes are the original, d12f3fec...f2f2). ex1 windows: sign text 600,60,192; poster 272,380,192.
+- Follow-up files (commit 533c26d85884): prep1236f.sh (ran: frames/ex1-first.png, casesf.json), drive_t1236f.py,
+  run1236f.sh (label v1tf -> out/v1tf), chain1236f.sh (cap 6 over all chains' .ran files), post1236f.sh (export, per-cell
+  measures, rows/table-v1tf.txt), pair1236.py (T1236_PIC, T1236_WIN). CPU check passed 08:10 PST. Launch, only after
+  the notify: `ttp detach chain1236f --idle-ok "waits on the blx04 broker" -- bash
+  /home/smarton/fasth3/tt-metal/tt-project/t1236/chain1236f.sh chain1236f v1tf
+  ex4s-10-f6-eu-s42,ex4s-10-f8-2p-s42,ex1s-10-f6-eu-s44,ex1s-10-f8-2p-s44,ex4fl-10-f6-eu-s44,ex4fl-10-f8-2p-s44 - 2`;
+  then `tt-project/harness/bin/fasth3-cpu bash tt-project/t1236/post1236f.sh`.
+- blx04 job 444 started about 08:06 PST. ErosMax's two-pass was not refused. Records (out/v1t/*.json), pipeline call:
+  one pass 8 Euler 16.88 s (steps 1.91 + 7 x 1.823), one pass 6 Euler 12.93 s, two-pass 14.05 s (pass 1: 0.87 + 7 x
+  0.72 at latent 32x56; upscaler 0.297; pass 2: 2.44, 1.96, 1.84; sound 0.39; decode 1.28), two-pass warm-up 57.65 s
+  (cold upscaler 35.9 s). No warnings; timed clips have 0 program cache misses; warm-up and timed latents equal.
