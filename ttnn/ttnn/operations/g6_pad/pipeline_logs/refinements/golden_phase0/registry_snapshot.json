@@ -4,7 +4,9 @@
       "BFLOAT16",
       "FLOAT32",
       "INT32",
-      "UINT32"
+      "UINT32",
+      "UINT16",
+      "BFLOAT8_B"
     ],
     "layout": [
       "TILE",
@@ -20,9 +22,14 @@
       "h_non_aligned"
     ],
     "rank": [
+      1,
       2,
       3,
-      4
+      4,
+      5,
+      6,
+      7,
+      8
     ],
     "padded_dims": [
       "leading",
