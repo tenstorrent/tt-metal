@@ -1,6 +1,6 @@
 # Zig-zag load balancing for causal context parallelism
 
-Opt-in: `device_config.cp_sharding: zigzag`. The default is `contiguous`.
+Opt-in: `ContextParallelConfig::sharding = CpSharding::ZigZag`. The default is `Contiguous`.
 
 ## 1. Problem
 
@@ -123,6 +123,6 @@ backward):
 
 - Causal attention only; a non-causal mask with ZigZag is rejected.
 - The local sequence must split into two tile-aligned halves (S_local % 64 == 0), and S % (2N) == 0.
-- The data loader must deliver tokens in zig-zag order; nano_gpt does. The Python trainers have no binding for the
-  setting yet.
+- The data loader must deliver tokens in zig-zag order: `cp_global_position` gives the global position of each
+  device-order slot.
 - Not tested with pipeline parallelism.
