@@ -278,3 +278,43 @@ R4. Then the 'Next step' list below (step 0 first).
   does this itself after lx's clips are exported; nothing to do by hand unless it stops before that.
 - Next wake: `retry_when` is `bash tt-project/t1197/wait1197.sh <deadline> lx`; then 'Next step' 3-6 above for row
   v1nm025lx (noise check, sheets, numbers, verdict, TABLE.txt, page, one notify), and hand off again with rows `hf`.
+
+## RUN 4543 (08:22-08:40 PST 12-03): row v1nm025lx read: not clean (hedgehog: blur); row v1nm025hf still waits for room
+
+- Woken by `wait1197.sh ... lx` (look lx: 0). Row v1nm025lx: blx04 job 440 (leaf, `failed exit=7` by design, 07:56
+  PST) and job 450 (both clips, `completed exit=0`, 08:17 PST), tree b6a097564b9a. 17 of 19 jobs ran.
+- Noise check: both clips' start noise sha256 match ARM v1nlx's records in `clips/index.jsonl` (alley
+  4e80fa05c9671667 / fa2e445e20600562, hedgehog 3cf73970d8b8d41b / 2661cf4b2d127018).
+- Read by RULE.txt (sha256 75f31cd75a33..., unchanged) from the sheets in `crops/adapters/v1nm025-*`, the strips,
+  the pairs against the full-steps reference and the difference videos. **Verdict: not clean (hedgehog cell: blur).**
+  Shimmer: none seen on the hedgehog's still sign, unclear on the alley (the camera moves; A's difference panels show
+  short straight lines over the patchwork wall and shutters). Flicker: none seen in the crop frames. Outside the
+  rule's words: the hedgehog clip darkens -11.3 grey levels by f120 (v1nlx -6.0, reference -2.4); the alley's walls
+  are a pale patchwork with pink streaks and the blue door has drawn panel lines the reference lacks.
+  Numbers: `numbers-adapters-v1nm025.json`. An AI read stills; nobody watched the clips in motion.
+- Written: `TABLE.txt` got `ARM v1nm025lx` (after ARM v1nhf) and a new closing block `NOT RENDERED YET (08:32 PST
+  12-03)` naming only row v1nm025hf; 467 lines, sha256 555b6a362c45... (before this run: e14923da..., copy at
+  `/home/smarton/fasth3/data/t1123/TABLE.before-run4543.txt`). `t1123/page1123.py`: `VERDICT["v1nm025lx"]` set,
+  `VERDICT["v1nm025hf"] = "not read yet"`; page rebuilt: 36 cards, 0 missing files. Draft of the entry:
+  `/home/smarton/fasth3/data/t1123/tmp/run4543/arm-lx.txt`.
+- Told: one `ttp note`, one `ttp notify` (normal, with the clip paths; it goes out when the run ends), obligation
+  progress for o408, o423 and o379 (08:33 PST; the next is due by about 10:30 PST while waiting).
+- Two slips of mine, both in the note and the notify of 08:33 PST: they say the row was "read at 08:40 PST" (it was
+  08:32 PST), and the note carries a GitHub link for the task that I made up and that may not open. Later notes
+  name the task plainly as `task #1197`.
+- Row v1nm025hf: `seq1197d` and `look1197d` of run 4512 both run (`ttp detach --check` 1 at 08:33 PST). The
+  sequence holds the row for room: 365 G free on /home at 08:33 PST, it wants 372 G (the lx leaf is removed; other
+  tasks' jobs wrote about 4 G since 08:20 PST). A wait, not a failure; the line and the floor are not lowered.
+  It needs jobs 18 and 19 of 19 (leaf job ending exit 7 by design, then the render).
+- Next wake (`bash tt-project/t1197/wait1197.sh <deadline> hf` passes): if `chains/look-v1nm025hf.rc` is 0, read
+  the row by 'Next step' 3-6 above: noise check against ARM v1nhf's records, sheets, numbers, verdict; `ARM
+  v1nm025hf` in TABLE.txt after the lx entry's last line (the "Who looked" line), with HyperFlow's build limit named
+  (outside the 8 directions the time embedding's answer is base H3's), and the `NOT RENDERED YET` block removed;
+  `VERDICT["v1nm025hf"]` in `t1123/page1123.py`; page rebuilt; one notify. Then check the sequence removed
+  `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025` and `h3-layout/v1nm025`, send the one note to sulphur (six
+  rows, under 4,000 characters, `[Authored by AI]`), record its id, file the receipts for o408, o423, o379, and
+  hand off `done` with `message`, the cells and the margin deviation (30 -> 9 G, commit 0cfb365735b9).
+  If the probe passed without the look (deadline, or both detached jobs gone): read `runs/4512/seq1197d.log`,
+  `chains/seq.log`'s tail and `chains/v1nm025hf.results`; a row still held for room is handed back `waiting` with a
+  new deadline and a `ttp note`; a row that ended at its cap is reported not rendered, and the note to sulphur
+  still goes with five rows read and that one named as not rendered.
