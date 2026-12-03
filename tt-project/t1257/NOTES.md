@@ -78,3 +78,9 @@ Spec cells not run under the one-comparison bound: four-off, length, rung-pair, 
   "768p / 1344x768" with shifts 6 / 3 appears only on the FL2VA 768p rows. Frame rule 17n+5 at 24 fps, default 5 s (124 frames).
   Nothing on darkening, brightness or long clips. Reference pictures: the authors trained with resize mode "match".
 - So the card neither supports nor rules out "the model's own" at 1344x768 x 158; the main comparison (job 514) stays the test.
+
+## Run 4623 (13:38 PST 12-03)
+- The hand-off of run 4617 was not taken: an on_pass_cmd must itself write a done hand-off, and this wake has to judge
+  (the look, the rule, the page row, maybe the deciding job). So: NO on_pass_cmd. The wake runs the post script itself:
+  tt-project/harness/bin/fasth3-cpu bash tt-project/t1257/post1257.sh   (first step of NEXT WAKE above, before TABLE.txt)
+- 13:38 PST: job 514 still first in the queue, not started. Chain m1 still runs detached (rc file: state/runs/4617/m1.rc).
