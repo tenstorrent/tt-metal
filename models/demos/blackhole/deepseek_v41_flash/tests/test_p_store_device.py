@@ -436,6 +436,20 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 logger.info(f"PSTORE {ID}: replay refused (full message follows)\n{e}")
 
     store.bind(USER, None, 0, NTOK)
+    # (coordinator 12-03: pad positions (>= n) must never reach the store. Before run B: the user's pool rows of entries >= n
+    # (every source, up to the user's pages' end) and its key-slab entries >= n, as they are now; compared after run B)
+    pad_pre = {}
+    if MODE != "mock":
+        pool_pre = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
+        cap_tok = int(store._pages.numel()) * PS.PAGE_TOKENS
+        for L in (2, 8, 14, 20):
+            if L not in LAYERS and L not in d.index_owner:
+                continue
+            r = PS.SRC_RATIO[L]
+            e = torch.arange(NTOK // r, cap_tok // r)
+            pad_pre[("pool", L)] = (e, pool_pre[d.pool.phys_rows(USER, L, e)].clone())
+        for L, ix in d.index_owner.items():
+            pad_pre[("keys", L)] = {c: _dev(ix.k_cache, mrow, c).float().clone() for c in range(C_)}
     t1 = time.time()
     outs_b = []
     _run(model, tokens, sb, store=store, guard=guard, replay=replay, outs=outs_b)
@@ -566,6 +580,36 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             res["carry_snapshot_eq_ring"] = eq2
             ok_carry_src &= all(eq2.values())
     res["run_b_s"] = round(time.time() - t1, 2)
+    if (
+        pad_pre
+    ):  # (after run B: pool rows of entries >= n untouched; key-slab entries >= n: which changed (by design KC-1's static
+        # ids write a chunk's whole tiles, zeros past its complete groups; exact ids only the partial tile))
+        pool_post = _fp8_dev_bytes(mesh_device, d.pool.pool, mrow).reshape(-1, 512)
+        padr = {}
+        for (kind, L), v in pad_pre.items():
+            if kind == "pool":
+                e, before = v
+                after = pool_post[d.pool.phys_rows(USER, L, e)]
+                padr[f"pool{L}_rows_ge_n_untouched"] = bool(torch.equal(after, before))
+                padr[f"pool{L}_rows_ge_n_changed"] = int((after != before).any(dim=1).sum())
+        for L, ix in d.index_owner.items():
+            r = int(ix.ratio)
+            En = NTOK // r
+            ch, maxe = 0, -1
+            for c in range(C_):
+                a, b = _dev(ix.k_cache, mrow, c).float()[u, 0], pad_pre[("keys", L)][c][u, 0]
+                slots = torch.arange(a.shape[0])
+                ent = slots * C_ + c  # (cs: entry e on column e % C_ at slot e // C_)
+                m = ent >= En
+                diff = (a != b).any(dim=1) & m
+                ch += int(diff.sum())
+                if bool(diff.any()):
+                    maxe = max(maxe, int(ent[diff].max()))
+            padr[f"keys{L}_entries_ge_n_changed"] = ch
+            padr[f"keys{L}_last_changed_entry"] = maxe
+            padr[f"keys{L}_n_entries"] = En
+        res["pad_writes"] = padr
+        logger.info(f"PSTORE {ID}: pad writes (positions >= n): {padr}")
     res["store"] = store.finish()
     store_api.install(prev)
     srcs = [L for L in (2, 8, 14, 20) if L in LAYERS]
@@ -580,6 +624,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         return
     got = _slab_bytes(sb)
     ok = True
+    if "pad_writes" in res:  # (the pool rows of positions >= n untouched: a pad write would be read by a later resume)
+        ok &= all(v for k, v in res["pad_writes"].items() if k.endswith("_untouched"))
     # ---- P unchanged by the store (run A == run B, P's own served bytes)
     res["p_slab_equal"] = {
         L: bool(torch.equal(ref[L][0], got[L][0]) and torch.equal(ref[L][1], got[L][1])) for L in ref
