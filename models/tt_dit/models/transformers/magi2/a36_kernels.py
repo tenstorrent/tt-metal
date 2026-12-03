@@ -10,9 +10,13 @@ ttnn chain on its first call per shape by the caller and switched off for good o
 - `gate_mul`: the attention output gate bf16(out * sigmoid(gate)) (typecast + multiply) -> one op.
 - `qk_norm_rope`: q and k of a one-modality attention: row_sumsq, (x / D + eps), rsqrt, norm_apply, rope_apply
   (5 ops per tensor, fp32 [R, 128] in DRAM between them) -> one op for both tensors.
+- `route_probs` / `route_divide`: MultiHeadMoE.route()'s tail after top-k (9 ops -> 4).
+- `embed_rows`: the PreAdapter's elementwise tail (9 binary ops + typecast on fp32 [R, 12288] -> one op).
+- elsewhere, switched here: mhc_coef's Sinkhorn logits (coefres), the Sinkhorn kernel from the logits (hsk, skq),
+  norm_apply's own rsqrt (nrs), the router kernel's sigmoid / bias epilogue (rte), the post-stats finish inside the
+  coefficient pass (fincoef), the coefficient pass on multi-modality layers (coef3), router logits pairs (router2/4).
 
-Switches (default off; MAGI2_A36=1 turns all on, MAGI2_A36_<NAME>=0/1 each): A36["swiglu"], A36["gate"],
-A36["qk"], A36["coefres"] (the last: mhc_coef also makes the Sinkhorn input, mhc_stats.mhc_coef(res=...)).
+Switches (default off; MAGI2_A36=1 turns ALL_SET and NEW_SET on, MAGI2_A36_<NAME>=0/1 each).
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ ALL_SET = ("swiglu", "gate", "qk", "coefres", "router2", "postv2", "router4")
 # fincoef: the post-stats finish op and the coefficient pass (mhc_coef) as one op (mhc_stats.mhc_fincoef)
 # coef3: the coefficient pass (and coefres) on the multi-modality layers too (select_rows in the kernel)
 NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
-A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET else "0") == "1"
+A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL and k in ALL_SET + NEW_SET else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postpair", "dm", "pmss")}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 

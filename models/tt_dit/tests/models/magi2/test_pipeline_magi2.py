@@ -375,7 +375,7 @@ def test_preview_pass_time(mesh_device):
 
         switches["mixfma"] = (lambda on: mix_mod.MIX.update(fma=on and _fma_ok()), lambda: [
             mix_mod.MIX["fma"], sorted(mix_mod._BAD_MODES), [int(v) for v in mix_mod._FMA_CHECKED.values()],
-            [int(v) for (_, f), v in tm_mod._POST_CHECKED.items() if f]])  # fmt: skip
+            [int(v) for k, v in tm_mod._POST_CHECKED.items() if k[1]]])  # fmt: skip  (keys may carry a 3rd item)
         # a36 layer-chain kernels (bit-identical; each stays off once its first-call self-check failed): qkfuse,
         # swigluk, gatek, coefres, or "a36" = all four together
         from models.tt_dit.models.transformers.magi2 import a36_kernels as a36_mod
