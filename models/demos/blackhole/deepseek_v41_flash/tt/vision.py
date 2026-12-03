@@ -404,7 +404,7 @@ class DSV41Vision:
         nt = max(-(-h // r) * -(-w // r) for _, h, w in imgs)
         return n_pad, _bucket(nt, AL_BUCKETS, TILE)
 
-    def _encode_wave(self, imgs):
+    def _encode_wave(self, imgs, wkeys=None):
         """<= rows images -> their aligner rows (host). The missing rows repeat the last image (their result is dropped)."""
         R, r = self.rows, self.a.ratio
         real = len(imgs)
@@ -420,6 +420,11 @@ class DSV41Vision:
             out = self._aligner_dev(tr[1], n_pad, nt_pad)
         else:
             out = self._run(n_pad, nt_pad)
+        sink = getattr(
+            self, "wave_sink", None
+        )  # (P_VIS: P builds its override rows from this device output, no host trip)
+        if sink is not None and wkeys:
+            sink(out, [(i, wkeys[i], -(-h // r) * -(-w // r)) for i, (_, h, w) in enumerate(imgs[:real])], nt_pad)
         devs = ttnn.get_device_tensors(out)
         rows = []
         for i in range(real):
@@ -435,10 +440,12 @@ class DSV41Vision:
     def encode_many(self, images):
         """images [(patches [n, 3, p, p] bf16, n_h, n_w)] -> list of aligner rows [n_llm_h * n_llm_w, dim] bf16 (host), in order. Waves of ``rows`` images of similar size run in parallel on the mesh rows."""
         out = [None] * len(images)
+        keys = getattr(self, "wave_keys", None)  # (VisionBook's content keys of ``images``, for the wave_sink)
         order = sorted(range(len(images)), key=lambda i: images[i][1] * images[i][2])
         for w0 in range(0, len(order), self.rows):
             wave = order[w0 : w0 + self.rows]
-            for i, rows in zip(wave, self._encode_wave([images[i] for i in wave])):
+            wkeys = None if keys is None or len(keys) != len(images) else [keys[i] for i in wave]
+            for i, rows in zip(wave, self._encode_wave([images[i] for i in wave], wkeys)):
                 out[i] = rows
         return out
 
