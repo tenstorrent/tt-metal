@@ -13,6 +13,7 @@
 #include <span>
 #include <sys/mman.h>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -251,13 +252,14 @@ metal_SocDescriptor soc_descriptor(tt::umd::Cluster& cluster, ChipId chip) {
 
 SeatClientImpl::SeatClientImpl(
     tt::umd::Cluster& cluster, const Seat& seat, const ll_api::ElfFile& image, IssuePath issue_path) :
-    seat_(seat), core_(cluster, seat.chip, seat.translated), issue_path_(issue_path) {
-    control_page_memory_ = map_host_pages(abi::CONTROL_PAGE_SIZE);
-    batch_memory_ = map_host_pages(abi::BATCH_REGION_SIZE);
-    control_page_ = static_cast<abi::ControlPage*>(control_page_memory_.get());
-    batch_slots_ = static_cast<abi::KernelCommand*>(batch_memory_.get());
-    pcie_noc_xy_addr_ = pcie_noc_xy(cluster, seat.chip);
-
+    seat_(seat),
+    core_(cluster, seat.chip, seat.translated),
+    control_page_memory_(map_host_pages(abi::CONTROL_PAGE_SIZE)),
+    batch_memory_(map_host_pages(abi::BATCH_REGION_SIZE)),
+    control_page_(static_cast<abi::ControlPage*>(control_page_memory_.get())),
+    batch_slots_(static_cast<abi::KernelCommand*>(batch_memory_.get())),
+    pcie_noc_xy_addr_(pcie_noc_xy(cluster, seat.chip)),
+    issue_path_(issue_path) {
     gate_.emplace(seat.id, gate_timeout);
     lock_ = SeatLock::try_acquire_client(seat.id);
     TT_FATAL(
@@ -424,9 +426,9 @@ void SeatClientImpl::request_attach(uint32_t slot) {
 // The leaked cleanup fd closes at process exit: its DETACH then frees the slot if the kernel still holds it, and is
 // ignored if a newer client has it, unless it overwrites that client's own DETACH.
 void SeatClientImpl::leak_host_buffers() {
-    (void)exit_write_.release();
-    (void)control_page_memory_.release();
-    (void)batch_memory_.release();
+    std::ignore = exit_write_.release();
+    std::ignore = control_page_memory_.release();
+    std::ignore = batch_memory_.release();
 }
 
 bool SeatClientImpl::acked() const {
