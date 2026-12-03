@@ -2837,6 +2837,13 @@ def test_a42_kernels(mesh_device):
                                device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
 
     def cmp(name, fast, ref, time_ref=True):
+        try:
+            _cmp(name, fast, ref, time_ref)
+        except Exception as e:  # noqa: BLE001 - record and go on with the others
+            results[name] = dict(bitwise=False, error=f"{type(e).__name__}: {str(e)[:400]}")
+            logger.info(f"A42 {name}: {results[name]}")
+
+    def _cmp(name, fast, ref, time_ref):
         got, want = fast(), ref()
         pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
         same = [a36k.bitwise(a, b) for a, b in pairs]
