@@ -126,6 +126,36 @@ def _sweep_cfg(**fb):
     return cfg
 
 
+def _opt(opts, name):
+    """The value of --name=V or --name V in opts (the last one wins, as in argparse), or None."""
+    value = None
+    for i, o in enumerate(opts):
+        if o.startswith(name + "="):
+            value = o.split("=", 1)[1]
+        elif o == name and i + 1 < len(opts):
+            value = opts[i + 1]
+    return value
+
+
+@pytest.mark.parametrize("tier", ["daily", "install", "weekly"])
+def test_every_swept_step_checks_determinism(tier):
+    # A sweep reruns the step's own opts with --sweep-iterations=<fallback's, else the step's iterations, else 1000>
+    # (steps.py), and OpTestBase refuses a sweep without determinism checks or whose iterations are not a multiple of
+    # the check interval: either would only show up on hardware, after the first attempt failed.
+    for step in load(CONFIGS / f"{tier}.json").steps:
+        for fb in (f for f in step.fallbacks if f.kind == "vf_sweep"):
+            interval = _opt(step.opts, "--determinism-check-interval")
+            assert interval is not None and int(interval) > 0, step.key
+            iterations = fb.sweep_iterations or int(_opt(step.opts, "--didt-workload-iterations") or 1000)
+            assert iterations % int(interval) == 0, step.key
+
+
+def test_opt_reads_both_spellings():
+    assert _opt(["--timeout", "1800", "--x=1"], "--timeout") == "1800"
+    assert _opt(["--x=1", "--x=2"], "--x") == "2"
+    assert _opt(["--y=1"], "--x") is None
+
+
 def test_vf_sweep_force_and_budget_load(tmp_path):
     path = tmp_path / "c.json"
     path.write_text(json.dumps(_sweep_cfg(force="all", budget_s=600)))

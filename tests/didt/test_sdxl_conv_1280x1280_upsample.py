@@ -22,6 +22,10 @@ MESH_Y = 1 if NUM_DEVICES <= 8 else int(NUM_DEVICES / MESH_X)
 
 
 class SdxlConvTest(OpTestBase):
+    # The weight and bias stay host tensors that conv2d copies to every device, and the activations are
+    # replicated: every device computes the same conv, so a VF sweep may take the cross-device majority reference.
+    outputs_identical_across_devices = True
+
     def __init__(
         self,
         *args,

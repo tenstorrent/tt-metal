@@ -267,12 +267,6 @@ def read_result_summary(path: Path) -> dict | None:
     return summary if isinstance(summary, dict) else None
 
 
-def resolve_python(tt_metal: Path) -> str:
-    """The repo venv's python when there is one; else this interpreter (the exabox-tools image's /opt/venv)."""
-    venv_python = tt_metal / "python_env" / "bin" / "python"
-    return str(venv_python) if venv_python.is_file() else sys.executable
-
-
 def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str]]:
     """(passed, failed, failures) over the runner steps that ran. A step PASSes or WARNs, or FAILs or HANGs; steps
     left out by the config or by the user (SKIP) count as neither."""
@@ -294,11 +288,13 @@ def run_didt_runner(
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed: a run that never wrote its status, or ran nothing, is a FAIL."""
     out_dir = logs_dir.parent / name
-    # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, the
-    # repo-resolved python and the run's own logs dir (no user-controlled input), and is executed as an argv list (no
-    # shell). A config not in DIDT_CONFIGS raises (KeyError) before anything runs.
+    # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
+    # interpreter and the run's own logs dir (no user-controlled input), and is executed as an argv list (no shell). A
+    # config not in DIDT_CONFIGS raises (KeyError) before anything runs. The runner needs only the standard library, so
+    # it runs on this interpreter; it puts the checkout's python_env, when there is one, first on PATH for the pytest
+    # processes it starts.
     config = DIDT_CONFIGS[spec["config"]]
-    cmd = [resolve_python(tt_metal), DIDT_RUNNER, "--config", config, "--out", str(out_dir)]
+    cmd = [sys.executable, DIDT_RUNNER, "--config", config, "--out", str(out_dir)]
     test_env = env.copy()
     test_env.setdefault("PYTHONPATH", str(tt_metal))
     log_path = logs_dir / f"{name}.log"

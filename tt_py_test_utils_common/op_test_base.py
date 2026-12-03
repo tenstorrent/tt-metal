@@ -29,10 +29,11 @@ class OpTestBase:
     # VF sweep settings for tests that do not pass them to the constructor. tests/didt/conftest.py fills these from
     # --didt-vf-sweep / --sweep-iterations for each test, so every didt test gets the sweep without signature changes.
     vf_sweep_defaults = {"freqs": None, "sweep_iterations": None, "vdd_offsets": None, "devices": None}
-    # Every device computes the same thing on replicated inputs (ReplicateTensorToMesh), so healthy devices produce
-    # bit-identical outputs and a VF sweep takes each reference from the cross-device majority (_majority_reference).
-    # A subclass whose devices compute different things sets this to False.
-    outputs_identical_across_devices = True
+    # On replicated inputs every device computes the same thing, so healthy devices produce bit-identical outputs and
+    # a VF sweep takes each reference from the cross-device majority (_majority_reference). None derives it: True only
+    # while the inputs go through this class's own ReplicateTensorToMesh path (see _outputs_identical). A subclass
+    # that feeds its devices another way sets True (still replicated) or False (devices get different data).
+    outputs_identical_across_devices = None
     # Class-level defaults, so a subclass that does not call __init__ (the didt runner's test fakes) still runs
     vf_sweep_freqs = None
     sweep_iterations = None
@@ -60,6 +61,7 @@ class OpTestBase:
         # that will allow opening mesh_device with any specific device from the available ones
         if isinstance(mesh_device, ttnn.MeshDevice):
             self.from_torch_mesh_mapper = ttnn.ReplicateTensorToMesh(self.mesh_device)
+            self._replicate_mapper = self.from_torch_mesh_mapper  # _outputs_identical: still this mapper?
             self.device_ids = self.mesh_device.get_device_ids()
         else:
             # ttnn.Device
@@ -103,10 +105,13 @@ class OpTestBase:
                 raise ValueError(f"VF sweep devices {unknown} are not in this mesh ({sorted(self.device_ids)})")
             if not self.sweep_iterations or self.sweep_iterations <= 0:
                 raise ValueError("VF sweep needs a positive sweep_iterations (--sweep-iterations)")
+            interval = self.determinism_check_interval
+            if not self.determinism_check_enabled or not interval or interval <= 0:
+                # Every point would report NO CHECKS and the sweep could not fail
+                raise ValueError("VF sweep needs determinism checks (--determinism-check-interval > 0)")
             if any(o < 0 or o > 100 for o in self.vdd_offsets):
                 raise ValueError(f"VDD offsets must be 0-100 mV, got {self.vdd_offsets}")
-            interval = self.determinism_check_interval
-            if self.determinism_check_enabled and interval and interval > 0 and self.sweep_iterations % interval:
+            if self.sweep_iterations % interval:
                 # Checks run at i % interval == 0, so otherwise some steps get no check at all (and would look clean)
                 raise ValueError(
                     f"--sweep-iterations {self.sweep_iterations} must be a multiple of --determinism-check-interval "
@@ -520,6 +525,33 @@ class OpTestBase:
                 clock.release()
                 logger.info(f"VF sweep: released the forced AICLK and VDD on devices {list(self.vf_devices)}")
 
+    def _outputs_identical(self):
+        """Whether every device gets the same inputs, so healthy devices' outputs are bit-identical (see
+        outputs_identical_across_devices). Derived as True only when the mapper is still the ReplicateTensorToMesh
+        __init__ made and neither input method is overridden: a subclass may feed devices different data either way."""
+        if self.outputs_identical_across_devices is not None:
+            return self.outputs_identical_across_devices
+        mapper = getattr(self, "from_torch_mesh_mapper", None)
+        if mapper is None or mapper is not getattr(self, "_replicate_mapper", None):
+            return False
+        cls = type(self)
+        return all(
+            getattr(cls, m) is getattr(OpTestBase, m)
+            for m in ("generate_tt_activations_from_torch", "generate_tt_input_from_torch")
+        )
+
+    @staticmethod
+    def _bytes(t):
+        """The tensor's raw bytes as a uint8 tensor: the one notion of "same output" for the majority vote and the
+        determinism check. Bitwise, so a deterministic NaN equals itself (torch.equal would call it a mismatch)."""
+        return t.contiguous().reshape(-1).view(torch.uint8)  # reshape: a 0-dim tensor has no last dim to view
+
+    @staticmethod
+    def _bitwise_equal(a, b):
+        if a.shape != b.shape or a.dtype != b.dtype:
+            return False
+        return torch.equal(OpTestBase._bytes(a), OpTestBase._bytes(b))
+
     @staticmethod
     def _majority_reference(outputs, act):
         """Replace the outputs that differ from the strict cross-device majority in place; return their indices.
@@ -532,7 +564,7 @@ class OpTestBase:
                 (
                     tuple(o.shape),
                     str(o.dtype),
-                    hashlib.sha1(o.contiguous().view(torch.uint8).numpy().tobytes()).digest(),
+                    hashlib.sha1(OpTestBase._bytes(o).numpy().tobytes()).digest(),
                 )
                 for o in outputs
             ]
@@ -662,6 +694,13 @@ class OpTestBase:
                 # determinism checking is unchanged (different inputs, match reference per activation).
                 num_nd_outputs = [0] * num_devices
                 reference_out = [None for _ in range(num_activation_tensors)]
+                identical = self._outputs_identical()
+                derived = self.outputs_identical_across_devices is None  # not a subclass's deliberate setting
+                if clock is not None and derived and not identical and num_devices > 2:
+                    logger.info(
+                        "VF sweep: inputs not known to be replicated across devices, so each device keeps its own "
+                        "reference outputs (set outputs_identical_across_devices to opt in)"
+                    )
                 for act in range(num_activation_tensors):
                     self.activations = self.convert_activations_to_memory_config(a_t[act])
                     output = self.run_device_operation()
@@ -672,7 +711,7 @@ class OpTestBase:
                             logger.warning(f"ND layout of reference run {act} unknown: {e!r}")
                     reference_out[act] = list(pool.map(ttnn.to_torch, ttnn.get_device_tensors(output.cpu())))
                     output.deallocate(True)
-                    if clock is not None and self.outputs_identical_across_devices and num_devices > 2:
+                    if clock is not None and identical and num_devices > 2:
                         for output_id in self._majority_reference(reference_out[act], act):
                             logger.warning(
                                 f"VF sweep: device {self.device_ids[output_id]} reference output {act} differs from "
@@ -728,7 +767,7 @@ class OpTestBase:
                                 "reason": f"layout lookup failed: {e!r}",
                             }
                     outputs = list(pool.map(ttnn.to_torch, ttnn.get_device_tensors(out.cpu())))
-                    matches = list(pool.map(torch.equal, reference_out[current_act_tensor], outputs))
+                    matches = list(pool.map(self._bitwise_equal, reference_out[current_act_tensor], outputs))
                     at_clock = (
                         f" (VF sweep AICLK {step['mhz']} MHz, VDD +{step['offset']} mV)" if clock is not None else ""
                     )

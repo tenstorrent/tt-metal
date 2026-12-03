@@ -123,7 +123,9 @@ fallback keeps that load: a chip alone often does not reproduce what it did in t
 
 `vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>
 --vf-sweep-devices=<ND chips>` (OpTestBase forces AICLK and VDD through ARC on those devices; reference outputs at the
-lowest clock, taken from the cross-device majority so a chip that corrupted its own reference is still judged). Clocks
+lowest clock, taken from the cross-device majority so a chip that corrupted its own reference is still judged; only
+for tests whose devices all get the same inputs, see `outputs_identical_across_devices` in OpTestBase, and outputs
+compare bit for bit, so a deterministic NaN matches itself). A sweep needs determinism checks on. Clocks
 with ND at +0 get a margin pass at the lowest clock plus those clocks with `--enable-vdd-offsets` (+0/+25/+50 mV; the
 lowest clock keeps the reference clean). `"force": "all"` in the fallback forces every device instead.
 
