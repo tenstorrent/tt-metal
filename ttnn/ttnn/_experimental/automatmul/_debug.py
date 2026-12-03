@@ -17,6 +17,9 @@ reads (the others only steer the Python reference):
   XRD_PLACE=row|rows, XRD_NOC=0|1  C++: force the decoupled RS workers' placement / sender NoC
   XRD_FIN=0           C++: the decoupled RS without finisher cores (the workers run stage 3 themselves)
   CCL_SWAP=0|1        C++: the gather workers' RISCs swapped (fabric sender on NoC0 / NoC1): the gate-race test
+  CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
+                      fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
+  CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
   MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA, 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP,
   MLP_XZONE, MLP_ONLY, XRD_ACCT, XRD_*_DELAY, XRD_DEPTH, XRD_NSP, XRD_DBG, XRD_DBG_K, XRS_PZ, XRS_SKEW
                       the Python reference's (see _pyref/_debug's history in DESIGN.md)
@@ -36,7 +39,7 @@ KNOWN = frozenset({"BANDS_SKIP", "MEMO", "ARGTAB", "NOCSWAP", "ASIDE", "COMPACT"
                    "2D_TR", "2D_NOB", "2D_NOBW", "WDIST_RA", "ROWS_RA", "1D_WVC", "2D_WVC", "1D_WFLUSH", "1D_WNOC",
                    "ACT_FAST", "ACT_ROWS", "MLP_XZONE", "MLP_ONLY", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC",
                    "XRD_FIN", "XRD_ACCT", "XRD_RD_DELAY", "XRD_WR_DELAY", "XRD_ADD_DELAY", "XRD_DEPTH", "XRD_NSP",
-                   "XRD_DBG", "XRD_DBG_K", "CCL_SWAP", "XRS_PZ", "XRS_SKEW"})
+                   "XRD_DBG", "XRD_DBG_K", "CCL_SWAP", "XRS_PZ", "XRS_SKEW", "CCL_LINE", "CCL_MC"})
 # the AMM_1D* switches the 1D planner reads from the environment: part of key(), so they can be toggled in one process
 ENV_KEYED = ("AMM_1D", "AMM_1D_IN0", "AMM_1D_CORNER", "AMM_1D_IBW", "AMM_1D_PLACE", "AMM_1D_NS1", "AMM_1D_SUB")
 

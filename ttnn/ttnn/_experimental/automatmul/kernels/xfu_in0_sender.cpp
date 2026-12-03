@@ -78,7 +78,17 @@ void kernel_main() {
     // semaphore against L (kb + 1) / 2 L (kb + 1): a worker ahead by a K block (the forward half of slice 3 landing
     // before the backward half, or one link ahead of the other) opened a block whose other share had not landed. Found
     // as stale K blocks in the output on a fresh G (fp_model/x3/test_fagdbg.py: slice 3, half the block, die 1).
+#ifdef XAG_GEN
+    // GCL (general group: n dies, ring or line): one gate per worker, ids XAG_SEM_BASE + [fwd links | bwd links], each
+    // counting its worker's events (xag_common.h ev_thr). G block b (1..n-1) arrives through the forward workers'
+    // received segment k, the backward workers', or both (ring: the last block, a half from each side): XAG_BT[b - 1]
+    // = (directions << 8) | k. The X3 rule holds: a block opens when every contributing worker's own count reaches it.
+    constexpr uint32_t NG = 2 * XAG_L;
+    constexpr uint32_t BT[] = {XAG_BT};
+    constexpr uint32_t NSR_[2] = {XAG_NSR0, XAG_NSR1};
+#else
     constexpr uint32_t NG = 4 * XAG_L;
+#endif
     volatile tt_l1_ptr uint32_t* gs[NG > 0 ? NG : 1];
     for (uint32_t i = 0; i < NG; ++i) {
         gs[i] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(XAG_SEM_BASE + i));
@@ -98,6 +108,22 @@ void kernel_main() {
             return true;
         }
         const uint32_t j = blk - XKB;
+#ifdef XAG_GEN
+        {
+            constexpr uint32_t R = XAG_KBW / ibw;
+            static_assert(XAG_KBW % ibw == 0, "an in0 K block inside one gather K block");
+            constexpr uint32_t NB1 = XAG_NG - 1;  // remote slices
+            const uint32_t jb = j / R, sl = jb % NB1, kb = jb / NB1;
+            const uint32_t e = BT[sl], seg = e & 0xff;
+            bool ok = true;
+            for (uint32_t d = 0; d < 2 && ok; ++d) {
+                if (e & (256u << d)) {
+                    ok = grp(d, XAG_SEGK1 ? seg * NKBG + kb + 1 : kb * NSR_[d] + seg + 1);
+                }
+            }
+            return ok;
+        }
+#endif
         if constexpr (XAG_ILV == 2) {
             // X2 full interleave: [s1 b0, s2 b0, s3 b0, s1 b1, ...] by gather K block (XAG_KBW)
             constexpr uint32_t R = XAG_KBW / ibw;
@@ -175,7 +201,21 @@ void kernel_main() {
         const bool own = blk < XKB;
         const uint32_t src_addr = own ? x_addr : in0_addr;
         const uint32_t rstride = own ? XAG_KTL : Kt;
+#ifdef XAG_MC
+        // GCL multicast gather: G holds the slices in absolute order (every die the same addresses); this die's K
+        // order reaches remote K block j as (gather K block kb, its slice XAG_ORD[sl], in-block column)
+        uint32_t col = blk * ibw;
+        if (!own) {
+            constexpr uint32_t R = XAG_KBW / ibw;
+            constexpr uint32_t ORD[] = {XAG_ORD};
+            constexpr uint32_t NB1 = XAG_NG - 1;
+            const uint32_t j = blk - XKB, jb = j / R, sl = jb % NB1, kb = jb / NB1;
+            col = (kb * XAG_NG + ORD[sl]) * XAG_KBW + (j - jb * R) * ibw;
+        }
+        uint32_t prow = (own ? row0 * XAG_KTL : tile0) + col + h0 * rstride;
+#else
         uint32_t prow = (own ? row0 * XAG_KTL : tile0) + blk * ibw + h0 * rstride;
+#endif
 #else
         const uint32_t src_addr = in0_addr;
         constexpr uint32_t rstride = Kt;

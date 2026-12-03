@@ -133,11 +133,47 @@ struct Other {
     Sems sems;
 };
 
+// GCL: the general gather's defines of worker (rank r, direction d) (xag_common.h XAG_GEN); mc: the multicast gather
+// (XAG_MC) with the per-rank arrival counters cnt
+KernelDescriptor::Defines gen_defines(const RingGeo& g, uint32_t r, uint32_t d, bool mc = false,
+                                      const std::vector<uint32_t>& cnt = {}) {
+    const auto ws = worker_seg(g, r, d);
+    auto lst = [](const std::vector<uint32_t>& v) { return v.empty() ? std::string("0") : join(v); };
+    if (!mc) {
+        return {{"XAG_GEN", "1"},
+                {"XAG_NG", std::to_string(g.n)},
+                {"XAG_NSS", std::to_string(ws.nss)},
+                {"XAG_NSR", std::to_string(ws.nsr)},
+                {"XAG_HALF", ws.half ? "1" : "0"},
+                {"XAG_DST", lst(ws.dst)},
+                {"XAG_SRC", lst(ws.src)},
+                {"XAG_LCDIR", worker_seg(g, r, 0).nss > 0 ? "0" : "1"}};
+    }
+    const auto m = mc_worker(g, r, d);
+    return {{"XAG_GEN", "1"},
+            {"XAG_MC", "1"},
+            {"XAG_NG", std::to_string(g.n)},
+            {"XAG_NSS", m.ra > 0 || m.rb > 0 ? "1" : "0"},
+            {"XAG_NSR", std::to_string(m.src.size())},
+            {"XAG_HALF", "0"},
+            {"XAG_DST", "0"},
+            {"XAG_SRC", "0"},
+            {"XAG_LCDIR", mc_worker(g, r, 0).ra > 0 ? "0" : "1"},
+            {"XAG_RANK", std::to_string(r)},
+            {"XAG_RA", std::to_string(m.ra)},
+            {"XAG_RB", std::to_string(m.rb)},
+            {"XAG_RR", std::to_string(m.rr)},
+            {"XAG_SRCR", lst(m.src)},
+            {"XAG_CNT", join(cnt)},
+            {"XAG_FARHALF", m.farhalf ? "1" : "0"}};
+}
+
 // _ccl.die_programs: per die, `other` plus the 2L ring workers with the die's fabric connections
 std::vector<ProgramDescriptor> die_programs(
     const Spec& s, const CclEnv& env, uint32_t xa, uint32_t ga, const std::function<Other(uint32_t)>& other) {
     TT_FATAL(s.L <= env.ring.L, "automatmul CCL: {} links requested, the ring has {}", s.L, env.ring.L);
     const auto [arr, rdy] = env.sems(s.cores);
+    const std::vector<uint32_t> cnt = s.mc ? env.sems_n(s.cores, env.ring.n) : std::vector<uint32_t>{};
     const auto crs = one_each(s.cores);
     const uint32_t slot = 64 + 2 * s.tb;
     CBs wcbs{cb_bf16(s.nslot * slot, crs, uint8_t(s.ring_cb), slot)};
@@ -156,7 +192,8 @@ std::vector<ProgramDescriptor> die_programs(
     }
     const std::string kdir = env.kernel_dir;
     std::vector<ProgramDescriptor> out;
-    for (uint32_t r = 0; r < N; ++r) {
+    const RingGeo& g = env.ring;
+    for (uint32_t r = 0; r < g.n; ++r) {
         const Other o = other(r);
         std::vector<KernelDescriptor> rd;
         std::vector<std::vector<uint32_t>> wr_args;
@@ -165,7 +202,11 @@ std::vector<ProgramDescriptor> die_programs(
                 const uint32_t i = d * s.L + link;
                 const auto opp = vxy[(1 - d) * s.L + link];
                 rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d),
-                                {xa, ga, arr, s.rd_delay, s.rd_skew[r]}, false, s.swap));
+                                {xa, ga, arr, s.rd_delay, r < s.rd_skew.size() ? s.rd_skew[r] : 0u}, false, s.swap));
+                if (s.gen) {
+                    const auto gd = gen_defines(g, r, d, s.mc, cnt);
+                    rd.back().defines.insert(rd.back().defines.end(), gd.begin(), gd.end());
+                }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
                 wr_args.push_back(a);
@@ -179,6 +220,10 @@ std::vector<ProgramDescriptor> die_programs(
                     auto a = wr_args[i];
                     a.insert(a.end(), extra[i].begin(), extra[i].end());
                     v.push_back(kd(kdir + "/xag_wr.cpp", s.cores[i], s.ct_args(link, d), a, true, s.swap));
+                    if (s.gen) {
+                        const auto gd = gen_defines(g, r, d, s.mc, cnt);
+                        v.back().defines.insert(v.back().defines.end(), gd.begin(), gd.end());
+                    }
                 }
             }
             return v;
@@ -194,9 +239,14 @@ std::vector<ProgramDescriptor> die_programs(
         seed.cbs.insert(seed.cbs.end(), wcbs.begin(), wcbs.end());
         std::vector<std::vector<uint32_t>> conn;
         for (uint32_t d = 0; d < 2; ++d) {
-            const uint32_t od = d == 0 ? (r + 1) % N : (r + N - 1) % N;
+            const auto od = nbr(g, r, d);
             for (uint32_t link = 0; link < s.L; ++link) {
-                conn.push_back(env.fabric(r, od, env.link_index(r, od, link), seed, s.cores[d * s.L + link]));
+                if (!od || (s.mc && mc_worker(g, r, d).ra == 0 && mc_worker(g, r, d).rb == 0)) {
+                    // GCL: a line's end (the worker only receives: XAG_NSS 0, no connection)
+                    conn.emplace_back();
+                    continue;
+                }
+                conn.push_back(env.fabric(r, *od, env.link_index(r, *od, link), seed, s.cores[d * s.L + link]));
             }
         }
         ProgramDescriptor pd;
@@ -318,6 +368,16 @@ Spec::Spec(
     }
 }
 
+void Spec::set_group(const RingGeo& g) {
+    n = g.n;
+    gen = ccl::gen(g);
+    if (gen && (ilv != 2 || (mode & (4 | 4096)))) {
+        throw std::invalid_argument("automatmul CCL: the general gather (Galaxy groups) runs the full interleave only");
+    }
+    const uint32_t K = Ktl, nn = n;
+    strides = [K, nn](uint32_t) { return std::array<uint32_t, 4>{K, 0, nn * K, 0}; };
+}
+
 std::vector<uint32_t> Spec::ct_args(uint32_t link, uint32_t d) const {
     uint32_t ga = 0, gb = 0;
     if (per_worker) {
@@ -380,6 +440,7 @@ AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
     const cost::Geometry& geo) {
     Plan2DArgs a;
+    a.grid = mm_grid(&ring);
     for (uint32_t d : divisors(kbw)) {
         if (kbw % d == 0) {
             a.ibws.push_back(d);
@@ -416,6 +477,9 @@ AgPlan plan_fused_ag(
 }
 
 RsPlan plan_fused_rs(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring) {
+    if (gen(ring)) {  // the 4-program set (FusedRS1's fallback) is X2's 4-die schedule
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
+    }
     Plan2DArgs a;
     a.ibws = divisors(w.Kt);
     a.ocb = 4096;
@@ -434,8 +498,15 @@ RsPlan plan_fused_rs(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingG
 }
 
 RsPlan plan_fused_rs1(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo) {
+    if ((Nb / 32 / 2) % 2) {
+        throw std::invalid_argument("automatmul FusedRS1: the RS workers move tile pairs: Nb / 32 / 2 must be even");
+    }
+    if (gen(ring) && !rs_gen_ok(ring)) {
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
+    }
     const uint32_t Nbt = Nb / 32;
     Plan2DArgs a;
+    a.grid = mm_grid(&ring);
     a.ibws = divisors(w.Kt);
     a.ocb = 4096;
     a.min_blocks = RS1_MIN_BLOCKS;
@@ -462,6 +533,9 @@ RsPlan plan_fused_rs1(const WeightLayout& w, uint32_t Nb, uint32_t S, const Ring
 }
 
 RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const RingGeo& ring, const cost::Geometry& geo) {
+    if (gen(ring) && !rs_gen_ok(ring)) {
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the fused paths run on QB2's 4-die ring (GCL: split here)");
+    }
     const uint32_t Nbt = Nb / 32;
     if (2 * ring.L != 4) {
         throw std::invalid_argument("automatmul FusedRSD signals 4 workers (2 links each way)");
@@ -470,6 +544,7 @@ RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const Ring
         throw std::invalid_argument("automatmul FusedRSD: bank pairs need Nb / 32 % 8 == 0");
     }
     Plan2DArgs a;
+    a.grid = mm_grid(&ring);
     a.ibws = divisors(w.Kt);
     a.Nt = Nbt;
     a.m_mult = rsd_mult(Nbt);
@@ -565,9 +640,35 @@ std::vector<CclLaunch> build_fused_ag(
             }
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);
+            spec.set_group(env.ring);
+            spec.mc = mc_ok(env.ring);  // GCL: FusedAG gathers by multicast on a general group
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
-            ln.dies = die_programs(spec, env, io.x, io.g, [&](uint32_t) { return o; });
+            const RingGeo& g = env.ring;
+            const uint32_t segk = spec.segk;
+            ln.dies = die_programs(spec, env, io.x, io.g, [&](uint32_t r) {
+                if (!spec.gen) {
+                    return o;
+                }
+                // GCL: the in0 senders' gate table of rank r (xfu_in0_sender.cpp XAG_GEN)
+                Other od = o;
+                std::vector<uint32_t> bt;
+                for (const auto& b : block_table(g, r)) {
+                    bt.push_back((b.dirs << 8) | b.seg);
+                }
+                add_defines(od.ks[0], {{"XAG_GEN", "1"},
+                                       {"XAG_NG", std::to_string(g.n)},
+                                       {"XAG_BT", join(bt)},
+                                       {"XAG_NSR0", std::to_string(worker_seg(g, r, 0).nsr)},
+                                       {"XAG_NSR1", std::to_string(worker_seg(g, r, 1).nsr)},
+                                       {"XAG_SEGK1", std::to_string(segk)}});
+                if (spec.mc) {  // G in absolute slice order: this die's K order as slice ranks
+                    const auto ord = ring_order(g, r);
+                    add_defines(od.ks[0], {{"XAG_MC", "1"},
+                                           {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
+                }
+                return od;
+            });
             const auto ws = worker_slots(ks.size(), spec, 0, std::nullopt);
             slots.insert(slots.end(), ws.begin(), ws.end());
         } else {
@@ -575,7 +676,16 @@ std::vector<CclLaunch> build_fused_ag(
             pd.kernels = ks;
             pd.semaphores = sems_;
             pd.cbs = prog.cbs;
-            ln.dies.assign(N, pd);
+            ln.dies.assign(env.ring.n, pd);
+            if (mc_ok(env.ring)) {  // GCL: later chunks read the multicast gather's absolute G too
+                for (uint32_t r = 0; r < env.ring.n; ++r) {
+                    const auto ord = ring_order(env.ring, r);
+                    add_defines(ln.dies[r].kernels[0],
+                                {{"XAG_MC", "1"},
+                                 {"XAG_NG", std::to_string(env.ring.n)},
+                                 {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
+                }
+            }
         }
         ln.slots = slots;
         ln.weights = {{1, uint32_t(w_extent(w))}};
@@ -726,11 +836,12 @@ Die2D die_2d(
     epi.act = hw::act_variant(std::nullopt, false);
     epi.fp32_out = false;
     Die2D out;
-    for (uint32_t k = 1; k <= 4; ++k) {
+    const uint32_t n = env.ring.n;  // GCL: one phase per die of the ring
+    for (uint32_t k = 1; k <= n; ++k) {
         mm2d::Mm2dExtra ex;
         ex.out_nt0 = 0;
         ex.out_Nt_full = Nbt;
-        ex.w_runs = rsd ? rsd_runs(r, k, Nbt) : step_runs(r, k, Nbt);
+        ex.w_runs = rsd ? rsd_runs(r, k, Nbt, n) : step_runs(r, k, Nbt, 0, std::nullopt, n);
         auto pp = program_2d(w, epi, env, io.x, io.w, io.P[0], c, budget, 0, ex, 0, std::nullopt);
         std::map<uint32_t, std::vector<uint32_t>> row;
         for (auto& kd_ : pp.p.program.kernels) {
@@ -784,7 +895,7 @@ std::optional<uint32_t> stash_bytes(const Die2D& d0, const cost2d::Chunk& c, con
 
 std::vector<uint32_t> seg_table(const Die2D& d, uint32_t x, uint32_t maxseg) {
     std::vector<uint32_t> tbl;
-    for (uint32_t ph = 0; ph < 4; ++ph) {
+    for (uint32_t ph = 0; ph < d.segs.size(); ++ph) {
         const auto& sg = d.segs[ph].at(x);
         tbl.insert(tbl.end(), sg.begin(), sg.end());
         tbl.resize(tbl.size() + (1 + 4 * maxseg - sg.size()), 0);
@@ -792,7 +903,7 @@ std::vector<uint32_t> seg_table(const Die2D& d, uint32_t x, uint32_t maxseg) {
     return tbl;
 }
 
-void set_in1_maxseg(KernelDescriptor& k, uint32_t maxseg, const KernelDescriptor::Defines& more) {
+void set_in1_maxseg(KernelDescriptor& k, uint32_t maxseg, const KernelDescriptor::Defines& more, uint32_t nph) {
     KernelDescriptor::Defines d;
     for (const auto& e : k.defines) {
         if (e.first != "IN1_MAXSEG") {
@@ -800,7 +911,7 @@ void set_in1_maxseg(KernelDescriptor& k, uint32_t maxseg, const KernelDescriptor
         }
     }
     d.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
-    d.emplace_back("XRS_NPH", "4");
+    d.emplace_back("XRS_NPH", std::to_string(nph));
     d.insert(d.end(), more.begin(), more.end());
     k.defines = d;
 }
@@ -811,6 +922,8 @@ std::vector<CclLaunch> build_fused_rs1(
     std::vector<bool>* stash_out) {
     (void)S;
     const uint32_t Nbt = Nb / 32, L = env.ring.L;
+    const uint32_t n = env.ring.n;  // GCL: phases / stages = the ring's dies (QB2: 4)
+    const std::string nph = std::to_string(n);
     std::vector<CclLaunch> out;
     for (size_t ci = 0; ci < plan.chunks.size(); ++ci) {
         const auto& c = plan.chunks[ci];
@@ -821,7 +934,7 @@ std::vector<CclLaunch> build_fused_rs1(
             wxy.push_back(env.xy(q));
         }
         std::vector<Die2D> dies;
-        for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t r = 0; r < n; ++r) {
             dies.push_back(die_2d(w, env, r, io, Nbt, c, c.cfg.budget - pcm * pcn * 2048, false));
         }
         const uint32_t maxseg = max_seg(dies);
@@ -836,7 +949,7 @@ std::vector<CclLaunch> build_fused_rs1(
                                       {"XRS_SW", std::to_string(c.cfg.sw)},
                                       {"XRS_RNT", std::to_string(Nbt)},
                                       {"XRS_CB", std::to_string(RS_CB)},
-                                      {"XRS_NPH", "4"},
+                                      {"XRS_NPH", nph},
                                       {"XRS_PH0", "1"},
                                       {"XRS_RPH", std::to_string(php)}};
         const KernelDescriptor::Defines sig{
@@ -862,7 +975,7 @@ std::vector<CclLaunch> build_fused_rs1(
             uint32_t nbx, nby;
         };
         std::vector<Part> parts;
-        for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t r = 0; r < n; ++r) {
             auto& d = dies[r];
             auto slots = d.slots;
             auto blk = [&](uint32_t x_, uint32_t y_) {
@@ -898,11 +1011,11 @@ std::vector<CclLaunch> build_fused_rs1(
                         a = v;
                     }
                 } else if (src == "mm2d_compute.cpp") {
-                    add_defines(kd_, {{"AMM_RESID", "1"}, {"XRS_NPH", "4"}, {"XRS_PH0", "1"}});
+                    add_defines(kd_, {{"AMM_RESID", "1"}, {"XRS_NPH", nph}, {"XRS_PH0", "1"}});
                     kd_.named_compile_time_args.emplace_back("cb_resid", RS_CB);
                 } else if (src == "mm2d_in1_sender_writer.cpp") {
-                    kd_.compile_time_args[15] = 4;  // batch = phases
-                    set_in1_maxseg(kd_, maxseg, sig);
+                    kd_.compile_time_args[15] = n;  // batch = phases
+                    set_in1_maxseg(kd_, maxseg, sig, n);
                     for (const auto& [x_, y_] : cores_of(kd_)) {
                         auto& a = rt_at(kd_, x_, y_);
                         std::vector<uint32_t> v(a.begin(), a.begin() + 21);
@@ -914,8 +1027,8 @@ std::vector<CclLaunch> build_fused_rs1(
                     }
                 } else if (src == "tt_mm2d_in1_receiver_writer.cpp") {
                     kd_.kernel_source = env.kernel_dir + "/xrs_in1_receiver_writer.cpp";
-                    kd_.compile_time_args[6] = 4;
-                    add_defines(kd_, {{"XRS_NPH", "4"}});
+                    kd_.compile_time_args[6] = n;
+                    add_defines(kd_, {{"XRS_NPH", nph}});
                     add_defines(kd_, sig);
                     for (const auto& [x_, y_] : cores_of(kd_)) {
                         auto& a = rt_at(kd_, x_, y_);
@@ -947,7 +1060,7 @@ std::vector<CclLaunch> build_fused_rs1(
         spec.swap = plan.noc[ci] == 0;  // X8: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
         const uint32_t hw_ = Nbt / 2, nbt = Nbt;
         spec.strides = [hw_, nbt](uint32_t d) { return std::array<uint32_t, 4>{nbt, d * hw_, nbt, d * hw_}; };
-        spec.nph_rs = 3;
+        spec.nph_rs = n - 1;
         spec.php = php;
         spec.nwr = nbx * nby;
         spec.rs_off = mt0 * Nbt;
@@ -965,6 +1078,8 @@ std::vector<CclLaunch> build_fused_rsd(
     std::vector<bool>* stash_out) {
     (void)S;
     const uint32_t Nbt = Nb / 32, L = env.ring.L;
+    const uint32_t n = env.ring.n;  // GCL: phases / stages = the ring's dies (QB2: 4)
+    const std::string nph = std::to_string(n);
     std::vector<CclLaunch> out;
     for (size_t ci = 0; ci < plan.chunks.size(); ++ci) {
         const auto& c = plan.chunks[ci];
@@ -980,7 +1095,7 @@ std::vector<CclLaunch> build_fused_rsd(
             wxy.push_back(env.xy(q));
         }
         std::vector<Die2D> dies;
-        for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t r = 0; r < n; ++r) {
             dies.push_back(die_2d(w, env, r, io, Nbt, c, std::nullopt, true));
         }
         const uint32_t maxseg = max_seg(dies);
@@ -988,7 +1103,7 @@ std::vector<CclLaunch> build_fused_rsd(
                                             {"XRS_WSEM", std::to_string(WORKER_SEM_BASE + 2)},
                                             {"XRS_ALLSTACK", "1"},
                                             {"XRS_WXY", join_xy(wxy)}};
-        KernelDescriptor::Defines xrs{{"XRS_NPH", "4"}};
+        KernelDescriptor::Defines xrs{{"XRS_NPH", nph}};
         const auto stash = stash_bytes(dies[0], c, w, 0);
         if (stash_out) {
             stash_out->push_back(stash.has_value());
@@ -1010,7 +1125,7 @@ std::vector<CclLaunch> build_fused_rsd(
             uint32_t nbx, nby;
         };
         std::vector<Part> parts;
-        for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t r = 0; r < n; ++r) {
             auto& d = dies[r];
             auto ks = d.ks;
             for (auto& kd_ : ks) {
@@ -1036,10 +1151,10 @@ std::vector<CclLaunch> build_fused_rsd(
                         a = v;
                     }
                 } else if (src == "mm2d_compute.cpp") {
-                    add_defines(kd_, {{"XRS_NPH", "4"}});
+                    add_defines(kd_, {{"XRS_NPH", nph}});
                 } else if (src == "mm2d_in1_sender_writer.cpp") {
-                    kd_.compile_time_args[15] = 4;
-                    set_in1_maxseg(kd_, maxseg, sig);
+                    kd_.compile_time_args[15] = n;
+                    set_in1_maxseg(kd_, maxseg, sig, n);
                     for (const auto& [x_, y_] : cores_of(kd_)) {
                         auto& a = rt_at(kd_, x_, y_);
                         std::vector<uint32_t> v(a.begin(), a.begin() + 21);
@@ -1050,8 +1165,8 @@ std::vector<CclLaunch> build_fused_rsd(
                     }
                 } else if (src == "tt_mm2d_in1_receiver_writer.cpp") {
                     kd_.kernel_source = env.kernel_dir + "/xrs_in1_receiver_writer.cpp";
-                    kd_.compile_time_args[6] = 4;
-                    add_defines(kd_, {{"XRS_NPH", "4"}});
+                    kd_.compile_time_args[6] = n;
+                    add_defines(kd_, {{"XRS_NPH", nph}});
                     add_defines(kd_, sig);
                     for (const auto& [x_, y_] : cores_of(kd_)) {
                         rt_at(kd_, x_, y_).push_back(pa);
@@ -1091,10 +1206,10 @@ std::vector<CclLaunch> build_fused_rsd(
         const uint32_t split = fins ? 1 : 0;
         auto ct = [&](uint32_t link, uint32_t d, bool fin) {
             std::vector<uint32_t> a{Mt,  Nbt / 2, L,   link,         d,      Nbt,    Mt * Nbt,          mt0 * Nbt,
-                                    nwr, 8,       XRD_DEPTH, WORKER_SEM_BASE + 2, cbp, cbr, cbo, 2048, XRD_NSP, XRD_NSO, 4};
-            const std::array<uint32_t, 4> rng = fin ? std::array<uint32_t, 4>{3, 4, 1, 1}
-                                                    : (split ? std::array<uint32_t, 4>{0, 3, 0, 1}
-                                                             : std::array<uint32_t, 4>{0, 4, 1, 1});
+                                    nwr, 8,       XRD_DEPTH, WORKER_SEM_BASE + 2, cbp, cbr, cbo, 2048, XRD_NSP, XRD_NSO, n};
+            const std::array<uint32_t, 4> rng = fin ? std::array<uint32_t, 4>{n - 1, n, 1, 1}
+                                                    : (split ? std::array<uint32_t, 4>{0, n - 1, 0, 1}
+                                                             : std::array<uint32_t, 4>{0, n, 1, 1});
             a.insert(a.end(), rng.begin(), rng.end());
             a.push_back(split);
             return a;
@@ -1173,7 +1288,7 @@ std::vector<CclLaunch> build_fused_rsd(
             return ks;
         };
         CclLaunch ln;
-        for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t r = 0; r < n; ++r) {
             const auto& o = parts[r].o;
             ProgramDescriptor seed;
             seed.kernels = o.ks;
@@ -1185,7 +1300,7 @@ std::vector<CclLaunch> build_fused_rsd(
             seed.cbs.insert(seed.cbs.end(), wcbs.begin(), wcbs.end());
             std::vector<std::vector<uint32_t>> conn;
             for (uint32_t d = 0; d < 2; ++d) {
-                const uint32_t od = d == 0 ? (r + 1) % N : (r + N - 1) % N;
+                const uint32_t od = *nbr(env.ring, r, d);  // a ring (the fused RS paths refuse a line)
                 for (uint32_t link = 0; link < L; ++link) {
                     conn.push_back(env.fabric(r, od, env.link_index(r, od, link), seed, cores[d * L + link]));
                 }
@@ -1222,6 +1337,7 @@ CclLaunch build_all_gather(
     uint32_t g_addr) {
     Spec s(S / 32, K / 32, L, 8, 12, 1, {}, {}, std::array<uint32_t, 3>{0, 0, 0}, 0, kbw, kbw ? ilv : 0);
     s.swap = true;  // X7: senders on NoC0
+    s.set_group(env.ring);
     CclLaunch ln;
     ln.dies = die_programs(s, env, x_addr, g_addr, [](uint32_t) { return Other{}; });
     ln.slots = worker_slots(0, s, 0, 1);

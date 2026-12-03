@@ -112,19 +112,105 @@ constexpr uint32_t s_p0(uint32_t i) { return RS ? 0 : RE[s_ch(i)] * Ktl / 2 + (i
 constexpr uint32_t s_na(uint32_t i) { return link_count(s_p0(i) + s_np(i)) - link_count(s_p0(i)); }
 // received packets of sub-block i (in the A order) in its first half (forwarded by the forward worker)
 constexpr uint32_t s_nlow(uint32_t i) { return link_count(s_p0(i) + (s_np(i) + 1) / 2) - link_count(s_p0(i)); }
-constexpr uint32_t s_nb(uint32_t i) { return (PROBE || RS) ? 0 : (DIR == 0 ? s_nlow(i) : s_na(i) - s_nlow(i)); }
+// this direction's half of sub-block i (ring: the last forward segment carries the forward half or the backward half)
+constexpr uint32_t s_nh(uint32_t i) { return DIR == 0 ? s_nlow(i) : s_na(i) - s_nlow(i); }
 constexpr uint32_t s_qb0(uint32_t i) { return DIR == 0 ? 0 : s_nlow(i); }  // first forwarded index into A_i
-// first sequence index of sub-block i's segments
-constexpr uint32_t s_seq0(uint32_t i) { return i == 0 ? 0 : s_seq0(i - 1) + s_na(i - 1) + s_nb(i - 1); }
+
+// GCL (2026-12-01): the segment structure of a worker, general in the group size and topology (XAG_GEN, set by the
+// host for every group but the 4-die ring, whose values below are the defaults). Per sub-block a worker sends NSS
+// segments: segment 0 (A) its own slice's packets of this link into the neighbour's G block DSTB[0], segment k >= 1
+// (forward) the packets of its upstream neighbour's segment k - 1 (they landed in this die's G block SRCB[k]) into
+// the neighbour's block DSTB[k]. On a ring of n dies NSS = n / 2 and the last forward segment carries half a
+// sub-block (HALF: the forward worker the first half, the backward worker the second, so slice r + n / 2 arrives half
+// from each side); on a line die r's forward worker sends r + 1 segments (r < n - 1; die n - 1 none) and its backward
+// worker n - r (r > 0), no halves. NSR: the segments this worker receives per sub-block (its upstream neighbour's NSS).
+#ifdef XAG_GEN
+constexpr uint32_t NG = XAG_NG;
+constexpr uint32_t NSS = XAG_NSS;
+constexpr uint32_t NSR = XAG_NSR;
+constexpr bool HALF = XAG_HALF != 0;
+constexpr uint32_t DSTB[] = {XAG_DST};
+constexpr uint32_t SRCB[] = {XAG_SRC};
+static_assert(ILV == 2 && !RS && !PROBE, "the general gather runs the X2 full interleave");
+#else
+constexpr uint32_t NG = 4;
+constexpr uint32_t NSS = (PROBE || RS) ? 1 : 2;
+constexpr uint32_t NSR = NSS;
+constexpr bool HALF = true;
+constexpr uint32_t DSTB[] = {BLK_OUT, BLK_FWD_DST};
+constexpr uint32_t SRCB[] = {0xff, BLK_FWD_SRC};
+#endif
+// packets of segment k of sub-block i in a sequence of nseg segments, and of the whole sequence of sub-block i
+constexpr uint32_t seg_np(uint32_t i, uint32_t k, uint32_t nseg) {
+    return (HALF && k > 0 && k + 1 == nseg) ? s_nh(i) : s_na(i);
+}
+constexpr uint32_t s_cnt(uint32_t i, uint32_t nseg) {
+    return nseg == 0 ? 0 : (HALF && nseg > 1 ? (nseg - 1) * s_na(i) + s_nh(i) : nseg * s_na(i));
+}
+// first sequence index of sub-block i's segments: sent (s_seq0) and received (r_seq0)
+constexpr uint32_t s_seq0(uint32_t i) { return i == 0 ? 0 : s_seq0(i - 1) + s_cnt(i - 1, NSS); }
+constexpr uint32_t r_seq0(uint32_t i) { return i == 0 ? 0 : r_seq0(i - 1) + s_cnt(i - 1, NSR); }
 constexpr uint32_t NSEQ = PROBE ? PROBE_PKTS : s_seq0(NSUB);
 #ifdef XAG_PEXP
 constexpr uint32_t EXPECT = XAG_PEXP;  // X3 Ethernet probe: arrivals differ from sends (asymmetric per-die streams)
 #else
-constexpr uint32_t EXPECT = NSEQ;  // arrivals on this worker (the neighbour runs the same counts)
+constexpr uint32_t EXPECT = PROBE ? PROBE_PKTS : r_seq0(NSUB);  // arrivals on this worker (its neighbour's sends)
 #endif
 constexpr uint32_t SEQ1 = PROBE ? PROBE_PKTS : s_seq0(SEGK);  // end of chunk 0's segments (gate B, ILV <= 1)
 constexpr uint32_t SEQ_PHB = PROBE ? PROBE_PKTS : s_na(0);  // first forwarded packet (profiler mark)
 constexpr uint32_t PPB0 = (RE[1] - RE[0]) * W / 2;  // chunk 0 packets per K block (Mt_0 W even)
+// GCL: the gate events of a general worker, in its arrival order: chunk 0's received segments, per K block (SEGK =
+// NKB: sub-block i = K block i, its NSR segments in turn) or per segment (SEGK = 1: a full segment once per K block of
+// it, the half segment NKB times when it has landed whole). Event e completes when the arrival count reaches ev_thr(e).
+constexpr uint32_t NEV = NKB * NSR;
+constexpr uint32_t NSR1 = NSR ? NSR : 1;  // (no event when NSR = 0)
+constexpr uint32_t ev_thr(uint32_t e) {
+    if (SEGK == NKB) {
+        const uint32_t i = e / NSR1, k = e % NSR1;
+        return r_seq0(i) + ((HALF && k > 0 && k + 1 == NSR) ? k * s_na(i) + s_nh(i) : (k + 1) * s_na(i));
+    }
+    const uint32_t k = e / NKB, kb = e % NKB;
+    if (HALF && k > 0 && k + 1 == NSR) {
+        return s_cnt(0, NSR);
+    }
+    return k * s_na(0) + link_count((kb + 1) * PPB0);
+}
+
+#ifdef XAG_MC
+// GCL multicast gather (XAG_MC, with XAG_GEN; FusedAG on a group other than the 4-die ring): no store-and-forward. A
+// worker sends only its own slice's link packets (NSS = 1), each as one fabric multicast to the next hops of its
+// direction: the routers write it on every die in range (the same G address everywhere: G in absolute slice order,
+// Cur::ga) and increment the same counter there, one global semaphore per source rank (MC_CNT[rank]: the arrivals of
+// different sources never share a count). Ring of n: range n / 2 for the forward worker's first half of each
+// sub-block's packets and n / 2 - 1 for the rest (backward: the other way round), so rank r + n / 2 gets one half from
+// each side; line: range n - 1 - r forward, r backward. The receiver of direction d counts its NSR sources
+// (distance 1..NSR upstream; MC_SRC their ranks), the farthest one a half on a ring (MC_FARHALF). Ready: one multicast
+// increment to the opposite-direction worker of every die in range (MC_RR), which writes into this die.
+constexpr uint32_t MC_RANK = XAG_RANK;
+constexpr uint32_t MC_RA = XAG_RA, MC_RB = XAG_RB, MC_RR = XAG_RR;
+constexpr uint32_t MC_SRC[] = {XAG_SRCR};
+constexpr uint32_t MC_CNT[] = {XAG_CNT};
+constexpr bool MC_FARHALF = XAG_FARHALF != 0;
+static_assert(NSS <= 1, "a multicast worker sends its own slice only");
+// packets of source k (0-based, by distance) per sub-block i on this link, and cumulative through sub-block i
+constexpr uint32_t mc_cnt(uint32_t i, uint32_t k) { return (MC_FARHALF && k + 1 == NSR) ? s_nh(i) : s_na(i); }
+constexpr uint32_t mc_cum(uint32_t i, uint32_t k) { return (i == 0 ? 0 : mc_cum(i - 1, k)) + mc_cnt(i, k); }
+constexpr uint32_t mc_total(uint32_t k) { return NSUB == 0 ? 0 : mc_cum(NSUB - 1, k); }
+// gate event e (the same order as ev_thr): (source, count on its counter that completes it)
+struct McEv {
+    uint32_t k, thr;
+};
+constexpr McEv mc_ev(uint32_t e) {
+    if (SEGK == NKB) {
+        return {e % NSR1, mc_cum(e / NSR1, e % NSR1)};
+    }
+    const uint32_t k = e / NKB, kb = e % NKB;
+    if (MC_FARHALF && k + 1 == NSR) {
+        return {k, mc_cnt(0, k)};
+    }
+    return {k, link_count((kb + 1) * PPB0)};
+}
+#endif
 
 // DRAM-interleaved page address (8 banks), NoC `noc` coordinates
 FORCE_INLINE uint64_t page_noc(uint32_t base, uint32_t page, uint8_t noc) {
@@ -173,34 +259,38 @@ struct Cur {
         }
     }
     FORCE_INLINE uint32_t xp() const { return rk + XC0 + kbw + c; }
+    // GCL multicast: slice s's page in G's absolute order (row of NG slices, gather K blocks of all slices in turn)
+    FORCE_INLINE uint32_t ga(uint32_t s) const { return r4 + NG * kbw + s * W + c; }
     FORCE_INLINE uint32_t gp(uint32_t b) const {
         if constexpr (RS) {
             return r4 + GC0 + kbw + c;
         }
         if constexpr (ILV == 2) {
-            return b == 0 ? r4 + kbw + c : r4 + Ktl + 3 * kbw + (b - 1) * W + c;
+            return b == 0 ? r4 + kbw + c : r4 + Ktl + (NG - 1) * kbw + (b - 1) * W + c;
         }
         return (ILV && (b == 1 || b == 2)) ? r4 + Ktl + 2 * kbw + (b - 1) * W + c : r4 + b * Ktl + kbw + c;
     }
 };
 
-// segment s of this worker's sequence: s = 2 i (A_i) or 2 i + 1 (B_i), i = sub-block
+// segment k of sub-block i in this worker's sequence (k = 0: A, own slice; k >= 1: forward)
 struct Seg {
     uint32_t n;       // packets
     uint32_t p0;      // first slice packet
     uint32_t src;     // 0xff: X, else G block
     uint32_t dst;     // G block at the receiver
-    uint32_t need0;   // phase B: arrivals needed before its first packet can be read (+1 per packet); 0 phase A
+    uint32_t need0;   // forward: arrivals needed before its first packet can be read (+1 per packet); 0 for A
 };
-FORCE_INLINE Seg segment(uint32_t s) {
-    const uint32_t i = s >> 1;
+FORCE_INLINE Seg segment(uint32_t i, uint32_t k) {
     // first slice packet of this link in sub-block i
     const uint32_t p0 = s_p0(i);
     const uint32_t pa = p0 + ((LINK + L - p0 % L) % L);
-    if ((s & 1) == 0) {
-        return {s_na(i), pa, 0xff, BLK_OUT, 0};
+    if (k == 0) {
+        return {s_na(i), pa, 0xff, DSTB[0], 0};
     }
-    return {s_nb(i), pa + s_qb0(i) * L, BLK_FWD_SRC, BLK_FWD_DST, s_seq0(i) + s_qb0(i) + 1};
+    // the upstream neighbour's segment k - 1 (full: only a sequence's last segment is a half) landed in SRCB[k]
+    const bool h = HALF && k + 1 == NSS;
+    const uint32_t q0 = h ? s_qb0(i) : 0;
+    return {h ? s_nh(i) : s_na(i), pa + q0 * L, SRCB[k], DSTB[k], r_seq0(i) + (k - 1) * s_na(i) + q0 + 1};
 }
 
 }  // namespace xag

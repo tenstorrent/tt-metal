@@ -40,7 +40,11 @@ void kernel_main() {
     const uint32_t ring_end = ring + NSLOT * SLOT;
     constexpr uint32_t HSZ = sizeof(PACKET_HEADER_TYPE);
     static_assert(HSZ + 8 <= POFF, "header and local-copy words fit before the payload");
+#ifdef XAG_MC
+    const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], MC_CNT[MC_RANK], FAB_NOC);  // this rank's counter
+#else
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], get_arg_val<uint32_t>(2), FAB_NOC);
+#endif
     uint32_t last_inc = 0;
     auto retire_one = [&]() {
         noc_async_read_barrier_with_trid(rtrid);
@@ -48,30 +52,37 @@ void kernel_main() {
         *filled = ++retired;
     };
     Cur cur;
-    for (uint32_t s = 0; s < 2 * NSUB; ++s) {
-        const Seg g = segment(s);
+#ifdef XAG_LCDIR
+    constexpr uint32_t LCDIR = XAG_LCDIR;  // GCL line: the direction whose worker copies X into G block 0
+#else
+    constexpr uint32_t LCDIR = 0;
+#endif
+    constexpr uint32_t NSS1 = NSS ? NSS : 1;  // a receive-only worker (NSS = 0) runs no iteration
+    for (uint32_t s = 0; s < NSUB * NSS; ++s) {
+        const uint32_t si = s / NSS1, sk = s - si * NSS1;  // sub-block, segment
+        const Seg g = segment(si, sk);
         if (g.n == 0) {
             continue;
         }
-        cur.set(s_ch(s >> 1), 2 * g.p0);
-        const uint32_t phoff = RS ? (s >> 1) * PHP + RS_OFF : 0;  // RS multi-phase: this phase's partial / R block
+        cur.set(s_ch(si), 2 * g.p0);
+        const uint32_t phoff = RS ? si * PHP + RS_OFF : 0;  // RS multi-phase: this phase's partial / R block
         if constexpr (RS) {
             if (NWR) {
                 volatile tt_l1_ptr uint32_t* wr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_WRITTEN));
-                if (*wr < NWR * ((s >> 1) + 1)) {
+                if (*wr < NWR * (si + 1)) {
                     // publish the previous phase's packets first: the neighbours' next phase waits for their last
                     // packets (its R gate), and this die's writers wait for that phase through the ring
                     while (retired < j) {
                         retire_one();
                     }
-                    while (*wr < NWR * ((s >> 1) + 1)) {
+                    while (*wr < NWR * (si + 1)) {
                     }
                 }
             }
         }
         const bool fromx = g.src == 0xff;
         const uint32_t base = fromx ? x_addr : g_addr;
-        const bool lcopy = LOCAL_COPY && DIR == 0 && (s & 1) == 0;
+        const bool lcopy = LOCAL_COPY && DIR == LCDIR && sk == 0;
         uint32_t need = g.need0;
         const uint32_t seg_end = j + g.n;
         for (uint32_t i = 0; i < g.n; ++i, ++j) {
@@ -107,11 +118,24 @@ void kernel_main() {
             // words 2 / 3: that balances the two RISCs, each near the per-die link rate)
             volatile PACKET_HEADER_TYPE* h = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ);
             volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+            constexpr uint64_t a0 = 0, a1 = 0;
+#ifdef XAG_MC
+            // one multicast to the dies in range, the same absolute G pages on each; an increment at the range change
+            // too (the dies past the shorter range must not wait for a count carried by a packet that skips them)
+            lc[2] = cur.ga(MC_RANK);
+            lc[3] = c1.ga(MC_RANK);
+            const uint32_t nlow = s_nlow(si);
+            const bool first = i < nlow;
+            h->to_chip_multicast(
+                tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(first ? MC_RA : MC_RB)});
+            const bool brk = MC_RA != MC_RB && i + 1 == nlow;
+#else
             lc[2] = cur.gp(g.dst) + phoff;
             lc[3] = c1.gp(g.dst) + phoff;
-            constexpr uint64_t a0 = 0, a1 = 0;
             h->to_chip_unicast(1);
-            if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
+            constexpr bool brk = false;
+#endif
+            if ((j + 1 - last_inc) >= CH || j + 1 == seg_end || brk) {
                 h->to_noc_fused_unicast_scatter_write_atomic_inc(
                     tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader(
                         {a0, a1}, arr_noc, {static_cast<uint16_t>(TB)}, static_cast<uint16_t>(j + 1 - last_inc), true),
@@ -122,8 +146,13 @@ void kernel_main() {
                     tt::tt_fabric::NocUnicastScatterCommandHeader({a0, a1}, {static_cast<uint16_t>(TB)}), PKT);
             }
             if constexpr (LOCAL_COPY) {  // standalone gather: the forward worker also copies its own tiles to block 0
+#ifdef XAG_MC
+                lc[0] = lcopy ? cur.ga(MC_RANK) : 0xffffffffu;
+                lc[1] = c1.ga(MC_RANK);
+#else
                 lc[0] = lcopy ? cur.gp(0) : 0xffffffffu;
                 lc[1] = c1.gp(0);
+#endif
             }
             slot += SLOT;
             if (slot == ring_end) {

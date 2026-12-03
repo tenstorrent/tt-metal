@@ -68,7 +68,7 @@ static_assert(NBT % 8 == 0 && (Mt * NBT) % 16 == 0, "bank pairs tile the phase b
 constexpr uint32_t B = (N % XRD_B == 0) ? XRD_B : ((N % 2 == 0) ? 2 : 1);
 static_assert(L == 1 || L == 2 || L == 4, "a direction's 4 pair lanes over L links");
 static_assert(DEPTH >= 1 && DEPTH <= NSP, "packets of reads in flight fit the CB (one trid per group of B: <= 15 groups)");
-static_assert(NST >= 1 && NST <= 4, "1..4 stages");
+static_assert(NST >= 1 && NST <= 8, "1..8 stages (GCL: one per die of the ring)");
 static_assert(K0 < K1 && K1 <= NST, "stage range");
 
 #ifdef XRD_DATAFLOW
