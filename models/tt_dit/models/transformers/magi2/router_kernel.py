@@ -45,7 +45,47 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "0") in ("1", "compact"),
         # stores (the kernel is data-movement bound: test_router_sfpi RT_DIAG); data movement only. A/B "rdmb".
         "dmb": os.environ.get("MAGI2_ROUTER_DMB", "0") == "1",
         # "b4" (MAGI2_ROUTER_B4=1, with "on"): 4 steps per circular-buffer transaction (16 source pages)
-        "b4": os.environ.get("MAGI2_ROUTER_B4", "0") == "1"}  # fmt: skip
+        "b4": os.environ.get("MAGI2_ROUTER_B4", "0") == "1",
+        # "gc" (MAGI2_ROUTER_GC=1, with "on"): g from compact tiles precomputed once per gate tensor (_g_compact: 4
+        # steps per tile, one unpack instead of 8 ROW-broadcast unpacks), x by COLUMN broadcast per step. A/B "rgc".
+        "gc": os.environ.get("MAGI2_ROUTER_GC", "0") == "1"}  # fmt: skip
+_GC: dict = {}  # id(gate) -> (gate, compact tensor)
+
+
+def _g_compact(gate: ttnn.Tensor, lanes: int) -> ttnn.Tensor:
+    """The gate [H, d, E] fp32 (per device) as compact tiles for the RT_GC kernels, made once per gate tensor (host
+    round trip, exact copies): ROW_MAJOR fp32 [H * EP * lanes * C, 1024] per device (EP = E / 64 expert-tile pairs,
+    C = d / lanes / 4 chunks of 4 steps); page ((hh * EP + ep) * lanes + lane) * C + ch holds, for step s of the chunk
+    (j = lane + lanes * (4 ch + s)), expert tile k of the pair and fcp = 2 fc + par: plane q = 8 s + 4 k + fcp with
+    lane (i, c) = g[hh, j, (2 ep + k) * 32 + 16 fc + 2 c + par] (i = 0..3), at element
+    (q // 8) * 256 + ((q % 8) // 2 * 4 + i) * 16 + 2 c + q % 2 (magi_router_sfpu.hpp)."""
+    import torch
+
+    hit = _GC.get(id(gate))
+    if hit is not None and hit[0] is gate:
+        return hit[1]
+    mesh = gate.device()
+    h, d, e = gate.shape
+    ep_n, steps = e // 64, d // lanes
+    c_n = steps // 4
+    hh, ep, ln, ch, s, k, fcp, i, c = torch.meshgrid(
+        *[torch.arange(n) for n in (h, ep_n, lanes, c_n, 4, 2, 4, 4, 8)], indexing="ij")
+    q = 8 * s + 4 * k + fcp
+    page = ((hh * ep_n + ep) * lanes + ln) * c_n + ch
+    pos = (q // 8) * 256 + ((q % 8) // 2 * 4 + i) * 16 + 2 * c + q % 2
+    j = ln + lanes * (4 * ch + s)
+    col = (2 * ep + k) * 32 + 16 * (fcp // 2) + 2 * c + fcp % 2
+    parts = []
+    for t in ttnn.get_device_tensors(gate):
+        g = ttnn.to_torch(t).float().reshape(h, d, e)
+        out = torch.zeros(h * ep_n * lanes * c_n, 1024)
+        out[page.flatten(), pos.flatten()] = g[hh.flatten(), j.flatten(), col.flatten()]
+        parts.append(out)
+    full = torch.cat(parts)
+    gc = ttnn.from_torch(full, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+    _GC[id(gate)] = (gate, gc)
+    return gc
 
 
 def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair: bool = False,
@@ -80,15 +120,21 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
                                               ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = [x_heads, gate, bias, out, out2]
     sfpi = ("compact" if SFPI["compact"] else SFPI["diag"] or True) if pair and SFPI["on"] else False
+    gc = None
+    if sfpi is True and SFPI["gc"] and (d // lanes) % 4 == 0:
+        sfpi = "gc"
+        gc = _g_compact(gate, lanes)
+        io = io[:2] + [gc] + io[2:]
     key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
         (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
         (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
-                                                            bias=bias, out2=out2, sfpi=sfpi)  # fmt: skip
+                                                            bias=bias, out2=out2, sfpi=sfpi, gc=gc)  # fmt: skip
     else:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
-    kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else [])
+    kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else []) + (
+        [gc.buffer_address()] if gc is not None else [])
     kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()] + (
         [out2.buffer_address()] if bias is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -147,7 +193,7 @@ def _build(key, x, gate, out, h, rp, d, e, lanes):
     return _PROGRAMS[key]
 
 
-def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, sfpi=False):
+def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, sfpi=False, gc=None):
     """router_logits(pair=True): unit = (head, row-tile, expert-tile pair); gr = 2 (pair=4): two row tiles.
     bias / out2 (a36 "rte"): the sigmoid + bias epilogue (RT_EPI)."""
     device = x.device()
@@ -195,6 +241,9 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
         writer_ct += ttnn.TensorAccessorArgs(out2).get_compile_time_args()
         cbs += [cb(CB_BIAS, 4, ttnn.float32, F32_TILE), cb(CB_OUT2, 2, ttnn.float32, F32_TILE)]
         wd = wd + [("RT_EPI", "1"), ("RT_CB_BIAS", str(CB_BIAS)), ("RT_CB_OUT2", str(CB_OUT2))]
+    if gc is not None:  # a38 RT_GC: the compact g tensor's accessor after the others, its address last
+        wd = wd + [("RT_GC", "1"), ("RT_GC_CTA", str(len(reader_ct))), ("RT_GC_RTA", "2" if epi else "1")]
+        reader_ct += ttnn.TensorAccessorArgs(gc).get_compile_time_args()
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes, CB_LANE, log_lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     compute_cfg.dst_full_sync_en = True  # 8 fp32 dest tiles
@@ -205,7 +254,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
     kernels = [
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_router_gate2.cpp"), core_ranges=cores,
                               compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                              common_runtime_args=[0, 0] if epi else [0],
+                              common_runtime_args=[0] * (1 + int(epi) + int(gc is not None)),
                               config=ttnn.ReaderConfigDescriptor(), defines=wd),
         ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_router_x2.cpp"), core_ranges=cores,
                               compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),

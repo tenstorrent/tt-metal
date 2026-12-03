@@ -98,6 +98,26 @@ void kernel_main() {
         }
         if (false)
 #endif
+#if RT_GC
+        // a38: the unit's precomputed compact g tiles (router_kernel._g_compact: page ((hh * EP + ep) * LANES + lane)
+        // * (STEPS / 4) + ch, one 4 KB page per 4 steps), read as they are
+        {
+            constexpr auto gc_args = TensorAccessorArgs<RT_GC_CTA>();
+            const auto s_gc = TensorAccessor(gc_args, get_common_arg_val<uint32_t>(RT_GC_RTA));
+            const uint32_t gb_page = get_local_cb_interface(cb_gb).fifo_page_size;
+            for (uint32_t lane = 0; lane < LANES; ++lane) {
+                for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                    cbgb.reserve_back(1);
+                    noc.async_read(s_gc, cbgb, gb_page, {.page_id = ((hh * EP + ep) * LANES + lane) * (STEPS / 4) + ch},
+                                   {.offset_bytes = 0});
+                    noc.async_read_barrier();
+                    cbgb.push_back(1);
+                }
+            }
+        }
+        if (false)
+#endif
+        {
 #ifndef RT_B4
 #define RT_B4 0
 #endif
@@ -147,6 +167,7 @@ void kernel_main() {
               }
               cbgb.push_back(2 * SB);
             }
+        }
         }
 #if RT_EPI
         cbbias.reserve_back(2);

@@ -118,6 +118,40 @@ void kernel_main() {
                 cbx.pop_front(4 * GR);
                 cbg.pop_front(8);
             }
+#elif RT_GC
+            // a38: g from precomputed compact tiles (one per 4 steps, unpacked as is: slot 0), x by COLUMN
+            // broadcast per step (slots 1 (, 2)); one SFPI pass per step (magi_router_gc_t), the same arithmetic
+            for (uint32_t ch = 0; ch < STEPS / 4; ++ch) {
+                cbg.wait_front(1);
+                copy_init(CB_GB);
+                copy_tile(CB_GB, 0, 0);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    cbx.wait_front(GR);
+                    unary_bcast_init<BroadcastType::COL>(CB_XB);
+                    for (uint32_t ri = 0; ri < GR; ++ri) {
+                        unary_bcast<BroadcastType::COL>(CB_XB, ri, 1 + ri);
+                    }
+                    cbx.pop_front(GR);
+                    MATH((SFPU_UNARY_INIT(unused)));
+                    if (ch == 0 && s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_first, 0, VectorMode::RC_custom)));
+                    } else if (s == 0) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_0, 0, VectorMode::RC_custom)));
+                    } else if (s == 1) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_1, 0, VectorMode::RC_custom)));
+                    } else if (s == 2) {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_2, 0, VectorMode::RC_custom)));
+                    } else {
+                        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                            DST_SYNC_MODE, DST_ACCUM_MODE, magi_router_gc_3, 0, VectorMode::RC_custom)));
+                    }
+                }
+                cbg.pop_front(1);
+            }
 #else
             for (uint32_t m = 0; m < STEPS; ++m) {
                 cbx.wait_front(GR);

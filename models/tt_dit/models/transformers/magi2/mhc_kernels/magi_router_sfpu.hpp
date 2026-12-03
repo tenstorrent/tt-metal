@@ -88,6 +88,41 @@ inline void magi_router_chunk_t() {
     }
 }
 
+// RT_GC: g from a precomputed compact tile (slot 0, the layout of magi_router_chunk_t, step S of 4), x from the
+// COLUMN-broadcast tiles of this step (slots 1 (, 2): planes 16 fr + 2 band), accumulators 4 + 2 ri + k.
+template <int GR, bool FIRST, int S>
+inline void magi_router_gc_t() {
+    using namespace mrt;
+#pragma GCC unroll 4
+    for (int fcp = 0; fcp < 4; ++fcp) {
+        const int fc = fcp >> 1, par = fcp & 1;
+        const sfpi::vFloat g0 = sfpi::dst_reg[8 * S + fcp];
+        const sfpi::vFloat g1 = sfpi::dst_reg[8 * S + 4 + fcp];
+#pragma GCC unroll 8
+        for (int frb = 0; frb < 8; ++frb) {
+            const int fr = frb >> 2, band = frb & 3;
+            const int p = (2 * fr + fc) * 8 + 2 * band + par;
+#pragma GCC unroll 2
+            for (int ri = 0; ri < GR; ++ri) {
+                const sfpi::vFloat xv = sfpi::dst_reg[(1 + ri) * PT + 16 * fr + 2 * band];
+                if constexpr (FIRST) {
+                    sfpi::dst_reg[(4 + 2 * ri) * PT + p] = xv * g0;
+                    sfpi::dst_reg[(5 + 2 * ri) * PT + p] = xv * g1;
+                } else {
+                    sfpi::dst_reg[(4 + 2 * ri) * PT + p] = xv * g0 + sfpi::dst_reg[(4 + 2 * ri) * PT + p];
+                    sfpi::dst_reg[(5 + 2 * ri) * PT + p] = xv * g1 + sfpi::dst_reg[(5 + 2 * ri) * PT + p];
+                }
+            }
+        }
+    }
+}
+
+inline void magi_router_gc_first() { magi_router_gc_t<RT_GR, true, 0>(); }
+inline void magi_router_gc_0() { magi_router_gc_t<RT_GR, false, 0>(); }
+inline void magi_router_gc_1() { magi_router_gc_t<RT_GR, false, 1>(); }
+inline void magi_router_gc_2() { magi_router_gc_t<RT_GR, false, 2>(); }
+inline void magi_router_gc_3() { magi_router_gc_t<RT_GR, false, 3>(); }
+
 inline void magi_router_chunk_first() { magi_router_chunk_t<RT_GR, true>(); }
 inline void magi_router_chunk() { magi_router_chunk_t<RT_GR, false>(); }
 
