@@ -11,6 +11,7 @@ weights are held transposed. The table names tensors as the GPT-2 hub files do (
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Iterable
@@ -130,8 +131,23 @@ def export_hf_model(
     Conv1D weights are transposed back and the vocab padding is cut (``config.vocab_size`` rows are written, so build
     the model with GPT-2's own vocab, 50257, to export a hub-compatible ``wte``); ``wpe`` holds ``block_size``
     positions. Tensors are named as the hub files name them. The files are laid out by ``ttml.models.hf.export_hf``.
+    An untied model's copied ``config.json`` says it is untied (``_mark_untied``).
     """
-    return export_hf(model, hf_layout(model.config, model.parameters()), out_dir, hf_source_dir, max_shard_size, dtype)
+    path = export_hf(model, hf_layout(model.config, model.parameters()), out_dir, hf_source_dir, max_shard_size, dtype)
+    return _mark_untied(model.config, path)
+
+
+def _mark_untied(config, out_dir: Path) -> Path:
+    """GPT-2's config ties the head to ``wte`` unless it says otherwise, and a GPT-2 checkpoint ships no head. An
+    untied model writes its own ``lm_head.weight``, so the ``config.json`` copied next to it gets
+    ``tie_word_embeddings: false``; otherwise a loader that follows the flag would put ``wte`` in place of the head the
+    run trained. A tied model's config, and an export without one, are left as they are."""
+    path = Path(out_dir) / "config.json"
+    if config.weight_tying != WeightTyingType.Enabled and path.is_file():
+        hf_config = json.loads(path.read_text())
+        hf_config["tie_word_embeddings"] = False
+        path.write_text(json.dumps(hf_config, indent=2, sort_keys=True) + "\n")
+    return Path(out_dir)
 
 
 def export_hf_checkpoint(
@@ -142,8 +158,10 @@ def export_hf_checkpoint(
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
 ) -> Path:
-    """Write the NanoGPT in the dcp checkpoint at *ckpt_dir* as a HuggingFace GPT-2 directory, with no device."""
+    """Write the NanoGPT in the dcp checkpoint at *ckpt_dir* as a HuggingFace GPT-2 directory, with no device. An
+    untied model's copied ``config.json`` says it is untied, as ``export_hf_model``'s does."""
     from ttml.distributed_checkpointing import read_index
 
     names = [key[len("model/") :] for key in read_index(str(ckpt_dir)).entries if key.startswith("model/")]
-    return export_hf_from_checkpoint(ckpt_dir, hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype)
+    path = export_hf_from_checkpoint(ckpt_dir, hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype)
+    return _mark_untied(config, path)

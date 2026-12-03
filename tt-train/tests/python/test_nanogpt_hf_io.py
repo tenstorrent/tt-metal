@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
@@ -151,6 +153,36 @@ def test_a_dcp_checkpoint_exports_offline(tmp_path):
     offline = read_dir(export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline"))
     assert_same_tensors(offline, live)
     assert "lm_head.weight" in offline, "an untied model writes its own head"
+
+
+@pytest.mark.requires_device
+def test_an_untied_export_says_its_head_is_its_own(tmp_path):
+    """GPT-2's config ties the head to wte. An untied model writes its own head, so the config copied next to it, live
+    and offline, says it is untied, and transformers loads the head as a weight of its own."""
+    source = tmp_path / "source"
+    hf_gpt2(source)
+    assert json.loads((source / "config.json").read_text())["tie_word_embeddings"] is True, "premise"
+    model = NanoGPT(nanogpt_config(tied=False))
+    load_gpt2_from_safetensors(model, source, model.config)
+    live = export_hf_model(model, tmp_path / "live", hf_source_dir=source)
+    dcp.save(str(tmp_path / "ckpt"), model=model)
+    offline = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline", hf_source_dir=source)
+    for export in (live, offline):
+        assert json.loads((export / "config.json").read_text())["tie_word_embeddings"] is False, export
+    reloaded = transformers.GPT2LMHeadModel.from_pretrained(live, dtype=torch.bfloat16)
+    assert reloaded.lm_head.weight is not reloaded.transformer.wte.weight
+    head = torch.from_numpy(read_dir(live)["lm_head.weight"].astype(np.float32)).to(torch.bfloat16)
+    assert torch.equal(reloaded.lm_head.weight, head)
+
+
+@pytest.mark.requires_device
+def test_a_tied_export_keeps_the_config_it_was_loaded_with(tmp_path):
+    source = tmp_path / "source"
+    hf_gpt2(source)
+    model = NanoGPT(nanogpt_config())
+    load_gpt2_from_safetensors(model, source, model.config)
+    export = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    assert (export / "config.json").read_bytes() == (source / "config.json").read_bytes()
 
 
 def test_deepseek_has_no_hf_io_and_says_what_to_use(expect_error):
