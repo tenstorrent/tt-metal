@@ -1,5 +1,5 @@
 RULE-DIP.txt - task #1271 (FastH3): the cause of the two-pass head dip in frames 2-6 after the start frame
-Written 2026-12-03 13:40 PST, before any saved clip, table of clip measures or frame of tasks 1236, 1249, 1252 and
+Written 2026-12-03 13:31 PST, before any saved clip, table of clip measures or frame of tasks 1236, 1249, 1252 and
 1260 was opened by this task. Known at this time: only the figures in this task's spec (task 1249: every split dips
 in frames 2-5, one pass 4 does not; task 1260: 4+2 pulse +1.3, +4.3, +6.8, +7.7 px, one pass 4 +0.6, -0.9, -1.4,
 -1.4 px) and the clips' file names. This file is not rewritten after a clip is opened; anything added later is a
