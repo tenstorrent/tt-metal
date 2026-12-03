@@ -361,6 +361,7 @@ def test_preview_pass_time(mesh_device):
         from models.tt_dit.models.transformers.magi2 import router_kernel as rk_mod
 
         switches["rsfpi"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False), lambda: dict(rk_mod.SFPI))
+        switches["rsfd"] = (lambda on: rk_mod.SFPI.update(on=on, compact=False, dmb=on), lambda: dict(rk_mod.SFPI))
         switches["rcompact"] = (lambda on: rk_mod.SFPI.update(on=on, compact=on), lambda: dict(rk_mod.SFPI))
         switches["a38ccl"] = (lambda on: ccl_ops.update(rs=on, ag=on, rs_workers=rsw if on else 0),
                               lambda: dict(ccl_ops))  # fmt: skip
