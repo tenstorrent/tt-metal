@@ -4,6 +4,20 @@ Times are PST. This task continues task #1123's sequence in place: scripts in `t
 `/home/smarton/fasth3/data/t1123/`, results in `/home/smarton/fasth3/private/lightx2v-10eros/` (ledger entries #6924,
 #6925, #6951 on blx04 cover these folders; no new live change was made).
 
+## 12-03: both weight leaves were removed by task #1209 (disk room for the urgent LightX2V jobs)
+
+Read this before the resume steps: lines below that say a leaf "is on disk" are no longer true.
+- 01:11 PST 12-03: the HyperFlow leaf `transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
+  (62.1 G) and 03:05 PST 12-03: the LightX2V leaf
+  `transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0` (62.1 G), both under
+  `/home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/`, were deleted under the emergency rule of
+  task #1209's spec (/home under 372 G free with task #1205 open). Log: `tt-project/t1147/deleted.log`;
+  why and checks: `tt-project/t1209/NOTES.md`.
+- Kept: `h3-layout/v1nm025` (base, 61.7 G), the small folders in `dit_cache-v1nm025/minimax-h3/`, clips, results.
+  The base may still go the same way before 06:00 PST 12-03: check that it exists (R2) before a submit.
+- Each row therefore needs 2 blx04 jobs again (the first writes the leaf and ends exit 7), as R2 says for a
+  leaf that is gone. A new leaf needs 62 G: check /home's free room first.
+
 ## RUN 4380 (21:12-21:30 PST 12-02): started, hand-off `waiting`
 
 Done:
