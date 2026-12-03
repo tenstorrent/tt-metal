@@ -325,3 +325,16 @@ Support refusals in Phase 0 (NotImplementedError subclasses): `rank = 4`, `out_s
 | multi-batch | `height_multi_shard_2x1x33x128` | spec rule 9 (refinement) |
 
 Grading: exact (`helpers.TOLERANCES[bfloat16] == ("exact", None)`), i.e. bit equality of the bf16 patterns, plus equality of the result's memory configuration with the requested one.
+
+## Refinement 3 — the gather regime (every call form of ttnn.interleaved_to_sharded)
+
+Regime selection, one program per call:
+
+| Regime | Takes | Topology |
+|---|---|---|
+| `owner_fetch` | TILE 32x32, output dtype = input dtype, L1 height / width shards, or block shards on one rectangular grid; DRAM or L1 interleaved input | each shard owner reads its rectangle of tiles straight into its shard (blocks: grid line = shard row; ROW_MAJOR core (x0+c, y0+r), COL_MAJOR (x0+r, y0+c)); only owners launch |
+| `gather` | everything else: dtype change (TILE), ROW_MAJOR, DRAM shards, multi-range block grids | input pages split evenly over the compute grid; reader → CB (`gather_block_bytes` per handshake, 2 blocks deep) → [convert: kernel_lib `copy`] → writer through the output's TensorAccessor; RM sticks cut into shard-width output pages `u * chunks + j` |
+
+Both regimes read every input page once; owner-fetch writes nothing (reads land in place), gather
+writes every page once. ttnn's own argument rules (ND specs folding to 2D, CoreCoord as grid size,
+its error texts) are reproduced on the host before either is built.

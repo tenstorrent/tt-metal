@@ -85,3 +85,33 @@
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
   - Strict entry point: KeyError/AttributeError from a malformed memory config become ValueError.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 3 — g6_interleaved_to_sharded answers every ttnn.interleaved_to_sharded call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - **Native fallback removed.** `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_prefer_native` and the `ttnn.interleaved_to_sharded` call are gone; the public `g6_interleaved_to_sharded` is the strict entry point and takes both ttnn call forms (memory config; grid / shard shape / scheme / orientation) with `output_dtype`, `keep_l1_aligned`, `preallocated_output`. The two conftest fixtures that toggled the flag were removed (unit dir, and the golden conftest, whose fixture read the deleted attribute).
+  - **Two programs, one dispatch per call.**
+    - *owner-fetch* (unchanged kernel): TILE moved unchanged into L1 shards — now height, width **and block** (single-rectangle grid; `core_block()` maps grid position → shard rectangle per orientation), any dtype (bfloat8_b / int types read whole tiles; partial-row spans only for bf16/fp32 face layouts), DRAM **or L1** input. Kernels launch on owner cores only (idle shard-grid cores launch nothing — needed for sub-device grids).
+    - *gather* (new: `g6_interleaved_to_sharded_gather_reader.cpp`, `..._gather_writer.cpp`, `..._convert.cpp`): everything else — dtype change (kernel_lib `copy` helper, `fp32_dest_acc_en` when float32 is involved), ROW_MAJOR (sticks cut into shard-width output pages, staging CB for strides the destination alignment does not divide), DRAM shards, multi-range block grids. Pages split evenly over the compute grid; reader → [convert] → writer in blocks of `gather_block_bytes` (new knob, default 32 KiB) through the output's own TensorAccessor.
+  - **ttnn semantics reproduced**: ND shard specs that fold to 2D resolve through `ttnn.TensorSpec` (same memory config as ttnn); pure ND, zero shard shapes, zero widths and RM dtype conversion raise ttnn's RuntimeError texts; the CoreCoord grid form means a grid *size* (first `num_shards` cores, `ttnn.num_cores_to_corerangeset`), as in ttnn; the output spec comes from `allocate_tensor_on_device` (shape, padded shape, memory config equal to ttnn's).
+  - **SUPPORTED** widened: dtype {bf16, fp32, bfp8_b, uint32, int32, uint16, uint8}, layout {TILE, ROW_MAJOR}, rank 1–5, all alignments, out_scheme + block_sharded; new axes in_buffer {dram, l1}, out_buffer {l1, dram}, dtype_change {none, float_cast}.
+  - Reused: owner-fetch reader kernel, `compute_geometry`/`issuer_blocks`/`noc_weights`, the program cache. Added: gather path (3 kernels + `_build_gather`), `core_block()`/`owner_cores()`, `_resolve_memory_config`, ttnn error checks.
+- Accuracy achieved: bit-exact against `ttnn.interleaved_to_sharded` on every same-dtype replay case (PCC=1.0, relative RMS=0); dtype conversions equal to ttnn's output (checked `torch.equal`, isclose fallback never needed on the A/B cases).
+- Golden test progress: 13/13 passing (golden suite unchanged except the removed fallback fixture).
+- Shim run of ttnn's own tests (`g6_i2s_ttnn_shim.py`, `ttnn.interleaved_to_sharded` → g6): test_interleaved_to_sharded + test_zero_divisor_guards 574 calls, test_core / reduction_sharded_topology / sub_device 124, fast_reduce_nc / pad / group_norm / experimental 36 — **0 refusals**, all those tests pass (14 + 0 + 0 calls raise ttnn's own expected RuntimeErrors).
+- Perf A/B vs stock (profiled DEVICE KERNEL DURATION, 5-call medians, `test_g6_interleaved_to_sharded_ab_stock.py`):
+
+  | Case | stock ns | g6 ns | ratio |
+  |---|---|---|---|
+  | flux58_p1 (perf focus) | 1439 | 736 | 0.51 (R2: 758 ns — no regression) |
+  | flux57_p2 | 593 | 523 | 0.88 |
+  | p1 (32,640) 8 cores | 1384 | 951 | 0.69 |
+  | (33,5120) | 2494 | 1481 | 0.59 |
+  | block 512x512 L1 (owner-fetch) | 2245 | 2062 | 0.92 (gather path first measured 2644 = 1.20x: moved block to owner-fetch) |
+  | block 512x512 bf16→bfp8 (gather+convert) | 3017 | 2330 | 0.77 |
+  | RM height DRAM 416x64 (gather) | 10730 | 1516 | 0.14 |
+  | RM width L1 1024x1024 (gather) | 33433 | 28245 | 0.84 |
+
+  No case ties or loses against stock.
+- Issues encountered: Tracy capture needs `TT_METAL_HOME` pointing at this checkout (it pointed at another tree). The golden conftest fixture read `NATIVE_FALLBACK` and had to go with the flag.
+- Tests added: `test_g6_interleaved_to_sharded_ttnn_calls.py` (104 replay cases vs ttnn, one per call form of `ttnn_unit_test_refusals.md`), `test_g6_interleaved_to_sharded_ab_stock.py` (perf A/B), `g6_i2s_ttnn_shim.py` (pytest plugin for ttnn's own tests). `_MALFORMED` lost the L1 / ROW_MAJOR / float32 / rank-3 input cases (now supported).

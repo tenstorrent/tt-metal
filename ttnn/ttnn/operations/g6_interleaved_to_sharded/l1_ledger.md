@@ -82,3 +82,19 @@ Refinement 2 (same split, same bytes, no L1 change; 5-call medians on a later, f
 
 Read-ablated floor (Phase 0 session): 543 ns, of which ~450 ns is first-to-last core launch stagger. `face_rows` reaches the
 logical byte floor but loses on request count; `valid_rows` stays the default.
+
+## Refinement 3 — gather path buffers
+
+The owner-fetch path above (TILE moved unchanged into L1 height / width / single-rectangle block
+shards) still adds no buffer. Every other call takes the gather path, which adds these CBs on each
+worker core (the compute grid's first `min(pages, grid cores)` cores):
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_input_pages` (c_0) | `2 * block_pages` input pages (`block_pages = clamp(gather_block_bytes // page, 1, core pages)`, default `gather_block_bytes = 32768`) | one block being read + one being drained | `{page: streams → block_pages per handshake; tile_row/tile_col or stick: folded into page order}` | input dtype; tile or aligned RM stick (`buffer_aligned_page_size()`) | gather reader (NCRISC) | writer (same dtype) or convert compute (dtype change) | whole program | none: the only staging of the path; double depth so reads overlap writes |
+| `cb_converted` (c_16), dtype change only | `2 * block_pages` output tiles | as above | as above | output dtype tile (`ttnn.tile_size(out_dtype)`) | convert compute (copy helper) | writer | whole program | cannot alias `cb_input_pages`: concurrent producer/consumer pairs (single-producer rule) |
+| `cb_staging` (c_17), ROW_MAJOR chunks whose stride the destination alignment does not divide | 1 output page | one chunk | `{chunk: streams → 1}` | output page | writer (byte copy) | writer (NoC write) | whole program | none: only built when `staging` is true (never on TILE, never in ttnn's tests) |
+
+Footprint (gather, per worker core): `2 * block_pages * in_page + [2 * block_pages * out_tile] + [out_page]` ≤ ~2 × 64 KiB + one page; the output shard is the caller's placement.
+Data movement: every input page is read once and written once (the minimum for a copy between two
+placements); the owner-fetch path writes nothing (reads land in place).

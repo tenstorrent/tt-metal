@@ -127,7 +127,7 @@ No SUPPORTED change.
 - **What binds now.** Per-RISC issue at ~44 ns/read (CPU: address math + NIU register writes; the poll is only ~5 ns/read), plus one DRAM round trip, plus launch skew.
 - **Next to try.** Blend the even and contention weights; the 1x8 column is 985 ns against 912 ns for an even split. Not done because it does not move p1, whose split is 3/2 either way.
 
-### [ ] Refinement 3 — g6_interleaved_to_sharded answers every ttnn.interleaved_to_sharded call itself (no native fallback)
+### [x] Refinement 3 — g6_interleaved_to_sharded answers every ttnn.interleaved_to_sharded call itself (no native fallback)
 
 **Type**: feature
 
@@ -141,3 +141,5 @@ No SUPPORTED change.
 - The module has no fallback: `grep -n "ttnn\.interleaved_to_sharded(" ttnn/ttnn/operations/g6_interleaved_to_sharded/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.interleaved_to_sharded` pass with the shim that switches `ttnn.interleaved_to_sharded` to `g6_interleaved_to_sharded` and every call is answered by `g6_interleaved_to_sharded` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: fallback removed; owner-fetch (TILE → L1 height/width/block) + new gather path (dtype change, ROW_MAJOR, DRAM shards). 104-case replay vs ttnn green; ttnn's own tests through the shim: 734 calls, 0 refusals. A/B vs stock: every case faster (p1 736 vs 1439 ns; worst 0.92x on block 512x512 L1).

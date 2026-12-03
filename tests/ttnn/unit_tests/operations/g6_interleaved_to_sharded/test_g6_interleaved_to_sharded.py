@@ -348,20 +348,8 @@ def _target(device, **out_memory):
     return _memory_config({**FLUX_58["out_memory"], **out_memory}, device)
 
 
+# L1 / ROW_MAJOR / float32 / rank-3 inputs are supported since Refinement 3 (test_g6_interleaved_to_sharded_ttnn_calls.py).
 _MALFORMED = {
-    "l1_interleaved_input": lambda d: (
-        _device_input(_torch_input([1, 5120]), d, memory_config=ttnn.L1_MEMORY_CONFIG),
-        _p1_target(d),
-    ),
-    "row_major_input": lambda d: (
-        _device_input(_torch_input([1, 5120]), d, layout=ttnn.ROW_MAJOR_LAYOUT),
-        _p1_target(d),
-    ),
-    "float32_input": lambda d: (
-        _device_input(_torch_input([1, 5120]).to(torch.float32), d, dtype=ttnn.float32),
-        _p1_target(d),
-    ),
-    "rank3_input": lambda d: (_device_input(_torch_input([1, 1, 5120]), d), _p1_target(d)),
     "host_input": lambda d: (
         ttnn.from_torch(_torch_input([1, 5120]), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
         _p1_target(d),
