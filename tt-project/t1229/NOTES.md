@@ -185,17 +185,20 @@ floor is 300 G; until a file `low-seen` exists beside it). The 372 G line alone 
 it and nothing more may go, so it would wake a run every few minutes for nothing.
 
 On a wake:
-- "end of the watch": read /home (`df -BM --output=avail /home`) and the data folder
-  (`tt-project/harness/bin/fasth3-cpu timeout 120 du -sxBM /home/smarton/fasth3/data`), add an End section here,
-  commit, hand off done.
+- "end of the watch": `end1229.sh` (the hand-off's `on_pass_cmd`, model-free, deletes nothing; before 12:00 PST
+  it writes nothing) reads /home and the data folder, adds an "End of the watch" section here and commits it.
+  The woken run reads that section and hands off done. If the section is missing, run
+  `bash tt-project/t1229/end1229.sh` once (about 1 min).
 - "repeat step 2" (needs a standard run): out dir `p3` (`p2` is the 05:57 PST inventory; copy its
-  `links-all.tsv` and `names.done` or rebuild them); open tasks into `p2/open-ids.txt` from
+  `links-all.tsv` and `names.done` or rebuild them); open tasks into `p3/open-ids.txt` from
   `ttp task FastH3 list --all`; for each newly ended task's JIT caches, weight leaves and lossless frame dumps,
-  largest first: `bash tt-project/t1229/check1229.sh tt-project/t1229/p2 <absolute path>` must end
+  largest first: `bash tt-project/t1229/check1229.sh tt-project/t1229/p3 <absolute path>` must end
   `CHECK ok`, `lsof +D` empty, `ls` and `du` with the rm in one block, the rm with the typed-out path, then
   `tt-project/t1206/log1206.sh` and a tp-commit of `tt-project/t1147/deleted.log`. Then add the ids looked at
   to `seen-ended.txt`. The spec's never-list and the tasks #1224 and #1226 inputs (kept clips and frames of
-  tasks #1203, #1205, #1216) stay.
+  tasks #1203, #1205, #1216) stay. So do the leaves and clips task #1230 reads (ErosMax v1t and
+  ErosMax + Mystic leaves wherever they are; `/home/smarton/fasth3/private/four-defaults/`) and the folders
+  of every task open at that time (#1230 to #1234 and later ones).
 - "under 330 G" (changed from 300 G at 06:08 PST 12-03 for the update's notify line): the same look as
   "repeat step 2"; if /home is still under 330 G after it, one
   `ttp notify --severity normal "blx04 disk: ..."` with the figure; then `touch tt-project/t1229/low-seen`
