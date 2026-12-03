@@ -413,8 +413,10 @@ class PPrefill:
             self.release_user(int(user))
         return old
 
-    def run(self, items, totals=None, finals=None, rids=None, vis=None, want_logits=False):
-        """the pieces of ONE prefill step (module docstring). -> {user: (token, logits)}; (0, None) for a non-final piece."""
+    def run(self, items, totals=None, finals=None, rids=None, vis=None, want_logits=False, nocommit=None):
+        """the pieces of ONE prefill step (module docstring). -> {user: (token, logits)}; (0, None) for a non-final piece. ``nocommit``: users whose new binding
+        never publishes (default: every image request in ``vis``; the adapter passes the vision track's ``bind_policy``: keyed image requests commit like text).
+        """
         items = [PItem(*it) for it in items]
         users = [it.user for it in items]
         if len(set(users)) != len(users):
@@ -438,9 +440,9 @@ class PPrefill:
                 life = None
             if life is None:
                 # ``vis`` holds every image request of the step (value: its VisionSeq so far, or None): bound nocommit (never published / resumed, PLAN.md J)
-                nocommit = vis is not None and u in vis
-                self.lc.bind(u, rid, st, total, nocommit=nocommit)
-                self.backend.begin(u, rid, st, total, nocommit)
+                noc = (u in nocommit) if nocommit is not None else (vis is not None and u in vis)
+                self.lc.bind(u, rid, st, total, nocommit=noc)
+                self.backend.begin(u, rid, st, total, noc)
             img = vis is not None and u in vis
             for ch in plan_chunks(st, e, self.cap.sizes):
                 self._throttle()
@@ -727,7 +729,7 @@ def prefill_forward(
     phys, eff, hits = place(gen, toks, starts, ends, [int(s) for s in empty_slots], request_ids, totals)
     items = [PItem(phys[i], toks[i], eff[i], ends[i]) for i in range(N)]
     total_map = {phys[i]: (totals[i] if totals is not None else ends[i]) for i in range(N)}
-    vis_map, skipped = None, set()
+    vis_map, skipped, noc_users = None, set(), None
     if images_enabled() and (img_rows or getattr(gen, "vbook", None) is not None):
         # (the vision track's module, ssinghal/pone-vis)
         from models.demos.blackhole.deepseek_v41_flash.tt import p_vision as PV
@@ -756,6 +758,8 @@ def prefill_forward(
         items = [PItem(p, t, st, e, None if e >= ends[i] else ends[i]) for i, (p, t, st, e) in enumerate(cut)]
         vis_map = {phys[i]: seqs.get(phys[i]) for i in img_rows}
         vis_map.update({p: q for p, q in seqs.items() if p in phys})
+        # the binding of an image request: nocommit unless image keys (rel7's DSV41_APC_IMG_KEYS, the vision track's bind_policy)
+        noc_users = {phys[i] for i in img_rows if PV.bind_policy(spans[i], rows_mm[i][0])["nocommit"]}
     final_map = {
         it.user: (finals[i] if finals is not None else it.end >= total_map[it.user]) and it.end >= total_map[it.user]
         for i, it in enumerate(items)
@@ -789,7 +793,7 @@ def prefill_forward(
             )
     run = [it for i, it in enumerate(items) if i not in skipped]
     if run:
-        res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits)
+        res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits, nocommit=noc_users)
     else:
         res, gen.pp.last = {}, {"skipped": len(skipped)}
     # skipped pieces: nothing computed (the plugin discards the token of a non-final piece; vLLM's next piece starts at its end)

@@ -641,6 +641,11 @@ class _FakePV:
     def chunk_vis(seq, start, n):
         return ("vischunk", seq, start, n)
 
+    @staticmethod
+    def bind_policy(mm_spans=None, pixel_values=None):
+        img = bool(mm_spans) or pixel_values is not None
+        return {"nocommit": img, "may_resume": not img}
+
 
 def _with_fake_pv(monkeypatch, pv):
     import sys
@@ -754,7 +759,11 @@ class _FakeVBook:
 def test_real_prepare_step_through_the_adapter(monkeypatch):
     pv = _real_p_vision()
     monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
-    _with_fake_pv(monkeypatch, SimpleNamespace(prepare_step=pv.prepare_step, chunk_vis=_FakePV.chunk_vis))
+    _with_fake_pv(
+        monkeypatch,
+        SimpleNamespace(prepare_step=pv.prepare_step, chunk_vis=_FakePV.chunk_vis, bind_policy=pv.bind_policy),
+    )
+    monkeypatch.delenv("DSV41_APC_IMG_KEYS", raising=False)
     a = FakeAdapter()
     a.vbook = _FakeVBook()
     a.pp.chunk_vis = _FakePV.chunk_vis
@@ -768,3 +777,20 @@ def test_real_prepare_step_through_the_adapter(monkeypatch):
     assert a.vbook.updates == [[(p, 4608, 0)]]
     out = _call(a, [(0, "I", t, 5120, 9000)], mm={"pv": ["px"], "spans": [[(4800, 600, "img")]]})
     assert out.tolist() == [100 + p] and a.pp.lc.state(p) == PD.DECODE and a.vbook.updates[-1] == [(p, 9000, 4608)]
+
+
+def test_keyed_image_requests_commit_like_text(monkeypatch):
+    """the vision track's bind_policy (7d7eab69ec8): with rel7's DSV41_APC_IMG_KEYS=1 an image request is keyed by its image identity and commits / resumes like text"""
+    pv = _real_p_vision()
+    monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
+    monkeypatch.setenv("DSV41_APC_IMG_KEYS", "1")
+    _with_fake_pv(
+        monkeypatch,
+        SimpleNamespace(prepare_step=pv.prepare_step, chunk_vis=_FakePV.chunk_vis, bind_policy=pv.bind_policy),
+    )
+    a = FakeAdapter()
+    a.vbook = _FakeVBook()
+    a.pp.chunk_vis = _FakePV.chunk_vis
+    _call(a, [(0, "K", _tok(3000, 10), 0, 3000)], mm={"pv": ["px"], "spans": [[(100, 500, "img")]]})
+    p = a.slots.physical(0)
+    assert a.pp.lc.state(p) == PD.DECODE and not a.pp.lc.life(p).nocommit
