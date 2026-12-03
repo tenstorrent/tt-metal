@@ -351,28 +351,14 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     // the split get no work, so its core set does not follow the block count.
     // One work unit serves both groups, as the block count per core is a
     // runtime arg.
+    const CoreRangeSet& work_unit_nodes = shape_free ? available_grid : all_cores;
     Group<WorkUnitSpec> work_units;
-    if (shape_free) {
+    if (!work_unit_nodes.empty()) {
         work_units.push_back(WorkUnitSpec{
             .name = "all",
             .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
-            .target_nodes = available_grid,
+            .target_nodes = work_unit_nodes,
         });
-    } else {
-        if (!core_range.empty()) {
-            work_units.push_back(WorkUnitSpec{
-                .name = "full",
-                .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
-                .target_nodes = core_range,
-            });
-        }
-        if (!core_range_cliff.empty()) {
-            work_units.push_back(WorkUnitSpec{
-                .name = "cliff",
-                .kernels = {MCI_READER, MCI_WRITER, MCI_COMPUTE},
-                .target_nodes = core_range_cliff,
-            });
-        }
     }
 
     MciRunArgs run_args = mci_run_args(operation_attributes, input, output, shape_free);
