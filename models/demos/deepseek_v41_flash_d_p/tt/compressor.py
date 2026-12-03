@@ -767,7 +767,7 @@ class TtServedRows:
             assert self.ratio != 1, "the input row window is the op's tensor form (ratio > 1)"
             args.update(input_row_offset=int(window[0]), input_rows=int(window[1]))
         if self.ratio == 1:
-            ttnn.bringup.update_padded_kv_cache(
+            ttnn.bringup.ds41.update_padded_kv_cache(
                 target.tensor,
                 slab,
                 slot_idx=target.slot,
@@ -780,7 +780,7 @@ class TtServedRows:
         slot = self._slot.at(target.slot)
         kv = self._pos.at(start // 32)  # start / r
         valid = self._pos.at(-(-end // 32))  # ceil32(end) / r: the last record's rows (zero past the groups)
-        ttnn.bringup.update_padded_kv_cache(
+        ttnn.bringup.ds41.update_padded_kv_cache(
             target.tensor, slab, slot, kv, valid_global=valid, **args, max_grid=dm_grid()
         )
         for t in (slot, kv, valid):
@@ -800,7 +800,7 @@ class TtServedRows:
         own = idx is None
         if own:
             idx = self.tables.srv_row(k)  # GLUE_FOLD=on (P.19): sliced once per start for the chunk's writes
-        rows = ttnn.bringup.embedding(
+        rows = ttnn.bringup.ds41.embedding(
             ttnn.reshape(idx, [1, g.w], sub_core_grids=sub_cores(idx)),
             ttnn.reshape(rows_rm, [g.chunk, self.tok_width], sub_core_grids=sub_cores(rows_rm)),
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -852,7 +852,7 @@ class TtServedRows:
 
         if cwrite_fast() and c0.ratio != 1 and cr % 32 == 0:
             return TtServedRows._write_lanes_window(items, rows_rm, idx_all, group)
-        rows = ttnn.bringup.embedding(
+        rows = ttnn.bringup.ds41.embedding(
             ttnn.reshape(idx_all, [1, n * g.w], sub_core_grids=sub_cores(idx_all)),
             ttnn.reshape(rows_rm, [g.chunk, c0.tok_width], sub_core_grids=sub_cores(rows_rm)),
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -912,7 +912,7 @@ class TtServedRows:
         c0 = items[0][0]
         g, n = c0.geo, len(items)
         cr = g.w // c0.ratio
-        rows = ttnn.bringup.embedding(
+        rows = ttnn.bringup.ds41.embedding(
             ttnn.reshape(idx_all, [1, n * g.w], sub_core_grids=sub_cores(idx_all)),
             ttnn.reshape(rows_rm, [g.chunk, c0.tok_width], sub_core_grids=sub_cores(rows_rm)),
             layout=ttnn.ROW_MAJOR_LAYOUT,

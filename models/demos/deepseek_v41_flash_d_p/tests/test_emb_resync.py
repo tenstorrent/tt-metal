@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P1.5b: ttnn.bringup.embedding after its re-sync to main d8954a394ca (#66604: a token that repeats the previous one
+"""P1.5b: ttnn.bringup.ds41.embedding after its re-sync to main d8954a394ca (#66604: a token that repeats the previous one
 reuses the staged row, in the fused TILE reader and the ROW_MAJOR reader; Metal 2 / runtime-rows changes) at this
 model's calls on the held mesh. The NC.9 server order (#ifdef SERVER_ORDER in the fused reader) must clamp before
 #66604's repeat comparison, in both of its passes.
@@ -178,13 +178,13 @@ def test_emb_resync_model_calls(mesh_device):
 
                 def call(v, ins=ins, kw=kw):
                     t, start, valid = ins[v]
-                    return ttnn.bringup.embedding(
+                    return ttnn.bringup.ds41.embedding(
                         t, weight, server_start=int(start), server_valid=int(valid), clamp_max=vmax, **kw
                     )
 
                 def call_new(v, new_ins=new_ins, kw=kw):
                     t, start, valid = new_ins[v]
-                    return ttnn.bringup.embedding(
+                    return ttnn.bringup.ds41.embedding(
                         t, weight, server_start=int(start), server_valid=int(valid), clamp_max=vmax, **kw
                     )
 
@@ -209,7 +209,7 @@ def test_emb_resync_model_calls(mesh_device):
                 )
             kw = dict(layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=None)
             res[f"nat{chunk}"] = _case(
-                mesh, lambda v, nat_ins=nat_ins, kw=kw: ttnn.bringup.embedding(nat_ins[v], weight, **kw), nat_refs
+                mesh, lambda v, nat_ins=nat_ins, kw=kw: ttnn.bringup.ds41.embedding(nat_ins[v], weight, **kw), nat_refs
             )
 
         # the served-row writes: index row [1, n W] (values < chunk, runs) into [chunk, width] bf16 rows, RM out
@@ -237,7 +237,7 @@ def test_emb_resync_model_calls(mesh_device):
             for gname, grid in (("full", None), ("11x10", max_grid(mesh))):
 
                 def rm_call(v, ins=ins, rows2=rows2, grid=grid, n=n, w=w):
-                    return ttnn.bringup.embedding(
+                    return ttnn.bringup.ds41.embedding(
                         ttnn.reshape(ins[v], [1, n * w]),
                         rows2,
                         layout=ttnn.ROW_MAJOR_LAYOUT,

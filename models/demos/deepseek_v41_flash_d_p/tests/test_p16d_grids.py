@@ -146,7 +146,7 @@ def test_p16d_nonmm_grids(mesh_device):
 
         def topk_call(grid, t=t, k=k, kw=kw):
             crs = mm_cores(t) if grid is cap else full_crs
-            op = ttnn.bringup.topk_large_indices
+            op = ttnn.bringup.ds41.topk_large_indices
             return lambda: op(t, k=k, sub_core_grids=crs, **kw)
 
         compare(f"topk_large_indices r{rows} w{width} v{valid} k{k} tied", topk_call)

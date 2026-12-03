@@ -1,0 +1,30 @@
+# ttnn.bringup.ds41.embedding
+
+- Origin: copied from the legacy flat fork `ttnn/ttnn/bringup/embedding` @ `d952ddb31f348a667ebccbcef8b75817431e4ecb`
+- Entered as: a copy to extend
+- Python: `ttnn.bringup.ds41.*` (was `ttnn.bringup.*`)
+- Made for: deepseek_v41_flash_d_p DS.2
+
+Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::ds41`, CMake target `ttnn_op_bringup_ds41_embedding`, kernel paths and includes pointing at this folder, Python prefix `ttnn.bringup.ds41.`.
+
+## Changes
+
+<!-- One entry per change, newest last:
+### <short title>
+- What: the change, and the switch or argument that turns it on.
+- Why: the symptom it fixes or the feature it adds.
+- Needed by: deepseek_v41_flash_d_p <task>
+- Files: <paths inside this folder>
+-->
+
+### Moved from the legacy flat fork; upstream's runtime_rows and the tilized-indices program removed (DS.2)
+- What: copy of `ttnn/ttnn/bringup/embedding` (fork_op.py --from), the legacy folder and its bind deleted. Removed the
+  `runtime_rows` option (no DS41 call passes it, B0 capture): its program factory
+  (device/embeddings_fused_runtime_rows_program_factory.{cpp,hpp}), its 3 kernels
+  (embeddings_tilize_{reader,writer}_runtime_rows.cpp, tilize_chunked_runtime_rows.cpp), the untilize_force_native
+  arm of the wrapper, and the custom program hash (it differed from the default only for runtime_rows).
+  Removed the tilized-indices program (TILE ids: no DS41 call, B0 capture: every call's ids are uint32 ROW_MAJOR)
+  with its kernel embedding_ind_tilized.cpp; a TILE ids tensor is refused at the factory choice.
+- Why: OWNER 2026-12-03, every custom op of DS41 in ttnn/ttnn/bringup/ds41, cleaned to what DS41 uses (DS.1 B1).
+- Needed by: deepseek_v41_flash_d_p DS.2
+- Files: embedding.{hpp,cpp}, embedding_nanobind.cpp, sources.cmake, device/embedding_device_operation{.hpp,.cpp,_types.hpp}

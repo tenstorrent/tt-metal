@@ -176,7 +176,7 @@ def nonmm_grid(dev=None):
 
 
 def rope_grid(dev=None):
-    """The ``max_grid`` of the RoPE fork (ttnn.bringup.rotary_embedding_indexed, plain and chain modes): its compute is
+    """The ``max_grid`` of the RoPE fork (ttnn.bringup.ds41.rotary_embedding_indexed, plain and chain modes): its compute is
     llama's rotary kernel, ``matmul_tiles(x, trans_mat)`` on every core of the op, so the whole op is a matmul program
     under agent rule 18 (owner 2026-12-01): max_grid (11 x 10 on a Galaxy; CORE_CAPS=op, P1.4's whole grid, was removed
     in CU.1). Rows are independent: the same bytes on any grid."""

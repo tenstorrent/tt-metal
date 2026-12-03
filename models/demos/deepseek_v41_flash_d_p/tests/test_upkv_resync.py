@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P1.5a: ttnn.bringup.update_padded_kv_cache after its re-sync to main d8954a394ca (#64703: one program for the whole
+"""P1.5a: ttnn.bringup.ds41.update_padded_kv_cache after its re-sync to main d8954a394ca (#64703: one program for the whole
 mesh, the chip's block-cyclic position from a fabric-chip-id table) at this model's shapes on the held mesh.
 
 Mesh only (0 model loads; the resident runner's open mesh). Each case runs the fork's own model-case body
-(ttnn/ttnn/bringup/update_padded_kv_cache/tests/test_update_padded_kv_cache.py): the cache in the served layout
+(ttnn/ttnn/bringup/ds41/update_padded_kv_cache/tests/test_update_padded_kv_cache.py): the cache in the served layout
 (ND-sharded one record per DRAM bank, the model's topology, random prior content per chip), every chip's whole cache
 compared exactly with the torch reference (tests/reference.py), then 5 repeats + one other input, bit for bit. The
 shapes are the served caches' a chip at chunk 8192 and 5120 on this mesh: the TP-deduped window KV (512 wide, scalar),
@@ -31,7 +31,7 @@ BATCH_SHARED = True
 
 _FORK_TEST = (
     Path(__file__).resolve().parents[4]
-    / "ttnn/ttnn/bringup/update_padded_kv_cache/tests/test_update_padded_kv_cache.py"
+    / "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/tests/test_update_padded_kv_cache.py"
 )
 
 
@@ -152,12 +152,12 @@ def test_upkv_resync_model_shapes(mesh_device):
 
     # max_grid (a gather-hide region's 11 x 10): the same bytes as the whole grid
     c = dict(cases[0], id="max_grid", seed=16000)
-    orig = ttnn.bringup.update_padded_kv_cache
+    orig = ttnn.bringup.ds41.update_padded_kv_cache
     try:
-        ttnn.bringup.update_padded_kv_cache = lambda *a, **k: orig(*a, **k, max_grid=ttnn.CoreCoord(11, 10))
+        ttnn.bringup.ds41.update_padded_kv_cache = lambda *a, **k: orig(*a, **k, max_grid=ttnn.CoreCoord(11, 10))
         ft.test_update_padded_kv_cache(mesh, None, c)
     finally:
-        ttnn.bringup.update_padded_kv_cache = orig
+        ttnn.bringup.ds41.update_padded_kv_cache = orig
 
     # host time of a cached call (the scalar window KV case; program cache warm, no sync inside the timed loop)
     c = cases[0]

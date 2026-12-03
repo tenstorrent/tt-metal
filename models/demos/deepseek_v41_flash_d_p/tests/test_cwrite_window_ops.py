@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""PB.GAP (PACKED_CWRITE_FAST=on): ttnn.bringup.update_padded_kv_cache's input row window with tp_axis (allowed by
+"""PB.GAP (PACKED_CWRITE_FAST=on): ttnn.bringup.ds41.update_padded_kv_cache's input row window with tp_axis (allowed by
 the fork in PB.GAP) writes exactly what the same call on the sliced window writes.
 
 Mesh only (0 model loads; the resident runner's open mesh). The packed served writes' geometry: the input [1, 1, n cr,
@@ -95,13 +95,13 @@ def test_window_tp_equals_slice(mesh_device):
                 valid = kv0 + CR - 16 * (j % 2)
                 s_t, k_t, v_t = u32(slot), u32(kv0), u32(-(-valid // 16) * 16)
                 args = dict(layer_idx=layer, num_layers=LAYERS, cluster_axis=0, tp_axis=tp_axis, max_grid=max_grid())
-                ttnn.bringup.update_padded_kv_cache(
+                ttnn.bringup.ds41.update_padded_kv_cache(
                     ca, x, s_t, k_t, valid_global=v_t, input_row_offset=j * CR, input_rows=CR, **args
                 )
                 sl = ttnn.slice(
                     x, [0, 0, j * CR, 0], [1, 1, (j + 1) * CR, width], memory_config=ttnn.DRAM_MEMORY_CONFIG
                 )
-                ttnn.bringup.update_padded_kv_cache(cb, sl, s_t, k_t, valid_global=v_t, **args)
+                ttnn.bringup.ds41.update_padded_kv_cache(cb, sl, s_t, k_t, valid_global=v_t, **args)
                 ttnn.deallocate(sl)
                 for t in (s_t, k_t, v_t):
                     ttnn.deallocate(t)

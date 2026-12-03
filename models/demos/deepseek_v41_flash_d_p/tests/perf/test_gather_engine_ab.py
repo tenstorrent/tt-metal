@@ -704,7 +704,7 @@ def _standins(mesh, comp, place: str) -> dict:
     the engine may hide in, on the compute side's cores. projections: the stock 2D-multicast matmul (in1 down every
     column from the top row, in0 along the rows) at the attention's shapes on the 11 x 10 grid; no matmul (stock,
     grouped_matmul, the forks' max_grid) places its grid off (0, 0), so not beside row 0. attention + indexer: the
-    index top-k (ttnn.bringup.topk_large_indices, sub_core_grids) over 1M-position scores. index-key decode (DRAM-bound):
+    index top-k (ttnn.bringup.ds41.topk_large_indices, sub_core_grids) over 1M-position scores. index-key decode (DRAM-bound):
     a streaming eltwise pass over DRAM (sub_core_grids), as the decodes' DRAM-bound rows."""
     import torch
 
@@ -768,7 +768,7 @@ def _standins(mesh, comp, place: str) -> dict:
 
     def topk(k):
         for _ in range(k):
-            r = ttnn.bringup.topk_large_indices(s, k=512, sub_core_grids=comp)
+            r = ttnn.bringup.ds41.topk_large_indices(s, k=512, sub_core_grids=comp)
             for t in r if isinstance(r, (list, tuple)) else [r]:
                 ttnn.deallocate(t)
 

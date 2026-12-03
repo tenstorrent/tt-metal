@@ -2400,3 +2400,46 @@
 - Gate: `gate DS.1 --check` FAIL, not from this step's files. tree_import_errors = 0 (ok, 1658 modules), but the
   test's dead-MoE-reference check finds `"combine_rf"` in `tests/perf/test_core_audit.py:75` (added by CC.1
   910018dc83c), on this checkout and on model_bringup (DS41-468). The fix is a one-word test edit outside DS.1's paths.
+
+## DS.2 (fix 1): ds41 folder B0 + B1 (topk_large_indices, update_padded_kv_cache, embedding, rotary_embedding_indexed)
+
+- Full load check (owner rule, iteration time): the B0 capture needs the full model because it is the record of every
+  layer's fork calls at the shipped settings (5120: test_cross_branch, 40 layers; packed 8192: test_packed_fast_tier);
+  a piece would miss the per-layer-type calls (compress ratios, indexer layers, the packed sites). Run directly on the
+  safe runner under devjob: the resident runner refuses a command with `-p` (core/batch.py FLAGS), and the capture is a
+  pytest plugin.
+- B0 capture, tree d952ddb31f3, before any change. The 5120 run (test_cross_branch, CROSS_REF_LABEL=bt_cc1_5120): 0 of
+  91 entries differ, 191 distinct fork calls. The packed 8192 run (test_packed_fast_tier with CC.1P's switches): 1123
+  calls; every isolation check 0, only the 330 s wall assert failed under the plugin (370 s). Merged into
+  results/fork_calls.json, folded on integer scalars to 267 entries / 413 KB, because 2.1 MB fails the 500 KB hook
+  (DS41-470).
+- B1: four copies made with `fork_op.py --from ttnn/ttnn/bringup/<op> --model ds41 --task DS.2`; the first one created
+  the ds41 namespace. What each copy lost, on the capture's evidence:
+  - embedding: `runtime_rows` (its factory and 3 kernels) and the tilized-indices program (every call's ids are uint32
+    ROW_MAJOR).
+  - rotary_embedding_indexed: `row_major_output`, and the up_front_compile `__has_include` arm (no such header here).
+    ROW_MAJOR_OUTPUT stays defined "0", because the reused llama compute kernel reads it with `#if`.
+  - topk_large_indices and update_padded_kv_cache: nothing. 8192 uses topk's `valid_length_tensor`, and both upkv
+    forms plus the input row window. upkv's rope / scales arms are woven through the kernels' compile-time arg
+    positions: a later cleanup.
+- Shared kernel header: ds41/common/kernels/ckv_round_bfp4.hpp, included by the rotary chain compute kernel. The
+  unpack_fp8_rows / ckv_bfp4 includers stay on the legacy path until their batch.
+- The legacy folders, their binds in bringup_nanobind.cpp and their INDEX.md entries are gone. The model and its tests
+  call `ttnn.bringup.ds41.*` (/scratch/$USER/ds2/switch_model.sh: one sed over tt/ and tests/). fork_scope went from
+  203 to 180 refusals: the 23 lines of these four ops.
+- DS41-466 (doc probes): none of the six probes names one of these four ops, so nothing changed. DS41-468: "combine_rf"
+  dropped from test_core_audit._MM_FUSED.
+- Gotcha (DS41-471): tests/ttnn/unit_tests/operations/ds41_topk/test_profile_topk.py names the deleted legacy op at
+  import, and its folder is outside DS.2's paths.
+- Gotcha: perf/c12_idle_column.py matches the old names "bringup.rotary_embedding_indexed" / "bringup.topk_large_indices"
+  against the November X.7 / X.8 profile records, so it was left as is. New profiles name the ops bringup.ds41.*.
+- Tests:
+  - The 4 DS41-shape resync tests on the resident runner: 4 passed.
+  - The ds41 fork tests on the safe runner (one open; the resident runner shares only models/ tests): 25 passed on
+    8x4, 109 skipped. The skips are the seed's 2x2 / 2x4 cases, which need exactly that device count.
+- Rule 20: no per-chunk value changed. The same ops, options and runtime args, under new names.
+- Re-run:
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DS.2 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+- Gate `DS.2 --check` (one open, one load): 7 of 8 units PASS. cross_branch_mismatch_5120 0 of 91, repeat 0,
+  determinism 0, contract 0, outside_history 0, ladder within noise. test_tree_imports: tree_import_errors 0, but
+  dead_moe_refs_mb 1. On this checkout MB_REF is HEAD, which still has "combine_rf" until the commit (DS41-472).

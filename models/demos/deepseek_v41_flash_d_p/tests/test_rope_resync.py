@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P1.5c: ttnn.bringup.rotary_embedding_indexed after its re-sync to main d8954a394ca (#64703: one program for the
+"""P1.5c: ttnn.bringup.ds41.rotary_embedding_indexed after its re-sync to main d8954a394ca (#64703: one program for the
 whole mesh, the chip's SP / subshard index from a fabric-chip-id table; replaces the fork's automatic `uniform`) at
 this model's shapes on the held mesh.
 
 Mesh only (0 model loads; the resident runner's open mesh). Runs the fork's own unit-test bodies
-(ttnn/ttnn/bringup/rotary_embedding_indexed/tests/unit/) at the model's per-chip rows for chunk 8192 and 5120:
+(ttnn/ttnn/bringup/ds41/rotary_embedding_indexed/tests/unit/) at the model's per-chip rows for chunk 8192 and 5120:
   * rope_stock sites (attention q with the nope prefix, attention output inverse, window kv, compressor ckv / k,
     indexer q): the fork == the stock op on every chip (miss + hit), the rotated columns vs the torch reference
     (Meta order), the copied columns exact; then 3 repeats + max_grid 11 x 10 + output_tensor, all bit-identical;
@@ -31,7 +31,7 @@ from models.demos.common.bringup.testing.harness import mesh_parametrize
 
 BATCH_SHARED = True
 
-_UNIT = Path(__file__).resolve().parents[4] / "ttnn/ttnn/bringup/rotary_embedding_indexed/tests/unit"
+_UNIT = Path(__file__).resolve().parents[4] / "ttnn/ttnn/bringup/ds41/rotary_embedding_indexed/tests/unit"
 
 
 def _load(name: str):
@@ -67,7 +67,7 @@ def test_rope_resync_model_shapes(mesh_device):
     mesh = mesh_device
     U = _load("test_uniform")
     C = _load("test_chain")
-    fork = ttnn.bringup.rotary_embedding_indexed
+    fork = ttnn.bringup.ds41.rotary_embedding_indexed
     for chunk in (8192, 5120):
         for name, mult, heads, width, prefix_w, inverse in SITES:
             rows = _rows(mesh, chunk, mult)

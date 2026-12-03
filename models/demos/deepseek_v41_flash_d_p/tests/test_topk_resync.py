@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P1.6c: ttnn.bringup.topk_large_indices after its re-sync to main d8954a394ca (main's LLK instead of the fork's copy,
+"""P1.6c: ttnn.bringup.ds41.topk_large_indices after its re-sync to main d8954a394ca (main's LLK instead of the fork's copy,
 #63538 fused cross-core join, #66654 physical-width row split) at this model's shapes on the held mesh.
 
 Mesh only (0 model loads; the resident runner's open mesh). Every call goes through the model's own wrapper
@@ -41,7 +41,7 @@ from models.demos.common.bringup.testing.harness import mesh_parametrize
 
 BATCH_SHARED = True
 
-_REF = Path(__file__).resolve().parents[4] / "ttnn/ttnn/bringup/topk_large_indices/tests/reference.py"
+_REF = Path(__file__).resolve().parents[4] / "ttnn/ttnn/bringup/ds41/topk_large_indices/tests/reference.py"
 
 
 def _ref():

@@ -73,7 +73,7 @@ def rope_stock(
     pre-sliced per chip, so kv_actual_global is 0 (every chip reads its cos / sin from row 0; any start). The op's
     default compute config (HiFi4, fp32 DEST: the trans-mat's 0 / +-1 product is exact on bf16, DS41-83). Output dtype
     = x's. Does not consume its inputs. ROPE_UNIFORM_PROGRAM=on (P.5): the same op through the fork
-    ttnn.bringup.rotary_embedding_indexed, one program for the mesh instead of one per chip (the fork's former
+    ttnn.bringup.ds41.rotary_embedding_indexed, one program for the mesh instead of one per chip (the fork's former
     `uniform` option, automatic since P1.4 for kv_actual_global 0); off: the stock op (one program a chip; the fork
     inside a gather-hide region, where the stock op takes no grid). Grid: rope_grid (P1.6d, rule 18: the compute is a
     matmul on every core, so max_grid).
@@ -89,7 +89,7 @@ def rope_stock(
             shape[-1] += int(prefix.shape[-1])
         out = host_alloc.fork_out(mesh, site, shape, x.dtype)
     if out is not None:  # (the kept object: the op returns a new wrapper of its buffer, DS41-149)
-        ttnn.bringup.rotary_embedding_indexed(
+        ttnn.bringup.ds41.rotary_embedding_indexed(
             x,
             cos,
             sin,
@@ -104,7 +104,7 @@ def rope_stock(
             max_grid=rope_grid(),  # P1.6d: llama's x @ trans_mat on every core: a matmul program
         )
         return out
-    return ttnn.bringup.rotary_embedding_indexed(
+    return ttnn.bringup.ds41.rotary_embedding_indexed(
         x,
         cos,
         sin,
@@ -121,7 +121,7 @@ def rope_stock(
 
 def rope_chains() -> bool:
     """ROPE_CHAINS=on (P.22): the attention q / output and indexer q chains as single chain-mode calls of the fork
-    ttnn.bringup.rotary_embedding_indexed (tt/settings.py); takes effect on the ROPE_IMPL=on paths named there."""
+    ttnn.bringup.ds41.rotary_embedding_indexed (tt/settings.py); takes effect on the ROPE_IMPL=on paths named there."""
     return True  # (the only path since CU.1)
 
 
@@ -130,7 +130,7 @@ def rope_chain(x, cos, sin, trans, rotary_offset: int, out=None, **chain) -> ttn
     output_dtype / group_heads), per-chip pre-sliced cos / sin [1, 1, rows, R] (kv_actual_global 0), the rotated
     region [rotary_offset, rotary_offset + R) of each head; ``out``: a load-time output (output_tensor), returned
     itself. Does not consume its inputs."""
-    r = ttnn.bringup.rotary_embedding_indexed(
+    r = ttnn.bringup.ds41.rotary_embedding_indexed(
         x,
         cos,
         sin,

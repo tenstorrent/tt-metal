@@ -1829,7 +1829,7 @@ class TtDS41Model:
             return self._embed_rest(e)
         if dev_ids is None:
             dev_ids = self._host_emb_ids(tokens)
-        e = ttnn.bringup.embedding(
+        e = ttnn.bringup.ds41.embedding(
             dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=dm_grid()
         )
         dealloc(dev_ids)

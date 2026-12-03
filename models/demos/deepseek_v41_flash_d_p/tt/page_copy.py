@@ -245,7 +245,7 @@ class IdsReorder:
         server_valid runtime values, clamp_max = vocab - 1). Same bytes, no ids tensor."""
         assert int(inp.shape[-1]) == self.w and inp.dtype == ttnn.uint32, (inp.shape, inp.dtype)
         src = self._gather(inp)
-        e = ttnn.bringup.embedding(
+        e = ttnn.bringup.ds41.embedding(
             src,
             weight,
             server_start=int(start),

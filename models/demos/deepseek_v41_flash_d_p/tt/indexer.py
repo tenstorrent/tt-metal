@@ -38,7 +38,7 @@ positions start + r W + c Sq + [0, Sq) (natural blocks, any 32-aligned start):
         ringing the keys over axis 0, key_compression_ratio 2 (fork option: causal t < (pos + 1) // 2) and
         natural_query_blocks (fork option: queries start + r W + c Sq + i at any tile-aligned start while the keys
         keep the cache's block-cyclic layout) -> [1, 1, Sq, T] bf16 ROW_MAJOR, columns >= kv_len unwritten
-    top-k ttnn.bringup.topk_large_indices (INDEX_TOPK_OP; k 512, valid_length = kv_len) -> [1, 1, Sq, 512] uint32 (descending
+    top-k ttnn.bringup.ds41.topk_large_indices (INDEX_TOPK_OP; k 512, valid_length = kv_len) -> [1, 1, Sq, 512] uint32 (descending
         score, -inf -> 0xFFFFFFFF tail) -> all_gather over axis 1 -> [1, 1, W, 512], replicated over TP;
         INDEXER_TOPK_LOCAL=on (P.8, ``local``, set by the all-device model): no gather, the chip keeps its own
         [1, 1, Sq, 512] rows (the sparse attention reads exactly those)
@@ -95,9 +95,9 @@ def topk_local() -> bool:
 
 
 def topk_large_indices(x: ttnn.Tensor, **kw) -> ttnn.Tensor:
-    """INDEX_TOPK_OP (DS41-151): fork = ttnn.bringup.topk_large_indices (K' 512 split body), stock = the original."""
+    """INDEX_TOPK_OP (DS41-151): fork = ttnn.bringup.ds41.topk_large_indices (K' 512 split body), stock = the original."""
     op = (
-        ttnn.bringup.topk_large_indices
+        ttnn.bringup.ds41.topk_large_indices
         if settings.get("INDEX_TOPK_OP") == "fork"
         else ttnn.experimental.topk_large_indices
     )
