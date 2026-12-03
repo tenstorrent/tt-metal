@@ -121,7 +121,8 @@ inline void _llk_math_dest_srca_mm_unpack_wait_(const std::uint32_t dst_index, c
  * @param src_rows: DEST rows past tile src_index where in1 starts (a tile at a row offset, as the GGUF decoder writes
  *                  for several pages in one tile).
  * @note The MVMUL sequence is recorded into the replay buffer on every call: SFPU code run since the last call may
- *       have recorded over it (the sfpi compiler turns unrolled loops into replays).
+ *       have recorded over it (the sfpi compiler turns unrolled loops into replays). At LoFi it runs as it is
+ *       recorded (the MOP would replay it once); at higher fidelity the MOP replays it per phase.
  * @note On the unpack thread, pair with @ref _llk_unpack_dest_srca_mm_, which hands the SrcA bank to this thread.
  */
 template <ckernel::MathFidelity math_fidelity, std::uint32_t in0_rows>
@@ -143,49 +144,55 @@ inline void _llk_math_dest_srca_mm_(const std::uint32_t src_index, const std::ui
     constexpr bool high_fidelity = ckernel::math::is_high_fidelity(math_fidelity);
     constexpr auto end_clear     = high_fidelity ? ckernel::p_setrwc::CLR_NONE : ckernel::p_setrwc::CLR_A;
     constexpr std::uint32_t len  = in0_rows == 8 ? 4 : in0_rows == 16 ? 8 : 16;
-    ckernel::load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        len,
-        []
+    const auto mvmuls            = []
+    {
+        if constexpr (in0_rows == 8)
         {
-            if constexpr (in0_rows == 8)
-            {
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B0A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_4, 0 /*dst*/); // B0A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B1A2
-            }
-            else if constexpr (in0_rows == 16)
-            {
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B0A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_4, 0 /*dst*/); // B0A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A2
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B1A2
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A3
-            }
-            else
-            {
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B0A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B0A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B2A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B2A0
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B2A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_4, 0 /*dst*/); // B2A1
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A2
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B1A2
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A3
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B1A3
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B3A2
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B3A2
-                TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B3A3
-            }
-            TTI_MVMUL(end_clear, 0 /*instr_mod19*/, ckernel::ADDR_MOD_5, 0 /*dst*/); // the last one; next fidelity phase
-        });
-
-    ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::SrcRegs>(dst_index);
-    ckernel::ckernel_template::run();
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B0A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_4, 0 /*dst*/); // B0A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B1A2
+        }
+        else if constexpr (in0_rows == 16)
+        {
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B0A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_4, 0 /*dst*/); // B0A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A2
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B1A2
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A3
+        }
+        else
+        {
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B0A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B0A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B0A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B2A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B2A0
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B2A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_4, 0 /*dst*/); // B2A1
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A2
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B1A2
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B1A3
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_2, 0 /*dst*/); // B1A3
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B3A2
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_1, 0 /*dst*/); // B3A2
+            TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ckernel::ADDR_MOD_0, 0 /*dst*/); // B3A3
+        }
+        TTI_MVMUL(end_clear, 0 /*instr_mod19*/, ckernel::ADDR_MOD_5, 0 /*dst*/); // the last one; next fidelity phase
+    };
+    if constexpr (high_fidelity)
+    {
+        ckernel::load_replay_buf(ckernel::math::replay_buf_offset, len, mvmuls);
+        ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::SrcRegs>(dst_index);
+        ckernel::ckernel_template::run();
+    }
+    else
+    {
+        // LoFi: the MOP is this one replay, so the sequence runs as it is recorded.
+        ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::SrcRegs>(dst_index);
+        ckernel::load_replay_buf<ckernel::Exec>(ckernel::math::replay_buf_offset, len, mvmuls);
+    }
     TTI_SETRWC(ckernel::p_setrwc::CLR_B, 0 /*rwc_cr*/, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, ckernel::p_setrwc::SET_ABD_F);
 }
