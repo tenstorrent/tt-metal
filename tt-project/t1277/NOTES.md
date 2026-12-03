@@ -3,6 +3,9 @@
 Read this file alone after a compact. Times are PST.
 
 ## State (update at each step)
+- 2026-12-03 15:32 run 4640 handed off 'waiting' on the detached chain (check: ttp detach --check
+  tt-project/state/runs/4640/chain1277.rc). Job 527 was first in the queue behind running job 526 (FastH3 t1261);
+  task 1253's jobs 528, 529 were submitted after it and stand behind it (LINE note 15:31 PST). Nothing rendered yet.
 - 2026-12-03 15:28 step 3 prepared while job 527 waits in the queue (no clip on disk yet, data/t1277/out/ empty):
   tt-project/t1277/post1277.py written and self-tested on made-up frames only (see 'Post script' below).
   RULE AMENDMENT written 15:24 PST, BEFORE ANY CLIP EXISTED (job 527 queued at place 3, out/ empty):
