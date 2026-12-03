@@ -1,1 +1,2 @@
 {"event":"test_run","result":"pass","detail":"acceptance 65/65 dev+non-dev; golden 8 passed 27 xfailed","ts":"2026-12-03T20:46:30+00:00"}
+{"event":"perf_baseline","shape":"(1,128,3072)","bf16_f32_ns":8452,"f32_bf16_ns":7755,"note":"Phase 0 knobs, 96 cores, 1 block/core","ts":"2026-12-03T20:48:14+00:00"}
