@@ -737,6 +737,20 @@ ARMS = [
     ),
     # (pone Z5 on device: the compressed rope rows check (stubbed body, see _run_arm))
     pytest.param(dict(_VK, PONE_P_SLABS_OFF="1", PSTORE_CROPE="1"), id="view-kblock-slabsoff-crope"),
+    # (g1_z15: the composition's store flags + Z1 + Z5)
+    pytest.param(
+        dict(
+            _VK,
+            PONE_P_SLABS_OFF="1",
+            PSTORE_CROPE="1",
+            PSTORE_REBUILD="1",
+            PONE_STORE_REBUILD_BATCH="1",
+            PONE_STORE_CARRY_BATCH="1",
+            PONE_STORE_LOAD_BATCH="1",
+            **_RS,
+        ),
+        id="g1z15-slabsoff",
+    ),
     # (g1_traced2: the traced number on the composition's read path (views, block keys, ids as data, batched carries))
     pytest.param(
         dict(_VK, PONE_STORE_IDS_DATA="1", PONE_STORE_CARRY_BATCH="1", PSTORE_TRACED_LAT="1"),
