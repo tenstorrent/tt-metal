@@ -59,7 +59,7 @@ SFPI = {"on": os.environ.get("MAGI2_ROUTER_SFPI", "1") in ("1", "compact"),
         # reads per unit (348 units x 256 KB = 89 MB per call at 928 rows); data movement only. A/B "rgres".
         # router2 only (gr = 1): with router4 it was slower (a42k2: 928 rows router2 0.386 -> 0.345 ms, router4
         # 0.409 -> 0.426; 1888 rows router2 0.776 -> 0.605, router4 0.567 -> 0.603). On with MAGI2_A42=1.
-        "gres": os.environ.get("MAGI2_ROUTER_GRES", os.environ.get("MAGI2_A42", "0")) == "1",
+        "gres": os.environ.get("MAGI2_ROUTER_GRES", os.environ.get("MAGI2_A42", "1")) == "1",
         # "gc4" (a42, MAGI2_ROUTER_GC4=1, router2 with gc): 4 steps per SFPI pass, accumulators in LREGs
         "gc4": os.environ.get("MAGI2_ROUTER_GC4", "0") == "1"}  # fmt: skip
 _GC: dict = {}  # (id(gate), lanes) -> (gate, compact tensor)
