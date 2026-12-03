@@ -29,7 +29,10 @@ void kernel_main() {
     const uint32_t y_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t comb_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t post_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+#ifndef MHC_CORE_OFF
+#define MHC_CORE_OFF 0
+#endif
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
 #ifdef MHC_UNIT  // a36 "pmss": the deal is over units of MHC_UNIT consecutive positions
     const uint32_t num_pos = (BASE + (core_i < REM ? 1 : 0)) * MHC_UNIT;

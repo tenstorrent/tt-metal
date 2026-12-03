@@ -72,6 +72,8 @@ FOLD_MHC_NORM = os.environ.get("MAGI2_MHC_FOLD", "1") != "0"
 # Fused sublayer ops: pre-norms as one fused RMSNorm, q / k norm + RoPE + head split as one op per tensor (head dims
 # reordered, see rope_head_perm), v head split and head merge by the nlp head ops, sigmoid gate and swiglu7 fused.
 FAST_SUBLAYERS = os.environ.get("MAGI2_FAST_SUBLAYERS", "1") != "0"
+# a42 "presk": cores given to the Sinkhorn kernel beside the pre mix (mhc_mix.mhc_mix_sk); the mix gets the rest
+PRESK_CORES = int(os.environ.get("MAGI2_A42_SKCORES", "58"))
 FUSED_QK = os.environ.get("MAGI2_FUSED_QK", "0") == "1"  # fused q / k norm + RoPE: fewer ops, not lossless
 # Ring attention program config "<q chunk>,<k chunk>[,<min_blocked_pack_tiles>[,<worker grid width>]]" (a34; unset:
 # 128,256, op default pack (0 = default), full width). Lossless: online-softmax order only. Pass A/B name for the same
@@ -2177,6 +2179,8 @@ class PreviewLayer(Module):
             try:
                 hp = self._hp(h, where)
                 out = self._pre_ss(s, hp) if a36k.A36["pmss"] else None
+                if out is None and a36k.A36["presk"]:
+                    out = self._pre_sk(s, h, hp, where)
                 if out is None:
                     out = mhc_mix(s, hp, MHC_STREAMS, n_out=1)
                 self._hp_cache = (where, h, hp)
@@ -2195,6 +2199,40 @@ class PreviewLayer(Module):
             term = ttnn.multiply(self._stream(s, i), col)
             out = term if out is None else ttnn.add(out, term)
         return to_bf16(out)
+
+    def _pre_sk(self, s: ttnn.Tensor, h: ttnn.Tensor, hp: ttnn.Tensor, where: str) -> ttnn.Tensor | None:
+        """a42 "presk": the pre mix and this sublayer's Sinkhorn (h_res from the coefficient pass' logits, as a36 hsk)
+        in one op on disjoint cores (mhc_mix.mhc_mix_sk); h_res kept for _post (checked there against the ttnn path
+        on the first call per shape). The row max of the logits stays a separate op before it. None: not used."""
+        from .mhc_mix import mhc_mix_sk
+
+        hr_hit = getattr(self, "_coef_hr", None)
+        n = MHC_STREAMS
+        if (hr_hit is None or hr_hit[0] is not h or hr_hit[1] != where or n != 4 or not a36k.A36["hsk"]
+                or not a36k.A36["coefres"] or (LAYERFUSE["on"] and LAYERFUSE["hres"])
+                or mix_mod.MIX["mode"] != 0 or mix_mod.MIX["fma"]):  # fmt: skip
+            return None
+        sk = self.affine[where]["res"]
+        try:
+            hr = hr_hit[2]
+            mx = ttnn.max(hr, dim=-1, keepdim=True)
+            out, h_res = mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                    PRESK_CORES, half=bool(a36k.A36["skq"]))  # fmt: skip
+        except Exception as e:  # noqa: BLE001 - the separate ops from then on
+            a36k.A36["presk"] = False
+            logger.warning(f"a42 presk failed, using mhc_mix + the Sinkhorn op: {type(e).__name__}: {e}")
+            return None
+        ck = ("presk_mix", tuple(s.padded_shape))
+        if ck not in a36k.CHECKED:  # the mix output bitwise as mhc_mix (h_res is checked in _post)
+            ref = mhc_mix(s, hp, n, n_out=1)
+            same = a36k.bitwise(out, ref)
+            a36k.CHECKED[ck] = same
+            logger.info(f"a42 presk pre mix self-check {ck[1]}: bitwise {same}")
+            if not same:
+                a36k.A36["presk"] = False
+                return ref
+        self._presk = (h, where, h_res)
+        return out
 
     def _pre_ss(self, s: ttnn.Tensor, hp: ttnn.Tensor) -> ttnn.Tensor | None:
         """a36 "pmss": the pre mix that also leaves its output's partial row sums of squares for the sublayer's
@@ -2247,6 +2285,9 @@ class PreviewLayer(Module):
             ref = lambda: to_bf16(self.affine[where]["res"](  # noqa: E731
                 ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]), fused=True))  # fmt: skip
             hr_hit, self._coef_hr = getattr(self, "_coef_hr", None), None
+            pk_hit, self._presk = getattr(self, "_presk", None), None
+            if h_res is None and pk_hit is not None and pk_hit[0] is h and pk_hit[1] == where:  # a42 presk
+                h_res = a36k.checked("presk", tuple(h.padded_shape), lambda: pk_hit[2], ref)
             if h_res is None and a36k.A36["coefres"] and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where:
                 sk = self.affine[where]["res"]
                 if a36k.A36["hsk"]:  # checked against the whole ttnn path from h (coefres + hsk)

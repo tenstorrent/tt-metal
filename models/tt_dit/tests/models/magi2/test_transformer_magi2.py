@@ -2825,6 +2825,7 @@ def test_a42_kernels(mesh_device):
     from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
     from models.tt_dit.models.transformers.magi2 import mhc_mix as mix_mod
     from models.tt_dit.models.transformers.magi2.mhc_stats import mhc_post_stats
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
 
     gen = torch.Generator().manual_seed(42)
     results = {}
@@ -2868,6 +2869,24 @@ def test_a42_kernels(mesh_device):
                     xs, res4, n4, y=ys, post=hps, n_out=n4, post_off=n4))  # fmt: skip
                 logger.info(f"A42 mix times [{rows}]: pre {results[f'premix_ms[{rows}]']} ms, "
                             f"post (no stats) {results[f'postmix_ms[{rows}]']} ms")  # fmt: skip
+                # presk: the pre mix + the Sinkhorn from the logits in one op vs the two ops (same max op first)
+                sk = MHCSinkhorn(mesh_device, 1.3, torch.randn(16, generator=gen) * 0.5, 1.0 / math.sqrt(n4 * c))
+                hr_h = torch.zeros(rows, 32)
+                hr_h[:, :16] = torch.randn(rows, 16, generator=gen) * 3
+                hr = dev(hr_h, ttnn.float32)
+                for skc in (58, 40, 29):
+                    def presk_new(skc=skc):
+                        mx = ttnn.max(hr, dim=-1, keepdim=True)
+                        return mix_mod.mhc_mix_sk(xs, hpre, n4, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps,
+                                                  16, skc, half=True)  # fmt: skip
+
+                    def presk_ref():
+                        mx = ttnn.max(hr, dim=-1, keepdim=True)
+                        return (mix_mod.mhc_mix(xs, hpre, n4, n_out=1),
+                                mix_mod.mhc_sinkhorn_steps(hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, mx=mx,
+                                                           nn=16, half=True))  # fmt: skip
+
+                    cmp(f"presk[{rows},sk{skc}]", presk_new, presk_ref, time_ref=skc == 58)
     for name, r in results.items():
         if isinstance(r, dict):
             assert r["bitwise"], (name, r)

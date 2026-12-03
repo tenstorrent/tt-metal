@@ -138,7 +138,10 @@ FORCE_INLINE void output_o(uint32_t o) {
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_OUT);
     // this core's positions: the column-major deal of MHC_TOTAL over MHC_NCORES cores (defines; no runtime args)
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+#ifndef MHC_CORE_OFF
+#define MHC_CORE_OFF 0
+#endif
+    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
 #ifdef MHC_UNIT
     // a36 "pmss": the deal is over units of MHC_UNIT consecutive positions (a quarter row-tile); each unit also yields
