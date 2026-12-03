@@ -15,9 +15,11 @@
 //                         group lanes' hi, row PARTIAL_LO_ROW their lo, the post-compute re-splits row 0 and moves
 //                         lo to row 1 (GATHER_ROWS 2) or folds lo into row 0 (1)
 //   combine (root)      : finalize_raw (raw LLK): -k = (-1 tile) x [k row; zeros] into DEST 2 before the gather
-//                         wait, then (-1 tile) x gathered [R x 2] (GATHER_ROWS rows per sender: 2 = hi, lo; the
-//                         matmul adds every row) -> [-S1', -Q2] in DEST 0/1, finalized in the same
-//                         DEST window (raw SFPU, -inv_n) -> [rstd, (mean*rstd | mean'*rstd)] (stats page 1: rows
+//                         wait, then the sender sum of the gathered [R x 2] (GATHER_ROWS rows per sender: 2 = hi,
+//                         lo): EXACT_MOMENTS copies the tiles to DEST and adds every row in fp32 on the SFPU
+//                         (sender_sum_*) -> [S1', Q2]; otherwise (-1 tile) x gathered -> [-S1', -Q2]; either in DEST
+//                         0/1, finalized in the same DEST window (raw SFPU, inv_n of the sums' sign) -> [rstd,
+//                         (mean*rstd | mean'*rstd)] (stats page 1: rows
 //                         0..15 mean*rstd, rows 16..31 mean'*rstd, mean' = mean - k)
 //   expand              : two matmuls against the reader's gamma map (+ beta map), raw LLK (expand_matmul), in0
 //                         read from cb_group_stats = [rstd, mean*rstd | mean'*rstd, e] (e = 1.0, written once by the
@@ -536,8 +538,8 @@ sfpi_inline void shift_correct_vector() {
 // ~2^-10 * 3 * mean'^2 / var of the variance: 1.7% for a pilot 2.3 std from a zero-mean group (a
 // 1x1x32x128 G4 fp32 case). Each moment lane is therefore carried as hi + lo: hi = v with its 13 low mantissa bits
 // cleared (tf32-exact, so the FPU reads it whole) on the sums row, lo = v - hi (exact in fp32, |lo| < 2^-10 |v|) on
-// row PARTIAL_LO_ROW. Both matmuls keep rows apart (the collapse) or add every row (the sender sum: the gathered
-// pair holds each sender's hi and lo rows, GATHER_ROWS_PER_CORE), so the sums see v to ~2^-20 whatever the pilot.
+// row PARTIAL_LO_ROW. The collapse matmul keeps rows apart; the root's sender sum adds every gathered row (each
+// sender's hi and lo, GATHER_ROWS_PER_CORE) on the SFPU (sender_sum_*), so the sums see v to ~2^-20 whatever the pilot.
 constexpr uint32_t TF32_HI_MASK = 0xFFFFE000u;  // sign, exponent, the 10 mantissa bits srcA / srcB hold
 constexpr int PARTIAL_LO_ROW = 4;               // row-group 1 of faces 0 / 1: the same lanes as the sums row 0
 sfpi_inline sfpi::vFloat tf32_hi(const sfpi::vFloat v) {
@@ -1321,7 +1323,8 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
 
 // Collapse: [1 x W] per-channel row x the map [W x 1] (in1, resident; popped only by MAP_ALIASED) -> one tile. The
 // matmul keeps rows apart, so the sums row adds the channel lanes' hi values and row PARTIAL_LO_ROW their lo values;
-// the post-compute re-splits the sums row for the root's tf32 sender sum (split_hi_lo_vector), or (GATHER_ROWS == 1)
+// the post-compute re-splits the sums row for the root's sender sum, which reads the gathered rows as tf32
+// (split_partial_vector), or (GATHER_ROWS == 1)
 // folds the lo row back into it; without EXACT_MOMENTS the row is the plain fp32 sum of tf32 lanes (no post-compute).
 ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBuffer& out) {
     matmul_block<
@@ -1337,8 +1340,9 @@ ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBu
 
 #ifdef TRISC_MATH
 // One row-group-0 vector of the finalize (face F in {0, 1}, column parity P), then its results stored to every
-// vector of the same parity in faces F and F + 2 (row-groups 0..3) of the two output tiles. DEST in: tile 0 = -S1',
-// tile 1 = -Q2 (the sender-sum matmul's rows are identical), tile 2 = -k (rows replicated); inv_n arrives negated.
+// vector of the same parity in faces F and F + 2 (row-groups 0..3) of the two output tiles. DEST in: tile 0 = S1',
+// tile 1 = Q2 (EXACT_MOMENTS: sender_sum_* broadcasts them to every lane row of row-group 0) or -S1', -Q2 (the
+// sender-sum matmul, rows identical), with inv_n of the same sign; tile 2 = -k (rows replicated).
 // DEST out: tile 0 = rstd on every row; tile 1 = mean*rstd on rows 0..15 (faces 0 / 1) and mean'*rstd on rows
 // 16..31 (faces 2 / 3), mean' = mean - k. The expand carries the row split through: b' = mean*rstd*gamma - beta
 // (rows 0..15, the folded normalize's seed) and b'' = mean'*rstd*gamma - beta (rows 16..31, the centred one's).
@@ -1393,11 +1397,99 @@ sfpi_inline void gn_finalize_sfpu(const uint32_t inv_n_bits, const uint32_t eps_
     gn_finalize_vector<1, 0>(inv_n_bits, eps_bits);
     gn_finalize_vector<1, 1>(inv_n_bits, eps_bits);
 }
+
+// The EXACT_MOMENTS sender sum, in fp32 on the SFPU. The FPU sums the products of one MVMUL with a reduced-width
+// accumulator, not as fp32 adds: (-1 tile) x gathered dropped a sender's lo row whole (12 binades under its hi), which
+// var = Q2/n - mean'^2 then amplifies by (var + mean'^2) / var. A gathered tile holds one row per sender (GATHER_ROWS
+// 1) or sender s's hi / lo on rows 2s / 2s + 1 (2); unused rows are zero. Lane row j of an SFPU vector is tile row
+// 4 * row_group + j, so adding the 8 vectors of one column parity in faces F and F + 2 collects the tile rows = j
+// (mod 4) on lane row j: hi rows on lane rows 0 / 2, lo rows on 1 / 3, summed apart until sender_sum_total.
+template <int OFF>
+sfpi_inline void sender_sum_lane_rows(sfpi::vFloat& a0, sfpi::vFloat& a1, sfpi::vFloat& a2, sfpi::vFloat& a3) {
+    a0 = sfpi::dst_reg[OFF + 0];
+    a1 = sfpi::dst_reg[OFF + 1];
+    a2 = sfpi::dst_reg[OFF + 8];
+    a3 = sfpi::dst_reg[OFF + 9];
+#pragma GCC unroll 7
+    for (int j = 1; j < 8; ++j) {
+        const int v = OFF + 16 * (j >> 2) + 2 * (j & 3);
+        a0 = a0 + sfpi::vFloat(sfpi::dst_reg[v]);
+        a1 = a1 + sfpi::vFloat(sfpi::dst_reg[v + 1]);
+        a2 = a2 + sfpi::vFloat(sfpi::dst_reg[v + 8]);
+        a3 = a3 + sfpi::vFloat(sfpi::dst_reg[v + 9]);
+    }
+}
+// Lane-row sums a0..a3 (the row-group-0 vectors of tile OFF: face 0 / 1 x parity) -> each column's total on every lane
+// row of its vector. SFPTRANSP swaps lane row j of LREG i with lane row i of LREG j (LREG 0..3; LREG 4..7 hold zeros,
+// which it transposes among themselves), so register j then holds lane row j of all four vectors: (hi + hi) + (lo +
+// lo) adds the small lo sum last, and transposing four copies of the totals puts vector i's on every lane row of i.
+template <int OFF>
+sfpi_inline void sender_sum_total(sfpi::vFloat a0, sfpi::vFloat a1, sfpi::vFloat a2, sfpi::vFloat a3) {
+    sfpi::vFloat z4 = 0.0f, z5 = 0.0f, z6 = 0.0f, z7 = 0.0f;
+    sfpi::subvec_transp(a0, a1, a2, a3, z4, z5, z6, z7);
+    const sfpi::vFloat t = (a0 + a2) + (a1 + a3);
+    sfpi::vFloat t0 = t, t1 = t, t2 = t, t3 = t;
+    sfpi::subvec_transp(t0, t1, t2, t3, z4, z5, z6, z7);
+    sfpi::dst_reg[OFF + 0] = t0;
+    sfpi::dst_reg[OFF + 1] = t1;
+    sfpi::dst_reg[OFF + 8] = t2;
+    sfpi::dst_reg[OFF + 9] = t3;
+}
+template <int OFF>
+sfpi_inline void sender_sum_store(sfpi::vFloat a0, sfpi::vFloat a1, sfpi::vFloat a2, sfpi::vFloat a3) {
+    sfpi::dst_reg[OFF + 0] = a0;
+    sfpi::dst_reg[OFF + 1] = a1;
+    sfpi::dst_reg[OFF + 8] = a2;
+    sfpi::dst_reg[OFF + 9] = a3;
+}
+// R > 1: the first pair (S at DEST 0, Q at DEST 1) -> running lane-row sums in each tile's row-group-0 vectors.
+sfpi_inline void sender_sum_first_sfpu() {
+    sfpi::vFloat a0, a1, a2, a3;
+    sender_sum_lane_rows<0>(a0, a1, a2, a3);
+    sender_sum_store<0>(a0, a1, a2, a3);
+    sender_sum_lane_rows<32>(a0, a1, a2, a3);
+    sender_sum_store<32>(a0, a1, a2, a3);
+}
+// R > 1: the next gathered tile of one moment, staged at DEST 3, onto that moment's running sums (tile OFF).
+template <int OFF>
+sfpi_inline void sender_sum_add_sfpu() {
+    sfpi::vFloat a0, a1, a2, a3;
+    sender_sum_lane_rows<96>(a0, a1, a2, a3);
+    sender_sum_store<OFF>(
+        sfpi::vFloat(sfpi::dst_reg[OFF + 0]) + a0,
+        sfpi::vFloat(sfpi::dst_reg[OFF + 1]) + a1,
+        sfpi::vFloat(sfpi::dst_reg[OFF + 8]) + a2,
+        sfpi::vFloat(sfpi::dst_reg[OFF + 9]) + a3);
+}
+// The totals of both moments, then the finalize, in one SFPU pass. FROM_TILES (R == 1): the lane-row sums come from
+// the whole gathered tiles at DEST 0 / 1; else from the running sums.
+template <bool FROM_TILES>
+sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint32_t eps_bits) {
+    sfpi::vFloat a0, a1, a2, a3;
+    if constexpr (FROM_TILES) {
+        sender_sum_lane_rows<0>(a0, a1, a2, a3);
+        sender_sum_total<0>(a0, a1, a2, a3);
+        sender_sum_lane_rows<32>(a0, a1, a2, a3);
+        sender_sum_total<32>(a0, a1, a2, a3);
+    } else {
+        sender_sum_total<0>(
+            sfpi::vFloat(sfpi::dst_reg[0]),
+            sfpi::vFloat(sfpi::dst_reg[1]),
+            sfpi::vFloat(sfpi::dst_reg[8]),
+            sfpi::vFloat(sfpi::dst_reg[9]));
+        sender_sum_total<32>(
+            sfpi::vFloat(sfpi::dst_reg[32]),
+            sfpi::vFloat(sfpi::dst_reg[33]),
+            sfpi::vFloat(sfpi::dst_reg[40]),
+            sfpi::vFloat(sfpi::dst_reg[41]));
+    }
+    gn_finalize_sfpu(inv_n_bits, eps_bits);
+}
 #endif
 
-// gn_finalize_sfpu runs inside finalize_raw's DEST window (below): DST 0/1 hold [-S1', -Q2] (the -1 tile x the
-// gathered sums, rows replicated) and DST 2 holds -k; with -inv_n the scoped finalize leaves [rstd, mean*rstd |
-// mean'*rstd] in DST 0/1 for the pack.
+// gn_finalize_sfpu runs inside finalize_raw's DEST window (below): DST 0/1 hold the sender sums ([S1', Q2] from
+// sender_sum_*, or [-S1', -Q2] from the -1 tile x the gathered sums) and DST 2 holds -k; with inv_n of the sums' sign
+// the scoped finalize leaves [rstd, mean*rstd | mean'*rstd] in DST 0/1 for the pack.
 // RAW SFPU: bypasses the eltwise_chain finalize (CopyTile x3 + 8 full-tile SFPU ops + 2 PackTile, each SFPU op over
 // all 32 vectors) - the chain has no vector scope and cannot run inside a matmul's DEST window. Measured (root
 // finalize zone): unet_rm_ip_1024x1280 whole op 27.1 -> 24.3 us with the
@@ -1411,10 +1503,13 @@ constexpr uint32_t E_IDX = 2 * NU;             // e's page
 // itself after its input waits, so nothing can be staged in the DEST window ahead of the gathered partials; the k
 // tile had to be a fully replicated UnpackToDestFp32 copy issued after the matmul. Here the matmul init and the k
 // product (-1 tile x [k row; zero rows] = -k on every row; exact for a bf16 k, tf32 for the SFPU shift's Float32 k,
-// which only mean / b' sees) run before the gather wait, and the sum uses the resident -1 tile as in0 (no ones
-// tiles), so -S1' / -Q2 / -k feed the finalize with -inv_n.
+// which only mean / b' sees) run before the gather wait. EXACT_MOMENTS: the gathered tiles are copied to DEST (srcA:
+// hi rows whole, lo rows as tf32) and summed by sender_sum_*, so S1' / Q2 / -k feed the finalize with inv_n. Otherwise
+// the sum uses the resident -1 tile as in0 (no ones tiles), so -S1' / -Q2 / -k feed it with -inv_n.
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
 // in cb_stats_out (2 pages per image, image order).
+constexpr uint32_t SENDER_SUM_STAGE_DST = 3;  // R > 1: a gathered tile past the first pair (sfpi offset 96)
+constexpr bool SENDER_SUM_ONE_PAIR = R == 1;
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
     constexpr uint32_t in0 = cb_neg_one;
     cb_wait_front(cb_group_shift, 1);
@@ -1428,13 +1523,37 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
             cb_wait_front(cb_gathered_partials, 2 * R * NU);
         }
         MaybeDeviceZoneScope("c_finalize");
-        for (uint32_t k = 0; k < R; ++k) {
-            matmul_tiles(in0, cb_gathered_partials, 0, 2 * (R * i + k), 0);
-            matmul_tiles(in0, cb_gathered_partials, 0, 2 * (R * i + k) + 1, 1);
+        if constexpr (EXACT_MOMENTS) {
+            const uint32_t pair0 = 2 * R * i;
+            // cb_gathered_partials and cb_group_shift are both Float32: srcA keeps the matmul's format config.
+            copy_init(cb_gathered_partials);
+            copy_tile(cb_gathered_partials, pair0, 0);
+            copy_tile(cb_gathered_partials, pair0 + 1, 1);
+            rsqrt_tile_init();
+            if constexpr (R > 1) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(sender_sum_first_sfpu, 0, ckernel::VectorMode::None)));
+                for (uint32_t k = 1; k < R; ++k) {
+                    // The SFPU done step does not hold the FPU, so each copy into the stage slot waits here until the
+                    // previous pass has read it.
+                    MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+                    copy_tile(cb_gathered_partials, pair0 + 2 * k, SENDER_SUM_STAGE_DST);
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(sender_sum_add_sfpu<0>, 0, ckernel::VectorMode::None)));
+                    MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+                    copy_tile(cb_gathered_partials, pair0 + 2 * k + 1, SENDER_SUM_STAGE_DST);
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(sender_sum_add_sfpu<32>, 0, ckernel::VectorMode::None)));
+                }
+            }
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                sender_sum_finalize_sfpu<SENDER_SUM_ONE_PAIR>, 0, ckernel::VectorMode::None, inv_n_bits, eps_bits)));
+        } else {
+            for (uint32_t k = 0; k < R; ++k) {
+                matmul_tiles(in0, cb_gathered_partials, 0, 2 * (R * i + k), 0);
+                matmul_tiles(in0, cb_gathered_partials, 0, 2 * (R * i + k) + 1, 1);
+            }
+            rsqrt_tile_init();
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                gn_finalize_sfpu, 0, ckernel::VectorMode::None, inv_n_bits ^ 0x80000000u, eps_bits)));
         }
-        rsqrt_tile_init();
-        MATH((_llk_math_eltwise_unary_sfpu_params_(
-            gn_finalize_sfpu, 0, ckernel::VectorMode::None, inv_n_bits ^ 0x80000000u, eps_bits)));
         tile_regs_commit();
         cb_reserve_back(cb_fin_out, 2);
         PACK((pack_reconfig_data_format(cb_fin_out)));

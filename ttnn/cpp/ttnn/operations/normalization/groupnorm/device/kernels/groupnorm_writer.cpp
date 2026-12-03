@@ -7,7 +7,7 @@
 // Per block:
 //   gather   : rows 0 (hi) and 1 (lo) of the 2 local partial tiles (group lanes of S1 / S2), one 128 B write per
 //              face -> rows 2*slot, 2*slot + 1 of the root's cb_gathered_partials tile pair 2*slot/32
-//              (GATHER_ROWS_PER_CORE = 2; the root's sender-sum matmul adds every row, so hi + lo arrive whole:
+//              (GATHER_ROWS_PER_CORE = 2; the root's sender sum adds every row in fp32, so hi + lo arrive whole:
 //              compute split_partial_vector, a Float32 input's exact plan. 1: row 0 -> row slot - a bf16 /
 //              bfloat8_b plan, or an exact plan the pair would push off L1), then a semaphore increment
 //              on the root. SHARDED: one pair
@@ -145,7 +145,7 @@ void kernel_main() {
     if constexpr (IS_ROOT) {
         const uint32_t first_unused = (GATHER_ROWS_PER_CORE * cpi) % 32;
         if (first_unused != 0) {
-            // Zero rows first_unused..31 of both tiles of the last pair (the sender-sum matmul adds every row).
+            // Zero rows first_unused..31 of both tiles of the last pair (the sender sum adds every row).
             // Per face: faces 0/1 hold rows 0..15, faces 2/3 rows 16..31; zero that face's rows >= first_unused.
             DataflowBuffer gathered_dfb(cb_gathered_partials);
             for (uint32_t i = 0; i < n_img; ++i) {
