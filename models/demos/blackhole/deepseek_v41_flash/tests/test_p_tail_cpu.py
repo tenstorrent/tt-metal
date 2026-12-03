@@ -337,6 +337,122 @@ def test_zone_plan_split(chunk, start):
     assert two > 0
 
 
+@pytest.mark.parametrize("chunk", [5120, 3072])
+def test_zone_plan_resume_b(chunk, monkeypatch):
+    """apc's resume contract row 6: a request resumed at h (a multiple of 512, h <= n - 128) with n - h < the exact rows refuses today
+    (TODO(Ph2): the zone would start at h with its decoder windows truncated there). With PONE_TAIL_RESUME_B=1 and the decoder carry
+    restored at h (carry_from=h) the zone starts at h, every chunk from h runs the decoder, and everything decode, the drafter and the
+    APC's next record read is exact (the exactness model with the carry at h). The switch off: the refusal as before."""
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    for h in (512, 8192, 65536):
+        for n in (h + 128, h + 1000, h + 2667, h + 2668, h + 5000, h + 9000):
+            monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+            if n - h < 2668:
+                with raises(ValueError, match="TODO\\(Ph2\\)"):
+                    PT.zone_plan(n, chunk, R=3072, start=h, carry_from=h)  # (switch off: carry_from ignored)
+            monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+            plan = PT.zone_plan(n, chunk, R=3072, start=h, carry_from=h)
+            assert plan[0][0] == h and plan[-1][1] == n
+            assert all(plan[i][1] == plan[i + 1][0] for i in range(len(plan) - 1))
+            zs = next(lo for lo, _, last in plan if last is None)
+            assert zs == max(h, next(lo for lo, hi, _ in plan if hi > n - 3072)), (h, n, plan)
+            starts = {L: zs for L in range(20, 40)}
+            r = PT.tail_exact(n, starts, carry_at=h)
+            assert r["window_rows"] and r["taps"] and r["last128"] and r["first_token"], (h, n, plan, r["e"][39])
+            assert PT.halo_exact(n, starts, PT.tip_of(n), carry_at=h), (h, n, plan)
+            if zs == h:  # (the carry makes every decoder layer exact right from h)
+                assert PT.exact_from(n, starts, carry_at=h)[39] == h
+            with raises(ValueError, match="restored at"):
+                PT.zone_plan(n, chunk, R=3072, start=h, carry_from=h + 512)
+    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+
+
+def _toy_layers(n_enc, n_dec, D, seed):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randn(D, D, generator=g, dtype=torch.float64) * 0.7 for _ in range(n_enc + n_dec)]
+
+
+def _toy_layer(W, x, lo, carry=None, win=PT.WIN):
+    """One toy layer with P's window semantics on positions [lo, lo + len(x)): y[p] = x[p] + tanh(mean(window rows) @ W), the window
+    [p - win + 1, p] cut at lo unless ``carry`` (the restored rows [lo - win, lo)) is given. The same window contents give the same bits
+    (a direct sum over an unfolded window, never a running sum)."""
+    D = x.shape[1]
+    pre = carry if carry is not None else torch.zeros(win, D, dtype=x.dtype)
+    have = torch.ones(win, dtype=x.dtype) if carry is not None else torch.zeros(win, dtype=x.dtype)
+    xa = torch.cat([pre[-(win - 1) :], x])  # [win - 1 + S, D]
+    va = torch.cat([have[-(win - 1) :], torch.ones(x.shape[0], dtype=x.dtype)])
+    ws = xa.unfold(0, win, 1).contiguous().sum(-1)  # [S, D]
+    cnt = va.unfold(0, win, 1).sum(-1).unsqueeze(-1)
+    return x + torch.tanh((ws / cnt) @ W)
+
+
+def _toy_run(Ws, n_enc, x0, start, zs, carries=None):
+    """A request [start, n) on the toy: encoder layers on every row from start (carry A when ``carries``), decoder layers from the zone
+    start zs (DECODER_SKIP=exact: windows cut at zs, or the restored carry B there when zs == start and ``carries``). -> {layer: rows}
+    of every layer's INPUT (index = layer) and the final output, positions from start (decoder layers: from zs, padded with NaN).
+    """
+    n = start + x0.shape[0]
+    ins, x = {}, x0
+    for i, W in enumerate(Ws):
+        if i == n_enc:  # (the zone: decoder rows from zs)
+            x = x[zs - start :]
+        lo = start if i < n_enc else zs
+        ins[i] = x
+        c = carries[i] if (carries is not None and lo == start) else None
+        x = _toy_layer(W, x, lo, carry=c)
+    ins[len(Ws)] = x
+    return ins, n
+
+
+@pytest.mark.parametrize("h,suffix", [(8192, 700), (8192, 2600), (16384, 1500)])
+def test_resume_b_toy_equals_cold(h, suffix, monkeypatch):
+    """apc's resume contract row 6 on a toy with P's window semantics (4 encoder + 20 decoder layers, window 128, float64): the prompt's
+    reference (every layer on every row from 0) vs (a) the cold request (D4's zone), (b) a resume at h with carry A and B restored (the
+    reference's layer inputs at [h - 128, h): what the APC's exact halo records hold), (c) a resume at h with B NOT restored (today's
+    truncation at h). (b)'s zone starts at h (zone_plan with carry_from) and its zone's window input at h IS the cold run's / the
+    reference's: every decoder output from h on equals the reference bit for bit, as does (a) on the last 128 rows; (c) differs there.
+    """
+    monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+    monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+    n_enc, n_dec, D, C = 4, 20, 4, 5120
+    Ws = _toy_layers(n_enc, n_dec, D, seed=h + suffix)
+    n = h + suffix
+    x0 = torch.randn(n, D, generator=torch.Generator().manual_seed(n), dtype=torch.float64)
+    ref, _ = _toy_run(Ws, n_enc, x0, 0, 0)  # (every layer from 0: the truth)
+    # (a) cold, D4's zone (start 0)
+    plan_a = PT.zone_plan(n, C, R=3072)
+    za = next(lo for lo, _, last in plan_a if last is None)
+    cold, _ = _toy_run(Ws, n_enc, x0, 0, za)
+    out = len(Ws)
+    assert torch.equal(cold[out][-128:], ref[out][-128:])  # (D4: exact on the last 128 rows)
+    # (b) resume at h, carries A and B = the reference's inputs at [h - 128, h)
+    plan_b = PT.zone_plan(n, C, R=3072, start=h, carry_from=h)
+    zb = next(lo for lo, _, last in plan_b if last is None)
+    assert zb == h  # (suffix < R: the zone is the whole resumed request)
+    carries = {i: ref[i][h - 128 : h] for i in range(len(Ws))}
+    res, _ = _toy_run(Ws, n_enc, x0[h:], h, zb, carries=carries)
+    for i in range(n_enc, len(Ws)):  # (the zone's window input at h: the restored carry == the reference's rows)
+        assert torch.equal(carries[i], ref[i][h - 128 : h])
+    for i in range(n_enc, out + 1):  # (every decoder layer's rows from h on, and the output)
+        assert torch.equal(res[i], ref[i][h:]), i
+    assert torch.equal(res[out][-128:], cold[out][-128:])  # (resumed == cold on what decode / the first token read)
+    # (c) resume at h without B (the decoder windows cut at h): inexact where the switch would matter
+    carries_a = {i: c for i, c in carries.items() if i < n_enc}
+    trunc_a, _ = _toy_run(
+        Ws[:n_enc], n_enc, x0[h:], h, h, carries=carries_a
+    )  # (encoder with carry A only: its output is exact)
+    assert torch.equal(trunc_a[n_enc], ref[n_enc][h:])
+    x = trunc_a[n_enc]
+    for i in range(n_enc, len(Ws)):
+        x = _toy_layer(Ws[i], x, h)  # (no carry B: cut at h)
+    if (
+        suffix <= 1500
+    ):  # (near 2668 the cut reaches the last rows only through ~20 window edges, ~(1/128)^k each: below float64's
+        # resolution on the toy, so the bits agree although the rule counts them inexact)
+        assert not torch.equal(x[-128:], ref[out][-128:])
+    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+
+
 def test_stair_mode_env(monkeypatch):
     monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
     n = 5120 + 77

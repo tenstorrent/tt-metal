@@ -60,8 +60,21 @@ def stair_mode() -> str:
     raise ValueError(f"PONE_TAIL_STAIR={v!r}: off | split | stair")
 
 
+def resume_b_on() -> bool:
+    """PONE_TAIL_RESUME_B=1 (apc's resume contract row 6, default off): a request resumed at h whose decoder carry (part B: the window
+    rows [h - 128, h) of layers 20-39, restored into rel7's rings by the APC through the store's put_carry and read by P as its carry,
+    store ST-3) may start its zone at h: zone_plan(.., carry_from=h)."""
+    return os.environ.get("PONE_TAIL_RESUME_B", "0") == "1"
+
+
 def zone_plan(
-    n: int, chunk: int, R: int | None = None, start: int = 0, exact_rows: int = 2668, split: bool | None = None
+    n: int,
+    chunk: int,
+    R: int | None = None,
+    start: int = 0,
+    exact_rows: int = 2668,
+    split: bool | None = None,
+    carry_from: int | None = None,
 ) -> list[tuple[int, int, bool | None]]:
     """Chunks [(lo, hi, last)] covering [start, n) on P's grid from ``start``; ``last`` is begin_chunk's flag under DECODER_SKIP=exact:
     False = not in the zone (the decoder skipped), None = in the zone (every layer runs; no last-chunk start check). The zone = the chunks
@@ -71,10 +84,17 @@ def zone_plan(
     long prompts at R 3072 / chunk 5120), the second-to-last chunk ends at cut = floor512(n - R) and the zone is the one chunk [cut, n)
     (n - cut <= R + 511 <= chunk). The chunk count is unchanged, every chunk end but n stays on the 512 grid (the APC's records), and the
     decoder windows are exact at n and at the tip (cut <= n - R). The cut chunk is a partial, non-zone chunk (P pads it, as a last one).
+    ``carry_from`` (PONE_TAIL_RESUME_B=1, apc's resume contract row 6): the request resumes at ``start`` = carry_from with the decoder
+    layers' window carry [start - 128, start) restored (part B): a zone that starts at the request's start is then exact from there (every
+    decoder window complete), so the Ph2 refusal below does not apply. Ignored with the switch off; a carry anywhere but the request's
+    start is refused (the carry is restored at the resume point only).
     """
     n, chunk, start = int(n), int(chunk), int(start)
     R = zone_rows() if R is None else int(R)
     assert 0 <= start < n and chunk > 0 and start % 32 == 0, (start, n, chunk)
+    restored = carry_from is not None and resume_b_on()
+    if restored and int(carry_from) != start:
+        raise ValueError(f"zone_plan: the decoder carry is restored at {carry_from}, the request starts at {start}")
     if split is None:
         mode = stair_mode()
         if mode == "stair":
@@ -91,7 +111,7 @@ def zone_plan(
         if n - cut <= chunk:
             out = out[: zi[0]] + ([(a, cut, False)] if cut > a else []) + [(cut, n, None)]
     first = next(lo for lo, _, last in out if last is None)
-    if first > 0 and first > n - exact_rows:
+    if first > 0 and first > n - exact_rows and not (restored and first == start):
         if first == start:  # TODO(Ph2): a resume at h with n - h < R needs the decoder layers' carry from the APC halos
             raise ValueError(
                 f"tail zone starts at the request's start {start} with n {n} - start < {exact_rows}: the decoder layers' window "
@@ -128,31 +148,38 @@ def layer_starts(
     return out
 
 
-def exact_from(n: int, starts: dict, l20_window: bool = False, win: int = WIN) -> dict:
+def exact_from(n: int, starts: dict, l20_window: bool = False, win: int = WIN, carry_at: int | None = None) -> dict:
     """Per layer 19..39 the first position from which its OUTPUT is exact, given where each decoder layer runs (``starts``) with its window
     truncated there (start class 0: rows before it masked) unless the layer's carry is complete (layer 20 with ``l20_window``, or a start at
     position 0). Layer 19's output is exact everywhere (layers 0-19 run on every chunk). Output p of layer L is exact iff p >= s_L (computed),
     its 128 window rows are all present (p - 127 >= s_L, or the carry is complete) and its input is exact on [p - 127, p].
+    ``carry_at`` (a request resumed there, apc's resume contract row 6): the request has no rows before it, every layer's carry
+    [carry_at - 128, carry_at) is restored (exact), so layer 19's output is exact from carry_at and a decoder layer starting at carry_at
+    has a complete window there.
     """
-    e = {19: 0}
+    base = 0 if carry_at is None else int(carry_at)
+    e = {19: base}
     for L in range(20, 40):
         s = int(starts[L])
-        full_carry = s == 0 or (L == 20 and l20_window)
+        full_carry = s == 0 or (L == 20 and l20_window) or (carry_at is not None and s == base)
         own = s if full_carry else s + (win - 1)
         prev = e[L - 1]
-        e[L] = max(own, prev + (win - 1) if prev > 0 else 0)
+        e[L] = max(own, prev + (win - 1) if prev > base else base)
     return e
 
 
-def tail_exact(n: int, starts: dict, l20_window: bool = False, keep: int = WIN) -> dict:
+def tail_exact(n: int, starts: dict, l20_window: bool = False, keep: int = WIN, carry_at: int | None = None) -> dict:
     """What decode / the drafter read, exact? window rows of layers 21-39 at [n - keep, n) (= each layer's input there), taps (inputs of
     37 / 38 / 39) at [n - 128, n), layer 39's output on the last 128 rows (row n - 1: the first token). -> dict of bools + the bounds.
     """
-    e = exact_from(n, starts, l20_window)
-    lo = max(0, n - keep)
+    e = exact_from(n, starts, l20_window, carry_at=carry_at)
+    lo = max(
+        0, n - keep, 0 if carry_at is None else int(carry_at)
+    )  # (a resume: rows before carry_at are the restored carry)
     win_ok = all(e[L - 1] <= lo and starts[L] <= lo for L in range(21, 40))
-    taps_ok = all(e[L - 1] <= max(0, n - TAP_ROWS) and starts[L] <= max(0, n - TAP_ROWS) for L in TAP_LAYERS)
-    out_ok = e[39] <= max(0, n - WIN)
+    tlo = max(0, n - TAP_ROWS, 0 if carry_at is None else int(carry_at))
+    taps_ok = all(e[L - 1] <= tlo and starts[L] <= tlo for L in TAP_LAYERS)
+    out_ok = e[39] <= max(0, n - WIN, 0 if carry_at is None else int(carry_at))
     rows = sum(n - starts[L] for L in range(20, 40))
     return dict(window_rows=win_ok, taps=taps_ok, last128=out_ok, first_token=e[39] <= n - 1, rows=rows, e=e)
 
@@ -162,13 +189,15 @@ def tip_of(n: int, block: int = 512) -> int:
     return int(n) // block * block
 
 
-def halo_exact(n: int, starts: dict, at: int, l20_window: bool = False) -> bool:
+def halo_exact(n: int, starts: dict, at: int, l20_window: bool = False, carry_at: int | None = None) -> bool:
     """APC part B (apc F-A13): the halo record at block end ``at`` = every decoder layer's window rows [at - 128, at): exact iff each layer
     20..39 ran there and its input is exact from at - 128."""
     if at <= 0:
         return True
-    e = exact_from(n, starts, l20_window)
-    lo = max(0, at - WIN)
+    e = exact_from(n, starts, l20_window, carry_at=carry_at)
+    lo = max(
+        0, at - WIN, 0 if carry_at is None else int(carry_at)
+    )  # (a resume: rows before carry_at are the restored carry)
     return all(starts[L] <= lo and e[L - 1] <= lo for L in range(20, 40))
 
 
@@ -838,6 +867,8 @@ def run_request(
     on_chunk=None,
     pad_id: int = 0xFFFFFFFF,
     dry: bool = False,
+    start: int = 0,
+    carry_from: int | None = None,
 ):
     """One request through P's model directly (the harness path; the server path is PInProc): DECODER_SKIP=exact with the tail zone
     (zone_plan), the tail sink bound (taps / prev_cs during the chunks, the first token at the end). ``store``: the PagedPStore (bound by
@@ -846,7 +877,11 @@ def run_request(
     from models.demos.deepseek_v41_flash_d_p.tt import tail_api
 
     C = p_model.chunk
-    plan = zone_plan(n, C, exact_rows=p_model.exact_rows() if p_model.decoder else 2668)
+    # (``start`` / ``carry_from``: a request resumed at start, its decoder carry restored there: apc's resume contract row 6; tokens are
+    # the whole prompt [0, n), the chunks read tokens[lo:hi])
+    plan = zone_plan(
+        n, C, start=start, exact_rows=p_model.exact_rows() if p_model.decoder else 2668, carry_from=carry_from
+    )
     prev = tail_api.install(tail) if tail is not None else None
     if tail is not None:
         tail.bind(user, n, want_logits, dry=dry)
