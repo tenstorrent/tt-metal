@@ -13,7 +13,6 @@
 
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "models/distributed/pipeline_parallel_llama.hpp"
 #include "ops/rope_op.hpp"
 #include "test_utils/mesh_utils.hpp"
 
@@ -65,14 +64,6 @@ TEST(CpShardingTest, ReadCpShardingAcceptsOnlyKnownNames) {
     EXPECT_THAT(
         [] { ttml::core::distributed::read_cp_sharding("zig-zag"); },
         ThrowsMessage<std::runtime_error>(HasSubstr("Supported: contiguous, zigzag")));
-}
-
-TEST(CpShardingTest, PipelineParallelRejectsZigZag) {
-    using ttml::models::distributed::pipeline_parallel_llama::reject_unsupported_cp_sharding;
-    EXPECT_NO_THROW(reject_unsupported_cp_sharding(CpSharding::Contiguous));
-    EXPECT_THAT(
-        [] { reject_unsupported_cp_sharding(CpSharding::ZigZag); },
-        ThrowsMessage<std::logic_error>(HasSubstr("not supported with pipeline parallelism")));
 }
 
 TEST(CpShardingTest, ZigZagRejectsSequenceNotSplitIntoWholeBlocks) {

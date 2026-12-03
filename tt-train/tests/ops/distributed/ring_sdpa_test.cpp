@@ -298,6 +298,55 @@ TEST_F(Mesh1x2RingSDPATest, LargerBatchSequenceBackward) {
         /*test_backward=*/true);
 }
 
+// A second backward over a retained graph must read the same K/V as the first, so each grad doubles exactly. With
+// re-shifted K/V the backward shifts K/V from CP4 on, which a second pass must not see.
+static void ExpectSecondBackwardDoublesGrads(const size_t seq_len, const ttml::core::distributed::CpSharding sharding) {
+    using namespace ttml;
+
+    auto* device = &autograd::ctx().get_device();
+    const uint32_t cp_axis = autograd::ctx().get_parallelism_context().get_cp_axis().value();
+    const auto mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, /*dim=*/2, cp_axis);
+    auto& rng = autograd::ctx().get_generator();
+    const auto to_device = [&](const std::array<std::size_t, 4>& shape) {
+        return core::from_xtensor<float, ttnn::DataType::BFLOAT16>(
+            ttml::test_utils::make_uniform_xarray<float>(shape, 0.0F, 2.0F, rng()),
+            device,
+            ttnn::Layout::TILE,
+            mapper.get());
+    };
+    const std::array<std::size_t, 4> shape{1, 4, seq_len, 64};
+    auto query = autograd::create_tensor(to_device(shape), /* requires_grad */ true);
+    auto key = autograd::create_tensor(to_device(shape), /* requires_grad */ true);
+    auto value = autograd::create_tensor(to_device(shape), /* requires_grad */ true);
+    auto output = ops::distributed::detail::ring_attention_sdpa(
+        query,
+        key,
+        value,
+        /*mask=*/std::nullopt,
+        ttml::metal::AttentionMaskType::Causal,
+        /*reuse_forward_kv=*/false,
+        sharding);
+    output->set_grad(to_device(shape));
+
+    const auto grads = [&] {
+        return std::array{
+            core::to_xtensor<float>(query->get_grad(), core::IdentityComposer{}),
+            core::to_xtensor<float>(key->get_grad(), core::IdentityComposer{}),
+            core::to_xtensor<float>(value->get_grad(), core::IdentityComposer{})};
+    };
+    output->backward(/*retain_graph=*/true);
+    const auto first = grads();
+    output->backward(/*retain_graph=*/true);
+    const auto second = grads();
+    constexpr std::array<const char*, 3> kNames{"dQ", "dK", "dV"};
+    for (size_t g = 0; g < first.size(); ++g) {
+        for (size_t d = 0; d < first[g].size(); ++d) {
+            const xt::xarray<float> doubled = 2.0F * first[g][d];
+            EXPECT_TRUE(second[g][d] == doubled) << kNames[g] << " on device " << d;
+        }
+    }
+}
+
 // Backward with the forward's K/V handles must give the very same bits as re-shifting K/V:
 // a ring shift only moves data, so both paths feed identical tensors to the kernels.
 static void ExpectReuseMatchesReshiftBitExact(
@@ -494,6 +543,14 @@ TEST_F(SystemMeshRingSDPATest, ZigZagGroupedQueryHeadDim128Backward) {
         ttml::core::distributed::CpSharding::ZigZag,
         /*reuse_forward_kv=*/std::nullopt,
         /*kv_heads=*/2U);
+}
+
+TEST_F(SystemMeshRingSDPATest, ZigZagSecondBackwardDoublesGrads) {
+    ExpectSecondBackwardDoublesGrads(seq_len_with_local(128U), ttml::core::distributed::CpSharding::ZigZag);
+}
+
+TEST_F(SystemMeshRingSDPATest, ContiguousSecondBackwardDoublesGrads) {
+    ExpectSecondBackwardDoublesGrads(seq_len_with_local(128U), ttml::core::distributed::CpSharding::Contiguous);
 }
 
 TEST_F(SystemMeshRingSDPATest, ContiguousBackward) {
