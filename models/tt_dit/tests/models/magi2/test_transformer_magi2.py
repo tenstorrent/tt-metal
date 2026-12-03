@@ -644,6 +644,53 @@ def test_expert_kernel_l1_cache(mesh_device):
     assert r1["devices_differing"] == 0 and r1["plans_differing"] == 0 and r1["nonfinite"] == 0, res
 
 
+@GALAXY_TRACE
+@pytest.mark.timeout(900)
+def test_moe_x_rm_gather(mesh_device):
+    """a35: the MoE's row-major x for the expert kernel, [hl * n, d]: today all-gather of the tile x_heads over SP then
+    to_layout of all n rows (the gathered tensor); candidate: to_layout of this device's R = n / sp rows first, then
+    the all-gather in row-major. Same values (bitwise); device time of each (traced)."""
+    from models.tt_dit.models.transformers.magi2.layers_magi2 import CCL_HYPER
+    from models.tt_dit.utils import tensor
+
+    layout = _layout(mesh_device)
+    core = tm.CoreMultiHeadMoE(layout)
+    h, d, hl = core.num_heads, core.d, core.local_heads
+    gen = torch.Generator().manual_seed(5)
+    n = int(os.environ.get("MAGI2_EXPK_N", "14848"))
+    x = torch.randn(1, 1, n, h * d, generator=gen)
+    mesh_axes = [None, None, None, None]
+    mesh_axes[2], mesh_axes[3] = layout.sp_axis, layout.tp_axis
+    xd = tensor.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, mesh_axes=mesh_axes)
+    x_heads = tm._heads(xd, hl, d, True)  # [1, hl, R, d] tile
+    ccl, sp = layout.ccl_manager, layout.sp_axis
+
+    def old():
+        x_all = ccl.all_gather(x_heads, dim=2, mesh_axis=sp, use_hyperparams=CCL_HYPER["on"])
+        return ttnn.to_layout(ttnn.reshape(x_all, [hl * x_all.shape[2], d]), ttnn.ROW_MAJOR_LAYOUT)
+
+    def new(hyper):
+        xh = ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT)
+        x_all = ccl.all_gather(xh, dim=2, mesh_axis=sp, use_hyperparams=hyper)
+        return ttnn.reshape(x_all, [hl * x_all.shape[2], d])
+
+    devs = lambda t: [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]  # noqa: E731
+    ref = devs(old())
+    res = {"n": n, "rows_per_device": x_heads.shape[2], "old_ms": _traced_ms(mesh_device, old)}
+    for hyper in (False, True):
+        try:
+            out = devs(new(hyper))
+            res[f"new_bitwise[hyper={hyper}]"] = all(torch.equal(a, b) for a, b in zip(out, ref))
+            res[f"new_ms[hyper={hyper}]"] = _traced_ms(mesh_device, lambda: new(hyper))
+        except Exception as ex:  # noqa: BLE001
+            res[f"new_error[hyper={hyper}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
+    res["to_rm_local_ms"] = _traced_ms(mesh_device, lambda: ttnn.to_layout(x_heads, ttnn.ROW_MAJOR_LAYOUT))
+    res["ag_tile_ms"] = _traced_ms(mesh_device, lambda: ccl.all_gather(x_heads, dim=2, mesh_axis=sp,
+                                                                         use_hyperparams=CCL_HYPER["on"]))  # fmt: skip
+    logger.info(f"MOE X RM GATHER {res}")
+    assert any(res.get(f"new_bitwise[hyper={hy}]") for hy in (False, True)), res
+
+
 @GALAXY
 @pytest.mark.timeout(900)
 def test_expert_dest_poison(mesh_device):
