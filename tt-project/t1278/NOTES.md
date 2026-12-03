@@ -185,3 +185,13 @@ of the spread: a pixel's rounding error is up to 1 level with its own threshold,
 (51.6-51.8 dB), so the join's rounding is not what sets the device clip's PSNR. A first-pass cost, reported.
 
 - 15:52 PST: the whole file `test_temporal_stream_minimax_h3.py` on `7a2733604bfa`: 31 passed (the 27 above and the 4 stream-error tests).
+
+## De-slop count answered (15:55 PST): "models: magic +4" stays, head not amended
+- The four literals: 256 twice and 0.5 in `_fade_thresholds`, 8 in its `lru_cache(maxsize=8)`.
+- 256 = the number of threshold levels; 0.5 puts each threshold at a half step of 1/256. So no threshold is 0 or 1
+  or sits on a blend fraction k/5, and a whole-number blend stays itself in float32 (a plain `rng.random()`
+  would not: 100 + 0.99999994 rounds to 101). The docstring beside them states the rule.
+- 8 bounds the cache to a handful of frame shapes (about 6 MB each at 1344x768).
+- No function or constant in the tree already decides this (git grep: dither, thresholds, LEVELS: none).
+- The head is a shelved proposal, so it was not amended (the posted notes name 7a2733604bfa). The landing
+  follow-up names the level count as one constant when it re-draws the pattern.
