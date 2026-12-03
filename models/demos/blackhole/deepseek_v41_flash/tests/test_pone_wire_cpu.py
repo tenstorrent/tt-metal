@@ -461,7 +461,7 @@ def test_compose_env_off_and_on(env):
         and e["DSV41_PONE_SIZES"] == "5120"
         and e["BRINGUP_HF"] == "/ckpt"
         and e["PONE_STORE_CARRY_SRC"] == "auto"
-        and "PONE_STORE_SNAP_AT" not in e  # (not composed until a device ring gate passes, g3c 12:21Z)
+        and e["PONE_STORE_SNAP_AT"] == "n"  # (composed: g3e's device ring gate, rep 4 vs rep 5 bit-exact)
         and e["DS41_TP_Q_CHAIN"] == "on"
         and e["PONE_P_TRACE_RUN"] == "1"
         and e["PONE_P_TRACE"] == "1"
@@ -471,6 +471,7 @@ def test_compose_env_off_and_on(env):
         and e["PONE_STORE_KEY_IDS"] == "refresh"
         and e["DS41_TP_WO_A_K0"] == "on"
         and e["PONE_TAIL_STAIR"] == "split"
+        and e["PONE_WIRE_RING_LOADER"] == "1"
         and e["DS41_TP_OUT_CHAIN"] == "bfp8"
         and e["DSV41_PONE_DEFER_READ"] == "1"
     )
@@ -788,10 +789,11 @@ def test_capture_traces_runs_one_junk_request_while_capturing_then_freezes(env):
 
 
 @pytest.mark.parametrize("n", [10317, 12017, 2 * CH + 77, 17920, 6000, 100])
-def test_split_stair_grid_through_pprefill(env, monkeypatch, expect_error, n):
+def test_split_stair_grid_through_pprefill(env, monkeypatch, n):
     """PONE_TAIL_STAIR=split (composed): the pieces cut at the zone plan's ends (piece_ends: the demo; the plugin clips its own) reach P as
     the plan's chunks with the plan's flags (one zone chunk; the chunk before it a partial non-zone one ending at floor512(n - R)); the
-    rings at n are exact; a piece across the cut raises"""
+    rings at n are exact (tail's zone_flag takes any chunking; the plugin cuts at floor512(n - R) through pone_driver.plan_chunks)
+    """
     monkeypatch.setenv("PONE_TAIL_STAIR", "split")
     ft, m, p, st, tl, be = mk()
     base = set(ft.live)
@@ -813,10 +815,6 @@ def test_split_stair_grid_through_pprefill(env, monkeypatch, expect_error, n):
                 assert torch.equal(rows[i], wval(L, n - 128 + i)), (L, i)
     pp.abort(2)
     assert set(ft.live) == base
-    if n == 10317:  # (an unclipped piece [5120, 10240) across the cut at 7168)
-        pp.run([(2, t, 0, CH)], {2: n}, {2: False}, {2: "u"}, None, False)
-        with expect_error(ValueError, "not on the zone plan"):
-            pp.run([(2, t, CH, 2 * CH)], {2: n}, {2: False}, {2: "u"}, None, False)
 
 
 def test_warm_runs_a_split_plan_request_when_split_is_on(env, monkeypatch):
@@ -827,6 +825,39 @@ def test_warm_runs_a_split_plan_request_when_split_is_on(env, monkeypatch):
     want = PT.zone_plan(10317, CH)
     assert want == [(0, CH, False), (CH, 7168, False), (7168, 10317, None)]
     assert got[-3:] == want
+
+
+def test_resume_hooks_forward_to_p_and_part_b_sets_carry_from(env, monkeypatch, expect_error):
+    """store ST-3 / apc rows 4-6, 8: PoneBackend's seed_history / put_carry / carry_restored forward to PInProc with the user's P slot and
+    the store; carry_restored(part "B") records carry_from = h, which the next chunk passes to tail's zone_flag"""
+    ft, m, p, st, tl, be = mk()
+    calls = []
+    p.seed_history = lambda slot, tokens, h, spans=None, sent=None: calls.append(("seed", slot, h, spans, sent))
+    p.put_carry = lambda store, layer, rows, end: calls.append(("put", store is st, layer, end))
+    p.carry_restored = lambda store, slot, part, h, layers, *rows: calls.append(
+        ("restored", store is st, slot, part, h, tuple(layers), len(rows))
+    )
+    seen = []
+    monkeypatch.setattr(
+        PW,
+        "zone_flag",
+        lambda lo, hi, total, R, start=0, chunk=5120, carry_from=None: (seen.append((start, carry_from)), False)[1],
+    )
+    with expect_error(RuntimeError, "holds no request"):
+        be.seed_history(3, None, 64)
+    be.begin(3, "r", 0, 3 * CH, False)  # (binds the store to user 3)
+    be.seed_history(3, "toks", 1024, [(0, 8)], 7)
+    be.put_carry(3, 21, "rows", 1024)
+    be.carry_restored(3, "A", 1024, [0, 1])
+    assert be.req[3].carry_b is None
+    be.carry_restored(3, "B", 1024, [20, 21], rows="halo")
+    assert be.req[3].carry_b == 1024
+    assert calls == [("seed", 0, 1024, [(0, 8)], 7), ("put", True, 21, 1024), ("restored", True, 0, "A", 1024, (0, 1), 0),
+                     ("restored", True, 0, "B", 1024, (20, 21), 1)]  # fmt: skip
+    be.chunk(3, toks(5, 3 * CH), 0, CH, CH, False, None, False)
+    assert seen[-1] == (0, 1024)
+    with expect_error(RuntimeError, "bound to user"):
+        be.put_carry(2, 21, "rows", 1024)
 
 
 def test_second_request_while_one_is_in_prefill_is_refused(env, expect_error):

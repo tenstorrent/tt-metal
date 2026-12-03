@@ -90,13 +90,20 @@ def composed_flags(environ=None):
             "first token / logits read non-blocking behind the head, one wait at the step's end",
         ),
         (
+            "PONE_WIRE_RING_LOADER",
+            "1",
+            "store ST-3: the resume carry loader built at boot (used only on a resume / switch)",
+        ),
+        (
             "PONE_STORE_CARRY_SRC",
             "auto",
             "final carries from the store: snapshot page copy at n % 64 == 0, else the mesh select",
         ),
-        # (PONE_STORE_SNAP_AT=n, the carry for any n from the snapshot + the owner's rows [cap, n): NOT composed. g3c's device ring gate failed
-        # with an interleaved scratch (12:21Z); the scratch is now ND-sharded like P's slab; composed again once a device gate passes. The
-        # switch is read per call: a run may set it per rep, the programs are warmed either way)
+        (
+            "PONE_STORE_SNAP_AT",
+            "n",
+            "the carry for any n from the snapshot + the owner's rows [cap, n), per-layer scratch batches (g3e r4 vs r5 bit-exact)",
+        ),
         (
             "PONE_WIRE_SNAP_FINAL",
             "1",
@@ -229,44 +236,67 @@ def ring_select_ids(ring, n, chips):
 
 
 def zone_plan(total, R, start=0, chunk=5120):
-    """the request's P chunks [(lo, hi, last)] = tail's ``p_tail.zone_plan`` (it reads PONE_TAIL_STAIR per call: split = a zone that would
-    span two chunks is one, the chunk before it ends at floor512(n - R)); ``last``: None = a zone chunk (every layer), False = layers 0-19
-    + layer 20's KV head. Raises when the zone is not exact (zone_plan's rule)."""
+    """the request's P chunks [(lo, hi, last)] when it is cut on P's own grid = tail's ``p_tail.zone_plan`` (PONE_TAIL_STAIR read per
+    call: split = a zone that would span two chunks is one, the chunk before it ends at floor512(n - R))"""
     from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
 
     return PT.zone_plan(int(total), int(chunk), R=int(R), start=int(start))
 
 
-def zone_flag(lo, hi, total, R, start=0, chunk=5120):
-    """P's begin_chunk ``last`` for chunk [lo, hi) of a request of ``total`` tokens computed from ``start``: the zone_plan chunk starting at
-    ``lo``; a chunk that is not one of the plan's (another end, e.g. an unclipped piece across a split cut) raises."""
-    lo, hi = int(lo), int(hi)
-    for a, b, last in zone_plan(total, R, start=start, chunk=chunk):
-        if a == lo:
-            if b != hi:
-                raise ValueError(
-                    f"pone wire: chunk [{lo}, {hi}) of a {total}-token request is not on the zone plan (it has [{a}, {b}); "
-                    "PONE_TAIL_STAIR=split needs the piece before the zone clipped at floor512(n - R))"
-                )
-            return last
-    raise ValueError(f"pone wire: chunk [{lo}, {hi}) of a {total}-token request starts off the zone plan grid")
+def zone_flag(lo, hi, total, R, start=0, chunk=5120, carry_from=None):
+    """P's begin_chunk ``last`` for chunk [lo, hi) of a request [start, total) that someone else chunked: tail's ``p_tail.zone_flag`` (one
+    source: None = a zone chunk, False = layers 0-19 + layer 20's KV head; refuses a zone that starts too late unless the decoder carry
+    was restored at the request's start, ``carry_from``, PONE_TAIL_RESUME_B=1). ``chunk``: unused (any chunking)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+    return PT.zone_flag(int(lo), int(hi), int(total), R=int(R), start=int(start), carry_from=carry_from)
 
 
 def piece_ends(total, R, start=0, chunk=5120):
-    """the ends of the request's prefill pieces when the caller cuts them (the demo; the plugin clips its own): the zone plan's chunk ends"""
-    return [b for _, b, _ in zone_plan(total, R, start=start, chunk=chunk)]
+    """the ends of the request's prefill pieces when the caller cuts them (the demo; the plugin cuts its own through
+    pone_driver.plan_chunks): steps of ``chunk`` with tail's ``p_tail.piece_end`` (PONE_TAIL_STAIR=split: the piece before the zone ends
+    at floor512(n - R))"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+    out, pos, total = [], int(start), int(total)
+    while pos < total:
+        pos = PT.piece_end(pos, min(pos + int(chunk), total), total, int(chunk), R=int(R), start=int(start))
+        out.append(pos)
+    return out
 
 
 # ---- the inner backend -----------------------------------------------------------------------------------------------------------------------
 
 
 class _Req:
-    __slots__ = ("rid", "slot", "total", "pos", "nocommit", "ids", "zone_lo", "last_lo", "chunks", "t0", "tail_bound")
+    __slots__ = (
+        "rid",
+        "slot",
+        "total",
+        "pos",
+        "nocommit",
+        "ids",
+        "zone_lo",
+        "last_lo",
+        "chunks",
+        "t0",
+        "tail_bound",
+        "start",
+        "carry_b",
+    )
 
-    def __init__(self, rid, slot, total, nocommit):
-        self.rid, self.slot, self.total, self.pos, self.nocommit = rid, int(slot), int(total), 0, bool(nocommit)
+    def __init__(self, rid, slot, total, nocommit, start=0):
+        self.rid, self.slot, self.total, self.pos, self.nocommit = (
+            rid,
+            int(slot),
+            int(total),
+            int(start),
+            bool(nocommit),
+        )
         self.ids, self.zone_lo, self.last_lo, self.chunks = None, None, None, 0
         self.t0, self.tail_bound = time.perf_counter(), False
+        # (the request's start, 0 in Phase A; carry_b: h when the APC restored the decoder layers' carry (part B) at h, apc row 6)
+        self.start, self.carry_b = int(start), None
 
 
 class PoneBackend:
@@ -407,7 +437,7 @@ class PoneBackend:
             )
         t0 = time.perf_counter()
         ids = self._ids(r, tokens)
-        last = zone_flag(lo, hi, r.total, self.R, chunk=self.csize) if self.decoder else None
+        last = zone_flag(lo, hi, r.total, self.R, start=r.start, carry_from=r.carry_b) if self.decoder else None
         if last is None and r.zone_lo is None:
             r.zone_lo = lo
         if final:
@@ -648,6 +678,37 @@ class PoneBackend:
             )
         return out
 
+    # ---- the resume hooks (store ST-3 / apc's contract rows 4, 5, 6, 8: forwards to PInProc; ssinghal/pone-store 9577e30bce6) ------------
+    def _req_of(self, user):
+        r = self.req.get(int(user))
+        if r is None:
+            raise RuntimeError(f"pone wire: user {user} holds no request in prefill (no P slot bound)")
+        return r
+
+    def seed_history(self, user, tokens, h, image_spans=None, sentinel=None):
+        """row 8: P's slot id history [0, h) from the request's tokens (the Engram tails of the chunk at h)"""
+        return self.p.seed_history(self._req_of(user).slot, tokens, int(h), image_spans, sentinel)
+
+    def put_carry(self, user, layer, rows, end):
+        """row 4: a layer's window rows [end - 128, end) (natural order) -> the bound user's rings"""
+        b = getattr(self.store, "binding", None)
+        if b is not None and int(b.user) != int(user):
+            raise RuntimeError(f"pone wire: put_carry for user {user}, the store is bound to user {b.user}")
+        return self.p.put_carry(self.store, int(layer), rows, int(end))
+
+    def carry_restored(self, user, part, h, layers, rows=None):
+        """rows 4-6: P's window caches of ``layers`` load the carry at h from the rings on device (store ST-3); part "B" (the decoder
+        layers 20-39) also records carry_from = h on the request, so tail's zone_flag accepts a zone at the request's start (row 6)
+        """
+        r = self._req_of(user)
+        if rows is not None:
+            out = self.p.carry_restored(self.store, r.slot, part, int(h), layers, rows)
+        else:
+            out = self.p.carry_restored(self.store, r.slot, part, int(h), layers)
+        if str(part) == "B":
+            r.carry_b = int(h)
+        return out
+
     def _new_scratch(self):
         from models.demos.deepseek_v41_flash_d_p.tt.served import alloc_served
 
@@ -848,6 +909,16 @@ def build_backend(m, vision_install=None, log=print):
     tail = PT.PTail(m, p.chunk)
     store = PS.PagedPStore(m, chunk_sizes=(p.chunk,))
     store.warm()
+    if os.environ.get("PONE_WIRE_RING_LOADER", "0") == "1" and hasattr(store, "attach_ring_loader"):
+        # (store ST-3: P's window carry at a resume point from the user's rings on device; buffers + programs here, before rel7's captures)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+        from models.demos.deepseek_v41_flash_d_p.tt import ccl as PCCL
+        from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS
+
+        ld = PV.RingCarryLoader(store, lambda t, out: PCCL.all_gather(t, 2, SP_AXIS, out=out))
+        st0 = p.runtime.state(p.kv, 0)
+        ld.warm(st0.window[p.runtime.layer_ids[0]].ring.t)
+        store.attach_ring_loader(ld)
     inner = PoneBackend(m, p, store, tail, slots=slots, log=log)
     t_w = 0.0
     if os.environ.get("PONE_WIRE_WARM", "1") == "1":
