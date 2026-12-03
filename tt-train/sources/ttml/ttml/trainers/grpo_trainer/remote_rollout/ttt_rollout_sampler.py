@@ -6,13 +6,15 @@
 N [1, 1] submeshes, and runs prefill/decode concurrently across one model per submesh
 via a single Generator (data_parallel == N).
 
-On-device sampling: temperature/top_k/top_p/seed are fixed at construction and cannot vary
-per generate() call.
+On-device sampling: temperature/top_k/top_p are fixed at construction and cannot vary
+per generate() call; ``seed`` gives each slot a new seed for each call.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
+import random
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -177,7 +179,7 @@ class TTTRolloutSampler(RolloutSampler):
             temperature=[float(temperature)] * n,
             top_k=[int(top_k)] * n,
             top_p=[float(top_p)] * n,
-            seed=[seed] * n if seed is not None else None,
+            seed=None,
             # Turn on the on-device log-probs kernel. Without this, tt_transformers'
             # process_decode_output_host substitutes torch.ones(...) as a sentinel
             # for the missing log-probs tensor, which makes _generate_impl return
@@ -196,6 +198,7 @@ class TTTRolloutSampler(RolloutSampler):
             f"[TTTRolloutSampler] log-probs come from logits / temperature (temperature={temperature}); "
             f"top_k={top_k} and top_p={top_p} are not applied"
         )
+        self._seed_rng = random.Random(seed) if seed is not None else None
         self._sampling_warmed_up = False
         self._histories: Optional[List[Optional[List[int]]]] = None
 
@@ -364,6 +367,11 @@ class TTTRolloutSampler(RolloutSampler):
             self._warm_up_sampling(prompts, max_new_tokens=max_new_tokens, stop_at_eos=stop_at_eos)
 
         _t_total = time.perf_counter()
+        sampling_params = self._sampling_params
+        if self._seed_rng is not None:
+            # A new seed for each slot and call: the device seed of a token is hash(slot seed, position).
+            seeds = [self._seed_rng.randrange(2**31) for _ in range(self._slots_per_call)]
+            sampling_params = dataclasses.replace(sampling_params, seed=seeds)
 
         finished = [p is None for p in prompts]
         prompts, prompt_lens, active_batch_size = self._prepare_prompt_batch(
@@ -398,7 +406,7 @@ class TTTRolloutSampler(RolloutSampler):
             kv_cache=self.tt_kv_cache,
             prompt_lens=prompt_lens,
             start_pos=start_pos,
-            sampling_params=self._sampling_params,
+            sampling_params=sampling_params,
             warmup_prefill=True,
             enable_trace=enable_trace,
         )
@@ -500,7 +508,7 @@ class TTTRolloutSampler(RolloutSampler):
                 page_table=self.page_table,
                 kv_cache=self.tt_kv_cache,
                 enable_trace=enable_trace,
-                sampling_params=self._sampling_params,
+                sampling_params=sampling_params,
                 # Prefill supplies the first token. On the first decode, load
                 # that token and start a new sampling state. A traced decode
                 # then feeds its sampled token and next position back on device.
