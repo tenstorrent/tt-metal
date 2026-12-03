@@ -20,6 +20,7 @@
 #include "hal/sync.h"
 #include "hal/tensix_counters.h"
 #include "hal/unpack.h"
+#include "hal_lib/semaphores.h"
 #include "llk_assert.h"
 #include "llk_memory_checks.h"
 
@@ -31,11 +32,12 @@ namespace hal_lib
 
 namespace adc = hal::counters::adc;
 
-// Semaphore / mutex indices come from production's ckernel::semaphore / ckernel::mutex.
-inline constexpr hal::sync::Semaphore UNPACK_SYNC_SEM = static_cast<hal::sync::Semaphore>(ckernel::semaphore::UNPACK_SYNC);
-inline constexpr hal::sync::Mutex REG_RMW_MUTEX       = static_cast<hal::sync::Mutex>(ckernel::mutex::REG_RMW);
+// TRISC <-> unpacker sync on the hardware kernel.
+inline constexpr hal::sync::Semaphore UNPACK_SYNC_SEM = hal::sync::Semaphore::S5;
+// Atomic register read-modify-write from different threads.
+inline constexpr hal::sync::Mutex REG_RMW_MUTEX = hal::sync::Mutex::M0;
 
-// Place value in field F of section S, for composing a complete CFG word (equivalent of production's bitfield unions).
+// Place value in field F of section S, for composing a complete CFG word (the cfg-register bitfield unions' role).
 template <const hal::cfg::Field &F, hal::cfg::Sec S = hal::cfg::Sec::S0>
 constexpr std::uint32_t field_bits(const std::uint32_t value)
 {
@@ -60,7 +62,7 @@ inline void wait_for_next_context(const std::uint32_t num_contexts)
 }
 
 /**
- * @brief @ref switch_config_context as production writes it: a branch between the two immediate SETC16 encodings.
+ * @brief @ref switch_config_context storing 1 - context, then branching between the two immediate SETC16 encodings.
  *
  * For the tilize tile loop, where storing 1 - context is smaller than the constant stores of
  * @ref switch_config_context.
@@ -82,7 +84,7 @@ inline void switch_config_context_branched(std::uint32_t &unp_cfg_context)
 }
 
 // Switch config context, branching between the two immediate SETC16 encodings. Each branch stores a constant
-// context instead of production's 1 - context, so a tile loop keeps the next context in a register and drops
+// context instead of 1 - context, so a tile loop keeps the next context in a register and drops
 // the per-tile recompute of 1 - context (one RISC instruction plus a jump per tile in the unpack AB loops).
 inline void switch_config_context(std::uint32_t &unp_cfg_context)
 {
@@ -294,7 +296,7 @@ inline void configure_unpack_AB(
     // Clear context ID
     hal_lib::reset_config_context();
     // Auto TTSync is enabled by _llk_unpack_AB_init_, the only user of the single-context path, not here: other
-    // unpack ops configured through this function keep the production two-context handshake, which hangs under
+    // unpack ops configured through this function keep the two-context handshake, which hangs under
     // Auto TTSync (test_sdpa_custom_mm_mask_extent_restore).
 }
 
@@ -316,12 +318,6 @@ inline void set_unpacker_x_end()
         adc::set<x_end.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
     }
 }
-
-#ifndef HAL_PORT_UNPACK_TO_DEST_SEM_DEFINED
-#define HAL_PORT_UNPACK_TO_DEST_SEM_DEFINED
-// Shared with llk_math_common.h; whichever header is included first defines it.
-inline constexpr hal::sync::Semaphore UNPACK_TO_DEST_SEM = static_cast<hal::sync::Semaphore>(ckernel::semaphore::UNPACK_TO_DEST);
-#endif
 
 // Wait (on the unpacker) until math has freed dest for an unpack-to-dest tile.
 inline void wait_for_dest_available()

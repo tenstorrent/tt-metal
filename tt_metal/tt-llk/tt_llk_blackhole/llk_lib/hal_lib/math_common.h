@@ -22,6 +22,7 @@
 #include "hal/tensix_registers.h"
 #include "hal_lib/addr_mod.h"
 #include "hal_lib/move.h"
+#include "hal_lib/semaphores.h"
 
 using namespace ckernel::math;
 
@@ -32,14 +33,13 @@ namespace cfg  = hal::cfg;
 namespace sync = hal::sync;
 namespace rwc  = hal::counters::rwc;
 
-// ckernel::semaphore::MATH_PACK
 inline constexpr sync::Semaphore MATH_PACK_SEM = sync::Semaphore::S1;
 
 // ---------------------------------------------------------------------------------------------
-// Src zero-substitution flag (cmath_common.h). The tracking variables are the production ones.
+// Src zero-substitution flag: the tracking variables are ckernel::math's (cmath_common.h).
 // ---------------------------------------------------------------------------------------------
 
-// The zero-flag state helpers are production's ckernel::math ones (cmath_common.h): they issue no Tensix instruction
+// The zero-flag state helpers are ckernel::math's (cmath_common.h): they issue no Tensix instruction
 // besides the out-of-line writer's one RMWCIB, and tt-metal's copy_tile init calls ckernel::math::_configure_copy_zero_flag_state_
 // directly. hal_lib copies would put a second writer (and a second configurator) in every math kernel that also runs
 // a HAL init, and would drop the LLK_ZEROFLAG_OUTLINE noinline attribute that code-size-tight kernels (SDPA decode,
@@ -70,12 +70,7 @@ inline void set_disable_implied_srca_fmt()
     cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, V>();
 }
 
-// ckernel::semaphore::UNPACK_TO_DEST / MATH_DONE
-#ifndef HAL_PORT_UNPACK_TO_DEST_SEM_DEFINED
-#define HAL_PORT_UNPACK_TO_DEST_SEM_DEFINED
-// Shared with llk_unpack_common.h; whichever header is included first defines it.
-inline constexpr sync::Semaphore UNPACK_TO_DEST_SEM = sync::Semaphore::S2;
-#endif
+// UNPACK_TO_DEST_SEM, shared with the unpack thread, is in hal_lib/semaphores.h.
 inline constexpr sync::Semaphore MATH_DONE_SEM = sync::Semaphore::S7;
 
 // MOVD2B writes SrcB, so it is outside the Src auto-wait.
@@ -104,6 +99,13 @@ inline void math_unpack_to_dest_tile_ready()
     // t6_semaphore_get<MATH | WAIT_SFPU>(UNPACK_TO_DEST)
     sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
     sync::semaphore::get<UNPACK_TO_DEST_SEM>();
+}
+
+// Let the Matrix Unit clear SrcA and SrcB data-valid when it releases them.
+inline void enable_src_dvalid_clear()
+{
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
 }
 
 // SET_ABD_F: reset the A, B and D counters and the fidelity phase.
@@ -198,10 +200,12 @@ inline void set_dest_section_base()
     }
 }
 
-// Shared body of the three _llk_math_reconfig_data_format*_ functions (production repeats it inline).
+// Shared body of the three _llk_math_reconfig_data_format*_ functions.
 inline __attribute__((always_inline)) void reconfig_int8_math_enabled(const bool int8_math_enabled)
 {
-    // Only INT8_math_enabled is written here; it is FPU-only, so draining the FPU (MATH) suffices -- no WAIT_SFPU.
+    // Only INT8_math_enabled is written here; it is FPU-only (the SFPU never reads it, and on Blackhole SrcB
+    // format is inferred rather than rewritten here), so draining the FPU (MATH) suffices -- no WAIT_SFPU.
+    // (Wormhole's twin uses WAIT_SFPU because there the reconfig also rewrites the SFPU-read SrcB format.)
     sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::MathIdle>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::INT8_math_enabled, cfg::Sec::S0>(int8_math_enabled);
 }
