@@ -114,11 +114,11 @@ std::tuple<Tensor, Tensor> rfft(
         input_real.dtype() == tt::tt_metal::DataType::FLOAT32,
         "prim::rfft: fp32 only in v1.");
     TT_FATAL(
-        ttnn::experimental::prim::fft_stockham::is_pow2(N_logical) && N_logical >= 4096u && N_logical <= 8192u,
+        fft_stockham::is_pow2(N_logical) && N_logical >= 4096u && N_logical <= 8192u,
         "prim::rfft: N_logical={} must be pow-2 in [4096, 8192] (inner FFT must be SPL).",
         N_logical);
     TT_FATAL(
-        ttnn::experimental::prim::fft_stockham::is_pow2(B) && B >= 1u,
+        fft_stockham::is_pow2(B) && B >= 1u,
         "prim::rfft: B={} must be pow-2 >= 1.",
         B);
 
@@ -126,9 +126,9 @@ std::tuple<Tensor, Tensor> rfft(
     auto md = input_real.device()->get_mesh_device();
 
     // Inner SPL twiddles — reuse existing cache.
-    auto spl_plan = ttnn::experimental::prim::fft_stockham::get_cached_single_pass_large_plan(md, N_inner);
+    auto spl_plan = fft_stockham::get_cached_single_pass_large_plan(md, N_inner);
     // Outer unscramble twiddles — new cache.
-    auto outer_plan = ttnn::experimental::prim::fft_stockham::get_cached_outer_rfft_twiddles(md, N_logical);
+    auto outer_plan = fft_stockham::get_cached_outer_rfft_twiddles(md, N_logical);
 
     OperationType::tensor_args_t args{
         .input_real = input_real,
