@@ -17,7 +17,7 @@ source $P/harness/templates/chain/chainlib.sh
 mkdir -p $C $T/tmp
 M=$C/$N.done; rm -f "$M"
 CHAIN_STATE=$C/$N.state; CHAIN_LOG=$C/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
-FAIL=0
+FAIL=0; noleaf=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $C/$N.results; }
@@ -88,7 +88,14 @@ while :; do
     ttp note "task #1261 $N: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)" >> $C/$N.log 2>&1 || true
   fi
   ttp progress report result --key "$N.$k" "blx04 job $CHAIN_JOB_ID ($LABEL) exit $CHAIN_JOB_EXIT: $(state)" >> $C/$N.log 2>&1 || true
-  [ "$CHAIN_JOB_EXIT" != 0 ] || break
+  if [ "$CHAIN_JOB_EXIT" = 0 ]; then  # the job ended by itself: all kept, or the leaf job, or a plan that did not fit
+    [ ! -e $T/out/$LABEL/done ] || break
+    if grep -q 'not written' $T/out/$LABEL/stopped 2>/dev/null; then
+      noleaf=$((noleaf + 1))
+      [ $noleaf -lt 2 ] || { say "the leaf was not written in two jobs: it does not fit one job on this path; chain stops"; FAIL=14; break; }
+    fi
+    say "job $CHAIN_JOB_ID ended by itself, the plan not all kept$why: one more job goes on if a job is left"; continue
+  fi
   if [ "$CHAIN_JOB_EXIT" = 7 ]; then say "job $CHAIN_JOB_ID wrote the leaf or kept part of its plan: one more job renders the rest if a job is left"; continue; fi
   if [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_STATUS" = preempted ]; then
     say "job $CHAIN_JOB_ID ended by a preempt or a kill (status $CHAIN_JOB_STATUS exit $CHAIN_JOB_EXIT): retried once if a job is left"

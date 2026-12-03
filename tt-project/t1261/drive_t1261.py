@@ -68,6 +68,16 @@ MODEL = LABEL.split(".")[0]  # label = model[.variant]: the variant names the jo
 VARIANT = LABEL.split(".")[1] if "." in LABEL else ""
 LOAD_KEYS = tuple(os.environ.get("T1123S_LOAD_KEYS", "").split())
 OWN = os.environ.get("T1123S_OWN_LEAF") == "1"  # the converted transformer is our own: a miss converts and writes it
+# The leaf job ends by itself (13:29 PST 12-03 steer: no job that runs on to the test's clock). DEADLINE is 25 s before
+# that clock. The same stack's build (task 1197, blx04 job 440) is the measure for what the upload and the write need.
+LEAF_NEED = 255  # after the state read: the upload to the device and the write of the leaf
+LEAF_WRITE_NEED = 130  # before the write: the write alone
+
+
+class LeafEnd(BaseException):
+    """Our own leaf is published, or its write would not fit this job: the job ends here, by itself, and renders nothing."""
+
+
 KIND = next((k for k in ADAPTERS if MODEL.endswith(k)), "")  # "": a single file, no step adapter
 TREE = bool(KIND)
 # tt-metal main's start noise (task #1108, blx04 job 053, results.jsonl): (case with frame, seconds, seed) -> video, audio
@@ -170,6 +180,7 @@ def test_t1123s(mesh_device):
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1123S_", "TT_DIT_"))}
 
     cached = []
+    writing = []  # our own leaf is being converted and written in this load
     load0 = pm.cache.load_model
 
     def load(tt_model, **kw):  # a linked leaf is another owner's: read it, never write there; our own is written on a miss
@@ -189,6 +200,10 @@ def test_t1123s(mesh_device):
             state = get0()
             entry["read_s"] = round(time.time() - t2, 1)
             logger.info(f"T1123S transformer state read and converted in {entry['read_s']} s: {len(state)} tensors")
+            if time.time() + LEAF_NEED > DEADLINE:  # the upload and the write would not end before the test's clock: begin neither
+                logger.warning(f"T1123S leaf not written: {DEADLINE - time.time():.0f} s left to the job's own limit, {LEAF_NEED} s needed")
+                raise LeafEnd("not written: out of time after the state read")
+            writing.append(sub)
             return state
 
         kw["get_torch_state_dict"] = get
@@ -202,15 +217,37 @@ def test_t1123s(mesh_device):
         return out
 
     pm.cache.load_model = load  # stays for the whole process: a later reload must not write either
+    publish0, place0 = pm.cache._publish_cache, pm.cache._place_like_a_cache_hit
+
+    def publish(tt_model, cache_dir, *a, **kw):  # the write of our own leaf begins only with room to end before the test's clock
+        if OWN and writing and time.time() + LEAF_WRITE_NEED > DEADLINE:
+            logger.warning(f"T1123S leaf not written: {DEADLINE - time.time():.0f} s left to the job's own limit, {LEAF_WRITE_NEED} s needed")
+            raise LeafEnd("not written: out of time before the write")
+        return publish0(tt_model, cache_dir, *a, **kw)
+
+    def place(tt_model, cache_dir, key, *a, **kw):  # our own leaf is published: this job ends here; the next job reads it as a cache hit
+        if OWN and writing:
+            if not pm.cache._cache_is_complete(cache_dir, tt_model, key):
+                raise LeafEnd("not written: the published leaf does not read as complete")
+            (ROOT / "leaf.written").write_text(json.dumps({"written": True, "cache_dir": str(cache_dir), "job": JOB}) + "\n")
+            raise LeafEnd("written")
+        return place0(tt_model, cache_dir, key, *a, **kw)
+
+    pm.cache._publish_cache, pm.cache._place_like_a_cache_hit = publish, place
 
     common = dict(mesh_device=mesh_device, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
                   task="t2va", vae_output_type="yuv420", warmup=False, bucket_ladder=LADDER)
     t0 = time.perf_counter()
-    if TREE:
-        pipeline = MiniMaxH3TurboPipeline.create_pipeline(
-            **common, lora_path=ADAPTER, lora_strength=1.0, video_shift=ADAPTERS[KIND][0], audio_shift=ADAPTERS[KIND][1])
-    else:
-        pipeline = MiniMaxH3Pipeline.create_pipeline(**common)
+    try:
+        if TREE:
+            pipeline = MiniMaxH3TurboPipeline.create_pipeline(
+                **common, lora_path=ADAPTER, lora_strength=1.0, video_shift=ADAPTERS[KIND][0], audio_shift=ADAPTERS[KIND][1])
+        else:
+            pipeline = MiniMaxH3Pipeline.create_pipeline(**common)
+    except LeafEnd as e:  # the leaf job: nothing is rendered; the test returns, the fixture closes the device, python ends by itself
+        (ROOT / "stopped").write_text(f"leaf job: {e}; nothing rendered\n")
+        logger.info(f"T1123S leaf job over ({e}): this job ends by itself, the next job renders")
+        return
     load_s = round(time.perf_counter() - t0, 1)
     weights = pipeline._lowres_weights()
     requested = pipeline._requested_sol_schedule()

@@ -102,7 +102,7 @@ prc=${PIPESTATUS[0]}
 rm -f $DRV
 if [ $prc = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE '^=+ .*(failed|error|skipped)' run.last.log; then
   if [ -e $O/done ]; then echo "T1123S $LABEL: ok"; exit 0; fi
-  echo "T1123S $LABEL: the test passed but the plan is not all kept ($(cat $O/stopped 2>/dev/null)): resumable"; exit 7
+  echo "T1123S $LABEL: the test passed and the job ended by itself, the plan is not all kept ($(cat $O/stopped 2>/dev/null)): the next job goes on"; exit 0
 elif [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then
   echo "T1123S $LABEL: stopped by the clock or a signal (rc $prc): resumable"; exit 7
 elif grep -qE '^E +Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && ! grep -qE '^E +[A-Za-z.]*(Error|Exception)' run.last.log; then

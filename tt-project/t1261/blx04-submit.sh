@@ -18,6 +18,11 @@ CAP=600
 # every minute, so it waits here by itself.
 AHEAD=$(tt-device-mcp status 2> /dev/null | awk '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 ~ /^[0-9]+$/ && /tt-project\/t(1252|1253|1257|1260)\// { printf "%s ", $2 }')
 [ -z "$AHEAD" ] || { echo "t1261 line rule: job ${AHEAD% } of tasks 1252, 1253, 1257 or 1260 waits on blx04: ours is not submitted yet"; exit 75; }
+# Steer of 13:29 PST 12-03: no submit while a job of task #1253 runs either (its waiting jobs are covered above).
+RID=$(tt-device-mcp status 2> /dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }')
+if [ -n "$RID" ] && tt-device-mcp status -j "$RID" 2> /dev/null | grep -q 'tt-project/t1253/'; then
+  echo "t1261 line rule: job $RID of task 1253 runs on blx04: ours is not submitted yet"; exit 75
+fi
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 # At most one job of this task waits in blx04's queue; a running job of ours does not count.
 exec 9>> "$P/t1261/chains/.submit.lock"; flock -w 120 9 || { echo "t1261: another submit of this task is still in progress"; exit 75; }
