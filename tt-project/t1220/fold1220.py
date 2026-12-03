@@ -14,8 +14,8 @@ import stat8
 
 SRC = [Path("/home/smarton/fasth3/data/t1205/out/lxhc"), Path("/home/smarton/fasth3/data/t1205/tmp/chainmeas")]
 OUT = Path(os.environ.get("OUT", "/home/smarton/fasth3/private/lx-chain-runaway/t1205"))
-ARMS = ["a", "lev085", "lev10", "b06", "b09", "bf06", "c95", "c85", "d", "e9", "e3"]
-FROM_A = ("bf06", "lev085", "lev10")  # their clip 1 is arm a's clip 1
+ARMS = ["a", "lev085", "mlev085", "m", "lev10", "b06", "b09", "bf06", "c95", "c85", "d", "e9", "e3"]
+FROM_A = ("bf06", "lev085", "mlev085", "m", "lev10")  # their clip 1 is arm a's clip 1
 
 
 def source(arm, k, ext):

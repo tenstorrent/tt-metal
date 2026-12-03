@@ -1,0 +1,19 @@
+{
+ "time": "04:08",
+ "mlev085_ok": true,
+ "unsettled_why": "",
+ "mlev085": "not soft and not hard. Clip 8's last frame has clip 1's tone and about clip 1's edges (sheets/t1205-match-crops.jpg,\n  sheets/t1205-match-whole.jpg); as served's clip 8 beside it has dark outlines, a grainy wall and burnt whites. The softest moments are clip 3's\n  middle (D 0.94) and about frame 12 after each join: there the fur and the sign's letters are a little softer than in as served clip 1 at 1:1\n  (sheets/t1205-soft-crops.jpg). That shows in a side-by-side still, not as a soft clip. The scene itself drifts as in every arm (the camera\n  closes in over the 8 clips; same seeds).",
+ "lev085": "By the look its clip 8 has as served's hard contrast (darker outlines and shadows) with less of the grain.",
+ "m_verdict": "runs away (x1.92 by clip 4).",
+ "m": "By the look its clip 8 keeps clip 1's light tone but is as gritty as as served's (bristly fur, grainy wall).",
+ "limits": "The 0.85 target and the match\nwere run at one setting each, so the margin is not known (clip 8 reads 1.48 against the limit 1.6). The chain stays in one scene: a stream that\nmoves to a darker or more colourful scene would be pulled towards the first picture's tone (not tested). No serving or client code does the\npin-as-sent variant yet: task #1205's driver did it.",
+ "more_clips": "",
+ "dip": "for the pick (mlev085) D 1.16-1.43 at frame 0, 0.90-1.06 at frame 12 and\n    1.01-1.37 at frame 24; for lev085 1.25-1.43 at frame 0 and 0.83-1.10 at frame 12 (dip.txt).\n    With the treated picture as the pin (variant 1) task #1205 measures a join change of 3.2-4.7 for mlev085, over the limit 2.01: the pick is\n    variant (2) only.",
+ "lev085_short": "hard contrast like as served's, less grain",
+ "mlev085_short": "like clip 1; not soft (a little softer near frame 12 after a join)",
+ "m_short": "clip 1's tone, as gritty as as served's",
+ "risk": "In the stills of mlev085 (sheets/t1205-match-whole.jpg) the chain keeps the first picture's tone over the 8 clips and nothing looks pulled, but this chain never leaves its first scene: the risk is not tested.",
+ "flick": "mlev085's flicker stays flat over the 8 clips (sign 0.17-0.22 and leaves 0.23-0.33 from clip 3 on), where as served's, lev085's and m's grow in\nclips 7 and 8: the flicker growth follows the tone and detail drift together and only the pick stops it. Clip 2's peak (seed 45) is motion and\nis in every LightX2V arm.",
+ "line_time": "04:00 PST",
+ "W": "- Nothing is waited on for the pick.\n- blx04's line at 03:59 PST (task #1205's CHAIN-INTERIM.txt): task #1205's chain jobs have ended; job 410 (quad's) runs since 03:57 PST. This task\n  submitted nothing to blx04 and sent no request to a serving box.\n- Not run by anyone: level 1.0 on blx04 (no clip of arm lev10); the pick on a second start picture, past 8 clips or at another target than 0.85;\n  the pick inside serving or a stream client. An arm for these goes to task #1205 as a note; the serving proposal is part of task #1205's remedy\n  note to sulphur (coordinator, 03:21 PST), not of this task."
+}
