@@ -855,6 +855,77 @@ def test_switch_halos_dropped_at_release_and_after_warm(env):
     assert dropped and set(dropped) == {7}  # (every warm request's release + once after the warm)
 
 
+def test_park_unpark_round_robin_on_one_slot(env, monkeypatch, expect_error):
+    """coordinator 12-03 ~17:45Z (sched's Phase B: rr, quantum, MAX_PARTIAL 0, one P slot): B's begin parks the partial A at its chunk end c
+    (A's part-A window carries at c through the store = rel7's rings + the switch halos, the store's binding finished, the tail's empty
+    binding dropped, the slot freed); A's next piece unparks it and parks B: the store bound at c (write_from = c: the views rebuilt),
+    P's Engram history seeded to c, the part-A carry loaded with rows None (the switch halos: exact), the chunk at c and the next eager.
+    Both requests end with their own first tokens; the halos stay through a park and go at the release; an abort of a parked request
+    drops them; a request inside the zone or with an image chunk is never parked (no free P slot, with the reason)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
+
+    monkeypatch.setenv("PONE_WIRE_RESUME", "1")
+    ft, m, p, st, tl, be = mk()
+    st.resume_ok = lambda: True
+
+    class Halos:
+        def __init__(self):
+            self.held = {}
+
+    sh = st.switch_halos = Halos()
+    puts, calls = [], []
+    put0 = st.put_carry
+
+    def put_carry(L, rows, end, order="natural"):
+        puts.append((st.binding.user, int(L), int(end)))
+        sh.held[(st.binding.user, int(L))] = int(end)  # (the store saves the switch halo in put_carry)
+        return put0(L, rows, end, order)
+
+    st.put_carry = put_carry
+    p.seed_history = lambda slot, tokens, h, *a: calls.append(("seed", slot, int(h)))
+    p.carry_restored = lambda store, slot, part, h, layers, rows=None: calls.append(("load", slot, part, int(h), list(layers), rows))
+    p.runtime.ptraces = "pt"
+    part_a = [L for L in part_layers()["A"] if L in p.runtime.layer_ids]
+    pp = pp_of(be)
+    nA, nB = 3 * CH + 4000, 2 * CH + 3700
+    tA, tB = toks(1, nA), toks(2, nB)
+    plan = {u: [min(e, n) for e in PW.piece_ends(n, be.R, chunk=CH)] for u, n in ((1, nA), (2, nB))}
+    tok, rid, lo = {1: tA, 2: tB}, {1: "A", 2: "B"}, {1: 0, 2: 0}
+    out = {}
+    order = [1, 2, 1, 2, 1, 2, 1, 1]  # (rr, quantum 1 piece)
+    for u in order:
+        if lo[u] >= int(tok[u].numel()):
+            continue
+        hi = plan[u][[i for i, e in enumerate(plan[u]) if e > lo[u]][0]]
+        n = int(tok[u].numel())
+        got = pp.run([(u, tok[u], lo[u], hi)], {u: n}, {u: hi == n}, {u: rid[u]}, None, False)
+        if hi == n:
+            out[u] = got[u]
+        lo[u] = hi
+    assert out[1][0] == 1000 + nA % 997 and out[2][0] == 1000 + nB % 997
+    assert be.stats["parks"] >= 2 and be.stats["unparks"] >= 2 and be.parked == {} and be.free_slots == [0]
+    a1 = plan[1][0]  # (A parked at its first piece end, by B's begin)
+    assert [(u, L, e) for u, L, e in puts if u == 1 and e == a1] == [(1, L, a1) for L in part_a]  # (part A only at the park)
+    assert ("seed", 0, a1) in calls and ("load", 0, "A", a1, part_a, None) in calls
+    assert be.stats["resume_eager_chunks"] >= 2 * 2
+    assert not any(k[0] in (1, 2) for k in sh.held)  # (released: their halos gone)
+    # an abort of a parked request: its halos go, its parked state goes
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "A2"}, None, False)
+    pp.run([(2, tB, 0, CH)], {2: nB}, {2: False}, {2: "B2"}, None, False)
+    assert 1 in be.parked and any(k[0] == 1 for k in sh.held)
+    pp.abort(1)
+    assert 1 not in be.parked and not any(k[0] == 1 for k in sh.held)
+    pp.abort(2)
+    # never parked: an image request (its VisionP state), with the reason in the error
+    pp.run([(1, tA, 0, CH)], {1: nA}, {1: False}, {1: "A3"}, None, False)
+    be.req[1].img = True
+    with expect_error(RuntimeError, "no free P slot"):
+        be.begin(2, "B3", 0, nB, False)
+    assert be.can_park(1).startswith("an image request")
+    pp.abort(1)
+    assert be.free_slots == [0] and be.parked == {}
+
+
 def test_snapshot_at_n_scratch_and_final_only_snapshots(env, monkeypatch):
     """PONE_STORE_SNAP_AT=n: the backend allocates the scratch at construction (before rel7's captures) and hands it to every final carry;
     PONE_WIRE_SNAP_FINAL=1: a zone chunk that is not the final one runs with P's _snapshot replaced by a no-op, every other chunk with P's own

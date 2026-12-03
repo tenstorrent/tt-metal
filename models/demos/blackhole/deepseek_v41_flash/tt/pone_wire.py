@@ -341,6 +341,8 @@ class _Req:
         "tail_bound",
         "start",
         "carry_b",
+        "eager_left",
+        "img",
     )
 
     def __init__(self, rid, slot, total, nocommit, start=0):
@@ -355,6 +357,10 @@ class _Req:
         self.t0, self.tail_bound = time.perf_counter(), False
         # (the request's start, 0 in Phase A; carry_b: h when the APC restored the decoder layers' carry (part B) at h, apc row 6)
         self.start, self.carry_b = int(start), None
+        # (chunks left to run EAGER: a resumed request's chunk at h and the next (PONE_WIRE_RESUME_EAGER_CHUNKS), also after an unpark;
+        # img: an image chunk ran (never parked))
+        self.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2")) if int(start) > 0 else 0
+        self.img = False
 
 
 class PoneBackend:
@@ -402,6 +408,7 @@ class PoneBackend:
         # (P's decoder layers 20-39 built: the zone flags of DECODER_SKIP=exact; none (the ladder's rungs): every chunk runs every layer)
         self.decoder = bool(getattr(p.model, "decoder", None))
         self.req = {}
+        self.parked = {}  # (user -> its _Req, P slot given up at a chunk end: park / unpark, coordinator 12-03 ~17:45Z)
         self.last_slot = {}
         self.done = {}
         self.last = {}
@@ -443,11 +450,9 @@ class PoneBackend:
         h = start if (start > 0 and self.resume_ok()) else 0
         if start > 0 and h == 0:
             self.log(f"pone wire: request {rid} on user {u} asked to start at {start}: Phase A computes it from 0")
-        if not self.free_slots:
-            busy = {b: r.rid for b, r in self.req.items()}
-            raise RuntimeError(
-                f"pone wire: no free P slot for request {rid} (user {u}): Phase A runs {self.slots} request(s) in prefill at a time, busy {busy}"
-            )
+        if u in self.parked:
+            raise RuntimeError(f"pone wire: user {u} begins request {rid} while its request {self.parked[u].rid} is parked")
+        self._free_a_slot(u, rid)
         maxp = int(self.p.runtime.config.max_seq_len)
         if total > maxp:
             raise ValueError(f"pone wire: request {rid} has {total} tokens, P is built for {maxp} (P7_P_MAXSEQ)")
@@ -486,6 +491,8 @@ class PoneBackend:
 
         tt = self.tt
         u, lo, hi = int(user), int(lo), int(hi)
+        if u in self.parked:  # (its next piece: P's slot back, the request re-bound at its position)
+            self._unpark(u, tokens, lo)
         r = self.req.get(u)
         if r is None:
             raise RuntimeError(f"pone wire: chunk [{lo}, {hi}) of user {u} with no request bound (begin first)")
@@ -524,11 +531,7 @@ class PoneBackend:
             self.stats["snap_skipped_chunks"] = self.stats.get("snap_skipped_chunks", 0) + 1
         # (a resumed request's chunk at h and the one after it run EAGER, PONE_WIRE_RESUME_EAGER_CHUNKS (default 2): each layer's window
         # carry class at a resume (masked carry / rtail_end) is a host choice a capture would bake in; until perf-trace keys it)
-        pt_off = (
-            r.start > 0
-            and r.chunks < int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
-            and getattr(rt, "ptraces", None) is not None
-        )
+        pt_off = r.eager_left > 0 and getattr(rt, "ptraces", None) is not None
         pt_saved = rt.ptraces if pt_off else None
         if pt_off:
             rt.ptraces = None
@@ -568,6 +571,8 @@ class PoneBackend:
             self._engram(u, ids, lo, hi, vis)
         r.pos = hi
         r.chunks += 1
+        r.eager_left = max(0, r.eager_left - 1)
+        r.img = r.img or vis is not None
         self.stats["chunks"] += 1
         self.stats["zone_chunks"] += last is None
         ev = tt.record_event(self.md, 0)
@@ -605,7 +610,7 @@ class PoneBackend:
             kept.add(a)
             self.tt.deallocate(t)
 
-    def carries(self, u, r):
+    def carries(self, u, r, n=None, layers=None):
         """every built layer's window rows [n - 128, n) -> rel7's rings of user u (the store's put_carry: ring slots p % R, the rest zeroed).
         The rows come from the store's ``final_carry`` (ssinghal/pone-store 94bb72edbf3, PONE_STORE_CARRY_SRC, composed auto): the served
         snapshot by one page copy when it holds exactly [n - 128, n) (n a multiple of 64), else the ring gathered over the mesh + one select
@@ -616,13 +621,14 @@ class PoneBackend:
         fc = self._final_carry or store_api.final_carry
         src = store_api.carry_source()
         st = self.p.runtime.state(self.p.kv, r.slot)
-        n = r.total
+        n = r.total if n is None else int(n)  # (a park: the carry at the request's position)
+        layers = list(self.p.runtime.layer_ids) if layers is None else [int(L) for L in layers]
         if store_api.carry_batch_on() and getattr(self.store, "carry_all", None) is not None:
             # (PONE_STORE_CARRY_BATCH=1: every layer's rows into the store's carry_all at block carry_index(L) (= k: attached in
             # layer_ids order), then ONE put_carries; fc keeps snapshot_n with this layer's scratch batch)
             orders = store_api.final_carries(
                 st.window,
-                list(self.p.runtime.layer_ids),
+                layers,
                 n,
                 self.store,
                 src,
@@ -634,7 +640,9 @@ class PoneBackend:
             for order in orders.values():
                 self.stats[f"carry_{order}"] = self.stats.get(f"carry_{order}", 0) + 1
             return
-        for k, L in enumerate(self.p.runtime.layer_ids):
+        kof = {int(L): k for k, L in enumerate(self.p.runtime.layer_ids)}  # (block k = layer k's scratch batch)
+        for L in layers:
+            k = kof[int(L)]
             wc = st.window[L]
             rows, order, owned = fc(wc, n, self.store, src, scratch=self.snap_scratch, batch=k)
             try:
@@ -691,6 +699,111 @@ class PoneBackend:
             self.free_slots.append(r.slot)
             self.free_slots.sort()
 
+    # ---- park / unpark (coordinator 12-03 ~17:45Z: rr with MAX_PARTIAL 0 on one P slot) ------------------------------------------------------
+    def can_park(self, u):
+        """-> None when user u's request can give up its P slot at its position, else why not: a partial text request (no tail zone bound,
+        no image chunk), not final, Phase B with the store's switch halos attached (the exact carry at the park point)"""
+        r = self.req.get(int(u))
+        if r is None:
+            return "no request"
+        if r.pos >= r.total or int(u) in self.done:
+            return "final"
+        if r.zone_lo is not None:
+            return "inside the tail zone"
+        tr = getattr(self.tail, "req", None) if r.tail_bound else None
+        if tr is not None and (tr.get("tap_chunks") or tr.get("cs")):
+            return "the tail holds taps / prev_cs of this request"
+        if r.img:
+            return "an image request (its VisionP state is not parked)"
+        if not self.resume_ok():
+            return "not Phase B (resume_ok False)"
+        if getattr(self.store, "switch_halos", None) is None:
+            return "no switch halos (PONE_STORE_SWITCH_HALO)"
+        return None
+
+    def _free_a_slot(self, u, rid):
+        """a P slot for user u's request: a free one, else the slot of a partial request parked first (one at most; the oldest binding)"""
+        if self.free_slots:
+            return
+        why = {}
+        for v in sorted(self.req, key=lambda b: self.req[b].t0):
+            why[v] = self.can_park(v)
+            if why[v] is None:
+                self.park(v)
+                return
+        busy = {b: (r.rid, why.get(b)) for b, r in self.req.items()}
+        raise RuntimeError(
+            f"pone wire: no free P slot for request {rid} (user {u}): {self.slots} P slot(s), busy (rid, why not parked) {busy}"
+        )
+
+    def park(self, u):
+        """user u's partial request gives up its P slot at its position c (a chunk end): its window carries at c through the store
+        (put_carry(s): rel7's rings + the switch halos, exact bf16), the store's binding finished, the slot freed. Nothing on the device is
+        lost: the store holds [0, c) (pool, key slabs), the halos hold the window; ``_unpark`` binds it again at c."""
+        u = int(u)
+        why = self.can_park(u)
+        if why is not None:
+            raise RuntimeError(f"pone wire: user {u} cannot park: {why}")
+        r = self.req.pop(u)
+        t0 = time.perf_counter()
+        try:
+            self.carries(u, r, n=r.pos, layers=self._part_a())
+            self.store.finish()
+            if r.tail_bound:  # (nothing tapped yet (can_park): the binding goes, the next chunk binds the tail again)
+                self.tail.req = None
+                r.tail_bound = False
+        finally:
+            self.p.runtime.keep_last_out = False
+            self._drop_last_out()
+            if r.slot not in self.free_slots:
+                self.free_slots.append(r.slot)
+                self.free_slots.sort()
+        self.parked[u] = r
+        self.stats["parks"] = self.stats.get("parks", 0) + 1
+        self.stats["host_ms_park"] = self.stats.get("host_ms_park", 0.0) + 1e3 * (time.perf_counter() - t0)
+        self.log(f"pone wire: parked user {u} (request {r.rid}) at {r.pos} of {r.total}")
+
+    def _part_a(self):
+        """the layers with a window carry at a chunk end outside the zone (p_apc.part_layers "A", the built ones; every built layer without
+        P's decoder): what a park saves and an unpark loads (the decoder layers run only in the zone, their carry there is masked)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import part_layers
+
+        built = [int(L) for L in self.p.runtime.layer_ids]
+        if not self.decoder:
+            return built
+        a = set(part_layers()["A"])
+        return [L for L in built if L in a]
+
+    def _unpark(self, u, tokens, lo):
+        """the parked request of user u back on a P slot at its position c (lo): the store bound at c (write_from = c: the views
+        rebuilt), P's Engram history [0, c) seeded, the window carry of the part-A layers loaded from the switch halos (store_api.
+        load_window_carry with rows None: exact), the chunk at c and the next eager (as a resume)"""
+        r = self.parked[u]
+        if int(lo) != r.pos:
+            raise RuntimeError(f"pone wire: parked user {u} (request {r.rid}) is at {r.pos}, its next chunk starts at {lo}")
+        t0 = time.perf_counter()
+        self._free_a_slot(u, r.rid)
+        self.parked.pop(u)
+        slot = self.free_slots.pop(0)
+        try:
+            self.store.bind(u, None, r.pos, r.total, True)
+        except BaseException:
+            self.free_slots.insert(0, slot)
+            self.parked[u] = r
+            raise
+        r.slot = slot
+        self.req[u] = r
+        self.last_slot[u] = slot
+        try:
+            self.p.seed_history(slot, tokens, r.pos)
+            self.p.carry_restored(self.store, slot, "A", r.pos, self._part_a())
+        except BaseException:
+            self.drop(u)
+            raise
+        r.eager_left = int(os.environ.get("PONE_WIRE_RESUME_EAGER_CHUNKS", "2"))
+        self.stats["unparks"] = self.stats.get("unparks", 0) + 1
+        self.stats["host_ms_unpark"] = self.stats.get("host_ms_unpark", 0.0) + 1e3 * (time.perf_counter() - t0)
+
     def _drop_halos(self, u):
         """store 17:25Z (a latent wrong output): a user's switch halos never outlive its request (finish, abort, preempt: every _release;
         and the warm user's after warm), so no later request of that user id loads another request's window rows at a matching h. Store's
@@ -734,6 +847,11 @@ class PoneBackend:
         """
         u = int(user)
         self.resolve(self.done.pop(u, None))  # (a pending read's host copies must land before they go)
+        if u in self.parked:  # (an abort of a parked request: nothing bound, its halos go)
+            self.parked.pop(u)
+            self.stats["aborts"] += 1
+            self._drop_halos(u)
+            return
         r = self.req.get(u)
         if r is None:
             return
@@ -884,6 +1002,7 @@ class PoneBackend:
         before rel7's first capture. Nothing is published. -> seconds."""
         t0 = time.perf_counter()
         m = self.m
+        park_warm = sizes is None  # (the boot warm parks and unparks its first request once: those programs before rel7's captures)
         if sizes is None:
             from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
 
@@ -919,6 +1038,9 @@ class PoneBackend:
                     finally:
                         if armed:
                             self.tap_disarm(user)
+                    if park_warm and hi < n and self.can_park(user) is None:
+                        self.park(user)  # (the next chunk unparks it: bind at hi, the halos' load, Engram seed)
+                        park_warm = False
                     lo = hi
                 self.first([user], False)
                 m.release_user(user)
