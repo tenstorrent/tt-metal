@@ -209,7 +209,7 @@ ninja install # Installs to build directory by default, required for Python envi
 
 **riscv64 hosts (experimental)**
 
-The host library builds on 64-bit RISC-V Linux. Tested on two 8-core boards: an UltraRISC UR-CP100 (rv64gc + Zb*, openKylin 2.0, gcc 14, cmake 3.28, mold) and a SpacemiT K3 (rv64gc + RVV 1.0 at VLEN 256, openKylin 3.0, gcc 15). Only the Debian-family package path in `install_dependencies.sh` has been extended for riscv64; the Red Hat branch is unchanged, so on a dnf/yum riscv64 distribution the dependencies have to be installed by hand. Differences from x86_64/aarch64:
+The host library builds on 64-bit RISC-V Linux. Tested on two 8-core boards: an UltraRISC UR-CP100 (rv64gc + Zb*, openKylin 2.0, gcc 14) and a SpacemiT K3 (rv64gc + RVV 1.0 at VLEN 256, openKylin 3.0, gcc 15). Only the Debian-family package path in `install_dependencies.sh` has been extended for riscv64; the Red Hat branch is unchanged, so on a dnf/yum riscv64 distribution the dependencies have to be installed by hand. Differences from x86_64/aarch64:
 
 - There is no prebuilt SFPI (the RISC-V device cross-compiler) for riscv64, so the first configure builds it from source via `tt_metal/sfpi-info.sh BUILD` (~10 CPU-hours, about 2.5 h wall-clock at `-j8` on this board; log in `runtime/sfpi-build.log`, result cached as `runtime/sfpi_<ver>_riscv64_<distro>.txz`). `install_dependencies.sh` installs the GCC build prerequisites (gmp/mpc/mpfr/expat, texinfo, flex, bison, ...) on such hosts.
 - The Tracy WASM profiler viewer is skipped because emsdk has no riscv64 binaries; the Tracy client and CLI tools still build. The default follows the build host and can be overridden with `build_metal.sh --tracy-wasm-viewer ON|OFF` (`-DTT_BUILD_TRACY_WASM_VIEWER`).
