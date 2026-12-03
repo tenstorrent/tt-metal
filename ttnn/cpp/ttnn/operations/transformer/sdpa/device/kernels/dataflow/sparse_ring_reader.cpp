@@ -154,7 +154,8 @@ void kernel_main() {
     // Slots 24, 25, 27-29 are KV-cache, KV-pad rotation, latent V, attention sink and sliding window (all off).
     constexpr uint32_t NHV = get_compile_time_arg_val(26);
     constexpr bool v_shares_k_buffer = false;
-    constexpr bool enable_kv_chains = true;
+    // Head-group K/V chains: on unless the host turned them off (TT_SPARSE_RING_KV_CHAINS=0).
+    constexpr bool enable_kv_chains = get_named_compile_time_arg_val("kv_chains") == 1;
     constexpr uint32_t gathered_padded_Nt = get_compile_time_arg_val(30);
     // Slots 31-35 are the trace metadata and joint-token fields (unused).
     // MHA only (validated on the host): no GQA grouped chains.
