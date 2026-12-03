@@ -177,3 +177,58 @@ def test_window_carry_pattern_in_the_key():
     assert ka.win == a and kb.win == b and ka != kb
     key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, win_sig=None, **ok)
     assert key is None and why == "window cache state unknown"
+
+
+def test_runtime_size_lanes_swap_and_restore(expect_error):
+    """pone M1: DS41PrefillRuntime.as_size swaps the per-size members (model, geometry, run params, gap feed, slot states, the
+    pinned ids input) for the body and restores the main ones; what the body made (a slot state) stays the lane's; the main
+    size or None swaps nothing; an unknown size refuses; lanes do not nest"""
+    import types
+
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    rt = object.__new__(AD.DS41PrefillRuntime)
+    main = dict(
+        model="m5120",
+        geo="g5120",
+        config=types.SimpleNamespace(chunk_size=5120),
+        gap_feed=None,
+        _states={},
+        _ptrace_ids="i5120",
+    )
+    for k, v in main.items():
+        setattr(rt, k, v)
+    rt._lane, rt._lanes = None, {}
+    rt._lanes[1024] = dict(
+        model="m1024",
+        geo="g1024",
+        config=types.SimpleNamespace(chunk_size=1024),
+        gap_feed=None,
+        _states={},
+        _ptrace_ids="i1024",
+    )
+    assert rt.sizes() == [5120, 1024]
+    with rt.as_size(1024):
+        assert (rt.model, rt.geo, rt.config.chunk_size, rt._ptrace_ids, rt._lane) == (
+            "m1024",
+            "g1024",
+            1024,
+            "i1024",
+            1024,
+        )
+        rt._states[("kv", 0)] = "state1024"
+        with rt.as_size(1024):  # (the lane already in: no swap)
+            assert rt.model == "m1024" and rt._lane == 1024
+        with expect_error(AssertionError, "inside as_size"):
+            with rt.as_size(2048):
+                pass
+    assert (rt.model, rt.geo, rt.config.chunk_size, rt._ptrace_ids, rt._lane) == ("m5120", "g5120", 5120, "i5120", None)
+    assert rt._states == {} and rt._lanes[1024]["_states"] == {("kv", 0): "state1024"}
+    with rt.as_size(5120):
+        assert rt.model == "m5120"
+    with rt.as_size(None):
+        assert rt.model == "m5120"
+    with expect_error(ValueError, "not served"):
+        with rt.as_size(3072):
+            pass
+    assert rt._lane is None and rt.model == "m5120"

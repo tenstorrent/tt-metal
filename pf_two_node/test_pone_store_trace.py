@@ -19,6 +19,7 @@ PONE_STORE_KEY_IDS, P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 
@@ -66,10 +67,15 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     if os.environ.get(settings.env_name("ENGRAM_TABLE")) is None:
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
-    cap = NCH * chunk
+    # (pone M1: ST_SIZE = the request's chunk size, a lane of a multi-size P (PONE_P_SIZES) when it is not the main one)
+    size = int(os.environ.get("ST_SIZE", str(chunk)))
+    cap = NCH * size
+    # (ST_SEQ_SIZES: the sizes whose lcm sets max_seq, so a single-size reference run and a multi-size run share every shape)
+    seq_sizes = os.environ.get("ST_SEQ_SIZES", "") + "," + os.environ.get("PONE_P_SIZES", "")
+    lcm = math.lcm(chunk, size, *[int(x) for x in seq_sizes.split(",") if x.strip()])
     # (a whole number of chunks, a multiple of 4 of them: PONE_P_TRACE_HIST=full gathers every source's whole capacity, rows a
     #  chip = chunks x stripe / ratio, which must be a multiple of 32 for ckv_bfp4_rows: 3072 with 43 chunks gave 2064)
-    max_seq = -(-max(cap + chunk, 131072) // (4 * chunk)) * 4 * chunk
+    max_seq = -(-max(cap + chunk, 131072) // (4 * lcm)) * 4 * lcm
     if os.environ.get("PT_ART"):  # (the runtime loads its own spec: the art override there too)
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
 
@@ -87,7 +93,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
     settings.refresh()
     rt = P.runtime
     d = SD._D(md, maxseq=max_seq, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(cap + 256) // 128))
-    store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
+    store = PS.PagedPStore(d, chunk_sizes=tuple(sorted({P.chunk, size})))
     store.warm()
     user, mrow = SD.USER, SD.USER // SD.U
     hdr = dict(
@@ -121,7 +127,8 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         )
         cols = d.gather(rr, mrow)
         out["store_rings"] = torch.stack([cols[c] for c in range(len(cols))])
-        st = rt.state(P.kv, 0)
+        with P.as_size(size):  # (the request's size: that lane's slot state)
+            st = rt.state(P.kv, 0)
         for i, c in st.window.items():
             r = getattr(c, "ring", None)
             if r is not None and getattr(r, "t", None) is not None:
@@ -130,7 +137,7 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
 
     def run(name, rid):
         tw = time.time()
-        tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user)
+        tm = P.prefill_store(rid, ids[: cap + 1], cap, store, user=user, size=size)
         ttnn.synchronize_device(md)
         wall = round((time.time() - tw) * 1e3 / NCH, 2)
         sn = snap()
@@ -228,6 +235,21 @@ def test_pone_store_trace(mesh_device, device_params, monkeypatch):
         e1, _ = run("E1", 7500)
         e2, rec["eager_ms"] = run("E2", 7501)
         rec["eager_deterministic"] = diff(e1, e2)
+        ref_mode = os.environ.get("ST_REF_MODE", "")
+        if ref_mode:  # (pone M1: a lane vs a single-size build of the same size, across two processes: item hashes)
+            import hashlib
+
+            hp = os.path.join(os.environ["ST_REF_DIR"], f"st_ref_{size}_{NCH}.json")
+            hs = {k: hashlib.sha256(bits(v).numpy().tobytes()).hexdigest() for k, v in e2.items()}
+            if ref_mode == "save":
+                os.makedirs(os.path.dirname(hp), exist_ok=True)
+                with open(hp, "w") as f:
+                    json.dump(hs, f)
+                rec["ref_saved"] = hp
+            else:
+                ref = json.load(open(hp))
+                bad = sorted(k for k in ref if hs.get(k) != ref[k])
+                rec["vs_single_size"] = dict(equal=not bad and set(ref) == set(hs), differ=bad[:24], n=len(ref))
         rt.enable_ptraces()
         rt.ptrace_capture = True
         t1, rec["t1_ms"] = run("T1", 7502)

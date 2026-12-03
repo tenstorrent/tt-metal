@@ -31,20 +31,24 @@ def install(runtime, verify=None):
     orig_host_ids = runtime._host_ids
     orig_pc = runtime.prefill_chunk
     k_verify = int(os.environ.get("P_IDS_VERIFY", "0")) if verify is None else int(verify)
-    chunk = runtime.config.chunk_size
 
     def host_ids(inp, start, end):
         ids = ctx.ids
         if ctx.disabled or ids is None or end > len(ids) or end <= start:
             return orig_host_ids(inp, start, end)
-        nat = natural_ids(ids, start, end, chunk)
+        nat = natural_ids(
+            ids, start, end, int(runtime.config.chunk_size)
+        )  # (at call time: pone M1 lanes swap the config)
         if ctx.verified < k_verify:
             ctx.verified += 1
             ref_t = orig_host_ids(inp, start, end)
             ref = np.asarray(ref_t)
             if not np.array_equal(ref.astype(np.int64), nat):
                 bad = np.nonzero(ref.astype(np.int64) != nat)[0]
-                print(f"PQ IDS_FROM_REQ MISMATCH: ids differ from the device read-back at start={start} end={end}: {len(bad)} positions, first {bad[:5].tolist()}; falling back to the read-back for the rest of the run", flush=True)
+                print(
+                    f"PQ IDS_FROM_REQ MISMATCH: ids differ from the device read-back at start={start} end={end}: {len(bad)} positions, first {bad[:5].tolist()}; falling back to the read-back for the rest of the run",
+                    flush=True,
+                )
                 ctx.disabled = True
                 return ref_t
         try:

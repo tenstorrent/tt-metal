@@ -324,22 +324,97 @@ class DS41PrefillRuntime:
         self._ptrace_ids = None  # the persistent embedding ids input [SP, chunk / SP] uint32 (pinned)
         self._ptrace_books = {}  # key -> _HostBook: the host bookkeeping a chunk of that key does (recorded at capture)
         self.ptrace_why = {}  # reason -> count of chunks that ran eager (host bookkeeping)
+        # pone M1 (audit_trace.md §10, PONE_P_SIZES): sibling chunk sizes, each a lane of the per-size members (add_size); empty:
+        # one size, the path before
+        self._lanes = {}  # chunk -> {member: value}
+        self._lane = None  # the chunk size whose members are swapped in (as_size), None: the main size
+
+    # ------------------------------------------------------------------ pone M1: multi-size lanes
+    _LANE_MEMBERS = ("model", "geo", "config", "gap_feed", "_states", "_ptrace_ids")
+
+    def add_size(self, chunk: int) -> None:
+        """pone M1: serve chunk size ``chunk`` too (load time, before rel7's first capture), as a lane: the main model's sibling
+        (TtDS41Model.build_size: its own geometry, tables and buffers, every weight shared), its window geometry, run params and
+        slot states. A request runs ONE size end to end (its slot state is that size's: stripe-cyclic per chunk); the caller
+        passes that size's KV caches (allocate_kv_cache at that chunk) and ``chunk_size`` to prefill_chunk / compile."""
+        import dataclasses
+
+        from models.demos.common.bringup.testing.contract import gap_feed
+
+        from ..attention import WindowGeometry
+
+        c, main = int(chunk), int(self.config.chunk_size)
+        assert self._lane is None, "add_size inside as_size"
+        assert c != main and c not in self._lanes, (c, main, sorted(self._lanes))
+        m = int(self.config.max_seq_len)
+        assert m % c == 0, (m, c)
+        self._lanes[c] = dict(
+            model=self.model.build_size(c),
+            geo=WindowGeometry(self.mesh_device, c),
+            config=dataclasses.replace(self.config, chunk_size=c),
+            gap_feed=gap_feed(self.layer_ids, m, c),
+            _states={},
+            _ptrace_ids=None,
+        )
+        if self.ptraces is not None:  # (enable_ptraces ran before: this size's pinned ids input too)
+            with self.as_size(c):
+                self._alloc_ptrace_ids()
+
+    def sizes(self) -> list:
+        return [int(self.config.chunk_size)] + sorted(self._lanes, reverse=True)
+
+    def as_size(self, chunk):
+        """Context: the per-size members of lane ``chunk`` swapped in for the body (None or the main size: no swap)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            c = None if chunk is None else int(chunk)
+            if c is None or c == int(self.config.chunk_size):  # (the size already in: the main one, or this lane)
+                yield self
+                return
+            assert self._lane is None, f"as_size({c}) inside as_size({self._lane})"
+            if c not in self._lanes:
+                raise ValueError(f"chunk size {c}: not served (sizes {self.sizes()}; add_size at load)")
+            lane = self._lanes[c]
+            saved = {k: getattr(self, k) for k in self._LANE_MEMBERS}
+            for k in self._LANE_MEMBERS:
+                setattr(self, k, lane[k])
+            self._lane = c
+            try:
+                yield self
+            finally:
+                for k in self._LANE_MEMBERS:  # (the lane keeps what the body made: slot states, the ids input)
+                    lane[k] = getattr(self, k)
+                    setattr(self, k, saved[k])
+                self._lane = None
+
+        return ctx()
 
     # ------------------------------------------------------------------ pone perf-trace: P chunk traces
     def enable_ptraces(self, graph_check: bool = False) -> None:
         """Allocate what the traced path needs (load / boot time, before any capture and before rel7's captures: a
         persistent allocation): the trace set and the persistent embedding ids input. Then ``ptrace_capture = True``
         while the boot's capture pass runs (after rel7's last capture), ``ptraces.freeze()`` after it."""
-        import torch
-
-        from .. import ccl, chunk_scalars
+        from .. import chunk_scalars
         from ..p_trace_set import PTraceSet
 
-        ttnn, model = self._ttnn, self.model
         if self.ptraces is not None:
             return
         self.ptraces = PTraceSet(self.mesh_device, cs=chunk_scalars.instance(self.mesh_device))
         self.ptraces.graph_check = bool(graph_check)
+        self._alloc_ptrace_ids()
+        for c in sorted(self._lanes):  # (pone M1: every size's own pinned ids input)
+            with self.as_size(c):
+                self._alloc_ptrace_ids()
+
+    def _alloc_ptrace_ids(self) -> None:
+        """the current size's persistent embedding ids input (pinned; a persistent allocation: load time)"""
+        import torch
+
+        from .. import ccl
+
+        model = self.model
         self._ptrace_ids = model._host_emb_ids(torch.zeros(model.chunk, dtype=torch.int64))
         ccl.pin(self.mesh_device, self._ptrace_ids)  # (embed's dealloc leaves it alone)
 
@@ -608,7 +683,7 @@ class DS41PrefillRuntime:
                 g = self.config.first_layer_idx + k
                 sink.layers_completed(g, g + 1, slot, start, end)
 
-    def compile(self, kv_cache: DS41KvCaches) -> None:
+    def compile(self, kv_cache: DS41KvCaches, chunk_size=None) -> None:
         """Warm the programs once in slot 0 (junk KV there; a request reads only rows it wrote itself): one cold full
         chunk. POS_DYNAMIC=off: other starts compile on first use. POS_DYNAMIC=on (MB.2, rule 20: no program is built
         on the request path after warm-up): every per-chunk value is a runtime value, so the programs depend only on
@@ -616,6 +691,11 @@ class DS41PrefillRuntime:
         its tail gathered) and its pulled-back partial last chunk (start c + m, not chunk-aligned: two chunk periods,
         the window region path; end 2c + m', its cap below it: the partial masks and the snapshot at a cap; under
         DECODER_SKIP=decode global_write_start 2c: the encoder replay). Kinds that do not fit max_seq are skipped."""
+        if chunk_size is not None and int(chunk_size) != int(
+            self.config.chunk_size
+        ):  # (pone M1: a sibling size's lane)
+            with self.as_size(chunk_size):
+                return DS41PrefillRuntime.compile(self, kv_cache)
         from ..page_copy import on as pos_dynamic
 
         ttnn = self._ttnn
@@ -661,6 +741,7 @@ class DS41PrefillRuntime:
         last=None,
         global_write_start=None,
         vis=None,
+        chunk_size=None,
         **_unused,
     ):
         """``last`` (P.30): whether the chunk is the request's last. tt-d-gen's chunk header has no such flag yet, so
@@ -674,6 +755,25 @@ class DS41PrefillRuntime:
         ``global_write_start`` (P.51, chunk header field 4; None = actual_start): under DECODER_SKIP=decode no
         history-cache row below it is written and a chunk starting below it replays the encoder (module docstring);
         other DECODER_SKIP values refuse a value above actual_start."""
+        if chunk_size is not None and int(chunk_size) != int(
+            self.config.chunk_size
+        ):  # (pone M1: a sibling size's lane)
+            with self.as_size(chunk_size):  # (the class's method: a wrapper installed on the instance already ran)
+                return DS41PrefillRuntime.prefill_chunk(
+                    self,
+                    input_tensor,
+                    kv_cache,
+                    slot_id=slot_id,
+                    actual_start=actual_start,
+                    actual_end=actual_end,
+                    request_id=request_id,
+                    d2h_service=d2h_service,
+                    metadata_msg=metadata_msg,
+                    last=last,
+                    global_write_start=global_write_start,
+                    vis=vis,
+                    **_unused,
+                )
         c, m = self.config.chunk_size, self.config.max_seq_len
         start, end = int(actual_start), int(actual_end)
         assert start % 32 == 0, f"actual_start {start} must be tile (32) aligned"

@@ -11,6 +11,7 @@ The pieces are the serve loop's (pf_two_node/test_p_queue_v2.py): the adapter ru
 (``FrameFile``: the FAKE_D_SAVE layout, req_<rid>.frames + ids_<rid>.npy, that the demo's precs arms load).
 """
 import json
+import dataclasses
 import os
 import time
 
@@ -86,6 +87,11 @@ class PInProc:
         )
         self.runtime, self.kv = self._build(mesh_device, nslot, max_seq, self.n_layers)
         self.model = self.runtime.model
+        # pone M1 (PONE_P_SIZES, e.g. "5120,1024"; default one size): every other size a runtime lane (DS41PrefillRuntime.add_size:
+        # the sibling model sharing every weight) with its own KV slots and warm-up, all before rel7's first capture. A request runs
+        # one size end to end: ``with P.as_size(S): ...`` (prefill_store / store_steps take ``size=``).
+        self.main_chunk, self.kvs = self.chunk, {self.chunk: self.kv}
+        self._add_sizes(nslot, max_seq)
         self.trs = [TtnnReader(self.kv, s) for s in range(nslot)]
         # pone H1-1 (PONE_IDS_CALLER=1; default on under DS41_STORE=paged, =0 forces it off): the chunk's ids come from the
         # request (pf_two_node/ids_from_request.py), not the adapter's blocking read-back of the payload (audit-p H1 [M]:
@@ -127,6 +133,7 @@ class PInProc:
         from pf_two_node import p7_memprobe as MP
 
         st = {"before": MP.dram(mesh_device)}  # (P7: DRAM per bank at each build stage [M])
+        self._adapter, self._params, self._hf = adapter, params, hf  # (pone M1: the other sizes' KV slots, _add_sizes)
         runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf, params=params)
         st["after_runtime_weights"] = MP.dram(mesh_device)
         kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=params)
@@ -220,6 +227,50 @@ class PInProc:
             raise err[0]
         return time.perf_counter() - tw
 
+    def _add_sizes(self, nslot, max_seq):
+        from models.demos.deepseek_v41_flash_d_p.tt import store_api
+        from models.demos.deepseek_v41_flash_d_p.tt.model import multi_size_sizes
+
+        from pf_two_node import p7_memprobe as MP
+
+        for c in multi_size_sizes(self.chunk):
+            if c == self.chunk:
+                continue
+            m0 = MP.dram(self.md)
+            self.runtime.add_size(c)
+            params = dataclasses.replace(self._params, chunk_size=int(c))
+            kv = self._adapter.allocate_kv_cache(mesh_device=self.md, hf_config=self._hf, params=params)
+            with store_api.paused():
+                self.runtime.compile(kv, chunk_size=c)
+            self.kvs[c] = kv
+            self.mem_stages[f"size_{c}"] = MP.dram(self.md)
+            self.log(
+                f"P7 P size {c}: lane + KV slots + warm-up, DRAM {MP.dumps(dict(before=m0, after=self.mem_stages[f'size_{c}']))}"
+            )
+
+    def as_size(self, size):
+        """pone M1: the body runs P at chunk size ``size`` (None / the main size: as before): P's chunk, KV slots and model, and the
+        runtime's lane members (DS41PrefillRuntime.as_size)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            if size is None or int(size) == self.chunk:
+                yield self
+                return
+            c = int(size)
+            if c not in self.kvs:
+                raise ValueError(f"P chunk size {c}: not built (sizes {sorted(self.kvs)}; PONE_P_SIZES at the build)")
+            saved = (self.chunk, self.kv, self.model)
+            with self.runtime.as_size(c):
+                self.chunk, self.kv, self.model = c, self.kvs[c], self.runtime.model
+                try:
+                    yield self
+                finally:
+                    self.chunk, self.kv, self.model = saved
+
+        return ctx()
+
     def plan(self, cap):
         """chunks [(lo, hi, last)] covering [0, cap). Every boundary must be a multiple of KV_BLOCK_SIZE (64): with PREFILL_END=cap the runtime computes a
         chunk only up to its end // 64 x 64, so a boundary at 32 mod 64 leaves [b - 32, b) uncomputed (found on device: DECODER_SKIP=decode's last_start is
@@ -257,14 +308,15 @@ class PInProc:
                 return e.value
 
     # ---- pone ST-1: the store path (DS41_STORE=paged) ------------------------------------------------------------------------------------------------
-    def prefill_store(self, rid, ids, cap, store, user, slot=0, carry=None):
-        """``store_steps`` run to the end -> its timing dict"""
-        g = self.store_steps(rid, ids, cap, store, user, slot=slot, carry=carry)
-        while True:
-            try:
-                next(g)
-            except StopIteration as e:
-                return e.value
+    def prefill_store(self, rid, ids, cap, store, user, slot=0, carry=None, size=None):
+        """``store_steps`` run to the end -> its timing dict. ``size`` (pone M1): the request's chunk size (None: the main one)"""
+        with self.as_size(size):
+            g = self.store_steps(rid, ids, cap, store, user, slot=slot, carry=carry)
+            while True:
+                try:
+                    next(g)
+                except StopIteration as e:
+                    return e.value
 
     def warm_store(self, store, user, n_chunks=2):
         """pone D6: one store-path request of junk ids on a FREE ``user`` (n_chunks whole chunks + a partial one), before
