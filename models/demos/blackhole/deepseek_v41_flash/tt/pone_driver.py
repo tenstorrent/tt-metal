@@ -17,10 +17,15 @@ Nothing here touches the device. The device work sits behind ``PBackend`` (the s
 
     begin(user, rid, start, total, nocommit)   bind the request to the user's pages; start > 0 = an APC hit or a preempted request's own blocks: restore (KeyStore -> k_cache, halos)
     chunk(user, tokens, lo, hi, size, final, vis, want_logits) -> event   enqueue P on [lo, hi) as one chunk of ``size`` (a legal P chunk >= hi - lo, pad rows masked), write back
-                                               through the page table, publish the 512-blocks that end in it (APC commit); no device read
+                                               through the page table, publish the 512-blocks that end in it (APC commit; never for a nocommit binding); no device read.
+                                               ``vis``: None for a text request, else the chunk's ``vision_p.VisChunk`` (``p_vision.chunk_vis(seq, lo, size)``) for the
+                                               runtime's ``prefill_chunk(..., vis=)``
     wait(event)                                block until that chunk is done (in-flight bound)
     first(users, want_logits) -> {user: (token, logits)}                 sync; the first token / logits row of each final user
     drop(user)                                 forget the user's host plan (no device work: pages and the APC binding go back through ``release_user``)
+
+The factory is ``Model.pone_backend(vision_install=None)``: ``vision_install(runtime)`` (``vision_install_hook``, P_VIS=1 with DSV41_VISION=1) is called after P's
+``build_runtime`` and before its compile and rel7's first capture; ``VisionP.warm()`` before that capture too.
 
 ``release_user(user)`` (constructor argument) returns the user's pages and APC binding (``Model.release_user`` -> pool release -> ``PagedApc.drop_user``). In the served adapter it is None:
 ``generator_vllm.release_request`` already calls ``Model.release_user`` right after ``abort`` (one release, not two). Committed APC blocks stay published after an abort (only the request's
@@ -54,6 +59,12 @@ from typing import NamedTuple
 def enabled():
     """``DSV41_PONE=1``: every prefill runs on P (default off: the rel7 prefill, unchanged)."""
     return os.environ.get("DSV41_PONE", "0") == "1"
+
+
+def images_enabled():
+    """``DSV41_PONE_IMAGES=1``: image requests run on P too (the vision track's p_vision hooks). Default OFF (images refused in P mode) until the store / apc / tail
+    tracks land (coordinator 12-03); then the default is lifted."""
+    return os.environ.get("DSV41_PONE_IMAGES", "0") == "1"
 
 
 QUANTUM = 1024  # P's chunk geometry: a P chunk is a multiple of 1024 tokens (PLAN.md: 1024 ... 5120 legal, 2560 is not)
@@ -161,6 +172,8 @@ class PItem(NamedTuple):
     tokens: object
     start: int
     end: int
+    # the end vLLM believes the piece reaches when the adapter cut it before an image span (None = end)
+    reported: object = None
 
 
 class PChunk(NamedTuple):
@@ -206,6 +219,8 @@ class _Life:
     state: str = BOUND
     chunks: int = 0
     t_bind: float = 0.0
+    # the end vLLM believes the request reached (> pos when a piece was cut before an image span or skipped: its next piece resumes at pos)
+    reported: int = -1
 
 
 @dataclass
@@ -240,6 +255,18 @@ class PLifecycle:
         life = self.lives.get(int(user))
         return None if life is None or life.state in (DECODE,) else life.pos
 
+    def reported(self, user):
+        """the end vLLM believes the user's request reached (its next piece starts there); = position unless a piece was cut / skipped (image spans)"""
+        life = self.lives.get(int(user))
+        return None if life is None or life.state in (DECODE,) else (life.reported if life.reported >= 0 else life.pos)
+
+    def bump(self, user, reported):
+        """a piece of a bound request computed nothing (it would end inside an image span): vLLM's next piece starts at ``reported``, P resumes at its position"""
+        life = self.lives.get(int(user))
+        if life is None or life.state not in (BOUND, PREFILL) or int(reported) < life.pos:
+            raise PLifecycleError(f"bump of user {user} to {reported} in state {self.state(user)}")
+        life.reported = int(reported)
+
     def bind(self, user, rid, start, total, nocommit=False, now=None):
         user, start, total = int(user), int(start), int(total)
         if self.state(user) != FREE:
@@ -257,7 +284,8 @@ class PLifecycle:
             self.by_rid[rid] = user
         self.counts["bind"] += 1
 
-    def enqueue(self, user, start, end, final):
+    def enqueue(self, user, start, end, final, reported=None):
+        """``reported``: the end vLLM believes this piece reached when the adapter cut it (default ``end``)"""
         user, start, end = int(user), int(start), int(end)
         life = self.lives.get(user)
         if life is None or life.state not in (BOUND, PREFILL):
@@ -273,6 +301,7 @@ class PLifecycle:
                 f"piece [{start}, {end}) of user {user}: final={bool(final)} but the sequence ends at {life.total}"
             )
         life.pos = end
+        life.reported = end if reported is None else int(reported)
         life.chunks += 1
         life.state = FINAL if final else PREFILL
         self.counts["enqueue"] += 1
@@ -338,11 +367,13 @@ class NoBackend:
 class PPrefill:
     """The P-only prefill driver (module docstring). ``backend``: a ``PBackend``; ``cap``: ``PCapacity``; ``release_user``: optional callable(user) that returns pages + APC binding on abort."""
 
-    def __init__(self, backend, cap=None, release_user=None, log=print):
+    def __init__(self, backend, cap=None, release_user=None, log=print, chunk_vis=None):
         self.backend = backend
         self.cap = cap or PCapacity.from_env()
         self.release_user = release_user
         self.log = log
+        # (the per-chunk vision slice: p_vision.chunk_vis(seq, start, n) -> vision_p.VisChunk, imported at the first image chunk; tests pass a stand-in)
+        self.chunk_vis = chunk_vis
         self.lc = PLifecycle()
         self._inflight = deque()
         self.last = {}
@@ -367,6 +398,9 @@ class PPrefill:
 
     def user_of(self, rid):
         return self.lc.user_of(rid)
+
+    def reported(self, user):
+        return self.lc.reported(user)
 
     def abort(self, user):
         """finish / abort / preempt of the request on ``user``: its host plan goes (any state -> FREE); pages + APC binding through ``release_user`` when wired (module docstring).
@@ -403,22 +437,24 @@ class PPrefill:
                 self.abort(u)
                 life = None
             if life is None:
-                nocommit = bool(vis) and u in vis
+                # ``vis`` holds every image request of the step (value: its VisionSeq so far, or None): bound nocommit (never published / resumed, PLAN.md J)
+                nocommit = vis is not None and u in vis
                 self.lc.bind(u, rid, st, total, nocommit=nocommit)
                 self.backend.begin(u, rid, st, total, nocommit)
+            img = vis is not None and u in vis
             for ch in plan_chunks(st, e, self.cap.sizes):
                 self._throttle()
                 last = final and ch.hi == e
-                ev = self.backend.chunk(
-                    u, it.tokens, ch.lo, ch.hi, ch.size, last, None if vis is None else vis.get(u), bool(want_logits)
-                )
+                # (text: None; an image request: the chunk's VisChunk)
+                cv = self._chunk_vis(vis[u], ch.lo, ch.size) if img else None
+                ev = self.backend.chunk(u, it.tokens, ch.lo, ch.hi, ch.size, last, cv, bool(want_logits))
                 self._inflight.append(ev)
                 self.stats["chunks"] += 1
                 self.stats["chunk_tokens"] += ch.hi - ch.lo
                 self.stats["pad_tokens"] += ch.size - (ch.hi - ch.lo)
                 step_tok += ch.size
                 step_chunks += 1
-            self.lc.enqueue(u, st, e, final)
+            self.lc.enqueue(u, st, e, final, reported=it.reported)
             if final:
                 fin.append(u)
             else:
@@ -454,10 +490,47 @@ class PPrefill:
             self.lc.decoding(u)
         return out
 
+    def _chunk_vis(self, seq, lo, n):
+        if self.chunk_vis is None:
+            # (the vision track's module: ssinghal/pone-vis)
+            from models.demos.blackhole.deepseek_v41_flash.tt import p_vision as PV
+
+            self.chunk_vis = PV.chunk_vis
+        return self.chunk_vis(seq, lo, n)
+
+    def inflight(self):
+        """chunks enqueued and not waited for (a step that returned early)"""
+        return len(self._inflight)
+
+    def drain(self):
+        """wait for every chunk in flight (the vision tower's collectives must not interleave with P's: p_vision.tower_update's sync)"""
+        while self._inflight:
+            self.backend.wait(self._inflight.popleft())
+
+    def bump(self, user, reported):
+        """a piece that computed nothing (it would end inside an image span): vLLM's next piece starts at ``reported``, P resumes where it is"""
+        self.lc.bump(user, reported)
+
     def _throttle(self):
         while len(self._inflight) >= self.cap.inflight:
             self.stats["inflight_waits"] += 1
             self.backend.wait(self._inflight.popleft())
+
+
+def vision_install_hook(cap, log=None):
+    """-> callable(runtime) -> VisionP, or None. With ``P_VIS=1`` and ``DSV41_VISION=1`` the P backend calls it on P's runtime after ``build_runtime`` and BEFORE
+    ``runtime.compile`` / rel7's first trace capture (the vision track's ``VisionP.install``: persistent buffers, the MoE heads' extended biases); the backend calls
+    ``V.warm()`` before rel7's capture too. ``chunk_sizes``: every P chunk size (``PCapacity.sizes``)."""
+    if os.environ.get("P_VIS", "0") != "1" or os.environ.get("DSV41_VISION", "0") != "1":
+        return None
+
+    def install(runtime):
+        # (ssinghal/pone-vis)
+        from models.demos.deepseek_v41_flash_d_p.tt.vision_p import VisionP
+
+        return VisionP.install(runtime, chunk_sizes=list(cap.sizes), log=log or gen_log)
+
+    return install
 
 
 # rel7-prefill switches that P-only prefill never reads (only rel7's ``_prefill_interleaved`` / its row-aware capacity do): logged when set, the pone catalogs set them 0
@@ -476,8 +549,17 @@ def build(gen):
     if not enabled():
         return None
     mk = getattr(gen.m, "pone_backend", None)
-    backend = mk() if callable(mk) else NoBackend()
     cap = PCapacity.from_env()
+    vis_hook = vision_install_hook(cap)
+    if not callable(mk):
+        backend = NoBackend()
+    else:
+        try:
+            backend = mk(vision_install=vis_hook)
+        except TypeError:  # (a backend factory without the vision hook)
+            if vis_hook is not None:
+                gen_log("pone: the P backend takes no vision_install hook: image prefill on P is unavailable")
+            backend = mk()
     for name in REL7_PREFILL_INERT:
         if os.environ.get(name, "0") == "1":
             gen_log(f"pone: {name}=1 is a rel7-prefill switch; P-only prefill ignores it")
@@ -527,22 +609,24 @@ def _resume_from_own_blocks(gen, i, rid, toks, total, st):
 
 def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
     """users of the rows of one P-only prefill call: a continuation keeps the user its request is bound to (by request id, else by the token prefix the tracker recorded); a new request
-    on a reserved APC hit takes the reserved user; any other new request claims a free user that no hit reserved. -> (phys, starts) with the effective starts (a lost start -> own blocks or 0).
+    on a reserved APC hit takes the reserved user; any other new request claims a free user that no hit reserved. -> (phys, starts, hit rows) with the effective starts (a continuation
+    resumes at P's own position, which is behind vLLM's start when an earlier piece was cut before an image span; a lost start -> own blocks or 0) and the row indices that start on a
+    prefix hit (the vision state of the user's previous request must not survive them).
     """
     N = len(ends)
     pp = gen.pp
     avoid = gen.paged.idx.reserved_all() if getattr(gen, "paged", None) is not None else set()
-    phys, eff = [None] * N, list(starts)
+    phys, eff, hits = [None] * N, list(starts), set()
     for i in range(N):
         st, slot = int(starts[i]), int(empty_slots[i])
         rid = request_ids[i] if request_ids is not None and i < len(request_ids) else None
         p = pp.user_of(rid) if rid is not None else None
         if p is None and st > 0 and rid is None:
             p = gen.inprog.find(st, toks[i, :st], exclude=[q for q in phys if q is not None])
-        if p is not None and pp.position(p) == st:  # a continuation
+        if p is not None and pp.reported(p) == st:  # a continuation (vLLM's start is where it believes the request is)
             gen.slots.bind(slot, p)
             gen.slots.live.add(p)
-            phys[i] = p
+            phys[i], eff[i] = p, pp.position(p)
             continue
         if p is not None:  # its P state is not at st: the request starts a new life (abort + own blocks)
             gen_log(f"pone: request {rid} on user {p} at {st}, its P state ends at {pp.position(p)}: restarted")
@@ -556,6 +640,7 @@ def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
                 gen.slots.bind(slot, plan.user)
                 gen.slots.live.add(plan.user)
                 phys[i] = plan.user
+                hits.add(i)
                 continue
         if st > 0:
             rr = _resume_from_own_blocks(gen, i, rid, toks[i], None if totals is None else totals[i], st)
@@ -563,6 +648,7 @@ def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
                 gen.slots.bind(slot, rr[0])
                 gen.slots.live.add(rr[0])
                 phys[i], eff[i] = rr
+                hits.add(i)
                 continue
             gen_log(
                 f"pone: piece at {st} of request {rid} has no P state and no cached prefix: computed from position 0"
@@ -571,7 +657,7 @@ def place(gen, toks, starts, ends, empty_slots, request_ids=None, totals=None):
         phys[i] = _claim_new(gen, slot, set(avoid) | {x for x in phys if x is not None})
     if len(set(phys)) != N:
         raise ValueError(f"pone: duplicate users {phys} for slots {empty_slots}")
-    return phys, eff
+    return phys, eff, hits
 
 
 def _claim_new(gen, slot, avoid):
@@ -604,7 +690,14 @@ def prefill_forward(
     request_ids=None,
 ):
     """``generator_vllm.prefill_forward`` with ``DSV41_PONE=1``: the pieces of one plugin prefill step -> ``PPrefill.run``. Host bookkeeping only (users, token book, tracker for the decode's
-    parked positions, spec flags, first tokens); the device work is the backend's. TODO(vis): image pieces (vision book update, cut_end, bias_vl) -- refused until the vision track lands.
+    parked positions, spec flags, first tokens); the device work is the backend's.
+
+    Images (``images_enabled()``, default off until the store / apc / tail tracks land; the vision track's ``p_vision``): before P's chunks, ONE call
+    ``p_vision.prepare_step`` does rel7's per-step vision work (no tower -> refuse; piece ends cut so no piece ends inside an image span, a piece with nothing
+    before the image skipped; a new request's hit drops the user's old vision state; the tower's ``update_many`` after draining P's chunks in flight). Every
+    image request of the step goes to ``PPrefill.run`` in ``vis`` ({user: VisionSeq or None}): bound nocommit, and each of its P chunks gets
+    ``p_vision.chunk_vis(seq, chunk start, chunk size)``. A cut piece's next piece resumes at P's position (``PItem.reported``); a skipped piece of a request
+    in progress is bumped (``PPrefill.bump``).
     """
     import torch
 
@@ -618,18 +711,55 @@ def prefill_forward(
         else [0] * N
     )
     toks = tokens.reshape(N, -1)
-    if any(gen._mm_row(mm, i)[0] is not None for i in range(N)):
-        raise NotImplementedError("DSV41_PONE=1: image prefill on P is the vision track's (PLAN.md J)")
+    rows_mm = [gen._mm_row(mm, i) for i in range(N)]
+    spans = [gen._mm_spans(mm, i) for i in range(N)]
+    img_rows = [i for i in range(N) if rows_mm[i][0] is not None or spans[i]]
+    if img_rows and not images_enabled():
+        raise NotImplementedError(
+            "DSV41_PONE=1: image prefill on P is off (DSV41_PONE_IMAGES=0 until the store / apc / tail tracks land; PLAN.md J)"
+        )
     if empty_slots is None:
         used = {gen.slots.phys[s] for s in range(gen.max_num_seqs) if gen.slots.phys[s] in gen.slots.live}
         empty_slots = [s for s in range(gen.max_num_seqs) if gen.slots.phys[s] not in used][:N]
     finals = [bool(f) for f in prefill_final] if prefill_final is not None and len(prefill_final) == N else None
     totals = [int(x) for x in prefill_total] if prefill_total is not None and len(prefill_total) == N else None
     t0 = time.perf_counter()
-    phys, eff = place(gen, toks, starts, ends, [int(s) for s in empty_slots], request_ids, totals)
+    phys, eff, hits = place(gen, toks, starts, ends, [int(s) for s in empty_slots], request_ids, totals)
     items = [PItem(phys[i], toks[i], eff[i], ends[i]) for i in range(N)]
     total_map = {phys[i]: (totals[i] if totals is not None else ends[i]) for i in range(N)}
-    final_map = {phys[i]: (finals[i] if finals is not None else ends[i] >= total_map[phys[i]]) for i in range(N)}
+    vis_map, skipped = None, set()
+    if images_enabled() and (img_rows or getattr(gen, "vbook", None) is not None):
+        # (the vision track's module, ssinghal/pone-vis)
+        from models.demos.blackhole.deepseek_v41_flash.tt import p_vision as PV
+
+        live = {p for p in phys if gen.pp.lc.state(p) in (BOUND, PREFILL)}
+        got = PV.prepare_step(
+            getattr(gen, "vbook", None),
+            [tuple(it[:4]) for it in items],
+            rows_mm,
+            {phys[i]: spans[i] for i in range(N)},
+            [gen._mm_salt(mm, i) for i in range(N)],
+            hits,
+            live,
+            p_inflight=gen.pp.inflight() > 0,
+            sync=gen.pp.drain,
+            log=gen_log,
+        )
+        # (items, skipped, seqs); the vision track's work in progress adds ``rejected`` rows before seqs (a vLLM prefix hit on a new image request P cannot
+        # serve: the 10-31 bug). TODO(vis, state/pone_sched_to_vis.md): the agreed caller action; until then such a row fails loudly
+        cut, skipped, seqs = got[0], got[1], got[-1]
+        rejected = got[2] if len(got) == 4 else set()
+        if rejected:
+            raise ValueError(
+                f"pone: image rows {sorted(rejected)} start on a vLLM prefix hit P cannot serve (images are served cold: TT_MM_PREFIX_KEYS=0)"
+            )
+        items = [PItem(p, t, st, e, None if e >= ends[i] else ends[i]) for i, (p, t, st, e) in enumerate(cut)]
+        vis_map = {phys[i]: seqs.get(phys[i]) for i in img_rows}
+        vis_map.update({p: q for p, q in seqs.items() if p in phys})
+    final_map = {
+        it.user: (finals[i] if finals is not None else it.end >= total_map[it.user]) and it.end >= total_map[it.user]
+        for i, it in enumerate(items)
+    }
     rid_map = {phys[i]: request_ids[i] for i in range(N)} if request_ids is not None and len(request_ids) == N else None
     samp = VS.row_sampling(sampling_params, N) if device_sampling else None
     sampled = [] if samp is None else [i for i in range(N) if not VS.row_is_greedy(samp[0][i], samp[1][i])]
@@ -653,16 +783,28 @@ def prefill_forward(
         for i, p in enumerate(phys):
             pa.set_info(
                 p,
-                gen._mm_spans(mm, i),
+                spans[i],
                 gen._mm_salt(mm, i),
                 request_ids[i] if request_ids is not None and i < len(request_ids) else None,
             )
-    res = gen.pp.run(items, total_map, final_map, rid_map, None, want_logits)
+    run = [it for i, it in enumerate(items) if i not in skipped]
+    if run:
+        res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits)
+    else:
+        res, gen.pp.last = {}, {"skipped": len(skipped)}
+    # skipped pieces: nothing computed (the plugin discards the token of a non-final piece; vLLM's next piece starts at its end)
+    for i in skipped:
+        p = phys[i]
+        res[p] = (0, None)
+        if gen.pp.lc.state(p) in (BOUND, PREFILL):
+            gen.pp.bump(p, ends[i])
     for i, p in enumerate(phys):
-        gen.book.set_prompt(p, toks[i, : ends[i]].reshape(-1))
+        if i in skipped:
+            continue
+        gen.book.set_prompt(p, toks[i, : items[i].end].reshape(-1))
         gen.inprog.update(
-            p, ends[i], toks[i]
-        )  # (the decode step parks a user in prefill at its end; decode_forward drops it once it decodes)
+            p, items[i].end, toks[i]
+        )  # (the decode step parks a user in prefill at its P end; decode_forward drops it once it decodes)
         if gen.spec is not None:
             gen.spec_has[p] = False
             if i in new_life:

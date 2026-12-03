@@ -345,7 +345,7 @@ def test_preempted_request_resumes_from_its_own_blocks():
 def test_image_requests_never_commit():
     idx = _index()
     be = IndexBackend(idx)
-    pp = PD.PPrefill(be, _cap(), release_user=be.release)
+    pp = PD.PPrefill(be, _cap(), release_user=be.release, chunk_vis=lambda seq, lo, n: ("vis", lo, n))
     t = _tok(6000, seed=9)
     pp.run([(2, t, 0, 5120)], {2: 6000}, {2: False}, {2: "img"}, vis={2: object()})
     assert idx.stats()["commits"] == 0 and pp.lc.life(2).nocommit
@@ -499,9 +499,11 @@ class FakeAdapter:
         self.be = FakeBackend()
         self.pp = PD.PPrefill(self.be, _cap())
 
-    _mm_row = staticmethod(lambda mm, i: (None, None))
-    _mm_spans = staticmethod(lambda mm, i: [])
+    # (mm = {"pv": [pixels or None per row], "spans": [[(offset, length, id)] per row]}: the plugin's multimodal kwargs reduced to what the adapter reads)
+    _mm_row = staticmethod(lambda mm, i: ((mm["pv"][i], "grid") if mm and mm["pv"][i] is not None else (None, None)))
+    _mm_spans = staticmethod(lambda mm, i: (mm["spans"][i] if mm else []))
     _mm_salt = staticmethod(lambda mm, i: None)
+    vbook = None
 
     def _gen_for(self, p):
         return self.gens.get(p, self.rng)
@@ -515,7 +517,7 @@ class FakeAdapter:
             self.inprog.drop(p)
 
 
-def _call(a, rows):
+def _call(a, rows, mm=None):
     """one plugin prefill call: rows = [(slot, rid, tokens, start, end)]"""
     L = max(int(t.shape[0]) for _, _, t, _, _ in rows)
     toks = torch.zeros(len(rows), L, dtype=torch.long)
@@ -529,7 +531,7 @@ def _call(a, rows):
         torch.tensor([st for _, _, _, st, _ in rows]),
         True,
         None,
-        None,
+        mm,
         [e == int(t.shape[0]) for _, _, t, _, e in rows],
         [int(t.shape[0]) for _, _, t, _, _ in rows],
         [rid for _, rid, *_ in rows],
@@ -580,3 +582,189 @@ def test_adapter_hook_lost_start_without_cache_recomputes_from_zero():
     p = a.slots.physical(0)
     assert out.tolist() == [100 + p]
     assert [(c[2], c[3]) for c in a.be.calls if c[0] == "chunk"] == [(0, 5120), (5120, 6000)]
+
+
+# ---- images (the vision track's hooks: p_vision.prepare_step / chunk_vis, VisionP.install) --------------------------------------------------------------------------------
+
+
+IMG_SPAN = [(3000, 600, "img-a")]  # (an image at [3000, 3600) of a 9000-token prompt)
+
+
+def test_images_are_refused_by_default(monkeypatch):
+    monkeypatch.delenv("DSV41_PONE_IMAGES", raising=False)
+    a = FakeAdapter()
+    with pytest.raises(NotImplementedError, match="IMAGES"):  # allow-pytest.raises: CPU test with --noconftest
+        _call(a, [(0, "I", _tok(9000, 6), 0, 5120)], mm={"pv": ["px"], "spans": [IMG_SPAN]})
+
+
+class _FakePV:
+    """stand-in for p_vision (ssinghal/pone-vis): records the prepare_step call, cuts the piece end below the image span the way piece_end does, returns a seq per image user"""
+
+    def __init__(self, cut_to=None):
+        self.calls, self.cut_to = [], cut_to
+
+    def prepare_step(
+        self,
+        vbook,
+        items,
+        rows_mm,
+        mm_spans=None,
+        salts=None,
+        hit_rows=(),
+        live_users=(),
+        align=None,
+        p_inflight=False,
+        sync=None,
+        mesh_device=None,
+        log=None,
+    ):
+        self.calls.append(
+            dict(
+                items=[(p, st, e) for p, _, st, e in items],
+                rows_mm=rows_mm,
+                mm_spans=mm_spans,
+                hit_rows=set(hit_rows),
+                live=set(live_users),
+                p_inflight=p_inflight,
+            )
+        )
+        if p_inflight and sync is not None:
+            sync()
+        out = []
+        for i, (p, t, st, e) in enumerate(items):
+            if self.cut_to is not None and rows_mm[i][0] is not None and st < self.cut_to < e:
+                e = self.cut_to
+            out.append((p, t, st, e))
+        return out, set(), {p: f"seq{p}" for i, (p, _, _, _) in enumerate(items) if rows_mm[i][0] is not None}
+
+    @staticmethod
+    def chunk_vis(seq, start, n):
+        return ("vischunk", seq, start, n)
+
+
+def _with_fake_pv(monkeypatch, pv):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "models.demos.blackhole.deepseek_v41_flash.tt.p_vision", pv)
+    import models.demos.blackhole.deepseek_v41_flash.tt as T
+
+    monkeypatch.setattr(T, "p_vision", pv, raising=False)
+
+
+def test_image_request_runs_through_prepare_step_and_chunk_vis(monkeypatch):
+    monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
+    # (the first piece [0, 5120) would end inside the span [3000, 3600): the stand-in cuts it to 3072; the real piece_end would pick 2560, any cut works here)
+    pv = _FakePV(cut_to=3072)
+    _with_fake_pv(monkeypatch, pv)
+    a = FakeAdapter()
+    a.pp.chunk_vis = pv.chunk_vis
+    t = _tok(9000, 6)
+    mm = {"pv": ["px"], "spans": [IMG_SPAN]}
+    out = _call(a, [(0, "I", t, 0, 5120)], mm=mm)
+    p = a.slots.physical(0)
+    assert out.tolist() == [0] and len(pv.calls) == 1
+    assert (
+        pv.calls[0]["items"] == [(p, 0, 5120)]
+        and pv.calls[0]["mm_spans"] == {p: IMG_SPAN}
+        and not pv.calls[0]["p_inflight"]
+    )
+    life = a.pp.lc.life(p)
+    assert life.nocommit and life.pos == 3072 and a.pp.lc.reported(p) == 5120  # (cut piece: P at 3072, vLLM at 5120)
+    ch = [c for c in a.be.calls if c[0] == "chunk"]
+    assert ch[-1][2:4] == (0, 3072)
+    # vLLM's next piece starts at 5120; P resumes at its own 3072 (one piece [3072, 9000) -> two chunks this once), the image request is the user's image state
+    out = _call(a, [(0, "I", t, 5120, 9000)], mm={"pv": [None], "spans": [IMG_SPAN]})
+    assert out.tolist() == [100 + p] and a.pp.lc.state(p) == PD.DECODE
+    assert pv.calls[1]["live"] == {p} and pv.calls[1]["items"] == [(p, 3072, 9000)] and pv.calls[1]["p_inflight"]
+    begins = [c for c in a.be.calls if c[0] == "begin"]
+    assert len(begins) == 1  # (one life: the cut piece did not restart the request)
+
+
+def test_image_chunks_get_their_vis_slice(monkeypatch):
+    monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
+    pv = _FakePV()
+    _with_fake_pv(monkeypatch, pv)
+    seen = []
+
+    class B(FakeBackend):
+        def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+            seen.append(vis)
+            return super().chunk(user, tokens, lo, hi, size, final, vis, want_logits)
+
+    a = FakeAdapter()
+    a.be = B()
+    a.pp = PD.PPrefill(a.be, _cap(), chunk_vis=pv.chunk_vis)
+    t_img, t_txt = _tok(4000, 7), _tok(2000, 8)
+    _call(a, [(0, "I", t_img, 0, 4000)], mm={"pv": ["px"], "spans": [[(100, 500, "img")]]})
+    _call(a, [(1, "T", t_txt, 0, 2000)], mm={"pv": [None], "spans": [[]]})
+    p_img = a.slots.physical(0)
+    assert seen == [("vischunk", f"seq{p_img}", 0, 4096), None]  # (image request: its slice; text request: None)
+    assert a.pp.lc.state(a.slots.physical(1)) == PD.DECODE
+
+
+def test_vision_install_hook(monkeypatch):
+    monkeypatch.delenv("P_VIS", raising=False)
+    assert PD.vision_install_hook(_cap()) is None
+    monkeypatch.setenv("P_VIS", "1")
+    monkeypatch.setenv("DSV41_VISION", "1")
+    hook = PD.vision_install_hook(_cap())
+    assert callable(hook)
+    got = []
+
+    class Factory:
+        def __call__(self, vision_install=None):
+            got.append(vision_install)
+            return FakeBackend()
+
+    monkeypatch.setenv("DSV41_PONE", "1")
+    PD.build(SimpleNamespace(m=SimpleNamespace(pone_backend=Factory())))
+    assert len(got) == 1 and callable(got[0])
+
+
+def _real_p_vision():
+    """the vision track's p_vision.py from its worktree (ssinghal/pone-vis), when mounted (PONE_VIS_TREE): the call signature this module uses is checked against the real one"""
+    import importlib.util
+    import os
+
+    # (the COMMITTED p_vision.py of ssinghal/pone-vis, extracted with git show: not the track's work in progress)
+    f = os.environ.get("PONE_VIS_FILE", "")
+    if not f or not os.path.exists(f):
+        pytest.skip("PONE_VIS_FILE (p_vision.py of ssinghal/pone-vis) not mounted")
+    spec = importlib.util.spec_from_file_location("p_vision_real", f)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class _FakeVBook:
+    def __init__(self):
+        self.updates, self.drops = [], []
+
+    def update_many(self, requests, mm_spans=None):
+        self.updates.append([(r[0], r[2], r[5]) for r in requests])
+        return {r[0]: (f"seq{r[0]}" if r[3] is not None or (mm_spans or {}).get(r[0]) else None) for r in requests}
+
+    def drop(self, p):
+        self.drops.append(p)
+
+    def cut_end(self, tokens, end, grids, align=512):
+        return end
+
+
+def test_real_prepare_step_through_the_adapter(monkeypatch):
+    pv = _real_p_vision()
+    monkeypatch.setenv("DSV41_PONE_IMAGES", "1")
+    _with_fake_pv(monkeypatch, SimpleNamespace(prepare_step=pv.prepare_step, chunk_vis=_FakePV.chunk_vis))
+    a = FakeAdapter()
+    a.vbook = _FakeVBook()
+    a.pp.chunk_vis = _FakePV.chunk_vis
+    t = _tok(9000, 9)
+    # the piece [0, 5120) would end inside the image span [4800, 5400): the real piece_end cuts it to the 512 grid below the span (4608)
+    out = _call(a, [(0, "I", t, 0, 5120)], mm={"pv": ["px"], "spans": [[(4800, 600, "img")]]})
+    p = a.slots.physical(0)
+    assert (
+        out.tolist() == [0] and a.pp.lc.life(p).pos == 4608 and a.pp.lc.reported(p) == 5120 and a.pp.lc.life(p).nocommit
+    )
+    assert a.vbook.updates == [[(p, 4608, 0)]]
+    out = _call(a, [(0, "I", t, 5120, 9000)], mm={"pv": ["px"], "spans": [[(4800, 600, "img")]]})
+    assert out.tolist() == [100 + p] and a.pp.lc.state(p) == PD.DECODE and a.vbook.updates[-1] == [(p, 9000, 4608)]
