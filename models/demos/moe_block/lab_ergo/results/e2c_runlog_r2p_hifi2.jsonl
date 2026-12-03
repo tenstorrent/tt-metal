@@ -1,0 +1,65 @@
+{"test": "e2c_acc", "name": "A_fp32_hifi2", "R": 8, "i": -1, "rel": 0.004564879564879565, "scale_mean": -0.00442082286023765, "scale_min": -0.006451612903225823, "scale_max": 0.0}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 256, "i": 0}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 256, "i": 1}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 256, "i": 2}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 256, "i": 3}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 256, "i": 4}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 256, "i": 5}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 1024, "i": 0}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 1024, "i": 1}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 1024, "i": 2}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 1024, "i": 3}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 1024, "i": 4}
+{"test": "e2c", "name": "A_fp32_hifi2", "R": 1024, "i": 5}
+{"test": "e2c_acc", "name": "A_bf16_hifi2", "R": 8, "i": -1, "rel": 0.006653069153069153, "scale_mean": -0.0033882427351405037, "scale_min": -0.006317552635507484, "scale_max": 9.163187517180482e-05}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 256, "i": 0}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 256, "i": 1}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 256, "i": 2}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 256, "i": 3}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 256, "i": 4}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 256, "i": 5}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 1024, "i": 0}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 1024, "i": 1}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 1024, "i": 2}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 1024, "i": 3}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 1024, "i": 4}
+{"test": "e2c", "name": "A_bf16_hifi2", "R": 1024, "i": 5}
+{"test": "e2c_acc", "name": "R2p_fp32_hifi2", "R": 8, "i": -1, "rel": 0.009313455555833865, "scale_mean": -0.0040220133917092254, "scale_min": -0.009313455555833738, "scale_max": 0.0002976869130397741}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 256, "i": 0}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 256, "i": 1}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 256, "i": 2}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 256, "i": 3}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 256, "i": 4}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 256, "i": 5}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 1024, "i": 0}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 1024, "i": 1}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 1024, "i": 2}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 1024, "i": 3}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 1024, "i": 4}
+{"test": "e2c", "name": "R2p_fp32_hifi2", "R": 1024, "i": 5}
+{"test": "e2c_acc", "name": "R2p_bf16_hifi2", "R": 8, "i": -1, "rel": 0.013438602245388799, "scale_mean": -0.006104255894421165, "scale_min": -0.01499754619575222, "scale_max": 0.0009295923953251961}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 256, "i": 0}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 256, "i": 1}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 256, "i": 2}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 256, "i": 3}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 256, "i": 4}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 256, "i": 5}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 1024, "i": 0}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 1024, "i": 1}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 1024, "i": 2}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 1024, "i": 3}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 1024, "i": 4}
+{"test": "e2c", "name": "R2p_bf16_hifi2", "R": 1024, "i": 5}
+{"test": "e2c_acc", "name": "R2t_fp32_hifi2", "R": 8, "i": -1, "rel": 0.009313455555833865, "scale_mean": -0.005459222711986594, "scale_min": -0.011199987649179177, "scale_max": -0.00022916135704920126}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 256, "i": 0}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 256, "i": 1}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 256, "i": 2}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 256, "i": 3}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 256, "i": 4}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 256, "i": 5}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 1024, "i": 0}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 1024, "i": 1}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 1024, "i": 2}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 1024, "i": 3}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 1024, "i": 4}
+{"test": "e2c", "name": "R2t_fp32_hifi2", "R": 1024, "i": 5}

@@ -4,6 +4,7 @@
 
 #include "head_sizing.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
+#include <cstdlib>
 #include "ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
 
 #include <algorithm>
@@ -149,6 +150,12 @@ std::string list_string(const std::vector<uint32_t>& values) {
 int64_t port_cb_bytes(uint32_t k_step_tiles, uint32_t payload, uint32_t group) {
     int64_t tiles_per_packet = std::max<int64_t>(1, std::min<int64_t>(k_step_tiles, payload / kBf16TileBytes));
     return 2 * int64_t(group) * tiles_per_packet * kBf16TileBytes;
+}
+
+// LAB (MOE_LAB_HEAD_H_BF8=1): the shared expert's h (CBs hown / hall) as bfp8 tiles, not bf16 - half the h-all bytes
+int64_t lab_head_h_tile_bytes() {
+    const char* e = std::getenv("MOE_LAB_HEAD_H_BF8");
+    return e != nullptr && e[0] == '1' ? 1088 : kBf16TileBytes;
 }
 
 int64_t arena_cap_of(int64_t l1_free, int64_t cb_floor) {
@@ -1003,11 +1010,20 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : ar
     gate_up_pass_width = 8 / row_tiles_per_core;
     const uint32_t even_gate_up_pass_width = gate_up_pass_width / 2 * 2;
     gate_up_passes = 0;
-    for (uint32_t pair_count : pairs) {
-        gate_up_passes = std::max<uint32_t>(gate_up_passes, ceil_div(2 * pair_count, even_gate_up_pass_width));
-    }
-    for (uint32_t pair_count : pairs) {
-        gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
+    if (sizing_args.non_gated) {  // LAB: up tiles only, any width a pass
+        for (uint32_t pair_count : pairs) {
+            gate_up_passes = std::max<uint32_t>(gate_up_passes, ceil_div(pair_count, gate_up_pass_width));
+        }
+        for (uint32_t pair_count : pairs) {
+            gate_up_pass_widths.push_back(split_units_padded(pair_count, gate_up_passes, 1));
+        }
+    } else {
+        for (uint32_t pair_count : pairs) {
+            gate_up_passes = std::max<uint32_t>(gate_up_passes, ceil_div(2 * pair_count, even_gate_up_pass_width));
+        }
+        for (uint32_t pair_count : pairs) {
+            gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
+        }
     }
     gate_up_passes_without_latent = gate_up_passes;
     latent_tiles = sizing_args.latent.value_or(0);
@@ -1188,8 +1204,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) : ar
             {"xown", x_own_tiles * kBf16TileBytes},
             {"wown", (w_ring_slots ? int64_t(w_ring_slots) * w_slot_tiles : w_own_tiles) * w_tile_bytes},
             {"win", int64_t(3) * w_slot_tiles * w_tile_bytes},  // (kWSlots W slots)
-            {"hown", int64_t(row_tiles_per_core) * max_column_pairs * kBf16TileBytes},
-            {"hall", int64_t(h_slots) * engine_columns * row_tiles_per_core * max_column_pairs * kBf16TileBytes},
+            {"hown", int64_t(row_tiles_per_core) * max_column_pairs * lab_head_h_tile_bytes()},
+            {"hall", int64_t(h_slots) * engine_columns * row_tiles_per_core * max_column_pairs * lab_head_h_tile_bytes()},
             {"xin", int64_t(2) * row_tiles_per_core * k_step_tiles * kBf16TileBytes},
             {"acc", accumulator_pages * kFp32TileBytes},
             {"words", 256},

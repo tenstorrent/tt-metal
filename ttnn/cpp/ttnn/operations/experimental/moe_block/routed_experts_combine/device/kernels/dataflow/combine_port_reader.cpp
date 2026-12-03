@@ -62,7 +62,7 @@ void kernel_main() {
         noc_async_read_barrier();
         n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sc)[did];
     }
-    uint32_t wx[32], wy[32];
+    uint32_t wx[64], wy[64];  // (LAB: up to 64 y writers with the accumulators apart)
     for (uint32_t w = 0; w < W; ++w) {
         wx[w] = moe_block_args::arg(a++);
         wy[w] = moe_block_args::arg(a++);

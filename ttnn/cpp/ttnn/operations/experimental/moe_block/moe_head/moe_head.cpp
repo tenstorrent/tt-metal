@@ -56,6 +56,8 @@ HeadShape head_shape_of(
     shape.forward_chunks = std::max<uint32_t>(1, config.forward_chunks);
     shape.hidden_dim = dims.emb_dim;
     shape.shared_expert_dim = dims.shared_expert_hidden_dim.value_or(0) / topology.C;
+    shape.non_gated = dims.shared_expert_activation.has_value() &&
+                      dims.shared_expert_activation->kind == ExpertActivationKind::Relu2;
     shape.tp_size = topology.C;
     shape.router_candidates = dims.num_experts * dims.router.fold;
     shape.top_k = dims.top_k;

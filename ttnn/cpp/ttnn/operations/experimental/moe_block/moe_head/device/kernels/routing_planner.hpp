@@ -822,7 +822,9 @@ FORCE_INLINE void plan(const PlannerArgs& args, uint32_t region_base) {
                 }
                 token_index[row] = source_tokens + token;
                 table_rows[2 * row] = destination | ((packed >> 17) << 16);
-                table_rows[2 * row + 1] = source | (token << 8) | (expert << 24);
+                // (bits 24..31: the GLOBAL expert, this chip's x experts_per_chip + its local one - LAB, Ergo: the
+                // combine's route norm picks g[e] by it; no other reader of these bits)
+                table_rows[2 * row + 1] = source | (token << 8) | ((args.my_chip * experts_per_chip + expert) << 24);
             }
         }
     }

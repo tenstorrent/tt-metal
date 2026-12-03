@@ -99,6 +99,31 @@ void kernel_main() {
 #else
     auto y_poll = []() {};
 #endif
+#ifdef SE_RN
+    // LAB (route norm on the down cores): per schedule entry, its expert's g tiles for this core's columns (CB 8: PCD bf16 tiles, g broadcast over the rows; tile (local expert,
+    // column tile) of the SE_RN_ADDR table), read as the entry's first weight blocks are
+#ifdef SE_DN_REG
+    static_assert(false, "SE_RN: the pinned down schedule is not supported");
+#endif
+    constexpr uint32_t rn_pcd = get_compile_time_arg_val(7), rn_ht = get_compile_time_arg_val(8);
+    const uint32_t rn_col0 = moe_block_args::arg(3 + SE_DYN_NARGS + 1);
+    const InterleavedAddrGen<true> rn_g{.bank_base_address = SE_RN_ADDR, .page_size = 2048};
+    uint32_t rn_next = 0, rn_pend = 0;  // the next entry whose g tiles go in; entries read, not yet pushed
+    auto rn_load = [&](uint32_t a) {  // (issued here, pushed after the batch's read barrier)
+        while (!cb_pages_reservable_at_back(tt::CBIndex::c_8, (rn_pend + 1) * rn_pcd)) {
+            y_poll();
+        }
+        cb_reserve_back(tt::CBIndex::c_8, (rn_pend + 1) * rn_pcd);
+        uint32_t wp = get_write_ptr(tt::CBIndex::c_8) + rn_pend * rn_pcd * 2048;
+        if (wp >= get_local_cb_interface(tt::CBIndex::c_8).fifo_limit) {
+            wp -= get_local_cb_interface(tt::CBIndex::c_8).fifo_size;
+        }
+        for (uint32_t i = 0; i < rn_pcd; ++i) {
+            noc_async_read(rn_g.get_noc_addr(dyn.eid[a] * rn_ht + rn_col0 + i), wp + i * 2048, 2048);
+        }
+        ++rn_pend;
+    };
+#endif
     for (uint32_t b = 0; b < total;) {
         uint32_t n = total - b < batch ? total - b : batch;
 #ifdef SE_DN_REG
@@ -110,6 +135,11 @@ void kernel_main() {
         // reads it), a batch's writes are linear from the write pointer (a 1.5-expert ring of 27 blocks with batch 2
         // put every other lap's second block past the ring, onto the h buffers, and hung the chip: V4.1 units, bf16 h)
         n = n < SE_DW_RING - b % SE_DW_RING ? n : SE_DW_RING - b % SE_DW_RING;
+#endif
+#ifdef SE_RN
+        while (rn_next < dyn.n_act && rn_next * per_e < b + n) {
+            rn_load(rn_next++);
+        }
 #endif
         uint32_t l1[batch];
         for (uint32_t i = 0; i < n; ++i) {
@@ -126,6 +156,11 @@ void kernel_main() {
             y_poll();
         }
         noc_async_read_barrier();
+#ifdef SE_RN
+        for (; rn_pend; --rn_pend) {
+            cb_push_back(tt::CBIndex::c_8, rn_pcd);
+        }
+#endif
         cb_push_back(cb, n * slot);
         b += n;
     }

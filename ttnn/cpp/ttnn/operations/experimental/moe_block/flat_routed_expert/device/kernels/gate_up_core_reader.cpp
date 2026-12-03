@@ -63,15 +63,33 @@ void kernel_main() {
     constexpr uint32_t hg_nu = SE_HG_NU, hpc = SE_HPC;
     constexpr uint32_t h_all_tiles = ncc * hg_nu * mt / 2;
     static_assert((ncc * hg_nu) % 2 == 0);
+#elif defined(SE_HSPLIT)  // LAB: the down side's sub-blocks are SE_HSPLIT row tiles (a gate/up sub-block: mt / that)
+    constexpr uint32_t hpc = np;
+    constexpr uint32_t mtd = SE_HSPLIT;
+    static_assert(mt % mtd == 0 && mtd < mt);
+#ifdef SE_LAB_IT  // LAB (FLAT_LAB_NG_SPLIT): uneven NP a core - the h buffer is the It K-tiles
+    constexpr uint32_t h_all_tiles = SE_LAB_IT * mtd;
 #else
-    constexpr uint32_t hpc = np;                     // h tiles a row
+    constexpr uint32_t h_all_tiles = ncc * np * mtd;  // a down h buffer: NCC cores x NP K-tiles, MTD rows
+#endif
+#else
+    constexpr uint32_t hpc = np;  // h tiles a row
+#ifdef SE_LAB_IT
+    constexpr uint32_t h_all_tiles = SE_LAB_IT * mt;
+#else
     constexpr uint32_t h_all_tiles = ncc * np * mt;  // h: NCC cores x NP K-tiles, MT rows
+#endif
 #endif
     constexpr uint32_t half_bytes = h_all_tiles * h_tile_bytes;
     static_assert(hbuf >= 1 && hbuf <= 3);
 
     const uint32_t credit_sem_id = moe_block_args::arg(0);
     const uint32_t cg = moe_block_args::arg(1);
+#ifdef SE_LAB_IT
+    const uint32_t k_first = cg;  // LAB (FLAT_LAB_NG_SPLIT): RT 1 is this core's first h K-tile (uneven NP)
+#else
+    const uint32_t k_first = cg * np;
+#endif
     const uint32_t nh = moe_block_args::arg(2);
     const uint32_t gath_sem_id = moe_block_args::arg(3);
     const uint32_t h_all_addr = moe_block_args::arg(4);
@@ -88,6 +106,20 @@ void kernel_main() {
     se_dyn_publish(dyn, tt::CBIndex::c_6);
     const uint32_t total_w = dyn.n_load * nk_gu;  // gate/up loads
     const uint32_t num_v = dyn.num_v;
+#ifdef SE_HSPLIT
+    // the down sub-blocks: an entry's rows in mtd-row pieces (a gate/up sub-block s of entry a: its rows / mtd rows)
+    uint32_t num_v_d = 0;
+    for (uint32_t a = 0; a < dyn.n_act; ++a) {
+        num_v_d += (dyn.cnt[a] + mtd * 32 - 1) / (mtd * 32);
+    }
+    uint32_t hs_a = 0, hs_s = 0, hs_half = 0;  // the next half: entry, gate/up sub-block, half
+    auto halves_of = [&](uint32_t a, uint32_t s_) {
+        const uint32_t rows = dyn.cnt[a] - s_ * dyn.rps;
+        return ((rows < dyn.rps ? rows : dyn.rps) + mtd * 32 - 1) / (mtd * 32);
+    };
+#else
+    const uint32_t num_v_d = num_v;
+#endif
     volatile tt_l1_ptr uint32_t* data_sem = sem(data_sem_id);
     volatile tt_l1_ptr uint32_t* go_sem = sem(go_sem_id);
     volatile tt_l1_ptr uint32_t* xarr_sem = sem(xarr_sem_id);
@@ -114,7 +146,7 @@ void kernel_main() {
     uint32_t x_pub = 0, x_cons = 0;
     uint32_t h_sent = 0, h_pending = 0;
 
-    while (h_sent < num_v || pushed < total_w) {
+    while (h_sent < num_v_d || pushed < total_w) {
         invalidate_l1_cache();
         while (granted < total_w && cb_pages_reservable_at_back(in1_cb, (granted - pushed + 1) * slot)) {
             grant(1);
@@ -134,9 +166,13 @@ void kernel_main() {
             ++x_cons;  // compute has consumed one more block
         }
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SE_X_FWD_NC_CONS)) = x_cons;
-        if (!h_pending && h_sent < num_v && *go_sem + hbuf >= h_sent + 1 &&
+        if (!h_pending && h_sent < num_v_d && *go_sem + hbuf >= h_sent + 1 &&
             cb_pages_available_at_front(h_local_cb, mt * hpc)) {
+#ifdef SE_HSPLIT
+            const uint32_t src = get_read_ptr(h_local_cb) + hs_half * np * mtd * h_tile_bytes;
+#else
             const uint32_t src = get_read_ptr(h_local_cb);
+#endif
             const uint32_t dst = (h_sent % hbuf) * half_bytes;  // down h_all: [HBUF]
             for (uint32_t hd = 0; hd < nh; ++hd) {
                 const uint32_t hxy = get_common_arg_val<uint32_t>(hd);
@@ -179,9 +215,11 @@ void kernel_main() {
                         half(hpc - 1, 0);
                     }
                 }
+#elif defined(SE_HSPLIT)
+                SE_H_WRITE(src, bc_h + dst + k_first * mtd * h_tile_bytes, np * mtd * h_tile_bytes, noc_index, h_vc);
 #else
                 // Down cores keep h K-tile-major ([K][rows]): this core's NP K-tiles are one run.
-                SE_H_WRITE(src, bc_h + dst + cg * np * mt * h_tile_bytes, np * mt * h_tile_bytes, noc_index, h_vc);
+                SE_H_WRITE(src, bc_h + dst + k_first * mt * h_tile_bytes, np * mt * h_tile_bytes, noc_index, h_vc);
 #endif
             }
             h_pending = 1;
@@ -195,7 +233,18 @@ void kernel_main() {
                 const uint32_t hxy = get_common_arg_val<uint32_t>(hd);
                 noc_semaphore_inc(get_noc_addr(hxy >> 16, hxy & 0xFFFF, get_semaphore(gid)), 1);
             }
+#ifdef SE_HSPLIT
+            if (++hs_half == halves_of(hs_a, hs_s)) {  // the gate/up sub-block's last half: its h_local goes
+                cb_pop_front(h_local_cb, mt * hpc);
+                hs_half = 0;
+                if (++hs_s == dyn.subs[hs_a]) {
+                    hs_s = 0;
+                    ++hs_a;
+                }
+            }
+#else
             cb_pop_front(h_local_cb, mt * hpc);
+#endif
             ++h_sent;
             h_pending = 0;
         }

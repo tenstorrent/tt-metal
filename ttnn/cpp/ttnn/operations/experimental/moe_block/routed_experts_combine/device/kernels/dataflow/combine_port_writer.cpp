@@ -52,7 +52,10 @@ constexpr uint32_t CRED_THR =
     get_compile_time_arg_val(CMB_CT0 + 17);  // rows consumed from a source before its credits go back
 constexpr uint32_t CRED_IDLE = get_compile_time_arg_val(CMB_CT0 + 18),
                    CRED_AGE = get_compile_time_arg_val(CMB_CT0 + 19);  // (idle: CRED_IDLE rows, or CRED_AGE cycles old)
-constexpr uint32_t LASTPB = row_bytes;                       // the row's 32 B trailer (one fabric packet a row)
+#ifndef REC_PB
+#define REC_PB 0  // (LAB REC_RN_DN: the row's partials area, between the row and its trailer)
+#endif
+constexpr uint32_t LASTPB = row_bytes + REC_PB;  // the row's 32 B trailer (one fabric packet a row)
 constexpr uint32_t NH =
     get_compile_time_arg_val(CMB_CT0 + 20);  // rotating row headers: flush (and pop the sent pages) every NH
 constexpr uint32_t HSZ = get_compile_time_arg_val(CMB_CT0 + 21);
@@ -223,7 +226,7 @@ void kernel_main() {
     const uint32_t hW = moe_block_args::arg(a++), hdid = moe_block_args::arg(a++), hQ = moe_block_args::arg(a++);
     const uint32_t hwords = area + WORDS_OFF, o_addr = moe_block_args::arg(a++);
     const uint32_t n_tok = moe_block_args::arg(a++), acc_me = moe_block_args::arg(a++);
-    uint32_t hwx[32], hwy[32];
+    uint32_t hwx[32], hwy[32];  // (acc on ports: landed words 128..159, so <= 32 writers)
     for (uint32_t w = 0; w < hW; ++w) {
         hwx[w] = moe_block_args::arg(a++);
         hwy[w] = moe_block_args::arg(a++);
@@ -482,13 +485,26 @@ void kernel_main() {
         } else {
             dn = get_noc_addr(ACC_X(home, o), ACC_Y(home, o), area + RINGS + dst * SLOT);
         }
-        constexpr uint32_t pb = row_bytes + 32;
+        constexpr uint32_t pb = row_bytes + REC_PB + 32;
+#ifdef REC_PIECE_BYTES
+        // LAB: the row in pieces, each with its own rotation header (the callers keep REC_PIECES headers free)
+        for (uint32_t off = 0; off < pb; off += REC_PIECE_BYTES) {
+            const uint32_t n = pb - off < REC_PIECE_BYTES ? pb - off : REC_PIECE_BYTES;
+            auto* h = hdr_at(home, sent % NH);
+            h->to_noc_unicast_write(NocUnicastCommandHeader{dn + off}, n);
+            conn.wait_for_empty_write_slot();
+            conn.send_current_slot_non_blocking(src + off, n, reinterpret_cast<uint32_t>(h));
+            ++sent;
+            ++unflushed;
+        }
+#else
         auto* h = hdr_at(home, sent % NH);
         h->to_noc_unicast_write(NocUnicastCommandHeader{dn}, pb);
         conn.wait_for_empty_write_slot();
         conn.send_current_slot_non_blocking(src, pb, reinterpret_cast<uint32_t>(h));
         ++sent;
         ++unflushed;
+#endif
         used[ci] = u + 1;
         return true;
     };
@@ -506,7 +522,12 @@ void kernel_main() {
         if (lay_pend) {
             send_layouts();
         }
-        for (uint32_t j = 0; j < WIN && unflushed < NH && inj_done < n_inj; ++j) {
+#ifdef REC_PIECES
+        constexpr uint32_t ROW_PKTS = REC_PIECES;  // (LAB: headers a row takes)
+#else
+        constexpr uint32_t ROW_PKTS = 1;
+#endif
+        for (uint32_t j = 0; j < WIN && unflushed + ROW_PKTS <= NH && inj_done < n_inj; ++j) {
             if (sentm >> j & 1u) {
                 continue;
             }
@@ -524,7 +545,7 @@ void kernel_main() {
                 did = true;
             }
         }
-        if (unflushed >= NH || (!did && unflushed)) {
+        if (unflushed + ROW_PKTS > NH || (!did && unflushed)) {
             flush();
             did = true;
         }

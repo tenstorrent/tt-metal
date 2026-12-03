@@ -288,6 +288,20 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     pack_reconfig_data_format(cb_h_local);
                     // the activation on the PACK thread's SFPU, (gate, up) tile pairs in place
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#ifdef SE_HEAD_NG  // LAB (Ergo): non-gated - every tile is an up tile, relu(u)^2 in place, its own h tile
+                    for (uint32_t tile = 0; tile < pass_tiles; ++tile) {
+                        expert_activation::tile_one_relu2(tile);
+                    }
+                    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                    for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                        for (uint32_t tile = 0; tile < pass_width; ++tile) {
+                            pack_tile<true>(
+                                row * pass_width + tile, cb_h_local, row * max_column_pairs + h_column_offset + tile);
+                        }
+                    }
+                    tile_regs_release();
+                    h_column_offset += pass_width;
+#else
                     for (uint32_t tile = 0; tile < pass_tiles; tile += 2) {
                         expert_activation::tile_pair<activation>(tile);
                     }
@@ -302,6 +316,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     }
                     tile_regs_release();
                     h_column_offset += pass_width / 2;
+#endif
                 }
             }
             cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);

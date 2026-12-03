@@ -186,6 +186,7 @@ struct SharedExpertArgs {
     uint32_t rows = 0, hidden_dim = 0, shared_expert_dim = 0;
     uint32_t engine_columns = 11, engine_rows = 10, row_tiles_per_core = 1, k_step_tiles = 16;
     uint32_t shards = 1;
+    bool non_gated = false;  // LAB (Ergo): up tiles only - a column's pairs are up tiles, each its own h tile
     const ReduceScatterPlan* reduce_scatter = nullptr;  // the down + reduce-scatter's plan (required)
     std::optional<uint32_t> latent;                     // tiles a chip
     std::pair<uint32_t, uint32_t> router{};  // (expert tiles, router K tiles): the router logits, on the engine
@@ -373,5 +374,7 @@ std::variant<RoutingPaths, std::string> routing_paths(
 // "%.<precision>f" of value, and "[a, b, ...]" of a list (the planner's messages).
 std::string format_fixed(double value, int precision);
 std::string list_string(const std::vector<uint32_t>& values);
+
+int64_t lab_head_h_tile_bytes();  // LAB (MOE_LAB_HEAD_H_BF8)
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

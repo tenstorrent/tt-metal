@@ -297,6 +297,10 @@ class TtK3MoEBlockFfn:
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
             cfg.words_slab_bytes = moe_block_words_slab(self.model_name)
             dtypes = mb.MoEDtypes()
+            if os.environ.get("MOE_LAB_SHARED_WEIGHTS"):  # (LAB: the shared expert's weight dtype, e.g. bfloat4_b)
+                dtypes.shared_weights = getattr(ttnn, os.environ["MOE_LAB_SHARED_WEIGHTS"])
+            if os.environ.get("MOE_LAB_SHARED_FIDELITY"):  # (LAB: the shared expert's math fidelity, e.g. LoFi)
+                dtypes.shared_fidelity = getattr(ttnn.MathFidelity, os.environ["MOE_LAB_SHARED_FIDELITY"])
             t0 = time.time()
             res = mb.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -564,6 +568,30 @@ class TtK3MoEBlockFfn:
         self._heads[head_key], self._w_up = head, w_up
         gidx, w_gu, w_d = routed
         weights = MoEBlockWeights(head=head, expert_ids=gidx, gate_up=w_gu, down=w_d, w_up=w_up)
+        if self.host_sd is not None and "route_norm" in self.host_sd:  # (LAB, Ergo: the per-route output RMSNorm)
+            # [E, H], one g row a global expert -> each chip's local experts' rows as tiles (each row repeated over 32
+            # rows: tile (local expert, column tile)), sharded by expert; the down cores apply g, the combine the scale
+            g = self.host_sd["route_norm"]
+            assert self.options.sp_axis == 0, "route norm: lab mesh order (SP on axis 0)"
+            self._route_norm_dn = ttnn.from_torch(
+                g.to(torch.bfloat16).repeat_interleave(32, dim=0).reshape(1, 1, -1, g.shape[1]),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),  # (device d: experts d epc ..)
+            )
+            ttnn._ttnn.operations.experimental.moe_block._lab_set_route_norm(int(self._route_norm_dn.buffer_address()))
+        if self.host_sd is not None and "shared_norm" in self.host_sd:  # (LAB, Ergo: the shared expert's RMSNorm)
+            g_s = self.host_sd["shared_norm"]
+            weights.shared_norm = ttnn.from_torch(
+                g_s.reshape(1, 1, 1, -1).to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
         self._prepared[(head_key, routed_key)] = weights
         self._by_block[id(block)] = (block, weights)
         logger.info(

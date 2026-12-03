@@ -68,6 +68,9 @@ HeadDeviceWeights prepare_head_weights(
         // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
         // [H, latent / TP] - its position's rows of the latent down, transposed)
         auto gate_up_value = [&](uint32_t k_row, uint32_t w_column) {
+            if (sizing.args.non_gated) {  // LAB: [H, Ic] up only
+                return up[size_t(mesh_column * intermediate_per_chip + w_column) * hidden_dim + k_row];
+            }
             const uint32_t pair_index = w_column / 64, odd = (w_column / 32) % 2, lane = w_column % 32;
             const uint32_t row = mesh_column * intermediate_per_chip + pair_index * 32 + lane;
             return (odd ? up : gate)[size_t(row) * hidden_dim + k_row];
@@ -85,7 +88,8 @@ HeadDeviceWeights prepare_head_weights(
             std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>>
                 blocks;  // (source, first K row tile, K tiles, first column) + width
             std::vector<uint32_t> widths;
-            const uint32_t gate_up_first_column = 2 * sizing.column_first_pair[core_x];
+            const uint32_t gu_mult = sizing.args.non_gated ? 1 : 2;  // (LAB: up tiles only)
+            const uint32_t gate_up_first_column = gu_mult * sizing.column_first_pair[core_x];
             for (uint32_t gate_up_pass = 0; gate_up_pass < sizing.gate_up_pass_widths[core_x].size(); ++gate_up_pass) {
                 const uint32_t pass_width = sizing.gate_up_pass_widths[core_x][gate_up_pass];
                 uint32_t first_column = gate_up_first_column;
@@ -95,8 +99,8 @@ HeadDeviceWeights prepare_head_weights(
                 uint32_t source = 0;
                 if (gate_up_pass < sizing.gate_up_passes_without_latent &&
                     first_column + pass_width >
-                        2 * (sizing.column_first_pair[core_x] +
-                             sizing.column_pairs[core_x])) {  // (a dummy pass: the first pair again)
+                        gu_mult * (sizing.column_first_pair[core_x] +
+                                   sizing.column_pairs[core_x])) {  // (a dummy pass: the first pair again)
                     first_column = gate_up_first_column;
                 }
                 if (gate_up_pass >= sizing.gate_up_passes_without_latent) {  // (latent passes: this column's slice of

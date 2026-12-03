@@ -1,0 +1,10 @@
+# LAB (Ergo): the 4-chip QuietBox (p300c x 2 boards) as one 1 x 4 mesh, a ring on the 4-chip axis, 2 channels a pair.
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 4 ] dim_types: [ LINE, RING ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+}
+
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }

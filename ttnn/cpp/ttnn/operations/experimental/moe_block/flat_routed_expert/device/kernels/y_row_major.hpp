@@ -29,6 +29,18 @@ struct SeYRmWriter {
     // the y writes' NoC: this RISC's
     static constexpr uint8_t ynoc = noc_index;
     static_assert(rows >= 1 && trid0 + rows <= 16);
+#ifdef SE_RN
+    // LAB (route norm on the down cores): each row's partial sum of squares (fp32, CB 11: one tile a row tile, column 0)
+    // goes into its slot at the row's end + 16 x writer index, staged as {v, 0, 0, 0}; the trailer moves past the
+    // partials area (SE_RN_PB bytes)
+    static constexpr uint32_t part_cb = tt::CBIndex::c_11;
+    static constexpr uint32_t pstage_off = 512 + rows * 32 * 32;  // (after the trailer stages, in this core's words)
+    static_assert(pstage_off + rows * 32 * 16 <= 192 * 64, "SE_RN: the partial stages past the writer's words");
+    static constexpr uint32_t trailer_off = SE_RN_PB;
+    uint32_t pbase = 0;
+#else
+    static constexpr uint32_t trailer_off = 0;
+#endif
     decltype(TensorAccessor(flat_acc::y, 0u, 0u)) yg;
     uint32_t col_off;
     uint32_t base = 0;  // the out CB's start (its read pointer before anything is consumed)
@@ -69,6 +81,9 @@ struct SeYRmWriter {
 
     SeYRmWriter(uint32_t y_addr, uint32_t col0) :
         yg(TensorAccessor(flat_acc::y, y_addr, ht * 64)), col_off(col0 * 64), base(get_read_ptr(out_cb)) {
+#ifdef SE_RN
+        pbase = get_read_ptr(part_cb);
+#endif
 #ifdef SE_Y_L1
         constexpr uint32_t A0 = SE_Y_L1;
         nd = moe_block_args::arg(A0 + 0);
@@ -122,6 +137,11 @@ struct SeYRmWriter {
              (issued - retired == rows || !cb_pages_available_at_front(out_cb, (issued - retired + 1) * pcd)))) {
             return false;
         }
+#ifdef SE_RN
+        if (part == 0 && !cb_pages_available_at_front(part_cb, issued - retired + 1)) {
+            return false;
+        }
+#endif
 #else
         if (issued - retired == rows || !cb_pages_available_at_front(out_cb, (issued - retired + 1) * pcd)) {
             return false;
@@ -189,6 +209,19 @@ struct SeYRmWriter {
                 // row is never taken at its home: the combine hangs)
                 asm volatile("fence" ::: "memory");
             }
+#ifdef SE_RN
+            const uint32_t pstage = words + pstage_off + (uiss % rows) * 32 * 16;
+            {
+                const volatile tt_l1_ptr uint32_t* pt =
+                    reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(pbase + (issued % rows) * 4096);
+                for (uint32_t i = part; i < i1; ++i) {  // (row i of the tile: column 0 of face 0 / 2)
+                    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pstage + i * 16);
+                    st[0] = pt[i < 16 ? i * 16 : 512 + (i - 16) * 16];
+                    st[1] = st[2] = st[3] = 0;
+                }
+                asm volatile("fence" ::: "memory");
+            }
+#endif
             for (uint32_t i = part; i < i1; ++i) {
                 const uint32_t d = ent[2 * i] & 0xFF;
                 const uint32_t slot = dbase[d] + (cnt[d] % dq[d]) * islot;
@@ -201,10 +234,20 @@ struct SeYRmWriter {
                     write_cmd_buf,
                     ynoc,
                     yvc);
+#if defined(SE_RN) && !(defined(SE_RN_SKIP) && (SE_RN_SKIP & 2))
+                noc_async_write_one_packet_with_trid(
+                    pstage + i * 16,
+                    get_noc_addr(dx[d], dy[d], slot + ht * 64 + widx * 16, ynoc),
+                    16,
+                    trid,
+                    write_cmd_buf,
+                    ynoc,
+                    yvc);
+#endif
                 if (col_off == 0) {  // (its trailer, staged above)
                     noc_async_write_one_packet_with_trid(
                         stage + i * 32,
-                        get_noc_addr(dx[d], dy[d], slot + ht * 64, ynoc),
+                        get_noc_addr(dx[d], dy[d], slot + ht * 64 + trailer_off, ynoc),
                         32,
                         trid,
                         write_cmd_buf,
@@ -262,12 +305,18 @@ struct SeYRmWriter {
             return 0;
         }
         cb_pop_front(out_cb, pcd);
+#ifdef SE_RN
+        cb_pop_front(part_cb, 1);
+#endif
 #else
         if (retired == issued ||
             !ncrisc_noc_nonposted_write_with_transaction_id_flushed(ynoc, trid0 + retired % rows)) {
             return 0;
         }
         cb_pop_front(out_cb, pcd);
+#ifdef SE_RN
+        cb_pop_front(part_cb, 1);  // (y in DRAM: the partials are not sent)
+#endif
 #endif
         ++retired;
         if (++dr == rows_v(dyn, da, ds)) {

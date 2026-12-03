@@ -115,7 +115,15 @@ tt::tt_metal::WorkloadDescriptor build_workload(
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(plan_buf).append_to(reader_ct);
     KernelDescriptor::CompileTimeArgs sender_ct = {
-        CB_MANIFEST, CB_ROWS, CB_META, CB_STAGE, row_bytes, args.group, args.manifest_batch, args.pack};
+        CB_MANIFEST,
+        CB_ROWS,
+        CB_META,
+        CB_STAGE,
+        row_bytes,
+        args.group,
+        args.manifest_batch,
+        args.pack,
+        row_part_bytes(row_bytes, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes())};  // (8: LAB row pieces)
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(sender_ct);
 
     const auto virt = [&](const tt::tt_metal::CoreCoord& c) { return mesh->worker_core_from_logical_core(c); };

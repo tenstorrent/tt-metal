@@ -313,18 +313,15 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         kWSlots * sizing.w_slot_tiles * sizing.w_tile_bytes,
         weight_format(model.config.w_dtype),
         sizing.w_tile_bytes);
-    add_cb(
-        SHARED_EXPERT_CB_H_LOCAL,
-        "hown",
-        row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
-        bf16,
-        kBf16TileBytes);
+    const uint32_t h_tile = u32(lab_head_h_tile_bytes());  // (LAB MOE_LAB_HEAD_H_BF8: bfp8 h)
+    const auto h_format = h_tile == kBf16TileBytes ? bf16 : tt::DataFormat::Bfp8_b;
+    add_cb(SHARED_EXPERT_CB_H_LOCAL, "hown", row_tiles_per_core * sizing.max_column_pairs * h_tile, h_format, h_tile);
     add_cb(
         SHARED_EXPERT_CB_H_GATHERED,
         "hall",
-        sizing.h_slots * engine_columns * row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
-        bf16,
-        kBf16TileBytes);
+        sizing.h_slots * engine_columns * row_tiles_per_core * sizing.max_column_pairs * h_tile,
+        h_format,
+        h_tile);
     auto reduce_scatter_size = [&](const std::string& region) {
         for (const auto& [name, size] : sizing.reduce_scatter_sizes) {
             if (name == region) {
@@ -616,6 +613,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     if (sizing.latent_tiles) {
         engine_defines.emplace_back("LATENT_READY_CB", integer_literal(kLatentReadyCb));
     }
+    if (lab_head_h_tile_bytes() != kBf16TileBytes) {  // LAB (MOE_LAB_HEAD_H_BF8): the h gather's tile bytes
+        engine_defines.emplace_back("SE_HEAD_H_TILE", integer_literal(u32(lab_head_h_tile_bytes())));
+    }
 
     std::vector<KernelDescriptor> kernels;
     auto row_dataflow = kernel(
@@ -711,6 +711,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             define(compute, name, value);
         }
         compute.defines.insert(compute.defines.end(), engine_defines.begin(), engine_defines.end());
+        if (sizing.args.non_gated) {
+            define(compute, "SE_HEAD_NG", "1");  // LAB (Ergo): relu(up)^2 per tile, up tiles only
+        }
 
         for (const auto& [core, args] : core_args) {
             set_runtime_args(compute, core, args);

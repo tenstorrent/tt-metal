@@ -22,6 +22,19 @@ class MeshDevice;
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
+// LAB (Ergo, the route norm on the down cores): the DRAM table of g rows as tiles (this chip's local experts, each g
+// row broadcast over 32 rows: tile (local expert, column tile) at local expert x Ht + column tile, bf16 TILE). Set
+// (addr != 0) before the plan: the down cores then multiply y by g[e] and send each row's partial sum of squares (of y
+// before g) with the row; the combine's accumulator readers sum the partials and scale the row by
+// w x rsqrt(sum / H + eps) (routed_experts_combine REC_RN). A process-wide lab registry.
+struct LabRouteNormDn {
+    uint32_t addr = 0;
+    float eps = 1e-6f;
+};
+LabRouteNormDn& lab_route_norm_dn();
+inline constexpr uint32_t kRnPartialBytes = 1024;  // a row's partials area in a combine slot: 64 writers x 16 B
+inline constexpr uint32_t kRnMaxCols = 6;  // down columns a core with the route norm: y + g temp + sums in 8 fp32 DEST
+
 // Layout constants shared by the planner and the program factory.
 inline constexpr uint32_t kKBlk = 8;        // K tiles per gate/up weight / x block
 inline constexpr uint32_t kBf8Tile = 1088;  // bfp8 tile bytes
@@ -59,6 +72,36 @@ struct FlatRoutedExpertPlan {
     uint32_t nh = 1, land_slots = 3, vstride = 2, sbt = 32, seg = 2048, nsb = 1;
     // gate/up fp32 in a full-sync DST (the whole sub-block in one K loop: wide gate/up blocks, gwt > 4)
     bool gu_full_sync = false;
+    // LAB (Ergo, FLAT_LAB_NONGATED=1): non-gated experts, h = relu(x up)^2: a core's gate/up block is np UP tiles a
+    // row (gwt = hpc = np, ngrp = It / np), so the h exchange and the down side are the pairs layout's
+    bool ng = false;
+    // LAB (FLAT_LAB_NG_SPLIT="3,3,2", non-gated): uneven up tiles a core - a weight slot's cores take lab_split[j] tiles
+    // each (np is then the most); slot r's cores start at K-tile r S + the tiles before them (S = the list's sum)
+    std::vector<uint32_t> lab_split;
+    uint32_t lab_np(uint32_t j) const { return lab_split.empty() ? np : lab_split.at(j); }
+    uint32_t lab_slot_sum() const {
+        uint32_t s = 0;
+        for (uint32_t v : lab_split) {
+            s += v;
+        }
+        return lab_split.empty() ? rg * np : s;
+    }
+    uint32_t lab_k0(uint32_t r, uint32_t j) const {  // the core's first h K-tile (its column group's)
+        if (lab_split.empty()) {
+            return (r * rg + j) * np;
+        }
+        uint32_t k = r * lab_slot_sum();
+        for (uint32_t i = 0; i < j; ++i) {
+            k += lab_split[i];
+        }
+        return k;
+    }
+    // LAB (FLAT_LAB_MTD): the down side's own sub-block (mt_d row tiles, mt % mt_d == 0): each gate/up sub-block goes to
+    // the down cores as mt / mt_d down sub-blocks (h buffers of mt_d rows). s_d / v_d: the down side's S / V.
+    uint32_t mt_d = 0, s_d = 0, v_d = 0;
+    // LAB (lab_route_norm_dn): the down cores' route-norm CBs (g ring 8, sum of squares 9, ones 10, partials 11) at rn_off
+    bool rn_dn = false;
+    uint32_t rn_off = 0, rn_bytes = 0;
     // the program's static (non-arena) CBs, bytes a core: 0 - every CB is in the arena (h_local 3 and the pack CB 16 on
     // the gate/up cores, meta 6 and counts / regions / ids 7 at one offset on every arena core). Kept for callers that
     // size the L1 below the arena (nothing to leave).

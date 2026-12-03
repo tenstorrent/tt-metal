@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Union
 
+import os
 import torch
 from loguru import logger
 
@@ -44,6 +45,11 @@ class MoEBlockWeights:
     gate_up: ttnn.Tensor
     down: ttnn.Tensor
     w_up: Optional[ttnn.Tensor] = None
+    # LAB (Ergo): the shared expert's output RMSNorm weight g_s (TILE [1, 1, 1, H] bf16, replicated): the shared expert's
+    # output (owner rows, full H) is rmsnorm(.) x g_s before the tail adds it (composed from basic ops: ttnn.rms_norm's
+    # CBs hold whole rows, past L1 at H 8192)
+    shared_norm: Optional[ttnn.Tensor] = None
+    shared_norm_eps: float = 1e-6
 
 
 class MoEBlock:
@@ -354,11 +360,27 @@ class MoEBlock:
                 **self.expert_kw,
             )
         ttnn.deallocate(arena)
+        shared = head.shared_expert_output
+        if os.environ.get("MOE_LAB_LOG_SHARED") == "1":
+            print(f"MOE_LAB shared output: shape {tuple(shared.shape)} layout {shared.layout} dtype {shared.dtype} "
+                  f"mem {shared.memory_config()}", flush=True)
+        if weights.shared_norm is not None and os.environ.get("MOE_LAB_SHARED_NORM", "fused") == "fused":
+            # (LAB, Ergo: the shared expert's output RMSNorm, fused (lab_ergo E7), in place on the head's persistent
+            # output: nothing allocated inside the forward, so it is trace-safe)
+            from models.demos.moe_block.lab_ergo.e7_shared_norm import shared_rms_norm
+
+            with _zone("MoEBlock shared norm"):
+                shared_rms_norm(shared, weights.shared_norm, eps=weights.shared_norm_eps, y=shared)
+        elif weights.shared_norm is not None:  # (LAB: the composite, MOE_LAB_SHARED_NORM=composite - not trace-safe)
+            with _zone("MoEBlock shared norm"):
+                ms = ttnn.mean(ttnn.multiply(shared, shared), dim=-1, keepdim=True)
+                r = ttnn.rsqrt(ttnn.add(ms, weights.shared_norm_eps))
+                shared = ttnn.multiply(ttnn.multiply(shared, r), weights.shared_norm)
         # (the tail in the head's row-block layout; a padded forward's span and split, as the head's)
         with _zone("MoEBlock moe_tail"):
             return mb.moe_tail(
                 y_own,
-                head.shared_expert_output,
+                shared,
                 resources=self.resources,
                 w_up=weights.w_up,
                 row_blocks=head.row_blocks,

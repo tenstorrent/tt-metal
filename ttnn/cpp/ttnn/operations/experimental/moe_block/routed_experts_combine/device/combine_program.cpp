@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "combine_program.hpp"
+#include <bit>
 #include <tuple>
 #include <optional>
 #include <map>
@@ -23,6 +24,7 @@
 
 #include "ttnn/operations/experimental/moe_block/common/moe_block_resources.hpp"
 #include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp"
+#include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp"
 
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
@@ -165,11 +167,23 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes:
     // one fabric packet a row, so the payload must hold a row + 32 B, else the combine waits for trailers that never
     // come)
-    TT_FATAL(
-        resources.fabric_max_payload_bytes() >= plan->pc.row_bytes + 32,
-        "routed_experts_combine: the fabric payload {} B < a row + its trailer ({} B)",
-        resources.fabric_max_payload_bytes(),
-        plan->pc.row_bytes + 32);
+    // LAB (Ergo, H 8192): a row + trailer wider than the payload goes as pieces (in order on one connection, the
+    // trailer in the last one: the accumulators' arrival check is unchanged); combine_port_writer REC_PIECE_BYTES
+    {
+        const uint32_t pb = plan->pc.row_bytes + 32 +
+                            (flat_routed_expert::lab_route_norm_dn().addr ? flat_routed_expert::kRnPartialBytes : 0u),
+                       pay = static_cast<uint32_t>(resources.fabric_max_payload_bytes());
+        const uint32_t pieces = (pb + pay - 1) / pay;
+        plan->pieces = pieces;
+        plan->piece_bytes = ((pb + pieces - 1) / pieces + 15) / 16 * 16;
+        TT_FATAL(
+            pieces <= kNumHeaders / 2,
+            "routed_experts_combine: a row + its trailer ({} B) needs {} packets of the {} B payload (at most {})",
+            pb,
+            pieces,
+            pay,
+            kNumHeaders / 2);
+    }
 
     // the cells: the flat plan's free ones; the port count the ports-apart accumulators lose (combine_port_count)
     const auto grid = mesh_device.compute_with_storage_grid_size();
@@ -434,6 +448,10 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->acc_off = take(plan->MAXT * NT * 4096);
     plan->out_off = take(2 * NT * kTile);
     plan->w_off = take(plan->row_depth * kTile);
+    plan->rn = flat_routed_expert::lab_route_norm_dn().addr != 0;
+    if (plan->rn) {  // LAB (the route norm): a landed row's partials (an fp32 page, word 0 its scale)
+        plan->rn_off = take(plan->row_depth * 4096);
+    }
     plan->loc_off = e;
     TT_FATAL(
         std::max(e, plan->acc_on_ports ? 0u : plan->tab_off_port + kTabCbBytes) <= in.arena_bytes,
@@ -489,7 +507,13 @@ CombineHandles add_combine_program(
     const auto& pc = plan.pc;
     const uint32_t SLOT = pc.slot, ISLOT = pc.slot, NT = pc.NT;
     const uint32_t words_off = plan.arena_bytes;  // (the y writers' words, past the combine's bytes)
-    TT_FATAL(flat.writers.size() <= 32, "routed_experts_combine: {} y writers > 32", flat.writers.size());
+    // (the writers' landed words: MISC words 128.. on a port, 160.. on an accumulator sharing it - up to 32 writers
+    // then; with the accumulators apart (LAB: more down cores) up to 64, below kMiscRtot)
+    TT_FATAL(
+        flat.writers.size() <= (plan.acc_on_ports ? 32u : 64u),
+        "routed_experts_combine: {} y writers > {}",
+        flat.writers.size(),
+        plan.acc_on_ports ? 32u : 64u);
     auto virt = [&](const CoreCoord& c) { return mesh_device.worker_core_from_logical_core(c); };
     auto idx = [&](ChipCoord c) { return topo.index(c); };
     auto fh = [&](ChipCoord s, ChipCoord d) { return plan.hops.at(s, d, topo); };  // (the fabric's own first hop)
@@ -565,6 +589,9 @@ CombineHandles add_combine_program(
     arena_cb(kCbAcc, aset, plan.acc_off, plan.MAXT * NT * 4096, tt::DataFormat::Float32, 4096);
     arena_cb(kCbOut, aset, plan.out_off, 2 * NT * kTile, tt::DataFormat::Float16_b, kTile);
     arena_cb(kCbW, aset, plan.w_off, plan.row_depth * kTile, tt::DataFormat::Float16_b, kTile);
+    if (plan.rn) {
+        arena_cb(kCbRnPart, aset, plan.rn_off, plan.row_depth * 4096, tt::DataFormat::Float32, 4096);
+    }
 
     // the zero gate: accumulator 0 releases every combine core once the zeroing kernels counted in (ports' senders
     // unless they share an accumulator's core, the accumulators' readers, the flat expert's y writers)
@@ -699,6 +726,13 @@ CombineHandles add_combine_program(
             }
         };
         pool_defs(defs);
+        if (plan.pieces > 1) {  // LAB: row pieces (see the payload check)
+            defs["REC_PIECE_BYTES"] = std::to_string(plan.piece_bytes);
+            defs["REC_PIECES"] = std::to_string(plan.pieces);
+        }
+        if (plan.rn) {  // LAB: a row's partials between the row and its trailer
+            defs["REC_PB"] = std::to_string(flat_routed_expert::kRnPartialBytes);
+        }
         accessor(ct, defs, "CMB_PLAN_CT", CombineBuf::Plan);
         accessor(ct, defs, "CMB_HC_CT", CombineBuf::Hcache);
         if (plan.perchip) {
@@ -844,6 +878,21 @@ CombineHandles add_combine_program(
             rd_defs["REC_POOL"] = "1";
             rd_defs["REC_POOL_ROWS"] = std::to_string(plan.row_depth);
         }
+        if (plan.rn) {  // LAB: the route norm - a landed row's partials (the y writers' 16 B each) to its scale
+            TT_FATAL(
+                flat.writers.size() * 16 <= flat_routed_expert::kRnPartialBytes,
+                "routed_experts_combine LAB: {} y writers' partials > the slot's {} B",
+                flat.writers.size(),
+                flat_routed_expert::kRnPartialBytes);
+            rd_defs["REC_RN"] = "1";
+            rd_defs["REC_RN_CB"] = std::to_string(kCbRnPart);
+            rd_defs["REC_RN_NW"] = std::to_string(flat.writers.size());
+            rd_defs["REC_PB"] = std::to_string(flat_routed_expert::kRnPartialBytes);
+            rd_defs["REC_RN_EPS_BITS"] =
+                std::to_string(std::bit_cast<uint32_t>(flat_routed_expert::lab_route_norm_dn().eps));
+            rd_defs["REC_RN_INV_H_BITS"] =
+                std::to_string(std::bit_cast<uint32_t>(1.0f / static_cast<float>(NT * 1024)));
+        }
         accessor(rd_ct, rd_defs, "CMB_PLAN_CT", CombineBuf::Plan);
         const auto rd =
             kern(R_AR, "dataflow/accumulator_reader.cpp", aset, std::move(rd_ct), r_riscv0, std::move(rd_defs));
@@ -857,6 +906,9 @@ CombineHandles add_combine_program(
         compute_kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
         compute_kernel.core_ranges = aset;
         compute_kernel.compile_time_args = {kCbRow, kCbMeta, kCbAcc, kCbOut, NT, plan.MAXT, kCbW, plan.snap_bits};
+        if (plan.rn) {  // LAB: the route norm (accumulator_compute.cpp REC_RN: the row x its scale)
+            compute_kernel.defines = {{"REC_RN", "1"}, {"REC_RN_CB", std::to_string(kCbRnPart)}};
+        }
         compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;  // (ComputeConfig's default)
         compute_kernel.config = tt::tt_metal::ComputeConfigDescriptor{
             .math_fidelity = tt::tt_metal::MathFidelity::HiFi4, .fp32_dest_acc_en = true, .unpack_to_dest_mode = u2d};

@@ -28,6 +28,62 @@
 #include "combine_pool.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
 
+#ifdef REC_RN
+// LAB (the route norm, Ergo): a row's scale from its partials (the y writers' sums of squares of their
+// columns, fp32 >= 0, 16 B apart) on this RISC (soft float: no FPU). The sum is exact-ish and order-independent: every
+// partial's mantissa aligned to the largest exponent in a 64-bit integer (16 guard bits), then one rounding.
+// rsqrt: the bit-trick seed and three Newton steps (relative error ~1e-7).
+inline uint32_t rn_scale_bits(volatile tt_l1_ptr uint32_t* p, uint32_t nw, uint32_t gate_bf16) {
+    uint32_t emax = 0;
+    for (uint32_t w = 0; w < nw; ++w) {
+        const uint32_t e = (p[4 * w] >> 23) & 0xFF;
+        emax = e > emax ? e : emax;
+    }
+    uint64_t acc = 0;
+    for (uint32_t w = 0; w < nw; ++w) {
+        const uint32_t v = p[4 * w], e = (v >> 23) & 0xFF;
+        if (e == 0 || (v >> 31)) {
+            continue;  // (zero / denormal / negative: none from a sum of squares worth counting)
+        }
+        const uint32_t sh = emax - e;
+        if (sh < 48) {
+            acc += (static_cast<uint64_t>((v & 0x7FFFFF) | 0x800000) << 16) >> sh;
+        }
+    }
+    float sum = 0.0f;
+    if (acc) {  // acc x 2^(emax - 127 - 23 - 16)
+        int msb = 63;
+        while (!((acc >> msb) & 1)) {
+            --msb;
+        }
+        const uint32_t m = static_cast<uint32_t>(msb >= 23 ? acc >> (msb - 23) : acc << (23 - msb));
+        const int e = static_cast<int>(emax) - 39 + msb;
+        const uint32_t bits = (static_cast<uint32_t>(e) << 23) | (m & 0x7FFFFF);
+        __builtin_memcpy(&sum, &bits, 4);
+    }
+    const uint32_t ih = REC_RN_INV_H_BITS, eb = REC_RN_EPS_BITS;
+    float inv_h, eps, gate;
+    __builtin_memcpy(&inv_h, &ih, 4);
+    __builtin_memcpy(&eps, &eb, 4);
+    const uint32_t gb = gate_bf16 << 16;
+    __builtin_memcpy(&gate, &gb, 4);
+    const float x = sum * inv_h + eps;
+    uint32_t xb;
+    __builtin_memcpy(&xb, &x, 4);
+    const uint32_t yb = 0x5F3759DFu - (xb >> 1);
+    float y;
+    __builtin_memcpy(&y, &yb, 4);
+    const float hx = 0.5f * x;
+    for (int i = 0; i < 3; ++i) {
+        y = y * (1.5f - hx * y * y);
+    }
+    const float sc = gate * y;
+    uint32_t out;
+    __builtin_memcpy(&out, &sc, 4);
+    return out;
+}
+#endif
+
 #ifndef CMB_CT0  // (the first compile-time arg of this role: 0 alone, past the other role's in a pool cell's binary)
 #define CMB_CT0 0
 #endif
@@ -53,7 +109,10 @@ constexpr uint32_t LOC_OFF = get_compile_time_arg_val(CMB_CT0 + 19);  // the loc
 constexpr uint32_t WORDS_OFF = get_compile_time_arg_val(CMB_CT0 + 20);
 constexpr uint32_t BAR_SLOT = get_compile_time_arg_val(CMB_CT0 + 21);
 constexpr auto plan_args = TensorAccessorArgs<CMB_CT0 + CMB_PLAN_CT>();  // (the device plan)
-constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (one fabric packet a row)
+#ifndef REC_PB
+#define REC_PB 0  // (LAB REC_RN: the row's partials area, between the row and its trailer)
+#endif
+constexpr uint32_t LASTPB = row_bytes + REC_PB;  // the row's 32 B trailer (one fabric packet a row)
 #ifdef REC_SHARED
 constexpr uint32_t SHARED = 1, G = REC_G, GIDH = REC_GIDH;
 static_assert(PSL <= 1024, "shared landing: slot ids 16-bit, the owners / free list in CB_TAB (acc_tab_bytes)");
@@ -285,16 +344,42 @@ void kernel_main() {
         regrant();  // (the slots the first grants left: to whoever has rows still to grant)
     }
     auto ring_slot = [&](uint32_t k, uint32_t tk) { return area + RINGS + (rbase[k] + (tk - t0[k]) % rdep[k]) * SLOT; };
+#ifdef REC_RN
+    // LAB (the route norm): a landed row's partials (REC_RN_NW writers x 16 B at the row's end) into its page of CB
+    // REC_RN_CB (fp32), issued with the row's read; after the read barrier each row's scale
+    // s = w x rsqrt(sum(partials) / H + eps) goes into its page's word 0 (the compute multiplies the row by it)
+    uint32_t p_page[PROWS > 0 ? PROWS : 1], p_gate[PROWS > 0 ? PROWS : 1];
+    auto issue_p = [&](uint64_t row_noc, uint32_t idx, uint32_t gate) {
+        cb_reserve_back(REC_RN_CB, idx + 1);
+        uint32_t pp = get_write_ptr(REC_RN_CB) + idx * get_local_cb_interface(REC_RN_CB).fifo_page_size;
+        if (pp >= get_local_cb_interface(REC_RN_CB).fifo_limit) {
+            pp -= get_local_cb_interface(REC_RN_CB).fifo_size;
+        }
+        noc_async_read(row_noc + row_bytes, pp, REC_RN_NW * 16);
+        p_page[idx] = pp;
+        p_gate[idx] = gate & 0xFFFF;
+    };
+    auto rn_push = [&](uint32_t idx) {  // (after the read barrier)
+        volatile tt_l1_ptr uint32_t* pw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(p_page[idx]);
+        pw[0] = rn_scale_bits(pw, REC_RN_NW, p_gate[idx]);
+        cb_push_back(REC_RN_CB, 1);
+    };
+#else
+    auto issue_p = [](uint64_t, uint32_t, uint32_t) {};
+    auto rn_push = [](uint32_t) {};
+#endif
     auto push_row = [&](uint32_t slot, uint32_t t) {  // a row: its gate weight (element 0), the row into the CB
         cb_reserve_back(cb_w, 1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_w))[0] =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + LASTPB)[1] & 0xFFFF;
         cb_push_back(cb_w, 1);
+        issue_p(get_noc_addr(slot), 0, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + LASTPB)[1]);
         cb_reserve_back(cb_row, NT);
         cb_reserve_back(cb_meta, 1);
         noc_async_read(get_noc_addr(slot), get_write_ptr(cb_row), row_bytes);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = t / A;
         noc_async_read_barrier();
+        rn_push(0);
         cb_push_back(cb_row, NT);
         cb_push_back(cb_meta, 1);
     };
@@ -360,6 +445,7 @@ void kernel_main() {
     auto flush_rows = [&]() {
         noc_async_read_barrier();
         for (uint32_t i = 0; i < inflight; ++i) {  // (a row at a time: a push wraps the CB only at its exact end)
+            rn_push(i);
             cb_push_back(cb_row, NT);
             cb_push_back(cb_meta, 1);
         }
@@ -371,6 +457,7 @@ void kernel_main() {
         cb_reserve_back(cb_w, 1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_w))[0] = tr[1] & 0xFFFF;
         cb_push_back(cb_w, 1);
+        issue_p(sn, inflight, tr[1]);
         cb_reserve_back(cb_row, NT * (inflight + 1));
         cb_reserve_back(cb_meta, inflight + 1);
         uint32_t rp = get_write_ptr(cb_row) + inflight * NT * get_local_cb_interface(cb_row).fifo_page_size;
@@ -398,6 +485,7 @@ void kernel_main() {
         cb_reserve_back(cb_w, 1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_w))[0] = tr[1] & 0xFFFF;
         cb_push_back(cb_w, 1);
+        issue_p(sn, inflight, tr[1]);
         cb_reserve_back(cb_row, NT * (inflight + 1));
         cb_reserve_back(cb_meta, inflight + 1);
         uint32_t rp = get_write_ptr(cb_row) + inflight * NT * get_local_cb_interface(cb_row).fifo_page_size;

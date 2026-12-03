@@ -16,6 +16,10 @@
 #include "api/semaphore.h"
 #include "fabric_all_gather_common.hpp"
 
+#ifndef HBAG_READS_IN_FLIGHT
+#define HBAG_READS_IN_FLIGHT 8  // chunk reads outstanding (capped at the chunk CB's slots)
+#endif
+
 void kernel_main() {
     constexpr uint32_t chunk_cb_id = get_compile_time_arg_val(0);
     constexpr uint32_t metadata_cb_id = get_compile_time_arg_val(1);
@@ -141,6 +145,39 @@ void kernel_main() {
         }
     };
 
+    // Pipelined reads: each chunk is handed over (pushed) as soon as its own read has landed, with up to
+    // kReadsInFlight chunk reads outstanding (one NoC transaction id each), instead of a whole CB batch read behind
+    // one barrier. The chunk CB holds kChunkSlots chunks; consumers still pop in CB batches (ChunkCbCursor).
+    constexpr uint32_t kChunkSlots = 2 * chunks_per_cb_batch;
+    // (at most one CB batch: the consumer can hold a whole batch it has not popped yet, so more reads in flight could
+    // leave the reader waiting for space while holding landed chunks the consumer waits for)
+    constexpr uint32_t kReadsInFlight =
+        HBAG_READS_IN_FLIGHT < chunks_per_cb_batch ? HBAG_READS_IN_FLIGHT : chunks_per_cb_batch;
+    const uint32_t cb_base = chunk_cb.get_write_ptr();
+    uint32_t issued = 0, pushed = 0, write_slot = 0;
+    auto land_oldest = [&]() {
+        noc_async_read_barrier_with_trid(1 + pushed % kReadsInFlight);
+        chunk_cb.push_back(pages_per_fabric_chunk);
+        ++pushed;
+    };
+    auto land_all = [&]() {
+        while (pushed < issued) {
+            land_oldest();
+        }
+    };
+    auto read_chunk = [&](uint64_t src_noc_addr, uint32_t bytes) {
+        if (issued - pushed == kReadsInFlight) {
+            land_oldest();
+        }
+        chunk_cb.reserve_back(pages_per_fabric_chunk * (issued - pushed + 1));
+        const uint32_t slot = cb_base + write_slot * fabric_chunk_bytes;
+        write_slot = (write_slot + 1) % kChunkSlots;
+        noc_async_read_set_trid(1 + issued % kReadsInFlight);
+        noc_async_read(src_noc_addr, slot, bytes);
+        noc_async_read_set_trid(0);
+        ++issued;
+    };
+
     for (uint32_t outgoing_index = 0; outgoing_index < num_outgoing_shards; ++outgoing_index) {
         const uint32_t outgoing_shard = get_arg_val<uint32_t>(kOutgoingShardsArg + outgoing_index);
         if (count_fabric_chunks(
@@ -166,30 +203,19 @@ void kernel_main() {
             [&](uint32_t outer_slice, uint32_t page_in_slice, uint32_t num_pages) {
                 if constexpr (!kInputInterleaved) {
                     if (outgoing_index == 0) {
+                        if (pushed < issued) {
+                            land_all();  // never block while holding chunks that were already read
+                        }
                         wait_until_converted(outer_slice, page_in_slice, num_pages);
                     }
                 }
-                const uint32_t chunk_slot = next_chunk_slot();
-                if (read_from_output) {
-                    noc.async_read(
-                        output,
-                        CoreLocalMem<uint32_t>(chunk_slot),
-                        num_pages * page_bytes,
-                        {.page_id = output_page_index(
-                             geometry, outgoing_shard_rank(outgoing_shard), outer_slice, page_in_slice)},
-                        {});
-                } else {
-                    noc.async_read(
-                        input,
-                        CoreLocalMem<uint32_t>(chunk_slot),
-                        num_pages * page_bytes,
-                        {.page_id = input_page_index(geometry, cache_slot_first_page, outer_slice, page_in_slice)},
-                        {});
-                }
-                chunk_slot_filled();
+                const uint64_t src =
+                    read_from_output
+                        ? output.get_noc_addr(
+                              output_page_index(geometry, outgoing_shard_rank(outgoing_shard), outer_slice, page_in_slice))
+                        : input.get_noc_addr(input_page_index(geometry, cache_slot_first_page, outer_slice, page_in_slice));
+                read_chunk(src, num_pages * page_bytes);
             });
-        if (chunks_in_batch > 0) {
-            push_batch();
-        }
+        land_all();  // (the shard's last chunks: the sender closes its CB batch at the shard's end)
     }
 }

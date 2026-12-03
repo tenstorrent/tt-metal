@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -26,6 +27,11 @@
 #include <tt-logger/tt-logger.hpp>
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
+
+LabRouteNormDn& lab_route_norm_dn() {
+    static LabRouteNormDn r;
+    return r;
+}
 
 namespace plan_detail {
 using Core = tt::tt_metal::CoreCoord;
@@ -59,8 +65,26 @@ int noc_hops(const Core& src, const Core& dst, int noc) {
 // (DST tiles the gate/up sub-block may use, row passes?): fp32 DEST holds 4 tiles; row passes (NP <= 2, the x ring
 // holds a sub-block's K-blocks) keep the 8-tile rows. With 16-column units (units) a block of 3 / 4 pairs' width runs
 // the sub-block in a full-sync fp32 DST (8 tiles: one row tile of up to 8 tiles).
+// LAB (Ergo, not for merge): FLAT_LAB_GU_FULL_SYNC=1 - gate/up pairs (np <= 2) take 8 DST tiles in a full-sync fp32
+// DST with no row passes (x blocks streamed and popped once), whatever the x ring holds. FLAT_LAB_XSLOTS forces the ring.
+bool lab_gu_full_sync() {
+    const char* e = std::getenv("FLAT_LAB_GU_FULL_SYNC");
+    return e != nullptr && e[0] == '1';
+}
+bool lab_nongated() {
+    const char* e = std::getenv("FLAT_LAB_NONGATED");
+    return e != nullptr && e[0] == '1';
+}
+uint32_t lab_x_slots() {
+    const char* e = std::getenv("FLAT_LAB_XSLOTS");
+    return e != nullptr && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+}
+
 std::pair<uint32_t, bool> gu_dst(uint32_t np, uint32_t ht, uint32_t x_slots, bool units = false) {
     // (np: the gate/up width in pairs; a units width w is w / 2 rounded up)
+    if (lab_gu_full_sync() && !units && np <= 2) {
+        return {8, false};
+    }
     if (np > 2 && 2 * np <= 8 && units && ht / kKBlk <= x_slots) {
         return {8, true};
     }
@@ -266,15 +290,26 @@ FlatRoutedExpertPlan make_plan(
     // (pairs); K3, M3 (I 3072): 64 x 3 units; V4.1-Flash (I 2304): 48 x 3 units (64 cores would leave the slowest with
     // 3 as well)
     bool found = false;
-    const uint32_t tiles = 2 * p.It;
-    for (uint32_t per = (tiles + 63) / 64; per <= 8 && !found; ++per) {
+    const bool ng = lab_nongated();  // (LAB: up tiles only, It of them a K row; np = tiles a core)
+    const uint32_t tiles = ng ? p.It : 2 * p.It;
+    uint32_t per0 = (tiles + 63) / 64;
+    if (const char* e = std::getenv("FLAT_LAB_GU_PER"); e != nullptr && *e) {  // LAB: gate/up tiles a core (fewer cores)
+        per0 = std::max(per0, static_cast<uint32_t>(std::strtoul(e, nullptr, 10)));
+    }
+    for (uint32_t per = per0; per <= 8 && !found; ++per) {
         if (tiles % per != 0 || (tiles / per) % 16 != 0) {
             continue;
         }
-        const uint32_t np = per / 2;
-        const bool pairs = per % 2 == 0 && p.It % np == 0 && (p.It / np) % 16 == 0;
-        for (uint32_t xs : {24u, 16u, 12u}) {
-            const uint32_t dst = pairs ? gu_dst(np, p.Ht, xs).first : gu_dst((per + 1) / 2, p.Ht, xs, true).first;
+        const uint32_t np = ng ? per : per / 2;
+        const bool pairs = ng ? (p.It % per == 0 && (p.It / per) % 16 == 0)
+                              : (per % 2 == 0 && p.It % np == 0 && (p.It / np) % 16 == 0);
+        if (ng && !pairs) {
+            continue;  // (LAB: no 16-column units for non-gated)
+        }
+        for (uint32_t xs : lab_x_slots() ? std::initializer_list<uint32_t>{lab_x_slots()}
+                                         : std::initializer_list<uint32_t>{24u, 16u, 12u}) {
+            const uint32_t dst = pairs ? gu_dst(ng ? (per + 1) / 2 : np, p.Ht, xs).first
+                                       : gu_dst((per + 1) / 2, p.Ht, xs, true).first;
             const uint32_t mt_ = std::min(dst / per, mt_max);
             // (a gate/up core's arena: the weight ring and the x ring)
             if (mt_ >= 1 && 2 * p.Ht * per * p.w_tile + xs * mt_ * kKBlk * p.x_tile <= budget) {
@@ -293,9 +328,32 @@ FlatRoutedExpertPlan make_plan(
         "of 16)",
         p.I,
         2 * p.It);
-    p.gwt = p.nu ? p.nu : 2 * p.np;
+    p.ng = ng;
+    p.gwt = p.nu ? p.nu : (ng ? p.np : 2 * p.np);
     p.hpc = p.nu ? (p.nu + 1) / 2 : p.np;
     p.ngrp = p.nu ? 2 * p.It / p.nu : p.It / p.np;
+    if (const char* e = std::getenv("FLAT_LAB_NG_SPLIT"); ng && e != nullptr && *e) {
+        // LAB: uneven up tiles a core, a weight slot's cores taking the list's tiles each (e.g. 3,3,2: 48 cores at It
+        // 128, 16 slots of 8 K-tiles): np (the kernels' sizing) the most, ngrp the slots' cores
+        std::vector<uint32_t> split;
+        for (const char* q = e; *q;) {
+            split.push_back(static_cast<uint32_t>(std::strtoul(q, const_cast<char**>(&q), 10)));
+            while (*q == ',') {
+                ++q;
+            }
+        }
+        uint32_t sum = 0, mx = 0;
+        for (uint32_t v : split) {
+            sum += v;
+            mx = std::max(mx, v);
+        }
+        TT_FATAL(!split.empty() && sum > 0 && p.It % sum == 0, "FLAT_LAB_NG_SPLIT: the slot's tiles must divide It {}", p.It);
+        p.lab_split = split;
+        p.np = mx;
+        p.gwt = p.hpc = mx;
+        p.ngrp = (p.It / sum) * static_cast<uint32_t>(split.size());
+        log_info(tt::LogOp, "flat_routed_expert LAB: uneven up split {} a slot ({} K-tiles), {} up cores", e, sum, p.ngrp);
+    }
     // A split of fewer gate/up cores than the fixed rectangles' 64 (V4.1-Flash: 48), or units not exactly 64: shape the
     // rectangles to the split, so the cells left over do down work
     const bool auto_shape = p.ngrp < 64 || (p.nu && p.ngrp != 64);
@@ -327,6 +385,9 @@ FlatRoutedExpertPlan make_plan(
         TT_FATAL(shaped, "flat_routed_expert: no rectangle pair of {} gate/up cores in {} rows", want, nrows);
     }
     std::tie(p.dst_tiles, p.gu_rp) = gu_dst((p.gwt + 1) / 2, p.Ht, p.x_slots, p.nu != 0);
+    if (ng) {
+        log_info(tt::LogOp, "flat_routed_expert LAB: non-gated (relu2), {} up tiles a core, {} column groups", p.np, p.It / p.np);
+    }
     const uint32_t mt_cap = std::min(p.dst_tiles / p.gwt, MT_MAX);
     p.mt = std::min({mt_cap, mt_max, std::max(1u, p.m / 32)});
     // the pieces a gate/up weight block is read as: the most (1 / 2 / 4) of at least 6 KB each. bfp4 16-column-unit
@@ -343,12 +404,20 @@ FlatRoutedExpertPlan make_plan(
     }
     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
     p.gu_full_sync = p.gwt > 4 && p.gu_rp && p.mt * p.gwt > 4;
+    if (lab_gu_full_sync() && p.nu == 0 && p.mt * p.gwt > 4) {
+        p.gu_full_sync = true;  // (LAB: pairs in a full-sync DST, no row passes)
+        log_info(tt::LogOp, "flat_routed_expert LAB: gate/up full-sync DST, mt {} gwt {} x_slots {}", p.mt, p.gwt, p.x_slots);
+    }
     TT_FATAL(p.mt * p.gwt <= p.dst_tiles, "flat_routed_expert: sub-block split");
     const uint32_t m_pad = (p.m + p.mt * 32 - 1) / (p.mt * 32) * p.mt * 32;
     p.nh = 1;
     p.land_slots = 2;  // (two landing rings a primary: the helpers feed both)
     // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
     p.dring = cfg.pin ? 2.0f : 1.5f;
+    if (const char* e = std::getenv("FLAT_LAB_DRING"); e != nullptr && *e) {  // LAB: the down ring in experts
+        p.dring = std::strtof(e, nullptr);
+        log_info(tt::LogOp, "flat_routed_expert LAB: down weight ring {} experts", p.dring);
+    }
 
     // ---- layout ----
     p.readers = opt;
@@ -464,21 +533,46 @@ FlatRoutedExpertPlan make_plan(
     p.n_rd_sg = n_rd;
     p.s = m_pad / (p.mt * 32);
     p.v = p.E * p.s;
+    p.mt_d = p.mt;
+    if (const char* e = std::getenv("FLAT_LAB_MTD"); e != nullptr && *e) {  // LAB: down sub-blocks of mt_d row tiles
+        const uint32_t m = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+        if (m >= 1 && m < p.mt && p.mt % m == 0) {
+            p.mt_d = m;
+            log_info(tt::LogOp, "flat_routed_expert LAB: gate/up sub-blocks {} rows, down sub-blocks {} rows", p.mt * 32, m * 32);
+        }
+    }
+    {
+        const uint32_t rd = p.mt_d * 32, m_pad_d = (p.m + rd - 1) / rd * rd;
+        p.s_d = m_pad_d / rd;
+        p.v_d = p.E * p.s_d;
+    }
     p.nk_gu = p.Ht / kKBlk;
     p.slot = kKBlk * p.gwt;
     p.rg = p.ngrp / p.n_rd_sg;
     p.r_ = p.rg;
+    TT_FATAL(p.lab_split.empty() || (p.rg == p.lab_split.size() && p.It == p.n_rd_sg * p.lab_slot_sum()),
+             "FLAT_LAB_NG_SPLIT: {} slots x the list's tiles must be It {}", p.n_rd_sg, p.It);
     TT_FATAL(p.ngrp % p.n_rd_sg == 0 && p.r_ <= 4u, "flat_routed_expert: gate/up pair-sets per reader");
     // gate/up weight ring: 2 expert slices (with pinning: the pinned expert's and one cycling)
     p.ring_g = 2 * p.nk_gu;
     // each gate/up core writes its h slice to every chain head, the chains forward it
     p.d_ch = D_CHAINS;
+    if (const char* e = std::getenv("FLAT_LAB_DCHAINS"); e != nullptr && *e) {  // LAB: shorter h chains
+        p.d_ch = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+    }
     p.rem_cols = p.Ht;
     // even split: the output tile columns over at most 32 down cores, the fewest cores with the fewest columns a core
     // (GLM-5.3 / M3 32 x 6, K2.7 32 x 7, GLM-5.3-Flash 32 x 4, V4.1-Flash 32 x 5, K3 28 x 4; K3 at M 2048, us per
     // expert: 26 down 5 columns max 409, 28 / 30 at 4 384, 32 at 4 400); the rest of the cells are left to the combine
     if (!p.down.empty()) {
-        const uint32_t n = std::min<uint32_t>(32u, p.down.size());
+        uint32_t nd_cap = 32u;
+        if (const char* e = std::getenv("FLAT_LAB_ND_MAX"); e != nullptr && *e) {  // LAB: more down cores
+            nd_cap = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+        }
+        if (lab_route_norm_dn().addr != 0) {  // LAB: the route norm's DEST budget caps a core's columns
+            nd_cap = std::max(nd_cap, (p.rem_cols + kRnMaxCols - 1) / kRnMaxCols);
+        }
+        const uint32_t n = std::min<uint32_t>(nd_cap, p.down.size());
         const uint32_t per = (p.rem_cols + n - 1) / n;
         p.down.resize(std::min<size_t>(p.down.size(), (p.rem_cols + per - 1) / per));
         ND = p.down.size();
@@ -502,8 +596,8 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t pcd = *std::max_element(p.pcds.begin(), p.pcds.end());
     TT_FATAL(pcd <= 16 && *std::min_element(p.pcds.begin(), p.pcds.end()) >= 1, "flat_routed_expert: down columns");
     const uint32_t x_bytes = p.mt * kKBlk * p.x_tile;
-    p.h_tiles = p.It * p.mt;  // one down h buffer: a sub-block
-    const uint32_t out_tiles = p.mt * pcd;
+    p.h_tiles = p.It * p.mt_d;  // one down h buffer: a down sub-block
+    const uint32_t out_tiles = p.mt_d * pcd;
 
     // gate/up cores per weight slot (every gate/up core reads its own blocks on NOC0): each slot's cores by the NOC0
     // hops from its bank's optimal reader core (the anchor next to the bank's endpoint) to the core, the direction its
@@ -559,7 +653,20 @@ FlatRoutedExpertPlan make_plan(
     }
     p.hbuf = hbuf_max >= 3 && p.h_off + al(3 * p.h_tiles * p.h_tile) + out_bytes + 2048 <= budget ? 3 : 2;
     p.o_off = p.h_off + al(p.hbuf * p.h_tiles * p.h_tile);
-    const uint32_t dn_bytes = std::min(p.o_off + out_bytes + 2048, budget);
+    // LAB (route norm on the down cores): g ring (2 experts x PCD bf16 tiles), partials (2 fp32 tiles: the row tiles in
+    // flight) past the out region
+    p.rn_dn = lab_route_norm_dn().addr != 0;
+    if (p.rn_dn) {
+        TT_FATAL(
+            ng && pcd <= kRnMaxCols,
+            "flat_routed_expert LAB: the down-core route norm needs non-gated experts, <= {} down columns a core ({}: "
+            "too few cells for the down cores)",
+            kRnMaxCols,
+            pcd);
+        p.rn_off = p.o_off + out_bytes;
+        p.rn_bytes = al(2 * pcd * 2048) + al(2 * 4096);
+    }
+    const uint32_t dn_bytes = std::min(p.o_off + out_bytes + p.rn_bytes + 2048, budget);
     TT_FATAL(p.o_off + al(pcd * 2048) + 2048 <= budget, "flat_routed_expert: down core arena does not fit");
     // gate/up: h_local (CB 3: hbuf x MT x hpc h tiles) and the pack CB (16: one bf16 tile) after the x ring
     p.hp_off = p.hl_off + al(p.hbuf * p.mt * p.hpc * p.h_tile);
@@ -604,13 +711,16 @@ FlatRoutedExpertPlan make_plan(
     // CBs 6 / 7 at one offset on every arena core, past every role's bytes (in arena_tiles: the caller's fit to the
     // budget counts them)
     p.meta_off = al(std::max({gu_bytes, dn_bytes, relay_bytes}));
+    if (p.rn_dn) {  // (LAB: the route-norm CBs at the top of the down cores' bytes; the y out CB below them)
+        p.rn_off = p.meta_off - 2048 - p.rn_bytes;
+    }
     p.dyn_off = p.meta_off + al(p.meta_bytes);
     p.arena_tiles = (p.dyn_off + al(p.dyn_bytes) + 2047) / 2048;
     p.gu_bytes = gu_bytes;
     p.dn_bytes = dn_bytes;
     p.relay_bytes = relay_bytes;
     p.vstride = 1 + p.nh;
-    p.region_bytes = p.E * p.nk_gu * p.rg * p.slot * p.w_tile;
+    p.region_bytes = p.E * p.nk_gu * (p.lab_split.empty() ? p.rg * p.slot : kKBlk * p.lab_slot_sum()) * p.w_tile;
     // The down cores' weight reads rotate over the DRAM banks instead of one bank per core (bank-pinned streams ran
     // at 55% of DRAM peak alone, rotating 65%). Bit-identical. Kimi K2.7 / GLM 5.3 us per expert at M 32 / 128: 62.3 /
     // 72.3 -> 58.2 / 68.7, 54.3 / 63.9 -> 51.2 / 61.4; none at M >= 512.

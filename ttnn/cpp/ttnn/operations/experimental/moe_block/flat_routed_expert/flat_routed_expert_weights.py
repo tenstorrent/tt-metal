@@ -67,8 +67,9 @@ def flat_weight_regions(W_l, lay):
     nu = lay.get("nu") or 0
     if nu:  # 16-column units: unit u's tile = [gate | up] of columns 16 u..; a column group's NU units in order
         U_l = [tiles(_hg_units(a, b)) for a, b, _ in W_l]
-    T_l = [(tiles(a), tiles(b), tiles(c)) for a, b, c in W_l]
-    it = W_l[0][0].shape[1] // 32
+    T_l = [(tiles(a) if a is not None else None, tiles(b), tiles(c)) for a, b, c in W_l]
+    it = W_l[0][1].shape[1] // 32
+    ng = bool(lay.get("ng"))  # LAB (FLAT_LAB_NONGATED): [KBLK x NP] up tiles a block, no gate (Wg may be None)
     RG, NP = lay["rg"], lay["np"]
     regions = []
     for r in range(lay["n_rd"]):
@@ -83,7 +84,15 @@ def flat_weight_regions(W_l, lay):
                         units = range((p0 + pl) * nu, (p0 + pl + 1) * nu)
                         blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, 32, 32))
                         continue
-                    cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
+                    split = lay.get("lab_split") or []
+                    if split:  # LAB (FLAT_LAB_NG_SPLIT): slot r's cores take split[pl] up tiles each, from K-tile r S
+                        k0 = (r % lay["n_rd_sg"]) * sum(split) + sum(split[:pl])
+                        cols = list(range(k0, k0 + split[pl]))
+                    else:
+                        cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
+                    if ng:
+                        blocks.append(torch.stack([Wu_t[ks, c_] for c_ in cols], dim=1).reshape(-1, 32, 32))
+                        continue
                     blocks.append(
                         torch.stack([w_[ks, c_] for c_ in cols for w_ in (Wg_t, Wu_t)], dim=1).reshape(-1, 32, 32)
                     )

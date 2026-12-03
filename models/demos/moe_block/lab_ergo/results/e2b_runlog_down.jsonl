@@ -1,0 +1,110 @@
+{"test": "e2b_down", "name": "D0_copy", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "D0_copy", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "D0_copy", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "D0_copy", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "D0_copy", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "D0_copy", "R": 64, "i": 5}
+{"test": "e2b_down", "name": "D0_copy", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "D0_copy", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "D0_copy", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "D0_copy", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "D0_copy", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "D0_copy", "R": 256, "i": 5}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 64, "i": 5}
+{"test": "e2b_down_err", "name": "D1_g_diag", "R": 64, "ss_max": 0.00016988741397304966, "ss_mean": 5.4849164952936594e-05}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "D1_g_diag", "R": 256, "i": 5}
+{"test": "e2b_down_err", "name": "D1_g_diag", "R": 256, "ss_max": 0.00016988741397304966, "ss_mean": 5.4849164952936594e-05}
+{"test": "e2b_down", "name": "D3_diag", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "D3_diag", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "D3_diag", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "D3_diag", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "D3_diag", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "D3_diag", "R": 64, "i": 5}
+{"test": "e2b_down_err", "name": "D3_diag", "R": 64, "ss_max": 0.00016988741397304966, "ss_mean": 5.4849164952936594e-05}
+{"test": "e2b_down", "name": "D3_diag", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "D3_diag", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "D3_diag", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "D3_diag", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "D3_diag", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "D3_diag", "R": 256, "i": 5}
+{"test": "e2b_down_err", "name": "D3_diag", "R": 256, "ss_max": 0.00016988741397304966, "ss_mean": 5.4849164952936594e-05}
+{"test": "e2b_down", "name": "D4_ones", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "D4_ones", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "D4_ones", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "D4_ones", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "D4_ones", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "D4_ones", "R": 64, "i": 5}
+{"test": "e2b_down_err", "name": "D4_ones", "R": 64, "ss_max": 0.0008967909064963862, "ss_mean": 0.00035302302429907523}
+{"test": "e2b_down", "name": "D4_ones", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "D4_ones", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "D4_ones", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "D4_ones", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "D4_ones", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "D4_ones", "R": 256, "i": 5}
+{"test": "e2b_down_err", "name": "D4_ones", "R": 256, "ss_max": 0.0008967909064963862, "ss_mean": 0.00035302302429907523}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 64, "i": 5}
+{"test": "e2b_down_err", "name": "D5_g_ones", "R": 64, "ss_max": 0.0008967909064963862, "ss_mean": 0.00035302302429907523}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "D5_g_ones", "R": 256, "i": 5}
+{"test": "e2b_down_err", "name": "D5_g_ones", "R": 256, "ss_max": 0.0008967909064963862, "ss_mean": 0.00035302302429907523}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 64, "i": 5}
+{"test": "e2b_p_err", "name": "P0_sfpu", "R": 64, "max": 0.0006617755444324747, "mean": -0.00017316467935982942}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "P0_sfpu", "R": 256, "i": 5}
+{"test": "e2b_p_err", "name": "P0_sfpu", "R": 256, "max": 0.0006617755444324747, "mean": -0.00017316467935982942}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 64, "i": 5}
+{"test": "e2b_p_err", "name": "P0_sfpu_u2d", "R": 64, "max": 1.4868089204256307e-07, "mean": 4.850152805232046e-09}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "P0_sfpu_u2d", "R": 256, "i": 5}
+{"test": "e2b_p_err", "name": "P0_sfpu_u2d", "R": 256, "max": 1.4868089204256307e-07, "mean": 4.850152805232046e-09}
+{"test": "e2b_down", "name": "P1_ones", "R": 64, "i": 0}
+{"test": "e2b_down", "name": "P1_ones", "R": 64, "i": 1}
+{"test": "e2b_down", "name": "P1_ones", "R": 64, "i": 2}
+{"test": "e2b_down", "name": "P1_ones", "R": 64, "i": 3}
+{"test": "e2b_down", "name": "P1_ones", "R": 64, "i": 4}
+{"test": "e2b_down", "name": "P1_ones", "R": 64, "i": 5}
+{"test": "e2b_p_err", "name": "P1_ones", "R": 64, "max": 0.0006617755444324747, "mean": -0.00017316467935982942}
+{"test": "e2b_down", "name": "P1_ones", "R": 256, "i": 0}
+{"test": "e2b_down", "name": "P1_ones", "R": 256, "i": 1}
+{"test": "e2b_down", "name": "P1_ones", "R": 256, "i": 2}
+{"test": "e2b_down", "name": "P1_ones", "R": 256, "i": 3}
+{"test": "e2b_down", "name": "P1_ones", "R": 256, "i": 4}
+{"test": "e2b_down", "name": "P1_ones", "R": 256, "i": 5}
+{"test": "e2b_p_err", "name": "P1_ones", "R": 256, "max": 0.0006617755444324747, "mean": -0.00017316467935982942}

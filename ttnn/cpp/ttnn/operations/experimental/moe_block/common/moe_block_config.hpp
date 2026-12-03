@@ -22,7 +22,9 @@
 
 namespace ttnn::operations::experimental::moe_block {
 
-enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
+// Relu (LAB, Ergo): relu(gate) x up - with up's weights as gate's too it is relu(up)^2, the non-gated relu2 expert
+// Relu2 (LAB, Ergo): NON-gated relu(up)^2 - the MoE head's shared expert with up weights only (no gate)
+enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai, Relu, Relu2 };
 enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus };
 
 struct ExpertActivation {

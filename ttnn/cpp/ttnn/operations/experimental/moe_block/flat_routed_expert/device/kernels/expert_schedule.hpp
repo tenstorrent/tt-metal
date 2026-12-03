@@ -232,8 +232,14 @@ inline void se_dyn_build(
     // landed are the call's tail, so the one with the fewest goes last (the biggest of a reversed zipf last: GLM-5.3 /
     // GLM-Flash / K3 / K2.7 560 / 412 / 1316 / 849 -> 527 / 398 / 1295 / 825 us; uniform unchanged). Every role and
     // gets the same order.
+    // (SE_SORT_RPS, LAB: roles with different sub-block sizes sort by one common count, so their orders agree)
+#ifdef SE_SORT_RPS
+    auto sort_key = [](uint32_t c) { return (c + SE_SORT_RPS - 1) / SE_SORT_RPS; };
+#else
+    auto sort_key = [rows_per_sub](uint32_t c) { return (c + rows_per_sub - 1) / rows_per_sub; };
+#endif
     for (uint32_t a = 1; a < d.n_act; ++a) {
-        for (uint32_t b = a; b > 0 && d.subs[b] > d.subs[b - 1]; --b) {
+        for (uint32_t b = a; b > 0 && sort_key(d.cnt[b]) > sort_key(d.cnt[b - 1]); --b) {
             const uint32_t o = d.off[b], c = d.cnt[b];
             const uint16_t sb = d.subs[b];
             const uint8_t e = d.eid[b];

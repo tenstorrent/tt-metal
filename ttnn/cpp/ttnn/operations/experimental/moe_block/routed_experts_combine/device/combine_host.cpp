@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "combine_host.hpp"
+#include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -18,7 +19,9 @@ RowSlot row_slot(uint32_t W) {
     RowSlot p;
     p.row_bytes = W * 2;
     p.NT = (p.row_bytes + kTile - 1) / kTile;
-    p.slot = align64(align64(p.row_bytes) + 32);
+    // (LAB, the route norm on the down cores: a row's partials area between the row and its trailer)
+    const uint32_t pb = flat_routed_expert::lab_route_norm_dn().addr ? flat_routed_expert::kRnPartialBytes : 0u;
+    p.slot = align64(align64(p.row_bytes) + pb + 32);
     return p;
 }
 

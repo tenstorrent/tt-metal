@@ -6,6 +6,7 @@
 // TailSchedule (the all-to-all's routing and fence counts), the all-to-all plan, and the latent engine's geometry,
 // watchers and plan.
 
+#include <cstdlib>
 #include "moe_tail_plan.hpp"
 
 #include <algorithm>
@@ -252,7 +253,11 @@ TailAllToAllGeometry TailAllToAllGeometry::make(
     geometry.owned_row_tiles = geometry.owned_rows / TILE_HEIGHT;
     geometry.hidden_tiles = hidden_dim / TILE_WIDTH;
     geometry.block_tiles = geometry.hidden_tiles / tp_size;
-    for (uint32_t divisor = 1; divisor <= 8;
+    uint32_t wc_max = 8;  // LAB (MOE_LAB_TAIL_WC): a worker's tile columns at most
+    if (const char* e = std::getenv("MOE_LAB_TAIL_WC"); e != nullptr && *e) {
+        wc_max = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+    }
+    for (uint32_t divisor = 1; divisor <= wc_max;
          ++divisor) {  // (a worker's tile columns: up to 8, the add's DEST tiles at bfloat16)
         if (geometry.block_tiles % divisor == 0) {
             geometry.worker_columns = divisor;
@@ -262,8 +267,12 @@ TailAllToAllGeometry TailAllToAllGeometry::make(
     geometry.num_dram_banks = num_dram_banks;
     geometry.pages_per_run = std::max<uint32_t>(1, static_cast<uint32_t>(max_payload_bytes / kBf16TileBytes));
     // (a port's staging CB: two groups in flight within 96 KB, at most 8 runs a group)
-    geometry.runs_per_group =
-        std::max<uint32_t>(1, std::min<uint32_t>(8, (96 * 1024) / (2 * geometry.pages_per_run * kBf16TileBytes)));
+    uint32_t stage_kb = 96;  // LAB (MOE_LAB_TAIL_STAGE_KB): a port's staging CB
+    if (const char* e = std::getenv("MOE_LAB_TAIL_STAGE_KB"); e != nullptr && *e) {
+        stage_kb = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+    }
+    geometry.runs_per_group = std::max<uint32_t>(
+        1, std::min<uint32_t>(8, (stage_kb * 1024) / (2 * geometry.pages_per_run * kBf16TileBytes)));
     return geometry;
 }
 

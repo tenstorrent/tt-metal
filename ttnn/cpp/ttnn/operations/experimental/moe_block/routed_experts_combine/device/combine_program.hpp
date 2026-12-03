@@ -96,6 +96,7 @@ struct CombinePlan {
     // CombineLanding::FlatCores: accumulator o's ring slot i is pool slot o x PSL + i of the flat cells' free arena,
     // pool_args its description (kernels/dataflow/combine_pool.hpp; the same cells on every chip), pool_slots its slots
     bool flat_pool = false;
+    uint32_t piece_bytes = 0, pieces = 1;  // LAB: a row + trailer in pieces wider than the fabric payload
     uint32_t pool_slots = 0;
     uint32_t row_depth = 2;  // the accumulators' row / meta / weight CBs (rows): kPoolRows with flat_pool
     uint32_t tab_acc = kTabCbBytes;  // the accumulators' CB_TAB bytes (acc_tab_bytes)
@@ -109,6 +110,10 @@ struct CombinePlan {
     uint32_t lut_off = 0, lut_bytes = 0;
     uint32_t tab_off_port = 0, tab_off_acc = 0;  // CB_TAB on the ports / accumulators
     uint32_t row_off = 0, meta_off = 0, acc_off = 0, out_off = 0, w_off = 0;
+    // LAB (Ergo, flat_routed_expert::lab_route_norm_dn): the per-route RMSNorm - the down cores send each row's partial
+    // sums of squares with it (g applied there); rn_off: the accumulators' partials CB (a landed row's fp32 page)
+    bool rn = false;
+    uint32_t rn_off = 0;
     uint32_t loc_off = 0;  // the accumulators' local ring
 
     PortCores port_core;                                             // (chip, dir, link) -> logical core
@@ -209,5 +214,8 @@ std::vector<uint32_t> resolve_l1_args(const CombineHandles& h, const CombineBuff
 
 // The sender's DRAM header cache page bytes (N x NH routed headers + a 64 B key).
 inline uint32_t hcache_page_bytes(uint32_t N) { return N * kNumHeaders * kHeaderStride + 64; }
+
+// LAB (Ergo, the route norm): a landed row's partials page (fp32; word 0 the row's scale, accumulator_reader.cpp)
+inline constexpr uint8_t kCbRnPart = 9;
 
 }  // namespace ttnn::operations::experimental::moe_block::routed_experts_combine

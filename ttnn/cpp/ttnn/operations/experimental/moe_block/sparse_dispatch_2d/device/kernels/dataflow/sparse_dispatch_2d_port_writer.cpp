@@ -85,7 +85,11 @@ void send(const SenderArgs& args, CONN& conn) {
     constexpr uint32_t group = get_compile_time_arg_val(5);
     constexpr uint32_t MB = get_compile_time_arg_val(6);
     constexpr uint32_t ROWS_PER_PKT = get_compile_time_arg_val(7);
-    constexpr auto out_args = TensorAccessorArgs<8>();
+    // LAB (Ergo): a row wider than the fabric payload goes as pieces of ROW_PART bytes, in order on this connection
+    // (the manifest entries sent after the last piece vouch for all of them, as for whole rows)
+    constexpr uint32_t ROW_PART = get_compile_time_arg_val(8);
+    static_assert(ROW_PART == row_bytes || ROWS_PER_PKT == 1, "row pieces: one row a packet");
+    constexpr auto out_args = TensorAccessorArgs<9>();
 
     const uint32_t ready_addr = args.ready_addr, man_addr = args.man_addr, ring_offs = args.ring_offs;
     const uint32_t nb_r = args.nb_r, nb_c = args.nb_c;
@@ -208,6 +212,23 @@ void send(const SenderArgs& args, CONN& conn) {
                     ++i;
                     continue;
                 }
+            }
+            if constexpr (ROW_PART < row_bytes) {
+                for (uint32_t off = 0; off < row_bytes; off += ROW_PART) {
+                    const uint32_t n = row_bytes - off < ROW_PART ? row_bytes - off : ROW_PART;
+                    if (off) {
+                        noc_async_writes_flushed();  // (the header has left for the router before it is rewritten)
+                    }
+                    hdr->to_noc_unicast_write(
+                        NocUnicastCommandHeader{tt::tt_fabric::linear::addrgen_detail::get_noc_address(
+                            out, ROW_OFF + slot_of(w0), off)},
+                        n);
+                    conn.wait_for_empty_write_slot();
+                    conn.send_current_slot_non_blocking(
+                        rows_l1 + i * row_bytes + off, n, reinterpret_cast<uint32_t>(hdr));
+                }
+                follow(w0, m);
+                continue;
             }
             // fabric router writes on NOC1: resolve the DRAM endpoint for its NoC (SYS-1419)
             hdr->to_noc_unicast_write(

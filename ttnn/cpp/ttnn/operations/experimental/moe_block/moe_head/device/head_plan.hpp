@@ -44,6 +44,7 @@ struct HeadShape {
     uint32_t fold = 1;
     uint32_t links = 2;
     bool ring = false;  // the TP axis wraps
+    bool non_gated = false;  // LAB (Ergo): the shared expert is relu(x up)^2 down - up weights only
     std::array<uint32_t, 2> grid = kHeadGrid;
     uint32_t sp_rows = 1;     // mesh rows
     bool sp_ring = false;     // the SP axis wraps

@@ -10,6 +10,7 @@
 //
 // CT: 0 KBLK, 1 MT, 2 NK_GU, 3 SLOT_TILES, 4 NP, 5 RING_SLOTS (in1 ring capacity in blocks; 0: one load)
 #include "schedule_meta.hpp"
+#include "lab_prof.hpp"
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -25,6 +26,9 @@ constexpr expert_activation::Kind activation =
 #if defined(TRISC_PACK) && defined(SE_HG)  // (half-width gate / up tiles: the face-wise GLU, glu_faces.hpp)
 #include "glu_faces.hpp"
 #endif
+#if defined(TRISC_PACK) && defined(SE_NG)  // (LAB: non-gated, h = relu(up)^2)
+#include "relu2_sfpu.hpp"
+#endif
 
 constexpr uint32_t x_cb = tt::CBIndex::c_0;
 constexpr uint32_t in1_cb = tt::CBIndex::c_1;
@@ -37,13 +41,19 @@ constexpr uint32_t slot = get_compile_time_arg_val(3);
 constexpr uint32_t np = get_compile_time_arg_val(4);
 #ifdef SE_HG_NU  // 16-column units: NU weight tiles a row, HPC h tiles a row (hg_lead: this core's first unit is odd)
 constexpr uint32_t gw = SE_HG_NU, hpc = SE_HPC;
+#elif defined(SE_NG)  // LAB: non-gated, NP up tiles a row, each its own h tile
+constexpr uint32_t gw = np, hpc = np;
 #else
 constexpr uint32_t gw = 2 * np;  // gate/up block width
 constexpr uint32_t hpc = np;     // h tiles a row
 #endif
 uint32_t hg_lead = 0;
 // SE_HG: the DST tile (of a row's gw) that holds local h tile j: its first unit's (lead: unit 0 is a right half)
+#ifdef SE_NG
+FORCE_INLINE uint32_t h_slot(uint32_t j) { return j; }
+#else
 FORCE_INLINE uint32_t h_slot(uint32_t j) { return j == 0 ? 0 : 2 * j - hg_lead; }
+#endif
 constexpr uint32_t ring_ct = get_compile_time_arg_val(5);
 constexpr uint32_t ring = ring_ct ? ring_ct : nk_gu;  // in1 ring capacity (blocks)
 #ifndef SE_DST_TILES
@@ -57,6 +67,9 @@ constexpr uint32_t gu_dst_tiles = mt * gw;
 static_assert(gu_dst_tiles <= SE_DST_TILES);
 
 uint32_t cur_ct = gw, cur_rt = mt;  // the matmul's current block shape
+LAB_ACC(lab_wx);  // (SE_LAB_PROF: cycles waiting for x / weights / h_local space)
+LAB_ACC(lab_ww);
+LAB_ACC(lab_wh);
 
 // Dynamic schedule (expert_schedule.hpp): load l's block b is stream block l * NK_GU + b and sits in ring slot
 // region(l) * NK_GU + b; blocks are popped by count right after their last use (a pinned load retires after later
@@ -64,7 +77,7 @@ uint32_t cur_ct = gw, cur_rt = mt;  // the matmul's current block shape
 uint32_t d_popped = 0;
 FORCE_INLINE uint32_t wblock_dyn(uint32_t p, uint32_t phys) {
     if (p + 1 > d_popped) {  // else it has landed already (popped <= pushed)
-        cb_wait_front(in1_cb, (p + 1 - d_popped) * slot);
+        LAB_WAIT(lab_ww, cb_wait_front(in1_cb, (p + 1 - d_popped) * slot));
     }
     return static_cast<uint32_t>(static_cast<int32_t>(phys) - static_cast<int32_t>(d_popped % ring)) * slot;
 }
@@ -89,6 +102,11 @@ FORCE_INLINE void act_dst(uint32_t n) {
             VectorMode::C,
             (u + hg_lead) & 1u)));
     }
+#elif defined(SE_NG)
+    for (uint32_t t = 0; t < n; ++t) {  // relu(up)^2 in place
+        PACK((SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_relu2, (DST_ACCUM_MODE, 8), t, t, t, VectorMode::RC)));
+    }
 #else
     for (uint32_t t = 0; t < n; t += 2) {  // one (gate t, up t + 1) pair -> t
         expert_activation::tile_pair<activation>(t);
@@ -108,7 +126,7 @@ FORCE_INLINE void gate_up(uint32_t e, bool last, uint32_t ph0 = 0, uint32_t rows
         }
         tile_regs_acquire();
         for (uint32_t b = 0; b < nk_gu; ++b) {
-            cb_wait_front(x_cb, mt * kblk);
+            LAB_WAIT(lab_wx, cb_wait_front(x_cb, mt * kblk));
             const uint32_t w = wblock_dyn(e * nk_gu + b, ph0 + b);
             for (uint32_t k = 0; k < kblk; ++k) {
                 matmul_block(x_cb, in1_cb, k, w + k * gw, 0, false, gw, rows, kblk);
@@ -122,15 +140,29 @@ FORCE_INLINE void gate_up(uint32_t e, bool last, uint32_t ph0 = 0, uint32_t rows
         tile_regs_commit();
     }
     {
-        cb_reserve_back(h_local_cb, mt * hpc);
+        LAB_WAIT(lab_wh, cb_reserve_back(h_local_cb, mt * hpc));
         tile_regs_wait();
         act_dst(rows * gw);
         pack_reconfig_data_format(out_cb, h_local_cb);
+#ifdef SE_HSPLIT
+        // LAB: [half][p][m']: each half (SE_HSPLIT row tiles) is one down sub-block's slice, K-tile-major
+        constexpr uint32_t mtd = SE_HSPLIT;
+        static_assert(mt % mtd == 0);
+        for (uint32_t hh = 0; hh < mt / mtd; ++hh) {
+            for (uint32_t p = 0; p < hpc; ++p) {
+                for (uint32_t mm = 0; mm < mtd; ++mm) {
+                    const uint32_t m = hh * mtd + mm;
+                    pack_tile(m < rows ? m * gw + h_slot(p) : h_slot(p), h_local_cb);
+                }
+            }
+        }
+#else
         for (uint32_t p = 0; p < hpc; ++p) {     // [p][m]: K-tile-major, one contiguous run on the down cores
             for (uint32_t m = 0; m < mt; ++m) {  // (rows past ROWS: whatever DST holds, never used)
                 pack_tile(m < rows ? m * gw + h_slot(p) : h_slot(p), h_local_cb);
             }
         }
+#endif
         pack_reconfig_data_format(h_local_cb, out_cb);
         tile_regs_release();
         cb_push_back(h_local_cb, mt * hpc);
@@ -206,6 +238,8 @@ void kernel_main() {
     matmul_block_init(x_cb, in1_cb, false, gw, mt, kblk);
 #if defined(SE_HG)  // (every face-wise GLU uses SiTU's sigmoid: tanh_init, no vConstFloatPrgm for the sigmoid)
     PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
+#elif defined(SE_NG)
+    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
 #else
     expert_activation::init<activation>();
 #endif
@@ -231,4 +265,7 @@ void kernel_main() {
         }
     }
     cb_pop_front(tt::CBIndex::c_6, 1);
+    LAB_REPORT("GU_WAIT_X", lab_wx);
+    LAB_REPORT("GU_WAIT_W", lab_ww);
+    LAB_REPORT("GU_WAIT_H", lab_wh);
 }

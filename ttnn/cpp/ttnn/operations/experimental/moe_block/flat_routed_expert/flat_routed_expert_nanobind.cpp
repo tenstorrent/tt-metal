@@ -51,8 +51,11 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["n_rd_sg"] = p.n_rd_sg;
     d["np"] = p.np;
     d["mt"] = p.mt;
+    d["mt_d"] = p.mt_d;
+    d["lab_split"] = p.lab_split;  // (LAB FLAT_LAB_NG_SPLIT: up tiles of a slot's cores; empty: even)
     d["rg"] = p.rg;
     d["nu"] = p.nu;
+    d["ng"] = p.ng;
     d["nk_gu"] = p.nk_gu;
     d["nd"] = p.down.size();
     d["pcds"] = p.pcds;

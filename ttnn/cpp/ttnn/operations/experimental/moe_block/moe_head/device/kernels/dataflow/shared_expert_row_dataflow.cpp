@@ -419,17 +419,18 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             constexpr uint32_t h_gathered_tiles = engine_columns * row_tiles_per_core * max_column_pairs;
             cb_wait_front(cb_h_local, row_tiles_per_core * max_column_pairs);
             cb_reserve_back(cb_h_gathered, h_gathered_tiles);
+#ifndef SE_HEAD_H_TILE
+#define SE_HEAD_H_TILE moe_block_tiles::kBf16TileBytes  // (LAB MOE_LAB_HEAD_H_BF8: 1088, bfp8 h)
+#endif
             const uint32_t h_slot_address =
                 args.h_gathered_address + (SHARED_EXPERT_H_SLOTS > 1 ? ((chunks_before_block + chunk) & 1) : 0) *
-                                              h_gathered_tiles *
-                                              moe_block_tiles::kBf16TileBytes;  // (h-all slots: SHARED_EXPERT_H_SLOTS)
+                                              h_gathered_tiles * SE_HEAD_H_TILE;  // (h-all slots: SHARED_EXPERT_H_SLOTS)
             for (uint32_t column = 0; column < engine_columns; ++column) {
                 if (column == args.column) {
                     h_sender->send(
                         args.h_local_address,
-                        h_slot_address +
-                            column * row_tiles_per_core * max_column_pairs * moe_block_tiles::kBf16TileBytes,
-                        row_tiles_per_core * max_column_pairs * moe_block_tiles::kBf16TileBytes);
+                        h_slot_address + column * row_tiles_per_core * max_column_pairs * SE_HEAD_H_TILE,
+                        row_tiles_per_core * max_column_pairs * SE_HEAD_H_TILE);
                 } else {
                     h_receiver->receive(chunk * engine_columns + column);
                 }

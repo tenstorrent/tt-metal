@@ -19,6 +19,10 @@
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/fill.h"
+#ifdef REC_RN  // LAB (Ergo): the per-route RMSNorm - the reader puts the row's scale w x rsqrt(sum / H + eps) in word 0
+// of its partials page (REC_RN_CB, a page a landed row); the row x the scale on the SFPU (no reuse-dest)
+#include "api/compute/tile_move_copy.h"
+#endif
 
 constexpr uint32_t DH = 4;  // fp32 tiles per DEST half
 
@@ -56,16 +60,33 @@ void kernel_main() {
         }
         cb_wait_front(cb_row, NT);
         cb_wait_front(cb_w, 1);
+#ifdef REC_RN
+        cb_wait_front(REC_RN_CB, 1);
+        const uint32_t s_bits = read_tile_value(REC_RN_CB, 0, 0);
+#endif
         pack_reconfig_l1_acc(seen[t] ? 1 : 0);
         for (uint32_t j0 = 0; j0 < NT; j0 += DH) {  // a DEST half holds DH fp32 tiles
             const uint32_t nj = NT - j0 < DH ? NT - j0 : DH;
             tile_regs_acquire();
+#ifdef REC_RN
+            // (the row into DEST, then x s on the SFPU: s's fp32 bits)
+            reconfig_data_format_srca(cb_row);
+            copy_init(cb_row);
+            for (uint32_t j = 0; j < nj; ++j) {
+                copy_tile(cb_row, j0 + j, j);
+            }
+            binop_with_scalar_tile_init();
+            for (uint32_t j = 0; j < nj; ++j) {
+                mul_unary_tile(j, s_bits);
+            }
+#else
             if constexpr (SNAP) {
                 mul_bcast_scalar_init(cb_row, cb_w);
             }
             for (uint32_t j = 0; j < nj; ++j) {
                 mul_tiles_bcast_scalar(cb_row, cb_w, j0 + j, 0, j);
             }
+#endif
             if constexpr (SNAP) {  // every term to a multiple of q: (v + C) - C, C = 1.5 x 2^23 q
                 binop_with_scalar_tile_init();
                 for (uint32_t j = 0; j < nj; ++j) {
@@ -81,6 +102,9 @@ void kernel_main() {
             tile_regs_release();
         }
         seen[t] = 1;
+#ifdef REC_RN
+        cb_pop_front(REC_RN_CB, 1);
+#endif
         cb_pop_front(cb_row, NT);
         cb_pop_front(cb_w, 1);
     }

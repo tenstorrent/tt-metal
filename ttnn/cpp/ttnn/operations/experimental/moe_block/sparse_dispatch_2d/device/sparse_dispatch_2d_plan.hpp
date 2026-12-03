@@ -50,6 +50,16 @@ inline uint32_t gmax(const MeshTopology& topo) { return (topo.C - 1) + (topo.R -
 // the smallest does); on its own the dispatch takes the largest.
 inline constexpr std::array<uint32_t, 3> kGroups = {2, 4, 8};
 // Rows a fabric packet: 2 when two rows fit the payload.
+// LAB (Ergo, H 8192): a row wider than the fabric payload goes as pieces of this many bytes (64 B aligned: DRAM),
+// in order on one connection; the row's bytes when it fits one packet
+inline uint32_t row_part_bytes(uint32_t row_bytes, size_t max_payload_bytes) {
+    if (row_bytes <= max_payload_bytes) {
+        return row_bytes;
+    }
+    const uint32_t parts = static_cast<uint32_t>((row_bytes + max_payload_bytes - 1) / max_payload_bytes);
+    return ((row_bytes + parts - 1) / parts + 63) / 64 * 64;
+}
+
 inline uint32_t default_pack(uint32_t row_bytes, size_t max_payload_bytes) {
     return 2 * static_cast<size_t>(row_bytes) <= max_payload_bytes ? 2 : 1;
 }

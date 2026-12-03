@@ -41,6 +41,39 @@ struct ExpertActivationConstants {
     static constexpr float limit = EXPERT_ACTIVATION_LIMIT, clamp_limit = EXPERT_ACTIVATION_LIMIT,
                            alpha = EXPERT_ACTIVATION_ALPHA;
 };
+// LAB (Ergo): relu(gate) x up on a DEST tile pair (SFPU_BINARY_CALL, VectorMode::RC)
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_relu_glu(const uint gate_tile, const uint up_tile, const uint out_tile) {
+    constexpr uint ts = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat g = sfpi::dst_reg[gate_tile * ts];
+        const sfpi::vFloat u = sfpi::dst_reg[up_tile * ts];
+        v_if(g < 0.0f) { g = 0.0f; }
+        v_endif;
+        sfpi::vFloat r = g * u;
+        if constexpr (!is_fp32_dest_acc_en) {
+            r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[out_tile * ts] = r;
+        sfpi::dst_reg++;
+    }
+}
+// LAB (Ergo): NON-gated relu(u)^2 on a DEST tile in place (the head's SE_HEAD_NG)
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_relu2_inplace(const uint src_tile, const uint /*unused*/, const uint out_tile) {
+    constexpr uint ts = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat u = sfpi::dst_reg[src_tile * ts];
+        v_if(u < 0.0f) { u = 0.0f; }
+        v_endif;
+        sfpi::vFloat r = u * u;
+        if constexpr (!is_fp32_dest_acc_en) {
+            r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[out_tile * ts] = r;
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -52,6 +85,8 @@ enum class Kind : uint32_t {
     SwigluOai = 1,
     Situ = 2,
     ClampedSilu = 3,
+    Relu = 4,   // LAB: relu(gate) x up
+    Relu2 = 5,  // LAB: non-gated relu(up)^2 (one tile: tile_one)
 };
 
 // The activation's SFPU init (on the PACK thread)
@@ -63,6 +98,8 @@ ALWI void init() {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
     } else if constexpr (kind == Kind::SwigluOai) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::swiglu_init)));
+    } else if constexpr (kind == Kind::Relu || kind == Kind::Relu2) {
+        PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
     } else {
         silu_tile_init_pack();
         PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
@@ -102,6 +139,16 @@ ALWI void tile_pair(uint32_t gate_tile) {
             gate_tile + 1,
             gate_tile,
             VectorMode::RC)));
+    } else if constexpr (kind == Kind::Relu) {
+        PACK((SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_relu_glu,
+            (DST_ACCUM_MODE, 8),
+            gate_tile,
+            gate_tile + 1,
+            gate_tile,
+            VectorMode::RC)));
     } else {
         silu_tile_pack(gate_tile);
         PACK((SFPU_BINARY_CALL(
@@ -114,6 +161,12 @@ ALWI void tile_pair(uint32_t gate_tile) {
             gate_tile,
             VectorMode::RC)));
     }
+}
+
+// LAB: the non-gated activation of ONE DEST tile, in place (Relu2: relu(u)^2)
+ALWI void tile_one_relu2(uint32_t tile) {
+    PACK((SFPU_BINARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_relu2_inplace, (DST_ACCUM_MODE, 8), tile, tile, tile, VectorMode::RC)));
 }
 
 }  // namespace expert_activation

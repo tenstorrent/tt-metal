@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/experimental/moe_block/routed_experts_combine/device/combine_program.hpp"
 #include "routed_experts_combine_nanobind.hpp"
 
 #include <nanobind/nanobind.h>
@@ -10,6 +11,11 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
+#include <nanobind/stl/pair.h>
+
+#include <internal/service/service_core_manager.hpp>
+#include <internal/mesh_device.hpp>
+#include <tt-metalium/mesh_device.hpp>
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
@@ -58,6 +64,75 @@ nb::dict choice_dict(const CombineAutoChoice& c) {
 }  // namespace routed_experts_combine_nanobind_detail
 
 void bind_routed_experts_combine(nb::module_& mod) {
+    // LAB (Ergo): the per-route output RMSNorm (flat_routed_expert_plan.hpp LabRouteNormDn) - the g tiles table's
+    // address (0: off) and eps; set before the block is planned
+    // LAB (E9): the dispatch-column service cores (tt_metal/api/internal/service/service_core_manager.hpp) - list,
+    // claim, allocate L1 on, release. Cores are logical (x, y); the lists also give the virtual NoC (x, y).
+    using MeshDev = tt::tt_metal::distributed::MeshDevice;
+    using tt::tt_metal::distributed::MeshCoordinate;
+    auto lab_dev = [](MeshDev& mesh, uint32_t r, uint32_t c) {
+        return tt::tt_metal::internal::get_device(mesh, MeshCoordinate(r, c));
+    };
+    mod.def(
+        "_lab_svc_cores",
+        [lab_dev](MeshDev& mesh, uint32_t r, uint32_t c) {
+            auto* d = lab_dev(mesh, r, c);
+            auto& svc = tt::tt_metal::internal::service_core_manager(mesh);
+            auto v = [d](CoreCoord l) { return d->virtual_core_from_logical_core(l, tt::CoreType::WORKER); };
+            std::vector<std::array<uint64_t, 5>> claimable, claimed;
+            std::vector<CoreCoord> cl;
+            try {
+                cl = svc.get_claimable_cores(d);  // TT_FATALs when none is left
+            } catch (const std::exception&) {
+            }
+            for (const auto& l : cl) {
+                const auto p = v(l);
+                claimable.push_back({l.x, l.y, p.x, p.y, 0});
+            }
+            for (const auto& l : svc.claimed_cores(d->id())) {
+                const auto p = v(l);
+                claimed.push_back({l.x, l.y, p.x, p.y, svc.bytes_available(d, l)});
+            }
+            return std::make_pair(claimable, claimed);
+        },
+        nb::arg("mesh"), nb::arg("row") = 0, nb::arg("col") = 0);
+    mod.def(
+        "_lab_svc_claim",
+        [lab_dev](MeshDev& mesh, uint32_t r, uint32_t c, const std::vector<std::array<uint32_t, 2>>& cores) {
+            std::vector<CoreCoord> v;
+            for (auto [x, y] : cores) {
+                v.emplace_back(x, y);
+            }
+            tt::tt_metal::internal::service_core_manager(mesh).claim(lab_dev(mesh, r, c), v);
+        },
+        nb::arg("mesh"), nb::arg("row"), nb::arg("col"), nb::arg("cores"));
+    mod.def(
+        "_lab_svc_alloc",
+        [lab_dev](MeshDev& mesh, uint32_t r, uint32_t c, uint32_t x, uint32_t y, uint64_t size) {
+            return (uint64_t)tt::tt_metal::internal::service_core_manager(mesh).allocate_l1(
+                lab_dev(mesh, r, c), CoreCoord(x, y), size);
+        },
+        nb::arg("mesh"), nb::arg("row"), nb::arg("col"), nb::arg("x"), nb::arg("y"), nb::arg("size"));
+    mod.def(
+        "_lab_svc_release",
+        [lab_dev](MeshDev& mesh, uint32_t r, uint32_t c, const std::vector<std::array<uint32_t, 2>>& cores) {
+            std::vector<CoreCoord> v;
+            for (auto [x, y] : cores) {
+                v.emplace_back(x, y);
+            }
+            tt::tt_metal::internal::service_core_manager(mesh).release(lab_dev(mesh, r, c), v);
+        },
+        nb::arg("mesh"), nb::arg("row"), nb::arg("col"), nb::arg("cores"));
+
+    mod.def(
+        "_lab_set_route_norm",
+        [](uint32_t addr, float eps) {
+            auto& rn = flat_routed_expert::lab_route_norm_dn();
+            rn.addr = addr;
+            rn.eps = eps;
+        },
+        nb::arg("addr"),
+        nb::arg("eps") = 1e-6f);
     using namespace routed_experts_combine_nanobind_detail;
 
     export_enum<CombineMode>(mod, "CombineMode");

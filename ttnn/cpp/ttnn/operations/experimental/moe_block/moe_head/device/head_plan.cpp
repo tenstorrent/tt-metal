@@ -430,6 +430,7 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
         sizing_args.row_tiles_per_core = layout.row_tiles_per_core;
         sizing_args.k_step_tiles = layout.k_step_tiles;
         sizing_args.shards = shape.tp_size;
+        sizing_args.non_gated = shape.non_gated;
         sizing_args.reduce_scatter = &*reduce_scatter;
         if (shape.latent) {
             sizing_args.latent = *shape.latent / 32 / shape.tp_size;
@@ -475,7 +476,7 @@ std::pair<double, Parts> head_cost(
     const int64_t hidden_tiles = shape.hidden_dim / 32, shared_expert_tiles = shape.shared_expert_dim / 32;
     int64_t gate_up_width = 0;
     for (uint32_t pairs : sizing.column_pairs) {
-        gate_up_width = std::max<int64_t>(gate_up_width, 2 * pairs);
+        gate_up_width = std::max<int64_t>(gate_up_width, sizing.args.non_gated ? pairs : 2 * pairs);
     }
     gate_up_width += shape.latent ? sizing.max_latent_column_tiles : 0;
     int64_t down_width = 0;

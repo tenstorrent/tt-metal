@@ -14,6 +14,7 @@
 #include "kernels/fabric/fabric_all_gather_chunk_walk.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <functional>
 #include <map>
@@ -491,7 +492,7 @@ GatherPlan build_gather_plan(
                     take(*best);
                     fabric_link_workers[fabric_link_worker_index(ring, direction, link, L)] =
                         FabricLinkWorker{*best, true, links[link]};
-                    log_debug(
+                    log_info  /* EXPERIMENT: was log_debug */(
                         tt::LogOp,
                         "high_bw_all_gather: chip {} ring {} direction {} link {} worker {} eth {}",
                         chip,
@@ -523,7 +524,7 @@ GatherPlan build_gather_plan(
                 allowed_core_ranges);
             take(*it);
             plan.local_copy_cores[chip_index].push_back(*it);
-            log_debug(tt::LogOp, "high_bw_all_gather: chip {} local copy core {} at {}", chip, link, *it);
+            log_info /* EXPERIMENT: was log_debug */(tt::LogOp, "high_bw_all_gather: chip {} local copy core {} at {}", chip, link, *it);
         }
     }
     return plan;
@@ -747,8 +748,20 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
     // a page larger than the payload is a chunk of its own, sent as several packets
     const uint32_t pages_per_fabric_chunk = std::max<uint32_t>(1, fabric_payload_bytes / page_bytes);
     const uint32_t fabric_chunk_bytes = pages_per_fabric_chunk * page_bytes;
+    // EXPERIMENT (not for commit): HBAG_CB_BUDGET_KB / HBAG_MAX_CHUNKS override the chunk CB budget / batch cap
+    const char* exp_budget = std::getenv("HBAG_CB_BUDGET_KB");
+    const char* exp_max_chunks = std::getenv("HBAG_MAX_CHUNKS");
+    const uint32_t cb_budget_bytes = exp_budget ? std::stoul(exp_budget) * 1024 : kFabricChunkCbBudgetBytes;
+    const uint32_t max_chunks_per_cb_batch = exp_max_chunks ? std::stoul(exp_max_chunks) : kMaxChunksPerCbBatch;
     const uint32_t chunks_per_cb_batch = std::max<uint32_t>(
-        1, std::min<uint32_t>(kMaxChunksPerCbBatch, kFabricChunkCbBudgetBytes / (2 * fabric_chunk_bytes)));
+        1, std::min<uint32_t>(max_chunks_per_cb_batch, cb_budget_bytes / (2 * fabric_chunk_bytes)));
+    log_info(
+        tt::LogOp,
+        "high_bw_all_gather EXPERIMENT: {} chunks a CB batch of {} B chunks (budget {} B, cap {})",
+        chunks_per_cb_batch,
+        fabric_chunk_bytes,
+        cb_budget_bytes,
+        max_chunks_per_cb_batch);
     const uint32_t num_dram_banks = mesh_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     const uint32_t L = plan.num_links;
     // the link workers of one (ring, link) own chunk numbers ring * L + link, + num_rings * L, ... in each direction
@@ -819,9 +832,12 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
             kInputRunCbIndex};
         append_accessor(compile_args, output_tensor);
         append_accessor(compile_args, prefix_tensor);
+        // EXPERIMENT (not for commit): HBAG_COPY_NOC0 puts the local copy's DRAM writes on NOC0, off the NOC the
+        // routers land on (edm_to_local_chip_noc = 1)
+        const bool copy_noc0 = std::getenv("HBAG_COPY_NOC0") != nullptr;
         return tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt::tt_metal::NOC::RISCV_1_default,
+            .noc = copy_noc0 ? tt::tt_metal::NOC::NOC_0 : tt::tt_metal::NOC::RISCV_1_default,
             .compile_args = compile_args};
     };
 

@@ -338,6 +338,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.row_tiles_per_core = row_tiles_per_core;
     sizing_args.k_step_tiles = layout.k_step_tiles;
     sizing_args.shards = tp_size;
+    sizing_args.non_gated = shape.non_gated;
     sizing_args.reduce_scatter = &*model.reduce_scatter;
     if (shape.latent) {
         sizing_args.latent = *shape.latent / 32 / tp_size;

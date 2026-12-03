@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -98,6 +99,11 @@ std::vector<std::pair<std::string, std::string>> flat_schedule_defines(
         {"SE_RPS", std::to_string(p.mt * 32)},
         {"SE_MAX_E", std::to_string(se_max_e)},
         {"SE_GU_NREG", std::to_string(p.ring_g / p.nk_gu)}};
+    if (p.mt_d != 0 && p.mt_d < p.mt) {
+        // LAB (FLAT_LAB_MTD): the roles count sub-blocks in different sizes; every role orders the experts by the
+        // down side's (finest) count so the gate/up and down schedules list the experts alike
+        d.emplace_back("SE_SORT_RPS", std::to_string(p.mt_d * 32));
+    }
     if (cfg.pin) {
         d.emplace_back("SE_PIN_MIN", std::to_string(cfg.pin));
         // pin only a dominant expert (se_dyn_pin): at least 8 x the others' mean
@@ -151,7 +157,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     // (gate_up_x_forwarder.cpp) on NOC0 with 3 pieces in flight, the receiver (gate_up_core_reader.cpp, BRISC) on NOC1.
     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % 16 == 0; };
     const uint32_t x_pieces = aligned(4) ? 4 : (aligned(2) ? 2 : 1);
-    constexpr uint32_t X_FWD_DEPTH = 3;
+    uint32_t X_FWD_DEPTH = 3;
+    if (const char* e = std::getenv("FLAT_LAB_XDEPTH"); e != nullptr && *e) {  // LAB: x pieces in flight a hop
+        X_FWD_DEPTH = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+    }
     log_info(
         tt::LogOp,
         "flat_routed_expert: x read once (helpers), unicast snakes (snakes 1 pieces {} NCRISC forwarder NOC0 depth {})",
@@ -218,6 +227,11 @@ FlatProgramHandles add_flat_routed_expert_program(
     if (dn_reg) {
         dyn_def["SE_DN_REG"] = "1";
     }
+    // LAB (FLAT_LAB_MTD): the down kernels' schedule in down sub-blocks of mt_d row tiles
+    Defines dyn_def_d = dyn_def;
+    dyn_def_d["SE_RPS"] = std::to_string(p.mt_d * 32);
+    const uint32_t MTD = p.mt_d, SD = p.s_d, VD = p.v_d;
+    const bool hsplit = p.mt_d < p.mt;
     // h pieces per sub-block down the chains
     constexpr uint32_t H_PIECES = 32;
     auto with = [](Defines base, std::initializer_list<std::pair<const std::string, std::string>> extra) {
@@ -321,8 +335,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
     // 2 KB margin is kept), at most 2 MT (a virtual expert ahead) and 8 (the writers' transaction ids 8..15)
     auto yrm_rows = [&](uint32_t pw) {
-        const uint32_t room = p.meta_off - p.o_off - 2048;
-        return std::min({room / (pw * 2048), 2 * MT, 8u});
+        const uint32_t room = (p.rn_dn ? p.rn_off : p.meta_off - 2048) - p.o_off;
+        return std::min({room / (pw * 2048), 2 * MTD, 8u});
     };
     auto yrm_def = [&](Defines d, uint32_t pw = 0) {
         if (yrm) {
@@ -460,6 +474,9 @@ FlatProgramHandles add_flat_routed_expert_program(
             {"SE_GU_DATA_SEM", std::to_string(DATA)},
             {"SE_DYN_HALF", dyn_def.at("SE_DYN_HALF")}};
         gu_reader_def.insert(gu_def.begin(), gu_def.end());
+        if (hsplit) {  // LAB: each gate/up sub-block sent as mt / mt_d down sub-blocks
+            gu_reader_def["SE_HSPLIT"] = std::to_string(p.mt_d);
+        }
         if (p.nu) {  // 16-column units: the h run from K-tile cg NU / 2, half tiles at the ends
             gu_reader_def["SE_HG_NU"] = std::to_string(p.nu);
             gu_reader_def["SE_HPC"] = std::to_string(p.hpc);
@@ -472,15 +489,6 @@ FlatProgramHandles add_flat_routed_expert_program(
             "flat_routed_expert: x pieces {} of a {} B x block must be 16 B aligned",
             x_pieces,
             x_bytes);
-        const KernelHandle kr = dm(
-            "gate_up_core_reader.cpp", p.gu, DataMovementProcessor::RISCV_0, NOC::NOC_1, gu_reader_ct, gu_reader_def);
-        const KernelHandle k_x_forwarder =
-            dm("gate_up_x_forwarder.cpp",
-               p.gu,
-               DataMovementProcessor::RISCV_1,
-               NOC::NOC_0,
-               {p.x_slots, x_bytes, x_pieces, XARR, SFREE, 2, 3, X_FWD_DEPTH, p.nsb * p.sbt / kKBlk, MT},
-               gu_def);
         const bool gu_rp = p.gu_rp && !p.gu_full_sync;
         Defines cdef = with(dyn_def, {{"SE_DST_TILES", std::to_string(gu_rp ? 4 : p.dst_tiles)}});
         // (the activation: its kind the named compile-time arg, its constants the defaults the code stands for -
@@ -495,6 +503,16 @@ FlatProgramHandles add_flat_routed_expert_program(
         TT_FATAL(
             !p.hg || cfg.activation <= 3,
             "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
+        if (p.ng) {  // LAB: non-gated up tiles, h = relu(up)^2 in place
+            cdef["SE_NG"] = "1";
+        }
+        if (hsplit) {  // LAB: h_local packed as [half][p][m'] (mt / mt_d down sub-blocks a gate/up sub-block)
+            TT_FATAL(!p.nu && !(p.gu_rp && !p.gu_full_sync), "flat_routed_expert LAB: FLAT_LAB_MTD needs pairs, no row passes");
+            cdef["SE_HSPLIT"] = std::to_string(p.mt_d);
+        }
+        if (const char* e = std::getenv("FLAT_LAB_PROF"); e != nullptr && e[0] == '1') {
+            cdef["SE_LAB_PROF"] = "1";  // LAB: wait-time accounting (lab_prof.hpp)
+        }
         if (p.hg) {  // half-width gate / up tiles: the face-wise activation
             cdef["SE_HG"] = "1";
         }
@@ -502,26 +520,64 @@ FlatProgramHandles add_flat_routed_expert_program(
             cdef["SE_HG_NU"] = std::to_string(p.nu);
             cdef["SE_HPC"] = std::to_string(p.hpc);
         }
-        const auto kc =
-            cp("gate_up_compute.cpp", p.gu, {kKBlk, MT, p.nk_gu, p.slot, NP, p.ring_g}, cdef, true, p.gu_full_sync);
-        program.kernels[kc].named_compile_time_args = {{kExpertActivationArgName, cfg.activation}};
-        program.kernels[kr].common_runtime_args =
-            head_xy;  // (the down chain heads' xy: the same on every gate/up core)
+        // one kernel set per up tiles a core (LAB FLAT_LAB_NG_SPLIT: uneven; else one set, np = p.np): the weight block
+        // (SE_GU_BLK, CT slot), the h slice width (CT NP) and the h_local / weight ring CBs follow the core's np
+        struct GuKernels {
+            KernelHandle kr, kf, kc;
+        };
+        std::map<uint32_t, GuKernels> guk;
+        std::map<uint32_t, std::vector<CoreCoord>> gu_by_np;
+        for (uint32_t r = 0; r < n_rd; ++r) {
+            for (uint32_t j = 0; j < p.r_; ++j) {
+                gu_by_np[p.lab_np(j)].push_back(p.gu[p.gu_at(r, j)]);
+            }
+        }
+        const bool lab_split = !p.lab_split.empty();
+        for (const auto& [npg, cores] : gu_by_np) {
+            const uint32_t slot_g = lab_split ? kKBlk * npg : p.slot;
+            TT_FATAL(slot_g % p.gu_pieces == 0, "flat_routed_expert LAB: {} weight pieces of a {}-tile block", p.gu_pieces, slot_g);
+            Defines rdef = gu_reader_def, fdef = gu_def;
+            rdef["SE_GU_BLK"] = fdef["SE_GU_BLK"] = std::to_string(slot_g * w_tile);
+            if (lab_split) {
+                rdef["SE_LAB_IT"] = std::to_string(It);
+            }
+            auto rct = gu_reader_ct;
+            rct[3] = slot_g;
+            rct[15] = npg;
+            GuKernels k{};
+            k.kr = dm("gate_up_core_reader.cpp", cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, rct, rdef);
+            k.kf =
+                dm("gate_up_x_forwarder.cpp",
+                   cores,
+                   DataMovementProcessor::RISCV_1,
+                   NOC::NOC_0,
+                   {p.x_slots, x_bytes, x_pieces, XARR, SFREE, 2, 3, X_FWD_DEPTH, p.nsb * p.sbt / kKBlk, MT},
+                   fdef);
+            k.kc = cp("gate_up_compute.cpp", cores, {kKBlk, MT, p.nk_gu, slot_g, npg, p.ring_g}, cdef, true, p.gu_full_sync);
+            program.kernels[k.kc].named_compile_time_args = {{kExpertActivationArgName, cfg.activation}};
+            program.kernels[k.kr].common_runtime_args =
+                head_xy;  // (the down chain heads' xy: the same on every gate/up core)
+            guk[npg] = k;
+        }
         for (uint32_t r = 0; r < n_rd; ++r) {
             for (uint32_t j = 0; j < p.r_; ++j) {
                 const uint32_t ci = p.gu_at(r, j);
                 const CoreCoord gc = p.gu[ci];
                 const uint32_t cg_ = r * p.rg + j;  // (the core's column group)
+                const GuKernels& K = guk.at(p.lab_np(j));
+                const KernelHandle kr = K.kr, k_x_forwarder = K.kf, kc = K.kc;
                 Args a;
-                // the grant counter's semaphore id, column group, chain heads, GATH, h_all, head xy
-                a.lit(GRANT).lit(cg_).lit(head_xy.size()).lit(GATH).a(FlatAddr::Arena, p.h_off).cat(dyn);
+                // the grant counter's semaphore id, column group (LAB split: the first h K-tile), chain heads, GATH,
+                // h_all, head xy
+                a.lit(GRANT).lit(lab_split ? p.lab_k0(r, j) : cg_).lit(head_xy.size()).lit(GATH).a(FlatAddr::Arena, p.h_off).cat(dyn);
                 // the gate/up weight reads (gate_up_weight_read.hpp, on this core's NCRISC): weights, bank, this core's
                 // first block (slot region + block j), chunk bytes, landing ring (the arena's start)
                 Args gw;
                 gw.a(FlatAddr::GateUp)
                     .lit(r % banks)
-                    .lit((r / banks) * p.region_bytes + j * p.slot * w_tile)
-                    .lit(p.rg * p.slot * w_tile)
+                    .lit((r / banks) * p.region_bytes +
+                         (lab_split ? kKBlk * (p.lab_k0(r, j) - r * p.lab_slot_sum()) : j * p.slot) * w_tile)
+                    .lit((lab_split ? kKBlk * p.lab_slot_sum() : p.rg * p.slot) * w_tile)
                     .a(FlatAddr::Arena, 0);
                 add_rt(kr, gc, a);
                 // x ring, predecessor (+ its free word's sem), successor, relay + this core's word there
@@ -546,7 +602,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     }
     for (const auto& [pw, ds] : dgroups) {
         const uint32_t kd = FlatRoutedExpertPlan::kd_of(pw, It), nblk = It / kd, slot = kd * pw;
-        const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.dring * nblk)), out = MT * pw;
+        const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.dring * nblk)), out = MTD * pw;
         std::vector<CoreCoord> cores;
         for (uint32_t d : ds) {
             cores.push_back(p.down[d]);
@@ -570,27 +626,51 @@ FlatProgramHandles add_flat_routed_expert_program(
                cores,
                DataMovementProcessor::RISCV_0,
                NOC::NOC_1,
-               {2,    p.h_tiles, h_tile, H_PIECES, 16, out, V,  S,    ngu,   ND,    HARR, HSFREE,
-                GATH, DONE,      GO,     p.hbuf,   MT, pw,  Ht, GATH, GATH1, GATH2, E},
-               plus(yrm_def(dyn_def, pw), ync));
+               {2,    p.h_tiles, h_tile, H_PIECES, 16, out, VD, SD,   ngu,   ND,    HARR, HSFREE,
+                GATH, DONE,      GO,     p.hbuf,   MTD, pw, Ht, GATH, GATH1, GATH2, E},
+               plus(yrm_def(dyn_def_d, pw), ync));
         const auto kw =
             dm("down_weight_reader.cpp",
                cores,
                DataMovementProcessor::RISCV_1,
                NOC::NOC_0,
-               {1, slot, w_tile, E * nblk, DW_BATCH, E, MT, pw, Ht},
+               {1, slot, w_tile, E * nblk, DW_BATCH, E, MTD, pw, Ht},
                plus(
                    plus(
-                       y_nc ? plus(plus(yrm_def(dyn_def, pw), ync), cmb_def_at(w_widx)) : dyn_def,
+                       y_nc ? plus(plus(yrm_def(dyn_def_d, pw), ync), cmb_def_at(w_widx)) : dyn_def_d,
                        Defines{{"SE_DW_ROT", std::to_string(banks)}}),
-                   cfg.cmb_rt ? Defines{{"SE_DW_RING", std::to_string(ring)}, {"SE_CMB_WIDX", std::to_string(w_widx)}}
-                              : Defines{{"SE_DW_RING", std::to_string(ring)}}));
+                   [&] {
+                       Defines d = cfg.cmb_rt ? Defines{{"SE_DW_RING", std::to_string(ring)},
+                                                        {"SE_CMB_WIDX", std::to_string(w_widx)}}
+                                              : Defines{{"SE_DW_RING", std::to_string(ring)}};
+                       if (p.rn_dn) {  // LAB: g tiles per expert, each row's partial into its slot
+                           d["SE_RN"] = "1";
+                           d["SE_RN_ADDR"] = std::to_string(lab_route_norm_dn().addr);
+                           d["SE_RN_PB"] = std::to_string(kRnPartialBytes);
+                           if (const char* e = std::getenv("FLAT_LAB_RN_SKIP"); e != nullptr && *e) {
+                               d["SE_RN_SKIP"] = e;  // (LAB timing only: 2 no partial writes)
+                           }
+                       }
+                       return d;
+                   }()));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
         const auto kc =
             cp("down_compute.cpp",
                cores,
-               {MT, It, kd, pw, E, S, slot, ring},
-               yrm_def(dyn_def),
+               {MTD, It, kd, pw, E, SD, slot, ring},
+               [&] {  // LAB: wait-time accounting (lab_prof.hpp)
+                   auto dd = yrm_def(dyn_def_d);
+                   if (const char* e = std::getenv("FLAT_LAB_PROF"); e != nullptr && e[0] == '1') {
+                       dd["SE_LAB_PROF"] = "1";
+                   }
+                   if (p.rn_dn) {
+                       dd["SE_RN"] = "1";
+                       if (const char* e = std::getenv("FLAT_LAB_RN_SKIP"); e != nullptr && *e) {
+                           dd["SE_RN_SKIP"] = e;  // (LAB timing only: 1 no SFPU squares / g)
+                       }
+                   }
+                   return dd;
+               }(),
                cfg.down_fp32,
                cfg.down_fp32);
         for (uint32_t d : ds) {
@@ -679,9 +759,22 @@ FlatProgramHandles add_flat_routed_expert_program(
     const std::vector<CoreCoord> helper_relays(p.relays.begin() + NR, p.relays.end());
     arena_cb(0, 0, kRmChunks * 32 * p.seg, helper_relays, tt::DataFormat::Float16_b, p.seg);
     arena_cb(1, p.sb_off, kSbSlots * MT * p.sbt * x_tile, helper_relays, xf, x_tile);
-    arena_cb(1, 0, p.ring_g * p.slot * w_tile, p.gu, wf, w_tile);
+    if (p.lab_split.empty()) {
+        arena_cb(1, 0, p.ring_g * p.slot * w_tile, p.gu, wf, w_tile);
+        arena_cb(3, p.hl_off, p.hbuf * MT * p.hpc * h_tile, p.gu, hf, h_tile);
+    } else {  // LAB: per up tiles a core (each CB's FIFO the size its kernels wrap at)
+        std::map<uint32_t, std::vector<CoreCoord>> by_np;
+        for (uint32_t r = 0; r < n_rd; ++r) {
+            for (uint32_t j = 0; j < p.r_; ++j) {
+                by_np[p.lab_np(j)].push_back(p.gu[p.gu_at(r, j)]);
+            }
+        }
+        for (const auto& [npg, cores] : by_np) {
+            arena_cb(1, 0, p.ring_g * kKBlk * npg * w_tile, cores, wf, w_tile);
+            arena_cb(3, p.hl_off, p.hbuf * MT * npg * h_tile, cores, hf, h_tile);
+        }
+    }
     arena_cb(0, p.x_off, p.x_slots * x_bytes, p.gu, xf, x_tile);
-    arena_cb(3, p.hl_off, p.hbuf * MT * p.hpc * h_tile, p.gu, hf, h_tile);
     arena_cb(16, p.hp_off, 2048, p.gu, tt::DataFormat::Float16_b, 2048);
     arena_cb(2, p.h_off, p.hbuf * p.h_tiles * h_tile, p.down, hf, h_tile);
     for (const auto& [pw, ds] : dgroups) {
@@ -692,7 +785,15 @@ FlatProgramHandles add_flat_routed_expert_program(
             cores.push_back(p.down[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        out_cb(cores, pw, 2 * MT * pw * kBf8Tile);
+        out_cb(cores, pw, 2 * MTD * pw * kBf8Tile);
+        if (p.rn_dn) {  // LAB: the route norm's CBs (down_compute.cpp / down_weight_reader.cpp / y_row_major.hpp SE_RN)
+            TT_FATAL(yrm && cfg.down_fp32 && yrm_rows(pw) <= 2, "flat_routed_expert LAB: the down-core route norm "
+                     "needs row-major y, fp32 DEST, <= 2 row tiles in flight");
+            uint32_t o = p.rn_off;
+            arena_cb(8, o, 2 * pw * 2048, cores, tt::DataFormat::Float16_b, 2048);  // (g: 2 entries' tiles)
+            o += (2 * pw * 2048 + 63) / 64 * 64;
+            arena_cb(11, o, yrm_rows(pw) * 4096, cores, tt::DataFormat::Float32, 4096);  // (the rows' partial sums)
+        }
     }
     // (meta and the dynamic counts: one offset on every arena core, past every role's own bytes - the plan's sizes)
     TT_FATAL(
