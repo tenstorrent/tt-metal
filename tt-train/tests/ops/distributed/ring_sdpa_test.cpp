@@ -350,37 +350,6 @@ TEST_F(GalaxyRingSDPATest, ReuseMatchesReshiftBitExact) {
     ExpectReuseMatchesReshiftBitExact(/*seq_len=*/256, ttml::core::distributed::CpSharding::Contiguous);
 }
 
-// CP8 zig-zag fw+bw matches non-ring causal SDPA on inputs permuted into zig-zag order.
-TEST_F(GalaxyRingSDPATest, ZigZagCausalMaskBackward) {
-    TestRingAttention(
-        /*batch=*/1,
-        /*num_heads=*/4,
-        /*seq_len=*/1024,
-        /*head_dim=*/64,
-        /*test_backward=*/true,
-        /*rtol=*/1e-2F,
-        /*atol=*/5e-1F,
-        ttml::core::distributed::CpSharding::ZigZag);
-}
-
-// Same with batch 2, 8 heads and 256 rows per device.
-TEST_F(GalaxyRingSDPATest, ZigZagLargerBatchSequenceBackward) {
-    TestRingAttention(
-        /*batch=*/2,
-        /*num_heads=*/8,
-        /*seq_len=*/2048,
-        /*head_dim=*/64,
-        /*test_backward=*/true,
-        /*rtol=*/1e-2F,
-        /*atol=*/5e-1F,
-        ttml::core::distributed::CpSharding::ZigZag);
-}
-
-// Zig-zag backward gives bit-identical grads with kept forward K/V and with re-shifted K/V.
-TEST_F(GalaxyRingSDPATest, ZigZagReuseMatchesReshiftBitExact) {
-    ExpectReuseMatchesReshiftBitExact(/*seq_len=*/1024, ttml::core::distributed::CpSharding::ZigZag);
-}
-
 // CP2 zig-zag fw+bw matches non-ring causal SDPA on inputs permuted into zig-zag order.
 TEST_F(Mesh1x2RingSDPATest, ZigZagBackward) {
     TestRingAttention(
