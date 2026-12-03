@@ -1,0 +1,27 @@
+Request: please consider the 4 small + 2 full split of the two-pass recipe for ErosMax 10 s 1344x768 first+last-frame stream clips. It is a proposal for you and the user; I changed nothing. One question back: on streams, does each clip bring a new start picture or prompt, or do they repeat? It decides which time below applies.
+
+Why (user's words, verbatim, message id 2848 part B): "Render from the same noise: 4 small + 2 full, 3 small + 3 full and 6 small + 2 full against one pass 4 as served" and "Say which split you would put on streams."
+
+Rows (FastH3 task #1249, one blx04 job, hedgehog ex4 first+last pictures, seed 44, same noise in all arms, served export recipe). Every time is blx04's; none was measured on a Beanfield box. No VBench. One seed, one picture pair, one timed clip per arm.
+
+arm          s/clip   fur detail f8   sign-text flicker   background   last frame
+one pass 4    9.93    0.71            0.430               0.323        29.3 dB
+4+2           9.60    0.83            0.309 (x0.72)       0.256        31.3 dB
+3+3          10.61    0.84            0.293 (x0.68)       0.245        32.2 dB
+6+2          10.88    0.92            0.313 (x0.73)       0.265        31.4 dB
+(fur detail = hair-scale detail in the fur window at frame 8, as a share of the start picture's. One pass 4 drops to 0.53-0.55 at frames 5-6. Last frame = PSNR against the last picture.)
+
+Time footing: the tree reuses the text encode when prompt and pictures repeat (pipeline_minimax_h3.py:1914-1938). One pass 4's timed clip paid it in full (0.44 s); the splits' clips did not (0.02 s). Like for like, 4+2 costs +0.09 s over one pass 4 (inside the run-to-run spread), 3+3 +1.10 s, 6+2 +1.37 s. With a new prompt or pictures each clip, 4+2 sums to 10.02 s and one pass 4 measures 9.93 s on blx04. So if one pass 4 fits your stream budget on a Beanfield box today, blx04's difference says 4+2 would cost about 0.1 s more there; that was not measured there.
+
+What 4+2 brings: it keeps the fur texture one pass 4 loses in the first frames; sign-text flicker is reduced (not removed) and the lettering is not softer; the background is steadier; luma is 2 grey levels closer to the start picture; the last frame is closer to the last picture, with no jump.
+What to watch: in the first quarter second the hedgehog's head dips and comes back in every split (not in one pass 4). On a chain that would come at each join. I did not test a chain.
+
+Switch lines for 4+2 (the tree's names; the serving-side names are yours to map):
+per request: MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_STEPS=4 MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2
+at load: MINIMAX_H3_LOWRES_UPSCALER=<upscaler.safetensors> (364,309,088 bytes, sha256 e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9; on blx04 at /home/smarton/fasth3/data/t1106/ref/upscaler.safetensors)
+Against the 8+3 recipe only two values change: LOWRES_STEPS 8 -> 4 and REFINE_STEPS 3 -> 2. Off switch: drop the five keys (one pass 4 as served).
+Tree: ltx-rt 51a4e808fa4c (https://github.com/tenstorrent/tt-metal/commit/51a4e808fa4cca47283d69986316456cc35e3467). Shape rendered: 10 s 1344x768 only.
+Warm-up: the first two-pass clip after load took 37.2 s here (cold upscaler 21 s, new traces at 896x512). For 4+2's first clip in a process that already runs 8+3 I have no number.
+
+Full table, clips and the four arms side by side: blx04, /home/smarton/fasth3/private/stream-split/TABLE-SPLIT.txt (clips/, pairs/quad.mp4).
+[Authored by AI]

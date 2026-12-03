@@ -86,3 +86,18 @@ one that passes 1-3 with its seconds over the line, and what the fastest split l
 If no split passes 1-3: "none fits", with the numbers; one pass 4 stays.
 VBench is not run in this task: the pick is a recommendation from these rows and a side-by-side look, not a quality
 verdict. A new default or a serving change is sulphur's and the user's.
+
+Addition, 2026-12-03 11:28 PST. Written AFTER the clips were opened and measured; the 88 lines above are unchanged
+(`head -n 88 RULE-SPLIT.txt | sha256sum` gives the hash in RULE-SPLIT.sha256). What it adds: how rule (f) and item 4
+of (g) are read given one thing the job's order of clips did to the times. It changes no threshold and no other rule.
+The job ran the same prompt and pictures 8 times in one process. The tree reuses a request's text encode from the
+third run of the same prompt and pictures on (pipeline_minimax_h3.py:1914-1938). So one pass 4's timed clip (run 2)
+paid a full text encode, 0.439 s, and every split's timed clip (runs 4, 6, 8) paid 0.018-0.019 s. The arms' measured
+seconds are therefore not on the same footing by 0.42 s, in the splits' favour.
+Rule (f) stays as written: the number of each arm is its timed render's measured wall time, and the stream line is
+read on it. Beside it the table gives each arm on two equal footings, as sums of that arm's own measured stages with
+only the text-encode stage swapped (0.018 s for "prompt and pictures repeat", 0.439 s for "new prompt or new
+pictures"); these are sums, not measurements, and are labelled so. Item 4 of (g) is read on the measured number, and
+the table also says how it reads on each footing, and whether one pass 4 itself is within the line there. Which
+footing a stream clip is on (a chained stream gives each clip a new start picture, which changes the reuse key) is
+sulphur's to say; the table does not assume it.

@@ -33,3 +33,26 @@ Next step when chain1249.done exists:
 3. Look at pairs/quad.mp4 frames, crops and sheets; apply RULE-SPLIT.txt (g). Delete the .yuv dumps after the measures.
 4. Write TABLE-SPLIT.txt there, one `ttp note --to sulphur`, `ttp obligation receipt o478`, result.json with
    P/S/H/L/F/E/J/X.
+
+Run 4577 (continued the task from about 11:10 PST 2026-12-03; this section written 11:50 PST).
+- Job 474 ran on the device 11:05:26-11:09:22 PST, exit 0, 236.5 s (3.9 box-minutes of 30; 1 job of 3). 8 clips
+  (warm-up + timed per arm); each warm-up's frames equal its timed render's. No resubmit, nobody preempted.
+- Exports (x264 veryfast crf 17, no sharpen), rows, sheets, crops and the side-by-side clip are in
+  /home/smarton/fasth3/private/stream-split. Copies here: rows-v1ts.txt, rows-split.json, TABLE-SPLIT.copy.txt
+  (the table as handed off; the one in the result folder is the original), leaves_first_second.py (where the
+  first-second movement of the leaves window sits; reads the four timed exports).
+- RULE-SPLIT.txt: lines 1-88 unchanged; one dated addition at 11:28 PST (the text-encode reuse footing). GRID-NOTES.txt:
+  the records' grids appended at 11:27 PST; every one matches the grid computed from the code.
+- TABLE-SPLIT.txt written 11:38 PST. Pick: 4 small + 2 full (9.60 s a clip on blx04 against 9.93 s for one pass 4;
+  like for like +0.09 s). 3+3 10.61 s, 6+2 10.88 s. No Beanfield-box time, no VBench.
+- Notes: key lines to the project log about 11:44 PST; one note to sulphur filed as 5df51811b4216629
+  (NOTE-sulphur.txt is its text; a proposal, nothing changed on a serving box).
+- Obligations: o478 receipt filed; o379 progress filed (flicker reduced x0.68-0.73 by every split, not removed;
+  the order stays owed until a serving change, which is sulphur's and the user's).
+- Coordinator updates of 11:26 PST (user msg 2867 exceptions; order o479) acked: no conflict, nothing changed.
+- Clean-up: the 8 lossless .yuv dumps under /home/smarton/fasth3/data/t1249/out/v1ts were deleted after the measures,
+  and /home/smarton/fasth3/data/t1249/jit (this task's reflink copy of task 1230's kernel cache) was removed. The
+  data folder is 43 M (records, logs, look). A further device job of this task needs the cache copied again from
+  /home/smarton/fasth3/data/t1230/jit. Ledger entries 7205 and 7206 stay open until their end dates.
+- Nothing is left to do in this task. Open checks are in the hand-off's follow-ups (VBench, a Beanfield-box time,
+  more seeds and pictures, an equal-footing re-time, a chained-stream check of the start motion at the joins).

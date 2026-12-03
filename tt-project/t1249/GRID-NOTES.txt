@@ -49,3 +49,31 @@ What differs between the three splits, then
   4+2: first pass 1.0 > 0.973 > 0.923 > 0.8 > 0 at 896x512; refine 0.861 > 0.536 > 0 at 1344x768.
   3+3: first pass 1.0 > 0.96 > 0.857 > 0 at 896x512; refine 0.813 > 0.618 > 0.347 > 0 at 1344x768.
   6+2: first pass 1.0 > 0.984 > 0.96 > 0.923 > 0.857 > 0.706 > 0 at 896x512; refine 0.861 > 0.536 > 0 at 1344x768.
+
+Added 2026-12-03 11:27 PST, after job 474 (blx04, on the device 11:05-11:09 PST): the records' grids
+(/home/smarton/fasth3/data/t1249/out/v1ts/<clip>.json, fields video_sigmas, audio_sigmas, refine_video_sigmas,
+refine_audio_sigmas, sampler_log, upscale_log). Every one matches the grid computed above.
+  one pass 4 (Euler, full size)  video 1.0, 0.97297, 0.92308, 0.8, 0.0            audio 1.0, 0.9, 0.75, 0.5, 0.0
+                                 sampler_log empty (Euler is the default); no refine fields
+  4+2  first pass                video 1.0, 0.97297, 0.92308, 0.8, 0.0            audio 1.0, 0.9, 0.75, 0.5, 0.0
+       refine                    video 0.86111, 0.53611, 0.0                      audio 0.60784, 0.22416, 0.0
+       upscale_log (timed)       "learned latent upscale to 84x48: 0.291s", "refine pass: 2 forwards from sigma 0.861"
+  3+3  first pass                video 1.0, 0.96, 0.85714, 0.0                    audio 1.0, 0.85714, 0.6, 0.0
+       refine                    video 0.813, 0.618, 0.347, 0.0                   audio 0.52082, 0.28798, 0.11727, 0.0
+       upscale_log (timed)       "learned latent upscale to 84x48: 0.288s", "refine pass: 3 forwards from sigma 0.813"
+  6+2  first pass                video 1.0, 0.98361, 0.96, 0.92308, 0.85714, 0.70588, 0.0
+                                 audio 1.0, 0.9375, 0.85714, 0.75, 0.6, 0.375, 0.0
+       refine                    video 0.86111, 0.53611, 0.0                      audio 0.60784, 0.22416, 0.0
+       upscale_log (timed)       "learned latent upscale to 84x48: 0.293s", "refine pass: 2 forwards from sigma 0.861"
+  Each split's sampler_log holds "sampler: lcm, N steps" twice (first pass, refine pass).
+  Same noise: the first draw's sha256 starts 66c38c4a09d805db (video) and 71125d391cae036e (sound) in all four arms;
+  the refine draw's starts fb451f5d4df5f55f (video) and ad62ba7407ab6a7c (sound) in all three splits.
+  Pictures: a split encodes the first and last picture twice, at full size and at 896x512
+  (pipeline_minimax_h3.py:2744 and 2749-2756); one pass 4 encodes them once. The records read 0.36-0.40 s against
+  0.17 s for that stage.
+  Text encode: pipeline_minimax_h3.py:1914-1938 (_encode_request_prompt) keeps a host copy of a request's encode on
+  the second run of the same prompt and pictures and uploads that copy from the third run on (key at 244-250: task
+  flavor, prompt text, each fitted picture's pixels; the last 4 keys are kept, line 239; MINIMAX_H3_PROMPT_REUSE=0
+  at line 236 turns it off). Job 474 ran the same prompt and pictures 8 times: one pass 4's warm-up was run 1
+  (encoder 5.861 s, cold), one pass 4's timed clip was run 2 (0.439 s, a full encode), every split clip was run 3-8
+  (0.018-0.019 s, the copy). See RULE-SPLIT.txt's addition and TABLE-SPLIT.txt for what that does to the seconds.
