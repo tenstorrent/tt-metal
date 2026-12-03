@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
-"""Matmul — the MVMUL family."""
+"""Matmul, the MVMUL family."""
 
 from functools import lru_cache, partial
 from typing import Dict, Tuple

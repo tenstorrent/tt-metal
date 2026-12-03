@@ -3,7 +3,7 @@
 
 """Per-operation goldens.
 
-An operation declares its own pipeline in :meth:`Golden.build_chain` — the
+An operation declares its own pipeline in :meth:`Golden.build_chain`, the
 sequence of data-transfer blocks and maths the hardware runs.
 :meth:`Golden.run` executes it.
 
@@ -42,7 +42,7 @@ from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
 class OpConfig:
     """How one invocation of an operation is configured.
 
-    Not a register file — this is the set of knobs the chain is *built* from,
+    Not a register file. This is the set of knobs the chain is *built* from,
     fixed before it runs. Data flows through :class:`~.chain.Registers`.
     """
 
@@ -82,8 +82,8 @@ def check_source_layout(
             f"source by {MAX_TILE_ELEMENTS} for any tile size, so the two agree "
             f"only at {MAX_TILE_ELEMENTS} datums per tile or on a single tile. "
             f"If the stimuli came from use_dense_tile_dimensions=True, which "
-            f"strides by the tile's own size, say so with dense_layout=True -- "
-            f"this cannot tell from the tensor alone. Otherwise hand over real "
+            f"strides by the tile's own size, say so with dense_layout=True, "
+            f"since this cannot tell from the tensor alone. Otherwise hand over real "
             f"L1 buffers with run_l1."
         )
 

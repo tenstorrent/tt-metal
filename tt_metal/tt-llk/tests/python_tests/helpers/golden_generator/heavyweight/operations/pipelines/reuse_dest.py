@@ -25,7 +25,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
     """Fold several input tiles into one output tile through Dest.
 
     Unlike an accumulating op, nothing sums: each pass *replaces* Dest with
-    ``srcA op srcB``, and the feedback happens through the operand — one src
+    ``srcA op srcB``, and the feedback happens through the operand. One src
     register is loaded from Dest rather than from L1.
 
         l1_to_srcA(seed), datacopy(A2D)             seeds Dest through SrcA
