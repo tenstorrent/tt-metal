@@ -23,6 +23,7 @@ What decode needs from this later is in README.md ("Decode on the store").
 from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -30,7 +31,10 @@ import ttnn
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.copy import KvCompare, KvCopy
 from models.experimental.hy4_preview.fused.kv_store.device import FrameTables, allocate, check_layout
-from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
+
+if TYPE_CHECKING:  # (the store's books are the plugin's: the MODEL reaches this module for StackPrefill and must not
+    # need them; ``Engine`` below is handed a store by whoever keeps one)
+    from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
 
 CHUNK = fr.PERIOD  # a prefill pass: 4096 token rows, the stripe period
 
@@ -48,7 +52,9 @@ class StackPrefill:
     (at most 4096, start on the 32-row grid) into user slot ``slot``. Trace mode: the pass is a replay and
     (slot, start, end) ride a device record, as in the stack's serving loop."""
 
-    def __init__(self, runtime, kv_caches, mesh_device, mesh_shape=(8, 4), trace: bool = True):
+    def __init__(self, runtime, kv_caches, mesh_device, mesh_shape=(8, 4), trace: bool = True, enter=None):
+        """enter: a context manager factory entered around the stack's own calls (a stack with a TT_CCL of its own:
+        tt/prefill_bridge.py PrefillBridge.ccl); None: nothing."""
         self.runtime, self.kv, self.mesh, self.mesh_shape, self.trace = (
             runtime,
             kv_caches,
@@ -57,11 +63,20 @@ class StackPrefill:
             trace,
         )
         self.sp = runtime.config.sp_factor
+        self.chunk = int(runtime.config.chunk_size)  # the stack's pass in rows (CHUNK; fewer: a short stack)
+        self.enter = enter
         self.passes = 0
 
     def __call__(self, slot: int, start: int, end: int, ids) -> dict:
+        if self.enter is None:
+            return self._pass(slot, start, end, ids)
+        with self.enter():
+            return self._pass(slot, start, end, ids)
+
+    def _pass(self, slot: int, start: int, end: int, ids) -> dict:
         from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
 
+        CHUNK = self.chunk  # (this stack's: the module's constant is the long stack's and the stripe period)
         assert start % 32 == 0 and 0 < end - start <= CHUNK
         padded = [int(v) for v in ids[start:end]] + [0] * (CHUNK - (end - start))
         t_prep = time.perf_counter()
@@ -69,7 +84,34 @@ class StackPrefill:
         ttnn.synchronize_device(self.mesh)
         t0 = time.perf_counter()
         md = self.runtime._meta_words_dev((slot, start, end)) if self.trace else None
-        self.runtime.prefill_chunk(tt_in, self.kv, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=md)
+        extra = {}
+        levels = int(getattr(self.runtime.config, "mtp_levels", 0))
+        if levels:
+            # the stack's own MTP level (tt/prefill_bridge.py PrefillBridge(mtp_levels=)): the chunk's lookahead ids
+            # (the next chunk's first; 0 behind the prompt's end) are the caller's, no level generates a token
+            from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_mtp_tokens
+
+            n = self.runtime._num_mtp_tokens()
+            stream = [int(v) for v in ids[start : start + CHUNK + n]]
+            stream += [0] * (CHUNK + n - len(stream))
+            cfg = self.runtime.config
+            extra = dict(
+                mtp_tokens=prepare_prefill_mtp_tokens(
+                    stream,
+                    self.mesh,
+                    self.sp,
+                    self.mesh_shape,
+                    cfg.sp_axis,
+                    num_mtp_tokens=n,
+                    num_levels=levels,
+                    chunk_start=start,
+                    chunk_end=end,
+                ),
+                provided_levels=levels,
+            )
+        self.runtime.prefill_chunk(
+            tt_in, self.kv, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=md, **extra
+        )
         ttnn.synchronize_device(self.mesh)
         t1 = time.perf_counter()
         if md is not None:
