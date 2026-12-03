@@ -349,16 +349,27 @@ static void run_fixed_sliced_op(
     // when the padding is wider than the stride (a 5x5 kernel with padding 2,
     // say). In that case it is moved forward until it doesn't, so it reaches
     // further past the end, and that part is clipped. Along W it moves by whole
-    // tiles.
+    // tiles. It must still meet the slice before it, or the rows or columns
+    // between them would not be written.
     if (h_starts.size() > 1) {
         while (input_extent(h_starts.back(), far_start).first < interior_h) {
             h_starts.back()++;
         }
+        TT_FATAL(
+            h_starts.back() <= h_starts[h_starts.size() - 2] + slice_config.slice_height,
+            "{} fixed 2D DRAM slices: the slice height {} is too small for the op's top padding",
+            op_slice_attr->name(),
+            slice_config.slice_height);
     }
     if (w_starts.size() > 1) {
         while (input_extent(far_start, w_starts.back()).second < interior_w) {
             w_starts.back() += tt::constants::TILE_HEIGHT;
         }
+        TT_FATAL(
+            w_starts.back() <= w_starts[w_starts.size() - 2] + slice_config.slice_width,
+            "{} fixed 2D DRAM slices: the slice width {} is too small for the op's left padding",
+            op_slice_attr->name(),
+            slice_config.slice_width);
     }
     for (uint32_t i = 1; i < h_starts.size(); i++) {
         TT_FATAL(
