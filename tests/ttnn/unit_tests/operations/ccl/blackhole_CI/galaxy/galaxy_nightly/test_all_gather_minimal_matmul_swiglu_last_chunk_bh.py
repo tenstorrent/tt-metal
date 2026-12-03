@@ -87,7 +87,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
-    config = ttnn.MinimalMatmulConfig(
+    default_config = ttnn.MinimalMatmulConfig(
         M_block_size=8,
         K_block_size=8,
         N_block_size=8,
@@ -96,7 +96,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
         compute_with_storage_grid_size=CORE_GRID,
     )
 
-    def agmm(weight, act=tt_x, config=config, **kwargs):
+    def agmm(weight, act=tt_x, config=default_config, **kwargs):
         return ttnn.experimental.all_gather_minimal_matmul_async(
             act,
             weight,
@@ -115,23 +115,28 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
     plain_sizes = [PLAIN_CHUNK] * 3
     fused_args = dict(chunks=4, chunk_sizes=plain_sizes + [2 * SWIGLU_OUT], swiglu_last_chunk=True)
     if ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_2D_TORUS_XY:
-        with expect_error(RuntimeError, "1D fabric unicast path only"):
+        # the transposed-grid check refuses first; the grouped split's own check refuses once that one is lifted
+        with expect_error(RuntimeError, "transposed grid is not ported to Fabric2D|1D fabric unicast path only"):
             agmm(tt_w_both, **fused_args)
         return
 
-    def run(x, act):
-        """Fused vs the two separate ops (bit-equal) and torch (PCC) on `x`; returns the programs it added."""
-        separate = list(agmm(tt_w_plain, act, chunks=3, chunk_sizes=plain_sizes))
-        separate += list(agmm(tt_w_swiglu, act, fuse_swiglu=True))
+    def run(x, act, config=None):
+        """Fused vs torch (PCC) on `x`, and on the default config vs the two separate ops (bit-equal); returns the
+        programs it added."""
+        if config is None:
+            separate = list(agmm(tt_w_plain, act, chunks=3, chunk_sizes=plain_sizes))
+            separate += list(agmm(tt_w_swiglu, act, fuse_swiglu=True))
         programs_before = mesh_device.num_program_cache_entries()
-        fused = agmm(tt_w_both, act, **fused_args)
+        fused = agmm(tt_w_both, act, config=config or default_config, **fused_args)
         added = mesh_device.num_program_cache_entries() - programs_before
         assert len(fused) == 4
 
-        for c, (a, b) in enumerate(zip(separate, fused, strict=True)):
-            for i, (da, db) in enumerate(zip(ttnn.get_device_tensors(a), ttnn.get_device_tensors(b), strict=True)):
+        for c, b in enumerate(fused):
+            for i, db in enumerate(ttnn.get_device_tensors(b)):
                 out = ttnn.to_torch(db)
-                assert torch.equal(ttnn.to_torch(da).view(torch.int16), out.view(torch.int16)), f"chunk {c} device {i}"
+                if config is None:
+                    expected = ttnn.to_torch(ttnn.get_device_tensors(separate[c])[i])
+                    assert torch.equal(expected.view(torch.int16), out.view(torch.int16)), f"chunk {c} device {i}"
                 t, s = divmod(i, sp)
                 x_s = x[s * m_local : (s + 1) * m_local].float()
                 if c < 3:
@@ -146,6 +151,17 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
     # One program for the fused config: the calls on fresh activations (new input and output buffers) hit the cache.
     others = [torch.randn(M, K).bfloat16() for _ in range(2)]
     assert [run(xi, tt_x if xi is x else shard(xi, x_dims)) for xi in [x, *others]] == [1, 0, 0]
+    # two SwiGLU blocks per core (even) with several M blocks per core: the deferred writes wrap the output buffer and
+    # go from half-width SwiGLU blocks back to full-width plain blocks
+    two_swiglu_blocks = ttnn.MinimalMatmulConfig(
+        M_block_size=1,
+        K_block_size=8,
+        N_block_size=4,
+        subblock_h=1,
+        subblock_w=1,
+        compute_with_storage_grid_size=CORE_GRID,
+    )
+    assert [run(xi, shard(xi, x_dims), two_swiglu_blocks) for xi in others] == [1, 0]
 
     with expect_error(RuntimeError, "swiglu_last_chunk"):
         agmm(tt_w_both, swiglu_last_chunk=True)
