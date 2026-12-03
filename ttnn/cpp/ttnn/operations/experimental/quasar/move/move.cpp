@@ -39,6 +39,9 @@ Tensor create_ghost_tensor(const Tensor& input_tensor) {
 inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
     TT_ASSERT(input_tensor.is_allocated(), "Expected input tensor to be allocated");
 
+    // Reject an input the MULTI_CORE staging buffer would overwrite while it is still allocated, so it survives.
+    ttnn::prim::qsr::MoveProgramFactory::validate_input_clear_of_staging(input_tensor);
+
     // Construct a ghost tensor so we can pass an deallocated tensor through the TTNN infrastructure.
     auto ghost_input_tensor = create_ghost_tensor(input_tensor);
     const_cast<Tensor&>(input_tensor).deallocate(/* force = */ false);

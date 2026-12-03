@@ -17,7 +17,11 @@ struct MoveProgramFactory {
     static constexpr uint32_t num_staging_entries = 2;  // double-buffered, like the legacy copy program's input CB
 
     // Size of one staging DFB entry: a page, aligned to the stricter of the L1, src and dst alignments.
-    static uint32_t staging_entry_size(const Tensor& input, const Tensor& output);
+    static uint32_t staging_entry_size(uint32_t page_size, uint32_t input_alignment, uint32_t output_alignment);
+
+    // Throws if an L1 interleaved input sits where this program's staging DFB would go. ttnn.move frees the input
+    // before building the program, so the DFB allocator cannot see it; call this while the input is still allocated.
+    static void validate_input_clear_of_staging(const Tensor& input);
 
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const MoveOperationAttributes& operation_attributes,

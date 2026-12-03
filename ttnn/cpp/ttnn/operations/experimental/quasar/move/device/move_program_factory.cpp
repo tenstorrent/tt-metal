@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -36,12 +37,39 @@ const m2::TensorParamName OUTPUT{"output"};
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-uint32_t MoveProgramFactory::staging_entry_size(const Tensor& input, const Tensor& output) {
+uint32_t MoveProgramFactory::staging_entry_size(
+    uint32_t page_size, uint32_t input_alignment, uint32_t output_alignment) {
     // Each staging entry is the target of a src read and the source of a dst write, so keep the stricter of the
     // src/dst alignments (64 B for DRAM on Blackhole), not just the L1 alignment.
-    const uint32_t page_alignment =
-        std::max({tt::tt_metal::hal::get_l1_alignment(), input.buffer()->alignment(), output.buffer()->alignment()});
-    return tt::align(input.mesh_buffer().page_size(), page_alignment);
+    return tt::align(page_size, std::max({tt::tt_metal::hal::get_l1_alignment(), input_alignment, output_alignment}));
+}
+
+void MoveProgramFactory::validate_input_clear_of_staging(const Tensor& input) {
+    if (input.memory_config().is_sharded() ||
+        input.mesh_buffer().device_local_config().buffer_type != tt::tt_metal::BufferType::L1) {
+        return;
+    }
+    // The staging DFB is the program's only DFB, so it sits at the start of the program-local L1 region. That region
+    // starts at the L1 allocator base, aligned to the DRAM alignment (allocate_dfb), unless persistent L1 (e.g.
+    // prefetcher pipes or a sub-device's local L1) has raised it; that is not visible here, so this check assumes
+    // none. The output's alignment is not known yet, so take the stricter of the L1 and DRAM ones.
+    const auto& allocator = *input.device()->allocator();
+    const uint32_t dram_alignment = allocator.get_alignment(tt::tt_metal::BufferType::DRAM);
+    const uint32_t entry_size = staging_entry_size(
+        input.mesh_buffer().page_size(),
+        input.buffer()->alignment(),
+        std::max(allocator.get_alignment(tt::tt_metal::BufferType::L1), dram_alignment));
+    const uint64_t staging_start =
+        tt::align(allocator.get_base_allocator_addr(tt::tt_metal::HalMemType::L1), dram_alignment);
+    const uint64_t staging_end = staging_start + (static_cast<uint64_t>(num_staging_entries) * entry_size);
+    const uint64_t input_address = input.mesh_buffer().address();
+    TT_FATAL(
+        input_address >= staging_end,
+        "ttnn.move: the L1 input at address {} is too low in L1 to move safely: the move's staging buffer would "
+        "occupy [{}, {}) and overwrite it before it is read. The input was left in place.",
+        input_address,
+        staging_start,
+        staging_end);
 }
 
 ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_artifacts(
@@ -83,7 +111,8 @@ ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_arti
         [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
             tt::tt_metal::split_work_to_cores(grid, num_pages);
 
-    const uint32_t aligned_page_size = staging_entry_size(input, output);
+    const uint32_t aligned_page_size =
+        staging_entry_size(page_size, input.buffer()->alignment(), output.buffer()->alignment());
 
     //
     // -------- Build the ProgramSpec --------

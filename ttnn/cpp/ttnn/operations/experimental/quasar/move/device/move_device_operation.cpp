@@ -4,8 +4,6 @@
 
 #include "move_device_operation.hpp"
 
-#include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/utils/math.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -66,7 +64,7 @@ void MoveDeviceOperation::validate_on_program_cache_miss(
 }
 
 void MoveDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
     const Tensor& input_tensor = tensor_args.input_tensor;
     const Tensor& output_tensor = tensor_args.output_tensor;
 
@@ -84,31 +82,6 @@ void MoveDeviceOperation::validate_on_program_cache_hit(
         output_tensor.storage_type());
 
     TT_FATAL(output_tensor.is_allocated(), "ttnn.move: output tensor buffer must be allocated on cache hit");
-
-    // MULTI_CORE stages pages through a DFB placed at the bottom of the program-local L1 region. ttnn.move has
-    // already freed the input (it is a ghost view), so the DFB allocator and its clash check do not see it: if an
-    // L1 input starts below the end of the staging region, the staging writes would overwrite input pages before
-    // they are read. Checked here (it depends on buffer addresses, so also on a cache hit) rather than risk a
-    // silently corrupted move.
-    if (operation_attributes.move_op_parallelization_strategy == MoveOpParallelizationStrategy::MULTI_CORE &&
-        input_tensor.mesh_buffer().device_local_config().buffer_type == tt::tt_metal::BufferType::L1) {
-        const auto& allocator = *input_tensor.device()->allocator();
-        const uint64_t staging_start = tt::align(
-            allocator.get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
-            allocator.get_alignment(tt::tt_metal::BufferType::DRAM));
-        const uint64_t staging_end =
-            staging_start + (static_cast<uint64_t>(MoveProgramFactory::num_staging_entries) *
-                             MoveProgramFactory::staging_entry_size(input_tensor, output_tensor));
-        const uint64_t input_address = input_tensor.mesh_buffer().address();
-        TT_FATAL(
-            input_address >= staging_end,
-            "ttnn.move: the L1 input at address {} is too low in L1 to move: its staging buffer would occupy [{}, {}) "
-            "and overwrite input data before it is read. Free some L1 below the input, or move it from a "
-            "higher address.",
-            input_address,
-            staging_start,
-            staging_end);
-    }
 }
 
 MoveDeviceOperation::spec_return_value_t MoveDeviceOperation::compute_output_specs(

@@ -91,32 +91,31 @@ def test_quasar_move_interleaved_program_cache(device, layout):
 
 
 def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
-    # The input is freed before the move's program is built, so the staging buffer at the bottom of L1 is allowed to
-    # land on it. An input that starts within the staging range must be rejected, not silently corrupted.
+    # The move frees the input before its program is built, so the staging buffer at the bottom of L1 could land on
+    # it. An input that starts within the staging range must be rejected before it is freed, and left intact.
     page_width = 2048  # bf16 row-major: 4 KB pages, so the staging buffer is 2 x 4 KB
     grid = device.compute_with_storage_grid_size()
     rows = grid.x * grid.y  # about one page per L1 bank
 
-    def l1_tensor():
-        return ttnn.from_torch(
-            torch.zeros((1, 1, rows, page_width), dtype=torch.bfloat16),
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=device,
-            memory_config=L1,
-        )
+    def l1_tensor(data):
+        return ttnn.from_torch(data, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=L1)
 
     # L1 buffers are allocated top-down: fill L1, then free the lowest filler and put the input there.
     fillers = []
     while True:
         try:
-            fillers.append(l1_tensor())
+            fillers.append(l1_tensor(torch.zeros((1, 1, rows, page_width), dtype=torch.bfloat16)))
         except RuntimeError:
             break
     assert fillers, "could not allocate any L1"
     ttnn.deallocate(fillers.pop())
-    tt_input = l1_tensor()
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 1, rows, page_width), dtype=torch.bfloat16)
+    tt_input = l1_tensor(torch_input)
     for t in fillers:
         ttnn.deallocate(t)
 
-    with expect_error(RuntimeError, "too low in L1 to move"):
+    with expect_error(RuntimeError, "too low in L1 to move safely"):
         ttnn.experimental.quasar.move(tt_input, memory_config=DRAM)
+    assert tt_input.is_allocated()
+    assert torch.equal(ttnn.to_torch(tt_input), torch_input)
