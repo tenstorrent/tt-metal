@@ -2091,3 +2091,47 @@ def test_switch_halos_exact(fk, monkeypatch, order, h):
     other = torch.ones(sh.buf.d[(0, 0)].reshape(-1, 8).shape[0], dtype=torch.bool)
     other[base : base + 128] = False
     assert bool((sh.buf.d[(0, 0)].reshape(-1, 8)[other] != nat[0]).all())
+
+
+@pytest.mark.parametrize("head_pos", [1024, 2560])
+def test_ids_data_op_set_is_position_independent(fk, monkeypatch, head_pos):
+    """wire g3e (12-03): a captured chunk replays its op set; under PONE_STORE_IDS_DATA=1 every chunk of a request must issue the SAME
+    store ops (kinds + counts) wherever it sits (before, across, past the head region's end), with only id DATA differing; the
+    k_head rows end right (a past-head chunk's head write is all SKIP)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=head_pos)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    store_api.install(st)
+    n_tok = 6 * S
+    st.bind(b, None, 0, n_tok)
+    per_chunk = []
+    for lo in range(0, n_tok, S):
+        fk.calls.clear()
+        st.chunk(lo, lo + S, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            for kind, rows, w in (
+                ("latents", _lat_rows(L, lo, lo + S, S, r), 512),
+                ("keys", _key_rows(L, lo, lo + S, S, r), 128),
+            ):
+                t = _rep(fk, rows, [1, 1, S // r, w])
+                store_api.publish((kind, L), t, lo, lo + S)
+                fk.deallocate(t)
+        per_chunk.append(sorted(c[0] for c in fk.calls))
+    st.finish()
+    assert all(x == per_chunk[0] for x in per_chunk), [len(x) for x in per_chunk]
+    mrow, u = b // U, b % U
+    for L, ix in d.index_owner.items():
+        if ix.k_head is None:
+            continue
+        r = ix.ratio
+        NH = int(ix.n_head)
+        want = torch.cat([_key_rows(L, lo, lo + S, S, r)[: S // r] for lo in range(0, n_tok, S)])[:NH]
+        got = ix.k_head.d[(mrow, 0)][u, 0, :NH]
+        assert torch.equal(got, want), (L, "k_head rows wrong")

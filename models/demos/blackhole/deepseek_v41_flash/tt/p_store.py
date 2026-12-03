@@ -141,7 +141,9 @@ def ring_ids(end: int, ring_rows: int, order: str = "natural") -> tuple[torch.Te
     return car, zero
 
 
-def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: bool = False) -> dict:
+def key_plan(
+    ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: bool = False, fixed_ops: bool = False
+) -> dict:
     """Where a chunk's keys go in owner ``ix``'s slabs for local user ``u`` (host): {"cs": (ids, base) or None (the
     column-sharded slab), "nat": (ids, base) or None (an unsharded k_cache, or the cs head slab k_head while e0 < n_head),
     "target_nat": "k_cache" | "k_head" | None}; ids int64 [tile pages of the source], base = the page offset the copy adds.
@@ -172,6 +174,12 @@ def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: 
         if ix.k_head is not None and e0 < NH:
             nv = -(-min(int(n_valid), NH - e0) // 32)
             plan["nat"] = table(n_rows // 32, u * (NH // 32) + e0 // 32, nv, (u + 1) * (NH // 32))
+            plan["target_nat"] = "k_head"
+        elif ix.k_head is not None and fixed_ops:
+            # (a chunk past the head region under device-data ids: the head write is still issued, every id SKIP, so a captured
+            # chunk's op set does not depend on its position: a replay past the head writes nothing to k_head, a replay before it
+            # finds the op there; wire g3e 12-03: a stale head table replayed past the head overwrote k_head's last rows)
+            plan["nat"] = (torch.full((n_rows // 32 * TILES_W,), SKIP, dtype=torch.long), 0)
             plan["target_nat"] = "k_head"
         return plan
     assert e0 % 32 == 0, f"key slab: the chunk's first entry {e0} must be a multiple of 32"
@@ -599,7 +607,16 @@ class PagedPStore(Store):
         tag = (b.user, int(lo), int(hi))
         plan = self._plans.get((r, S))
         if plan is None or plan[0] != tag:  # (host math once a chunk and ratio; the owners of a ratio share it)
-            kp = key_plan(owners[0], b.user % self.U, e0, n, nv, self.cols, static=self._key_ids_static())
+            kp = key_plan(
+                owners[0],
+                b.user % self.U,
+                e0,
+                n,
+                nv,
+                self.cols,
+                static=self._key_ids_static(),
+                fixed_ops=os.environ.get("PONE_STORE_IDS_DATA", "0") == "1",
+            )
             plan = self._plans[(r, S)] = (tag, kp)
         plan = plan[1]
         out = {"target_nat": plan["target_nat"]}
