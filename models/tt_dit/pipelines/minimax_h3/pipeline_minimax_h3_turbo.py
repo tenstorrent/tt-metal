@@ -263,18 +263,18 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
                 f"hyperflow adapter {self.lora_path.name} cannot run on the single transformer file "
                 f"{self.transformer_file}: it needs a checkpoint folder with a time embedder"
             )
-        transformer = super()._prepare_transformer()
-        if contract is None:
-            return transformer
-        if self._time_embedder_states is None:
+        if contract is not None and self._time_embedder_states is None:
             contract.assert_supports_task(self.task)
             contract.assert_supports_subfolder(self.transformer_subfolder)
             self._time_embedder_states = self._fused_time_embedder_states()
+        transformer = super()._prepare_transformer()
+        if contract is None:
+            return transformer
+        two_time = transformer.two_time
+        if two_time is None or (two_time.embedder is None and not transformer.host_temb):
             endpoint = None
-            if transformer.host_temb:
-                # Both embedders run on the host (`_timestep_inputs`); the device needs only the gate.
-                self._host_time_states = self._time_embedder_states
-            else:
+            if not transformer.host_temb:
+                # With `host_temb` both embedders run on the host (`_timestep_inputs`) and the device needs only the gate.
                 endpoint = MiniMaxH3TimestepEmbedding(
                     in_channels=transformer.time_embedder.linear_1.in_features,
                     hidden_dim=transformer.time_embedder.linear_1.out_features,
@@ -291,6 +291,12 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         elif not self.coresident and not transformer.host_temb:
             transformer.time_embedder.load_torch_state_dict(self._time_embedder_states["time_embedder"])
         return transformer
+
+    def _read_host_time_states(self) -> dict[str, dict[str, torch.Tensor]]:
+        if self.hyperflow is None:
+            return super()._read_host_time_states()
+        # HyperFlow: both fused embedders, the dict `_prepare_transformer` or serving's swap filled.
+        return self._time_embedder_states
 
     def _fused_time_embedder_states(self) -> dict[str, dict[str, torch.Tensor]]:
         """Base `time_embedder` weights plus each embedder's own float32 delta, as two state dicts."""

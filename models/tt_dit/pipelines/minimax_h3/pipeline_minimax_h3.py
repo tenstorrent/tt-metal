@@ -907,6 +907,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     _pdd_active: tuple | None = None
     _latent_upscaler: LatentUpscaler | None = None  # built at load, only when `LOWRES_UPSCALER_ENV` names its file
     transformer_file: Path | None = None
+    # The float32 time-embedder weights `_timestep_inputs` runs on the host, and what they were read for
+    # (`_sync_host_time_states`); class defaults because serving swaps the class of a live pipeline.
+    _host_time_states: dict[str, dict[str, torch.Tensor]] | None = None
+    _host_time_key: tuple | None = None
 
     def __init__(
         self,
@@ -1063,7 +1067,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # A ComfyUI-layout transformer file (Comfy-Org builds, fine-tunes such as 10Eros-Max) in place
         # of the partition's weights; the partition's config.json still describes the architecture.
         self.transformer_file, self.transformer_layout = _transformer_file_from_env()
-        self._host_time_states: dict[str, dict[str, torch.Tensor]] | None = None
         self._adaln_t_table = None
         if self.transformer_layout == "comfy_pruned":
             from safetensors import safe_open
@@ -2083,10 +2086,27 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 state.shape_key = None
             self._index_shape_key = None
         self.residency.load(self._transformer)
-        if self._host_time_states is None and self.transformer_file is None and os.environ.get(HOST_TEMB_ENV) != "0":
-            self._host_time_states = {"time_embedder": self._time_embedder_state()}
-        self._transformer.host_temb = self._host_time_states is not None
+        self._transformer.host_temb = self._sync_host_time_states()
         return self._transformer
+
+    def _sync_host_time_states(self) -> bool:
+        """Makes `_host_time_states` the time embedder the device runs now; False leaves the embedding to the device.
+
+        Decided on every call, never once: serving swaps the adapter, the pipeline class and the transformer file
+        of a live pipeline without `__init__`.
+        """
+        key = None
+        if self.transformer_file is None and os.environ.get(HOST_TEMB_ENV) != "0":
+            key = (self._transformer_dir, self._dit_weight_mode())  # names the weights the device was loaded from
+        if key != self._host_time_key:
+            self._host_time_states = None if key is None else self._read_host_time_states()
+            self._host_time_key = key
+            if getattr(self, "_adaln_plan", None) is not None:
+                self._adaln_plan.segments = []  # rows written from the other time embedding
+        return key is not None
+
+    def _read_host_time_states(self) -> dict[str, dict[str, torch.Tensor]]:
+        return {"time_embedder": self._time_embedder_state()}
 
     def _time_embedder_state(self) -> dict[str, torch.Tensor]:
         """The `time_embedder` weights the device runs, in float32, for `host_time_embedding`."""

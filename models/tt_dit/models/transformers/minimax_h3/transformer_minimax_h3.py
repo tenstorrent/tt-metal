@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -87,15 +86,11 @@ class MiniMaxH3TimestepEmbedding(Module):
 
 
 def host_time_embedding(state: dict[str, torch.Tensor], timestep: torch.Tensor) -> torch.Tensor:
-    """`time_embedder(time_proj(timestep))` on the host in float32, as the reference runs it: `[rows, out_dim]`.
+    """`time_embedder(time_proj(timestep))` on the host in float32, as the reference runs it: `[rows, out_dim]`."""
+    from diffusers.models.embeddings import get_timestep_embedding
 
-    The device's embedder is 7% rms off this at t = 0: its `linear_1` is 0.9% off, on a norm that a few hidden units
-    with a large negative input dominate; the `silu` zeroes those, so the same error is 4% of what is left, and all 50
-    blocks read the result.
-    """
-    half = state["linear_1.weight"].shape[1] // 2
-    args = timestep.float().reshape(-1, 1) * torch.exp(-math.log(10000) * torch.arange(half) / half)
-    proj = torch.cat([args.cos(), args.sin()], dim=-1)
+    width = state["linear_1.weight"].shape[1]
+    proj = get_timestep_embedding(timestep.float().reshape(-1), width, flip_sin_to_cos=True, downscale_freq_shift=0)
     hidden = torch.nn.functional.silu(proj @ state["linear_1.weight"].T + state["linear_1.bias"])
     return hidden @ state["linear_2.weight"].T + state["linear_2.bias"]
 

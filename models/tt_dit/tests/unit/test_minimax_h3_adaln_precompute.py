@@ -483,12 +483,60 @@ def test_a_pdd_students_small_reads_come_from_its_export(tmp_path):
         assert torch.equal(read[key], value), key
 
 
-def test_prepare_modulation_hands_the_hosts_temb_to_the_blocks_and_leaves_it_to_the_caller(monkeypatch):
-    freed, seen = [], []
-    monkeypatch.setattr(ttnn, "deallocate", freed.append)
-    blocks = [SimpleNamespace(prepare_modulation=seen.append) for _ in range(2)]
-    fake = SimpleNamespace(host_temb=True, transformer_blocks=blocks)
-    temb = torch.randn(1, 1, 40, TEMB_DIM)
-    tm.MiniMaxH3Transformer3DModel.prepare_modulation(fake, temb)
-    assert len(seen) == 2 and all(each is temb for each in seen)
-    assert not freed  # the caller uploaded it and frees it
+def test_a_live_swap_keeps_the_host_time_state_in_step_with_the_device(tmp_path, monkeypatch):
+    """Serving rewrites the adapter fields, the class and the transformer file of a live pipeline, with no `__init__`."""
+    monkeypatch.delenv(pm.HOST_TEMB_ENV, raising=False)
+    generator = torch.Generator().manual_seed(0)
+    base = _time_embedder_state(generator)
+    (tmp_path / "transformer").mkdir()
+    save_file(
+        {f"time_embedder.{key}": value for key, value in base.items()},
+        str(tmp_path / "transformer" / "diffusion_pytorch_model.safetensors"),
+    )
+    edits = {
+        "linear_1.diff": torch.randn(48, 16, generator=generator),
+        "linear_2.lora_A.weight": torch.randn(4, 48, generator=generator),
+        "linear_2.lora_B.weight": torch.randn(24, 4, generator=generator),
+    }
+    save_file({f"time_embedder.{key}": value for key, value in edits.items()}, str(tmp_path / "bundle.safetensors"))
+    pipeline = object.__new__(pm.MiniMaxH3Pipeline)
+    pipeline.weights_dir, pipeline.transformer_subfolder, pipeline.dit_fsdp = tmp_path, "transformer", False
+    pipeline._buckets, pipeline._request_state, pipeline.coresident = {}, SimpleNamespace(shape_key=None), True
+    pipeline._adaln_plan = SimpleNamespace(segments=["rows from the base time embedder"])
+    pipeline._transformer = SimpleNamespace(host_temb=False, two_time=None, is_loaded=lambda: True)
+    pipeline.residency = SimpleNamespace(load=lambda model: None)
+    assert pipeline._prepare_transformer().host_temb
+    assert pipeline._adaln_plan.segments == [], "the first rows were written before the host path came on"
+
+    # -> HyperFlow, as `h3_swap` leaves it: the class, the adapter fields, the fused states and the gate.
+    pipeline.__class__ = MiniMaxH3TurboPipeline
+    fused = {"time_embedder": base, "endpoint_time_embedder": _time_embedder_state(generator)}
+    pipeline.lora_path, pipeline.lora_strength, pipeline._lora_digest = (
+        tmp_path / "hyperflow.safetensors",
+        1.0,
+        "e" * 64,
+    )
+    pipeline.hyperflow, pipeline.vsa_config = SimpleNamespace(gate=0.5), None
+    pipeline._time_embedder_states = fused
+    pipeline._transformer.two_time = SimpleNamespace(gate=0.5, embedder=object())
+    pipeline._adaln_plan.segments = ["rows from the base time embedder"]
+    assert pipeline._prepare_transformer().host_temb
+    timestep, endpoint = torch.tensor([[500.0], [250.0]]), torch.tensor([[250.0], [0.0]])
+    temb, _ = pipeline._timestep_inputs((timestep, endpoint))
+    near = tm.host_time_embedding(fused["time_embedder"], timestep)
+    far = tm.host_time_embedding(fused["endpoint_time_embedder"], endpoint)
+    assert torch.equal(temb[0, 0], near + 0.5 * (far - near))
+    assert pipeline._adaln_plan.segments == []
+
+    # -> an adapter that edits the time embedder (the FastH3 bundle does).
+    pipeline.lora_path, pipeline._lora_digest = tmp_path / "bundle.safetensors", "d" * 64
+    pipeline.hyperflow = pipeline._time_embedder_states = pipeline._transformer.two_time = None
+    pipeline._prepare_transformer()
+    device = pipeline._read_transformer_state()
+    for key, value in pipeline._host_time_states["time_embedder"].items():
+        assert torch.equal(value, device[f"time_embedder.{key}"]), key
+    assert not torch.equal(device["time_embedder.linear_1.weight"], base["linear_1.weight"])
+
+    # -> a single transformer file: its AdaLN curve stands in for the time embedder.
+    pipeline.transformer_file = tmp_path / "pruned.safetensors"
+    assert not pipeline._prepare_transformer().host_temb and pipeline._host_time_states is None
