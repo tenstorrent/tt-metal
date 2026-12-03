@@ -8,10 +8,12 @@ step lands in when the caller does not name one, and that choice has to match wh
 harness programs or the golden computes on values the kernel never saw.
 """
 
+import itertools
 import warnings
 
 import pytest
 import torch
+from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
@@ -23,7 +25,12 @@ from helpers.golden_generator.heavyweight.operations import (
     In,
     MatmulGolden,
 )
-from helpers.llk_params import EltwiseBinaryReuseDestType, MathFidelity, MathOperation
+from helpers.llk_params import (
+    DestAccumulation,
+    EltwiseBinaryReuseDestType,
+    MathFidelity,
+    MathOperation,
+)
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
 
@@ -64,6 +71,42 @@ def test_float32_input_under_a_float16_dest_unpacks_into_float16():
 def test_float32_input_keeps_the_8_bit_exponent_range_otherwise(out_format, kwargs):
     out = _elwmul(DataFormat.Float32, out_format, 2.0**-16, 4.0, **kwargs)
     assert out.tolist() == [2.0**-14] * TILE
+
+
+@pytest.mark.parametrize("arch", [QUASAR, WORMHOLE, BLACKHOLE], ids=lambda a: a.name)
+def test_the_float32_src_family_matches_the_harness(arch):
+    """The golden reads the family off Dest and the harness reads it off the
+    output format. Two rules for one question, so they have to agree or the
+    golden unpacks at a precision the device never used."""
+    golden = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.LoFi, arch=arch)
+    checked = 0
+    for out_format, dest_acc in itertools.product(
+        (
+            DataFormat.Float32,
+            DataFormat.Float16,
+            DataFormat.Float16_b,
+            DataFormat.Bfp8_b,
+        ),
+        (DestAccumulation.No, DestAccumulation.Yes),
+    ):
+        try:
+            _, cfg = golden._make_config(
+                DataFormat.Float32,
+                out_format,
+                operands=2,
+                geometry=dict(num_faces=4, face_r_dim=16),
+                tiles_per_output=1,
+                dest_format=None,
+                dest_acc=dest_acc,
+                pack_effects={},
+            )
+        except ValueError:
+            continue  # the pair has no legal Dest on this architecture
+        assert golden._default_src_format(cfg, 0) is infer_unpack_out(
+            DataFormat.Float32, out_format, dest_acc
+        ), f"{arch.name} {out_format} dest_acc={dest_acc}"
+        checked += 1
+    assert checked, "no configuration was reachable, so this checked nothing"
 
 
 # ---------------------------------------------------------------------------

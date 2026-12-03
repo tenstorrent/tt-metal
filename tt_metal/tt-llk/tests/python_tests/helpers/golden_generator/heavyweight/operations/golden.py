@@ -156,7 +156,20 @@ class Golden:
     # ------------------------------------------------------------------
 
     def _default_src_format(self, cfg: OpConfig, index: int) -> DataFormat:
-        """The src format the kernel unpacks input `index` into, when none is named."""
+        """The src format the kernel unpacks input `index` into, when none is named.
+
+        A Float32 input does not name its own src family, which is the guess
+        `Unpack.l1_to_src` refuses to make. The harness picks from the output
+        format in `infer_unpack_out`, this picks from Dest, and on the derived
+        path the two land in the same place for every output format, because
+        Dest comes from the same input and the same `dest_acc`.
+        `test_the_float32_src_family_matches_the_harness` pins that.
+
+        It does not call `infer_unpack_out`, which answers a different
+        question. That one gives the value for the unpacker's config field,
+        where a block-float or fp8 input keeps its L1 name instead of naming
+        what the register ends up holding.
+        """
         l1_format = cfg.in_formats[index]
         if l1_format in (DataFormat.Float32, DataFormat.Tf32) and cfg.dest_format in (
             DataFormat.Float16,
