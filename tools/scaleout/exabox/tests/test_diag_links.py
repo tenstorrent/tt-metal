@@ -145,21 +145,36 @@ class TestPairTest(unittest.TestCase):
         self.assertEqual(run.indices["01:00.0-02:00.0"], [0, 1])
         self.assertEqual(run.indices["03:00.0-04:00.0"], [2, 3])
 
-    def test_a_kernel_build_error_is_a_setup_error_not_a_link_fault(self):
-        build = "fatal error: tt_metal/fabric/hw/inc/router_init.hpp: No such file or directory"
+    def test_a_crash_traceback_is_a_setup_error_not_a_link_fault(self):
+        logs = {
+            "a kernel build error": (
+                "FAILED tests/ttnn/unit_tests/operations/ccl/test_all_gather_fabric2d.py::test_all_gather - "
+                "RuntimeError: TT_THROW @ tt_metal/impl/jit_build/build.cpp: tt::exception\n"
+                "fatal error: tt_metal/fabric/hw/inc/router_init.hpp: No such file or directory",
+                "router_init.hpp",
+            ),
+            "a missing module": (
+                "Traceback (most recent call last):\n"
+                '  File "/opt/ttnn/galaxy/fabric_repro.py", line 12, in <module>\n'
+                "    import ttnn\n"
+                "ModuleNotFoundError: No module named 'ttnn'",
+                "ttnn",
+            ),
+        }
+        for what, (log, named) in logs.items():
 
-        def start(d, lab, idx, seconds, tt_metal):
-            (d / f"{lab}.log").write_text(build)
-            return FakeProc(1)
+            def start(d, lab, idx, seconds, tt_metal, log=log):
+                (d / f"{lab}.log").write_text(log)
+                return FakeProc(1)
 
-        phase = Phase(name="links")
-        with mock.patch.object(links, "_start_pair", start):
-            failed = pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), sys_root=self.sys)
-        c = phase.checks[0]
-        self.assertFalse(failed)
-        self.assertEqual((c.status, c.parts, c.cause, c.repair), (SKIP, [], "", ""))
-        self.assertIn("router_init.hpp", c.data["setup_error"])
-        self.assertEqual(c.data["failed"], [])
+            with self.subTest(what), mock.patch.object(links, "_start_pair", start):
+                phase = Phase(name="links")
+                failed = pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), sys_root=self.sys)
+                c = phase.checks[0]
+                self.assertFalse(failed)
+                self.assertEqual((c.status, c.parts, c.cause, c.repair), (SKIP, [], "", ""))
+                self.assertIn(named, c.data["setup_error"])
+                self.assertEqual(c.data["failed"], [])
 
     def test_a_ccl_error_beside_a_setup_line_is_still_a_link_fault(self):
         log = "ModuleNotFoundError: No module named 'extra'\nTimed out while waiting for active ethernet core"

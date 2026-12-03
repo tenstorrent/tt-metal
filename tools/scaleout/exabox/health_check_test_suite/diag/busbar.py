@@ -62,13 +62,17 @@ READBACKS = ("chunk_sched.py", "numeric_report.py")  # the readback programs a g
 READBACK_S = 60  # each readback report's own bound
 PINPOINT_S = 300  # the numeric pinpoint's own time budget after a numeric FAIL
 TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
+ETH_TIMEOUT = r"Timed out while waiting for active ethernet core"
 CCL_ERR = re.compile(
-    r"Timed out while waiting for active ethernet core|\| *critical *\|.*erisc"
+    ETH_TIMEOUT + r"|\| *critical *\|.*erisc"
     r"|(Traceback|^\s*File \"|RuntimeError|TT_THROW).*(all_gather|reduce_scatter|fabric|erisc|ccl)"
     r"|(all_gather|reduce_scatter|fabric|erisc|ccl).*(Traceback|RuntimeError|TT_THROW)",
     re.I,
 )
 HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
+HARDWARE_ERR = re.compile(
+    ETH_TIMEOUT + "|" + HANG_ERR.pattern, re.I
+)  # errors a crash of the test itself cannot produce
 # A step that could not run for want of a part of the install (an option or test the runtime lacks, a kernel build error).
 SETUP_ERR = re.compile(
     r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
@@ -266,17 +270,26 @@ def ccl_error(lines: list[str]) -> bool:
     return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in lines)
 
 
-def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
-    """True when a failed part step is a CCL failure: chunk_sched's per-chip numeric over its rows names CCL parts
-    alone on every chip that mismatched, or a CCL or hang error is in the part's own last lines, which count whatever
-    the verify says. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and
-    spreads h3 to the others; a plain error is not a link fault."""
+def hardware_error(lines: list[str]) -> bool:
+    """True when *lines* hold an ethernet timeout or a hang error (not a logged info line): evidence of a fault that a
+    crash of the test does not produce, unlike a traceback or a TT_THROW line, which a setup error comes with too."""
+    return any(HARDWARE_ERR.search(ln) and not LOG_LEVEL.search(ln) for ln in lines)
+
+
+def rows_link_fault(rows: Path, gdir: Path | None = None) -> bool:
+    """True when chunk_sched's per-chip numeric over a failed part step's rows names CCL parts alone on every chip that
+    mismatched. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and spreads h3
+    to the others; a plain error is not a link fault."""
     sched = _chunk_sched(gdir)
     verifies = [r for r in _rows(rows) if r.get("event") == "verify"]
     bad = [c for c in sched.numeric(verifies).values() if c["parts"] or c["mismatched"]]
-    if bad and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad):
-        return True
-    return ccl_error(tail)
+    return bool(bad) and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad)
+
+
+def link_fault(tail: list[str], rows: Path, gdir: Path | None = None) -> bool:
+    """True when a failed part step is a CCL failure: its rows name CCL parts alone, or a CCL or hang error is in the
+    part's own last lines, which count whatever the verify says."""
+    return rows_link_fault(rows, gdir) or ccl_error(tail)
 
 
 def _add(phase: Phase, name: str, status: str, details: str, **kw) -> None:
@@ -537,15 +550,10 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
         bad, fault = numeric_faults(text, bdfs), False
+        failed = bool(status != "ok" or part_fails)
+        rows_fault = bool(st.argv) and failed and rows_link_fault(logs_dir / st.name / "rows.jsonl", gdir)
         # a hardware finding wins over a setup error; a hook's load has no command of ours
-        hw = (
-            name
-            or status == "ok"
-            or bad
-            or part_fails
-            or ccl_error(tail)
-            or (st.argv and link_fault(tail, logs_dir / st.name / "rows.jsonl", gdir))
-        )
+        hw = name or status == "ok" or bad or part_fails or hardware_error(tail) or rows_fault
         gap = None if hw else setup_gap(cmd, proc, text)
         if gap:
             why = f"{st.load} could not run: {gap}"
@@ -565,7 +573,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             if part_fails:
                 data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
-            fault = not ok and bool(st.argv) and link_fault(tail, logs_dir / st.name / "rows.jsonl", gdir)
+            fault = not ok and (rows_fault or bool(st.argv) and ccl_error(tail))
             if fault:
                 _add(
                     phase,

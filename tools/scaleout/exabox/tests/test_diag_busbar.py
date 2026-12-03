@@ -446,6 +446,28 @@ class TestStage(BusbarCase):
                 self.assertEqual((by["busbar_burst1"].status, by["busbar_burst1"].ip), (SKIP, "other"))
                 self.assertIn(named, by["busbar_burst1"].data["setup_error"])
 
+    def test_a_crash_traceback_is_a_setup_error_not_a_hardware_fail(self):
+        for out, named in (
+            (
+                "Traceback (most recent call last):\n"
+                '  File "/opt/ttnn/galaxy/fabric_repro.py", line 12, in <module>\n'
+                "ModuleNotFoundError: No module named 'ttnn'",
+                "ttnn",
+            ),
+            (
+                "FAILED tests/ttnn/unit_tests/operations/ccl/test_all_gather_fabric2d.py::test_all_gather - "
+                "RuntimeError: TT_THROW @ build.cpp\n"
+                "fatal error: fabric/kernels/router_init.hpp: No such file or directory",
+                "router_init.hpp",
+            ),
+        ):
+            with self.subTest(out=out):
+                self.loads["didt"] = f"print({out!r}); raise SystemExit(1)"
+                _, by = self.run_stage(STEPS[:1])
+                self.assertEqual((by["busbar_burst1"].status, by["busbar_burst1"].ip), (SKIP, "other"))
+                self.assertIn(named, by["busbar_burst1"].data["setup_error"])
+                self.assertNotIn("busbar_link_fault", by)
+
     def test_a_hardware_finding_wins_over_an_incidental_setup_line(self):
         noise = "ModuleNotFoundError: No module named 'extra'"
         self.loads[
