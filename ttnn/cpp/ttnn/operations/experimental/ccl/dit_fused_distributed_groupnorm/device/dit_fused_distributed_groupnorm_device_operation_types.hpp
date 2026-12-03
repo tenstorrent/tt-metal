@@ -39,6 +39,10 @@ struct DitFusedDistributedGroupnormParams {
     uint32_t second_cluster_axis = 0;
     uint32_t second_ring_size = 1;
     ttnn::ccl::Topology second_topology = ttnn::ccl::Topology::Linear;
+    // Padded / real element count of a group over the mesh, for input whose
+    // spatial extent the caller padded with zeros. 1 means no such padding. It
+    // reaches the kernels as a runtime arg, so the program hash leaves it out.
+    float padded_to_real_ratio = 1.0f;
     // [0] serves the cluster_axis exchange, [1] the second_cluster_axis
     // exchange.
     std::vector<GlobalSemaphore> multi_device_global_semaphore;
@@ -58,6 +62,7 @@ struct DitFusedDistributedGroupnormParams {
         attrs.emplace_back("second_cluster_axis", second_cluster_axis);
         attrs.emplace_back("second_ring_size", second_ring_size);
         attrs.emplace_back("second_topology", second_topology);
+        attrs.emplace_back("padded_to_real_ratio", padded_to_real_ratio);
         return attrs;
     }
 };
