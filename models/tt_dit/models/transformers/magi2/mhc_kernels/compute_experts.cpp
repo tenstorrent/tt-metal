@@ -65,7 +65,22 @@ FORCE_INLINE void swiglu_act_init() {
 }
 
 FORCE_INLINE void swiglu_act(uint32_t gate, uint32_t up, uint32_t out) {
-#if EX_ACTFN
+#if EX_ACTFN && EX_SFPSEM && defined(TRISC_PACK)
+    // a40: the SFPU start of the LLK (_llk_math_eltwise_sfpu_start_) stalls the SFPU until the FPU is idle
+    // (STALLWAIT STALL_SFPU on MATH). Issued from the pack thread while the math thread streams the next acquire's
+    // matmul, that makes the FPU and the SFPU strictly alternate. The section's data are complete once math posted
+    // MATH_PACK (its post waits for the FPU), so wait on that semaphore instead: the SwiGLU of this dest half runs
+    // while the FPU fills the other half. Same instructions on the same values (bit-identical).
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+    TTI_SEMWAIT(p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        ckernel::sfpu::calculate_swiglu_oai_lean<8, EX_ACTFN>(gate, up, out);
+        ckernel::math::inc_dst_addr<8>();
+        ckernel::math::inc_dst_addr<8>();
+    }
+    ckernel::math::clear_dst_reg_addr();
+#elif EX_ACTFN
     SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_swiglu_oai_lean, (8, EX_ACTFN), gate, up, out,
                      ckernel::VectorMode::RC);
 #else

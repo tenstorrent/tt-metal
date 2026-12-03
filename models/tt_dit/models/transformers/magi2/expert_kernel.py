@@ -68,6 +68,9 @@ CFG = {
     "cmask": int(os.environ.get("MAGI2_EXPK_CMASK", "0")),  # 1 (with cdense): combine reads the index scan's masks
     "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
     "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
+    # a40: 1: the pack thread's SwiGLU waits for the dest section (MATH_PACK semaphore), not for an idle FPU, so it
+    # overlaps the next acquire's matmul (same values; needs act 1 / 2)
+    "sfpsem": int(os.environ.get("MAGI2_EXPK_SFPSEM", "0")),
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
     "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
@@ -160,7 +163,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
-    key += lp + (("duo",) if c["duo"] else ())
+    key += lp + (("duo",) if c["duo"] else ()) + (("sfpsem",) if c["sfpsem"] else ())
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
                                                               il, c, fidelity)  # fmt: skip
     kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
@@ -444,7 +447,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_XN", str(x_rm.shape[0])), ("EX_WTILE", str(w_tile)), ("EX_DIAG", str(c["diag"])), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "1" if stamp is not None else "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
-        ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))),
+        ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))), ("EX_SFPSEM", str(c["sfpsem"])),
     ]  # fmt: skip
     sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     if c["duo"]:
