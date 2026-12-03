@@ -199,7 +199,7 @@ void kernel_main() {
             const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
             const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
             const auto* list =
-                reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(meta + ks::list_offset(stage_num_cores));
+                reinterpret_cast<const volatile tt_l1_ptr ks::BlockId*>(meta + ks::list_offset(stage_num_cores));
             stage.slots = meta + ks::meta_bytes(stage_num_cores);
             const uint32_t plan_l1 = get_semaphore(ks::PLAN_SEMAPHORE_ID);
             sparse_sdpa::wait_sem_at_least(plan_l1, 1);

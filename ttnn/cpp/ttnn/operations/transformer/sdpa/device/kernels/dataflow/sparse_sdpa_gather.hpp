@@ -220,7 +220,8 @@ struct KvStage {
     }
 
     // Picks lie in blocks [0, nblocks] (the last one partial) or are sentinels.
-    static FORCE_INLINE void build_table(const volatile tt_l1_ptr uint16_t* list, uint32_t staged, uint32_t nblocks) {
+    static FORCE_INLINE void build_table(
+        const volatile tt_l1_ptr kv_stage::BlockId* list, uint32_t staged, uint32_t nblocks) {
         for (uint32_t b = 0; b <= nblocks; ++b) {
             table[b] = kv_stage::NOT_STAGED;
         }
@@ -238,12 +239,11 @@ struct KvStage {
     }
 };
 
-// Per-pick K reads issue one small read per row, so per-call overhead is the op's cost. Standard calls cost +9.6% on
-// the op (GLM-5.3 L42 512K real data, 4x4 subtorus: 419 vs 382 us). Dedicated NoC mode only; the caller adds its
+// Per-pick K reads issue one small read per row, so per-call overhead dominates the op. Standard calls make the op
+// 9.7% slower (GLM-5.3 L42 512K real data, 4x4 subtorus: 419 vs 382 us). Dedicated NoC mode only; the caller adds its
 // reads to noc_reads_num_issued and restores trid 0 so the standard barriers still work.
 
-// noc_async_read_set_trid + noc_async_read_one_packet in one command-buffer poll (instead of three polls and a fence).
-// size <= NOC_MAX_BURST_SIZE.
+// noc_async_read_set_trid + noc_async_read_one_packet under one command-buffer poll. size <= NOC_MAX_BURST_SIZE.
 FORCE_INLINE void noc_async_read_one_packet_with_trid(
     uint32_t src_coord, uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t trid) {
     DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, noc_addr_at(src_coord, src_l1), dst_l1, size);
@@ -399,16 +399,16 @@ FORCE_INLINE void broadcast_value(uint32_t sem_l1, uint32_t value, const uint32_
 }
 
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::SLOT_BYTES slot): [0] the count, then the
-// 16-bit blocks of up to SAMPLES evenly spaced valid picks.
+// kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
 template <uint32_t TopK>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
-    asm volatile("" ::: "memory");
+    compiler_barrier();
     const uint32_t* picks = const_cast<const uint32_t*>(picks_v);  // landed: plain loads the compiler can pipeline
     const auto block = [](uint32_t v) {
         return v >> tuning::BLOCK_SHIFT < kv_stage::PAST_BLOCKS ? v >> tuning::BLOCK_SHIFT : kv_stage::PAST_BLOCKS;
     };
-    volatile tt_l1_ptr uint16_t* blocks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot + 1);
+    volatile tt_l1_ptr kv_stage::BlockId* blocks = reinterpret_cast<volatile tt_l1_ptr kv_stage::BlockId*>(slot + 1);
     uint32_t n = 0;
     for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
         const uint32_t v = picks[k];
@@ -431,16 +431,17 @@ struct BlockPlan {
     static_assert(LEVELS <= 256, "counts are 8-bit");
     static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];   // saturating at LEVELS - 1; [nblocks] takes the rest
     static inline uint16_t level[LEVELS];                     // blocks per count
-    static inline uint16_t seen[Samplers * tuning::SAMPLES];  // pass 1's blocks (an L1 load costs ~40 cycles here)
+    static inline kv_stage::BlockId
+        seen[Samplers * tuning::SAMPLES];  // pass 1's blocks (an L1 load costs ~40 cycles here)
 
-    static FORCE_INLINE uint32_t plan(uint32_t meta, uint32_t nblocks, volatile tt_l1_ptr uint16_t* list) {
+    static FORCE_INLINE uint32_t plan(uint32_t meta, uint32_t nblocks, volatile tt_l1_ptr kv_stage::BlockId* list) {
         if (nblocks == 0 || CapBlocks == 0) {
             return 0;
         }
         uint32_t nseen = 0, total = 0;  // stageable samples; all samples (the partial last block's always miss)
         const auto count = [&](uint32_t b) __attribute__((always_inline)) {
             if (b >= nblocks) {
-                return;  // the partial last block, and blocks clamped to 0xffff
+                return;  // the partial last block, and blocks clamped to kv_stage::PAST_BLOCKS
             }
             seen[nseen++] = b;
             const uint32_t v = counts[b];
@@ -455,7 +456,7 @@ struct BlockPlan {
         for (uint32_t c = 0; c < Samplers; ++c) {
             const uint32_t* slot = reinterpret_cast<const uint32_t*>(meta + c * kv_stage::SLOT_BYTES);  // landed
             total += slot[0];
-            const uint16_t* blocks = reinterpret_cast<const uint16_t*>(slot + 1);
+            const kv_stage::BlockId* blocks = reinterpret_cast<const kv_stage::BlockId*>(slot + 1);
             for (uint32_t j = 0; j < slot[0]; ++j) {
                 count(blocks[j]);
             }
@@ -509,7 +510,7 @@ FORCE_INLINE void stage_copy_runs(
     const Stage& stage,
     const Accessor& kv,
     uint32_t page_offset,
-    const volatile tt_l1_ptr uint16_t* list,
+    const volatile tt_l1_ptr kv_stage::BlockId* list,
     uint32_t staged,
     uint32_t core,
     uint32_t parity) {

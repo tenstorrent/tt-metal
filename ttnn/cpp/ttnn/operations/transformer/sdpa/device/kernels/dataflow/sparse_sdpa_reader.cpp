@@ -158,7 +158,7 @@ void kernel_main() {
                 ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS));
             const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
             const uint32_t list_l1 = meta + ks::list_offset(stage_num_cores);
-            volatile tt_l1_ptr uint16_t* list = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list_l1);
+            volatile tt_l1_ptr ks::BlockId* list = reinterpret_cast<volatile tt_l1_ptr ks::BlockId*>(list_l1);
             stage.slots = meta + ks::meta_bytes(stage_num_cores);
             const uint32_t xy_l1 = get_common_arg_addr(stage_xy_arg);
             Stage::init_coords(reinterpret_cast<const uint16_t*>(xy_l1));
