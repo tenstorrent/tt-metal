@@ -29,6 +29,7 @@ CB_S, CB_PHI, CB_OUT = 0, 1, 16
 CB_P, CB_FOUT = 0, 16
 CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI2, CB_SN, CB_BCAST, CB_OUT2, CB_PART = 0, 1, 2, 3, 4, 5, 6, 16, 17
 NQ_CHOICES = (24, 16, 12, 8, 6, 4, 3, 2, 1)
+NQ_DIRECT = 2  # mhc_post_stats(direct=...): K chunks whose partials are gathered over TP as they are
 
 _PROGRAMS: dict[tuple, tuple] = {}
 
@@ -49,8 +50,9 @@ def _cb(index, tiles, dtype, page, cores):
     )
 
 
-def mhc_stats(s: ttnn.Tensor, phi: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """s [1, 1, R, K] bf16, phi [K, W] fp32 (TILE, interleaved) -> (ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32)."""
+def mhc_stats(s: ttnn.Tensor, phi: ttnn.Tensor, gather=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """s [1, 1, R, K] bf16, phi [K, W] fp32 (TILE, interleaved) -> (ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32).
+    `gather` (column-split streams): s / phi are this TP device's share of K; ss / p summed over TP (_finish_tp)."""
     assert s.dtype == ttnn.bfloat16 and phi.dtype == ttnn.float32, (s.dtype, phi.dtype)
     for t in (s, phi):
         assert t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
@@ -98,7 +100,10 @@ def mhc_stats(s: ttnn.Tensor, phi: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tenso
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     part = ttnn.generic_op([s, phi, part], program)
-    _finish(part, ss, p, rt, nq, wt)
+    if gather is None:
+        _finish(part, ss, p, rt, nq, wt)
+    else:
+        _finish_tp(part, ss, p, rt, nq, wt, gather)
     return ss, p
 
 
@@ -112,16 +117,34 @@ def _alloc_out(s: ttnn.Tensor, phi: ttnn.Tensor, nq: int, wt: int):
     return part, ss, p
 
 
-def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int, wt: int) -> None:
-    """The finish generic_op: one row tile per core, the NQ chunks' partials summed, the lanes folded, into ss / p."""
+def _finish_tp(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int, wt: int, gather) -> None:
+    """`_finish` for column-split streams (a TP device holds 1 / tp of K): the NQ chunks summed WITHOUT the lane fold
+    into one [R, (1 + WT) tiles] fp32 partial (the layout of one chunk of `part`), `gather` (an all-gather over TP
+    along the last dim, data movement) -> [R, tp * (1 + WT) tiles] = tp chunks, then the normal finish with NQ = tp:
+    the TP partials summed in device order and the lanes folded. One small collective for ss and p together; only the
+    fp32 summation order differs (lossless), and every TP device finishes the same gathered bits."""
+    device, mem, r = part.device(), part.memory_config(), ss.shape[-2]
+    u = 1 + wt
+    own = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, r, u * TILE]), ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+    _finish(part, own, own, rt, nq, wt, partial=True)
+    g = gather(own)
+    ttnn.deallocate(own)
+    assert g.padded_shape[-1] % (u * TILE) == 0 and g.padded_shape[-2] == rt * TILE, (g.padded_shape, u)
+    _finish(g, ss, p, rt, g.padded_shape[-1] // (u * TILE), wt)
+
+
+def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int, wt: int, *,
+            partial: bool = False) -> None:  # fmt: skip
+    """The finish generic_op: one row tile per core, the NQ chunks' partials summed, the lanes folded, into ss / p.
+    `partial`: no lane fold, the 1 + WT tiles written to `p` [R, (1 + WT) tiles] (`ss` unused; see _finish_tp)."""
     device = part.device()
     u = 1 + wt
-    key = ("stats_fin", id(device), rt, nq, wt) + tuple(t.memory_config().buffer_type for t in (part, ss, p))
+    key = ("stats_fin", id(device), rt, nq, wt, partial) + tuple(t.memory_config().buffer_type for t in (part, ss, p))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         _, fcores = _plan(rt, grid)
-        fwd = _work_defines(rt, grid)
+        fwd = _work_defines(rt, grid) + ([("MHC_FIN_PARTIAL", "1")] if partial else [])
         fcbs = [_cb(CB_P, 2 * u, ttnn.float32, F32_TILE, fcores), _cb(CB_FOUT, 2 * u, ttnn.float32, F32_TILE, fcores)]
         freader_ct = [CB_P, nq, u] + ttnn.TensorAccessorArgs(part).get_compile_time_args()
         fwriter_ct = [CB_FOUT, wt] + ttnn.TensorAccessorArgs(ss).get_compile_time_args()
@@ -142,24 +165,27 @@ def _finish(part: ttnn.Tensor, ss: ttnn.Tensor, p: ttnn.Tensor, rt: int, nq: int
                                   core_ranges=fcores, compile_time_args=[CB_P, CB_FOUT, nq, u],
                                   runtime_args=ttnn.RuntimeArgs(), config=fcfg, defines=fwd),
         ]  # fmt: skip
-        fphash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686311 << 32)
+        fphash = zlib.crc32(repr(key[:1] + key[2:] + tuple(map(str, fwriter_ct))).encode()) | (0x6D686311 << 32)
         hit = _PROGRAMS[key] = (fkernels, fcbs, fphash)
     fkernels, fcbs, fphash = hit
     fkernels[0].common_runtime_args = [part.buffer_address()]
     fkernels[1].common_runtime_args = [ss.buffer_address(), p.buffer_address()]
     fprogram = ttnn.ProgramDescriptor(kernels=fkernels, semaphores=[], cbs=fcbs)
     fprogram.custom_program_hash = fphash
-    ttnn.generic_op([part, ss, p], fprogram)
+    ttnn.generic_op([part, ss] if ss is p else [part, ss, p], fprogram)
     ttnn.deallocate(part)
 
 
 def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttnn.Tensor, phi: ttnn.Tensor, *,
-                   post_off: int, n: int = 4, fma: bool = False) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+                   post_off: int, n: int = 4, fma: bool = False, gather=None,
+                   direct: int = 0) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """The mHC post mix s'_o = sum_i h_res[o, i] s_i + h_post[o] y (as mhc_mix(s, h_res, n, y=y, post=post, n_out=n,
     post_off=post_off), bit-identical) and mhc_stats(s', phi), the new streams read once. `fma`: the mix terms as
     mhc_mix mode 3 (one SFPU addcmul per term after the first; bit-identical by construction).
     s [1, 1, R, n*C] bf16, h_res [.., R, n*n] bf16, y [1, 1, R, C] bf16, post [.., R, >= post_off + n] bf16 (one tile
-    wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32)."""
+    wide), phi [n*C, W] fp32 -> (s' bf16 like s, ss [1, 1, R, 1] fp32, p [1, 1, R, W] fp32). `gather`: as mhc_stats
+    (column-split streams: ss / p summed over TP). `direct` with `gather`: 0 never, 1 when it fills most cores, 2
+    always: K split in NQ_DIRECT chunks and the chunk partials gathered as they are (no per-device partial finish)."""
     for name, t in (("s", s), ("h_res", h_res), ("y", y), ("post", post)):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, name
         assert not t.memory_config().is_sharded(), name
@@ -174,13 +200,20 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     assert 1 <= wt <= 3, pp
     device = s.device()
     grid = device.compute_with_storage_grid_size()
-    nq, j = _split(ct, rt, grid.x * grid.y)
+    ncores = grid.x * grid.y
+    nq, j = _split(ct, rt, ncores)
+    # direct (column-split streams): K in only NQ_DIRECT chunks, so the chunk partials themselves are gathered over TP
+    # and finished once (no per-device partial finish: one op less); auto when that still fills most cores
+    nqd = NQ_DIRECT if ct % NQ_DIRECT == 0 else 1
+    use_direct = gather is not None and (direct == 2 or (direct == 1 and nqd * min(rt, ncores // nqd) >= 0.6 * ncores))
+    if use_direct:
+        nq, j = nqd, max(1, min(rt, ncores // nqd))
     cc = ct // nq
     kc = n * cc
     out = ttnn.allocate_tensor_on_device(s.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, s.memory_config())
     part, ss, p = _alloc_out(s, phi, nq, wt)
     io = [s, y, h_res, post, phi, part, out]
-    key = ("post_stats", id(device), rt, ct, n, wt, post_off) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("post_stats", id(device), rt, ct, n, wt, post_off, nq) + tuple(t.memory_config().buffer_type for t in io)
     if fma:
         key += ("fma",)
     hit = _PROGRAMS.get(key)
@@ -222,7 +255,15 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     out = ttnn.generic_op(io, program)
-    _finish(part, ss, p, rt, nq, wt)
+    if gather is None:
+        _finish(part, ss, p, rt, nq, wt)
+    elif use_direct:  # [R, nq * U tiles] per device -> [R, tp * nq * U tiles] = tp * nq chunks in (device, chunk) order
+        g = gather(part)
+        ttnn.deallocate(part)
+        assert g.padded_shape[-1] % ((1 + wt) * TILE) == 0 and g.padded_shape[-2] == rp, (g.padded_shape, wt)
+        _finish(g, ss, p, rt, g.padded_shape[-1] // ((1 + wt) * TILE), wt)
+    else:
+        _finish_tp(part, ss, p, rt, nq, wt, gather)
     return out, ss, p
 
 

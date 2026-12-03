@@ -332,6 +332,24 @@ def test_preview_pass_time(mesh_device):
         switches["mmrs"] = (lambda on: layers_magi2.MMRS.update(on=on), lambda: layers_magi2.MMRS["on"])
         switches["moeheads"] = (lambda on: tm_mod.MOE_HEADS.update(on=on), lambda: tm_mod.MOE_HEADS["on"])
         switches["cclhyper"] = (lambda on: layers_magi2.CCL_HYPER.update(on=on), lambda: layers_magi2.CCL_HYPER["on"])
+        # a27: the mHC streams split by columns over TP (MAGI2_COLSPLIT); engaged = still on after the passes (a
+        # failure switches it off for good with a warning) and every layer applicable
+        colsplit_engaged = lambda: [dict(tm_mod.COLSPLIT), all(layer.colsplit_ok() for layer in model.block.layers)]  # noqa: E731
+        # (traced=False: "off" must be off in traced passes too, whatever MAGI2_COLSPLIT_TRACED says)
+        cs_def = {**{k: v for k, v in tm_mod.COLSPLIT_DEFAULTS.items() if k != "on"}, "traced": False}
+        # a31: colsplit = the defaults (TP sum in the stats finish, replicated pre-norm); colsplit_a27 = a27's variant
+        # (two tp_sum per stats, pre-norm on the local columns); colsplit_nofin = a27's tp_sum, replicated pre-norm
+        switches["colsplit"] = (lambda on: tm_mod.COLSPLIT.update(on=on, **cs_def), colsplit_engaged)
+        # MAGI2_COLSPLIT_TRACED: the column-split residual in traced passes only (untraced passes unchanged)
+        switches["colsplittr"] = (lambda on: tm_mod.COLSPLIT.update(**{**cs_def, "on": False, "traced": on}),
+                                  colsplit_engaged)  # fmt: skip
+        # mhc_post_stats direct gather (MAGI2_COLSPLIT_DIRECT): colsplit on, direct auto vs never
+        switches["colsplitdirect"] = (lambda on: tm_mod.COLSPLIT.update(**{**cs_def, "on": True, "direct": 1 if on else 0}),
+                                      colsplit_engaged)  # fmt: skip
+        switches["colsplit_a27"] = (lambda on: tm_mod.COLSPLIT.update(on=on, fin=False, norm_local=True, traced=False),
+                                    colsplit_engaged)  # fmt: skip
+        switches["colsplit_nofin"] = (lambda on: tm_mod.COLSPLIT.update(on=on, fin=False, norm_local=False,
+                                                                        traced=False), colsplit_engaged)  # fmt: skip
 
         def _set_expk(on):  # expert-parallel routed experts kernel vs the fused op; one path's weights in DRAM
             tm_mod.EXPERT_KERNEL.update(on=on)
@@ -423,6 +441,8 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
         for a in attns:  # the SDPA sweep ends on the default config
             a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
+        if any(n.startswith("colsplit") for n in ab_list):  # opt-in: back to its defaults for the traced runs below
+            tm_mod.COLSPLIT.update(tm_mod.COLSPLIT_DEFAULTS)
         if ab_fused:
             for m in _moes(model):
                 m.fused_experts = False
@@ -499,8 +519,11 @@ def test_preview_pass_time(mesh_device):
                                        for a, b in zip(to, uo)]  # fmt: skip
             fused_trace["traced_passes"] = model.traced_passes
             # same-job A/B of the matmul blockings on this path (MAGI2_AB=mm...): off then on, untraced and traced
-            for name in [n for n in ab_names.replace("+", ",").split(",") if n.startswith("mm") and n in switches]:
-                setter, engaged = switches[name]
+            # (and any other switch named with a "_traced" suffix, e.g. colsplit_traced: off vs on, untraced and traced)
+            traced_ab = [n for n in ab_names.replace("+", ",").split(",")
+                         if (n.startswith("mm") and n in switches) or (n.endswith("_traced") and n[:-7] in switches)]  # fmt: skip
+            for name in traced_ab:
+                setter, engaged = switches[name[:-7] if name.endswith("_traced") else name]
                 res, outs = {"engaged_before": engaged()}, {}
                 for on in (False, True):
                     tag = "on" if on else "off"
@@ -525,6 +548,7 @@ def test_preview_pass_time(mesh_device):
         finally:
             model.trace = False
             model.release_trace()
+            tm_mod.COLSPLIT.update(tm_mod.COLSPLIT_DEFAULTS)  # after a colsplit*_traced A/B
             for m in _moes(model):
                 m.fused_experts = False
         logger.info(f"FUSED TRACE {json.dumps(fused_trace)}")
@@ -641,31 +665,46 @@ def test_preview_layer_profile(mesh_device):
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
 
-    originals = []
-    for i, layer in enumerate(model.block.layers):
-        fwd = layer.forward
+    def profiled_forward(prefix: str = ""):
+        originals = []
+        for i, layer in enumerate(model.block.layers):
+            fwd = layer.forward
 
-        def profiled(*a, _fwd=fwd, _i=i, **k):
-            ttnn.synchronize_device(mesh_device)
-            ttnn.ReadDeviceProfiler(mesh_device)
-            if _i:
-                signpost(f"layer{_i}_start")
-            t0 = time.time()
-            out = _fwd(*a, **k)
-            ttnn.synchronize_device(mesh_device)
-            logger.info(f"PROFILED layer {_i}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
-            if _i:
-                signpost(f"layer{_i}_stop")
-            ttnn.ReadDeviceProfiler(mesh_device)
-            return out
+            def profiled(*a, _fwd=fwd, _i=i, **k):
+                ttnn.synchronize_device(mesh_device)
+                ttnn.ReadDeviceProfiler(mesh_device)
+                if _i:
+                    signpost(f"{prefix}layer{_i}_start")
+                t0 = time.time()
+                out = _fwd(*a, **k)
+                ttnn.synchronize_device(mesh_device)
+                logger.info(f"PROFILED {prefix}layer {_i}: {1000 * (time.time() - t0):.1f} ms (synchronized)")
+                if _i:
+                    signpost(f"{prefix}layer{_i}_stop")
+                ttnn.ReadDeviceProfiler(mesh_device)
+                return out
 
-        originals.append((layer, fwd))
-        layer.forward = profiled
-    model(seq, rows, tv, ta, 500.0)
-    ttnn.synchronize_device(mesh_device)
-    ttnn.ReadDeviceProfiler(mesh_device)
-    for layer, fwd in originals:
-        layer.forward = fwd
+            originals.append((layer, fwd))
+            layer.forward = profiled
+        model(seq, rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+        for layer, fwd in originals:
+            layer.forward = fwd
+
+    profiled_forward()
+    if os.environ.get("MAGI2_PROF_COLSPLIT") == "1":  # a31: the same window with the column-split residual, cs_layer*
+        from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm_mod
+
+        saved = dict(tm_mod.COLSPLIT)
+        tm_mod.COLSPLIT.update(on=True)
+        model(seq, rows, tv, ta, 500.0)  # compile / first-call self-checks
+        model(seq, rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+        profiled_forward("cs_")
+        logger.info(f"PROFILED colsplit {dict(tm_mod.COLSPLIT)}")
+        tm_mod.COLSPLIT.update(saved)
 
 
 @MESH

@@ -198,6 +198,9 @@ class MeshLayout:
     ccl_manager: object
     sp_axis: int
     tp_axis: int
+    # column-split residual (PreviewLayer, MAGI2_COLSPLIT): while set, `all_reduce` / `matmul_all_reduce` stop after
+    # the reduce-scatter (device t keeps output columns t * C / tp ...: its own columns), no all-gather
+    rs_only: bool = False
 
     @property
     def sp(self) -> int:
@@ -208,12 +211,56 @@ class MeshLayout:
         return tuple(self.mesh_device.shape)[self.tp_axis]
 
     def all_reduce(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """Sum of `x` [1, 1, R, C] over the tensor-parallel axis, on every device (bf16 collectives)."""
+        """Sum of `x` [1, 1, R, C] over the tensor-parallel axis, on every device (bf16 collectives); with `rs_only`
+        each device's column chunk of the sum only."""
         if self.tp == 1:
             return x
         x = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
         x = self.ccl_manager.reduce_scatter(x, dim=3, mesh_axis=self.tp_axis)
+        if self.rs_only:
+            return x
         return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
+
+    def tp_sum(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """Exact-fp32 sum over the tensor-parallel axis of small fp32 partials x [1, 1, R, W] (row statistics), the
+        same bits on every device: an all-gather along the rows (data movement), then fp32 adds in device order."""
+        if self.tp == 1:
+            return x
+        assert x.dtype == ttnn.float32 and x.padded_shape[-2] == x.shape[-2], (x.dtype, x.shape, x.padded_shape)
+        r, w = x.shape[-2], x.shape[-1]
+        g = self.ccl_manager.all_gather(x, dim=2, mesh_axis=self.tp_axis, use_hyperparams=False)  # [1, 1, tp * R, W]
+        acc = None
+        for t in range(self.tp):
+            part = ttnn.slice(g, [0, 0, t * r, 0], [1, 1, (t + 1) * r, w])
+            acc = part if acc is None else ttnn.add(acc, part, dtype=ttnn.float32)
+        ttnn.deallocate(g)
+        return acc
+
+    def tp_gather_cols(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """All-gather over the tensor-parallel axis along the last dim (data movement; device t's x at columns
+        t * W ...): the fp32 statistics partials of mhc_stats._finish_tp."""
+        return self.ccl_manager.all_gather(x, dim=3, mesh_axis=self.tp_axis, use_hyperparams=False)
+
+    def cols_local(self, s: ttnn.Tensor, n: int) -> ttnn.Tensor:
+        """[1, 1, R, n * C] (n streams side by side, the same on every TP device) -> [1, 1, R, n * C / tp]: device t
+        keeps columns t * C / tp ... of each stream, streams side by side (local slices, no fabric)."""
+        r, c = s.shape[-2], s.shape[-1] // n
+        parts = [ttnn.mesh_partition(ttnn.slice(s, [0, 0, 0, i * c], [1, 1, r, (i + 1) * c]), 3,
+                                     cluster_axis=self.tp_axis) for i in range(n)]  # fmt: skip
+        out = ttnn.concat(parts, dim=-1)
+        for p in parts:
+            ttnn.deallocate(p)
+        return out
+
+    def cols_full(self, s: ttnn.Tensor, n: int) -> ttnn.Tensor:
+        """Inverse of `cols_local`: each stream's local columns all-gathered over TP, streams side by side."""
+        r, c = s.shape[-2], s.shape[-1] // n
+        parts = [self.ccl_manager.all_gather(ttnn.slice(s, [0, 0, 0, i * c], [1, 1, r, (i + 1) * c]), dim=3,
+                                             mesh_axis=self.tp_axis, use_hyperparams=False) for i in range(n)]  # fmt: skip
+        out = ttnn.concat(parts, dim=-1)
+        for p in parts:
+            ttnn.deallocate(p)
+        return out
 
     def linear_all_reduce(self, lin: MagiLinear, x: ttnn.Tensor, masks=None) -> ttnn.Tensor:
         """all_reduce(lin(x, masks)) (a row-parallel linear summed over TP, bf16); with MMRS the matmul and the
@@ -248,6 +295,8 @@ class MeshLayout:
             dtype=ttnn.bfloat16, mm_progress_counters=ccl.get_mm_progress_counters_buffer(),
             mm_credit_counters=ccl.get_mm_credit_counters_buffer() if l1 else None,
         )  # fmt: skip
+        if self.rs_only:
+            return out
         return ccl.all_gather(out, dim=3, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
     def replicated(self, x: torch.Tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
@@ -390,6 +439,41 @@ class MultiModalityRMSNorm(Module):
         rows = self._weight_rows()
         w = rows[0] if self.num_modality == 1 else select_rows(rows, masks)
         return ttnn.multiply(y, w, dtype=dtype or ttnn.float32)
+
+    def _weight_bcast_tp(self, layout: MeshLayout) -> ttnn.Tensor:
+        """`_weight_bcast` split by columns over the TP axis: device t holds [1, 1, 32 * M, dim / tp] = columns
+        t * dim / tp ... (exact copies)."""
+        w_dev = self.weight.data
+        hit = self._derived.get("bcast_tp")
+        if hit is None or hit[0] is not w_dev:
+            w = ttnn.to_torch(ttnn.get_device_tensors(w_dev)[0]).float().reshape(self.num_modality, 1, self.dim)
+            wb = w.expand(self.num_modality, TILE, self.dim).reshape(1, 1, TILE * self.num_modality, self.dim)
+            dev = tensor.from_torch(wb.contiguous(), device=self.mesh_device, dtype=ttnn.float32,
+                                    mesh_axes=[None, None, None, layout.tp_axis])  # fmt: skip
+            hit = self._derived["bcast_tp"] = (w_dev, dev)
+        return hit[1]
+
+    def colsplit(self, x: ttnn.Tensor, masks, layout: MeshLayout, *, dtype=ttnn.bfloat16) -> ttnn.Tensor:
+        """`exact` on a column-split input: x [1, 1, R, dim / tp] bf16 = this TP device's columns of the rows. The row
+        sum of squares is this device's partial (row_sumsq) summed over TP in fp32 (`MeshLayout.tp_sum`): the same
+        squares added in another order; mean, eps, rsqrt and the apply as `exact` on the local columns (norm_apply
+        with the local weight columns). Returns the local columns of `exact`'s output in `dtype`."""
+        global _ADD_ACT_OK
+        assert x.shape[-1] * layout.tp == self.dim and _eltwise_ok(x), (x.shape, self.dim)
+        ss = layout.tp_sum(sumsq(x))
+        ms = None
+        if _ADD_ACT_OK:
+            try:
+                ms = ttnn.multiply(ss, 1.0 / self.dim,
+                                   activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.ADD_UNARY_SFPU, self.eps)])  # fmt: skip
+            except Exception:  # noqa: BLE001 - scalar multiply without post activations: two ops
+                _ADD_ACT_OK = False
+        if ms is None:
+            ms = ttnn.add(ttnn.multiply(ss, 1.0 / self.dim), self.eps)
+        from .eltwise_kernel import norm_apply
+
+        m = list(masks)[: self.num_modality] if self.num_modality > 1 else None
+        return norm_apply(x, ttnn.rsqrt(ms), self._weight_bcast_tp(layout), m, dtype=dtype)
 
     def can_fuse(self, masks) -> bool:
         return self.num_modality == 1 or getattr(masks, "onehot", None) is not None

@@ -1402,6 +1402,104 @@ def test_preview_layer(mesh_device, layer_idx):
 
 
 @GALAXY
+@pytest.mark.timeout(2400)
+@pytest.mark.parametrize("layer_ids, direct", [pytest.param([0], 0, id="mm-dense"), pytest.param([2], 0, id="moe"),
+                                               pytest.param([1, 2], 0, id="mm-moe"),
+                                               pytest.param([1, 2], 2, id="mm-moe-direct")])  # fmt: skip
+def test_preview_block_colsplit(mesh_device, layer_ids, direct):
+    """MAGI2_COLSPLIT (the mHC streams split by columns over TP, PreviewLayer._forward_colsplit) vs the replicated
+    streams: same weights, same input, at the bf16 bars (lossless: only the fp32 summation order of the row statistics
+    changes). [1, 2]: a multi-modality dense layer then a MoE layer (the cross-layer statistics hand-off). Also the
+    stream conversion round trip (cols_local -> cols_full) bitwise."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(70 + layer_ids[-1])
+    layout = _layout(mesh_device)
+    tok = PreviewTokens(layout)
+    block = tm.PreviewBlock(layout, layer_ids)
+    for layer, idx in zip(block.layers, layer_ids):
+        nm = 3 if idx in tm.MM_LAYERS else 1
+        torch_layer = P.TransformerLayer(shim.preview_config(), idx).eval()
+        shim.randomize_(torch_layer, gen)
+        _tie_k_to_q(torch_layer.attention.linear_qkv, nm, tm.HEADS, tm.HEADS, tm.HEAD_DIM, gen)
+        layer.load_torch_state_dict(torch_layer.state_dict())
+        del torch_layer
+    s = _structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
+    s_dev = tok.to_device(s)
+    n = tm.MHC_STREAMS
+    rt = tok.to_host(layout.cols_full(layout.cols_local(s_dev, n), n))
+    assert torch.equal(rt, s.float()), "cols_local -> cols_full is not the identity"
+    moes = [layer.mlp.moe_mlp for layer in block.layers if isinstance(layer.mlp, tm.MultiHeadMoELayer)]
+
+    def run():  # the block's output and each MoE layer's expert choice [heads, n, k]
+        o = tok.to_host(block(s_dev, tok.rope, tok.masks, tok.n))
+        return o, [_device_topk(m, tok.n) for m in moes]
+
+    saved = dict(tm.COLSPLIT)
+    tm.COLSPLIT["direct"] = direct  # 2: the post mix's stats partials gathered directly (mhc_post_stats direct)
+    try:
+        # replicated first, twice: a MoE layer's first call ranks its experts (later calls may run hot experts in
+        # another fp32 order), so the reference is a warm call; ref2 after the column-split calls shows the drift
+        tm.COLSPLIT["on"] = False
+        run()
+        ref, ref_idx = run()
+        tm.COLSPLIT["on"] = True
+        assert all(layer.colsplit_ok() for layer in block.layers), "column-split path not applicable"
+        fuse_before = {k: tm.LAYERFUSE[k] for k in ("on", "stats", "post")}
+        out, out_idx = run()
+        assert tm.COLSPLIT["on"], "the column-split path failed and fell back (see the warning above)"
+        fuse_after = {k: tm.LAYERFUSE[k] for k in ("on", "stats", "post")}
+        logger.info(f"COLSPLIT {layer_ids}: {dict(tm.COLSPLIT)}, LAYERFUSE before {fuse_before} after {fuse_after}")
+        assert fuse_after == fuse_before, "a stats kernel failed on the column-split streams (see the warning above)"
+        again, _ = run()
+        tm.COLSPLIT["on"] = False
+        ref2, _ = run()
+        # control (a31): the replicated path with another accepted lossless fp32 order of the same row statistics
+        # (row_sumsq + matmul instead of the split-K mhc_stats / mhc_post_stats kernels, a21): how many expert choices
+        # a pure summation-order change flips on these weights
+        saved_fuse = dict(tm.LAYERFUSE)
+        tm.LAYERFUSE.update(stats=False, post=False)
+        for layer in block.layers:
+            layer._stats = None
+        try:
+            ctl, ctl_idx = run()
+        finally:
+            tm.LAYERFUSE.update(saved_fuse)
+    finally:
+        tm.COLSPLIT.update(saved)
+    logger.info(f"COLSPLIT {layer_ids}: {(out != ref).float().mean().item():.3e} of outputs differ from the replicated "
+                f"path, max {(out - ref).abs().max().item():.3e}; deterministic: {torch.equal(out, again)}; replicated "
+                f"warm calls equal: {torch.equal(ref, ref2)}")  # fmt: skip
+    details = {"tokens": tok.n, "layers": str(layer_ids)}
+    # A MoE layer's expert choice is discrete: an input change of an ulp (the fp32 summation order of the row
+    # statistics) can flip a near-tie, which changes that token's row only (MoE, merge and post mix are per row).
+    # So: the expert-choice agreement is recorded, and the outputs are asserted on the tokens with the same choice in
+    # every MoE layer and head (all of them without MoE layers); all tokens recorded.
+    same = torch.ones(tok.n, dtype=torch.bool)
+    ctl_same = torch.ones(tok.n, dtype=torch.bool)
+    for i, (a, b, c) in enumerate(zip(ref_idx, out_idx, ctl_idx)):
+        tok_same = (a.sort(-1).values == b.sort(-1).values).all(-1).all(0)  # [n]
+        tok_ctl = (a.sort(-1).values == c.sort(-1).values).all(-1).all(0)
+        logger.info(f"COLSPLIT {layer_ids}: MoE {i} expert choice agreement {tok_same.float().mean().item():.5f} of "
+                    f"tokens, {_agreement(a, b):.5f} of (head, token) pairs; control (another lossless stats order, "
+                    f"replicated): {tok_ctl.float().mean().item():.5f} of tokens, {_agreement(a, c):.5f} of pairs")  # fmt: skip
+        same &= tok_same
+        ctl_same &= tok_ctl
+    details["same_routing_tokens"] = int(same.sum())
+    check(f"preview_block_colsplit_all_tokens{layer_ids}", out, ref, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False,
+          **details)  # fmt: skip
+    check(f"preview_block_colsplit_control_all_tokens{layer_ids}", ctl, ref, pcc=BF16_PCC, rmse=BF16_RMSE,
+          asserted=False, **details)  # fmt: skip
+    check(f"preview_block_colsplit_update{layer_ids}", (out - s.float())[same], (ref - s.float())[same], pcc=BF16_PCC,
+          rmse=BF16_RMSE, asserted=False, **details)  # fmt: skip
+    # agreed-routing rule: the bars on the tokens with the same expert choice; the share of such tokens may not be
+    # (meaningfully) below what an accepted lossless reorder gives on the same weights (the control), nor below 50 %
+    agree, ctl_agree = same.float().mean().item(), ctl_same.float().mean().item()
+    assert agree >= min(0.9, ctl_agree - 0.05) and agree >= 0.5, (
+        f"expert choice agrees on only {agree:.3f} of tokens (control reorder: {ctl_agree:.3f})")
+    check(f"preview_block_colsplit{layer_ids}", out[same], ref[same], pcc=BF16_PCC, rmse=BF16_RMSE, **details)
+
+
+@GALAXY
 @pytest.mark.timeout(900)
 def test_preview_adapters(mesh_device):
     """PreAdapter (per-modality fp32 linears 48 / 64 / 5120 -> 12288) and PostAdapter (fp32 norm + linear)."""

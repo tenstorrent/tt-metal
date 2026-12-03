@@ -141,6 +141,25 @@ MOE_HEADS = {"on": os.environ.get("MAGI2_MOE_HEADS", "1") != "0"}
 # once instead of three bf16 matmul outputs and two bf16 adds. Lossless path only (bf16 weights); MAGI2_MOE_KCAT=0
 # for the separate linears.
 MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
+# Column-split mHC residual (PreviewBlock): each TP device keeps only its 768 columns of each of the 4 streams
+# (PreviewLayer._forward_colsplit). Stream mixes on the local columns; row statistics (mHC sum of squares and
+# projection, pre-norm sum of squares) as local partials summed over TP in fp32 (MeshLayout.tp_sum); the normalised
+# sublayer input all-gathered (bf16) for the column-parallel linears; the row-parallel outputs stay reduce-scattered
+# (no all-gather). Only fp32 summation orders change (lossless). Opt-in MAGI2_COLSPLIT=1; "on" toggled by the A/B.
+# a31: "fin": the mHC statistics' TP sum inside the stats kernels' finish (mhc_stats._finish_tp: one all-gather of the
+# unfolded [R, (1 + W) tiles] fp32 partials, then the finish with the TP partials as chunks) instead of two tp_sum (2
+# all-gathers, 8 slices, 6 adds); "norm_local": a27's pre-norm on the local columns (row sum of squares by tp_sum,
+# then the normalised input all-gathered); off (default): the mix output all-gathered (bf16, exact) and the sublayer's
+# own pre-norm on it, as the replicated path (no third collective round, bit-identical norm input).
+COLSPLIT = {"on": os.environ.get("MAGI2_COLSPLIT", "0") == "1",
+            "fin": os.environ.get("MAGI2_COLSPLIT_FIN", "1") == "1",
+            "norm_local": os.environ.get("MAGI2_COLSPLIT_NORM", "0") == "1",
+            # with "fin": the post mix's stats partials gathered as they are (K in 2 chunks, no per-device partial
+            # finish): 0 never, 1 when 2 chunks still fill most cores (the CFG pass' rows), 2 always
+            "direct": int(os.environ.get("MAGI2_COLSPLIT_DIRECT", "0")),
+            # on in traced passes only (Magi2PreviewTransformer._block_traced), whatever "on" is
+            "traced": os.environ.get("MAGI2_COLSPLIT_TRACED", "0") == "1"}  # fmt: skip
+COLSPLIT_DEFAULTS = dict(COLSPLIT)
 ROPE_DIMS = 96
 MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
@@ -239,12 +258,15 @@ class PreviewAttention(Module):
         self._qkv_perm = (w, out, kcat)
         return out
 
-    def forward(self, x: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
-        """x [1, 1, R, 3072] bf16 (this device's rows) -> [1, 1, R, 3072] bf16 (summed over the TP axis)."""
+    def forward(self, x: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int, *,
+                normed: bool = False) -> ttnn.Tensor:  # fmt: skip
+        """x [1, 1, R, 3072] bf16 (this device's rows) -> [1, 1, R, 3072] bf16 (summed over the TP axis).
+        `normed`: x is already pre_norm's bf16 output (column-split residual)."""
         assert self.sink is not None, "load_torch_state_dict first"
         if FAST_SUBLAYERS:
             fused_qk = (FUSED_QK or self.lp_fused) and getattr(rope, "cos_i", None) is not None and self.q_norm.can_fuse(masks)
-            return self._forward_fused(x, rope, masks, logical_n, fused_qk)
+            return self._forward_fused(x, rope, masks, logical_n, fused_qk, normed=normed)
+        assert not normed, "normed input needs FAST_SUBLAYERS"
         m = masks if self.num_modality > 1 else None
         hl = self.local_heads
         x = to_bf16(self.pre_norm(x, m))
@@ -277,7 +299,8 @@ class PreviewAttention(Module):
             ))  # fmt: skip
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
-    def _forward_fused(self, x: ttnn.Tensor, rope: PartialRope, masks, logical_n, fused_qk: bool) -> ttnn.Tensor:
+    def _forward_fused(self, x: ttnn.Tensor, rope: PartialRope, masks, logical_n, fused_qk: bool, *,
+                       normed: bool = False) -> ttnn.Tensor:  # fmt: skip
         """`forward` in fewer ops: the norms as `MultiModalityRMSNorm.fused` (exact composite by default), q / k / v
         head split by one nlp_create_qkv_heads, RoPE rounded to bf16 in its last op, head merge by nlp_concat_heads,
         sigmoid gate as an input activation of the gate multiply. Same dtypes as `forward`.
@@ -285,7 +308,8 @@ class PreviewAttention(Module):
         `head_perm` order (q . k unchanged; v and the output keep the checkpoint order)."""
         m = masks if self.num_modality > 1 else None
         hl = self.local_heads
-        x = self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
+        if not normed:
+            x = self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
         g = self.linear_g(x, m)
         qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
         perm = self.head_perm
@@ -325,11 +349,14 @@ class PreviewMLP(Module):
         self.down_proj = MagiLinear(intermediate, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
         self.swiglu_kw: dict = {}  # low-precision configuration: swiglu7_halves' dtype / f32
 
-    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor], *, normed: bool = False) -> ttnn.Tensor:
+        """`normed`: x is already pre_norm's bf16 output (column-split residual)."""
         m = masks if self.num_modality > 1 else None
         if FAST_SUBLAYERS:
-            h = swiglu7_halves(self.up_gate_proj(self.pre_norm.fused(x, m, dtype=ttnn.bfloat16), m), **self.swiglu_kw)
+            xn = x if normed else self.pre_norm.fused(x, m, dtype=ttnn.bfloat16)
+            h = swiglu7_halves(self.up_gate_proj(xn, m), **self.swiglu_kw)
             return to_bf16(self.layout.linear_all_reduce(self.down_proj, h, m))
+        assert not normed, "normed input needs FAST_SUBLAYERS"
         x = to_bf16(self.pre_norm(x, m))
         h = self.up_gate_proj(x, m)
         half = h.shape[-1] // 2
@@ -1420,11 +1447,15 @@ class MultiHeadMoELayer(Module):
                 mod._kcat = None
         return hit[1]
 
-    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor], *, normed: bool = False) -> ttnn.Tensor:
+        """`normed`: x is already pre_norm's bf16 output (column-split residual)."""
         sec = self.moe_mlp.sections
         if sec:
             sec.start()
-        norm = self.pre_norm.fused(x, masks, dtype=ttnn.bfloat16) if FAST_SUBLAYERS else to_bf16(self.pre_norm(x, masks))
+        if normed:
+            norm = x
+        else:
+            norm = self.pre_norm.fused(x, masks, dtype=ttnn.bfloat16) if FAST_SUBLAYERS else to_bf16(self.pre_norm(x, masks))
         split = self.split_linear(norm)
         if sec:
             sec.mark("norm_split_linear")
@@ -1544,28 +1575,64 @@ class PreviewLayer(Module):
         self._folded[key] = (phi.data, norm.weight.data, folded)
         return folded
 
-    def _h(self, s: ttnn.Tensor, phi: Parameter, masks) -> ttnn.Tensor:
+    def _phi_local(self, phi: Parameter) -> ttnn.Tensor:
+        """`_phi_folded` for the column-split streams: device t holds the rows of its columns, [n * C / tp, W] fp32
+        (stream i's rows i * C + t * C / tp ..., streams stacked as in the local streams). Exact copies, made once."""
+        folded = self._phi_folded(phi)
+        hit = self._folded.get(("local", id(phi)))
+        if hit is not None and hit[0] is folded:
+            return hit[1]
+        tp, n = self.layout.tp, MHC_STREAMS
+        f = ttnn.to_torch(ttnn.get_device_tensors(folded)[0]).float()
+        f = f.reshape(-1, f.shape[-1])[: n * HIDDEN]  # [n * C, W] (rows of stream i at i * C)
+        w = f.shape[-1]
+        per_dev = f.reshape(n, tp, HIDDEN // tp, w).transpose(0, 1).reshape(tp * n * (HIDDEN // tp), w)
+        dev = tensor.from_torch(per_dev.contiguous(), device=self.layout.mesh_device, dtype=ttnn.float32,
+                                mesh_axes=[self.layout.tp_axis, None])  # fmt: skip
+        self._folded[("local", id(phi))] = (folded, dev)
+        return dev
+
+    def colsplit_ok(self) -> bool:
+        """The column-split residual applies: TP > 1, the fused mHC path (fold, fused mixes, one-pass coefficients),
+        the fused sublayers with the exact pre-norms (norm_apply), bf16 linear weights for the reduce-scatter path."""
+        from . import layers_magi2 as lm
+
+        subs = (self.attention, self.mlp)
+        return (self.layout.tp > 1 and HIDDEN % (self.layout.tp * 32) == 0 and self.fold_norm and self.fused_mix
+                and MHC_COEF["on"] and FAST_SUBLAYERS and lm.ELTWISE["on"] and not lm.FUSED_NORM
+                and not any(sub.pre_norm.lp_fused for sub in subs) and bool(self.affine))  # fmt: skip
+
+    def _h(self, s: ttnn.Tensor, phi: Parameter, masks, local: bool = False) -> ttnn.Tensor:
         """The mHC projection of rms(s) * (1 + w) -> [1, 1, R, 24] fp32. fold_norm: rsqrt(mean(s^2) + eps) *
         (s @ diag(1 + w) phi) -- the same product without the fp32 [R, 12288] normalised copy (s is bf16, exact in the
-        matmul's operand registers)."""
+        matmul's operand registers). `local`: s holds this TP device's columns of the streams (column-split
+        residual): ss and p are the local partials summed over TP (fp32, MeshLayout.tp_sum)."""
         norm = self.mhc_norm
         if not self.fold_norm:
+            assert not local, "the column-split residual needs fold_norm"
             y = norm(s, masks if norm.num_modality > 1 else None)
             return matmul(y, phi.data, dtype=ttnn.float32, compute=self.compute)
-        phi_f = self._phi_folded(phi)
+        phi_f = self._phi_local(phi) if local else self._phi_folded(phi)
         ss = p = None
         hit, self._stats = self._stats, None
         if hit is not None and hit[0] is s and hit[1] is phi:
-            ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats)
-        elif LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
-            try:
-                ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
-            except Exception as e:  # noqa: BLE001 - any rejection falls back to the separate ops
-                LAYERFUSE["stats"] = False
-                logger.warning(f"mhc_stats failed, using row_sumsq + matmul: {type(e).__name__}: {e}")
-        if ss is None:
-            ss = sumsq(s)
-            p = matmul(s, phi_f, dtype=ttnn.float32, compute=self.compute)
+            ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats; local: already summed over TP)
+        else:
+            if LAYERFUSE["on"] and LAYERFUSE["stats"] and s.dtype == ttnn.bfloat16 and not s.memory_config().is_sharded():
+                try:
+                    if local and COLSPLIT["fin"]:  # summed over TP inside (one small all-gather)
+                        ss, p = mhc_stats(s, phi_f, gather=self.layout.tp_gather_cols)
+                        local = False
+                    else:
+                        ss, p = mhc_stats(s, phi_f)  # both in one split-K pass over the streams
+                except Exception as e:  # noqa: BLE001 - any rejection falls back to the separate ops
+                    LAYERFUSE["stats"] = False
+                    logger.warning(f"mhc_stats failed, using row_sumsq + matmul: {type(e).__name__}: {e}")
+            if ss is None:
+                ss = sumsq(s)
+                p = matmul(s, phi_f, dtype=ttnn.float32, compute=self.compute)
+            if local:
+                ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
         if norm.num_modality == 1 and LAYERFUSE["on"] and LAYERFUSE["coef"] and self.fused_mix and MHC_COEF["on"]:
             where = "attn" if phi is self.mhc_phi_fused_attn else "mlp"
             got = self._coef_fused(ss, p, where)
@@ -1725,9 +1792,12 @@ class PreviewLayer(Module):
             return None
         return layer, layer.mhc_phi_fused_mlp if where == "attn" else layer.mhc_phi_fused_attn
 
-    def _post(self, s: ttnn.Tensor, h: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
-        """s'_i = sum_j h_res_ij s_j + h_post_i * out, h_post / h_res rounded to bf16; returns bf16 [1, 1, R, 12288]."""
+    def _post(self, s: ttnn.Tensor, h: ttnn.Tensor, out: ttnn.Tensor, where: str, local: bool = False) -> ttnn.Tensor:
+        """s'_i = sum_j h_res_ij s_j + h_post_i * out, h_post / h_res rounded to bf16; returns bf16 [1, 1, R, 12288].
+        `local`: s / out are this TP device's columns (column-split residual; [1, 1, R, 4 * 768] / [1, 1, R, 768]);
+        the next _h's statistics are the local partials summed over TP."""
         n, r = MHC_STREAMS, h.shape[2]
+        assert not local or self.fused_mix, "the column-split residual needs the fused mixes"
         hit, self._hp_cache = getattr(self, "_hp_cache", None), None
         if self.fused_mix and hit is not None and hit[0] == where and hit[1] is h:
             hp = hit[2]
@@ -1744,7 +1814,11 @@ class PreviewLayer(Module):
                 fma = bool(mix_mod.MIX["fma"]) and 3 not in mix_mod._BAD_MODES
                 try:
                     # the post mix and the next _h's statistics of the new streams in one pass (mhc_post_stats)
-                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, fma=fma)
+                    phi_f = layer._phi_local(phi) if local else layer._phi_folded(phi)
+                    fin = local and COLSPLIT["fin"]  # summed over TP inside (one small all-gather)
+                    s_new, ss, p = mhc_post_stats(s, h_res, y, hp, phi_f, post_off=n, n=n, fma=fma,
+                                                  gather=self.layout.tp_gather_cols if fin else None,
+                                                  direct=COLSPLIT["direct"])  # fmt: skip
                     shape_key = (tuple(s.padded_shape), fma)
                     if shape_key not in _POST_CHECKED:  # once per shape: the new streams bitwise as mhc_mix's mode 0
                         ref = mhc_mix(s, h_res, n, y=y, post=hp, mode=0, n_out=n, post_off=n)
@@ -1758,6 +1832,8 @@ class PreviewLayer(Module):
                             else:
                                 LAYERFUSE["post"] = False
                             return ref
+                    if local and not fin:
+                        ss, p = self.layout.tp_sum(ss), self.layout.tp_sum(p)
                     layer._stats = (s_new, phi, ss, p)
                     return s_new
                 except Exception as e:  # noqa: BLE001 - any rejection falls back to the mix (+ mhc_stats in _h)
@@ -1790,9 +1866,59 @@ class PreviewLayer(Module):
             new.append(to_bf16(acc))
         return ttnn.concat(new, dim=-1)
 
-    def forward(self, s: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int) -> ttnn.Tensor:
-        """s [1, 1, R, 12288] bf16 -> same."""
+    def _sublayer_colsplit(self, sub, x: ttnn.Tensor, rope, masks, logical_n) -> ttnn.Tensor:
+        """A sublayer on the column-split residual: x [1, 1, R, 768] (this TP device's columns of the pre-mix output)
+        -> the sublayer output's local columns [1, 1, R, 768] bf16. The pre-norm on the local columns (row sum of
+        squares summed over TP), the normalised input all-gathered over TP (bf16, exact) for the column-parallel
+        linears, the row-parallel output left reduce-scattered (layout.rs_only)."""
+        lay = self.layout
+        from .layers_magi2 import CCL_HYPER
+
+        normed = COLSPLIT["norm_local"]
+        if normed:
+            nrm = sub.pre_norm
+            xn = nrm.colsplit(x, masks if nrm.num_modality > 1 else None, lay, dtype=ttnn.bfloat16)
+            ttnn.deallocate(x)
+        else:  # the mix output gathered, the sublayer's own pre-norm on it (the replicated path's input, bitwise)
+            xn = x
+        x_full = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=CCL_HYPER["on"])
+        ttnn.deallocate(xn)
+        lay.rs_only = True
+        try:
+            if sub is self.attention:
+                out = sub(x_full, rope, masks, logical_n, normed=normed)
+            else:
+                out = sub(x_full, masks, normed=normed)
+        finally:
+            lay.rs_only = False
+        assert out.shape[-1] * lay.tp == HIDDEN, f"sublayer output not reduce-scattered: {out.shape}"
+        return out
+
+    def _forward_colsplit(self, s: ttnn.Tensor, rope, masks, logical_n) -> ttnn.Tensor:
+        """`forward` on the column-split residual: s [1, 1, R, 4 * 768] bf16 (this TP device's columns of each
+        stream, see MeshLayout.cols_local) -> same. h / h_pre / h_post / h_res as before (from the TP-summed row
+        statistics, the same on every TP device); the stream mixes on the local columns (the same per-element math)."""
+        for where, phi, sub in (("attn", self.mhc_phi_fused_attn, self.attention),
+                                ("mlp", self.mhc_phi_fused_mlp, self.mlp)):  # fmt: skip
+            h = self._h(s, phi, masks, local=True)
+            self._mark("mhc_h")
+            x = self._pre(s, h, where)
+            self._mark("mhc_pre")
+            out = self._sublayer_colsplit(sub, x, rope, masks, logical_n)
+            self._mark("attention" if where == "attn" else "mlp")
+            s = self._post(s, h, out, where, local=True)
+            self._mark("mhc_post")
+        return s
+
+    def forward(self, s: ttnn.Tensor, rope: PartialRope, masks: list[ttnn.Tensor], logical_n: int, *,
+                local: bool = False) -> ttnn.Tensor:  # fmt: skip
+        """s [1, 1, R, 12288] bf16 -> same. `local`: s is column-split over TP ([1, 1, R, 4 * 768], see
+        `_forward_colsplit`)."""
         assert self.affine, "load_torch_state_dict first"
+        if local:
+            if self.sections is not None:
+                self.sections.start()
+            return self._forward_colsplit(s, rope, masks, logical_n)
         if self.sections is not None:
             self.sections.start()
         h = self._h(s, self.mhc_phi_fused_attn, masks)
@@ -1888,7 +2014,21 @@ class PreviewBlock(Module):
             a.next_layer = (b,)  # (a tuple: not a child module) its MLP post mix also gives b's first mHC statistics
 
     def forward(self, s, rope, masks, logical_n):
-        for layer in self.layers:
+        layers = list(self.layers)
+        if COLSPLIT["on"] and layers and all(layer.colsplit_ok() for layer in layers):
+            lay = layers[0].layout
+            try:
+                x = lay.cols_local(s, MHC_STREAMS)
+                for layer in layers:
+                    x = layer(x, rope, masks, logical_n, local=True)
+                return lay.cols_full(x, MHC_STREAMS)
+            except Exception as e:  # noqa: BLE001 - any rejection: the replicated residual from then on (rerun)
+                COLSPLIT["on"] = False
+                lay.rs_only = False
+                for layer in layers:
+                    layer._stats = None
+                logger.warning(f"column-split residual failed, using the replicated streams: {type(e).__name__}: {e}")
+        for layer in layers:
             s = layer(s, rope, masks, logical_n)
         return s
 
@@ -2204,12 +2344,24 @@ class Magi2PreviewTransformer(Module):
             return None
         # fused-expert layers have no plan (no loads to read back): only the speculative ones key and return loads
         spec_moes = [m for m in moes if not m.fused_experts]
-        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes))
+        sig = (id(seq), n, tuple(m.spec[n]["serial"] for m in spec_moes), tuple(COLSPLIT.items()))
         if self._tracer is None or self._tracer_sig != sig:
             self.release_trace()
 
             def run(x):
-                s = self.block(x, seq.rope, seq.masks, logical_n)
+                # COLSPLIT["traced"]: the column-split residual in traced passes only (it saves device time, but adds
+                # small collectives whose host dispatch an untraced pass pays: a31, job 251805)
+                was = COLSPLIT["on"]
+                forced = COLSPLIT["traced"] and not was
+                if forced:
+                    COLSPLIT["on"] = True
+                try:
+                    s = self.block(x, seq.rope, seq.masks, logical_n)
+                finally:
+                    if forced:
+                        if not COLSPLIT["on"]:  # it failed and fell back (warning): not again
+                            COLSPLIT["traced"] = False
+                        COLSPLIT["on"] = was
                 loads = []
                 for m in spec_moes:
                     loads.append(m.pending[-1][1])
