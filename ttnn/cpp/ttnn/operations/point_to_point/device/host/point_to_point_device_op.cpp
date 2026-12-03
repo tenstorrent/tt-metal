@@ -168,12 +168,14 @@ PointToPointOp::spec_return_value_t PointToPointOp::compute_output_specs(
             input_num_pages,
             ::hal::get_l1_alignment());
 
-    const uint32_t packet_page_dim =
-        packet_size_bytes / tt::datum_size(datatype_to_dataformat_converter(input_tensor.dtype()));
+    // The intermediate holds raw packet bytes: one ROW_MAJOR page per packet, whatever the input layout or dtype
+    // (including block-float formats, which have no per-element size).
+    const Shape intermediate_shape{total_packets, packet_size_bytes};
 
-    Shape intermediate_shape{total_packets, packet_page_dim};
-
-    tt::tt_metal::TensorSpec intermediate_spec(intermediate_shape, final_output_spec.tensor_layout());
+    const tt::tt_metal::TensorSpec intermediate_spec(
+        intermediate_shape,
+        tt::tt_metal::TensorLayout(
+            DataType::UINT8, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), final_output_spec.memory_config()));
 
     return {intermediate_spec, final_output_spec};
 }
