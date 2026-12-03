@@ -268,3 +268,30 @@ Next model run (flips f1-f3 read, or a driver ended):
 3. Then wait on both chains' rc (`tt-project/state/runs/4474/chain1200.rc`, `chaintw1200.rc`) and the reads watcher:
    second seed rows (read/e42-*, read/d42-*), `hf8-cause/authors-vs-device.txt`, the ranking by RULE.txt,
    CONCLUSION.txt, the leaf's delete (log here), o425 receipt.
+
+## Run 4520 (07:03-07:20 PST 12-03): the hold is lifted, all three flips are in line
+
+- Why it woke: the spec changed (message id 2802, 06:28 PST: the message id 2779 hold is lifted; the coordinator
+  made `/home/smarton/fasth3/private/urgent-2779-rows-out` at 06:46 PST; 'Submit flips f1-f3 now').
+- f1 (dynamic length back to ours) is blx04 job 435: chain a submitted it at 06:46:58 PST; first in line at 07:07 PST.
+- **f2 and f3 submitted by this run at 07:08 PST**, ahead of chain a's own steps, so that they do not go behind
+  rows that join the line later: f2 (attention matmul mode accurate) job 441 at place 6, f3 (matmul fidelities
+  HiFi4) job 442 at place 7; each 600 s, preemptable, through `blx04-submit.sh` with `spec-s3hfc-f2.txt` and
+  `spec-s3hfc-f3.txt` (the chain's own spec lines, budget 570). Input checks passed first (f2: only
+  `MINIMAX_H3_AGMM_MODE=accurate` differs from like-main; f3: the three matmul fidelities hifi4 and
+  `H3_VAE_DECODER_MM_FIDELITY=HiFi4`). Nothing was cancelled or moved.
+- No duplicate: `s3hfc.state` now ends `f2.1 job 441`, `f3.1 job 442` (tab-separated), which chain a's `chain_job`
+  adopts at its f2 and f3 steps. Both ids are also in `s3hfc.ran` already (the chain counts with `sort -u`, so its
+  own append adds nothing; a job still in line counts as 600 box seconds until its runtime can be read). If chain a
+  reaches a step after that job's result file exists it says 'kept' and posts the clip as usual.
+- The authors' CPU clip, an AI read of three stills (frames 0, 11, 21 of 22, 448x256): the same shop scene, the
+  green 'Greenfield Home & Garden' banner whole in all three. 22 frames end long before frame 112, so this clip
+  cannot show the banner change itself; it serves the per-forward ranking of the twins only. Nobody watched motion.
+- Still running, model-free: chain a (`tt-project/state/runs/4474/chain1200.*`), chain b
+  (`.../4474/chaintw1200.*`), the reads watcher (`tt-project/state/runs/4510/reads1200.*`).
+
+Caps used (07:10 PST): blx04 jobs 5 of 10 submitted (417, 422 done; 435, 441, 442 in line), 733 box seconds of
+5400, flips 3 of 3 submitted, first-forward compares 0 of 2, notifies 1 of 3. /home free 375 G at 07:07 PST.
+
+Next model run: as the list above (flips read by RULE.txt, TABLE.txt, page, notify with only what is new since
+06:23 PST, PROPOSAL.txt; then second seed, twins' ranking, CONCLUSION.txt, the leaf's delete, o425 receipt).
