@@ -230,7 +230,9 @@ constexpr size_t NUM_DOWNSTREAM_ENTRIES_PER_VC = tt::tt_fabric::num_downstream_f
 // Every downstream entry of a VC when `present`, else none.
 constexpr std::array<bool, NUM_DOWNSTREAM_ENTRIES_PER_VC> all_downstream_entries(bool present) {
     std::array<bool, NUM_DOWNSTREAM_ENTRIES_PER_VC> entries{};
-    entries.fill(present);
+    for (size_t entry = 0; entry < NUM_DOWNSTREAM_ENTRIES_PER_VC; entry++) {
+        entries[entry] = present;
+    }
     return entries;
 }
 
