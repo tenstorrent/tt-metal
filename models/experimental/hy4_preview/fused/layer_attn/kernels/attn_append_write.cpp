@@ -50,6 +50,16 @@ constexpr uint32_t TINY = 512, TILE16 = 2048, TILE32 = 4096;
 constexpr uint32_t STRIDE = 704;           // a row's DRAM page
 constexpr uint32_t ROW_BYTES = 656;        // 512 e4m3 | 16 scales | 128 rope
 constexpr uint32_t BLOCK_PAGE = 4 * 1024;  // one block of the cast's output: 32 rows x 128 bytes
+#ifdef HY4A_APPEND_STACK
+// HY4A_APPEND_STACK (attn_append_compute.cpp; 8 token rows): the compute kernel's outputs are STACKED: row 8 b + u of
+// the one cast page, of the one scale tile and of kept tile s is token row u of block b (of pass tile 4 b + s).
+#ifdef HY4A_APPEND_ROWS
+#error "the stacked append is the 8-row form"
+#endif
+constexpr uint32_t KEEP_TILES = 4, SCALE_TILES = 1, CAST_PAGES = 4;
+#else
+constexpr uint32_t KEEP_TILES = PASS, SCALE_TILES = BLOCKS, CAST_PAGES = BLOCKS * 4;
+#endif
 }  // namespace
 
 void kernel_main() {
@@ -67,10 +77,10 @@ void kernel_main() {
     const uint32_t rows = get_write_ptr(cb_rows);
     volatile tt_l1_ptr uint32_t* frames = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_frames));
 
-    cb_wait_front(cb_keep, PASS);
+    cb_wait_front(cb_keep, KEEP_TILES);
     cb_wait_front(cb_rope, ROPE);
-    cb_wait_front(cb_scale, BLOCKS);
-    cb_wait_front(cb_e4m3, BLOCKS * 4);
+    cb_wait_front(cb_scale, SCALE_TILES);
+    cb_wait_front(cb_e4m3, CAST_PAGES);
     volatile tt_l1_ptr uint32_t* e4m3 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_e4m3));
     volatile tt_l1_ptr uint32_t* scale = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_scale));
     volatile tt_l1_ptr uint32_t* rope = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_rope));
@@ -87,10 +97,18 @@ void kernel_main() {
         }
         volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows + u * STRIDE);
         for (uint32_t b = 0; b < BLOCKS; ++b) {  // row u of block b: 128 bytes
+#ifdef HY4A_APPEND_STACK
+            for (uint32_t i = 0; i < 32; ++i) {
+                out[b * 32 + i] = e4m3[((8 * b + u) * 128) / 4 + i];
+            }
+            // (row 8 b + u, column 0) of the scale tile: face 2 (b / 2), its row 8 (b % 2) + u
+            out[128 + b] = scale[2 * (b >> 1) * (TILE32 / 16) + (8 * (b & 1) + u) * 16];
+#else
             for (uint32_t i = 0; i < 32; ++i) {
                 out[b * 32 + i] = e4m3[(b * BLOCK_PAGE + u * 128) / 4 + i];
             }
             out[128 + b] = scale[b * (TILE32 / 4) + u * 16];  // (row u, column 0) of the block's scale tile
+#endif
         }
         for (uint32_t t = 0; t < ROPE; ++t) {  // row u of rope tile t: columns 0..15 in face 0, 16..31 in face 1
             for (uint32_t h = 0; h < 2; ++h) {
@@ -107,6 +125,17 @@ void kernel_main() {
         const uint32_t keep = get_read_ptr(cb_keep);
         const uint32_t roped = get_read_ptr(cb_rope);
         for (uint32_t t = 0; t < PASS + ROPE; ++t) {  // (copies inside this core's L1, done by the NoC)
+#ifdef HY4A_APPEND_STACK
+            if (t < PASS) {  // pass tile t = 4 b + s: rows 8 b .. of kept tile s
+                for (uint32_t h = 0; h < 2; ++h) {
+                    noc_async_write(
+                        keep + (t & 3) * TILE16 + (2 * (t >> 3) + h) * (TILE16 / 4) + ((t >> 2) & 1) * (TINY / 2),
+                        get_noc_addr(keep_addr + t * TINY + h * (TINY / 2)),
+                        TINY / 2);
+                }
+                continue;
+            }
+#endif
             const uint32_t src = t < PASS ? keep + t * TILE16 : roped + (t - PASS) * TILE16;
             for (uint32_t h = 0; h < 2; ++h) {
                 noc_async_write(src + h * (TILE16 / 4), get_noc_addr(keep_addr + t * TINY + h * (TINY / 2)), TINY / 2);
@@ -114,9 +143,9 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
-    cb_pop_front(cb_keep, PASS);
+    cb_pop_front(cb_keep, KEEP_TILES);
     cb_pop_front(cb_rope, ROPE);
-    cb_pop_front(cb_scale, BLOCKS);
-    cb_pop_front(cb_e4m3, BLOCKS * 4);
+    cb_pop_front(cb_scale, SCALE_TILES);
+    cb_pop_front(cb_e4m3, CAST_PAGES);
     hy4l::stamp(4);
 }
