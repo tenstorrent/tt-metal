@@ -354,56 +354,59 @@ def _assert_t_inv_strict_lower_accurate(
     ), f"{context} t_inv strictly-lower max abs error {max_abs:.6f} exceeds {max_abs_threshold:.6f}"
 
 
-@pytest.mark.parametrize(
-    "case",
-    [_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE],
-    ids=lambda case: case.case_id,
-)
-def test_prepare_chunk_recurrence_contract_and_accuracy(
-    device: ttnn.Device,
-    case: _TestCase,
-) -> None:
-    output_bf16_mask = _PRODUCTION_OUTPUT_BF16_MASK
-    compute_kernel_config = _production_compute_config(device)
-    host_inputs = _case_host_inputs(case, seed=52797)
-    expected = _oracle(host_inputs, case.num_heads, output_bf16_mask)
-    inputs = _device_inputs(host_inputs, device)
+# The contract test's cases, which the accuracy and determinism tests run too, at the production output mask and
+# compute config.
+_CASES = {case.case_id: case for case in (_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE)}
 
-    reference_outputs = tuple(
+
+def _run_case(device: ttnn.Device, inputs: tuple[ttnn.Tensor, ...], case: str) -> tuple[ttnn.Tensor, ...]:
+    return tuple(
         _run(
             inputs,
-            case.num_heads,
-            output_bf16_mask=output_bf16_mask,
+            _CASES[case].num_heads,
+            output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=compute_kernel_config,
+            compute_kernel_config=_production_compute_config(device),
         )
     )
-    actual = tuple(ttnn.to_torch(output) for output in reference_outputs)
-    assert len(reference_outputs) == 7
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_prepare_chunk_recurrence_contract(device: ttnn.Device, case: str) -> None:
+    shape = _CASES[case]
+    inputs = _device_inputs(_case_host_inputs(shape, seed=52797), device)
+    snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in inputs)
+
+    outputs = _run_case(device, inputs, case)
+    assert len(outputs) == 7
+    heads_chunks = (shape.num_heads, shape.num_chunks)
     expected_shapes = (
-        (case.num_heads, case.num_chunks, CHUNK_SIZE, case.value_dim),
-        (case.num_heads, case.num_chunks, CHUNK_SIZE, case.key_dim),
-        (case.num_heads, case.num_chunks, CHUNK_SIZE, case.key_dim),
-        (case.num_heads, case.num_chunks, CHUNK_SIZE, CHUNK_SIZE),
-        (case.num_heads, case.num_chunks, case.key_dim, CHUNK_SIZE),
-        (case.num_heads, case.num_chunks, case.key_dim, 1),
-        (case.num_heads, case.num_chunks, CHUNK_SIZE, CHUNK_SIZE),
+        (*heads_chunks, CHUNK_SIZE, shape.value_dim),
+        (*heads_chunks, CHUNK_SIZE, shape.key_dim),
+        (*heads_chunks, CHUNK_SIZE, shape.key_dim),
+        (*heads_chunks, CHUNK_SIZE, CHUNK_SIZE),
+        (*heads_chunks, shape.key_dim, CHUNK_SIZE),
+        (*heads_chunks, shape.key_dim, 1),
+        (*heads_chunks, CHUNK_SIZE, CHUNK_SIZE),
     )
     input_addresses = {tensor.buffer_address() for tensor in inputs}
-    output_addresses = set()
-    for index, (output, shape) in enumerate(zip(reference_outputs, expected_shapes, strict=True)):
-        expected_dtype = ttnn.bfloat16 if output_bf16_mask & (1 << index) else ttnn.float32
-        assert output.dtype == expected_dtype
+    for index, (output, expected_shape) in enumerate(zip(outputs, expected_shapes, strict=True)):
+        assert output.dtype == (ttnn.bfloat16 if _PRODUCTION_OUTPUT_BF16_MASK & (1 << index) else ttnn.float32)
         assert output.layout == ttnn.TILE_LAYOUT
         assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-        assert tuple(output.shape) == shape
+        assert tuple(output.shape) == expected_shape
         assert output.buffer_address() not in input_addresses
-        output_addresses.add(output.buffer_address())
-    assert len(output_addresses) == 7
+    assert len({output.buffer_address() for output in outputs}) == 7
+    for name, snapshot, tensor in zip(("q", "k", "v", "g", "beta_logits"), snapshots, inputs, strict=True):
+        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"{name} immutability", bitwise=True)
 
-    _assert_outputs_accurate(expected, actual, context=f"{case.case_id} invocation 0")
-    for output in reference_outputs:
-        ttnn.deallocate(output)
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_prepare_chunk_recurrence_is_accurate(device: ttnn.Device, case: str) -> None:
+    host_inputs = _case_host_inputs(_CASES[case], seed=52797)
+    outputs = _run_case(device, _device_inputs(host_inputs, device), case)
+    expected = _oracle(host_inputs, _CASES[case].num_heads, _PRODUCTION_OUTPUT_BF16_MASK)
+    _assert_outputs_accurate(expected, tuple(ttnn.to_torch(output) for output in outputs), context=case)
 
 
 def _correlated_keys_inputs() -> tuple[tuple[torch.Tensor, ...], int]:
@@ -416,7 +419,7 @@ def _correlated_keys_inputs() -> tuple[tuple[torch.Tensor, ...], int]:
 _DETERMINISM_CASES = {
     **{
         case.case_id: (lambda case=case: (_case_host_inputs(case, seed=52797), case.num_heads), True)
-        for case in (_UNIT_TEST_CASE, _PRODUCTION_CASE, _WIDE_KEY_CASE)
+        for case in _CASES.values()
     },
     "correlated-keys": (_correlated_keys_inputs, False),
 }

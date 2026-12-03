@@ -290,7 +290,6 @@ def test_affine_exclusive_scan_contract(
     """An unsplit rank scans slot 0; a NaN tail slot must not reach the entry states."""
     batch_heads, groups_per_head, key_dim, value_dim = 2, 4, 32, 32
     host = _host_inputs(batch_heads, groups_per_head, key_dim, value_dim)
-    expected = _oracle(*host, batch_heads, groups_per_head)
     output_memory = ttnn.DRAM_MEMORY_CONFIG if placement == "interleaved" else ttnn.L1_MEMORY_CONFIG
     summaries_tt, state_tt = _device_inputs(host, device, summary_dtype, slots=slots, placement=placement)
     snapshots = tuple(ttnn.to_torch(tensor).clone() for tensor in (summaries_tt, state_tt))
@@ -302,55 +301,11 @@ def test_affine_exclusive_scan_contract(
     assert tuple(ttnn.to_torch(first).shape) == (batch_heads * groups_per_head, key_dim, value_dim)
     assert first.buffer_address() not in (summaries_tt.buffer_address(), state_tt.buffer_address())
 
-    actual = ttnn.to_torch(first)
-    assert_accurate(
-        expected, actual, name=f"{summary_dtype} exclusive entry states", pcc_threshold=0.999, nrmse_threshold=0.01
-    )
-    assert_accurate(
-        snapshots[1],
-        actual.reshape(batch_heads, groups_per_head, key_dim, value_dim)[:, 0],
-        name="exclusive first entry",
-        pcc_threshold=0.999,
-        nrmse_threshold=0.0006,
-    )
     after = ttnn.to_torch(summaries_tt)
     assert_equal(snapshots[0][0], after[0], name="head slot immutability", bitwise=True)
     if slots == 2:
         assert torch.isnan(after[1]).all(), "the NaN tail slot must stay untouched"
     assert_equal(snapshots[1], ttnn.to_torch(state_tt), name="initial_state immutability", bitwise=True)
-
-
-@pytest.mark.parametrize(
-    ("batch_heads", "groups_per_head", "key_dim", "value_dim", "summary_dtype", "placement"),
-    [
-        pytest.param(2, 1, 32, 32, ttnn.float32, "interleaved", id="bh2-g1-k32-v32-fp32-interleaved"),
-        pytest.param(2, 3, 32, 32, ttnn.bfloat16, "nd-sharded-l1", id="bh2-g3-k32-v32-bf16-nd-sharded-l1"),
-        pytest.param(3, 2, 32, 64, ttnn.float32, "height-sharded-l1", id="bh3-g2-k32-v64-fp32-height-sharded-l1"),
-    ],
-)
-def test_affine_exclusive_scan_shape_accuracy(
-    zero_actual_start,
-    device: ttnn.Device,
-    batch_heads: int,
-    groups_per_head: int,
-    key_dim: int,
-    value_dim: int,
-    summary_dtype: ttnn.DataType,
-    placement: str,
-) -> None:
-    host = _host_inputs(batch_heads, groups_per_head, key_dim, value_dim)
-    expected = _oracle(*host, batch_heads, groups_per_head)
-    device_inputs = _device_inputs(host, device, summary_dtype, slots=2, placement=placement)
-
-    output = _run(*device_inputs, groups_per_head, actual_start=zero_actual_start)
-
-    assert_accurate(
-        expected,
-        ttnn.to_torch(output),
-        name=f"{summary_dtype} shape-sweep exclusive entry states",
-        pcc_threshold=0.999,
-        nrmse_threshold=0.007,
-    )
 
 
 @pytest.mark.parametrize("summary_dtype", [ttnn.float32, ttnn.bfloat16])
@@ -381,20 +336,73 @@ def test_affine_exclusive_scan_is_deterministic(
     )
 
 
-@pytest.mark.parametrize("summary_dtype", [ttnn.float32, ttnn.bfloat16])
-def test_affine_exclusive_scan_unit_case_is_accurate(
-    zero_actual_start, device: ttnn.Device, summary_dtype: ttnn.DataType
-) -> None:
-    case = _UNIT_CASE
-    host = _host_inputs(case.batch_heads, case.groups_per_head, case.key_dim, case.value_dim, seed=1441)
-    device_inputs = _device_inputs(host, device, summary_dtype)
-    expected = _oracle(*host, case.batch_heads, case.groups_per_head)
-    output_tt = _run(*device_inputs, case.groups_per_head, actual_start=zero_actual_start)
-    output = ttnn.to_torch(output_tt)
-    assert_accurate(
-        expected, output, name=f"{summary_dtype} exclusive entry states", pcc_threshold=0.999, nrmse_threshold=0.01
-    )
-    ttnn.deallocate(output_tt)
+_DTYPES = {"fp32": ttnn.float32, "bf16": ttnn.bfloat16}
+
+# Per case: ((batch_heads, groups_per_head, key_dim, value_dim), input seed, summary dtype, slots, placement, output
+# memory, {output: NRMSE threshold}). The unit case and the contract test's placements in both summary dtypes, and a
+# shape sweep. "first entry" is the entry state of every head's first group, which must equal initial_state.
+_ACCURACY_CASES = {
+    **{
+        f"unit-{dtype_id}": (
+            (_UNIT_CASE.batch_heads, _UNIT_CASE.groups_per_head, _UNIT_CASE.key_dim, _UNIT_CASE.value_dim),
+            1441,
+            dtype_id,
+            1,
+            "interleaved",
+            None,
+            {"entry states": 0.01},
+        )
+        for dtype_id in _DTYPES
+    },
+    **{
+        f"{case}-{dtype_id}": (
+            (2, 4, 32, 32),
+            621,
+            dtype_id,
+            slots,
+            placement,
+            ttnn.DRAM_MEMORY_CONFIG if placement == "interleaved" else ttnn.L1_MEMORY_CONFIG,
+            {"entry states": 0.01, "first entry": 0.0006},
+        )
+        for case, (slots, placement) in _CONTRACT_PLACEMENTS.items()
+        for dtype_id in _DTYPES
+    },
+    **{
+        f"bh{shape[0]}-g{shape[1]}-k{shape[2]}-v{shape[3]}-{dtype_id}-{placement}": (
+            shape,
+            621,
+            dtype_id,
+            2,
+            placement,
+            None,
+            {"entry states": 0.007},
+        )
+        for shape, dtype_id, placement in (
+            ((2, 1, 32, 32), "fp32", "interleaved"),
+            ((2, 3, 32, 32), "bf16", "nd-sharded-l1"),
+            ((3, 2, 32, 64), "fp32", "height-sharded-l1"),
+        )
+    },
+}
+
+
+@pytest.mark.parametrize("case", list(_ACCURACY_CASES))
+def test_affine_exclusive_scan_is_accurate(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    shape, seed, dtype_id, slots, placement, output_memory, thresholds = _ACCURACY_CASES[case]
+    batch_heads, groups_per_head, key_dim, value_dim = shape
+    host = _host_inputs(*shape, seed=seed)
+    summaries_tt, state_tt = _device_inputs(host, device, _DTYPES[dtype_id], slots=slots, placement=placement)
+    output = _run(summaries_tt, state_tt, groups_per_head, memory_config=output_memory, actual_start=zero_actual_start)
+    entries = ttnn.to_torch(output)
+    expected = {"entry states": _oracle(*host, batch_heads, groups_per_head), "first entry": host[2]}
+    actual = {
+        "entry states": entries,
+        "first entry": entries.reshape(batch_heads, groups_per_head, key_dim, value_dim)[:, 0],
+    }
+    for name, threshold in thresholds.items():
+        assert_accurate(
+            expected[name], actual[name], name=f"{case} {name}", pcc_threshold=0.999, nrmse_threshold=threshold
+        )
 
 
 def test_affine_exclusive_scan_cache_hit_rebinds_fresh_tensors(

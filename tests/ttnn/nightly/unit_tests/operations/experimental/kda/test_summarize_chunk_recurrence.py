@@ -36,7 +36,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
-
 pytestmark = [
     run_for_blackhole(),
     pytest.mark.use_module_device({"l1_small_size": 24576}),
@@ -152,38 +151,6 @@ def test_summarize_chunk_recurrence_work_golden() -> None:
     assert sfpu == perf_model.SfpuOps()
 
 
-@pytest.mark.parametrize(
-    ("batch_heads", "num_chunks", "dim", "bf16_names"),
-    [
-        pytest.param(2, 1, 32, frozenset(), id="single-chunk-fp32"),
-        pytest.param(4, 3, 64, BF16_ALLOWED, id="three-chunk-all-allowed-bf16"),
-        pytest.param(8, 4, 32, frozenset({"v_beta", "kd", "final_decay"}), id="grouped-four-chunk"),
-    ],
-)
-def test_summarize_chunk_recurrence_contract_and_semantics(
-    zero_actual_start,
-    device: ttnn.Device,
-    batch_heads: int,
-    num_chunks: int,
-    dim: int,
-    bf16_names: frozenset[str],
-) -> None:
-    host_inputs = host_protocol(batch_heads, num_chunks, dim, dim, bf16_names=bf16_names, seed=811)
-    expected = pack_summary(*summary_oracle(host_inputs)).unsqueeze(0)
-    inputs = device_protocol(host_inputs, device)
-
-    first = assert_runtime_contract(
-        inputs,
-        lambda: [run_summary(inputs, actual_start=zero_actual_start)],
-        (expected,),
-        names=("summaries",),
-        dtypes=(ttnn.bfloat16,),
-        shapes=((1, batch_heads, dim, 2 * dim),),
-        nrmse_threshold=0.004,
-    )
-    assert_summary_reconstructs_state(host_inputs, *unpack_summary(ttnn.to_torch(first[0])[0]), nrmse_threshold=0.004)
-
-
 def _packed_oracle(host_inputs: Sequence[torch.Tensor]) -> torch.Tensor:
     return pack_summary(*summary_oracle(host_inputs)).unsqueeze(0)
 
@@ -274,7 +241,7 @@ def test_summarize_chunk_recurrence_subtraction_conditioning(
 
 # Per case: (batch_heads, num_chunks, dim, bf16 outputs, seed, whether the output is the ND-sharded L1 head and tail
 # placement). The regression case, the contract test's cases and the ND-sharded test's cases.
-_DETERMINISM_CASES = {
+_CASES = {
     "regression": (
         _REGRESSION_CASE.batch_heads,
         _REGRESSION_CASE.num_chunks,
@@ -289,17 +256,47 @@ _DETERMINISM_CASES = {
     "nd-sharded-l1-one-value-block": (4, 2, 32, frozenset(), 812, True),
     "nd-sharded-l1-value-blocks": (4, 2, 128, frozenset(), 812, True),
 }
+_CONTRACT_CASES = ("single-chunk-fp32", "three-chunk-all-allowed-bf16", "grouped-four-chunk")
+
+# NRMSE threshold per checked output and case. "summaries" is the packed output (an unsplit rank's tail slots hold the
+# identity), "affine_a"/"affine_b" the transform unpacked from its head slot, "reconstruction" the state it maps.
+_ACCURACY_CASES = {
+    "regression": {"affine_a": 0.005, "affine_b": 0.005, "reconstruction": 0.005},
+    **{case: {"summaries": 0.004, "reconstruction": 0.004} for case in _CONTRACT_CASES},
+    **{
+        case: {"summaries": 0.004, "reconstruction": 0.003}
+        for case in ("nd-sharded-l1-one-value-block", "nd-sharded-l1-value-blocks")
+    },
+}
 
 
-@pytest.mark.parametrize("case", list(_DETERMINISM_CASES))
-def test_summarize_chunk_recurrence_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
-    batch_heads, num_chunks, dim, bf16_names, seed, nd_sharded_l1 = _DETERMINISM_CASES[case]
-    inputs = device_protocol(host_protocol(batch_heads, num_chunks, dim, dim, bf16_names=bf16_names, seed=seed), device)
+def _case_inputs(device: ttnn.Device, case: str) -> tuple[tuple[torch.Tensor, ...], tuple[ttnn.Tensor, ...], dict]:
+    """Host and device protocol of a case, and its run_summary options."""
+    batch_heads, num_chunks, dim, bf16_names, seed, nd_sharded_l1 = _CASES[case]
+    host_inputs = host_protocol(batch_heads, num_chunks, dim, dim, bf16_names=bf16_names, seed=seed)
     options = (
         {"tail": True, "memory_config": group_summary_nd_sharded(device, 2, batch_heads, dim, dim)}
         if nd_sharded_l1
         else {}
     )
+    return host_inputs, device_protocol(host_inputs, device), options
+
+
+@pytest.mark.parametrize("case", _CONTRACT_CASES)
+def test_summarize_chunk_recurrence_contract(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    batch_heads, _, dim, *_ = _CASES[case]
+    inputs, options = _case_inputs(device, case)[1:]
+    assert_runtime_contract(
+        inputs,
+        lambda: [run_summary(inputs, actual_start=zero_actual_start, **options)],
+        dtypes=(ttnn.bfloat16,),
+        shapes=((1, batch_heads, dim, 2 * dim),),
+    )
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_summarize_chunk_recurrence_is_deterministic(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    inputs, options = _case_inputs(device, case)[1:]
     assert_deterministic(
         device,
         lambda: run_summary(inputs, actual_start=zero_actual_start, **options),
@@ -308,21 +305,31 @@ def test_summarize_chunk_recurrence_is_deterministic(zero_actual_start, device: 
     )
 
 
-def test_summarize_chunk_recurrence_regression_is_accurate(zero_actual_start, device: ttnn.Device) -> None:
-    host_inputs, inputs = _regression_protocol(device, seed=1441)
-    reference = [run_summary(inputs, actual_start=zero_actual_start)]
-    observed = unpack_summary(ttnn.to_torch(reference[0])[0])
-    for name, golden, output in zip(("affine_a", "affine_b"), summary_oracle(host_inputs), observed, strict=True):
-        assert_accurate(
-            golden.float(),
-            output.float(),
-            name=f"regression summary {name}",
-            pcc_threshold=0.999,
-            nrmse_threshold=0.005,
-        )
-    assert_summary_reconstructs_state(host_inputs, *observed, nrmse_threshold=0.005)
-    for output in reference:
-        ttnn.deallocate(output)
+@pytest.mark.parametrize("case", list(_ACCURACY_CASES))
+def test_summarize_chunk_recurrence_is_accurate(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    host_inputs, inputs, options = _case_inputs(device, case)
+    summaries = ttnn.to_torch(run_summary(inputs, actual_start=zero_actual_start, **options))
+    affine_a, affine_b = summary_oracle(host_inputs)
+    dim = affine_a.shape[-1]
+    identity = pack_summary(torch.eye(dim), torch.zeros(dim, dim)).expand(affine_a.shape[0], -1, -1)
+    expected = {
+        "summaries": torch.stack([pack_summary(affine_a, affine_b), identity][: summaries.shape[0]]),
+        "affine_a": affine_a,
+        "affine_b": affine_b,
+    }
+    observed = unpack_summary(summaries[0])
+    actual = {"summaries": summaries, "affine_a": observed[0], "affine_b": observed[1]}
+    for name, threshold in _ACCURACY_CASES[case].items():
+        if name == "reconstruction":
+            assert_summary_reconstructs_state(host_inputs, *observed, nrmse_threshold=threshold)
+        else:
+            assert_accurate(
+                expected[name].float(),
+                actual[name].float(),
+                name=f"{case} {name}",
+                pcc_threshold=0.999,
+                nrmse_threshold=threshold,
+            )
 
 
 def test_summarize_chunk_recurrence_cache_hit_rebinds_fresh_tensors(
@@ -549,30 +556,23 @@ def test_summarize_chunk_recurrence_production_performance(zero_actual_start, de
 def test_summarize_chunk_recurrence_nd_sharded_l1_output(zero_actual_start, device: ttnn.Device, dim: int) -> None:
     """The grouped placement: each group-head's head and tail rows form one L1 shard on its own core."""
     batch_heads, num_chunks = 4, 2
-    host_inputs = host_protocol(batch_heads, num_chunks, dim, dim, seed=812)
-    head = pack_summary(*summary_oracle(host_inputs))
-    # An unsplit rank has no tail segment, so every tail slot holds the identity.
-    tail = pack_summary(torch.eye(dim), torch.zeros(dim, dim)).expand(batch_heads, -1, -1)
-    inputs = device_protocol(host_inputs, device)
+    inputs = device_protocol(host_protocol(batch_heads, num_chunks, dim, dim, seed=812), device)
     output_memory = group_summary_nd_sharded(device, 2, batch_heads, dim, dim)
 
     first = assert_runtime_contract(
         inputs,
         lambda: [run_summary(inputs, memory_config=output_memory, actual_start=zero_actual_start, tail=True)],
-        (torch.stack([head, tail]),),
-        names=("summaries",),
         dtypes=(ttnn.bfloat16,),
         shapes=((2, batch_heads, dim, 2 * dim),),
         expected_memory_config=output_memory,
-        nrmse_threshold=0.004,
     )
     realized = first[0].memory_config()
     assert realized.memory_layout == ttnn.TensorMemoryLayout.ND_SHARDED
     assert list(realized.nd_shard_spec.shard_shape) == [2, 1, dim, 2 * dim]
     assert realized.nd_shard_spec.grid == output_memory.nd_shard_spec.grid
-    host = ttnn.to_torch(first[0])
-    assert_equal(tail.bfloat16(), host[1], name="ND-sharded tail identity", bitwise=True)
-    assert_summary_reconstructs_state(host_inputs, *unpack_summary(host[0]), nrmse_threshold=0.003)
+    # An unsplit rank has no tail segment, so every tail slot holds the identity.
+    tail = pack_summary(torch.eye(dim), torch.zeros(dim, dim)).expand(batch_heads, -1, -1)
+    assert_equal(tail.bfloat16(), ttnn.to_torch(first[0])[1], name="ND-sharded tail identity", bitwise=True)
 
 
 def test_summarize_chunk_recurrence_height_sharded_l1_output(zero_actual_start, device: ttnn.Device) -> None:
