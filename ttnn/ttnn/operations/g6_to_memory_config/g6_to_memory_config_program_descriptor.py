@@ -995,3 +995,274 @@ def patch_addresses(descriptor, src_address, dst_address):
     for kernel in descriptor.kernels:
         kernel.common_runtime_args[0] = src_address
         kernel.common_runtime_args[1] = dst_address
+
+
+# ---------------------------------------------------------------------------
+# General path (Refinement 7): every call the tile-grid regimes above do not take.
+# ---------------------------------------------------------------------------
+# A flat range of items, item = (logical row, output page of that row), split over the grid; each core reads its
+# items' source pages (or page segments) into cb_general_read and writes them out (kernels/g6_to_memory_config_general*).
+# Both sides are addressed through TensorAccessor page ids, so every placement the accessor knows is covered:
+# interleaved, legacy 2D sharded in either orientation, ND sharded; any rank; ROW_MAJOR or TILE; any dtype. A dtype
+# conversion (TILE) adds a compute kernel that copies cb_general_read (input format) into cb_general_write (target
+# format).
+
+GENERAL_READER = KERNEL_DIR / "g6_to_memory_config_general_reader.cpp"
+GENERAL_WRITER = KERNEL_DIR / "g6_to_memory_config_general_writer.cpp"
+GENERAL_COMPUTE = KERNEL_DIR / "g6_to_memory_config_general_compute.cpp"
+
+# Block knobs of the general path; every CB size and trip count derives from these.
+GENERAL_BLOCK_PAGES = 8  # pages per NoC barrier / CB handshake
+GENERAL_CB_BLOCKS = 2  # blocks in flight per CB (reads of block b + 1 overlap the writes of block b)
+GENERAL_CB_BUDGET_BYTES = 256 * 1024  # op CB bytes per core; the block shrinks (to 1 page) to fit it
+GENERAL_MAX_ROW_RANK = 8  # g6g::MAX_ROW_RANK
+GENERAL_CONVERT_FP32_DEST = False  # dtype conversion through a float32 DEST (rounds) instead of 16-bit (truncates)
+
+CB_GENERAL_READ = 0
+CB_GENERAL_WRITE = 1  # dtype conversion only; otherwise the writer drains CB_GENERAL_READ
+CB_GENERAL_SCRATCH = 2  # differing ROW_MAJOR page widths only
+
+_ELEMENT_BYTES = {
+    ttnn.bfloat16: 2,
+    ttnn.float32: 4,
+    ttnn.uint32: 4,
+    ttnn.int32: 4,
+    ttnn.uint16: 2,
+    ttnn.uint8: 1,
+}
+if hasattr(ttnn, "fp8_e4m3"):
+    _ELEMENT_BYTES[ttnn.fp8_e4m3] = 1
+
+
+def element_bytes(dtype):
+    if dtype in _ELEMENT_BYTES:
+        return _ELEMENT_BYTES[dtype]
+    raise ValueError(f"g6_to_memory_config: no ROW_MAJOR element size for {dtype}")
+
+
+def _round_up(value, multiple):
+    return (value + multiple - 1) // multiple * multiple
+
+
+def _row_geometry(tensor):
+    """(logical row dims, padded row dims, logical W units, padded W units, page units) of one side."""
+    shape, padded = list(tensor.shape), list(tensor.padded_shape)
+    if tensor.layout == ttnn.TILE_LAYOUT:
+        tile_h, tile_w = tensor.tile.tile_shape
+        shape = [1] * (2 - len(shape)) + shape
+        padded = [1] * (2 - len(padded)) + padded
+        logical_rows = shape[:-2] + [math.ceil(shape[-2] / tile_h)]
+        padded_rows = padded[:-2] + [math.ceil(padded[-2] / tile_h)]
+        return logical_rows, padded_rows, math.ceil(shape[-1] / tile_w), math.ceil(padded[-1] / tile_w), 1
+    shape = [1] * (1 - len(shape)) + shape
+    padded = [1] * (1 - len(padded)) + padded
+    page_units = tensor.buffer_page_size() // element_bytes(tensor.dtype)
+    return shape[:-1], padded[:-1], shape[-1], padded[-1], page_units
+
+
+def _row_dims(logical, in_padded, out_padded):
+    """Equal-rank row dims, outer dims merged while they are unpadded on both sides, at most GENERAL_MAX_ROW_RANK."""
+    rank = max(len(logical), len(in_padded), len(out_padded), 1)
+    logical = [1] * (rank - len(logical)) + list(logical)
+    in_padded = [1] * (rank - len(in_padded)) + list(in_padded)
+    out_padded = [1] * (rank - len(out_padded)) + list(out_padded)
+    for dims in (in_padded, out_padded):
+        if any(p < l for p, l in zip(dims, logical)):
+            raise ValueError(f"g6_to_memory_config: padded row dims {dims} smaller than the logical {logical}")
+    while len(logical) > GENERAL_MAX_ROW_RANK:
+        if logical[0] == in_padded[0] == out_padded[0] and logical[1] == in_padded[1] == out_padded[1]:
+            merged = logical[0] * logical[1]
+            logical, in_padded, out_padded = [merged] + logical[2:], [merged] + in_padded[2:], [merged] + out_padded[2:]
+        else:
+            raise ValueError(f"g6_to_memory_config: more than {GENERAL_MAX_ROW_RANK} padded row dims")
+    return logical, in_padded, out_padded
+
+
+def build_general_plan(input_tensor, output_tensor):
+    """Plan of the general path for this input / output pair (both allocated: page sizes come from the buffers)."""
+    if input_tensor.layout != output_tensor.layout:
+        raise ValueError("g6_to_memory_config: input and output layouts differ")
+    convert = input_tensor.dtype != output_tensor.dtype
+    tile = input_tensor.layout == ttnn.TILE_LAYOUT
+    if convert and not tile:
+        raise ValueError("g6_to_memory_config: a dtype conversion needs TILE layout")
+    in_logical, in_padded, w_units, in_w_padded, in_page_units = _row_geometry(input_tensor)
+    out_logical, out_padded, out_w_units, out_w_padded, out_page_units = _row_geometry(output_tensor)
+    if out_w_units != w_units or math.prod(in_logical) != math.prod(out_logical):
+        raise ValueError("g6_to_memory_config: input and output logical shapes differ")
+    logical, in_padded, out_padded = _row_dims(in_logical, in_padded, out_padded)
+
+    in_page_bytes = input_tensor.buffer_page_size()
+    out_page_bytes = output_tensor.buffer_page_size()
+    unit_bytes = 0 if tile else element_bytes(input_tensor.dtype)
+    if not tile and in_page_units != out_page_units and (in_page_bytes % unit_bytes or out_page_bytes % unit_bytes):
+        raise ValueError("g6_to_memory_config: ROW_MAJOR page sizes are not whole elements")
+    if not convert and in_page_units == out_page_units and in_page_bytes != out_page_bytes:
+        raise ValueError(f"g6_to_memory_config: page sizes {in_page_bytes} and {out_page_bytes} differ")
+
+    align = max(ttnn.get_dram_alignment(), ttnn.get_l1_alignment())
+    segmented = in_page_units != out_page_units
+    read_slot = _round_up(out_page_bytes if segmented else in_page_bytes, align)
+    write_slot = _round_up(out_page_bytes, align)
+    scratch_bytes = _round_up(align + min(in_page_bytes, out_page_bytes), align) if segmented else 0
+    per_page = GENERAL_CB_BLOCKS * (read_slot + (write_slot if convert else 0))
+    block_pages = max(1, min(GENERAL_BLOCK_PAGES, (GENERAL_CB_BUDGET_BYTES - scratch_bytes) // per_page))
+
+    items_per_row = math.ceil(w_units / out_page_units)
+    total = math.prod(logical) * items_per_row
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    grid_cores = [(x, y) for y in range(grid.y) for x in range(grid.x)]
+    num_cores = max(1, min(total, len(grid_cores)))
+    base, extra = divmod(total, num_cores)
+    core_items = {}
+    start = 0
+    for i, core in enumerate(grid_cores[:num_cores]):
+        n = base + (1 if i < extra else 0)
+        core_items[core] = (start, n)
+        start += n
+
+    rows_identity = lambda padded: int(padded == logical)  # noqa: E731
+    pad = GENERAL_MAX_ROW_RANK - len(logical)
+    return {
+        "regime": "general",
+        "convert": convert,
+        "segmented": segmented,
+        "ct_args": [
+            in_page_units,
+            out_page_units,
+            w_units,
+            items_per_row,
+            math.ceil(in_w_padded / in_page_units),
+            math.ceil(out_w_padded / out_page_units),
+            unit_bytes,
+            in_page_bytes,
+            out_page_bytes,
+            block_pages,
+            CB_GENERAL_READ,
+            CB_GENERAL_WRITE if convert else CB_GENERAL_READ,
+            CB_GENERAL_SCRATCH,
+            align,
+            len(logical),
+            rows_identity(in_padded),
+            rows_identity(out_padded),
+        ]
+        + [1] * pad
+        + list(logical)
+        + [1] * pad
+        + list(in_padded)
+        + [1] * pad
+        + list(out_padded),
+        "read_cb_bytes": GENERAL_CB_BLOCKS * block_pages * read_slot,
+        "read_slot": read_slot,
+        "write_cb_bytes": GENERAL_CB_BLOCKS * block_pages * write_slot if convert else 0,
+        "write_slot": write_slot,
+        "scratch_bytes": scratch_bytes,
+        "block_pages": block_pages,
+        "num_items": total,
+        "core_items": core_items,
+        "kernel_cores": core_rects(list(core_items)),
+        "l1_op_bytes": GENERAL_CB_BLOCKS * block_pages * (read_slot + (write_slot if convert else 0)) + scratch_bytes,
+    }
+
+
+def create_general_program_descriptor(plan, input_tensor, output_tensor, program_hash):
+    """One ProgramDescriptor of the general path; base addresses are common RT args 0 and 1 (patch_addresses)."""
+    core_ranges = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(sx, sy), ttnn.CoreCoord(ex, ey)) for sx, sy, ex, ey in plan["kernel_cores"]]
+    )
+    ct_args = (
+        list(plan["ct_args"])
+        + list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+        + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    )
+    common_args = [
+        input_tensor.buffer_address(),
+        output_tensor.buffer_address(),
+        input_tensor.buffer_aligned_page_size(),
+        output_tensor.buffer_aligned_page_size(),
+    ]
+    runtime_args = ttnn.RuntimeArgs()
+    for (x, y), (start, count) in plan["core_items"].items():
+        runtime_args[x][y] = [start, count]
+
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(GENERAL_READER),
+            core_ranges=core_ranges,
+            compile_time_args=ct_args,
+            runtime_args=runtime_args,
+            common_runtime_args=common_args,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(GENERAL_WRITER),
+            core_ranges=core_ranges,
+            compile_time_args=ct_args,
+            runtime_args=runtime_args,
+            common_runtime_args=common_args,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+
+    # A pure move leaves the CB format unread; a conversion's CBs carry the two dtypes the compute kernel unpacks
+    # and packs.
+    read_format = input_tensor.dtype if plan["convert"] else ttnn.uint32
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=plan["read_cb_bytes"],
+            core_ranges=core_ranges,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(
+                    buffer_index=CB_GENERAL_READ, data_format=read_format, page_size=plan["read_slot"]
+                )
+            ],
+        )
+    ]
+    if plan["segmented"]:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=plan["scratch_bytes"],
+                core_ranges=core_ranges,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=CB_GENERAL_SCRATCH, data_format=ttnn.uint32, page_size=plan["scratch_bytes"]
+                    )
+                ],
+            )
+        )
+    if plan["convert"]:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=plan["write_cb_bytes"],
+                core_ranges=core_ranges,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=CB_GENERAL_WRITE, data_format=output_tensor.dtype, page_size=plan["write_slot"]
+                    )
+                ],
+            )
+        )
+        # GENERAL_CONVERT_FP32_DEST False: the source unpacks to 16-bit source registers, so float32 -> bfloat16
+        # truncates the mantissa exactly as ttnn.to_memory_config does (measured: native truncates, a float32 DEST
+        # with unpack-to-DEST rounds to nearest even, one ulp off on ~half the values).
+        compute_config = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=GENERAL_CONVERT_FP32_DEST)
+        if GENERAL_CONVERT_FP32_DEST and input_tensor.dtype == ttnn.float32:
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[CB_GENERAL_READ] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            compute_config.unpack_to_dest_mode = modes
+        compute_runtime_args = ttnn.RuntimeArgs()
+        for (x, y), (start, count) in plan["core_items"].items():
+            compute_runtime_args[x][y] = [start, count]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(GENERAL_COMPUTE),
+                core_ranges=core_ranges,
+                compile_time_args=[CB_GENERAL_READ, CB_GENERAL_WRITE],
+                runtime_args=compute_runtime_args,
+                config=compute_config,
+            )
+        )
+
+    descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    descriptor.custom_program_hash = program_hash
+    return descriptor

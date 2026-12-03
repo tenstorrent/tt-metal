@@ -21,7 +21,6 @@ import pytest
 import torch
 import ttnn
 
-from ttnn.operations._op_contract import UnsupportedAxisValue
 from ttnn.operations.g6_to_memory_config import g6_to_memory_config, plan_of
 
 SEED = 42
@@ -361,13 +360,20 @@ def test_repeat_call_cache_and_determinism(device, case_id):
     _check_result(first, first_input, out_config)
 
 
-def test_refused_cells(device, expect_error):
-    # SUPPORTED equals TARGET and EXCLUSIONS is empty, so only a value outside TARGET is refused.
+def _assert_matches_native(ours, native):
+    assert tuple(ours.shape) == tuple(native.shape) and tuple(ours.padded_shape) == tuple(native.padded_shape)
+    assert ours.dtype == native.dtype and ours.layout == native.layout
+    assert ours.memory_config() == native.memory_config()
+    assert torch.equal(ttnn.to_torch(ours), ttnn.to_torch(native))
+
+
+def test_float32_cell_answered(device):
+    # Refinement 7: float32 was refused (outside the tile-grid regimes); the general path takes it.
     shape, in_memory, out_memory = CASES["Panoptic 11"]
     _skip_unless_grid_fits(device, in_memory, out_memory)
     float32_input = _make_input(device, shape, in_memory, dtype=ttnn.float32)
-    with expect_error(UnsupportedAxisValue, ANY_MESSAGE):
-        g6_to_memory_config(float32_input, _memory_config(out_memory))
+    out_config = _memory_config(out_memory)
+    _assert_matches_native(g6_to_memory_config(float32_input, out_config), ttnn.to_memory_config(float32_input, out_config))
 
 
 def test_validation_errors(device, expect_error):
@@ -381,6 +387,23 @@ def test_validation_errors(device, expect_error):
     with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
         g6_to_memory_config(host_tensor, out_config)
 
+    tt_input = _make_input(device, shape, in_memory)
+    # A shard height that is not a whole tile, and a grid too small for the shards: ttnn's own spec refuses both.
+    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
+        g6_to_memory_config(tt_input, _memory_config(out_memory, shard_shape=[16, 256]))
+    # 16 shards are needed; the first 8 single-core ranges hold only 8.
+    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
+        g6_to_memory_config(tt_input, _memory_config(out_memory, grid=out_memory["grid"][:8]))
+
+
+def test_former_refusals_answered(device):
+    # Refinement 7: ROW_MAJOR, a column-major target and rank 5 were refused; each now matches ttnn.
+    shape, in_memory, out_memory = CASES["Qwen 2058"]
+    _skip_unless_grid_fits(device, in_memory, out_memory)
+    out_config = _memory_config(out_memory)
+    torch.manual_seed(SEED)
+    torch_input = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+
     row_major_input = ttnn.from_torch(
         torch_input,
         dtype=ttnn.bfloat16,
@@ -388,17 +411,12 @@ def test_validation_errors(device, expect_error):
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
-        g6_to_memory_config(row_major_input, out_config)
+    rm_config = ttnn.L1_MEMORY_CONFIG
+    _assert_matches_native(g6_to_memory_config(row_major_input, rm_config), ttnn.to_memory_config(row_major_input, rm_config))
 
     tt_input = _make_input(device, shape, in_memory)
-    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
-        g6_to_memory_config(tt_input, _memory_config(out_memory, orientation=ttnn.ShardOrientation.COL_MAJOR))
-    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
-        g6_to_memory_config(tt_input, _memory_config(out_memory, shard_shape=[16, 256]))
-    # 16 shards are needed; the first 8 single-core ranges hold only 8.
-    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
-        g6_to_memory_config(tt_input, _memory_config(out_memory, grid=out_memory["grid"][:8]))
+    col_config = _memory_config(out_memory, orientation=ttnn.ShardOrientation.COL_MAJOR)
+    _assert_matches_native(g6_to_memory_config(tt_input, col_config), ttnn.to_memory_config(tt_input, col_config))
 
     rank5_input = ttnn.from_torch(
         torch.randn([1, 1, 16, 1, 256], dtype=torch.float32).to(torch.bfloat16),
@@ -407,11 +425,12 @@ def test_validation_errors(device, expect_error):
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
-        g6_to_memory_config(rank5_input, ttnn.L1_MEMORY_CONFIG)
+    _assert_matches_native(
+        g6_to_memory_config(rank5_input, ttnn.L1_MEMORY_CONFIG), ttnn.to_memory_config(rank5_input, ttnn.L1_MEMORY_CONFIG)
+    )
 
 
-def test_validation_error_col_major_input(device, expect_error):
+def test_col_major_input_answered(device):
     shape, in_memory, out_memory = CASES["Qwen 2124"]
     _skip_unless_grid_fits(device, in_memory, out_memory)
     torch.manual_seed(SEED)
@@ -426,5 +445,5 @@ def test_validation_error_col_major_input(device, expect_error):
         )
     except RuntimeError as exc:
         pytest.skip(f"ttnn cannot build a column-major sharded input here: {exc}")
-    with expect_error((ValueError, RuntimeError), ANY_MESSAGE):
-        g6_to_memory_config(col_major_input, _memory_config(out_memory))
+    out_config = _memory_config(out_memory)
+    _assert_matches_native(g6_to_memory_config(col_major_input, out_config), ttnn.to_memory_config(col_major_input, out_config))
