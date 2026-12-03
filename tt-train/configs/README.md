@@ -106,7 +106,7 @@ Device mesh and distributed training configuration.
 | `enable_ddp` | bool | false | Enable Distributed Data Parallelism |
 | `enable_tp` | bool | false | Enable Tensor Parallelism |
 | `enable_sp` | bool | false | Megatron sequence parallelism on top of TP: the residual stream is sharded along the sequence across the TP axis. Requires `enable_tp`; Llama only; read by `train.py` only |
-| `enable_cp` | bool | false | Enable Context Parallelism (C++ `nano_gpt`, and `examples/train/train.py` for llama) |
+| `enable_cp` | bool | false | Enable Context Parallelism (`examples/train/train.py`, llama only) |
 | `cp_sharding` | string | contiguous | CP sequence split: `contiguous` or `zigzag` (balances causal ring attention; needs `enable_cp`) |
 | `cp_reuse_forward_kv` | bool | false | Ring attention backward reuses the forward's K/V (costs 2 * (cp - 2) K-sized tensors per device; needs `enable_cp`) |
 
