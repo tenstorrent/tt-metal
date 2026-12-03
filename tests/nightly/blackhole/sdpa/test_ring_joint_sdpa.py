@@ -580,6 +580,7 @@ class RingJointSDPARuntime:
     worker_sub_device_id: object
     ccl_semaphore_handles: object
     compute_kernel_config: object
+    sub_device_manager_id: object = None
 
 
 def fence_persistent_buffers(mesh_device):
@@ -657,6 +658,7 @@ def open_ring_joint_sdpa_runtime(
             sdpa_compute_grid=(mesh_config.sdpa_cols, mesh_config.grid_rows),
             ccl_column=mesh_config.ccl_column,
             worker_sub_device_id=worker_sub_device_id,
+            sub_device_manager_id=sub_device_manager,
             ccl_semaphore_handles=create_global_semaphores(
                 mesh_device, ccl_sub_device_crs, 0, count=num_global_semaphores
             ),
@@ -10129,4 +10131,138 @@ def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
         realloc_hit = per_device(hit(all_c))
         assert_matches_fresh(realloc_hit, fresh_run(all_c, "reallocated"), "reallocated")
     finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+@pytest.mark.timeout(1800)
+def test_ring_joint_sdpa_cache_hit_after_trace_and_sub_device_change():
+    """A hit records each binding's runtime-arg slot once and keeps it across calls. Dispatch retargets those slots in
+    place: at the first enqueue, in a trace capture, and when cached command sequences are rebuilt. So the hits here
+    alternate the tensor sets around a trace capture + replay and around a switch to another sub-device manager and
+    back. Every output (the replay's too) must equal, byte for byte, a fresh-cache run of the same inputs."""
+    runtime = open_ring_joint_sdpa_runtime(
+        MESH_CONFIG, topology=Topology.Ring, trace_region_size=RING_JOINT_TRACE_REGION_SIZE
+    )
+    mesh_device = runtime.mesh_device
+    trace_id = None
+    try:
+        b, nh, d = 1, 4 * MESH_CONFIG.tp_size, 128
+        sq = 256 * MESH_CONFIG.sp_size
+        sp_dims, buf_dims = [None, None], [None, None]
+        sp_dims[runtime.sp_axis] = 2
+        if MESH_CONFIG.tp_size > 1:
+            sp_dims[runtime.tp_axis] = buf_dims[runtime.tp_axis] = 1
+        slot_dims = {"q": sp_dims, "k": sp_dims, "v": sp_dims, "buf_k": buf_dims, "buf_v": buf_dims}
+
+        def tensor_set():
+            return {
+                name: ttnn.from_torch(
+                    torch.randn(b, nh, sq, d),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh_device,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+                )
+                for name, dims in slot_dims.items()
+            }
+
+        torch.manual_seed(1234)
+        sets = {"A": tensor_set(), "B": tensor_set()}
+        fence_persistent_buffers(mesh_device)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+        )
+
+        def launch(name):
+            t = sets[name]
+            out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                t["q"],
+                t["k"],
+                t["v"],
+                None,
+                None,
+                None,
+                persistent_output_buffer_k=t["buf_k"],
+                persistent_output_buffer_v=t["buf_v"],
+                joint_strategy="rear",
+                logical_n=sq,
+                is_causal=False,
+                is_balanced=False,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                cluster_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                subdevice_id=runtime.worker_sub_device_id,
+                ccl_core_grid_offset=(runtime.ccl_column, 0),
+                use_column_major_ccl=True,
+            )
+            return out
+
+        def per_device(out):
+            return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(out)]
+
+        def run(name):
+            out = launch(name)
+            ttnn.synchronize_device(mesh_device)
+            return per_device(out)
+
+        fresh = {}
+        for name in sets:
+            mesh_device.disable_and_clear_program_cache()
+            mesh_device.enable_program_cache()
+            fresh[name] = run(name)
+        assert any(not torch.equal(x, y) for x, y in zip(fresh["A"], fresh["B"])), "sets A and B give equal outputs"
+
+        def check(got, name, label):
+            differ = [dev for dev, (x, y) in enumerate(zip(got, fresh[name])) if not torch.equal(x, y)]
+            assert not differ, f"{label}: devices {differ[:8]} differ from a fresh-cache run of set {name}"
+
+        def hit(name, label):
+            entries = mesh_device.num_program_cache_entries()
+            got = run(name)
+            assert mesh_device.num_program_cache_entries() == entries, f"{label} was not a program-cache hit"
+            check(got, name, label)
+
+        mesh_device.disable_and_clear_program_cache()
+        mesh_device.enable_program_cache()
+        check(run("A"), "A", "miss")
+        hit("B", "hit before the trace")
+
+        entries = mesh_device.num_program_cache_entries()
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        traced = launch("A")
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        assert mesh_device.num_program_cache_entries() == entries, "the trace capture was not a program-cache hit"
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        check(per_device(traced), "A", "trace replay")
+        hit("B", "hit after the trace capture")
+        hit("A", "second hit after the trace capture")
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        check(per_device(traced), "A", "trace replay after eager hits")
+        ttnn.release_trace(mesh_device, trace_id)
+        trace_id = None
+
+        full_grid = mesh_device.compute_with_storage_grid_size()
+        crs = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_grid.x - 1, full_grid.y - 1))}
+        )
+        other = mesh_device.create_sub_device_manager([ttnn.SubDevice([crs])], 0)
+        mesh_device.load_sub_device_manager(other)
+        mesh_device.load_sub_device_manager(runtime.sub_device_manager_id)
+        mesh_device.set_sub_device_stall_group([runtime.worker_sub_device_id])
+        mesh_device.remove_sub_device_manager(other)
+        hit("B", "hit after a sub-device manager change")
+        hit("A", "second hit after a sub-device manager change")
+    finally:
+        if trace_id is not None:
+            ttnn.release_trace(mesh_device, trace_id)
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
