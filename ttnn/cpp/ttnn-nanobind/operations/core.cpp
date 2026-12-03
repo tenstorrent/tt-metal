@@ -411,13 +411,23 @@ void py_module(nb::module_& mod) {
         nb::arg("cq_id") = nb::none(),
         nb::call_guard<nb::gil_scoped_release>(),
         R"doc(
-        Copies host buffers into whole pages of an interleaved device tensor's shards, one region per write:
-        ``writes`` is a list of ``(mesh_coordinate, byte_offset, buffer)``, where ``buffer`` is a contiguous CPU
-        array (numpy or torch) whose bytes go to that device's shard at ``byte_offset``. Offset and size must be
-        multiples of the page size (one row of a ROW_MAJOR tensor). The buffers are copied into
-        the command queue before this returns, so they can be released right after, also when ``blocking`` is false.
-        It never waits for queued device work, unless one device's writes do not fit in its command queue's free
-        space: then it waits until the device frees enough of it.
+        Copies host buffers into page-aligned regions of an interleaved device tensor, per device.
+
+        Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. Offset and size
+        must be whole pages (one row of a ROW_MAJOR tensor, one tile of a TILE tensor: TILE data must already be
+        tilized), the region must fit inside that device's part, and the coordinate must be one of the tensor's
+        devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
+        buffers are copied into the command queue before this returns, so they can be released right after. With
+        ``blocking`` false it never waits for queued device work, unless one device's writes do not fit in its command
+        queue's free space: then it waits until the device frees enough of it.
+
+        Args:
+            device_tensor (ttnn.Tensor): the interleaved device tensor to write into.
+            writes (List[Tuple[ttnn.MeshCoordinate, int, numpy.ndarray | torch.Tensor]]): ``(mesh_coordinate, byte_offset, buffer)`` per region; each buffer is a contiguous CPU array.
+
+        Keyword Args:
+            blocking (bool, optional): Defaults to `False`. True waits for the whole command queue, not only these writes.
+            cq_id (int, optional): the command queue. Defaults to `None` (the current one).
         )doc");
 
     mod.def(
