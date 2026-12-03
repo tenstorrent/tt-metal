@@ -2055,3 +2055,52 @@ tasks:
   brief:
     prior_work: CU.3
     details: Gate only, on the tree after CU.3. A failure goes to the overseer.
+- id: PM.1
+  title: 'OWNER 2026-12-03 perf: mhc_post''s FFN_FEED fabric port cores (2-4 of the 110-core matmul grid) move to column 11, outside the matmul grid, so the residual merge / norm (matmul work) gets all 110 cores; re-tune mhc_post''s unit split / the stats
+    matmul for 110 cores if needed'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      FFN_FEED_PORTS: grid
+    change:
+      FFN_FEED_PORTS: beyond
+  deps:
+  - CU.3P
+  paths:
+  - ttnn/ttnn/bringup/mhc_post_ttnn
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PM.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_decoder_skip_decode.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_outside_history.py && BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_POS=51200,262144,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      contract_checks_failed*: == 0
+      determinism_max_abs_diff*: == 0
+      err_final_hidden*: <= limit
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      top5_overlap*: '>= limit'
+      outside_history_max_abs_diff*: == 0
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/P1.6d_report.md (''Left for the owner'': mhc_post feed ports, est. 2-3 days); ttnn/ttnn/bringup/mhc_post_ttnn/CHANGELOG.md (P.36 feed_output: ''Ports: the grid''s last 2 L cores''; P.83 fast; PB.8 v2), README.md; tt/ffn_feed.py,
+      tt/mhc.py (feed kwargs), tt/cores.py worker_cores; the ccl_beyond_grid fork option as the model for cores beyond the matmul grid (rule 18: data movement may use 120 cores, matmul at most 110).'
+    details: 'Today the attn_residual mhc_post runs on the capped 11 x 10 grid; with FFN_FEED its 2 x FFN_FEED_LINKS port cores (fabric reader / sender only, no matmul) are the grid''s last cores, so the merge / norm units split over 106-108 cores. Add
+      a fork option (Setting FFN_FEED_PORTS = grid (today) | beyond, CALL-TIME if the op allows, listed in bringup/hooks.py batch_call_settings) that places the port cores on column 11 (the same logical cores on every chip; fabric channel table, semaphores,
+      the port landing word / flag pages and the MoE head''s arrival contract follow) and splits the units over all 110 matmul-grid cores. Then re-tune what the new core count changes (the unit split / W segments, the stats matmul''s per-core blocks; the
+      fast / v2 paths'' constraints such as RT <= grid rows and port-free column segments) and measure at op level first (attn_residual call, slowest chip, both ports values), then the model A/B. Bit-identical outputs preferred; if the new split changes
+      values (partial-sum grouping), say so and the accuracy gates decide. Owner rules: at most 110 cores run matmul at once (the port cores do no matmul); Python-built programs are native C++; do not touch the MoE beyond its feed arrival contract if that
+      must follow the ports. Packed / 8192 must keep working (the feed runs there too): run the packed fast tier and strict no-rebuild once on the change (BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      ... tests/packed/test_packed_fast_tier.py and tests/test_no_rebuild.py with NO_REBUILD_PACKED_STRICT=1). No fork regression suites on the 8x4. Kill it (report, no change) if the op is not faster.'

@@ -1827,3 +1827,6 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - Next: CU.3 (dead code), CU.3P.
 
 ## 05:26 UTC: CU.3 PASS (c8e0333d281): dead code deleted (62 files, +1507 / -2410), 5120 bit-identical (91 compared), determinism 0, contract 0; REMOVED.md +21 rows. Next: CU.3P.
+
+## 06:05 UTC: CU.3P PASS (abfde961ac4): 8192 bit-identical, packed fast tier, strict no-rebuild, deep leakage sweep. Chain done.
+- Applied PM.1 (mhc_post port move, perf pick, deps CU.3P) from the pending patch; validate clean. Pages: dead-code / broken-test items and the sparse_sdpa line removed. Pushing both names (owner), then resume --until PM.1.
