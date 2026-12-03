@@ -766,6 +766,9 @@ class RowParallelLinear(Module):
         output and uses the barrier semaphore) rather than pinning a pair per length.
         """
         if (self.ccl_manager.axis_topology(self.mesh_axis) if topology is None else topology) != ttnn.Topology.Ring:
+            if topology is not None or num_links is not None:
+                msg = "topology / num_links override the fused op only, which is Ring only"
+                raise ValueError(msg)
             output = self.forward(
                 x, compute_kernel_config=compute_kernel_config, use_persistent_buffer=use_persistent_buffer, dtype=dtype
             )
