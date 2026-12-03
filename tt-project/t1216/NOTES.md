@@ -1,0 +1,59 @@
+# Task #1216: HyperFlow 8 on base H3 in an 8-clip start-frame chain on blx04
+
+Question: chained the way a live stream chains clips, does HyperFlow's detail run away clip over clip as LightX2V's
+does (the chat agent's LightX2V row on the same chain: 1.40 2.02 2.61 3.31 3.84 4.52 4.67 5.24)?
+No code lands from this task (renders, measures, notes only).
+
+## Where things are
+- Result folder: /home/smarton/fasth3/private/hyperflow-chain8/ (RULE.txt written 02:28 PST 12-03 before any clip,
+  sha256 3cdc22c3e0a1...; STATE.txt rewritten after each job by state1216.sh; d-rows.txt/json; clips/).
+- Data folder: /home/smarton/fasth3/data/t1216 (machine change 7147, undo `rm -rf` of it): tree copy of ltx-rt
+  51a4e808fa4c, link folders to the converted weights, kernel cache copied from task #1203's, out/hfhc/ the clips.
+- Chain: `ttp detach hfchain` in run 4447 -> chain1216.sh hfc hfhc <plan k1..k8> - 6 (at most 6 jobs, cap 6).
+  State hfc.state, results hfc.results, job ids hfc.ran, log hfc.log.
+- Jobs: 396 submitted 02:34 PST 12-03 (first submit try was refused: the copied submit script had lost its
+  executable bit; fixed, the chain's own retry submitted it).
+
+## Settings (W)
+- Leaf: the merged HyperFlow v1.0 leaf `transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`
+  (TP4_0_SP8_1_mesh4x8_bf16), task #1136's converted leaf, the file serving's cache holds for h3-hyperflow; reached
+  through our own link folder. Adapter file /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors.
+  Nothing was built.
+- Tree: ltx-rt 51a4e808fa4c (the head task #1203 ran), build of worktrees/t1140-land.
+- Request: start frame only (ex4 first.jpg, cover-cropped as serving does), 10 s (243 frames), 1344x768, 8 forwards
+  (asked steps 9), seeds 44..51, ex4's prompt.
+- Speed defaults, each named:
+  - Sol-Attn: OFF (H3_SOL_ATTN=0, as serving's OFF_ENV sets for adapter modes; the card has it off by default).
+  - LoFi ring matmuls: OFF with it (they run only under a Sol schedule).
+  - Low-res first steps: OFF (MINIMAX_H3_LOWRES_STEPS=0, as serving sets).
+  - Step cache: OFF (the tree's default: no table entry for this file; serving sets no switch for adapter modes).
+  - Matmul fidelity switches (QKV, AGMM, FF-up, SDPA): unset, the tree's defaults (serving sets them only for
+    10Eros-Max V1 modes).
+  - Dynamic length: 0 (fixed 10 s shape); traced forward on (LTX_TRACED=1), as serving.
+  - VAE encoder float32 (the driver fails at load otherwise); H3_VAE_ENCODER_BF16 unset.
+- Card against serving: card 8 steps -> serving 8 forwards (same); card video shift 12, audio shift 3 -> serving
+  12 and 3 (same); the gate and the 9-point sigma grid are read from the file's header and applied as written (the
+  pipeline refuses another step count or shift; the gate value is in the job log's `hyperflow:` line); card Sol-Attn
+  optional and off by default -> serving off (same). No difference found between the card and what serving runs.
+
+## How the chain is made
+- Clip k (seed 43 + k) starts, for k > 1, from clip k-1's last frame as a stream client gets it: serving's frame-0
+  pin on the lossless frames (h3.py pin_first_frame, 8-frame cosine hand-off), the served encode (x264 veryfast
+  crf 17, yuv420p BT.601 limited, 24 fps) kept as <name>.served.mp4, and that file's last frame (242) decoded by
+  ffmpeg to <name>.last.png (drive_t1216.py client_last_frame; about 5.5 s of host time per clip).
+- Difference from the chat agent's chain (chat-run/chain8.sh): that one took frame 240 of the served file (which had
+  245 frames with its stream's extra frames); ours takes the true last frame, 242, as the spec says. D at frame 240
+  is in d-rows.txt beside it.
+- CPU check of client_last_frame on task #1203's clip lxhc-...-k1: 243 frames in the mp4, the decoded last frame is
+  the lossless last frame (luma rms 1.9 against 4.3 for frame 240).
+
+## Measure
+- dstat1216.py copies chat-run/chainstat.py's D (variance of the 4-neighbour Laplacian, ffmpeg grey 672x384, share
+  of the first picture's). Check: it reads the chat's LightX2V clips 1, 4, 8 as 1.40, 3.31, 5.24 (the chat's figures).
+- Flicker windows, stills and the difference-video page: measure1216.py (copy of #1203's; `clips_mp4` assumes 4
+  clips: adapt to 8 before use).
+
+## Next step
+- When probe1216.sh 4 passes (4 clips kept) or the chain ended: read STATE.txt/d-rows.txt, make the stills of clips
+  1, 4 (and 8 when kept) beside the start picture, look, the page, flicker; then the answer by RULE.txt.
+- If clips 5..8 are still to come: wait on `probe1216.sh 8`.
