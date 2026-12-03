@@ -97,13 +97,15 @@ def _dev(t, r, c):
 class _D:
     """rel7's side, standalone: the paged pool + the key owners' decode key slabs (production layout)"""
 
-    def __init__(self, md):
+    def __init__(self, md, maxseq=None, layers=None, head_pos=None, pages=None):
+        maxseq, layers = maxseq or MAXSEQ, list(layers or LAYERS)
+        head_pos = head_pos or HEAD_POS
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import PagedKVPool
 
         self.md, self.U = md, U
-        pages_user = -(-(MAXSEQ + 128) // 128)
+        pages_user = -(-(maxseq + 128) // 128) if pages is None else int(pages)
         self.pool = PagedKVPool(
-            md, U, U * pages_user + 64, max(LAYERS) + 1, MAXSEQ + 128, ring_rows=RING, dtype=ttnn.fp8_e4m3
+            md, U, U * pages_user + 64, max(layers) + 1, maxseq + 128, ring_rows=RING, dtype=ttnn.fp8_e4m3
         )
         B = R_ * U
         # other users first, interleaved: the user's pages are scattered (not 0, 1, 2, ...)
@@ -115,13 +117,13 @@ class _D:
             self.pool.grow(b, 900)
         self.index_owner = {}
         for L in (2, 8, 14, 20):
-            if L not in LAYERS:
+            if L not in layers:
                 continue
             ratio = 1 if L == 20 else 2
-            n_alloc = -(-(MAXSEQ // ratio + 32) // 32) * 32
+            n_alloc = -(-(maxseq // ratio + 32) // 32) * 32
             n_alloc = -(-n_alloc // (32 * C_)) * (32 * C_)
             nl = n_alloc // C_
-            n_head = min(n_alloc, -(-(HEAD_POS // ratio + 32) // 32) * 32)
+            n_head = min(n_alloc, -(-(head_pos // ratio + 32) // 32) * 32)
             kc = ttnn.from_torch(
                 torch.zeros(B, C_, nl, 128),
                 device=md,
@@ -339,3 +341,56 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     sb.free()
     store.free()
     assert ok, res
+
+
+# ==================================================================================================== G1b: per-chunk cost in the in-process driver
+TUSER = int(os.environ.get("PSTORE_TUSER", "7"))
+TMAXSEQ = int(os.environ.get("PSTORE_TMAXSEQ", "1044480"))
+IDS_DIR = os.environ.get("P7_IDS_DIR", "/mnt/tt-data/ssinghal/dsv4-logs/program/relpf/p7demo/prompts/ids")
+GEOM = os.environ.get("P7_GEOM", "/mnt/tt-data/ssinghal/dsv4-logs/program/relpf/p7demo/prompts/geometry_b8.json")
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [pytest.param((R_, C_), _params(), id=f"time-{R_}x{C_}")], indirect=["mesh_device", "device_params"]
+)
+@pytest.mark.timeout(7200)
+def test_p_store_time(mesh_device, device_params, monkeypatch):
+    """PInProc (P7_P_LAYERS, default 21 under DS41_DECODER_SKIP=decode) on prompt u<PSTORE_TUSER> at cap = floor512(n - 2560), one boot:
+    'store' = prefill_store (DS41_STORE=paged: the store's writes, no export, no per-chunk sync, ids from the request), 'noexp' = today's driver
+    with P7_P_NOEXPORT=1 + ids from the request (audit-p H1 'both' = 73.1 ms/chunk [M]): the difference is the store's per-chunk cost.
+    The rel7 side is standalone (pool + production-layout key slabs at TMAXSEQ, one user); P7_P_PASSES-like order store, noexp, store."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+    from pf_two_node.p7_inproc import PInProc
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_IDS_CALLER", "1")
+    os.makedirs(OUT, exist_ok=True)
+    ids = np.load(os.path.join(IDS_DIR, f"u{TUSER}.npy")).astype(np.int64)
+    cap = max((ids.size - 2560) // 512 * 512, 512)
+    geom = json.load(open(GEOM))
+    P = PInProc(mesh_device, nslot=1, max_seq=TMAXSEQ)
+    settings.refresh()
+    d = _D(mesh_device, maxseq=TMAXSEQ, layers=list(range(P.n_layers)), head_pos=32768, pages=-(-(cap + 256) // 128))
+    store = PS.PagedPStore(d, chunk_sizes=(P.chunk,))
+    res = dict(user=TUSER, n=int(ids.size), cap=cap, chunk=P.chunk, layers=P.n_layers, passes={})
+    warm = min(cap, 3 * P.chunk)
+    t = P.prefill_store(7399, ids[: warm + 1], warm, store, user=USER)
+    logger.info(f"PSTORE_TIME warm-up {t}")
+    for name in ("store", "noexp", "store2"):
+        if name == "noexp":
+            monkeypatch.setenv("DS41_STORE", "slab")
+            monkeypatch.setenv("P7_P_NOEXPORT", "1")
+            settings.refresh()
+            tm = P.prefill(7400, ids[: cap + 1], cap, lambda fr: None, geom, slot=0)
+            monkeypatch.setenv("DS41_STORE", "paged")
+            monkeypatch.delenv("P7_P_NOEXPORT")
+            settings.refresh()
+        else:
+            tm = P.prefill_store(7400, ids[: cap + 1], cap, store, user=USER)
+        tm["ms_per_chunk"] = round(1e3 * tm["compute_s"] / tm["chunks"], 2)
+        res["passes"][name] = tm
+        logger.info(f"PSTORE_TIME {name}: {tm}")
+    json.dump(res, open(os.path.join(OUT, f"pstore_time_u{TUSER}.json"), "w"), indent=1, default=str)
+    logger.info(f"PSTORE_TIME_RESULT {json.dumps({k: v['ms_per_chunk'] for k, v in res['passes'].items()})} chunks {res['passes']['store']['chunks']}")
+    store.free()
