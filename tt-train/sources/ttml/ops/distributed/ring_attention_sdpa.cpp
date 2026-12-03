@@ -605,7 +605,7 @@ void warn_once_if_unbalanced(const RingSpec& ring, AttentionMaskType mask_type) 
         log_warning(
             tt::LogAlways,
             "Causal ring attention with contiguous CP sharding: the last device in the ring does the most work and the "
-            "others wait. Zig-zag CP sharding (device_config.cp_sharding: zigzag) balances it and is faster at long "
+            "others wait. Zig-zag CP sharding (ContextParallelConfig::sharding) balances it and is faster at long "
             "local sequences; at short ones, where the pass is host-bound, contiguous can be faster.");
     });
 }
