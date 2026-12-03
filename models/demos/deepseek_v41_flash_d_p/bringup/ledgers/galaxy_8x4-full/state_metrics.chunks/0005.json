@@ -3145,6 +3145,10 @@
   "steady_tok_s_p524288_tagentic_cc": 71309.2,
   "steady_tok_s_p786432_tagentic_cc": 66666.7
  },
+ "PK.1": {
+  "selftest_failed": 0,
+  "selftest_passed": 13
+ },
  "PK8.1": {
   "cross_branch_compared_8192": 91,
   "cross_branch_mismatch_8192": 0,

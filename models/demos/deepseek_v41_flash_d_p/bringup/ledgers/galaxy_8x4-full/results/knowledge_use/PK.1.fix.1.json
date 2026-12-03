@@ -1,0 +1,76 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "rt-summed device of gather-hide chunks treated as unreliable: attribution by (layer, op) with walls as the judge; explains 1x8k +1.7 ms device but -2.6 ms wall at 1M; no device-profiler run",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-339",
+   "how": "MOE_HEAD_ORDER=free's purpose (placement-independent bits) bounds the proposed fix: fuse the move rather than drop the order; source order kept as a timing-only A/B side",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-327",
+   "how": "~50 us a ttnn call used to price the per-segment extra calls (684 -> 787 -> 895) in the host part of the per-segment table",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-452",
+   "how": "the per-history index-key decodes / packs classed inherent (n histories of h rows) in section 4, not as packed overhead",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the single ladder (test_skip_positions) runs a private state, not the serving single path; its numbers under-report a served single chunk (now DS41-481)",
+  "sparse_sdpa time depends on the history buffer's capacity at short context (now DS41-482)",
+  "the cost of MOE_HEAD_ORDER=free on packed chunks (now DS41-483)",
+  "a one-segment packed chunk takes no gather engine (now DS41-484)",
+  "SINGLE_GATHER_ENGINE_MIN_HIST's note (1M +2.00 ms wall with the engine at 8192) did not reproduce with real 1M history: engine off -2.2 / -2.4 ms wall, device +0.8 / +2.1 (PK.1 section 5)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: no kernel, fork, weight or padding touched (tests/perf probe and report)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "done",
+   "evidence": "every table and A/B in results/PK.1_report.md carries 4x2k, 4x1792s and 8x1k (plus 1x8k, 2x4k)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "every case measured steady AND resumed (write_start = start + 128) at 51200 and 1024000; tables for both kinds"
+  }
+ ],
+ "cited_only": [
+  "DS41-481",
+  "DS41-484"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PK.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T21:23:53",
+  "head": "cf295ecbd1b",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PK.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_pk1_single_vs_packed.py"
+  ]
+ }
+}

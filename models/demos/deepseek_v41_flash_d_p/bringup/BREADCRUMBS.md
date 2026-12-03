@@ -2583,3 +2583,31 @@
     and `python -m models.demos.common.bringup.orchestrator measure --task NB.1`.
 - Not done (brief: no fork regression suites): the source-test baseline. tests/source.yaml lists the stock fabric
   suite without test_metadata_traced, for F.1 to record.
+
+## PK.1 (fix role, investigation, OWNER 2026-12-03): 1x8k vs one 8192 request on the single path, op by op
+
+- No model change. Probe: tests/perf/test_pk1_single_vs_packed.py (BATCH_SHARED, through the resident runner; one
+  device open, one model load, three passes, ~18 min of device time in all). Report: results/PK.1_report.md. Raw
+  json: /scratch/dnijemcevic/pk1/profile*.json (analysis scripts /scratch/dnijemcevic/pk1/an/).
+- Full 21-layer load needed: the question is the whole chunk's per-layer ops at 51k / 1M histories (the gate shape);
+  one load served every pass.
+- Cases: single_priv (PL.3's single ladder loop over a private new_state), single_slot (runtime._run over slot 0, the
+  serving entry without acks), 1x8k / 2x4k / 4x2k / 4x1792s / 8x1k (ladder harness chunks). Every call tagged with its
+  layer (model.layer wrapped), so ops match by (layer, op) whatever the sections say.
+- Findings:
+  - Most of PL.3's gap is the single ladder's private state (DS41-481 / DS41-482): the served single path is +1.9..3.5
+    ms device (unwritten history) and +5..10 ms wall over it.
+  - Against the served single path, 1x8k is +0.7..2.5 ms device and -0.1..-4.1 ms wall. Two items:
+    - MOE_HEAD_ORDER=free's extra TP all_to_all a layer: ~1 ms, every packing (DS41-483).
+    - At >= 393216, whole-mesh history gathers without a gather engine (DS41-484).
+  - PL.3's section labels: the one-segment path runs attention inside q_a's override; indexer_topk stays open over the
+    next attention ops.
+- K-83 applied: rt-summed device overstates chunks with gather-hide regions; walls are the judge. No device-profiler
+  run (another device open).
+- Gotchas:
+  - `_env_list` returns the default for an empty value: use PK1_CPROF=none to skip the cProfile.
+  - PK1_FILL at 1M with 8 slots takes ~125 s (1116 chunks at ~0.11 s).
+  - With real 1M history every path's wall - device rose 5-9 ms with device flat; not traced to the model's Python
+    (cProfile: ttnn dispatch and sync rose). Open.
+- Per-chunk values touched (rule 20): none (no model code changed).
+- Re-run: see the report's "Re-run" (PL.3's packed env + PK1_* vars, submitted to the resident runner).
