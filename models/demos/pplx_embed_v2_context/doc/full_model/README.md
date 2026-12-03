@@ -73,8 +73,10 @@ Metrics over every returned vector: min cosine of the projected float vectors (`
 min cosine of the int8 vectors, fraction of int8 values exactly equal, max abs int8 difference.
 Bar: both cosines >= 0.99. TT s = device forward time of the call (first call of a shape includes
 program compile), HF s = HF CPU fp32 wall time of the same encode call. The page_800x1100 image is
-rendered from this folder's README, so its numbers move when the README changes; the table holds
-the final run (`$PPLX_RUN/p3/logs/suite_final.log`), the other rows are identical in both runs.
+rendered from frozen text (`reference/page_800x1100.txt`: the words this folder's README put on the
+page at P3), so README edits no longer change the image, its HF cache keys or these numbers. The
+table holds the P3 final run (`$PPLX_RUN/p3/logs/suite_final.log`), whose page image is
+pixel-identical to the frozen one (fingerprint 9959c646c285).
 
 | Case | vectors | min cos float | min cos int8 | int8 exact | max diff | ranking | TT s | HF s |
 |---|---|---|---|---|---|---|---|---|
@@ -101,6 +103,14 @@ cosine of the text stack (inferred: the GDN kernel's position-growing error, P1b
 long documents were measured while device jobs ran on the same host (CPU contention); HF max RSS at
 262144: 32.8 GB.
 
+Re-check after rebasing onto main 97dc437ab8 (measured 2026-12-02, `$PPLX_RUN/p3r/logs/model_long.log`):
+min cos float / int8 = 0.999911 / 0.999846 (8192), 0.999384 / 0.998860 (32768), 0.996674 / 0.996000
+(131072, worst chunk [23530, 23570)), 0.995910 / 0.995721 (262144, worst chunk [149267, 149283)).
+The long documents are cut from a corpus that includes this repo's `tech_reports/*.md`
+(`reference/hf_reference._corpus_text`); main changed some of those files, so the 262144 document
+text differs from the one in the table above (its HF reference was regenerated; inferred from the
+cache miss and the changed files), while 8192-131072 reused the cached references.
+
 README scores (normalized int8, query "What drives scientific breakthroughs?"):
 contextual TT [0.4681, 0.5234, 0.5567, 0.3512, 0.3832] vs HF [0.4677, 0.5230, 0.5563, 0.3507, 0.3829];
 non-contextual TT [0.4123, 0.4831, 0.5573, 0.3571, 0.4669] vs HF [0.4118, 0.4822, 0.5558, 0.3562, 0.4671];
@@ -114,8 +124,26 @@ reach 0.00221 (int8) and 0.00113 for the unquantized projected vectors (7 discor
 (Final run, `suite_final.log`; an earlier run before the README edit, which re-renders the test
 page, gave 13 and 6.)
 These are near-ties between neighbouring bands of the same image within the model's residual error
-(per-band cosine >= 0.99994); the test asserts page ranking and top band, and logs the discordant
-pair count.
+(per-band cosine >= 0.99994). On main 97dc437ab8 (frozen page, same image): 8 of 2175 pairs
+discordant, max HF gap 0.00102, max |TT - HF| 0.00169 int8 / 0.00149 projected float (6 discordant).
+
+Cross-modal acceptance criterion (`test_model_cross_modal`), per query, on the normalized int8
+vectors:
+1. page ranking (max band score per page) identical to HF;
+2. top band identical to HF;
+3. every discordant band pair (TT orders the two bands differently from HF) has an HF score gap
+   <= `BAND_TIE_GAP` = 0.005 (absolute cosine), about 2x the measured TT-HF band score error
+   (0.0022 old base, 0.0017 current main).
+
+The test logs the discordant pair count, the largest HF gap among them and the max |TT - HF| score
+(int8 and projected float). A full 30-band order equal to HF's is not required: a pair whose HF
+scores differ by less than the TT-HF score error is a tie at the model's precision, so its order
+is noise. The unquantized projected float vectors also swap such pairs (6-7 of 2175), so the swaps
+are not only int8 rounding, and identical order would need bit-identical vectors. Retrieval output
+(the page ranking and the best band) is gated exactly. A pair swapped with an HF gap above 0.005
+would be a real ranking error and fails the test (planted check: with the tolerance set to 0.0005,
+below the measured 0.00102, the test fails; at 0.005 it passes; `$PPLX_RUN/p3r/logs/planted_0p0005.log`
+and `restored_0p005.log`).
 
 The long documents cycle chunk sizes 16, 700, 32, 1500, 64, 300, 24, 3000, 48, 120, 2000, 40 tokens
 (short chunks every other chunk over the whole length); the worst chunk is logged per length.

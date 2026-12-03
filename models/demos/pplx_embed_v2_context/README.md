@@ -44,7 +44,7 @@ projected float vectors and the int8 output). Details: [doc/full_model](doc/full
 | README example: 2 contextual docs (3 + 2 chunks), query, non-contextual | 0.999990 | 0.999941 | 0.80-0.89 | identical (both modes) |
 | padded batch of 2 documents | 0.999980 | 0.999918 | 0.82 | - |
 | images: min_pixels / page / max_pixels (8 bands) / 2-image batch | >= 0.99996 | >= 0.99984 | 0.81-0.85 | - |
-| cross-modal: 5 queries vs 30 bands of 5 images | >= 0.99994 | >= 0.99983 | 0.76-0.82 | page ranking and top band identical; a few near-tie band pairs swapped (doc/full_model) |
+| cross-modal: 5 queries vs 30 bands of 5 images | >= 0.99994 | >= 0.99983 | 0.76-0.82 | page ranking and top band identical; band pairs swapped only within HF gap <= 0.005 (8 of 2175, max gap 0.00102; doc/full_model) |
 | contextual documents 8192 / 32768 tokens | 0.999932 / 0.999234 | 0.999841 / 0.998674 | 0.75 / 0.61 | - |
 | contextual documents 131072 / 262144 tokens (200 / 404 chunks) | 0.997928 / 0.992868 | 0.997893 / 0.992716 | 0.49 / 0.48 | - |
 

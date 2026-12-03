@@ -7,8 +7,9 @@
 Reference: HF's own encode / encode_queries / encode_images on CPU in fp32 (reference/hf_e2e_reference.py),
 which also captures the unquantized projected float vectors from the same forward.
 Gates: per chunk / query / band cosine of the projected float vectors >= 0.99 and of the int8
-vectors >= 0.99 (min over all vectors); returned shapes equal HF's; score matrices and rankings of
-the README example and the cross-modal check identical to HF. Int8 exact-agreement fraction and max
+vectors >= 0.99 (min over all vectors); returned shapes equal HF's; README example rankings identical
+to HF; cross-modal: page ranking and top band identical to HF, band pairs ordered differently from
+HF only where HF's score gap is <= BAND_TIE_GAP. Int8 exact-agreement fraction and max
 abs diff are logged. Also: determinism (bit-identical repeat) and a runtime fallback audit of the
 whole forward incl. pooling, projection and quantization (no torch call, no host transfer).
 Long contextual documents: tests/pcc/test_model_long.py.
@@ -43,6 +44,11 @@ IMAGE_SETS = {
     "max_pixels": ["max_pixels"],  # 1.78 Mpx, 1734 visual tokens, 8 bands
     "batch2": ["cat_640x480", "ocr_248x76"],  # 2 images in one forward (right-padded)
 }
+
+# Cross-modal: a band pair may be ordered differently from HF only if HF's own score gap between
+# the two bands is at most this (absolute cosine), ~2x the measured TT-HF band score error 0.0022.
+# Such pairs are ties within the model error; see doc/full_model/README.md.
+BAND_TIE_GAP = 0.005
 
 
 @pytest.fixture(scope="module")
@@ -134,8 +140,9 @@ def test_model_images(set_name, embedder, hf_e2e):
 
 
 def test_model_cross_modal(embedder, hf_e2e):
-    """Text queries ranked against the row bands of 5 images (cosine of int8 vectors); band ranking
-    and page ranking (max band score) identical to HF."""
+    """Text queries ranked against the row bands of 5 images (cosine of int8 vectors). Per query:
+    page ranking (max band score per page) identical to HF, top band identical to HF, and every band
+    pair TT orders differently from HF has an HF score gap <= BAND_TIE_GAP."""
     from loguru import logger
 
     images = [load_test_image(n) for n in CROSS_MODAL_IMAGES]
@@ -158,7 +165,7 @@ def test_model_cross_modal(embedder, hf_e2e):
             f"HF={int(ranking(hf_s[k])[0])} max |score diff|={(tt_s[k] - hf_s[k]).abs().max():.4f}"
         )
     # Full band order: count band pairs ordered differently from HF and the largest HF score gap
-    # among them (pairs within the int8 rounding noise can swap; see doc/full_model/README.md).
+    # among them (near-tie pairs within the model error can swap; gated by BAND_TIE_GAP below).
     dt = tt_s[:, :, None] - tt_s[:, None, :]
     dh = hf_s[:, :, None] - hf_s[:, None, :]
     discordant = (dt * dh < 0) | ((dt == 0) != (dh == 0))
@@ -181,6 +188,10 @@ def test_model_cross_modal(embedder, hf_e2e):
     )
     assert torch.equal(ranking(tt_page), ranking(hf_page)), "page ranking differs from HF"
     assert torch.equal(ranking(tt_s)[:, 0], ranking(hf_s)[:, 0]), "top band differs from HF"
+    assert max_gap <= BAND_TIE_GAP, (
+        f"band pair ordered differently from HF with HF score gap {max_gap:.5f} > {BAND_TIE_GAP} "
+        f"({n_disc} discordant pairs)"
+    )
 
 
 def test_model_determinism(embedder):

@@ -99,7 +99,10 @@ embeddings).
 (*) page_800x1100 shows two values across processes: 0.999989 in two runs and 0.999971 in two others
 (one under the watcher, one plain run, t_vision_r3.log). Within a process, repeat runs are bit-identical.
 Every other set matches to 6 digits. Cause not investigated (guess: a per-process difference in
-program config or core assignment that changes accumulation order).
+program config or core assignment that changes accumulation order). Until P3 the page was rendered
+from this folder's README, so README edits between runs changed the image itself (inferred: a more
+likely cause of the two values). Since P3 it renders frozen text (`reference/page_800x1100.txt`);
+tower PCC on that page: 0.999993, token cos min 0.9998 (measured 2026-12-02, current main).
 
 Sub-modules in isolation (`test_vision_modules.py`, dog_512 and batch2): patch embed, interpolated
 position embedding and block-0 input PCC 1.000000 (pos-embed max abs 1.2e-5); rotary cos / sin max abs

@@ -49,9 +49,14 @@ TEST_IMAGES = {
 }
 
 
+PAGE_TEXT_FILE = Path(__file__).resolve().parent / "page_800x1100.txt"
+
+
 def _page_text() -> str:
-    """Deterministic natural-language text for the rendered page (this model folder's README)."""
-    return (_REPO / "models/demos/pplx_embed_v2_context/README.md").read_text()
+    """Deterministic natural-language text for the rendered page. Frozen copy of the words this
+    model folder's README put on the 800x1100 page as of P3 (one rendered line per file line), so
+    README edits do not change the fixture image, its HF cache keys or the recorded scores."""
+    return PAGE_TEXT_FILE.read_text()
 
 
 def render_text_page(width: int, height: int):

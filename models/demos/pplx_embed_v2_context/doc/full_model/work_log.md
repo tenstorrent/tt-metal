@@ -42,6 +42,10 @@ scripts under `$PPLX_RUN/p3/`, logs under `$PPLX_RUN/p3/logs/`.
 | Pre-check default suite | tmux `tt-bringup_pplx_p3_4`: `pytest tests/pcc` (log `suite_pre.log`) | 159 passed, 8 skipped in 144 s |
 | Long 131072 / 262144 | tmux `tt-bringup_pplx_p3_3` / `_5`: `PPLX_LONG_CONTEXT=1 pytest tests/pcc/test_model_long.py -k 131072` / `-k 262144` (logs `long_131072.log`, `long_262144.log`) | 0.997928 / 0.992868 min cos float, 0.997893 / 0.992716 int8; TT 121.6 s / 459.1 s; peak DRAM 8.14 / 10.99 GiB |
 | Final default suite + demo test | tmux `tt-bringup_pplx_p3_6`: `pytest tests/pcc demo/demo.py` (log `suite_final.log`) | 160 passed, 8 skipped in 112 s (skips: PPLX_LONG_CONTEXT cases) |
+| P3 review fixes on main 97dc437ab8 (logs `$PPLX_RUN/p3r/logs`) | planted `BAND_TIE_GAP = 0.0005` then 0.005: `pytest tests/pcc/test_model.py::test_model_cross_modal` (`planted_0p0005.log`, `restored_0p005.log`) | fail (gap 0.00102 > 0.0005, 8 discordant pairs) then pass |
+| | `pytest tests/pcc` (`default_suite.log`); `demo/demo.py --hf` (`demo_hf.log`) | 159 passed, 8 skipped in 127 s; demo rankings identical to HF |
+| | `PPLX_LONG_CONTEXT=1 pytest tests/pcc/test_model_long.py` (`model_long.log`) | 4 passed; float .999911 / .999384 / .996674 / .995910 (262144 HF ref regenerated: corpus changed on main) |
+| | `PPLX_LONG_CONTEXT=1 pytest tests/pcc/test_text_model_long.py` (`text_model_long.log`) | 6 passed, 262144 window gate fails as waived: pcc .996434, window .987266 |
 
 ## Decisions
 
