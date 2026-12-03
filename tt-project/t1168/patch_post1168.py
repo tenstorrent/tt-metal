@@ -163,7 +163,7 @@ rep('''def split_lines(c, rows, meth):
     if worse:
         return f"By the numbers of RULE.txt: B is WORSE than A on {', '.join(worse)} by the rule's own margin" + (f", and shows GAIN on {', '.join(gain)}" if gain else "") + f" {same}."
     if gain:
-        return f"By the numbers of RULE.txt: B shows the GAIN on {', '.join(gain)} and is worse on no measure by its margin; the by-eye half (the 4x crops) is still to be read {same}."
+        return f"By the numbers of RULE.txt: B shows the GAIN on {', '.join(gain)} and is worse on no measure by its margin; this line is by script, the by-eye half is the read of the 4x crops under the pair, once made {same}."
     return (f"By the numbers of RULE.txt: no gain and no harm in B (detail {v['detail']['by_numbers']}, brightness {v['brightness']['by_numbers']}, "
             f"static {v['static']['by_numbers']}) {same}.")
 
