@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 
@@ -436,16 +437,53 @@ def test_preview_pass_time(mesh_device):
 
         attns = [layer.attention for layer in model.block.layers]
         sdpa_default = (attns[0].program_config, attns[0].sdpa_compute, attns[0].ccl_offset)
+        ring_ccls = {}
         for n in ab_names.replace("+", ",").split(","):
-            if n.startswith("sdpa_q") and "k" in n[6:]:
-                qc, kc = (int(v) for v in n[6:].split("k"))
-                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve="row")
+            m_sdpa = re.fullmatch(r"sdpa_q(\d+)k(\d+)(c?)(?:l(\d+))?(?:p(\d+))?(?:w(\d+))?", n)
+            if m_sdpa:
+                # "c": the CCL cores in a column (worker grid x-1 by y) instead of a row; "l<n>": the ring on n links
+                # (its own CCLManager; l0 = all the mesh has); "p<n>": min_blocked_pack_tiles n; "w<n>": worker grid
+                # n wide (row reserve)
+                qc, kc, links, pack, width = int(m_sdpa[1]), int(m_sdpa[2]), m_sdpa[4], m_sdpa[5], m_sdpa[6]
+                reserve = "column" if m_sdpa[3] else "row"
+                g = attns[0].layout.mesh_device.compute_with_storage_grid_size()
+                worker = (int(width), g.y - 1) if width else None
+                alt = sdpa_setup(attns[0].layout.mesh_device, q_chunk=qc, k_chunk=kc, reserve=reserve, worker=worker)
+                if pack:
+                    alt[0].min_blocked_pack_tiles = int(pack)
+                ring_ccl = None
+                if links:
+                    from models.common.tt_ccl import get_num_links
+                    from models.tt_dit.parallel.manager import CCLManager
 
-                def _set_sdpa(on, alt=alt):
+                    nl = int(links) or get_num_links(attns[0].layout.mesh_device)
+                    if nl not in ring_ccls:
+                        ring_ccls[nl] = CCLManager(mesh_device=attns[0].layout.mesh_device, num_links=nl,
+                                                   topology=attns[0].layout.ccl_manager.topology)  # fmt: skip
+                    ring_ccl = ring_ccls[nl]
+
+                def _set_sdpa(on, alt=alt, ring_ccl=ring_ccl):
                     for a in attns:
                         a.program_config, a.sdpa_compute, a.ccl_offset = alt if on else sdpa_default
+                        a.ring_ccl = ring_ccl if on else None
 
-                switches[n] = (_set_sdpa, lambda: str(attns[0].program_config))
+                switches[n] = (_set_sdpa, lambda: (str(attns[0].program_config),
+                                                   getattr(getattr(attns[0], "ring_ccl", None), "num_links", None)))  # fmt: skip
+        # "sdpa_auto[<k chunk>]": Q chunk / worker width per call from the local rows (MAGI2_SDPA=auto[,k]) vs the
+        # fixed config
+        for n in ab_names.replace("+", ",").split(","):
+            m_auto = re.fullmatch(r"sdpa_auto(\d*)", n)
+            if m_auto:
+
+                def _set_auto(on, k=int(m_auto[1] or 512)):
+                    for a in attns:  # off: the default fixed config (an earlier sdpa_* A/B leaves its "on" config)
+                        a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = on, k, {}
+                        a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
+                        a.ring_ccl = None
+
+                switches[n] = (_set_auto, lambda: {r: (pc.q_chunk_size, pc.k_chunk_size,
+                                                       str(pc.compute_with_storage_grid_size))
+                                                   for r, (pc, _) in attns[0]._sdpa_configs.items()})  # fmt: skip
         # eltwise + moesum + mhccoef together (all on vs all off)
         group = [switches[k] for k in ("eltwise", "moesum", "mhccoef")]
         switches["eltwise_all"] = (lambda on: [s(on) for s, _ in group], lambda: [e() for _, e in group])
@@ -492,6 +530,8 @@ def test_preview_pass_time(mesh_device):
             logger.info(f"CFG in one pass, {name} kernel A/B: {res}")
         for a in attns:  # the SDPA sweep ends on the default config
             a.program_config, a.sdpa_compute, a.ccl_offset = sdpa_default
+            a.ring_ccl = None
+            a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = tm_mod.SDPA_CHUNKS.startswith("auto"), a.sdpa_auto_k, {}
         if any(n.startswith("colsplit") for n in ab_list):  # opt-in: back to its defaults for the traced runs below
             tm_mod.COLSPLIT.update(tm_mod.COLSPLIT_DEFAULTS)
         if ab_fused:
@@ -846,6 +886,64 @@ def test_full_size_step_time(mesh_device):
     with open(os.path.join(out_dir, "full_step.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     logger.info(f"FULL SIZE STEP {json.dumps(summary, default=str)}")
+
+
+@MESH
+@pytest.mark.timeout(900)
+def test_sdpa_ab_step_time(mesh_device):
+    """Same-job A/B of the ring SDPA config: one CFG step (cond + uncond in one pass, untraced) at each clip length in
+    MAGI2_AB_SECONDS (default "1,10": test and full size), real weights, random text features; the fixed config
+    (MAGI2_SDPA unset: 128 / 256) vs auto (sdpa_auto_chunks, k MAGI2_AB_SDPA_K, default 512), off / on / off.
+    Outputs on vs off: PCC and max diff. Writes sdpa_ab.json."""
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    attns = [layer.attention for layer in model.block.layers]
+    k_auto = int(os.environ.get("MAGI2_AB_SDPA_K", "512"))
+
+    def set_auto(on):
+        for a in attns:
+            a.sdpa_auto, a.sdpa_auto_k, a._sdpa_configs = on, k_auto, {}
+
+    summary = {}
+    for seconds in [float(s) for s in os.environ.get("MAGI2_AB_SECONDS", "1,10").split(",") if s]:
+        (t_len, h, w), n_audio = pipe.latent_shape(seconds, WIDTH, HEIGHT)
+        gen = torch.Generator().manual_seed(SEED)
+        texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+        tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+        ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+        seqs = [model.sequence((t_len, h, w), n_audio, n) for n in TEXT_TOKENS]
+        rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+        pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+        def step():
+            t0 = time.time()
+            out = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+            ttnn.synchronize_device(mesh_device)
+            return time.time() - t0, out
+
+        res, outs = {"tokens": [s.n for s in seqs], "off": [], "on": []}, {}
+        for on in (False, True, False):
+            set_auto(on)
+            step()  # compile
+            res["on" if on else "off"] += [step()[0] for _ in range(2)]
+            outs.setdefault(on, [tuple(t.clone() for t in o) for o in step()[1]])
+            if on:
+                res["configs"] = {r: [pc.q_chunk_size, pc.k_chunk_size, str(pc.compute_with_storage_grid_size)]
+                                  for r, (pc, _) in attns[0]._sdpa_configs.items()}  # fmt: skip
+        res["pcc_on_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[True], outs[False]) for a, b in zip(o1, o2)]
+        res["max_diff_on_vs_off"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[True], outs[False])
+                                     for a, b in zip(o1, o2)]  # fmt: skip
+        res["off_min_s"], res["on_min_s"] = min(res["off"]), min(res["on"])
+        summary[str(seconds)] = res
+        logger.info(f"SDPA AB {seconds} s {json.dumps(res, default=str)}")
+    set_auto(False)
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "sdpa_ab.json"), "w") as f:
+        json.dump(summary, f, indent=1, default=str)
+    logger.info(f"SDPA AB SUMMARY {json.dumps(summary, default=str)}")
 
 
 @MESH

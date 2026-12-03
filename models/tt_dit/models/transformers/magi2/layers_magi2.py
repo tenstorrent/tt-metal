@@ -912,5 +912,28 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
     return program_config, compute, offset
 
 
+def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 512) -> tuple[int, int | None]:
+    """Ring SDPA Q chunk (rows) and worker grid width (None: full width) for `rows` local Q rows and `heads` local
+    heads on a grid_x x grid_y worker grid (a34, measured at 160 W, 4x8 Galaxy). Cost: the busiest core's work,
+    (Q chunks per core) x (chunk tiles + 1/3), full width; or, with one head per grid row (the worker grid as wide as
+    a head's chunks, one chunk per core), chunk tiles + 1/3 - 1: the op then multicasts each head's K / V along its row
+    instead of the store-and-forward chain. Ties: the larger chunk.
+    Q chunks up to 8 tiles with 512-row K chunks (12 / 13 tiles do not fit L1), 14 with smaller K chunks.
+    Test size (29 tiles), k 512: 96 rows, 10 wide: 340 vs 381 us (128 / 256, full width).
+    Full size (226 tiles), k 512: 224 rows, 2 chunks per core: 7.54 vs 9.63 ms.
+    K chunk 512 rather than 256: also closer to the fp32 reference at full size (sink test PCC 0.99988 vs 0.99975)."""
+    max_q_tiles = 8 if k_chunk >= 512 else 14
+    t = math.ceil(rows / TILE)
+    cores = grid_x * grid_y
+    options = []
+    for qt in range(1, max_q_tiles + 1):
+        per_head = math.ceil(t / qt)
+        options.append((math.ceil(heads * per_head / cores) * (qt + 1 / 3), -qt, None))
+        if qt >= 2 and per_head <= grid_x and heads <= grid_y:
+            options.append((qt + 1 / 3 - 1, -qt, per_head))
+    _, neg_qt, width = min(options, key=lambda o: (o[0], o[1]))
+    return -neg_qt * TILE, width
+
+
 def padded_len(n: int, sp: int) -> int:
     return math.ceil(n / (TILE * sp)) * TILE * sp
