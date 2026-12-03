@@ -117,6 +117,13 @@ def pytest_addoption(parser):
             help="Set by wrapper tests on the child pytest they spawn: every uncollect_if trim "
             "is bypassed, so the wrapper's -k filter fully owns the selection.",
         )
+        parser.addoption(
+            "--mla-determinism-reps",
+            type=int,
+            default=None,
+            help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
+            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
+        )
     except ValueError:
         pass
 
