@@ -160,7 +160,65 @@ void kernel_main() {
         cbx.wait_front(X_MAX);
 
         cbpart.reserve_back(P_MAX);
-#if EX_IL == 2
+#if EX_IL == 3
+        // a35 PAIR: hidden blocks in pairs: gate / up + SwiGLU of blocks j and j + 1 (cb_h holds both), then one down
+        // pass over both (K = 2 NB per dest acquire: half the partials' fp32 L1-accumulation packs and down acquires).
+        // The pair's two blocks sit at the front of cb_h / cb_dn unwrapped (both rings hold exactly two blocks and
+        // are consumed in pairs; EX_J even, wbuf 2). Down sums in another fp32 order (dest over 8 tiles, then L1).
+        static_assert(EX_J % 2 == 0, "PAIR needs an even number of hidden blocks");
+        for (uint32_t j = 0; j < EX_J; j += 2) {
+            reconfig_data_format(cb_gu, cb_x);
+            pack_reconfig_data_format(cb_h);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            matmul_block_init<EX_ROWMOP != 0>(cb_x, cb_gu, 0, 4, 1, DT);
+            for (uint32_t b = 0; b < 2; ++b) {
+                cbgu.wait_front(GU_TILES);
+                cbh.reserve_back(H_MAX);
+                for (uint32_t m = 0; m < mt; ++m) {
+                    for (uint32_t s = 0; s < NB / 2; ++s) {
+                        tile_regs_acquire();
+                        EX_MM(cb_x, cb_gu, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_W);
+                        tile_regs_commit();
+                        tile_regs_wait();
+#if EX_ACT
+                        PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                        PACK((swiglu_act(0, 1, 0)));
+                        PACK((swiglu_act(2, 3, 2)));
+                        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
+                        pack_tile<true>(0, cb_h, m * NB + 2 * s);
+                        pack_tile<true>(2, cb_h, m * NB + 2 * s + 1);
+                        tile_regs_release();
+                    }
+                }
+                cbh.push_back(H_MAX);
+                cbgu.pop_front(GU_TILES);
+            }
+            cbh.wait_front(2 * H_MAX);
+            cbdn.wait_front(2 * DN_TILES);
+            drain_packer();  // the hidden packs land before L1 accumulation is turned on
+            reconfig_data_format(cb_dn, cb_h);
+            pack_reconfig_data_format(cb_part);
+            PACK((llk_pack_reconfig_l1_acc(j == 0 ? 0 : 1)));
+            matmul_block_init<EX_ROWMOP != 0>(cb_h, cb_dn, 0, DN_CT, 1, NB);
+            for (uint32_t m = 0; m < mt; ++m) {
+                for (uint32_t c = 0; c < DT; c += DN_CT) {
+                    tile_regs_acquire();
+                    EX_MM(cb_h, cb_dn, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    EX_MM(cb_h, cb_dn, H_MAX + m * NB, DN_TILES + c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < DN_CT; ++i) {
+                        pack_tile<true>(i, cb_part, m * DT + c + i);
+                    }
+                    tile_regs_release();
+                }
+            }
+            drain_packer();  // the next pair's accumulating packs must not overtake these
+            cbh.pop_front(2 * H_MAX);
+            cbdn.pop_front(2 * DN_TILES);
+        }
+#elif EX_IL == 2
         // a35 IL2: the gate / up of block j + 1 and the down of block j alternate per dest acquire (row tile m: gate /
         // up acquire s, down acquire s, ...), so the pack thread's SwiGLU of one acquire runs while the math thread
         // does the next acquire's down matmul. Both matmuls are ct 4 x rt 1 on bf16 operands into the fp32 dest: one

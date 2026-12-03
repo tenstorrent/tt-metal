@@ -33,7 +33,9 @@ CFG = {
     "mt": int(os.environ.get("MAGI2_EXPK_MT", "12")),
     "xrows": int(os.environ.get("MAGI2_EXPK_XROWS", "2")),
     "wcost": int(os.environ.get("MAGI2_EXPK_WCOST", "3")),  # deal cost of an expert piece (weight read), row tiles
-    "il": int(os.environ.get("MAGI2_EXPK_IL", "0")),  # 1: gate / up of block j + 1 interleaved with the down of j
+    # 1: gate / up of block j + 1 interleaved with the down of j; 2: the same per dest acquire (a35 IL2); 3: blocks
+    # in pairs, one down pass over both (a35 PAIR: half the fp32 L1-accumulation packs; another fp32 sum order)
+    "il": int(os.environ.get("MAGI2_EXPK_IL", "0")),
     # SwiGLU SFPU routine: 0 the op's (swiglu_sfpu.h); 1 the same math in fewer instructions; 2 with the exp_21f exp
     "act": int(os.environ.get("MAGI2_EXPK_ACT", "0")),
     "rowmop": int(os.environ.get("MAGI2_EXPK_ROWMOP", "0")),
@@ -123,6 +125,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
     assert gu.dtype == ttnn.bfloat16 and dn.dtype == ttnn.bfloat16
     assert d % TILE == 0 and inter % (TILE * nb) == 0
+    assert il != 3 or (c["wbuf"] == 2 and (inter // (TILE * nb)) % 2 == 0), "il 3 (PAIR): wbuf 2, even block count"
     device = x_rm.device()
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
                                        ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
