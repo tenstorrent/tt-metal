@@ -89,6 +89,11 @@ enum class SparseKVFormat : uint8_t {
 // is then read like the top-k chunks into bfloat8_b K tiles.
 // kv_format ROW_BFP8 (bring-up fork option, a window-only layer): kv is [1,1,T,576] uint8 bfloat8_b row records, the
 // index list is the window only (TOPK == k_chunk); read as the bfloat8_b window above.
+// kv_window with kv_format BF16 (fork option KV_WINDOW) or FP8_E4M3 (fork option KV_WINDOW_FP8, pone kern D2): a bf16
+// kv_window [1,1,Tw,K_DIM] ROW_MAJOR and the same [window k_chunk | top-k] index list as ROW_BFP4; the top-k part reads
+// kv's bf16 or fp8_e4m3 rows (K_DIM bytes a row for fp8: e.g. a paged pool's raw rows). The fp8 rows are gathered into
+// their own row-major CB and tilized into the window's bf16 K tiles (fp8 -> bf16 exact), so the attention math is the
+// KV_WINDOW path's on the fp8 values. bf16 q; not with block_cyclic or high_precision; fp8 needs fp32_dest_acc_en.
 //
 // attention_sink: optional [1,1,1,H] unpadded interleaved ROW_MAJOR BF16 tensor in DRAM.
 // Like classic SDPA, the sink is multiplied by scale and contributes only to the softmax denominator.
