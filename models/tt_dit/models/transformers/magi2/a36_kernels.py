@@ -167,7 +167,7 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid)
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
-        cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 8), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
+        cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
         reader_ct = [QK_X, QK_CS, QK_W, QK_NR, QK_ROT, QK_Z, ut, rtm, half // 16]
         for t in (q, k, wq, wk, cos, sin_s):

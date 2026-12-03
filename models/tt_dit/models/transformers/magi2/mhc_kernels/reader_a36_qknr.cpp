@@ -68,7 +68,8 @@ void kernel_main() {
     noc.async_read_barrier();
     cbw.push_back(2 * DT);
 
-    for (uint32_t u = start; u < start + count; ++u) {
+    // the inputs of unit u + 1 are read before unit u's rotation (CB_X and CB_CS hold two units)
+    auto read_inputs = [&](uint32_t u) {
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;
         const uint32_t tr = ur % RTM;
@@ -88,7 +89,14 @@ void kernel_main() {
         noc.async_read_barrier();
         cbx.push_back(DT);
         cbcs.push_back(2 * DT);
-
+    };
+    if (count > 0) {
+        read_inputs(start);
+    }
+    for (uint32_t u = start; u < start + count; ++u) {
+        if (u + 1 < start + count) {
+            read_inputs(u + 1);
+        }
         // rotation of the normalised tiles
         cbnr.wait_front(DT);
         cbrot.reserve_back(DT);
