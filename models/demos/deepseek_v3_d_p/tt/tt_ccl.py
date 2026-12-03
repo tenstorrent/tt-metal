@@ -252,9 +252,11 @@ class TT_CCL:
             self.fused_rmsnorm_resources[key] = resources
         return resources
 
-    def get_all_to_all_matmul_resources(self, x, weight, **kwargs):
+    def get_all_to_all_matmul_resources(self, x, weight, max_scratch_bytes, **kwargs):
         """ttnn.experimental.all_to_all_matmul_resources for a call with these arguments, made on its first use and
-        shared by every layer (their calls run one after another). Making them is refused inside a trace capture."""
+        shared by every layer (their calls run one after another). Raises, on every call with these arguments, what the
+        op raised when making them, or ValueError if their landing scratch takes more than max_scratch_bytes of L1 per
+        core: it stays allocated between calls, out of every other op's circular buffer space."""
         ckc = kwargs.get("compute_kernel_config")
         key = (
             tuple(x.shape),
@@ -266,8 +268,21 @@ class TT_CCL:
             ckc and (ckc.math_fidelity, ckc.fp32_dest_acc_en, ckc.math_approx_mode),
         )
         if key not in self.all_to_all_matmul_resources:
-            self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(x, weight, **kwargs)
-        return self.all_to_all_matmul_resources[key]
+            try:
+                entry = ttnn.experimental.all_to_all_matmul_resources(x, weight, **kwargs)
+                if entry.scratch is not None:
+                    rows, cols = entry.scratch.memory_config().shard_spec.shape
+                    if (scratch_bytes := rows * cols * entry.scratch.element_size()) > max_scratch_bytes:
+                        entry = ValueError(
+                            f"its landing scratch takes {scratch_bytes} B of L1 per core, over {max_scratch_bytes} B"
+                        )
+            except (NotImplementedError, ValueError, RuntimeError) as e:
+                entry = e
+            self.all_to_all_matmul_resources[key] = entry
+        entry = self.all_to_all_matmul_resources[key]
+        if isinstance(entry, Exception):
+            raise entry
+        return entry
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for
