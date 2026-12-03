@@ -422,7 +422,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         # instantiate the 8B HF model just to read its config (which also random-inits the
         # language_model weights and spams a "newly initialized" warning).
         qcfg = _tf.AutoConfig.from_pretrained(qwen_repo).text_config
-        enc_sd = _dq(f"{weights_dir}/text_encoder/model.safetensors")
+        enc_sd = self._load_encoder_state_dict(weights_dir)
         enc_sd = {k[len("language_model.") :]: v for k, v in enc_sd.items() if k.startswith("language_model.")}
         self.tokenizer = _tf.AutoTokenizer.from_pretrained(weights_dir, subfolder="tokenizer")
         self._enc_head_dim = qcfg.hidden_size // qcfg.num_attention_heads
@@ -463,7 +463,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
         # --- conditional + unconditional denoisers (TP=4, both resident) ---
         def _build_dit(sub):
-            sd = _dq(f"{weights_dir}/{sub}/diffusion_pytorch_model.safetensors")
+            sd = self._load_dit_state_dict(weights_dir, sub)
             m = Ideogram4Transformer(
                 emb_dim=cfg.emb_dim,
                 num_layers=cfg.num_layers,
@@ -484,7 +484,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             return m
 
         self.cond = _build_dit("transformer")
-        self.uncond = _build_dit("unconditional_transformer")
+        self.uncond = _build_dit("unconditional_transformer") if self._HAS_UNCOND else None
 
         # Serving state, filled by warmup(): per-size constants and step trace (keyed by
         # (width, height)), and the per-request buffers of each padded length. The conditional
@@ -579,6 +579,18 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         return cls.create_pipeline(
             mesh_device=mesh_device, weights_dir=weights_dir, num_links=num_links, topology=topology, **kw
         )
+
+    # A subclass for another checkpoint of the same architecture overrides these.
+    _HAS_UNCOND = True
+
+    def _load_encoder_state_dict(self, weights_dir: str) -> dict[str, torch.Tensor]:
+        return _dq(f"{weights_dir}/text_encoder/model.safetensors")
+
+    def _load_dit_state_dict(self, weights_dir: str, sub: str) -> dict[str, torch.Tensor]:
+        return _dq(f"{weights_dir}/{sub}/diffusion_pytorch_model.safetensors")
+
+    def _make_sampler(self, preset: str, *, height: int, width: int) -> Ideogram4Sampler:
+        return Ideogram4Sampler.from_preset(preset, height=height, width=width)
 
     def _tokenize(self, prompt: str):
         """Apply the chat template + tokenize -> [1, n_text] input ids. Single source of truth
@@ -798,8 +810,11 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             x_sp = ttnn.pad(z_dev, [(0, 0), (0, pad_rows), (0, 0)], value=0.0)
             x_sp = ttnn.mesh_partition(x_sp, dim=1, cluster_axis=self.sp_axis)  # [1, L/sp, in_ch]
             v_cond = self._velocity(self.cond, st, sb, x_sp, t_sin, sb.cond_llm_mask, self._cond_logical_n)
-            v_uncond = self._velocity(self.uncond, st, sb, x_sp, t_sin, sb.uncond_llm_mask, st.uncond_logical_n)
-            v = cfg_blend(v_cond, v_uncond, gw)
+            if self.uncond is None:
+                v = v_cond
+            else:
+                v_uncond = self._velocity(self.uncond, st, sb, x_sp, t_sin, sb.uncond_llm_mask, st.uncond_logical_n)
+                v = cfg_blend(v_cond, v_uncond, gw)
             # Euler update z <- z + v * (s - t), as Ideogram4Sampler.step, with the step size a device
             # tensor so one trace serves every step and preset.
             ttnn.copy(z_dev + v * smt, z_dev)
@@ -940,7 +955,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         else:
             sb = self._seq_buffers[st.padded_len]
 
-        sampler = Ideogram4Sampler.from_preset(preset, height=height, width=width)
+        sampler = self._make_sampler(preset, height=height, width=width)
         if num_inference_steps is not None and num_inference_steps != sampler.num_steps:
             _dq_log.warning(
                 f"num_inference_steps={num_inference_steps} ignored; preset {preset} fixes "
