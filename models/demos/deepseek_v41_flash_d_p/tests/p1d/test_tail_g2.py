@@ -58,6 +58,15 @@ PROBE_ONLY = os.environ.get("TAILG2_PROBE_ONLY", "0") == "1"
 PROBE_LAYERS = [int(v) for v in os.environ.get("TAILG2_SPLIT_PROBE", "1,19").split(",") if v.strip()]
 PROBE_GRIDS = [v for v in os.environ.get("TAILG2_PROBE_GRIDS", "uniform,split").split(",") if v.strip()]
 SAVE_DIR = os.environ.get("TAILG2_SAVE_DIR", "")
+# apc's resume contract row 6 (TAILG2_RESUME=1): per n and suffix s of TAILG2_RESUME_SUFFIX, h = floor512(n - s): (cold) the request [0, n)
+# on a fresh slot; (B) a prefix request [0, h) then the request resumed at h on the SAME slot with PONE_TAIL_RESUME_B=1 + carry_from=h:
+# its zone starts at h and every layer's window reads P's own ring carry [h - 128, h) (what store ST-3 makes of the APC's restored halos:
+# the stand-in until resume_ok); (noB) the same with the decoder layers' carry dropped at h (truncate: their windows cut at h, today's
+# Ph2 gap). Logged: logits / taps / prev_cs PCC vs cold, first tokens, synced walls. Gate: (B) vs cold logits PCC >= TAILG2_RESUME_PCC
+# (default 0.995: P's grid noise is ~0.998, a resume moves the grid) and no ValueError.
+RESUME = os.environ.get("TAILG2_RESUME", "0") == "1"
+RESUME_SUFFIX = [int(v) for v in os.environ.get("TAILG2_RESUME_SUFFIX", "700,2600").split(",") if v.strip()]
+RESUME_PCC = float(os.environ.get("TAILG2_RESUME_PCC", "0.995"))
 
 
 def _pcc(a, b) -> float:
@@ -279,6 +288,8 @@ def test_tail_g2(mesh_device, monkeypatch):
                     )
                 finally:
                     monkeypatch.delenv("PONE_TAIL_STAIR", raising=False)
+        if RESUME:  # (the resumed request's programs: a zone chunk at an unaligned start h reading the decoder carry)
+            _resume_probe(PT, model, stash_rows, cs_rows, tail, m, attns, cs_tensor, res, rid, monkeypatch, mock=True)
         res["result"] = "BUILD_OK"
         logger.info(f"TAILG2_RESULT {rid}: BUILD_OK (mock)")
         json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
@@ -293,6 +304,14 @@ def test_tail_g2(mesh_device, monkeypatch):
     )
     sink_new.update(n=0, calls=0, steps=[])
     assert m.tap_n.get(USER) is None, "a dry request wrote tap_n"
+    if RESUME:
+        good = _resume_probe(PT, model, stash_rows, cs_rows, tail, m, attns, cs_tensor, res, rid, monkeypatch)
+        res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
+        res["result"] = "RESUME_PASS" if good else "RESUME_FAIL"
+        logger.info(f"TAILG2_RESULT {rid}: {res['result']} (sink programs after warm: {sink_new['n']})")
+        json.dump(res, open(os.path.join(OUT, f"tail_g2_{rid}.json"), "w"), indent=1, default=str)
+        assert good, res["resume"]
+        return
     if PROBE_ONLY:
         _probe_grids(PT, model, request, stash_rows, cs_rows, chunk, res, rid, monkeypatch)
         res["sink_new_programs_after_warm"] = {k: sink_new[k] for k in ("n", "calls", "steps")}
@@ -486,3 +505,74 @@ def _probe_grids(PT, model, request, stash_rows, cs_rows, chunk, res, rid, monke
     finally:
         monkeypatch.setattr(model, "layer", orig)
     res["probe"] = out
+
+
+def _resume_probe(PT, model, stash_rows, cs_rows, tail, m, attns, cs_tensor, res, rid, monkeypatch, mock=False):
+    """TAILG2_RESUME (apc's resume contract row 6): cold vs resumed-with-B vs resumed-without-B on the rel7 arm (see RESUME above)."""
+    import ttnn
+
+    seq = int(S.data["target"]["seq"])
+
+    def run(st, tokens, n, start=0, carry_from=None):
+        for a in attns.values():
+            ttnn.copy(cs_tensor(), a.prev_cs)
+        model.sync()
+        t = time.perf_counter()
+        tok, row, plan = PT.run_request(
+            model, st, tokens, n, tail, user=USER, want_logits=not mock, start=start, carry_from=carry_from
+        )
+        model.sync()
+        wall = (time.perf_counter() - t) * 1e3
+        if mock:
+            return dict(plan=plan, wall=wall)
+        return dict(
+            tok=tok, row=row, plan=plan, wall=wall, taps=stash_rows(n)[0], cs=cs_rows(), tap_n=m.tap_n.get(USER)
+        )
+
+    out, good = {}, True
+    for n in NS:
+        tokens = torch.randint(100, 120000, (n,), generator=torch.Generator().manual_seed(1357 + n), dtype=torch.int64)
+        st = model.new_state(seq)
+        cold = run(st, tokens, n)
+        st.free()
+        for sfx in RESUME_SUFFIX:
+            h = (n - sfx) // 512 * 512
+            got = {}
+            for arm in ("B", "noB"):
+                st = model.new_state(seq)
+                run(st, tokens, h)  # (the prefix: P's own rings hold every layer's [h - 128, h) after it)
+                if arm == "noB":
+                    for i in model.decoder:  # (the decoder layers' carry not restored: their windows cut at h)
+                        st.window[i].truncate(h)
+                monkeypatch.setenv("PONE_TAIL_RESUME_B", "1")
+                try:
+                    got[arm] = run(st, tokens, n, start=h, carry_from=h)
+                except ValueError as e:
+                    got[arm] = dict(error=str(e)[:300])
+                finally:
+                    monkeypatch.delenv("PONE_TAIL_RESUME_B", raising=False)
+                    st.free()
+            rec = dict(h=h, suffix=n - h, cold_wall=round(cold["wall"], 2))
+            for arm, r in got.items():
+                if "error" in r:
+                    rec[arm] = r
+                    continue
+                d = dict(plan=r["plan"], wall=round(r["wall"], 2))
+                if not mock:
+                    d.update(
+                        tok=r["tok"],
+                        tok_equal_cold=r["tok"] == cold["tok"],
+                        logits_pcc=round(_pcc(cold["row"], r["row"]), 6),
+                        taps_pcc=[round(_pcc(cold["taps"][i], r["taps"][i]), 6) for i in range(3)],
+                        prev_cs_pcc={L: round(_pcc(cold["cs"][L], r["cs"][L]), 8) for L in cold["cs"]},
+                        tap_n=r["tap_n"],
+                    )
+                rec[arm] = d
+            if not mock:
+                b = rec.get("B", {})
+                rec["ok"] = "error" not in b and b.get("logits_pcc", 0) >= RESUME_PCC and b.get("tap_n") == n
+                good &= rec["ok"]
+            out[f"{n}/{n - h}"] = rec
+            logger.info(f"TAILG2 {rid} resume n={n} h={h}: {json.dumps(rec, default=str)}")
+    res["resume"] = out
+    return good
