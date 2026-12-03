@@ -122,7 +122,7 @@ def test_forward_packed_rejects_traced_media(expect_error):
     model.forward_chunks = 1
     model.has_indexer = False
     model.is_first_rank = True
-    with expect_error(ValueError, "PREFILL_USE_TRACE"):
+    with expect_error(ValueError, "takes no media refs"):
         model.forward_packed(object(), None, None, metadata=[object()], padding_config=object(), media_refs=(object(),))
 
 
