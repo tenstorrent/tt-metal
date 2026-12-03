@@ -63,8 +63,11 @@ CLIPS = {  # token -> (case, the plain reference picture ahead of the anchors or
     "fa-d": ("ex4", "first", True), "x2a-d": ("ex2", None, True), "p-d": ("ex4", "sheet", True), "p-s": ("ex4", "sheet", False),
     "da-d": ("ex4dim", None, True), "bx2a-d": ("ex2bright", None, True),
     "sa-d": ("ex4s", None, True), "sl-d": ("ex4s", None, True), "ha-d": ("ex4h", None, True), "f22a-d": ("ex4", None, True),
+    "f124a-d": ("ex4", None, True),
+    # "both": the first and the last picture as two plain references, no anchor (the layout of the CPU reference's arm `plain`)
+    "sp-d": ("ex4s", "both", True), "fp-d": ("ex4", "both", True),
 }
-PLAIN_ONLY = ("p-d", "p-s")  # no anchored picture at all
+PLAIN_ONLY = ("p-d", "p-s", "sp-d", "fp-d")  # no anchored picture at all
 ANCHOR_SHAPES = ((1, 48, 84), (1, 48, 84))  # job 411's two anchors' conditioning noise shapes (lxd-a-d-s44.json)
 SEED, SECONDS, FRAMES, FORWARDS = 44, 6, 158, 4
 JOB411 = {"condition": "bb5ae374fa281492", "video": "3a79a1344335e8ff", "audio": "8ec790e85d6999d8"}  # lxhr-r-s44.json
@@ -74,7 +77,11 @@ RAW = (FRAMES, HEIGHT * 3 // 2, WIDTH)  # the yuv420p frames of the whole clip
 # width, height, frames of the clips that are not at job 411's: sa-d is the twin of the CPU reference (ref1227.py, the
 # authors' code at 448x256, 124 frames, the same seed), sl-d its length at job 411's, ha-d a size between, f22a-d job
 # 411's size at the shortest length (17n + 5 frames)
-SIZES = {"sa-d": (448, 256, 124), "sl-d": (448, 256, 158), "ha-d": (896, 512, 124), "f22a-d": (1344, 768, 22)}
+# f124a-d job 411's size at the CPU reference's length, sp-d the twin of the CPU reference's arm `plain`.
+# The pipeline snaps every canvas to 768 on the short edge (job 456: 448x256 ran as 1344x768), so render() takes the
+# snap out for these clips.
+SIZES = {"sa-d": (448, 256, 124), "sl-d": (448, 256, 158), "ha-d": (896, 512, 124), "f22a-d": (1344, 768, 22),
+         "f124a-d": (1344, 768, 124), "sp-d": (448, 256, 124)}
 
 
 def _size(token):
@@ -233,7 +240,8 @@ def test_t1227(mesh_device):
         NAME, (CASE, plain, dense) = name_of(token), CLIPS[token]
         case = cases[CASE]
         (WIDTH, HEIGHT, FRAMES), RAW = _size(token), _raw(token)  # this clip's, in place of job 411's
-        files = [(None, case[plain])] if plain else []
+        both = plain == "both"
+        files = [(None, case["first"]), (None, case["last"])] if both else [(None, case[plain])] if plain else []
         anchored = token not in PLAIN_ONLY
         files += [(a, case[a]) for a in ("first", "last")] if anchored else []
         pictures = []
@@ -242,7 +250,7 @@ def test_t1227(mesh_device):
                 # an anchor at the clip's size: the pipeline does not resample it
                 assert anchor is None or im.size == (WIDTH, HEIGHT), f"{path}: {im.size}"
                 pictures.append(im.convert("RGB"))
-        n_plain = 1 if plain else 0
+        n_plain = 2 if both else 1 if plain else 0
         req, held, steps, marks, lines = {}, {}, [], {}, []
 
         def build(num_inference_steps):
@@ -258,7 +266,7 @@ def test_t1227(mesh_device):
                 held["noise"] = [None if x is None else x.detach().cpu().float().numpy() for x in out[:2]]
             note = {"condition": _try(lambda: _noise(out[0])), "video": _noise(out[1]), "audio": _noise(out[2]),
                     "condition_shapes": [list(s) for s in shapes]}
-            if n_plain:  # held: job 411's draw for the anchors, video and audio; the plain picture's noise of its own
+            if n_plain and not both:  # held: job 411's draw for the anchors, video and audio; the plain picture's noise of its own
                 base = draw0(torch.Generator().manual_seed(SEED),
                              **{**kw, "condition_latent_shapes": tuple(shapes[n_plain:]) if anchored else ANCHOR_SHAPES})
                 extra = pm.keyframe_condition_noise(shapes[:n_plain], kw["latent_channels"], kw["patch_size"],
@@ -319,6 +327,8 @@ def test_t1227(mesh_device):
         error = out = None
         if dense:
             os.environ[policy.SOL_DENSE_JOB_ENV] = "1"  # read per request (pipeline._is_sol_dense_step)
+        if token in SIZES:  # this clip's own canvas, not the 768 one the pipeline would snap it to
+            pipeline._resolve_explicit_canvas = lambda h, w: (h, w)
         t = time.perf_counter()
         try:
             out = pipeline(case["video_prompt"], seed=SEED, on_event=on_event, num_inference_steps=asked,
@@ -328,6 +338,7 @@ def test_t1227(mesh_device):
         finally:
             end = time.perf_counter()
             os.environ.pop(policy.SOL_DENSE_JOB_ENV, None)
+            pipeline.__dict__.pop("_resolve_explicit_canvas", None)
             logger.remove(sink)
             schedule = getattr(pipeline, "_sol_schedule", None)
             pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build0, draw0, dense0
@@ -342,7 +353,7 @@ def test_t1227(mesh_device):
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-FORWARDS:], first[-FORWARDS:]))
         rec = {
             "name": NAME, "token": token, "case": CASE, "seconds": SECONDS if token not in SIZES else round(FRAMES / 24, 2), "seed": SEED, "forwards": FORWARDS, "num_inference_steps": asked,
-            "kind": ("reference mode: " + (f"a plain reference picture ({plain}), then " if plain else "") + ("two anchored picture references (first, last)" if anchored else "no anchored picture (serving's 12-02 packing)") + ", no image= / last_image="),
+            "kind": ("reference mode: " + ("the first and the last picture as two plain references, " if both else f"a plain reference picture ({plain}), then " if plain else "") + ("two anchored picture references (first, last)" if anchored else "no anchored picture (serving's 12-02 packing)") + ", no image= / last_image="),
             "model": "h3-fast-r2v: MiniMax H3 transformer_ref (task ref2va) + LightX2V ref2v 4-step adapter", "size": f"{WIDTH}x{HEIGHT}",
             "frames": FRAMES, "prompt_sha256": case["sha256"][:12], "prompt_chars": case["chars"],
             "adapter": ADAPTER, "adapter_sha256": str(weights)[:12], "adapter_strength": pipeline.lora_strength,
@@ -402,6 +413,7 @@ def test_t1227(mesh_device):
         logger.info(f"T1227 kept {NAME}: {rec['render_s']} s, steps {rec['step_s']}, pattern {pattern}, schedule {schedule}, "
                     f"noise {noise}, latent {rec.get('latent_sha256')}, luma {rec['luma_first_look']}, warnings {rec['warnings'] or 'none'}")
 
+    failed = []  # a clip that fails is recorded (renders.jsonl) and the next one runs; a failed plan clip fails the test at its end
     try:
         for token in PLAN + OPT:
             if kept(token):
@@ -411,7 +423,12 @@ def test_t1227(mesh_device):
                     stopped.append(f"{name_of(token)}: needs about {need:.0f} s, {DEADLINE - time.time():.0f} s left before the job's limit (load took {load_s} s)")
                     logger.warning(f"T1227 out of time: {stopped[-1]}")
                 break
-            render(token)
+            try:
+                render(token)
+            except Exception as e:
+                failed.append((token, e))
+                _append("setup.jsonl", {"kind": "clip failed", "token": token, "error": f"{type(e).__name__}: {e}"[:800]})
+                logger.warning(f"T1227 clip {name_of(token)} failed, the next one runs: {type(e).__name__}: {str(e)[:300]}")
     except KeyboardInterrupt as e:
         stopped.append(f"stopped by a signal ({e})")
         logger.warning("T1227 stopped by a signal: what is kept stays")
@@ -420,4 +437,7 @@ def test_t1227(mesh_device):
         (ROOT / "done").write_text(f"{JOB}\n")
     else:
         (ROOT / "stopped").write_text((stopped[0] if stopped else "not rendered") + f"; missing {' '.join(missing)}\n")
-    logger.info(f"T1227 job over: missing {missing or 'none'}, stopped {stopped or 'no'}")
+    logger.info(f"T1227 job over: missing {missing or 'none'}, stopped {stopped or 'no'}, failed {[t for t, _ in failed] or 'none'}")
+    for token, e in failed:
+        if token in PLAN:
+            raise e

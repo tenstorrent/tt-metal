@@ -12,7 +12,7 @@ ENC="-an -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params col
 T="fontfile=$F:x=6:y=6:fontsize=12:fontcolor=white:box=1:boxcolor=black@0.6"
 mkdir -p $X/clips $X/meas $X/look
 rm -f $X/meas/lxz.jsonl.tmp $X/meas/lxz-first.jsonl.tmp; names=
-for e in sa-d:448x256:124:ex4s sl-d:448x256:158:ex4s ha-d:896x512:124:ex4h f22a-d:1344x768:22:ex4; do
+for e in sa-d:448x256:124:ex4s sl-d:448x256:158:ex4s ha-d:896x512:124:ex4h f22a-d:1344x768:22:ex4 f124a-d:1344x768:124:ex4 sp-d:448x256:124:ex4s fp-d:1344x768:158:ex4; do
   IFS=: read -r k s f case <<< "$e"; n=lxd-$k-s44
   [ -s $O/$n.json ] && [ -s $O/$n.yuv ] || continue
   names="$names $n"; RAW="-f rawvideo -pix_fmt yuv420p -s $s -r 24"
