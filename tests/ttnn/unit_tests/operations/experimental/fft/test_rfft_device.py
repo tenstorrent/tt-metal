@@ -92,6 +92,65 @@ def test_rfft_device_correctness(device, N, B):
 
 @pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
+def test_rfft_vs_spl_inner(device, N, B):
+    """
+    Direct comparison against the SPL inner engine at N/2.
+
+    Our rfft routes the half-length complex FFT through the SPL compute
+    kernel at N_inner = N/2.  This test asks: what is SPL alone at that
+    same N_inner?  If rfft ≈ SPL(N/2) + small ε, the unscramble/pack is
+    cheap.  If rfft >> SPL(N/2), we have a serialization bug.
+    """
+    n_iter = 100
+    N_inner = N // 2
+
+    torch.manual_seed(0)
+    # Complex input at half length for direct SPL comparison.
+    xr = torch.randn(B, N_inner, dtype=torch.float32)
+    xi = torch.randn(B, N_inner, dtype=torch.float32)
+    tr = ttnn.from_torch(xr, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    ti = ttnn.from_torch(xi, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    # SPL via the prim entry (large_single_pass=True).  Note this bypasses
+    # fft_dispatch — fft_dispatch would route to fft_two_pass at N>1024.
+    try:
+        for _ in range(3):
+            ttnn._ttnn.operations.experimental.fft.prim.fft(
+                tr, False, ti, "precise", True
+            )
+    except Exception as e:
+        pytest.skip(f"prim.fft direct call unavailable: {e}")
+    ttnn.synchronize_device(device)
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        ttnn._ttnn.operations.experimental.fft.prim.fft(
+            tr, False, ti, "precise", True
+        )
+    ttnn.synchronize_device(device)
+    spl_us = (time.perf_counter() - t0) / n_iter * 1e6
+
+    # Our rfft on a 2x-length real input (same inner FFT size).
+    x_real = torch.randn(B, N, dtype=torch.float32)
+    tx = ttnn.from_torch(x_real, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    for _ in range(3):
+        ttnn.experimental.rfft(tx)
+    ttnn.synchronize_device(device)
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        ttnn.experimental.rfft(tx)
+    ttnn.synchronize_device(device)
+    rfft_us = (time.perf_counter() - t0) / n_iter * 1e6
+
+    print(f"\ndiag  N_logical={N}  N_inner={N_inner}  B={B}  ({n_iter} iters)")
+    print(f"  SPL complex at N_inner={N_inner}    {spl_us:8.1f} us/call   {spl_us*1000/(B*N_inner):5.2f} ns/pt_inner")
+    print(f"  rfft at N_logical={N}                 {rfft_us:8.1f} us/call   {rfft_us*1000/(B*N):5.2f} ns/pt_logical")
+    overhead_us = rfft_us - spl_us
+    overhead_pct = 100.0 * overhead_us / spl_us
+    print(f"  overhead vs SPL(N_inner):    {overhead_us:+8.1f} us ({overhead_pct:+.1f}%)")
+
+
+@pytest.mark.parametrize("N", [4096, 8192])
+@pytest.mark.parametrize("B", [16])
 def test_rfft_device_perf(device, N, B):
     """Perf comparison: torch.fft.rfft (CPU) vs ttnn complex fft vs ttnn rfft."""
     n_iter = 100
