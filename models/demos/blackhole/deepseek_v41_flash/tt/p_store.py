@@ -235,6 +235,10 @@ class PagedPStore(Store):
                 nat = n // 32 * TILES_W
         return cs, nat
 
+    @staticmethod
+    def _scatter_cores():
+        return int(os.environ.get("PONE_STORE_SCATTER_CORES", "64"))
+
     def _alloc(self, n):
         ttnn = self.ttnn
         return ttnn.allocate_tensor_on_device(
@@ -342,7 +346,11 @@ class PagedPStore(Store):
         assert int(lo) >= b.write_from and int(hi) <= b.total, (lo, hi, b)
         assert int(rows_dev.shape[-1]) == 512, rows_dev.shape
         ids = self._lat_ids(r, n * r, lo, hi)
-        paged_scatter_rows(self.pool.pool, rows_dev, ids, base_offset=SRC_OFF[int(layer)])
+        # (the fp8 conversion runs on scalar RISC code, ~6 us a row a core (paged_ops): PONE_STORE_SCATTER_CORES, default 64, spreads a chunk's
+        #  5120 / 2560 rows; DSV41_PF_SCATTER_CORES, when set, still overrides it inside paged_scatter_rows)
+        paged_scatter_rows(
+            self.pool.pool, rows_dev, ids, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
+        )
         self.stats["latent_writes"] += 1
 
     def write_keys(self, layer, keys_dev, lo, hi):

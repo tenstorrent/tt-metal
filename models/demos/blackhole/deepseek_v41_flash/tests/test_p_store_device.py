@@ -377,7 +377,8 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     warm = min(cap, 3 * P.chunk)
     t = P.prefill_store(7399, ids[: warm + 1], warm, store, user=USER)
     logger.info(f"PSTORE_TIME warm-up {t}")
-    for name in ("store", "noexp", "store2"):
+    for name in ("store", "noexp", "store_sc16", "store2"):
+        monkeypatch.setenv("PONE_STORE_SCATTER_CORES", "16" if name == "store_sc16" else "64")
         if name == "noexp":
             monkeypatch.setenv("DS41_STORE", "slab")
             monkeypatch.setenv("P7_P_NOEXPORT", "1")
