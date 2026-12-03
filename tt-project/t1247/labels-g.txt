@@ -4,3 +4,14 @@
 # t1247-B-lasts.jpg and t1247-C-lasts.jpg (task #1244 counted both as building; labels.txt stops at clip 7).
 ex6 B 8 building lxhc-ex6_a-k8.client.png | close on the woman in profile at the yak's saddle, the red door's edge at the top left, grass slope behind; no peaks
 ex6 C 8 building lxhc-ex6_mlev085-k8.client.png | the same staging as clips 2, 4, 6 (profile at the yak's saddle, grass slope behind); the building itself is out of frame, no peaks
+# Chain G (the one rendered ex6 chain: reset when far, arm mrlev085, blx04 job 471), clips 2-8, labelled 10:45 PST
+# 2026-12-03 from the sheet t1247-G-lasts.jpg (448x256 tiles of the client exports' last frames), before any number of
+# chain G was measured or read. Clip 1 is the shared lxhc-ex6_a-k1 (mountains, labels.txt).
+ex6 G 2 building lxhc-ex6_mrlev085-k2.client.png | red door, yellow awning with prayer flags, green slope; woman from the side at the yak's blanket
+ex6 G 3 mountains lxhc-ex6_mrlev085-k3.client.png | close on the woman facing the camera, snow peak and dark green slope, horn and blanket on the right
+ex6 G 4 building lxhc-ex6_mrlev085-k4.client.png | stone building with window, red door and awning; woman from the side at the yak, green slope on the right
+ex6 G 5 mountains lxhc-ex6_mrlev085-k5.client.png | woman, yak's head with horn on the right, snow mountains, stony path
+ex6 G 6 building lxhc-ex6_mrlev085-k6.client.png | stone building, red door, awning; woman in front, yak with saddle; a strip of sky and a far ridge at the left edge
+ex6 G 7 mountains lxhc-ex6_mrlev085-k7.client.png | woman, yak's head, snow mountains, meadow with stones; an awning corner in the top right (small)
+ex6 G 8 building lxhc-ex6_mrlev085-k8.client.png | stone building with window and awning, woman in profile at the saddle; no peaks
+# mixed frames of chain G: none (0 of 8).
