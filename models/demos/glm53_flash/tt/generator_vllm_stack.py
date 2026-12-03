@@ -432,9 +432,10 @@ def fused_sample_block(recs: list, r, B: int, W: int, pad: int) -> tuple:
 # then "GLM53 stack prefill phases: ..." -- each prefill call's pieces (F28): the scheduler's hit confirmation (in the
 # outside), the attach plan (prefix keys + entry pick), the host-tier restore, the page-table rows, the MTP-fill arm,
 # the TP chunk = [attach copy (the snapshot's DSA pools into the slot), inputs, MTP-fill inputs, launch, snapshot copy,
-# device wait + reads], the snapshot commit, the MTP seed; every prefill call that attaches a snapshot (a warm turn)
-# also logs its own "GLM53 stack warm prefill: ..." line. GLM53_STACK_SPEC_TIMING=2: the same, and the attach copy is
-# synchronized (its device time, not only its enqueue; one extra device sync per attached row).
+# device wait + reads], the snapshot commit, the MTP seed (and, split out of the plan and of the rest, the host-tier
+# spills and the adapter's speculation leave / slot admission / speculation admit); every prefill call that attaches a
+# snapshot (a warm turn) also logs its own "GLM53 stack warm prefill: ..." line. GLM53_STACK_SPEC_TIMING=2: the same,
+# and the attach copy is synchronized (its device time, not only its enqueue; one extra device sync per attached row).
 SPEC_TIMING = os.environ.get("GLM53_STACK_SPEC_TIMING", "0") in ("1", "2")
 SPEC_TIMING_SYNC = os.environ.get("GLM53_STACK_SPEC_TIMING", "0") == "2"
 # GLM53_STACK_SPEC_TIMING_EVERY (default 256): decode calls per "GLM53 stack spec timing" window (a short window splits a
@@ -461,11 +462,17 @@ class _SpecTiming:
         "copy_out",
         "commit",
         "seed",
+        "spill",
+        "spill_r",
+        "spec_stop",
+        "admit",
+        "spec_admit",
     )
 
     def __init__(self):
         self.last_exit = None
         self.depth, self.stage, self.call, self.confirm_since = 0, "pre", None, 0.0
+        self.restoring = False  # (a host-tier restore runs: its own reserve's spills are part of it)
         self.reset()
 
     def reset(self):
@@ -491,12 +498,14 @@ class _SpecTiming:
         dev = ph.get("chunk", 0.0) - sum(ph.get(k, 0.0) for k in inner)
         other = total - sum(ph.get(k, 0.0) for k in ("plan", "page_rows", "mtp_arm", "chunk", "commit", "seed"))
         return (
-            f"attach plan {1e3 * (ph.get('plan', 0.0) - ph.get('restore', 0.0)) / n:.1f} (host-tier restore "
-            f"{ms('restore'):.1f}) + page rows {ms('page_rows'):.1f} + MTP arm {ms('mtp_arm'):.1f} + chunk "
+            f"attach plan {1e3 * (ph.get('plan', 0.0) - ph.get('restore', 0.0) - ph.get('spill', 0.0)) / n:.1f} "
+            f"(host-tier restore {ms('restore'):.1f}, of it spills {ms('spill_r'):.1f}) + spills {ms('spill'):.1f} + page "
+            f"rows {ms('page_rows'):.1f} + MTP arm {ms('mtp_arm'):.1f} + chunk "
             f"{ms('chunk'):.1f} [attach copy {ms('copy_in'):.1f} ({'device, synced' if SPEC_TIMING_SYNC else 'enqueue'}), "
             f"inputs {ms('inputs'):.1f}, MTP fill inputs {ms('mtp_write'):.1f}, launch {ms('launch'):.1f}, snapshot copy "
             f"{ms('copy_out'):.1f}, device wait + reads {1e3 * dev / n:.1f}] + commit {ms('commit'):.1f} + seed "
-            f"{ms('seed'):.1f} + other {1e3 * other / n:.1f} ms"
+            f"{ms('seed'):.1f} + other {1e3 * other / n:.1f} ms [spec stop {ms('spec_stop'):.1f}, admit "
+            f"{ms('admit'):.1f}, spec admit {ms('spec_admit'):.1f}]"
         )
 
     def gap(self, now, prefill=False):
@@ -626,8 +635,39 @@ def _install_spec_timing(cls):
             setattr(obj, name, w)
 
         wrap(getattr(self, "prefix", None), "plan", "plan")
-        wrap(getattr(self, "prefix", None), "_restore", "restore")
         wrap(getattr(self, "prefix", None), "commit", "commit")
+        pfx = getattr(self, "prefix", None)
+        rst = getattr(pfx, "_restore", None)
+        if callable(rst):  # (inside the attach plan; a spill its own reserve triggers counts as the restore's)
+
+            def restore_t(*a, **k):
+                if t.depth <= 0:
+                    return rst(*a, **k)
+                t0, t.restoring = pc(), True
+                try:
+                    return rst(*a, **k)
+                finally:
+                    t.restoring = False
+                    t.add("restore", pc() - t0)
+
+            pfx._restore = restore_t
+        st = getattr(pfx, "store", None)
+        sf = getattr(st, "spill_fn", None)
+        if callable(sf):  # (the store calls the hook it was given: StackPrefixCache._host_tier's self._spill)
+
+            def spill_t(*a, **k):
+                if t.depth <= 0:
+                    return sf(*a, **k)
+                t0 = pc()
+                try:
+                    return sf(*a, **k)
+                finally:
+                    t.add("spill_r" if t.restoring else "spill", pc() - t0)
+
+            st.spill_fn = spill_t
+        wrap(self, "_spec_stop", "spec_stop")
+        wrap(self, "_admit", "admit")
+        wrap(self, "_spec_admit", "spec_admit")
         wrap(getattr(self, "gen", None), "_write_page_rows", "page_rows")
         wrap(be, "arm_mtp_prefill", "mtp_arm")
         wrap(be, "_prefill_chunk_tp", "chunk", stage="pre")
