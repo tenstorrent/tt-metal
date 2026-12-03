@@ -149,6 +149,7 @@ class Flux3KleinAttention(Attention):
                     q_chunk_size=chunks[0],
                     k_chunk_size=chunks[1],
                     exp_approx_mode=self.ring_sdpa_exp_approx,
+                    min_blocked_pack_tiles=2,
                 )
             config.streaming_fp32_dest = True
             config.ccl_row_sdpa_start_x = RING_SDPA_CCL_ROW_START_X
