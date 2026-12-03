@@ -101,6 +101,11 @@ class Store:
         raise NotImplementedError(self.name)
 
     # ---- reads (ST-2 / ST-3)
+    def resume_ok(self) -> bool:
+        """Can P start a request at write_from = h > 0 with [0, h) read from this store (an APC hit)? False until ST-2 /
+        ST-3 (P still reads its own slab and window caches): the APC publishes but plans no hits."""
+        return False
+
     def kv_view(self, layer: int, lo: int, hi: int):
         raise NotImplementedError(f"{self.name}.kv_view: TODO(D1/D2) (spread or row-local; bfp4 records or fp8 rows)")
 

@@ -503,6 +503,7 @@ def test_store_api_slab_default_publishes_nothing(fk, monkeypatch):
     assert out["key_writes"] == 1 and out["chunks"] == 1 and s.binding is None
     s.bind(3, 1, 0, 4096)  # (stats are per request)
     assert s.finish()["key_writes"] == 0
+    assert s.resume_ok() is False  # (ST-1: no resume from the store; the APC plans no hits)
     for f in ("kv_view", "key_view"):
         with pytest.raises(NotImplementedError, match="TODO\\(D1"):
             getattr(s, f)(2, 0, 64)
