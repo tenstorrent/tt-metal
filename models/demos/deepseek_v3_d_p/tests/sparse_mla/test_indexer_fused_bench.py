@@ -4,18 +4,19 @@
 """indexer_fused against the unfused indexer stem it replaces, inside main's sparse MLA layer.
 
 Meshes by box (only the shapes that use every chip are collected): QuietBox as a 1x4 ring (SP=1, TP=4,
-FABRIC_2D_TORUS_X) and as 2x2 (SP=2, TP=2, Fabric2D); Galaxy as 8x4 (SP=8, TP=4, FABRIC_2D_TORUS_XY, production). A
-640-row chunk per SP chip after a warm cache (perf_cases' scaling: each chip does Galaxy 8x4's per-chip work). The layer
-is main's ttMLA built by perf_cases.build_sparse_perf_case. Main's full-mesh KVPE gather
+FABRIC_2D_TORUS_X) and as 2x2 (SP=2, TP=2, Fabric2D); Galaxy as 8x4 (SP=8, TP=4, FABRIC_2D_TORUS_XY, production). One
+chunk per SP chip after a warm cache (perf_cases' scaling, rounded up to whole chunks). The layer is main's ttMLA built
+by perf_cases.build_sparse_perf_case. Main's full-mesh KVPE gather
 (ring_attention_all_gather_async) needs both mesh dimensions > 1, so test_indexer_layer runs 2x2 and 8x4 only.
 
-test_indexer_stem: TtIndexerBase._chain_stem (write_k + q stem + head weights, main's ops and program configs) and
+test_indexer_stem, at every ROWS size per SP chip (640 is production; on a TP group of 4 also each model's
+indexer_fused L1 limit): TtIndexerBase._chain_stem (write_k + q stem + head weights, main's ops and program configs) and
 _fused_stem (indexer_fused) on the same layer and inputs. Checks q, weights and the written index-cache rows agree,
 then times each the same way: a trace of [spin, 5 calls] replayed back to back; per call and chip the window from the
 first program's start to the last program's end (dispatch gaps between the chain's programs included). Report medians:
 a few near-zero profiler records per run pull the means down.
 
-test_indexer_layer: the whole MLA layer forward with DS_INDEXER_FUSED off and on: host ms, untraced (fastest of 10)
+test_indexer_layer, at 640 rows per SP chip: the whole MLA layer forward with DS_INDEXER_FUSED off and on: host ms, untraced (fastest of 10)
 and traced (median of 20 replays), and the output PCC between the two.
 
 Every test holds the host CPU at full clock (hold_full_cpu_clock, after the mesh opens) and records the hold in its
@@ -65,9 +66,16 @@ PROFILER_PROGRAMS = 1000
 DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 SPIN_KERNEL = Path(__file__).with_name("indexer_bench_spin.cpp")
 SPIN_CYCLES = 1_350_000
+ROWS = (128, 256, 640, 1280, 2560)
+# indexer_fused's largest rows per SP chip on a TP group of 4 (test_indexer_fused.py ROWS_LIMIT).
+ROWS_LIMIT_TP4 = {"kimi_k3_1": 5120, "glm_5_3": 4224}
 
 
-def _params(meshes):
+def _rows(mesh, variant):
+    return ROWS + ((ROWS_LIMIT_TP4[variant],) if MESHES[mesh][0][1] == 4 else ())
+
+
+def _params(meshes, sweep):
     return [
         pytest.param(
             MESHES[m][0],
@@ -77,21 +85,24 @@ def _params(meshes):
                 trace_region_size=64 * 1024 * 1024,
             ),
             v,
-            id=f"{m}-{v}",
+            rows,
+            id=f"{m}-{v}-{rows}" if sweep else f"{m}-{v}",
         )
         for m in meshes
         if MESHES[m][0][0] * MESHES[m][0][1] == detect_num_devices()
         for v in ("kimi_k3_1", "glm_5_3")
+        for rows in (_rows(m, v) if sweep else (640,))
     ]
 
 
-def _sizes(mesh_device):
+def _sizes(mesh_device, rows):
     sp = tuple(mesh_device.shape)[0]
-    return 640 * sp, WARM_CACHE_TOKENS * sp // 8
+    chunk = rows * sp
+    return chunk, -(-WARM_CACHE_TOKENS * sp // 8 // chunk) * chunk
 
 
-def _case(mesh_device, device_params, variant, config_only):
-    chunk, cache = _sizes(mesh_device)
+def _case(mesh_device, device_params, variant, config_only, rows):
+    chunk, cache = _sizes(mesh_device, rows)
     return build_sparse_perf_case(
         mesh_device,
         variant,
@@ -185,13 +196,13 @@ def _windows(mesh, call, experiments):
             per = _read(mesh)
             chips = sorted(per)
             assert all(len(per[c]) == patterns * n for c in chips), {c: len(per[c]) for c in chips}
+            ns_per_cycle = {c: st.median(d / (e - s) for s, e, d in per[c] if e > s) for c in chips}
             for p in range(patterns):
                 for i in range(ITERS):
                     row, brow = [], []
                     for c in chips:
                         progs = per[c][p * n + 1 + i * k : p * n + 1 + (i + 1) * k]
-                        ns_per_cycle = st.median(d / (e - s) for s, e, d in progs if e > s)
-                        row.append((progs[-1][1] - progs[0][0]) * ns_per_cycle)
+                        row.append((progs[-1][1] - progs[0][0]) * ns_per_cycle[c])
                         brow.append(sum(d for _, _, d in progs))
                     windows.append(row)
                     busy.append(brow)
@@ -226,15 +237,19 @@ def _stats(windows, busy):
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2", "8x4")), indirect=True)
-def test_indexer_stem(request, mesh_device, device_params, variant, config_only):
-    case = _case(mesh_device, device_params, variant, config_only)
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, rows",
+    _params(("1x4", "2x2", "8x4"), sweep=True),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+def test_indexer_stem(request, mesh_device, device_params, variant, rows, config_only):
+    case = _case(mesh_device, device_params, variant, config_only, rows)
     clock = _hold_clock(request, variant)
     mla, idx = case.mla, case.mla._indexer
     qr = mla._q_a_norm_rows(mla._q_a_latent_tp_rows(case.x))
-    chunk, cache = _sizes(mesh_device)
+    chunk, cache = _sizes(mesh_device, rows)
     start, end = cache, cache + chunk
-    rows = case.x.shape[2]
+    assert case.x.shape[2] == rows
     meta = [idx._fused_position(v) for v in (0, start, end)]
     fused_cache = ttnn.zeros_like(case.index_kv_cache)
 
@@ -242,35 +257,47 @@ def test_indexer_stem(request, mesh_device, device_params, variant, config_only)
         return (case.x, qr, True, rows, start, case.rope, 0, case.cache_layer_idx, cache, end, meta)
 
     args = stem_args(case.index_kv_cache)
-    q_c, w_c = idx._chain_stem(*args)
-    cache_c = _per_device(case.index_kv_cache)
-    q_f, w_f = idx._fused_stem(*stem_args(fused_cache))
-    cache_f = _per_device(fused_cache)
-    ttnn.deallocate(fused_cache)
-    check = {
-        "q_pcc": _min_pcc(_per_device(q_c), _per_device(q_f)),
-        "weights_pcc": _min_pcc(_per_device(w_c), _per_device(w_f)),
-        "index_cache_pcc": _min_pcc(cache_c, cache_f),
-        "index_cache_same_nonzero_rows": all(
-            torch.equal((a != 0).any(-1), (b != 0).any(-1)) for a, b in zip(cache_c, cache_f)
-        ),
-    }
-    for t in (q_c, w_c, q_f, w_f):
-        ttnn.deallocate(t)
-    print(f"\n{variant.name} stem check: {check}")
-    assert check["q_pcc"] > 0.99 and check["weights_pcc"] > 0.99 and check["index_cache_pcc"] > 0.99
-    assert check["index_cache_same_nonzero_rows"]
+    stems = {"chain": idx._chain_stem, "fused": idx._fused_stem}
+    try:
+        q_c, w_c = idx._chain_stem(*args)
+    except RuntimeError as e:
+        chain_refused = str(e).split("\n")[0]
+        print(f"\n{variant.name} chain refused at {rows} rows: {chain_refused}")
+        del stems["chain"]
+        check = None
+        ttnn.deallocate(fused_cache)
+    else:
+        chain_refused = None
+        cache_c = _per_device(case.index_kv_cache)
+        q_f, w_f = idx._fused_stem(*stem_args(fused_cache))
+        cache_f = _per_device(fused_cache)
+        ttnn.deallocate(fused_cache)
+        check = {
+            "q_pcc": _min_pcc(_per_device(q_c), _per_device(q_f)),
+            "weights_pcc": _min_pcc(_per_device(w_c), _per_device(w_f)),
+            "index_cache_pcc": _min_pcc(cache_c, cache_f),
+            "index_cache_same_nonzero_rows": all(
+                torch.equal((a != 0).any(-1), (b != 0).any(-1)) for a, b in zip(cache_c, cache_f)
+            ),
+        }
+        for t in (q_c, w_c, q_f, w_f):
+            ttnn.deallocate(t)
+        print(f"\n{variant.name} stem check: {check}")
+        assert check["q_pcc"] > 0.99 and check["weights_pcc"] > 0.99 and check["index_cache_pcc"] > 0.99
+        assert check["index_cache_same_nonzero_rows"]
 
     mesh = "x".join(map(str, mesh_device.shape))
     result = {
         "variant": variant.name,
         "mesh": mesh,
+        "rows_per_sp_chip": rows,
         "chunk": chunk,
         "cache": cache,
         "host_clock": clock.status,
         "check": check,
+        "chain_refused": chain_refused,
     }
-    for name, stem in (("chain", idx._chain_stem), ("fused", idx._fused_stem)):
+    for name, stem in stems.items():
 
         def call(stem=stem):
             q, w = stem(*args)
@@ -281,15 +308,19 @@ def test_indexer_stem(request, mesh_device, device_params, variant, config_only)
         result[name] = {"programs_per_call": k, **_stats(windows, busy)}
         print(f"{variant.name} {name}: {json.dumps(result[name])}")
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"stem_{mesh}_{variant.name}.json").write_text(json.dumps(result, indent=1))
+    (OUT / f"stem_{mesh}_{variant.name}_{rows}.json").write_text(json.dumps(result, indent=1))
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("2x2", "8x4")), indirect=True)
-def test_indexer_layer(request, mesh_device, device_params, variant, config_only):
-    case = _case(mesh_device, device_params, variant, config_only)
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, rows",
+    _params(("2x2", "8x4"), sweep=False),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+def test_indexer_layer(request, mesh_device, device_params, variant, rows, config_only):
+    case = _case(mesh_device, device_params, variant, config_only, rows)
     clock = _hold_clock(request, variant)
-    chunk, cache = _sizes(mesh_device)
+    chunk, cache = _sizes(mesh_device, rows)
     mesh = "x".join(map(str, mesh_device.shape))
     result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache, "host_clock": clock.status}
     outs = {}
