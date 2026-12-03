@@ -21,6 +21,7 @@ namespace writer_common_arg {
 enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, KV_ROWS, END };
 }
 
+constexpr uint32_t INDEX_SENTINEL = 0xFFFFFFFFu;  // an unused top-k slot (sentinels are a contiguous tail)
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
 constexpr uint32_t PACKED_FIELD_ADDRESS_UNIT_BYTES = 16;
 constexpr uint32_t CB_PAGE_ALIGNMENT = 16;
@@ -137,18 +138,26 @@ constexpr uint32_t run_rows(bool block_cyclic, uint32_t chunk_local, uint32_t nu
     }
     return r;
 }
+constexpr uint32_t align_up(uint32_t n, uint32_t a) {  // allow-redefined-helper: header shared by host and kernels
+    return (n + a - 1) / a * a;
+}
+constexpr uint32_t L1_ALIGN = 16;    // NoC L1 transfer alignment: sample slots and the list broadcast
+constexpr uint32_t ROWS_ALIGN = 64;  // DRAM read alignment: the staged rows after the metadata are read destinations
 constexpr uint32_t BLOCK = 1u << tuning::BLOCK_SHIFT;  // logical rows per staged block
 constexpr uint32_t MAX_BLOCKS = 1024;                  // KvStage::table entries (a power of two)
 constexpr uint8_t NOT_STAGED = 0xff;  // table entry of a block in DRAM (NOT_STAGED * BLOCK is past any staging)
 constexpr uint32_t MAX_STAGED_BLOCKS = NOT_STAGED - 1;
+using BlockId = uint16_t;                // a block in sample slots and the staged block list
+constexpr BlockId PAST_BLOCKS = 0xffff;  // a sampled row past every block: plan() drops ids >= the cache's blocks
+static_assert(MAX_BLOCKS <= PAST_BLOCKS);
 // The staging can run: whole run groups per block, and a block-cyclic chunk holds whole run groups.
 constexpr bool supported(bool block_cyclic, uint32_t chunk_local, uint32_t num_banks) {
     const uint32_t group = num_banks * run_rows(block_cyclic, chunk_local, num_banks);
     return group > 0 && BLOCK % group == 0 && (!block_cyclic || chunk_local % group == 0);
 }
-// Front of the staging CB: a sample slot per sampler and a scratch one ([0] count, then 16-bit blocks), then the staged
-// block list; the staged rows follow.
-constexpr uint32_t SLOT_BYTES = (4 + tuning::SAMPLES * 2 + 15) / 16 * 16;
+// Front of the staging CB: a sample slot per sampler and a scratch one (a uint32_t count, then that many BlockIds;
+// written by sample_picks, read by BlockPlan::plan), then the staged block list; the staged rows follow.
+constexpr uint32_t SLOT_BYTES = align_up(sizeof(uint32_t) + tuning::SAMPLES * sizeof(BlockId), L1_ALIGN);
 constexpr uint32_t sampling_cores(uint32_t num_cores) {
     return (num_cores + tuning::SAMPLER_STRIDE - 1) / tuning::SAMPLER_STRIDE;
 }
@@ -157,8 +166,10 @@ constexpr uint32_t sampling_cores(uint32_t num_cores) {
 constexpr uint32_t scratch_offset(uint32_t num_cores) { return sampling_cores(num_cores) * SLOT_BYTES; }
 constexpr uint32_t list_offset(uint32_t num_cores) { return scratch_offset(num_cores) + SLOT_BYTES; }
 constexpr uint32_t meta_bytes(uint32_t num_cores) {
-    return (list_offset(num_cores) + MAX_STAGED_BLOCKS * 2 + 63) / 64 * 64;
+    return align_up(list_offset(num_cores) + MAX_STAGED_BLOCKS * sizeof(BlockId), ROWS_ALIGN);
 }
+// Bytes core 0 broadcasts for a list of `staged` blocks.
+constexpr uint32_t list_bytes(uint32_t staged) { return align_up(staged * sizeof(BlockId), L1_ALIGN); }
 // Staging rows per core that a CB of `pages` slots holds after the metadata, whole runs only.
 constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run) {
     if (pages == 0 || slot_bytes == 0 || run == 0) {
@@ -177,11 +188,15 @@ constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_
 // The staging cores' NoC coordinates in the reader's common runtime args: one 16-bit x | y << 8 per core, two per
 // word, in core order.
 constexpr uint16_t pack_xy(uint32_t x, uint32_t y) { return static_cast<uint16_t>(x | (y << 8)); }
+constexpr uint32_t xy_x(uint16_t xy) { return xy & 0xffu; }
+constexpr uint32_t xy_y(uint16_t xy) { return xy >> 8; }
 constexpr uint32_t xy_words(uint32_t num_cores) { return (num_cores + 1) / 2; }
 // A NoC rectangle, corners (x0, y0) and (x1, y1), as one word (never 0: worker coordinates are not all 0).
 constexpr uint32_t pack_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     return x0 | (y0 << 8) | (x1 << 16) | (y1 << 24);
 }
+// pack_rect's field i: x0, y0, x1, y1.
+constexpr uint32_t rect_field(uint32_t rect, uint32_t i) { return (rect >> (8 * i)) & 0xffu; }
 constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // core 0: samplers whose samples landed
 constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
 constexpr uint32_t WRITER_SEMAPHORE_ID = 3;   // local: the writer's runs landed

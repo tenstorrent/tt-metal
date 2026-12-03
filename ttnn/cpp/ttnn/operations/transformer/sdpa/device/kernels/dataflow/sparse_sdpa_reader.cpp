@@ -18,7 +18,7 @@
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "sparse_sdpa_gather.hpp"  // dual-NoC trid-ring gather helper (shared with the writer)
 
-constexpr uint32_t sentinel = 0xFFFFFFFFu;
+constexpr uint32_t sentinel = sparse_sdpa::INDEX_SENTINEL;
 constexpr uint16_t neg_inf_bf16 = 0xFF80u;
 
 // Binary-search the first sentinel of an index row (sentinels are a contiguous tail) -> valid-key count.

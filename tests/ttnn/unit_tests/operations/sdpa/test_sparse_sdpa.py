@@ -111,9 +111,7 @@ def split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim=V_DIM):
     def num_cbs(q, idx):
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
         try:
-            ttnn.transformer.sparse_sdpa(
-                q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc
-            )
+            ttnn.transformer.sparse_sdpa(q, kv, idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc)
         finally:
             graph = ttnn.graph.end_graph_capture()
         return sum(node["node_type"] == "circular_buffer_allocate" for node in graph)

@@ -16,6 +16,9 @@
 
 namespace sparse_sdpa {
 
+static_assert(kv_stage::L1_ALIGN % NOC_L1_WRITE_ALIGNMENT_BYTES == 0, "sample slots and the list are NoC writes");
+static_assert(kv_stage::ROWS_ALIGN % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "staged rows are DRAM read destinations");
+
 // Per-NoC trid-ring depths for each gather half. Raw tiled rows favor a shallow ring; packed scaled rows
 // benefit from more outstanding reads because each transfer is smaller and has reconstruction work to overlap.
 constexpr uint32_t K_TRID_RING = tuning::K_TRID_RING;
@@ -206,7 +209,7 @@ struct KvStage {
     // xy: each core's NoC coordinates, x | y << 8 (kv_stage::pack_xy), in core order.
     static FORCE_INLINE void init_coords(const uint16_t* xy) {
         for (uint32_t c = 0; c < NumCores; ++c) {
-            coord[c] = noc_coord_of(get_noc_addr(xy[c] & 0xffu, xy[c] >> 8, 0));
+            coord[c] = noc_coord_of(get_noc_addr(kv_stage::xy_x(xy[c]), kv_stage::xy_y(xy[c]), 0));
         }
     }
 
@@ -235,36 +238,39 @@ struct KvStage {
     }
 };
 
-// Lean K-gather issue (dedicated NoC mode, this kernel's noc_index). Per pick it writes the registers
-// ncrisc_noc_fast_read writes plus NOC_PACKET_TAG, under one command-buffer poll, instead of the three polls and a
-// fence of async_read_barrier_with_trid + set_read_trid + noc_async_read. Sizes are <= NOC_MAX_BURST_SIZE.
-namespace lean_read {
-FORCE_INLINE void issue(uint32_t trid, uint32_t coord, uint32_t src_l1, uint32_t dst_l1, uint32_t len) {
+// Per-pick K reads issue one small read per row, so per-call overhead is the op's cost. Standard calls cost +9.6% on
+// the op (GLM-5.3 L42 512K real data, 4x4 subtorus: 419 vs 382 us). Dedicated NoC mode only; the caller adds its
+// reads to noc_reads_num_issued and restores trid 0 so the standard barriers still work.
+
+// noc_async_read_set_trid + noc_async_read_one_packet in one command-buffer poll (instead of three polls and a fence).
+// size <= NOC_MAX_BURST_SIZE.
+FORCE_INLINE void noc_async_read_one_packet_with_trid(
+    uint32_t src_coord, uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t trid) {
+    DEBUG_SANITIZE_NOC_READ_TRANSACTION(noc_index, noc_addr_at(src_coord, src_l1), dst_l1, size);
     while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
     }
     NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_PACKET_TAG, NOC_PACKET_TAG_TRANSACTION_ID(trid));
     NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, dst_l1);
     NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, src_l1);
-    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, coord);
-    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, len);
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, src_coord);
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, size);
     NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
 }
 
-// noc_async_read_barrier_with_trid without its command-buffer poll: in the ring the read was issued >= 2 issues ago,
-// and each issue polled the command buffer first, so the NIU has counted it.
-FORCE_INLINE void wait_trid(uint32_t trid) {
+// noc_async_read_barrier_with_trid without its command-buffer poll. Valid only for a read issued >= 2 issues ago:
+// the later issue's poll already ordered it into the NIU counter.
+FORCE_INLINE void noc_async_read_barrier_with_trid_no_poll(uint32_t trid) {
     while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
     }
 }
 
-// Before loading rows that landed: keeps the compiler from hoisting the loads above the landed check.
-FORCE_INLINE void landed_fence() { asm volatile("" ::: "memory"); }
-}  // namespace lean_read
+// Compiler-only barrier: keeps loads of landed rows below the barrier that saw them land.
+FORCE_INLINE void compiler_barrier() { asm volatile("" ::: "memory"); }
 
 // trid_ring_gather, except picks inside staged blocks are read from the staged copy and the
-// rest from `kv` in DRAM, issued through lean_read: the same destinations and ring (RingDepth reads in flight).
-// on_landed(first, end) gets the landed rows in order, LANDED_BATCH rows per fence, so their work overlaps the reads
-// still in flight.
+// rest from `kv` in DRAM, issued with noc_async_read_one_packet_with_trid: the same destinations and ring (RingDepth
+// reads in flight). on_landed(first, end) gets the landed rows in order, LANDED_BATCH rows per fence, so their work
+// overlaps the reads still in flight.
 template <
     bool BlockCyclic,
     uint32_t ChunkLocal,
@@ -286,10 +292,11 @@ FORCE_INLINE void trid_ring_gather_staged(
     uint32_t k_row_bytes,
     uint32_t page_offset,
     OnLanded&& on_landed) {
-    static_assert(noc_mode == DM_DEDICATED_NOC, "lean_read counts reads in noc_reads_num_issued (dedicated NoC mode)");
+    static_assert(noc_mode == DM_DEDICATED_NOC, "reads are counted in noc_reads_num_issued (dedicated NoC mode)");
     constexpr uint32_t D = RingDepth;
-    static_assert(D >= 2 && D <= 15, "ring trids are 1..D (4-bit tags, 0 = untagged); wait_trid needs D >= 2");
-    lean_read::landed_fence();  // the token's index row landed before the first gather and stays until the next token
+    static_assert(
+        D >= 2 && D <= 15, "ring trids are 1..D (4-bit tags, 0 = untagged); the no-poll barrier needs D >= 2");
+    compiler_barrier();  // the token's index row landed before the first gather and stays until the next token
     const uint32_t* picks = const_cast<const uint32_t*>(idx_ptr) + base;
     const uint32_t cnt = hi - lo;
     uint32_t dst = dst_l1 + lo * k_row_bytes;
@@ -297,7 +304,7 @@ FORCE_INLINE void trid_ring_gather_staged(
     uint32_t handed = 0;  // rows [lo, lo + handed) went to on_landed; every pick before i - D landed
     for (uint32_t i = 0; i < cnt; ++i) {
         if (i >= D) {
-            lean_read::wait_trid(trid);  // pick i - D landed: its trid is free
+            noc_async_read_barrier_with_trid_no_poll(trid);  // pick i - D landed: its trid is free
         }
         const uint32_t n = picks[lo + i];
         const uint32_t staged = stage.staged_row(n);
@@ -312,9 +319,9 @@ FORCE_INLINE void trid_ring_gather_staged(
             coord = noc_coord_of(a);
             src = static_cast<uint32_t>(a);
         }
-        lean_read::issue(trid, coord, src, dst, k_row_bytes);
+        noc_async_read_one_packet_with_trid(coord, src, dst, k_row_bytes, trid);
         if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
-            lean_read::landed_fence();
+            compiler_barrier();
             on_landed(lo + handed, lo + i - D + 1);
             handed = i - D + 1;
         }
@@ -326,7 +333,7 @@ FORCE_INLINE void trid_ring_gather_staged(
         noc_async_read_barrier_with_trid(((cnt - to_drain + d) % D) + 1);
     }
     if (handed < cnt) {
-        lean_read::landed_fence();
+        compiler_barrier();
         on_landed(lo + handed, lo + cnt);
     }
     noc_async_read_set_trid(0);
@@ -348,7 +355,8 @@ FORCE_INLINE uint32_t sem_value(uint32_t sem_l1) { return *reinterpret_cast<vola
 // it from its other corner).
 template <uint32_t Rect>
 FORCE_INLINE uint64_t stage_mcast_addr(uint32_t l1) {
-    constexpr uint32_t x0 = Rect & 0xff, y0 = (Rect >> 8) & 0xff, x1 = (Rect >> 16) & 0xff, y1 = Rect >> 24;
+    constexpr uint32_t x0 = kv_stage::rect_field(Rect, 0), y0 = kv_stage::rect_field(Rect, 1);
+    constexpr uint32_t x1 = kv_stage::rect_field(Rect, 2), y1 = kv_stage::rect_field(Rect, 3);
     return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, l1) : get_noc_multicast_addr(x1, y1, x0, y0, l1);
 }
 
@@ -378,8 +386,8 @@ __attribute__((noinline)) void broadcast(uint32_t l1, uint32_t bytes, bool linke
 // Core 0: write the staged block list (staged > 0) on every staging core, ahead of the PLAN semaphore.
 template <uint32_t NumCores, uint32_t Rect>
 FORCE_INLINE void broadcast_plan(uint32_t list_l1, uint32_t staged, const uint32_t* coord) {
-    stores_processed(list_l1 + (staged - 1) * sizeof(uint16_t));
-    broadcast<NumCores, Rect>(list_l1, (staged * 2 + 15) / 16 * 16, true, coord);
+    stores_processed(list_l1 + (staged - 1) * sizeof(kv_stage::BlockId));
+    broadcast<NumCores, Rect>(list_l1, kv_stage::list_bytes(staged), true, coord);
 }
 
 // Set the semaphore at `sem_l1` to `value` on every staging core (the caller waits for the writes).
@@ -398,13 +406,13 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
     asm volatile("" ::: "memory");
     const uint32_t* picks = const_cast<const uint32_t*>(picks_v);  // landed: plain loads the compiler can pipeline
     const auto block = [](uint32_t v) {
-        return v >> tuning::BLOCK_SHIFT < 0xffffu ? v >> tuning::BLOCK_SHIFT : 0xffffu;
+        return v >> tuning::BLOCK_SHIFT < kv_stage::PAST_BLOCKS ? v >> tuning::BLOCK_SHIFT : kv_stage::PAST_BLOCKS;
     };
     volatile tt_l1_ptr uint16_t* blocks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot + 1);
     uint32_t n = 0;
     for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
         const uint32_t v = picks[k];
-        if (v == 0xFFFFFFFFu) {
+        if (v == INDEX_SENTINEL) {
             break;
         }
         blocks[n] = block(v);
