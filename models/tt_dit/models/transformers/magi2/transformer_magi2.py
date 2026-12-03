@@ -1130,6 +1130,8 @@ class CoreMultiHeadMoE(Module):
             try:
                 # a36: two expert tiles (router2) / 2 x 2 tiles (router4) per unit, bit-identical, self-checked once
                 for name, mode in (("router4", 4), ("router2", True)):
+                    if name == "router4" and not self._router4_balanced(x_heads):
+                        continue  # router2's deal finishes first for this row count (e.g. 928 rows: profile 252219)
                     if a36k.A36[name]:
                         g = self.gate.data
                         got = a36k.checked(name, tuple(x_heads.padded_shape),
@@ -1153,6 +1155,16 @@ class CoreMultiHeadMoE(Module):
                 self.ROUTER_L1_MAX_BYTES[s] = 0
                 logger.warning(f"router accumulators in L1 failed for {s} rows, using DRAM: {e}")
         return self._router_lanes(x_heads, None)
+
+    def _router4_balanced(self, x_heads: ttnn.Tensor) -> bool:
+        """router4 (2 x 2 output tiles per unit, ~0.9 of router2's time per tile) only when its deal over the cores
+        ends first: ceil(units4 / cores) * 4 * 0.9 < ceil(units2 / cores) * 2. At 928 rows per device router4 was
+        slower (672 vs 552 us, profiles 252219 / 252018: 180 units on 120 cores), at 1888 faster (test_a36_kernels)."""
+        g = x_heads.device().compute_with_storage_grid_size()
+        n = g.x * g.y
+        h, rt, ep = x_heads.shape[1], x_heads.padded_shape[2] // 32, self.num_experts // 64
+        u2, u4 = h * rt * ep, h * ((rt + 1) // 2) * ep
+        return -(-u4 // n) * 4 * 0.9 < -(-u2 // n) * 2
 
     @staticmethod
     def _split_bf16(g: ttnn.Tensor) -> list[ttnn.Tensor]:
