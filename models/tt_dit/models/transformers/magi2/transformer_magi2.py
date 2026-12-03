@@ -528,7 +528,7 @@ class CoreMultiHeadMoE(Module):
             for t in (x_row_index, counts):
                 ttnn.deallocate(t)
             combined = expert_kernel.combine_idx(y, wl, tables, min(self.top_k, ec))
-            for t in (y, tables[0], tables[1]):
+            for t in (y, tables[0], tables[1], *tables[3:]):  # tables[3]: the combine's mask rows (a35 cmask)
                 ttnn.deallocate(t)
             return ttnn.reshape(combined, [1, hl, n, d])
         rank, x_rm, x_row_index, counts = self._fused_inputs(x_all, mask)

@@ -51,6 +51,7 @@ CFG = {
     # 0 only to reproduce the old behaviour in the cache test
     "inval": int(os.environ.get("MAGI2_EXPK_INVAL", "1")),
     "iscan": int(os.environ.get("MAGI2_EXPK_ISCAN", "0")),  # 1: routing index scan / gather with less work
+    "cmask": int(os.environ.get("MAGI2_EXPK_CMASK", "0")),  # 1 (with cdense): combine reads the index scan's masks
     "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
     "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
@@ -260,7 +261,11 @@ def routing_index(wl: ttnn.Tensor):
     defines = [("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
                ("IX_GRID_Y", str(grid.y))]  # fmt: skip
     iscan = cfg()["iscan"]  # a35: scan skips all-zero face rows; gather writes the routed entries only (default off)
-    defines += [("IX_FASTSCAN", str(iscan)), ("IX_NOPAD", str(iscan))]
+    mask = int(bool(cfg()["cmask"] and cfg()["cdense"]))  # a35: per-tile routed-expert bit masks for the combine
+    ntmax = t // p + (1 if t % p else 0)
+    defines += [("IX_FASTSCAN", str(iscan)), ("IX_NOPAD", str(iscan)), ("IX_MASK", str(mask)),
+                ("IX_NTMAX", str(ntmax))]  # fmt: skip
+    mtab = _u32(device, [hl * t, IX_EC]) if mask else None
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
 
     def cb(index, nbytes):
@@ -268,15 +273,14 @@ def routing_index(wl: ttnn.Tensor):
         return ttnn.CBDescriptor(total_size=nbytes, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=nbytes)])  # fmt: skip
 
-    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, _layouts([wl]))
+    key = ("expidx", id(device), hl, n, t, p, lmax, grid.x, grid.y, iscan, mask, _layouts([wl]))
     hit = _PROGRAMS.get(key)
     if hit is None:
-        ntmax = t // p + (1 if t % p else 0)
         scan = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_expidx_scan.cpp"), core_ranges=cores,
             compile_time_args=[0, 1, 2] + acc(wl) + acc(cnt) + acc(ltab) + acc(lists), runtime_args=ttnn.RuntimeArgs(),
-            common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
-        scan_cbs = [cb(0, 2 * F32_TILE), cb(1, IX_EC * lmax * 4), cb(2, (1 + ntmax) * IX_EC * 4)]
+            common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(), defines=defines)  # fmt: skip
+        scan_cbs = [cb(0, 2 * F32_TILE), cb(1, IX_EC * lmax * 4), cb(2, (1 + (2 if mask else 1) * ntmax) * IX_EC * 4)]
         gather = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_expidx_gather.cpp"), core_ranges=cores,
             compile_time_args=[0, 1, 2] + acc(cnt) + acc(lists) + acc(counts) + acc(xri),
@@ -288,17 +292,17 @@ def routing_index(wl: ttnn.Tensor):
                                 base | (0x6D686325 << 32))  # fmt: skip
     scan, scan_cbs, scan_hash, gather, gather_cbs, gather_hash = hit
     scan.common_runtime_args = [wl.buffer_address(), cnt.buffer_address(), ltab.buffer_address(),
-                                lists.buffer_address()]  # fmt: skip
+                                lists.buffer_address(), mtab.buffer_address() if mask else 0]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=[scan], semaphores=[], cbs=scan_cbs)
     program.custom_program_hash = scan_hash
-    ttnn.generic_op([wl, lists, ltab, cnt], program)
+    ttnn.generic_op([wl, lists, ltab, cnt] + ([mtab] if mask else []), program)
     gather.common_runtime_args = [cnt.buffer_address(), lists.buffer_address(), counts.buffer_address(),
                                   xri.buffer_address()]  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=[gather], semaphores=[], cbs=gather_cbs)
     program.custom_program_hash = gather_hash
     ttnn.generic_op([cnt, lists, counts, xri], program)
     ttnn.deallocate(lists)
-    return xri, counts, (cnt, ltab, p)
+    return xri, counts, (cnt, ltab, p) + ((mtab,) if mask else ())
 
 
 def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Tensor:
@@ -307,7 +311,8 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     bf16 TILE in DRAM."""
     from .mhc_mix import _plan, _work_defines
 
-    cnt, ltab, p = tables
+    cnt, ltab, p = tables[:3]
+    mtab = tables[3] if len(tables) > 3 else None
     d = y.shape[-1]
     hl, n = wl.shape[1], wl.shape[2]
     t_rows = hl * n
@@ -315,9 +320,9 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     device = y.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-    io = [y, wl, cnt, ltab, out]
+    io = [y, wl, cnt, ltab] + ([mtab] if mtab is not None else []) + [out]
     pipe = cfg()["cpipe"]
-    dense = cfg()["cdense"]
+    dense = cfg()["cdense"] or mtab is not None  # the mask rows: dense reader only
     pipe = pipe or dense
     cdiag = cfg()["cdiag"] if dense else 0
     key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, dense, cdiag, _layouts(io))
@@ -333,6 +338,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         if dense:  # routed rows packed densely, out = W @ Y (reader_combine_dense.cpp)
             reader_src, compute_src = "reader_combine_dense.cpp", "compute_combine_dense.cpp"
             defines += [("CDIAG", str(cdiag))]  # diagnostics only (wrong results): 1 no scan, 2 no math, 4 no writes
+            defines += [("CMASK", "1" if mtab is not None else "0")]  # routed experts from the scan's mask rows
         xrm_pages = (2 if pipe else 1) * slots * dt  # pipelined: the reader runs a token tile ahead
 
         def cb(index, pages, dtype, page):
@@ -346,7 +352,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         if pipe:
             scr = 2 * (F32_TILE + 128) + 32 * d * 2 + 2 * 32 * slots * 4 + p * 128 + 128
         if dense:
-            scr = 2 * (F32_TILE + 128) + max(32 * d * 2, F32_TILE) + 3 * 32 * slots * 4 + p * 128 + 128
+            scr = 2 * (F32_TILE + 256) + max(32 * d * 2, F32_TILE) + 3 * 32 * slots * 4 + p * 128 + 128
         cbs = [
             cb(CC_XRM, xrm_pages, ttnn.bfloat16, BF16_TILE),
             cb(CC_W, 2 * slots, ttnn.float32, F32_TILE),
@@ -363,7 +369,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, reader_src), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=defines),
+                                  common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor(), defines=defines),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=defines),
@@ -375,7 +381,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     kernels[0].common_runtime_args = [y.buffer_address(), wl.buffer_address(), cnt.buffer_address(),
-                                      ltab.buffer_address()]  # fmt: skip
+                                      ltab.buffer_address(), mtab.buffer_address() if mtab is not None else 0]  # fmt: skip
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash

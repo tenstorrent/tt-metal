@@ -48,6 +48,9 @@ void kernel_main() {
     const auto wl_acc = TensorAccessor(wl_args, wl_addr, TILE_BYTES);
     const auto cnt_acc = TensorAccessor(cnt_args, cnt_addr, ROW);
     const auto ltab_acc = TensorAccessor(ltab_args, ltab_addr, ROW);
+#if CMASK  // mtab [HL * T, 32] uint32 (same layout as ltab): token i's routed experts as bits (the index scan's)
+    const auto mtab_acc = TensorAccessor(ltab_args, get_common_arg_val<uint32_t>(4), ROW);
+#endif
 
     Noc noc;
     CircularBuffer cbx(cb_x), cbw(cb_w), cbm(cb_meta), cbs(cb_scr);
@@ -55,7 +58,7 @@ void kernel_main() {
     // scratch: 2 x (wl tile | ltab row) | zeros (max(32 rows, one fp32 tile)) | per pair rows, token, weight bits |
     // cnt rows
     const uint32_t buf_l1 = cbs.get_write_ptr();
-    constexpr uint32_t BUF = TILE_BYTES + ROW;
+    constexpr uint32_t BUF = TILE_BYTES + 2 * ROW;  // wl tile | ltab row | mtab row (CMASK)
     constexpr uint32_t ZERO_BYTES = 32 * ROW_BYTES > TILE_BYTES ? 32 * ROW_BYTES : TILE_BYTES;
     const uint32_t zero_l1 = buf_l1 + 2 * BUF;
     const uint32_t rows_l1 = zero_l1 + ZERO_BYTES;
@@ -83,6 +86,9 @@ void kernel_main() {
         }
         noc.async_read(wl_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF), TILE_BYTES, {.page_id = tt}, {});
         noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF + TILE_BYTES), ROW, {.page_id = tt}, {});
+#if CMASK
+        noc.async_read(mtab_acc, CoreLocalMem<uint32_t>(buf_l1 + b * BUF + TILE_BYTES + ROW), ROW, {.page_id = tt}, {});
+#endif
     };
 
     uint32_t pre[32];
@@ -112,7 +118,30 @@ void kernel_main() {
             rank[e] = pre[e] + ltrow[e];
         }
         uint32_t npairs = 0;
-#if CDIAG & 1  // diagnostic: no scan (no routed rows)
+#if CMASK
+        // the index scan's bit masks: only the routed (token, expert) weights are read (same pairs and order)
+        const uint32_t* mrow = reinterpret_cast<const uint32_t*>(buf_l1 + b * BUF + TILE_BYTES + ROW);
+        for (uint32_t i = 0; i < 32; ++i) {
+            uint32_t m = mrow[i];
+            uint32_t n = 0;
+            const uint32_t* row = tile + (i >> 4) * 512 + (i & 15) * 16;
+            while (m != 0) {
+                const uint32_t e = __builtin_ctz(m);
+                m &= m - 1;
+                const uint32_t bits = row[(e >> 4) * 256 + (e & 15)];
+                const uint32_t r = (h * 32 + e) * IX_N + rank[e];
+                rank[e] = rank[e] + 1;
+                if (n < MAX_SLOTS && r < TABLE_ROWS) {
+                    rowsv[npairs] = r;
+                    tokv[npairs] = i;
+                    wbv[npairs] = bits;
+                    ++npairs;
+                    ++n;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < 0; ++i) {
+#elif CDIAG & 1  // diagnostic: no scan (no routed rows)
         for (uint32_t i = 0; i < 0; ++i) {
 #else
         for (uint32_t i = 0; i < 32; ++i) {
