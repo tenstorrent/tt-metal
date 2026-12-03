@@ -31,8 +31,8 @@ COLUMN_MESH_ENV = "GEMMA4_QB2_COLUMN_MESH"
 TP_AXIS_ENV = "GEMMA4_TP_AXIS"
 DISPATCH_ENV = "GEMMA4_MOE_DISPATCH_PREFILL"
 DISPATCH_MIN_TOKENS_ENV = "GEMMA4_MOE_DISPATCH_MIN_TOKENS"
-# the prefill pair of the dense set (DENSE_DECODE_FUSION_ON): the row-sharded residual (ccl.py) and the divisor
-# matmul slabs (dram_sharded.py)
+# the row-sharded prefill residual (ccl.py; DENSE_DECODE_FUSION_ON and DECODE_FUSION_ON) and the divisor matmul slabs
+# (dram_sharded.py; DENSE_DECODE_FUSION_ON)
 PREFILL_SEQ_PARALLEL_ENV = "GEMMA4_PREFILL_SEQ_PARALLEL"
 PREFILL_DIVISOR_SLAB_ENV = "GEMMA4_PREFILL_DIVISOR_SLAB"
 COLUMN_MESH_SHAPE = (4, 1)
@@ -149,6 +149,13 @@ DECODE_FUSION_ON = {
     # TTFT 141 / 142 -> 112 / 112.5 ms, c32 TTFT 1294 / 1300 -> 1388 / 1358 ms with TPOT 34.5 / 31.0 -> 32.7 / 32.6);
     # inert on the (1,4) row mesh (masked-dense experts there); GEMMA4_SMALL_ROW_MIN/MAX_TOKENS bound it (32..128)
     "GEMMA4_SMALL_ROW_EXPERTS": "1",
+    # prefill: the residual row-sharded over TP (see DENSE_DECODE_FUSION_ON) on the MoE layers too: the residual is
+    # gathered once for the MLP, the router and the experts, whose TP partials come back reduce-scattered (layer.py;
+    # only on the expert paths that return TP partials, Gemma4Experts.tp_partial_prefill); last-token logits bitwise
+    # unchanged. Eager 4K chunk at position 0 / after a 64K prefix, off -> on (2026-12-03, Galaxy (4,1), served env):
+    # 398 / 541 -> 368 / 510 ms; the QB2 line in its served (4,1) view, after 32K: 398 / 468 -> 368 / 438 ms. The (1,4)
+    # row view (GEMMA4_QB2_COLUMN_MESH=0: the sparse_matmul experts) is unmeasured.
+    PREFILL_SEQ_PARALLEL_ENV: "1",
 }
 # The dense models (31B / 12B) on the same 4-chip Blackhole meshes and on the 8-chip (1,8) line of a Blackhole Galaxy
 # (the Galaxy DP engine, opened with MESH_DEVICE=P150x8: TP=8 over the columns; a P150x8 LoudBox's own (1,8) line is

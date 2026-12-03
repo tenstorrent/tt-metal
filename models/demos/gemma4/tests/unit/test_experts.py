@@ -705,7 +705,8 @@ def test_experts_local_routed_skewed(mesh_device, reset_seeds, request, monkeypa
 def test_experts_local_routed_threshold(mesh_device, reset_seeds, request, monkeypatch):
     """The default on the (4,1) line: prefill calls the small-row path does not take (> 128 rows) go local and ask
     the router for its sparse output; 128-row calls keep the small-row path, decode frames sparse_matmul;
-    GEMMA4_MOE_LOCAL_ROUTED_PREFILL=0 builds no local path (the dispatch path takes the long calls again)."""
+    GEMMA4_MOE_LOCAL_ROUTED_PREFILL=0 builds no local path (the dispatch path takes the long calls again).
+    tp_partial_prefill (sequence-parallel prefill on MoE layers) holds on the local and sparse_matmul calls only."""
     monkeypatch.delenv("GEMMA4_MOE_LOCAL_ROUTED_PREFILL", raising=False)
     monkeypatch.delenv("GEMMA4_MOE_LOCAL_ROUTED_MIN_TOKENS", raising=False)
     monkeypatch.setenv("GEMMA4_SMALL_ROW_EXPERTS", "1")
@@ -722,14 +723,15 @@ def test_experts_local_routed_threshold(mesh_device, reset_seeds, request, monke
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
 
-    for n, local in ((32, False), (128, False), (160, True), (4096, True)):
+    for n, local, partial in ((32, False, True), (128, False, False), (160, True, True), (4096, True, True)):
         h = rows(n)
         assert tt_experts._use_local_routed(h) == local, n
         assert tt_experts.wants_sparse_routing(h) == local, n
+        assert tt_experts.tp_partial_prefill(h) == partial, n
         ttnn.deallocate(h)
     monkeypatch.setenv("GEMMA4_MOE_LOCAL_ROUTED_PREFILL", "0")
     off, _, _, _ = _build_experts_local_routed(mesh_device)
-    assert off.local_routed is None and off._use_dispatch(rows(4096))
+    assert off.local_routed is None and off._use_dispatch(rows(4096)) and not off.tp_partial_prefill(rows(4096))
     calls = _count_local_calls(monkeypatch)
     run_experts(1, 128, mesh_device, request)  # the small-row path, unchanged
     assert calls == []
