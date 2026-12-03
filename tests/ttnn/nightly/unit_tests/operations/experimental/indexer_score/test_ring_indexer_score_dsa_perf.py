@@ -86,7 +86,7 @@ RING_INDEXER_PERF_MARGIN = 0.02
 RING_INDEXER_PERF_REPLAYS = 3
 RING_INDEXER_EXPECTED_FPU_UTIL = {
     # (SP ranks, KV prefix): expected fused-program FPU utilization, percent.
-    (4, GLM53_KV_55K): 52.22,
+    (4, GLM53_KV_55K): 53.65,
     (4, GLM53_KV_512K): 62.99,
     (8, GLM53_KV_55K): 58.10,
     (8, GLM53_KV_512K): 60.39,
@@ -301,7 +301,7 @@ def test_ring_indexer_score_dsa_perf(mesh_device, kv_len, bounds_source):
     sp, tp = mesh_device.shape
     assert (sp, tp) in RING_PERF_MESHES
     assert ttnn.get_num_devices() == sp * tp, "perf proxy must use the complete physical box"
-    assert ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+    assert ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     assert kv_len % 32 == 0
     assert GLM53_Q_PER_SP_RANK == GLM53_Q_PER_CHIP * GLM53_TP
 
@@ -421,7 +421,7 @@ def test_ring_indexer_score_dsa_perf(mesh_device, kv_len, bounds_source):
             "q_per_chip={} duration={:.3f} ms, fpu_util={:.2f}% (expected {:.2f}%, band [{:.2f}, {:.2f}])".format(
                 tuple(mesh_device.shape),
                 bounds_source,
-                ttnn.get_fabric_config(),
+                ttnn.get_fabric_config(mesh_device),
                 GLM53_INDEX_HEADS,
                 GLM53_K_CACHE_CAPACITY,
                 kv_len,

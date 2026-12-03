@@ -87,6 +87,28 @@ constexpr std::uint32_t tiny_face_stride(const TensorShape& tensor_shape)
     return tensor_shape.face_r_dim < MAX_FPU_ROWS ? MAX_FPU_ROWS / tensor_shape.face_r_dim : 1;
 }
 
+/**
+ * @brief Get the register-file rows one face occupies, including tiny-face padding.
+ *
+ * @param tensor_shape: Shape with a valid face row dimension (1, 2, 4, 8, or 16).
+ * @return MAX_FPU_ROWS for faces shorter than MAX_FPU_ROWS, face_r_dim otherwise.
+ */
+constexpr std::uint32_t padded_face_rows(const TensorShape& tensor_shape)
+{
+    return tensor_shape.face_r_dim * tiny_face_stride(tensor_shape);
+}
+
+/**
+ * @brief Get the register-file rows one tile occupies, including tiny-face padding.
+ *
+ * @param tensor_shape: Shape with a valid face row dimension (1, 2, 4, 8, or 16).
+ * @return total_num_faces() * @ref padded_face_rows.
+ */
+constexpr std::uint32_t padded_tile_rows(const TensorShape& tensor_shape)
+{
+    return tensor_shape.total_num_faces() * padded_face_rows(tensor_shape);
+}
+
 constexpr TensorShape DEFAULT_TENSOR_SHAPE = {MAX_FACE_R_DIM, MAX_FACE_C_DIM, MAX_NUM_FACES_R_DIM, MAX_NUM_FACES_C_DIM};
 
 /// Build a TensorShape from explicit face dimensions and face-grid counts.
@@ -182,14 +204,16 @@ inline TensorShape make_tensor_shape_from_legacy(const std::uint8_t face_r_dim, 
 /**
  * @brief Validates shapes for ops that depend on face positioning within a tile.
  *
- * Keep this conservative until larger TensorShape variants have coverage.
+ * Keep this conservative until larger TensorShape variants have coverage. A tile with more than one
+ * face row (32x32, 32x16) must have full 16-row faces; short faces only exist in 1-face-row tiles.
  **/
 __attribute__((noinline)) inline bool validate_tensor_shape_tile_dependent_ops_(const TensorShape& tensor_shape)
 {
     const std::uint8_t num_faces  = tensor_shape.total_num_faces();
     const std::uint8_t face_r_dim = tensor_shape.face_r_dim;
     const std::uint8_t face_c_dim = tensor_shape.face_c_dim;
-    return (num_faces == 1 || num_faces == 2 || num_faces == 4) && is_valid_face_r_dim(face_r_dim) && (face_c_dim == 16);
+    return (num_faces == 1 || num_faces == 2 || num_faces == 4) && is_valid_face_r_dim(face_r_dim) && (face_c_dim == 16) &&
+           (tensor_shape.num_faces_r_dim == 1 || face_r_dim == MAX_FACE_R_DIM);
 }
 
 /**

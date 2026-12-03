@@ -150,7 +150,7 @@ def _run_slice_write(mesh, out_shape, num_slices, dtype, layout, in_mem_fn):
         r1 = min(r0 + step, h)
         part = x[:, r0:r1]
         tt_part = U.to_tt(part, mesh, dtype=dtype, layout=layout)
-        tt_part = ttnn.to_memory_config(tt_part, in_mem_fn(r1 - r0))
+        tt_part = U.op("to_memory_config")(tt_part, in_mem_fn(r1 - r0))
         expected[:, r0:r1] = U.seen(tt_part, part, mesh)  # bfloat8_b: what the device holds
         U.op("slice_write", experimental=True)(tt_part, tt_out, [0, r0, 0, 0], [n, r1, w, c], [1, 1, 1, 1])
     U.assert_lossless(expected, tt_out, mesh_device=mesh)
@@ -193,3 +193,30 @@ def test_slice_write(ttnn_mesh_device, reset_seeds, out_shape):
     _run_slice_write(
         ttnn_mesh_device, out_shape, 2, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, lambda rows: ttnn.L1_MEMORY_CONFIG
     )
+
+
+@U.with_default_mesh()
+@pytest.mark.parametrize(
+    "in_shape",
+    [
+        pytest.param((1, 1, 256, 16), id="proxy-dram-rm-c16-step2"),
+        pytest.param((1, 1, 257, 16), id="proxy-dram-rm-c16-step2-uneven"),
+    ],
+)
+def test_slice_write_strided_last_dim(ttnn_mesh_device, reset_seeds, in_shape):
+    """Interleaved ROW_MAJOR DRAM source written into every other element of the last dim.
+
+    Not an OFT shape: covers batch sizing in the interleaved path. Each core's batch must fit the
+    input dataflow buffer and the strided writer's output-row scratchpad. With Quasar's 64-B DRAM
+    alignment the shared op's per-core batch size is larger than both for these shapes; 257 rows
+    also splits unevenly over two cores.
+    """
+    mesh = ttnn_mesh_device
+    n, h, w, c = in_shape
+    x = U.torch_rand(in_shape)
+    expected = torch.zeros((n, h, w, 2 * c), dtype=torch.bfloat16)
+    tt_out = U.to_tt(expected, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    expected[..., 0::2] = x
+    tt_x = U.to_tt(x, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    U.op("slice_write", experimental=True)(tt_x, tt_out, [0, 0, 0, 0], [n, h, w, 2 * c], [1, 1, 1, 2])
+    U.assert_lossless(expected, tt_out, mesh_device=mesh)
