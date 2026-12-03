@@ -328,6 +328,23 @@ def _zipf_routing(hl: int, n: int, e: int, ec: int, k: int, s: float, gen: torch
     return out
 
 
+_EXPK_FAST0: dict = {}
+
+
+def _expk_apply(spec: dict) -> None:
+    """a40: a timing spec on the expert kernel's CFG, and on FAST's values too (FAST's keys override CFG)."""
+    _EXPK_FAST0.clear()
+    _EXPK_FAST0.update(expert_kernel.FAST["cfg"])
+    expert_kernel.CFG.update(spec)
+    expert_kernel.FAST["cfg"].update({k: v for k, v in spec.items() if k in expert_kernel.FAST["cfg"]})
+
+
+def _expk_restore() -> None:
+    if _EXPK_FAST0:
+        expert_kernel.FAST["cfg"].clear()
+        expert_kernel.FAST["cfg"].update(_EXPK_FAST0)
+
+
 def _expk_stamp_stats(s: torch.Tensor, exp_tiles=None) -> dict:
     """Per-core stamps of the expert kernel (expert_kernel.CFG["stamp"]; one device) -> load-balance summary in wall
     clock ticks from the earliest reader start: plan time, first output, end; least-squares end ~ a * tiles + b *
@@ -533,7 +550,7 @@ def test_expert_kernel_time(mesh_device):
         for g in range(cnt0.numel()):
             valid[g * n : g * n + int(cnt0[g])] = True
         for spec in [c for c in sweep.split("/") if c]:
-            expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
+            _expk_apply({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
             try:
                 y = core._routed_rows(x_rm, x_row_index, counts, n)
                 y_s = first(y).reshape(-1, d)
@@ -565,10 +582,11 @@ def test_expert_kernel_time(mesh_device):
                 res[f"error[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
             expert_kernel.CFG.clear()
             expert_kernel.CFG.update(default)
+            _expk_restore()
         # device times (traced, no host dispatch): MAGI2_EXPK_TRACE="<spec>/<spec>..." configurations ("base" = CFG)
         for spec in [c for c in os.environ.get("MAGI2_EXPK_TRACE", "").split("/") if c]:
             if spec != "base":
-                expert_kernel.CFG.update({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
+                _expk_apply({k: int(v) for k, v in (kv.split("=") for kv in spec.split("+"))})
             try:
                 core._drop_fused()
                 res[f"dev_rows_ms[{spec}]"] = _traced_ms(mesh_device, lambda: core._routed_rows(x_rm, x_row_index,
@@ -585,6 +603,7 @@ def test_expert_kernel_time(mesh_device):
                 res[f"error_trace[{spec}]"] = f"{type(ex).__name__}: {str(ex)[:300]}"
             expert_kernel.CFG.clear()
             expert_kernel.CFG.update(default)
+            _expk_restore()
         core._drop_fused()
         logger.info(f"EXPERT KERNEL zipf {s}: {res}")
         results[f"zipf_{s}"] = res

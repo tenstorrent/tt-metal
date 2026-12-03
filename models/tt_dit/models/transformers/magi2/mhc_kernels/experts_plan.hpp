@@ -49,9 +49,12 @@ uint32_t deal(
     uint32_t me,
     volatile tt_l1_ptr uint32_t* out,
     uint32_t* nunits,
-    uint32_t* stats = nullptr) {  // !record: [most row tiles on a core, total units] of the deal
+    uint32_t* stats = nullptr,  // !record: [most row tiles on a core, total units] of the deal
+    volatile tt_l1_ptr uint32_t* all = nullptr,  // record (a40 GRP): every piece of the deal, in deal order:
+    uint32_t* nall = nullptr) {  // g | core << 8 | first piece on its core << 16 | more than one unit << 17
     uint32_t core = 0, rem = budget, units = 0;
     uint32_t core_tiles = 0, tiles_max = 0, units_all = 0;
+    bool core_used = false;
     // a piece of k row tiles runs as ceil(k / mt_max) units, each reading the expert's weights once
     // (mt_max == EX_MTMAX: the compile-time value, so the division is by a constant; the deal runs ~12 times)
     const auto cost = [&](uint32_t k) { return k + wcost * ((k + EX_UNIT_TILES - 1) / EX_UNIT_TILES); };
@@ -71,6 +74,7 @@ uint32_t deal(
                 ++core;
                 rem = budget;
                 core_tiles = 0;
+                core_used = false;
                 if (budget < wcost + 1) {
                     return 0xFFFFFFFFu;  // a budget below one piece's cost never fits
                 }
@@ -98,10 +102,14 @@ uint32_t deal(
                         u[3] = left < mt * 32 ? left : mt * 32;
                         ++units;
                     }
-                } else if (core > me) {
+                } else if (core > me && all == nullptr) {
                     *nunits = units;
                     return core;
                 }
+                if (all != nullptr) {
+                    all[(*nall)++] = g | (core << 8) | ((core_used ? 0u : 1u) << 16) | ((take > mt_max ? 1u : 0u) << 17);
+                }
+                core_used = true;
             }
             if constexpr (!record) {
                 core_tiles += take;
@@ -115,6 +123,7 @@ uint32_t deal(
                 ++core;
                 rem = budget;
                 core_tiles = 0;
+                core_used = false;
             }
         }
     }
@@ -136,7 +145,9 @@ FORCE_INLINE uint32_t make_plan(
     uint32_t wcost,
     uint32_t ncores,
     uint32_t me,
-    volatile tt_l1_ptr uint32_t* out) {
+    volatile tt_l1_ptr uint32_t* out,
+    volatile tt_l1_ptr uint32_t* all = nullptr,
+    uint32_t* nall = nullptr) {
     uint16_t tiles[EX_G];
     uint32_t total = 0, pieces = 0;
     for (uint32_t g = 0; g < num_experts; ++g) {
@@ -190,7 +201,7 @@ FORCE_INLINE uint32_t make_plan(
     budget = search(wcost, nullptr);
 #endif
     uint32_t units = 0;
-    deal<true>(tiles, counts, num_experts, max_rows, mt_max, wcost, budget, me, out, &units);
+    deal<true>(tiles, counts, num_experts, max_rows, mt_max, wcost, budget, me, out, &units, nullptr, all, nall);
     return units;
 }
 

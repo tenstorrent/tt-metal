@@ -71,6 +71,9 @@ CFG = {
     # a40: 1: the pack thread's SwiGLU waits for the dest section (MATH_PACK semaphore), not for an idle FPU, so it
     # overlaps the next acquire's matmul (same values; needs act 1 / 2)
     "sfpsem": int(os.environ.get("MAGI2_EXPK_SFPSEM", "0")),
+    # a40 GRP = G > 1: the cores running pieces of one expert (up to G per group) read each weight block once per
+    # group and all-gather it over the NoC (experts_grp.hpp; needs dnw 1); same data, bit-identical rows
+    "grp": int(os.environ.get("MAGI2_EXPK_GRP", "0")),
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
     "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
@@ -164,12 +167,13 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
     key = (id(device), groups, n, d, inter, nb, mt_max, x_rm.shape[0], xrows, wcost, il, c["noact"], c["diag"],
            c["stamp"], c["act"], c["rowmop"], c["wbuf"], c["rot"], c["jrot"], c["scatter"], c["dnw"], c["actmath"], c["wauto"], c["gallop"], c["inval"], c["fence"], c["dzero"], _layouts(io))  # fmt: skip
-    key += lp + (("duo",) if c["duo"] else ()) + (("sfpsem",) if c["sfpsem"] else ())
+    key += lp + (("duo",) if c["duo"] else ()) + (("sfpsem",) if c["sfpsem"] else ()) + (("grp", c["grp"]) if c["grp"] > 1 else ())  # fmt: skip
     kernels, cbs, phash, sems = _PROGRAMS.get(key) or _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost,
                                                               il, c, fidelity)  # fmt: skip
-    kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]]
+    xy = _xy_table(x_rm.device()) if c["grp"] > 1 else []
+    kernels[0].common_runtime_args = [t.buffer_address() for t in io[:5]] + xy
     kernels[1].common_runtime_args = [y.buffer_address(), stamp.buffer_address() if stamp is not None else 0,
-                                      dn.buffer_address()]  # fmt: skip
+                                      dn.buffer_address()] + xy  # fmt: skip
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash
     out = ttnn.generic_op(io, program)
@@ -177,6 +181,21 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
         _STAMPLOG["left"] -= 1
         _log_stamps(stamp, gu.dtype)
     return out
+
+
+_XY: dict[int, list] = {}
+
+
+def _xy_table(device) -> list:
+    """a40 GRP: NoC x | y << 16 of each deal core (logical x * grid.y + y)."""
+    if id(device) not in _XY:
+        grid = device.compute_with_storage_grid_size()
+        t = []
+        for me in range(grid.x * grid.y):
+            p = device.worker_core_from_logical_core(ttnn.CoreCoord(me // grid.y, me % grid.y))
+            t.append(p.x | (p.y << 16))
+        _XY[id(device)] = t
+    return _XY[id(device)]
 
 
 _STAMPLOG = {"left": int(os.environ.get("MAGI2_EXPK_STAMPLOG", "0") or 0)}
@@ -485,8 +504,14 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         ("EX_ROT", str(c["rot"])), ("EX_JROT", str(c["jrot"])), ("EX_DNW", str(c["dnw"])),
         ("EX_ACTMATH", str(c["actmath"])), ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])), ("EX_FENCE", str(c["fence"])),
         ("EX_DZERO", str(c["dzero"])), ("EX_DUO", str(int(bool(c["duo"])))), ("EX_SFPSEM", str(c["sfpsem"])),
+        ("EX_GRP", str(c["grp"] if c["grp"] > 1 else 0)),
     ]  # fmt: skip
     sems, reader_rt, writer_rt = [], ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    grp = c["grp"] if c["grp"] > 1 else 0
+    if grp:
+        assert c["dnw"] and not c["duo"] and not c["jrot"] and not c["diag"], "grp: dnw 1, duo / jrot / diag 0"
+        assert (ht // nb) % c["wbuf"] == 0, "grp: blocks per unit a multiple of wbuf (same CB slots on all cores)"
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(8)]
     if c["duo"]:
         # a39 DUO: core me = x * grid.y + y pairs with me ^ 1 (the same column when grid.y is even); 0 / 1 gate / up,
         # 2 / 3 down: the partner's slot free / its half landed. Both cores of a pair run the same units in the same
@@ -529,7 +554,9 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, c, fideli
         cb(CB_H, (2 if il else 1) * mt_max * nb, ttnn.bfloat16, BF16_TILE),
         cb(CB_PART, mt_max * dt, ttnn.float32, F32_TILE),
         cb(CB_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
-        cb(CB_PLAN, 1, ttnn.uint32, rounded(4 * (1 + 4 * plan_cap + 2))),  # + 2 words: the reader's stamps
+        # + 2 words: the reader's stamps; GRP: + per unit (2 + grp) group words + the deal's pieces (scratch)
+        cb(CB_PLAN, 1, ttnn.uint32, rounded(4 * (1 + 4 * plan_cap + 2 + (plan_cap * (2 + grp) + groups + ncores + 8
+                                                                           if grp else 0)))),  # fmt: skip
         cb(CB_CNT, 1, ttnn.uint32, rounded(4 * groups)),
         cb(CB_IDX, 1, ttnn.uint32, rounded(4 * mt_max * TILE + 128)),
     ]

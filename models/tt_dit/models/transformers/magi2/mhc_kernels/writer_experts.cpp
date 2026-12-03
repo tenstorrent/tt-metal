@@ -13,6 +13,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "experts_plan.hpp"
+#include "experts_grp.hpp"
 
 #ifndef MEM_L1_ARC_FW_SCRATCH
 #define MEM_L1_ARC_FW_SCRATCH 16  // Blackhole dev_mem_map.h
@@ -77,6 +78,13 @@ void kernel_main() {
             for (uint32_t j = 0; j < EX_J; ++j) {
                 uint32_t jj = j + jr;
                 jj = jj < EX_J ? jj : jj - EX_J;
+#if EX_GRP  // a40: the block shared with the unit's group (experts_grp.hpp; semaphores 4-7)
+                experts_grp::block(
+                    noc, dn_acc, cbdn, DN_TILES, TILE_BYTES, (g * HT + jj * EX_NB) * EX_DT,
+                    plan + experts_grp::kBase + u * experts_grp::kW,
+                    [](uint32_t c) { return get_common_arg_val<uint32_t>(3 + c); }, 4, j);
+                continue;
+#endif
                 cbdn.reserve_back(DN_TILES);
 #if EX_DUO
                 // a39 DUO: this core reads its half of the block, sends it to the partner (same slot address), and

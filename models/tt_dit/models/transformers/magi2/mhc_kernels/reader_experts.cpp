@@ -16,6 +16,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "experts_plan.hpp"
+#include "experts_grp.hpp"
 #include "store_fence.hpp"
 
 void kernel_main() {
@@ -103,6 +104,11 @@ void kernel_main() {
             p[3] = rows > m0 * 32 ? rows - m0 * 32 : 0;
         }
     }
+#elif EX_GRP  // a40: the deal's pieces too, then each unit's group (experts_grp.hpp)
+    uint32_t nall = 0;
+    const uint32_t units = experts_plan::make_plan(
+        counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1, plan + experts_grp::kAll, &nall);
+    experts_grp::setup(plan, units, plan + experts_grp::kAll, nall, me);
 #elif EX_DIAG & 4  // diagnostic: plan only
     const uint32_t units = 0 * experts_plan::make_plan(counts, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, deal_me, plan + 1);
 #else
@@ -157,6 +163,16 @@ void kernel_main() {
         noc_semaphore_wait_min(arr_ptr, blocks);  // the partner's half landed in our slot
         cbgu.push_back(GU_TILES);
     };
+#elif EX_GRP
+    (void)gu_rot;
+    (void)dn_rot;
+    uint32_t cur_unit = 0, cur_j = 0;  // block j of unit cur_unit (set before each unit's blocks)
+    auto read_block = [&](uint32_t g, uint32_t j) {
+        experts_grp::block(
+            noc, gu_acc, cbgu, GU_TILES, TILE_BYTES, (g * EX_J + j) * GU_TILES,
+            plan + experts_grp::kBase + cur_unit * experts_grp::kW,
+            [](uint32_t c) { return get_common_arg_val<uint32_t>(5 + c); }, 0, cur_j++);
+    };
 #else
     auto read_block = [&](uint32_t g, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
@@ -196,6 +212,10 @@ void kernel_main() {
         const uint32_t jr = (me + 3 * u) % EX_J;
 #else
         constexpr uint32_t jr = 0;
+#endif
+#if EX_GRP
+        cur_unit = u;
+        cur_j = 0;
 #endif
         read_block(g, jr);
         // this unit's x row ids: entries g * n + row0 ... (+ rows), read from a 64-byte aligned start
