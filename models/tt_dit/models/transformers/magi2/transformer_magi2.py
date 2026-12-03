@@ -94,6 +94,33 @@ COMBINE_KERNEL = {"on": os.environ.get("MAGI2_COMBINE_KERNEL", "1") != "0"}
 # before the expert kernel, mid = after it, precomb = before the combine kernel, post = after it), to locate a
 # timing-dependent fault.
 EXPK_SYNC = set(filter(None, os.environ.get("MAGI2_EXPK_SYNC", "").split(",")))
+# Diagnostic without host syncs (MAGI2_NANWATCH=1): per fused-path call, device-side counts of non-finite values in
+# its input rows (x_all) and its output (the combine), kept as device scalars and read by the pipeline's per-step
+# diag (nanwatch_report), so the first MoE call whose output goes non-finite is named without changing the timing.
+NAN_WATCH = {"on": os.environ.get("MAGI2_NANWATCH", "0") == "1", "items": []}
+
+
+def _nonfinite_count(t: ttnn.Tensor) -> ttnn.Tensor:
+    t = t if t.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+    t = ttnn.reshape(t, [1, 1, t.shape[-2] * (t.shape[1] if len(t.shape) == 4 else 1), t.shape[-1]])
+    bad = ttnn.typecast(ttnn.logical_not(ttnn.isfinite(t)), ttnn.float32)
+    return ttnn.sum(ttnn.sum(bad, dim=3, keepdim=True), dim=2, keepdim=True)
+
+
+def nanwatch_report(label: str) -> None:
+    """Reads the counts kept since the last report (one host read per call kept), logs them, clears the list."""
+    items, NAN_WATCH["items"] = NAN_WATCH["items"], []
+    if not items:
+        return
+    rows = []
+    for i, (xb, ob) in enumerate(items):
+        get = lambda s: int(torch.cat([ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(s)]).gt(0).sum())  # noqa: E731
+        rows.append((i, get(xb), get(ob)))  # devices with non-finite input rows / output
+    first = next((r for r in rows if r[1] or r[2]), None)
+    logger.info(f"NANWATCH {label}: {len(rows)} MoE calls; first with non-finite (call, devices x, devices out): "
+                f"{first}; calls with non-finite output: {[r[0] for r in rows if r[2]][:12]}")  # fmt: skip
+
+
 EXPK_CHECK = {"calls": int(os.environ.get("MAGI2_EXPK_CHECK", "0")),
               "devices": int(os.environ.get("MAGI2_EXPK_CHECK_DEVICES", "1"))}  # fmt: skip
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
@@ -521,6 +548,8 @@ class CoreMultiHeadMoE(Module):
         top-k), mask = wl > 0 -> [1, hl, n, d] bf16: the sum over this device's experts of expert(x) * weight."""
         check = EXPK_CHECK["calls"] > 0
         out = self._fused_experts_impl(x_all, wl, mask, check)
+        if NAN_WATCH["on"]:
+            NAN_WATCH["items"].append((_nonfinite_count(x_all), _nonfinite_count(out)))
         if check and (EXPERT_KERNEL["on"] or COMBINE_KERNEL["on"]):
             # diagnostic: the same call with the ttnn ops (fused op + post_combine_reduce), with one kernel at a
             # time, and the kernel path again, each compared on host with the ops
