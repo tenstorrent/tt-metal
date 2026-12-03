@@ -678,9 +678,11 @@ class TestRankCpuBinding:
     def test_exclude_reaches_every_phase1_process(self, temp_dir):
         desc = temp_dir / "desc.yaml"
         desc.write_text("x")
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
         cmd = build_generate_rank_bindings_mpi_cmd(
             Path("/bin/generate_rank_bindings"),
-            temp_dir / "mgd.textproto",
+            mgd,
             None,
             temp_dir,
             mock_rank_to_desc={0: desc, 1: desc},
