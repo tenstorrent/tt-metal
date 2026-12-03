@@ -318,12 +318,12 @@ triage:
 llk:
   pr_gate:
     wh_n150_civ2: 45  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml)
-    bh_p150b_civ2_viommu: 60  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml)
+    bh_p150b_civ2_viommu: 90  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml); +30: BH smoke split into 5 groups (HAL compile time)
     sim_quasar_xl: 30
     cpu_medium: 10
   sanity:
     wh_n150_civ2: 40
-    bh_p150b_civ2_viommu: 45
+    bh_p150b_civ2_viommu: 75  # +30: BH smoke split into 5 groups (HAL compile time)
     sim_quasar_xl: 30
   unit:
     wh_n150_civ2: 40
