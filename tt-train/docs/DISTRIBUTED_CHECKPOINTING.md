@@ -64,6 +64,11 @@ if latest is not None:
   `strict=False` to get them listed in `result.missing` and `result.unexpected` instead.
 - **Restore what you pass.** `load` restores the objects it is given: a training checkpoint loaded with only a model
   leaves its optimizer, scheduler and dataloader state unread, which is how a model is loaded for evaluation.
+- **Only what is trained.** `save(..., trainable_only=True)` leaves out the parameters that do not require a gradient,
+  so a LoRA run saves its adapters and their optimizer state instead of rewriting the frozen base it loads from
+  elsewhere; buffers are kept, since training updates them. `load(..., trainable_only=True)` restores such a checkpoint
+  and leaves the frozen parameters as they are. Freeze them before the load: without the flag, or with the base not yet
+  frozen, a strict load reports the frozen parameters as missing.
 - **Random generators.** `save` captures them by default. `load` restores them whenever it restores a scheduler or
   dataloader, since a resume that keeps the current generators takes a different step; under `tt-run` the ranks agree
   on that default, so a rank that passes neither restores its generators when another rank resumes its dataloader.
@@ -81,8 +86,10 @@ if latest is not None:
 
 | Name | What it does |
 |---|---|
-| `save(ckpt_dir, *, model=None, optimizer=None, header=None, scheduler=None, dataloader=None, rng=True, threads=None, max_inflight_bytes=4 << 30, overwrite=False) -> SaveResult` | Write the model, optimizer state and train state to `ckpt_dir`. `threads` caps the writer threads, by default one per device file; with fewer, each thread writes several files. `max_inflight_bytes` caps the host memory waiting to be written. Collective under `tt-run`. |
-| `load(ckpt_dir, *, model=None, optimizer=None, scheduler=None, dataloader=None, rng=None, strict=True, threads=None) -> LoadResult` | Restore what is passed, in place, onto any mesh shape and parallelism. `rng=None` restores the generators whenever a scheduler or dataloader is restored on any rank. `threads` caps the reader threads (default 32). Collective under `tt-run`. |
+| `save(ckpt_dir, *, model=None, optimizer=None, header=None, scheduler=None, dataloader=None, rng=True, threads=None, max_inflight_bytes=4 << 30, overwrite=False, trainable_only=False) -> SaveResult` | Write the model, optimizer state and train state to `ckpt_dir`. `threads` caps the writer threads, by default one per device file; with fewer, each thread writes several files. `max_inflight_bytes` caps the host memory waiting to be written. `trainable_only` leaves out the parameters that do not require a gradient. Collective under `tt-run`. |
+| `load(ckpt_dir, *, model=None, optimizer=None, scheduler=None, dataloader=None, rng=None, strict=True, threads=None, trainable_only=False) -> LoadResult` | Restore what is passed, in place, onto any mesh shape and parallelism. `rng=None` restores the generators whenever a scheduler or dataloader is restored on any rank. `threads` caps the reader threads (default 32). `trainable_only` restores only the parameters that require a gradient. Collective under `tt-run`. |
+| `canonical_parameters(model, names=None)` | `(name, array)` for each parameter of a live model, in canonical layout (the arrays a single-device TP 1 model holds), one parameter on the host at a time. Reads one device per replica group, as `save` does. `names` keeps only those parameters. For exporters (HF, PEFT). |
+| `iter_canonical(ckpt_dir, prefix="model/", role="param")` | The same arrays read from a checkpoint, without a device, in sorted key order, one at a time. Entries left out (the optimizer state, by default) are never read. |
 | `SaveResult` | `path`, `bytes_written`, `files`, `keys` (tensors saved), `stats` (timings in seconds, `total_s` among them). |
 | `LoadResult` | `path`, `header` (the `header=` dict passed to `save`), `scalars` (optimizer steps, learning rates, ...), `missing` and `unexpected` (with `strict=False`), `fast_path_keys` (keys loaded with the same layout they were saved with), `train_state`, `restored` (the names restored: `scheduler`, `dataloader`, `rng.*`), `stats`. |
 | `step_dir_name(step, prefix="")` | The directory name for a step: `step_0001000`, or `<prefix>_step_0001000`. |
@@ -279,14 +286,14 @@ sequenceDiagram
 - **One writer per box across hosts.** Rank 0 merges the plan parts into a union, checks that every rank describes each
   key the same way, and elects owners by bytes over all ranks' replicas. A replica held on two hosts is written by
   exactly one of them.
-- **Agreement before any work.** On save the ranks agree on the directory, the overwrite flag, whether an optimizer is
-  saved and its scalars, and a staging nonce. Rank 0 creates the staging directory under that nonce, refusing one that
-  already exists, and the other ranks join it, refusing before anything is written when they do not see it (a
-  directory the hosts do not share). The ranks' scheduler states must be equal, since the checkpoint stores one copy;
-  their dataloader states are stored once when they agree and per world rank when they differ; RNG state is stored per
-  world rank. On load the ranks agree on the directory, `strict` and whether an optimizer is loaded, then on the
-  index's id and creation time, so neither a stale NFS listing nor per-host copies at one path can make ranks restore
-  different checkpoints.
+- **Agreement before any work.** On save the ranks agree on the directory, the overwrite and `trainable_only` flags,
+  whether an optimizer is saved and its scalars, and a staging nonce. Rank 0 creates the staging directory under that
+  nonce, refusing one that already exists, and the other ranks join it, refusing before anything is written when they
+  do not see it (a directory the hosts do not share). The ranks' scheduler states must be equal, since the checkpoint
+  stores one copy; their dataloader states are stored once when they agree and per world rank when they differ; RNG
+  state is stored per world rank. On load the ranks agree on the directory, `strict`, `trainable_only` and whether an
+  optimizer is loaded, then on the index's id and creation time, so neither a stale NFS listing nor per-host copies at
+  one path can make ranks restore different checkpoints.
 - **Scheduler and dataloader across ranks.** Each rank restores the scheduler and dataloader it passes. A rank that
   passes no dataloader while another rank passes one, and the checkpoint holds state for it, warns that the state goes
   unread. The scheduler state is one copy every rank restores, so a strict load refuses ranks that disagree on passing

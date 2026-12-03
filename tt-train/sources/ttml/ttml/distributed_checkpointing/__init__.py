@@ -37,14 +37,14 @@ declared by the layer that fuses it (``ColumnParallelLinear(fused_segments=...)`
 declares its logical row count; see ``_layouts``.
 
 Exporters read parameters in canonical layout, the arrays a single-device, TP=1 model holds, from a live model
-(``canonical_parameters``) or from a checkpoint on the host with no device (``read_canonical``, ``iter_canonical``).
-A LoRA run saves and loads only what it trains through a view of the model (``trainable``, ``ModelSubset``):
+(``canonical_parameters``) or from a checkpoint on the host with no device (``iter_canonical``). A LoRA run saves and
+loads only the parameters it trains, and their optimizer state, with ``trainable_only``:
 
-    dcp.save(ckpt_dir, model=dcp.trainable(model), optimizer=optimizer)
+    dcp.save(ckpt_dir, model=model, optimizer=optimizer, trainable_only=True)
     for name, array in dcp.iter_canonical(ckpt_dir): ...
 """
 
-from ._canonical import canonical_parameters, iter_canonical, read_canonical
+from ._canonical import canonical_parameters, iter_canonical
 from ._errors import (
     CheckpointError,
     CheckpointFatalError,
@@ -64,7 +64,6 @@ from ._index import find_latest, is_complete, read_index, step_dir_name
 from ._index import read_user_header as read_header
 from ._load import LoadResult, load
 from ._save import SaveResult, save
-from ._subset import ModelSubset, trainable
 from ._train_state import capture_rng, read_train_state, restore_rng
 
 
@@ -78,7 +77,6 @@ __all__ = [
     "LazyParameterError",
     "LoadResult",
     "MissingKeyError",
-    "ModelSubset",
     "RoleMismatchError",
     "SaveResult",
     "ShapeMismatchError",
@@ -91,12 +89,10 @@ __all__ = [
     "is_complete",
     "iter_canonical",
     "load",
-    "read_canonical",
     "read_header",
     "read_index",
     "read_train_state",
     "restore_rng",
     "save",
     "step_dir_name",
-    "trainable",
 ]
