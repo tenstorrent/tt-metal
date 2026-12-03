@@ -45,6 +45,9 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
+REBUILD = (
+    os.environ.get("PSTORE_REBUILD", "0") == "1"
+)  # the views rebuilt at bind (needs PSTORE_VIEW=1 PSTORE_KEYBLOCK=1)
 KBLOCK = os.environ.get("PSTORE_KEYBLOCK", "0") == "1"  # ST2-P3: run B's indexer reads the store's block-cyclic keys
 VIEW = (
     os.environ.get("PSTORE_VIEW", "0") == "1"
@@ -287,6 +290,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kvcache = PVK.KVCache(store)
         kvcache.warm()
+        if REBUILD:  # (the rebuild at bind: its gather over the mesh rows; its programs before any capture)
+            from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl1
+            from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP1
+
+            kvcache.set_broadcast(lambda t: pccl1.all_gather(t, 2, SP1))
+            kvcache.warm_rebuild()
     kblock = None
     if (
         KBLOCK and d.index_owner
@@ -295,6 +304,13 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         kblock = PVB.BlockKeyCache(store, CHUNK, MAXSEQ)
         kblock.warm()
+        if REBUILD:
+            from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl2
+            from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS as SP2
+            from models.demos.deepseek_v41_flash_d_p.tt.common import TP_AXIS as TP2
+
+            kblock.set_gathers(lambda t: pccl2.all_gather(t, 2, TP2), lambda t: pccl2.all_gather(t, 2, SP2))
+            kblock.warm_rebuild()
     kcache = None
     if os.environ.get("PONE_KEYVIEW", "cache") == "cache" and d.index_owner:
         # (the key view cache, F-S10: its buffers and every program (appends per chunk size, the load per user) before any capture)
@@ -663,6 +679,72 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     kvv.free()
     kyv.free()
     res["views"] = views
+    if REBUILD and kvcache is not None and kblock is not None and MODE != "mock":
+        # (D1 (a) rebuild at bind: overwrite every view with a constant, bind at h (the store rebuilds them from the pool / the key
+        # slabs), then the rebuilt rows == rel7's bytes (host fp8 of P's rows) / rel7's keys at P's places, on the first and last
+        # mesh rows; the rebuild's latency)
+        h = (NTOK // 2) // 1024 * 1024
+        store.bind(USER, None, 0, NTOK)
+        for L in sorted(kvcache.buf):
+            r = PS.SRC_RATIO[L]
+            n = CHUNK // r
+            junk = ttnn.from_torch(
+                torch.full((1, 1, n, 512), 3.0),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            for e0 in range(0, kvcache.E[L] - n + 1, n):
+                kvcache.append(L, junk, e0)
+            ttnn.deallocate(junk)
+        for L in sorted(kblock.buf):
+            r = int(d.index_owner[L].ratio)
+            n = CHUNK // r
+            jt = ttnn.typecast(
+                ttnn.from_torch(
+                    torch.full((1, 1, n, 128), 3.0),
+                    device=mesh_device,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+                ),
+                ttnn.bfloat8_b,
+            )
+            for lo in range(0, NTOK, CHUNK):
+                kblock.append(L, jt, lo // r, n)
+            ttnn.deallocate(jt)
+        store.finish()
+        model.sync()
+        t_rb = time.perf_counter()
+        store.bind(USER, None, h, NTOK)  # (the resume: rebuild_views)
+        model.sync()
+        res["rebuild_ms"] = round(1e3 * (time.perf_counter() - t_rb), 2)
+        rb = {}
+        for L in sorted(kvcache.buf):
+            r = PS.SRC_RATIO[L]
+            E = h // r
+            want8 = _fp8_bytes_host(got[L][0][:E].to(torch.bfloat16))
+            rb[f"kv{L}"] = all(
+                bool(torch.equal(_fp8_dev_bytes(mesh_device, kvcache.view(L), rr)[: E * 512].reshape(E, 512), want8))
+                for rr in (0, R_ - 1)
+            )
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import block_rows
+
+        for L in sorted(kblock.buf):
+            r = int(d.index_owner[L].ratio)
+            E = h // r
+            q, row = block_rows(torch.arange(E), CHUNK, R_, r)
+            good = True
+            for qq in range(R_):
+                gb = _dev(kblock.view(L), qq, 0).float().reshape(-1, 128)
+                m = q == qq
+                good &= bool(torch.equal(gb[row[m]], devs[L][:E][m]))
+            rb[f"keys{L}"] = good
+        store.finish()
+        res["rebuild_equal"] = rb
+        ok &= all(rb.values())
+        logger.info(f"PSTORE {ID}: rebuild at h={h}: {rb}, {res['rebuild_ms']} ms")
     sb.free()
     # ---- latency (user rule 2026-12-03): PSTORE_REPS (>= 3) reps of each mode, PIPELINED (no per-chunk sync, one sync at the end of the
     # request), wall ms a chunk = request wall / chunks; a fresh state each rep, the store re-bound (no key capture: the timed path)
