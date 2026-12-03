@@ -75,14 +75,19 @@ log = logging.getLogger(__name__)
 # key is loaded — dispatch on this. Default preserves the Slurm behavior.
 LAUNCH_MODES = ("slurm", "orchestration")
 
-# Expiry kills the suite before it writes diag_report.json, so these sit well
-# above a clean run. daily, weekly and full end their tests with the galaxy
-# load at smoke, plain and full length, and a fault in it adds the links sweep
-# (300 s per round of pairs) on top. weekly also runs the GDDR ACT screen twice
-# (~21 min), and a clean full run measured 66 min before the galaxy load joined
-# it. The deprecated names map to daily (light, medium) and weekly (deploy).
+# Expiry kills the suite before it writes diag_report.json, so these sit above
+# the worst case, not a clean run. Each of daily, weekly and full runs the DIDT
+# runner, which may use its whole step timeout (45 min daily, 120 min weekly and
+# full, +2 min grace) when its fallbacks or a VF sweep run, then the galaxy load
+# at smoke, plain or full length (~1, 19 or 56 min of bus-bar steps, plus ~10 min
+# of mesh open, compile and the links test), and a fault in it adds the links
+# sweep (300 s cap). weekly's other steps take ~51 min (the GDDR ACT screen runs
+# twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage and the QSFP phase
+# ~7 min each); full adds ~30 min of GDDR ACT patterns. daily fits in ~45 min on a
+# healthy unit. The deprecated names map to daily (light, medium) and weekly
+# (deploy).
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"daily": 90, "light": 90, "medium": 90, "weekly": 120, "deploy": 120, "full": 180}
+TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 240, "deploy": 240, "full": 300}
 
 
 # ---------------------------------------------------------------------------

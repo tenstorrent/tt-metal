@@ -40,7 +40,7 @@ if _SUITE_DIR not in sys.path:
 
 from diag.common import default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.aer import AerWindow  # noqa: E402
-from diag.device_tests import run_tests  # noqa: E402
+from diag.device_tests import DIDT_RUNNERS, run_tests  # noqa: E402
 from diag.erisc_debug import DEFAULT_ERISC_ELF_DIR, run_erisc_debug  # noqa: E402
 from diag.busbar import LOAD_TESTS, OVERRIDES, STEPS, link_fault, plan as busbar_plan, run_busbar  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
@@ -453,9 +453,10 @@ def run_diag(
             if aer:
                 aer.rebase()
 
-    # Phase 3: the tests, in the tier's order: gtests and pytests, then the
-    # galaxy load (the bus-bar steps, then the pair link test, its sweep on a
-    # fault and the fabric open/close) at the tier's load_mode. Inside the AER window.
+    # Phase 3: the tests, in the tier's order: gtests and pytests, the DIDT
+    # runner, then the galaxy load (the bus-bar steps, then the pair link test,
+    # its sweep on a fault and the fabric open/close) at the tier's load_mode.
+    # Inside the AER window.
     test_phase = Phase(name="tests")
 
     def sweep_reset() -> str:
@@ -480,14 +481,22 @@ def run_diag(
         # input snapshot or a dry run: no live hardware to read.
         live = not (input_snapshot or dry_run)
         hsc_before = read_hsc_status() if live else None
-        device_tests = [t for t in plan.tests if t not in LOAD_TESTS]
-        if device_tests:  # none when --tests picks only the galaxy load
+        device_tests = [t for t in plan.tests if t not in LOAD_TESTS and t not in DIDT_RUNNERS]
+        didt = [t for t in plan.tests if t in DIDT_RUNNERS]
+        if device_tests:  # none when --tests picks only the DIDT runner or the galaxy load
             _guarded(
                 test_phase,
                 "tests",
                 FAIL,
                 lambda: run_tests(tt_metal_path, device_tests, test_phase, dry_run, logs_dir),
             )
+        if didt:
+            # The runner resets the galaxy before each of its attempts: aer_reset() keeps those resets, and the AER
+            # errors they cause, out of the window. --skip-reset skips the runner, so no reset runs.
+            def run_didt() -> None:
+                run_tests(tt_metal_path, didt, test_phase, dry_run, logs_dir, skip_reset=skip_reset)
+
+            _guarded(test_phase, "tests", FAIL, run_didt if skip_reset else lambda: aer_reset(run_didt))
         if plan.galaxy_load:
             _run_galaxy_load(
                 plan.tests,

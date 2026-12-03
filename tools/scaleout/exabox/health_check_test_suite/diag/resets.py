@@ -14,7 +14,7 @@ from typing import Sequence
 
 from .common import emit_result, emit_running, log, print_phase_summary, run, write_command_log
 from .galaxy import EXPECTED_CHIP_COUNT
-from .model import FAIL, PASS, WARN, Check, Phase
+from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
 from .snapshot_checks import pcie_enum_check, validate_snapshot
 

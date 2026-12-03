@@ -30,6 +30,7 @@ sys.path.insert(0, str(SUITE_DIR))
 import tiers  # noqa: E402
 from diag import busbar, links  # noqa: E402
 from diag.aer import aer_check, aer_new  # noqa: E402
+from diag.device_tests import DIDT_RUNNERS  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, Check, Phase  # noqa: E402
 from diag.naming import chip, link_end  # noqa: E402
 
@@ -499,7 +500,8 @@ class TestLinks(unittest.TestCase):
         busbar_stub=None,
     ):
         """run_diag on *tier* with its device tests, bus-bar and links tests stubbed: ``order`` is what ran, in
-        order, ``device`` the names run_tests got, ``mode`` the length the bus-bar test was given, ``fault`` whether
+        order ("didt" for the DIDT runner), ``device`` the names run_tests got, in order, ``didt_skip_reset`` the
+        skip_reset the DIDT runner got, ``mode`` the length the bus-bar test was given, ``fault`` whether
         the links test was told of a bus-bar fault, ``why`` what its reset callback said after a failed pair test
         (the real run_post_test_reset over a glx_reset that fails or not) and ``report`` the run's report.
         *live_aer*: not a dry run, so the AER window opens (stubbed, its calls in ``aer``) and the resets, FRU read
@@ -507,7 +509,16 @@ class TestLinks(unittest.TestCase):
         import diag_runner
         from diag import resets
 
-        got = {"order": [], "device": None, "mode": None, "steps": None, "fault": None, "why": None, "aer": []}
+        got = {
+            "order": [],
+            "device": [],
+            "didt_skip_reset": None,
+            "mode": None,
+            "steps": None,
+            "fault": None,
+            "why": None,
+            "aer": [],
+        }
 
         class FakeWindow:
             def __init__(self):
@@ -523,9 +534,12 @@ class TestLinks(unittest.TestCase):
                 got["aer"].append("check")
                 return Check(name="pcie_aer_delta", status=PASS, ip="pcie")
 
-        def fake_tests(tt_metal, names, phase, dry_run, logs_dir):
-            got["order"].append("device")
-            got["device"] = list(names)
+        def fake_tests(tt_metal, names, phase, dry_run, logs_dir, skip_reset=False):
+            didt = all(n in DIDT_RUNNERS for n in names)
+            got["order"].append("didt" if didt else "device")
+            got["device"] += names
+            if didt:
+                got["didt_skip_reset"] = skip_reset
 
         def fake_busbar(phase, out, mode, dry_run, steps=busbar.STEPS, **over):
             got["order"].append("busbar")
@@ -587,8 +601,9 @@ class TestLinks(unittest.TestCase):
         for tier in ("daily", "weekly", "full"):
             with self.subTest(tier=tier):
                 got = self._run_load(tier)
-                self.assertEqual(got["order"], ["device", "busbar", "links"])
+                self.assertEqual(got["order"], ["device", "didt", "busbar", "links"])
                 self.assertEqual(got["device"], [t for t in tiers.TIERS[tier].tests if t not in busbar.LOAD_TESTS])
+                self.assertIs(got["didt_skip_reset"], False)
                 names = [c["name"] for c in got["report"]["phases"]["tests"]["checks"]]
                 self.assertIn("busbar_qb", names)
                 self.assertIn("links_pair", names)
@@ -605,9 +620,11 @@ class TestLinks(unittest.TestCase):
                 self.assertEqual(self._run_load(tier)["order"], [])
 
     def test_aer_counts_across_each_reset_and_is_judged_last(self):
+        # the DIDT runner (it resets the galaxy), the sweep's reset, the post-test reset
+        resets = ["mark", "rebase"] * 3
         for skip_triage, events in (
-            (False, ["open", "mark", "rebase", "mark", "rebase", "check"]),  # the sweep's reset, the post-test reset
-            (True, ["open", "mark", "rebase", "check"]),  # no post-test reset, the verdict all the same
+            (False, ["open", *resets, "check"]),
+            (True, ["open", *resets[:4], "check"]),  # no post-test reset, the verdict all the same
         ):
             with self.subTest(skip_triage=skip_triage):
                 got = self._run_load(live_aer=True, skip_triage=skip_triage)
@@ -793,7 +810,9 @@ class TestLinks(unittest.TestCase):
     def test_skip_reset_skips_only_the_reset_never_the_sweep(self):
         got = self._run_load(skip_reset=True, live_aer=True, skip_triage=False)
         self.assertEqual(got["why"], "")  # the sweep runs, on the unit as it is
-        self.assertEqual(got["aer"], ["open", "check"])  # and no reset ran: not the sweep's, not the post-test one
+        # and no reset ran: not the DIDT runner's (it is skipped), not the sweep's, not the post-test one
+        self.assertEqual(got["aer"], ["open", "check"])
+        self.assertIs(got["didt_skip_reset"], True)
         resets = [c["name"] for c in got["report"]["phases"]["tests"]["checks"] if "reset" in c["name"]]
         self.assertEqual(resets, [])
 

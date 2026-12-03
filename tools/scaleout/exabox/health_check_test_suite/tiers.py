@@ -22,8 +22,8 @@ Where the steps a tier can name are defined:
 
     resets, post_test_resets,
     retest_reset              tt-smi flags: "-r" or "-glx_reset"
-    tests, retest             TESTS (gtest) and PYTESTS (pytest) in diag/device_tests.py; tests
-                              then LOAD_TESTS (the galaxy load) in diag/busbar.py
+    tests, retest             TESTS (gtest), PYTESTS (pytest) and DIDT_RUNNERS (tests/didt/didt_runner.py)
+                              in diag/device_tests.py; tests then LOAD_TESTS (the galaxy load) in diag/busbar.py
     triage                    TRIAGE_TOOLS in diag/triage.py
 
 A name that isn't defined there fails at import, so a typo stops
@@ -41,7 +41,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from diag.busbar import LOAD_TESTS, MODES, STEPS
-from diag.device_tests import PYTESTS, TESTS
+from diag.device_tests import DIDT_RUNNERS, PYTESTS, TESTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
 
@@ -52,8 +52,11 @@ class Tier:
     # stick to -glx_reset. Each is followed by a fresh snapshot, revalidated.
     resets: tuple[str, ...] = ()
 
-    # Device tests, in order: names from TESTS / PYTESTS, then the galaxy load
-    # (LOAD_TESTS: the bus-bar steps, then the links test), which runs last.
+    # Device tests, in order: names from TESTS / PYTESTS, then DIDT_RUNNERS, then
+    # the galaxy load (LOAD_TESTS: the bus-bar steps, then the links test), which
+    # runs last. The DIDT runner resets the galaxy before each of its attempts, so
+    # it follows the gtests and pytests, which see the unit as the pre-test resets
+    # left it.
     tests: tuple[str, ...] = ()
 
     # The galaxy load's length, one of busbar.MODES: smoke, plain or full. Set
@@ -129,8 +132,8 @@ _WEEKLY = Tier(
         "gddr_act_c3",
         "eth_link_up",
         "eth_bandwidth",
-        "didt_matmul_galaxy",
         "fabric_all_gather_matmul_galaxy",
+        "didt_runner_weekly",
         *LOAD_TESTS,
     ),
     load_mode="plain",
@@ -159,19 +162,20 @@ TIERS: dict[str, Tier] = {
         sys_triage=True,
         erisc_debug=True,
     ),
-    # The scheduled run. The galaxy load at smoke length: every bus-bar step,
-    # each cut to a few seconds, and the links test.
+    # The scheduled run. The DIDT runner's daily config, then the galaxy load at
+    # smoke length: every bus-bar step, each cut to a few seconds, and the links
+    # test.
     "daily": Tier(
         resets=("-r", "-glx_reset"),
-        tests=("gddr_fast", "eth_link_up", "eth_bandwidth", *LOAD_TESTS),
+        tests=("gddr_fast", "eth_link_up", "eth_bandwidth", "didt_runner_daily", *LOAD_TESTS),
         load_mode="smoke",
         post_test_resets=("-glx_reset",),
         triage=("host_side", "device_side"),
         qsfp_tests=True,
         erisc_debug=True,
     ),
-    # daily, with every test, the full GDDR pattern set and the galaxy load at
-    # plain length.
+    # daily, with every test, the full GDDR pattern set, the DIDT runner's weekly
+    # config and the galaxy load at plain length.
     "weekly": _WEEKLY,
     # weekly with gddr_act_all (superset of gddr_act_c3) and the galaxy load at
     # full length, plus the AER errors over the run, the ETH status read and the
@@ -248,8 +252,12 @@ def _validate() -> None:
         problems += [
             f"{name}: unknown test {t!r}"
             for t in tier.tests
-            if t not in TESTS and t not in PYTESTS and t not in LOAD_TESTS
+            if t not in TESTS and t not in PYTESTS and t not in DIDT_RUNNERS and t not in LOAD_TESTS
         ]
+        device = tuple(t for t in tier.tests if t not in LOAD_TESTS)
+        didt = tuple(t for t in device if t in DIDT_RUNNERS)
+        if didt and device[-len(didt) :] != didt:
+            problems.append(f"{name}: the DIDT runner follows the other device tests")
         load = tuple(t for t in tier.tests if t in LOAD_TESTS)
         if load and (tier.tests[-len(load) :] != load or load != tuple(t for t in LOAD_TESTS if t in load)):
             problems.append(f"{name}: the galaxy load runs last, in the order {', '.join(LOAD_TESTS)}")

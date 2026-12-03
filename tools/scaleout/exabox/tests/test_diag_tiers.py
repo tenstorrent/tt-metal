@@ -27,6 +27,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
+from diag.busbar import LOAD_TESTS  # noqa: E402
 from tiers import DEPRECATED_TIER_ALIASES, TIERS  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
@@ -41,8 +42,17 @@ def tier_arms(script: str) -> list[set[str]]:
 
 
 class TestDidtRunnerTiers(unittest.TestCase):
-    def test_daily_runs_the_daily_config_last(self):
-        self.assertEqual(TIERS["daily"].tests[-1], "didt_runner_daily")
+    def test_daily_runs_the_daily_config_after_the_other_device_tests(self):
+        device = [t for t in TIERS["daily"].tests if t not in LOAD_TESTS]
+        self.assertEqual(device[-1], "didt_runner_daily")
+
+    def test_the_didt_runner_runs_right_before_the_galaxy_load(self):
+        for name, tier in TIERS.items():
+            didt = [i for i, t in enumerate(tier.tests) if t.startswith("didt_runner_")]
+            load = [i for i, t in enumerate(tier.tests) if t in LOAD_TESTS]
+            if didt and load:
+                with self.subTest(name):
+                    self.assertEqual(didt[-1] + 1, load[0])
 
     def test_weekly_and_full_run_the_weekly_config(self):
         for tier in ("weekly", "full"):
