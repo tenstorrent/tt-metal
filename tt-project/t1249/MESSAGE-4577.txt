@@ -1,0 +1,52 @@
+Part (B), the stream-speed split (task #1249). Every time below is blx04's; none was measured on a Beanfield box.
+
+P. Pick: 4 small + 2 full.
+- It is the only split at the 9.5 s line: 9.60 s a clip, against 9.93 s for one pass 4, 10.61 s for 3+3 and 10.88 s for 6+2.
+- Careful with those four numbers: they favour the splits by 0.42 s. The tree reuses the text encode when prompt and pictures repeat; one pass 4's timed clip paid it (0.44 s), the splits' clips did not (0.02 s). Like for like, 4+2 costs 0.09 s more than one pass 4 (inside the spread: a full forward read 1.88-1.93 s across the arms), 3+3 1.10 s more, 6+2 1.37 s more.
+- What 4+2 brings: it keeps the fur texture one pass 4 loses in the first frames, sign-text flicker drops to 0.72 of one pass 4's (reduced, not removed), the background is steadier, luma is about 2 grey levels closer to the start picture, and the last frame is 2 dB closer to the last picture.
+- 3+3 and 6+2 are a little sharper again but over the line by 1.1 s and 1.4 s, and later in the clip both read more than 1.3 times the start picture's fine detail in the fur (4+2 stays at 1.25).
+- This is a recommendation from the rows and a side-by-side look; VBench was not run. A new default or a serving change is sulphur's and yours: I sent sulphur the proposal with the switch lines and changed nothing.
+
+S. Seconds per clip (one timed clip per arm, after a warm-up)
+- one pass 4: 9.928 = text 0.439 + pictures 0.166 + forwards 7.584 (4 full at 1.881, set-up 0.068, spread -0.008) + sound 0.374 + video 1.278 + other 0.074 + residue 0.013
+- 4+2: 9.599 = text 0.018 + pictures 0.385 + forwards 7.449 (4 small 3.036, 2 full 4.413) + sound 0.364 + video 1.281 + other 0.084 + residue 0.018
+- 3+3: 10.608 = text 0.019 + pictures 0.401 + forwards 8.425 (3 small 2.146, 3 full 6.279) + sound 0.391 + video 1.286 + other 0.084 + residue 0.002
+- 6+2: 10.881 = text 0.018 + pictures 0.361 + forwards 8.719 (6 small 4.376, 2 full 4.343) + sound 0.421 + video 1.277 + other 0.081 + residue 0.004
+- A small forward is 0.67-0.74 s, a full one 1.88-1.93 s. The second pass's first step carries 0.50-0.61 s of set-up, 0.29 s of it the upscaler. The residue is time in no stage timer.
+- Equal footing (sums of each arm's own stages with only the text stage swapped; not re-timed): prompt and pictures repeat: 9.51 / 9.60 / 10.61 / 10.88 s. New prompt or pictures: 9.93 / 10.02 / 11.03 / 11.30 s. A chained stream gives each clip a new start picture, so it would pay the text encode; then neither one pass 4 nor 4+2 is within 9.5 s on blx04.
+- Gap to 9.5 s for 4+2: 0.10 s over as measured, 0.52 s over when the text encode is paid (sum). Open cuts, each with what it costs today (how much can be saved: no number): the second picture encode 0.22 s; the second pass's set-up 0.61 s; the first pass's set-up, 0.11 s above one pass 4's.
+- The first two-pass clip after a load took 37.2 s (cold upscaler, new traces), so it needs a warm-up.
+
+H. Detail as a share of the start picture's, frames 0 / 8 / 24 / 120
+- Hair scale, fur: one pass 4 0.79 / 0.71 / 1.14 / 0.77; 4+2 0.90 / 0.83 / 1.25 / 1.23; 3+3 0.93 / 0.84 / 1.53 / 1.32; 6+2 0.87 / 0.92 / 1.38 / 1.49
+- Hair scale, whole frame: 0.78 / 0.79 / 0.81 / 0.78; 0.90 / 0.92 / 1.02 / 0.98; 0.96 / 0.97 / 1.12 / 1.09; 0.91 / 0.95 / 1.03 / 1.04
+- Edge scale, fur: 0.79 / 0.62 / 0.90 / 0.62; 0.87 / 0.84 / 1.01 / 0.92; 0.86 / 0.83 / 1.08 / 0.89; 0.84 / 0.90 / 0.99 / 0.87
+- Edge scale, whole frame: 0.84 / 0.86 / 0.89 / 0.87; 0.91 / 0.94 / 0.98 / 0.96; 0.92 / 0.95 / 1.00 / 0.99; 0.91 / 0.95 / 0.97 / 0.97
+- One pass 4's fur falls to 0.53-0.55 at frames 5-6 and stays at 0.65-0.75 through frame 16. Every split is at 0.83 or above by frame 8. No grain or ringing was seen in any arm.
+
+L. Luma against the start picture (grey levels), frames 0 / 8 / 24 / 120
+- one pass 4 -8.0 / -6.9 / -7.9 / -9.1; 4+2 -6.0 / -5.2 / -5.5 / -7.3; 3+3 -4.9 / -5.0 / -5.2 / -7.0; 6+2 -5.8 / -5.2 / -5.3 / -6.7. Every arm is darker than the picture; the splits less so.
+
+F. Sign-text flicker (frames 24 on)
+- one pass 4 0.430; 4+2 0.309 (x0.72); 3+3 0.293 (x0.68); 6+2 0.313 (x0.73). Reduced in every split, removed in none. The lettering is not softer.
+- Background leaves: 0.323; 0.256; 0.245; 0.265. No swim.
+
+E. Last frame against the last picture
+- one pass 4 29.3 dB, 6.9 levels darker; 4+2 31.3 dB, 4.9; 3+3 32.2 dB, 4.0; 6+2 31.4 dB, 4.8. No jump in the last frames of any arm.
+- One thing to watch: in every split the hedgehog's head dips in frames 2-5 and is back by frame 8. One pass 4 does not show it. On a chained stream that would come at each join; I did not render a chain.
+
+J. Jobs
+- One job, 474 on blx04's broker: accepted 10:24 PST behind 5 jobs (four of them FastH3's own), on the device 11:05 to 11:09 PST, 3.9 box-minutes, exit 0. It waited 41 minutes; no job was pulled or preempted for it. 1 of 3 jobs and 3.9 of 30 box-minutes used.
+- ErosMax low-step file v1t, hedgehog ex4 first and last pictures, seed 44, same noise in all four arms, 243 frames, tree https://github.com/tenstorrent/tt-metal/commit/51a4e808fa4cca47283d69986316456cc35e3467
+
+X. Not answered
+- No time on a Beanfield box.
+- No VBench. One seed, one picture pair, one timed clip per arm, on a loaded host.
+- Whether stream clips repeat prompt and pictures, which decides the footing: I asked sulphur.
+- Whether the head dip shows at the joins of a chain.
+- Other lengths and sizes: only 10 s 1344x768 was rendered.
+- 4+2's first clip in a process that already runs 8+3: no number.
+
+Switches for 4+2 (the tree's names). Per request: MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_STEPS=4 MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2. At load: MINIMAX_H3_LOWRES_UPSCALER set to the upscaler file. Against 8+3 only LOWRES_STEPS 8 to 4 and REFINE_STEPS 3 to 2 change. Off: drop the five keys.
+
+Table, clips and the four arms side by side, on blx04: /home/smarton/fasth3/private/stream-split/TABLE-SPLIT.txt (clips/, pairs/quad.mp4).

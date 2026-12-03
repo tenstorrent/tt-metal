@@ -56,3 +56,4 @@ Run 4577 (continued the task from about 11:10 PST 2026-12-03; this section writt
   /home/smarton/fasth3/data/t1230/jit. Ledger entries 7205 and 7206 stay open until their end dates.
 - Nothing is left to do in this task. Open checks are in the hand-off's follow-ups (VBench, a Beanfield-box time,
   more seeds and pictures, an equal-footing re-time, a chained-stream check of the start motion at the joins).
+- 11:58 PST: hand-off written (state/runs/4577/result.json); the chat message's text is MESSAGE-4577.txt (links checked).
