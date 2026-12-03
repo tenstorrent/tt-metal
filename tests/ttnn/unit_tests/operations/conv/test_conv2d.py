@@ -449,3 +449,29 @@ def test_conv2d_fused_epilogue_stats(device, path, w):
     o = plain.double()
     assert torch.allclose(sums.double(), o.sum(0), atol=0.05, rtol=3e-3)
     assert torch.allclose(squares.double(), (o * o).sum(0), atol=0.05, rtol=3e-3)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_fused_epilogue_stats_refuses_ragged_slices(device, expect_error):
+    """A 65-column output in two DRAM width slices would sum the columns its slices are rounded up by: refused before
+    any slice runs, so the stats tensor stays zero."""
+    h, w, c = _FUSED_H, 65, _FUSED_C
+    pages = ttnn.conv2d_epilogue_stats_num_pages(device, c, 2)
+    stats = ttnn.from_torch(
+        torch.zeros(1, 1, 32, 32 * pages),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "rounds its slices up to whole tiles"):
+        _conv2d_fused(
+            device,
+            torch.rand(1, h, w, c, dtype=torch.bfloat16),
+            h,
+            w,
+            (1, 1),
+            _FUSED_PATHS["dram_width"],
+            ttnn.Conv2dFusedOps(epilogue_stats=stats),
+        )
+    assert not ttnn.to_torch(stats).any()
