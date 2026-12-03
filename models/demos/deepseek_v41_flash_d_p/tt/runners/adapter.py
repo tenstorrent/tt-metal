@@ -370,6 +370,10 @@ class DS41PrefillRuntime:
         if key not in ts.traces and not (self.ptrace_capture and not ts.frozen):
             self.ptrace_why["no trace"] = self.ptrace_why.get("no trace", 0) + 1
             return False
+        book = self._ptrace_books.get(key)
+        if book is not None and book._st is not st:  # (a capture bakes its slot's slab / window buffers: §11)
+            self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
+            return False
         host = ttnn.from_torch(
             ids.reshape(-1).long().clamp(0, model.vocab - 1).to(torch.int32).reshape(model.sp, model.chunk // model.sp),
             dtype=ttnn.uint32,
