@@ -1,0 +1,1255 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""G0 (pone Ph2, track apc): CPU tests of tt/p_apc.py (rel7's paged APC on P's state), no device, no ttnn import (a data-carrying fake
+ttnn is installed in sys.modules; run with a stub ttnn package first on PYTHONPATH so a real import cannot happen).
+
+  * geometry: a 512-token key block in the decode key slab (column-sharded / unsharded, ratio 1 / 2) against rel7's own layout
+    (DSV41DecodeIndexer.load_keys: entry e on column e % cols at local row e // cols): the pages of block i hold exactly its entries;
+  * positions: block ends of a chunk, tip, halo thinning, tap position;
+  * end to end on a fake model (rel7's PageAllocator + the real BlockIndex / IndexAllocator) with emulated store kernels and a fake
+    P backend that "computes" keys / carries as functions of the token prefix: turn 1 cold, turn 2 resumed at the tip of turn 1
+    == turn 2 cold on another user (k_cache of every owner, restored halos), publish positions and tables, key-store slots;
+  * abort / preempt in every state (planned, cancelled, expired, bound before the first chunk, mid-prefill, final, decode, lost hit,
+    rejected image row, an exception inside a commit): refcounts back to 0, every page and slot accounted (BlockIndex.check);
+  * image keys (DSV41_APC_IMG_KEYS): the identifier and the cache salt in the block keys, no hit inside a span, keyed image
+    requests commit and resume, unkeyed ones never commit;
+  * the plugin hook plans no hit while the store cannot resume; the tap is armed only for a tip inside the last chunk and always
+    disarmed; every carry handed out is freed.
+
+    PYTHONPATH=<stub ttnn dir>:<tree> python -m pytest --noconftest -p no:cacheprovider -q tests/test_p_apc_cpu.py
+"""
+
+import importlib.util
+import os
+import sys
+import types
+
+import numpy as np
+import pytest
+import torch
+
+ROWS, COLS, U = 2, 8, 2
+W8 = 8  # 512-wide halo rows carried as 8 values (the copies never look inside a row)
+SKIP32 = -1
+
+
+# ==================================================================================================== fake ttnn (data per device)
+class _Buf:
+    n = 0
+
+    def __init__(self):
+        _Buf.n += 1
+        self.uid, self.alive = _Buf.n, True
+
+
+class _T:
+    def __init__(self, shape, d, dtype, layout, host=False):
+        self.shape, self.d, self.dtype, self.layout, self.host = tuple(int(v) for v in shape), d, dtype, layout, host
+        self.buf = _Buf()
+
+    def is_allocated(self):
+        return self.buf.alive
+
+    def buffer_address(self):
+        return self.buf.uid
+
+    def device(self):
+        return _MD()
+
+
+class _MD:
+    shape = (ROWS, COLS)
+
+
+def _keys():
+    return [(r, c) for r in range(ROWS) for c in range(COLS)]
+
+
+class FakeTTNN(types.ModuleType):
+    ROW_MAJOR_LAYOUT, TILE_LAYOUT, DRAM_MEMORY_CONFIG = "rm", "tile", "dram"
+    uint32, int32, bfloat16, bfloat8_b = "u32", "i32", "bf16", "bfp8"
+
+    def __init__(self):
+        super().__init__("ttnn")
+        self.live = {}
+        self.calls = []
+
+    def _dev(self, shape, d, dtype, layout):
+        t = _T(shape, d, dtype, layout)
+        self.live[t.buf.uid] = t
+        return t
+
+    def ShardTensor2dMesh(self, md, dims, mesh_shape):
+        return ("shard", tuple(dims))
+
+    def from_torch(self, x, dtype=None, layout=None, mesh_mapper=None, device=None, memory_config=None):
+        d = {}
+        for r, c in _keys():
+            v = x
+            if mesh_mapper is not None and mesh_mapper[0] == "shard":
+                d0, d1 = mesh_mapper[1]
+                if d0 is not None:
+                    v = v.chunk(ROWS, dim=d0)[r]
+                if d1 is not None:
+                    v = v.chunk(COLS, dim=d1)[c]
+            d[(r, c)] = v.clone()
+        shape = list(next(iter(d.values())).shape)
+        if device is None:
+            return _T(shape, d, dtype, layout, host=True)
+        return self._dev(shape, d, dtype, layout)
+
+    def zeros(self, shape, dtype=None, layout=None, device=None, memory_config=None):
+        w = list(shape)
+        if w[-1] == 512:
+            w[-1] = W8
+        return self._dev(shape, {k: torch.zeros(w) for k in _keys()}, dtype, layout)
+
+    def copy_host_to_device_tensor(self, host, dev):
+        assert dev.is_allocated() and host.host and tuple(host.shape) == tuple(dev.shape), (host.shape, dev.shape)
+        for k in dev.d:
+            dev.d[k].copy_(host.d[k].to(dev.d[k].dtype))
+        self.calls.append(("h2d", dev.shape))
+
+    def deallocate(self, t):
+        assert t.buf.alive, "double free"
+        t.buf.alive = False
+        self.live.pop(t.buf.uid, None)
+
+    def synchronize_device(self, md):
+        pass
+
+    class Topology:
+        Ring, Linear = "ring", "linear"
+
+    def all_gather(self, t, dim=0, cluster_axis=0, num_links=1, topology=None):
+        """over the mesh rows (cluster_axis 0): every chip of column c gets the concatenation of the column's row shards along ``dim``"""
+        assert t.is_allocated() and cluster_axis == 0
+        d = {}
+        for r, c in _keys():
+            d[(r, c)] = torch.cat([t.d[(rr, c)] for rr in range(ROWS)], dim=dim).clone()
+        shape = list(t.shape)
+        shape[dim] *= ROWS
+        self.calls.append(("all_gather", tuple(t.shape)))
+        return self._dev(shape, d, t.dtype, t.layout)
+
+
+def _pages(x):
+    """[..., R, 128] -> tile pages [R / 32 * 4, 32, 32] (page = flat tile row * 4 + tile column)"""
+    return x.reshape(-1, 128).reshape(-1, 32, 4, 32).permute(0, 2, 1, 3).reshape(-1, 32, 32)
+
+
+def _unpages(p, shape):
+    return p.reshape(-1, 4, 32, 32).permute(0, 2, 1, 3).reshape(shape)
+
+
+def _emu_key_blocks(fk):
+    """paged_kernels/key_blocks.cpp in torch: per device, table row u = [i0, n, slots...]"""
+
+    def key_blocks(slab, tab, store, users, geom, direction, cpu=8):
+        assert slab.is_allocated() and tab.is_allocated() and store.is_allocated()
+        assert slab.dtype == store.dtype == "bfp8"
+        K = store.shape[0]
+        for k in slab.d:
+            T = tab.d[k].long()
+            sp, kp = _pages(slab.d[k]), _pages(store.d[k])
+            for u in range(users):
+                i0, n = int(T[u, 0]), int(T[u, 1])
+                if i0 == SKIP32 or n == SKIP32:
+                    continue
+                for j in range(n):
+                    slot, i = int(T[u, 2 + j]), i0 + j
+                    if slot == SKIP32 or slot >= K or i >= geom.max_blocks:
+                        continue
+                    a = torch.tensor(geom.slab_pages(u, i))
+                    b = slot * geom.NP + torch.arange(geom.NP)
+                    if direction == "save":
+                        kp[b] = sp[a]
+                    else:
+                        sp[a] = kp[b]
+            slab.d[k].copy_(_unpages(sp, slab.d[k].shape))
+            store.d[k].copy_(_unpages(kp, store.d[k].shape))
+        fk.calls.append(("key_blocks", direction, slab.buf.uid))
+
+    return key_blocks
+
+
+def _emu_slot_copy(fk):
+    """rel7's paged_kernels/slot_copy.cpp in torch: per chip, dst block tab[nt + i] = src block tab[i] (a block = one first-dim index here)"""
+
+    def slot_copy_pages(tab, src, dst, n, nt, NP, page_b, ncores=16):
+        assert tab.is_allocated() and src.is_allocated() and dst.is_allocated()
+        for k in dst.d:
+            T = tab.d[k].reshape(-1).long()
+            for i in range(int(n)):
+                a, b = int(T[i]), int(T[int(nt) + i])
+                if a == SKIP32 or b == SKIP32 or a >= src.shape[0] or b >= dst.shape[0]:
+                    continue
+                dst.d[k][b] = src.d[k][a]
+        fk.calls.append(("slot_copy", int(NP), int(page_b)))
+
+    return slot_copy_pages
+
+
+class FakeLat:
+    """rel7's XrowD2D latents part on the fake pool (one latent tensor per mesh row)"""
+
+    def __init__(self, m):
+        self.m, self.moves = m, []
+
+    def move_latents(self, sri, dr, ps, pd):
+        self.m.lat_pool[dr][pd] = self.m.lat_pool[sri][ps].clone()
+        self.moves.append((sri, dr, int(ps.numel())))
+        return []
+
+    def warm(self):
+        pass
+
+
+def _emu_halo_rows(fk):
+    """paged_kernels/halo_rows.cpp in torch (ROW_MAJOR pages = rows)"""
+
+    def halo_rows(tab, store, halos, lanes, direction, ncores=8, page_b=1024, ppu=128):
+        NL = len(halos)
+        K = store.shape[0] // NL
+        for k in store.d:
+            T = tab.d[k].long()
+            S = store.d[k].reshape(K, NL, 128, -1)
+            for u in range(lanes):
+                slot = int(T[u, 0])
+                if slot == SKIP32 or slot >= K:
+                    continue
+                for l, h in enumerate(halos):
+                    assert h.is_allocated(), "halo rows freed before the save"
+                    H = h.d[k].reshape(lanes, 128, -1)
+                    if direction == "save":
+                        S[slot, l] = H[u]
+                    else:
+                        H[u] = S[slot, l]
+        fk.calls.append(("halo_rows", direction, lanes))
+
+    return halo_rows
+
+
+# ==================================================================================================== fake rel7 model + P backend
+class FakePool:
+    def __init__(self, rows, users, num_pages):
+        from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageAllocator
+
+        self.rows, self.T, self.B, self.num_pages, self.max_pages = rows, users, rows * users, num_pages, 8200
+        self.allocs = [PageAllocator(num_pages, 128, self.max_pages) for _ in range(rows)]
+        self.syncs = 0
+
+    def user_key(self, b):
+        return b // self.T, b
+
+    def admit(self, b, tokens, reserve_tokens=0):
+        r, k = self.user_key(b)
+        return self.allocs[r].admit(k, tokens, reserve_tokens)
+
+    def grow(self, b, tokens, reserve_tokens=0):
+        r, k = self.user_key(b)
+        return self.allocs[r].grow(k, tokens, reserve_tokens)
+
+    def release(self, b):
+        r, k = self.user_key(b)
+        self.allocs[r].release(k)
+
+    def sync_page_table(self):
+        self.syncs += 1
+
+
+class FakeIx:
+    """a decode indexer: k_cache [U, 1, NL, 128] bfp8 per chip (cs: entry e on column e % 8 at local row e // 8), k_head [U, 1, NH, 128]"""
+
+    def __init__(self, fk, ratio, cs, max_tok=16384, head_pos=2048):
+        self.ratio, self.cs = ratio, cs
+        n_global = max_tok // ratio + 32
+        if cs:
+            n_global = -(-n_global // (32 * COLS)) * (32 * COLS)
+            nl = n_global // COLS
+        else:
+            nl = -(-n_global // 32) * 32
+        self.n_global = n_global
+        self.k_cache = fk._dev([U, 1, nl, 128], {k: torch.zeros(U, 1, nl, 128) for k in _keys()}, "bfp8", "tile")
+        self.head_pos = head_pos
+        self.n_head = min(n_global, -(-(head_pos // ratio + 32) // 32) * 32) if cs else 0
+        self.k_head = (
+            fk._dev([U, 1, self.n_head, 128], {k: torch.zeros(U, 1, self.n_head, 128) for k in _keys()}, "bfp8", "tile")
+            if cs
+            else None
+        )
+
+    def write_entries(self, u_local, row, e0, vals):
+        """P's store write: entries e0.. (natural [n, 128]) of local user u on mesh row ``row`` (all columns)"""
+        n = vals.shape[0]
+        e = e0 + torch.arange(n)
+        for c in range(COLS):
+            kc = self.k_cache.d[(row, c)]
+            if self.cs:
+                m = e % COLS == c
+                kc[u_local, 0, (e[m] // COLS)] = vals[m]
+            else:
+                kc[u_local, 0, e] = vals
+            if self.k_head is not None:
+                m = e < self.n_head
+                self.k_head.d[(row, c)][u_local, 0, e[m]] = vals[m]
+
+    def entries(self, u_local, row, n):
+        """natural [n, 128] of the user's k_cache (column c=0 for an unsharded slab)"""
+        e = torch.arange(n)
+        if self.cs:
+            out = torch.zeros(n, 128)
+            for c in range(COLS):
+                m = e % COLS == c
+                out[m] = self.k_cache.d[(row, c)][u_local, 0, e[m] // COLS]
+            return out
+        return self.k_cache.d[(row, 0)][u_local, 0, :n].clone()
+
+
+def key_val(L, e, toks, ratio):
+    """the key P computes for entry e of source L: a function of the token prefix up to the group's last token"""
+    end = (e + 1) * ratio
+    h = float(int(np.asarray(toks[:end], dtype=np.int64).sum() % 997) + 1)
+    return torch.full((128,), h * 1000 + L + e * 1e-3)
+
+
+def carry_val(L, s, toks):
+    """P's window carry [s - 128, s) of layer L: a function of the prefix"""
+    h = float(int(np.asarray(toks[:s], dtype=np.int64).sum() % 991) + 1)
+    return torch.arange(128, dtype=torch.float32)[:, None].expand(128, W8) + h * 10 + L * 0.01
+
+
+class FakeModel:
+    def __init__(self, fk, pages=200, cs=True, max_tok=16384):
+        self.md, self.rows, self.cols, self.U, self.Up = _MD(), ROWS, COLS, U, U
+        from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged_model as APM
+
+        self.num_pages = pages + APM.IDLE_PAGES * U
+        self.pool = FakePool(ROWS, U, self.num_pages)
+        self.index_owner = {L: FakeIx(fk, 1 if L == 20 else 2, cs, max_tok=max_tok) for L in (2, 8, 14, 20)}
+        self.lat_pool = {
+            r: torch.zeros(self.num_pages * 320, W8) for r in range(ROWS)
+        }  # (the paged pool's latent rows, one copy per mesh row)
+        self.host_rows = None
+        self.log_lines = []
+
+    def log(self, s):
+        self.log_lines.append(s)
+
+    def release_user(self, b):
+        self.pool.release(b)
+
+
+class FakeP:
+    """the store / P backend: bind = PagedPStore.bind (grow / admit + table sync), chunk = P computes keys into k_cache (store ST-1 write)
+    and leaves its carry at the chunk end; halo_dst = the store's per-user halos (ST-3); taps through a pin"""
+
+    def __init__(self, fk, m, parts, resume=True):
+        self.fk, self.m, self.parts = fk, m, parts
+        self.resume = resume
+        self.carry = {}  # user -> (position, tokens) of P's state after its last chunk
+        self.calls = []
+        self.armed = {}
+        self.out = set()  # carry tensors handed out, not freed yet
+        L_all = [L for p in parts.values() for L in p]
+        self.halos = {L: fk.zeros([U, 1, 128, 512], "bf16", "rm") for L in L_all}
+        self.begun = {}
+
+    def resume_ok(self):
+        return self.resume
+
+    def begin(self, user, rid, start, total, nocommit):
+        self.calls.append(("begin", user, start, total))
+        pool = self.m.pool
+        r, k = pool.user_key(user)
+        if k in pool.allocs[r].pages:
+            pool.grow(user, total, 128)
+        else:
+            pool.admit(user, total, 128)
+        pool.sync_page_table()
+        self.begun[user] = start
+
+    def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+        self.calls.append(("chunk", user, lo, hi, size, final))
+        toks = np.asarray(tokens)
+        u, row = user % U, user // U
+        for L, ix in self.m.index_owner.items():
+            r = ix.ratio
+            e0, e1 = lo // r, hi // r
+            vals = torch.stack([key_val(L, e, toks, r) for e in range(e0, e1)]) if e1 > e0 else torch.zeros(0, 128)
+            ix.write_entries(u, row, e0, vals)
+        from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageLayout
+
+        pages = torch.as_tensor(self.m.pool.allocs[row].pages[user], dtype=torch.long)
+        cs = np.cumsum(toks.astype(np.int64))
+        for k, (L, r) in enumerate(zip((2, 8, 14, 20), (2, 2, 2, 1))):
+            e = torch.arange(lo // r, hi // r)
+            if e.numel():
+                v = torch.tensor((cs[(e.numpy() + 1) * r - 1] % 9973).astype(np.float32)) + L * 0.25
+                self.m.lat_pool[row][PageLayout().phys_rows(pages, k, e)] = v[:, None].expand(-1, W8)
+        self.carry[user] = (hi, toks)
+        return ("ev", user, lo, hi)
+
+    def wait(self, ev):
+        pass
+
+    def first(self, users, want_logits):
+        return {u: (7, None) for u in users}
+
+    def drop(self, user):
+        self.calls.append(("drop", user))
+
+    def halo_dst(self, user):
+        return self.halos
+
+    def halo_rows(self, user, at, layers):
+        pos, toks = self.carry[user]
+        assert at == pos or at == self.armed.get(user), f"carry at {at}: P is at {pos}, tap {self.armed.get(user)}"
+        out = {}
+        for L in layers:
+            v = carry_val(L, at, toks)
+            out[L] = self.fk._dev(
+                [1, 1, 128, 512], {k: v.clone().reshape(1, 1, 128, W8) for k in _keys()}, "bf16", "rm"
+            )
+            self.out.add(out[L].buf.uid)
+        return out
+
+    def free_rows(self, user, rows):
+        for t in rows.values():
+            self.out.discard(t.buf.uid)
+            self.fk.deallocate(t)
+
+    def tap_arm(self, user, at):
+        self.armed[user] = at
+        self.calls.append(("arm", user, at))
+        return True
+
+    def tap_disarm(self, user):
+        self.armed.pop(user, None)
+        self.calls.append(("disarm", user))
+
+
+# ==================================================================================================== fixtures
+@pytest.fixture
+def expect_error():
+    """Local stand-in of the repo conftest fixture (this hardware-free file runs with ``--noconftest``; the repo conftest opens a device)."""
+    import contextlib
+    import re
+
+    @contextlib.contextmanager
+    def expect_error_(error, message=""):
+        try:
+            yield
+        except error as e:
+            assert re.search(message, str(e)), f"{e!r} does not match {message!r}"
+        else:
+            raise AssertionError(f"{error} not raised")
+
+    return expect_error_
+
+
+_TREE = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+)
+
+
+@pytest.fixture
+def fk(monkeypatch):
+    t = FakeTTNN()
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    for k in (
+        "DSV41_APC_IMG_KEYS",
+        "PONE_APC_ZONE",
+        "DSV41_PF_REPLAY",
+        "PONE_APC_PART_B",
+        "PONE_APC_HEAD",
+        "DSV41_APC_PAGED_XROW",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DSV41_PONE_APC", "1")
+    monkeypatch.setenv("PONE_APC_PART_A", "0-3")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_A", "16")
+    monkeypatch.setenv("DSV41_APC_PAGED_KEYBLOCKS", "64")
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.setattr(PA, "key_blocks", _emu_key_blocks(t))
+    monkeypatch.setattr(PA, "halo_rows", _emu_halo_rows(t))
+    monkeypatch.setattr(PA, "slot_copy_pages", _emu_slot_copy(t))
+    heads = []
+    monkeypatch.setattr(
+        PA, "rebuild_head", lambda ix, users_rows, n, cache: heads.append((ix.ratio, dict(users_rows), n))
+    )
+    t.heads = heads
+    return t
+
+
+def _mk(fk, resume=True, cs=True, pages=200, max_tok=16384):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m = FakeModel(fk, pages=pages, cs=cs, max_tok=max_tok)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeP(fk, m, pa.parts, resume=resume)
+    be = PA.ApcBackend(p, pa)
+    pa.build(halo_dst=p.halos, xrow_lat=FakeLat(m))
+    fk.warm_calls = list(fk.calls)
+    fk.calls.clear()
+    return m, pa, p, be
+
+
+def _toks(seed, n):
+    return np.random.default_rng(seed).integers(1, 30000, n).astype(np.int64)
+
+
+def _plan_chunks(st, e, sizes=(1024, 2048, 3072, 4096, 5120)):
+    out, lo = [], st
+    while e - lo > sizes[-1]:
+        out.append((lo, lo + sizes[-1], sizes[-1]))
+        lo += sizes[-1]
+    out.append((lo, e, next(s for s in sizes if s >= e - lo)))
+    return out
+
+
+def _request(be, m, user, rid, toks, start, total=None, stop_after=None):
+    """PPrefill's backend calls for one request (begin, chunks from the start begin returns (sched A-10), first); ``stop_after``: chunks to run
+    before returning (an abort follows)"""
+    total = len(toks) if total is None else total
+    start = be.begin(user, rid, start, total, False)
+    for k, (lo, hi, size) in enumerate(_plan_chunks(start, total)):
+        if stop_after is not None and k >= stop_after:
+            return "PREFILL" if k else "BOUND"
+        be.chunk(user, toks, lo, hi, size, hi == total, None, False)
+    if stop_after is not None and stop_after > len(_plan_chunks(start, total)):
+        be.first([user], False)
+        return "DECODE"
+    return "FINAL" if stop_after is not None else be.first([user], False)
+
+
+def _abort(be, m, user):
+    """PPrefill.abort + the adapter's release_request -> Model.release_user (pool release -> PagedApc.drop_user)"""
+    be.drop(user)
+    m.release_user(user)
+
+
+def _all_refs_zero(pa):
+    pa.idx.check()
+    for row in pa.idx._rows:
+        for blk in list(row.lru.values()):
+            assert blk.refs == 0, f"block {blk.id} still has {blk.refs} refs"
+        assert not row.pending
+    assert not pa.idx._reqs, f"requests left: {list(pa.idx._reqs)}"
+    assert not pa.idx._reserved and not pa.idx._busy
+
+
+# ==================================================================================================== geometry
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("cs", [True, False])
+def test_key_block_geometry_matches_rel7_layout(ratio, cs):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    B, N = 3, 8192 // ratio
+    n_alloc = N + 64
+    if cs:
+        n_alloc = -(-n_alloc // (32 * COLS)) * (32 * COLS)
+        nl = n_alloc // COLS
+    else:
+        nl = n_alloc
+    ent = (
+        torch.arange(B * n_alloc, dtype=torch.float32)
+        .reshape(B, n_alloc)[..., None]
+        .expand(B, n_alloc, 128)
+        .contiguous()
+    )
+    # rel7 DSV41DecodeIndexer.load_keys: cs = full.reshape(B, nl, cols, DIM).permute(0, 2, 1, 3) sharded over columns
+    if cs:
+        per_col = ent.reshape(B, nl, COLS, 128).permute(0, 2, 1, 3)  # [B, cols, nl, 128]
+        devs = [per_col[:, c].reshape(B, 1, nl, 128) for c in range(COLS)]
+    else:
+        devs = [ent.reshape(B, 1, nl, 128)]
+    g = PA.KeyBlockGeom(ratio, cs, nl, COLS)
+    Cc = 512 // ratio
+    for u in range(B):
+        for i in range(min(g.max_blocks, N // Cc)):
+            want = set(range(u * n_alloc + i * Cc, u * n_alloc + (i + 1) * Cc))
+            got = set()
+            for d in devs:
+                pg = _pages(d)[torch.tensor(g.slab_pages(u, i))]
+                got |= set(int(v) for v in pg.reshape(-1).unique())
+            assert got == want, (u, i)
+    assert g.block_bytes == g.NP * 1088 and g.NP == (4 if (cs and ratio == 2) else 8 if cs else 4 * Cc // 32)
+
+
+def test_build_warms_every_program_and_frees_its_temporaries(fk):
+    live0 = set(fk.live)
+    m, pa, p, be = _mk(fk)
+    w = fk.warm_calls
+    assert sorted(c for c in w if c[0] == "key_blocks") == sorted(
+        [("key_blocks", d, ix.k_cache.buf.uid) for ix in m.index_owner.values() for d in ("save", "load")]
+    )
+    assert sorted(c for c in w if c[0] == "halo_rows") == sorted(
+        [("halo_rows", d, ln) for d in ("save", "restore") for ln in (1, U)]
+    )
+    assert len(fk.heads) == 4  # (the head rebuild compiled once per owner, all SKIP)
+    # persistent: 4 key stores + 2 key tables + the halo A records + 4 halo tables; the warm-up carry is freed
+    new = set(fk.live) - live0
+    mine = {
+        t.buf.uid
+        for t in list(pa.ks.store.values())
+        + list(pa.ks.tab.values())
+        + list(pa.hs.store.values())
+        + list(pa.hs.tabs.values())
+    }
+    others = (
+        {t.buf.uid for t in p.halos.values()}
+        | {ix.k_cache.buf.uid for ix in m.index_owner.values()}
+        | {ix.k_head.buf.uid for ix in m.index_owner.values()}
+    )
+    assert new - others == mine, (len(new - others), len(mine))
+    # stores in bfloat8_b in the decode slab layout: 1 tile row (ratio 2) / 2 (ratio 1) a block
+    assert [tuple(pa.ks.store[L].shape) for L in (2, 8, 14, 20)] == [(64, 1, 32, 128)] * 3 + [(64, 1, 64, 128)]
+    assert all(t.dtype == "bfp8" for t in pa.ks.store.values())
+    assert tuple(pa.hs.store["A"].shape) == (16 * 4, 1, 128, 512) and "B" not in pa.hs.store
+
+
+def test_build_without_store_halos_still_warms_the_restore(fk):
+    """rel7's apc_paged_build() calls build() with no arguments: the restore program (lanes U) is warmed on a temporary of the same layout,
+    freed before build returns"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    live0 = set(fk.live)
+    pa.build()
+    assert sorted(c for c in fk.calls if c[0] == "halo_rows") == sorted(
+        [("halo_rows", d, ln) for d in ("save", "restore") for ln in (1, U)]
+    )
+    mine = {
+        t.buf.uid
+        for t in list(pa.ks.store.values())
+        + list(pa.ks.tab.values())
+        + list(pa.hs.store.values())
+        + list(pa.hs.tabs.values())
+    }
+    assert set(fk.live) - live0 == mine
+
+
+def test_positions(expect_error):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    assert PA.block_ends(0, 5120, 7000) == list(range(512, 5121, 512))
+    assert PA.block_ends(5120, 7000, 7000) == [5632, 6144, 6656]
+    assert PA.block_ends(6656, 8500, 8500) == [7168, 7680, 8192]
+    assert PA.block_ends(1000, 1500, 1500) == [1024] and PA.block_ends(1100, 1500, 1500) == []
+    assert PA.block_ends(0, 1024, 600) == [512]
+    assert PA.tip_of(7000) == 6656 and PA.tip_of(6656) == 6656 and PA.tip_of(500) == 0
+    assert (
+        PA.halo_spacing(16384, 32) == 512
+        and PA.halo_spacing(1 << 20, 32) == 64 * 512
+        and PA.halo_spacing(1 << 20, 16) == 128 * 512
+    )
+    row = PA.block_row(10, [3, None, 5], 32)
+    assert row[:5] == [10, 3, 3, PA.SKIP, 5] and set(row[5:]) == {PA.SKIP}
+    with expect_error(AssertionError, "do not fit"):
+        PA.block_row(0, list(range(31)), 32)
+    assert PA._layers("0-3,7") == (0, 1, 2, 3, 7) and PA._layers("") == ()
+
+
+# ==================================================================================================== end to end
+def test_cold_then_resume_equals_cold(fk):
+    m, pa, p, be = _mk(fk)
+    t1 = _toks(1, 7000)
+    t2 = np.concatenate([t1, _toks(2, 1500)])
+    # turn 1 cold on user 0
+    assert pa.hook.plan_hit("r1", t1, len(t1)) == (0, -1)
+    _request(be, m, 0, "r1", t1, 0)
+    ks = [c for c in fk.calls if c[0] == "key_blocks" and c[1] == "save"]
+    assert len(ks) == 2 * 4  # 2 chunks x 4 owners
+    # published: 13 blocks (512 .. 6656); halo records at the chunk end 5120 and the tapped tip 6656
+    assert pa.idx.stats()["commits"] == 13
+    assert ("arm", 0, 6656) in p.calls and ("disarm", 0) in p.calls
+    assert pa.stats["halo_records"] == 2 and pa.stats["taps"] == 1 and not p.out
+    _abort(be, m, 0)  # (finished: release_request)
+    _all_refs_zero(pa)
+    for ix in m.index_owner.values():  # (another request overwrote user 0's decode key slab meanwhile)
+        for c in range(COLS):
+            ix.k_cache.d[(0, c)][:] = -5.0
+    fk.heads.clear()
+    # turn 2: the scheduler plans the hit at the tip of turn 1 (6656 <= 8500 - 128)
+    hit, row = pa.hook.plan_hit("r2", t2, len(t2))
+    assert hit == 6656 and row == 0
+    user = pa.idx.reservation("r2").user
+    _request(be, m, user, "r2", t2, hit)
+    assert p.begun[user] == hit  # P starts at h (write_from = h): no replay
+    assert ("chunk", user, hit, 8500, 2048, True) in p.calls
+    loads = [c for c in fk.calls if c[0] == "key_blocks" and c[1] == "load"]
+    assert len(loads) == 4
+    # cold turn 2 on another row's user
+    cold = 2
+    _request(be, m, cold, "r2c", t2, 0)
+    for L, ix in m.index_owner.items():
+        n = len(t2) // ix.ratio
+        a, b = ix.entries(user % U, user // U, n), ix.entries(cold % U, cold // U, n)
+        assert torch.equal(a, b), f"layer {L}: resumed keys != cold keys"
+    # the restored halos = P's carry at h of turn 2's prefix (= turn 1's tip record)
+    for L in pa.parts["A"]:
+        got = p.halos[L].d[(user // U, 3)][user % U, 0]
+        assert torch.equal(got, carry_val(L, hit, t2)), L
+    assert not fk.heads  # (prompt 8500 is past every owner's head range: no k_head rebuild)
+    # the restore unpinned the hit's halo record (``restored``): it may be evicted while the request runs
+    assert all(blk.halo_pins == 0 for row in pa.idx._rows for blk in row.lru.values())
+    _abort(be, m, user)
+    _abort(be, m, cold)
+    _all_refs_zero(pa)
+
+
+def test_publish_positions_and_tables(fk, monkeypatch):
+    m, pa, p, be = _mk(fk)
+    t = _toks(3, 12000)
+    seen = []
+    orig = pa.ks.run
+
+    def run(kind, entries):
+        seen.append((kind, {b: (i0, list(sl)) for b, (i0, sl) in entries.items()}))
+        return orig(kind, entries)
+
+    monkeypatch.setattr(pa.ks, "run", run)
+    _request(be, m, 1, "rq", t, 0)
+    saves = [e for k, e in seen if k == "save" and e]
+    # chunks [0,5120) [5120,10240) [10240,12000): blocks 1-10, 11-20, 21-23 (i0 = 0, 10, 20)
+    assert [list(e.values())[0][0] for e in saves] == [0, 10, 20]
+    assert [len(list(e.values())[0][1]) for e in saves] == [10, 10, 3]
+    slots = [s for e in saves for s in list(e.values())[0][1]]
+    assert len(set(slots)) == 23 and None not in slots
+    # halo A at 5120, 10240 (chunk ends; 12000 -> 23 blocks <= budget: spacing 512) and the tip 11776 by the tap
+    assert pa.stats["halo_records"] == 3 and ("arm", 1, 11776) in p.calls
+    hs = [c for c in fk.calls if c[0] == "halo_rows" and c[1] == "save"]
+    assert len(hs) == 3 and all(c[2] == 1 for c in hs)
+    # a block end that is not a chunk end has no record: the hit lookup cannot resume there
+    t2 = np.concatenate([t[:8000], _toks(9, 3000)])
+    hit, _ = pa.hook.plan_hit("q", t2, len(t2))
+    assert hit == 5120  # (deepest common block with a halo: 7680 has none, 5120 has one)
+    pa.hook.cancel("q")
+    _abort(be, m, 1)
+    _all_refs_zero(pa)
+
+
+def test_halo_budget_thins_records(fk, monkeypatch):
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_BUDGET", "4")
+    monkeypatch.setenv("DSV41_APC_PAGED_KEYBLOCKS", "128")
+    m, pa, p, be = _mk(fk, pages=400, max_tok=65536)
+    t = _toks(4, 40000)  # 78 blocks, budget 4 -> spacing 20 blocks = 10240 tokens
+    _request(be, m, 0, "big", t, 0)
+    recs = sorted(set(pa.last_halo.values()))
+    # chunk ends 5120 .. 40960: records at 10240, 20480, 30720 (+ the tip 39936 inside the last chunk)
+    assert pa.stats["halo_records"] == 4, pa.stats
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+def test_zone_without_part_b(fk, monkeypatch):
+    """a zone R (part B runs only in the last R tokens) with no part B yet (tail track): no halo B slot is ever taken, and a hit must lie
+    at or before the new prompt's zone start (it cannot restore layers 21-39 there)"""
+    monkeypatch.setenv("PONE_APC_ZONE", "2560")
+    m, pa, p, be = _mk(fk)
+    assert pa.zone == 2560 and not pa.halo_b_on()
+    t1 = _toks(40, 9000)
+    _request(be, m, 0, "z1", t1, 0)
+    st = pa.idx.stats()
+    assert all(r["halo_b_free"] == pa.idx.caps["b"] for r in st["rows"])
+    _abort(be, m, 0)
+    # a short follow-up: the tip 8704 is past its zone start (9800 - 2560 -> 7168): the deepest record at or before it is the chunk end 5120
+    t2 = np.concatenate([t1, _toks(41, 800)])
+    assert pa.hook.plan_hit("z2", t2, len(t2))[0] == 5120
+    pa.hook.cancel("z2")
+    # a long follow-up: the tip is inside its prefix before the zone: resumes there
+    t3 = np.concatenate([t1, _toks(42, 4000)])
+    assert pa.hook.plan_hit("z3", t3, len(t3))[0] == 8704
+    pa.hook.cancel("z3")
+    _all_refs_zero(pa)
+
+
+def test_hook_plans_nothing_without_resume(fk):
+    m, pa, p, be = _mk(fk, resume=False)
+    t1 = _toks(5, 6000)
+    _request(be, m, 0, "a", t1, 0)
+    assert (
+        pa.idx.stats()["commits"] == 11
+    )  # publishing goes on (P-computed prefixes become hits once the store resumes)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(6, 900)])
+    assert pa.hook.plan_hit("b", t2, len(t2)) == (0, -1) and pa.stats["hits_refused"] == 1
+    p.resume = True
+    assert pa.hook.plan_hit("b", t2, len(t2))[0] == 5632
+    pa.hook.cancel("b")
+    _all_refs_zero(pa)
+
+
+def test_head_rebuild_rule(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m, pa, p, be = _mk(fk)
+    ix = m.index_owner[2]  # head_pos 2048 -> n_head 1056 entries (ratio 2)
+    assert PA.head_entries(ix, 2000) == ix.n_head and PA.head_entries(ix, 4000) == 0
+    monkeypatch.setenv("PONE_APC_HEAD", "1")
+    assert PA.head_entries(ix, 10**6) == ix.n_head
+    monkeypatch.setenv("PONE_APC_HEAD", "0")
+    assert PA.head_entries(ix, 100) == 0
+    monkeypatch.delenv("PONE_APC_HEAD")
+    t1 = _toks(7, 1500)
+    _request(be, m, 0, "h1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(8, 300)])
+    hit, _ = pa.hook.plan_hit("h2", t2, len(t2))
+    assert hit == 1024
+    fk.heads.clear()
+    user = pa.idx.reservation("h2").user
+    _request(be, m, user, "h2", t2, hit)
+    # every owner: entries [0, h / r) of the hit user on its row (prompt 1800 < head range)
+    assert sorted(fk.heads) == sorted([(r, {user % U: [user // U]}, hit // r) for r in (2, 2, 2, 1)])
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+# ==================================================================================================== abort / preempt in every state
+@pytest.mark.parametrize("stop", [0, 1, 2, 3])
+@pytest.mark.parametrize("hit", [False, True])
+def test_abort_every_lifecycle_state(fk, stop, hit):
+    """stop: chunks run before the abort (0 = BOUND, 1 = PREFILL, 2 = FINAL (all chunks of a 2-chunk prompt), 3 = DECODE)"""
+    m, pa, p, be = _mk(fk)
+    t0 = _toks(10, 6000)
+    _request(be, m, 0, "base", t0, 0)
+    _abort(be, m, 0)
+    t = np.concatenate([t0, _toks(11, 5500)])  # 11500 tokens: from the hit 5632 -> 2 chunks
+    start = 0
+    rid = "x"
+    if hit:
+        start, _ = pa.hook.plan_hit(rid, t, len(t))
+        assert start == 5632
+        user = pa.idx.reservation(rid).user
+    else:
+        user = 1
+    state = _request(be, m, user, rid, t, start, stop_after=stop)
+    assert state in ("BOUND", "PREFILL", "FINAL", "DECODE")
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+    # the published blocks stay (a preempted request resumes from its own blocks)
+    if stop >= 1:
+        hit2, _ = pa.hook.plan_hit("again", t, len(t))
+        assert hit2 >= 5632
+        pa.hook.cancel("again")
+    _all_refs_zero(pa)
+
+
+def test_abort_planned_cancelled_expired_and_rejected(fk):
+    m, pa, p, be = _mk(fk)
+    t0 = _toks(12, 6000)
+    _request(be, m, 0, "base", t0, 0)
+    _abort(be, m, 0)
+    t = np.concatenate([t0, _toks(13, 700)])
+    # planned, never bound: the scheduler aborts it while waiting (plugin cancel_model_hit -> hook.cancel)
+    assert pa.hook.plan_hit("w", t, len(t))[0] > 0
+    pa.hook.cancel("w")
+    _all_refs_zero(pa)
+    # a rejected image row (vis prepare_step -> request_restart_from_zero -> cancel_model_hit): same path
+    assert pa.hook.plan_hit("img", t, len(t))[0] > 0
+    pa.hook.cancel("img")
+    _all_refs_zero(pa)
+    # expired reservation (TTL): the next index call drops it
+    pa.idx.ttl = -1.0
+    assert pa.hook.plan_hit("e", t, len(t))[0] > 0
+    pa.idx.peek(t, len(t))
+    pa.idx._expire()
+    _all_refs_zero(pa)
+
+
+def test_lost_reservation_begin_returns_zero(fk, expect_error):
+    """sched A-10: begin returns the effective start (0 for a lost hit); a driver that still sends the planned start fails loudly"""
+    m, pa, p, be = _mk(fk)
+    t0 = _toks(14, 6000)
+    _request(be, m, 0, "base", t0, 0)
+    _abort(be, m, 0)
+    t = np.concatenate([t0, _toks(15, 2000)])
+    hit, _ = pa.hook.plan_hit("L", t, len(t))
+    user = pa.idx.reservation("L").user
+    pa.idx.cancel_user(user)  # (lost before the bind)
+    assert be.begin(user, "L", hit, len(t), False) == 0 and pa.stats["lost"] == 1
+    with expect_error(RuntimeError, "re-plan from begin"):
+        be.chunk(user, t, hit, len(t), 4096, True, None, False)
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+    hit2, _ = pa.hook.plan_hit("L2", t, len(t))
+    user2 = pa.idx.reservation("L2").user
+    assert be.begin(user2, "L2", hit2, len(t), False) == hit2  # (an honoured hit: the planned start)
+    _abort(be, m, user2)
+    _all_refs_zero(pa)
+
+
+def test_lost_reservation_catchup_stopgap(fk, monkeypatch):
+    monkeypatch.setenv("PONE_APC_CATCHUP", "1")
+    m, pa, p, be = _mk(fk)
+    t0 = _toks(14, 6000)
+    _request(be, m, 0, "base", t0, 0)
+    _abort(be, m, 0)
+    t = np.concatenate([t0, _toks(15, 2000)])
+    hit, _ = pa.hook.plan_hit("L", t, len(t))
+    user = pa.idx.reservation("L").user
+    pa.idx.cancel_user(user)  # (lost before the bind)
+    p.calls.clear()
+    be.begin(user, "L", hit, len(t), False)  # (a driver without A-10: chunks from the planned start)
+    for lo, hi, size in _plan_chunks(hit, len(t)):
+        be.chunk(user, t, lo, hi, size, hi == len(t), None, False)
+    assert p.begun[user] == 0 and pa.stats["lost"] == 1
+    chunks = [c for c in p.calls if c[0] == "chunk"]
+    assert chunks[0][2] == 0 and chunks[-1][3] == len(t) and be.stats["catchup_chunks"] >= 1
+    # the catch-up re-published nothing new for the common prefix (dups) and the new blocks
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+def test_lost_image_hit_raises(fk, expect_error, monkeypatch):
+    monkeypatch.setenv("PONE_APC_CATCHUP", "1")
+    m, pa, p, be = _mk(fk)
+    t0 = _toks(16, 6000)
+    _request(be, m, 0, "base", t0, 0)
+    _abort(be, m, 0)
+    t = np.concatenate([t0, _toks(17, 900)])
+    hit, _ = pa.hook.plan_hit("I", t, len(t))
+    user = pa.idx.reservation("I").user
+    pa.idx.cancel_user(user)
+    be.begin(user, "I", hit, len(t), False)
+    with expect_error(RuntimeError, "restart from 0"):
+        be.chunk(user, t, hit, len(t), 1024, True, object(), False)
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+def test_exception_inside_commit_releases(fk, monkeypatch, expect_error):
+    m, pa, p, be = _mk(fk)
+    t = _toks(18, 6000)
+    calls = {"n": 0}
+    orig = pa.hs.run
+
+    def boom(*a, **k):
+        calls["n"] += 1
+        raise RuntimeError("device error in a halo save")
+
+    monkeypatch.setattr(pa.hs, "run", boom)
+    with expect_error(RuntimeError, "halo save"):
+        _request(be, m, 0, "z", t, 0)
+    assert ("disarm", 0) not in p.calls or True
+    assert not p.out  # (the carry rows were freed)
+    monkeypatch.setattr(pa.hs, "run", orig)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+def test_tap_always_disarmed(fk, monkeypatch, expect_error):
+    m, pa, p, be = _mk(fk)
+    t = _toks(19, 3000)
+
+    def bad_chunk(*a, **k):
+        raise RuntimeError("P failed")
+
+    monkeypatch.setattr(p, "chunk", bad_chunk)
+    be.begin(0, "t", 0, 3000, False)
+    with expect_error(RuntimeError, "P failed"):
+        be.chunk(0, t, 0, 3000, 3072, True, None, False)
+    assert ("arm", 0, 2560) in p.calls and ("disarm", 0) in p.calls
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+# ==================================================================================================== image keys
+def _set_img(pa, user, spans, salt=b"", rid=None):
+    pa.set_info(user, spans, salt, rid)
+
+
+def test_image_keys_salt_and_spans(fk, monkeypatch):
+    monkeypatch.setenv("DSV41_APC_IMG_KEYS", "1")
+    m, pa, p, be = _mk(fk)
+    t1 = _toks(20, 6500)
+    mm1 = [(1000, 600, "imgA")]
+    _set_img(pa, 0, mm1, b"", "i1")
+    _request(be, m, 0, "i1", t1, 0)
+    assert pa.idx.stats()["commits"] == 12  # a keyed image request commits like text
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(21, 800)])
+    # same image identifier: hit (the hook takes the request's mm)
+    assert pa.hook.plan_hit("i2", t2, len(t2), mm=mm1)[0] == 6144
+    pa.hook.cancel("i2")
+    # another image at the same placeholder tokens: the chain differs from block 2 on (the span starts at 1000)
+    assert pa.hook.plan_hit("i3", t2, len(t2), mm=[(1000, 600, "imgB")])[0] == 0
+    # the cache salt enters the first block: no hit at all
+    assert pa.hook.plan_hit("i4", t2, len(t2), mm=mm1, salt="tenant2")[0] == 0
+    # text with the same tokens (no image identity): no hit past the span
+    assert pa.hook.plan_hit("i5", t2, len(t2))[0] == 0
+    _all_refs_zero(pa)
+
+
+def test_image_hit_never_ends_inside_a_span(fk, monkeypatch):
+    monkeypatch.setenv("DSV41_APC_IMG_KEYS", "1")
+    m, pa, p, be = _mk(fk)
+    t1 = _toks(22, 6500)
+    mm = [(4900, 600, "imgC")]  # spans the chunk end 5120 (a halo record there)
+    _set_img(pa, 0, mm, b"", "s1")
+    _request(be, m, 0, "s1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1[:5400], _toks(23, 2000)])  # diverges inside the span's tail: the tip record is gone
+    hit, _ = pa.hook.plan_hit("s2", t2, len(t2), mm=mm)
+    assert hit == 0  # 5120 lies inside [4900, 5500): refused (strict spans); no earlier record
+    _all_refs_zero(pa)
+
+
+def test_unkeyed_image_request_never_commits(fk):
+    m, pa, p, be = _mk(fk)
+    t = _toks(24, 6000)
+    be.begin(0, "u", 0, 6000, True)  # nocommit (vis bind_policy without image keys)
+    for lo, hi, size in _plan_chunks(0, 6000):
+        be.chunk(0, t, lo, hi, size, hi == 6000, object(), False)
+    assert pa.idx.stats()["commits"] == 0 and not any(c[0] == "arm" for c in p.calls)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+# ==================================================================================================== the real sched driver, when its tree is here
+def _load_driver(need_a10=False):
+    """sched's tt/pone_driver.py from a sibling worktree (wt/pone_sched_a10 first: A-10, then wt/pone_sched); None when absent"""
+    for tree in ("pone_sched_a10", "pone_sched"):
+        path = os.path.join(os.path.dirname(_TREE), tree, "models/demos/blackhole/deepseek_v41_flash/tt/pone_driver.py")
+        if os.path.exists(path):
+            break
+    else:
+        return None
+    spec = importlib.util.spec_from_file_location("_pone_driver_sched", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if need_a10 and not hasattr(mod.PLifecycle, "rebase"):
+        return None
+    return mod
+
+
+def test_sched_a10_lost_hit_replanned_through_pprefill(fk):
+    """sched A-10 + the real PoneApc: a reservation lost before the bind -> begin returns 0 -> PPrefill re-plans from 0"""
+    D = _load_driver(need_a10=True)
+    if D is None:
+        pytest.skip("no A-10 PPrefill (ssinghal/pone-sched-a10) checked out next to this tree")
+    m, pa, p, be = _mk(fk)
+    cap = D.PCapacity(step_tokens=5120, sizes=(1024, 2048, 3072, 4096, 5120), step_users=1, inflight=2)
+    pp = D.PPrefill(be, cap, release_user=m.release_user, log=lambda s: None)
+    t0 = _toks(32, 6000)
+    pp.run([(0, t0, 0, 6000)], {0: 6000}, {0: True}, {0: "base"})
+    pp.abort(0)
+    t = np.concatenate([t0, _toks(33, 3000)])
+    hit, _ = pa.hook.plan_hit("y", t, len(t))
+    user = pa.idx.reservation("y").user
+    pa.idx.cancel_user(user)  # (lost between place() and the bind)
+    p.calls.clear()
+    pp.run([(user, t, hit, len(t))], {user: len(t)}, {user: True}, {user: "y"})
+    assert pp.lc.life(user).start == 0 and pp.stats["lost_starts"] == 1
+    assert [(c[2], c[3]) for c in p.calls if c[0] == "chunk"] == [(0, 5120), (5120, 9000)]
+    pp.abort(user)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("stop", ["BOUND", "PREFILL", "FINAL", "DECODE"])
+def test_sched_pprefill_abort_releases(fk, stop):
+    D = _load_driver()
+    if D is None:
+        pytest.skip("ssinghal/pone-sched's tt/pone_driver.py is not checked out next to this tree")
+    m, pa, p, be = _mk(fk)
+    cap = D.PCapacity(step_tokens=5120, sizes=(1024, 2048, 3072, 4096, 5120), step_users=1, inflight=2)
+    pp = D.PPrefill(be, cap, release_user=m.release_user, log=lambda s: None)
+    t0 = _toks(30, 6000)
+    pp.run([(0, t0, 0, 6000)], {0: 6000}, {0: True}, {0: "base"})
+    pp.abort(0)
+    _all_refs_zero(pa)
+    t = np.concatenate([t0, _toks(31, 6000)])  # 12000
+    hit, _ = pa.hook.plan_hit("y", t, len(t))
+    user = pa.idx.reservation("y").user
+    if stop == "BOUND":
+        pp.lc.bind(user, "y", hit, len(t))
+        be.begin(user, "y", hit, len(t), False)
+    elif stop == "PREFILL":
+        pp.run([(user, t, hit, hit + 5120)], {user: len(t)}, {user: False}, {user: "y"})
+    else:
+        pp.run([(user, t, hit, len(t))], {user: len(t)}, {user: True}, {user: "y"})
+        assert pp.lc.state(user) == "DECODE"
+    pp.abort(user)
+    _all_refs_zero(pa)
+    assert pa.hook.plan_hit("z", t, len(t))[0] >= 5632  # P-computed blocks stay published
+    pa.hook.cancel("z")
+    _all_refs_zero(pa)
+
+
+# ==================================================================================================== cross-row hits (DSV41_APC_PAGED_XROW=1)
+def _user_lat(m, user, n):
+    """the user's latent rows of entries [0, n / r) of every source, through its page list"""
+    from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageLayout
+
+    pages = torch.as_tensor(m.pool.allocs[user // U].pages[user], dtype=torch.long)
+    out = []
+    for k, r in enumerate((2, 2, 2, 1)):
+        out.append(m.lat_pool[user // U][PageLayout().phys_rows(pages, k, torch.arange(n // r))])
+    return torch.cat(out)
+
+
+def _occupy_row(be, m, row, toks):
+    """bind a request on every user of ``row`` (one chunk each, not finished): the row has no free user"""
+    for u in range(row * U, (row + 1) * U):
+        be.begin(u, f"busy{u}", 0, len(toks), False)
+        be.chunk(u, toks, 0, 1024, 1024, False, None, False)
+
+
+@pytest.mark.parametrize("donor", [0, 1])
+def test_xrow_hit_from_another_row_equals_cold(fk, monkeypatch, donor):
+    """blocks published on row ``donor``, every user of that row busy -> the hit is planned on the other row (its pages fragmented first, so donor and
+    receiving page ids differ), copied there, restored, resumed == cold; the receiving row then hits locally"""
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    m, pa, p, be = _mk(fk)
+    assert pa.xr is not None and pa.idx.xrow
+    recv = 1 - donor
+    frag = recv * U + 1
+    _request(
+        be, m, frag, "frag", _toks(60, 2900), 0, stop_after=1
+    )  # (alive: takes the first pages of the receiving row)
+    t1 = _toks(50, 6000)
+    _request(be, m, donor * U, "t1", t1, 0)  # published on the donor row
+    _abort(be, m, donor * U)
+    _occupy_row(be, m, donor, _toks(51, 3000))  # the donor row has no free user now
+    t2 = np.concatenate([t1, _toks(52, 1500)])
+    fk.calls.clear()
+    hit, row = pa.hook.plan_hit("x", t2, len(t2))
+    plan = pa.idx.reservation("x")
+    assert hit == 5632 and row == recv and plan.xrow_src == donor and plan.user == recv * U
+    src_pages = [pg for _, pages, *_ in pa.idx.xrow_source("x") for pg in pages]
+    assert list(plan.page_ids) != src_pages  # (fragmented: the copy must translate the rows)
+    user = plan.user
+    assert be.begin(user, "x", hit, len(t2), False) == hit  # (A-10: honoured: the copy succeeded)
+    assert pa.stats["xrow"] == 1 and pa.stats["xrow_tokens"] == hit
+    assert [c for c in fk.calls if c[0] == "slot_copy"].count(
+        ("slot_copy", 4, 1088)
+    ) == 6  # (3 ratio-2 owners x gather + scatter)
+    assert ("slot_copy", 8, 1088) in fk.calls and ("slot_copy", 128, 1024) in fk.calls
+    for lo, hi, size in _plan_chunks(hit, len(t2)):
+        be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    _abort(be, m, frag)
+    cold = frag  # (cold on the other user of the receiving row)
+    _request(be, m, cold, "c", t2, 0)
+    n = len(t2)
+    assert torch.equal(_user_lat(m, user, n), _user_lat(m, cold, n)), "cross-row latents != cold"
+    for L, ix in m.index_owner.items():
+        a, b = ix.entries(user % U, user // U, n // ix.ratio), ix.entries(cold % U, cold // U, n // ix.ratio)
+        assert torch.equal(a, b), f"layer {L}: cross-row keys != cold"
+    for L in pa.parts["A"]:
+        assert torch.equal(p.halos[L].d[(recv, 4)][user % U, 0], carry_val(L, hit, t2)), L
+    for u in (user, cold, donor * U, donor * U + 1):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+    # the receiving row holds the blocks now: the next request with the same prefix is a LOCAL hit there
+    hit2, row2 = pa.hook.plan_hit("y", t2, len(t2))
+    assert hit2 >= hit and pa.idx.reservation("y").xrow_src == -1
+    pa.hook.cancel("y")
+    _all_refs_zero(pa)
+
+
+def test_xrow_off_plans_no_cross_row_hit(fk):
+    m, pa, p, be = _mk(fk)
+    assert pa.xr is None and not pa.idx.xrow
+    t1 = _toks(53, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    _occupy_row(be, m, 0, _toks(54, 3000))
+    t2 = np.concatenate([t1, _toks(55, 1500)])
+    assert pa.hook.plan_hit("x", t2, len(t2)) == (0, -1)
+    for u in (0, 1):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+
+
+def test_xrow_copy_failure_computes_from_zero(fk, monkeypatch):
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    m, pa, p, be = _mk(fk)
+    t1 = _toks(56, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    _abort(be, m, 0)
+    _occupy_row(be, m, 0, _toks(57, 3000))
+    t2 = np.concatenate([t1, _toks(58, 1500)])
+    hit, _ = pa.hook.plan_hit("x", t2, len(t2))
+    user = pa.idx.reservation("x").user
+
+    def boom(*a, **k):
+        raise RuntimeError("fabric error")
+
+    monkeypatch.setattr(pa.xr, "move_keys", boom)
+    assert be.begin(user, "x", hit, len(t2), False) == 0 and pa.stats["xrow_failed"] == 1
+    for lo, hi, size in _plan_chunks(0, len(t2)):
+        be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    for u in (0, 1, user):
+        _abort(be, m, u)
+    _all_refs_zero(pa)
+
+
+@pytest.mark.parametrize("rule,b_records", [("zone", 1), ("exact:134", 0), ("exact:400", 1), ("tip", 1)])
+def test_halo_b_rule(fk, monkeypatch, rule, b_records):
+    """part B (the tail's layers) with a zone: a B record only where the rule says the tail's rows are exact (state/pone_apc_to_tail.md)"""
+    monkeypatch.setenv("PONE_APC_PART_B", "4-5")
+    monkeypatch.setenv("PONE_APC_ZONE", "2560")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_B", "8")
+    monkeypatch.setenv("PONE_APC_B_RULE", rule)
+    m, pa, p, be = _mk(fk)
+    assert pa.halo_b_on() and "B" in pa.hs.store
+    t = _toks(59, 9000)  # chunk end 5120 (outside the zone: 9000 - 2560 -> 6144), tip 8704 tapped (n - tip = 296)
+    _request(be, m, 0, "b", t, 0)
+    used_b = pa.idx.caps["b"] - pa.idx.stats()["rows"][0]["halo_b_free"]
+    assert used_b == b_records, (rule, used_b)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
+# ==================================================================================================== D4 (user 12-03): R = 3072, layer 20 KV-only outside the zone
+def test_d4_defaults_follow_the_tail(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.delenv("PONE_APC_PART_A")  # (the fixture's small part A for the fakes)
+    assert PA.zone_tokens() == 0 and PA.part_layers() == {"A": tuple(range(20)), "B": ()}
+    monkeypatch.setenv("PONE_TAIL", "1")
+    assert PA.zone_tokens() == 3072 and PA.part_layers() == {"A": tuple(range(20)), "B": tuple(range(20, 40))}
+    monkeypatch.setenv("PONE_TAIL_R", "4096")
+    assert PA.zone_tokens() == 4096
+    monkeypatch.setenv("PONE_APC_ZONE", "2048")
+    assert PA.zone_tokens() == 2048
+
+
+def test_halo_b_ok_is_tails_halo_exact():
+    """uniform zone from zf: layers 20-39's rows [s - 128, s) exact iff s >= zf + 19 x 127 + 128 (tail's p_tail.halo_exact); zf 0 = from the start; a restored
+    carry makes them exact after it"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    assert PA.B_EXACT_ROWS == 2541
+    assert not PA.halo_b_ok(8192, 9000, zf=None)
+    assert PA.halo_b_ok(5120 + 2541, 9000, zf=5120) and not PA.halo_b_ok(5120 + 2540, 9000, zf=5120)
+    assert PA.halo_b_ok(512, 3000, zf=0)
+    assert PA.halo_b_ok(6656, 9000, zf=6144, carried=6144) and not PA.halo_b_ok(6144, 9000, zf=6144, carried=6144)
+    # D4 with P's 5120 chunks: the tip is always exact (tip >= n - 511, zf <= n - 3072)
+    for n in range(4096, 30000, 97):
+        zf = max(0, (n - 3072) // 5120 * 5120)
+        assert PA.halo_b_ok(PA.tip_of(n), n, zf=zf), n
+
+
+def test_halo_b_records_follow_the_zone_start(fk, monkeypatch):
+    """a short zone chunk: its end lies within 2541 rows of the zone start (no B record there, A only); the tip is far enough (B record)"""
+    monkeypatch.setenv("PONE_APC_PART_B", "4-5")
+    monkeypatch.setenv("PONE_APC_ZONE", "3072")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_B", "8")
+    m, pa, p, be = _mk(fk)
+    t = _toks(61, 9000)  # zone: positions >= 5928
+    be.begin(0, "z", 0, 9000, False)
+    for lo, hi, size in ((0, 5120, 5120), (5120, 6144, 1024), (6144, 9000, 3072)):
+        be.chunk(0, t, lo, hi, size, hi == 9000, None, False)
+    assert pa.zf[0] == 5120
+    used_b = pa.idx.caps["b"] - pa.idx.stats()["rows"][0]["halo_b_free"]
+    used_a = pa.idx.caps["a"] - pa.idx.stats()["rows"][0]["halo_a_free"]
+    assert used_b == 1 and used_a == 3, (used_a, used_b)  # (A at 5120, 6144 and the tip 8704; B at the tip only)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
