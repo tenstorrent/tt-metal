@@ -31,8 +31,19 @@ from __future__ import annotations
 import re
 
 import pytest
-from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import COMPRESSED_META, LOOP_FACTOR, TILE_COUNT
+from helpers import variant_collapse_check
+from helpers.llk_params import DestSync, PackerReluType, PerfRunType
+from helpers.perf.core import PerfConfig, PerfReport
+from helpers.test_config import BuildMode, TestConfig
+from helpers.test_variant_parameters import (
+    COMPRESSED_META,
+    DEST_SYNC,
+    LOOP_FACTOR,
+    QUASAR_VARIANT,
+    RELU_TYPE,
+    SFPLOADMACRO,
+    TILE_COUNT,
+)
 from helpers.utils import run_shell_command
 
 SEARCH_DIR_STATE = (
@@ -118,6 +129,159 @@ def test_runtime_parameter_order_changes_the_variant_id():
     assert runtime_variant_id([TILE_COUNT(8), LOOP_FACTOR(1)]) == runtime_variant_id(
         [TILE_COUNT(1), LOOP_FACTOR(4)]
     ), "runtime values alone must keep sharing one ELF"
+
+
+def template_variant_id(templates) -> str:
+    configuration = TestConfig(DRIVER, templates=templates, skip_build_header=True)
+    configuration.generate_variant_hash()
+    return configuration.variant_id
+
+
+def test_report_only_templates_do_not_change_the_variant_id():
+    """RELU_TYPE only labels the perf report, and tests sweep it as a runtime() axis.
+
+    The producer compiles one id per compile group, so ids that differ only in it must share
+    that id's ELF.
+    """
+    ids = {
+        template_variant_id([DEST_SYNC(DestSync.Half), RELU_TYPE(relu_type)])
+        for relu_type in PackerReluType
+    }
+    assert len(ids) == 1
+    assert ids == {template_variant_id([DEST_SYNC(DestSync.Half)])}
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        pytest.param(
+            DEST_SYNC(DestSync.Half), DEST_SYNC(DestSync.Full), id="code-emitting"
+        ),
+        pytest.param(
+            QUASAR_VARIANT("quasar"), QUASAR_VARIANT("quasar_b0"), id="quasar-variant"
+        ),
+        pytest.param(SFPLOADMACRO("On"), SFPLOADMACRO("Off"), id="sfploadmacro"),
+    ],
+)
+def test_build_input_templates_change_the_variant_id(first, second):
+    """Templates that emit no code but mirror a build input still key the ELF."""
+    assert template_variant_id([first]) != template_variant_id([second])
+
+
+def test_report_only_templates_stay_out_of_the_speed_of_light_hash(speed_of_light):
+    """Speed-of-light folds runtimes into templates; the filter must accept both kinds."""
+    assert template_variant_id(
+        [RELU_TYPE(PackerReluType.NoRelu), LOOP_FACTOR(1)]
+    ) == template_variant_id([RELU_TYPE(PackerReluType.ZeroRelu), LOOP_FACTOR(1)])
+
+
+@pytest.fixture
+def hash_only():
+    saved = TestConfig.HASH_ONLY, list(TestConfig.HASHED_VARIANT_IDS)
+    TestConfig.HASH_ONLY = True
+    TestConfig.HASHED_VARIANT_IDS.clear()
+    try:
+        yield
+    finally:
+        TestConfig.HASH_ONLY = saved[0]
+        TestConfig.HASHED_VARIANT_IDS[:] = saved[1]
+
+
+def test_hash_only_records_the_id_and_builds_nothing(hash_only):
+    """--check-variant-collapse hashes each id and must stop before compiling it."""
+    configuration = TestConfig(DRIVER, skip_build_header=True)
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        pytest.skip.Exception, match=TestConfig.SKIP_JUST_FOR_HASH_MARKER
+    ):
+        configuration.prepare()
+    assert TestConfig.HASHED_VARIANT_IDS == [configuration.variant_id]
+    configuration.build_elfs()
+    assert not (
+        TestConfig.ARTEFACTS_DIR / configuration.test_name / configuration.variant_id
+    ).exists()
+
+
+@pytest.fixture
+def hash_only_producer(hash_only, monkeypatch):
+    monkeypatch.delenv("LLK_PERF_RUN_TYPES", raising=False)
+    saved = TestConfig.BUILD_MODE
+    TestConfig.BUILD_MODE = BuildMode.PRODUCE
+    try:
+        yield
+    finally:
+        TestConfig.BUILD_MODE = saved
+
+
+def test_hash_only_hashes_every_perf_run_config(hash_only_producer):
+    """A perf test builds one config per run type in a loop; the check must see each one."""
+    configuration = PerfConfig(
+        DRIVER,
+        run_types=[PerfRunType.L1_TO_L1, PerfRunType.PACK_ISOLATE],
+        skip_build_header=True,
+    )
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        pytest.skip.Exception, match=TestConfig.SKIP_JUST_FOR_COMPILE_MARKER
+    ):
+        configuration._run_at_position(PerfReport(), 1, first=True, last=True)
+    assert len(set(TestConfig.HASHED_VARIANT_IDS)) == 2
+
+
+@pytest.fixture
+def consumer_with_runtime_axes():
+    saved = TestConfig.BUILD_MODE, TestConfig.CURRENT_RUNTIME_AXES
+    TestConfig.BUILD_MODE = BuildMode.CONSUME
+    TestConfig.CURRENT_RUNTIME_AXES = ("relu_type", "tile_dimensions")
+    try:
+        yield
+    finally:
+        TestConfig.BUILD_MODE, TestConfig.CURRENT_RUNTIME_AXES = saved
+
+
+def test_a_missing_variant_names_the_runtime_axes(consumer_with_runtime_axes):
+    hint = TestConfig._collapsed_variant_hint()
+    assert "relu_type, tile_dimensions" in hint
+    assert "--check-variant-collapse" in hint
+
+
+def test_a_missing_variant_without_runtime_axes_has_no_hint(consumer_with_runtime_axes):
+    TestConfig.CURRENT_RUNTIME_AXES = ()
+    assert TestConfig._collapsed_variant_hint() == ""
+
+
+def test_a_compile_group_with_one_variant_id_does_not_split():
+    records = [
+        ["test_a (key)", "test_a[relu:0]", ["aaa"]],
+        ["test_a (key)", "test_a[relu:1]", ["aaa"]],
+        ["test_a (other)", "test_a[relu:0-other]", ["bbb"]],
+    ]
+    assert variant_collapse_check.split_groups(records) == {}
+
+
+def test_a_compile_group_with_two_variant_ids_is_reported():
+    records = [
+        ["test_a (key)", "test_a[relu:0]", ["aaa"]],
+        ["test_a (key)", "test_a[relu:1]", ["bbb"]],
+        ["test_a (key)", "test_a[relu:2]", ["bbb"]],
+        ["test_b (key)", "test_b[x:0]", ["ccc"]],
+    ]
+    split = variant_collapse_check.split_groups(records)
+    assert split == {
+        "test_a (key)": {
+            ("aaa",): ["test_a[relu:0]"],
+            ("bbb",): ["test_a[relu:1]", "test_a[relu:2]"],
+        }
+    }
+    report = variant_collapse_check.format_report(split)
+    assert "1 compile group(s)" in report
+    assert "test_a[relu:1]" in report and "2 id(s)" in report
+
+
+def test_an_id_that_hashed_nothing_does_not_split_its_group():
+    records = [
+        ["test_a (key)", "test_a[relu:0]", ["aaa"]],
+        ["test_a (key)", "test_a[relu:1]", []],
+    ]
+    assert variant_collapse_check.split_groups(records) == {}
 
 
 # Stand-ins for the in-tree ``-I`` flags ``setup_compilation_options`` installs.

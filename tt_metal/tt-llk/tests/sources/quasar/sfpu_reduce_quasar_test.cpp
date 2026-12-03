@@ -42,18 +42,17 @@ inline std::uint32_t reduce_section_tiles(const std::uint32_t tile_cnt)
 // just that axis.
 //
 // Perf run types. Operands reach Dest through the unpack-to-dest engine, so there is no SrcA/SrcB
-// handshake here. In L1_TO_L1 math owns each Dest section, lends it to the unpack-to-dest copy and
-// hands it to pack through the MATH_PACK semaphore, as the compute API does. The two isolate modes
-// have nothing to mock: MATH_ISOLATE simply leaves the unpack thread idle, and UNPACK_ISOLATE
-// leaves the math thread idle.
+// handshake here - the Dest dvalid chain is the only producer/consumer token. That means the two
+// isolate modes have nothing to mock: MATH_ISOLATE simply leaves the unpack thread idle, and
+// UNPACK_ISOLATE leaves the math thread idle.
 //
-// Isolates zero their own dest-dvalid wait mask last in INIT, so no run type inherits a chain from
-// a previous kernel on the same device.
+// Each thread declares the shared chain only for L1_TO_L1 and zeroes its own wait mask otherwise,
+// so no run type inherits the chain from a previous one on the same device. Each also programs its
+// dvalid CFG last in INIT, so the wait masks are the final writes before TILE_LOOP.
 
 #ifdef LLK_TRISC_UNPACK
 
 #include "ckernel_buf_desc.h"
-#include "llk_dest_borrow.h"
 #include "llk_math_common.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_operand_to_dest.h"
@@ -88,7 +87,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_dest_init_();
         _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
 
-        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        // UNPACK is the producer in the chain.
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
+        }
+        else
         {
             set_up_zero_dest_dvalid_handshake_for_unpack();
         }
@@ -102,14 +106,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                }
                 _llk_unpack_unary_operand_to_dest_block_((pass % num_sections) * section_tiles /*l1_tile_idx*/, 0 /*dst_tile_idx*/, section_tiles);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
-                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    // Hand Dest to the SFPU.
+                    _llk_unpack_dest_dvalid_section_done_<dest_sync>();
                 }
             }
         }
@@ -123,7 +124,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "cfg_defines.h"
 #include "cmath_common.h"
-#include "llk_dest_borrow.h"
 #include "llk_math_common.h"
 #include "llk_sfpu/ckernel_sfpu_reduce.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
@@ -151,11 +151,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = reduce_section_tiles(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_math_pack_sync_init_<dest_sync>();
-    }
     {
         START_PERF_MEASURE("INIT")
 
@@ -165,7 +160,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_sfpu_init_();
         ckernel::sfpu::init_reduce<POOL_TYPE, REDUCE_MATH_FORMAT, is_fp32_dest_acc_en>();
 
-        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        // Math is the SFPU link in the chain.
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
+        }
+        else
         {
             set_up_zero_dest_dvalid_handshake_for_sfpu();
         }
@@ -178,12 +178,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_math_wait_for_dest_available_();
-                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
-                }
                 if constexpr (REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL)
                 {
                     // A column lives inside one tile, so each tile reduces onto its own row 0.
@@ -217,7 +211,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    // Hand Dest to PACK.
+                    _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
                 }
             }
 
@@ -256,11 +251,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = reduce_section_tiles(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
-    }
     {
         START_PERF_MEASURE("INIT")
 
@@ -274,7 +264,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, section_tiles);
 
-        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        // PACK is the consumer at the end of the chain.
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+        }
+        else
         {
             set_up_zero_dest_dvalid_handshake_for_pack();
         }
@@ -286,14 +281,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_packer_wait_for_math_done_();
-                }
                 _llk_pack_(DST_INDEX, (pass % num_sections) * section_tiles /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     // Drain this bank's dest-waited pack before issuing the next: queuing every
                     // LOOP_FACTOR pack into one tensix_sync makes the TILE_LOOP wall-clock read 0.
                     ckernel::wait_pack_idle();

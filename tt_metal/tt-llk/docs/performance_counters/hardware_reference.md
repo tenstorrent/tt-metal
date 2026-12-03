@@ -20,6 +20,10 @@ The counter inventory is defined once, in tt-llk, and metal consumes it too. The
 | `registers.h` | `BankRegs` and `bank_regs(bank)` (the three control and two readout registers of each bank), `PERF_CNT_ALL`, `PERF_CNT_MUX_CTRL`, `DBG_FEATURE_DISABLE`, the `START` / `STOP` / `SELECT_SHIFT` / `L1_MUX_SHIFT` constants. On Quasar the registers are per-window offsets: `bank_regs(bank, window)`, `perf_cnt_all(window)`, `LOCAL_REGS_WINDOW` (0x00800000, the default, a TRISC's own NEO), `neo_window(n)` (0x01800000 + n x 0x10000, the NoC view DM0 uses), `NUM_NEOS`, and the l1_client CSR pair `l1_client_regs(window)` (`ctrl` 0xA0AC, `cnt` 0xA0B0) |
 | `hw.h` | Register primitives: `configure`, `start`, `stop`, `start_all`, `stop_all`, `select` (readback poll, bounded unless the caller asks for no limit), `read_ref`, `read_count`, `read_table` (unbounded poll), `set_l1_mux`, `clear_debug_feature_disable`; the window-taking ones default to the arch window. Quasar adds `l1_client_ctrl_word`, `l1_client_start` (route and clear), `l1_client_stop`, `l1_client_read` |
 
+The RISC-V core performance monitor has its own headers (`riscv_pmc_*.h`) and reference: [riscv_pmc.md](riscv_pmc.md). The NoC interface counters have their own headers (`noc_counters_*.h`) and reference: [noc_counters.md](noc_counters.md). The NoC router counters have theirs too (`router_counters_*.h`): [router_counters.md](router_counters.md).
+The counters of the DRAM channel tiles have their own headers (`dram_counters_*.h`) and reference: [dram_counters.md](dram_counters.md).
+The counters of the ethernet cores have their own headers (`eth_counters_*.h`) and reference: [eth_counters.md](eth_counters.md).
+
 The host side is the stdlib-only package `tools/python/tt_llk_perf/`: `headers.py` parses `types.h` (`counter_type_names()`, ordinal to name) and the arch tables (`bank_tables(arch)`, bank to `[CounterEntry(name, select, l1_mux)]`); `metrics.py` is the derived-metric engine (`compute_metrics(view)`, `METRIC_LABELS`).
 
 Consumers:
@@ -115,7 +119,7 @@ Each counter bank `<X>` (`FPU`, `TDMA_PACK`, `TDMA_UNPACK`, `L1`, `INSTRN_THREAD
 | `RISCV_DEBUG_REG_PERF_CNT_OUT_L_<X>` | `ref_cnt` (elapsed cycles between start and stop). |
 | `RISCV_DEBUG_REG_PERF_CNT_OUT_H_<X>` | `req_cnt` if control bit [16]=0, otherwise `grant_cnt`. |
 
-Because the software must toggle bit [16] and re-read to get both `req` and `grant`, each counter is read twice (the grant entries in the tables carry selects of 256 and up, which is bit [16] after the shift). Every mode-register write is followed by a readback poll (`llk::perf::select`) so the hardware has committed the new selection before the output registers are sampled; `volatile` reads alone do not provide MMIO ordering guarantees on RISC-V. The tt-llk harness bounds the poll at 1024 reads; the BRISC firmware polls without a bound because it sits a few bytes under its size limit.
+Because the software must toggle bit [16] and re-read to get both `req` and `grant`, each counter is read twice (the grant entries in the tables carry selects of 256 and up, which is bit [16] after the shift). Every mode-register write is followed by a readback poll (`llk::perf::select`) so the hardware has committed the new selection before the output registers are sampled; `volatile` reads alone do not provide MMIO ordering guarantees on RISC-V. The tt-llk harness bounds the poll at `MODE_REG_POLL_LIMIT` (1024) reads on BH/WH; on Quasar TRISCs access the local debug-register window and RISC-V store-then-load ordering guarantees the write is visible on the first read, so `SELECT_POLL_LIMIT` is 1. The BRISC firmware polls without a bound because it sits a few bytes under its size limit.
 
 ### Quasar windows
 
