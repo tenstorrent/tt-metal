@@ -45,17 +45,25 @@ constexpr WelfordStats<T> make_welford_stats(T mean, T variance, std::uint32_t c
  * the logical variance is scale * variance - scale * (scale - 1) * mean^2. The
  * second form avoids the cancellation of sum(x^2) / N - mean^2 when scale is
  * close to 1. The bfloat16 inputs still leave a variance error that grows with
- * (scale - 1) * mean^2.
+ * (scale - 1) * mean^2. The float overload takes statistics not yet rounded to
+ * bfloat16, such as a merge's result.
  */
-inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::uint16_t>& padded, float scale) {
-    const float m = bf16_to_fp32(padded.mean);
-    const float v = bf16_to_fp32(padded.variance);
+inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<float>& padded, float scale) {
+    const float m = padded.mean;
+    const float v = padded.variance;
     float logical_variance = scale * v - scale * (scale - 1.0f) * m * m;
     logical_variance = logical_variance < 0.0f ? 0.0f : logical_variance;
     return {
         .mean = fp32_to_bf16_truncate(scale * m),
         .variance = fp32_to_bf16_truncate(logical_variance),
         .count = static_cast<std::uint32_t>(static_cast<float>(padded.count) / scale + 0.5f)};
+}
+
+inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::uint16_t>& padded, float scale) {
+    return unpad_welford_stats(
+        WelfordStats<float>{
+            .mean = bf16_to_fp32(padded.mean), .variance = bf16_to_fp32(padded.variance), .count = padded.count},
+        scale);
 }
 
 /**
