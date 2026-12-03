@@ -146,8 +146,8 @@ class TestNothingLost(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_the_carried_entry_points_are_defined_in_their_own_file_and_still_called(self):
-        """noc_walk, tray_inject and the load top-up: 67606 carries them beyond the 66874 line . A name defined only in another file, or a
-        call site that went, fails here."""
+        """noc_walk, tray_inject and the load top-up: 67606 carries them beyond the 66874 line. A name defined only in
+        another file, or a call site that went, fails here."""
         bad = []
         for path, e in DATA["carried"]["entries"].items():
             f = REPO / path
