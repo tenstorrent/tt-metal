@@ -421,6 +421,30 @@ class RefinerWindowLayout:
         return {"block_mask": mask, "block_counts": counts, "_block": self.block}
 
 
+# a45: the fused all-gather's K / V output buffers. The CCL manager's ping-pong pair is keyed by shape, so K and V
+# (same shape) take buffer 0 and 1 on every call, and a call's all-gather writes K into the buffer a lagging device
+# may still be reading as the previous call's K (the ring only bounds the lag to one call). Own buffers: K and V each
+# alternate between two per call. MAGI2_GATHER_OWN=0 for the manager's pair.
+GATHER_BUFFERS = {"own": os.environ.get("MAGI2_GATHER_OWN", "1") == "1"}
+_GATHER_POOL: dict = {}
+
+
+def _gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    shape = list(k.shape)
+    shape[2] *= tuple(ccl_manager.mesh_device.shape)[sp_axis]
+    key = (id(ccl_manager.mesh_device), tuple(shape), k.dtype)
+    hit = _GATHER_POOL.get(key)
+    if hit is None:
+        ttnn.synchronize_device(ccl_manager.mesh_device)
+        bufs = [ttnn.allocate_tensor_on_device(ttnn.Shape(shape), k.dtype, ttnn.TILE_LAYOUT, ccl_manager.mesh_device,
+                                               ttnn.DRAM_MEMORY_CONFIG) for _ in range(4)]  # fmt: skip
+        hit = _GATHER_POOL[key] = [bufs, 0]
+        ttnn.synchronize_device(ccl_manager.mesh_device)
+    bufs, i = hit
+    hit[1] = 1 - i
+    return bufs[2 * i], bufs[2 * i + 1]
+
+
 def refiner_window_attention(
     q: ttnn.Tensor,
     k: ttnn.Tensor,
@@ -441,13 +465,18 @@ def refiner_window_attention(
         k = ttnn.repeat_interleave(k, group, dim=1)
         v = ttnn.repeat_interleave(v, group, dim=1)
     mesh_device = q.device()
+    if GATHER_BUFFERS["own"]:
+        buf_k, buf_v = _gather_buffers(ccl_manager, k, sp_axis)
+    else:
+        buf_k = ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, dtype=k.dtype)
+        buf_v = ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, dtype=v.dtype)
     return ttnn.transformer.sparse_ring_sdpa(
         q,
         k,
         v,
         routing["block_mask"],
-        persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, dtype=k.dtype),
-        persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, dtype=v.dtype),
+        persistent_output_buffer_k=buf_k,
+        persistent_output_buffer_v=buf_v,
         logical_n=logical_n,
         program_config=program_config,
         compute_kernel_config=compute_kernel_config,

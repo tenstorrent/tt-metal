@@ -1290,6 +1290,10 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["addss"] = "addss" in toks
     rm.RF["rows"] = "rows" in toks
     rm.RF["nochain"] = "nochain" in toks
+    rm.RF["syncattn"] = "syncattn" in toks
+    from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
+
+    om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
     rm.RF["kc"] = next((int(t[2:]) for t in toks if t.startswith("kc") and t[2:].isdigit()), 0)
     g = next((t[4:] for t in toks if t.startswith("grid")), "")  # grid10x10
     rm.RF["grid"] = tuple(int(v) for v in g.split("x")) if g else None

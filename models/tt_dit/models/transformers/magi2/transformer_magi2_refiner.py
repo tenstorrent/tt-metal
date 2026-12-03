@@ -259,6 +259,8 @@ class RefinerAttention(Module):
                 logical_n=logical_n, program_config=self.program_config, compute_kernel_config=self.sdpa_compute,
                 ccl_core_grid_offset=self.ccl_offset,
             ))  # fmt: skip
+        if RF.get("syncattn"):  # diagnosis: a device sync after the attention calls (cross-device buffer hazards)
+            ttnn.synchronize_device(self.layout.mesh_device)
         for t in (q, k, v):
             ttnn.deallocate(t)
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
