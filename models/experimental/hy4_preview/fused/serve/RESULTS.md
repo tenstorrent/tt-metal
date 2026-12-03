@@ -1570,7 +1570,7 @@ time-out (1,446 prefill passes, 36,000 decode passes); the device closed cleanly
 
 
 
-## 17. Rounds nine to twenty-nine (2026-11-27 to 2026-12-02): the lives on the board, by round
+## 17. Rounds nine to thirty (2026-11-27 to 2026-12-03): the lives on the board, by round
 
 Every life below is one server process at 78 layers on the board (the standalone server on `BoardEngine`), driven by
 the round's script: the start-up checks (a prompt across a frame boundary, the retrieval pair, the same text at block
@@ -1644,6 +1644,8 @@ columns:
 | g50e_r28_b | 12-02 01:56 | | 77.98 / 54.81 | 77.42 / 54.33 | 0.79 s | 25.28 (18.72 + 1.086 x rows) | 180 |
 | g50e_r29_a | 12-02 18:14 | the client's `--max-context-length 1048576` (786432 before) | 79.74 / 56.42 | 79.57 / 56.34 | 0.77 s | 25.49 (18.92 + 1.083 x rows) | 176 |
 | g50e_r29_b | 12-02 18:36 | as a | 78.33 / 54.65 | 78.06 / 54.50 | 0.79 s | 25.45 (19.08 + 1.049 x rows) | 179 |
+| g50e_r30_a | 12-03 01:25 | as r29's, every setting given at the start; the plugin's loop; `check_every` 4096 | 78.29 / 52.82 | 78.06 / 52.68 | 0.81 s | 25.59 (19.50 + 1.006 x rows) | 179 |
+| g50e_r30_b | 12-03 01:48 | as a | 79.33 / 55.58 | 79.12 / 55.45 | 0.79 s | 25.70 (19.37 + 1.043 x rows) | 175 |
 
 The four runs of the form of 11-29 (r21_a, r21_c, r22_a, r22_b: one form, two lives, the second on a tree with a
 host-side fix only) span 72.2 to 73.4 per user, 42.8 to 44.6 E2E and 1.00 to 1.06 s first token p50 (1.014, 1.061,
@@ -1678,6 +1680,7 @@ passes are of two stacks (4,096 and 1,024 rows), so its mean is over both.
 | r27 | 12-01 21:14 to 22:14, 74650b7e6e6 | Six site pads retuned: `HY4_SITE_PAD_P1=3376 HY4_SITE_PAD_MLP=32 HY4_SITE_PAD_MLPH=2960 HY4_SITE_PAD_HEAD=3072 HY4_SITE_PAD_HEADR=2928 HY4_SITE_PAD_P1U=3072`. Form of record. r27_a's table is lifted by one request | 348 | 1,145.2 s / 1,752; 653.7 ms a pass | six: 4 of 6, texts equal to r23's |
 | r28 | 12-02 01:29 to 02:29, 494e822b13b | `HY4_P1_QA2=1 HY4_MLP_RELAY_PAUSE=1`. Form of record | 348 | 1,161.7 s / 1,775; 654.5 ms a pass | six: 4 of 6, texts equal to r23's |
 | r29 | 12-02 18:10 to 19:09, 8828ce5dea7 | `set.env` = r28's. The launch adds `--engine-arg max_positions=1048576 --engine-arg key_slots=auto` (one conversation of 1,048,576 positions); the client's context limit 1,048,576. Form of record | 314 | 1,147.9 s / 1,753; ms a pass not recorded | six: 4 of 6, texts equal to r23's |
+| r30 | 12-03 01:15 to 02:21, this tree's `agentx/serve_r30.sh` | r29's switches; the sliced MoE's dispatch buffer at the picks a token (8, the default now); the pass's checks on the feed and walk paths with `check_every` 4096; the walk's limit by the rows' tables; the scheduler's settings at the start; the serving loop is the plugin's (admission past a request that does not fit, a default limit for a request without one, the queue's aging). Form of record. A first start (00:01 UTC) met the device time-out in a prefill pass 4.5 minutes into run a | 314 | 1,148 s / 1,750; 656.2 ms a pass | six: 4 of 6, texts equal to r23's |
 
 From r19 on every life ended with 0 mismatches of the device's acceptance walk against the host's. None of the lives r12 to
 r29 ended in a device time-out; r11 did.
