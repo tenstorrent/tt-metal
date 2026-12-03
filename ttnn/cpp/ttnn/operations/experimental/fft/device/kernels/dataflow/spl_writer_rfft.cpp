@@ -7,7 +7,7 @@
 //   - Preloads outer unscramble twiddles W[k] = exp(-2πik/N_logical),
 //     k ∈ [0, N_inner), from tensor::outer_tw_r / outer_tw_i ONCE at
 //     kernel start into dfb::outer_tw_r / outer_tw_i (persistent across
-    10|//     all batch rows handled by this core).
+//     all batch rows handled by this core).
 //   - For each batch row, converts the inner FFT result Z[k] in STATE
 //     into the half-length rfft output X[k] via in-place unscramble:
 //
@@ -18,7 +18,7 @@
 //
 //   - Writes the resulting (B, N_inner) fp32 tensors to out_r / out_i.
 //
-    20|// Unscramble math (derived in notes/06-rfft-design.md):
+// Unscramble math (derived in notes/06-rfft-design.md):
 //
 //   A = ½(Z[k] + Z*[mk])                                       (Hermitian even)
 //   D = ½(Z[k] - Z*[mk])                                       (Hermitian odd)
@@ -29,7 +29,7 @@
 //         X[N_inner].re = Re(Z[0]) − Im(Z[0])  (Nyquist, real, packed into slot 0 imag)
 // k=half: (self-mirror) X[half] = (Re(Z[half]), -Im(Z[half]))  (via general formula)
 //
-    30|// N here refers to the INNER FFT length (N_inner = N_logical / 2).
+// N here refers to the INNER FFT length (N_inner = N_logical / 2).
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -39,7 +39,7 @@
 #include "experimental/kernel_args.h"
 
 constexpr uint32_t kTileBytes = 4096u;
-    40|constexpr uint32_t N_INNER = get_arg(args::N);
+constexpr uint32_t N_INNER = get_arg(args::N);
 constexpr uint32_t NUM_TILES = get_arg(args::num_tiles_per_row);
 
 void kernel_main() {
@@ -49,7 +49,7 @@ void kernel_main() {
     const auto out_r_gen = TensorAccessor(tensor::out_r);
     const auto out_i_gen = TensorAccessor(tensor::out_i);
     const auto outer_tw_r_gen = TensorAccessor(tensor::outer_tw_r);
-    50|    const auto outer_tw_i_gen = TensorAccessor(tensor::outer_tw_i);
+    const auto outer_tw_i_gen = TensorAccessor(tensor::outer_tw_i);
 
     Noc noc;
     DataflowBuffer cb_state_r(dfb::state_r);
@@ -59,7 +59,7 @@ void kernel_main() {
 
     // ── Preload outer twiddles ONCE (persistent for kernel lifetime) ──
     cb_outer_tw_r.reserve_back(1);
-    60|    cb_outer_tw_i.reserve_back(1);
+    cb_outer_tw_i.reserve_back(1);
     const uint32_t outer_tw_r_l1 = cb_outer_tw_r.get_write_ptr();
     const uint32_t outer_tw_i_l1 = cb_outer_tw_i.get_write_ptr();
     for (uint32_t t = 0; t < NUM_TILES; ++t) {
@@ -69,7 +69,7 @@ void kernel_main() {
                        {.page_id = t}, {.offset_bytes = t * kTileBytes});
     }
     noc.async_read_barrier();
-    70|    cb_outer_tw_r.push_back(1);
+    cb_outer_tw_r.push_back(1);
     cb_outer_tw_i.push_back(1);
 
     volatile tt_l1_ptr float* const Wr =
@@ -79,7 +79,7 @@ void kernel_main() {
 
     const uint32_t HALF = N_INNER / 2u;
 
-    80|    for (uint32_t b = 0; b < batch_per_core; ++b) {
+    for (uint32_t b = 0; b < batch_per_core; ++b) {
         const uint32_t row = base_row_idx + b;
 
         cb_state_r.wait_front(1);
@@ -89,7 +89,7 @@ void kernel_main() {
 
         volatile tt_l1_ptr float* const Zr =
             reinterpret_cast<volatile tt_l1_ptr float*>(state_r_l1);
-    90|        volatile tt_l1_ptr float* const Zi =
+        volatile tt_l1_ptr float* const Zi =
             reinterpret_cast<volatile tt_l1_ptr float*>(state_i_l1);
 
         // ── k = 0: DC + Nyquist, both real, packed into slot 0 ──
@@ -99,7 +99,7 @@ void kernel_main() {
 
         // ── Pair loop: k ∈ [1, HALF - 1], mk = N_INNER - k ──
         // Reads slots k and mk, writes slots k and mk.  Since k < HALF ≤ mk and
-   100|        // the next iteration touches slots (k+1, mk-1) which are strictly
+        // the next iteration touches slots (k+1, mk-1) which are strictly
         // inside [k+1, mk-1] (i.e. ≠ k and ≠ mk), the in-place update is safe.
         for (uint32_t k = 1; k < HALF; ++k) {
             const uint32_t mk = N_INNER - k;
@@ -109,7 +109,7 @@ void kernel_main() {
             const float Zim = Zi[mk];
 
             // A = ½(Z[k] + Z*[mk]) ;  D = ½(Z[k] - Z*[mk])
-   110|            const float Ar = 0.5f * (Zrk + Zrm);
+            const float Ar = 0.5f * (Zrk + Zrm);
             const float Ai = 0.5f * (Zik - Zim);
             const float Dr = 0.5f * (Zrk - Zrm);
             const float Di = 0.5f * (Zik + Zim);
@@ -120,7 +120,7 @@ void kernel_main() {
             const float iWr = -Wik;
             const float iWi = Wrk;
 
-   120|            // i · W^k · D = (iWr·Dr - iWi·Di,  iWr·Di + iWi·Dr)
+            // i · W^k · D = (iWr·Dr - iWi·Di,  iWr·Di + iWi·Dr)
             const float iWDr = iWr * Dr - iWi * Di;
             const float iWDi = iWr * Di + iWi * Dr;
 
@@ -132,7 +132,7 @@ void kernel_main() {
             const float Xmkr = Ar + iWDr;
             const float Xmki = -Ai - iWDi;
 
-   130|            Zr[k] = Xkr;
+            Zr[k] = Xkr;
             Zi[k] = Xki;
             Zr[mk] = Xmkr;
             Zi[mk] = Xmki;
@@ -143,7 +143,7 @@ void kernel_main() {
         // W^HALF = exp(-πi/2) = -i.  Compute via the full formula anyway so there's
         // one less special case to maintain.
         {
-   140|            const uint32_t k = HALF;
+            const uint32_t k = HALF;
             const float Zrk = Zr[k];
             const float Zik = Zi[k];
             // mk = k, so Z[mk] = Z[k]
@@ -154,7 +154,7 @@ void kernel_main() {
             const float Wrk = Wr[k];
             const float Wik = Wi[k];
             const float iWr = -Wik;
-   150|            const float iWi = Wrk;
+            const float iWi = Wrk;
             const float iWDr = iWr * Dr - iWi * Di;
             const float iWDi = iWr * Di + iWi * Dr;
             Zr[k] = Ar - iWDr;
@@ -164,7 +164,7 @@ void kernel_main() {
         // ── DMA STATE (now the unscrambled X) to output tensors ──
         for (uint32_t t = 0; t < NUM_TILES; ++t) {
             const uint32_t src_off = t * kTileBytes;
-   160|            const uint32_t dst_off = t * kTileBytes;
+            const uint32_t dst_off = t * kTileBytes;
             noc.async_write(
                 cb_state_r, out_r_gen, kTileBytes,
                 {.offset_bytes = src_off}, {.page_id = row, .offset_bytes = dst_off});
@@ -174,7 +174,7 @@ void kernel_main() {
         }
         noc.async_write_barrier();
 
-   170|        cb_state_r.pop_front(1);
+        cb_state_r.pop_front(1);
         cb_state_i.pop_front(1);
     }
     // Outer twiddles are intentionally never popped — they live for the

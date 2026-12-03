@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "device/fft_device_operation.hpp"
+#include "device/rfft_device_operation.hpp"
 #include "device/fft_radix_pass_device_operation.hpp"
 #include "device/apply_twiddles_xl_device_operation.hpp"
 #include "device/transpose_rm_device_operation.hpp"
@@ -1346,6 +1347,27 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> ifft(
     // the forward DFT, so use the same swap trick via fft_radix_pass with
     // output_scale=1/N. Handled inside fft_route.
     return fft_dispatch(spectrum_real, spectrum_imag, precision, /*inverse=*/true, "ttnn::experimental::ifft");
+}
+
+// ───────────────────────────────────────────────────────────────────────
+// Real-input FFT (rfft) — half-length device-side path.
+//
+// Direct forward for real signals:
+//   - Reader packs x[2n] → state.real, x[2n+1] → state.imag (in-L1 pack)
+//   - Inner complex FFT at N_logical/2 via SPL kernel
+//   - Writer unscrambles Z → X in-place, outputs (B, N_logical/2) complex
+//
+// Scope v1:
+//   - fp32 input
+//   - N_logical pow-2 in [4096, 8192] (inner N > 1024, so inner engine is SPL)
+//   - ROW_MAJOR
+//   - B pow-2, >= 1
+//
+// Output layout: scipy packing (keeps last-dim pow-2)
+//   out_real[0] = X[0].re,    out_imag[0] = X[N_logical/2].re (Nyquist)
+//   out_real[k] = X[k].re,    out_imag[k] = X[k].im  for k in [1, N_logical/2 - 1]
+std::tuple<ttnn::Tensor, ttnn::Tensor> rfft(const ttnn::Tensor& input_real, FFTPrecision precision) {
+    return ttnn::prim::rfft(input_real, precision);
 }
 
 }  // namespace ttnn::operations::experimental
