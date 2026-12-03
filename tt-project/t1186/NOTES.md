@@ -34,13 +34,53 @@ What the result means:
 - `out/s3hf.e/s3hf-ex4s-10-f8-e-s44.json` has `noise_same_as_job_226: true` and the 9-point grid with shifts 12/3 ->
   the pair is comparable; else the pair is void (RULE.txt) and the answer is undecided.
 
-## Next steps (after the chain ends)
+## State at 19:50 PST 2026-12-02 (run 4343)
 
-1. Read `s3hfe.results` and the record; quote the job log's lines on speed defaults (`load_switches`, warnings).
-2. Step 3: `git log b6a097564b9a..origin/ltx-rt` on what this clip runs; re-render our leg once only if something it
-   runs differs (the one job left).
-3. Step 4: `banner1186.py`, temporal crops of both windows (frames 117-124, 200-207, around main's mid), the
-   frame-difference video under each colour video, whole-frame sheet at 0/24/60/120/200/242, `first.py`, `dark.py`,
-   `method.py`, PSNR between the legs. Open the crops and write one line.
-4. Step 5: TABLE.txt, CONCLUSION.txt, the pair page in the result folder.
-5. Hand-off: remove this task's weight leaf and the lossless frames (literal paths), keep clips, crops, tables.
+- Chain a (`chain1186.sh`, detached, log and rc in `tt-project/state/runs/4343/chain1186.{log,rc}`): blx04 job 323
+  (the leaf job on main) ended 19:42 PST at its time guard, exit 7, 563 s; main's leaf is written (535 files, empty
+  marker) under `/home/smarton/fasth3/data/t1186/dit_cache-main-s3hf`. Job 334 (the render) waits in the line.
+- Chain b (`chain1186b.sh`, detached, `tt-project/state/runs/4343/chain1186b.{log,rc}`): waits for `s3hfe.done`, then
+  step 3's one job and the read. End marker `s3hfd2.done`, results `s3hfd2.results`, read log `s3hfd2.read.log`.
+
+## Step 3: our leg again on today's head (decided: needed)
+
+- Job 226's head b6a097564b9a is an ancestor of today's origin/ltx-rt b6a77fd244e6. Commits between that touch what
+  this clip runs: the weekly main merge 0a817e50a13a (under it 47da4f5379dd, 5710a111f4f2, f541c76eec42);
+  1544d8031e07 (kernel argument order for SFPI 7.95); 8b988449e157 (drops the LoFi and one-dense-step default tables);
+  07d96d4d2f21 (VAE encoder float32 unless `H3_VAE_ENCODER_BF16=1`: the start-frame encode); 2e90730cfb74 and
+  e50d1a29a6a1 (Turbo pipeline's adapter merge onto a single transformer file). Not this clip: d9c1e2311e22,
+  9d86674d8c1c, 946933ca6e94, 4e1ea29b1714, b6a77fd244e6, 9f36011a7d29, e3b106246098, 89f7c2ee3aa0, debee114ed2a,
+  a6a2af837d91.
+- The re-render (label `s3hf.d2`, clip `s3hf-ex4s-10-f8-d2-s44`): `runo1186.sh <head> <seconds>` (from task 1140's
+  run1140.sh) runs `drive_ours1186.py` (an unchanged copy of task 1140's driver) on the tree copy
+  `/home/smarton/fasth3/data/t1186/tree-b6a77fd244e6` with the build in `worktrees/t1140-land` (`COMMIT.build`),
+  the kernel cache copy `jit-ours`, variant d's load switches, `H3_SOL_ATTN=0`, `MINIMAX_H3_LOWRES_STEPS=0` and
+  `H3_VAE_ENCODER_BF16=1` (job 226's encoder precision). The driver asserts the start noise is job 226's.
+- No second weight leaf: it reads the leaf main wrote, through a link in `dit_cache-ours-s3hf/minimax-h3/`. Today's
+  head takes a leaf with an empty marker as a hit (`models/tt_dit/utils/cache.py`: no content key for the
+  transformer), and the driver stops on a miss instead of converting. Checked: main's leaf has the same 534 tensor
+  file names and sizes as task 1165's base H3 + HyperFlow leaf, which today's head loads (digest 4e8e162e9d0726a9).
+  So both legs then run main-converted weights; job 226's clip is the one that covers our own conversion, and the
+  read sets the re-render against it frame by frame (`legs-today-vs-226`).
+- Gates in chain b: main clip kept; under 4 jobs in the task; box time left of 35 minutes (at least 330 s); the
+  leaf layout check. One more job only after a preempt, a kill or the time guard. A refusal or a failed job: job
+  226's clip stays the leg and the re-render is proposed.
+- Tested on CPU: `runo1186.sh <head> check` ok; `T1140_COLLECT=1` collects 1 test on today's head.
+
+## Step 4 tooling (tested on job 226's and the base clip, `read1186.sh test`)
+
+- `read1186.sh`: `banner1186.py`, `diff1186.py` (frame-difference videos), `tcrop1186.py`, `sheet1186.py`,
+  `legs1186.py`, then first.py, dark.py, method.py; numbers under `hf8-main/read/`, pictures under `hf8-main/tcrop/`.
+- Job 226's clip: banner-l mid 129 (min pcc 0.35), banner-r mid 125 (min 0.19); frame difference (x8) in the
+  banner windows 1.4 before, 6.7-7.2 at frames 100-160, 1.4 after. Base H3 + HyperFlow: no mid, 0.8-1.2 throughout.
+
+## Next steps (after chain b ends: `s3hfd2.done`)
+
+1. Read `s3hfe.results`, `s3hfd2.results`, both records (`noise_same_as_job_226`, sigmas, prompt sha f5588a0c87f7,
+   load switches, warnings) and the job logs; name every speed default on in each clip. A failed job: its last 20
+   log lines and first error line.
+2. Read `hf8-main/read/*.txt`; open the crops and sheets under `hf8-main/tcrop/` and write one line on each.
+   Apply RULE.txt as written.
+3. TABLE.txt, CONCLUSION.txt, the pair page in the result folder (page writer from `t1177/page1177.py`).
+4. `ttp obligation receipt o425`, then the hand-off: remove this task's weight leaf, the link to it and the lossless
+   frames (literal paths), keep clips, crops, tables.
