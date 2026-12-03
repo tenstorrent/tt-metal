@@ -183,8 +183,13 @@ def _low_precision_compare(model, batched_pass) -> dict:
     if os.environ.get("MAGI2_LP_COMPARE") != "1" and not lp_file:
         return {}
     # "+" separates keys too (sbatch --export splits on commas)
+    # lp_sweep_extra.txt next to the test: more sweep items (same format) for a job already queued
+    extra = os.path.join(os.path.dirname(__file__), "lp_sweep_extra.txt")
+    spec_all = os.environ.get("MAGI2_LP_SWEEP", "env:")
+    if os.path.exists(extra):
+        spec_all += ";" + open(extra).read().strip()
     sweep = [item.split(":", 1) if ":" in item else (item, item)
-             for item in os.environ.get("MAGI2_LP_SWEEP", "env:").replace("+", ",").split(";") if item]  # fmt: skip
+             for item in spec_all.replace("+", ",").split(";") if item]  # fmt: skip
     out_all: dict = {}
     try:
         model.speculate, model.trace = False, False

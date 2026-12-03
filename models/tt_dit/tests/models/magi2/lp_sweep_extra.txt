@@ -1,0 +1,1 @@
+lofi_moe:LOFI=split_linear/merge_linear/shared_expert;lofi_mlp:LOFI=up_gate_proj/down_proj;lofi_attn:LOFI=linear_qkv/linear_g/linear_proj;base3:
