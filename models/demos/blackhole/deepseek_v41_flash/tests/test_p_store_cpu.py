@@ -1854,3 +1854,12 @@ def test_bind_at_h_rebuilds_views_and_resume_gate(fk, monkeypatch):
     st.bind(5, None, 2048, 4096)
     assert sorted(calls) == sorted([("kv", L, 2048) for L in (2, 8, 14, 20)] + [("kb", L, 2048) for L in kb.buf])
     st.finish()
+
+
+def test_ids_data_mode_same_views(fk, monkeypatch):
+    """PONE_STORE_IDS_DATA=1 (trace-ready: per-chunk starts as device data, base 0): the KVCache / KeyCache appends and the key
+    writes (exact ids) leave the same views and slabs as the default path"""
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+    test_kv_cache_append_every_chip(fk, monkeypatch, 1024)
+    test_key_cache_append_and_load(fk, monkeypatch, 1024)
+    test_paged_store_end_to_end(fk, monkeypatch, True, "fp4", 1024, 288, "static", "lut")

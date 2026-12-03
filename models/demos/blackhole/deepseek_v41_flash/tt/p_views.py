@@ -38,6 +38,38 @@ from models.demos.blackhole.deepseek_v41_flash.tt.p_store import (
     tile_row_ids,
 )
 
+
+def ids_data() -> bool:
+    """PONE_STORE_IDS_DATA=1 (perf-trace's rule 2, default off): every per-chunk value of the store's view appends goes to the
+    device as data in a persistent id table rewritten in place (no per-chunk runtime argument: a captured chunk replays right).
+    """
+    import os
+
+    return os.environ.get("PONE_STORE_IDS_DATA", "0") == "1"
+
+
+def _data_ids(view, n, e0, make):
+    """The persistent uint32 [1, len] id table of chunk rows ``n`` of ``view`` (allocated at the first use: under
+    PONE_STORE_IDS_DATA warm() makes it before any capture), rewritten in place when the chunk start changes."""
+    st = view.store
+    tabs = view.__dict__.setdefault("_dids", {})
+    cur = view.__dict__.setdefault("_dcur", {})
+    ids = make().reshape(1, -1)
+    if n not in tabs:
+        tabs[n] = st.ttnn.allocate_tensor_on_device(
+            st.ttnn.Shape([1, int(ids.shape[-1])]),
+            st.ttnn.uint32,
+            st.ttnn.ROW_MAJOR_LAYOUT,
+            st.md,
+            st.ttnn.DRAM_MEMORY_CONFIG,
+        )
+    if cur.get(n) != int(e0):
+        st.ttnn.copy_host_to_device_tensor(st._host(ids.to(torch.int32), dims=(None, None)), tabs[n])
+        cur[n] = int(e0)
+        st.stats["h2d"] += 1
+    return tabs[n]
+
+
 ROW_B = 512  # an fp8 pool row
 CALL_ROWS = 32768  # rows a gather call (its id list in L1: 128 KiB)
 KEY_STEP = 32  # key views in tile rows
@@ -266,6 +298,13 @@ class KeyCache:
 
         layer, e0, n = int(layer), int(e0), int(tiles.shape[-2])
         assert e0 % 32 == 0 and e0 + n <= self.E[layer], (layer, e0, n, self.E[layer])
+        if ids_data():  # (PONE_STORE_IDS_DATA=1, trace-ready: the tile pages as device data, h2d in place, base 0)
+            nt = n // 32
+            ids = _data_ids(self, n, e0, lambda: tile_row_ids(nt, e0 // 32, nt).reshape(-1))
+            row_copy_raw(
+                self.buf[layer], tiles, ids, int(ids.shape[-1]), base_offset=0, dst_page_b=BFP8_TILE, row_b=BFP8_TILE
+            )
+            return
         ids = self._app_ids[n]
         row_copy_raw(
             self.buf[layer],
@@ -366,6 +405,12 @@ class KVCache:
         layer, e0, n = int(layer), int(e0), int(rows.shape[-2])
         assert e0 + n <= self.E[layer], (layer, e0, n, self.E[layer])
         st = self.store
+        if (
+            ids_data()
+        ):  # (PONE_STORE_IDS_DATA=1, trace-ready: the start as device data (ids e0 + i, h2d in place), base 0)
+            ids = _data_ids(self, n, e0, lambda: torch.arange(n) + e0)
+            scatter_lut(self.buf[layer], rows, ids, st._lut, n_cores=st._scatter_cores(), base_offset=0)
+            return
         scatter_lut(self.buf[layer], rows, self._ids[n], st._lut, n_cores=st._scatter_cores(), base_offset=e0)
 
     PIECE = 32768  # (rows a rebuild piece moves: one gather + one SP broadcast + one raw copy, fixed shapes)

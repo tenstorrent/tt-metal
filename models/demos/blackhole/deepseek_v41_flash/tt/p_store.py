@@ -544,6 +544,9 @@ class PagedPStore(Store):
 
     @staticmethod
     def _key_ids_static():
+        # (PONE_STORE_IDS_DATA=1, trace-ready: exact key ids as data, base 0; KC-1's static ids put the start in a runtime arg)
+        if os.environ.get("PONE_STORE_IDS_DATA", "0") == "1":
+            return False
         return os.environ.get("PONE_STORE_KEY_IDS", "static") == "static"
 
     @staticmethod
