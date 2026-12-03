@@ -384,7 +384,7 @@ def test_conv2d_fused_halo_boundary(device, path):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
-def test_conv2d_fused_halo_boundary_needs_explicit_slices(device):
+def test_conv2d_fused_halo_boundary_needs_explicit_slices(device, expect_error):
     """halo_boundary on the DRAM path needs an explicit DRAM_WIDTH slice config: automatic slicing is refused."""
     h, w, c = _FUSED_H, _FUSED_W, _FUSED_C
     boundary = ttnn.from_torch(
@@ -394,7 +394,7 @@ def test_conv2d_fused_halo_boundary_needs_explicit_slices(device):
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    with pytest.raises(RuntimeError):
+    with expect_error(RuntimeError, "needs an explicit DRAM_WIDTH slice config"):
         _conv2d_fused(
             device,
             torch.zeros(1, h, w, c, dtype=torch.bfloat16),
