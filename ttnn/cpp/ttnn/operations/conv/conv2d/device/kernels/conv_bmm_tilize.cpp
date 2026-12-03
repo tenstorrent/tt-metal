@@ -819,6 +819,8 @@ void kernel_main() {
         }
     }
 #ifdef EPILOGUE_STATS
+    cb_pop_front(STATS_SCALER_CB, 1);
+    cb_pop_front(STATS_MASK_CB, 1);
     cb_push_back(STATS_CB, 2 * STATS_NTILES);
 #endif
 }  // void kernel_main()
