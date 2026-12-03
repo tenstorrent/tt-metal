@@ -428,6 +428,10 @@ class Golden:
             in_formats = [in_formats] * operands
         in_formats = list(in_formats)
         asked_for = as_dest_acc(dest_acc)
+        # Operand 0 alone, matching the harness: param_config applies the rule
+        # as effective_dest_acc(formats.input_format, ...), so a binary op with
+        # a distinct input_format_B is promoted on A's format on the device too.
+        # models_fidelity reads in_formats[0] for the same reason.
         dest_acc = self._promote_dest_acc(in_formats[0], out_format, dest_acc)
         if dest_acc and not asked_for and dest_format is not None:
             self._check_promoted_dest_format(in_formats[0], out_format, dest_format)
