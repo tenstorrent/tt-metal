@@ -245,6 +245,8 @@ struct DeviceConfig {
 
     bool enable_ddp = false;
     bool enable_tp = false;
+    bool enable_cp = false;
+    bool cp_reuse_forward_kv = false;
 };
 
 DeviceConfig parse_device_config(const YAML::Node &yaml_config) {
@@ -256,14 +258,11 @@ DeviceConfig parse_device_config(const YAML::Node &yaml_config) {
 
     config.enable_ddp = device_node["enable_ddp"].as<bool>(false);
     config.enable_tp = device_node["enable_tp"].as<bool>(false);
-    if (device_node["enable_cp"].as<bool>(false)) {
-        throw std::runtime_error(
-            "nano_gpt does not support context parallelism; run CP configs with "
-            "tt-train/sources/examples/train/train.py");
-    }
+    config.enable_cp = device_node["enable_cp"].as<bool>(false);
+    config.cp_reuse_forward_kv = device_node["cp_reuse_forward_kv"].as<bool>(false);
 
     auto mesh_shape_node = device_node["mesh_shape"];
-    bool multidevice = config.enable_ddp || config.enable_tp;
+    bool multidevice = config.enable_ddp || config.enable_tp || config.enable_cp;
     if (multidevice && !mesh_shape_node) {
         throw std::runtime_error("Mesh shape is required for multidevice training");
     }
@@ -413,8 +412,9 @@ int main(int argc, char **argv) {
         num_devices *= device_config.mesh_shape[i];
     }
 
-    // enable fabric config for fabric sockets between hosts, tp, ddp
-    if (multihost_config.socket_type == SocketType::FABRIC || device_config.enable_tp || device_config.enable_ddp) {
+    // enable fabric config for fabric sockets between hosts, tp, ddp, cp
+    if (multihost_config.socket_type == SocketType::FABRIC || device_config.enable_tp || device_config.enable_ddp ||
+        device_config.enable_cp) {
         fmt::print("Enabling fabric\n");
         ttml::ttnn_fixed::distributed::enable_fabric(num_devices);
         // Validate that config mesh_shape matches physical mesh shape
@@ -432,7 +432,7 @@ int main(int argc, char **argv) {
         memory_usage_guard.reset(new ttnn::ScopeGuard(ttml::utils::MemoryUsageTracker::begin_capture()));
     }
 
-    if (multihost_config.enable_mpi) {
+    if (multihost_config.enable_mpi || device_config.enable_cp) {
         auto &ctx = ttml::autograd::ctx();
         ctx.initialize_distributed_context(argc, argv);
 
@@ -440,15 +440,21 @@ int main(int argc, char **argv) {
         fmt::print("Size {}, Rank {}: Initializing MPI context\n", *distributed_ctx->size(), *distributed_ctx->rank());
     }
 
-    if (device_config.enable_ddp || device_config.enable_tp) {
+    if (device_config.enable_ddp || device_config.enable_cp || device_config.enable_tp) {
         fmt::println("Device config:");
         fmt::println("  Tensor parallel enabled: {}", device_config.enable_tp);
+        fmt::println("  Context parallel enabled: {}", device_config.enable_cp);
+        fmt::println("  CP reuse forward K/V: {}", device_config.cp_reuse_forward_kv);
         fmt::println("  Distributed data-parallel enabled: {}", device_config.enable_ddp);
         fmt::println("  Mesh shape: {}", device_config.mesh_shape);
         fmt::println("  Device IDs: {}", device_config.device_ids);
 
         ttml::autograd::ctx().initialize_parallelism_context(
-            {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
+            {.enable_ddp = device_config.enable_ddp,
+             .enable_tp = device_config.enable_tp,
+             .cp = device_config.enable_cp ? std::make_optional(ttml::autograd::ContextParallelConfig{
+                                                 .reuse_forward_kv = device_config.cp_reuse_forward_kv})
+                                           : std::nullopt});
     }
 
     if (multihost_config.enable_mpi) {
@@ -456,6 +462,12 @@ int main(int argc, char **argv) {
         fmt::print("  enable_mpi: {}\n", multihost_config.enable_mpi);
         fmt::print("  num_mh_workers: {}\n", multihost_config.num_mh_workers);
         fmt::print("  socket_type: {}\n", multihost_config.socket_type == SocketType::MPI ? "MPI" : "FABRIC");
+    }
+
+    // Initialize socket manager AFTER fabric is enabled and device is opened.
+    if (device_config.enable_cp && !multihost_config.enable_mpi) {
+        fmt::print("Initializing socket manager\n");
+        ttml::autograd::ctx().initialize_socket_manager(ttnn::distributed::SocketType::FABRIC);
     }
 
     if (device_config.enable_tp) {
@@ -584,11 +596,17 @@ int main(int argc, char **argv) {
                     const auto &pctx = ttml::autograd::ctx().get_parallelism_context();
                     const auto &mesh_device = ttml::autograd::ctx().get_device();
                     const uint32_t BATCH_DIM = 0;
+                    const uint32_t SEQUENCE_DIM_DATA = 3;
+                    const uint32_t SEQUENCE_DIM_TARGETS = 1;
                     ttsl::SmallVector<ttnn::distributed::MeshMapperConfig::Placement> data_placements(
                         mesh_device.shape().dims(), ttnn::distributed::MeshMapperConfig::Replicate{});
                     if (pctx.is_ddp_enabled()) {
                         data_placements[pctx.get_ddp_axis().value()] =
                             ttnn::distributed::MeshMapperConfig::Shard{BATCH_DIM};
+                    }
+                    if (pctx.is_cp_enabled()) {
+                        data_placements[pctx.get_cp_axis().value()] =
+                            ttnn::distributed::MeshMapperConfig::Shard{SEQUENCE_DIM_DATA};
                     }
                     const auto data_mapper =
                         std::make_unique<ttnn::distributed::TensorToMesh>(ttnn::distributed::TensorToMesh::create(
@@ -605,6 +623,10 @@ int main(int argc, char **argv) {
                     if (pctx.is_ddp_enabled()) {
                         targets_placements[pctx.get_ddp_axis().value()] =
                             ttnn::distributed::MeshMapperConfig::Shard{BATCH_DIM};
+                    }
+                    if (pctx.is_cp_enabled()) {
+                        targets_placements[pctx.get_cp_axis().value()] =
+                            ttnn::distributed::MeshMapperConfig::Shard{SEQUENCE_DIM_TARGETS};
                     }
                     const auto targets_mapper =
                         std::make_unique<ttnn::distributed::TensorToMesh>(ttnn::distributed::TensorToMesh::create(
@@ -664,7 +686,7 @@ int main(int argc, char **argv) {
                 if (multihost_config.pipeline_parallel_config) {
                     return ttml::models::distributed::pipeline_parallel_llama::create(
                         arg, *multihost_config.pipeline_parallel_config, device_config.enable_tp);
-                } else if (device_config.enable_tp) {
+                } else if (device_config.enable_tp || device_config.enable_cp) {
                     return ttml::models::distributed::llama::create(arg);
                 } else {
                     return ttml::models::llama::create(arg);
@@ -845,7 +867,7 @@ int main(int argc, char **argv) {
             if (gradient_accumulator_helper.should_step()) {
                 // synchronize gradients for multi-device case, no-op if single device
                 auto parameters = get_model_parameters(model);
-                if (device_config.enable_ddp) {
+                if (device_config.enable_ddp || device_config.enable_cp) {
                     ttml::core::distributed::synchronize_gradients(parameters);
                 }
                 ttml::autograd::ctx().get_profiler().read_results(device, "gradient_sync_done");
