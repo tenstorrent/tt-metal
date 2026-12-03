@@ -134,3 +134,28 @@ Done in this run (no device job; counts unchanged: 5 of 18 jobs, 27.4 box-minute
 
 Next steps: unchanged, steps 1-4 of the section above, once chainr.rc exists. In the final table to the chat and to
 sulphur keep the grab line (which conversion, net of 1.3 a hop) and the arm d / HyperFlow wording.
+
+## State 04:40 PST 12-03 (run 4471, handed off done; nothing lands: notes, drivers and measurements only)
+
+Delivered:
+- Reference-mode clip, blx04 job 411 (04:06-04:28 PST, exit 0; 158 frames, 4 forwards, pattern dddd, video shift 12.0, both
+  ex4 pictures packed as anchored references, no warnings): no pops at 8k+1, no flash, R 0.43 lossless / 0.39 export, held 4 / 8
+  of 158, first frames not soft. It goes dark in the middle: mean luma 122 at frame 0, 84 at 16, 65-66 from 28 to 120, 121 from
+  144 (105 of 158 frames under 0.6 x frame 0). Cause not known. Task #1115's ten LightX2V reference-mode clips (ex2, ex6, a
+  plain reference picture, Sol attention ddss) hold brightness; mine differs in anchors only, a bright scene, Sol attention off.
+  Files: `repro/clips/lxhr-r-s44.mp4`, `repro/look/lxhr-r-s44.sheet.png`, `repro/meas/lxhr-r-s44{,.holds}.txt`,
+  `/home/smarton/fasth3/data/t1205/out/lxhr/lxhr-r-s44.json`. Scratch: `/home/smarton/fasth3/data/t1205/tmp/ref/{refsheet,lumacurve}.py`.
+- `repro/PROPOSAL.txt`: section TWO VERDICTS SIDE BY SIDE (my rule's letter: 'neither', on the clause "no clip's D above 1.6";
+  the coordinator's rule on the chat's scale: passes; RULE-CHAIN.txt not rewritten), my look at clips 1, 4, 8 and join 7-8, the
+  short pair, the REFERENCE-MODE CLIP section.
+- Short pair (served export, last 2 s of clip 7 then clip 8, join at 2.0 s): `repro/clips/chainpair-a-vs-mlev085-join78-clip8.mp4`.
+- `ttp notify` 'first arm confirmed on blx04:' queued 04:34 PST (goes out when the run ends); text `tmp/msg/notify2.txt`.
+- Sulphur: note 0518899e14029d27 (reply to fd77ed7fa3f37dac, 'first confirmed arm' and final table; text `tmp/msg/sulphur3.txt`)
+  and note f3feedce75cff822 (reply to 029e2f156d036464, the reference-mode clip's reading; `tmp/msg/sulphur4.txt`).
+- Final chat text: `/home/smarton/fasth3/data/t1205/tmp/msg/final-chat.txt` (result.json `message`).
+- Marker `/home/smarton/fasth3/private/urgent-2698-answered` touched 04:37 PST. Receipts filed for o463, o465, o469, o471.
+- The watcher `chainw` of run 4439 was still looping: stopped with `ttp detach --stop chainw` at 04:38 PST.
+
+Counts for the chain target: blx04 jobs 397, 405, 406, 409, 411 = 5 of 18. No 16-clip or second-picture job was mine.
+
+Left (a follow-up in result.json, not this task): why the reference-mode clip with two anchored ex4 pictures darkens.
