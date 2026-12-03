@@ -488,7 +488,10 @@ def rebuild_head(ix, users_rows, n_entries, ids_cache):
         ids_t = ids_cache[key] = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, NTh]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
         )
-    for u, rsel in users_rows.items() if users_rows else [(0, [])]:
+    # warm-up (``users_rows`` empty): EVERY lane u, all ids SKIP: the slice program's hash holds its start [u, ...], so a lane first sliced after rel7's capture
+    # would build its program then (one tracked buffer a new program: G1-op g1_ar / g1_c, store's F-S10)
+    lanes = users_rows.items() if users_rows else [(u, []) for u in range(int(ix.k_cache.shape[0]))]
+    for u, rsel in lanes:
         ids = torch.full((rows, NTh), SKIP, dtype=torch.int64)
         if nth and rsel:
             t = torch.arange(nth)
@@ -789,6 +792,7 @@ class PoneApc(APM.PagedApc):
         self.ks = self.hs = None
         self.d2d = None
         self.xr = None  # PoneXrow (build, with DSV41_APC_PAGED_XROW=1)
+        self.stage = {}  # layer -> the carry restore's staging (build)
         self.host_fallback = False
         self._auto_n = itertools.count()
         self.stats = dict(
@@ -869,6 +873,18 @@ class PoneApc(APM.PagedApc):
             for L, ix in ow.items():
                 if head_entries(ix, 0) and head_mode() != "0":
                     rebuild_head(ix, {}, 0, self._head_ids)  # (compile + the persistent ids tensor; all SKIP)
+            # (the carry restore's staging: one [1, 1, 128, 512] per layer of the parts, persistent; the restore into it is the (restore, lanes 1)
+            # program warmed above)
+            self.stage = {
+                L: ttnn.zeros(
+                    [1, 1, WINDOW, HALO_W],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=m.md,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for L in allL
+            }
             if xrow_on():
                 self.xr = PoneXrow(m, self.ks, self.hs, lat=xrow_lat)
                 self.xr.warm()
@@ -992,11 +1008,9 @@ class PoneApc(APM.PagedApc):
         )
         return new
 
-    def restore(self, user, plan, total, halo_dst=None, tokens=None):
-        """enqueue the device copies of a hit (CQ0, before P's first chunk): key blocks -> k_cache (+ k_head), halo records -> the store's
-        per-user halos ``halo_dst`` ({layer: [U, 1, 128, 512]}; None: no read side yet, TODO(store ST-3)); Engram history from
-        ``tokens``. -> seconds (host)."""
-        t0 = time.perf_counter()
+    def restore_keys(self, user, plan, total):
+        """the hit's key blocks -> the user's k_cache (+ k_head when it can decode in head mode). Before the store's bind: its KeyCache view
+        is rebuilt from k_cache at the bind (state/pone_apc_resume_contract.md)."""
         b = int(user)
         U = int(self.model.U)
         row, u = b // U, b % U
@@ -1008,19 +1022,56 @@ class PoneApc(APM.PagedApc):
             if ne:
                 rebuild_head(ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
                 self.stats["head_rebuilds"] += 1
-        if halo_dst is not None:
-            for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
-                if part in self.hs.store and slot is not None and int(slot) >= 0:
-                    self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
-                    if part == "B":
-                        self.bcarry[b] = int(plan.hit_tokens)
+
+    def restore_carry(self, user, plan, put_carry=None, halo_dst=None, on_part=None):
+        """the hit's halo records (part A; part B when the hit needs it) -> P's carry at h. ``put_carry(layer, rows, end)``: the store's ring write
+        for the bound user (ST-3: P's carry at a chunk start is read from rel7's rings): each layer's record is restored into a persistent staging
+        tensor (``stage``, [1, 1, 128, 512] per layer, the user's mesh row) and written to the user's ring slots of positions [h - 128, h). Else
+        ``halo_dst`` {layer: [U, 1, 128, 512]} (per-user halos, lane user % U). After the store's bind. ``on_part(part, h, layers, rows)`` after
+        each part's records are written (tail's row 6: "the carry of these layers at h is complete"; state/pone_apc_to_tail.md); ``rows`` on
+        the ring path = {layer: stage[layer]} (the restored bf16 records, valid until the next restore: store's exact ring load,
+        state/pone_apc_to_store.md 12-03), None on the per-user-halo path.
+        """
+        b = int(user)
+        U = int(self.model.U)
+        h = int(plan.hit_tokens)
+        for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
+            if part not in self.hs.store or slot is None or int(slot) < 0:
+                continue
+            if put_carry is not None:
+                self.hs.run(part, "restore", 1, {b // U: int(slot)}, self.stage)
+                for L in self.hs.layers[part]:
+                    put_carry(L, self.stage[L], h)
+                rows = {L: self.stage[L] for L in self.hs.layers[part]}
+            elif halo_dst is not None:
+                self.hs.run(part, "restore", U, {b: int(slot)}, halo_dst)
+                rows = None
+            else:
+                continue
+            if part == "B":
+                self.bcarry[b] = h
+            if on_part is not None:
+                on_part(part, h, list(self.hs.layers[part]), rows)
+
+    def restore_host(self, user, plan, total, tokens):
+        """host state of the hit: rel7's Engram history [0, h) (rel7 parity) and the halo pin release"""
+        b = int(user)
         if tokens is not None:
             self.engram_history({b: plan}, [(b, tokens, int(plan.hit_tokens), int(total))])
-        self.idx.restored(self.rid[b])
-        dt = time.perf_counter() - t0
+
+    def restore(self, user, plan, total, halo_dst=None, tokens=None, put_carry=None):
+        """the whole restore in one call (keys, carry, host state) -> seconds (host); ApcBackend runs the pieces in the bind's order"""
+        t0 = time.perf_counter()
+        self.restore_keys(user, plan, total)
+        self.restore_carry(user, plan, put_carry=put_carry, halo_dst=halo_dst)
+        self.restore_host(user, plan, total, tokens)
+        self.restored_done(user, t0)
+        return time.perf_counter() - t0
+
+    def restored_done(self, user, t0):
+        self.idx.restored(self.rid[int(user)])
         self.stats["restores"] += 1
-        self.stats["restore_s"] += dt
-        return dt
+        self.stats["restore_s"] += time.perf_counter() - t0
 
     # ---- publish (after each P chunk is enqueued) -----------------------------------------------------------------------------
     def committing(self, user):
@@ -1128,6 +1179,30 @@ class PoneApc(APM.PagedApc):
         self.zf.pop(int(user), None)
         self.bcarry.pop(int(user), None)
 
+    # ---- rel7's PagedApc entry points that rel7's model / generator still call (A-9, state/pone_apc_to_wire.md) ------------------
+    # (they use rel7's key-store / halo API and rel7's prefill; PoneApc's stores differ and build() already allocated + warmed everything,
+    # cross-row buffers included (PoneXrow); P is the only prefill)
+    def init_d2d(self):
+        """rel7's ``apc_paged_build`` calls it after ``build``: PoneXrow owns the cross-row buffers (allocated in ``build``)"""
+        return None
+
+    def warm_xrow(self, user=0, tokens=1024):
+        """rel7's pre-capture warm (DSV41_WARM_XROW): PoneXrow's programs were warmed in ``build``"""
+        return 0.0
+
+    def warm_xrow_late(self):
+        """rel7's post-capture warm (DSV41_WARM_XROW_LATE): nothing is built after the captures in pone (D8)"""
+        return 0.0
+
+    def snapshot(self, user, end):
+        """rel7's prefill slot eviction (``on_evict``): rel7's prefill does not run under pone; P's records come from ``commit``"""
+        return False
+
+    def prepare_hits(self, items, rids, tots, rep=False, vis=None):
+        raise RuntimeError(
+            "pone APC: rel7's prefill path called prepare_hits; under DSV41_PONE_APC=1 every prefill runs on P (ApcBackend)"
+        )
+
     def line(self):
         s = self.idx.stats()
         return (
@@ -1177,24 +1252,56 @@ class ApcBackend:
         if hasattr(inner, "resume_ok"):
             apc.set_resume(inner.resume_ok)
         self.stats = {"catchup_chunks": 0}
+        self.calls, self.hit_users = 0, set()  # (first() calls; users whose request restored a hit, for the stats line)
 
     # PBackend
     def begin(self, user, rid, start, total, nocommit):
+        """the bind, in the resume contract's order (state/pone_apc_resume_contract.md): (1) APC bind (pages); (2) a hit's key blocks -> k_cache /
+        k_head; (3) the store's bind at h (page table; its views rebuilt from the pool and k_cache); (4) the hit's carry -> the user's rings
+        (``inner.put_carry``) or per-user halos (``inner.halo_dst``); (5) at the first chunk, with the tokens: P's slot id history [0, h)
+        (``inner.seed_history``) and rel7's Engram history. -> h"""
+        u = int(user)
         h, plan = self.apc.begin(user, rid, start, total, nocommit)
+        t0 = time.perf_counter()
+        if plan is not None:
+            self.apc.restore_keys(u, plan, total)
         self.inner.begin(user, rid, h, total, nocommit)
         if plan is not None:
-            dst = self.inner.halo_dst(int(user)) if hasattr(self.inner, "halo_dst") else None
-            self.pending_restore[int(user)] = (plan, int(total), dst)
-        self.pos[int(user)] = h
+            put = getattr(self.inner, "put_carry", None)
+            dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
+            done = getattr(self.inner, "carry_restored", None)
+            self.apc.restore_carry(
+                u,
+                plan,
+                put_carry=(lambda L, rows, end: put(u, L, rows, end)) if put is not None else None,
+                halo_dst=dst,
+                on_part=(
+                    (
+                        lambda part, hh, layers, rows: (
+                            done(u, part, hh, layers) if rows is None else done(u, part, hh, layers, rows=rows)
+                        )
+                    )
+                    if done is not None
+                    else None
+                ),
+            )
+            self.pending_restore[u] = (plan, int(total), t0)
+            self.hit_users.add(u)
+        self.pos[u] = h
         if h < int(start) and os.environ.get("PONE_APC_CATCHUP", "0") == "1":
-            self.lag[int(user)] = (h, int(start))
+            self.lag[u] = (h, int(start))
         return h
 
     def _restore(self, user, tokens):
         got = self.pending_restore.pop(int(user), None)
         if got is not None:
-            plan, total, dst = got
-            self.apc.restore(user, plan, total, halo_dst=dst, tokens=tokens)
+            plan, total, t0 = got
+            h = int(plan.hit_tokens)
+            seed = getattr(self.inner, "seed_history", None)
+            if seed is not None and h > 0:
+                seed(int(user), tokens, h)
+            self.apc.restore_host(user, plan, total, tokens)
+            self.apc.restored_done(user, t0)
 
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
         u = int(user)
@@ -1262,7 +1369,34 @@ class ApcBackend:
         return self.inner.wait(ev)
 
     def first(self, users, want_logits):
-        return self.inner.first(users, want_logits)
+        out = self.inner.first(users, want_logits)
+        # the APC stats line (rel7 logs it from rel7's prefill only): on a call that finished a restored hit, else every
+        # DSV41_APC_PAGED_LOG_EVERY calls (server smoke checks P1 / H*: state/pone_apc_to_sched.md)
+        self.calls += 1
+        hit = any(int(u) in self.hit_users for u in users)
+        self.hit_users.difference_update(int(u) for u in users)
+        every = int(os.environ.get("DSV41_APC_PAGED_LOG_EVERY", "10"))
+        if hit or (every > 0 and self.calls % every == 0):
+            self.log(self.apc.line())
+        return out
+
+    def idle_check(self):
+        """the abort / release check of an idle server (smoke A1): the index invariants, no request / reservation left, every block's refs 0.
+        -> (ok, why)"""
+        idx = self.apc.idx
+        try:
+            idx.check()
+        except AssertionError as e:
+            return False, f"index invariants: {e}"
+        s = idx.stats()
+        if s["requests"] or idx.reserved_all():
+            return False, f"requests {s['requests']} reservations {sorted(idx.reserved_all())} left"
+        held = [blk.id for row in idx._rows for blk in row.lru.values() if blk.refs] + [
+            blk.id for row in idx._rows for blk in row.pending.values()
+        ]
+        if held:
+            return False, f"blocks still referenced / pending: {held[:16]}"
+        return True, f"idle ok: pages free per row {[r['pages_free'] for r in s['rows']]}"
 
     def drop(self, user):
         u = int(user)

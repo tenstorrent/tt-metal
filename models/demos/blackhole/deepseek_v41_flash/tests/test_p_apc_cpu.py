@@ -43,9 +43,9 @@ class _Buf:
 
 
 class _T:
-    def __init__(self, shape, d, dtype, layout, host=False):
+    def __init__(self, shape, d, dtype, layout, host=False, buf=None):
         self.shape, self.d, self.dtype, self.layout, self.host = tuple(int(v) for v in shape), d, dtype, layout, host
-        self.buf = _Buf()
+        self.buf = buf or _Buf()
 
     def is_allocated(self):
         return self.buf.alive
@@ -598,6 +598,7 @@ def test_build_warms_every_program_and_frees_its_temporaries(fk):
         + list(pa.ks.tab.values())
         + list(pa.hs.store.values())
         + list(pa.hs.tabs.values())
+        + list(pa.stage.values())
     }
     others = (
         {t.buf.uid for t in p.halos.values()}
@@ -630,6 +631,7 @@ def test_build_without_store_halos_still_warms_the_restore(fk):
         + list(pa.ks.tab.values())
         + list(pa.hs.store.values())
         + list(pa.hs.tabs.values())
+        + list(pa.stage.values())
     }
     assert set(fk.live) - live0 == mine
 
@@ -740,7 +742,7 @@ def test_halo_budget_thins_records(fk, monkeypatch):
     m, pa, p, be = _mk(fk, pages=400, max_tok=65536)
     t = _toks(4, 40000)  # 78 blocks, budget 4 -> spacing 20 blocks = 10240 tokens
     _request(be, m, 0, "big", t, 0)
-    recs = sorted(set(pa.last_halo.values()))
+    assert sorted(set(pa.last_halo.values()))  # (the last record per user)
     # chunk ends 5120 .. 40960: records at 10240, 20480, 30720 (+ the tip 39936 inside the last chunk)
     assert pa.stats["halo_records"] == 4, pa.stats
     _abort(be, m, 0)
@@ -1253,3 +1255,276 @@ def test_halo_b_records_follow_the_zone_start(fk, monkeypatch):
     assert used_b == 1 and used_a == 3, (used_a, used_b)  # (A at 5120, 6144 and the tip 8704; B at the tip only)
     _abort(be, m, 0)
     _all_refs_zero(pa)
+
+
+# ==================================================================================================== the head rebuild's programs (G1-op g1_ar / g1_c root cause)
+class _OpTTNN(FakeTTNN):
+    """records the ops of rebuild_head (shape-only: no data) and every allocation"""
+
+    def Shape(self, s):
+        return list(s)
+
+    def allocate_tensor_on_device(self, shape, dtype, layout, md, mc):
+        return self._dev(list(shape), {}, dtype, layout)
+
+    def slice(self, t, start, end):
+        assert t.is_allocated()
+        self.calls.append(("slice", tuple(start), tuple(end)))
+        return self._dev([e - b for b, e in zip(start, end)], {}, t.dtype, t.layout)
+
+    def typecast(self, t, dtype):
+        assert t.is_allocated()
+        return self._dev(list(t.shape), {}, dtype, t.layout)
+
+    def to_layout(self, t, layout):
+        assert t.is_allocated()
+        return self._dev(list(t.shape), {}, t.dtype, layout)
+
+    def permute(self, t, dims):
+        assert t.is_allocated()
+        return self._dev([t.shape[d] for d in dims], {}, t.dtype, t.layout)
+
+    def reshape(self, t, shape):
+        assert t.is_allocated()
+        return _T(shape, {}, t.dtype, t.layout, buf=t.buf)  # (a view: same buffer)
+
+
+class _OpIx:
+    def __init__(self, fk, ratio, UD=4, NL=2080 * 8 // 8, NH=16416):
+        self.ratio, self.cs, self.n_head = ratio, True, NH
+        self.k_cache = fk._dev([UD, 1, NL * 2, 128], {}, "bfp8", "tile")
+        self.k_head = fk._dev([UD, 1, NH, 128], {}, "bfp8", "tile")
+        self.ccl = object()
+        outer = fk
+
+        class MC:
+            def allgather(self, k, ccl, axis=0, dim=3):
+                assert k.is_allocated() and axis == 1 and dim == 1
+                sh = list(k.shape)
+                sh[1] *= COLS
+                return outer._dev(sh, {}, k.dtype, k.layout)
+
+        self.mc = MC()
+
+
+def test_rel7_entry_points_are_inert_under_pone(fk, monkeypatch, expect_error):
+    """A-9 (state/pone_apc_to_wire.md): rel7's model / generator call build() again, init_d2d(), warm_xrow() before the captures and
+    warm_xrow_late() after them, snapshot() on a prefill slot eviction: under PoneApc none of them touches the device or allocates (D8),
+    rel7's d2d buffers are never made (PoneXrow owns the cross-row copy); rel7's prefill hit path refuses loudly"""
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    monkeypatch.setenv("DSV41_XROW_D2D", "1")
+    monkeypatch.setenv("DSV41_WARM_XROW_LATE", "1")
+    m, pa, p, be = _mk(fk)
+    assert pa.xr is not None
+    live0 = set(fk.live)
+    fk.calls.clear()
+    pa.build()
+    pa.init_d2d()
+    assert pa.warm_xrow() == 0.0 and pa.warm_xrow_late() == 0.0
+    assert pa.snapshot(0, 512) is False
+    assert pa.d2d is None and not fk.calls and set(fk.live) == live0
+    with expect_error(RuntimeError, "rel7's prefill path"):
+        pa.prepare_hits([], {}, {})
+
+
+def test_stats_line_and_idle_check(fk, monkeypatch):
+    """server smoke P1 / H* / A1 (state/pone_apc_to_sched.md): the backend logs the APC stats line on a call that finished a restored hit
+    (and every DSV41_APC_PAGED_LOG_EVERY calls); idle_check passes on an idle server and names what is left otherwise"""
+    monkeypatch.setenv("DSV41_APC_PAGED_LOG_EVERY", "0")
+    m, pa, p, be = _mk(fk)
+    lines = []
+    be.log = lines.append
+    t1 = _toks(81, 6000)
+    _request(be, m, 0, "t1", t1, 0)
+    assert not [x for x in lines if x.startswith("pone APC: lookups")]  # (no hit, no periodic line)
+    _abort(be, m, 0)
+    assert be.idle_check()[0], be.idle_check()
+    t2 = np.concatenate([t1, _toks(82, 1500)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    assert not be.idle_check()[0] and "reservations" in be.idle_check()[1]
+    user = pa.idx.reservation("r").user
+    _request(be, m, user, "r", t2, hit)
+    got = [x for x in lines if x.startswith("pone APC: lookups")]
+    assert len(got) == 1 and " hits 1 " in got[0] and "halo records" in got[0], got
+    assert not be.idle_check()[0]  # (the request still holds its blocks)
+    _abort(be, m, user)
+    ok, why = be.idle_check()
+    assert ok, why
+    _all_refs_zero(pa)
+
+
+def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
+    """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
+    then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
+    """
+    fk = _OpTTNN()
+    monkeypatch.setitem(sys.modules, "ttnn", fk)
+    kx = types.ModuleType("models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy")
+    kx.row_copy_raw = (
+        lambda dst, src, ids, n, c0=0, base_offset=0, n_cores=64, g=8, dst_page_b=None, row_b=None: fk.calls.append(
+            ("rcr", n)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy", kx)
+    import models.demos.blackhole.deepseek_v41_flash.tt as dtt
+
+    monkeypatch.setattr(dtt, "kx_raw_copy", kx, raising=False)
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    for ratio in (2, 1):
+        ix = _OpIx(fk, ratio)
+        cache = {}
+        base = set(fk.live)
+        fk.calls.clear()
+        PA.rebuild_head(ix, {}, 0, cache)
+        starts = sorted(c[1] for c in fk.calls if c[0] == "slice")
+        assert starts == [(u, 0, 0, 0) for u in range(4)], starts
+        ids = {t.buf.uid for t in cache.values()}
+        assert set(fk.live) - base == ids  # (only the persistent ids tensor)
+        fk.calls.clear()
+        PA.rebuild_head(ix, {3: [1]}, 1024, cache)
+        assert [c[1] for c in fk.calls if c[0] == "slice"] == [(3, 0, 0, 0)]
+        assert set(fk.live) - base == ids
+
+
+# ==================================================================================================== the resume contract (state/pone_apc_resume_contract.md)
+class FakeRingP(FakeP):
+    """a store backend with ST-3's ring carry: ``put_carry(user, layer, rows, end)`` (the user's ring slots of [end - 128, end)) and
+    ``seed_history(user, tokens, h)`` (P's slot id history); no per-user halos"""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.rings, self.seeded = {}, {}
+
+    def halo_dst(self, user):  # (ST-3: no per-user halos)
+        raise AssertionError("halo_dst must not be used when the store writes rings")
+
+    def put_carry(self, user, layer, rows, end):
+        assert rows.is_allocated()
+        row = user // U
+        self.rings[(user, layer)] = (int(end), rows.d[(row, 2)].reshape(128, -1).clone())
+        self.calls.append(("put_carry", user, layer, int(end)))
+
+    def seed_history(self, user, tokens, h):
+        self.seeded[user] = (int(h), np.asarray(tokens)[: int(h)].copy())
+        self.calls.append(("seed", user, int(h)))
+
+
+def test_resume_contract_order_ring_carry_and_history(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeRingP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m))
+    assert set(pa.stage) == set(pa.parts["A"])  # (one persistent staging a carry layer)
+    orig = pa.ks.run
+
+    def run(kind, entries):
+        p.calls.append(("ks", kind))
+        return orig(kind, entries)
+
+    monkeypatch.setattr(pa.ks, "run", run)
+    t1 = _toks(70, 6000)
+    p.calls.clear()
+    _request(be, m, 0, "t1", t1, 0)
+    assert not [c for c in p.calls if c[0] in ("put_carry", "seed")]  # (a miss: nothing restored, nothing seeded)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(71, 1500)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    user = pa.idx.reservation("r").user
+    p.calls.clear()
+    assert be.begin(user, "r", hit, len(t2), False) == hit
+    kinds = [c[0] for c in p.calls]
+    # (2) keys before (3) the store's bind, (4) the carry after it, one ring write a part-A layer at h
+    assert kinds.index("ks") < kinds.index("begin") < kinds.index("put_carry")
+    assert sorted(c[2] for c in p.calls if c[0] == "put_carry") == sorted(pa.parts["A"])
+    for L in pa.parts["A"]:
+        end, rows = p.rings[(user, L)]
+        assert end == hit and torch.equal(rows, carry_val(L, hit, t2)), L
+    assert user not in p.seeded  # (5) needs the tokens: the first chunk
+    lo, hi, size = _plan_chunks(hit, len(t2))[0]
+    be.chunk(user, t2, lo, hi, size, hi == len(t2), None, False)
+    assert p.seeded[user][0] == hit and np.array_equal(p.seeded[user][1], t2[:hit])
+    assert kinds.count("put_carry") == len(pa.parts["A"])
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+class FakeTailP(FakeRingP):
+    """+ tail's / store's row-6 hook ``carry_restored(user, part, h, layers, rows=None)`` (state/pone_apc_to_tail.md, pone_apc_to_store.md)"""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.restored_rows = {}
+
+    def carry_restored(self, user, part, h, layers, rows=None):
+        self.calls.append(("carry_restored", user, part, int(h), tuple(layers)))
+        self.restored_rows[part] = (
+            None if rows is None else {L: rows[L].d[(user // U, 2)].reshape(128, -1).clone() for L in rows}
+        )  # (read inside the hook, as the store's load_rows enqueues)
+
+
+@pytest.mark.parametrize("ext,want_b", [(1500, True), (6000, False)])
+def test_carry_restored_after_each_part(fk, monkeypatch, ext, want_b):
+    """row 6: the backend hears "the carry of these layers at h is complete" once per restored part, after that part's ring writes; part B only
+    when the hit needs it (h > p0) and its record exists"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.setenv("PONE_APC_PART_B", "4-5")
+    monkeypatch.setenv("PONE_APC_ZONE", "2560")
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_B", "8")
+    monkeypatch.setenv("PONE_APC_B_RULE", "tip")
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeTailP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m))
+    t1 = _toks(77, 9000)
+    _request(be, m, 0, "t1", t1, 0)
+    assert not [c for c in p.calls if c[0] == "carry_restored"]  # (a miss: nothing restored)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(78, ext)])
+    hit, _ = pa.hook.plan_hit("r", t2, len(t2))
+    assert hit > 0
+    user = pa.idx.reservation("r").user
+    p.calls.clear()
+    assert be.begin(user, "r", hit, len(t2), False) == hit
+    done = [c for c in p.calls if c[0] == "carry_restored"]
+    parts = [c[2] for c in done]
+    assert parts == (["A", "B"] if want_b else ["A"]), (hit, parts)
+    for c in done:
+        assert c[1] == user and c[3] == hit and c[4] == tuple(pa.parts[c[2]])
+        i = p.calls.index(c)
+        # (after every ring write of that part)
+        assert {x[2] for x in p.calls[:i] if x[0] == "put_carry"} >= set(pa.parts[c[2]])
+        assert not [x for x in p.calls[i + 1 :] if x[0] == "put_carry" and x[2] in pa.parts[c[2]]]
+    assert (user in pa.bcarry) == want_b
+    # rows= (store's exact ring load): each part's restored bf16 records, the same rows put_carry got
+    assert set(p.restored_rows) == set(parts)
+    for part in parts:
+        got = p.restored_rows[part]
+        assert set(got) == set(pa.parts[part])
+        for L in got:
+            assert torch.equal(got[L], p.rings[(user, L)][1]), (part, L)
+    for L in pa.parts["A"]:
+        assert torch.equal(p.restored_rows["A"][L], carry_val(L, hit, t2)), L
+    _abort(be, m, user)
+    _all_refs_zero(pa)
+
+
+def test_seed_history_sets_the_slot_history_and_image_sentinels():
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v41_flash_d_p.tt.resume import seed_history
+
+    st = SimpleNamespace(history=None, max_seq=4096, engram_where="device")
+    toks = torch.arange(100, 3100)
+    assert seed_history(st, toks, 0) == 0 and st.history is None
+    assert seed_history(st, toks, 2048, image_spans=[(1000, 50, "a"), (2040, 100, "b")], sentinel=-5) == 2048
+    assert torch.equal(st.history[:1000], toks[:1000]) and bool((st.history[1000:1050] == -5).all())
+    assert torch.equal(st.history[1050:2040], toks[1050:2040]) and bool((st.history[2040:2048] == -5).all())
+    assert bool((st.history[2048:] == 0).all()) and st.engram_where == "host"
