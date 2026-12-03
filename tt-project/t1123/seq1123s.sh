@@ -29,8 +29,9 @@ P=/home/smarton/fasth3/tt-metal/tt-project; PY=/home/smarton/fasth3/tt-metal/pyt
 S3=/home/smarton/models/sulphur-3/s3.safetensors; LORA=/home/sulphur/models/mystic-h3/MysticXXX_MMH3-V5.safetensors
 SIZE=40225724328  # bytes of Sulphur 3's file and of every file merged from it (the leaf's name carries it)
 DISK=$P/harness/bin/fasth3-blx04-disk; DATA=/home/smarton/fasth3/data  # the check and the folder it measures
-# MARGIN_G: tasks #1159, #1165 and #1168 add an estimated 10-30 G from 14:30 PST 12-02 (coordinator's update, 14:15 PST)
-FILE_G=38; LEAF_G=63; FOLDER_G=63; MARGIN_G=30; CAP=19  # CAP: chain1123s.sh's cap on the task's jobs
+# MARGIN_G: 30 until 07:10 PST 12-03 (tasks #1159, #1165 and #1168 added an estimated 10-30 G on 12-02). Now 9: the
+# coordinator's updates of 01:14, 05:34 and 07:02 PST 12-03 set a new leaf's line at 372 G free on /home (300 + 63 + 9).
+FILE_G=38; LEAF_G=63; FOLDER_G=63; MARGIN_G=9; CAP=19  # CAP: chain1123s.sh's cap on the task's jobs
 OTHERS="t1140 t1159 t1165 t1166 t1168"  # open tasks whose scripts could link a leaf of this one
 GATE=; [ "${1:-}" != --gate ] || GATE=1
 declare -A STRENGTH=([s3m100]=1.0 [s3m025]=0.25) ROWOF=([s3m100]=m100 [s3m025]=m025)  # the merged files and their rows
