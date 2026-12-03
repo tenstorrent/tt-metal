@@ -16,7 +16,7 @@ from ..golden import Golden, OpConfig
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
     # only borrowed for the annotation and never at run time.
-    from ..arch import ArchProfile
+    from ..arch import Arch
 
 
 class EltwiseBinaryGolden(Golden):
@@ -31,7 +31,7 @@ class EltwiseBinaryGolden(Golden):
         self,
         operation: MathOperation = MathOperation.Elwadd,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
-        arch: Optional["ArchProfile"] = None,
+        arch: Optional["Arch"] = None,
         blocks=None,
     ):
         super().__init__(arch, blocks)

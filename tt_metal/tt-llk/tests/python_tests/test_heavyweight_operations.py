@@ -13,6 +13,7 @@ import warnings
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.operations import (
@@ -25,8 +26,11 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinaryReuseDestGolden,
     In,
     MatmulGolden,
+    Op,
     Reg,
     Registers,
+    get_golden,
+    profile_for,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -221,6 +225,34 @@ def test_whole_tiles_still_run_on_both_paths():
     a, b = torch.full((2 * TILE,), 1.0), torch.full((2 * TILE,), 2.0)
     assert _eltwise_add(a[:TILE], b[:TILE]).float().unique().tolist() == [3.0]
     assert _eltwise_add(a, b, num_tiles_per_output=2).float().unique().tolist() == [6.0]
+
+
+# ---------------------------------------------------------------------------
+# Asking for a golden
+
+
+@pytest.mark.parametrize(
+    "profile", [QUASAR, BLACKHOLE, WORMHOLE], ids=["Quasar", "Blackhole", "Wormhole"]
+)
+def test_the_architecture_name_is_not_a_second_copy_of_the_blocks_one(profile):
+    """One spelling of the name, derived from the enum both sides already hold."""
+    assert profile.name == profile.arch.name.capitalize()
+    assert profile.name == profile.blocks().arch.l1.name
+
+
+def test_get_golden_takes_the_run_time_architecture_handle():
+    """`get_chip_architecture()` hands out a ChipArchitecture, so that has to be
+    something `get_golden` accepts, or every call site has to hardcode."""
+    at_run_time = get_chip_architecture()
+    assert isinstance(at_run_time, ChipArchitecture)
+    by_handle = get_golden(Op.Matmul, at_run_time, math_fidelity=MathFidelity.LoFi)
+    by_name = get_golden(Op.Matmul, QUASAR, math_fidelity=MathFidelity.LoFi)
+    assert by_handle.arch is by_name.arch
+    assert profile_for(ChipArchitecture.BLACKHOLE) is BLACKHOLE
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not an architecture this package models"
+    ):  # allow-pytest.raises: host-only test
+        profile_for("quasar")
 
 
 # ---------------------------------------------------------------------------

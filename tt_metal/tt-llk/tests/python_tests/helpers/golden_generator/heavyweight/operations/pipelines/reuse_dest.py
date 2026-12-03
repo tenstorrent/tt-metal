@@ -22,7 +22,7 @@ from .eltwise import EltwiseBinaryGolden
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
     # only borrowed for the annotation and never at run time.
-    from ..arch import ArchProfile
+    from ..arch import Arch
 
 
 class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
@@ -48,7 +48,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         reuse_dest_type: EltwiseBinaryReuseDestType = (
             EltwiseBinaryReuseDestType.DEST_TO_SRCA
         ),
-        arch: Optional["ArchProfile"] = None,
+        arch: Optional["Arch"] = None,
         blocks=None,
     ):
         super().__init__(operation, math_fidelity, arch, blocks)

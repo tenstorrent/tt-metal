@@ -15,16 +15,20 @@ They are named as functions because that is what they are, which leaves the
 class-shaped name free for a pipeline class that wants it.
 
 There is one per operation rather than one per operation and architecture pair.
-The architecture travels as an argument, so a test that reads its own
-architecture at run time passes it straight through, and a fourth architecture
-adds no names here. What an architecture needs that is specific to it goes in
-the body of the factory, which is why these are functions rather than bound
-partials. See `README.md`, "When an architecture differs".
+The architecture travels as an argument, and it is the same
+:class:`~helpers.chip_architecture.ChipArchitecture` the harness hands out, so
+a test that reads its own architecture at run time passes it straight through.
+A fourth architecture adds no names here. What an architecture needs that is
+specific to it goes in the body of the factory, which is why these are
+functions rather than bound partials. See `README.md`, "When an architecture
+differs".
 """
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Callable, Mapping, Tuple
+from typing import Callable, Mapping, Tuple, Union
+
+from helpers.chip_architecture import ChipArchitecture
 
 from ..data_transfer_blocks import (
     BlackholeDataTransferBlocks,
@@ -43,8 +47,10 @@ from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden
 class ArchProfile:
     """What an operation needs to know about the architecture it runs on."""
 
-    #: Named in refusals, so they say which device rather than naming the op.
-    name: str
+    #: The same handle the harness hands out and the blocks already carry, not
+    #: a third spelling of the name. ``get_chip_architecture()`` returns one of
+    #: these, so a run-time architecture reaches :func:`get_golden` unchanged.
+    arch: ChipArchitecture
 
     #: The data-transfer blocks for this architecture. A callable, because the
     #: blocks are constructed per golden rather than shared.
@@ -53,10 +59,49 @@ class ArchProfile:
     #: than holding the unit, so the units stay private to that package.
     blocks: Callable[[], DataTransferBlocks]
 
+    @property
+    def name(self) -> str:
+        """The architecture's name as refusals spell it, the way L1Support does."""
+        return self.arch.name.capitalize()
 
-QUASAR = ArchProfile(name="Quasar", blocks=QuasarDataTransferBlocks)
-WORMHOLE = ArchProfile(name="Wormhole", blocks=WormholeDataTransferBlocks)
-BLACKHOLE = ArchProfile(name="Blackhole", blocks=BlackholeDataTransferBlocks)
+
+#: The profile for each architecture, keyed by the run-time handle.
+_PROFILES: Mapping[ChipArchitecture, ArchProfile] = {
+    ChipArchitecture.QUASAR: ArchProfile(
+        ChipArchitecture.QUASAR, QuasarDataTransferBlocks
+    ),
+    ChipArchitecture.WORMHOLE: ArchProfile(
+        ChipArchitecture.WORMHOLE, WormholeDataTransferBlocks
+    ),
+    ChipArchitecture.BLACKHOLE: ArchProfile(
+        ChipArchitecture.BLACKHOLE, BlackholeDataTransferBlocks
+    ),
+}
+
+QUASAR = _PROFILES[ChipArchitecture.QUASAR]
+WORMHOLE = _PROFILES[ChipArchitecture.WORMHOLE]
+BLACKHOLE = _PROFILES[ChipArchitecture.BLACKHOLE]
+
+#: Either handle, wherever this package takes an architecture.
+Arch = Union[ChipArchitecture, ArchProfile]
+
+
+def profile_for(arch: Arch) -> ArchProfile:
+    """The profile for `arch`, given either handle.
+
+    A test naming one architecture passes the constant above. A test that reads
+    its own architecture passes what ``get_chip_architecture()`` gave it. Both
+    arrive here and the rest of the package sees a profile either way.
+    """
+    if isinstance(arch, ArchProfile):
+        return arch
+    profile = _PROFILES.get(arch)
+    if profile is None:
+        raise ValueError(
+            f"{arch!r} is not an architecture this package models. It has "
+            f"{', '.join(member.name for member in _PROFILES)}."
+        )
+    return profile
 
 
 # One factory for every operation: the operation and the architecture are two
@@ -93,21 +138,23 @@ _PIPELINES: Mapping["Op", type] = {
 #: of them. This is a statement about validation, not about what the pipeline
 #: is capable of running: every pipeline will run anywhere and hand back
 #: numbers, which is exactly why an unchecked pair has to be refused here.
-_VALIDATED_ON: Mapping["Op", Tuple[ArchProfile, ...]] = {
-    Op.EltwiseBinaryReuseDest: (QUASAR,),
+_VALIDATED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
+    Op.EltwiseBinaryReuseDest: (ChipArchitecture.QUASAR,),
 }
 
 #: Where an architecture runs a different pipeline for the same operation,
 #: keyed by ``(op, arch)``. Empty today. A chain that diverges goes here rather
 #: than into a branch inside an operation, so the difference stays visible to
 #: anyone reading how goldens are made.
-_ARCH_PIPELINES: Mapping[Tuple["Op", ArchProfile], type] = {}
+_ARCH_PIPELINES: Mapping[Tuple["Op", ChipArchitecture], type] = {}
 
 
-def get_golden(op: "Op", arch: ArchProfile, *args, **kwargs) -> Golden:
+def get_golden(op: "Op", arch: Arch, *args, **kwargs) -> Golden:
     """The golden for `op` on `arch`, with the rest forwarded to the pipeline.
 
-    Every argument after `arch` belongs to the operation, so a matmul takes
+    `arch` is a ``ChipArchitecture`` or one of this module's profiles.
+
+    Every argument after it belongs to the operation, so a matmul takes
     ``math_fidelity`` and an element-wise binary takes ``operation`` and
     ``math_fidelity``. They are forwarded rather than restated, so each
     pipeline keeps one definition of its own arguments and their defaults, and
@@ -118,23 +165,27 @@ def get_golden(op: "Op", arch: ArchProfile, *args, **kwargs) -> Golden:
             f"{op!r} is not an operation this package models. It has "
             f"{', '.join(member.name for member in _PIPELINES)}."
         )
+    profile = profile_for(arch)
     archs = _VALIDATED_ON.get(op)
-    if archs is not None and arch not in archs:
+    if archs is not None and profile.arch not in archs:
+        checked = ", ".join(_PROFILES[a].name for a in archs)
         raise ValueError(
-            f"{op.name} has only been modelled and checked on "
-            f"{', '.join(a.name for a in archs)}, not on {arch.name}. The "
-            f"pipeline would run there and hand back numbers nobody has "
-            f"compared against a device, which is why this refuses instead."
+            f"{op.name} has only been modelled and checked on {checked}, not "
+            f"on {profile.name}. The pipeline would run there and hand back "
+            f"numbers nobody has compared against a device, which is why this "
+            f"refuses instead."
         )
-    pipeline = _ARCH_PIPELINES.get((op, arch), _PIPELINES[op])
-    return pipeline(*args, arch=arch, **kwargs)
+    pipeline = _ARCH_PIPELINES.get((op, profile.arch), _PIPELINES[op])
+    return pipeline(*args, arch=profile, **kwargs)
 
 
 __all__ = [
     "BLACKHOLE",
     "QUASAR",
     "WORMHOLE",
+    "Arch",
     "ArchProfile",
     "Op",
     "get_golden",
+    "profile_for",
 ]

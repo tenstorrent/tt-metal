@@ -50,7 +50,7 @@ from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
     # only borrowed for the annotation and never at run time.
-    from .arch import ArchProfile
+    from .arch import Arch
 
 
 @dataclass
@@ -137,21 +137,28 @@ class Golden:
 
     def __init__(
         self,
-        arch: Optional["ArchProfile"] = None,
+        arch: Optional["Arch"] = None,
         blocks: Optional[DataTransferBlocks] = None,
     ):
         """Bind the architecture this golden runs on.
 
-        `arch` says which blocks to use. Use one of the factories in
-        :mod:`.arch` rather than passing it by hand. `blocks` overrides the
-        profile's blocks, which a test uses to drive one architecture's op
-        through another's blocks.
+        `arch` says which blocks to use, as either a ``ChipArchitecture`` or
+        one of :mod:`.arch`'s profiles. Use the factories there rather than
+        passing it by hand. `blocks` overrides the profile's blocks, which a
+        test uses to drive one architecture's op through another's blocks.
         """
         if arch is None and blocks is None:
             raise TypeError(
                 f"{type(self).__name__} has no architecture. Build it with "
                 f"get_golden(op, arch, ...), or pass arch= / blocks= explicitly."
             )
+        if arch is not None:
+            # Imported here rather than at the top: arch imports this module to
+            # build its table of pipelines, so the dependency only runs one way
+            # until a golden is actually constructed.
+            from .arch import profile_for
+
+            arch = profile_for(arch)
         self.arch = arch
         self.blocks = blocks if blocks is not None else arch.blocks()
         #: The chain the most recent run built, and the format its Dest was

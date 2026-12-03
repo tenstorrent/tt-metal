@@ -87,7 +87,7 @@ def tilize_kwargs() -> dict:
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
     # only borrowed for the annotation and never at run time.
-    from ..arch import ArchProfile
+    from ..arch import Arch
 
 
 class MatmulGolden(Golden):
@@ -135,7 +135,7 @@ class MatmulGolden(Golden):
     def __init__(
         self,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
-        arch: Optional["ArchProfile"] = None,
+        arch: Optional["Arch"] = None,
         blocks=None,
     ):
         super().__init__(arch, blocks)

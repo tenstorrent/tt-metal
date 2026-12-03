@@ -17,7 +17,16 @@ pipeline classes are exported too, for a caller that wants to subclass one or
 to pass ``blocks=`` directly.
 """
 
-from .arch import BLACKHOLE, QUASAR, WORMHOLE, ArchProfile, Op, get_golden
+from .arch import (
+    BLACKHOLE,
+    QUASAR,
+    WORMHOLE,
+    Arch,
+    ArchProfile,
+    Op,
+    get_golden,
+    profile_for,
+)
 from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
 from .golden import Golden, OpConfig
 from .pipelines.datacopy import DataCopyGolden
@@ -29,7 +38,9 @@ __all__ = [
     "BLACKHOLE",
     "QUASAR",
     "WORMHOLE",
+    "Arch",
     "ArchProfile",
+    "profile_for",
     "Chain",
     "DataCopyGolden",
     "EltwiseBinaryGolden",
