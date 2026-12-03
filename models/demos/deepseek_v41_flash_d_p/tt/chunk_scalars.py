@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 
-WORDS = 128  # one 512 B page (state/pone_kern_to_trace.md 06:40Z): P 0-31 + 64-127, the store 32-63
+WORDS = 128  # one 512 B page (state/pone_kern_to_trace.md ~06:30Z): P 0-31 + 64-127, the store 32-63
 STORE_FIRST, STORE_END = 32, 64
 U32 = 0xFFFFFFFF
 
