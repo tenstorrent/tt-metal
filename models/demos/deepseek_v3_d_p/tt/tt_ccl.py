@@ -202,6 +202,8 @@ class TT_CCL:
         self.dispatch_fabric2d_buffers = {}
         # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
+        # ttnn.experimental.all_to_all_matmul's L1 resources, one per call signature; see get_all_to_all_matmul_resources.
+        self.all_to_all_matmul_resources = {}
 
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
         """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
@@ -249,6 +251,23 @@ class TT_CCL:
             resources = {"pairs": pairs, "next": 0}
             self.fused_rmsnorm_resources[key] = resources
         return resources
+
+    def get_all_to_all_matmul_resources(self, x, weight, **kwargs):
+        """ttnn.experimental.all_to_all_matmul_resources for a call with these arguments, made on its first use and
+        shared by every layer (their calls run one after another). Making them is refused inside a trace capture."""
+        ckc = kwargs.get("compute_kernel_config")
+        key = (
+            tuple(x.shape),
+            x.dtype,
+            str(x.memory_config()),
+            tuple(weight.shape),
+            weight.dtype,
+            tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "compute_kernel_config")),
+            ckc and (ckc.math_fidelity, ckc.fp32_dest_acc_en, ckc.math_approx_mode),
+        )
+        if key not in self.all_to_all_matmul_resources:
+            self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(x, weight, **kwargs)
+        return self.all_to_all_matmul_resources[key]
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for
