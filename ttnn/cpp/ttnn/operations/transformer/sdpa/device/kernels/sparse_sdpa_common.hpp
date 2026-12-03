@@ -185,18 +185,28 @@ constexpr uint32_t cap_blocks(uint32_t pages, uint32_t slot_bytes, uint32_t num_
     const uint32_t b = core_rows(pages, slot_bytes, num_cores, run) * num_cores / BLOCK;
     return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
 }
-// The staging cores' NoC coordinates in the reader's common runtime args: one 16-bit x | y << 8 per core, two per
-// word, in core order.
-constexpr uint16_t pack_xy(uint32_t x, uint32_t y) { return static_cast<uint16_t>(x | (y << 8)); }
-constexpr uint32_t xy_x(uint16_t xy) { return xy & 0xffu; }
-constexpr uint32_t xy_y(uint16_t xy) { return xy >> 8; }
-constexpr uint32_t xy_words(uint32_t num_cores) { return (num_cores + 1) / 2; }
+// The staging cores' NoC coordinates in the reader's common runtime args: one Xy (x | y << COORD_BITS) per core,
+// XY_PER_WORD per word, in core order.
+constexpr uint32_t COORD_BITS = 8;
+constexpr uint32_t COORD_MASK = (1u << COORD_BITS) - 1;
+using Xy = uint16_t;
+constexpr uint32_t XY_PER_WORD = sizeof(uint32_t) / sizeof(Xy);
+constexpr Xy pack_xy(uint32_t x, uint32_t y) { return static_cast<Xy>(x | (y << COORD_BITS)); }
+constexpr uint32_t xy_x(Xy xy) { return xy & COORD_MASK; }
+constexpr uint32_t xy_y(Xy xy) { return xy >> COORD_BITS; }
+constexpr uint32_t xy_words(uint32_t num_cores) { return (num_cores + XY_PER_WORD - 1) / XY_PER_WORD; }
+// Core i's packed coordinates, shifted to its place in word i / XY_PER_WORD.
+constexpr uint32_t xy_in_word(uint32_t i, uint32_t x, uint32_t y) {
+    return static_cast<uint32_t>(pack_xy(x, y)) << (sizeof(Xy) * 8 * (i % XY_PER_WORD));
+}
 // A NoC rectangle, corners (x0, y0) and (x1, y1), as one word (never 0: worker coordinates are not all 0).
 constexpr uint32_t pack_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
-    return x0 | (y0 << 8) | (x1 << 16) | (y1 << 24);
+    return x0 | (y0 << COORD_BITS) | (x1 << (2 * COORD_BITS)) | (y1 << (3 * COORD_BITS));
 }
 // pack_rect's field i: x0, y0, x1, y1.
-constexpr uint32_t rect_field(uint32_t rect, uint32_t i) { return (rect >> (8 * i)) & 0xffu; }
+constexpr uint32_t rect_field(uint32_t rect, uint32_t i) { return (rect >> (COORD_BITS * i)) & COORD_MASK; }
+// The reader and the writer copy alternate runs of the staged blocks.
+constexpr uint32_t COPY_RISCS = 2;
 constexpr uint32_t SAMPLES_SEMAPHORE_ID = 1;  // core 0: samplers whose samples landed
 constexpr uint32_t STAGED_SEMAPHORE_ID = 2;   // core 0: cores whose copy landed
 constexpr uint32_t WRITER_SEMAPHORE_ID = 3;   // local: the writer's runs landed

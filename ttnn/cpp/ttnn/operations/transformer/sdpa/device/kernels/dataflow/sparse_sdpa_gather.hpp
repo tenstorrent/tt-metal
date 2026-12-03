@@ -202,8 +202,8 @@ struct KvStage {
     static inline uint8_t table[kv_stage::MAX_BLOCKS];
     static inline uint32_t coord[NumCores > 0 ? NumCores : 1];  // NOC_TARG_ADDR_COORDINATE value of each core
 
-    // xy: each core's NoC coordinates, x | y << 8 (kv_stage::pack_xy), in core order.
-    static FORCE_INLINE void init_coords(const uint16_t* xy) {
+    // xy: each core's NoC coordinates (kv_stage::pack_xy), in core order.
+    static FORCE_INLINE void init_coords(const kv_stage::Xy* xy) {
         for (uint32_t c = 0; c < NumCores; ++c) {
             coord[c] = noc_coord_of(get_noc_addr(kv_stage::xy_x(xy[c]), kv_stage::xy_y(xy[c]), 0));
         }
@@ -460,8 +460,9 @@ struct BlockPlan {
         if (nseen == 0) {
             return 0;
         }
-        const uint32_t pct_scale = (100u << 16) / total;  // coverage % = (covered * pct_scale) >> 16
-        uint32_t best_cost = tuning::MISS_COST * tuning::KNEE_PCT, best_level = LEVELS, best_blocks = 0;
+        // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division.
+        const uint32_t knee = tuning::KNEE_PCT * total;
+        uint32_t best_cost = tuning::MISS_COST * knee, best_level = LEVELS, best_blocks = 0;
         uint32_t taken = 0, covered = 0;
         for (uint32_t v = LEVELS - 1; v >= 1 && taken < CapBlocks; --v) {
             const uint32_t take = level[v] < CapBlocks - taken ? level[v] : CapBlocks - taken;
@@ -470,9 +471,10 @@ struct BlockPlan {
             }
             taken += take;
             covered += take * v;  // the top level undercounts its hotter blocks: coverage errs low
-            const uint32_t cov = (covered * pct_scale) >> 16;
-            const uint32_t miss = cov < tuning::KNEE_PCT ? tuning::KNEE_PCT - cov : 0;
-            const uint32_t cost = tuning::COPY_COST_PER_1K * taken * kv_stage::BLOCK / 1024 + tuning::MISS_COST * miss;
+            const uint32_t cov = covered * 100;
+            const uint32_t miss = cov < knee ? knee - cov : 0;
+            const uint32_t cost =
+                tuning::COPY_COST_PER_1K * taken * kv_stage::BLOCK / 1024 * total + tuning::MISS_COST * miss;
             if (cost < best_cost) {
                 best_cost = cost, best_level = v, best_blocks = taken;
             }
@@ -513,7 +515,7 @@ FORCE_INLINE void stage_copy_runs(
     constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, RUN_BYTES = RUN * Stage::SLOT_BYTES;
     constexpr uint32_t NumBanks = GROUP / RUN;
     const uint32_t runs = staged * kv_stage::BLOCK / RUN;
-    for (uint32_t lu = parity; lu * NumCores + core < runs; lu += 2) {
+    for (uint32_t lu = parity; lu * NumCores + core < runs; lu += kv_stage::COPY_RISCS) {
         const uint32_t u = lu * NumCores + core;
         const uint32_t w = (u / NumBanks) * GROUP + u % NumBanks;  // first staged row of the run
         const uint32_t n = (static_cast<uint32_t>(list[w >> tuning::BLOCK_SHIFT]) << tuning::BLOCK_SHIFT) |

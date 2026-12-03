@@ -603,13 +603,17 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), reader_crt.begin(), reader_crt.end());
     writer_desc.common_runtime_args.insert(writer_desc.common_runtime_args.end(), writer_crt.begin(), writer_crt.end());
     if (stage_pages > 0) {
-        // The reader gets the staging cores' NoC coordinates (kv_stage::pack_xy, two per word), in core order, after
-        // the accessor args (the writer reads them there).
-        std::vector<uint32_t> xy_words(::sparse_sdpa::kv_stage::xy_words(num_cores), 0);
+        // The reader gets the staging cores' NoC coordinates (kv_stage::pack_xy), in core order, after the accessor
+        // args (the writer reads them there).
+        namespace ks = ::sparse_sdpa::kv_stage;
+        std::vector<uint32_t> xy_words(ks::xy_words(num_cores), 0);
         for (uint32_t i = 0; i < num_cores; ++i) {
             const auto xy = device->worker_core_from_logical_core(cores[i]);
-            TT_FATAL(xy.x < 256 && xy.y < 256, "sparse_sdpa staging packs NoC coordinates in 8 bits");
-            xy_words[i / 2] |= static_cast<uint32_t>(::sparse_sdpa::kv_stage::pack_xy(xy.x, xy.y)) << (16 * (i % 2));
+            TT_FATAL(
+                xy.x <= ks::COORD_MASK && xy.y <= ks::COORD_MASK,
+                "sparse_sdpa staging packs NoC coordinates in {} bits",
+                ks::COORD_BITS);
+            xy_words[i / ks::XY_PER_WORD] |= ks::xy_in_word(i, xy.x, xy.y);
         }
         reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), xy_words.begin(), xy_words.end());
     }

@@ -219,7 +219,7 @@ void kernel_main() {
                 // The staged gathers read other cores' copies: their coordinates, from the reader's common args (the
                 // reader left their address in the scratch slot before LIVE).
                 sparse_sdpa::wait_sem_at_least(get_semaphore(ks::LIVE_SEMAPHORE_ID), 1);
-                Stage::init_coords(reinterpret_cast<const uint16_t*>(
+                Stage::init_coords(reinterpret_cast<const ks::Xy*>(
                     *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(meta + ks::scratch_offset(stage_num_cores))));
             }
             stage.rows = staged * ks::BLOCK;

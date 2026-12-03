@@ -161,7 +161,7 @@ void kernel_main() {
             volatile tt_l1_ptr ks::BlockId* list = reinterpret_cast<volatile tt_l1_ptr ks::BlockId*>(list_l1);
             stage.slots = meta + ks::meta_bytes(stage_num_cores);
             const uint32_t xy_l1 = get_common_arg_addr(stage_xy_arg);
-            Stage::init_coords(reinterpret_cast<const uint16_t*>(xy_l1));
+            Stage::init_coords(reinterpret_cast<const ks::Xy*>(xy_l1));
             const uint64_t core0 = sparse_sdpa::noc_addr_at(Stage::coord[0], 0);
             if (core % sparse_sdpa::tuning::SAMPLER_STRIDE == 0) {
                 const uint32_t scratch = meta + ks::scratch_offset(stage_num_cores);
