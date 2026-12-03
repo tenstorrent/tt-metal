@@ -655,6 +655,35 @@ def test_expert_kernel_l1_cache(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(300)
+def test_nanwatch_diag(mesh_device):
+    """MAGI2_NANWATCH's report with the second check and the reduce-scatter rows: a NaN planted in one row is found
+    by both checks."""
+    x = torch.randn(1, 3, 64, 256)
+    x[0, 1, 5, 7] = float("nan")
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    mask = ttnn.from_torch(torch.ones(1, 3, 64, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    saved = dict(tm.NAN_WATCH)
+    tm.NAN_WATCH.update(on=True, items=[])
+    logs = []
+    handle = logger.add(lambda m: logs.append(str(m)), level="INFO")
+    try:
+        tm.NAN_WATCH["items"].append([tm._nonfinite_rows(t), tm._nonfinite_rows(t), tm._slots_per_row(mask), 64,
+                                      tm._nan_rows_mul0(t)])  # fmt: skip
+        tm.NAN_WATCH["items"][-1].append(tm._nonfinite_rows(t))
+        tm.nanwatch_report("test")
+    finally:
+        logger.remove(handle)
+        tm.NAN_WATCH.clear()
+        tm.NAN_WATCH.update(saved)
+    logger.info(f"NANWATCH DIAG TEST: {logs}")
+    n_dev = mesh_device.get_num_devices()
+    assert any(f"(0, {n_dev}, {n_dev}, {n_dev}, {n_dev})" in m for m in logs), logs
+
+
+@GALAXY
+@pytest.mark.timeout(300)
 def test_canary_diag(mesh_device):
     """MAGI2_CANARY's helpers run: canaries allocated, one written on purpose is reported, the others are not."""
     saved = dict(tm.CANARY)

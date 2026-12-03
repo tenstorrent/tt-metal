@@ -145,6 +145,13 @@ def _nonfinite_rows(t: ttnn.Tensor) -> ttnn.Tensor:
     return ttnn.sum(bad, dim=3, keepdim=True)
 
 
+def _nan_rows_mul0(t: ttnn.Tensor) -> ttnn.Tensor:
+    """A second, independent non-finite row check (a35): per row sum of t * 0 (non-finite values give NaN, finite
+    rows 0), [1, 1, R', 1] fp32; for telling real non-finite values from artifacts of one check."""
+    t = ttnn.reshape(t, [1, 1, t.shape[-2] * (t.shape[1] if len(t.shape) == 4 else 1), t.shape[-1]])
+    return ttnn.sum(ttnn.multiply(ttnn.typecast(t, ttnn.float32), 0.0), dim=3, keepdim=True)
+
+
 def _slots_per_row(mask: ttnn.Tensor) -> ttnn.Tensor:
     """mask [1, hl, n, ec] -> [1, 1, hl * n, 1] fp32: this device's routed experts per (head, token)."""
     m = ttnn.sum(ttnn.typecast(mask, ttnn.float32) if mask.dtype != ttnn.float32 else mask, dim=3, keepdim=True)
@@ -159,11 +166,17 @@ def nanwatch_report(label: str) -> None:
         return
     host = lambda s: [ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(s)]  # noqa: E731
     summary, details = [], []
-    for i, (xr, orow, slots, n) in enumerate(items):
+    for i, (xr, orow, slots, n, *more) in enumerate(items):
         xs, os_ = host(xr), host(orow)
         dx = [d for d, v in enumerate(xs) if v.gt(0).any()]
         do = [d for d, v in enumerate(os_) if v.gt(0).any()]
-        summary.append((i, len(dx), len(do)))
+        if more:  # a35: second check of the output (t * 0), and the reduce-scatter's output rows
+            o2, rs = host(more[0]), host(more[1])
+            do2 = [d for d, v in enumerate(o2) if (~torch.isfinite(v)).any()]
+            drs = [d for d, v in enumerate(rs) if v.gt(0).any()]
+            summary.append((i, len(dx), len(do), len(do2), len(drs)))
+        else:
+            summary.append((i, len(dx), len(do)))
         if do and len(details) < 6:
             sl = host(slots)
             for d in do[:3]:
@@ -173,9 +186,10 @@ def nanwatch_report(label: str) -> None:
                                     first=list(zip(hd[:8], tk[:8])), token_min=min(tk), token_max=max(tk),
                                     slots=[int(sl[d][r]) for r in bad[:8].tolist()],
                                     bad_rows_unrouted=int((sl[d][bad] == 0).sum()), n=n))  # fmt: skip
-    bad_calls = [s for s in summary if s[1] or s[2]]
+    bad_calls = [s for s in summary if any(s[1:])]
     logger.info(f"NANWATCH {label}: {len(summary)} MoE calls; (call, devices with non-finite x, devices with "
-                f"non-finite out): {bad_calls[:16]}")  # fmt: skip
+                f"non-finite out[, by the second check, devices with non-finite reduce-scatter output]): "
+                f"{bad_calls[:16]}")  # fmt: skip
     for dd in details:
         logger.info(f"NANWATCH {label} detail: {dd}")
 # mHC statistics of the streams (row sum of squares + the projection to the 24 coefficients) as one split-K
@@ -1333,11 +1347,13 @@ class CoreMultiHeadMoE(Module):
             combined = self._fused_experts(x_all, wl, mask)
             _canary("routed", wl.device())
             if NAN_WATCH["on"]:
-                NAN_WATCH["items"].append((_nonfinite_rows(x_all), _nonfinite_rows(combined), _slots_per_row(mask),
-                                           x_all.shape[2]))  # fmt: skip
+                NAN_WATCH["items"].append([_nonfinite_rows(x_all), _nonfinite_rows(combined), _slots_per_row(mask),
+                                           x_all.shape[2], _nan_rows_mul0(combined)])  # fmt: skip
             if sec:
                 sec.mark("combine")
             out = lay.ccl_manager.reduce_scatter(combined, dim=2, mesh_axis=lay.sp_axis)  # [1, hl, R, d]
+            if NAN_WATCH["on"]:
+                NAN_WATCH["items"][-1].append(_nonfinite_rows(out))
             _canary("reduce_scatter", wl.device())
             CANARY["calls"] += int(CANARY["on"])
             if sec:
