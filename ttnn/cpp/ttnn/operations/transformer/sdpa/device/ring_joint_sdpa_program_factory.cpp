@@ -1944,8 +1944,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     TT_ASSERT(args.kv_stripe_split == 1 || !fp32_dest_acc_en);
     TT_FATAL(
         !kv_pad_rotation_enabled || !fp32_dest_acc_en,
-        "kv_actual_isl requires the ring-joint streaming compute path; the compute_common.hpp path selected by "
-        "fp32_dest_acc_en=true is not supported.");
+        "kv_actual_isl requires fp32_dest_acc_en=false (not supported with streaming_fp32_dest)");
 
     // Sharded joint with a padded tail (logical_l < padded L) needs the reader to skip joint K chunks
     // beyond the real tail. That skip is mirrored only in the streaming compute path (sdpa_ring_v2);
@@ -1953,13 +1952,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // reader never pushed. Require streaming rather than risk a deadlock.
     TT_FATAL(
         !(joint_is_sharded && logical_l < L) || !fp32_dest_acc_en,
-        "Sharded joint with a padded joint tail (logical_l {} < padded L {}) requires the streaming compute "
-        "path (set fp32_dest_acc_en=false)",
+        "Sharded joint with a padded joint tail (logical_l {} < padded L {}) requires fp32_dest_acc_en=false (not "
+        "supported with streaming_fp32_dest)",
         logical_l,
         L);
     TT_FATAL(
         !fp32_dest_acc_en || !v_shares_k_buffer,
-        "Latent-V ring attention is implemented only for streaming compute (fp32_dest_acc_en must be false)");
+        "Latent-V ring attention requires fp32_dest_acc_en=false (not supported with streaming_fp32_dest)");
     log_debug(
         tt::LogOp,
         "use_streaming_compute: {} (is_causal={}, Sq_chunk_t={}, Sk_chunk_t={}, sbh={}, sbw={})",
@@ -2520,7 +2519,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
     if (args.program_config.has_value() && args.program_config->matmul_math_fidelity.has_value()) {
-        TT_FATAL(!fp32_dest_acc_en, "matmul_math_fidelity needs the streaming compute path (fp32_dest_acc_en=false)");
+        TT_FATAL(
+            !fp32_dest_acc_en,
+            "matmul_math_fidelity requires fp32_dest_acc_en=false (not supported with streaming_fp32_dest)");
         defines["SDPA_MATMUL_FIDELITY"] =
             std::to_string(static_cast<uint32_t>(*args.program_config->matmul_math_fidelity));
     }

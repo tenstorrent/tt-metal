@@ -5728,95 +5728,119 @@ def test_ring_joint_attention_sdpa_streaming_fp32_dest_determinism(model_name):
     )
 
 
-def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
-    """ccl_row_sdpa_start_x also runs SDPA on the CCL row's cores that the all-gather leaves free. Only the core each
-    (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte. A start column inside
-    the all-gather's cores is refused."""
-    mesh_config = MESH_CONFIG
-    model = MODEL_CONFIGS["wan2_2_1xGLX"]
+def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
+    """wan2_2 inputs on the runtime's mesh; returns run(**program_config_kwargs) -> output and the reference. Every call
+    uploads Q / K / V again, so a repeated call is a program-cache hit with new buffers."""
     assert not model.is_causal and not model.is_balanced
+    mesh_device = runtime.mesh_device
     nhq, nhk, nhv = scaled_model_heads_for_mesh(model, mesh_config)
     sq = model.seq_len * mesh_config.sp_size
     q_chunk_size, k_chunk_size = get_model_qk_configs(model)[0]
-    runtime = open_ring_joint_sdpa_runtime(mesh_config)
-    try:
-        mesh_device = runtime.mesh_device
-        full_grid = mesh_device.compute_with_storage_grid_size()
-        grid = (full_grid.x, full_grid.y - 1)
-        torch.manual_seed(1234)
-        Q = torch.randn(BATCH_SIZE, nhq, sq, model.d_q)
-        K = torch.randn(BATCH_SIZE, nhk, sq, model.d_k)
-        V = torch.randn(BATCH_SIZE, nhv, sq, model.d_v)
+    full_grid = mesh_device.compute_with_storage_grid_size()
+    grid = (full_grid.x, full_grid.y - 1)
+    torch.manual_seed(1234)
+    Q = torch.randn(BATCH_SIZE, nhq, sq, model.d_q)
+    K = torch.randn(BATCH_SIZE, nhk, sq, model.d_k)
+    V = torch.randn(BATCH_SIZE, nhv, sq, model.d_v)
 
-        dims = [None, None]
-        dims[runtime.sp_axis] = 2
-        gathered_dims = [None, None]
-        if mesh_config.tp_size > 1:
-            dims[runtime.tp_axis] = 1
-            gathered_dims[runtime.tp_axis] = 1
+    dims = [None, None]
+    dims[runtime.sp_axis] = 2
+    gathered_dims = [None, None]
+    if mesh_config.tp_size > 1:
+        dims[runtime.tp_axis] = 1
+        gathered_dims[runtime.tp_axis] = 1
 
-        def to_device(t, dtype, shard_dims):
-            return ttnn.from_torch(
-                t,
-                dtype=dtype,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh_device,
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
-            )
+    def to_device(t, dtype, shard_dims):
+        return ttnn.from_torch(
+            t,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+        )
 
+    p_buf_k = to_device(torch.zeros_like(K), model.kv_dtype, gathered_dims)
+    p_buf_v = to_device(torch.zeros_like(V), model.kv_dtype, gathered_dims)
+    fence_persistent_buffers(mesh_device)
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims]))
+
+    def run(**config):
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+            **config,
+        )
         tt_q = to_device(Q, model.q_dtype, dims)
         tt_k = to_device(K, model.kv_dtype, dims)
         tt_v = to_device(V, model.kv_dtype, dims)
-        p_buf_k = to_device(torch.zeros_like(K), model.kv_dtype, gathered_dims)
-        p_buf_v = to_device(torch.zeros_like(V), model.kv_dtype, gathered_dims)
-        fence_persistent_buffers(mesh_device)
-        composer = ttnn.create_mesh_composer(
-            mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims])
+        tt_out = call_sdpa(
+            tt_q,
+            tt_k,
+            tt_v,
+            sq,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=p_buf_k,
+            p_buf_v=p_buf_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=None,
+            ccl_core_grid_offset=(0, grid[1]),
         )
+        return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
 
-        def run(ccl_row_sdpa_start_x):
-            program_config = ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=grid,
-                q_chunk_size=q_chunk_size,
-                k_chunk_size=k_chunk_size,
-                exp_approx_mode=False,
-                ccl_row_sdpa_start_x=ccl_row_sdpa_start_x,
-            )
-            tt_out = call_sdpa(
-                tt_q,
-                tt_k,
-                tt_v,
-                sq,
-                is_causal=False,
-                is_balanced=False,
-                p_buf_k=p_buf_k,
-                p_buf_v=p_buf_v,
-                program_config=program_config,
-                compute_kernel_config=runtime.compute_kernel_config,
-                ccl_semaphore_handles=runtime.ccl_semaphore_handles,
-                num_links=runtime.num_links,
-                sp_axis=runtime.sp_axis,
-                mesh_device=mesh_device,
-                topology=runtime.topology,
-                worker_sub_device_id=runtime.worker_sub_device_id,
-                ccl_column=None,
-                ccl_core_grid_offset=(0, grid[1]),
-            )
-            return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
+    return run, torch_sdpa_reference(Q, K, V, is_causal=False)
 
+
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(model_name):
+    """With fp32 dest, streaming_fp32_dest changes the compute path: same inputs, different bytes (the streaming path
+    packs a bf16 score block), both at the fp32-dest thresholds, the streaming error no worse than the legacy one."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=True)
+    try:
+        run, reference = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, MODEL_CONFIGS[model_name])
+        legacy = run()
+        streaming = run(streaming_fp32_dest=True)
+        _, legacy_rmse = assert_pcc_rmse(
+            reference, legacy, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "legacy fp32 dest"
+        )
+        _, streaming_rmse = assert_pcc_rmse(
+            reference, streaming, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "streaming_fp32_dest"
+        )
+        assert not torch.equal(legacy, streaming), "streaming_fp32_dest gave the legacy path's bytes"
+        assert streaming_rmse <= legacy_rmse * 1.05, f"streaming RMSE {streaming_rmse} vs legacy {legacy_rmse}"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
+    """ccl_row_sdpa_start_x also runs SDPA on the CCL row's cores that the all-gather leaves free. Only the core each
+    (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte, also on a program-cache hit
+    with new buffers (the hit path patches the CCL row's cores too). A start column inside the all-gather's cores is
+    refused."""
+    model = MODEL_CONFIGS["wan2_2_1xGLX"]
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run, reference = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, model)
         all_gather_cores = 2 * runtime.num_links
-        rectangle = run(None)
-        with_ccl_row = run(all_gather_cores)
-        assert_pcc_rmse(
-            torch_sdpa_reference(Q, K, V, is_causal=False),
-            rectangle,
-            DEFAULT_PCC_THRESHOLD,
-            DEFAULT_RMSE_THRESHOLD,
-            "rectangle",
-        )
+        rectangle = run()
+        assert_pcc_rmse(reference, rectangle, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "rectangle")
+        entries = runtime.mesh_device.num_program_cache_entries()
+        with_ccl_row = run(ccl_row_sdpa_start_x=all_gather_cores)
+        assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL row did not get its own program"
         assert torch.equal(rectangle, with_ccl_row), "the CCL row's cores changed the output"
+        assert torch.equal(rectangle, run(ccl_row_sdpa_start_x=all_gather_cores)), "the CCL-row cache hit differs"
+        assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL-row call missed the cache"
         with expect_error(RuntimeError, "ccl_row_sdpa_start_x"):
-            run(all_gather_cores - 1)
+            run(ccl_row_sdpa_start_x=all_gather_cores - 1)
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
