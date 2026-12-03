@@ -1625,6 +1625,13 @@ void unclaim_kernel_build(size_t kernel_hash) {
     }
 }
 
+QueuedBuildState queued_build_state(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    const auto it = queue.entries.find(kernel_hash);
+    return it == queue.entries.end() ? QueuedBuildState::NotListed : it->second.state;
+}
+
 namespace {
 std::vector<std::shared_ptr<const KernelBuildJob>> take_listed() {
     auto& queue = queued_builds();
@@ -1643,6 +1650,21 @@ std::vector<std::shared_ptr<const KernelBuildJob>> take_listed() {
     return jobs;
 }
 }  // namespace
+
+std::vector<KernelBuildJob> take_listed_kernel_builds() {
+    std::vector<KernelBuildJob> jobs;
+    for (const auto& job : take_listed()) {
+        jobs.push_back(*job);
+    }
+    return jobs;
+}
+
+void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error, bool built_here) {
+    TT_ASSERT(
+        state == QueuedBuildState::Built || state == QueuedBuildState::Failed || state == QueuedBuildState::Dropped);
+    QueuedBuildsResult stage;
+    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, first_error_line(error));
+}
 
 QueuedBuildsResult build_queued_kernels(bool drop_listed) {
     QueuedBuildsResult stage;

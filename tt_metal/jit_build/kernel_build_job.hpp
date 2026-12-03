@@ -55,10 +55,17 @@ struct QueuedBuildsResult {
 bool claim_kernel_build(size_t kernel_hash);
 void list_kernel_build(KernelBuildJob job);
 void unclaim_kernel_build(size_t kernel_hash);
+QueuedBuildState queued_build_state(size_t kernel_hash);
 
 // The build stage: builds every listed job (or drops them with drop_listed) and returns what this call did when the
 // last one has ended. It never throws: a job that fails is counted and named in the result, with a warning in the log.
 QueuedBuildsResult build_queued_kernels(bool drop_listed = false);
+// For a stage that builds the jobs by other means (the remote compile server): takes every listed job, which is
+// then Building, and reports each one's end.
+std::vector<KernelBuildJob> take_listed_kernel_builds();
+// With state Built, built_here says whether this stage built the kernel (counted as built) or found it (present).
+void end_kernel_build(
+    const KernelBuildJob& job, QueuedBuildState state, const std::string& error = {}, bool built_here = true);
 // What the stages of this process have done so far. Does not wait and does not build.
 QueuedBuildsResult queued_builds_result();
 // How many jobs are listed and not built yet.
