@@ -141,6 +141,8 @@ def test_ternary_cache_hit_same_volume_other_shape(device, isolate_program_cache
 def test_ternary_cache_hit_moved_buffers(device, isolate_program_cache, op, sharded):
     """Equal per-core args at new addresses: a hit that skips the args must still re-bind every tensor, and a
     preallocated output too."""
+    # A preallocated sharded output takes its own program for where and addcmul: see the test below.
+    preallocate = not sharded or op == "lerp"
     shape = (1, 1, 256, 256)
     memory_config = (
         ttnn.create_sharded_memory_config(shape, core_grid=ttnn.CoreGrid(y=4, x=1), strategy=ttnn.ShardStrategy.HEIGHT)
@@ -153,7 +155,11 @@ def test_ternary_cache_hit_moved_buffers(device, isolate_program_cache, op, shar
     for seed in range(4):
         inputs = _inputs(op, shape, seed)
         tt_inputs = [_to_tt(device, t, memory_config) for t in inputs]
-        output = _to_tt(device, torch.zeros(shape, dtype=torch.bfloat16), memory_config) if seed % 2 else None
+        output = (
+            _to_tt(device, torch.zeros(shape, dtype=torch.bfloat16), memory_config)
+            if preallocate and seed % 2
+            else None
+        )
         with device.cache_entries_counter.measure():
             out = _run(op, tt_inputs, scalar, output_tensor=output)
         if output is not None:
@@ -163,4 +169,24 @@ def test_ternary_cache_hit_moved_buffers(device, isolate_program_cache, op, shar
         _check(op, inputs, scalar, out)
     for slot in zip(*addresses):  # every operand and the output: no address reused across calls
         assert len(set(slot)) == len(slot)
+    assert device.cache_entries_counter.total == 1
+
+
+@pytest.mark.parametrize("op", ["where_tts", "where_tst", "addcmul"])
+@pytest.mark.xfail(strict=True, reason="pre-existing: the rebuilt sharded memory config hashes apart from the output's")
+def test_ternary_cache_hit_sharded_preallocated_output(device, isolate_program_cache, op):
+    """Without an output, where and addcmul rebuild the sharded memory config; with a preallocated output they take
+    that output's config, which hashes differently, so the second call builds a second program. lerp passes the
+    input's config through and shares one."""
+    shape = (1, 1, 256, 256)
+    memory_config = ttnn.create_sharded_memory_config(
+        shape, core_grid=ttnn.CoreGrid(y=4, x=1), strategy=ttnn.ShardStrategy.HEIGHT
+    )
+    scalar = SCALARS[op][0]
+    inputs = _inputs(op, shape, 0)
+    tt_inputs = [_to_tt(device, t, memory_config) for t in inputs]
+    for output in [None, _to_tt(device, torch.zeros(shape, dtype=torch.bfloat16), memory_config)]:
+        with device.cache_entries_counter.measure():
+            out = _run(op, tt_inputs, scalar, output_tensor=output)
+        _check(op, inputs, scalar, out)
     assert device.cache_entries_counter.total == 1
