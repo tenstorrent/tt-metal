@@ -2075,6 +2075,21 @@ class TtWindowAttention:
                 kv_window=window,
                 max_grid=max_grid(),
             )
+        if window is not None and table.dtype == ttnn.fp8_e4m3:  # pone D2 (PONE_KV_FP8 view): raw fp8 history rows
+            # (rel7's pool format) + the bf16 window, the sdpa fork's KV_WINDOW_FP8 (fp8 tilized to bf16 exactly)
+            return ttnn.bringup.sparse_sdpa(
+                q_rm,
+                table,
+                index,
+                self.d,
+                kv_format=ttnn.bringup.SparseKVFormat.FP8_E4M3,
+                scale=1.0,
+                k_chunk_size=SDPA_K_CHUNK,
+                compute_kernel_config=self.ckc,
+                attention_sink=self.sink,
+                kv_window=window,
+                max_grid=max_grid(),
+            )
         if window is not None:  # CKV_FORMAT=bfp4_rows: bfloat4_b row records + the window, bf16 rows or bfloat8_b
             # blocks (WINDOW_KV_FORMAT) (sdpa fork ROW_BFP4)
             return ttnn.bringup.sparse_sdpa(
