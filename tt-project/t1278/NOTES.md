@@ -116,3 +116,39 @@ Grain (new and old join minus float join, luma, the 12 fade frames of 3 seams):
   three windows, no pattern, no seam. The |difference| x 64 strips of new and old look alike (single-level
   dots, new denser), no repeated pattern from frame to frame. Only the x128 mean-signed panel of the still box
   shows a finer salt-and-pepper texture for new than for old. Not a visible grain; reported, as the spec asks.
+
+## Step 3b check: other threshold patterns (15:45 PST) - the miss is not the luck of seed 0
+`seeds1278.py <tree> 1 2 3` (rows-3b-seeds.json): the same join with the pattern drawn from seeds 1, 2, 3.
+No seed is picked by its result; the commit keeps seed 0. Lossless frames 0-68, t0 9, against L.cpu:
+
+| seed | leaves phase 3 | grid phase 3 | text phase 3 | leaves R17 | grid R17 |
+|---|---|---|---|---|---|
+| 0 (the commit) | 1.058 (+0.061) | 1.059 (+0.057) | 0.996 (+0.031) | 1.725 (-0.006) | 2.019 (-0.015) |
+| 1 | 1.055 (+0.058) | 1.064 (+0.062) | 0.992 (+0.027) | 1.722 (-0.009) | 2.020 (-0.014) |
+| 2 | 1.057 (+0.060) | 1.060 (+0.058) | 0.994 (+0.029) | 1.724 (-0.007) | 2.023 (-0.011) |
+| 3 | 1.057 (+0.060) | 1.056 (+0.054) | 0.996 (+0.031) | 1.725 (-0.006) | 2.022 (-0.012) |
+
+All four read +0.054 to +0.062 at phase 3 in leaves and grid: the rest is what any 8-bit fade of 8-bit
+chunks leaves (rounding twice), not this pattern.
+
+## Steps 4-6: not run (decided 15:46 PST)
+- Step 3b missed its line, and the spec says: "If a test misses: land nothing and return the numbers as a
+  proposal." So there is no landing head for step 5's "device test on the exact landing head".
+- The line was not free either: at 15:37 PST the blx04 broker showed job 527 (task 1277) running and jobs 528
+  and 529 of task 1253 queued, with task 1253's chains e and f alive. The line rule forbids a submit then.
+- No device rule was written, no device clip of this head exists, no job was submitted: 0 jobs, 0 box-minutes.
+- Nothing landed, no note to sulphur. Code commit 7a2733604bfa stays on branch
+  ttp/t1278-fix-the-device-s-8-bit-chunk-join-puts-t as the proposal.
+
+## Proposal (for the coordinator)
+A. Land 7a2733604bfa with the line it reaches: phase 3 within 0.07 of the float join (it reads +0.061 leaves,
+   +0.057 grid, from +0.296 and +0.346 with the old fade: about a fifth of the addition is left), R17 within
+   0.05. Before the landing: the device test of step 5 on the landing head (one blx04 job, job 366's request
+   and noise), rule written first. The device's own frames read 0.03-0.04 lower at phase 3 than the CPU redo of
+   the old join, so the device clip may read near +0.02 to +0.03; untested.
+B. For "within 0.05" on the saved decodes, the overlap frames must be blended before they are rounded to
+   8 bits: either the device hands the 10 overlap frames of each 28-frame clip to the host with more than
+   8 bits, or the device blends them itself before its YUV conversion. Both change the device side of the
+   decode and add work per chunk; not this task's change.
+The change in A adds one float add of a per-pixel pattern per fade frame on the host (5 of every 17 frames),
+in the scratch frames the fade already uses. No time was measured.
