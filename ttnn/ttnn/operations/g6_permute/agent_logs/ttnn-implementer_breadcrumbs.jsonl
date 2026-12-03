@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"test_permute.py::test_permute_on_4D_tensor_with_smaller_tuple_size via g6_permute_shim + test_dims_length_mismatch_like_ttnn","details":"ttnn.permute raises RuntimeError for len(dims)!=rank; g6 raises same; 0 refusals","ts":"2026-12-03T18:13:34+01:00"}

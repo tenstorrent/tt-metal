@@ -179,7 +179,7 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
 **Outcome**: `test_flux_noc_trid_hygiene.py` resolved each FLUX form's op as `ttnn.operations.g6_<op>` and failed with `ModuleNotFoundError` when that sibling g6 op is absent from this tree (`g6_fill`, `g6_concat`, ...) or only partly present (`g6_pad.py` / `g6_unsqueeze.py` without their descriptor modules). It now finds `g6_<op>` in the package or its same-name submodule, and skips forms whose op is absent or partial here. The `permute` form still runs and is never skipped. Result: 42 passed, 34 skipped. Full golden suite 39/39.
 
 
-### [ ] Refinement 9 — g6_permute takes a dims list shorter than the tensor rank (last 2 refused calls of ttnn's own tests)
+### [x] Refinement 9 — g6_permute takes a dims list shorter than the tensor rank (last 2 refused calls of ttnn's own tests)
 
 **Type**: feature
 
@@ -188,3 +188,5 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
 **Task**: find the ttnn tests that call `ttnn.permute` with a dims list whose length differs from the tensor rank (search `tests/ttnn/unit_tests/operations/**` for permute calls whose dims have fewer entries than the input rank), work out from the tests exactly what ttnn returns for them (values, shape, padded shape, dtype, layout, memory config), and make `g6_permute` return the same with its own program. Add the forms to `test_g6_permute_ttnn_calls.py`. Do not call `ttnn.permute` or any other native ttnn op.
 
 **Done when**: those forms are in `test_g6_permute_ttnn_calls.py` and pass against `ttnn.permute`'s output; the golden suite and unit tests of `g6_permute` pass on healthy chips; no case that is faster than stock today becomes slower; `grep -n "ttnn.permute(" ttnn/ttnn/operations/g6_permute/*.py` finds no call.
+
+**Outcome**: the premise does not hold on this tree: `ttnn.permute` does not answer these calls. On a rank-4 tensor with dims `(0, 1, 2)` it raises `RuntimeError` (TT_FATAL `input_rank == dims.size()`, "The number of dimensions in the tensor input does not match the length of the desired ordering") for bf16 / int32 in ROW_MAJOR and TILE (probe_*.py under the unit-test `probes/`). The two calls are `test_permute.py::test_permute_on_4D_tensor_with_smaller_tuple_size[bf16, int32]`, which *expect* that error. `g6_permute` already raises `DimsError(RuntimeError, ValueError)` with the same message before any device work, so ttnn's test passes through the shim with `2 calls, 0 refusals`. Returning a tensor would diverge from ttnn, so the op is unchanged. Pinned in `test_g6_permute_ttnn_calls.py::test_dims_length_mismatch_like_ttnn` (both ops raise the same error, 16 cases). Whatever listed these as refusals counted an exception that ttnn also raises.

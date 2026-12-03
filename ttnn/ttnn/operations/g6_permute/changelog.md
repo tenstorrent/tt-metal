@@ -494,3 +494,11 @@ This round adds no raw-LLK or helper-bypassing path. The weighted split is host-
 - Golden test progress: 39/39 passing (full suite, no hangs).
 - Issues encountered: the `perf1/` experiment tests (riscv_transpose, rm_issue_cost, tensix_transpose) fail independently of this refinement: `g6_permute_nhwc_rm_transpose.BLOCK_PAGES` is missing, and the experiment kernels fail static asserts. Refinement 7 does not touch those modules, and the gate did not report these tests. The other unit tests in the directory pass (1168 passed in the run that also included perf1).
 - Tests added: none (test_flux_noc_trid_hygiene.py fixed).
+
+## Refinement 9 — g6_permute takes a dims list shorter than the tensor rank (last 2 refused calls of ttnn's own tests)
+- Date: 2026-12-03
+- What was done: Found the two calls: `tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_on_4D_tensor_with_smaller_tuple_size` (bf16, int32; shape (1, 1, 32, 64); dims (0, 1, 2)). Probed native `ttnn.permute` on device: it does NOT return a tensor. It raises `RuntimeError` (TT_FATAL `input_rank == dims.size()`, "The number of dimensions in the tensor input does not match the length of the desired ordering") for bf16 / int32 x ROW_MAJOR / TILE, and ttnn's test expects exactly that error (`expect_error`). `g6_permute` already gives the same answer (`DimsError`, a RuntimeError, same message, raised before any device work). Running ttnn's test through `g6_permute_shim` gives `2 calls, 0 refusals, 2 passed`. No op change: producing a tensor would diverge from ttnn. Reused: the existing dims validation in `tag_dims`. Added: a parity test against `ttnn.permute`.
+- Accuracy achieved: n/a (error parity; no tensor produced by either op)
+- Golden test progress: unchanged (no op code touched; last full run 39/39)
+- Issues encountered: The refinement's premise ("ttnn.permute answers") is contradicted by the device: ttnn raises. The refusal list that produced this item counted an exception ttnn raises too as a refusal.
+- Tests added: `test_g6_permute_ttnn_calls.py::test_dims_length_mismatch_like_ttnn` (dtype {bf16, int32} x layout {RM, TILE} x dims {(0,1,2), (0,1), (2,), (0,1,2,3,4)}; both ops must raise RuntimeError with ttnn's message)

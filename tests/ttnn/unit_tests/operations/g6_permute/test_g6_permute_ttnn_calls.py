@@ -231,6 +231,23 @@ def test_short_dims_raise_like_ttnn(device, expect_error):
         g6_permute(x, (0, 1, 2))
 
 
+# Refinement 9: test_permute.py::test_permute_on_4D_tensor_with_smaller_tuple_size (bf16 / int32, (1, 1, 32, 64),
+# dims (0, 1, 2)). ttnn.permute's answer to a dims list whose length differs from the rank is a RuntimeError
+# (TT_FATAL input_rank == dims.size(), "The number of dimensions in the tensor input does not match the length
+# of the desired ordering") in every dtype / layout — no tensor. g6_permute gives the same answer, before any
+# device work.
+@pytest.mark.parametrize("dims", [(0, 1, 2), (0, 1), (2,), (0, 1, 2, 3, 4)])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.int32])
+def test_dims_length_mismatch_like_ttnn(device, dtype, layout, dims, expect_error):
+    message = "The number of dimensions in the tensor input does not match the length of the desired ordering"
+    x = ttnn.from_torch(_random(dtype, (1, 1, 32, 64)), dtype=dtype, layout=layout, device=device)
+    with expect_error(RuntimeError, message):
+        ttnn.permute(x, dims)
+    with expect_error(RuntimeError, message):
+        g6_permute(x, dims)
+
+
 # --- bfloat8_b (test_permute_bfloat8, docstring test, multi-device) -------------------------------------------
 
 
