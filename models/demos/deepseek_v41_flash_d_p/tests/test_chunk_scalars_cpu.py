@@ -22,7 +22,7 @@ _spec.loader.exec_module(CS)
 def test_word_map_is_p_range_and_unique():
     idx = list(CS.P_WORDS.values())
     assert len(idx) == len(set(idx))
-    assert all(0 <= i < CS.STORE_FIRST for i in idx)
+    assert all(0 <= i < CS.STORE_FIRST or CS.STORE_END <= i < CS.WORDS for i in idx)
 
 
 def test_pack_places_named_values_and_store_words():
@@ -30,7 +30,7 @@ def test_pack_places_named_values_and_store_words():
     assert len(w) == CS.WORDS
     assert w[CS.P_WORDS["start"]] == 131072 and w[CS.P_WORDS["end"]] == 136192 and w[CS.P_WORDS["chunk"]] == 5120
     assert w[CS.P_WORDS["kv_len_src20"]] == 136192
-    assert w[CS.STORE_FIRST :] == [7] * 32
+    assert w[CS.STORE_FIRST : CS.STORE_END] == [7] * 32 and w[CS.STORE_END :] == [0] * (CS.WORDS - CS.STORE_END)
     assert w[CS.P_WORDS["slot"]] == 0
 
 
@@ -132,11 +132,11 @@ def test_chunk_scalars_allocation_and_writes(monkeypatch, expect_error):
     monkeypatch.setenv("PONE_P_TRACE", "1")
     mesh = object()
     cs = CS.instance(mesh)
-    assert CS.instance(mesh) is cs and log == [("alloc", 64)]
+    assert CS.instance(mesh) is cs and log == [("alloc", CS.WORDS)]
     a = cs.declare(("ix_start", 2), CS.ix_start_rows(2))
     b = cs.declare(("ix_kvlen", 2, 522240, 5120), CS.ix_kv_len(2, 522240, 5120))
     assert cs.declare(("ix_start", 2), CS.ix_start_rows(2)) is a  # (re-declare: the same tensor, no allocation)
-    assert [e for e in log if e[0] == "alloc"] == [("alloc", 64), ("alloc", 1), ("alloc", 1)]
+    assert [e for e in log if e[0] == "alloc"] == [("alloc", CS.WORDS), ("alloc", 1), ("alloc", 1)]
     log.clear()
     words = cs.begin_chunk(10240, 5120)
     assert [e[0] for e in log] == ["h2d", "h2d", "h2d"]  # table + one per scalar, nothing allocated
@@ -149,7 +149,7 @@ def test_chunk_scalars_allocation_and_writes(monkeypatch, expect_error):
     with expect_error(KeyError, "no value function"):
         cs.declare("n_src2")
     with expect_error(ValueError, "a value outside uint32"):
-        cs.write_words([0] * 63 + [1 << 32])
+        cs.write_words([0] * (CS.WORDS - 1) + [1 << 32])
     CS._BY_MESH.clear()
 
 

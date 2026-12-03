@@ -6,8 +6,8 @@
 Everything a captured P chunk needs that changes from chunk to chunk is DEVICE DATA here, written by host-to-device copies
 before every P chunk (eager or replayed; CQ0-ordered behind the previous chunk's work). Two forms, both allocated at P's load
 (before rel7's first capture) and never reallocated:
-  * the TABLE: one uint32 [1, 64] tensor a mesh (DRAM interleaved, replicated: one 256 B page at a fixed address).
-    Words 0-31 are P's (``P_WORDS``: base values; kern's indirect value slots derive theirs with a per-run
+  * the TABLE: one uint32 [1, 128] tensor a mesh (DRAM interleaved, replicated: one 512 B page at a fixed address).
+    Words 0-31 and 64-127 are P's (``P_WORDS``: base values; kern's indirect value slots derive theirs with a per-run
     (shift, mul, add)), words 32-63 the store's (``PagedPStore.scalar_words``).
   * named SCALARS: persistent [1, 1] uint32 tensors for stock ops whose trace-safe form reads a 1-element device tensor
     (ring_indexer_score_dsa chunk_start_idx_tensor / valid_end_tensor, topk_large_indices valid_length_tensor,
@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import os
 
-WORDS = 64
-STORE_FIRST = 32
+WORDS = 128  # one 512 B page (state/pone_kern_to_trace.md 06:40Z): P 0-31 + 64-127, the store 32-63
+STORE_FIRST, STORE_END = 32, 64
 U32 = 0xFFFFFFFF
 
 
@@ -79,7 +79,7 @@ def ctx_of(start: int, chunk: int, end: int | None = None, run_end: int | None =
 
 
 def words_of(ctx: dict, extra: dict | None = None, store_words: list | None = None) -> list:
-    """the 64 table words of a chunk context: P's derivable words from ``ctx``, ``extra`` named P words (overrides),
+    """the table words of a chunk context: P's derivable words from ``ctx``, ``extra`` named P words (overrides),
     the store's 32 words (CPU-testable, no ttnn)."""
     vals = {k: f(ctx) for k, (_, f) in _P_FNS.items() if f is not None}
     vals.update(extra or {})
@@ -87,7 +87,7 @@ def words_of(ctx: dict, extra: dict | None = None, store_words: list | None = No
 
 
 def pack(p_values: dict, store_words: list | None = None) -> list:
-    """host: named P values + the store's 32 words -> the 64-word list (unset words 0). Refuses unknown names, values outside
+    """host: named P values + the store's 32 words -> the WORDS-word list (unset words 0). Refuses unknown names, values outside
     uint32 and a store list of the wrong length (CPU-testable, no ttnn)."""
     w = [0] * WORDS
     for k, v in p_values.items():
@@ -98,8 +98,8 @@ def pack(p_values: dict, store_words: list | None = None) -> list:
             raise ValueError(f"chunk scalar {k}={v} is not a uint32")
         w[P_WORDS[k]] = v
     if store_words is not None:
-        if len(store_words) != WORDS - STORE_FIRST:
-            raise ValueError(f"store words: {len(store_words)} given, {WORDS - STORE_FIRST} expected")
+        if len(store_words) != STORE_END - STORE_FIRST:
+            raise ValueError(f"store words: {len(store_words)} given, {STORE_END - STORE_FIRST} expected")
         for i, v in enumerate(store_words):
             v = int(v)
             if not 0 <= v <= U32:
@@ -204,7 +204,7 @@ class ChunkScalars:
 
     @property
     def tensor(self):
-        """the table tensor (kern's prepared-program io entry: uint32 [1, 64], one 256 B page, fixed address)"""
+        """the table tensor (kern's prepared-program io entry: uint32 [1, 128], one 512 B page, fixed address)"""
         return self.table
 
     def address(self) -> int:
@@ -233,7 +233,7 @@ class ChunkScalars:
         return self.write_words(pack(p_values, store_words))
 
     def write_words(self, words: list) -> list:
-        """the 64 raw words (range-checked): one h2d of the table, CQ0-ordered"""
+        """the WORDS raw words (range-checked): one h2d of the table, CQ0-ordered"""
         import torch
 
         words = [int(v) for v in words]
