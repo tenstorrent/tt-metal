@@ -25,8 +25,6 @@ namespace ckernel::sfpu
 namespace gguf
 {
 
-using namespace ckernel::gguf;
-
 template <int FMT>
 struct traits
 {
@@ -206,7 +204,7 @@ inline void macro_init()
 // Points the SFPU at DEST tile dst_index plus `rows` rows (a page `rows` rows into a tile of several pages).
 inline void sfpu_gguf_decode_start(const std::uint32_t dst_index, const std::uint32_t rows)
 {
-    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (dst_index << 6) + rows + get_dest_buffer_base());
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (dst_index << DstTileSizeLog2[DstTileShape::Tile32x32]) + rows + get_dest_buffer_base());
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 }
 
@@ -300,8 +298,7 @@ inline void sfpu_gguf_decode_init()
 template <int FMT, bool BESIDE_UNPACK = true>
 constexpr bool sfpu_gguf_decode_body_unarbitrated()
 {
-    using namespace gguf;
-    return macro_body<FMT> && !cycle_body<FMT, BESIDE_UNPACK>;
+    return gguf::macro_body<FMT> && !gguf::cycle_body<FMT, BESIDE_UNPACK>;
 }
 
 /**
@@ -313,8 +310,7 @@ constexpr bool sfpu_gguf_decode_body_unarbitrated()
 template <int FMT>
 constexpr bool sfpu_gguf_decode_body_macro_stores()
 {
-    using namespace gguf;
-    return macro_body<FMT> || (LOADMACRO && (FMT == MXFP4 || FMT == NVFP4));
+    return gguf::macro_body<FMT> || (gguf::LOADMACRO && (FMT == gguf::MXFP4 || FMT == gguf::NVFP4));
 }
 
 /**
@@ -414,42 +410,38 @@ template <int FMT, int DELTA>
 inline void sfpu_gguf_decode_group_copy(const std::uint32_t dst_index, const std::uint32_t rows = 0)
 {
     LLK_ASSERT(rows % gguf::page_tile_rows<FMT> == 0, "gguf decode: rows must be a multiple of page_tile_rows<FMT>");
-    using namespace gguf;
-    if constexpr (group_scales<FMT>)
+    if constexpr (gguf::group_scales<FMT>)
     {
+        constexpr int T = gguf::TILE;
         sfpu_gguf_decode_start(dst_index, rows);
-        if constexpr (group_words<FMT> > 0)
+        if constexpr (gguf::group_words<FMT> > 0)
         {
-            group_copy_entries<DELTA>(
-                std::integer_sequence<int, 2 * TILE + 0, 2 * TILE + 1, 2 * TILE + 2, 2 * TILE + 3, 2 * TILE + 4, 2 * TILE + 5, 2 * TILE + 6, 2 * TILE + 7> {});
-            group_copy_entries<DELTA>(std::integer_sequence<
-                                      int,
-                                      2 * TILE + 8,
-                                      2 * TILE + 9,
-                                      2 * TILE + 10,
-                                      2 * TILE + 11,
-                                      2 * TILE + 12,
-                                      2 * TILE + 13,
-                                      2 * TILE + 14,
-                                      2 * TILE + 15> {});
+            gguf::group_copy_entries<DELTA>(
+                std::integer_sequence<int, 2 * T + 0, 2 * T + 1, 2 * T + 2, 2 * T + 3, 2 * T + 4, 2 * T + 5, 2 * T + 6, 2 * T + 7> {});
+            gguf::group_copy_entries<DELTA>(
+                std::integer_sequence<int, 2 * T + 8, 2 * T + 9, 2 * T + 10, 2 * T + 11, 2 * T + 12, 2 * T + 13, 2 * T + 14, 2 * T + 15> {});
         }
-        if constexpr (group_fields<FMT> == 2)
+        if constexpr (gguf::group_fields<FMT> == 2)
         {
-            group_copy_entries<DELTA>(std::integer_sequence<
-                                      int,
-                                      group_pf32<FMT, 0>(0),
-                                      group_pf32<FMT, 0>(1),
-                                      group_pf32<FMT, 0>(2),
-                                      group_pf32<FMT, 0>(3),
-                                      group_pf32<FMT, 1>(0),
-                                      group_pf32<FMT, 1>(1),
-                                      group_pf32<FMT, 1>(2),
-                                      group_pf32<FMT, 1>(3)> {});
+            gguf::group_copy_entries<DELTA>(std::integer_sequence<
+                                            int,
+                                            gguf::group_pf32<FMT, 0>(0),
+                                            gguf::group_pf32<FMT, 0>(1),
+                                            gguf::group_pf32<FMT, 0>(2),
+                                            gguf::group_pf32<FMT, 0>(3),
+                                            gguf::group_pf32<FMT, 1>(0),
+                                            gguf::group_pf32<FMT, 1>(1),
+                                            gguf::group_pf32<FMT, 1>(2),
+                                            gguf::group_pf32<FMT, 1>(3)> {});
         }
         else
         {
-            group_copy_entries<DELTA>(
-                std::integer_sequence<int, group_pf32<FMT, 0>(0), group_pf32<FMT, 0>(1), group_pf32<FMT, 0>(2), group_pf32<FMT, 0>(3)> {});
+            gguf::group_copy_entries<DELTA>(std::integer_sequence<
+                                            int,
+                                            gguf::group_pf32<FMT, 0>(0),
+                                            gguf::group_pf32<FMT, 0>(1),
+                                            gguf::group_pf32<FMT, 0>(2),
+                                            gguf::group_pf32<FMT, 0>(3)> {});
         }
         TTI_SFPNOP;
         sfpu_gguf_decode_done();
@@ -479,7 +471,8 @@ inline void sfpu_gguf_decode_group_copy(const std::uint32_t dst_index, const std
 template <int FMT, bool PARAMS = true, bool BODY = true, bool BESIDE_UNPACK = true>
 inline void sfpu_gguf_decode_tile(const std::uint32_t dst_index, const std::uint32_t ti, const std::uint32_t rows = 0)
 {
-    using namespace gguf;
+    using gguf::IQ1_M, gguf::IQ2_XS, gguf::IQ4_XS, gguf::MXFP4, gguf::Q1_0, gguf::Q2_K, gguf::Q3_K, gguf::Q4_K, gguf::Q5_0, gguf::Q5_1, gguf::Q5_K, gguf::Q6_K,
+        gguf::TQ1_0;
     LLK_ASSERT(rows % gguf::page_tile_rows<FMT> == 0, "gguf decode: rows must be a multiple of page_tile_rows<FMT>");
     if constexpr (FMT == MXFP4 || FMT == Q1_0 || FMT == Q5_0 || FMT == Q5_1)
     {

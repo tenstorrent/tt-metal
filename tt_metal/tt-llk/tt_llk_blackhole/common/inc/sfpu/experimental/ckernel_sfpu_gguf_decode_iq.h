@@ -15,8 +15,6 @@ namespace ckernel::sfpu
 namespace gguf
 {
 
-using namespace ckernel::gguf;
-
 // IQ2_XXS page with its level codes: word-vectors 0 / 1 hold level words (lane (r, c) of word-vector a: entry l = r of
 // columns 16a + 2c + b, element i at bits 16b + 2i, an index into (8, 25, 43)); rows 4..5 word n hold column n's sign
 // word (byte l: entry l's 7 sign bits, scale bit l in bit 7); then d. Output o of lane (r, c) is element
@@ -27,6 +25,11 @@ constexpr int LV = 2 * TILE; // level words of entry l, columns (a, b): LV + 4a 
 constexpr int NR = LV + 8;   // -r and -2r per lane (shift amounts: negative = right)
 constexpr int NB = NR + 2;   // IQ1_S: row group 2 of word-vectors 2 and 3, replicated
 constexpr int SG = PM;       // sign words with the parity bits, pre-shifted: SG + pidx(a, b, 0)
+
+// bf16 immediates of SFPMULI / SFPADDI.
+constexpr std::uint32_t BF16_0_125 = 0x3E00;
+constexpr std::uint32_t BF16_0_25  = 0x3E80;
+constexpr std::uint32_t BF16_0_5   = 0x3F00;
 
 // IQ1_S, IQ1_M, IQ2_XXS, IQ2_S and IQ2_XS: the level stage as one SFPMAD per output with the level read from the LReg
 // that the output's field indexes (iq2_ind_body, iq1_ind_body). ttsim has no indexed SFPMAD: under
@@ -58,11 +61,7 @@ sfpi_inline void iq_level_words()
 #pragma GCC unroll 2
     for (int a = 0; a < 2; a++)
     {
-        vUInt w0 = ldu(CO + a);
-        vUInt w1 = w0;
-        vUInt w2 = w0;
-        vUInt w3 = w0;
-        transp4(w0, w1, w2, w3);
+        const auto [w0, w1, w2, w3]                                 = ldu_rep4(CO + a);
         sfpi::dst_reg[LV + 4 * a + 0].mode<sfpi::DataLayout::U32>() = iq_index_bits<CLEAR>(shift_after_transp(w0, NR + 1));
         sfpi::dst_reg[LV + 4 * a + 1].mode<sfpi::DataLayout::U32>() = iq_index_bits<CLEAR>(shift_after_transp(w1, NR + 1));
         sfpi::dst_reg[LV + 4 * a + 2].mode<sfpi::DataLayout::U32>() = iq_index_bits<CLEAR>(shift_after_transp(w2, NR + 1));
@@ -199,10 +198,10 @@ sfpi_inline void i2_xxs_scales()
     i2_sh(6, 6, -28);
     TTI_SFPCAST(2, 2, sfpi::SFPCAST_MOD1_INT32_TO_FP32_RNE);
     TTI_SFPCAST(6, 6, sfpi::SFPCAST_MOD1_INT32_TO_FP32_RNE);
-    TTI_SFPMULI(0x3E80, 2, 0); // 0.25
-    TTI_SFPMULI(0x3E80, 6, 0);
-    TTI_SFPADDI(0x3E00, 2, 0); // 0.125
-    TTI_SFPADDI(0x3E00, 6, 0);
+    TTI_SFPMULI(BF16_0_25, 2, 0);
+    TTI_SFPMULI(BF16_0_25, 6, 0);
+    TTI_SFPADDI(BF16_0_125, 2, 0);
+    TTI_SFPADDI(BF16_0_125, 6, 0);
 #pragma GCC unroll 4
     for (int j = 0; j < 4; j++)
     {
@@ -253,8 +252,8 @@ sfpi_inline void i2_half_scales()
     {
         TTI_SFPLOAD(D, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, 2 * pf32_idx<FMT>(0, b, 0));
         TTI_SFPLOAD(4 + D, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, 2 * pf32_idx<FMT>(0, b, 1));
-        TTI_SFPMULI(0x3E80, D, 0); // 0.25
-        TTI_SFPMULI(0x3E80, 4 + D, 0);
+        TTI_SFPMULI(BF16_0_25, D, 0);
+        TTI_SFPMULI(BF16_0_25, 4 + D, 0);
 #pragma GCC unroll 2
         for (int h = 0; h < 2; h++)
         {
@@ -273,8 +272,8 @@ sfpi_inline void i2_half_scales()
             }
             TTI_SFPCAST(T, T, sfpi::SFPCAST_MOD1_INT32_TO_FP32_RNE);
             TTI_SFPCAST(4 + T, 4 + T, sfpi::SFPCAST_MOD1_INT32_TO_FP32_RNE);
-            TTI_SFPADDI(0x3F00, T, 0); // 0.5
-            TTI_SFPADDI(0x3F00, 4 + T, 0);
+            TTI_SFPADDI(BF16_0_5, T, 0);
+            TTI_SFPADDI(BF16_0_5, 4 + T, 0);
             TTI_SFPMUL(D, T, IQ_ZERO, T, 0);
             TTI_SFPMUL(4 + D, 4 + T, IQ_ZERO, 4 + T, 0);
             i2_stf(T, PS + pidx(0, b, h));
@@ -305,11 +304,7 @@ sfpi_inline void iq1_s_params()
 #pragma GCC unroll 2
     for (int a = 0; a < 2; a++)
     {
-        vUInt u0 = ldu(CO + 2 + a);
-        vUInt u1 = u0;
-        vUInt u2 = u0;
-        vUInt u3 = u0;
-        transp4(u0, u1, u2, u3);
+        const auto [u0, u1, u2, u3]                         = ldu_rep4(CO + 2 + a);
         sfpi::dst_reg[NB + a].mode<sfpi::DataLayout::U32>() = u2; // stored before any arithmetic
     }
 #pragma GCC unroll 2
@@ -340,11 +335,7 @@ sfpi_inline void iq1_m_params()
 #pragma GCC unroll 2
     for (int a = 0; a < 2; a++)
     {
-        vUInt u0 = ldu(CO + 2 + a);
-        vUInt u1 = u0;
-        vUInt u2 = u0;
-        vUInt u3 = u0;
-        transp4(u0, u1, u2, u3);
+        const auto [u0, u1, u2, u3]                         = ldu_rep4(CO + 2 + a);
         sfpi::dst_reg[NB + a].mode<sfpi::DataLayout::U32>() = u2; // stored before any arithmetic
     }
 #pragma GCC unroll 2
@@ -476,12 +467,8 @@ sfpi_inline void iq3_s_params()
 #pragma GCC unroll 4
     for (int wv = 0; wv < 4; wv++)
     {
-        vUInt w0 = ldu(CO + wv);
-        vUInt w1 = w0;
-        vUInt w2 = w0;
-        vUInt w3 = w0;
-        transp4(w0, w1, w2, w3);
-        const int e0 = LV3 + 8 * (wv / 2) + 4 * (wv % 2);
+        const auto [w0, w1, w2, w3] = ldu_rep4(CO + wv);
+        const int e0                = LV3 + 8 * (wv / 2) + 4 * (wv % 2);
         if (wv % 2 == 0)
         {
             sfpi::dst_reg[SC3 + wv].mode<sfpi::DataLayout::U32>() = w0;
@@ -494,11 +481,7 @@ sfpi_inline void iq3_s_params()
 #pragma GCC unroll 2
     for (int b = 0; b < 2; b++)
     {
-        vUInt u0 = ldu(CO + 4 + b);
-        vUInt u1 = u0;
-        vUInt u2 = u0;
-        vUInt u3 = u0;
-        transp4(u0, u1, u2, u3);
+        const auto [u0, u1, u2, u3]                                     = ldu_rep4(CO + 4 + b);
         sfpi::dst_reg[SG + pidx(0, b, 0)].mode<sfpi::DataLayout::U32>() = shift_after_transp(u0, NR3);
         sfpi::dst_reg[SG + pidx(1, b, 0)].mode<sfpi::DataLayout::U32>() = shift_after_transp(u1, NR3);
     }
@@ -562,11 +545,7 @@ sfpi_inline void iq3_xxs_params()
 #pragma GCC unroll 4
     for (int wv = 0; wv < 4; wv++)
     {
-        vUInt w0 = ldu(CO + wv);
-        vUInt w1 = w0;
-        vUInt w2 = w0;
-        vUInt w3 = w0;
-        transp4(w0, w1, w2, w3);
+        const auto [w0, w1, w2, w3]                         = ldu_rep4(CO + wv);
         const int e0                                        = LV3 + 8 * (wv / 2) + 4 * (wv % 2);
         sfpi::dst_reg[e0 + 0].mode<sfpi::DataLayout::U32>() = w0;
         sfpi::dst_reg[e0 + 1].mode<sfpi::DataLayout::U32>() = w1;
@@ -577,11 +556,7 @@ sfpi_inline void iq3_xxs_params()
     for (int b = 0; b < 2; b++)
     {
         // Row groups 0 / 1 of word-vector 4 + b: columns b and 16 + b (+ 2c).
-        vUInt u0 = ldu(CO + 4 + b);
-        vUInt u1 = u0;
-        vUInt u2 = u0;
-        vUInt u3 = u0;
-        transp4(u0, u1, u2, u3);
+        const auto [u0, u1, u2, u3] = ldu_rep4(CO + 4 + b);
 #pragma GCC unroll 2
         for (int a = 0; a < 2; a++)
         {

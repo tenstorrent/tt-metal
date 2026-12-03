@@ -86,10 +86,6 @@ class GgufFormat:
     def codebook(self) -> bool:
         return self.table_entries > 0
 
-    @property
-    def bits_per_weight(self) -> float:
-        return 8 * self.block_bytes / self.block_elems
-
 
 def _format(name, block_elems, block_bytes, table_entries=0):
     layout = _LAYOUTS[name]

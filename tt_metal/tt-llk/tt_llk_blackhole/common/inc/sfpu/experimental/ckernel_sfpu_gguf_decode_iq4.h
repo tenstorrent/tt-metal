@@ -16,8 +16,6 @@ namespace ckernel::sfpu
 namespace gguf
 {
 
-using namespace ckernel::gguf;
-
 // The page's codes are BFP4 datums in the [K][N] tile's face order, unpacked with the exponent forced to 15 into the
 // 16-bit DEST rows that the output tile's rows address (as MXFP4 / NVFP4), so the SFPU loads x = +-c / 4 (FP16) where
 // its output goes; the code of sign 1 and magnitude 0 loads as x8 = -131008. The host maps the IQ4 codes 0..14 (the
@@ -130,7 +128,7 @@ inline void iq4_init()
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, cast | (mad << 8));
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, round);
     TTI_SFPCONFIG(0, 5, 0);
-    TTI_SFPCONFIG(0xF00, 8, sfpi::SFPCONFIG_MOD1_ARG_IMM);
+    TTI_SFPCONFIG(MACRO_MISC_DELAY_INSTRS, MACRO_MISC_CONFIG, sfpi::SFPCONFIG_MOD1_ARG_IMM);
     TTI_SFPNOP;
 }
 

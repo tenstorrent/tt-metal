@@ -32,12 +32,12 @@ constexpr ckernel::gguf::PageLayout LAYOUT = test_layout();
 // MXFP4 and NVFP4 pages hold block-float codes, unpacked to the 16-bit DEST rows that the decoded tile's rows address
 // (Dst16b rows 64 tile), so the decoded tile is not tile 0: tile 1 (codes in tile 0), with matmul tiles 3 and 5
 // (codes in tiles 1 and 2); the page follows.
-constexpr bool BFP                         = ckernel::gguf::bfp_codes<GGUF_FMT>;
-constexpr std::uint32_t OUT                = BFP ? 1 : 0; // the decoded tile without matmul (GGUF_FMT == 0: the copied tile)
-constexpr std::uint32_t PAGE_BYTES         = LAYOUT.rows * 64;
-constexpr std::uint32_t PAGE_FACES         = LAYOUT.rows / 16;
-constexpr std::uint32_t PAGES_PER_N_TILE   = GGUF_KT / LAYOUT.page_tiles;
-constexpr std::uint32_t OUTPUT_TILES       = GGUF_MM ? GGUF_NT : GGUF_NT * GGUF_KT;
+constexpr bool BFP                       = ckernel::gguf::bfp_codes<GGUF_FMT>;
+constexpr std::uint32_t OUT              = BFP ? 1 : 0; // the decoded tile without matmul (GGUF_FMT == 0: the copied tile)
+constexpr std::uint32_t PAGE_BYTES       = LAYOUT.rows * 64;
+constexpr std::uint32_t PAGE_FACES       = LAYOUT.rows / 16;
+constexpr std::uint32_t PAGES_PER_N_TILE = GGUF_KT / LAYOUT.page_tiles;
+constexpr std::uint32_t OUTPUT_TILES     = GGUF_MM ? GGUF_NT : GGUF_NT * GGUF_KT;
 
 // The formats are the LLKs': pages unpacked to DEST as 32-bit words, in0 bf16, Float32 out.
 constexpr std::uint32_t PAGE_FORMAT = ckernel::to_underlying(GGUF_FMT == 0 ? DataFormat::Float32 : DataFormat::UInt32);
@@ -164,7 +164,7 @@ inline void page_post(const std::uint32_t page, const std::uint32_t dec)
 {
     if constexpr (BFP)
     {
-        _llk_math_dest_srca_mm_codes_post_(page, (dec << 6) + 2 * get_dest_buffer_base());
+        _llk_math_dest_srca_mm_codes_post_(page, (dec << DstTileSizeLog2[DstTileShape::Tile32x32]) + 2 * get_dest_buffer_base());
     }
     else
     {

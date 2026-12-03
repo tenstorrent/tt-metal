@@ -15,8 +15,6 @@ namespace ckernel::sfpu
 namespace gguf
 {
 
-using namespace ckernel::gguf;
-
 // E8M0 scale times 0.5 (ggml's GGML_E8M0_TO_FP32_HALF): 2^(e - 128). Equal to ggml's values for e >= 2 only: e = 0 / 1
 // give a subnormal, which the SFPU reads as 0, so such a block decodes to zeros (ggml: kv 2^(e - 128), normal for the
 // larger kv).
@@ -124,7 +122,7 @@ inline void macro_init_fp4_bfp()
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, lut << 8);
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, store << 8);
     TTI_SFPCONFIG(0, 4, 0);
-    TTI_SFPCONFIG(0x000, 8, sfpi::SFPCONFIG_MOD1_ARG_IMM);
+    TTI_SFPCONFIG(MACRO_MISC_DELAY_CYCLES, MACRO_MISC_CONFIG, sfpi::SFPCONFIG_MOD1_ARG_IMM);
     TTI_SFPNOP;
 }
 
@@ -218,7 +216,7 @@ inline void macro_init_fp4_bfp_mx()
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, mul << 8);
     TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, store << 8);
     TTI_SFPCONFIG(0, 5, 0);
-    TTI_SFPCONFIG(0x000, 8, sfpi::SFPCONFIG_MOD1_ARG_IMM);
+    TTI_SFPCONFIG(MACRO_MISC_DELAY_CYCLES, MACRO_MISC_CONFIG, sfpi::SFPCONFIG_MOD1_ARG_IMM);
     TTI_SFPNOP;
 }
 
