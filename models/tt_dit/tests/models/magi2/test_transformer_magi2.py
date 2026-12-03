@@ -424,6 +424,16 @@ def test_expert_kernel_time(mesh_device):
         res["post_combine_reduce_ms"] = timed(lambda: ttnn.experimental.deepseek_prefill.post_combine_reduce(
             y, wt, expert_dim=3, output_memory_config=ttnn.DRAM_MEMORY_CONFIG, combine_row_index=ri,
             skip_row=core.SKIP_ROW))  # fmt: skip
+        # the model's parts with the routing index kernels (MAGI2_EXPIDX): index, x to row-major, combine_idx
+        if expert_kernel.index_supported(wl):
+            res["routing_index_ms"] = timed(lambda: expert_kernel.routing_index(wl))
+            res["x_to_rm_ms"] = timed(lambda: ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), rm))
+            _, _, tables = expert_kernel.routing_index(wl)
+            for cp in (0, 1):
+                expert_kernel.CFG["cpipe"] = cp
+                res[f"combine_idx_ms[cpipe={cp}]"] = timed(
+                    lambda: expert_kernel.combine_idx(y, wl, tables, min(core.top_k, ec)))
+            expert_kernel.CFG["cpipe"] = 0
         ttnn.deallocate(y)
         logger.info(f"EXPERT KERNEL zipf {s} parts: {res}")
         outs = {}
