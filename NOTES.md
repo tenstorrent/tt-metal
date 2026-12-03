@@ -1,6 +1,6 @@
 # Task #1187 notes (Sulphur 3 at 50 steps: which speed defaults move the hedgehog cut)
 
-Rewritten 22:00 PST 2026-12-02 at the hand-off of run 4384 (first written in run 4344). Times are PST.
+Rewritten 23:20 PST 2026-12-02 at the hand-off of run 4412 (first written in run 4344). Times are PST.
 
 ## Verdict so far (run 4384): NO default change
 
@@ -27,28 +27,34 @@ Rewritten 22:00 PST 2026-12-02 at the hand-off of run 4384 (first written in run
   slop clean. The pre-existing hook failure `check-models-do-not-import-tests` (diffvae_bench.py:756, LTX code on
   ltx-rt) was skipped by name with `SKIP=`. `landed:` note posted 21:51 PST.
 
-## Running: `stage2-1187` (detached from run 4384; log and rc in `tt-project/state/runs/4384/`)
+## Paused 23:16 PST 12-02 (run 4412) for the user's urgent order, message id 2698
 
-`tt-project/t1187/stage2-1187.sh` (root commit 2e658841f37f):
-1. chain `c1187bh`: label `s3.bh` (the four off with QKV/FF up/SDPA at HiFi4; step cache, AdaLN, VAE left on), plan
-   `ex4s-10-f49-bh-s44,ex4s-10-f49-bh-s42`, job 355 (submitted 21:42 PST, 4th in line at 21:50), at most 2 jobs.
-   Expected latents if matmul fidelity is the whole difference: seed 44 `87d34a190b5f5576`, seed 42
-   `a99f3c155daf1e0b` (arm d's).
-2. `after1187.sh measure c1187bh`; if bh's cut on seed 44 is within 3 frames of d's: chains `c1187bq`, `c1187bf`,
-   `c1187bx` (b with only QKV / FF up / SDPA at HiFi4, one seed-44 clip each), measure again.
-3. `after1187.sh score <chains>`; last line `STAGE2 done: ...`.
-Box budget before job 355: jobs 330, 331, 332, 341 = 4 of 8 jobs, 23.3 of 60 box-minutes.
-Wait: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4384/stage2-1187.rc`.
+- The Update orders: no new blx04 job, stage 2 stopped, own queued jobs withdrawn, nothing deleted, wait on
+  `test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1`.
+- Done: `ttp detach --stop stage2-1187` at 23:16 PST (it held no running job); blx04 job 364 (arm bf, queued 23:08
+  PST, never started) cancelled through the broker at 23:16 PST. `update:` note posted. No job of ours in the line.
+- Stage 2 so far (`tt-project/state/runs/4384/stage2-1187.log`):
+  - job 355 (arm bh, both seeds, 470.7 s): measured 22:28 PST. bh has arm d's latents on both seeds
+    (`87d34a190b5f5576`, `a99f3c155daf1e0b`): ONE CLIP with the seven off, cut at frame 114. So the step cache,
+    AdaLN and VAE switches change nothing here; the three matmul fidelities at HiFi4 are the whole difference.
+  - job 359 (arm bq: b with only QKV at HiFi4, seed 44, 232.4 s): rendered and exported
+    (`clips/s3-ex4s-10-f49-bq-s44.mp4`, 2.40 s a forward), NOT measured yet.
+  - arms bf (FF up at HiFi4) and bx (SDPA at HiFi4): not rendered.
+- Box budget: jobs 330, 331, 332, 341, 355, 359 = 6 of 8 jobs, 35.0 of 60 box-minutes. bf and bx are the last two.
 
 ## Next steps, in order
 
-1. Read `stage2-1187.log`, `tt-project/t1187/c1187b{h,q,f,x}.{results,done,ran}`; a failed chain: quote the job
+0. Once the probe passes (a light wake): from the project root
+   `ttp detach stage2b-1187 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/tt-metal/tt-project/t1187/stage2b-1187.sh`
+   (root commit 286cac2a07db; it refuses while the order is unanswered; chain c1187bf takes up cancelled job 364 as
+   "no try" and submits again; then c1187bx, the measure over bh, bq, bf, bx and the score; last line
+   `STAGE2 done: ...`). Hand off `waiting` on the `retry_when` it prints, `wake_tier` standard.
+1. Read `stage2b-1187.log`, `tt-project/t1187/c1187b{q,f,x}.{results,done,ran}`; a failed chain: quote the job
    log's last 20 lines and first error line. Check each new clip's row in `clips/index.jsonl`: start noise
-   `3cf73970d8b8d41b`/`2661cf4b2d127018` (seed 44), `8373e3a61427c5c3`/`349daab088c9b032` (seed 42); `applied` shows
-   the arm's build; bh's latent against d's.
-2. Read the rewritten `TABLE-s44.txt`, `TABLE-s42.txt`, the new stills, crops and pairs; name the smallest set
-   (which of QKV, FF up, SDPA at HiFi4 gives the cut at 114). The verdict stays "no change" whatever they show
-   (C missed; the rule is not rewritten): the smallest set goes in the proposal.
+   `3cf73970d8b8d41b`/`2661cf4b2d127018` (seed 44); `applied` shows the arm's build.
+2. Read the rewritten `TABLE-s44.txt`, the new stills, crops and pairs; name the smallest set (which of QKV, FF up,
+   SDPA at HiFi4 gives the cut at 114; none alone: say so, the set is all three or a pair not rendered). The verdict
+   stays "no change" whatever they show (C missed; the rule is not rewritten): the smallest set goes in the proposal.
 3. `python3 -I tt-project/t1187/table1187.py` (from another folder); rewrite `CONCLUSION.txt` as final (drop INTERIM).
 4. Receipts: `ttp obligation receipt o425 ... --milestone s3-cut-seeds`, progress or receipt for o426.
 5. Cleanup: remove the leaf `/home/smarton/fasth3/data/t1187/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln`
