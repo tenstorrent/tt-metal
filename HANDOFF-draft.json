@@ -1,0 +1,113 @@
+{
+ "status": "done",
+ "summary": "Sulphur 3 at 50 steps on the hedgehog start frame: on seed 44 the cut moves with the accuracy of three matmuls (query/key/value, feed-forward up, attention). All three below HiFi4 gives frame 104 (tree defaults, and the tree's off path at HiFi2); any one at HiFi4 with the pins off gives 114 as on tt-metal main, and pins off with all three at HiFi4 is the seven-off's latent bit for bit on both seeds. Seed 42 has no cut in any arm and no still window, so it neither confirms nor refutes. By RULE.txt (hashed before any clip was opened) the default does not change: the four-off misses the cut, and the tip's seven-off misses tt-metal main on the leaves window (0.209 against 0.12). It goes to the user as a proposal with playable pairs and a table for each seed; no default landed, no default-path job ran and no note went to sulphur. Landed: only follow-up 10434, https://github.com/tenstorrent/tt-metal/commit/51a4e808fa4cca47283d69986316456cc35e3467 . 8 of 8 blx04 jobs, 43.9 of 60 box-minutes; an AI read numbers, stills and crops, nobody watched motion.",
+ "message": "@MESSAGE-draft.md",
+ "outcome": "shelved",
+ "no_push": "the branch holds only notes beyond d97529680f5c, which landed on ltx-rt as 51a4e808fa4c; no default change by the rule",
+ "artifacts": [
+  "/home/smarton/fasth3/private/sulphur3/full-default/CONCLUSION.txt",
+  "/home/smarton/fasth3/private/sulphur3/full-default/RULE.txt",
+  "/home/smarton/fasth3/private/sulphur3/full-default/TABLE-s44.txt",
+  "/home/smarton/fasth3/private/sulphur3/full-default/TABLE-s42.txt",
+  "/home/smarton/fasth3/private/sulphur3/full-default/TABLE.txt",
+  "/home/smarton/fasth3/private/sulphur3/full-default/pairs/",
+  "/home/smarton/fasth3/private/sulphur3/full-default/clips/",
+  "/home/smarton/fasth3/private/sulphur3/full-default/stills/",
+  "/home/smarton/fasth3/private/sulphur3/full-default/tcrop/",
+  "https://github.com/tenstorrent/tt-metal/commit/51a4e808fa4cca47283d69986316456cc35e3467"
+ ],
+ "metrics": {
+  "blx04_jobs_used": "8 of 8",
+  "box_minutes_used": "43.9 of 60",
+  "s44_cut_frame": {
+   "main": 114,
+   "d": 114,
+   "bh": 114,
+   "bq": 114,
+   "bf": 114,
+   "bx": 114,
+   "b": 104,
+   "a": 104
+  },
+  "s_per_forward_from_job_logs": {
+   "d": 3.54,
+   "bh": 3.54,
+   "bx": 3.29,
+   "bf": 2.45,
+   "bq": 2.4,
+   "b": 2.3,
+   "a": 1.82
+  },
+  "s44_leaves_window": {
+   "main": 0.12,
+   "d142": 0.115,
+   "d": 0.209,
+   "bh": 0.212,
+   "bx": 0.189,
+   "bq": 0.182,
+   "bf": 0.173,
+   "a": 0.158,
+   "b": 0.148
+  }
+ },
+ "cells": {
+  "switches-read": "the seven switches and where each is read; on this request only the pins and the three matmul fidelities act",
+  "rule-first": "RULE.txt sha256 027d3b83a50c033f00eafd569a35a2c4e19339804be3bafcafa1d90ffb931197, written before any clip was opened, never rewritten",
+  "s44-four-off": "job 330: cut at 104 against 114 for the seven-off (job 331); miss on line 1",
+  "s44-smallest-set": "jobs 355, 359, 419, 424: any one of QKV, feed-forward up, attention at HiFi4 (pins off) gives the cut at 114; cheapest QKV alone, 2.40 s a forward",
+  "seed2-three-arms": "seed 42: a (job 332), b (job 341), d (job 331), and bh (job 355): no cut in any arm, line 2 unreadable (camera moves); neither confirms nor refutes",
+  "default-change": "no change, by RULE.txt: A and C miss, D is not met; a proposal with pairs and a table for each seed"
+ },
+ "cells_unrunnable": {
+  "default-path-job": "the rule says no change, so there is no landing head to run; the task's 8 blx04 jobs are also used",
+  "landing": "the rule says no change: a miss goes to the user as a proposal, never a landing",
+  "note-sulphur": "no default landed, so sulphur has nothing to deploy"
+ },
+ "tried": [
+  {
+   "title": "four matmul defaults off for Sulphur 3 (the tree's off path: pins off, HiFi2)",
+   "outcome": "rejected",
+   "result": "cut at frame 104 against 114 for the seven-off and main; 28.2 dB to the seven-off before the cut"
+  },
+  {
+   "title": "pins off, the three matmuls at HiFi4 (arm bh)",
+   "outcome": "shelved",
+   "result": "the seven-off's latent bit for bit on seeds 44 and 42; 3.54 s a forward by the job log; proposal, needs the user's yes"
+  },
+  {
+   "title": "pins off, QKV alone at HiFi4 (arm bq)",
+   "outcome": "shelved",
+   "result": "cut at 114, 38.7 dB to the seven-off before the cut, 2.40 s a forward by the job log; seed 44 only"
+  },
+  {
+   "title": "pins off, feed-forward up alone at HiFi4 (arm bf)",
+   "outcome": "shelved",
+   "result": "cut at 114, 39.1 dB, 2.45 s a forward by the job log; seed 44 only"
+  },
+  {
+   "title": "pins off, attention alone at HiFi4 (arm bx)",
+   "outcome": "shelved",
+   "result": "cut at 114, 39.2 dB, 3.29 s a forward by the job log; seed 44 only"
+  },
+  {
+   "title": "step cache, AdaLN precompute or VAE decoder switch off on top of the four-off (the rule's arms bs, bp, bv)",
+   "outcome": "rejected",
+   "result": "not rendered: they do not act on the denoise of this request (bh keeps them at tree defaults and has the seven-off's latent)"
+  }
+ ],
+ "context_gaps": [
+  "The rule's candidate arms assumed the step cache, the AdaLN precompute and the VAE decoder switch act on a 50-step Sulphur 3 start-frame request; they do not, so the device jobs went to the matmul fidelity arms instead.",
+  "No tt-metal main clip of seed 42 exists, so the tip's seven-off can be set against main on seed 44 only."
+ ],
+ "followups": [
+  {
+   "title": "decision: which matmul accuracy the tree builds for Sulphur 3 at full steps (the proposal of task #1187)",
+   "spec": "The user's decision; task #1187's chat answer (chat c3897f6, orders o426 and o425) carries the proposal. Nothing lands without the user's yes. Finding: on the hedgehog start frame (ex4, seed 44, 10 s, 1344x768, 49 forwards, ltx-rt b6a77fd244e6) Sulphur 3 (/home/smarton/models/sulphur-3/s3.safetensors, layout comfy_pruned) cuts at frame 104 when QKV, feed-forward up and attention all run below HiFi4, and at 114, as on tt-metal main, when any one runs at HiFi4 with the pins off. Pick: pins off (MINIMAX_H3_AGMM_MODE accurate) and MINIMAX_H3_QKV_MM_FIDELITY, MINIMAX_H3_FF_UP_MM_FIDELITY, MINIMAX_H3_SDPA_MM_FIDELITY at HiFi4 for this file at full steps: the seven-off's latent bit for bit on seeds 44 and 42, 3.54 s a forward against 1.82 (job logs). Cheaper: only QKV at HiFi4, 2.40 s a forward, seed 44 only. On a yes, one code task on ltx-rt: a per-file fidelity in models/tt_dit/pipelines/minimax_h3/policy.py (PRUNED_SPEED_DEFAULTS_OFF builds HiFi2 and is not enough), its CPU test beside test_sol_schedule_minimax_h3.py, first a second start-frame case with a still region rendered with the chosen arm and the seven-off (seed 42 of the hedgehog has a moving camera and could not be read), a default-path device job on the landing head through the blx04 broker (600 s jobs), the landing by ttp push and a note to sulphur. Rule and evidence: /home/smarton/fasth3/private/sulphur3/full-default/RULE.txt, CONCLUSION.txt, TABLE-s44.txt, TABLE-s42.txt, pairs/. No timing run: seconds a forward are copied from job logs.",
+   "kind": "code"
+  },
+  {
+   "title": "Sulphur 3 at 50 steps: why the tip's seven-off render differs from job 142's and tt-metal main after the same cut",
+   "spec": "On ltx-rt b6a77fd244e6 with all seven speed switches off (blx04 job 331, /home/smarton/fasth3/private/sulphur3/full-default/clips/s3-ex4s-10-f49-d-s44.mp4) the hedgehog seed 44 clip cuts at frame 114 like tt-metal main (job 163) and the earlier seven-off (job 142, tree b6a097564b9a), but its leaves window changes 0.209 grey levels a frame against 0.12 (main) and 0.115 (job 142), a miss of line 2 of /home/smarton/fasth3/private/sulphur3/full-default/RULE.txt by 0.009, and the three show different second scenes after the cut (PSNR of job 142 against job 331 before the cut: 29.1 dB). So something landed on ltx-rt between the two trees moves the seven-off render; it is not one of the seven switches. Candidates: 07d96d4d2f21 (float32 start-frame encode), 0a817e50a13a (merge of main). Steps: compare the start-frame latents and the build records of jobs 142 and 331 from their job folders (CPU only); if they cannot tell, render the seven-off once with the earlier start-frame encode on the tip from the same start noise (video 3cf73970d8b8d41b, audio 2661cf4b2d127018), through the blx04 broker, 600 s jobs, at most 3 jobs. Return which change moves it and whether the tip or the earlier tree is nearer to main by the model accuracy method. Plain Sulphur 3 only; no timing run."
+  }
+ ]
+}
