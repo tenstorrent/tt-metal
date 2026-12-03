@@ -66,6 +66,49 @@ Done:
 - Wait: `bash tt-project/t1197/wait1197.sh 1796285291` (retry_when; exit 0 when both looks are there, one is 40
   minutes old without the other, every detached job ended, or at 00:08 PST 12-03).
 
+## RUN 4411 (23:15-23:25 PST 12-02): PAUSED by the user's order of 22:41 PST (message id 2698), hand-off `waiting`
+
+User's words (verbatim, message id 2698): "Jump your own line for this; pause the forward-1, Sulphur 3 and adapter
+research jobs until it is answered."
+
+- 23:16:10-23:16:13 PST: stopped with `ttp detach --stop` (only this task's): `seq1197` (group 1905444, it held row
+  v1nm025hf's chain pid 3346802), `chain1197lx` (group 3730453), `look1197` (group 1935862), `look1197lx` (group
+  3756346). `ttp detach --list`: all four ended (137); no process of those groups is left.
+- 23:16:23 PST: withdrew blx04 job 363 (row v1nm025lx's render job `v1nm025lx.2`, queued since 22:51 PST, never
+  started) with `tt-device-mcp kill 363` after checking it was still queued: "Job 363 cancelled". No other job of
+  this task was queued or running (job 357 had already run 22:50-23:00 PST; `v1nm025hf.2` was never accepted).
+- State kept, nothing deleted:
+  - Row v1nm025lx: job 351 wrote the LightX2V leaf (see RUN 4389); 0 clips; needs 1 render job.
+  - Row v1nm025hf: job 357 (22:50-23:00 PST) ended `failed exit 7` at the test's own clock after writing the
+    HyperFlow leaf (run.last.log line 140: `"cache": "written", "read_s": 208.9, "load_s": 511.2`): the expected
+    leaf-writing job, not a failure; 0 clips; needs 1 render job.
+  - On disk under `/home/smarton/fasth3/data/t1123`: `h3-layout/v1nm025` (base) and in
+    `dit_cache-v1nm025/minimax-h3/` the leaves `transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0`
+    and `transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0`. /home 386 G free at 23:17 PST.
+  - Jobs: 15 of 19 counted (`cat chains/*.ran | sort -u | wc -l`); 363 was cancelled in the queue, so it is no try.
+    No `.done` file of either row exists; `chains/look-v1nm025lx.rc.skipped-job351` is the old skipped look.
+- Wait: `test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1` (the coordinator writes that file).
+
+### Resume (the wake after `urgent-2698-answered` exists), before the 'Next step' list
+
+R1. `ttp steer`; `tp-commit --check`; `tt-device-mcp status` (no job of t1123/run1123s.sh may be in it);
+    `fasth3-box-health blx04`; `ttp occupancy blx04 --step test`.
+R2. Disk pass: the coordinator may have removed the rebuildable weight folders while /home was under 330 G. Check
+    `ls -d /home/smarton/fasth3/data/t1123/h3-layout/v1nm025 /home/smarton/fasth3/data/t1123/dit_cache-v1nm025/minimax-h3/transformer_resident_*`.
+    All three there: each row needs 1 job (2 in all, 2 spare). A leaf gone: that row needs 2 jobs again (the first
+    writes the leaf and ends exit 7); both gone: 4 jobs, exactly the 19. Base gone: the sequence builds it again
+    (CPU, about 10 min; MemAvailable at least 120 G first; `seq1123s.sh --gate` first and obey it).
+R3. Relaunch as in run 4380, detached with `--idle-ok "waits on the blx04 broker"`:
+    `env TASKNO=1197 OBS="o408 o423" CLIPNOTIFY=0 bash tt-project/t1123/seq1123s.sh v1nm025` (name `seq1197c`). Both
+    rows are `todo` for it (no `.done`, their pids dead); with both leaves written it starts both chains, the broker
+    takes one waiting job of the task at a time, the other submit is retried every 60 s. A relaunched chain numbers
+    its next job from its state file (`v1nm025lx.3`, `v1nm025hf.3`); nothing adopts job 363. Row limit in ROWS is 2
+    jobs a row: a row whose render job is preempted stops at its limit; then start it by hand as RUN 4389 did
+    (`chain1123s.sh <row> <row>.d <plan> - 3`).
+    Then `lookfollow1123.sh <runs/<this run>/seq1197c.rc> v1nm025lx v1nm025hf` (name `look1197c`), and wait on
+    `wait1197.sh <deadline epoch>` or the plain `ttp detach --check` of both rcs, wake tier light until the looks exist.
+R4. Then the 'Next step' list below (step 0 first).
+
 ## Next step (the wake after `wait1197.sh` passes; written for `wait1197lx` by run 4380, still the list)
 
 0. Read `chains/v1nm025lx.results`, `chains/v1nm025hf.results`, `chains/look-v1nm025{lx,hf}.rc` and `chains/seq.log`'s
