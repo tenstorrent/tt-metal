@@ -41,7 +41,7 @@ So any legacy op that produces an *offset* base pointer is a porting considerati
 | `nlp_create_qkv_heads` | `experimental/transformer/`<br>`nlp_create_qkv_heads/device/`<br>`nlp_create_qkv_heads_program_factory.cpp` | reader RTA — `q_start_addr`,<br>`kv_base_addr`, `kv_start_addr`<br>writer RTA — `q_start_addr`,<br>`v_base_addr`, `v_start_addr` | `<q/k/v base>`<br>`+ head_start_idx · head_size` | fused-QKV path only; the separate-KV path passes clean bases |
 | `nlp_create_qkv_heads_boltz` | `experimental/transformer/`<br>`nlp_create_qkv_heads_boltz/device/`<br>`nlp_create_qkv_heads_boltz_program_factory.cpp` | reader RTA — `q_start_addr`,<br>`kv_base_addr`, `kv_start_addr`<br>writer RTA — `q_start_addr`,<br>`v_base_addr`, `v_start_addr` | `<q/k/v base>`<br>`+ head_start_idx · head_size` | same as `nlp_create_qkv_heads` |
 
-*Notes.* `roll` (as of 2026-12-03): #63798 took the offsets out of both DRAM modes' address args, so the fold is gone, but the kernel still uses the bases raw through `AllocatorBank`. The remaining step is `BankView`, which #61494 listed as its `roll` follow-up. The `nlp_create_qkv_heads` offsets are conditional on the **fused-QKV** path (`read_from_input_tensor_kv == false`); the separate-KV path passes a clean base.
+*Notes.* `roll` (as of 2026-12-03): #63798 took the offsets out of both DRAM modes' address args, so the fold is gone, but the kernel still uses the bases raw through `AllocatorBank`. The remaining step is the `BankView` change, an ops-team PR before the port; #61494's kernel + factory migrations are the template. The `nlp_create_qkv_heads` offsets are conditional on the **fused-QKV** path (`read_from_input_tensor_kv == false`); the separate-KV path passes a clean base.
 
 ---
 
