@@ -1,0 +1,3 @@
+lxz.1 job=456 status=failed exit=6 rc=1 box=blx04: 10 clips kept under lxd 09:33 PST
+job 456 ended 6: chain stops, no retry 09:33 PST
+chain done fail=1 jobs=1: 10 clips kept under lxd 09:33 PST
