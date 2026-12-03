@@ -682,3 +682,4 @@ and one more new leaf fits after it. Open leaves that go back by themselves: `da
 - Submit check `fasth3-blx04-disk`: exit 0.
 - A new leaf needs 372 G free before its build; submits are refused under 300 G free or over 1300 G in the data folder.
 - Freed by this task: 190.4 G by du, about 148.7 G real, in 31 deletes (rows in `tt-project/t1147/deleted.log`).
+- Since the 10:38 PST read (435.9 G free) about 93 G more came back, none of it by this task (no row in `tt-project/t1147/deleted.log` after 09:45 PST): `data/t1239` (43.7 G) and `data/t1243` (11.5 G) are gone, `data/t1200` went from 76.8 G to 16 G; new since then: `data/t1252` 11 G. Read at 12:02 PST (run 4591).
