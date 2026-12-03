@@ -55,6 +55,8 @@ scores do not (plan.md "Accuracy notes", K-42).
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -248,6 +250,14 @@ class TtIndexer:
             dims = None  # replicated
         self.wproj = _upload(mesh, wp.t().reshape(1, 1, hidden, self.nh), ttnn.bfloat16, dims=dims)
         self.ccl = get_tt_ccl(mesh)
+        # pone perf-trace Blocker 3 (PONE_P_TRACE=1, default off): a FIXED all-gather semaphore pair of this call site
+        # (load time, on the CCL's sub-device cores) instead of the CCL's A/B cycle, which a trace freezes in its
+        # capture-time order (two consecutive calls across a replay boundary could then share a pair). Consecutive uses
+        # of one site are a whole chunk apart. relpf/pone/audit_trace.md section 3.
+        self._ag_fixed = None
+        if os.environ.get("PONE_P_TRACE", "0") == "1":
+            crs = self.ccl.sub_device_crs
+            self._ag_fixed = [ttnn.create_global_semaphore(mesh, crs, 0) for _ in range(2)]
         self.topology = ttnn.Topology.Linear  # FABRIC_2D: no wrap assumed on the SP axis (every box)
         self.num_links = 2 if mesh.arch() == ttnn.Arch.BLACKHOLE else 1
         # the q work unit divides the chip's query rows (indexer_score: whole q chunks): 64 at the seed's 1280 rows,
@@ -608,7 +618,9 @@ class TtIndexer:
             kbuf,
             w,
             k_local,
-            self.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS),
+            self._ag_fixed
+            if self._ag_fixed is not None
+            else self.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS),
             cluster_axis=SP_AXIS,
             topology=self.topology,
             num_links=self.num_links,
