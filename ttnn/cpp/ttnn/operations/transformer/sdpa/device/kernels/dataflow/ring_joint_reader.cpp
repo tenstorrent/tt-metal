@@ -904,8 +904,9 @@ void kernel_main() {
     if constexpr (is_causal && is_balanced && !has_sliding_window) {
         RingIdSequencer order = fused_op_receiver.seq;
         for (uint32_t it = 0; it < ring_size; ++it) {
-            const uint32_t id = ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
-                order.get_next_ring_id([](uint32_t, uint32_t) {}), mesh_rows, mesh_cols, snake_orientation);
+            const uint32_t id =
+                ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
+                    order.get_next_ring_id([](uint32_t, uint32_t) {}), mesh_rows, mesh_cols, snake_orientation);
             if (((active_ring_iter_mask >> it) & 1u) != 0 && id <= ring_index) {
                 early_last_iter = it;
             }
