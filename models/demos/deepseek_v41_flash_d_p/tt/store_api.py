@@ -184,19 +184,23 @@ def publish(role: tuple, rows_dev, lo: int, hi: int) -> bool:
 
 
 # ---- the carry hand-off's source (P side)
-CARRY_SOURCES = ("ring", "snapshot")
+CARRY_SOURCES = ("ring", "snapshot", "select", "auto")
 
 
 def carry_source() -> str:
     """PONE_STORE_CARRY_SRC (env, read per call): where the request's end-of-prefill window carry handed to
-    ``put_carry`` comes from. snapshot (the default whenever the store is active, STORE=paged: DECISIONS.md, g1_t4
-    [M .32] bit-equal + trace-clean): ``snapshot_carry``. ring (the default otherwise, and selectable): ``wc.carry(cap)``,
-    the ring path (a slice / tilize / gather / slice / untilize chain whose slices take the cap's ring slot and owner
-    chip as compile-time values: new programs per cap pattern, built on the request path; a program built after rel7's
-    trace capture leaves a buffer alive across the replays, g1_t3 / F-S10)."""
+    ``put_carry`` comes from.
+      auto      (the default whenever the store is active, STORE=paged): ``snapshot`` when the served snapshot holds
+                exactly [n - 128, n) (n a KV block multiple), else ``select``. Exact for every n (audit_wire F-W1: the
+                snapshot holds [cap - 128, cap), cap = n // 64 x 64, so it cannot serve n % 64 != 0).
+      snapshot  ``snapshot_carry`` only (g1_t4 [M .32]: bit-equal, trace-clean); refuses an n it cannot serve.
+      select    ``select_carry``: the ring gathered over the mesh + one embedding select (wire's F-W1 path), any n.
+      ring      (the default without the store, and selectable): ``wc.carry(n)``, the ring path (slices with the cap's ring
+                slot and owner chip as compile-time values: programs per cap pattern, built on the request path; a program
+                built after rel7's trace capture leaves a buffer alive across the replays, g1_t3 / F-S10)."""
     import os
 
-    v = os.environ.get("PONE_STORE_CARRY_SRC") or ("snapshot" if mode() == "paged" else "ring")
+    v = os.environ.get("PONE_STORE_CARRY_SRC") or ("auto" if mode() == "paged" else "ring")
     assert v in CARRY_SOURCES, v
     return v
 
@@ -225,3 +229,90 @@ def snapshot_carry(wc, cap: int, out, warm: bool = False):
             raise ValueError(f"snapshot_carry: the snapshot misses positions {wc.snap_missing} (truncated window)")
     page_copy(snap.tensor, out, snap.batch * snap.rows, 0, WINDOW)
     return out
+
+
+def snapshot_serves(wc, n: int) -> bool:
+    """Does window cache ``wc``'s served snapshot hold exactly the carry [n - 128, n) (host bookkeeping only)?"""
+    from .attention import snapshot_cap
+
+    n = int(n)
+    return wc.snap is not None and snapshot_cap(n) == n and wc.snap_cap == n and wc.snap_missing is None
+
+
+def ring_select_ids(ring, n: int, chips: int):
+    """int64 [128] (host): for carry row i (position p = n - 128 + i) the row of the mesh-gathered ring ([chips x 192, 512],
+    chip-linear) holding p: owner x 192 + p % 192 (a block every chip holds: chip 0's copy); 0 for p < 0 (put_carry skips those
+    rows). ``ring``: P's WindowRing bookkeeping (pos / vend / own a 32-row block). Raises when the ring does not hold
+    [max(0, n - 128), n) (from wire's pone_wire.ring_select_ids, audit_wire F-W1)."""
+    import torch
+
+    from .attention import RING, WINDOW
+
+    n = int(n)
+    a = max(0, n - WINDOW) // 32 * 32
+    if n > 0 and not ring.holds(a, n):
+        blocks = [(j, ring.pos[j], ring.vend[j], ring.own[j]) for j in range(len(ring.pos))]
+        raise ValueError(f"select_carry: the ring does not hold positions [{a}, {n}) (blocks {blocks})")
+    out = torch.zeros(WINDOW, dtype=torch.long)
+    nb = len(ring.pos)
+    for i in range(WINDOW):
+        p = n - WINDOW + i
+        if p < 0:
+            continue
+        o = ring.own[(p // 32) % nb]
+        c = 0 if o is None else int(o)
+        assert 0 <= c < chips, (c, chips)
+        out[i] = c * RING + p % RING
+    return out
+
+
+def select_carry(wc, n: int, store, warm: bool = False):
+    """Window cache ``wc``'s rows of positions [n - 128, n) for ANY n, natural order: [1, 1, 128, 512] bf16 ROW_MAJOR on every
+    chip (a new tensor: the caller frees it after put_carry). The layer's 192-row ring tilized, gathered over the mesh (P's
+    _gather_all, TP then SP), untilized, and the 128 rows selected from their owner chips' copies by ONE embedding through the
+    store's persistent id table (``store.select_ids``: h2d only when the owners / positions change). Every op has a fixed shape
+    (the ring's, the mesh's, 128 ids): one program set, warmed before rel7's capture (F-S10). ``warm``: whatever the ring holds
+    (ids 0: builds the programs before any capture, the output junk)."""
+    import ttnn
+
+    from .attention import RING, WINDOW
+    from .cores import max_grid, sub_cores, to_rm
+
+    ring = wc.ring
+    if ring is None:
+        raise ValueError("select_carry: the window cache keeps no ring (WINDOW_KV_KEEP=full)")
+    g = wc.geo
+    chips = int(g.tp) * int(g.sp)
+    import torch
+
+    ids = store.select_ids(torch.zeros(WINDOW, dtype=torch.long) if warm else ring_select_ids(ring, n, chips))
+    width = int(ring.t.shape[-1])
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tl = ttnn.to_layout(ring.t, ttnn.TILE_LAYOUT, memory_config=dram, sub_core_grids=sub_cores(ring.t))
+    gat = wc._gather_all(tl)  # [1, 1, chips x 192, 512] TILE, chip-linear
+    rm = to_rm(gat, memory_config=dram)
+    table = ttnn.reshape(rm, [chips * RING, width], sub_core_grids=sub_cores(rm))
+    rows = ttnn.bringup.embedding(
+        ids, table, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=dram, max_grid=max_grid()
+    )  # [1, 128, 512]
+    out = ttnn.reshape(rows, [1, 1, WINDOW, width], sub_core_grids=sub_cores(rows))
+    seen = {out.buffer_address(), ring.t.buffer_address()}
+    for t in (tl, gat, rm):  # (each distinct buffer once; a reshape / layout no-op may alias)
+        if t.is_allocated() and t.buffer_address() not in seen:
+            seen.add(t.buffer_address())
+            ttnn.deallocate(t)
+    return out
+
+
+def final_carry(wc, n: int, store, src: str | None = None):
+    """The request's final carry of window cache ``wc`` at n for ``store.put_carry``: -> (rows, order, owned). ``owned``: True
+    when the caller frees ``rows`` after put_carry (select / ring), False for the store's persistent buffer (snapshot).
+    """
+    src = carry_source() if src is None else src
+    if src == "auto":
+        src = "snapshot" if snapshot_serves(wc, n) else "select"
+    if src == "snapshot":
+        return snapshot_carry(wc, n, store.carry_buf), "snapshot", False
+    if src == "select":
+        return select_carry(wc, n, store), "natural", True
+    return wc.carry(int(n)), "natural", True

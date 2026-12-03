@@ -48,11 +48,10 @@ HEAD_POS = int(
 TRACE = (
     os.environ.get("PSTORE_TRACE", "0") == "1"
 )  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
-CSRC = (
-    os.environ.get("PONE_STORE_CARRY_SRC") or "snapshot"
-)  # the carry hand-off's source (store active: snapshot by default)
+# the final carry's source (tt/store_api.carry_source; the store's default auto: the snapshot where it serves n, else the exact select)
+CSRC = os.environ.get("PONE_STORE_CARRY_SRC") or "auto"
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
-ID += "-csnap" if CSRC == "snapshot" else ""
+ID += {"snapshot": "-csnap", "auto": "-cauto", "select": "-csel"}.get(CSRC, "")
 PAD_ID = 0xFFFFFFFF
 
 
@@ -319,10 +318,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
 
-        if (
-            CSRC == "snapshot"
-        ):  # (the carry hand-off's page copy built before the capture; it writes the store's own buffer)
+        # (the final carry's programs built before the capture: the snapshot's page copy (into the store's own buffer) and the
+        # select (ring gather + embedding, its output freed))
+        if CSRC in ("snapshot", "auto"):
             store_api.snapshot_carry(sb.window[LAYERS[0]], 0, store.carry_buf, warm=True)
+        if CSRC in ("select", "auto"):
+            ttnn.deallocate(store_api.select_carry(sb.window[LAYERS[0]], 0, store, warm=True))
         x_in = ttnn.from_torch(
             torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
         )
@@ -384,18 +385,18 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 tail_keep=tail is not None and tail[1] is wc._keep_buf,
                 pending=getattr(wc, "_pending", None) is not None,
             )
-        c = store_api.snapshot_carry(wc, NTOK, store.carry_buf) if CSRC == "snapshot" else wc.carry(NTOK)
+        c, corder, cowned = store_api.final_carry(wc, NTOK, store, CSRC)
         if guard is not None:
             d1 = guard.snapshot()
             path["alive_after_carry"] = sorted(set(d1[tid]) - set(d0[tid]))
             path["c_addr"] = c.buffer_address() if c.is_allocated() else None
         if MODE != "mock":
             x = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
-            if CSRC == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
+            if corder == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
                 x = x[torch.arange(NTOK - 128, NTOK) % 128]
             carries[L] = x
-        store.put_carry(L, c, NTOK, order="snapshot" if CSRC == "snapshot" else "natural")
-        if CSRC != "snapshot" and c is not wc.tables.zero_carry and c.is_allocated():
+        store.put_carry(L, c, NTOK, order=corder)
+        if cowned and c is not wc.tables.zero_carry and c.is_allocated():
             ttnn.deallocate(c)
         if guard is not None:
             import gc
@@ -441,19 +442,25 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         res["probe_new_program"] = probe
         logger.info(f"PSTORE {ID}: probe {probe}")
     model.sync()
+    ok_carry_src = True
     if (
-        CSRC == "snapshot" and MODE != "mock"
-    ):  # (the snapshot's rows == the ring path's, natural order; after the last replay)
+        MODE != "mock"
+    ):  # (the final carries == the ring's rows [n - 128, n) read on the host from their owner chips, any n)
         eq = {}
         for L in LAYERS:
-            c = sb.window[L].carry(NTOK)
-            eq[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
-            if c is not sb.window[L].tables.zero_carry and c.is_allocated():
-                ttnn.deallocate(c)
-        res["carry_snapshot_eq_ring"] = eq
+            want = sb.window[L]._ring_natural(NTOK - 128, NTOK).to(torch.bfloat16)
+            eq[L] = bool(torch.equal(carries[L][max(0, 128 - NTOK) :], want[max(0, 128 - NTOK) :]))
+        res["carry_eq_ring_host"] = eq
         ok_carry_src = all(eq.values())
-    else:
-        ok_carry_src = True
+        if NTOK % 64 == 0 and CSRC in ("snapshot", "auto"):  # (aligned: also == the ring path's; after the last replay)
+            eq2 = {}
+            for L in LAYERS:
+                c = sb.window[L].carry(NTOK)
+                eq2[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
+                if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+                    ttnn.deallocate(c)
+            res["carry_snapshot_eq_ring"] = eq2
+            ok_carry_src &= all(eq2.values())
     res["run_b_s"] = round(time.time() - t1, 2)
     res["store"] = store.finish()
     store_api.install(prev)

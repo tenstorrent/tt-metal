@@ -352,6 +352,9 @@ class PagedPStore(Store):
         self._ids[("ringz", 0, 0)] = self._alloc(R)
         # (the carry hand-off's source buffer: P copies a layer's snapshot rows here, store_api.snapshot_carry; persistent,
         # made before any capture)
+        # (the final carry's select ids, store_api.select_carry: persistent, made before any capture; h2d when they change)
+        self._sel = self._alloc(WINDOW)
+        self._sel_cur = None
         self.key_cache = None  # (PONE_KEYVIEW=cache: attach_key_cache)
         self.scalars = None  # (perf-trace's chunk scalar table: attach_scalars)
         self.carry_buf = ttnn.allocate_tensor_on_device(
@@ -581,6 +584,17 @@ class PagedPStore(Store):
         self._key_ops(ix, keys_dev, n, self._key_ids(r, n * r, lo, hi), append=app)
         self.stats["key_writes"] += 1
 
+    def select_ids(self, sel):
+        """The persistent select id table (uint32 [1, 128], every chip the same: the ring gather is replicated) holding ``sel``
+        (int64 [128], store_api.ring_select_ids): h2d only when it changes. -> the device table."""
+        key = tuple(int(v) for v in sel)
+        if key != self._sel_cur:
+            host = self._host(sel.reshape(1, -1).expand(self.rows, -1).contiguous(), dims=(0, None))
+            self.ttnn.copy_host_to_device_tensor(host, self._sel)
+            self._sel_cur = key
+            self.stats["h2d"] += 1
+        return self._sel
+
     def attach_scalars(self, table):
         """perf-trace's chunk scalar table (uint32 [1, 64] on the device, allocated by P's load before rel7's capture): the store's
         kernels will read their per-chunk values from words 32-63 (``scalar_words``) once perf-trace's ``pone_word`` header lands.
@@ -776,7 +790,7 @@ class PagedPStore(Store):
         for t in (
             list(self._ids.values())
             + list(self._emb.values())
-            + [self._zeros, self.carry_buf]
+            + [self._zeros, self.carry_buf, self._sel]
             + ([self._lut] if self._lut is not None else [])
         ):
             if t.is_allocated():

@@ -272,10 +272,13 @@ class PInProc:
         partial last; the store's writes and carries) exists before the capture. Builds nothing on a later request of
         the same chunk size. The user's pages are released afterwards."""
         cap = int(n_chunks) * self.chunk + self.chunk // 2
-        ids = np.full(cap + 1, 100, dtype=np.int64)
-        tm = self.prefill_store(-1, ids, cap, store, user)
-        store.pool.release(int(user))
-        store.pool.sync_page_table()
+        ids = np.full(cap + 64, 100, dtype=np.int64)
+        # (two requests: a KV-block-aligned end (the final carry from the snapshot) and an unaligned one (the exact select,
+        # audit_wire F-W1): both final-carry program sets exist before the capture)
+        for c in (cap, cap + 37):
+            tm = self.prefill_store(-1, ids, c, store, user)
+            store.pool.release(int(user))
+            store.pool.sync_page_table()
         return tm
 
     def store_steps(self, rid, ids, cap, store, user, slot=0, carry=None):
@@ -347,19 +350,15 @@ class PInProc:
             if carry:
                 nwin = min(self.n_layers, 20) if os.environ.get("DS41_DECODER_SKIP") == "decode" else self.n_layers
                 st = self.runtime.state(self.kv, slot)
-                src = (
-                    store_api.carry_source()
-                )  # (PONE_STORE_CARRY_SRC: ring = wc.carry as before; snapshot = trace-safe, D7)
+                # (PONE_STORE_CARRY_SRC; the store's default auto = the snapshot when it serves cap, else the exact select:
+                # any cap, fixed shapes (audit_wire F-W1, F-S10))
+                src = store_api.carry_source()
                 for L in range(nwin):
                     wc = st.window[L]
-                    if (
-                        src == "snapshot"
-                    ):  # (the served snapshot's rows -> the store's persistent buffer: no allocation, one program)
-                        store.put_carry(L, store_api.snapshot_carry(wc, cap, store.carry_buf), cap, order="snapshot")
-                        continue
-                    c = wc.carry(cap)
-                    store.put_carry(L, c, cap)
-                    _free_carry(ttnn, wc, c)
+                    rows, order, owned = store_api.final_carry(wc, cap, store, src)
+                    store.put_carry(L, rows, cap, order=order)
+                    if owned:
+                        _free_carry(ttnn, wc, rows)
             sstats = store.finish()
         except BaseException:
             if store.binding is not None:

@@ -160,7 +160,7 @@ class FakeTTNN(types.ModuleType):
         self.live.pop(t.buf.uid, None)
 
     # ---- ops
-    def reshape(self, t, shape):
+    def reshape(self, t, shape, sub_core_grids=None):
         _need(t)
         v = _T(shape, {k: x.reshape(*shape[:-1], x.shape[-1]) for k, x in t.d.items()}, t.dtype, t.layout, buf=t.buf)
         return v  # a VIEW: same buffer
@@ -171,7 +171,7 @@ class FakeTTNN(types.ModuleType):
         d = {k: x[idx].clone() for k, x in t.d.items()}
         return self._dev([int(y) - int(x) for x, y in zip(a, b)], d, t.dtype, t.layout)
 
-    def to_layout(self, t, layout):
+    def to_layout(self, t, layout, memory_config=None, sub_core_grids=None):
         _need(t)
         return self._dev(t.shape, {k: x.clone() for k, x in t.d.items()}, t.dtype, layout)
 
@@ -880,53 +880,56 @@ def _inproc(fk, monkeypatch, S, runtime):
     return P
 
 
-@pytest.mark.parametrize("src", ["ring", "snapshot"])
-def test_inproc_store_steps_carry_source(fk, monkeypatch, src):
-    """PONE_STORE_CARRY_SRC: ring = wc.carry(cap) (natural order, freed after put_carry), snapshot = store_api.snapshot_carry (the
-    cache's served snapshot through the store's persistent buffer, snapshot order): the same rings; snapshot allocates nothing and
-    never calls wc.carry."""
+@pytest.mark.parametrize("aligned", [True, False])
+@pytest.mark.parametrize("src", ["ring", "snapshot", "select", "auto", None])
+def test_inproc_store_steps_carry_source(fk, monkeypatch, src, aligned):
+    """PONE_STORE_CARRY_SRC through PInProc.store_steps (None = the store's default, auto): ring = wc.carry(cap); snapshot = the
+    served snapshot (refuses a cap it does not hold: n % 64 != 0, audit_wire F-W1); select = the ring gather + select (any cap);
+    auto = snapshot when it serves cap, else select. The same rings where a source serves the cap; nothing left allocated.
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
 
     monkeypatch.setenv("DS41_STORE", "paged")
     monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
-    monkeypatch.setenv("PONE_STORE_CARRY_SRC", src)
+    if src is None:
+        monkeypatch.delenv("PONE_STORE_CARRY_SRC", raising=False)
+    else:
+        monkeypatch.setenv("PONE_STORE_CARRY_SRC", src)
     _stub_p_window(fk, monkeypatch)
     fk.synchronize_device = lambda md: None
     S, U, user, R = 1024, 2, 3, 128
-    cap = 2 * S + 576  # (cap % 128 = 64: the snapshot's rows are rotated)
-    val = lambda L, p: float(L) + p / 65536.0  # noqa: E731
+    cap = 2 * S + 576 + (0 if aligned else 21)  # (aligned: cap % 128 = 64, the snapshot's rows rotated)
 
-    class W:
-        def __init__(self, L):
-            self.L, self.calls = L, 0
-            self.tables = types.SimpleNamespace(zero_carry=_rep(fk, torch.zeros(128, 8), [1, 1, 128, 512]))
-            self._tail = None
-            rows = torch.zeros(128, 8)
-            for p in range(cap - 128, cap):
-                rows[p % 128] = val(L, p)
-            self.snap = _Slab(_rep(fk, rows, [1, 1, 128, 512]), 0, 0, 1)
-            self.snap_cap, self.snap_missing = cap, None
-
-        def carry(self, c):
-            self.calls += 1
-            return _rep(fk, torch.tensor([[val(self.L, p)] * 8 for p in range(c - 128, c)]), [1, 1, 128, 512])
+    class W(_FakeWin):
+        def carry(self, c):  # (the ring path: natural rows)
+            self.ring_calls += 1
+            return _rep(
+                fk, torch.tensor([[float(self.L) + p / 65536.0] * 8 for p in range(c - 128, c)]), [1, 1, 128, 512]
+            )
 
     rt = _Runtime(fk, S)
-    rt.wins = types.SimpleNamespace(window={L: W(L) for L in range(40)})
+    rt.wins = types.SimpleNamespace(
+        window={L: W(fk, cap, [None, 4, 21], lambda p, L=L: float(L) + p / 65536.0, L=L) for L in range(40)}
+    )
     P = _inproc(fk, monkeypatch, S, rt)
     d = _dmodel(fk, U, True, R=R)
     st = PS.PagedPStore(d, chunk_sizes=(S,))
     live0 = set(fk.live)
+    if src == "snapshot" and not aligned:  # (the snapshot source cannot serve this cap: the request fails loudly)
+        with pytest.raises(ValueError, match="snapshot holds cap"):
+            P.prefill_store(7401, list(range(cap + 1)), cap, st, user=user)
+        assert st.binding is None
+        return
     tm = P.prefill_store(7401, list(range(cap + 1)), cap, st, user=user)
     assert tm["carries"] == 20
     assert set(fk.live) - live0 == set()  # (every carry freed / none made)
-    assert all(rt.wins.window[L].calls == (20 > L and src == "ring") for L in range(40))
+    assert all(rt.wins.window[L].ring_calls == (20 > L and src == "ring") for L in range(40))
     mrow, u = user // U, user % U
     for L in (0, 7, 19):
         base = d.pool.ring_base(L) + u * R
         want = torch.zeros(R, 8)
         for p in range(cap - 128, cap):
-            want[p % R] = val(L, p)
+            want[p % R] = float(L) + p / 65536.0
         for c in range(COLS):
             assert torch.equal(d.pool.pool.d[(mrow, c)][base : base + R], want), (src, L, c)
 
@@ -1209,6 +1212,16 @@ def _stub_p_window(fk, monkeypatch):
     att = types.ModuleType("models.demos.deepseek_v41_flash_d_p.tt.attention")
     att.WINDOW = 128
     att.snapshot_cap = lambda end, block=None: int(end) // 64 * 64 if end > 0 else 0
+    att.RING = 192
+    cores = types.ModuleType("models.demos.deepseek_v41_flash_d_p.tt.cores")
+    cores.max_grid = lambda dev=None: None
+    cores.sub_cores = lambda dev=None: None
+    cores.to_rm = lambda x, memory_config=None: fk.to_layout(x, "rm")
+    fk.bringup = types.SimpleNamespace(
+        embedding=lambda ids, tab, layout=None, dtype=None, memory_config=None, max_grid=None: fk.embedding(
+            ids, tab, layout
+        )
+    )
     pc = types.ModuleType("models.demos.deepseek_v41_flash_d_p.tt.page_copy")
     copies = []
 
@@ -1219,7 +1232,7 @@ def _stub_p_window(fk, monkeypatch):
             dst.d[k][d0 : d0 + n] = src.d[k][s0 : s0 + n]
 
     pc.page_copy = page_copy
-    for name, mod in (("attention", att), ("page_copy", pc)):
+    for name, mod in (("attention", att), ("page_copy", pc), ("cores", cores)):
         monkeypatch.setitem(sys.modules, f"models.demos.deepseek_v41_flash_d_p.tt.{name}", mod)
         monkeypatch.setattr(ptt, name, mod, raising=False)
     return copies
@@ -1288,7 +1301,9 @@ def test_carry_source_env(monkeypatch):
     assert store_api.carry_source() == "ring"  # (no store: as before)
     monkeypatch.setenv("DS41_STORE", "paged")
     settings.refresh()
-    assert store_api.carry_source() == "snapshot"  # (the store active: snapshot by default, DECISIONS.md)
+    assert (
+        store_api.carry_source() == "auto"
+    )  # (the store active: snapshot where it serves n, else the exact select; F-W1)
     monkeypatch.setenv("PONE_STORE_CARRY_SRC", "ring")
     assert store_api.carry_source() == "ring"  # (ring stays selectable)
     monkeypatch.setenv("PONE_STORE_CARRY_SRC", "snapshot")
@@ -1390,4 +1405,143 @@ def test_scalar_words_match_the_writes(fk, monkeypatch, cs):
                 assert w[8 + 2 * i + j] == (base if static else PS.SKIP_U32), (lo, L, name, w[8 + 2 * i + j], base)
         assert w[16] == (lo // 2) // 32 * 4 and w[17] == lo // 32 * 4
         assert (w[18], w[19]) == (b % U, b // U) and w[20:] == [0] * 12
+    st.finish()
+
+
+# ==================================================================================================== F-W1: the final carry at any n
+class _FakeRing:
+    """P's WindowRing bookkeeping + data: positions [n - 192, n) written chunk-style, blocks of 32 owned by ``owners[j]`` (a chip, or
+    None = every chip holds it); position p at ring row p % 192 with value val(p) on its owner chip(s), junk elsewhere.
+    """
+
+    BLOCKS = 6
+
+    def __init__(self, fk, n, owners, val):
+        self.pos, self.vend, self.own = [None] * 6, [None] * 6, [None] * 6
+        d = {k: torch.full((192, 8), -3.0) for k in fk._keys()}
+        keys = fk._keys()
+        top = (n + 31) // 32 * 32
+        for q in range(max(0, top - 192), top, 32):
+            j = (q // 32) % 6
+            o = owners[(q // 32) % len(owners)]
+            self.pos[j], self.vend[j], self.own[j] = q, min(q + 32, n), o
+            for p in range(q, min(q + 32, n)):
+                for i, k in enumerate(keys):
+                    if o is None or o == i:
+                        d[k][p % 192] = val(p)
+        self.t = fk._dev([1, 1, 192, 512], d, "bf16", "rm")
+
+    def holds(self, p0, p1):
+        for p in range(p0, p1, 32):
+            j = (p // 32) % 6
+            if self.pos[j] != p or self.vend[j] < min(p + 32, p1):
+                return False
+        return True
+
+
+class _FakeWin:
+    """a window cache with a ring (select_carry), a served snapshot at n // 64 x 64 (snapshot_carry) and the ring path's carry"""
+
+    def __init__(self, fk, n, owners, val, L=0):
+        self.fk, self.L = fk, L
+        self.ring = _FakeRing(fk, n, owners, val)
+        self.geo = types.SimpleNamespace(tp=COLS, sp=ROWS)
+        self.tables = types.SimpleNamespace(zero_carry=_rep(fk, torch.zeros(128, 8), [1, 1, 128, 512]))
+        self._tail = None
+        cap = n // 64 * 64
+        rows = torch.zeros(128, 8)
+        for p in range(cap - 128, cap):
+            if p >= 0:
+                rows[p % 128] = val(p)
+        self.snap = _Slab(_rep(fk, rows, [1, 1, 128, 512]), 0, 0, 1)
+        self.snap_cap, self.snap_missing = cap, None
+        self.ring_calls = 0
+
+    def _gather_all(self, t):
+        """[1, 1, 192, 512] per chip -> [1, 1, 32 x 192, 512] on every chip, chip-linear (r x TP + c)"""
+        _need(t)
+        keys = self.fk._keys()
+        cat = torch.cat([t.d[k].reshape(-1, 8) for k in keys], dim=0)
+        return self.fk._dev([1, 1, len(keys) * 192, 512], {k: cat.clone() for k in keys}, t.dtype, t.layout)
+
+    def carry(self, n):
+        self.ring_calls += 1
+        raise AssertionError("the ring path (per-cap programs) must not run under the store's default")
+
+
+def _val(p):
+    return float(p) + 0.25
+
+
+@pytest.mark.parametrize("n", [1, 37, 100, 128, 129, 191, 4160, 4161, 4197, 5120 + 63, 12800, 12837])
+@pytest.mark.parametrize("owners", [[None], [3, 17, None, 30, 0, 9], [31, 5]])
+def test_final_carry_exact_at_any_n(fk, monkeypatch, n, owners):
+    """F-W1 (audit_wire): the snapshot holds [cap - 128, cap), cap = n // 64 x 64, so it cannot serve n % 64 != 0 (confirmed: it
+    refuses); the store's default (auto) takes the select path there, exact for every n and owner pattern; the rings == positions
+    [n - 128, n) at slot p % R, the rest zero; nothing stays allocated."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    _stub_p_window(fk, monkeypatch)
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.delenv("PONE_STORE_CARRY_SRC", raising=False)
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    settings.refresh()
+    assert store_api.carry_source() == "auto"
+    U, b, L, R = 2, 5, 7, 288
+    d = _dmodel(fk, U, True, R=R)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    wc = _FakeWin(fk, n, owners, _val)
+    st.bind(b, None, 0, max(n, 1))
+    aligned = n % 64 == 0
+    assert store_api.snapshot_serves(wc, n) == aligned
+    if (
+        not aligned
+    ):  # (the finding: the snapshot source cannot serve this n; snapshot_carry refuses rather than leave a short ring)
+        with pytest.raises(ValueError, match="snapshot holds cap"):
+            store_api.snapshot_carry(wc, n, st.carry_buf)
+    live0 = set(fk.live)
+    rows, order, owned = store_api.final_carry(wc, n, st)
+    assert order == ("snapshot" if aligned else "natural") and owned == (not aligned)
+    st.put_carry(L, rows, n, order=order)
+    if owned:
+        fk.deallocate(rows)
+    assert set(fk.live) == live0 and wc.ring_calls == 0
+    st.finish()
+    mrow, u = b // U, b % U
+    base = d.pool.ring_base(L) + u * R
+    want = torch.zeros(R, 8)
+    for p in range(max(0, n - 128), n):
+        want[p % R] = _val(p)
+    for c in range(COLS):
+        assert torch.equal(d.pool.pool.d[(mrow, c)][base : base + R], want), (n, owners, c)
+    # the select path alone is exact at the aligned n too (both sources agree)
+    if aligned:
+        st.bind(b, None, 0, n)
+        sel = store_api.select_carry(wc, n, st)
+        nat = torch.zeros(128, 8)
+        for i, p in enumerate(range(n - 128, n)):
+            nat[i] = _val(p) if p >= 0 else 0.0
+        got = sel.d[(mrow, 0)].reshape(-1, 8)
+        assert torch.equal(got[max(0, 128 - n) :], nat[max(0, 128 - n) :])
+        fk.deallocate(sel)
+        st.finish()
+
+
+def test_select_carry_refuses_rows_the_ring_lacks(fk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    _stub_p_window(fk, monkeypatch)
+    d = _dmodel(fk, 2, True, R=288)
+    st = PS.PagedPStore(d, chunk_sizes=(1024,))
+    wc = _FakeWin(fk, 4161, [None], _val)
+    wc.ring.vend[(4128 // 32) % 6] = 4140  # (a block cut short: positions 4140..4159 missing)
+    st.bind(5, None, 0, 4161)
+    with pytest.raises(ValueError, match="does not hold"):
+        store_api.select_carry(wc, 4161, st)
+    live = set(fk.live)
+    fk.deallocate(store_api.select_carry(wc, 0, st, warm=True))  # (warm: no ring check, junk rows, the same programs)
+    assert set(fk.live) == live
     st.finish()
