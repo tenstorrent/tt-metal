@@ -151,7 +151,10 @@ def test_pone_runtime_trace(mesh_device, device_params, monkeypatch):
             ttnn.get_memory_view(md, ttnn.BufferType.TRACE).total_bytes_allocated_per_bank / 2**20, 2
         )
     except Exception as e:  # noqa: BLE001 - a blocker is a finding
+        import traceback
+
         rec["error"] = f"{type(e).__name__}: {str(e)[:800]}"
+        print("PONE_RTRACE traceback\n" + "".join(traceback.format_exc().splitlines(keepends=True)[-60:]), flush=True)
     print(f"PONE_RTRACE {json.dumps(rec)}", flush=True)
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "pone_rtrace.json"), "w") as f:
