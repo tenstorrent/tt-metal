@@ -1232,8 +1232,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             mesh_device=self.mesh_device,
             weight_loader=self._load_vae_module,
             ccl_manager=self.vae_ccl_manager,
-            # The encoder's dtype (the decoder takes none). H3_VAE_ENCODER_BF16=1: bfloat16, whose HiFi2 convs give
-            # a start picture's latent less gain than float32 (default), so the clip opens darker in its highlights.
+            # The encoder's dtype (the decoder takes none). H3_VAE_ENCODER_BF16=1: bfloat16, which gave a real start
+            # picture's latent less gain than float32 (default; HiFi4 convs on Blackhole only): darker highlights.
             dtype=ttnn.bfloat16 if os.environ.get("H3_VAE_ENCODER_BF16") == "1" else ttnn.float32,
             device_stitch=yuv,
             pixel_denorm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD) if unit_pixels else None,
