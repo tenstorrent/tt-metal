@@ -42,3 +42,14 @@ stopped. Job 471 was already in line and stays; nothing was cancelled.
 6. Step 5: a new section in `/home/smarton/fasth3/private/lx-chain-runaway/REPORT.md`, one `ttp note --to sulphur`
    (rows as data, under 4,000 characters, ends with the AI tag), o413 receipt, result.json (lines P, C, R, E6, G, N, X,
    then the line's spend).
+
+## Run 4568 (10:40 PST 12-03): second order-2848 update
+- The hold file `/home/smarton/fasth3/private/urgent-2848-submitted` exists since 10:24 PST: the submit hold is over.
+- Coordinator update of 10:32 PST: the split task of order 2848 may cancel our queued job. A job of ours cancelled in
+  the queue and listed in `/home/smarton/fasth3/private/urgent-2848-pulled.txt` is no failure, no result and no try
+  (not counted in the 4 jobs); the same job is resubmitted unchanged. `chain1247.sh` already does exactly that
+  (a "cancelled in the queue (no try)" line in `chain1247.results`, then a fresh submit; `.ran` is not touched).
+- `note-pull.sh` (detached as `note-pull` in run 4568, pid 2711695) writes the one `ttp note` line per pulled job
+  and ends when `chain1247.done` exists. Ids it noted: `chain1247.pull-noted`.
+- At 10:40 PST job 471 was first in line behind running job 470; nothing of ours was cancelled.
+- Next step is unchanged: the "Exact next step" section above, once `tt-project/state/runs/4555/chain1247.rc` exists.
