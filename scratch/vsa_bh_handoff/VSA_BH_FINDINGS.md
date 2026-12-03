@@ -6,10 +6,12 @@ files are in `bh_results/` next to this file; generated videos and full logs sta
 
 ## Bottom line
 
-- **VSA wins when the request's prefix (text + references + audio) is a small share of the sequence and loses once
-  dense reference rows pass roughly 20-25 % of it.** The merged policy (PR #66767) keeps every prefix row dense
-  ("exempt": dense queries, always-kept keys); only the target video is sparsified. Past ~a quarter of the sequence, the
-  sparse op's fixed cost plus the dense reference work outweighs what it saves on the video.
+- **VSA wins when the request's prefix (text + references + audio) is a small share of the sequence, roughly ties in
+  the middle, and loses when dense reference rows dominate.** At TDP 130 W: clear wins below ~20 % prefix (-25 % to
+  -59 %), ties from ~25 % to ~50 % (within about +/-5 %), losses above ~50 % (+8 % to +19 %, worst at REF2VA-H 5 s, 75 %
+  prefix). Without a power pin the crossover sits lower (~20-25 %), because the cap slows dense more than VSA. The
+  merged policy (PR #66767) keeps every prefix row dense ("exempt": dense queries, always-kept keys); only the target
+  video is sparsified, so a large reference prefix leaves the sparse op's fixed cost with little to save.
 - End to end (real generation, same Galaxy, TDP pinned at 130 W): VSA is 24-34 % faster on REF2VA-L at 10-15 s, a
   wash on REF2VA-M, and **7-17 % slower on REF2VA-H**.
 - sadesoye's own `test_vsa_attention` shows the same split (all 23 cases at 130 W in section 2a'; with the pipeline's
