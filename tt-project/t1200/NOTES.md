@@ -235,7 +235,7 @@ Next model run (a flip with a mid, or all three flips posted, or a chain ended):
 3. When chain b ends: `authors-vs-device.txt` and the ranking by RULE.txt; second seed rows; CONCLUSION.txt;
    page1200.py with all rows; delete the weight leaf after the last render that needs it (log here); o425 receipt.
 
-## Run 4510 (06:47 to about 07:00 PST 12-03)
+## Run 4510 (06:47 to 06:55 PST 12-03)
 
 - The message id 2779 hold ended 06:46 PST; chain a submitted flip f1 by itself as **blx04 job 435** (06:46 PST,
   third in line behind jobs 433 and 434). Nothing was cancelled.
@@ -255,7 +255,7 @@ Next model run (a flip with a mid, or all three flips posted, or a chain ended):
 - Sources and cards for CONCLUSION.txt: task 1186's `hf8-main/CONCLUSION.txt` lines 80-90 (Sulphur 3 card,
   HyperFlow card and code; card settings beside what ran).
 
-Caps used (07:00 PST): blx04 jobs 3 of 10 (417, 422 done; 435 in line), 733 box seconds of 5400, flips 1 of 3
+Caps used (06:52 PST): blx04 jobs 3 of 10 (417, 422 done; 435 in line), 733 box seconds of 5400, flips 1 of 3
 submitted, first-forward compares 0 of 2 (none needed), notifies 1 of 3 (the 05:55 PST one was relayed by the
 coordinator at 06:10 PST; not resent). /home free 378 G at 06:48 PST.
 
