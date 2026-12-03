@@ -75,7 +75,7 @@ def test_glued_v2_probe(mesh_device):
         finally:
             side["layer"] = None
 
-    ring0 = ttnn.bringup.ring_indexer_score_dsa
+    ring0 = ttnn.bringup.ds41.ring_indexer_score
 
     def ring(*a, **kw):
         out = ring0(*a, **kw)
@@ -114,7 +114,7 @@ def test_glued_v2_probe(mesh_device):
         return orig["out"](self, o, cos, sin)
 
     type(model).layer = layer
-    ttnn.bringup.ring_indexer_score_dsa = ring
+    ttnn.bringup.ds41.ring_indexer_score = ring
     ixm.topk_large_indices = topk
     att_cls._out = out
     pg.GluedCall._keep = keep
@@ -136,7 +136,7 @@ def test_glued_v2_probe(mesh_device):
     finally:
         side["now"] = None
         type(model).layer = orig["layer"]
-        ttnn.bringup.ring_indexer_score_dsa = ring0
+        ttnn.bringup.ds41.ring_indexer_score = ring0
         ixm.topk_large_indices = orig["topk"]
         att_cls._out = orig["out"]
         pg.GluedCall._keep = orig["keep"]

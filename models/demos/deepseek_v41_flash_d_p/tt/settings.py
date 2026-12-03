@@ -198,7 +198,7 @@ TABLE = {
         "The served compress_kv caches 1_compress_kv_r2 / 3_compress_kv_r1 (the rows decode reads, tt/runners/"
         "kv_contract.py). bf16 = bf16 rows (the path before: under HISTORY_FORMAT=bfp4 every chunk packs them into "
         "records for its gather, so the served rows are a second, 16-bit copy of what attention reads). bfp4_rows = "
-        "the 320 B bfloat4_b row records themselves (ttnn.bringup.ckv_bfp4 at the write, the layout of the attention "
+        "the 320 B bfloat4_b row records themselves (ttnn.bringup.ds41.ckv_bfp4 at the write, the layout of the attention "
         "table / history records: [32 exponents | the same 32 | 256 nibble bytes]), uint8 [.., rows / r, 320] "
         "ROW_MAJOR, the record a decoder's split BFP4 cache stores byte for byte (tt-blaze DSV41_BFP4_KV=1; the KV "
         "chunk table then moves 16 x 320 / 32 x 320 B records); the history gather moves the served records as they "
@@ -211,7 +211,7 @@ TABLE = {
         "P.77 (OWNER DECISION 2026-11-18: everything optimized from now on is on a 4-bit compressed-KV path, as the "
         "reference: fp4 e2m1 + e4m3 per 16, ds41_ref.py:78; only with STATIC_TABLES=off, HISTORY_GATHER=rows): the "
         "format of the compressed history sparse attention reads. bfp4 = every chip packs ITS OWN served bf16 rows into "
-        "320 B bfloat4_b row records (slice + tilize + ttnn.bringup.ckv_bfp4, SFPU round to nearest even) into a local "
+        "320 B bfloat4_b row records (slice + tilize + ttnn.bringup.ds41.ckv_bfp4, SFPU round to nearest even) into a local "
         "record buffer BEFORE the gather (P.11's pack-before-gather), every chunk from the served rows (no private "
         "copy: right whoever wrote the slot); the whole-mesh high_bw_all_gather moves the records (320 instead of 1024 B "
         "a row) into the persistent history buffers (3.2x smaller), read by the sdpa fork's ROW_BFP4 + kv_window (the "
@@ -328,10 +328,10 @@ TABLE = {
         "for ffn_hc, ffn_residual for the next layer's attn_hc, the engram add for its layer's attn_hc) also writes that "
         "step's inputs in the same pass (fork option mhc_post collapse_pre): y = sum_k pre_k X'_k of the bf16 X' it "
         "just wrote (pre = the residual's own mixes columns 0..3, DS41-3) and, on each row's root after the partials' "
-        "sum, the step's hc (DeepSeek's coefficients + Sinkhorn); the hc step then runs no mhc_pre_xing (one program "
+        "sum, the step's hc (DeepSeek's coefficients + Sinkhorn); the hc step then runs no mhc_pre (one program "
         "and a 4 x H stream re-read fewer a call). Bit-identical to off (the same SFPU code and bf16 rounding points). "
-        "Layer 0's attn_hc and the hc steps after a layer the model does not run keep their mhc_pre_xing. off = the "
-        "P.23 path (mhc_post stats row + mhc_pre_xing(collapse_pre=) a hc step)",
+        "Layer 0's attn_hc and the hc steps after a layer the model does not run keep their mhc_pre. off = the "
+        "P.23 path (mhc_post stats row + mhc_pre(collapse_pre=) a hc step)",
     ),
     "NORM_IN_MHC": Setting(
         "on",
@@ -343,7 +343,7 @@ TABLE = {
         "bf16 rounding); attn_norm / ffn_norm then run no rms_norm (80 programs a chunk fewer). Not bit-identical to "
         "off: the rms_norm fork's statistic is FPU-grade (TF32 reads, a -1.6e-4 row-scale bias, README Limits), this "
         "one exact, so some outputs differ by one bf16 step (fork test: 1e-5 of the elements one step off float64). "
-        "Layer 0's attn_hc and any hc step that keeps mhc_pre_xing keep their rms_norm. off = the P.34 path",
+        "Layer 0's attn_hc and any hc step that keeps mhc_pre keep their rms_norm. off = the P.34 path",
     ),
     "WOA_BANK_SHAPE": Setting(
         "band",
@@ -366,7 +366,7 @@ TABLE = {
         "QB.1 (OWNER 2026-11-27, plan step 4: wq_b on the per-bank C++ grouped_matmul, G = 1; FIX.42's op probe, "
         "tests/woa/test_qbob_bank_probe.py, DS41-405), read per call (CALL-TIME, bringup/hooks.py batch_call_settings "
         "/ batch_call_apply). on = the attention's wq_b (ATTN_SP32_PROJ: [rows, 1280] @ [1280, 32768] bfp8 -> bf16, "
-        "replicated) runs ttnn.bringup.grouped_matmul with a G = 1 bank layout (grouped_matmul_ttnn/bank.py: the 1024 "
+        "replicated) runs ttnn.bringup.ds41.grouped_matmul with a G = 1 bank layout (ds41/host/gmm_bank.py: the 1024 "
         "column tiles split evenly over the 8 DRAM banks, each bank's columns over 11 cores next to it, K-major in its "
         "own bank, x multicast in each cluster; GMM_N_SUB DEST sub-blocks), layout and knobs by the load's rows a chip "
         "(tt/mm_configs.WQB_BANK_KNOBS: 256 rows rect 11 bw 4 depth 4, 160 rows row 11 bw 4 depth 3). Op level (8x4, "
@@ -378,7 +378,7 @@ TABLE = {
     "WO_A_GMM_BLOCK_W": Setting(
         4,
         (1, 2, 4, 8, 16, 32),
-        "P.81, ATTN_ROOFLINE: K tiles a block of ttnn.bringup.grouped_matmul at the attention's wo_a. Op probe (8x4): "
+        "P.81, ATTN_ROOFLINE: K tiles a block of ttnn.bringup.ds41.grouped_matmul at the attention's wo_a. Op probe (8x4): "
         "bw 4 0.133, 8 0.140, 16 0.144, 32 0.150 ms (depth 4; bit-identical: one fp32 sum either way)",
     ),
     "WO_A_GMM_DEPTH": Setting(
@@ -470,7 +470,7 @@ TABLE = {
         "DECISION 2026-10-28 (F208, FIX.8; developed on the 2x2; default bfp4_rows after the 2x2 ladder, owner: a win): "
         "the reference stores the compressed KV in 4 bits (fp4 e2m1 + e4m3 per 16, ds41_ref.py:797-799). bfp4_rows = the "
         "history as bfloat4_b row records, 320 B a row ([32 exponents | the same 32 | 256 nibble bytes]), written by the "
-        "packer (ttnn.bringup.ckv_bfp4: SFPU round to nearest even, byte-equal to the host packer; the packer alone "
+        "packer (ttnn.bringup.ds41.ckv_bfp4: SFPU round to nearest even, byte-equal to the host packer; the packer alone "
         "truncates bfp4 in effect) and read by the sparse_sdpa fork's kv_format ROW_BFP4 through the unpacker (no "
         "data-movement RISC byte work), the window region a separate bf16 tensor (index list not compacted). The served "
         "records stay bf16 rows holding the rounded values (contract and tt-d-gen unchanged; a host load re-encodes "
@@ -490,7 +490,7 @@ TABLE = {
         "Old default: bfp8_tiles (with CKV_FORMAT=bfp4_rows). (DS41-150, OWNER DECISION 2026-10-29 13:00; developed on "
         "the 2x2): the reference "
         "stores it as e4m3 with a power-of-two scale per 32 (ds41_ref.py _window_kv). bfp8_blocks = the [carry 128 | "
-        "chunk S] window region as bfloat8_b blocks of 32 consecutive rows a page (ttnn.bringup.ckv_bfp4 dtype=bfloat8_b "
+        "chunk S] window region as bfloat8_b blocks of 32 consecutive rows a page (ttnn.bringup.ds41.ckv_bfp4 dtype=bfloat8_b "
         "blocks=True: SFPU round to nearest even), read by the sdpa fork as kv_window (compressed layers, CKV_FORMAT="
         "bfp4_rows) or kv_format ROW_BFP8 (window-only layers), two NoC reads a block: 3-4x closer to native than the "
         "reference's e4m3 (lowbit_derisk/LOWBIT_PHASE1.md), sparse_sdpa -4 % compressed / -17 % window-only layers on one "
@@ -499,7 +499,7 @@ TABLE = {
         "bfp4_rows, STATIC_TABLES=on and more than one chip): each chip's OWN window region, [carry 128 | its q_rows "
         "query rows] (8x4: 288 rows, 9 tile rows), per layer, as bfloat8_b tile rows (the same 32-row pages, 16-value "
         "exponent groups and nearest-even rounding as bfp8_blocks: the same values): the chip rounds only its own rows "
-        "(ttnn.bringup.ckv_bfp4 into region rows 128..), the carry (the previous chip's last 128 rows) comes by ONE "
+        "(ttnn.bringup.ds41.ckv_bfp4 into region rows 128..), the carry (the previous chip's last 128 rows) comes by ONE "
         "neighbour send over the fabric in sequence order (tt/window_send.py; the last chip sends its kept tail of the "
         "previous chunk to chip 0) instead of the window all-gathers, and sparse_sdpa reads each query's 128 rows from "
         "the region by load-time per-chip index lists (a band of consecutive rows, two NoC reads a block). The served "
@@ -518,12 +518,12 @@ TABLE = {
         ("bf16", "bfp4", "bfp8"),
         "the index keys the indexer scores (DS41-150, OWNER DECISION 2026-10-29 13:00): the reference stores them as "
         "fp4 e2m1 with a power-of-two scale per 32 (ds41_ref.py _compressor). bfp4 = the tiled key slab rounded to "
-        "bfloat4_b (ttnn.bringup.bfp_round, nearest even) and the ring's key buffer bfloat4_b (ring_indexer_score_dsa "
+        "bfloat4_b (ttnn.bringup.ds41.bfp_round, nearest even) and the ring's key buffer bfloat4_b (ring_indexer_score "
         "reads them through the unpacker): top-512 selection error 7.6-15.7 % vs the reference's own fp4 8.0-16.6 % "
         "(CPU, native goldens), 3.6x less ring traffic. The served index-key cache stays bf16. bf16 = the path before. "
         "bfp8 (P.40, owner A/B 2026-11-07; the default stays bfp4 until the owner decides): the same slab rounded to "
-        "bfloat8_b instead (ttnn.bringup.bfp_round, nearest even) and the ring's key buffer bfloat8_b, read by "
-        "ring_indexer_score_dsa through the unpacker as bfp4 is; the query keeps INDEX_Q_FORMAT. The served keys "
+        "bfloat8_b instead (ttnn.bringup.ds41.bfp_round, nearest even) and the ring's key buffer bfloat8_b, read by "
+        "ring_indexer_score through the unpacker as bfp4 is; the query keeps INDEX_Q_FORMAT. The served keys "
         "(INDEX_K_SERVED) are untouched in every arm",
     ),
     "INDEX_K_SERVED": Setting(
@@ -534,7 +534,7 @@ TABLE = {
         "[.., 192] ROW_MAJOR a compressed position, bytes 0..127 e4m3 of key / scale, 128..131 the fp32 scale "
         "(clamp(amax, 1e-4, 3e38) / 448), 132..191 zero; encoded on the device by the stock "
         "ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8 (round_scale_to_power_of_two=False) + "
-        "ttnn.bringup.pack_fp8_rows (zeroed pad rows stay all zero), and served also under the re-index layers that "
+        "ttnn.bringup.ds41.pack_fp8_rows (zeroed pad rows stay all zero), and served also under the re-index layers that "
         "read the ratio-1 source's keys (24 / 28 / 32 / 36: Blaze's REINDEX caches hold layer 20's key, "
         "csa_attention/op.py:1126-1161); the indexer scores the private copy INDEX_K_COPY picks (P.41: bfp8, the "
         "served rows then encoded from it; bf16 = tt/compressor.TtServedRows' slab of the old path, not served). "
@@ -546,7 +546,7 @@ TABLE = {
         ("bfp8", "bf16"),
         "P.41 (OWNER 2026-11-07): the index keys' private copy each KV source keeps for its indexers "
         "(tt/compressor.TtServedRows). bfp8 = ONE persistent bfloat8_b TILE copy [1, 1, rows / r, 128] a chip (no 16-bit "
-        "copy): each chunk's new keys rounded once to it (ttnn.bringup.bfp_round, nearest even) and written in place "
+        "copy): each chunk's new keys rounded once to it (ttnn.bringup.ds41.bfp_round, nearest even) and written in place "
         "(start % chunk == 0: at the chip's tile row; any other 32-aligned start: the two W blocks the chunk touches "
         "read back exactly, the rows written by update_padded_kv_cache, re-rounded in place, an identity on the old "
         "rows); the indexer scores that copy as it is (no per-chunk tilize / re-rounding of the history), and the "
@@ -570,7 +570,7 @@ TABLE = {
         ("served", "private"),
         "P.76 (OWNER 2026-11-18, item 3 of the slot-state page): what the prefill indexer scores. served = ONLY the "
         "served state: Blaze decode's 192-byte index rows (INDEX_K_SERVED=fp8_row192) of [0, the chunk's end) decoded "
-        "each chunk (ttnn.bringup.unpack_fp8_rows: e4m3 x scale, nearest even onto bfloat8_b) into a persistent "
+        "each chunk (ttnn.bringup.ds41.unpack_fp8_rows: e4m3 x scale, nearest even onto bfloat8_b) into a persistent "
         "bfloat8_b buffer per KV source (tt/index_keys.py, shared by every user/slot; no per-user copy), which the "
         "ring score reads as before; the history [0, c S) is decoded at the chunk's first engram wait (as P.75's "
         "history gather), the chunk's own W blocks at the indexer. Correct whatever wrote the slot's history (a store "
@@ -583,7 +583,7 @@ TABLE = {
         ("bf16", "bfp4"),
         "the index query (DS41-150, OWNER DECISION 2026-10-29 13:00): the reference quantizes it to fp4 e2m1 with a "
         "power-of-two scale per 32 after its RoPE (ds41_ref.py _indexer). bfp4 = the roped bf16 query rounded to "
-        "bfloat4_b (ttnn.bringup.bfp_round, nearest even) before the score. bf16 = the path before",
+        "bfloat4_b (ttnn.bringup.ds41.bfp_round, nearest even) before the score. bf16 = the path before",
     ),
     "INDEX_TOPK_OP": Setting(
         "fork",
@@ -601,9 +601,9 @@ TABLE = {
         "refreshed in batch_call_apply). The plain indexers' top-512 (enc_source layers: TtIndexer; not the candidate "
         "source, whose block maxes are pinned, nor the re-index layers, whose scores are biased) by EXACT block-max "
         "pre-selection: the score op's writer also writes each query's max over every 8 keys (block_max_out), "
-        "ttnn.bringup.block_max_bf16 folds them to blocks of 32 (bf16), the top-512 blocks by max "
-        "(topk_large_indices), their 512 x 32 scores (ttnn.bringup.block_gather), the top-512 of those, back to key ids "
-        "(ttnn.bringup.block_keys). The top-512 keys always lie in the top-512 blocks by max, so the selected SET is "
+        "ttnn.bringup.ds41.block_max_bf16 folds them to blocks of 32 (bf16), the top-512 blocks by max "
+        "(topk_large_indices), their 512 x 32 scores (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids "
+        "(ttnn.bringup.ds41.block_keys). The top-512 keys always lie in the top-512 blocks by max, so the selected SET is "
         "the plain top-k's up to ties at the 512th value (which the plain op leaves undefined too); the order of tied "
         "keys may differ. Taken when the chunk's key count is >= INDEXER_BLOCK_SELECT_MIN (a host decision on the "
         "length; both paths' programs depend on shapes only and runtime.compile warms both). off = the plain "
@@ -635,8 +635,8 @@ TABLE = {
         "on",
         ("on", "off"),
         "P.12 (galaxy 8x4, owner 2026-10-29 19:00: the host time of FIX.14's low-bit writes, DS41-142): on = the window "
-        "blocks' carry and chunk rows in ONE ttnn.bringup.ckv_bfp4 call a layer (fork option prefix: [carry | chunk] "
-        "at row0 0; tt/attention._put_blocks) and that call and ttnn.bringup.bfp_round (tt/indexer.py, index query and "
+        "blocks' carry and chunk rows in ONE ttnn.bringup.ds41.ckv_bfp4 call a layer (fork option prefix: [carry | chunk] "
+        "at row0 0; tt/attention._put_blocks) and that call and ttnn.bringup.ds41.bfp_round (tt/indexer.py, index query and "
         "keys) as the fork's compact programs (option compact: merged core ranges, every runtime arg common, the "
         "kernels split the work by core index, row0 frozen in the program), bfp_round into each layer's persistent "
         "output buffers (no allocation a call). 8x4 isolated host a call (tt/perf_lowbit_host.py): window blocks "
@@ -659,7 +659,7 @@ TABLE = {
         "on",
         ("on", "off"),
         "P.11 (galaxy 8x4, owner 2026-10-29 13:35; CKV_FORMAT=bfp4_rows, and WINDOW_KV_FORMAT=bfp8_blocks for the "
-        "window): on = each chip rounds + packs ITS OWN rows (the SP row's block) with ttnn.bringup.ckv_bfp4 (compact, "
+        "window): on = each chip rounds + packs ITS OWN rows (the SP row's block) with ttnn.bringup.ds41.ckv_bfp4 (compact, "
         "prepared) into a load-time local record buffer, writes its served rows locally (compressed KV: the rounded "
         "values; window: the bf16 rows, as before), and the all_gather over SP moves the packed records (compressed "
         "KV 320 B a row, window bfloat8_b blocks 578 B a row, vs 1024 B bf16), which are slice_written into the "
@@ -686,7 +686,7 @@ TABLE = {
         "on",
         ("on", "off"),
         "P.16 (galaxy 8x4, owner 2026-10-30; DS41-171 / DS41-172: ~500 bring-up fork calls a chunk each allocate their "
-        "output, ~35 us of host a call). on = the forks ttnn.bringup.rms_norm, mhc_pre_xing, mhc_post (stats variant) "
+        "output, ~35 us of host a call). on = the forks ttnn.bringup.ds41.rms_norm, mhc_pre, mhc_post (stats variant) "
         "and rotary_embedding_indexed write load-time outputs (fork options output_tensor / hc_output / y_output / "
         "stats_output / stats_scratch) at every call site whose output is read and dropped inside its layer: attn_norm, "
         "q_norm, kv_norm, ffn_norm (stats and output), attn_hc (hc and y), ffn_hc (y), attn_residual's stats row, both "
@@ -800,7 +800,7 @@ TABLE = {
         "batch_call_settings). With PACKED=on, a chunk of more than one segment (or one not in lane 0): on = the "
         "attention steps once a layer over every lane, each chip at its own lane's positions, slot caches and history "
         "(tt/packed_onecall.py: per-lane rope rows, the window region per lane, one sparse_sdpa over one table of every "
-        "lane's history, the indexer ring once per segment with ring_indexer_score_dsa's natural_query_lane); off = "
+        "lane's history, the indexer ring once per segment with ring_indexer_score's natural_query_lane); off = "
         "PB.3's v1 loop (each segment's rows moved to lane 0's chips, today's steps per segment). Bit-identical to the "
         "loop (tests/packed/test_packed_oracle.py). Default off (the task's: off = PB.3's loop)",
     ),
@@ -835,7 +835,7 @@ TABLE = {
         "PB.3M (OWNER 2026-11-19, overseer 2026-11-20 06:35), read per chunk (CALL-TIME, listed in bringup/hooks.py "
         "batch_call_settings). A mixed packed chunk (lanes at different history positions) is bounded by its longest "
         "lane: on = the one-ring indexer's all-gather moves each lane's key buffer only to that lane's own extent "
-        "(ring_indexer_score_dsa lane_own_extent), not every buffer to the longest lane's (4 x the 547k lane's keys "
+        "(ring_indexer_score lane_own_extent), not every buffer to the longest lane's (4 x the 547k lane's keys "
         "around the ring for 61k / 139k / 308k / 547k); off = PB.3K. The same scores (no lane reads past its "
         "kv_len). Default off (the task's: on = the change; the gate sets it)",
     ),
@@ -883,7 +883,7 @@ TABLE = {
         ("off", "on"),
         "PB.7C (OWNER 2026-11-20 16:00 / 16:10), read per chunk (CALL-TIME, listed in bringup/hooks.py "
         "batch_call_settings). With PACKED_GLUED_ONECALL=on: on = a glued chunk's layout costs no program build and its "
-        "indexer runs ONE ring call a layer: ring_indexer_score_dsa takes per-device query-row ranges (row range, key "
+        "indexer runs ONE ring call a layer: ring_indexer_score takes per-device query-row ranges (row range, key "
         "buffer, start, kv_len as runtime args; the lane -> buffer map not hashed) so a chip holding two segments scores "
         "both in the one call (no second pass, no rolled query copies); every other layout value (rope pieces, served "
         "index rows, valid lengths, window classes) is a runtime value or a table of the chunk's one descriptor upload. "
@@ -917,7 +917,7 @@ TABLE = {
         "slot, one tail slot, one key buffer, one snapshot arrival counter set a segment; the derive / ids kernels' "
         "segment slots; the owned send's and the gather engine's segment slots; GluedRows pieces; the history tail "
         "buffer; the warm-up's segment counts 1..N). A chunk with more segments raises. 8 = the default; 6 = the cap "
-        "and sizing before PK8.1 (the bring-up forks chunk_program_ttnn / layer_send_ttnn then run their option-off "
+        "and sizing before PK8.1 (the bring-up forks ds41/chunk_program / ds41/layer_send then run their option-off "
         "programs, the same programs as the original ttnn.chunk_program / ttnn.layer_send)",
     ),
     "MOE_HEAD_ORDER": Setting(
@@ -959,7 +959,7 @@ TABLE = {
         ("on", "off"),
         "GE.1 (OWNER 2026-12-01), read per packed chunk (tt/gather_hide.Hide; a held model takes another value through "
         "packed_common.switch / the settings snapshot). With PACKED_GATHER_HIDE=on and PACKED_HIST_OWNED=on (a "
-        "chip-aligned packed chunk): on = the device-side gather engine (tt/gather_engine.py, ttnn.bringup.gather_engine: "
+        "chip-aligned packed chunk): on = the device-side gather engine (tt/gather_engine.py, ttnn.bringup.ds41.gather_engine: "
         "ONE launch a gather-hide region walks a static, deadline-sorted piece table built on the host at the chunk's "
         "start, paced by a control word the compute side writes; what is left at a deadline is drained there); off = "
         "GH.1's host-planned, host-launched pieces (GATHER_PLAN). Single requests: SINGLE_GATHER_ENGINE (GS.1). The "
@@ -970,7 +970,7 @@ TABLE = {
         ("on", "off"),
         "PK8.2 (OWNER 2026-12-02: the per-segment device cost of a packed chunk), read per call (CALL-TIME, "
         "packed_common.switch / the settings snapshot): the glued window send (tt/packed_glued.GluedSend, "
-        "ttnn.bringup.layer_send's glued kind, one core a chip) copies a continuing segment's 128-row window carry into "
+        "ttnn.bringup.ds41.layer_send's glued kind, one core a chip) copies a continuing segment's 128-row window carry into "
         "its region block only on the chips whose rows read it (the chips holding the segment's first 128 rows: "
         "GluedGeo.region_lists' carry reads), and each ring piece (a segment's last <= 192 rows into its window ring, "
         "named by its chip's local rows) only on that chip (WindowRing.own: the block is read from its owner); the fork "
@@ -1015,7 +1015,7 @@ TABLE = {
         "GS.1 (OWNER 2026-12-01), read per single chunk (tt/single_gather.py; a held model takes another value through "
         "packed_common.switch / the settings snapshot). With HISTORY_GATHER_HIDE=on and HISTORY_FORMAT=bfp4 on a mesh "
         "with a free gather column (the Galaxy): on = a single request's KV-source history sends on GE.1's gather engine "
-        "(ttnn.bringup.gather_engine: one table a chunk, one piece a source; the engine walks it beside every executed "
+        "(ttnn.bringup.ds41.gather_engine: one table a chunk, one piece a source; the engine walks it beside every executed "
         "layer's attention phase on column 11 while the phase runs on the 11 x 10 compute grid, stops across every "
         "other step, and is drained at each source's first reader, L2 / L8 / L14); off = P.75's serial prefetch at the "
         "first engram wait. The same records at the same rows either way (data moves; only when and beside what)",
@@ -1124,7 +1124,7 @@ TABLE = {
         "(the chassis' supply trips on a matmul's current step, di/dt); nothing else is capped. tt/cores.py: matmul "
         "programs (the program configs: worker_grid, 11 x 10 = 110 of the Galaxy's 12 x 10; grouped_matmul) and the "
         "cores of a fused op that run matmul compute (max_grid / mm_cores: sparse_sdpa, rms_norm, mhc_pre, "
-        "mhc_post with stats, the RoPE fork, ring_indexer_score_dsa's score cores) stay within it (11 x 10); a fused "
+        "mhc_post with stats, the RoPE fork, ring_indexer_score's score cores) stay within it (11 x 10); a fused "
         "op's non-matmul roles may use the whole 12 x 10 grid: the ring score's all-gather workers, and "
         "the MoE block (P1.7: no cap of its own - main's plans hold its matmul cores, the routed gate/up + down "
         "48 + 32 and the head's shared-expert engines <= 11 x 10, while its ports, relays, injectors, movers and "

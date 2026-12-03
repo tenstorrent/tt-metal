@@ -108,7 +108,7 @@ def test_chain_indexer_q_bfp4(mesh_device):
         qn, qr = ttnn.experimental.nlp_create_q_heads_split(
             qb, num_heads=heads, split_head_dim=width - R, memory_config=DRAM
         )
-        ref = ttnn.bringup.bfp_round(_rope(qr, cos, sin, trans, 0, concat_prefix=qn), ttnn.bfloat4_b)
+        ref = ttnn.bringup.ds41.bfp_round(_rope(qr, cos, sin, trans, 0, concat_prefix=qn), ttnn.bfloat4_b)
         got = _rope(qb, cos, sin, trans, width - R, input_heads=heads, output_dtype=ttnn.bfloat4_b)
         assert got.dtype == ttnn.bfloat4_b and list(got.shape) == [1, heads, rows, width], (got.dtype, got.shape)
         _equal(mesh, got, ref, f"indexer q chain rep {rep}")

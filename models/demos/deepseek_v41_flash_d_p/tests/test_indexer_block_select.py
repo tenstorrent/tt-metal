@@ -15,7 +15,7 @@ INDEXER_BLOCK_SELECT_MIN). At each point P (IDX_BSEL_POS, default 139264 and 102
 
 and for every block top-k of those chunks (every plain indexer layer, every chip, every query row, the rows each chip
 scored), beside it on the same scores: the plain top-k (topk_large_indices over the keys' valid length, the off path)
-and the scores at both id lists (ttnn.bringup.block_gather, block 1). On the host, per row: the two id sets (the
+and the scores at both id lists (ttnn.bringup.ds41.block_gather, block 1). On the host, per row: the two id sets (the
 0xFFFFFFFF tail dropped); when they differ, their sorted score lists: equal = the sets differ only by keys tied at the
 512th value (a tie row, counted); else every id outside the other set is a mismatch.
 
@@ -88,9 +88,9 @@ class Checker:
         # (a copy of the block path's ids on the matmul grid: inside a gather-hide region only the compute sub-device
         # runs programs, ttnn.clone takes the whole grid; block_keys at block 1 over 0..k-1 is ids[p] exactly)
         iota = self.iota[(int(out.shape[-2]), int(out.shape[-1]))]  # (made before the chunks: prep)
-        mine = ttnn.bringup.block_keys(iota, out, block=1, width=int(logits.shape[-1]), max_grid=mg)
-        vm = ttnn.bringup.block_gather(logits, mine, block=1, max_grid=mg)
-        vp = ttnn.bringup.block_gather(logits, plain, block=1, max_grid=mg)
+        mine = ttnn.bringup.ds41.block_keys(iota, out, block=1, width=int(logits.shape[-1]), max_grid=mg)
+        vm = ttnn.bringup.ds41.block_gather(logits, mine, block=1, max_grid=mg)
+        vp = ttnn.bringup.ds41.block_gather(logits, plain, block=1, max_grid=mg)
         self.pending.append((ix, mine, plain, vm, vp))
 
     def prep(self, mesh, rows: int, k: int) -> None:

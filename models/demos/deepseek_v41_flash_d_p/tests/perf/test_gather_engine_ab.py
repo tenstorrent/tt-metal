@@ -684,7 +684,7 @@ class _Clock:
             plan = self.plans[core] = native_plan(self.mesh, K_STAMP, list(core))
         i = self.n % self.SLOTS
         self.n += 1
-        ttnn.bringup.chunk_program([self.buf], plan, [i])  # (PK8.1: the model's native_plan is the fork's)
+        ttnn.bringup.ds41.chunk_program([self.buf], plan, [i])  # (PK8.1: the model's native_plan is the fork's)
         return i
 
     def read(self) -> list:

@@ -31,7 +31,7 @@ Gathers: per segment the history gathers of a profiled run (tt/history_gather.TR
 the glued path's moves run each segment's gathers serially inside its attention (exposed whole); the lane path's
 are hidden beside the attention (PACKED_GATHER_HIDE) and reported by test_packed_walls' stamps method there.
 
-Metrics: glued_indexer_ring_calls_per_layer_<case> (the most ring_indexer_score_dsa calls any layer of the glued side's
+Metrics: glued_indexer_ring_calls_per_layer_<case> (the most ring_indexer_score calls any layer of the glued side's
 timed chunks made, counted at the op; PB.7C: 1), glued_wall_ms_<case>, glued_serving_tok_s_<case>, glued_device_ms_<case> (profiled), glued_path_<case>
 (lanes / glued), lanes_* for the lane side, glued_gather_ms_<case>_seg<k> / glued_gather_exposed_ms_<case>_seg<k>,
 glued_dram_gib_6x_p1m / glued_dram_headroom_gb_6x_p1m, the table results/PB.7_glued_walls.md.
@@ -429,7 +429,7 @@ def _plan_chunks(plan: list, text, side: str, slots: list | None = None):
 _RING = {
     "n": 0,
     "max_calls": 0,
-}  # PB.7C: ring_indexer_score_dsa calls since the last layer ended; the most a layer made
+}  # PB.7C: ring_indexer_score calls since the last layer ended; the most a layer made
 
 
 def _ring_calls() -> dict:
@@ -437,25 +437,25 @@ def _ring_calls() -> dict:
 
 
 def _counted(fn):
-    """run fn() with every ring_indexer_score_dsa call counted (the calls a layer: between two layer ends)."""
+    """run fn() with every ring_indexer_score call counted (the calls a layer: between two layer ends)."""
     import ttnn
 
     # (the model's modules read the op's binding docstring at import to see which fork options are built: import
     # them before the op is wrapped, and give the wrapper the op's docstring)
     from models.demos.deepseek_v41_flash_d_p.tt import packed_glued, packed_onecall  # noqa: F401
 
-    ring0 = ttnn.bringup.ring_indexer_score_dsa
+    ring0 = ttnn.bringup.ds41.ring_indexer_score
 
     def ring(*a, **k):
         _RING["n"] += 1
         return ring0(*a, **k)
 
     ring.__doc__ = ring0.__doc__
-    ttnn.bringup.ring_indexer_score_dsa = ring
+    ttnn.bringup.ds41.ring_indexer_score = ring
     try:
         return fn()
     finally:
-        ttnn.bringup.ring_indexer_score_dsa = ring0
+        ttnn.bringup.ds41.ring_indexer_score = ring0
 
 
 def _measure(

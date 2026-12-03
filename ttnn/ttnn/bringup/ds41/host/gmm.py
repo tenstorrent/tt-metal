@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.grouped_matmul: a batched matmul with one weight per batch (group), y[g] = x[g] @ w[g], laid out one
+"""ttnn.bringup.ds41.grouped_matmul's host side: a batched matmul with one weight per batch (group), y[g] = x[g] @ w[g], laid out one
 grid row per group (deepseek_v41_flash_d_p P.81, ATTN_ROOFLINE: the attention's grouped wo_a, 8 groups x [160, 4096] @
 [4096, 1024] a chip).
 
-The operation is the native C++ ttnn.grouped_matmul (ttnn/cpp/ttnn/operations/grouped_matmul), which plans the
+The operation is the C++ op ttnn.bringup.ds41.grouped_matmul (ttnn/ttnn/bringup/ds41/grouped_matmul), which plans the
 program, checks its inputs (refusals raise AssertionError, as the Python op's asserts did) and caches the program.
 This module keeps ``supported`` (whether a call has a layout, asked by models before they call) and ``column_split``
-(bank.py's column split), and the public entry point.
+(gmm_bank.py's column split).
 
 CU.2 (deepseek_v41_flash_d_p, 2026-12-02): the C++ op runs the bank path only (``w_layout`` required); the
 interleaved program (gmm_reader.cpp, the description below) was removed with its only model caller (WOA_BANK=off).
@@ -88,7 +88,3 @@ def supported(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=No
             plan(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid, block_w) is not None
         )
     return hit
-
-
-# Public entry point: the registered C++ operation (its binding returns the caller's output_tensor object as is).
-grouped_matmul = ttnn.grouped_matmul

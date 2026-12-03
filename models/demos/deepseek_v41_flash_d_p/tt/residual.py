@@ -7,14 +7,14 @@ on the SP x TP mesh, fp32:
     out stream k = post[:, k] * y + sum_j comb[:, j, k] * x_j          (j = input stream, k = output stream)
 
 mixes = [pre 4 | post 4 | comb 16 row-major (j, k)] (tt/mhc.py:TtHcMixes), so post_k is column 4 + k and comb[j, k]
-is column 8 + 4 j + k. That is ttnn.bringup.mhc_post's DEFAULT (comb applied transposed: X'_k = post_k F +
+is column 8 + 4 j + k. That is ttnn.bringup.ds41.mhc_post's DEFAULT (comb applied transposed: X'_k = post_k F +
 sum_j comb[j n + k] X_j), unlike xing40 (comb_transposed=False).
 
 Per chip (r, c): x [1, 1, S/SP, 4 x H/TP] fp32 streams (tt/layout.py, stream-major), mixes [1, 1, S/SP, 24] fp32
 (row-split, replicated over TP), y [1, 1, S/SP, H/TP] fp32 (attn_out: rows over SP, hidden columns over TP) ->
 [1, 1, S/SP, 4 x H/TP] fp32. Every chip mixes its own rows and hidden columns: no collective, no weight, no host work.
 
-The mix is ttnn.bringup.mhc_post in one program (fp32 weighted sum in SFPU registers; no FPU reads, K-30 does not
+The mix is ttnn.bringup.ds41.mhc_post in one program (fp32 weighted sum in SFPU registers; no FPU reads, K-30 does not
 apply), reading post / comb from the packed mixes (GLUE_FOLD, P.19: post_col=n, comb_col=2n, no slices).
 """
 
@@ -52,7 +52,7 @@ class TtHcResidual:
         rows, w = x.shape[-2], y.shape[-1]
         assert x.shape[-1] == n * w and mix.shape[-2] == rows and y.shape[-2] == rows, (x.shape, mix.shape, y.shape)
         assert mix.shape[-1] >= (2 + n) * n, mix.shape
-        return ttnn.bringup.mhc_post(
+        return ttnn.bringup.ds41.mhc_post(
             y, x, mix, mix, post_col=n, comb_col=2 * n, max_grid=nonmm_grid()
         )  # P1.6d: no matmul (no stats)
 
@@ -77,7 +77,7 @@ class TtHcResidual:
                 hc.mesh, self.out_sites[1], self._scratch(hc.mesh, rows, y.shape[-1]), ttnn.float32
             )
         # GLUE_FOLD (P.19): the packed mixes and a bf16 y as they are
-        out, row = ttnn.bringup.mhc_post(
+        out, row = ttnn.bringup.ds41.mhc_post(
             y,
             x,
             mix,
@@ -103,7 +103,7 @@ class TtHcResidual:
             )
         if ro is None and self.dead_row_site is not None:
             ro = host_alloc.fork_out(hc.mesh, self.dead_row_site, (1, 1, rows, 32), ttnn.float32)
-        out, row, h, yn = ttnn.bringup.mhc_post(
+        out, row, h, yn = ttnn.bringup.ds41.mhc_post(
             y,
             x,
             mix,

@@ -4,7 +4,7 @@
 """IX.1 step 2 (OWNER 2026-12-01): the rate of an index-driven send on the gather column, mesh only (no model).
 
 An index-driven send moves scattered compressed-KV rows (320 B records): each selected row is its own DRAM read and,
-since its destination row is scattered too, its own fabric packet. The gather engine (ttnn.bringup.gather_engine,
+since its destination row is scattered too, its own fabric packet. The gather engine (ttnn.bringup.ds41.gather_engine,
 column 11, GE.1) with ONE page a packet (the piece's K word = 1) does exactly that per row (a 320-B DRAM read, a
 320-B fabric write to the row's place in the destination table, the arrival counted in pages); what an index list
 adds (a 4-byte id a row from L1) is small next to a packet. So the per-row time of K = 1 is the index-driven send's

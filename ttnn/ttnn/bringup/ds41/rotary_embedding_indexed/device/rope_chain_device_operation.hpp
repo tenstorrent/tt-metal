@@ -11,7 +11,7 @@
 //     (tilized on read); or [B, H, S, W] TILE.
 //   - output_layout ROW_MAJOR: [B, H, S, W] rows (untilized in the op), bf16.
 //   - output_dtype bfloat8_b / bfloat4_b (TILE): the bf16 result packed onto that grid (bfloat8_b = ttnn.typecast of
-//     the bf16 result; bfloat4_b = ttnn.bringup.bfp_round's round to nearest even).
+//     the bf16 result; bfloat4_b = ttnn.bringup.ds41.bfp_round's round to nearest even).
 //   - group_heads = G: the output [B, H / G, S, G W] TILE, head h at group h / G, columns (h % G) W.. (what
 //     nlp_concat_heads of [B H / G, G, S, W] writes).
 // The rotary arithmetic is the stock op's (rotary_embedding_llama compute), so the values equal the unfused chain's.

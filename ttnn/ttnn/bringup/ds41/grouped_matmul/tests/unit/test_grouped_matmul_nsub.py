@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.grouped_matmul bank path, column sub-blocks (GMM_N_SUB; deepseek_v41_flash_d_p FIX.42): a core whose rt x
+"""ttnn.bringup.ds41.grouped_matmul bank path, column sub-blocks (GMM_N_SUB; deepseek_v41_flash_d_p FIX.42): a core whose rt x
 column tiles exceed DEST (8 tiles at fp32 DEST) runs its columns in sub-blocks; before FIX.42 the op refused it.
 
 On the bring-up mesh (BATCH_SHARED, the resident runner's held mesh), G = 1 bank layouts (N split over the 8 banks, the
@@ -14,7 +14,7 @@ import torch
 
 import ttnn
 from models.demos.common.bringup.testing.harness import mesh_parametrize
-from ttnn.bringup.grouped_matmul_ttnn import bank
+from ttnn.bringup.ds41.host import gmm_bank as bank
 
 BATCH_SHARED = True  # (a mesh-only op test: the resident runner's held mesh)
 
@@ -65,7 +65,7 @@ def _inputs(mesh, M, K, N, cpb):
 
 
 def _call(mesh, x, wb, lay, bw, rt, one_group=True):
-    return ttnn.grouped_matmul(
+    return ttnn.bringup.ds41.grouped_matmul(
         x, wb, w_layout=lay, dtype=ttnn.bfloat16, compute_kernel_config=_ckc(mesh), block_w=bw, depth=2, rt=rt,
         one_group=one_group,
     )  # fmt: skip

@@ -14,7 +14,7 @@ import torch
 
 import ttnn
 
-sp = importlib.util.spec_from_file_location("ref", "ttnn/ttnn/bringup/ckv_bfp4_ttnn/tests/reference.py")
+sp = importlib.util.spec_from_file_location("ref", "ttnn/ttnn/bringup/ds41/bfp_pack/tests/reference.py")
 ref = importlib.util.module_from_spec(sp)
 sp.loader.exec_module(ref)
 
@@ -33,34 +33,6 @@ def _t(x, dt, device, layout=ttnn.TILE_LAYOUT):
     return ttnn.from_torch(x, dtype=dt, layout=layout, device=device, memory_config=DRAM)
 
 
-@pytest.mark.parametrize("ratio, T", [(2, 27648), (1, 55296)])
-def test_index_score(device, ratio, T):
-    """indexer_score_dsa, 32 heads x 128, 512 queries (a 2x2 chip), the last chunk of 55296 tokens, HiFi2 + fp32 DEST:
-    q / k bf16 (today) vs bfloat4_b (vs bfloat8_b)."""
-    g = torch.Generator().manual_seed(0)
-    Sq, nh, D = 512, 32, 128
-    q = torch.randn(1, nh, Sq, D, generator=g)
-    k = torch.randn(1, 1, T, D, generator=g)
-    w = _t((torch.randn(1, 1, Sq, nh, generator=g) / 64), ttnn.bfloat16, device)
-    cfg = ttnn.bringup.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=32, head_group_size=0)
-    for dt in (ttnn.bfloat16, ttnn.bfloat4_b, ttnn.bfloat8_b):
-        tq, tk = _t(q, dt, device), _t(k, dt, device)
-        for _ in range(1 + REPS):
-            ttnn.bringup.indexer_score_dsa(
-                tq,
-                tk,
-                w,
-                chunk_start_idx=55296 - Sq,
-                key_compression_ratio=ratio,
-                program_config=cfg,
-                compute_kernel_config=_ckc(),
-                kv_len=T,
-            ).deallocate()
-        tq.deallocate()
-        tk.deallocate()
-    ttnn.synchronize_device(device)
-
-
 @pytest.mark.parametrize("rows", [13824, 27648])
 def test_index_writes(device, rows):
     """Today the indexer tiles the chip's whole key slab every chunk (ROW_MAJOR -> TILE, [rows, 128] bf16); with a
@@ -74,10 +46,10 @@ def test_index_writes(device, rows):
         torch.zeros(1, 1, rows, 128), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=DRAM
     )
     for _ in range(1 + REPS):
-        ttnn.bringup.bfp_round(new, out=table, row0=0)
+        ttnn.bringup.ds41.bfp_round(new, out=table, row0=0)
     q = _t(torch.randn(1, 32, 512, 128, generator=g), ttnn.bfloat16, device)
     for _ in range(1 + REPS):
-        ttnn.bringup.bfp_round(q, ttnn.bfloat4_b).deallocate()
+        ttnn.bringup.ds41.bfp_round(q, ttnn.bfloat4_b).deallocate()
     ttnn.synchronize_device(device)
 
 
@@ -90,7 +62,7 @@ def test_window_write(device):
         ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM).deallocate()
     rec = ttnn.zeros([1, 1, n, 576], dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM)
     for _ in range(1 + REPS):
-        ttnn.bringup.ckv_bfp4(x, rec, 0, dtype=ttnn.bfloat8_b)
+        ttnn.bringup.ds41.ckv_bfp4(x, rec, 0, dtype=ttnn.bfloat8_b)
     blk = ttnn.zeros(
         [1, 1, n // 32, ref.BLOCK_BYTES],
         dtype=ttnn.uint8,
@@ -99,7 +71,7 @@ def test_window_write(device):
         memory_config=DRAM,
     )
     for _ in range(1 + REPS):
-        ttnn.bringup.ckv_bfp4(x, blk, 0, dtype=ttnn.bfloat8_b, blocks=True)
+        ttnn.bringup.ds41.ckv_bfp4(x, blk, 0, dtype=ttnn.bfloat8_b, blocks=True)
     ttnn.synchronize_device(device)
 
 
@@ -138,16 +110,18 @@ def test_sdpa_window(device, S):
     i_csa = _t(_idx(S, Tw, T, 512, g).to(torch.int32), ttnn.uint32, device, rm)
     i_win = _t(_idx(S, Tw, T, 0, g).to(torch.int32), ttnn.uint32, device, rm)
     common = dict(scale=1.0, k_chunk_size=KC, compute_kernel_config=_ckc(), attention_sink=sink)
-    F = ttnn.bringup.SparseKVFormat
+    F = ttnn.bringup.ds41.SparseKVFormat
     runs = [
-        lambda: ttnn.bringup.sparse_sdpa(q, t_rows, i_csa, K, kv_format=F.ROW_BFP4, kv_window=t_win, **common),
-        lambda: ttnn.bringup.sparse_sdpa(q, t_rows, i_csa, K, kv_format=F.ROW_BFP4, kv_window=t_win8, **common),
-        lambda: ttnn.bringup.sparse_sdpa(q, t_win, i_win, K, kv_format=F.BF16, **common),
-        lambda: ttnn.bringup.sparse_sdpa(q, t_win8, i_win, K, kv_format=F.ROW_BFP8, **common),
+        lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_rows, i_csa, K, kv_format=F.ROW_BFP4, kv_window=t_win, **common),
+        lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_rows, i_csa, K, kv_format=F.ROW_BFP4, kv_window=t_win8, **common),
+        lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_win, i_win, K, kv_format=F.BF16, **common),
+        lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_win8, i_win, K, kv_format=F.ROW_BFP8, **common),
     ]
-    runs.append(lambda: ttnn.bringup.sparse_sdpa(q, t_winfp8, i_win, K, kv_format=F.FP8_E4M3, **common))
-    runs.append(lambda: ttnn.bringup.sparse_sdpa(q, t_rows, i_csa, K, kv_format=F.ROW_BFP4, kv_window=t_blk, **common))
-    runs.append(lambda: ttnn.bringup.sparse_sdpa(q, t_blk, i_win, K, kv_format=F.ROW_BFP8, **common))
+    runs.append(lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_winfp8, i_win, K, kv_format=F.FP8_E4M3, **common))
+    runs.append(
+        lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_rows, i_csa, K, kv_format=F.ROW_BFP4, kv_window=t_blk, **common)
+    )
+    runs.append(lambda: ttnn.bringup.ds41.sparse_sdpa(q, t_blk, i_win, K, kv_format=F.ROW_BFP8, **common))
     for run in runs:
         for _ in range(1 + REPS):
             run().deallocate()

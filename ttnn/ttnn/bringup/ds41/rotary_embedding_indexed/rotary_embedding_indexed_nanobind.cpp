@@ -90,7 +90,7 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                     bf16 rows, untilized in the op (what sparse_sdpa reads).
                 output_dtype (ttnn.DataType, optional): bring-up chain option. bfloat8_b: the bf16 result packed as
                     ttnn.typecast packs it; bfloat4_b: rounded to nearest even onto the bfp4 grid
-                    (ttnn.bringup.bfp_round's rule), bit for bit.
+                    (ttnn.bringup.ds41.bfp_round's rule), bit for bit.
                 group_heads (int): bring-up chain option, default 0. G > 1: the output [B, H / G, S, G W] TILE, head
                     h in group h / G at columns (h % G) W (nlp_concat_heads of [B H / G, G, S, W]).
                 A ROW_MAJOR [B, H, S, W] input (tilized in the op) or any chain option selects the chain program:

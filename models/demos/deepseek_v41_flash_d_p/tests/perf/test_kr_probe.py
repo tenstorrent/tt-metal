@@ -12,8 +12,7 @@
       ranges   today's glued one-call ring (lane_ranges, q chunk 32): four chip-aligned 2048-row segments, each its
                own key buffer (every buffer gathered over the SP ring to every chip)
       single   the single-request ring (one key buffer, the model's q chunk)
-      local    the non-ring ttnn.bringup.indexer_score_dsa on keys already on the chip (natural order, the same q
-               chunk 32 config, same compute config): the compute-time proxy of a local scorer on pre-gathered keys
+      (local, the non-ring scorer on keys already on the chip, is gone with that op: DS.3 kept only the ring scorer)
       send     the owned send of one source's decoded keys (bfloat8_b tiles, one page a tile) to the chips each segment
                owns (tt/owned_gather.OwnedSend, column groups, 4 segments x 8 chips), on the gather column
     ms a call: KR_REPS calls back to back between syncs, median of KR_ITERS.
@@ -306,7 +305,7 @@ def test_kr_score(mesh_device):
     kbufs = [zeros_rep([1, 1, T, hd], ix.k_dtype) for _ in range(4)]
     qd = up(torch.randn(n, nh, R, hd).view(sp, tp * nh, R, hd), q_dtype, (0, 1))
     wd = up(torch.randn(n, 1, R, nh).view(sp, tp, R, nh), ttnn.bfloat16, (0, 1))
-    cfg32 = ttnn.bringup.IndexerScoreProgramConfig(
+    cfg32 = ttnn.bringup.ds41.IndexerScoreProgramConfig(
         q_chunk_size=32,
         k_chunk_size=K_CHUNK,
         head_group_size=0,
@@ -351,7 +350,7 @@ def test_kr_score(mesh_device):
         words += [1, 0, R, j, start + (q % chips_per) * R, kv] + [0] * (RANGE_STRIDE - 6)
 
     def ranges():
-        return ttnn.bringup.ring_indexer_score_dsa(
+        return ttnn.bringup.ds41.ring_indexer_score(
             qd,
             kbufs[0],
             wd,
@@ -367,7 +366,7 @@ def test_kr_score(mesh_device):
         )
 
     def single():
-        return ttnn.bringup.ring_indexer_score_dsa(
+        return ttnn.bringup.ds41.ring_indexer_score(
             qd,
             kbufs[0],
             wd,
@@ -379,24 +378,10 @@ def test_kr_score(mesh_device):
             **common,
         )
 
-    def local(cfg=cfg32):
-        return ttnn.bringup.indexer_score_dsa(
-            qd,
-            kbufs[0],
-            wd,
-            chunk_start_idx=start + 7 * R,
-            key_compression_ratio=ratio,
-            program_config=cfg,
-            compute_kernel_config=ix.score_ckc,
-            kv_len=kv,
-        )
-
     res = {}
     for name, fn in (
         ("ranges", ranges),
         ("single", single),
-        ("local", local),
-        ("local_qmodel", lambda: local(ix.score_cfg)),
     ):
         try:
             ms = timed(fn)
@@ -464,9 +449,9 @@ def test_kr_score(mesh_device):
         print(f"KR send check: {bad} (chip, owner, end) blocks differ")
     except Exception as e:  # noqa: BLE001
         print(f"KR send check failed: {e}")
-    # the local scorer itself (ring_indexer_score_dsa keys_gathered on the owned-sent keys): bit-identical scores to the
+    # the local scorer itself (ring_indexer_score keys_gathered on the owned-sent keys): bit-identical scores to the
     # ranges ring, and its time
-    if "keys_gathered" in (getattr(ttnn.bringup.ring_indexer_score_dsa, "__doc__", "") or ""):
+    if "keys_gathered" in (getattr(ttnn.bringup.ds41.ring_indexer_score, "__doc__", "") or ""):
         send_all = [(k_locals[j], 0, Rp) for j in range(4)]
         snd(out, Rp, 1, send_all, dest, page=page)
         words0 = []
@@ -474,7 +459,7 @@ def test_kr_score(mesh_device):
             words0 += [1, 0, R, 0, start + (q % chips_per) * R, kv] + [0] * (RANGE_STRIDE - 6)
 
         def owned():
-            return ttnn.bringup.ring_indexer_score_dsa(
+            return ttnn.bringup.ds41.ring_indexer_score(
                 qd,
                 out,
                 wd,

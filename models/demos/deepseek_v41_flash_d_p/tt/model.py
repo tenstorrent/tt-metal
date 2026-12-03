@@ -485,7 +485,7 @@ class TtDS41Block:
         # residuals. MHC_FUSED (P.14): hc + collapse in one program, residuals emit the next hc row
         self.attn_hc = build_hc(mesh, ck, cfg, i, "attn_hc", rows=True)
         self.ffn_hc = build_hc(mesh, ck, cfg, i, "ffn_hc", rows=True)
-        # POST_COLLAPSE=on (P.34): those residuals also emit that hc step's hc and collapsed y (no mhc_pre_xing there)
+        # POST_COLLAPSE=on (P.34): those residuals also emit that hc step's hc and collapsed y (no mhc_pre there)
         self.post_collapse = model.post_collapse
         # ATTN_SP32 (P.10): attn_norm, q_a, kv, compressor and the indexer gates on the chip's own S/(SP TP) rows
         # with whole hidden rows; the attention projections already run there (ATTN_SP32_PROJ, P.9)
@@ -1079,7 +1079,7 @@ class TtDS41Model:
         pre0[..., 0] = 1.0
         self.pre0 = self._rows_to_device(pre0.reshape(self.chunk, self.pre_w))
         assert self.pre0.shape[-2] == rows, (self.pre0.shape, rows)
-        self.final_collapse = TtHcCollapse(n=cfg.hc)  # MHC_FUSED=on: mhc_pre_xing(coefficients_given=True)
+        self.final_collapse = TtHcCollapse(n=cfg.hc)  # MHC_FUSED=on: mhc_pre(coefficients_given=True)
         # BF16_ACTIVATIONS=on (P.20): the final norm writes bf16 (the GPU code's RMSNorm .to(dtype))
         self.final_norm_mod = TtDistributedRmsNorm(
             mesh, ck.weight("norm.weight", torch.float32), cfg.eps, split=False, dtype=act_dtype()

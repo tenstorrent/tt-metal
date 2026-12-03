@@ -12,7 +12,7 @@ exact) of the output -> [1, 1, S/SP, H] per chip, replicated over the mesh row: 
 and ``quant(y)`` (y in the experts' input dtype, a cast at most) gives the x the shared and the routed experts both
 read, computed once per layer. No host work in __call__.
 
-P.18: every norm is ttnn.bringup.rms_norm at the fork's normal settings
+P.18: every norm is ttnn.bringup.ds41.rms_norm at the fork's normal settings
 (HiFi4, fp32 DEST), one call per norm on the rows (fork CHANGELOG 6 options):
 
     column-split (attn_norm / ffn_norm / final norm):
@@ -67,7 +67,7 @@ class TtDistributedRmsNorm:
         # names it; None = the op allocates)
         self.site = None
         self._stats_widths: dict = {}
-        # P.18: ttnn.bringup.rms_norm at the fork's normal settings: HiFi4 (its default), fp32 DEST (the statistic; FP32_ACC needed), exact SFPU
+        # P.18: ttnn.bringup.ds41.rms_norm at the fork's normal settings: HiFi4 (its default), fp32 DEST (the statistic; FP32_ACC needed), exact SFPU
         self.ckc = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -88,7 +88,7 @@ class TtDistributedRmsNorm:
         )
 
     def _fork(self, x: ttnn.Tensor, window=None, out=None, twin=None) -> ttnn.Tensor:
-        """P.18: the norm through ttnn.bringup.rms_norm (module docstring). ``window`` (split=False
+        """P.18: the norm through ttnn.bringup.ds41.rms_norm (module docstring). ``window`` (split=False
         only): normalize x's columns [c0, c1) in place of a slice. ``out`` (P.21): the caller's output buffer (the
         result is ``out`` itself); ``twin`` (P.21, bf16 output): a bfloat8_b buffer the op also writes with
         typecast(output, bfloat8_b)'s values (fork option bfp8_twin)."""
@@ -106,13 +106,13 @@ class TtDistributedRmsNorm:
             if out is None:
                 out = self._out(self.site, rows, self.hidden)
             if out is None:
-                return ttnn.bringup.rms_norm(x, **kw, max_grid=max_grid())
-            ttnn.bringup.rms_norm(x, output_tensor=out, **kw, max_grid=max_grid())
+                return ttnn.bringup.ds41.rms_norm(x, **kw, max_grid=max_grid())
+            ttnn.bringup.ds41.rms_norm(x, output_tensor=out, **kw, max_grid=max_grid())
             return out  # (the kept object: the op returns a new wrapper of its buffer, DS41-149)
         assert window is None, "a column-split norm takes its whole input"
         w = x.shape[-1]
         so = None if self.site is None else self._out(self.site + ".stats", rows, self._stats_w(rows, w), ttnn.float32)
-        part = ttnn.bringup.rms_norm(
+        part = ttnn.bringup.ds41.rms_norm(
             x, stats_out=True, compute_kernel_config=self.ckc, memory_config=DRAM, output_tensor=so, max_grid=max_grid()
         )
         if so is not None:
@@ -124,7 +124,7 @@ class TtDistributedRmsNorm:
             gathered = part
         if out is None:
             out = self._out(self.site, rows, w)
-        y = ttnn.bringup.rms_norm(
+        y = ttnn.bringup.ds41.rms_norm(
             x, partial_stats=gathered, stats_width=self.hidden, output_tensor=out, **kw, max_grid=max_grid()
         )
         if out is not None:

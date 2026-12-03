@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.pack_fp8_rows (deepseek_v41_flash_d_p P.39): per_token_cast_to_fp8's e4m3 rows [.., M, 128] + fp32
+"""ttnn.bringup.ds41.pack_fp8_rows (deepseek_v41_flash_d_p P.39): per_token_cast_to_fp8's e4m3 rows [.., M, 128] + fp32
 scales [.., M, 1] -> Blaze decode's 192-byte indexer key cache rows [e4m3 | fp32 scale | 60 zero bytes].
 
 Whole box (FABRIC_2D), random per-chip keys (the index keys' range: normed, a few large channels), bf16 TILE, through
@@ -106,7 +106,7 @@ def _recipe(keys):
 def _run(mesh, keys, out=None, max_grid=None):
     x = _dev(keys, mesh)
     e4m3, sc = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(x, round_scale_to_power_of_two=False)
-    rows = ttnn.bringup.pack_fp8_rows(e4m3, sc, output_tensor=out, max_grid=max_grid or _grid(mesh))
+    rows = ttnn.bringup.ds41.pack_fp8_rows(e4m3, sc, output_tensor=out, max_grid=max_grid or _grid(mesh))
     return x, e4m3, sc, rows
 
 
@@ -145,7 +145,7 @@ def test_pack_fp8_rows(mesh, m):
             mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
         )
         er, sr = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(xr, round_scale_to_power_of_two=False)
-        rr = ttnn.bringup.pack_fp8_rows(er, sr, max_grid=_grid(mesh))
+        rr = ttnn.bringup.ds41.pack_fp8_rows(er, sr, max_grid=_grid(mesh))
         assert torch.equal(_bytes(rr, nd, m), got), "the RM-input cast's rows differ"
         for t in (xr, er, sr, rr):
             ttnn.deallocate(t)
@@ -177,12 +177,12 @@ def test_pack_fp8_rows_host_time(mesh):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 320, 192]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    ttnn.bringup.pack_fp8_rows(e4m3, sc, output_tensor=out, max_grid=_grid(mesh))
+    ttnn.bringup.ds41.pack_fp8_rows(e4m3, sc, output_tensor=out, max_grid=_grid(mesh))
     ttnn.synchronize_device(mesh)
     n = 50
     t0 = time.perf_counter()
     for _ in range(n):
-        ttnn.bringup.pack_fp8_rows(e4m3, sc, output_tensor=out, max_grid=_grid(mesh))
+        ttnn.bringup.ds41.pack_fp8_rows(e4m3, sc, output_tensor=out, max_grid=_grid(mesh))
     t1 = time.perf_counter()
     ttnn.synchronize_device(mesh)
     print(f"[pack_fp8_rows host] {(t1 - t0) / n * 1e6:.1f} us a call (prepared, {nd} chips, 320 rows a chip)")
@@ -196,11 +196,11 @@ def test_pack_fp8_rows_refusals(mesh, expect_error):
     x = _dev(keys, mesh)
     e4m3, sc = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(x, round_scale_to_power_of_two=False)
     with expect_error(AssertionError, "e4m3 must be FP8_E4M3"):
-        ttnn.bringup.pack_fp8_rows(sc, sc)
+        ttnn.bringup.ds41.pack_fp8_rows(sc, sc)
     bad = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 32, 128]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     with expect_error(AssertionError, "output_tensor must be uint8"):
-        ttnn.bringup.pack_fp8_rows(e4m3, sc, output_tensor=bad)
+        ttnn.bringup.ds41.pack_fp8_rows(e4m3, sc, output_tensor=bad)
     for t in (x, e4m3, sc, bad):
         ttnn.deallocate(t)

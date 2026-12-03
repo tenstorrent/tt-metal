@@ -114,7 +114,7 @@ def _mm_globals() -> list:
 
 
 class Record:
-    """tt/mm_configs.RECORD on (every live module object) and ttnn.bringup.grouped_matmul recorded, for the calls
+    """tt/mm_configs.RECORD on (every live module object) and ttnn.bringup.ds41.grouped_matmul recorded, for the calls
     inside."""
 
     def __init__(self, mesh):
@@ -127,7 +127,7 @@ class Record:
         self.gl = _mm_globals()
         for g in self.gl:
             g["RECORD"] = self.calls
-        self.gmm = ttnn.bringup.grouped_matmul
+        self.gmm = ttnn.bringup.ds41.grouped_matmul
         mm = sys.modules["models.demos.deepseek_v41_flash_d_p.tt.mm_configs"]
         me, f = self, self.gmm
 
@@ -153,7 +153,7 @@ class Record:
             )
             return f(x, w, *a, **k)
 
-        ttnn.bringup.grouped_matmul = rec
+        ttnn.bringup.ds41.grouped_matmul = rec
         return self
 
     def __exit__(self, *exc):
@@ -161,7 +161,7 @@ class Record:
 
         for g in self.gl:
             g["RECORD"] = None
-        ttnn.bringup.grouped_matmul = self.gmm
+        ttnn.bringup.ds41.grouped_matmul = self.gmm
         return False
 
 
@@ -209,7 +209,7 @@ class Replay:
                 return _run0(op, x, w, pc, dtype, ckc, memory_config, out)
 
             g["_run"] = run
-        self.gmm = ttnn.bringup.grouped_matmul
+        self.gmm = ttnn.bringup.ds41.grouped_matmul
         f = self.gmm
 
         def gmm(x, w, *a, **k):
@@ -228,7 +228,7 @@ class Replay:
                 )
             return f(x, w, *a, **k)
 
-        ttnn.bringup.grouped_matmul = gmm
+        ttnn.bringup.ds41.grouped_matmul = gmm
         layer = self.model.layer
 
         def wrapped(i, h, *a, **k):
@@ -247,7 +247,7 @@ class Replay:
         for g, run0 in self.old:
             g["_run"] = run0
             g["RECORD"] = None
-        ttnn.bringup.grouped_matmul = self.gmm
+        ttnn.bringup.ds41.grouped_matmul = self.gmm
         if "layer" in vars(self.model):
             del self.model.layer
         return False
@@ -277,7 +277,7 @@ class Replay:
                     if c["kind"] == "gmm":
                         kw = dict(c["kw"])
                         kw["block_w"], kw["depth"], kw["rt"] = mm.gmm_knobs(c["xshape"], tuple(c["w"].shape))
-                        y = ttnn.bringup.grouped_matmul(x, c["w"], **kw)
+                        y = ttnn.bringup.ds41.grouped_matmul(x, c["w"], **kw)
                     else:
                         batched = len(c["w"].shape) >= 3 and c["w"].shape[1] > 1
                         pc = mm.program_config(x, c["w"], c["dtype"], c["ckc"], batched=batched)
@@ -518,7 +518,7 @@ def _confirm(mesh) -> dict:
                     from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid
 
                     bw, depth, rt = mm.gmm_knobs(shape, wshape)
-                    return ttnn.bringup.grouped_matmul(
+                    return ttnn.bringup.ds41.grouped_matmul(
                         x, w, dtype=odt, compute_kernel_config=ckc, max_grid=max_grid(), block_w=bw, depth=depth, rt=rt
                     )
                 f = mm.matmul if op == "matmul" else mm.linear

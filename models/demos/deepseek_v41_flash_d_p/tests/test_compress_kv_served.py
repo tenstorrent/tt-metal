@@ -7,7 +7,7 @@ not a bf16 copy of their values (device; run_safe_pytest.sh, the spec's mesh).
 For ratio 2 and ratio 1, a served cache S (COMPRESS_KV_SERVED=bfp4_rows) and a bf16 one U get the same chunk writes
 through the device write path (aligned starts, a follow-up at 32 mod 64, a 64-aligned follow-up, the last W block).
 After every write, on every chip, S's served records equal the host packer's records of U's served bf16 rows byte for
-byte (ttnn.bringup.ckv_bfp4_ttnn.tests.reference.encode_rows: tt-metal's bfloat4_b rule, round to nearest even; the
+byte (ttnn.bringup.ds41.bfp_pack.tests.reference.encode_rows: tt-metal's bfloat4_b rule, round to nearest even; the
 records a decoder's split BFP4 cache stores, tt-blaze blaze/kv_bfp4_rows.py), ``to_host`` decodes them exactly, and
 the history gather (HISTORY_FORMAT=bfp4) of S moves those records into the same buffer bytes U's per-chunk pack
 produces. A host load (``load_host``, a migrated prefix) stores the same records. A reused slot: a fresh cache on S's
@@ -16,7 +16,7 @@ engine slab reads S's records.
 
 import pytest
 import torch
-from ttnn.bringup.ckv_bfp4_ttnn.tests.reference import encode_rows
+from ttnn.bringup.ds41.bfp_pack.tests.reference import encode_rows
 
 import ttnn
 from models.demos.common.bringup.testing.harness import mesh_parametrize, spec

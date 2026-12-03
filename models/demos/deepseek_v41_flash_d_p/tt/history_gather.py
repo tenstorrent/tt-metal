@@ -47,7 +47,7 @@ every chunk start clears the markers (``new_chunk``, FIX.39: an outside write ne
 HISTORY_FORMAT=bfp4 (P.77, OWNER DECISION 2026-11-18: the 4-bit compressed-KV path, as the reference's fp4 history):
 the buffers hold 320 B bfloat4_b row records ([1, 1, owners R, 320] uint8, the layout of tt/compressor.AttnTable's
 bfp4_rows table) instead of bf16 rows, read by the sdpa fork's ROW_BFP4 + kv_window. Every gather first packs the
-chip's OWN served bf16 rows (``_pack``: slice of the slab -> tilize -> ttnn.bringup.ckv_bfp4, round to nearest even,
+chip's OWN served bf16 rows (``_pack``: slice of the slab -> tilize -> ttnn.bringup.ds41.ckv_bfp4, round to nearest even,
 prepared) into a local record buffer [1, 1, R, 320] (one per slab size, shared by every source: the sources' gathers
 run in order on one queue), and the gather moves the records (P.11's pack-before-gather: 320 instead of 1024 B a row
 over the fabric). The records are a function of each served row alone (a row's 32 shared exponents are its own), so a
@@ -66,7 +66,7 @@ from .cores import dm_grid, slice_write, sub_cores, to_tile
 from .settings import settings
 
 WIDTH = 512  # a compressed row (bf16)
-REC = 320  # P.77: a bfloat4_b row record (ttnn.bringup.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
+REC = 320  # P.77: a bfloat4_b row record (ttnn.bringup.ds41.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
 PACK_BUCKET = 2048  # P.77: a whole-history pack covers [0, L) rounded up to this (few prepared programs, ~R / 2048)
 
 
@@ -361,7 +361,7 @@ def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn
     if tl is not rows:
         dealloc(rows)
     # compact (no per-core args, row0 frozen) where row0 is always 0; the tail's row0 moves: a value slot (prepared)
-    ttnn.bringup.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=dm_grid())
+    ttnn.bringup.ds41.ckv_bfp4(tl, loc.tensor, a, prepared=True, compact=a == 0, max_grid=dm_grid())
     dealloc(tl)
     # (host metadata only: the full-mesh gather checks its input's dim-2 sharding topology, DS41-291)
     loc.tensor.update_tensor_topology(_topology(ckv_cache))
@@ -370,7 +370,7 @@ def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn
 
 def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     """POS_DYNAMIC=on / PACKED_GLUED_DYNAMIC=on (MB.4; dyn("hist"): every single-request and every packed segment's
-    pack, prefetch and tail): ``_pack``'s rows [a, b) in ONE fork call, ttnn.bringup.ckv_bfp4_rows: each core reads its
+    pack, prefetch and tail): ``_pack``'s rows [a, b) in ONE fork call, ttnn.bringup.ds41.ckv_bfp4_rows: each core reads its
     bands' slab rows straight from the served slab (page slab.batch R + row), tilizes them on the core and packs their
     records at rows [a, b) of the local record buffer; the source row, the record row and the band count are per-run
     values, so one program serves every history length, slot and layer (rule 20), with no slice, no tilize op and no
@@ -378,7 +378,7 @@ def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     with the history: +2 ms device, +5.5 ms host a chunk at 1M, MB.4). The records are a function of each row alone:
     the same bytes as the off path's slice + tilize + ckv_bfp4."""
     slab = ckv_cache.slab
-    ttnn.bringup.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=dm_grid())
+    ttnn.bringup.ds41.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=dm_grid())
     loc.tensor.update_tensor_topology(_topology(ckv_cache))
     return loc.tensor
 

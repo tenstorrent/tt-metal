@@ -247,7 +247,7 @@ class SnapshotSend:
         from .window_send import K_SNAP_DYN
 
         rrp, cp = _pack_blocks(self.n, blocks)
-        ttnn.bringup.layer_send(io, self._nplan(K_SNAP_DYN), [int(page0), rrp, cp])
+        ttnn.bringup.ds41.layer_send(io, self._nplan(K_SNAP_DYN), [int(page0), rrp, cp])
 
     def __call__(self, ring: ttnn.Tensor, slab: ttnn.Tensor, page0: int, blocks) -> None:
         assert len(blocks) == BLOCKS, blocks
@@ -265,7 +265,7 @@ class SnapshotSend:
 
         codes = [0xFF if k == "zero" else 0xFE if k == "local" else int(k) for k in pattern]
         plan = self._nplan(K_SNAP_STATIC, codes)
-        ttnn.bringup.layer_send(io, plan, [int(page0)] + [int(rr) for _, rr in blocks])
+        ttnn.bringup.ds41.layer_send(io, plan, [int(page0)] + [int(rr) for _, rr in blocks])
 
 
 # appended to tt/snapshot_send.py (PB.9G)
@@ -302,7 +302,7 @@ def multi(self, items: list) -> None:
         assert len(blocks) == BLOCKS, blocks
         vals += [int(page0), *_pack_blocks(self.n, blocks)]
     io = [it[0] for it in items] + [it[1] for it in items]
-    ttnn.bringup.layer_send(io, self._nplan(K_SNAP_MULTI), vals)
+    ttnn.bringup.ds41.layer_send(io, self._nplan(K_SNAP_MULTI), vals)
 
 
 SnapshotSend.multi = multi

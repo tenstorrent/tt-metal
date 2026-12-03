@@ -20,7 +20,7 @@ only after the move. Here every position-dependent quantity becomes a per-chip o
                      every other chip's lists are the class-128 lists, identical on every chip)
     compressor      once; each segment's served writes from the chunk's compressed rows gathered once over SP and
                      rolled so that its lane comes first (the rows v1's move produced, bit for bit)
-    indexer score   per segment: one ring call over the segment's slot keys with ttnn.bringup.ring_indexer_score_dsa's
+    indexer score   per segment: one ring call over the segment's slot keys with ttnn.bringup.ds41.ring_indexer_score's
                      natural_query_lane (fork option, PB.3A): the lane's chips score at the segment's positions;
                      the top-k (and the candidate pool) of the segment kept in its slot state as today
     history table   per segment the slot's history gathered into its lane buffer (v1's per-lane buffers), then
@@ -160,12 +160,7 @@ _COPIES: dict = {}  # (id(mesh), lane chips, page, blocks, stride, dstride) -> L
 _SENDS: dict = {}  # (id(mesh), lanes, q_rows) -> LaneSend
 
 
-def _has_lane_kv() -> bool:
-    """The sdpa fork's kv_lanes option is built (ttnn.bringup.sparse_sdpa's binding names it)."""
-    return "kv_lanes" in (getattr(ttnn.bringup.sparse_sdpa, "__doc__", "") or "")
-
-
-LANE_KV = [_has_lane_kv()]  # (a list: tests may switch it off for the copy path)
+LANE_KV = [True]  # sparse_sdpa's kv_lanes (a list: tests may switch it off for the copy path)
 
 
 def sdpa_lanes(att, q_rm, bufs: list, lane_of_chip: list, index, window) -> ttnn.Tensor:
@@ -175,12 +170,12 @@ def sdpa_lanes(att, q_rm, bufs: list, lane_of_chip: list, index, window) -> ttnn
     from .cores import max_grid
 
     assert bufs[0].dtype == ttnn.uint8, "PACKED_ATTN_ONECALL=on: HISTORY_FORMAT=bfp4 (ROW_BFP4 records)"
-    return ttnn.bringup.sparse_sdpa(
+    return ttnn.bringup.ds41.sparse_sdpa(
         q_rm,
         bufs[0],
         index,
         att.d,
-        kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP4,
+        kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4,
         scale=1.0,
         k_chunk_size=SDPA_K_CHUNK,
         compute_kernel_config=att.ckc,
@@ -193,18 +188,13 @@ def sdpa_lanes(att, q_rm, bufs: list, lane_of_chip: list, index, window) -> ttnn
     )
 
 
-def _has_one_ring() -> bool:
-    """The indexer fork's one-call ring (ring_indexer_score_dsa lane_rows / k_extra) is built."""
-    return "lane_rows" in (getattr(ttnn.bringup.ring_indexer_score_dsa, "__doc__", "") or "")
-
-
-ONE_RING = [_has_one_ring()]  # (a list: tests may switch it off for the per-segment rings)
+ONE_RING = [True]  # ring_indexer_score's one-call ring, lane_rows / k_extra (a list: tests may switch it off)
 _KBUFS: dict = {}  # (id(mesh), capacity, j) -> (mesh, lane j's gathered-key buffer, the indexer's kbuf's spec)
 
 
 def _own_extent() -> dict:
     """PACKED_LANE_BALANCE=on (PB.3M, call-time): the lanes ring gathers each lane buffer to its own lane's extent
-    (ring_indexer_score_dsa lane_own_extent), not every buffer to the longest lane's; off: the fork's default."""
+    (ring_indexer_score lane_own_extent), not every buffer to the longest lane's; off: the fork's default."""
     return {"lane_own_extent": True} if settings.get("PACKED_LANE_BALANCE") == "on" else {}
 
 

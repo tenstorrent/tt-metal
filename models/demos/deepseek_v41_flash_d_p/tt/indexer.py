@@ -14,7 +14,7 @@ TtCsaIndexer (compressed keys); no Hadamard (the DS41 reference has none), keys 
     topk  = the 512 best visible keys per query (fewer visible: pads)
 (the released code's fp8 / fp4 quant-dequant of the query and its matmul input is not emulated: the device keeps
 bf16 and computes in it, agent rule 17; FIX.8. INDEX_Q_FORMAT / INDEX_K_FORMAT=bfp4 (DS41-150, the defaults): the
-query and the keys in the device's own 4-bit format, bfloat4_b, rounded to nearest even by ttnn.bringup.bfp_round;
+query and the keys in the device's own 4-bit format, bfloat4_b, rounded to nearest even by ttnn.bringup.ds41.bfp_round;
 the score op and its ring read them as such)
 
 Per chip (r, c), inputs attn_norm [1, 1, W, H/TP] fp32 (hidden split) and q_resid [1, 1, W, 1280] fp32 (row split,
@@ -34,7 +34,7 @@ positions start + r W + c Sq + [0, Sq) (natural blocks, any 32-aligned start):
         bf16 ROW_MAJOR in token units, [rows, 64] per chip; the compressor wrote this chunk's keys) viewed as
         compressed rows [rows / 2, 128] and tiled: block-cyclic over SP with W / 2 compressed rows per SP rank per
         chunk (position-based: token g on mesh row (g / W) % SP)
-    score ttnn.bringup.ring_indexer_score_dsa (fork indexer_score: fp32 DEST + HiFi4, k_chunk 32, K-13 / K-14),
+    score ttnn.bringup.ds41.ring_indexer_score (fork indexer_score: fp32 DEST + HiFi4, k_chunk 32, K-13 / K-14),
         ringing the keys over axis 0, key_compression_ratio 2 (fork option: causal t < (pos + 1) // 2) and
         natural_query_blocks (fork option: queries start + r W + c Sq + i at any tile-aligned start while the keys
         keep the cache's block-cyclic layout) -> [1, 1, Sq, T] bf16 ROW_MAJOR, columns >= kv_len unwritten
@@ -169,8 +169,8 @@ class warm_topk_grids:
 
 # PB.BM (OWNER 2026-11-21, INDEXER_BLOCK_SELECT): the index top-k by block-max pre-selection, EXACT. Per query: the
 # max of each block of BSEL_BLOCK consecutive keys (the score op's writer writes the max of every SCORE_BLOCK keys,
-# block_max_out; ttnn.bringup.block_max_bf16 folds BSEL_BLOCK / SCORE_BLOCK of them into bf16), the top-512 blocks by
-# max, their keys' scores (ttnn.bringup.block_gather), the top-512 of those, back to key ids (ttnn.bringup.block_keys).
+# block_max_out; ttnn.bringup.ds41.block_max_bf16 folds BSEL_BLOCK / SCORE_BLOCK of them into bf16), the top-512 blocks by
+# max, their keys' scores (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids (ttnn.bringup.ds41.block_keys).
 # The top-512 keys always lie in the top-512 blocks by max (a key outside them would have 512 blocks each holding a key
 # >= it): the same SET as the plain top-k up to ties at the 512th value (which the plain op leaves undefined too).
 SCORE_BLOCK = 8  # the score writer's block (block_max_out needs block_keys <= 8)
@@ -195,7 +195,7 @@ def score_config(cfg, gathered: bool = False):
         return cfg
     hit = _WIDE_CFG.get(id(cfg))
     if hit is None or hit[0] is not cfg:
-        wide = ttnn.bringup.IndexerScoreProgramConfig(
+        wide = ttnn.bringup.ds41.IndexerScoreProgramConfig(
             q_chunk_size=cfg.q_chunk_size,
             k_chunk_size=cfg.k_chunk_size,
             head_group_size=cfg.head_group_size,
@@ -215,8 +215,8 @@ def block_select_on() -> bool:
 def bmax_compute_on() -> bool:
     """INDEXER_BMAX_COMPUTE=on (PB.FBM; its only value since CU.1, which removed PB.BM's writer-core 8-key fp32 maxes +
     the fold): the block path's 32-key block maxes made on the score op's compute kernel (a row reduce of each score
-    tile, ring_indexer_score_dsa block_max_compute: a strip-major bf16 tensor) and transposed by
-    ttnn.bringup.block_max_bf16(strip_major=True)."""
+    tile, ring_indexer_score block_max_compute: a strip-major bf16 tensor) and transposed by
+    ttnn.bringup.ds41.block_max_bf16(strip_major=True)."""
     return True
 
 
@@ -345,7 +345,7 @@ class TtIndexer:
         # 32 at 8x4's 160 (5 tiles; DS41-117)
         q_chunk = max(q for q in range(32, min(Q_CHUNK, self.sq) + 1, 32) if self.sq % q == 0)
         mg = max_grid(mesh)  # rule 18: the score's matmul cores on the capped grid (its workers: score_config)
-        self.score_cfg = ttnn.bringup.IndexerScoreProgramConfig(
+        self.score_cfg = ttnn.bringup.ds41.IndexerScoreProgramConfig(
             q_chunk_size=q_chunk,
             k_chunk_size=K_CHUNK,
             head_group_size=0,
@@ -435,7 +435,7 @@ class TtIndexer:
         kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)
         profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
         # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
-        ttnn.bringup.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
+        ttnn.bringup.ds41.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
         src = bm if phase is None else phase(bm)
         vl = dict(valid_length=int(n)) if n_tensor is None else dict(valid_length_tensor=n_tensor)
         profiler.signpost("indexer_topk")
@@ -443,10 +443,10 @@ class TtIndexer:
         if src is not bm:
             dealloc(src)
         profiler.signpost("indexer_gather")
-        g = ttnn.bringup.block_gather(logits, ids, block=BSEL_BLOCK, output_tensor=gath, max_grid=mg)
+        g = ttnn.bringup.ds41.block_gather(logits, ids, block=BSEL_BLOCK, output_tensor=gath, max_grid=mg)
         profiler.signpost("indexer_topk")
         pos = topk_large_indices(g, k=self.topk)  # positions in the gathered row (-inf: 0xFFFFFFFF)
-        out = ttnn.bringup.block_keys(pos, ids, block=BSEL_BLOCK, width=int(logits.shape[-1]), max_grid=mg)
+        out = ttnn.bringup.ds41.block_keys(pos, ids, block=BSEL_BLOCK, width=int(logits.shape[-1]), max_grid=mg)
         dealloc(pos)
         dealloc(ids)
         if BSEL_CHECK[0] is not None:  # (tests only: the plain top-k of the same scores beside it)
@@ -470,7 +470,7 @@ class TtIndexer:
         dtype = self.k_dtype if what == "keys" else ttnn.bfloat4_b
         if not self.lowbit_host:
             return (
-                ttnn.bringup.bfp_round(x, dtype, memory_config=DRAM, max_grid=dm_grid()),
+                ttnn.bringup.ds41.bfp_round(x, dtype, memory_config=DRAM, max_grid=dm_grid()),
                 False,
             )
         key = (what, tuple(x.shape))
@@ -478,7 +478,7 @@ class TtIndexer:
         if out is None:
             out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)), dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
             self._rounded[key] = out
-        return ttnn.bringup.bfp_round(x, out=out, compact=True, max_grid=dm_grid()), True
+        return ttnn.bringup.ds41.bfp_round(x, out=out, compact=True, max_grid=dm_grid()), True
 
     def _keys(self, cache, start: int) -> ttnn.Tensor:
         """The served index-key cache's slab [1, 1, rows / r, hd] bf16 ROW_MAJOR (ND-sharded) -> compressed rows
@@ -624,7 +624,7 @@ class TtIndexer:
             k_local = self._keys(cache, start)
             if shared:  # INDEXER_GLUE=on (P.16): the re-index layers score the same tiled keys (L24 = L20's)
                 self._memo[0].put(("keys", self._memo[1]), kkey, Kept(k_local) if k_kept else k_local)
-        logits = ttnn.bringup.ring_indexer_score_dsa(
+        logits = ttnn.bringup.ds41.ring_indexer_score(
             q,
             kbuf,
             w,
@@ -690,7 +690,7 @@ class TtCandidateIndexer(TtIndexer):
     (reference/ds41_ref.py:select_candidate_blocks) from the same scores, per chip:
 
         block score  max over each block of ``block`` (8) key positions, +inf at each query's own (newest) block:
-                     INDEXER_GLUE (P.16), the score op itself (ttnn.bringup ring_indexer_score_dsa's block epilogue:
+                     INDEXER_GLUE (P.16), the score op itself (ttnn.bringup ring_indexer_score's block epilogue:
                      block_keys 8, block_max_out = a load-time [1, 1, Sq, ceil32(T / 8)] fp32 buffer, block_max_pin),
                      then a bf16 cast (exact)
         top blocks   topk_large_indices(k = candidate_topk_blocks (2048), the block row padded with -inf to k) ->
@@ -787,7 +787,7 @@ class TtReindexer(TtIndexer):
     A query sees at least min(pos + 1, 2047 x 8 + 1) candidate keys, so -inf never fills the 512 where the
     reference would count a masked key (its ``idx < lens`` keeps them) except below 512 visible keys, where both pad.
 
-    INDEXER_GLUE=on (P.16): the bias (the same scatter, then tiled) goes into the score op (ring_indexer_score_dsa's
+    INDEXER_GLUE=on (P.16): the bias (the same scatter, then tiled) goes into the score op (ring_indexer_score's
     block epilogue: block_keys 8, block_bias): its writer writes -inf over every key of a non-candidate block, so the
     scores come out masked (no repeat_interleave, slice or add)."""
 

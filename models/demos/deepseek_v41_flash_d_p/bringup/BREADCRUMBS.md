@@ -2443,3 +2443,46 @@
 - Gate `DS.2 --check` (one open, one load): 7 of 8 units PASS. cross_branch_mismatch_5120 0 of 91, repeat 0,
   determinism 0, contract 0, outside_history 0, ladder within noise. test_tree_imports: tree_import_errors 0, but
   dead_moe_refs_mb 1. On this checkout MB_REF is HEAD, which still has "combine_rf" until the commit (DS41-472).
+
+## DS.3 (fix 1): ds41 folder B2-B5 (chunk_program, layer_send, gather_engine; the DS41 natives; rms_norm, mhc_pre, mhc_post; sparse_sdpa, ring indexer score, fabric_reduce_scatter)
+
+- No full load was needed for the moves. The one full load was for the check: test_cross_branch at 5120 compares all
+  40 layers against bt_cc1_5120. It ran twice on the resident runner, after B2 + B3 and after B4 + B5: 0 of 91 entries
+  differ both times. Report: ledgers/galaxy_8x4-full/results/DS.3_report.md.
+- Copies: `fork_op.py --from <legacy> --model ds41 --task DS.3` (B2, B4, B5), `fork_op.py ttnn/cpp/ttnn/operations/<op>
+  --model ds41` (B3 natives). The B4 sources are Python packages, so fork_op refuses the op's own name: copied as
+  `<op>_cp`, cleaned to C++ only, then renamed. Per-op notes:
+  - The scripts that switched the model to the ds41 names (tt/, tests/, hooks): /scratch/$USER/ds3/{switch,switch3,switch45}.py.
+  - Natives (DS41-473): fork_op leaves the API in `namespace ttnn` and leaves relative `operations::<op>::` names. Fixed
+    by moving the API to `ttnn::bringup::ds41` and giving every bind_function the prefix "ttnn.bringup.ds41.". Without
+    the fix, the fabric_reduce_scatter copy would have run the native's device op.
+  - fork_op also nested the kernel namespace (`ckernel::sfpu::bringup::ds41`) of ckv_bfp4_rows' private header. That
+    copy now uses ds41/common/kernels/ckv_round_bfp4.hpp, as unpack_fp8_rows and bfp_pack do.
+  - mhc_pre: the copy has no `deepseek`, `clamp_min` or `clamp_max`; `deepseek = !coefficients_given`, as every DS41
+    call (capture 74 / 74). tt/mhc.py drops `deepseek=True`.
+  - fabric_reduce_scatter: no cache_descriptors / program_hash / prepared. tt/ccl.py calls
+    `ttnn.bringup.ds41.fabric_reduce_scatter_prepare`, and its link count reads `mesh.dram_grid_size()` instead of
+    fabric_all_gather_py._num_banks.
+- DS41-466, the doc probes: all six are deleted. The values are now constants: index_keys `cv = whole`,
+  owned_keys.on() True, packed_glued MAX_BUFS [8] / RANGES [True], packed_onecall LANE_KV / ONE_RING [True]. On the
+  legacy ops the probes returned these same values (checked on the legacy docs this session).
+- DS41-467: test_core_audit has no mhc_pre rule now. DS41-471: test_profile_topk moved to
+  ds41/topk_large_indices/tests/perf and names the ds41 op.
+- Gotcha (DS41-475): ckv_bfp4_ttnn, block_select_ttnn and the natives ckv_bfp4_rows / block_* stay. The legacy sdpa
+  test test_sparse_sdpa_row_bfp4 loads ckv_bfp4_ttnn/tests/reference.py at import (tree_import_errors 1 without it),
+  and the legacy indexer test_block_max_compute calls ttnn.bringup.block_max_bf16. F327 forbids editing those forks.
+- Gotcha (DS41-474): a model test wrapper must load a fork test by path. `from ttnn.bringup.ds41.<op>.tests...` would
+  turn the folder into the `<op>` attribute and hide the op.
+- Gotcha (DS41-476): DS.2's fork_calls.json misses fabric_reduce_scatter / chunk_program / layer_send / gather_engine,
+  whose Python names were `ttnn.<op>`. The ds41 bindings fix that for the next capture.
+- Deleted test suites: the natives' pre-migration suites (their Python routes are gone; the golden suites moved), and
+  the ds41_ckv_bfp4 probes.
+- Rule 20: no per-chunk value changed. These are the same ops, options and runtime args under new names; the removed
+  options were no-ops or never passed.
+- Tests:
+  - DS41-shape op tests, resident runner: 26 + 12 passed. test_indexer_resync's fork case and
+    packed/test_ring_ranges_ops need the 8192 chunk (Sq 256, T 65536); they were not run at 5120.
+  - fork_scope: 180 -> 15 refusals, all MoE (B6).
+- Re-run:
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DS.3 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+- Final gate DS.3 --check (after the last edit and the hooks): PASS. Determinism 0, cross-branch 0 of 91, tree imports 0.

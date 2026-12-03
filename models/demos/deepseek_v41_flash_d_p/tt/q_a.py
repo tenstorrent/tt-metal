@@ -16,7 +16,7 @@ Per chip (r, c) the input is attn_norm's column split [1, 1, S/SP, H/TP] fp32 TI
                                 bit-identical on every chip of the row; the FPU in reduce_scatter / all_reduce reads fp32
                                 at about TF32) -> [1, 1, S/SP, 1792] fp32, replicated over TP
     q [S/SP, 1280] = p's wq_a columns -> tt/norm.py:TtDistributedRmsNorm(split=False) q_norm (fp32, replicated weight,
-                                eps 1e-20; NORM_IMPL=on: ttnn.bringup.rms_norm(input_window=) on p in place, P.18)
+                                eps 1e-20; NORM_IMPL=on: ttnn.bringup.ds41.rms_norm(input_window=) on p in place, P.18)
 
 Output q_resid [1, 1, S/SP, 1280] fp32 TILE, rows split over axis 0, replicated over axis 1 (wq_b and the indexer
 need it whole). wkv rides in the same matmul and exchange (plan.md: one exchange per layer for the attention

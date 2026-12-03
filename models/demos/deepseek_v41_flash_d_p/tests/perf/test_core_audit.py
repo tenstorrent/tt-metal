@@ -17,7 +17,7 @@ fails if any program exceeds the cap (CORES_AUDIT_STRICT=0: report only). Not a 
 
 CC.1 (OWNER 2026-12-03, agent rule 18: at most 110 cores of a chip run MATMUL; nothing else is capped). Every row is
 classified: ``matmul`` (its programs' cores run matmul_tiles / matmul blocks: dense matmuls, grouped_matmul,
-sparse_sdpa / sdpa, the RoPE fork, the rms_norm fork's one-hot combine, mhc_pre's projection, mhc_post with stats;
+sparse_sdpa / sdpa, the RoPE fork, the rms_norm fork's one-hot combine, mhc_post with stats;
 ``fused`` = a fused op whose non-matmul roles may sit past the cap: the MoE block, the ring indexer score with its
 all-gather workers, mhc_post with the feed's ports beyond) or not, and ``capped``: a call of the row passed the matmul
 grid (a sub_core_grids / core_grid / max_grid argument of max_worker_cores cores, e.g. mm_cores / max_grid /
@@ -88,8 +88,8 @@ def matmul_kind(name: str, kw: dict):
     b = _base(name)
     if any(k in name.split(" @ ")[0] for k in _MM_FUSED):  # (e.g. bringup.moe_block.moe_head: the shared expert)
         return "fused"
-    if b == "mhc_pre":  # (the projection)
-        return "whole"
+    # (no mhc_pre rule: ttnn.bringup.ds41.mhc_pre, the former mhc_pre, and mhc_pre_pack have no matmul; the plain
+    # mhc_pre with its projection is glm53_flash_d_p's, DS.3)
     if b == "mhc_post":  # (with stats: X' @ W on every unit core; the feed's ports may sit beyond the cap)
         if kw.get("stats_weight") is None:
             return ""

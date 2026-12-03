@@ -11,7 +11,7 @@ offset o (P77_OFF, default 0, 2048): a fresh state, the previous chunk at p + o 
 state's build): ``hide`` (bfp4, P.75's prefetch + tail), ``full`` (bfp4, the whole history gathered at the source's
 layer), ``bf16`` (HISTORY_FORMAT=bf16, hide: the 16-bit path before P.77). Checks:
 - every gathered source's history buffer (bfp4 sides): owner q's rows [q R, q R + L) on EVERY chip byte-equal to the
-  host packer's records (ckv_bfp4_ttnn/tests/reference.encode_rows: tt-metal's bfloat4_b rule, round to nearest even)
+  host packer's records (ds41/bfp_pack/tests/reference.encode_rows: tt-metal's bfloat4_b rule, round to nearest even)
   of owner q's served bf16 rows [0, L) (L = nb hs: the chunk periods the chunk's queries reach);
 - layer 19 (the last encoder layer: every source's attention feeds it) bit-identical hide vs full;
 - the hide side took one prefetch + one tail a source (history_gather.STATS).
@@ -27,7 +27,7 @@ import time
 
 import pytest
 import torch
-from ttnn.bringup.ckv_bfp4_ttnn.tests.reference import encode_rows
+from ttnn.bringup.ds41.bfp_pack.tests.reference import encode_rows
 
 import ttnn
 from models.demos.common.bringup.testing import batch

@@ -23,7 +23,7 @@ from models.demos.common.bringup.testing.harness import mesh_parametrize
 
 _spec = importlib.util.spec_from_file_location(
     "ckv_bfp4_reference",
-    Path(ttnn.__file__).parent / "bringup" / "ckv_bfp4_ttnn" / "tests" / "reference.py",
+    Path(ttnn.__file__).parent / "bringup" / "ds41" / "bfp_pack" / "tests" / "reference.py",
 )
 ref = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ref)
@@ -89,12 +89,12 @@ def test_sdpa_probe(mesh_device):
         q, kv, idx, win, sink = _case(mesh, H, S, top, g)
 
         def run(q=q, kv=kv, idx=idx, win=win, sink=sink):
-            return ttnn.bringup.sparse_sdpa(
+            return ttnn.bringup.ds41.sparse_sdpa(
                 q,
                 kv,
                 idx,
                 K_DIM,
-                kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP4,
+                kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4,
                 scale=1.0,
                 k_chunk_size=KC,
                 compute_kernel_config=ckc,

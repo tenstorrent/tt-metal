@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """PB.NC (OWNER 2026-11-21): an ASSESSMENT, tests only, never a serving switch. How much faster is a chunk at a 1M history
-without the per-chunk bf16 -> 4-bit history conversion (tt/history_gather._pack: ttnn.bringup.ckv_bfp4_rows, the
+without the per-chunk bf16 -> 4-bit history conversion (tt/history_gather._pack: ttnn.bringup.ds41.ckv_bfp4_rows, the
 served bf16 rows -> 320 B bfloat4_b records before every gather / owned send)?
 
 Two paths at history NOCONV_POS (default 1024000), steady (PB.9C's ladder method: the real previous chunk untimed

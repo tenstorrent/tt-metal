@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.ckv_bfp4: bf16 TILE rows [.., n, 512] -> 320-byte bfloat4_b (or 576-byte bfloat8_b) row records written
+"""ttnn.bringup.ds41.ckv_bfp4: bf16 TILE rows [.., n, 512] -> 320-byte bfloat4_b (or 576-byte bfloat8_b) row records written
 into a row table at row0, rounded to nearest even like tt-metal's host packer (an SFPU round before the pack: the
 packer alone truncates bfp4 in effect, and rounds bfp8 half away from zero), plus optionally the same rounded values
 as bf16 TILE.
-ttnn.bringup.bfp_round: bf16 TILE -> bfloat4_b / bfloat8_b TILE by the same rounding, as a new tensor or in place
+ttnn.bringup.ds41.bfp_round: bf16 TILE -> bfloat4_b / bfloat8_b TILE by the same rounding, as a new tensor or in place
 into a wider table at a tile row.
 
 Row record (320 B): the 32 shared exponents (one per 16 values, the group's max fp32 biased exponent) twice, then 256
@@ -350,23 +350,3 @@ def bfp_round(
         page0 = row0 // 32 * (w // 32)
     ttnn.generic_op([x, out], round_program(x, out, page0, compact, max_grid))
     return out
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# ckv_bfp4_rows (deepseek_v41_flash_d_p MB.4): the row records of rows [src_row0, src_row0 + n) of a ROW_MAJOR bf16 row
-# tensor (a served cache slab: one 1024 B row a page, interleaved or ND-sharded), tilized on the core. The operation is
-# the native C++ ttnn.ckv_bfp4_rows (ttnn/cpp/ttnn/operations/ckv_bfp4_rows): one cached program per (src geometry,
-# rows geometry, grid) serves every src_row0, n and row0, which are common runtime args rewritten on a cache hit. It
-# refuses what the Python asserted, with the same AssertionError messages, and returns ``rows``.
-
-
-class _ProgramsBuilt:
-    """The programs the native op has built (its program-cache misses), counted when read: len() only."""
-
-    def __len__(self) -> int:
-        return int(ttnn._ttnn.operations.ckv_bfp4_rows._programs_built())
-
-
-_ROWS_PREPARED = _ProgramsBuilt()
-
-ckv_bfp4_rows = ttnn.ckv_bfp4_rows

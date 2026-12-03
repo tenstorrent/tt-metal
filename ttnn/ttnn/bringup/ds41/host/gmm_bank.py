@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Bank-local weights for ttnn.bringup.grouped_matmul (option ``w_layout``; deepseek_v41_flash_d_p WA.2).
+"""Bank-local weights for ttnn.bringup.ds41.grouped_matmul (option ``w_layout``; deepseek_v41_flash_d_p WA.2).
 
 Today's weight is DRAM interleaved: tile (g, k, n) of w [1, G, K, N] sits in bank (page % banks), so every core reads
 its columns one 1088 B tile at a time from banks across the chip. Here the weight is one WIDTH_SHARDED DRAM tensor, one
@@ -34,7 +34,7 @@ from ttnn.bringup.moe_block_ttnn.flat_routed_expert.flat_routed_expert_weights i
     bank_host_tensor,
 )
 
-from .grouped_matmul import column_split
+from .gmm import column_split
 
 
 SHAPES = ("band", "row", "rect")

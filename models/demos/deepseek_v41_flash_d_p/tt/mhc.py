@@ -15,9 +15,9 @@ Per chip (r, c) the streams are [1, 1, S/SP, 4 x H/TP] (tt/layout.py). The RMS h
 past the linear: each chip computes its partial mixes (one HiFi4 fp32-acc matmul with its 4 x H/TP rows of hc_fn^T,
 permuted on the host to the chip's stream-column order, padded to 32 output columns, rounded at load to the 9
 mantissa bits HiFi4 multiplies of in1, DS41-42) and the exact partial sum of
-squares (ttnn.bringup.mhc_pre_xing_pack, SFPU fp32) in column 24 of the same [S/SP, 32] row; one exchange over axis 1
+squares (ttnn.bringup.ds41.mhc_pre_pack, SFPU fp32) in column 24 of the same [S/SP, 32] row; one exchange over axis 1
 (all_gather + ttnn.add, exact, K-30; tt/common.py:tp_sum) completes both. Then, on every chip of the row (the
-output is replicated over TP), ttnn.bringup.mhc_pre_xing(deepseek=True): one program from the exchanged row, mixes x
+output is replicated over TP), ttnn.bringup.ds41.mhc_pre (DeepSeek-V4 coefficient math): one program from the exchanged row, mixes x
 rsqrt(sum / 4H + norm_eps), the sigmoids and the Sinkhorn in DeepSeek's order (reference/kernels.py:sinkhorn_split)
 lane-wise fp32 on the SFPU (FIX.4).
 """
@@ -96,11 +96,11 @@ class TtHcMixes:
 
     def partial_row(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """This chip's partial row [1, 1, R, 32]: x @ fn^T (its hidden slice) in columns 0..23, its sum of x^2 in
-        column 24 (what ttnn.bringup.mhc_post(stats_weight=fn_t) emits in the residual's pass, MHC_FUSED=on)."""
+        column 24 (what ttnn.bringup.ds41.mhc_post(stats_weight=fn_t) emits in the residual's pass, MHC_FUSED=on)."""
         mix = mm.matmul(
             x, self.fn_t, site="hc.fn", dtype=ttnn.float32, compute_kernel_config=self.ckc, memory_config=DRAM
         )
-        packed = ttnn.bringup.mhc_pre_xing_pack(
+        packed = ttnn.bringup.ds41.mhc_pre_pack(
             mix, x, n=HC, max_grid=nonmm_grid()
         )  # column 24 = this chip's sum of x^2 (exact)
         dealloc(mix)
@@ -109,7 +109,7 @@ class TtHcMixes:
     def collapse_kwargs(self, pre: ttnn.Tensor, rows: int, cols: int, dtype) -> dict:
         """POST_COLLAPSE=on (P.34): the mhc_post(collapse_pre=) arguments that make the previous residual's pass do
         this step's work (fused() with that pass's row, bit for bit): the pre, this step's scalars (the ones fused()
-        passes mhc_pre_xing) and its load-time hc / y outputs (FORK_OUT_BUFFERS, the sites fused() writes)."""
+        passes mhc_pre) and its load-time hc / y outputs (FORK_OUT_BUFFERS, the sites fused() writes)."""
         hs, ys = self.out_sites
         self._given = (
             host_alloc.fork_out(self.mesh, hs, (1, 1, rows, HC * (HC + 2)), ttnn.float32),
@@ -160,7 +160,7 @@ class TtHcMixes:
     def fused(self, x: ttnn.Tensor, pre: ttnn.Tensor, row: ttnn.Tensor | None = None):
         """MHC_FUSED=on: (hc [1, 1, R, 24], y [1, 1, R, H/TP]) = this step's coefficients and the collapse
         y = sum_n pre[:, n] x_n with the GIVEN pre (single-pass mHC, DS41-3: the pending / previous sublayer's), from
-        one exchange and ONE ttnn.bringup.mhc_pre_xing(collapse_pre=pre) program. ``row``: this chip's partial row
+        one exchange and ONE ttnn.bringup.ds41.mhc_pre(collapse_pre=pre) program. ``row``: this chip's partial row
         when the previous residual already emitted it (mhc_post stats); None = compute it here (matmul + pack).
         Consumes ``row``, not x / pre."""
         if row is None:
@@ -170,7 +170,7 @@ class TtHcMixes:
         if self.rows:  # OWN_ROWS=on (P.23): the chip's row is the whole row (full-K fp32 sums), nothing to exchange
             red = row
         elif tp > 1:
-            # GLUE_FOLD (P.19): ONE all_gather of the chips' fp32 rows over TP -> [1, TP, R, 32]; mhc_pre_xing adds
+            # GLUE_FOLD (P.19): ONE all_gather of the chips' fp32 rows over TP -> [1, TP, R, 32]; mhc_pre adds
             # them in mesh-column order on the SFPU (exact fp32: _gather_add's sum; no bf16 RS, no casts)
             red = ccl.all_gather(row, 1, TP_AXIS, site="mhc.row")  # (HOST_ALLOC: load-time output)
             partials = {"partials": tp}
@@ -182,7 +182,7 @@ class TtHcMixes:
         rows = x.shape[-2]
         hco = host_alloc.fork_out(self.mesh, hs, (1, 1, rows, HC * (HC + 2)), ttnn.float32)
         yo = host_alloc.fork_out(self.mesh, ys, (1, 1, rows, x.shape[-1] // HC), x.dtype)
-        hc, y = ttnn.bringup.mhc_pre_xing(
+        hc, y = ttnn.bringup.ds41.mhc_pre(
             red,
             x,
             scale=self.scale,
@@ -192,7 +192,6 @@ class TtHcMixes:
             norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.iters,
-            deepseek=True,
             collapse_pre=pre,
             hc_output=hco,
             y_output=yo,
@@ -207,7 +206,7 @@ class TtHcMixes:
         mix = mm.matmul(
             x, self.fn_t, site="hc.fn", dtype=ttnn.float32, compute_kernel_config=self.ckc, memory_config=DRAM
         )
-        packed = ttnn.bringup.mhc_pre_xing_pack(
+        packed = ttnn.bringup.ds41.mhc_pre_pack(
             mix, x, n=HC, max_grid=nonmm_grid()
         )  # column 24 = this chip's sum of x^2 (exact)
         dealloc(mix)
@@ -216,7 +215,7 @@ class TtHcMixes:
         else:
             red = tp_sum(self.mesh, packed)
             dealloc(packed)
-        hc, _ = ttnn.bringup.mhc_pre_xing(
+        hc, _ = ttnn.bringup.ds41.mhc_pre(
             red,
             None,
             scale=self.scale,
@@ -226,7 +225,6 @@ class TtHcMixes:
             norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.iters,
-            deepseek=True,
             max_grid=nonmm_grid(),
         )
         dealloc(red)

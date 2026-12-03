@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.grouped_matmul(concat_out=True) (deepseek_v41_flash_d_p P1.4): the output [1, 1, M, G N], group g at columns
+"""ttnn.bringup.ds41.grouped_matmul(concat_out=True) (deepseek_v41_flash_d_p P1.4): the output [1, 1, M, G N], group g at columns
 g N .. (g + 1) N - 1, written by the writer; it must equal, byte for byte on every chip, ttnn.experimental.
 nlp_concat_heads of the plain [1, G, M, N] output (what the model ran before P1.4).
 
@@ -17,7 +17,7 @@ import torch
 
 import ttnn
 from models.demos.common.bringup.testing.harness import mesh_parametrize
-from ttnn.bringup.grouped_matmul_ttnn import bank
+from ttnn.bringup.ds41.host import gmm_bank as bank
 
 BATCH_SHARED = True  # (a mesh-only op test: the resident runner's held mesh)
 
@@ -75,17 +75,17 @@ def test_concat_out_same_bytes(mesh_device, case, path):
     w = bank.upload(wt, lay, mesh)
     d, wi, xa = BANK_KNOBS[M]
     kw.update(w_layout=lay, one_group=True, depth=d, w_inflight=wi, x_ahead=xa)
-    plain = ttnn.grouped_matmul(x, w, **kw)
+    plain = ttnn.bringup.ds41.grouped_matmul(x, w, **kw)
     assert tuple(plain.shape) == (1, G, M, N)
     _chips(plain)  # (the plain call's own read first: a fault is then the plain call's, not concat_out's)
     want = ttnn.experimental.nlp_concat_heads(plain, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     for rep in range(2):  # a miss, then a hit
-        got = ttnn.grouped_matmul(x, w, concat_out=True, **kw)
+        got = ttnn.bringup.ds41.grouped_matmul(x, w, concat_out=True, **kw)
         assert tuple(got.shape) == (1, 1, M, G * N), tuple(got.shape)
         _equal(got, want, f"{path} rep {rep}")
         ttnn.deallocate(got)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, G * N]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh)
-    got = ttnn.grouped_matmul(x, w, concat_out=True, output_tensor=out, **kw)
+    got = ttnn.bringup.ds41.grouped_matmul(x, w, concat_out=True, output_tensor=out, **kw)
     assert got.buffer_address() == out.buffer_address()
     _equal(out, want, f"{path} output_tensor")
     for t in (x, w, plain, want, out):

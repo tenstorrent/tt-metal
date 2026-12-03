@@ -6,8 +6,8 @@ run_safe_pytest.sh, the spec's mesh).
 
 For ratio 2 and ratio 1, two served index-key caches (INDEX_K_SERVED=fp8_row192) get the same chunk writes through
 the device write path (TtServedRows.write): B with INDEX_K_COPY=bfp8 and random bf16 keys, R with INDEX_K_COPY=bf16
-and the same keys already rounded on the host to bfloat8_b by tt-metal's host rule (ckv_bfp4_ttnn/tests/reference.py
-round_values, nearest even per 16 values of a row; ttnn.bringup.bfp_round equals it for bf16 inputs). Writes: chunk-
+and the same keys already rounded on the host to bfloat8_b by tt-metal's host rule (ds41/bfp_pack/tests/reference.py
+round_values, nearest even per 16 values of a row; ttnn.bringup.ds41.bfp_round equals it for bf16 inputs). Writes: chunk-
 aligned starts, a follow-up at a 32-but-not-64-aligned start (ratio 2: 16 compressed rows off a tile on the c_start
 row) with a partial end, a 64-aligned follow-up, and a start in the last W block (the region shorter than two
 blocks). After every write, on every chip: B's bfp8 copy == R's bf16 copy (the rounded keys), exactly, and B's served
@@ -19,7 +19,7 @@ with the unrounded keys (the stock cast of the bf16 key). Under INDEX_K_SERVED_F
 
 import pytest
 import torch
-from ttnn.bringup.ckv_bfp4_ttnn.tests.reference import round_values
+from ttnn.bringup.ds41.bfp_pack.tests.reference import round_values
 
 import ttnn
 from models.demos.common.bringup.testing.harness import mesh_parametrize, spec

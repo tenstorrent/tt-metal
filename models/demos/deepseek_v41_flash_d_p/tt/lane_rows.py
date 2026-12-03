@@ -109,7 +109,7 @@ class GluedRows:
         io = []
         for t, o in zip(tables, outs):
             io += [t, o]
-        ttnn.bringup.chunk_program(io, plan, vals)
+        ttnn.bringup.ds41.chunk_program(io, plan, vals)
         return outs
 
     def __call__(self, table: ttnn.Tensor, starts) -> ttnn.Tensor:

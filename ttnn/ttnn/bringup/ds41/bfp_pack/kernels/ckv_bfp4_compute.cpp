@@ -24,7 +24,7 @@
 #ifdef CKV_ROWS_IN
 #include "api/compute/tilize.h"
 #endif
-#include "ckv_round_bfp4.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernels/ckv_round_bfp4.hpp"
 #include "ckv_share.hpp"
 
 #ifndef CKV_MBITS

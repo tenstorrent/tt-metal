@@ -9,7 +9,7 @@
             interleaved input, a TILE gather of a dim that is not tile-aligned; its composite path on the capped grid).
     tp_sum / sum_rows  the TP partial sums (Marko Staletovic's GLM-5.3 choice, glm53_flash_d_p/tt/common.py:
             scatter_rows): typecast to bf16 (or written bf16 by the producer, partial_dtype) and reduced by the
-            bring-up fork ttnn.bringup.fabric_reduce_scatter's default FPU add (bf16 in, bf16 out); tp_sum = a reduce-scatter by column
+            bring-up fork ttnn.bringup.ds41.fabric_reduce_scatter's default FPU add (bf16 in, bf16 out); tp_sum = a reduce-scatter by column
             blocks + an all_gather of the columns (TP_SUM_BLOCKS=rows: row blocks, DS41-128); sum_rows = the row
             blocks only. Lossy: one bf16 rounding of each partial and of the sum. The sums the fork does not take
             (norm sum of squares [S/SP, 1], [S/SP, 32] rows over TP > 1 with column blocks) are the exact fp32
@@ -119,14 +119,11 @@ def _rs_bf16(mesh, t: ttnn.Tensor, dim: int) -> ttnn.Tensor:
         if t.dtype == ttnn.bfloat16
         else ttnn.typecast(t, ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores_tiled(t))
     )
-    out = ttnn.bringup.fabric_reduce_scatter(
+    out = ttnn.bringup.ds41.fabric_reduce_scatter(
         tb,
         cluster_axis=TP_AXIS,
         num_links=rs_links(mesh),
         dim=dim,
-        cache_descriptors=True,
-        program_hash=True,
-        prepared=True,
     )
     if tb is not t:
         dealloc(tb)
@@ -175,8 +172,6 @@ def rs_links(mesh, axis: int = TP_AXIS) -> int:
     hit = _RS_LINKS.get((id(mesh), axis))
     if hit is not None and hit[0] is mesh:
         return hit[1]
-    from ttnn.bringup.fabric_reduce_scatter_ttnn.fabric_all_gather_py import _num_banks
-
     rows, cols = tuple(mesh.shape)
     node = lambda r, c: mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))  # noqa: E731
     pairs = [((r, c), (r, c + 1)) for r in range(rows) for c in range(cols - 1)] if axis == 1 else []
@@ -188,7 +183,8 @@ def rs_links(mesh, axis: int = TP_AXIS) -> int:
         )
         for a, b in pairs
     )
-    links = max(1, min(found, _num_banks(mesh) // 2))
+    banks = mesh.dram_grid_size()
+    links = max(1, min(found, banks.x * banks.y // 2))
     _RS_LINKS[(id(mesh), axis)] = (mesh, links)
     return links
 
@@ -197,13 +193,11 @@ def setup(mesh) -> None:
     """Load time (agent rule 5): high_bw_all_gather's semaphores and fabric_reduce_scatter's plan and counters on the TP
     axis (the partial sums' axis), so that no forward pass creates a semaphore or synchronizes the mesh.
     Idempotent."""
-    from ttnn.bringup.fabric_reduce_scatter_ttnn import prepare
-
     for axis in range(len(tuple(mesh.shape))):  # (one pair per axis, DS41-216)
         if mesh.shape[axis] > 1:
             _sems(mesh, axis)
     if mesh.shape[TP_AXIS] > 1:  # the partial sums reduce over the TP axis only
-        prepare(mesh, cluster_axis=TP_AXIS, num_links=rs_links(mesh))
+        ttnn.bringup.ds41.fabric_reduce_scatter_prepare(mesh, cluster_axis=TP_AXIS, num_links=rs_links(mesh))
 
 
 def _fits(t: ttnn.Tensor, dim: int) -> bool:
@@ -335,15 +329,12 @@ def tp_sum(mesh, t: ttnn.Tensor, exact: bool = False, fp32: bool = True) -> ttnn
         out = all_gather(part, dim, TP_AXIS)
         dealloc(part)
         return _to_fp32(out) if fp32 else out
-    part = ttnn.bringup.fabric_reduce_scatter(
+    part = ttnn.bringup.ds41.fabric_reduce_scatter(
         t,
         cluster_axis=TP_AXIS,
         num_links=rs_links(mesh),
         dim=dim,
         exact_fp32_add=True,
-        cache_descriptors=True,
-        program_hash=True,
-        prepared=True,
     )
     out = all_gather(part, dim, TP_AXIS)
     dealloc(part)

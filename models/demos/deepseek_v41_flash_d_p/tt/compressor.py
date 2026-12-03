@@ -47,7 +47,7 @@ the last record ships whole with them zeroed.
 INDEX_K_SERVED=fp8_row192 (P.39, the default; owner 2026-11-06, Blaze decode compatibility): the served index keys are
 Blaze decode's indexer key cache rows, uint8 [.., rows / r, 192] (``fp8_rows``: [e4m3 of key / scale | fp32 scale |
 zeros]), encoded on the device from the same server-order bf16 rows (tile, stock per_token_cast_to_fp8, the
-ttnn.bringup.pack_fp8_rows packer) and written by the same update_padded_kv_cache, also into the served copies of the
+ttnn.bringup.ds41.pack_fp8_rows packer) and written by the same update_padded_kv_cache, also into the served copies of the
 re-index layers that read this source's keys (``mirrors``: Blaze's REINDEX layers keep layer 20's key). The indexer
 scores a persistent private copy of the keys, INDEX_K_COPY: bfp8 (P.41, the default) = one bfloat8_b TILE copy
 (``k8``) the new keys are rounded into once, the served rows encoded from the chunk's bf16 keys (INDEX_K_SERVED_FROM=
@@ -183,7 +183,7 @@ def history_only() -> bool:
     return ckv_bfp4() or settings.get("WINDOW_KV_FORMAT") == "bf16_tiles"
 
 
-BFP4_ROW_BYTES = 320  # 512 values: the 32 shared exponents twice + 256 bytes of nibbles (ttnn.bringup.ckv_bfp4)
+BFP4_ROW_BYTES = 320  # 512 values: the 32 shared exponents twice + 256 bytes of nibbles (ttnn.bringup.ds41.ckv_bfp4)
 BFP4_ROW_VALUES, BFP4_GROUP = 512, 16
 FP8_VALUES, FP8_ROW_BYTES = 128, 192  # INDEX_K_SERVED=fp8_row192 (P.39): Blaze decode's indexer key cache row
 
@@ -199,7 +199,7 @@ def compress_kv_served_bfp4() -> bool:
 
 def ckv_records(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
     """[.., n, 512] bf16 ROW_MAJOR rows (device, n % 32 == 0; not consumed) -> [.., n, 320] uint8 ROW_MAJOR bfloat4_b
-    row records (ttnn.bringup.ckv_bfp4: SFPU round to nearest even, the bytes the attention table and the history
+    row records (ttnn.bringup.ds41.ckv_bfp4: SFPU round to nearest even, the bytes the attention table and the history
     gather hold for the same rows), a new DRAM interleaved tensor the caller frees."""
     shape = list(rows_rm.shape)
     assert shape[-1] == BFP4_ROW_VALUES and shape[-2] % 32 == 0, shape
@@ -207,7 +207,7 @@ def ckv_records(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape(shape[:-1] + [BFP4_ROW_BYTES]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
     )
-    ttnn.bringup.ckv_bfp4(tile, out, 0, memory_config=DRAM, compact=True, max_grid=dm_grid())  # CC.1: no matmul
+    ttnn.bringup.ds41.ckv_bfp4(tile, out, 0, memory_config=DRAM, compact=True, max_grid=dm_grid())  # CC.1: no matmul
     if tile is not rows_rm:
         dealloc(tile)
     return out
@@ -309,7 +309,7 @@ def _check_cast_cores(mesh, n: int) -> None:
 def fp8_rows(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
     """[1, 1, n, 128] bf16 ROW_MAJOR keys (device; not consumed) -> [1, 1, n, 192] uint8 ROW_MAJOR Blaze rows: tiled
     (capped), the stock per_token_cast_to_fp8 (round_scale_to_power_of_two=False: scale = clamp(amax, 1e-4, 3e38) x
-    fp32(1 / 448), values times the TF32 reciprocal, e4m3 truncated toward zero) and ttnn.bringup.pack_fp8_rows
+    fp32(1 / 448), values times the TF32 reciprocal, e4m3 truncated toward zero) and ttnn.bringup.ds41.pack_fp8_rows
     ([e4m3 | fp32 scale | zeros]; all-zero pad rows stay zero). The cast's TILE path runs one core per 32 x 128 block
     and takes no grid: n / 32 blocks must stay within MAX_WORKER_CORES (agent rule 18; 8x4: 10 / 20 rows of tiles)."""
     tile = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rows_rm))
@@ -327,7 +327,7 @@ def fp8_rows_tile(mesh, tile: ttnn.Tensor) -> ttnn.Tensor:
     e4m3, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
         tile, memory_config=DRAM, round_scale_to_power_of_two=False
     )
-    out = ttnn.bringup.pack_fp8_rows(e4m3, scale, memory_config=DRAM, max_grid=dm_grid())
+    out = ttnn.bringup.ds41.pack_fp8_rows(e4m3, scale, memory_config=DRAM, max_grid=dm_grid())
     dealloc(e4m3)
     dealloc(scale)
     return out
@@ -367,7 +367,7 @@ class AttnTable:
     never changes between chunks.
 
     CKV_FORMAT=bfp4_rows (FIX.8): ``buf`` is the history alone, [1, 1, hist, 320] uint8 ROW_MAJOR bfloat4_b row records
-    written by ttnn.bringup.ckv_bfp4 (``append_tiles``: the compressor's gathered bf16 tiles, rounded to nearest even;
+    written by ttnn.bringup.ds41.ckv_bfp4 (``append_tiles``: the compressor's gathered bf16 tiles, rounded to nearest even;
     it returns the rounded bf16 rows for the served cache), and ``win`` the window region [1, 1, 128 + S, 512] bf16
     (base 0): sparse_sdpa's ROW_BFP4 reads the two, the index list [window ids | top-k ids] as built, not compacted.
     WINDOW_KV_FORMAT=bfp8_blocks: no ``win``; the layers' window region is tt/attention.WindowTables.window_blocks.
@@ -430,7 +430,9 @@ class AttnTable:
         replicated; not consumed) as row records; ``rounded``: also return their bf16 values (TILE, the caller frees).
         """
         assert self.bfp4 and g0 + rows_tile.shape[-2] <= self.hist, (self.bfp4, g0, rows_tile.shape, self.hist)
-        return ttnn.bringup.ckv_bfp4(rows_tile, self.buf, g0, rounded=rounded, memory_config=DRAM, max_grid=dm_grid())
+        return ttnn.bringup.ds41.ckv_bfp4(
+            rows_tile, self.buf, g0, rounded=rounded, memory_config=DRAM, max_grid=dm_grid()
+        )
 
     def put_records(self, records: ttnn.Tensor, g0: int) -> None:
         """CKV_FORMAT=bfp4_rows, CKV_PACK_BEFORE_GATHER=on (P.11): history rows [g0, g0 + n) from gathered row
@@ -516,7 +518,7 @@ class TtServedRows:
     INDEX_K_COPY=bfp8 (P.41, ``index_k_copy``; with ``fp8``): no bf16 slab. ``self.k8`` is the private copy instead,
     [1, 1, rows / r, 128] bfloat8_b TILE, DRAM interleaved (the same local rows, i.e. the same block-cyclic order, as
     the slab), which the indexer scores as it is. A write tiles the chunk's server-order rows and rounds them once to
-    bfloat8_b (ttnn.bringup.bfp_round, nearest even, the rule the indexer applied to the slab before): start % S == 0
+    bfloat8_b (ttnn.bringup.ds41.bfp_round, nearest even, the rule the indexer applied to the slab before): start % S == 0
     in place at the chips' common tile row (every SP row's rows are its own W block at local row (start / S) W / r);
     any other start (a follow-up, the pulled-back last chunk: the chunk's rows then sit at a different local row on
     the c_start SP row, 16 rows off a tile for a ratio-2 start at 32 mod 64) through ``_region``. The served rows are
@@ -698,12 +700,12 @@ class TtServedRows:
         tile = ttnn.to_layout(slab, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(slab))
         k8 = None
         if q == 0:  # every SP row's rows are its own W block c: in place at row0 on every chip
-            ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, max_grid=dm_grid())
+            ttnn.bringup.ds41.bfp_round(tile, out=self.k8, row0=row0, max_grid=dm_grid())
             if not from_bf16:
                 k8 = self._k8_rows(row0, row0 + wr)
         else:  # the region rounds the chunk's rows into k8 itself
             if not from_bf16:  # the chunk's rows in the server's order, rounded as the region rounds them (per row)
-                k8 = ttnn.bringup.bfp_round(tile, ttnn.bfloat8_b, memory_config=DRAM, max_grid=dm_grid())
+                k8 = ttnn.bringup.ds41.bfp_round(tile, ttnn.bfloat8_b, memory_config=DRAM, max_grid=dm_grid())
             self._region(slab, start, end, c, q)
         if from_bf16:  # P.44: fp8(key), the stock cast of the bf16 key; the tiled rows are a per-chunk transient
             rows8 = fp8_rows_tile(self.mesh, tile)
@@ -752,7 +754,7 @@ class TtServedRows:
         region = CacheSlab(rm, owned=True)  # [1, 1, n, 128] bf16 ROW_MAJOR, interleaved (one slot, one layer)
         self._put_into(region, slab, start - c * g.chunk, end - c * g.chunk)
         tile = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(rm))
-        ttnn.bringup.bfp_round(tile, out=self.k8, row0=row0, max_grid=dm_grid())
+        ttnn.bringup.ds41.bfp_round(tile, out=self.k8, row0=row0, max_grid=dm_grid())
         if tile is not rm:
             dealloc(tile)
         region.free()
@@ -1160,7 +1162,7 @@ class TtCompressor:
         if p.dtype == ttnn.float32 and rows % 64 == 0:  # (TINY_KERNELS=on, its only value since CU.1)
             # TINY_KERNELS=on (P.24): ONE fork program, the chain's fp32 steps (a load-time output when reserved)
             out = host_alloc.fork_out(self.mesh, self.pool_site, [1, 1, rows // 2, hd], ttnn.float32)
-            return ttnn.bringup.pair_pool(p, output_tensor=out, max_grid=dm_grid())
+            return ttnn.bringup.ds41.pair_pool(p, output_tensor=out, max_grid=dm_grid())
         pr = ttnn.reshape(p, [1, 1, rows // 2, 4 * hd], sub_core_grids=sub_cores(p))  # [kv_0 | g_0 | kv_1 | g_1]
 
         def col(i):
@@ -1434,7 +1436,7 @@ class TtCompressor:
         n = t.shape[-2]
         tables = self.tables
         masked = tables.mask_local(t, valid)
-        rounded = ttnn.bringup.ckv_bfp4(
+        rounded = ttnn.bringup.ds41.ckv_bfp4(
             masked,
             tables.packed("rows", n),
             0,

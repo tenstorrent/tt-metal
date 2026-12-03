@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""PB.7C: ring_indexer_score_dsa's lane_ranges (ONE ring call, a device holding query rows of several segments) on the
+"""PB.7C: ring_indexer_score's lane_ranges (ONE ring call, a device holding query rows of several segments) on the
 model's mesh, op level, against the PB.7B path the glued oracle proved bit-identical to a segment alone.
 
 Random queries, gates and keys (the model's indexer's dtypes, shapes, ring and program settings; the held model is used
@@ -31,7 +31,7 @@ from models.demos.common.bringup.testing.harness import mesh_parametrize, spec
 S = spec()
 BATCH_SHARED = True
 BATCH_LAYERS = "executed"
-RANGE_STRIDE = 41  # ttnn.bringup ring_indexer_score_dsa lane_ranges: words a device
+RANGE_STRIDE = 41  # ttnn.bringup ring_indexer_score lane_ranges: words a device
 RANGES_MAX = 8
 
 
@@ -86,7 +86,7 @@ def test_ring_ranges_ops(mesh_device, monkeypatch):
         assert R * n == model.chunk, (R, n, model.chunk)
         T = 65536  # (keys of a 262144-token slot: the op's geometry is the capacity's; a small one is quick)
         cand = kind is TtCandidateIndexer
-        cfg32 = ttnn.bringup.IndexerScoreProgramConfig(
+        cfg32 = ttnn.bringup.ds41.IndexerScoreProgramConfig(
             q_chunk_size=32,
             k_chunk_size=K_CHUNK,
             head_group_size=0,
@@ -187,7 +187,7 @@ def test_ring_ranges_ops(mesh_device, monkeypatch):
                 natural_query_blocks=True,
                 natural_query_rows=0 if ix.key_rows == ix.w_rows else ix.w_rows,
             )
-            got = ttnn.bringup.ring_indexer_score_dsa(
+            got = ttnn.bringup.ds41.ring_indexer_score(
                 qd,
                 kbufs[0],
                 wd,
@@ -207,7 +207,7 @@ def test_ring_ranges_ops(mesh_device, monkeypatch):
             ttnn.deallocate(got)
             # the same call again after every key buffer was scrambled: bit-identical (its gathers rewrite them)
             scramble()
-            again = ttnn.bringup.ring_indexer_score_dsa(
+            again = ttnn.bringup.ds41.ring_indexer_score(
                 qd,
                 kbufs[0],
                 wd,
@@ -250,7 +250,7 @@ def test_ring_ranges_ops(mesh_device, monkeypatch):
                     )
                     epr = dict(block_keys=ix.block, block_max_out=bmr, block_max_pin=True)
                 kvs = [segs[e[0]][2] for e in ent]
-                ref = ttnn.bringup.ring_indexer_score_dsa(
+                ref = ttnn.bringup.ds41.ring_indexer_score(
                     qrd,
                     kbufs[0],
                     wrd,

@@ -21,7 +21,7 @@ a per-ROW one:
                      its segment's carry block, ascending (today's lists, mapped)
     compressor       once; each segment's served writes through server-order index rows offset by its model row
                      ((d + off) mod S: the rows path (b)'s move put first), every segment in one row gather (PB.3K)
-    indexer          per-chip lanes of the one-call ring (ring_indexer_score_dsa lane_rows = R: each chip its own lane);
+    indexer          per-chip lanes of the one-call ring (ring_indexer_score lane_rows = R: each chip its own lane);
                      PACKED_GLUED_DYNAMIC=off: the segments in calls of <= MAX_BUFS key buffers of one capacity
                      (DS41-328), each call's top-k and candidate pool copied back to the segment's rows (ChipRows);
                      on: ONE call (lane_ranges), the copies by the derive's piece tables
@@ -78,13 +78,7 @@ TABLE_WORDS = 32  # ChipRows: words a table (count + 3 x MAX_PIECES)
 N_TABLES = 64  # ChipRows: tables a chunk
 
 
-def _max_bufs() -> int:
-    """ring_indexer_score_dsa lanes: key buffers a call (8 since the fork's PB.7B change, its binding says so; else 4)."""
-    doc = getattr(ttnn.bringup.ring_indexer_score_dsa, "__doc__", "") or ""
-    return 8 if "(up to 8)" in doc else 4
-
-
-MAX_BUFS = [_max_bufs()]  # (a list: tests may lower it)
+MAX_BUFS = [8]  # ring_indexer_score lanes: key buffers a call (the fork's limit); a list: tests may lower it
 COPY_CORES = (11, 8)  # ChipRows: a [x, y] rectangle of cores a chip from (0, 0) (data movement only; inside the 11 x 10
 # compute sub-device of the gather hide)
 BATCH_BYTES = 32768  # ChipRows: L1 bytes of the page pieces read a NoC barrier
@@ -96,13 +90,8 @@ def dynamic_on() -> bool:
     return settings.get("PACKED_GLUED_DYNAMIC") == "on"
 
 
-def _has_ranges() -> bool:
-    """The indexer fork's lane_ranges option is built (ttnn.bringup.ring_indexer_score_dsa's binding names it)."""
-    return "lane_ranges" in (getattr(ttnn.bringup.ring_indexer_score_dsa, "__doc__", "") or "")
-
-
-RANGES = [_has_ranges()]  # (a list: tests may switch it off)
-RANGES_MAX = 8  # ring_indexer_score_dsa lane_ranges: ranges a chip (the fork's kRangesMax)
+RANGES = [True]  # ring_indexer_score's lane_ranges (a list: tests may switch it off)
+RANGES_MAX = 8  # ring_indexer_score lane_ranges: ranges a chip (the fork's kRangesMax)
 RANGE_STRIDE = 1 + 5 * RANGES_MAX  # words a chip
 
 
@@ -619,7 +608,7 @@ class GluedSend:
                 ps = list(pieces[s]) if s < len(pieces) and pieces[s] else []
                 own = [int(p[3]) if len(p) > 3 and p[3] is not None else ALL_CHIPS for p in ps]
                 vals += own + [ALL_CHIPS] * (RING_PIECES - len(own))
-        ttnn.bringup.layer_send(io, plan, vals)
+        ttnn.bringup.ds41.layer_send(io, plan, vals)
 
     @staticmethod
     def _values(S: int, carries: list, tsel: list, pieces: list) -> list:
@@ -1030,7 +1019,7 @@ class GluedCall(OneCall):
                 ep = dict(block_keys=ix.block, block_bias=bias_full)
             clens = [lens[j] for j in c.assign]
             first = segs[c.js[0]]
-            logits = ttnn.bringup.ring_indexer_score_dsa(
+            logits = ttnn.bringup.ds41.ring_indexer_score(
                 q,
                 ix._kbuf[t],
                 w,
@@ -1124,7 +1113,7 @@ class GluedCall(OneCall):
 
     # ------------------------------------------------------------------ indexer, PB.7C: ONE ring call a layer
     def _ranges(self, lens: list, one_buffer: bool = False) -> list:
-        """ring_indexer_score_dsa lane_ranges: per chip [n, (row_lo, row_hi, segment = its key buffer, position of
+        """ring_indexer_score lane_ranges: per chip [n, (row_lo, row_hi, segment = its key buffer, position of
         row_lo, kv_len) x RANGES_MAX] over its glued rows; rows no segment holds (the tail pad, an empty chip) a filler
         range (buffer 0, position 0, kv_len 32: computed, never kept)."""
         g = self.geo
@@ -1152,7 +1141,7 @@ class GluedCall(OneCall):
 
         c = ix.__dict__.get("score_cfg32")
         if c is None:
-            c = ix.__dict__["score_cfg32"] = ttnn.bringup.IndexerScoreProgramConfig(
+            c = ix.__dict__["score_cfg32"] = ttnn.bringup.ds41.IndexerScoreProgramConfig(
                 q_chunk_size=32,
                 k_chunk_size=K_CHUNK,
                 head_group_size=0,
@@ -1251,7 +1240,7 @@ class GluedCall(OneCall):
         sems = ix.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS)
 
         def score_step(_):
-            return ttnn.bringup.ring_indexer_score_dsa(
+            return ttnn.bringup.ds41.ring_indexer_score(
                 q,
                 k_ring,
                 w,
@@ -1462,12 +1451,12 @@ class GluedCall(OneCall):
         profiler.signpost("attention")
 
         def sdpa(q_rm):  # (TtWindowAttention._sdpa's region path: the fork's BF16 kv)
-            o = ttnn.bringup.sparse_sdpa(
+            o = ttnn.bringup.ds41.sparse_sdpa(
                 q_rm,
                 region,
                 index,
                 att.d,
-                kv_format=ttnn.bringup.SparseKVFormat.BF16,
+                kv_format=ttnn.bringup.ds41.SparseKVFormat.BF16,
                 scale=1.0,
                 k_chunk_size=SDPA_K_CHUNK,
                 compute_kernel_config=att.ckc,

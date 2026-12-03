@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 
-sp = importlib.util.spec_from_file_location("ref", "ttnn/ttnn/bringup/ckv_bfp4_ttnn/tests/reference.py")
+sp = importlib.util.spec_from_file_location("ref", "ttnn/ttnn/bringup/ds41/bfp_pack/tests/reference.py")
 ref = importlib.util.module_from_spec(sp)
 sp.loader.exec_module(ref)
 
@@ -47,12 +47,12 @@ def test_write(device, n):
         ttnn.experimental.slice_write(rm, tab16, [0, 0, 64, 0], [1, 1, 64 + n, K], [1, 1, 1, 1])
         rm.deallocate()
     for _ in range(1 + REPS):
-        r = ttnn.bringup.ckv_bfp4(g, tab4, 64, rounded=True, memory_config=DRAM)
+        r = ttnn.bringup.ds41.ckv_bfp4(g, tab4, 64, rounded=True, memory_config=DRAM)
         rm = ttnn.to_layout(r, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
         r.deallocate()
         rm.deallocate()
     for _ in range(1 + REPS):
-        ttnn.bringup.ckv_bfp4(g, tab4, 64, rounded=False, memory_config=DRAM)
+        ttnn.bringup.ds41.ckv_bfp4(g, tab4, 64, rounded=False, memory_config=DRAM)
     ttnn.synchronize_device(device)
 
 
@@ -80,9 +80,11 @@ def test_read(device, S):
     i16 = _rm(i16.to(torch.int32), ttnn.uint32, device)
     common = dict(scale=1.0, k_chunk_size=KC, compute_kernel_config=_ckc(), attention_sink=sink)
     for _ in range(1 + REPS):
-        ttnn.bringup.sparse_sdpa(q, t_tab, i16, K, kv_format=ttnn.bringup.SparseKVFormat.BF16, **common).deallocate()
+        ttnn.bringup.ds41.sparse_sdpa(
+            q, t_tab, i16, K, kv_format=ttnn.bringup.ds41.SparseKVFormat.BF16, **common
+        ).deallocate()
     for _ in range(1 + REPS):
-        ttnn.bringup.sparse_sdpa(
-            q, t_rows, i4, K, kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP4, kv_window=t_win, **common
+        ttnn.bringup.ds41.sparse_sdpa(
+            q, t_rows, i4, K, kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4, kv_window=t_win, **common
         ).deallocate()
     ttnn.synchronize_device(device)

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.ckv_bfp4 on one device: the row records equal the host bfloat4_b rule byte for byte, rows outside
+"""ttnn.bringup.ds41.ckv_bfp4 on one device: the row records equal the host bfloat4_b rule byte for byte, rows outside
 [row0, row0 + n) are untouched, the rounded bf16 output holds the records' values, and the op is deterministic."""
 
 import importlib
@@ -37,7 +37,7 @@ def test_ckv_bfp4_rows(device, n, row0, table_rows):
     rows = ttnn.from_torch(
         torch.full((1, 1, table_rows, 320), FILL, dtype=torch.uint8), dtype=ttnn.uint8, device=device
     )
-    rounded = ttnn.bringup.ckv_bfp4(ckv, rows, row0, rounded=True)
+    rounded = ttnn.bringup.ds41.ckv_bfp4(ckv, rows, row0, rounded=True)
     got = ttnn.to_torch(rows).view(torch.uint8).reshape(table_rows, 320)
     exp = ref.encode_rows(x)
     bad = (got[row0 : row0 + n] != exp).any(-1).nonzero().flatten()
@@ -51,7 +51,7 @@ def test_ckv_bfp4_rows(device, n, row0, table_rows):
     )
 
     def run(inp):
-        out = ttnn.bringup.ckv_bfp4(inp, rows, row0, rounded=True)
+        out = ttnn.bringup.ds41.ckv_bfp4(inp, rows, row0, rounded=True)
         return [rows, out]
 
     determinism.assert_deterministic(lambda: run(ckv), lambda: run(other), first=[rows, rounded], label=f"n{n}")
@@ -61,7 +61,7 @@ def test_ckv_bfp4_without_rounded_output(device):
     x = _inputs(64, 7)
     ckv = ttnn.from_torch(x.reshape(1, 1, 64, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     rows = ttnn.from_torch(torch.zeros(1, 1, 64, 320, dtype=torch.uint8), dtype=ttnn.uint8, device=device)
-    assert ttnn.bringup.ckv_bfp4(ckv, rows) is None
+    assert ttnn.bringup.ds41.ckv_bfp4(ckv, rows) is None
     assert torch.equal(ttnn.to_torch(rows).view(torch.uint8).reshape(64, 320), ref.encode_rows(x))
 
 
@@ -70,7 +70,7 @@ def test_ckv_bfp4_prepared(device, n, rounded):
     """prepared=True (P.7): one program per (mesh, n, rounded), row0 a value slot, every address patched. Over calls at
     other row0, other inputs and other tables (new addresses), the records and the rounded output equal the plain
     generic_op path byte for byte, rows outside each call's range untouched, and the program is prepared once."""
-    mod = importlib.import_module("ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4")
+    mod = importlib.import_module("ttnn.bringup.ds41.bfp_pack.ckv_bfp4")
 
     table_rows = 4 * n + 64
     tables = {
@@ -86,7 +86,9 @@ def test_ckv_bfp4_prepared(device, n, rounded):
     for i, (t, row0) in enumerate([(0, 0), (0, n), (1, 32), (0, 3 * n + 64), (1, 2 * n)]):
         x = _inputs(n, 100 * n + i)
         ckv = ttnn.from_torch(x.reshape(1, 1, n, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-        outs = {p: ttnn.bringup.ckv_bfp4(ckv, tables[p][t], row0, rounded=rounded, prepared=p) for p in (False, True)}
+        outs = {
+            p: ttnn.bringup.ds41.ckv_bfp4(ckv, tables[p][t], row0, rounded=rounded, prepared=p) for p in (False, True)
+        }
         exp = ref.encode_rows(x)
         for p in (False, True):
             got = ttnn.to_torch(tables[p][t]).view(torch.uint8).reshape(table_rows, 320)
@@ -109,7 +111,7 @@ def test_ckv_bfp8_rows(device, n, row0, table_rows):
     rows = ttnn.from_torch(
         torch.full((1, 1, table_rows, 576), FILL, dtype=torch.uint8), dtype=ttnn.uint8, device=device
     )
-    rounded = ttnn.bringup.ckv_bfp4(ckv, rows, row0, rounded=True, dtype=ttnn.bfloat8_b)
+    rounded = ttnn.bringup.ds41.ckv_bfp4(ckv, rows, row0, rounded=True, dtype=ttnn.bfloat8_b)
     got = ttnn.to_torch(rows).view(torch.uint8).reshape(table_rows, 576)
     exp = ref.encode_rows(x, mbits=7)
     bad = (got[row0 : row0 + n] != exp).any(-1).nonzero().flatten()
@@ -122,7 +124,7 @@ def test_ckv_bfp8_rows(device, n, row0, table_rows):
     )
 
     def run(inp):
-        ttnn.bringup.ckv_bfp4(inp, rows, row0, dtype=ttnn.bfloat8_b)
+        ttnn.bringup.ds41.ckv_bfp4(inp, rows, row0, dtype=ttnn.bfloat8_b)
         return [rows]
 
     determinism.assert_deterministic(lambda: run(ckv), lambda: run(other), first=[rows], label=f"bfp8 n{n}")
@@ -136,7 +138,7 @@ def test_ckv_bfp8_blocks(device, n, row0, blocks):
     table = ttnn.from_torch(
         torch.full((1, 1, blocks, ref.BLOCK_BYTES), FILL, dtype=torch.uint8), dtype=ttnn.uint8, device=device
     )
-    ttnn.bringup.ckv_bfp4(ckv, table, row0, dtype=ttnn.bfloat8_b, blocks=True)
+    ttnn.bringup.ds41.ckv_bfp4(ckv, table, row0, dtype=ttnn.bfloat8_b, blocks=True)
     got = ttnn.to_torch(table).view(torch.uint8).reshape(blocks, ref.BLOCK_BYTES)
     exp, mask = ref.encode_blocks(x)
     b0 = row0 // 32
@@ -150,7 +152,7 @@ def test_ckv_bfp8_blocks(device, n, row0, blocks):
     )
 
     def run(inp):
-        ttnn.bringup.ckv_bfp4(inp, table, row0, dtype=ttnn.bfloat8_b, blocks=True)
+        ttnn.bringup.ds41.ckv_bfp4(inp, table, row0, dtype=ttnn.bfloat8_b, blocks=True)
         return [table]
 
     determinism.assert_deterministic(lambda: run(ckv), lambda: run(other), first=[table], label=f"blocks n{n}")
@@ -160,7 +162,7 @@ def test_ckv_bfp8_blocks(device, n, row0, blocks):
 def test_ckv_bfp8_prepared(device, blocks):
     """prepared=True with dtype=bfloat8_b (records or blocks): byte-equal to the generic_op path over calls at other
     row0 / tables, and a program of its own (dtype and blocks are in the prepared key)."""
-    mod = importlib.import_module("ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4")
+    mod = importlib.import_module("ttnn.bringup.ds41.bfp_pack.ckv_bfp4")
     n, rows_total = 64, 256
     shape = [1, 1, rows_total // 32, ref.BLOCK_BYTES] if blocks else [1, 1, rows_total, 576]
     tables = {
@@ -175,7 +177,7 @@ def test_ckv_bfp8_prepared(device, blocks):
         x = _inputs(n, 7 * n + i)
         ckv = ttnn.from_torch(x.reshape(1, 1, n, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
         for p in (False, True):
-            ttnn.bringup.ckv_bfp4(ckv, tables[p][t], row0, dtype=ttnn.bfloat8_b, blocks=blocks, prepared=p)
+            ttnn.bringup.ds41.ckv_bfp4(ckv, tables[p][t], row0, dtype=ttnn.bfloat8_b, blocks=blocks, prepared=p)
         a, b = (ttnn.to_torch(tables[p][t]).view(torch.uint8) for p in (False, True))
         assert torch.equal(a, b), f"call {i}: prepared table != generic_op table"
     assert len(mod._PREPARED) == before + 1, "the program was not prepared exactly once"
@@ -213,9 +215,9 @@ def test_ckv_bfp8_prefix_compact(device, npre, n, row0, compact, blocks, prepare
         pre, ckv = (up(x[:npre]) if npre else None), up(x[npre:])
         a, b = table(), table()
         if pre is not None:
-            ttnn.bringup.ckv_bfp4(pre, a, row0, **kw)
-        ttnn.bringup.ckv_bfp4(ckv, a, row0 + npre, **kw)
-        ttnn.bringup.ckv_bfp4(ckv, b, row0, prefix=pre, compact=compact, **kw)
+            ttnn.bringup.ds41.ckv_bfp4(pre, a, row0, **kw)
+        ttnn.bringup.ds41.ckv_bfp4(ckv, a, row0 + npre, **kw)
+        ttnn.bringup.ds41.ckv_bfp4(ckv, b, row0, prefix=pre, compact=compact, **kw)
         ga, gb = (ttnn.to_torch(t).view(torch.uint8) for t in (a, b))
         if blocks:
             ga, gb = (g.reshape(pages, ref.BLOCK_BYTES) for g in (ga, gb))
@@ -236,7 +238,7 @@ def test_ckv_bfp8_prefix_compact(device, npre, n, row0, compact, blocks, prepare
             assert torch.equal(gb[row0 : row0 + total], exp), f"call {call}: records differ from the host rule"
             assert (gb[:row0] == FILL).all() and (gb[row0 + total :] == FILL).all(), "rows outside written"
     if prepared:
-        mod = importlib.import_module("ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4")
+        mod = importlib.import_module("ttnn.bringup.ds41.bfp_pack.ckv_bfp4")
         assert list(mod._PREPARED.values())[-1][1] is not None, "the program could not be prepared (patch count)"
 
 
@@ -254,8 +256,8 @@ def test_ckv_bfp4_compact_rounded(device, n, prepared):
             ttnn.from_torch(torch.full((1, 1, n, 320), FILL, dtype=torch.uint8), dtype=ttnn.uint8, device=device)
             for _ in range(2)
         )
-        ra = ttnn.bringup.ckv_bfp4(ckv, a, 0, rounded=True)
-        rb = ttnn.bringup.ckv_bfp4(ckv, b, 0, rounded=True, compact=True, prepared=prepared)
+        ra = ttnn.bringup.ds41.ckv_bfp4(ckv, a, 0, rounded=True)
+        rb = ttnn.bringup.ds41.ckv_bfp4(ckv, b, 0, rounded=True, compact=True, prepared=prepared)
         exp = ref.encode_rows(x)
         gb = ttnn.to_torch(b).view(torch.uint8).reshape(n, 320)
         assert torch.equal(gb, exp), f"call {call}: compact records differ from the host rule"
@@ -263,7 +265,7 @@ def test_ckv_bfp4_compact_rounded(device, n, prepared):
         assert torch.equal(ttnn.to_torch(ra), ttnn.to_torch(rb)), f"call {call}: rounded outputs differ"
         assert torch.equal(ttnn.to_torch(rb).reshape(n, 512).float(), ref.decode_rows(exp)), "rounded != records"
     if prepared:
-        mod = importlib.import_module("ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4")
+        mod = importlib.import_module("ttnn.bringup.ds41.bfp_pack.ckv_bfp4")
         assert list(mod._PREPARED.values())[-1][1] is not None, "the program could not be prepared (patch count)"
 
 
@@ -277,14 +279,14 @@ def test_ckv_bfp4_dynamic_row0(device, n):
     def table():
         return ttnn.from_torch(torch.full(shape, FILL, dtype=torch.uint8), dtype=ttnn.uint8, device=device)
 
-    mod = importlib.import_module("ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4")
+    mod = importlib.import_module("ttnn.bringup.ds41.bfp_pack.ckv_bfp4")
     before = len(mod._PREPARED)
     for k, row0 in enumerate((0, 32, 1056, rows_n - n)):
         x = _inputs(n, 5 * n + row0)
         ckv = ttnn.from_torch(x.reshape(1, 1, -1, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
         a, b = table(), table()
-        ttnn.bringup.ckv_bfp4(ckv, a, row0, prepared=True)
-        ttnn.bringup.ckv_bfp4(ckv, b, row0, prepared=True, compact=True, dynamic_row0=True)
+        ttnn.bringup.ds41.ckv_bfp4(ckv, a, row0, prepared=True)
+        ttnn.bringup.ds41.ckv_bfp4(ckv, b, row0, prepared=True, compact=True, dynamic_row0=True)
         ga, gb = (ttnn.to_torch(t).view(torch.uint8).reshape(-1, 320) for t in (a, b))
         assert torch.equal(ga, gb), f"row0 {row0}: dynamic_row0 != the default prepared path"
         assert (gb[:row0] == FILL).all() and (gb[row0 + n :] == FILL).all(), "rows outside written"

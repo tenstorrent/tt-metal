@@ -9,9 +9,9 @@ holds, whoever wrote them.
 
 Each index-key cache (tt/compressor.TtServedRows, SP-sharded and TP-replicated: every chip holds its SP row's served
 rows in the same local rows, i.e. the same block-cyclic order, as the ring score's k_local) decodes its served rows
-with ttnn.bringup.unpack_fp8_rows (e4m3 x scale in fp32, rounded to nearest even onto bfloat8_b: bfp8(fp8(key))) into
+with ttnn.bringup.ds41.unpack_fp8_rows (e4m3 x scale in fp32, rounded to nearest even onto bfloat8_b: bfp8(fp8(key))) into
 a persistent bfloat8_b TILE buffer [1, 1, crows, 128] a chip, which the ring score (ttnn.bringup.
-ring_indexer_score_dsa) reads exactly as it read k8. The buffers are not per user: one per (rows, source layer),
+ring_indexer_score) reads exactly as it read k8. The buffers are not per user: one per (rows, source layer),
 shared by every slot / state of the model (layer None: one per size, shared by every source of that size), made at
 the state's build (``acquire``), freed with the last cache that holds it.
 
@@ -126,8 +126,8 @@ def _decode(cache, buf: KeyBuffer, lo: int, hi: int) -> None:
         grid = ttnn.CoreCoord(min(gx, DECODE_GRID[0]), min(gy, DECODE_GRID[1]))
     # PB.9X (COMMON_VALUE_SLOTS=on): the whole grid's per-run values as common runtime args (one patch a program,
     # not one a core: 0.335 -> 0.063 ms of host a call on the 8x4, 24 calls a packed chunk); the same bytes
-    cv = whole and _has_common_values()  # (COMMON_VALUE_SLOTS=on, its only value since CU.1)
-    ttnn.bringup.unpack_fp8_rows(
+    cv = whole  # (COMMON_VALUE_SLOTS=on, its only value since CU.1; ttnn.bringup.ds41.unpack_fp8_rows always has it)
+    ttnn.bringup.ds41.unpack_fp8_rows(
         s.tensor,
         buf.tensor,
         row_lo=lo,
@@ -137,12 +137,6 @@ def _decode(cache, buf: KeyBuffer, lo: int, hi: int) -> None:
         whole_grid=whole,
         **({"common_values": True} if cv else {}),
     )
-
-
-def _has_common_values() -> bool:
-    """The fp8_rows fork's common_values option (and prepare_program's common value slots) is built (its docstring
-    names it: the registered op's wrapper hides the signature)."""
-    return "common_values" in (getattr(ttnn.bringup.unpack_fp8_rows, "__doc__", "") or "")
 
 
 def prefetch(cache, start: int) -> bool:

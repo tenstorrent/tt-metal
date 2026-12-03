@@ -1,0 +1,17 @@
+# The source op's own sparse_sdpa tests (ttnn.transformer.sparse_sdpa), run in place against this fork
+# (models/demos/common/bringup/testing/fork_source.py). DS.3 kept only sparse_sdpa of the copied SDPA family, so only its
+# two entries stay; the baseline is to be re-recorded (no fork regression suites on the Galaxy, owner Phase 1).
+upstream_sha: 99f7e834cea8bc42f0b478b9cc59a7b89f2f9c1a
+swap:
+  # sparse_sdpa (added with high_precision, glm53_flash_d_p C.dsa_moe.attention): the tests build their kv_format from
+  # the original enum and also check it by name, so the enum stays and is converted at the fork op.
+  ttnn.transformer.sparse_sdpa:
+    op: ttnn.bringup.ds41.sparse_sdpa
+    convert_enums:
+      ttnn.transformer.SparseKVFormat: ttnn.bringup.ds41.SparseKVFormat
+tests:
+  - path: tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py
+    why: "sparse_sdpa sanity tier (added with the high_precision option): bf16, fp8 and scaled-FP8 kv, multi query tiles, single and multi chunk PCC, the kv-length no-recompile cache, an oversized persistent cache, block-cyclic identity, an indexed cache, the output dtype and the refusals; high_precision off, as every upstream test"
+  - path: tests/ttnn/nightly/unit_tests/operations/sdpa/test_sparse_sdpa.py
+    k: "not perf and not host_dispatch"
+    why: "sparse_sdpa nightly accuracy (added with high_precision): single/multi chunk PCC over valid-key patterns, multi-token, 32..128 heads and the aggressive block, fp8 kv and q, query sub-blocking (H 160/192), determinism; the perf and host-dispatch timing cases excluded"

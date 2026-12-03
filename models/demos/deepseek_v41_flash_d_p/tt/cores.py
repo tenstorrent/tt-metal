@@ -10,14 +10,14 @@ The Galaxy chassis' power supply trips on a matmul's current step (di/dt), so on
   11 x 10) and grouped_matmul (``max_grid``);
 - a fused op caps ONLY the cores that run its matmul phases. Where every core of the op runs a matmul phase (sparse_sdpa,
   rms_norm's combine, mhc_pre's projection, mhc_post with stats, the RoPE fork: llama's x @ trans_mat on every
-  core), the op runs on ``max_grid`` / ``mm_cores``; where the roles sit on different cores (ring_indexer_score_dsa:
+  core), the op runs on ``max_grid`` / ``mm_cores``; where the roles sit on different cores (ring_indexer_score:
   the score cores vs its all-gather workers) only the matmul cores are held to max_grid (CORE_CAPS=matmul:
   indexer.score_config's ccl_beyond_grid puts the workers in the 12th column). The MoE block (ttnn.bringup.moe_block)
   has no cap of its own since P1.7: main's plans keep its matmul cores within 110 (routed experts 48 gate/up + 32 down,
   the head's shared expert <= 11 x 10 engines) and place its other roles on the whole grid;
 - everything else runs on the full grid: the stock non-matmul ops on ``sub_cores`` (the whole grid as an explicit
   sub_core_grids), the data-movement forks and the model's own data-movement ops at ``dm_grid`` (None: the op's whole
-  grid), the non-matmul forks at ``nonmm_grid`` (the mHC forks without a matmul phase, mhc_pre_xing_pack's engram
+  grid), the non-matmul forks at ``nonmm_grid`` (the mHC forks without a matmul phase, mhc_pre_pack's engram
   mode). CC.1 (OWNER 2026-12-03, "no ops other than matmuls have the 110-core cap") moved the last ones: the index
   top-k (sub_cores; its tie order follows the core count, DS41-427: new bits on one fixed grid, still identical run to
   run), the engram pack and ckv_records' ckv_bfp4; NONMM_MAX_CORES was removed (REMOVED.md).
@@ -168,7 +168,7 @@ def dm_grid(dev=None):
 
 
 def nonmm_grid(dev=None):
-    """The ``max_grid`` of a bring-up fork with NO matmul phase that was capped as a whole before P1.6d (mhc_pre_xing in
+    """The ``max_grid`` of a bring-up fork with NO matmul phase that was capped as a whole before P1.6d (mhc_pre in
     every mode, plain mhc_post): ``dm_grid`` (agent rule 18, owner 2026-12-01: the whole grid; a gather-hide region's
     compute sub-device inside one; CORE_CAPS=op, max_grid, was removed in CU.1). These forks split independent units
     (token rows, y column tiles, elements) over their cores: the same bytes on any grid."""

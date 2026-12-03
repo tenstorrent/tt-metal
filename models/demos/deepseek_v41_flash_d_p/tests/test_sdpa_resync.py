@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P1.6b: ttnn.bringup.sparse_sdpa after its re-sync to main d8954a394ca (#64435 split-K, #66807 q in L1, #67309 L1
+"""P1.6b: ttnn.bringup.ds41.sparse_sdpa after its re-sync to main d8954a394ca (#64435 split-K, #66807 q in L1, #67309 L1
 output + sub_core_grids, #63711 / #65585 / #66705 sparse ring) at this model's shapes on the held mesh (0 model loads:
 the resident runner's held model is used only for its attention objects' sink, compute config, heads and query rows;
 no layer runs).
@@ -11,7 +11,7 @@ TtWindowAttention._sdpa, TtSparseAttention._sdpa, packed_onecall.sdpa_lanes, pac
 compute config, scale 1, k_chunk 128, 11 x 10 max_grid), random inputs from fixed seeds, replicated on every chip:
     win_bf16      a window-only layer: the bf16 region [carry 128 | q_rows] (BF16 kv), [window 128] lists
     kvw_bf16      a compressed layer: BF16 history + bf16 kv_window (KV_WINDOW), [window 128 | top-k 512] lists
-    row_bfp4      ROW_BFP4 history records (ttnn.bringup.ckv_bfp4) + bf16 kv_window
+    row_bfp4      ROW_BFP4 history records (ttnn.bringup.ds41.ckv_bfp4) + bf16 kv_window
     lanes_map     ROW_BFP4 + kv_lanes (4 lanes, chip c reads lane c % 4) + kv_lane_map_runtime (PB.9G)
 Partial windows (the first query rows of a chunk at start < 128) and top-k sentinel tails of every length class are
 in every list. Checks: every chip vs a float64 torch golden on the values the device reads (the bfp4-rounded history
@@ -161,7 +161,7 @@ def test_sdpa_resync(mesh_device):
     for hst in hists:
         rec = rep(torch.zeros(1, 1, HIST, 320, dtype=torch.uint8), ttnn.uint8)
         tiles = rep(hst.view(1, 1, -1, K_DIM), ttnn.bfloat16, ttnn.TILE_LAYOUT)
-        r = ttnn.bringup.ckv_bfp4(tiles, rec, 0, rounded=True, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        r = ttnn.bringup.ds41.ckv_bfp4(tiles, rec, 0, rounded=True, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         rounded.append(ttnn.to_torch(ttnn.get_device_tensors(r)[0]).reshape(HIST, K_DIM))
         ttnn.deallocate(r)
         ttnn.deallocate(tiles)
@@ -169,14 +169,14 @@ def test_sdpa_resync(mesh_device):
     lane_of_chip = [c % LANES for c in range(n)]
 
     common = dict(scale=1.0, k_chunk_size=KC, compute_kernel_config=att.ckc, attention_sink=att.sink, max_grid=mg)
-    BF16, ROW_BFP4 = ttnn.bringup.SparseKVFormat.BF16, ttnn.bringup.SparseKVFormat.ROW_BFP4
+    BF16, ROW_BFP4 = ttnn.bringup.ds41.SparseKVFormat.BF16, ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4
     calls = {
-        "win_bf16": lambda: ttnn.bringup.sparse_sdpa(tq, tr, tiw, K_DIM, kv_format=BF16, **common),
-        "kvw_bf16": lambda: ttnn.bringup.sparse_sdpa(tq, th, tit, K_DIM, kv_format=BF16, kv_window=tr, **common),
-        "row_bfp4": lambda: ttnn.bringup.sparse_sdpa(
+        "win_bf16": lambda: ttnn.bringup.ds41.sparse_sdpa(tq, tr, tiw, K_DIM, kv_format=BF16, **common),
+        "kvw_bf16": lambda: ttnn.bringup.ds41.sparse_sdpa(tq, th, tit, K_DIM, kv_format=BF16, kv_window=tr, **common),
+        "row_bfp4": lambda: ttnn.bringup.ds41.sparse_sdpa(
             tq, recs[0], tit, K_DIM, kv_format=ROW_BFP4, kv_window=tr, **common
         ),
-        "lanes_map": lambda: ttnn.bringup.sparse_sdpa(
+        "lanes_map": lambda: ttnn.bringup.ds41.sparse_sdpa(
             tq,
             recs[0],
             tit,

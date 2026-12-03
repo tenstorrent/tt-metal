@@ -22,7 +22,7 @@ embedding's reader reads in natural order: NC.9; CU.2 removed the stand-alone on
 the engram hash, owner decision).
 
 NC.7 (OWNER 2026-11-27, native C++ port series): PageCopy, IdsReorder and GluedIdsReorder run as the native C++ op
-ttnn.chunk_program (now ttnn.bringup.chunk_program, ttnn/ttnn/bringup/chunk_program_ttnn: the same kernels, moved verbatim to device/kernels; the
+ttnn.chunk_program (now ttnn.bringup.ds41.chunk_program, ttnn/ttnn/bringup/ds41/chunk_program: the same kernels, moved verbatim to device/kernels; the
 constants of each instance made once into a plan). P1.8 (OWNER 2026-12-01): the Python prepared route is gone with
 ttnn.bringup.prepare_program / run_prepared. CU.1 (OWNER 2026-12-02) removed the Python kernel strings and each class's
 ``_build`` descriptor (bringup/REMOVED.md); the native op carries the kernels."""
@@ -34,14 +34,14 @@ import ttnn
 from .common import DRAM, SP_AXIS, TP_AXIS
 
 NCORES = 4  # cores a chip (data movement only; a [NCORES, 1] row from (0, 0))
-# NC.7: ttnn.bringup.chunk_program kinds (ttnn/ttnn/bringup/chunk_program_ttnn/device/chunk_program_device_operation_types.hpp)
+# NC.7: ttnn.bringup.ds41.chunk_program kinds (ttnn/ttnn/bringup/ds41/chunk_program/device/chunk_program_device_operation_types.hpp)
 K_PAGE_COPY, K_GLUED_ROWS, _K_IDS, K_GLUED_IDS, K_DERIVE, K_OWNED, K_PAGE_MULTI = range(7)  # (_K_IDS: removed, CU.2)
 
 
 def native_plan(mesh, kind: int, consts, groups=(), sems=()):
     """NC.7: the ttnn.chunk_program plan of one program instance (made once; its hash once)."""
     R, C = tuple(mesh.shape)
-    return ttnn.bringup.chunk_program_plan(
+    return ttnn.bringup.ds41.chunk_program_plan(
         kind, int(R), int(C), [int(x) for x in consts], [[int(x) for x in g] for g in groups], [int(x) for x in sems]
     )
 
@@ -118,7 +118,7 @@ class PageCopy:
         plan = getattr(self, "_nplan", None)  # (DS41-353: a held instance from before a reload has none)
         if plan is None:
             plan = self._nplan = native_plan(self.mesh, K_PAGE_COPY, [self.page, self.batch, NCORES])
-        ttnn.bringup.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
+        ttnn.bringup.ds41.chunk_program(io, plan, [int(s0), int(d0), int(n), int(nb), int(ss), int(ds)])
 
 
 def _geo(t: ttnn.Tensor) -> tuple:
@@ -189,7 +189,7 @@ def page_copy_many(segs: list) -> None:
     for src, dst, s0, d0, n in segs:
         io += [src, dst]
         vals += [int(s0), int(d0), int(n)]
-    ttnn.bringup.chunk_program(io, hit[1], vals)
+    ttnn.bringup.ds41.chunk_program(io, hit[1], vals)
 
 
 def pages_of(src: ttnn.Tensor, s0: int, n: int, shape: list) -> ttnn.Tensor:
@@ -295,5 +295,5 @@ class GluedIdsReorder:
             if GLUED_MAX != 6:  # PK8.1: the fork's option (segment slots); 6: the program before
                 ct.append(GLUED_MAX)
             plan = self._nplans[bool(cap)] = native_plan(self.mesh, K_GLUED_IDS, ct)
-        ttnn.bringup.chunk_program(io, plan, [])
+        ttnn.bringup.ds41.chunk_program(io, plan, [])
         return out

@@ -87,11 +87,7 @@
 #include "ttnn/operations/rand/rand_nanobind.hpp"
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
-#include "ttnn/operations/grouped_matmul/grouped_matmul_nanobind.hpp"
 #include "ttnn/operations/fabric_reduce_scatter/fabric_reduce_scatter_nanobind.hpp"
-#include "ttnn/operations/pair_pool/pair_pool_nanobind.hpp"
-#include "ttnn/operations/pack_fp8_rows/pack_fp8_rows_nanobind.hpp"
-#include "ttnn/operations/unpack_fp8_rows/unpack_fp8_rows_nanobind.hpp"
 #include "ttnn/operations/ckv_bfp4_rows/ckv_bfp4_rows_nanobind.hpp"
 #include "ttnn/operations/block_gather/block_gather_nanobind.hpp"
 #include "ttnn/operations/block_keys/block_keys_nanobind.hpp"
@@ -249,20 +245,8 @@ void py_module(nb::module_& mod) {
     auto m_point_to_point = mod.def_submodule("point_to_point", "point_to_point operations");
     point_to_point::bind_point_to_point(m_point_to_point);
 
-    auto m_grouped_matmul = mod.def_submodule("grouped_matmul", "grouped_matmul operation");
-    grouped_matmul::bind_grouped_matmul_operation(m_grouped_matmul);
-
     auto m_fabric_reduce_scatter = mod.def_submodule("fabric_reduce_scatter", "fabric_reduce_scatter operation");
     fabric_reduce_scatter::bind_fabric_reduce_scatter_operation(m_fabric_reduce_scatter);
-
-    auto m_pair_pool = mod.def_submodule("pair_pool", "pair_pool operation");
-    pair_pool::bind_pair_pool_operation(m_pair_pool);
-
-    auto m_pack_fp8_rows = mod.def_submodule("pack_fp8_rows", "pack_fp8_rows operation");
-    pack_fp8_rows::bind_pack_fp8_rows_operation(m_pack_fp8_rows);
-
-    auto m_unpack_fp8_rows = mod.def_submodule("unpack_fp8_rows", "unpack_fp8_rows operation");
-    unpack_fp8_rows::bind_unpack_fp8_rows_operation(m_unpack_fp8_rows);
 
     auto m_ckv_bfp4_rows = mod.def_submodule("ckv_bfp4_rows", "ckv_bfp4_rows operation");
     ckv_bfp4_rows::bind_ckv_bfp4_rows_operation(m_ckv_bfp4_rows);

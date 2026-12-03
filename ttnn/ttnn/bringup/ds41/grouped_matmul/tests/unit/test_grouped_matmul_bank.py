@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.grouped_matmul, option ``w_layout`` (bank-local weights, bank.py; deepseek_v41_flash_d_p WA.2).
+"""ttnn.bringup.ds41.grouped_matmul, option ``w_layout`` (bank-local weights, bank.py; deepseek_v41_flash_d_p WA.2).
 
 On the bring-up mesh (the resident runner's held mesh, BATCH_SHARED; run through
 models/demos/deepseek_v41_flash_d_p/tests/woa/test_woa_fork_bank.py), replicated random inputs: the bank path against
@@ -18,7 +18,7 @@ import torch
 
 import ttnn
 from models.demos.common.bringup.testing.harness import mesh_parametrize
-from ttnn.bringup.grouped_matmul_ttnn import bank
+from ttnn.bringup.ds41.host import gmm_bank as bank
 
 BATCH_SHARED = True  # (a mesh-only op test: the resident runner's held mesh)
 
@@ -87,14 +87,14 @@ def check(mesh, G, M, K, N, odt, bw, depth, rt, cpb, wi, xp, shape, sender):
     ckc = _ckc(mesh)
     kw = dict(dtype=odt, compute_kernel_config=ckc, max_grid=ttnn.CoreCoord(11, 10), block_w=bw, depth=depth, rt=rt)
     stock = ttnn.matmul(x, w, dtype=odt, compute_kernel_config=ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    y = ttnn.bringup.grouped_matmul(x, wb, w_layout=lay, w_inflight=wi, x_ahead=xp, **kw)
+    y = ttnn.bringup.ds41.grouped_matmul(x, wb, w_layout=lay, w_inflight=wi, x_ahead=xp, **kw)
     truth = _chips(x)[0] @ _chips(w)[0]
     got = _chips(y)
     rel = float((got[0] - truth).norm() / truth.norm())
     rel_stock = float((_chips(stock)[0] - truth).norm() / truth.norm())
     # a repeat on fresh buffers (a prepared-program cache hit, the addresses patched)
     x2 = _dev(xt, mesh, ttnn.bfloat8_b)
-    y2 = ttnn.bringup.grouped_matmul(x2, wb, w_layout=lay, w_inflight=wi, x_ahead=xp, **kw)
+    y2 = ttnn.bringup.ds41.grouped_matmul(x2, wb, w_layout=lay, w_inflight=wi, x_ahead=xp, **kw)
     d_rep = _maxdiff(y2, y)
     print(
         f"[gmm-bank] {G}x[{M},{K}]@[{K},{N}] {odt} cores {len(lay.slots)}: rel {rel:.2e} (stock {rel_stock:.2e}) "
@@ -117,9 +117,9 @@ def test_grouped_matmul_bank_refusals(mesh_device, expect_error):
     x = _dev(torch.randn(1, 8, 32, 256), mesh, ttnn.bfloat8_b)
     w = _dev(torch.randn(1, 8, 256, 1024), mesh, ttnn.bfloat8_b)
     with expect_error(AssertionError, "w_layout needs the bank tensor"):
-        ttnn.bringup.grouped_matmul(x, w, w_layout=lay, compute_kernel_config=_ckc(mesh))
-    with expect_error(AssertionError, "grouped_matmul: w_layout is required (the interleaved path was removed)"):
-        ttnn.bringup.grouped_matmul(x, w, compute_kernel_config=_ckc(mesh))  # (CU.2)
+        ttnn.bringup.ds41.grouped_matmul(x, w, w_layout=lay, compute_kernel_config=_ckc(mesh))
+    with expect_error(AssertionError, r"grouped_matmul: w_layout is required \(the interleaved path was removed\)"):
+        ttnn.bringup.ds41.grouped_matmul(x, w, compute_kernel_config=_ckc(mesh))  # (CU.2)
     assert bank.plan(mesh, 8, 256, 1024, max_cores=95) is None  # (96 cores over the cap)
     assert bank.plan(mesh, 8, 256, 1024, max_cores=110, cores_per_bank=11) is None  # (odd: no 2-row band)
     assert bank.plan(mesh, 3, 256, 96, max_cores=110) is None  # (9 units over 8 banks: no padding, OV-3)

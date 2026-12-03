@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P1.6a: ttnn.bringup.ring_indexer_score_dsa after its re-sync to main d8954a394ca (#65125 one program per mesh,
+"""P1.6a: ttnn.bringup.ds41.ring_indexer_score after its re-sync to main d8954a394ca (#65125 one program per mesh,
 #66265 posted score writes + a fence, #67130 ring units dealt to lanes round-robin, #64629 the full-mesh route proved on
 a cache miss, #61481 full_mesh_outer_axis) at this model's shapes on the held mesh (0 model loads: the resident
 runner's held model is used only for its indexer objects; no layer runs).
 
-    (1) the fork's own model-case body (tests/test_indexer_score.py test_ring_indexer_score_dsa_ds41) on this mesh at
+    (1) the fork's own model-case body (tests/test_indexer_score.py test_ring_indexer_score_ds41) on this mesh at
         the model's chunk (SP x TP natural query blocks, W = chunk / SP, Sq = W / TP, the model's heads, bfloat4_b q / k,
         ratio 2 and 1): every chip vs the float64 torch reference (future columns -inf, visible finite, rel L2 within
         the noise limit), the A, B, A x5 determinism repeats bit-identical;
@@ -47,7 +47,7 @@ BATCH_SHARED = True
 BATCH_LAYERS = "executed"
 BATCH_ITEM_VARS = ("IXR_DUMP", "IXR_BASE", "IXR_PARTS", "IXR_REPS", "IXR_POS")
 RANGE_STRIDE = 41
-_FORK = Path(__file__).resolve().parents[4] / "ttnn/ttnn/bringup/indexer_score/tests"
+_FORK = Path(__file__).resolve().parents[4] / "ttnn/ttnn/bringup/ds41/indexer_score/tests"
 
 
 def _load(name: str):
@@ -143,7 +143,7 @@ def test_indexer_resync(mesh_device):
         q_dt = "bfloat4_b" if ix0.q_bfp4 else "bfloat16"
         for c in _model_cases(sp, tp, model.chunk, ix0.nh, ix0.score_ckc, q_dt, _dtname(ix0.k_dtype)):
             print(f"IXR fork case {c['id']}")
-            fork.test_ring_indexer_score_dsa_ds41(mesh, None, c)
+            fork.test_ring_indexer_score_ds41(mesh, None, c)
             metrics.record(f"ixr_fork_case_r{c['key_compression_ratio']}_pass", 1)
 
     if "bmax" in parts:
@@ -196,7 +196,7 @@ def test_indexer_resync(mesh_device):
         strip = rep(torch.zeros(1, 1, R // 32 * nb // 8, 256), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         qd = up(torch.randn(n, nh, R, hd, generator=g).view(sp, tp * nh, R, hd), q_dtype, (0, 1))
         wd = up((torch.randn(n, 1, R, nh, generator=g) / 64).view(sp, tp, R, nh), ttnn.bfloat16, (0, 1))
-        cfg32 = ttnn.bringup.IndexerScoreProgramConfig(
+        cfg32 = ttnn.bringup.ds41.IndexerScoreProgramConfig(
             q_chunk_size=32,
             k_chunk_size=K_CHUNK,
             head_group_size=0,
@@ -231,7 +231,7 @@ def test_indexer_resync(mesh_device):
 
                 def score(form=form, ep=ep):
                     if form.startswith("single"):
-                        return ttnn.bringup.ring_indexer_score_dsa(
+                        return ttnn.bringup.ds41.ring_indexer_score(
                             qd,
                             kbuf,
                             wd,
@@ -243,7 +243,7 @@ def test_indexer_resync(mesh_device):
                             **ep,
                             **common,
                         )
-                    return ttnn.bringup.ring_indexer_score_dsa(
+                    return ttnn.bringup.ds41.ring_indexer_score(
                         qd,
                         kfull,
                         wd,

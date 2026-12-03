@@ -26,8 +26,8 @@ stage_layouts)). No chunk runs. Pass:
     recipe flushes; counted and printed)
     INDEX_K_COPY=bfp8 (P.41, owner-authorized test change 2026-11-07): the served rows are built from the keys' bfp8
     copy, so the recipe and the stock cast are applied to the keys the rows are built from: the golden's bf16 keys
-    rounded to bfloat8_b by tt-metal's host rule (dequantized; ckv_bfp4_ttnn/tests/reference.round_values, which
-    ttnn.bringup.bfp_round equals for bf16 inputs). Every other check, tolerance and limit unchanged.
+    rounded to bfloat8_b by tt-metal's host rule (dequantized; ds41/bfp_pack/tests/reference.round_values, which
+    ttnn.bringup.ds41.bfp_round equals for bf16 inputs). Every other check, tolerance and limit unchanged.
     INDEX_K_SERVED_FROM=bf16 (P.44, owner-authorized test change 2026-11-10): the served rows are encoded from the
     chunk's bf16 keys again, so the reference input is the golden's keys unrounded (P.39's byte-exact check); under
     INDEX_K_SERVED_FROM=bfp8 it stays the bfp8-rounded keys above.
@@ -168,7 +168,7 @@ def _encoding_failures(mesh, runtime, kv, path, tmp_path, layers) -> list[str]:
 
             k8_source = settings.get("INDEX_K_SERVED_FROM") == "bfp8"  # P.44: bf16 = the golden keys as they are
             if st.compress[src].index_k.k8 is not None and k8_source:  # INDEX_K_COPY=bfp8 (P.41): the bfp8 keys
-                from ttnn.bringup.ckv_bfp4_ttnn.tests.reference import round_values
+                from ttnn.bringup.ds41.bfp_pack.tests.reference import round_values
 
                 keys = round_values(keys.bfloat16().float(), mbits=7)
             recipe = C.blaze_rows(keys)

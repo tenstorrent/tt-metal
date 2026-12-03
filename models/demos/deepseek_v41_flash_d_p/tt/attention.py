@@ -25,7 +25,7 @@ Chain (one path on every box; nothing on the host per chunk except picking load-
                    chip, gathered over the mesh, the owner's block kept (one or two pieces; zeros before position 0)
     table          [carry 128 | chunk S] rows x 512, ROW_MAJOR, replicated; the RoPE tail de-interleaved ([even |
                    odd], as q's). WINDOW_KV_FORMAT=bfp8_blocks (DS41-150, the default): the same rows (as stored) as
-                   bfloat8_b blocks of 32 rows, rounded to nearest even (ttnn.bringup.ckv_bfp4 blocks=True; the chunk
+                   bfloat8_b blocks of 32 rows, rounded to nearest even (ttnn.bringup.ds41.ckv_bfp4 blocks=True; the chunk
                    from its tiles, the carry tiled), one buffer every layer writes in turn (WindowTables.window_blocks),
                    read by the sdpa fork's kv_format ROW_BFP8; the served cache stays bf16
     q              bf16 cast -> ttnn.linear wq_b (the chip's heads, each head's rope rows de-interleaved,
@@ -61,8 +61,8 @@ init_kvpe_cache); a (slot, layer) slab of the serving engine's 0_window_kv tenso
 from __future__ import annotations
 
 import torch
-from ttnn.bringup.grouped_matmul_ttnn import bank as gmm_bank
-from ttnn.bringup.grouped_matmul_ttnn import supported as gmm_supported
+from ttnn.bringup.ds41.host import gmm_bank
+from ttnn.bringup.ds41.host.gmm import supported as gmm_supported
 
 import ttnn
 
@@ -76,7 +76,7 @@ from .served import CacheSlab, DeviceScalars, alloc_served
 from .settings import settings
 
 WINDOW = 128  # sliding window (cfg.window); the table's carry region
-# WINDOW_KV_FORMAT=bfp8_blocks: one page per 32 consecutive window rows (ttnn.bringup.ckv_bfp4 blocks=True, 512 wide):
+# WINDOW_KV_FORMAT=bfp8_blocks: one page per 32 consecutive window rows (ttnn.bringup.ds41.ckv_bfp4 blocks=True, 512 wide):
 # [32 x 32 shared exponents | a copy 32 B on, at 1056 | 32 x 512 sign-magnitude bytes at 2112]
 WINDOW_BLOCK_BYTES = 18496
 
@@ -92,7 +92,7 @@ def pack_before_gather() -> bool:
     return settings.get("CKV_PACK_BEFORE_GATHER") == "on"
 
 
-ROW_BFP4_BYTES = 320  # a bfloat4_b row record (ttnn.bringup.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
+ROW_BFP4_BYTES = 320  # a bfloat4_b row record (ttnn.bringup.ds41.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
 
 
 def window_bfp8() -> bool:
@@ -1404,7 +1404,7 @@ class TtWindowAttention:
 
     def _wqb_attach(self, kind: str, wq_b_t: torch.Tensor) -> None:
         """Upload one wq_b copy (replicated, ATTN_SP32_PROJ): "interleaved" (DRAM interleaved) or "bank" (WQB_BANK=on:
-        grouped_matmul_ttnn/bank.py's G = 1 WIDTH_SHARDED per-bank copy)."""
+        ds41/host/gmm_bank.py's G = 1 WIDTH_SHARDED per-bank copy)."""
         if kind == "interleaved":
             self.wq_b = _upload(self.mesh, wq_b_t, self.wq_b_dtype, ttnn.TILE_LAYOUT)
             return
@@ -1436,7 +1436,7 @@ class TtWindowAttention:
             if rows != self.geo.q_rows:
                 raise RuntimeError(f"WQB_BANK=on: wq_b's bank layout is the load's {self.geo.q_rows} rows, got {rows}")
             _, _, bw, depth, wi, xa = mm.wqb_bank_knobs(rows)
-            return ttnn.bringup.grouped_matmul(
+            return ttnn.bringup.ds41.grouped_matmul(
                 xq,
                 self.wq_b_bank,
                 w_layout=self.wqb_layout,
@@ -1473,7 +1473,7 @@ class TtWindowAttention:
         return wo_a.transpose(1, 2).unsqueeze(0).contiguous()
 
     def _woa_attach(self, kind: str, wo_a_t: torch.Tensor) -> None:
-        """Upload the wo_a copy: "bank" (WOA_BANK=on: grouped_matmul_ttnn/bank.py's WIDTH_SHARDED per-bank copy,
+        """Upload the wo_a copy: "bank" (WOA_BANK=on: ds41/host/gmm_bank.py's WIDTH_SHARDED per-bank copy,
         replicated; CU.1 removed the interleaved copy)."""
         assert kind == "bank", kind
         lay = woa_layout(self.mesh, self.wo_a_shape)
@@ -1565,7 +1565,7 @@ class TtWindowAttention:
         rm = to_rm(masked, memory_config=DRAM)
         cache.write_local(rm, start, end)
         dealloc(rm)
-        ttnn.bringup.ckv_bfp4(
+        ttnn.bringup.ds41.ckv_bfp4(
             masked,
             tables.packed("blocks", g.w),
             0,
@@ -1589,7 +1589,7 @@ class TtWindowAttention:
             ct = ttnn.to_layout(carry, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(carry))
             if carry is not tables.zero_carry:
                 dealloc(carry)
-            ttnn.bringup.ckv_bfp4(
+            ttnn.bringup.ds41.ckv_bfp4(
                 ct,
                 blocks,
                 0,
@@ -1680,7 +1680,7 @@ class TtWindowAttention:
             self._put_rows(orm, self.region, WINDOW)
             dealloc(orm)
         if not bf:
-            ttnn.bringup.ckv_bfp4(
+            ttnn.bringup.ds41.ckv_bfp4(
                 om,
                 self.region,
                 WINDOW,
@@ -1705,7 +1705,7 @@ class TtWindowAttention:
             if carry is not tables.zero_carry:
                 dealloc(carry)
         if ct is not None:
-            ttnn.bringup.ckv_bfp4(
+            ttnn.bringup.ds41.ckv_bfp4(
                 ct,
                 cache.rtail,
                 0,
@@ -1738,7 +1738,7 @@ class TtWindowAttention:
         written first in the same call ([carry | chunk] at row0 0), the fork's compact program (no per-core runtime
         args; row0 is always 0 here, so one prepared program)."""
         extra = dict(prefix=prefix, compact=True) if prefix is not None else {}
-        ttnn.bringup.ckv_bfp4(
+        ttnn.bringup.ds41.ckv_bfp4(
             rows_tile,
             self.tables.window_blocks(),
             row0,
@@ -1823,12 +1823,12 @@ class TtWindowAttention:
 
     def _sdpa(self, q_rm, table, index, window=None):
         if window is None and table.dtype == ttnn.uint8:  # WINDOW_KV_FORMAT=bfp8_blocks, a window-only layer
-            return ttnn.bringup.sparse_sdpa(
+            return ttnn.bringup.ds41.sparse_sdpa(
                 q_rm,
                 table,
                 index,
                 self.d,
-                kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP8,
+                kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP8,
                 scale=1.0,
                 k_chunk_size=SDPA_K_CHUNK,
                 compute_kernel_config=self.ckc,
@@ -1838,12 +1838,12 @@ class TtWindowAttention:
         if window is not None and table.dtype == ttnn.bfloat16:  # CKV_FORMAT=bf16 + WINDOW_KV_FORMAT=bf16_tiles (P.38):
             # the bf16 history table + the bf16 window rows (the per-chip region, or WindowTables.window_rows), the
             # sdpa fork's BF16 kv_window (KV_WINDOW: [window | top-k] lists, each with its own sentinel tail)
-            return ttnn.bringup.sparse_sdpa(
+            return ttnn.bringup.ds41.sparse_sdpa(
                 q_rm,
                 table,
                 index,
                 self.d,
-                kv_format=ttnn.bringup.SparseKVFormat.BF16,
+                kv_format=ttnn.bringup.ds41.SparseKVFormat.BF16,
                 scale=1.0,
                 k_chunk_size=SDPA_K_CHUNK,
                 compute_kernel_config=self.ckc,
@@ -1853,12 +1853,12 @@ class TtWindowAttention:
             )
         if window is not None:  # CKV_FORMAT=bfp4_rows: bfloat4_b row records + the window, bf16 rows or bfloat8_b
             # blocks (WINDOW_KV_FORMAT) (sdpa fork ROW_BFP4)
-            return ttnn.bringup.sparse_sdpa(
+            return ttnn.bringup.ds41.sparse_sdpa(
                 q_rm,
                 table,
                 index,
                 self.d,
-                kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP4,
+                kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4,
                 scale=1.0,
                 k_chunk_size=SDPA_K_CHUNK,
                 compute_kernel_config=self.ckc,
@@ -1869,12 +1869,12 @@ class TtWindowAttention:
         if table is self.region or self.tables.window_rows is not None:  # WINDOW_KV_FORMAT=bf16_tiles (P.26): the bf16
             # region rows (P.38: or, where a chip owns < 128 rows, the replicated bf16 row table); the fork for
             # max_grid (rule 18: the source's program with every fork option off, its cores inside the cap)
-            return ttnn.bringup.sparse_sdpa(
+            return ttnn.bringup.ds41.sparse_sdpa(
                 q_rm,
                 table,
                 index,
                 self.d,
-                kv_format=ttnn.bringup.SparseKVFormat.BF16,
+                kv_format=ttnn.bringup.ds41.SparseKVFormat.BF16,
                 scale=1.0,
                 k_chunk_size=SDPA_K_CHUNK,
                 compute_kernel_config=self.ckc,
@@ -1930,7 +1930,7 @@ class TtWindowAttention:
             raise RuntimeError(f"WOA_BANK=on needs ATTN_ROOFLINE's grouped_matmul at {tuple(oa.shape)}")
         out = host_alloc.concat_out(self.mesh, "attn.wo_a", oa, self._woa_out_spec, ydt)
         bd, wi, xa = mm.woa_bank_knobs(oa.shape)
-        y = ttnn.bringup.grouped_matmul(
+        y = ttnn.bringup.ds41.grouped_matmul(
             oa,
             self.wo_a_bank,
             w_layout=self.woa_layout,

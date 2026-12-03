@@ -41,7 +41,7 @@ def on() -> bool:
 
 
 def norm_stats_width(mesh, rows: int, cols: int) -> int:
-    """ttnn.bringup.rms_norm(stats_out=True)'s output width for [rows, cols] input (32 B): the fork's split plan
+    """ttnn.bringup.ds41.rms_norm(stats_out=True)'s output width for [rows, cols] input (32 B): the fork's split plan
     (rms_norm_split_device_operation.cpp split_plan, MODE_STATS_OUT): B <= 2 dividing the column tiles, the fewest
     tile reads on the busiest core, the first on a tie."""
     g = worker_grid(mesh)  # FIX.15: the fork runs on the capped grid (MAX_WORKER_CORES)
@@ -137,7 +137,7 @@ def concat_out(mesh, site: str, x, w, dtype):
 # FORK_OUT_BUFFERS (P.16): the bring-up forks' outputs
 # ---------------------------------------------------------------------------------------------------------------------
 #
-# ttnn.bringup.rms_norm / mhc_pre_xing / mhc_post (stats variant) / rotary_embedding_indexed take the caller's output
+# ttnn.bringup.ds41.rms_norm / mhc_pre / mhc_post (stats variant) / rotary_embedding_indexed take the caller's output
 # buffers (fork options output_tensor, hc_output / y_output, stats_output / stats_scratch). A site whose output is read
 # and dropped inside its layer writes ONE load-time buffer for every layer: the next layer's call of that site is
 # queued after every reader of this layer's output (each chip runs its programs in order). Outputs kept across a

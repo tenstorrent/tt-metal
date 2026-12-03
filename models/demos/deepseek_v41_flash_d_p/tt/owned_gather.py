@@ -150,7 +150,7 @@ class OwnedSend:
             assert v == NONE or 0 <= v < len(entries), (q, e)
             words[q // 8] |= v << (4 * (q % 8))
         vals = locs + los + his + words
-        ttnn.bringup.chunk_program([out, loc0], pp, vals)
+        ttnn.bringup.ds41.chunk_program([out, loc0], pp, vals)
 
 
 _SEND: dict = {}

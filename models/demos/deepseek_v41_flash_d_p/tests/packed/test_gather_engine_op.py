@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""GE.1: the gather engine (tt/gather_engine.Engine, ttnn.bringup.gather_engine) on the model's mesh, mesh only (no
+"""GE.1: the gather engine (tt/gather_engine.Engine, ttnn.bringup.ds41.gather_engine) on the model's mesh, mesh only (no
 model), smallest shape first. Every chip holds its own random records of every segment. One table a "chunk":
 
     0  H  history-like piece: 320 B pages, the whole mesh the group (owner = chip), 4 segments, deadline slot 0

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """SINGLE_GATHER_ENGINE=on (GS.1, OWNER 2026-12-01): a single request's KV-source history gathers on GE.1's gather
-engine (ttnn.bringup.gather_engine, tt/gather_engine.py), beside the attention phases, instead of serially at the
+engine (ttnn.bringup.ds41.gather_engine, tt/gather_engine.py), beside the attention phases, instead of serially at the
 chunk's first engram wait.
 
 Off (P.75 / P.77, ``TtDS41Model.prefetch_history``): at layer 1's engram wait every history source s (2, 8, 14 under

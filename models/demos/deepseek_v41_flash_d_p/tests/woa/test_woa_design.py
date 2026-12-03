@@ -133,7 +133,7 @@ def test_design_file(results):
         "## 3. The per-bank layout",
         "## 4. The switch, DRAM and load cost",
         "## 5. Roofline of the new layout",
-        "## 6. Options of ttnn.bringup.grouped_matmul and the fork tests",
+        "## 6. Options of ttnn.bringup.ds41.grouped_matmul and the fork tests",
         "## 7. WA.2: the probe and its knob sweep",
         "KILL LINE",
         "WOA_BANK",

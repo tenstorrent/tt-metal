@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """INDEX_K_SOURCE=served (P.76): the indexer's keys are the served 192-byte rows decoded (tt/index_keys.py,
-ttnn.bringup.unpack_fp8_rows), not a private copy (device; run_safe_pytest.sh, the spec's mesh).
+ttnn.bringup.ds41.unpack_fp8_rows), not a private copy (device; run_safe_pytest.sh, the spec's mesh).
 
 For ratio 2 and ratio 1, a served index-key cache S (INDEX_K_SOURCE=served, INDEX_K_SERVED=fp8_row192) gets chunk
 writes through the device write path (aligned starts, a follow-up at 32 mod 64, a 64-aligned follow-up, the last W

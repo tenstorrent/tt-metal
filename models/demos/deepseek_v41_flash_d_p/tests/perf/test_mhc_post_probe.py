@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""P.83 probe: ttnn.bringup.mhc_post as DeepSeek-V4.1 calls it on the 8x4 (the residual pass with POST_COLLAPSE +
+"""P.83 probe: ttnn.bringup.ds41.mhc_post as DeepSeek-V4.1 calls it on the 8x4 (the residual pass with POST_COLLAPSE +
 NORM_IN_MHC, and attn_residual's with FFN_FEED), [160, 5120] bf16 a chip, the 11 x 10 grid cap, the model's
 FABRIC_2D_TORUS_XY; random inputs. An op-level probe (no model load). It opens its own mesh (not BATCH_SHARED): the
 device profiler must be on at the open and its CSV is complete only after the close, so each run is a fresh device
@@ -112,7 +112,7 @@ def _call(mesh, ins, *, feed=None, fast=False, v2=False, beyond=False):
         kw.update(v2=True)
     if beyond and feed is not None:
         kw.update(feed_ports_beyond=True)
-    return ttnn.bringup.mhc_post(f, x, md, md, collapse_pre=md, norm_weight=gamma, norm_eps=1e-6, **kw, **hc)
+    return ttnn.bringup.ds41.mhc_post(f, x, md, md, collapse_pre=md, norm_weight=gamma, norm_eps=1e-6, **kw, **hc)
 
 
 _MARK = {"c_mm"}  # a zone only the stats program has (both paths)

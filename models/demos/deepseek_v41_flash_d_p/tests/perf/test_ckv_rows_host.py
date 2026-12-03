@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""MB.4: host cost of one ttnn.bringup.ckv_bfp4_rows call on the mesh (a measurement): the whole call, its geometry
+"""MB.4: host cost of one ttnn.bringup.ds41.ckv_bfp4_rows call on the mesh (a measurement): the whole call, its geometry
 key (the prepared-program run alone went with that mechanism, P1.8 / CL.1), on a served-slab-like ND-sharded source [4, 1, 8160, 512] and a record buffer
 [1, 1, 8160, 320]; plus the old path's slice + to_layout + ckv_bfp4 for the same rows. Mesh only (0 model loads).
 
@@ -47,12 +47,12 @@ def test_ckv_rows_host(mesh_device):
         ttnn.Shape([1, 1, R, 320]), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     mg = max_grid(mesh)
-    mod = sys.modules.get("ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4")
-    ttnn.bringup.ckv_bfp4_rows(slab, loc, R, 64, 0, max_grid=mg)
-    mod = sys.modules["ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4"]
+    mod = sys.modules.get("ttnn.bringup.ds41.bfp_pack.ckv_bfp4")
+    ttnn.bringup.ds41.ckv_bfp4_rows(slab, loc, R, 64, 0, max_grid=mg)
+    mod = sys.modules["ttnn.bringup.ds41.bfp_pack.ckv_bfp4"]
     out = {}
     for rows in (64, 1024, 8000 // 32 * 32):
-        out[f"call_{rows}"] = _t(lambda: ttnn.bringup.ckv_bfp4_rows(slab, loc, 2 * R, rows, 0, max_grid=mg), mesh)
+        out[f"call_{rows}"] = _t(lambda: ttnn.bringup.ds41.ckv_bfp4_rows(slab, loc, 2 * R, rows, 0, max_grid=mg), mesh)
         out[f"direct_{rows}"] = _t(lambda: mod.ckv_bfp4_rows(slab, loc, 2 * R, rows, 0, max_grid=mg), mesh)
     out["geo_pair"] = _t(lambda: (mod._tensor_geo(slab), mod._tensor_geo(loc)), mesh)
     # the old path for the same rows (a 2 R batch's rows: slice of a flat interleaved copy stands in for slice_rows)
@@ -64,7 +64,7 @@ def test_ckv_rows_host(mesh_device):
         s = ttnn.slice(flat, [0, 0, 0, 0], [1, 1, rows, 512], memory_config=ttnn.DRAM_MEMORY_CONFIG)
         tl = ttnn.to_layout(s, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(s)
-        ttnn.bringup.ckv_bfp4(tl, loc, 0, prepared=True, compact=True, max_grid=mg)
+        ttnn.bringup.ds41.ckv_bfp4(tl, loc, 0, prepared=True, compact=True, max_grid=mg)
         ttnn.deallocate(tl)
 
     out["old_1024"] = _t(old, mesh)

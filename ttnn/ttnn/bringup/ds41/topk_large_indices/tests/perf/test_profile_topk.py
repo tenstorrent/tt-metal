@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Device-profiler bench (run_safe_pytest.sh --profile), one card: ttnn.bringup.topk_large_indices (TOPK_OP=stock:
+"""Device-profiler bench (run_safe_pytest.sh --profile), one card: ttnn.bringup.ds41.topk_large_indices (TOPK_OP=stock:
 ttnn.experimental.topk_large_indices) at the
 DeepSeek-V4.1 indexer's calls. 2x2 per chip (512 queries, the 55296 target): the 512 selection over 27648 / 55296
 keys, the 2048 candidate blocks over 6912 blocks; 8x4 per chip (160 queries, 1M context): 512 over 262144 keys, 2048
@@ -15,7 +15,11 @@ import torch
 import ttnn
 
 REPS = 5
-OP = ttnn.experimental.topk_large_indices if os.environ.get("TOPK_OP") == "stock" else ttnn.bringup.topk_large_indices
+OP = (
+    ttnn.experimental.topk_large_indices
+    if os.environ.get("TOPK_OP") == "stock"
+    else ttnn.bringup.ds41.topk_large_indices
+)
 OUT = {}
 
 

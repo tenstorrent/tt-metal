@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.pair_pool (deepseek_v41_flash_d_p P.24): x [.., R, 2 hd] = [kv | gate] fp32 -> [.., R / 2, hd],
+"""ttnn.bringup.ds41.pair_pool (deepseek_v41_flash_d_p P.24): x [.., R, 2 hd] = [kv | gate] fp32 -> [.., R / 2, hd],
 out[t] = kv[2t] w0 + kv[2t + 1] w1, (w0, w1) = softmax(gate[2t], gate[2t + 1]) per column.
 
 Whole box (FABRIC_2D), random per-chip inputs: against the op chain it replaces (tt/compressor.py TtCompressor._pool:
@@ -91,7 +91,7 @@ def test_pair_pool(mesh, R, hd):
     nd = mesh.get_num_devices()
     x = _inputs(nd, R, hd, seed=R + hd)
     xd = _dev(x, mesh)
-    out = ttnn.bringup.pair_pool(xd, max_grid=_grid(mesh))
+    out = ttnn.bringup.ds41.pair_pool(xd, max_grid=_grid(mesh))
     assert list(out.shape) == [1, 1, R // 2, hd] and out.dtype == ttnn.float32
     got = _host(out, mesh)
     want = _want(x, hd)
@@ -123,7 +123,7 @@ def test_pair_pool_prepared_and_output(mesh):
     for seed in (1, 2):
         x = _inputs(nd, R, hd, seed)
         xd = _dev(x, mesh)
-        got = _host(ttnn.bringup.pair_pool(xd, max_grid=_grid(mesh)), mesh)
+        got = _host(ttnn.bringup.ds41.pair_pool(xd, max_grid=_grid(mesh)), mesh)
         assert ((got.double() - _want(x, hd)).norm() / _want(x, hd).norm()).item() <= 1e-6
         outs.append(got)
     buf = ttnn.allocate_tensor_on_device(
@@ -131,7 +131,7 @@ def test_pair_pool_prepared_and_output(mesh):
     )
     x = _inputs(nd, R, hd, 2)
     xd = _dev(x, mesh)
-    r = ttnn.bringup.pair_pool(xd, output_tensor=buf, max_grid=_grid(mesh))
+    r = ttnn.bringup.ds41.pair_pool(xd, output_tensor=buf, max_grid=_grid(mesh))
     assert r is buf
     assert torch.equal(_host(buf, mesh), outs[1]), "the output buffer must hold the same bytes"
     # host time a warm call (prepared dispatch, the caller's buffer; printed, never asserted)
@@ -140,14 +140,14 @@ def test_pair_pool_prepared_and_output(mesh):
     ttnn.synchronize_device(mesh)
     t0 = time.perf_counter()
     for _ in range(20):
-        ttnn.bringup.pair_pool(xd, output_tensor=buf, max_grid=_grid(mesh))
+        ttnn.bringup.ds41.pair_pool(xd, output_tensor=buf, max_grid=_grid(mesh))
     t1 = time.perf_counter()
     ttnn.synchronize_device(mesh)
     print(f"pair_pool host a warm call ({nd} chips, {R}x{2 * hd}): {(t1 - t0) / 20 * 1e6:.1f} us")
     other = _dev(_inputs(nd, R, hd, 3), mesh)
     determinism.assert_deterministic(
-        lambda: ttnn.bringup.pair_pool(xd, max_grid=_grid(mesh)),
-        lambda: ttnn.bringup.pair_pool(other, max_grid=_grid(mesh)),
+        lambda: ttnn.bringup.ds41.pair_pool(xd, max_grid=_grid(mesh)),
+        lambda: ttnn.bringup.ds41.pair_pool(other, max_grid=_grid(mesh)),
         first=r,
         label="pair_pool 640x1024",
     )
@@ -156,9 +156,9 @@ def test_pair_pool_prepared_and_output(mesh):
 def test_pair_pool_refusals(mesh, expect_error):
     nd = mesh.get_num_devices()
     with expect_error(AssertionError, "% 64 != 0"):
-        ttnn.bringup.pair_pool(_dev(torch.zeros(nd, 1, 96, 64), mesh))
+        ttnn.bringup.ds41.pair_pool(_dev(torch.zeros(nd, 1, 96, 64), mesh))
     with expect_error(AssertionError, "hd % 32 == 0"):
-        ttnn.bringup.pair_pool(_dev(torch.zeros(nd, 1, 64, 96), mesh))
+        ttnn.bringup.ds41.pair_pool(_dev(torch.zeros(nd, 1, 64, 96), mesh))
     xb = ttnn.from_torch(
         torch.zeros(1, 1, 64, 64),
         dtype=ttnn.bfloat16,
@@ -167,4 +167,4 @@ def test_pair_pool_refusals(mesh, expect_error):
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
     with expect_error(AssertionError, "DataType.BFLOAT16"):
-        ttnn.bringup.pair_pool(xb)
+        ttnn.bringup.ds41.pair_pool(xb)

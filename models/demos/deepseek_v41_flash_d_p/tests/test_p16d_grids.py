@@ -8,8 +8,8 @@ only) and the time a call is printed for results/P1.6d_report.md.
 
 Mesh only (0 model loads; the resident runner's open mesh). Ops and model shapes (8x4, chunk 8192: 1024 rows a chip
 over TP 4 = 1280 hidden columns a chip, or OWN_ROWS' 256 whole rows of 5120):
-- mhc_pre_xing collapse (coefficients_given: tt/collapse.py), fp32 and bf16 streams;
-- mhc_pre_xing_pack (mix + sum of x^2: tt/mhc.py / tt/norm.py);
+- mhc_pre collapse (coefficients_given: tt/collapse.py), fp32 and bf16 streams;
+- mhc_pre_pack (mix + sum of x^2: tt/mhc.py / tt/norm.py);
 - plain mhc_post (no stats: tt/residual.py _fused, tt/engram_add.py);
 - topk_large_indices (no matmul; DS41-286 said its results depend on its core count: checked here, not moved).
 Inputs are replicated; chip 0 is compared (every chip runs the same rows).
@@ -112,22 +112,22 @@ def test_p16d_nonmm_grids(mesh_device):
             x = _put(mesh, torch.randn(1, 1, rows, N * c, generator=gen), sdt, TILE)
             pre = _put(mesh, torch.rand(1, 1, rows, NG, generator=gen), ttnn.float32, TILE)
             compare(
-                f"mhc_pre_xing collapse r{rows} c{c} {sname}",
-                lambda grid: lambda: ttnn.bringup.mhc_pre_xing(pre, x, n=N, coefficients_given=True, max_grid=grid),
+                f"mhc_pre collapse r{rows} c{c} {sname}",
+                lambda grid: lambda: ttnn.bringup.ds41.mhc_pre(pre, x, n=N, coefficients_given=True, max_grid=grid),
             )
             mix = torch.randn(1, 1, rows, 32, generator=gen)
             mix[..., NG] = 0.0
             mixd = _put(mesh, mix, ttnn.float32, TILE)
             compare(
-                f"mhc_pre_xing_pack r{rows} c{c} {sname}",
-                lambda grid: lambda: ttnn.bringup.mhc_pre_xing_pack(mixd, x, n=N, max_grid=grid),
+                f"mhc_pre_pack r{rows} c{c} {sname}",
+                lambda grid: lambda: ttnn.bringup.ds41.mhc_pre_pack(mixd, x, n=N, max_grid=grid),
             )
             y = _put(mesh, torch.randn(1, 1, rows, c, generator=gen), sdt, TILE)
             post = _put(mesh, torch.rand(1, 1, rows, N, generator=gen), ttnn.float32, TILE)
             comb = _put(mesh, torch.rand(1, 1, rows, N * N, generator=gen), ttnn.float32, TILE)
             compare(
                 f"mhc_post plain r{rows} c{c} {sname}",
-                lambda grid: lambda: ttnn.bringup.mhc_post(y, x, post, comb, max_grid=grid),
+                lambda grid: lambda: ttnn.bringup.ds41.mhc_post(y, x, post, comb, max_grid=grid),
             )
             for t in (x, pre, mixd, y, post, comb):
                 ttnn.deallocate(t)

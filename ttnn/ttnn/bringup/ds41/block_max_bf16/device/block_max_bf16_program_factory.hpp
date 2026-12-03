@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <optional>
+
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
+#include "ttnn/distributed/types.hpp"
+#include "block_max_bf16_device_operation_types.hpp"
+
+namespace ttnn::operations::bringup::ds41::block_max_bf16 {
+
+// The factory (CU.2 removed the reduce one): one scratch CB and kernels READER / WRITER
+// (kernels/block_max_bf16_args.hpp) on the grid rectangle (0,0)..(gx-1, gy-1), gx, gy = the device grid clamped to
+// max_grid (each at least 1). override_runtime_arguments rewrites the common args IN_ADDR, OUT_ADDR, LEN_ADDR and N of
+// both kernels; the key pins ROWS and every compile-time arg.
+
+// strip_major (required): bf16 [.., S NB / 8, 256] -> bf16 [.., 32 S, NB], kernel block_max_strip.cpp.
+// Scratch: 64 + 2 * 4 * STRIP_CHUNK * 64 bytes.
+struct BlockMaxStripProgramFactory {
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const BlockMaxBf16Params& attrs, const BlockMaxBf16Inputs& t, Tensor& output);
+
+    static void override_runtime_arguments(
+        tt::tt_metal::Program& program,
+        const BlockMaxBf16Params& attrs,
+        const BlockMaxBf16Inputs& t,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
+}  // namespace ttnn::operations::bringup::ds41::block_max_bf16

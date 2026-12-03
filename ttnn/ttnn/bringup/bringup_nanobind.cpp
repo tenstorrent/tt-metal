@@ -12,12 +12,6 @@
 namespace nb = nanobind;
 
 // BEGIN FORKED OPS (fork_op.py)
-namespace ttnn::operations::bringup::layer_send {
-void bind_layer_send_operation(nb::module_& mod);
-}
-namespace ttnn::operations::bringup::chunk_program {
-void bind_chunk_program_operation(nb::module_& mod);
-}
 namespace ttnn::operations::bringup::moe_block {
 void bind_moe_block(nb::module_& mod);
 }
@@ -63,17 +57,11 @@ namespace ttnn::bringup::ds41 {
 void py_module(nb::module_& mod);
 }
 // END MODEL NAMESPACES (fork_op.py)
-// New ops (not made by fork_op.py)
-namespace ttnn::operations::bringup::gather_engine {
-void bind_gather_engine(nb::module_& mod);
-}
 
 namespace ttnn::bringup {
 
 void py_module(nb::module_& mod) {
     // BEGIN FORKED OPS (fork_op.py)
-    ::ttnn::operations::bringup::layer_send::bind_layer_send_operation(mod);
-    ::ttnn::operations::bringup::chunk_program::bind_chunk_program_operation(mod);
     ::ttnn::operations::bringup::moe_block::bind_moe_block(mod);
     ::ttnn::operations::bringup::prepare_chunk_recurrence::detail::bind_prepare_chunk_recurrence(mod);
     ::ttnn::operations::bringup::moe_ag::detail::bind_moe_ag(mod);
@@ -88,8 +76,6 @@ void py_module(nb::module_& mod) {
     ::ttnn::operations::bringup::mhc_post_ttnn::detail::bind_mhc_post_ttnn(mod);
     ::ttnn::operations::bringup::mhc_pre_ttnn::detail::bind_mhc_pre_ttnn(mod);
     // END FORKED OPS (fork_op.py)
-    // ttnn.bringup.gather_engine: deepseek_v41_flash_d_p GE.1's device-side gather engine (gather_engine_ttnn/)
-    ::ttnn::operations::bringup::gather_engine::bind_gather_engine(mod);
     // BEGIN MODEL NAMESPACES (fork_op.py)
     {
         auto sub = mod.def_submodule("ds41", "deepseek_v41_flash_d_p's forks (ttnn/ttnn/bringup/ds41)");

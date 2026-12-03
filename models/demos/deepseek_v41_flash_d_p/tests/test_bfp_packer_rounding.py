@@ -345,14 +345,14 @@ def test_op_packer_rounding(device, op):
 
 
 def _op_rows(device, x: torch.Tensor) -> torch.Tensor:
-    """ttnn.bringup.ckv_bfp4 (SFPU round onto the bfp4 grid, then the packer writes the row records) on x [R, 32]
+    """ttnn.bringup.ds41.ckv_bfp4 (SFPU round onto the bfp4 grid, then the packer writes the row records) on x [R, 32]
     read as rows of 512 -> the records' codes [R, 32] and shared exponents [R, 2], as _quantize gives them."""
     v = x.reshape(-1)
     n = -(-v.numel() // (32 * 512)) * 32 * 512
     v = torch.cat([v, torch.zeros(n - v.numel())]).view(-1, 512)
     ckv = ttnn.from_torch(v.view(1, 1, -1, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     rows = ttnn.from_torch(torch.zeros(1, 1, v.shape[0], 320, dtype=torch.uint8), dtype=ttnn.uint8, device=device)
-    ttnn.bringup.ckv_bfp4(ckv, rows, 0)
+    ttnn.bringup.ds41.ckv_bfp4(ckv, rows, 0)
     b = ttnn.to_torch(rows).view(torch.uint8).reshape(-1, 320).long()
     assert torch.equal(b[:, :32], b[:, 32:64]), "the two exponent copies differ"
     nb = b[:, 64:]

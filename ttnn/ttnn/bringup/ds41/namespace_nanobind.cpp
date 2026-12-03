@@ -11,6 +11,57 @@
 namespace nb = nanobind;
 
 // BEGIN FORKED OPS (fork_op.py)
+namespace ttnn::operations::bringup::ds41::indexer_score::detail {
+void bind_indexer_score(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41 {
+void bind_sdpa(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::mhc_post_ttnn::detail {
+void bind_mhc_post_ttnn(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::mhc_pre_ttnn::detail {
+void bind_mhc_pre_ttnn(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::rms_norm_ttnn::detail {
+void bind_rms_norm_ttnn(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::fabric_reduce_scatter {
+void bind_fabric_reduce_scatter_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::grouped_matmul {
+void bind_grouped_matmul_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::ckv_bfp4_rows {
+void bind_ckv_bfp4_rows_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::block_max_bf16 {
+void bind_block_max_bf16_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::block_keys {
+void bind_block_keys_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::block_gather {
+void bind_block_gather_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::unpack_fp8_rows {
+void bind_unpack_fp8_rows_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::pack_fp8_rows {
+void bind_pack_fp8_rows_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::pair_pool {
+void bind_pair_pool_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::gather_engine {
+void bind_gather_engine(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::layer_send {
+void bind_layer_send_operation(nb::module_& mod);
+}
+namespace ttnn::operations::bringup::ds41::chunk_program {
+void bind_chunk_program_operation(nb::module_& mod);
+}
 namespace ttnn::operations::bringup::ds41::detail {
 void bind_rotary_embedding_indexed(nb::module_& mod);
 }
@@ -29,6 +80,23 @@ namespace ttnn::bringup::ds41 {
 
 void py_module(nb::module_& mod) {
     // BEGIN FORKED OPS (fork_op.py)
+    ::ttnn::operations::bringup::ds41::indexer_score::detail::bind_indexer_score(mod);
+    ::ttnn::operations::bringup::ds41::bind_sdpa(mod);
+    ::ttnn::operations::bringup::ds41::mhc_post_ttnn::detail::bind_mhc_post_ttnn(mod);
+    ::ttnn::operations::bringup::ds41::mhc_pre_ttnn::detail::bind_mhc_pre_ttnn(mod);
+    ::ttnn::operations::bringup::ds41::rms_norm_ttnn::detail::bind_rms_norm_ttnn(mod);
+    ::ttnn::operations::bringup::ds41::fabric_reduce_scatter::bind_fabric_reduce_scatter_operation(mod);
+    ::ttnn::operations::bringup::ds41::grouped_matmul::bind_grouped_matmul_operation(mod);
+    ::ttnn::operations::bringup::ds41::ckv_bfp4_rows::bind_ckv_bfp4_rows_operation(mod);
+    ::ttnn::operations::bringup::ds41::block_max_bf16::bind_block_max_bf16_operation(mod);
+    ::ttnn::operations::bringup::ds41::block_keys::bind_block_keys_operation(mod);
+    ::ttnn::operations::bringup::ds41::block_gather::bind_block_gather_operation(mod);
+    ::ttnn::operations::bringup::ds41::unpack_fp8_rows::bind_unpack_fp8_rows_operation(mod);
+    ::ttnn::operations::bringup::ds41::pack_fp8_rows::bind_pack_fp8_rows_operation(mod);
+    ::ttnn::operations::bringup::ds41::pair_pool::bind_pair_pool_operation(mod);
+    ::ttnn::operations::bringup::ds41::gather_engine::bind_gather_engine(mod);
+    ::ttnn::operations::bringup::ds41::layer_send::bind_layer_send_operation(mod);
+    ::ttnn::operations::bringup::ds41::chunk_program::bind_chunk_program_operation(mod);
     ::ttnn::operations::bringup::ds41::detail::bind_rotary_embedding_indexed(mod);
     ::ttnn::operations::bringup::ds41::embedding::bind_embedding(mod);
     ::ttnn::operations::bringup::ds41::detail::bind_update_padded_kv_cache(mod);

@@ -16,7 +16,7 @@ folded into q), attn_compute_config (HiFi2, fp32 DEST, approx off), max_grid 11 
         reuse = the same in0 as one [B x 64, K] matrix against ONE in1 with the same per-core blocks (per_core_M 2),
         mcast = that matmul with a 2D multicast config (the large-M peak); in1 bfloat4_b (the top-k records' format)
         and bf16 (the window's).
-    (b) ttnn.bringup.sparse_sdpa alone at the model's shapes, synthetic top-k ids: random over a 1M slot's ratio-2
+    (b) ttnn.bringup.ds41.sparse_sdpa alone at the model's shapes, synthetic top-k ids: random over a 1M slot's ratio-2
         history (524288 rows), clustered (16 runs of 32 consecutive rows), shared (every query the same 512 rows),
         a 4-lane chip-aligned call (the 4 x 2k path: kv_lanes + kv_lane_map_runtime, 4 distinct histories), a small
         history (32768 rows), the window-only layers' call (BF16 region, 128 keys), S 110 / 160 / 220 / 256 and top-k
@@ -63,7 +63,7 @@ GRID = (11, 10)  # (MAX_WORKER_CORES 110 on the Galaxy: max_grid 11 x 10, rule 1
 
 _spec = importlib.util.spec_from_file_location(
     "ckv_bfp4_reference",
-    Path(__file__).resolve().parents[5] / "ttnn" / "ttnn" / "bringup" / "ckv_bfp4_ttnn" / "tests" / "reference.py",
+    Path(__file__).resolve().parents[5] / "ttnn" / "ttnn" / "bringup" / "ds41" / "bfp_pack" / "tests" / "reference.py",
 )
 ref = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ref)
@@ -281,8 +281,8 @@ def test_attention_roofline_probe(mesh_device):
         if window_only:
 
             def run(q=q, reg=reg, ix=ix):
-                return ttnn.bringup.sparse_sdpa(
-                    q, reg, ix, D, kv_format=ttnn.bringup.SparseKVFormat.BF16, scale=1.0, k_chunk_size=KC,
+                return ttnn.bringup.ds41.sparse_sdpa(
+                    q, reg, ix, D, kv_format=ttnn.bringup.ds41.SparseKVFormat.BF16, scale=1.0, k_chunk_size=KC,
                     compute_kernel_config=ckc, attention_sink=sink, max_grid=grid,
                 )  # fmt: skip
 
@@ -290,8 +290,8 @@ def test_attention_roofline_probe(mesh_device):
             bufs = [tab(f"L{k}_{T}", T) for k in range(4)]
 
             def run(q=q, reg=reg, ix=ix, bufs=bufs):
-                return ttnn.bringup.sparse_sdpa(
-                    q, bufs[0], ix, D, kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP4, scale=1.0, k_chunk_size=KC,
+                return ttnn.bringup.ds41.sparse_sdpa(
+                    q, bufs[0], ix, D, kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4, scale=1.0, k_chunk_size=KC,
                     compute_kernel_config=ckc, attention_sink=sink, kv_window=reg, max_grid=grid,
                     kv_lanes=list(bufs), kv_lane_of_chip=lane_of_chip, kv_lane_map_runtime=True,
                 )  # fmt: skip
@@ -300,8 +300,8 @@ def test_attention_roofline_probe(mesh_device):
             kv = tab(f"T{T}", T)
 
             def run(q=q, reg=reg, ix=ix, kv=kv):
-                return ttnn.bringup.sparse_sdpa(
-                    q, kv, ix, D, kv_format=ttnn.bringup.SparseKVFormat.ROW_BFP4, scale=1.0, k_chunk_size=KC,
+                return ttnn.bringup.ds41.sparse_sdpa(
+                    q, kv, ix, D, kv_format=ttnn.bringup.ds41.SparseKVFormat.ROW_BFP4, scale=1.0, k_chunk_size=KC,
                     compute_kernel_config=ckc, attention_sink=sink, kv_window=reg, max_grid=grid,
                 )  # fmt: skip
 

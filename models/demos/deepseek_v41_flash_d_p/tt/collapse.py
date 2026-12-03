@@ -16,7 +16,7 @@ hidden columns. The column split carries through, so there is no collective and 
 ttnn.addcmul with a [S/SP, 1] column broadcast: both take the SFPU path at fp32 (ternary_program_factory.cpp: the FPU
 addcmul is only for non-fp32), so every product and sum is an exact fp32 operation (K-30 does not apply). No host work.
 
-MHC_FUSED=on (P.14) and a whole [S/SP, 24] mixes tensor as ``pre``: ONE ttnn.bringup.mhc_pre_xing(pre, x,
+MHC_FUSED=on (P.14) and a whole [S/SP, 24] mixes tensor as ``pre``: ONE ttnn.bringup.ds41.mhc_pre(pre, x,
 coefficients_given=True) program instead (the same fp32 SFPU multiply + fused multiply-adds in stream order). The
 all-device model then folds attn / ffn collapse into the hc steps (tt/mhc.py:TtHcMixes.fused); this path is its final
 collapse (and the hybrid's ffn_collapse).
@@ -45,13 +45,13 @@ class TtHcCollapse:
         assert x.shape[-1] == self.n * w and pre.shape[-1] >= self.n and pre.shape[-2] == rows, (x.shape, pre.shape)
         ng = self.n * (self.n + 2)
         if pre.shape[-1] == ng:  # (the fused mixes' pre, MHC_FUSED's only form since CU.1)
-            _, y = ttnn.bringup.mhc_pre_xing(pre, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
+            _, y = ttnn.bringup.ds41.mhc_pre(pre, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
             return y
         if x.dtype == ttnn.bfloat16:
             # BF16_ACTIVATIONS=on (P.20) with a bare [R, n] pre (the hybrid harness): the fork's collapse on the pre
             # padded to the mixes' width (only columns 0..n-1 are read); y bf16, one rounding of the fp32 sum
             p = ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ng - pre.shape[-1])], 0.0) if pre.shape[-1] < ng else pre
-            _, y = ttnn.bringup.mhc_pre_xing(p, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
+            _, y = ttnn.bringup.ds41.mhc_pre(p, x, n=self.n, coefficients_given=True, max_grid=nonmm_grid())
             if p is not pre:
                 dealloc(p)
             return y

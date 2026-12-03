@@ -92,13 +92,13 @@ DRAIN_LOG: list = (
 )  # (diagnostic, GE.1, with history_gather.TRACE on) per deadline drain: (source, slot before, after)
 DRAIN_KINDS: list = []  # (diagnostic, GZ.1) DRAIN_LOG's deadline kinds ("k" / "h" / "all"), the packed drains'
 
-K_STAMP = 7  # P1.8: ttnn.bringup.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
+K_STAMP = 7  # P1.8: ttnn.bringup.ds41.chunk_program's STAMP kind (chunk_program_device_operation_types.hpp)
 
 
 class Stamps:
     """(diagnostic) The chip wall clock into slot ``i`` of a [1, 1, SLOTS, 16] uint32 DRAM buffer, every chip, from one
-    core of sub-device 0 (``compute``) or 1 (``gather``): one native program each (P1.8: ttnn.bringup.chunk_program kind
-    STAMP, chunk_program_ttnn/device/kernels/stamp.cpp), the slot a runtime value. CU.2 removed the Python kernel
+    core of sub-device 0 (``compute``) or 1 (``gather``): one native program each (P1.8: ttnn.bringup.ds41.chunk_program kind
+    STAMP, ds41/chunk_program/device/kernels/stamp.cpp), the slot a runtime value. CU.2 removed the Python kernel
     string and ``_build`` (tests/native/test_native_p18.py's generic_op reference; bringup/REMOVED.md)."""
 
     SLOTS = 4096
@@ -121,7 +121,7 @@ class Stamps:
             plan = self._pp[where] = native_plan(self.mesh, K_STAMP, list(self.cores[where]))
         i = self.n % self.SLOTS
         self.n += 1
-        ttnn.bringup.chunk_program([self.buf], plan, [i])
+        ttnn.bringup.ds41.chunk_program([self.buf], plan, [i])
         return i
 
     def read(self) -> list:

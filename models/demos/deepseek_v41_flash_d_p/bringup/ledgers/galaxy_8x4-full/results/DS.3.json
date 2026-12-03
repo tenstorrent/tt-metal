@@ -1,0 +1,145 @@
+{
+ "metrics": {
+  "cross_branch_compared_5120": {
+   "t": "2026-12-03T13:42:49",
+   "value": 91
+  },
+  "cross_branch_entries_5120": {
+   "t": "2026-12-03T13:42:49",
+   "value": 91
+  },
+  "cross_branch_mismatch_5120": {
+   "t": "2026-12-03T13:42:49",
+   "value": 0
+  },
+  "cross_branch_repeat_mismatch_5120": {
+   "t": "2026-12-03T13:42:49",
+   "value": 0
+  },
+  "dead_moe_refs_bt": {
+   "t": "2026-12-03T13:43:45",
+   "value": 0
+  },
+  "dead_moe_refs_mb": {
+   "t": "2026-12-03T13:43:46",
+   "value": 0
+  },
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-03T13:42:11",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-03T13:42:11",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-03T13:42:11",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-03T13:42:11",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-03T13:42:11",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-03T13:42:11",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-03T13:42:11",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-03T13:42:11",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-03T13:42:11",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-03T13:42:11",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-03T13:42:11",
+   "value": 93.0
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-03T13:42:11",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-03T13:43:51",
+   "value": 1
+  },
+  "model_loads": {
+   "by": "DS.3#test_determinism.0",
+   "ns": 1796305237400141436,
+   "pid": 1779263,
+   "t": "2026-12-03T13:40:37",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-03T13:42:14",
+   "value": 1
+  },
+  "prepared_program_refs_bt": {
+   "t": "2026-12-03T13:43:42",
+   "value": 0
+  },
+  "prepared_program_refs_mb": {
+   "t": "2026-12-03T13:43:43",
+   "value": 0
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-03T13:42:50",
+   "value": 1.78
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-03T13:42:50",
+   "value": 0
+  },
+  "resident_model_s": {
+   "t": "2026-12-03T13:42:50",
+   "value": 1.15
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-03T13:42:50",
+   "value": 242.12
+  },
+  "tree_import_errors": {
+   "t": "2026-12-03T13:43:41",
+   "value": 0
+  },
+  "tree_modules": {
+   "t": "2026-12-03T13:43:41",
+   "value": 1734
+  }
+ },
+ "task": "DS.3"
+}

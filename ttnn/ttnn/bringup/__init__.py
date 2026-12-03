@@ -29,17 +29,6 @@ PYTHON_OPS = {
     # a ROW_MAJOR bf16 row tensor's rows (a served cache slab) -> bfloat4_b row records, tilized on the core, source row /
     # record row / row count runtime values (deepseek_v41_flash_d_p MB.4, the history pack)
     "ckv_bfp4_rows": ("ckv_bfp4_ttnn", "ckv_bfp4_rows"),
-    # [kv | gate] row pairs -> softmax-gated pair pool, fp32 (deepseek_v41_flash_d_p compressor, P.24 TINY_KERNELS)
-    "pair_pool": ("pair_pool_ttnn", "pair_pool"),
-    # per_token_cast_to_fp8's e4m3 rows + fp32 scales -> Blaze decode's 192 B indexer key cache rows (deepseek_v41_flash_d_p
-    # P.39, INDEX_K_SERVED=fp8_row192)
-    "pack_fp8_rows": ("fp8_rows_ttnn", "pack_fp8_rows"),
-    # Blaze's 192 B indexer key rows -> bfloat8_b tiles (e4m3 x scale, nearest even), in place at a tile row
-    # (deepseek_v41_flash_d_p P.76, INDEX_K_SOURCE=served)
-    "unpack_fp8_rows": ("fp8_rows_ttnn", "unpack_fp8_rows"),
-    # batched matmul with one weight per group, one grid row a group (deepseek_v41_flash_d_p P.81: the attention's
-    # grouped wo_a, ATTN_ROOFLINE)
-    "grouped_matmul": ("grouped_matmul_ttnn", "grouped_matmul"),
     # an exact block pre-selected top-k's data-movement steps: each row's chosen blocks of scores, and the second
     # top-k's positions back to key ids (deepseek_v41_flash_d_p PB.BM, INDEXER_BLOCK_SELECT)
     "block_gather": ("block_select_ttnn", "block_gather"),

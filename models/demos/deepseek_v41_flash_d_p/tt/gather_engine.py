@@ -4,7 +4,7 @@
 """PACKED_GATHER_ENGINE=on (GE.1, OWNER 2026-12-01): a packed chunk's history / index-key sends as a device-side
 "download manager" instead of host-planned, host-launched pieces.
 
-The op (ttnn.bringup.gather_engine, native C++: ttnn/ttnn/bringup/gather_engine_ttnn) has two programs:
+The op (ttnn.bringup.ds41.gather_engine, native C++: ttnn/ttnn/bringup/ds41/gather_engine) has two programs:
 
     engine  a home core and one port core a fabric direction and link (the owned send's cores, tt/owned_gather.py), on
             the gather sub-device's cores (``PLACES``). One launch a gather-hide region walks the chunk's piece table
@@ -56,7 +56,7 @@ MODE_REGION, MODE_DRAIN = 0, 1
 ST_RUN, ST_BACKOFF, ST_STOP = 0, 1, 2
 NONE = 0xF
 NO_PIECE = 0xFFFFFFFF
-# a piece's words (gather_engine_ttnn/device/kernels/engine_common.hpp)
+# a piece's words (ds41/gather_engine/device/kernels/engine_common.hpp)
 W_OUT, W_R, W_AXIS, W_PAGE, W_K, W_Q, W_A, W_B, W_READY, W_SLOT, W_FLAGS, W_SRC = range(12)
 W_LO, W_HI = W_SRC + NS, W_SRC + 2 * NS
 W_MAP = W_SRC + 3 * NS
@@ -171,7 +171,7 @@ class Engine:
         consts += [len(self.cores) - 1]
         for pc in self.cores[1:]:
             consts += [int(pc.x), int(pc.y)]
-        self.plan = ttnn.bringup.gather_engine_plan(0, self.R_mesh, self.C, consts, groups, self.sem_addr)
+        self.plan = ttnn.bringup.ds41.gather_engine_plan(0, self.R_mesh, self.C, consts, groups, self.sem_addr)
         g = mesh.compute_with_storage_grid_size()
         if signal_core is None:  # (a core of the compute side: (0, 0), or (0, 1) when the engine holds row 0)
             signal_core = (0, 1) if place == "row0" else (0, 0)
@@ -181,9 +181,9 @@ class Engine:
         sc = [self.signal_core[0], self.signal_core[1], len(self.cores)]
         for c in self.cores:
             sc += [int(c.x), int(c.y)]
-        self.splan = ttnn.bringup.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[0]])
+        self.splan = ttnn.bringup.ds41.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[0]])
         # GZ.1: the device ready word (GE.1's cursor semaphore): the same signal program on its address
-        self.rplan = ttnn.bringup.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[1]])
+        self.rplan = ttnn.bringup.ds41.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[1]])
         self.gen, self.tag, self.np = 0, 0, 0
         self.launches = 0  # (diagnostic, tests)
 
@@ -271,7 +271,7 @@ class Engine:
         self.gen = (self.gen + 1) & 0x3FFFFFFF
         vals = [MODE_REGION, self.gen, int(ready) & 0xFFFFFFFF, 0, 0, self.tag, self.np]
         vals += [NO_PIECE if oob is None else int(oob), int(bool(look)) | (2 if dyn else 0), MAXP]
-        ttnn.bringup.gather_engine([self.table], self.plan, vals)
+        ttnn.bringup.ds41.gather_engine([self.table], self.plan, vals)
         self.launches += 1
         _host("region", t0)
         return self.gen
@@ -281,7 +281,7 @@ class Engine:
         (in queue order on its sub-device: after the compute step before it)."""
         t0 = time.perf_counter()
         g = self.gen if gen is None else gen
-        ttnn.bringup.gather_engine([self.table], self.splan, [((g << 2) | int(state)) & 0xFFFFFFFF])
+        ttnn.bringup.ds41.gather_engine([self.table], self.splan, [((g << 2) | int(state)) & 0xFFFFFFFF])
         _host("signal", t0)
 
     def ready_bits(self, bits: int, gen: int | None = None) -> None:
@@ -290,7 +290,7 @@ class Engine:
         t0 = time.perf_counter()
         g = self.gen if gen is None else gen
         assert 0 <= int(bits) < 256, bits
-        ttnn.bringup.gather_engine([self.table], self.rplan, [(((g & 0xFFFFFF) << 8) | int(bits)) & 0xFFFFFFFF])
+        ttnn.bringup.ds41.gather_engine([self.table], self.rplan, [(((g & 0xFFFFFF) << 8) | int(bits)) & 0xFFFFFFFF])
         _host("ready", t0)
 
     def drain(self, upto: int, slots: int, oob: int | None = None) -> None:
@@ -300,7 +300,7 @@ class Engine:
         t0 = time.perf_counter()
         vals = [MODE_DRAIN, self.gen, 0, int(upto), int(slots), self.tag, self.np]
         vals += [NO_PIECE if oob is None else int(oob), 0, MAXP]
-        ttnn.bringup.gather_engine([self.table], self.plan, vals)
+        ttnn.bringup.ds41.gather_engine([self.table], self.plan, vals)
         self.launches += 1
         _host("drain", t0)
 

@@ -4,7 +4,7 @@
 """PACKED_KEYS_OWNED=on (PB.KR, OWNER 2026-11-21, option 1): in a chip-aligned packed chunk each segment's decoded index
 keys go ONLY to the chips that segment owns, and each chip scores its query rows on its own keys.
 
-Off (PB.7C): the one-call ring (ttnn.bringup.ring_indexer_score_dsa lane_ranges) gathers EVERY segment's key buffer
+Off (PB.7C): the one-call ring (ttnn.bringup.ds41.ring_indexer_score lane_ranges) gathers EVERY segment's key buffer
 (each chip's SP row's decoded rows, tt/index_keys) around the SP ring to every chip, inside the score op (at 1M: 4 x
 ~62 MB received a chip a layer; its all-gather column takes one of the 11 compute columns).
 
@@ -20,7 +20,7 @@ On (this file):
     tail       at the indexer (``finish``, after ix._keys decoded the chunk's own W blocks [c wr, hi)): the pieces a
                region did not run, then rows [h, hi) of every segment (h: what its history held; 0 when nothing was
                prefetched) in one program, serially.
-    score      ring_indexer_score_dsa keys_gathered=True: the same lane_ranges call with every range reading buffer 0
+    score      ring_indexer_score keys_gathered=True: the same lane_ranges call with every range reading buffer 0
                (the gathered buffer: this chip's own segment's keys only), no all-gather, every column of the grid.
 
 The bytes each chip scores are the ring's (each row decodes on its own; the owned send copies pages): the same
@@ -43,12 +43,8 @@ STATS = {"chunks": 0, "pieces": 0, "flushed": 0, "tails": 0}  # since load (diag
 
 
 def on() -> bool:
-    """PACKED_KEYS_OWNED=on (its only value since CU.1) and the fork's keys_gathered is built."""
-    return _has_fork()
-
-
-def _has_fork() -> bool:
-    return "keys_gathered" in (getattr(ttnn.bringup.ring_indexer_score_dsa, "__doc__", "") or "")
+    """PACKED_KEYS_OWNED=on (its only value since CU.1; ttnn.bringup.ds41.ring_indexer_score always has keys_gathered)."""
+    return True
 
 
 _GATHERED: dict = {}  # (mesh id, rows, width, source) -> (mesh, tensor)

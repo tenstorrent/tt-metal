@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.ckv_bfp4_rows on the bring-up mesh (deepseek_v41_flash_d_p MB.4): rows [src_row0, src_row0 + n) of a
+"""ttnn.bringup.ds41.ckv_bfp4_rows on the bring-up mesh (deepseek_v41_flash_d_p MB.4): rows [src_row0, src_row0 + n) of a
 ROW_MAJOR bf16 row tensor (interleaved, or ND-sharded like a served cache slab) -> the host bfloat4_b rule's row records
 at [row0, row0 + n), byte for byte (the same records as ckv_bfp4 of the tilized rows), rows outside untouched, every
 chip; one prepared program for every (src_row0, n, row0); deterministic.
@@ -9,7 +9,7 @@ chip; one prepared program for every (src_row0, n, row0); deterministic.
 Runs on the mesh of the spec (the resident runner's held mesh, BATCH_SHARED):
 
     python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
-        --run-all --no-precompile ttnn/ttnn/bringup/ckv_bfp4_ttnn/tests/unit/test_ckv_bfp4_rows.py"
+        --run-all --no-precompile ttnn/ttnn/bringup/ds41/bfp_pack/tests/unit/test_ckv_bfp4_rows.py"
 """
 
 import importlib.util
@@ -22,7 +22,9 @@ import ttnn
 from models.demos.common.bringup.testing import determinism
 from models.demos.common.bringup.testing.harness import mesh_parametrize
 
-_spec = importlib.util.spec_from_file_location("ckv_bfp4_reference", Path(__file__).parents[1] / "reference.py")
+_spec = importlib.util.spec_from_file_location(
+    "ckv_bfp4_reference", Path(__file__).parents[3] / "bfp_pack" / "tests" / "reference.py"
+)
 ref = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ref)
 
@@ -113,9 +115,7 @@ CALLS = [(0, 32, 0), (2048 + 64, 640, 96), (4096, 8192, 0), (1024, 4096, 4096)]
 def test_ckv_bfp4_rows(mesh_device, layout):
     if mesh_device is None:
         pytest.skip("device test")
-    import sys
-
-    mod = sys.modules["ttnn.bringup.ckv_bfp4_ttnn.ckv_bfp4"]  # (the module: the package exports the function)
+    built = ttnn._ttnn.operations.bringup.ds41.ckv_bfp4_rows_programs_built  # (the op's program-cache misses)
 
     mesh = mesh_device
     batches, R, table_rows = 4, 4096, 8192 + 1024
@@ -123,10 +123,10 @@ def test_ckv_bfp4_rows(mesh_device, layout):
     mc = _nd(mesh) if layout == "nd_sharded" else ttnn.DRAM_MEMORY_CONFIG
     src = _src(mesh, x.reshape(batches, 1, R, 512), mc)
     mg = _grid(mesh)
-    n_before = len(mod._ROWS_PREPARED)
+    n_before = built()
     for src_row0, n, row0 in CALLS:
         table = _table(mesh, table_rows)
-        ttnn.bringup.ckv_bfp4_rows(src, table, src_row0, n, row0, max_grid=mg)
+        ttnn.bringup.ds41.ckv_bfp4_rows(src, table, src_row0, n, row0, max_grid=mg)
         exp = ref.encode_rows(x[src_row0 : src_row0 + n])
         for got in _chips(table, table_rows):
             bad = (got[row0 : row0 + n] != exp).any(-1).nonzero().flatten()
@@ -137,15 +137,15 @@ def test_ckv_bfp4_rows(mesh_device, layout):
             )
             assert (got[:row0] == FILL).all() and (got[row0 + n :] == FILL).all(), "rows outside written"
         ttnn.deallocate(table)
-    assert len(mod._ROWS_PREPARED) == n_before + 1, "one prepared program for every (src_row0, n, row0)"
+    assert built() == n_before + 1, "one prepared program for every (src_row0, n, row0)"
 
     # the same records as the tile path ckv_bfp4(to_layout(slice)) (the off path of deepseek_v41_flash_d_p's pack)
     src_row0, n, row0 = 2048 + 64, 640, 96
     flat = _src(mesh, x.reshape(1, 1, batches * R, 512), ttnn.DRAM_MEMORY_CONFIG)
     tl = ttnn.to_layout(ttnn.slice(flat, [0, 0, src_row0, 0], [1, 1, src_row0 + n, 512]), ttnn.TILE_LAYOUT)
     a, b = _table(mesh, table_rows), _table(mesh, table_rows)
-    ttnn.bringup.ckv_bfp4(tl, a, row0, prepared=True, max_grid=mg)
-    ttnn.bringup.ckv_bfp4_rows(src, b, src_row0, n, row0, max_grid=mg)
+    ttnn.bringup.ds41.ckv_bfp4(tl, a, row0, prepared=True, max_grid=mg)
+    ttnn.bringup.ds41.ckv_bfp4_rows(src, b, src_row0, n, row0, max_grid=mg)
     for ga, gb in zip(_chips(a, table_rows), _chips(b, table_rows)):
         assert torch.equal(ga, gb), "ckv_bfp4_rows != ckv_bfp4 of the tilized rows"
 
@@ -153,7 +153,7 @@ def test_ckv_bfp4_rows(mesh_device, layout):
     out = _table(mesh, table_rows)
 
     def run(inp):
-        ttnn.bringup.ckv_bfp4_rows(inp, out, 4096, 8192, 0, max_grid=mg)
+        ttnn.bringup.ds41.ckv_bfp4_rows(inp, out, 4096, 8192, 0, max_grid=mg)
         return [out]
 
     determinism.assert_deterministic(lambda: run(src), lambda: run(other), first=None, label=f"rows {layout}")
@@ -166,8 +166,8 @@ def test_ckv_bfp4_rows_refusals(mesh_device, expect_error):
     src = _src(mesh_device, torch.zeros(1, 1, 64, 512).bfloat16(), ttnn.DRAM_MEMORY_CONFIG)
     table = _table(mesh_device, 64)
     with expect_error(AssertionError, "n must be a multiple of 32"):
-        ttnn.bringup.ckv_bfp4_rows(src, table, 0, 16, 0)
+        ttnn.bringup.ds41.ckv_bfp4_rows(src, table, 0, 16, 0)
     with expect_error(AssertionError, "ckv_bfp4_rows: source rows"):
-        ttnn.bringup.ckv_bfp4_rows(src, table, 32, 64, 0)
+        ttnn.bringup.ds41.ckv_bfp4_rows(src, table, 32, 64, 0)
     with expect_error(AssertionError, "ckv_bfp4_rows: record rows"):
-        ttnn.bringup.ckv_bfp4_rows(src, table, 0, 64, 32)
+        ttnn.bringup.ds41.ckv_bfp4_rows(src, table, 0, 64, 32)

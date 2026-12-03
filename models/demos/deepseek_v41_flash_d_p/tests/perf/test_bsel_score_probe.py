@@ -4,7 +4,7 @@
 """PB.BM (INDEXER_BLOCK_SELECT): the cost of the score op's block-max epilogue (block_max_out, block_keys 8, no pin)
 in the two ring forms the model runs, op level on the held perf model's plain indexer objects (no layer runs):
 
-    single   ring_indexer_score_dsa as TtIndexer.scores calls it (the model's q chunk, natural blocks, one start)
+    single   ring_indexer_score as TtIndexer.scores calls it (the model's q chunk, natural blocks, one start)
     ranges   the glued one-call ring (lane_ranges, q chunk 32): four chip-aligned 2048-row segments at history h,
              each its own key buffer (one capacity)
 
@@ -83,7 +83,7 @@ def test_bsel_score_probe(mesh_device):
     bm = zeros_rep([1, 1, R, nb8], ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
     qd = up(torch.randn(n, nh, R, hd).view(sp, tp * nh, R, hd), q_dtype, (0, 1))
     wd = up(torch.randn(n, 1, R, nh).view(sp, tp, R, nh), ttnn.bfloat16, (0, 1))
-    cfg32 = ttnn.bringup.IndexerScoreProgramConfig(
+    cfg32 = ttnn.bringup.ds41.IndexerScoreProgramConfig(
         q_chunk_size=32,
         k_chunk_size=K_CHUNK,
         head_group_size=0,
@@ -128,7 +128,7 @@ def test_bsel_score_probe(mesh_device):
         for ep_name, ep in (("off", {}), ("max", dict(block_keys=SCORE_BLOCK, block_max_out=bm))):
 
             def single(ep=ep):
-                return ttnn.bringup.ring_indexer_score_dsa(
+                return ttnn.bringup.ds41.ring_indexer_score(
                     qd,
                     kbufs[0],
                     wd,
@@ -142,7 +142,7 @@ def test_bsel_score_probe(mesh_device):
                 )
 
             def ranges(ep=ep):
-                return ttnn.bringup.ring_indexer_score_dsa(
+                return ttnn.bringup.ds41.ring_indexer_score(
                     qd,
                     kbufs[0],
                     wd,

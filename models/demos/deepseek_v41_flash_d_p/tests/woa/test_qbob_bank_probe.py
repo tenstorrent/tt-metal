@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""FIX.42 (OWNER 2026-11-27): wq_b / wo_b bank-layout probe on the C++ ttnn.grouped_matmul, op level, no model load.
+"""FIX.42 (OWNER 2026-11-27): wq_b / wo_b bank-layout probe on the C++ ttnn.bringup.ds41.grouped_matmul, op level, no model load.
 
 The two projections as the model runs them (ATTN_SP32_PROJ, replicated on every chip): wq_b x [rows, 1280] bfp8 @
 w [1280, 32768] bfp8 -> bf16, wo_b x [rows, 8192] bfp8 @ w [8192, 5120] bfp8 -> bf16 (act_dtype), ATTN_FIDELITY / fp32
@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from ttnn.bringup.grouped_matmul_ttnn import bank
+from ttnn.bringup.ds41.host import gmm_bank as bank
 
 import ttnn
 from models.demos.common.bringup.core.metrics import record
@@ -82,7 +82,7 @@ class Proj:
 
     def bank(self, lay: str, knobs=DEFAULT_KNOBS, block_w=None, diag=()):
         d, wi, xa = knobs
-        return ttnn.grouped_matmul(
+        return ttnn.bringup.ds41.grouped_matmul(
             self.x, self.wbs[lay], w_layout=self.lays[lay], dtype=self.ydt, compute_kernel_config=self.ckc,
             max_grid=self.grid, block_w=block_w, depth=d, w_inflight=wi, x_ahead=xa, one_group=True, diag=list(diag),
         )  # fmt: skip

@@ -14,7 +14,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
-#include "ckv_round_bfp4.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernels/ckv_round_bfp4.hpp"
 #include "ckv_share.hpp"
 
 #ifdef TRISC_MATH

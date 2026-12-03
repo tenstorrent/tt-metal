@@ -396,7 +396,9 @@ def _bench(mesh, st, start: int) -> None:
     for grid in ((4, 2), (8, 4), (11, 5), (11, 10)):
         cg = ttnn.CoreCoord(*grid)
         t = timed(
-            lambda: ttnn.bringup.unpack_fp8_rows(s.tensor, buf.tensor, row_lo=0, row_hi=lo, batch=s.batch, max_grid=cg)
+            lambda: ttnn.bringup.ds41.unpack_fp8_rows(
+                s.tensor, buf.tensor, row_lo=0, row_hi=lo, batch=s.batch, max_grid=cg
+            )
         )
         print(f"[bench] decode {lo} rows on {grid}: {t:.3f} ms (incl. sync)", flush=True)
 

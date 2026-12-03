@@ -252,7 +252,7 @@ GALAXY160: dict = {
         },
     ),
 }
-# MM_TUNED160=on: ttnn.bringup.grouped_matmul knobs (block_w, depth, rt) of the attention's wo_a by (x shape, weight
+# MM_TUNED160=on: ttnn.bringup.ds41.grouped_matmul knobs (block_w, depth, rt) of the attention's wo_a by (x shape, weight
 # shape) (WO_A_GMM_BLOCK_W / WO_A_GMM_DEPTH, rt 1 otherwise); the same sweep (tests/perf/test_matmul_sweep._sweep_gmm)
 GMM160: dict = {
     # attn.wo_a.gmm x20: 0.1312 -> 0.1271 ms (gmm bw2 depth4 rt1)
@@ -408,7 +408,7 @@ GALAXY256: dict = {
         },
     ),
 }
-# MM_TUNED256=on: ttnn.bringup.grouped_matmul knobs (block_w, depth, rt) of the attention's wo_a by (x shape, weight
+# MM_TUNED256=on: ttnn.bringup.ds41.grouped_matmul knobs (block_w, depth, rt) of the attention's wo_a by (x shape, weight
 # shape) (WO_A_GMM_BLOCK_W / WO_A_GMM_DEPTH, rt 1 otherwise); the same sweep (tests/perf/test_matmul_sweep._sweep_gmm)
 GMM256: dict = {
     # attn.wo_a x20 a chunk: 0.1542 -> 0.1496 ms (block_w 4 -> 2: the K order changes, DS41-390; depth 4 -> 2)

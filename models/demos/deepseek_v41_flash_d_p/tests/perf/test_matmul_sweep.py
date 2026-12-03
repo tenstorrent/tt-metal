@@ -870,15 +870,15 @@ def _sweep_one(mesh, grid, call, budget) -> dict:
 
 
 def _sweep_gmm(mesh, grid, call, budget) -> dict:
-    """PB.MM256: ttnn.bringup.grouped_matmul (the attention's wo_a, x [1, G, M, K] @ w [1, G, K, N]) on its bank path
+    """PB.MM256: ttnn.bringup.ds41.grouped_matmul (the attention's wo_a, x [1, G, M, K] @ w [1, G, K, N]) on its bank path
     as the model calls it (CU.3: the op takes w_layout only since CU.2; the weight placed by bank.upload on the model's
     wo_a layout, tt/attention.woa_layout = bank.plan with WOA_BANK_SHAPE / WOA_BANK_CORES on the matmul-capped grid;
     w_inflight / x_ahead the model's, mm.woa_bank_knobs): its knobs block_w (K tiles a block), depth (K blocks
     buffered) and rt (row tiles a DST block), vs today's (mm.gmm_knobs' block_w / rt, mm.woa_bank_knobs' depth). Kept:
     deterministic, every chip equal, bit-identical to today's output; the fastest (> 1 % over today) is the GMM256
     entry."""
-    from ttnn.bringup.grouped_matmul_ttnn import bank as gmm_bank
-    from ttnn.bringup.grouped_matmul_ttnn import supported
+    from ttnn.bringup.ds41.host import gmm_bank
+    from ttnn.bringup.ds41.host.gmm import supported
 
     from models.demos.deepseek_v41_flash_d_p.tt.attention import woa_layout
 
@@ -917,7 +917,7 @@ def _sweep_gmm(mesh, grid, call, budget) -> dict:
 
     def fn_of(k, t=None):
         bw, depth, rt = k
-        return lambda t=x: ttnn.bringup.grouped_matmul(
+        return lambda t=x: ttnn.bringup.ds41.grouped_matmul(
             t,
             w,
             w_layout=lay,

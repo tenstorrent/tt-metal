@@ -45,11 +45,7 @@ add_subdirectory(prefetcher)
 add_subdirectory(rand)
 add_subdirectory(randn)
 add_subdirectory(uniform)
-add_subdirectory(grouped_matmul)
 add_subdirectory(fabric_reduce_scatter)
-add_subdirectory(pair_pool)
-add_subdirectory(pack_fp8_rows)
-add_subdirectory(unpack_fp8_rows)
 add_subdirectory(ckv_bfp4_rows)
 add_subdirectory(block_gather)
 add_subdirectory(block_keys)
@@ -89,11 +85,7 @@ target_link_libraries(
         TTNN::Ops::Reduction
         TTNN::Ops::SlidingWindow
         TTNN::Ops::Uniform
-        TTNN::Ops::GroupedMatmul
         TTNN::Ops::FabricReduceScatter
-        TTNN::Ops::PairPool
-        TTNN::Ops::PackFp8Rows
-        TTNN::Ops::UnpackFp8Rows
         TTNN::Ops::CkvBfp4Rows
         TTNN::Ops::BlockGather
         TTNN::Ops::BlockKeys
@@ -139,11 +131,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Reduction>
         $<TARGET_OBJECTS:TTNN::Ops::SlidingWindow>
         $<TARGET_OBJECTS:TTNN::Ops::Uniform>
-        $<TARGET_OBJECTS:TTNN::Ops::GroupedMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::FabricReduceScatter>
-        $<TARGET_OBJECTS:TTNN::Ops::PairPool>
-        $<TARGET_OBJECTS:TTNN::Ops::PackFp8Rows>
-        $<TARGET_OBJECTS:TTNN::Ops::UnpackFp8Rows>
         $<TARGET_OBJECTS:TTNN::Ops::CkvBfp4Rows>
         $<TARGET_OBJECTS:TTNN::Ops::BlockGather>
         $<TARGET_OBJECTS:TTNN::Ops::BlockKeys>

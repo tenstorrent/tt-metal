@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.unpack_fp8_rows (deepseek_v41_flash_d_p P.76, INDEX_K_SOURCE=served): Blaze decode's 192-byte
+"""ttnn.bringup.ds41.unpack_fp8_rows (deepseek_v41_flash_d_p P.76, INDEX_K_SOURCE=served): Blaze decode's 192-byte
 indexer key rows [e4m3 x 128 | fp32 scale | 60 zero bytes] -> e4m3 x scale on the bfloat8_b grid (nearest even, the
 host packer's rule), bfloat8_b TILE, in place at a tile row.
 
@@ -16,6 +16,12 @@ import pytest
 import torch
 
 import ttnn
+
+
+def _program_keys():
+    """The structural keys of the programs ttnn.bringup.ds41.unpack_fp8_rows has built (its C++ record)."""
+    return list(ttnn._ttnn.operations.bringup.ds41.unpack_fp8_rows_program_keys())
+
 
 ROW = 192
 
@@ -140,7 +146,7 @@ def test_unpack_fp8_rows(mesh, sharded):
     grid = _grid(mesh)
 
     # batch 1, rows [64, 448) -> out rows [128, 512)
-    ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=64, row_hi=448, batch=1, out_row0=128, max_grid=grid)
+    ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=64, row_hi=448, batch=1, out_row0=128, max_grid=grid)
     got = _host(out, chips, M)
     exp = sentinel.clone()
     exp[:, 128:512] = exp_all[:, 1, 64:448]
@@ -153,11 +159,11 @@ def test_unpack_fp8_rows(mesh, sharded):
     assert torch.equal(got, exp), "decoded rows differ from e4m3 x scale on the host bfloat8_b grid"
 
     # the same program at another range (value slots), in place; determinism
-    ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=0, row_hi=128, batch=2, max_grid=grid)
+    ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=0, row_hi=128, batch=2, max_grid=grid)
     got2 = _host(out, chips, M)
     exp[:, 0:128] = exp_all[:, 2, 0:128]
     assert torch.equal(got2, exp)
-    ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=0, row_hi=128, batch=2, max_grid=grid)
+    ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=0, row_hi=128, batch=2, max_grid=grid)
     assert torch.equal(_host(out, chips, M), got2), "not deterministic"
     # a zero row decodes to zero
     assert torch.all(got2[:, 7] == 0)
@@ -174,15 +180,14 @@ def test_unpack_fp8_rows_whole_grid(mesh):
     for lo, n in ((0, 32), (96, 96), (512, 37 * 32)):
         a = _out_dev(mesh, chips, M, torch.full((chips, M, 128), 3.0))
         b = _out_dev(mesh, chips, M, torch.full((chips, M, 128), 3.0))
-        ttnn.bringup.unpack_fp8_rows(dev, a, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid)
-        ttnn.bringup.unpack_fp8_rows(dev, b, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid, whole_grid=True)
+        ttnn.bringup.ds41.unpack_fp8_rows(dev, a, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid)
+        ttnn.bringup.ds41.unpack_fp8_rows(dev, b, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid, whole_grid=True)
         assert torch.equal(_host(a, chips, M), _host(b, chips, M)), (lo, n)
-    from ttnn.bringup.fp8_rows_ttnn import fp8_rows as F
 
     gx, gy = grid.x, grid.y
     shape = tuple(int(x) for x in dev.shape)
     mid = dev.device().id()  # (a process may hold programs of an earlier mesh: the precompile pass's)
-    progs = [k for k in F._PREPARED if k[:4] == ("unpack", mid, shape, (1, 1, M, 128))]
+    progs = [k for k in _program_keys() if k[:4] == ("unpack", mid, shape, (1, 1, M, 128))]
     assert sum(1 for k in progs if k[6] == gx * gy) == 1, ("one whole-grid program", progs)
 
 
@@ -200,28 +205,27 @@ def test_unpack_fp8_rows_common_values(mesh):
     for lo, n in ((0, 32), (96, 96), (512, 37 * 32), (1024, 300 * 32)):
         a = _out_dev(mesh, chips, M, torch.full((chips, M, 128), 3.0))
         b = _out_dev(mesh, chips, M, torch.full((chips, M, 128), 3.0))
-        ttnn.bringup.unpack_fp8_rows(dev, a, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid)
-        ttnn.bringup.unpack_fp8_rows(
+        ttnn.bringup.ds41.unpack_fp8_rows(dev, a, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid)
+        ttnn.bringup.ds41.unpack_fp8_rows(
             dev, b, row_lo=lo, row_hi=lo + n, batch=1, max_grid=grid, whole_grid=True, common_values=True
         )
         assert torch.equal(_host(a, chips, M), _host(b, chips, M)), (lo, n)
-    from ttnn.bringup.fp8_rows_ttnn import fp8_rows as F
 
     shape = tuple(int(x) for x in dev.shape)
     mid = dev.device().id()
-    progs = [k for k in F._PREPARED if k[:4] == ("unpack", mid, shape, (1, 1, M, 128)) and k[-1] is True]
+    progs = [k for k in _program_keys() if k[:4] == ("unpack", mid, shape, (1, 1, M, 128)) and k[-1] is True]
     assert len(progs) == 1, ("one common-values program", progs)
     out = _out_dev(mesh, chips, M, torch.zeros(chips, M, 128))
     ms = {}
     for cv in (False, True):
         for _ in range(3):
-            ttnn.bringup.unpack_fp8_rows(
+            ttnn.bringup.ds41.unpack_fp8_rows(
                 dev, out, row_lo=0, row_hi=64, max_grid=grid, whole_grid=True, common_values=cv
             )
         ttnn.synchronize_device(mesh)
         t0 = time.perf_counter()
         for _ in range(20):
-            ttnn.bringup.unpack_fp8_rows(
+            ttnn.bringup.ds41.unpack_fp8_rows(
                 dev, out, row_lo=0, row_hi=64, max_grid=grid, whole_grid=True, common_values=cv
             )
         ms[cv] = (time.perf_counter() - t0) / 20 * 1e3
@@ -234,11 +238,11 @@ def test_unpack_fp8_rows_refusals(mesh, expect_error):
     rows = _rows_dev(mesh, torch.zeros(chips, 1, 64, ROW, dtype=torch.uint8), ttnn.DRAM_MEMORY_CONFIG)
     out = _out_dev(mesh, chips, 64, torch.zeros(chips, 64, 128))
     with expect_error(AssertionError, "whole tile rows only"):
-        ttnn.bringup.unpack_fp8_rows(rows, out, row_lo=16, row_hi=48)
+        ttnn.bringup.ds41.unpack_fp8_rows(rows, out, row_lo=16, row_hi=48)
     with expect_error(AssertionError, "outside"):
-        ttnn.bringup.unpack_fp8_rows(rows, out, row_lo=0, row_hi=96)
+        ttnn.bringup.ds41.unpack_fp8_rows(rows, out, row_lo=0, row_hi=96)
     with expect_error(AssertionError, "out must be bfloat8_b TILE"):
-        ttnn.bringup.unpack_fp8_rows(rows, rows, row_lo=0, row_hi=32)
+        ttnn.bringup.ds41.unpack_fp8_rows(rows, rows, row_lo=0, row_hi=32)
 
 
 def test_unpack_fp8_rows_many_bands(mesh):
@@ -254,7 +258,7 @@ def test_unpack_fp8_rows_many_bands(mesh):
     dev = _rows_dev(mesh, rows, _nd(mesh))
     out = _out_dev(mesh, chips, R, torch.zeros(chips, R, 128))
     grid = _grid(mesh)
-    ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=0, row_hi=R, max_grid=grid)
+    ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=0, row_hi=R, max_grid=grid)
     got = _host(out, chips, R)
     bad = (got != exp).any(-1)  # [chips, R]
     if bad.any():
@@ -277,7 +281,7 @@ def test_unpack_fp8_rows_many_bands(mesh):
     ttnn.synchronize_device(mesh)
     t0 = time.perf_counter()
     for _ in range(10):
-        ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=0, row_hi=R, max_grid=grid)
+        ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=0, row_hi=R, max_grid=grid)
     t1 = time.perf_counter()
     ttnn.synchronize_device(mesh)
     t2 = time.perf_counter()
@@ -286,11 +290,11 @@ def test_unpack_fp8_rows_many_bands(mesh):
         f"synced {(t2 - t0) / 10 * 1e3:.3f} ms a call (10 calls)"
     )
     for n in (320, 640, 1280, 2048):
-        ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=1024, row_hi=1024 + n, max_grid=grid)  # (built once)
+        ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=1024, row_hi=1024 + n, max_grid=grid)  # (built once)
         ttnn.synchronize_device(mesh)
         t0 = time.perf_counter()
         for _ in range(20):
-            ttnn.bringup.unpack_fp8_rows(dev, out, row_lo=1024, row_hi=1024 + n, max_grid=grid)
+            ttnn.bringup.ds41.unpack_fp8_rows(dev, out, row_lo=1024, row_hi=1024 + n, max_grid=grid)
         t1 = time.perf_counter()
         ttnn.synchronize_device(mesh)
         t2 = time.perf_counter()
@@ -316,11 +320,11 @@ def test_unpack_fp8_rows_many_bands(mesh):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
     )
-    po = ttnn.bringup.pack_fp8_rows(e, sc, max_grid=grid)
+    po = ttnn.bringup.ds41.pack_fp8_rows(e, sc, max_grid=grid)
     ttnn.synchronize_device(mesh)
     t0 = time.perf_counter()
     for _ in range(20):
-        ttnn.bringup.pack_fp8_rows(e, sc, output_tensor=po, max_grid=grid)
+        ttnn.bringup.ds41.pack_fp8_rows(e, sc, output_tensor=po, max_grid=grid)
     t1 = time.perf_counter()
     ttnn.synchronize_device(mesh)
     print(

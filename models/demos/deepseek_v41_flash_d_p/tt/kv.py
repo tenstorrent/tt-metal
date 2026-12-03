@@ -12,7 +12,7 @@ in it: agent rule 17; FIX.8 deleted the emulation). Per chip (r, c) the input is
                                   sum over TP (the q_a exchange: in the assembled model the kv step slices its
                                   columns of the projection q_a already made, ``from_proj``)
     kv [S/SP, 512] = p's wkv columns -> tt/norm.TtDistributedRmsNorm(split=False) kv_norm (eps 1e-20, replicated weight;
-                                  NORM_IMPL=on: ttnn.bringup.rms_norm(input_window=) on p in place, P.18)
+                                  NORM_IMPL=on: ttnn.bringup.ds41.rms_norm(input_window=) on p in place, P.18)
     ROPE_IMPL=on (P.17)           kv_norm writes bf16, then ONE stock rotary_embedding_indexed (tt/rope.rope_stock) on
                                   the 64-dim tail in place (theta 10000 for ratio-0 layers, 160000 + YaRN for ratio
                                   1 / 2; cos / sin from the load-time table, tt/rope.RopeTable); wkv / kv_norm in
