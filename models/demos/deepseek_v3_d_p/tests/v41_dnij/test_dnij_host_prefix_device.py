@@ -65,9 +65,13 @@ def test_cold_vs_restored(mesh_device, tmp_path):
     rt.set_reuse_table(SimpleNamespace(set=lambda s, n: reports.append((s, n))))
     rt.set_layer_completion_sink(lambda layer, rid: acks.append((layer, rid)))
 
-    def layout():
+    def layout(windows=True):
+        """``windows`` False (DS41F-0183 deferral): without the window export's rows (exp.swa / exp.win), which tt-d-gen
+        migrates only at a burst's seal (kvm_client.cpp finish_burst, below the stream floor)."""
         blocks, chips, groups = {}, {}, set()
-        for g, layer, pos, _, _, _ in table_rows(kv.export, kv.cfg, slot=0):
+        for g, layer, pos, tensor, _, _ in table_rows(kv.export, kv.cfg, slot=0):
+            if not windows and (tensor is kv.export.swa or tensor is kv.export.win):
+                continue
             loc = table.lookup(layer, pos, 0, GROUPS.index(g))
             assert loc.size_bytes
             groups.add(g)
@@ -88,12 +92,12 @@ def test_cold_vs_restored(mesh_device, tmp_path):
                 else:
                     ranges.append([addr, addr + size])
             by_chip[chip] = ranges
-        assert groups == set(GROUPS) and set(by_chip) == set(devs.values())
+        assert (groups == set(GROUPS) or not windows) and set(by_chip) == set(devs.values())
         return by_chip
 
-    by_chip = layout()
+    by_chip_all, by_chip_nowin = layout(), layout(windows=False)
 
-    def digest(end):
+    def digest(end, by_chip):
         hashes = {}
         # Batch across chips; bounded to at most one MiB per chip at a time.
         for n in range(max(map(len, by_chip.values()))):
@@ -124,11 +128,13 @@ def test_cold_vs_restored(mesh_device, tmp_path):
         for rid, (word, start, end) in enumerate(burst(len(ids), CHUNK)):
             inp = rt.make_chunk_input(ids[start:end], start)
             acks.clear()
+            was = rt.chunks["restored"]
             try:
                 rt.prefill_chunk(inp, kv, slot_id=word, actual_start=start, actual_end=end, request_id=rid)
             finally:
                 ttnn.deallocate(inp)
             assert acks == [(i, rid) for i in range(40)]
+            restored = rt.chunks["restored"] != was
             if check:
                 state = rt.inner.state(kv.their, 0)
                 if state.engram_where == "device":
@@ -139,7 +145,7 @@ def test_cold_vs_restored(mesh_device, tmp_path):
                         tail = state.tail[layer].reshape(-1)
                         assert tail.tolist() == engram.hasher.token_map[history[end - tail.numel() : end]].tolist()
                 assert history[:end].tolist() == ids[:end]
-                out.append(digest(end))
+                out.append((digest(end, by_chip_all), digest(end, by_chip_nowin), restored))
         assert rt.cone_checks[-1][-1]
         return out
 
@@ -155,10 +161,15 @@ def test_cold_vs_restored(mesh_device, tmp_path):
     assert [n for _, n in reports] == [CHUNK, 2 * CHUNK, 2 * CHUNK, 2 * CHUNK]
     assert rt.chunks["computed"] - before["computed"] == 2
     assert rt.chunks["restored"] - before["restored"] == 2
-    for boundary, (want, got) in enumerate(zip(cold, warm), 1):
+    defer = os.environ.get("DNIJ_RESTORE_DEFER", "1") == "1"
+    for boundary, ((want_all, want_nowin, _), (got_all, got_nowin, restored)) in enumerate(zip(cold, warm), 1):
+        # A restored chunk under the deferral leaves its window export for the next chunk / the seal: compare it
+        # without the window rows there; every other boundary (the computed chunks, the seal) byte-for-byte, windows too.
+        want, got = (want_nowin, got_nowin) if (restored and defer) else (want_all, got_all)
         assert got.keys() == want.keys()
         for key in want:
-            assert got[key] == want[key], (boundary, key)
+            assert got[key] == want[key], (boundary, restored, key)
+    assert not warm[-1][2], "the last boundary must be a computed chunk (the seal: every window row compared)"
     if os.environ.get("DNIJ_TEST_PREFIX_PAIRS") == "1":
         from dnij_prefix_pairs import benchmark
 

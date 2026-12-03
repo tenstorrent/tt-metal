@@ -16,6 +16,14 @@ from models.demos.common.prefill.prefix_reuse import DEFAULT_CHAIN_SEED, ChunkSt
 # DNIJ_RESTORE_BULK=0: the old per-piece path. DNIJ_RESTORE_GATHER=0: one batch, replicated upload (no gather; the A/B
 # middle). DNIJ_RESTORE_CHECK=1: every bulk piece compared on every chip with the old path's upload (slow; device tests).
 ENV_BULK, ENV_GATHER, ENV_CHECK = "DNIJ_RESTORE_BULK", "DNIJ_RESTORE_GATHER", "DNIJ_RESTORE_CHECK"
+# DS41F-0183 deferred window work (12-03 20:0x): a restored chunk's window rings, snapshots and window export are needed only
+# by the NEXT computed chunk and by the burst's seal -- tt-d-gen migrates the window rows (the first row_base rows of a
+# layer, below the stream floor) ONCE, at finish_burst (engine/src/kv_manager_clients/kvm_client.cpp finish_burst +
+# stream_floor, DS41F-0161), and a restored chunk is never a burst's last chunk. A next restored chunk at its end rewrites
+# the same rows (full 5,120-token chunks end on a multiple of 256: the same export ring rows, the whole 192-row private
+# ring, all 128 snapshot rows), so its window work is dropped; anything else on the slot materializes it first.
+# DNIJ_RESTORE_DEFER=0: the window work on every restored chunk (lean restore 3).
+ENV_DEFER = "DNIJ_RESTORE_DEFER"
 
 
 def _flag(name: str, default: str) -> bool:
@@ -122,6 +130,8 @@ class HostPrefix:
         self.capture = None
         self.failed = set()
         self.active_end = {}
+        self.pending = {}  # slot -> the last restored chunk's deferred window work (ENV_DEFER)
+        self.deferred = {"dropped": 0, "materialized": 0}
 
     def bind(self, kv):
         # Identity is the live runtime + allocation, not a path or a guessed model name. No persistent/shared cache.
@@ -131,13 +141,46 @@ class HostPrefix:
             self.reused.clear()
             self.failed.clear()
             self.active_end.clear()
+            self.pending.clear()
             self.store = ChunkStore(self.budget, tip_budget_bytes=0, tag="dnij-host-prefix")
+
+    def flush(self, slot) -> None:
+        """Materialize the slot's deferred window work, if any (before anything but a contiguous restore touches it)."""
+        pend = self.pending.pop(slot, None)
+        if pend is not None:
+            self._materialize(slot, pend)
+
+    def _materialize(self, slot, pend) -> None:
+        rt = self.rt
+        kv, end, wparts = pend["kv"], pend["end"], pend["parts"]
+        st = rt.inner.state(kv.their, slot)
+        wins = [i for i in rt.layer_ids if i not in rt.decoder_set]
+        dev = self._bulk(st, wparts, 0, wins, end, entries=False) if _flag(ENV_BULK, "1") else None
+        xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
+        try:
+            for k, i in enumerate(wins):
+                c = st.window[i]
+                c.truncate(None)
+                if dev is not None:
+                    c.load_host(wparts[k], end - 192, up=dev.pop(k))
+                else:
+                    c.load_host(wparts[k], end - 192)
+            if xw:
+                rt._export_windows_restored(st, slot, end, kv.export, xw)
+            else:
+                rt._export_windows(st, slot, end, True, False, kv.export)
+        finally:
+            for t in [*xw.values(), *(dev or {}).values()]:
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+        self.deferred["materialized"] += 1
 
     def source(self, layer, kind, rows):
         if self.capture is not None:
             self.capture[layer, kind] = ttnn.to_torch(ttnn.get_device_tensors(rows)[0]).clone()
 
     def abort(self, slot):
+        self.pending.pop(slot, None)
         self.failed.add(slot)
         self.chain.pop(slot, None)
         self.reused.pop(slot, None)
@@ -174,6 +217,7 @@ class HostPrefix:
             and end < rt.max_seq_len - rt.chunk_size
         )
         if not eligible:
+            self.flush(slot)
             rt._compute(inp, kv, slot, start, end, last, burst_last)
             return False
         _, parent, stamp = prev
@@ -184,6 +228,7 @@ class HostPrefix:
         entry = self.store.get(h)
         if entry is not None and (entry.parent != parent or entry.start != start or not torch.equal(entry.tokens, ids)):
             # Hash collision or corrupt metadata. Compute without admitting descendants.
+            self.flush(slot)
             rt._compute(inp, kv, slot, start, end, last, burst_last)
             return False
         hit = entry is not None and self.reused.get(slot) == start
@@ -194,6 +239,7 @@ class HostPrefix:
                 self.reused[slot] = end
             else:
                 self.capture = {} if entry is None and self.store.no_chunks is None else None
+                self.flush(slot)
                 rt._compute(inp, kv, slot, start, end, last, burst_last)
                 if self.capture is not None:
                     st = rt.inner.state(kv.their, slot)
@@ -221,7 +267,7 @@ class HostPrefix:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.rt.mesh_device),
         )
 
-    def _export_carries(self, parts, nkv, wins):
+    def _export_carries(self, parts, nkv, wins, entries=True, windows=True):
         """DS41F-0183 lean restore 2: the window export's input for each restored window layer, prepared on the host --
         the record's ring rows [end - 128, end) (natural order, ``_ring_natural``'s last 128 rows) are exactly the 128-row
         carry the export reads back from their snapshot after ``write_snapshot``. swa layers: the carry as is, key
@@ -236,9 +282,8 @@ class HostPrefix:
         if not cp2_split():
             return []
         out = []
-        xe_on, xw_on = _flag("DNIJ_RESTORE_XE", "1"), _flag(
-            "DNIJ_RESTORE_XW", "1"
-        )  # (bisect switches for lean 3 / lean 2)
+        xe_on = _flag("DNIJ_RESTORE_XE", "1") and entries  # (bisect switch for lean 3)
+        xw_on = _flag("DNIJ_RESTORE_XW", "1") and windows  # (bisect switch for lean 2)
         for j, i in enumerate(
             rt.sources if xe_on else []
         ):  # lean restore 3: each source's entry rows, chip-major halves
@@ -260,7 +305,7 @@ class HostPrefix:
                 out += [(("xc", i, 0), halves[0].contiguous()), (("xc", i, 1), halves[1].contiguous())]
         return out
 
-    def _bulk(self, st, parts, nkv, wins, end) -> dict:
+    def _bulk(self, st, parts, nkv, wins, end, entries=True) -> dict:
         """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
         pieces keep their shape; a window piece becomes its ring's ``ring_upload_rows`` arrangement [1, 1, RING, 512].
         """
@@ -276,7 +321,7 @@ class HostPrefix:
             if h.dtype != torch.bfloat16:  # (records hold bf16 rows: _ring_natural / the writer taps' bf16 rows_rm)
                 raise ValueError(f"host prefix: piece {k} is {h.dtype}; the bulk batch is bf16")
             groups.setdefault(int(h.shape[-1]), []).append((k, h, shape))
-        for key, rows in self._export_carries(parts, nkv, wins):
+        for key, rows in self._export_carries(parts, nkv, wins, entries=entries, windows=len(parts) > nkv):
             groups.setdefault(int(rows.shape[-1]), []).append((key, rows, (1, 1) + tuple(rows.shape)))
         check = _flag(ENV_CHECK, "0")
         dev = {}
@@ -321,14 +366,26 @@ class HostPrefix:
         wins = [i for i in rt.layer_ids if i not in rt.decoder_set]
         if len(parts) != nkv + len(wins):
             raise ValueError(f"host prefix: a record of {len(parts)} pieces, the model needs {nkv} + {len(wins)}")
-        dev = self._bulk(st, parts, nkv, wins, end) if _flag(ENV_BULK, "1") else None
+        defer = _flag(ENV_DEFER, "1")
+        pend = self.pending.pop(slot, None)
+        if pend is not None:
+            if pend["end"] == start and defer:
+                self.deferred["dropped"] += 1  # (this chunk's window work, now or deferred, rewrites the same rows)
+            else:
+                self._materialize(slot, pend)
+        if defer:  # the window pieces wait in host memory (copied: the store may reuse the record's arena slot)
+            self.pending[slot] = {"kv": kv, "end": end, "parts": [p.clone() for p in parts[nkv:]]}
+        kparts = parts[:nkv] if defer else parts
+        dev = self._bulk(st, kparts, nkv, wins, end) if _flag(ENV_BULK, "1") else None
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
         xe = {}
         for key in [key for key in xw if key[0] == "xe"]:
             xe.setdefault(key[1], [None, None])[key[2]] = xw.pop(key)
         try:
-            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe)
-            if xw:
+            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe, defer)
+            if defer:
+                pass  # (window rings, snapshots and the window export: self.pending[slot])
+            elif xw:
                 rt._export_windows_restored(st, slot, end, kv.export, xw)
             else:
                 rt._export_windows(st, slot, end, True, False, kv.export)
@@ -337,7 +394,7 @@ class HostPrefix:
                 if t is not None and t.is_allocated():
                     ttnn.deallocate(t)
 
-    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None):
+    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None, defer=False):
         from .runtime import _Chunk
 
         try:
@@ -365,6 +422,8 @@ class HostPrefix:
                 c = st.window[i]
                 if i in rt.decoder_set:
                     c.skip(start, end)
+                elif defer:
+                    k += 1  # (its ring load waits in self.pending)
                 else:
                     c.truncate(None)
                     if dev is not None:

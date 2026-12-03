@@ -442,6 +442,7 @@ class DnijPortRuntime:
                 raise ValueError(f"slot word {int(slot_id):#x} -> slot {slot}, not in [0, {self.num_users})")
             if end <= start:
                 if self.host_prefix is not None:
+                    self.host_prefix.flush(slot)  # (a deferred restored chunk's window work, before the slot moves on)
                     self.host_prefix.chain.pop(slot, None)
                     prior = self.host_prefix.active_end.pop(slot, None)
                     if start == 0 or prior != start:

@@ -176,3 +176,34 @@ def test_window_cache_methods_are_unique():
             seen[node.name] = names
     assert set(seen) == {"TtWindowCache", "WindowRing"}
     assert "ring_upload_rows" in seen["TtWindowCache"] and "ring_host" in seen["TtWindowCache"]
+
+
+def test_deferred_window_work(monkeypatch):
+    """DS41F-0183 deferral: a restored chunk's ring loads / window export wait; the next contiguous restore drops them (it
+    rewrites the same rows), the next computed chunk materializes the last one first -- once per layer, from the LAST
+    restored chunk's rows. DNIJ_RESTORE_DEFER=0 loads every restored chunk's rings."""
+    from dnij_two_turn import two_turn
+
+    for defer, loads_per_layer in (("1", 1), ("0", 2)):
+        monkeypatch.setenv("DNIJ_RESTORE_DEFER", defer)
+        rt, kv, acks, reports = build(monkeypatch, budget=128)
+        loads = []
+        orig = FakeWindow.load_host
+
+        def counting(self, rows, lo, up=None, _orig=orig):
+            loads.append((self.layer, lo))
+            return _orig(self, rows, lo, up) if up is not None else _orig(self, rows, lo)
+
+        monkeypatch.setattr(FakeWindow, "load_host", counting, raising=False)
+        a, b = two_turn()
+        for ids in (a, b):
+            for start in range(0, 2 * CHUNK, CHUNK):  # two full chunks, then a computed tail
+                send(rt, kv, ids[start : start + CHUNK], start, 0)
+            send(rt, kv, ids[2 * CHUNK : 2 * CHUNK + 2688], 2 * CHUNK, D28 | L30)
+        hp = rt.host_prefix
+        assert rt.chunks["restored"] == 2 and not hp.pending
+        layers = {layer for layer, _ in loads}
+        assert layers and all(sum(1 for x, _ in loads if x == layer) == loads_per_layer for layer in layers)
+        if defer == "1":
+            assert hp.deferred == {"dropped": 1, "materialized": 1}
+            assert {lo for _, lo in loads} == {2 * CHUNK - 192}  # the last restored chunk's ring, loaded once
