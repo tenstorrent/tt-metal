@@ -146,3 +146,19 @@ Notes at least every 2 h (D: note 12:06 PST). o479 progress every 2 h with evide
 - Left as a `continue:` follow-up: portrait and square at 4, 8, 15 s (two more jobs = the cap's last two) and 7, 9,
   11-14 s (CPU-tested only). Not on sulphur's list until rows exist.
 - Final hand-off: result.json in runs/<current run>/ with message lines C: S: T: Q: F: W: N: X:, cells, self_check.
+
+## Post job (launched 14:27 PST 12-03) - the wake only reads its outputs
+
+- `tt-project/t1253/post1253.sh 1796342700` runs detached as `post1253` (rc file
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/4611/post1253.rc`, log beside it). Root commit 139bd9bc3ea9.
+- When chain c has ended with rc 0 it runs measure1253.py with stage2.json once (marker
+  `/home/smarton/fasth3/data/t1253/out/stage2.tried`), writing `out/stage2-rows.json`, `out/stage2-block.txt`,
+  `out/stage2-measure.err`, and first.py on the six exports into `out/stage2-first.txt`. The same for chain d and
+  stage 3 (`stage3-*`). It ends when both were tried, or stage 2 was and 16:05 PST has passed.
+- Broker line at 14:26 PST: 516 (quad) running, then 518, 519 (FastH3 tasks 1271, 1267), 520 (ours, stage 2),
+  521 (sulphur), 522 (ours, stage 3). Estimate: 520 ends about 15:08 PST, 522 about 15:40 PST.
+- On the wake: `tail -n 5` of post1253.log, c.results, d.results, c.done, d.done; then the stage blocks
+  (`sed -n` by range), `out/stage*-first.txt`, the records' log lines and cache misses, the crop sheets; append
+  stage 2 and stage 3 to TABLE-SHAPES.txt (form of stage 1), notes (landed-style shapes note, sulphur, notify),
+  delete the stages' .yuv files by literal path, `ttp obligation progress o479` (due by 16:20 PST).
+- If a stage was not measured (chain rc not 0): last 20 log lines and first error line of its job before naming a cause.
