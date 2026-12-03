@@ -33,6 +33,11 @@ WARM = int(os.environ.get("TR_WARM", "3"))
 RUNS = int(os.environ.get("TR_RUNS", "5"))
 SETTLE = 2
 REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
+# TR_CARRY: where a gate chunk's window carry comes from. "ring" (default): steady_state(None) before every chunk, so the
+# carry is read from the ring at (start - 128) mod 192 (attention._ring_carry: direct slice offsets, a start-mod-192 graph
+# bucket). "kept": the gate chunk keeps the predecessor's tail (rtail_end == start, as consecutive chunks of one request
+# run in serving): no ring read in the captured chunk.
+CARRY = os.environ.get("TR_CARRY", "ring")
 OUT = os.environ.get("PT_OUT", "/tmp")
 MESH = (4, 8)
 
@@ -104,12 +109,14 @@ def test_pone_trace2(mesh_device, device_params):
     native = bool(getattr(model, "_engram_share", None))  # PONE_P_TRACE=1 + HOST_HIDE: load-time Engram inputs
     trace_safe = settings.get("TRACE_SAFE") == "on" and hasattr(model, "end_chunk")
     hdr["trace_safe"] = trace_safe
+    hdr["carry"] = CARRY
 
     def prepare(s, prev=False):
         """host half of a chunk at s: begin_chunk (Engram rows + chunk scalars); without the load-time Engram inputs
         the rows are taken out of the model (and cloned from FIXED copies inside the capture). ``prev``: s is the
         predecessor chunk of a gate start (its own tokens; a request start there: the window truncated at s)"""
-        model.steady_state(None)  # (the normal path: the carry from the ring the predecessor chunk wrote)
+        if prev or CARRY != "kept":
+            model.steady_state(None)  # (the normal path: the carry from the ring the predecessor chunk wrote)
         if prev:
             model.begin_chunk(toks_prev[s + chunk], s, last=False, replay=True)
         else:
