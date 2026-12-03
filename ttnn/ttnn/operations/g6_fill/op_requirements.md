@@ -74,3 +74,18 @@ The 2:1 cadence would put a perf refinement after the generality refinements. No
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
 
 **Outcome**: landed. SUPPORTED widened to dtype {float32, int32, bfloat16, uint32, uint16}, alignment += tile_aligned, new placement axis {dram_interleaved, l1_interleaved}, any rank; output_tensor optional, memory_config accepted. New regime R3 (whole tiles) and multi-page R2 in the same writer kernel. `test_g6_fill_ttnn_calls.py` 85/85 bit-equal with ttnn.fill (values, shape, padded shape, dtype, layout, memory config, topology); ttnn's own fill tests under a ttnn.fill -> g6_fill shim: 69/69 pass, 142 calls, 0 refused; golden 19/19; unit dir green. Fallback deleted. A/B (device kernel ns, g6 vs stock): every case faster than stock, none tie or lose; production [512] 574 vs 1337 (576 before this change). Sharded placements are not taken (no ttnn fill test uses them) and are refused as UnsupportedAxisValue.
+
+
+### [x] Refinement 2b — g6_fill answers every ttnn.fill call itself (no native fallback) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 2 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (responsible cells 18/19). A prior-passing cell that failed, hung, or never ran (suite hung before reaching it) is a regression.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: root cause was the new `placement` INPUT_TAGGERS axis. It appended `-placement=dram_interleaved` to every golden test id, so the golden conftest's `_NO_EVAL_CAPTURE_TESTS` entry for `loose6` (keyed by the old id) stopped matching. Under the harness's `EVAL_CAPTURE_L1=1`, the program cache was then cleared and the test's trace capture hit `Cannot load new binaries during trace capture`. Placement is not a TARGET axis, so it is now gated in `validate()` against `SUPPORTED_PLACEMENTS` (same UnsupportedAxisValue refusal) instead of being a tagger axis. Golden ids are back to the phase-0 form. Full golden suite 19/19 under plain pytest with `EVAL_CAPTURE_L1=1` + `eval.metrics_plugin`; unit dir 175 passed.

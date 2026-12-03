@@ -80,3 +80,15 @@
   - Tracy tools are not built in this checkout (`--profile` fails), so the A/B uses the device profiler read back directly.
   - Sharded placements are not taken, because no ttnn fill test uses them. They are refused with UnsupportedAxisValue and are a possible future placement value.
 - Tests added: `test_g6_fill_ttnn_calls.py` (85 replayed call forms, compared with ttnn.fill) and `test_g6_fill_ab_stock.py` (A/B correctness + profiler layout). In `test_g6_fill.py::test_refused_tensors`, the refusals of rank 2, bfloat16, L1, output None and a differing output placement are dropped, because these are supported now. Mismatched output shape, dtype and layout and host tensors are still refused.
+
+## Refinement 2b — g6_fill answers every ttnn.fill call itself (debug: fix gate violations)
+- Date: 2026-12-03
+- What was done: The gate's regression was `test_op_loose[loose6-…]` failing with `TT_FATAL: Cannot load new binaries during trace capture`.
+  - Refinement 2 added `placement` as an INPUT_TAGGERS axis. That appended `-placement=dram_interleaved` to every golden test id.
+  - The golden conftest's `_NO_EVAL_CAPTURE_TESTS` names `loose6` by its old id. That id stopped matching, so the harness's L1 graph capture (`EVAL_CAPTURE_L1=1`) cleared the program cache inside the trace-capturing test.
+  - Fix: placement is not a TARGET axis in `feature_spec.py`, so it is no longer a tagger/SUPPORTED axis. `validate()` checks the output placement against the new `SUPPORTED_PLACEMENTS` (dram/l1 interleaved) and raises the same `UnsupportedAxisValue`. What is supported is unchanged.
+  - Reused: `_placement`, `_scenario`, validate's refusal path. Added: `SUPPORTED_PLACEMENTS`.
+- Accuracy achieved: bit-exact (unchanged).
+- Golden test progress: 19/19 (full suite), both with run_safe_pytest and with the gate's conditions (`--no-precompile`, `EVAL_CAPTURE_L1=1`, `-p eval.metrics_plugin`). Test ids are again the phase-0 ids.
+- Issues encountered: `run_safe_pytest.sh`'s precompile pass sets `UP_FRONT_COLLECT=1`, which disables the L1 capture, so the failure only reproduces with `--no-precompile`.
+- Tests added: none (unit dir 175 passed).

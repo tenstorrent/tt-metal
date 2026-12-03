@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"eval/golden_tests/g6_fill (19/19, EVAL_CAPTURE_L1=1 no-precompile) + unit dir 175","fix":"placement axis moved from INPUT_TAGGERS/SUPPORTED to validate() SUPPORTED_PLACEMENTS so golden ids match conftest exemption","ts":"2026-12-03T23:46:39+01:00"}

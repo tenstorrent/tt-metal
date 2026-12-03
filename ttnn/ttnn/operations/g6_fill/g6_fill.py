@@ -36,7 +36,9 @@ _FLOAT32_MANTISSA_BITS = 24
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS. `inputs` is (scenario,), a dict with "shape", "dtype", "layout",
 # "fill_value" and optionally "placement" (the output's; DRAM interleaved when absent, as in
-# every production call).
+# every production call). Placement is deliberately NOT a tagger axis: feature_spec.TARGET has no
+# placement axis, and a tagger would add "-placement=..." to every golden test id (the golden
+# conftest names tests by id). It is gated in validate() against SUPPORTED_PLACEMENTS instead.
 # ---------------------------------------------------------------------------
 
 
@@ -58,7 +60,7 @@ def tag_alignment(inputs, axes):
     return "h_non_aligned" if h % 32 else "tile_aligned"
 
 
-def tag_placement(inputs, axes):
+def scenario_placement(inputs):
     return inputs[0].get("placement", "dram_interleaved")
 
 
@@ -66,7 +68,6 @@ INPUT_TAGGERS = {
     "dtype": tag_dtype,
     "layout": tag_layout,
     "alignment": tag_alignment,
-    "placement": tag_placement,
 }
 
 
@@ -78,8 +79,11 @@ SUPPORTED = {
     "dtype": [ttnn.float32, ttnn.int32, ttnn.bfloat16, ttnn.uint32, ttnn.uint16],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "alignment": ["w_non_aligned", "h_non_aligned", "tile_aligned"],
-    "placement": ["dram_interleaved", "l1_interleaved"],
 }
+
+# Output placement (buffer type + memory layout). Not a golden axis (see INPUT_TAGGERS); checked by
+# validate() with the same UnsupportedAxisValue refusal as a SUPPORTED axis.
+SUPPORTED_PLACEMENTS = ["dram_interleaved", "l1_interleaved"]
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +206,9 @@ def validate(input_tensor, fill_value, output_tensor=None, memory_config=None):
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"g6_fill: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+    placement = scenario_placement(inputs)
+    if placement not in SUPPORTED_PLACEMENTS:
+        raise UnsupportedAxisValue(f"g6_fill: placement={placement!r} not in SUPPORTED {SUPPORTED_PLACEMENTS}")
 
     for excluded in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in excluded.items()):
