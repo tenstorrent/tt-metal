@@ -27,54 +27,58 @@ in each stage; the card's ComfyUI loop holds it the same way (comfy_extras_nodes
 card's recipe likely has the sink too (assumption: no ComfyUI render exists).
 Saved files cannot separate small-pass LCM, the refine-start renoise and refine-pass LCM.
 
-## K (under way: blx04 job 518 queued at 14:12 PST behind 515 sulphur and 516 quad)
+## K (job 518 read; scoring under way) -- run 4637, 14:55 PST 12-03
 Candidate (the single one): 4+2 with the Euler step in both passes = arm `2e` (two-pass keys, MINIMAX_H3_SAMPLER=euler;
-env only, no pipeline patch). Label v1td. Plan: 2p-w, 2p-c1, 2p-c2, 2e-w, 2e-c1, 2e-c2 (ex4 first+last, seed 44).
-- Chain: `ttp detach chain1271` pid 2542077; chain1271.sh state files tt-project/t1271/chain1271.{pid,state,log,
-  results,ran,done}; job 518 submitted 14:00:34 PST. Detach rc: state/runs/4621/chain1271.rc.
-- Records land in /home/smarton/fasth3/data/t1271/out/v1td/ (<name>.json, .yuv, .start.png, .aud.npy).
-- `ttp detach waitpost1271` pid 3010945 (waitpost1271.sh): waits for chain1271.rc, then runs
-  `fasth3-cpu bash tt-project/t1271/post1271.sh all` (exports to dip/k/clips, k1271.py rows -> dip/k/rows/rows-v1td.txt
-  and rows-k.json with the verdict by RULE-DIP (4), pairs and crops in dip/k/pairs, dip/k/crops). Log
-  state/runs/4621/waitpost1271.log, rc state/runs/4621/waitpost1271.rc. It queues on fasth3-cpu's lock behind vae1271
-  and ktest1271.
-- retry_when of the 14:15 PST hand-off: `ttp detach --check .../state/runs/4621/chain1271.rc` (the chain's end, not
-  the waiter's: the waiter may sit behind vae1271 on the lock). At the wake, if waitpost1271.rc is not there yet:
-  see who holds the lock (ps of pids 2711414, 2871999, 3010945); post takes about 5 min once it has the lock.
-- k1271.py dry run on task 1260's clips (one pass 4 stands in for the candidate; not a result): `ttp detach ktest1271`
-  pid 2871999, log state/runs/4621/ktest1271.log (ends "KTEST done"), output /home/smarton/fasth3/data/t1271/tmp/ktest.
-  If it failed: fix k1271.py, tp-commit, rerun `fasth3-cpu bash tt-project/t1271/post1271.sh rows` and `look`.
-- At the wake: tail waitpost1271.log; check chain1271.results / .log for warnings (sampler line, forwards) and that the
-  job did not end on a timeout; job failed -> quote its last 20 log lines and first error line; read the `verdict` line
-  of dip/k/rows/rows-v1td.txt; Read dip/k/crops/head-strip-c{1,2}.png, frame0-c*.png, last-c*.png, fur-c*-f*.png and
-  judge pair/diff videos (frames from them) for a new flash, step or blur; passes by numbers -> VBench fast dimensions
-  through fasth3-score on the 4 exports; `post1271.sh clean`; `ttp note "K: ..."`; fill TABLE-DIP.txt's K section.
-- If the rule's pulse and the post-hoc sink disagree for the candidate (the pulse is confounded), report both.
-- At most 2 jobs; no second candidate.
-- If the candidate holds: F = run the stream's two-pass split with the Euler step (MINIMAX_H3_SAMPLER=euler on the
-  two-pass keys; policy.sampler, policy.py:311-329; 0 code lines, or a per-pass default of about 10 lines).
-  Else F = 'no candidate held'.
+env only, no pipeline patch). Label v1td. blx04 job 518 (the only K job): 2p-w, 2p-c1, 2p-c2, 2e-w, 2e-c1, 2e-c2
+(ex4 first+last, seed 44), ended clean 14:44 PST, exit 0, not on a timeout; same start noise on all six clips; log:
+2p 'sampler: lcm', 2e euler; both 4 small + 2 refine forwards ("refine pass: 2 forwards from sigma 0.861").
+Records /home/smarton/fasth3/data/t1271/out/v1td/. Post-step `post1271.sh all` done (rc 0): dip/k/rows/rows-v1td.txt,
+rows-k.json, dip/k/clips (4 exports), pairs, crops.
+Numbers [4+2 LCM, 4+2 Euler]:
+- pulse (rule): c1 +1.3 / -4.7 px; c2 +4.3 / -2.7 px -> not void, candidate under 3 px on both.
+- post-hoc sink, frames 1-6: c1 14 -> 6 px; c2 21 -> 6 px. Euler c2 head shift is +6 +7 +8 +8 px at frames 6-9, so
+  up to 8 px is left just outside the window (one-pass Euler: 0-2 px).
+- flicker ratio: text 0.97 (c1), 1.01 (c2); leaves 0.99, 0.95 -> ok.
+- head hair share f2, f4, f8: c1 0.848/0.842, 0.975/0.919, 0.795/0.868; c2 0.797/0.778, 0.745/0.790, 0.774/0.912 -> ok.
+- frame 0 luma vs start picture: c1 -6.01/-6.01; c2 -5.50/-5.32 -> ok. Last frame PSNR: c1 31.33/31.12; c2
+  30.73/30.38 dB -> ok. Pair (candidate against 4+2): c1 PSNR 22.16 dB, PCC 0.915; c2 22.53 dB, PCC 0.924.
+- verdict record: "gone, if the look shows no new fault".
+Look (done 14:50 PST): head-strip-c1/c2, frame0-c1/c2, last-c1/c2, fur-c2-f8, fur-c1-f24, contact sheets
+dip/k/look/pair-c{1,2}-every22.png (every 22nd frame of both arms): no new flash, step or blur in the candidate;
+per-frame mean luma of the exports (dip/k/look/yavg-*.txt): largest frame-to-frame step 0.74 (2e c2 f1) against 0.66
+(2p c2 f1), so no flash or step. The head still sinks a little with Euler (visible in head-strip, less than LCM).
+VBench fast dims: `ttp detach vb1271` pid 973053 (started 14:50 PST), list dip/k/rows/vbench/list-fast.txt, logs
+dip/k/rows/vbench/v1td-{2p,2e}-{c1,c2}-fast.log (a `VB {json}` line each), rc state/runs/4637/vb1271.rc.
+Then: candidate not worse than 4+2 -> K holds by rule; `fasth3-cpu bash tt-project/t1271/post1271.sh clean`;
+`ttp note "K: ..."` with the pulse verdict and the post-hoc sink both; fill TABLE-DIP.txt's K section.
+F if K holds: run the stream's two-pass split with the Euler step (MINIMAX_H3_SAMPLER=euler on the two-pass keys;
+policy.sampler, policy.py:311-329; 0 code lines, or a per-pass default of about 10 lines); say that 6-8 px of sink is
+left. Else 'no candidate held'. At most 2 jobs; no second candidate.
 
-## D (T and G done; V under way)
+## D (T and G done; V: first picture done whole frame, joins under way on a window)
 - join1271.py -> dip/join-noV.txt, dip/rows-join.json. Joins 2-4 mean, grey levels: 4+2: T -5.36, G -0.03;
   one pass 4: T -7.32, G -0.06. The driver's frame grab adds nothing. A grab of the same last frame from the export
   with ffmpeg's plain flags would be about 1.2 grey levels darker than the driver's png (accurate flags: +0.02..+0.07).
 - V: vae1271.py (authors' diffusers VAE on CPU fp32; a single latent frame cannot be decoded, so the keyframe latent is
-  repeated to 3 latent frames, a still; say so in D's line). First try failed on that (dip/vae/vae1271.try1.log).
-  Second run: `ttp detach vae1271` pid 2711414 (started 14:05 PST; no row after 8 min), log
-  state/runs/4621/vae1271.log, rc state/runs/4621/vae1271.rc, rows dip/vae/rows-vae.json (rewritten per picture;
-  order: ex4-first, 4+2 c2 c3 c4, one pass 4 c2 c3 c4). If it still runs when K is read and holds the lock: it may be
-  stopped by its pid once the rows it has cover at least one join per arm; say which joins V covers.
-- Then: `fasth3-cpu python_env/bin/python -I tt-project/t1271/join1271.py > dip/join.txt` gives T = G + V + R
-  (join1271.py prints the arm mean only when all three joins have V); `ttp note "D: ..."`; fill TABLE-DIP.txt's D row.
+  repeated to 3 latent frames, a still; say so in D's line). The whole-frame run took 33 min a picture and held the
+  CPU lock: stopped by its pgid at 14:45 PST after the first picture; its decode is saved as
+  dip/vae/rows-vae-ex4-first.png: V whole frame -2.96 grey levels (head window -2.75; window 96,240,672,384: -2.42;
+  PSNR 33.07 dB). So clip 1: 4+2: T -6.01 = V -2.96 + R -3.05; one pass 4: T -7.97 = V -2.96 + R -5.01.
+- Joins: `ttp detach vaecrop1271` pid/pgid 805596 (started 14:47 PST), VAE1271_CROP=96,240,672,384, rows
+  dip/vae/rows-vaecrop.json (rewritten per picture; order ex4-first with sampled and mode arms, 4+2 c2, 1p4 c2,
+  4+2 c3, 1p4 c3, 4+2 c4, 1p4 c4), log state/runs/4637/vaecrop1271.log, rc state/runs/4637/vaecrop1271.rc. It may be
+  stopped by its pgid once it has ex4-first plus c2 of each arm; say which joins V covers.
+- Then: `fasth3-cpu python_env/bin/python -I tt-project/t1271/joinwin1271.py > dip/joinwin.txt` (T, G, V, R on the
+  whole frame, the window and the head window; checks the window run against the whole-frame decode);
+  `ttp note "D: ..."`; fill TABLE-DIP.txt's D row.
 
 ## Left
 - dip/TABLE-DIP.txt is written with P, C, the card's recipe beside the arms and D's T and G; K section and D's V, R
   are to fill in.
 - F; the note to sulphur (P, K, D in plain words, ends '[Authored by AI]', at most 4000 chars; its id = N; include the
   hint that a plain-flag ffmpeg grab of a last frame is 1.2 grey levels darker than an accurate one).
-- Obligation o379: progress recorded 13:48 and 14:08 PST (next by 16:05 PST); receipt only once the deliverable is
-  checked.
+- Obligation o379: progress recorded 13:48, 14:08 and about 14:47 PST (next by 16:45 PST); receipt only once the
+  deliverable is checked.
 - Commits so far: 36cbcdb90720 (scripts and drivers), 855b7f244ceb (notes). tp-commit --check must list none of
   t1271 at the hand-off.
 - result.json in the wake's own $TTP_RUN_DIR: message lines P, C, K, D, F, N, W; cells rule, p-saved, code-read,

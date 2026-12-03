@@ -9,6 +9,7 @@ repeated to STILL latent frames (a still clip) and frame 0 of the decode is read
 posterior's mode (what the sampling adds) and frame 4 of the still (does the still drift).
 Run: fasth3-cpu <venv-ref>/bin/python -I vae1271.py <out.json> <picture.png>..."""
 import json
+import os
 import sys
 import time
 
@@ -22,6 +23,9 @@ MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)  # modular_pipeline.py:
 W601 = np.array([0.299, 0.587, 0.114], np.float32)
 HEAD = (240, 328, 224, 208)  # x, y, w, h: RULE-DIP's head window
 STILL = 3  # latent frames: the least the decoder takes
+# VAE1271_CROP="x,y,w,h": run the VAE on that window of each picture only (the whole frame took 33 min a picture on
+# 4 threads at 14:05-14:45 PST 12-03); the rows then hold the window's mean (dY) and the head window's (dY_head).
+CROP = tuple(int(v) for v in os.environ["VAE1271_CROP"].split(",")) if os.environ.get("VAE1271_CROP") else None
 
 
 def luma(rgb):
@@ -37,11 +41,16 @@ def main():
     pm, ps = torch.tensor(MEAN).view(1, -1, 1, 1, 1), torch.tensor(STD).view(1, -1, 1, 1, 1)
     rows = {}
     x, y, w, h = HEAD
+    if CROP:
+        x, y = x - CROP[0], y - CROP[1]
+        assert 0 <= x and 0 <= y and x + w <= CROP[2] and y + h <= CROP[3], "the head window must lie in the crop"
     for n, p in enumerate(pictures):
         t = time.time()
         rgb = np.asarray(Image.open(p).convert("RGB"), np.uint8)
+        if CROP:
+            rgb = np.ascontiguousarray(rgb[CROP[1]:CROP[1] + CROP[3], CROP[0]:CROP[0] + CROP[2]])
         pix = torch.from_numpy(rgb).permute(2, 0, 1)[None, :, None]  # (1, 3, 1, H, W) uint8
-        row = {"size": list(rgb.shape[:2])}
+        row = {"size": list(rgb.shape[:2]), "crop": CROP}
         with torch.no_grad():
             posterior = vae.encode((pix.float().div(255.0) - pm) / ps, return_dict=False)[0]
             arms = [("sampled", posterior.sample(generator=torch.Generator().manual_seed(42)))]
