@@ -1,0 +1,46 @@
+{
+ "how": "Boxes proposed by plants1273.py segstills (rough green mask), then checked by eye on the still frames 24, 48, ..., 242 of each arm (segcheck-<arm>-crops.png), before any residual. 'Foliage covers at least half' is judged by eye on the outline of the plant (leaves, flowers and the gaps between leaves), not by a pixel count. A plants box that fails the test is kept in the file with meets=false: it is measured for information only and is in no arm figure and no verdict. A wall box that shows a shutter, door, window, lamp, flowers or an object is set to none.",
+ "meets": {
+  "E": [
+   "120-144",
+   "144-168",
+   "168-192",
+   "192-216",
+   "216-242"
+  ],
+  "D": [
+   "168-192",
+   "192-216",
+   "216-242"
+  ],
+  "T": [
+   "192-216",
+   "216-242"
+  ],
+  "SM": [],
+  "SD": [
+   "24-48",
+   "72-96",
+   "96-120",
+   "120-144",
+   "144-168",
+   "168-192",
+   "192-216",
+   "216-242"
+  ],
+  "SA": [
+   "144-168",
+   "168-192",
+   "192-216",
+   "216-242"
+  ]
+ },
+ "arms": {
+  "E": "Sparse plants: a thin tall plant and flower pots against white wall. 24-48 fails at frame 48 (about 40%); 48-72, 72-96 fail (pots and ledge, 35-40%); 96-120 fails at frame 96 (about 44%). The five kept boxes pass narrowly (outline about half). Wall 192-216 dropped (object at the box edge), 120-144 has none.",
+  "D": "One potted bush left of the blue door, growing with the push-in: 15-45% of the box until frame 144 (fails), about half at 168, over half from 192. Walls 72-96 and 120-144 dropped (dark edge; cables, fixture and an object), 96-120 has none.",
+  "T": "Frames 48-144 show a window with shutters and one small flower box: no plants box. The potted plant between post and door is 30% at 144, about 47% at 168 (fails narrowly), over half from 192. 24-48 holds foliage at a corner only (30-35%). Wall 120-144 dropped (object at the edge), 96-120 has none.",
+  "SM": "Small pot plants and one thin climbing plant all through: no box reaches half (best 216-242, 45-50%, fails narrowly). Walls 24-48, 48-72, 72-96 dropped (shutter and hook, lamp, flower bracket).",
+  "SD": "Foliage fills the box in most segments. 48-72 fails at frame 72 (about 45%, stone column and shutter). 72-96, 120-144, 216-242 pass narrowly. Walls 72-96, 96-120, 168-192, 192-216 dropped (lamp and bracket, window, shutter); 24-48 and 48-72 have none.",
+  "SA": "Pot plants and thin vines: 24-48 to 120-144 fail (35-45%, or a window). 144-168 and 216-242 pass narrowly. Walls 24-48 to 96-120 dropped (arches, fixtures)."
+ }
+}
