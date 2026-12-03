@@ -185,10 +185,14 @@ floor is 300 G; until a file `low-seen` exists beside it). The 372 G line alone 
 it and nothing more may go, so it would wake a run every few minutes for nothing.
 
 On a wake:
-- "end of the watch": `end1229.sh` (the hand-off's `on_pass_cmd`, model-free, deletes nothing; before 12:00 PST
-  it writes nothing) reads /home and the data folder, adds an "End of the watch" section here and commits it.
-  The woken run reads that section and hands off done. If the section is missing, run
-  `bash tt-project/t1229/end1229.sh` once (about 1 min).
+- "end of the watch": no run wakes. `end1229.sh` (the hand-off's `on_pass_cmd`, model-free, deletes nothing)
+  reads /home and the data folder, adds an "End of the watch" section here, commits it and writes the task's
+  done hand-off to the daemon's `$TTP_RESULT` from `handoff-base.json` (the static part: freed figures, cells,
+  the list over 20 G). A failed reading, an uncommitted file of this task or a missing `$TTP_RESULT` makes it
+  exit non-zero, which wakes a run with its lines.
+- Before 12:00 PST `end1229.sh` changes nothing and exits 3, so the two wakes below reach a standard run.
+  A run that deletes more updates `freed_line`, the `deletes` cell and the freed metrics in
+  `handoff-base.json` and commits it.
 - "repeat step 2" (needs a standard run): out dir `p3` (`p2` is the 05:57 PST inventory; copy its
   `links-all.tsv` and `names.done` or rebuild them); open tasks into `p3/open-ids.txt` from
   `ttp task FastH3 list --all`; for each newly ended task's JIT caches, weight leaves and lossless frame dumps,
