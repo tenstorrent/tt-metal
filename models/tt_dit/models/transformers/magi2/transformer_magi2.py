@@ -521,6 +521,7 @@ class CoreMultiHeadMoE(Module):
         # fidelity instead of the fused op; None = the fused op (as before)
         self.lp_expk_fidelity = None
         self.lp_idx = False  # low precision on the expert kernel: the routing index kernels too (as lossless)
+        self.lp_expk_bf4 = False  # low precision on the expert kernel: expert weights in bfloat4_b (with bf8_experts)
         self._fused_w: list[list[ttnn.Tensor]] | None = None
         self._expk_w: tuple[ttnn.Tensor, ttnn.Tensor] | None = None  # expert kernel weights (_expk_weights)
 
@@ -588,6 +589,8 @@ class CoreMultiHeadMoE(Module):
         """The expert kernel's gate / up (interleaved, hidden-blocked) and down weights (expert_kernel.prepare_weights),
         made once (bfloat8_b with bf8_experts)."""
         dtype = ttnn.bfloat8_b if self.bf8_experts else ttnn.bfloat16
+        if self.bf8_experts and self.lp_expk_bf4:
+            dtype = ttnn.bfloat4_b
         if self._expk_w is not None and (self._expk_w[0].shape[-1] != 64 * expert_kernel.CFG["nb"]
                                          or self._expk_w[0].dtype != dtype):  # fmt: skip
             for t in self._expk_w:  # made for another hidden block size / dtype
@@ -2680,13 +2683,15 @@ class Magi2PreviewTransformer(Module):
                     bf8_hidden=get("BF8_HIDDEN", "0") == "1", sdpa_fidelity=fid("SDPA"),
                     expk_fidelity=fid("EXPK", "HiFi4") if get("EXPK", "HiFi4") != "0" else None,
                     moe_kcat=get("KCAT", "1") == "1", mm_bf8=get("MM", "0") == "1",
-                    lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1")  # fmt: skip
+                    lofi_linears=[s for s in get("LOFI", "").split("/") if s], lp_idx=get("IDX", "1") == "1",
+                    expk_bf4=get("EXPK_BF4", "0") == "1")  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
                           fused_qk=None, bf16_swiglu: bool = False, bf8_hidden: bool = False,
                           sdpa_fidelity=None, expk_fidelity=None, moe_kcat: bool = False,
-                          mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False) -> None:  # fmt: skip
+                          mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
+                          expk_bf4: bool = False) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -2708,7 +2713,8 @@ class Magi2PreviewTransformer(Module):
         `lofi_linears`: linears whose attribute name contains one of these strings at LoFi instead of `fidelity`
         (MAGI2_LP_LOFI="qkv/fc1", "/"-separated; the MoE output K-concat follows merge_linear);
         `lp_idx`: with the expert kernel, the routing index / combine_idx kernels as lossless (MAGI2_LP_IDX=1, default;
-        0 = the ttnn index ops: scatter, cumsum, untilize, ~0.6 ms more per MoE layer and sequence, job 252426).
+        0 = the ttnn index ops: scatter, cumsum, untilize, ~0.6 ms more per MoE layer and sequence, job 252426);
+        `expk_bf4`: the expert kernel's weights in bfloat4_b (MAGI2_LP_EXPK_BF4=1; bf8_weights needed).
         May be called again with other settings (bf8 weights, once set, stay bf8)."""
         dev = self.layout.mesh_device
         expert_fidelity = fidelity if expert_fidelity is None else expert_fidelity  # (LoFi is 0: no `or`)
@@ -2751,6 +2757,7 @@ class Magi2PreviewTransformer(Module):
                 mod.fused_compute = fused_cfg
                 mod.lp_expk_fidelity = expk_fidelity
                 mod.lp_idx = lp_idx
+                mod.lp_expk_bf4 = expk_bf4
             elif isinstance(mod, MultiModalityRMSNorm):
                 mod.lp_fused = fused_norm
             elif isinstance(mod, PreviewAttention):
@@ -2766,7 +2773,7 @@ class Magi2PreviewTransformer(Module):
                               "sdpa_fidelity": str(sdpa_fidelity),
                               "expk_fidelity": None if expk_fidelity is None else str(expk_fidelity),
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
-                              "lp_idx": lp_idx}  # fmt: skip
+                              "lp_idx": lp_idx, "expk_bf4": expk_bf4}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:

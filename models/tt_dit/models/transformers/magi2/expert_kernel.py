@@ -27,6 +27,7 @@ from .mhc_mix import KERNEL_DIR, TILE
 
 CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_PLAN, CB_CNT, CB_IDX, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 8, 16
 BF16_TILE, F32_TILE, BF8_TILE = TILE * TILE * 2, TILE * TILE * 4, TILE * TILE + 64
+BF4_TILE = TILE * TILE // 2 + 64  # bfloat4_b (low-precision option MAGI2_LP_EXPK_BF4)
 # nb: hidden tiles per weight block; mt: row tiles per unit (L1 bound); xrows: x tile-rows the reader may stage ahead
 CFG = {
     "nb": int(os.environ.get("MAGI2_EXPK_NB", "4")),
@@ -81,7 +82,7 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), CFG["mt"], CFG["xrows"], CFG["wcost"], CFG["il"]
     fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
-    assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b), (gu.dtype, dn.dtype)
+    assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b), (gu.dtype, dn.dtype)
     assert d % TILE == 0 and inter % (TILE * nb) == 0
     device = x_rm.device()
     y = ttnn.allocate_tensor_on_device(ttnn.Shape([groups * n, d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
@@ -335,7 +336,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
 def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il, fidelity):
     x_rm, x_row_index, counts, gu, dn, y = io
     wdt = gu.dtype
-    w_tile = BF8_TILE if wdt == ttnn.bfloat8_b else BF16_TILE
+    w_tile = {ttnn.bfloat8_b: BF8_TILE, ttnn.bfloat4_b: BF4_TILE}.get(wdt, BF16_TILE)
     device = x_rm.device()
     grid = device.compute_with_storage_grid_size()
     ncores = grid.x * grid.y
