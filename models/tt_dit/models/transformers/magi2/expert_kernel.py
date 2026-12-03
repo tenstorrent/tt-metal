@@ -44,7 +44,8 @@ CFG = {
     "actmath": int(os.environ.get("MAGI2_EXPK_ACTMATH", "0")),  # 1: SwiGLU on the math thread (not the pack thread)
     # k > 0: the deal picks weight cost 0 or wcost per call by k * (most row tiles on a core) + units (experts_plan)
     "wauto": int(os.environ.get("MAGI2_EXPK_WAUTO", "0")),
-    "gallop": int(os.environ.get("MAGI2_EXPK_GALLOP", "0")),  # 1: the deal's budget search gallops up from its bound  # 1: the deal's neighbour cores spread over the grid
+    "gallop": int(os.environ.get("MAGI2_EXPK_GALLOP", "0")),  # 1: the deal's budget search gallops up from its bound
+    "cpipe": int(os.environ.get("MAGI2_EXPK_CPIPE", "0")),  # 1: combine_idx with the pipelined reader (same values)  # 1: the deal's neighbour cores spread over the grid
     "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
@@ -307,7 +308,8 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, t_rows, d]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, wl, cnt, ltab, out]
-    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, _layouts(io))
+    pipe = cfg()["cpipe"]
+    key = ("combine_idx", id(device), y.shape[0], d, hl, n, p, slots, pipe, _layouts(io))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -315,6 +317,8 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         _, cores = _plan(total, grid)
         defines = _work_defines(total, grid) + [("EX_SLOTS", str(slots)), ("IX_T", str(n // TILE)),
                                                 ("IX_P", str(p)), ("IX_N", str(n))]  # fmt: skip
+        reader_src = "reader_combine_idx2.cpp" if pipe else "reader_combine_idx.cpp"
+        xrm_pages = (2 if pipe else 1) * slots * dt  # pipelined: the reader runs a token tile ahead
 
         def cb(index, pages, dtype, page):
             return ttnn.CBDescriptor(
@@ -324,8 +328,10 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
             )
 
         scr = F32_TILE + 2 * 128 + d * 2 + 2 * 32 * slots * 4 + p * 128 + 128
+        if pipe:
+            scr = 2 * (F32_TILE + 128) + d * 2 + 2 * 32 * slots * 4 + p * 128 + 128
         cbs = [
-            cb(CC_XRM, slots * dt, ttnn.bfloat16, BF16_TILE),
+            cb(CC_XRM, xrm_pages, ttnn.bfloat16, BF16_TILE),
             cb(CC_W, 2 * slots, ttnn.float32, F32_TILE),
             cb(CC_META, 2, ttnn.uint32, 64),
             cb(CC_SCR, 1, ttnn.uint32, (scr + 63) // 64 * 64),
@@ -338,7 +344,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         compute_ct = [CC_XRM, CC_W, CC_META, CC_X, CC_OUT, dt]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         kernels = [
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_combine_idx.cpp"), core_ranges=cores,
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, reader_src), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor(), defines=defines),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,

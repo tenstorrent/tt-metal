@@ -492,6 +492,12 @@ def test_expert_kernel_time(mesh_device):
                     logger.info(f"EXPERT KERNEL stamps [{spec}]: "
                                 f"{ {k: v for k, v in res[f'stamps[{spec}]'].items() if k != 'raw'} }")  # fmt: skip
                 o = first(core._fused_experts(x_all, wl, mask)).flatten()
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.time()
+                for _ in range(10):  # the whole routed part (routing index, rows, combine), as in the model
+                    core._fused_experts(x_all, wl, mask)
+                ttnn.synchronize_device(mesh_device)
+                res[f"full_ms[{spec}]"] = round((time.time() - t0) * 100, 3)
                 res[f"pcc_vs_off[{spec}]"] = round(torch.corrcoef(torch.stack([o, b]))[0, 1].item(), 8)
                 res[f"maxdiff_vs_kernel[{spec}]"] = (o - outs[True].flatten()).abs().max().item()  # vs default CFG
             except Exception as ex:  # noqa: BLE001 - e.g. L1 too small for a configuration
