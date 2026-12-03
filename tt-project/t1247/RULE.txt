@@ -1,0 +1,108 @@
+RULE for task #1247 (chained LightX2V stream that changes scene: one tone reference per scene, chosen by what the frame
+shows), written 09:30 PST 2026-12-03, before any number or frame of this task was read (read so far: the earlier tasks'
+rules, records and code). RULE.txt, RULE-TONE.txt (/home/smarton/fasth3/private/lx-chain-runaway), RULE-EXT.txt (task
+#1226) and RULE-1244.txt (task #1244) are not changed; this is read beside them. It is not rewritten after the CPU step
+or a clip is opened; a later remark goes below the last line, dated.
+
+Order (message id 2747, the user's words): "find the smallest change that keeps a chained LightX2V stream's detail level
+over 8 clips without making a single clip visibly soft."
+
+THE TWO ARMS (one of them is rendered, never both). Both keep the rest of task #1226's pick (mlev085): only the
+conditioning picture of a fed-back frame is treated, the frame-0 pin stays the picture as sent, and after the tone step
+the detail is levelled to 0.85 of the stream's first picture's (sigma 3; it only lowers). The levelling target is not
+made per scene: that would be a second change.
+  P. per-scene reference (driver arm mslev085). Kept along a stream: a list of scenes, each with one tone reference (a
+     picture as sent, untreated). Scene 1's reference is the stream's first picture. For a fed-back frame x: its score
+     for a scene is the Pearson correlation of small grey thumbnails (the chooser, below). Best score at or above the
+     threshold T: x belongs to that scene and gets the pick's full tone match (luma mean, spread, saturation;
+     match_tone unchanged) to that scene's reference. Best score under T: x opens a new scene, x as sent is its
+     reference, and x gets no tone match on this hop.
+  G. reset when far, as a guard (driver arm mrlev085; (b2) of task #1244, follow-up 11119): if the full match to the
+     current reference would need more than a mean offset of 5 levels or a luma or colour gain outside 0.9 .. 1.1, no
+     tone match on this hop and x as sent becomes the reference; else the full match to the current reference. The
+     first reference is the stream's first picture.
+
+a. HOW A STEP IS JUDGED THAT MOVES A PICTURE TO UNDO DRIFT INSIDE ONE SCENE
+Task #1244's band check F1 (the fed picture stays inside clause (g)'s bands of the frame as fed back) is not applied
+to a move toward a reference of the same scene. Reason, from the records: the same-scene drift on ex6 is itself 1.06
+to 2.9 times task #1244's cap, so any step that undoes it leaves those bands, and the pick's own step leaves them on 1
+of 7 ex4 frames in a chain that passed its render read. The size of such a move is reported for every frame (offset
+in levels, luma gain, colour gain, and each as a multiple of the cap 5 / 0.9 .. 1.1) and is not a pass figure. Such a
+step is judged in two places instead:
+  a1 (CPU) its target: the reference the frame is matched to shows the same scene as the frame, by my look at the
+     stills. One frame matched to another scene's reference fails the arm: that is the pick's fault on ex6.
+  a2 (CPU) what it leaves: after the tone step the shares of pixels under 24 and over 232 are each within 3 points of
+     the scene reference's or of the frame's own as fed back. A miss is looked at in the still (the camera moves inside
+     a scene) before it is called clipping; it is reported and does not decide the go check alone.
+  a3 (render) what the model makes of it: the per-scene read of section c on the rendered chain. Only the render says
+     whether a same-scene move of that size is harmless.
+
+b. THE CPU STEP AND ITS GO CHECK (no device, no model; through fasth3-cpu)
+Frames: the 13 kept fed-back ex6 frames of task #1226 (B as served clips 1-7; C the pick clips 2-7; clip 1 is shared)
+and the 7 kept fed-back ex4 frames of task #1205's pick chain (a-k1, mlev085-k2..k7), each chain in its own order with
+its own first picture.
+Labels first: I label every one of these frames, and the two first pictures, by look at stills (what the frame shows:
+"mountains", "building", ...; "mixed" for a frame caught between two scenes), write the labels to labels.txt and
+commit it before any chooser score is computed. Who looked: an AI, at stills.
+The chooser, four forms in this order, nothing else tried:
+  c1-32: score for a scene = correlation of the frame's 32x18 grey thumbnail (PIL L, BOX resize) with the scene
+         reference's.
+  c1-16: the same at 16x9.
+  c2-32: score = the larger of the correlation with the scene's reference and with the scene's latest member, 32x18.
+  c2-16: the same at 16x9.
+For a form, with my labels as the truth: own(x) = x's score for its own scene when that scene exists already,
+other(x) = x's highest score for any other scene that exists. The form SEPARATES when the lowest own over all 20
+frames is at least 0.10 above the highest other over all 20 frames (one margin for ex4 and ex6 together: serving
+cannot know the stream). Its threshold T is the middle of that gap. Mixed frames stay out of the margin and are
+reported with what the chooser does with them; more than 2 mixed frames among the 13 ex6 frames: the check cannot be
+read and counts as not passed.
+GO (arm P is rendered) when all hold for the first form in the order that separates:
+  G1 run online with T on each chain, it gives every non-mixed frame the scene my label names (20 of 20 less mixed);
+  G2 no frame is matched to a reference of another scene (a1);
+  G3 ex4 is still the pick: all 7 ex4 frames are scene 1, and the picture P would feed is the pick's kept start
+     picture (task #1244's F2: mean luma within 1 level, spread and saturation within 1%; identical is expected);
+  G4 on ex6 it is not the pick: at least one ex6 frame gets another reference than the first picture.
+No form separates, or one of G1-G4 misses: NO GO, and arm G is rendered instead. All four forms are reported either way.
+Reported beside it, not part of GO: for each frame the move a full match to its scene's reference would make (as in
+a.), the pick's move on the same frame, and a2.
+Limit said with any result: T is fitted to these 20 frames; no stream is held out.
+
+c. HOW THE RENDERED ex6 CHAIN IS READ (8 clips, seeds 44-51, clip 1 = task #1226's lxhc-ex6_a-k1, not rendered again;
+the feed of each next start frame is B's and C's own: frame-0 pin, x264 veryfast crf 17, last frame decoded with
+ffmpeg's default conversion, so the arm differs from B in its picture step only)
+Section S of RULE-1244.txt, as written there:
+  S1 a scene label for each clip's last frame by look at its still, set before a number of the new chain is read
+     against a clause; "mixed" frames stay out of the per-scene reads and are reported.
+  S2 LEVEL: for every scene that ends at least two clips, the last such clip's D within 0.8 .. 1.25 of the first such
+     clip's D, and no clip above 1.6. Clip 8 against clip 1 is reported, not judged. A scene whose two clips are fewer
+     than 4 clips apart is a short read. No scene ends two clips: not readable, the chain cannot be said to hold.
+  S3 TONE: clause (g)'s bands (luma mean within 8 levels, spread within 10%, saturation within 10%, shares under 24
+     and over 232 within 3 points each) between the first and the last clip of every such scene.
+  S4 VISIBLY SOFT: by my look at stills (whole frame and 1:1 crops; each clip's last frame and middle frame) beside B's
+     clip of the same number (same seed; by number, the content may have moved apart). First pass, which only orders
+     the look: a clip whose mean D over frames 0-24 is under 0.8 of B's same clip's, or whose last-frame D is under
+     0.8 of the first clip of the same scene. The look decides.
+  S5 JOINS: the change across each join not over 1.5 x the as-served chain's median (ex6 limit 1.89).
+For arm P one more: S6 the scene the driver's chooser gave each fed-back frame in the render against my label of the
+same frame. A wrong one is a miss of the chooser in its own loop; the rows are read all the same.
+Measure: D = variance of the 4-neighbour Laplacian of the grey frame at 672x384 as a share of the first start
+picture's, on the client export (x264 veryfast crf 17, no sharpen, from the lossless frames). Every row carries luma
+mean and spread, saturation and the share under 24. Frame grabs for the rows use
+-vf scale=flags=accurate_rnd+full_chroma_int; B's and C's kept exports are measured again the same way and set beside
+the new chain, and each row names its conversion (the rows on record used ffmpeg's default).
+Arm P HOLDS on ex6 when S2, S3, S4, S5 and S6 all hold. Its pass line (the only case in which the note to sulphur may
+propose anything): HOLDS on ex6 and G3. Even then it is one chain with 4 clips a scene, a short read, and said so.
+If arm P does not hold, the pick is none; arm G is not rendered after it (one chain only).
+
+d. THE GUARD'S PASS LINE (only if arm G is the rendered chain)
+G passes when (d1) no ex6 clip is visibly soft beside the as-served chain B's clip of the same number, by the look of
+S4, and (d2) ex4 is unchanged: task #1244's record that reset when far feeds the pick's start picture on 7 of 7 kept
+ex4 frames (identical); that CPU arm is cited, not run again. S2, S3 and S5 of the guard's chain are reported as rows
+beside B and C and are not part of the pass line.
+The guard is not a remedy for the runaway on such streams: on the kept ex6 frames it does no tone match on 11 of 13
+hops, so a pass says the pick with the guard does no harm when the scene changes, not that it keeps such a stream
+level. No claim of a remedy on scene-changing streams is made from arm G, whatever its rows show.
+
+A miss is reported with its numbers, never rounded into a pass. An AI reads stills; nobody watches the motion, and
+every look says so. One chain only: at most 4 blx04 jobs and 40 box-minutes; if neither arm can be rendered inside
+them, the CPU step is what is handed off.
