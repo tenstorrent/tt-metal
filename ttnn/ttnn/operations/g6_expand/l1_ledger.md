@@ -6,6 +6,7 @@ Schema and audits: `.claude/references/l1-footprint-discipline.md`. Blocking dec
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_bcast_tiles` | `bcast_depth * col_block`, `col_block = min(max_cols_per_core, COL_BLOCK_CAP)` | `col_block` pages while a block is fetched (all of the block's row-0 fetches in flight under one barrier); `bcast_depth * col_block` when block k+1 is fetched while block k drains (only if `num_col_blocks_max > 1`) | `{image: streams → folded into col, col (wt): spans → col_block, ht: streams → one page serves the whole segment, tile rows (32): spans → whole tile, tile cols (32): spans → whole tile, grid: n/a}` | Float16_b (bf16 bytes; dataflow-only payload, never through DEST — no `fp32_dest_acc_en` exists for this op) | reader | writer | whole program | Only CB of the op. The fetch destination, the replicate target and the write source are the **same slot** (fetch lands in place, replicate in place, write reads it in place) — no staging CB and no output CB exist to share with. Capacity = live set (depth 2 only when there are ≥ 2 blocks to overlap) |
+| `cb_generic_pages` (regime RG, Refinement 4; CB index 0 of RG's own program) | `2 * block`, `block = max(1, min(max_segments_per_core, GENERIC_BLOCK_BYTES // slot_bytes))` | `block` slots while a block's source reads are in flight (one barrier); 2 blocks when block k+1 is fetched + built while block k is written | `{expanded page dims: streams → one slot serves the whole segment, other page dims: spans → block, tile/stick contents: spans → whole page}` | input dtype bytes (dataflow-only payload) | reader | writer | whole program | Only CB of RG. Fetch destination, in-place broadcast target and write source are the same slot. `slot_bytes = round_up(max(in page, out page), max(DRAM, L1 alignment))` |
 
 ## Symbol table
 
@@ -72,3 +73,10 @@ Two perf lamps of the design were turned on as live CT knobs (host constants in
 - Data-movement budget unchanged: x — still `2 × row_fetch_bytes` per (core, column), now one request
   on each RISC/NoC; out — every page written once (as 2 × 1 KiB with `HALF_TILE=1`). Core-local
   replicate traffic: 0 B NoC (pure RISC-V stores, 15 rows per face, faces split over the two RISCs).
+
+## Regime RG (Refinement 4)
+
+L1 = `2 * block * slot_bytes ≤ 2 * 64 KiB + 2 * slot_bytes` (block ≥ 1 even when one page exceeds the budget).
+Data movement: out crosses DRAM once (writes only); x: each source page read once per core whose range
+touches its segment (segment = run of `seg_len` output pages sharing a source page, expanded dims
+innermost) — `≤ num_cores + num_segments` page reads; no cross-core traffic.

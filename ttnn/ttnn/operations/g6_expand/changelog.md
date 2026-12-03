@@ -107,3 +107,52 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `expand` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 4 — g6_expand answers every ttnn.expand call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - The native fallback is gone (`NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_g6_expand_strict` and the native call deleted). The
+    public `g6_expand(input_tensor, sizes, *, memory_config=None)` serves every call itself, with at most one program:
+    - **view / empty**: where stock returns the input's own buffer (only leading 1-dims added, nothing expanded) the same
+      view (`ttnn.view`, or the input itself when the shape is unchanged), no program; a zero-volume output is allocated and
+      returned without a program (stock allocates a new buffer too).
+    - **R1** (unchanged kernels and knobs): the production form, 4-D bf16 TILE DRAM-interleaved, only dim 2 expanded from 1.
+    - **RG** (new, `g6_expand_generic_{reader,writer}.cpp`): every other call. It handles any rank (sizes are right-aligned),
+      2- and 4-byte dtypes (bf16, fp32, int32, uint32, uint16), TILE and ROW_MAJOR, any expanded dim, and DRAM or L1
+      interleaved placement. The output pages are walked with the expanded page dims innermost, so each run of
+      `seg_len` pages shares one source page: R1's column trick, generalized. The reader fetches the whole source page,
+      broadcasts the last two dims in place (TILE row 0 → all rows, column 0 → all columns; RM stick element 0 → whole
+      stick; RISC-V word stores, bit-exact) and publishes slot by slot. The writer writes each slot to its pages.
+      Linear split over the whole grid. The block knob `GENERIC_BLOCK_BYTES` (64 KiB) sets the segments per read barrier;
+      the CB holds 2 blocks. The grid knob `GENERIC_MIN_BYTES_PER_CORE` stays at 1: a sweep on 5 small cases (1–16 KiB
+      cores) was always slower than the whole grid.
+  - Argument checks match ttnn.expand: `RuntimeError` with its message stems ("Leading dimension must be non-negative",
+    "Only size 1 dimensions can be expanded", "Expand dimension size must be -1"; fewer sizes than dims refused).
+  - SUPPORTED: dtype {bf16, fp32, int32, uint32, uint16}, layout {TILE, ROW_MAJOR}, alignment adds `h_non_aligned`;
+    interleaved placements only (`SUPPORTED_MEMORY_LAYOUTS`, outside the golden axes). Sharded placements, block formats
+    and uint8 are refused (`UnsupportedAxisValue`). None of them appears in ttnn's tests.
+  - The `_strict_no_native_fallback` fixture is removed from the unit and golden conftests, since the attribute no longer exists.
+  - Reused: R1's program untouched; the R1 placement idea (linear split, segment = one built slot written many times).
+    Added: regime RG (2 kernels, `_build_generic` / `get_generic_program`), the sizes semantics, and routing.
+- Accuracy achieved: bit-exact. Every call is compared with ttnn.expand on the same input: values (bit view), shape,
+  padded shape, dtype, layout, memory config, and same-buffer-ness.
+- Golden test progress: 20/20 passing. ttnn's `tests/ttnn/unit_tests/base_functionality/test_expand.py` with
+  `ttnn.expand` → `g6_expand` (shim `g6_expand_ttnn_shim.py`): 83/83 passed, 170 calls, 0 refusals.
+- A/B vs stock ttnn.expand (device kernel ns, stock = sum of its untilize/repeat/tilize programs, `test_g6_expand_ab_stock.py`):
+  - Production (R1, unchanged): W=512 2199–2222 vs 21684; 256 1587–1651 vs 9755; 196 1416–1461 vs 13846;
+    185 1381–1407 vs 8845; 207 1430–1436 vs 11807.
+  - RG: (32,1)→(32,32) fp32 TILE 1825 vs 12004. (2,1,4)→(3,2,2,3,4) int32 TILE 2177 vs 7371; same in RM 930 vs 2803.
+    (1,1,1,512)→512² fp32 TILE 5273 vs 44605; same in bf16 RM 3792 vs 11217. (1,1,512,1)→512² bf16 TILE 3482 vs 17453;
+    same in fp32 RM 5424 vs 9093. (1,1,1,256)→(8,1,256,256) bf16 TILE 5323 vs 19552. (1,64,128)→(16,64,128) bf16 RM
+    1781 vs 2939.
+  - **Tie**: (32,1)→(32,32) fp32 ROW_MAJOR, 918–1044 vs stock 893–957 over 3 runs. Thirty-two 128 B sticks on 32 cores is
+    fixed launch cost; 4 cores and 1 core measured 1.7 and 4.6 µs. No case is slower than stock beyond its noise band.
+  - The first RG version rebuilt the broadcast for every output page and lost on (1,1,1,256)→(8,1,256,256)
+    (20.5 vs 19.5 µs) and fp32 RM W-broadcast (9.2 vs 9.0 µs). The segment walk and the slot-by-slot publish fixed both.
+- Issues encountered: the golden harness only knows the TARGET axes, so a `memory_layout` SUPPORTED key made every golden
+  cell XPASS-strict; the placement gate moved to `SUPPORTED_MEMORY_LAYOUTS`. Tracy needs `TT_METAL_HOME` pointing at this
+  checkout (the shell default points elsewhere).
+- Tests added: `test_g6_expand_ttnn_calls.py` (every call form of ttnn's test_expand: 19 shapes × 2 layouts × fp32/int32,
+  invalid sizes, program cache; plus bf16/uint16/uint32, L1 and multi-tile shapes; all compared with ttnn.expand);
+  `test_g6_expand_ab_stock.py` (A/B bench); `g6_expand_ttnn_shim.py` (pytest plugin that counts refusals). In
+  `test_g6_expand.py`, the size-0, dim-0 expand and L1 input cases now expect results, not refusals (stock accepts them).

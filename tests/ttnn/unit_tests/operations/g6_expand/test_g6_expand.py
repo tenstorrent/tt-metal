@@ -120,11 +120,9 @@ def test_g6_expand_new_tensor_and_repeat(device):
 @pytest.mark.parametrize(
     "sizes",
     [
-        [1, 256, 256],  # wrong length
-        [1, 1, 0, 256],  # size 0
+        [1, 256, 256],  # fewer dims than the input
         [1, 1, -2, 256],  # negative other than -1
         [1, 1, 256, 128],  # differs from a non-1 dim
-        [2, 1, 256, 256],  # expands dim 0 (outside contract)
     ],
 )
 def test_g6_expand_rejects_bad_sizes(device, sizes, expect_error):
@@ -134,14 +132,26 @@ def test_g6_expand_rejects_bad_sizes(device, sizes, expect_error):
         g6_expand(_to_device(x, device), sizes)
 
 
-def test_g6_expand_rejects_l1_input(device, expect_error):
+@pytest.mark.parametrize("sizes", [[1, 1, 0, 256], [2, 1, 256, 256], [2, 1, -1, 256]])
+def test_g6_expand_outside_production_sizes(device, sizes):
+    """Refinement 4: sizes stock ttnn.expand accepts outside the production form (zero size, dim 0)."""
+    torch.manual_seed(42)
+    x = torch.randn((1, 1, 1, 256), dtype=torch.float32).to(torch.bfloat16)
+    _check(g6_expand(_to_device(x, device), sizes), torch_reference(x, sizes))
+
+
+def test_g6_expand_l1_input(device):
+    """Refinement 4: an L1-interleaved input is served (output takes its placement, as stock)."""
     torch.manual_seed(42)
     x = torch.randn((1, 1, 1, 256), dtype=torch.float32).to(torch.bfloat16)
     tt_x = ttnn.from_torch(
         x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
     )
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_expand(tt_x, [1, 1, 256, 256])
+    out = g6_expand(tt_x, [1, 1, 256, 256])
+    assert out.memory_config().buffer_type == ttnn.BufferType.L1
+    got = ttnn.to_torch(out)
+    expected = torch_reference(x, [1, 1, 256, 256])
+    assert torch.equal(_bits(got), _bits(expected))
 
 
 def test_g6_expand_rejects_host_input(expect_error):

@@ -313,3 +313,196 @@ def get_program(input_tensor, output_tensor):
     kernels[1].common_runtime_args = [output_tensor.buffer_address(), input_tensor.buffer_address()]
     descriptor.kernels = kernels
     return descriptor, plan
+
+
+# ---------------------------------------------------------------------------
+# Regime RG (Refinement 4): every call outside R1 — any rank, 2- or 4-byte dtype, TILE or ROW_MAJOR,
+# any expanded dim. Output pages (tiles / sticks) are walked in a permuted order with the expanded
+# dims innermost, so each run of R = prod(expanded extents) pages ("segment") shares one source page:
+# the reader fetches + builds it once (last-two-dim broadcast in place in L1), the writer writes it R
+# times — R1's column trick, generalized. The linear split of that order over the grid is R1's too.
+# ---------------------------------------------------------------------------
+
+REGIME_RG = "RG-generic-strided"
+CB_GENERIC_PAGES = 0
+# Block knob: L1 budget of one block of slots (segments); the CB holds two blocks so the reader's
+# fetch + build of block b+1 overlaps the writer's writes of block b.
+GENERIC_BLOCK_BYTES = 64 * 1024
+# Grid-size knob: the split uses at most ceil(output bytes / GENERIC_MIN_BYTES_PER_CORE) cores
+# (1 = whole grid whenever there are enough pages).
+GENERIC_MIN_BYTES_PER_CORE = 1
+GENERIC_MAX_DIMS = 8  # == MAX_DIMS of g6_expand_generic_{reader,writer}.cpp
+
+
+def _round_up(a, b):
+    return _div_up(a, b) * b
+
+
+def _merge(dims):
+    """Merge adjacent (extent, src_stride, out_stride) dims that walk contiguously in both tensors."""
+    merged = []
+    for e, s, o in dims:
+        if merged and merged[-1][1] == e * s and merged[-1][2] == e * o:
+            merged[-1] = (merged[-1][0] * e, s, o)
+        else:
+            merged.append((e, s, o))
+    return merged
+
+
+def generic_unit_dims(in_shape, out_shape, is_tile):
+    """(outer, inner, in_pages, out_pages, bcast_h, bcast_w).
+
+    outer: [(extent, src_stride, out_stride)] of the dims that move the source page; inner: the same
+    for the expanded dims (src_stride 0), walked innermost. Size-1 dims dropped, contiguous merged."""
+    rank = len(out_shape)
+    inp = [1] * (rank - len(in_shape)) + list(in_shape)
+    out = list(out_shape)
+    if len(out) < 2:
+        out, inp = [1] * (2 - len(out)) + out, [1] * (2 - len(inp)) + inp
+    bcast_w = int(inp[-1] == 1 and out[-1] > 1)
+    if is_tile:
+        bcast_h = int(inp[-2] == 1 and out[-2] > 1)
+        unit_out = out[:-2] + [_div_up(out[-2], TILE_H), _div_up(out[-1], TILE_W)]
+        unit_in = inp[:-2] + [_div_up(inp[-2], TILE_H), _div_up(inp[-1], TILE_W)]
+    else:
+        bcast_h = 0
+        unit_out, unit_in = out[:-1], inp[:-1]
+    n = len(unit_out)
+    src_strides, out_strides = [0] * n, [0] * n
+    acc_in = acc_out = 1
+    for k in range(n - 1, -1, -1):
+        src_strides[k] = 0 if unit_in[k] == 1 else acc_in
+        out_strides[k] = acc_out
+        acc_in *= unit_in[k]
+        acc_out *= unit_out[k]
+    dims = [(e, s, o) for e, s, o in zip(unit_out, src_strides, out_strides) if e > 1]
+    outer = _merge([d for d in dims if d[1] != 0])
+    inner = _merge([d for d in dims if d[1] == 0])
+    return outer, inner, acc_in, acc_out, bcast_h, bcast_w
+
+
+def _build_generic(input_tensor, output_tensor, grid):
+    is_tile = input_tensor.layout == ttnn.TILE_LAYOUT
+    in_shape = list(input_tensor.shape)
+    out_shape = list(output_tensor.shape)
+    outer, inner, in_pages, total, bcast_h, bcast_w = generic_unit_dims(in_shape, out_shape, is_tile)
+    walk = outer + inner or [(1, 0, 0)]
+    if len(walk) > GENERIC_MAX_DIMS:
+        raise RuntimeError(f"g6_expand: {len(walk)} non-mergeable page dims exceed {GENERIC_MAX_DIMS}")
+    seg_len = math.prod(e for e, _, _ in inner)
+    assert math.prod(e for e, _, _ in walk) == total
+    assert input_tensor.buffer_num_pages() == in_pages, (input_tensor.buffer_num_pages(), in_pages, in_shape)
+    assert output_tensor.buffer_num_pages() == total, (output_tensor.buffer_num_pages(), total, out_shape)
+
+    elem_size = input_tensor.element_size()
+    in_page_bytes = input_tensor.buffer_page_size()
+    out_page_bytes = output_tensor.buffer_page_size()
+    align = max(ttnn.get_dram_alignment(), ttnn.get_l1_alignment())
+    slot_bytes = _round_up(max(in_page_bytes, out_page_bytes, 4), align)
+
+    split_cores = max(1, min(grid.x * grid.y, _div_up(total * out_page_bytes, GENERIC_MIN_BYTES_PER_CORE)))
+    grid_set = ttnn.num_cores_to_corerangeset(split_cores, grid, True)
+    (num_cores, all_cores, core_group_1, core_group_2, n_g1, n_g2) = ttnn.split_work_to_cores(
+        grid_set, total, row_wise=True
+    )
+    ranges = []
+    start = 0
+    for group, n in ((core_group_1, n_g1), (core_group_2, n_g2)):
+        if n == 0:
+            continue
+        for core in _ordered_cores(group):
+            ranges.append((core, start, n))
+            start += n
+    assert start == total
+    max_segs = max((s + n - 1) // seg_len - s // seg_len + 1 for _, s, n in ranges)
+    block = max(1, min(max_segs, GENERIC_BLOCK_BYTES // slot_bytes))
+
+    cb = ttnn.CBDescriptor(
+        total_size=2 * block * slot_bytes,
+        core_ranges=all_cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_GENERIC_PAGES, data_format=input_tensor.dtype, page_size=slot_bytes)
+        ],
+    )
+    reader_ct = [
+        CB_GENERIC_PAGES,
+        int(is_tile),
+        elem_size,
+        in_page_bytes,
+        slot_bytes,
+        bcast_h,
+        bcast_w,
+        out_shape[-1] if out_shape else 1,
+        block,
+        len(outer),
+        seg_len,
+    ]
+    reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    writer_ct = [CB_GENERIC_PAGES, out_page_bytes, slot_bytes, block, len(walk), seg_len]
+    writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    for core, s, n in ranges:
+        reader_rt[core.x][core.y] = [s, n]
+        writer_rt[core.x][core.y] = [s, n]
+    reader_dims = [v for e, s, _ in outer for v in (e, s)]
+    writer_dims = [v for e, _, o in walk for v in (e, o)]
+
+    reader_kernel = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_expand_generic_reader.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=reader_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[input_tensor.buffer_address()] + reader_dims,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer_kernel = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_expand_generic_writer.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=writer_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[output_tensor.buffer_address()] + writer_dims,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    descriptor = ttnn.ProgramDescriptor(kernels=[reader_kernel, writer_kernel], semaphores=[], cbs=[cb])
+    plan = {
+        "regime": REGIME_RG,
+        "num_cores": num_cores,
+        "total_pages": total,
+        "outer": outer,
+        "inner": inner,
+        "seg_len": seg_len,
+        "bcast_h": bcast_h,
+        "bcast_w": bcast_w,
+        "block": block,
+        "slot_bytes": slot_bytes,
+    }
+    return descriptor, plan, (reader_dims, writer_dims)
+
+
+def get_generic_program(input_tensor, output_tensor):
+    """Regime RG: (ProgramDescriptor, plan); built once per geometry, addresses refreshed per call."""
+    device = input_tensor.device()
+    grid = device.compute_with_storage_grid_size()
+    key = (
+        "RG",
+        device.id(),
+        tuple(input_tensor.shape),
+        tuple(output_tensor.shape),
+        input_tensor.dtype,
+        input_tensor.layout,
+        str(input_tensor.memory_config()),
+        str(output_tensor.memory_config()),
+        (grid.x, grid.y),
+    )
+    entry = _cache.get(key)
+    if entry is None:
+        entry = _build_generic(input_tensor, output_tensor, grid)
+        _cache[key] = entry
+    descriptor, plan, (reader_dims, writer_dims) = entry
+    kernels = descriptor.kernels
+    kernels[0].common_runtime_args = [input_tensor.buffer_address()] + reader_dims
+    kernels[1].common_runtime_args = [output_tensor.buffer_address()] + writer_dims
+    descriptor.kernels = kernels
+    return descriptor, plan
