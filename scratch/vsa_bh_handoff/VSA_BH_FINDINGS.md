@@ -12,7 +12,8 @@ files are in `bh_results/` next to this file; generated videos and full logs sta
   sparse op's fixed cost plus the dense reference work outweighs what it saves on the video.
 - End to end (real generation, same Galaxy, TDP pinned at 130 W): VSA is 24-34 % faster on REF2VA-L at 10-15 s, a
   wash on REF2VA-M, and **7-17 % slower on REF2VA-H**.
-- sadesoye's own `test_vsa_attention` shows the same split: VSA -59 % on his no-reference 15 s case, and slower than
+- sadesoye's own `test_vsa_attention` shows the same split (all 23 cases at 130 W in section 2a'; with the pipeline's
+  padding it predicts every end-to-end result above to within ~6 points): VSA -59 % on his no-reference 15 s case, and slower than
   dense on the REF2VA-H 15 s layout (+2.3 % sustained at 130 W, every one of 20 runs per arm).
 
 ## 1. End-to-end generation, same node, TDP 130 W (the valid matrix)
@@ -60,6 +61,45 @@ verified on 32 chips in every process. `bh_results/test_vsa_attention_definitive
 
 Under the 130 W cap dense slows as it runs (first warm run ~353 ms, then 375-380 ms); VSA stays flat. First warm run
 only: dense 353.2, VSA 381.6 ms (+8 %).
+
+### 2a'. Every test_vsa_attention case at 130 W (jobs 253377 c08u08 + 253431 c05u14)
+
+All 23 `perf_only` cases, dense / vsa alternated in separate processes, 2 rounds x `SCRATCH_REPEATS=10`, TDP 130 W
+verified on 32 chips in every process; value = mean of the two round medians. `e2e-*` cases are the 12 benchmark
+requests with the prefix segments the pipeline logged, padded per arm as the pipeline pads (dense: packed length;
+VSA: its tile minimum); the other cases pad both arms to the listed ladder rung. Job 253377 lost its /tmp tree after 13
+runs; 253431 reran the rest. `bh_results/test_vsa_attention_all_130w/`.
+
+| case | prefix share | rung dense / VSA | dense | VSA | VSA vs dense | end-to-end (sec. 1) |
+|---|---|---|---|---|---|---|
+| quick-aligned | 20 % | 18,944 | 3.52 ms | 4.51 ms | +28 % | |
+| quick-ragged-straggler | 15 % | 20,224 | 3.40 ms | 3.90 ms | +15 % | |
+| 5s-1344x768 | 1.2 % | 45,312 | 13.39 ms | 9.37 ms | -30 % | |
+| 15s-1344x768 | 1.1 % | 120,320 | 92.13 ms | 37.61 ms | -59 % | |
+| 15s-1img | 3.0 % | 125,440 | 98.92 ms | 45.05 ms | -54 % | |
+| 15s-ref12k | 11 % | 147,712 | 125.22 ms | 66.42 ms | -47 % | |
+| 15s-ref32k | 24 % | 173,824 | 165.34 ms | 165.46 ms | +0.1 % | |
+| 15s-ref64k | 38 % | 204,544 | 238.14 ms | 236.30 ms | -0.8 % | |
+| 15s-ref97k | 48 % | 240,640 | 334.71 ms | 332.59 ms | -0.6 % | |
+| ref2va-m-10s | 45 % | 147,712 | 135.62 ms | 128.59 ms | -5.2 % | |
+| ref2va-h-15s | 53 % | 240,640 | 370.58 ms | 386.70 ms | +4.4 % | |
+| e2e-ref2va-l-5s | 31 % | 54,272 / 59,904 | 23.11 ms | 22.67 ms | -1.9 % | -5 % |
+| e2e-ref2va-l-10s | 19 % | 90,112 / 93,696 | 57.26 ms | 43.24 ms | -24.5 % | -24 % |
+| e2e-ref2va-l-15s | 14 % | 125,696 / 132,096 | 111.62 ms | 68.28 ms | -38.8 % | -34 % |
+| e2e-ref2va-m-5s | 61 % | 96,768 / 102,400 | 68.87 ms | 78.31 ms | +13.7 % | +8 % |
+| e2e-ref2va-m-10s | 45 % | 132,352 / 136,704 | 122.43 ms | 115.87 ms | -5.4 % | -6 % |
+| e2e-ref2va-m-15s | 36 % | 167,936 / 175,104 | 190.85 ms | 198.46 ms | +4.0 % | +1 % |
+| e2e-ref2va-h-5s | 75 % | 147,456 / 153,600 | 149.42 ms | 177.32 ms | +18.7 % | +17 % |
+| e2e-ref2va-h-10s | 63 % | 195,328 / 200,192 | 257.24 ms | 283.16 ms | +10.1 % | +8 % |
+| e2e-ref2va-h-15s | 53 % | 230,912 / 238,592 | 352.78 ms | 382.76 ms | +8.5 % | +7 % |
+| e2e-size-v-5s | 54 % | 81,664 / 87,552 | 49.76 ms | 55.83 ms | +12.2 % | +7 % |
+| e2e-size-v-10s | 48 % | 139,776 / 143,872 | 137.16 ms | 136.24 ms | -0.7 % | -3 % |
+| e2e-size-v-15s | 38 % | 175,616 / 182,272 | 208.81 ms | 216.77 ms | +3.8 % | +3 % |
+
+With pipeline padding, the single attention layer predicts the end-to-end result for every one of the 12 requests to
+within ~6 points, with the same sign everywhere except two near-ties. At 130 W the reference-prefix sweep cases (ladder
+rung for both arms) sit at a tie from 24 % to 48 % prefix, where the uncapped run (2b) showed +4 % to +18 %: the cap
+slows dense more than VSA. The `quick-*` cases are too small for VSA's fixed overhead to pay off.
 
 ### 2b. His cases plus a reference-prefix sweep, no TDP pin, one warm run each (job 251248, bh-glx-120-c05u14)
 

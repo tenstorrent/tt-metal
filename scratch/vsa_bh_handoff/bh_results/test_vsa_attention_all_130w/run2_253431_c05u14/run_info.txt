@@ -1,0 +1,3 @@
+bh-glx-120-c05u14
+TDP preflight: 32 chips at 130 W
+CASES: 15s-1344x768 15s-1img 15s-ref12k 15s-ref32k 15s-ref64k 15s-ref97k ref2va-m-10s ref2va-h-15s e2e-ref2va-l-5s e2e-ref2va-l-10s e2e-ref2va-l-15s e2e-ref2va-m-5s e2e-ref2va-m-10s e2e-ref2va-m-15s e2e-ref2va-h-5s e2e-ref2va-h-10s e2e-ref2va-h-15s e2e-size-v-5s e2e-size-v-10s e2e-size-v-15s

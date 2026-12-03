@@ -1,0 +1,2 @@
+bh-glx-120-c08u08
+TDP preflight: 32 chips at 130 W

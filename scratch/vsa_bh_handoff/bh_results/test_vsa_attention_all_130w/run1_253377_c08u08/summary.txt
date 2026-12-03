@@ -1,0 +1,94 @@
+TDP preflight: 32 chips at 130 W
+RESULT case=quick-aligned att=dense label=quick-aligned_dense_1 rc=0 tdp130=32 seq=2560 prefix=512 rung=18944 n=10 median=3.637 ms min=3.601 max=3.715 warm_run=4.219 ms
+RESULT case=quick-aligned att=vsa label=quick-aligned_vsa_1 rc=0 tdp130=32 seq=2560 prefix=512 rung=18944 n=10 median=5.255 ms min=4.322 max=5.440 warm_run=6.389 ms
+RESULT case=quick-aligned att=dense label=quick-aligned_dense_2 rc=0 tdp130=32 seq=2560 prefix=512 rung=18944 n=10 median=3.404 ms min=3.379 max=3.678 warm_run=3.541 ms
+RESULT case=quick-aligned att=vsa label=quick-aligned_vsa_2 rc=0 tdp130=32 seq=2560 prefix=512 rung=18944 n=10 median=3.762 ms min=3.740 max=3.792 warm_run=4.840 ms
+RESULT case=quick-ragged-straggler att=dense label=quick-ragged-straggler_dense_1 rc=0 tdp130=32 seq=1375 prefix=205 rung=20224 n=10 median=3.452 ms min=3.294 max=3.630 warm_run=3.830 ms
+RESULT case=quick-ragged-straggler att=vsa label=quick-ragged-straggler_vsa_1 rc=0 tdp130=32 seq=1375 prefix=205 rung=20224 n=10 median=3.892 ms min=3.874 max=3.934 warm_run=4.930 ms
+RESULT case=quick-ragged-straggler att=dense label=quick-ragged-straggler_dense_2 rc=0 tdp130=32 seq=1375 prefix=205 rung=20224 n=10 median=3.344 ms min=3.310 max=3.383 warm_run=3.453 ms
+RESULT case=quick-ragged-straggler att=vsa label=quick-ragged-straggler_vsa_2 rc=0 tdp130=32 seq=1375 prefix=205 rung=20224 n=10 median=3.899 ms min=3.874 max=3.962 warm_run=4.848 ms
+RESULT case=5s-1344x768 att=dense label=5s-1344x768_dense_1 rc=0 tdp130=32 seq=37749 prefix=453 rung=45312 n=10 median=13.448 ms min=13.152 max=14.002 warm_run=13.273 ms
+RESULT case=5s-1344x768 att=vsa label=5s-1344x768_vsa_1 rc=0 tdp130=32 seq=37749 prefix=453 rung=45312 n=10 median=9.367 ms min=9.303 max=9.514 warm_run=9.445 ms
+RESULT case=5s-1344x768 att=dense label=5s-1344x768_dense_2 rc=0 tdp130=32 seq=37749 prefix=453 rung=45312 n=10 median=13.341 ms min=13.018 max=14.127 warm_run=13.008 ms
+RESULT case=5s-1344x768 att=vsa label=5s-1344x768_vsa_2 rc=0 tdp130=32 seq=37749 prefix=453 rung=45312 n=10 median=9.367 ms min=9.314 max=9.555 warm_run=9.412 ms
+RESULT case=15s-1344x768 att=dense label=15s-1344x768_dense_1 rc=0 tdp130=32 seq=109101 prefix=1245 rung=120320 n=10 median=92.768 ms min=84.125 max=93.442 warm_run=77.287 ms
+RESULT case=15s-1344x768 att=vsa label=15s-1344x768_vsa_1 rc=4 tdp130=0   
+RESULT case=15s-1344x768 att=dense label=15s-1344x768_dense_2 rc=4 tdp130=0   
+RESULT case=15s-1344x768 att=vsa label=15s-1344x768_vsa_2 rc=230 tdp130=0   
+RESULT case=15s-1img att=dense label=15s-1img_dense_1 rc=230 tdp130=0   
+RESULT case=15s-1img att=vsa label=15s-1img_vsa_1 rc=230 tdp130=0   
+RESULT case=15s-1img att=dense label=15s-1img_dense_2 rc=230 tdp130=0   
+RESULT case=15s-1img att=vsa label=15s-1img_vsa_2 rc=230 tdp130=0   
+RESULT case=15s-ref12k att=dense label=15s-ref12k_dense_1 rc=230 tdp130=0   
+RESULT case=15s-ref12k att=vsa label=15s-ref12k_vsa_1 rc=230 tdp130=0   
+RESULT case=15s-ref12k att=dense label=15s-ref12k_dense_2 rc=230 tdp130=0   
+RESULT case=15s-ref12k att=vsa label=15s-ref12k_vsa_2 rc=230 tdp130=0   
+RESULT case=15s-ref32k att=dense label=15s-ref32k_dense_1 rc=230 tdp130=0   
+RESULT case=15s-ref32k att=vsa label=15s-ref32k_vsa_1 rc=230 tdp130=0   
+RESULT case=15s-ref32k att=dense label=15s-ref32k_dense_2 rc=230 tdp130=0   
+RESULT case=15s-ref32k att=vsa label=15s-ref32k_vsa_2 rc=230 tdp130=0   
+RESULT case=15s-ref64k att=dense label=15s-ref64k_dense_1 rc=230 tdp130=0   
+RESULT case=15s-ref64k att=vsa label=15s-ref64k_vsa_1 rc=230 tdp130=0   
+RESULT case=15s-ref64k att=dense label=15s-ref64k_dense_2 rc=230 tdp130=0   
+RESULT case=15s-ref64k att=vsa label=15s-ref64k_vsa_2 rc=230 tdp130=0   
+RESULT case=15s-ref97k att=dense label=15s-ref97k_dense_1 rc=230 tdp130=0   
+RESULT case=15s-ref97k att=vsa label=15s-ref97k_vsa_1 rc=230 tdp130=0   
+RESULT case=15s-ref97k att=dense label=15s-ref97k_dense_2 rc=230 tdp130=0   
+RESULT case=15s-ref97k att=vsa label=15s-ref97k_vsa_2 rc=230 tdp130=0   
+RESULT case=ref2va-m-10s att=dense label=ref2va-m-10s_dense_1 rc=230 tdp130=0   
+RESULT case=ref2va-m-10s att=vsa label=ref2va-m-10s_vsa_1 rc=230 tdp130=0   
+RESULT case=ref2va-m-10s att=dense label=ref2va-m-10s_dense_2 rc=230 tdp130=0   
+RESULT case=ref2va-m-10s att=vsa label=ref2va-m-10s_vsa_2 rc=230 tdp130=0   
+RESULT case=ref2va-h-15s att=dense label=ref2va-h-15s_dense_1 rc=230 tdp130=0   
+RESULT case=ref2va-h-15s att=vsa label=ref2va-h-15s_vsa_1 rc=230 tdp130=0   
+RESULT case=ref2va-h-15s att=dense label=ref2va-h-15s_dense_2 rc=230 tdp130=0   
+RESULT case=ref2va-h-15s att=vsa label=ref2va-h-15s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-5s att=dense label=e2e-ref2va-l-5s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-5s att=vsa label=e2e-ref2va-l-5s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-5s att=dense label=e2e-ref2va-l-5s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-5s att=vsa label=e2e-ref2va-l-5s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-10s att=dense label=e2e-ref2va-l-10s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-10s att=vsa label=e2e-ref2va-l-10s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-10s att=dense label=e2e-ref2va-l-10s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-10s att=vsa label=e2e-ref2va-l-10s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-15s att=dense label=e2e-ref2va-l-15s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-15s att=vsa label=e2e-ref2va-l-15s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-15s att=dense label=e2e-ref2va-l-15s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-l-15s att=vsa label=e2e-ref2va-l-15s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-5s att=dense label=e2e-ref2va-m-5s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-5s att=vsa label=e2e-ref2va-m-5s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-5s att=dense label=e2e-ref2va-m-5s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-5s att=vsa label=e2e-ref2va-m-5s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-10s att=dense label=e2e-ref2va-m-10s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-10s att=vsa label=e2e-ref2va-m-10s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-10s att=dense label=e2e-ref2va-m-10s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-10s att=vsa label=e2e-ref2va-m-10s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-15s att=dense label=e2e-ref2va-m-15s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-15s att=vsa label=e2e-ref2va-m-15s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-15s att=dense label=e2e-ref2va-m-15s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-m-15s att=vsa label=e2e-ref2va-m-15s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-5s att=dense label=e2e-ref2va-h-5s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-5s att=vsa label=e2e-ref2va-h-5s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-5s att=dense label=e2e-ref2va-h-5s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-5s att=vsa label=e2e-ref2va-h-5s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-10s att=dense label=e2e-ref2va-h-10s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-10s att=vsa label=e2e-ref2va-h-10s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-10s att=dense label=e2e-ref2va-h-10s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-10s att=vsa label=e2e-ref2va-h-10s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-15s att=dense label=e2e-ref2va-h-15s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-15s att=vsa label=e2e-ref2va-h-15s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-15s att=dense label=e2e-ref2va-h-15s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-ref2va-h-15s att=vsa label=e2e-ref2va-h-15s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-size-v-5s att=dense label=e2e-size-v-5s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-size-v-5s att=vsa label=e2e-size-v-5s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-size-v-5s att=dense label=e2e-size-v-5s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-size-v-5s att=vsa label=e2e-size-v-5s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-size-v-10s att=dense label=e2e-size-v-10s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-size-v-10s att=vsa label=e2e-size-v-10s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-size-v-10s att=dense label=e2e-size-v-10s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-size-v-10s att=vsa label=e2e-size-v-10s_vsa_2 rc=230 tdp130=0   
+RESULT case=e2e-size-v-15s att=dense label=e2e-size-v-15s_dense_1 rc=230 tdp130=0   
+RESULT case=e2e-size-v-15s att=vsa label=e2e-size-v-15s_vsa_1 rc=230 tdp130=0   
+RESULT case=e2e-size-v-15s att=dense label=e2e-size-v-15s_dense_2 rc=230 tdp130=0   
+RESULT case=e2e-size-v-15s att=vsa label=e2e-size-v-15s_vsa_2 rc=230 tdp130=0   
+done
