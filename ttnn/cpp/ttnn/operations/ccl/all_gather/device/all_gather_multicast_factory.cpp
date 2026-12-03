@@ -218,23 +218,26 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     const auto reader_noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
 
     // Reader (no fabric: reads the input, writes the local output, fills the CB)
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs reader_named_compile_args;
+    append_walk_ct_args(reader_named_compile_args, geo, packet_cap);
+    reader_named_compile_args.insert(
+        reader_named_compile_args.end(),
+        {{"packets_per_slot", packets_per_slot}, {"cb0_id", cb0_id}, {"slot_bytes", slot_bytes}});
     std::vector<uint32_t> reader_compile_args;
-    append_walk_ct_args(reader_compile_args, geo, packet_cap);
-    reader_compile_args.insert(reader_compile_args.end(), {packets_per_slot, cb0_id, slot_bytes});
     tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
 
     // Writer: one connection per direction with hops. The E and W lines run along axis 1; the S and N spines run along
     // axis 0 and branch E and W at every hop, so on a 2D fabric they cover the rest of the mesh.
     const uint32_t num_connections = (e_hops > 0) + (w_hops > 0) + (s_hops > 0) + (n_hops > 0);
-    std::vector<uint32_t> writer_compile_args = {
-        unit_bytes,
-        packet_cap,
-        packets_per_slot,
-        cb0_id,
-        slot_bytes,
-        num_connections,
-        static_cast<uint32_t>(load_balance_across_alt_routes),
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_named_compile_args = {
+        {"unit_bytes", unit_bytes},
+        {"packet_cap", packet_cap},
+        {"packets_per_slot", packets_per_slot},
+        {"cb0_id", cb0_id},
+        {"slot_bytes", slot_bytes},
+        {"num_connections", num_connections},
+        {"load_balance_across_alt_routes", static_cast<uint32_t>(load_balance_across_alt_routes)},
     };
 
     const auto reader_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
@@ -243,6 +246,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = worker_core_range;
     reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
+    reader_kernel_desc.named_compile_time_args = std::move(reader_named_compile_args);
     reader_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = reader_noc};
     desc.kernels.push_back(std::move(reader_kernel_desc));
@@ -253,7 +257,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     writer_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_writer.cpp";
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = worker_core_range;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_args);
+    writer_kernel_desc.named_compile_time_args = std::move(writer_named_compile_args);
     writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = writer_noc};
     desc.kernels.push_back(std::move(writer_kernel_desc));

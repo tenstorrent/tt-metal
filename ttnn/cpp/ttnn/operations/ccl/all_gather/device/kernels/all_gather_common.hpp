@@ -60,26 +60,24 @@ static_assert(kMaxChunksPerPacket <= NOC_SCATTER_WRITE_MAX_CHUNKS, "a packet has
 
 // ---- compile-time args ----
 
-// The WalkGeometry the host appended at compile-time arg `base` (kWalkCtArgCount args with the packet cap).
-template <uint32_t base>
+// The WalkGeometry the host passed as named compile-time args, one per field.
 constexpr WalkGeometry walk_geometry_from_ct_args() {
     return {
-        .unit_bytes = get_compile_time_arg_val(base + 0),
-        .in_page_units = get_compile_time_arg_val(base + 1),
-        .out_page_units = get_compile_time_arg_val(base + 2),
-        .stripe_units = get_compile_time_arg_val(base + 3),
-        .num_devices = get_compile_time_arg_val(base + 4),
-        .element_units = get_compile_time_arg_val(base + 5),
-        .max_packet_bytes = get_compile_time_arg_val(base + 6),
-        .out_pages_abut = get_compile_time_arg_val(base + 7) != 0,
-        .in_pages_abut = get_compile_time_arg_val(base + 8) != 0};
+        .unit_bytes = get_named_compile_time_arg_val("unit_bytes"),
+        .in_page_units = get_named_compile_time_arg_val("in_page_units"),
+        .out_page_units = get_named_compile_time_arg_val("out_page_units"),
+        .stripe_units = get_named_compile_time_arg_val("stripe_units"),
+        .num_devices = get_named_compile_time_arg_val("num_devices"),
+        .element_units = get_named_compile_time_arg_val("element_units"),
+        .max_packet_bytes = get_named_compile_time_arg_val("max_packet_bytes"),
+        .out_pages_abut = get_named_compile_time_arg_val("out_pages_abut") != 0,
+        .in_pages_abut = get_named_compile_time_arg_val("in_pages_abut") != 0};
 }
 
-// The packet cap that follows the WalkGeometry at compile-time arg `base`.
-template <uint32_t base>
+// The packet cap the host passed with the WalkGeometry geo, checked against it.
+template <WalkGeometry geo>
 constexpr uint32_t packet_cap_from_ct_args() {
-    constexpr WalkGeometry geo = walk_geometry_from_ct_args<base>();
-    constexpr uint32_t cap = get_compile_time_arg_val(base + kWalkCtArgCount - 1);
+    constexpr uint32_t cap = get_named_compile_time_arg_val("packet_cap");
     static_assert(
         cap % geo.unit_bytes == 0 && cap >= geo.unit_bytes && cap <= geo.max_packet_bytes,
         "the packet cap is a whole number of units within the payload");

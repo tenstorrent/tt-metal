@@ -111,14 +111,14 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // COMPILE TIME ARGS
     ///////////////////////////////////////////////////
-    constexpr uint32_t unit_bytes = get_compile_time_arg_val(0);
-    constexpr uint32_t packet_cap = get_compile_time_arg_val(1);
-    constexpr uint32_t packets_per_slot = get_compile_time_arg_val(2);
-    constexpr uint32_t packet_header_size = get_compile_time_arg_val(3);
-    constexpr uint32_t cb0_id = get_compile_time_arg_val(4);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t mux_num_buffers_per_channel = get_compile_time_arg_val(6);
-    constexpr bool use_mux = get_compile_time_arg_val(7) != 0;  // else straight to the fabric router
+    constexpr uint32_t unit_bytes = get_named_compile_time_arg_val("unit_bytes");
+    constexpr uint32_t packet_cap = get_named_compile_time_arg_val("packet_cap");
+    constexpr uint32_t packets_per_slot = get_named_compile_time_arg_val("packets_per_slot");
+    constexpr uint32_t packet_header_size = get_named_compile_time_arg_val("packet_header_size");
+    constexpr uint32_t cb0_id = get_named_compile_time_arg_val("cb0_id");
+    constexpr uint32_t slot_bytes = get_named_compile_time_arg_val("slot_bytes");
+    constexpr uint32_t mux_num_buffers_per_channel = get_named_compile_time_arg_val("mux_num_buffers_per_channel");
+    constexpr bool use_mux = get_named_compile_time_arg_val("use_mux") != 0;  // else straight to the fabric router
 
     constexpr ag::SlotLayout slot_layout =
         ag::checked_slot_layout<packets_per_slot, unit_bytes, packet_header_size, packet_cap, slot_bytes>();

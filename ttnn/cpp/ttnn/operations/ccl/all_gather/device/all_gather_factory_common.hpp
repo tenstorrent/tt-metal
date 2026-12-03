@@ -68,22 +68,24 @@ constexpr bool unicast_relay_reads_output(bool is_ring, uint32_t num_devices) {
     return is_ring ? num_devices >= 4 : num_devices >= 3;
 }
 
-// Appends the walk geometry and the packet cap as kernel compile-time args, in the order
-// all_gather_walk::walk_geometry_from_ct_args and packet_cap_from_ct_args read them (kWalkCtArgCount args).
+// Appends the walk geometry and the packet cap as named kernel compile-time args, under the names
+// all_gather_walk::walk_geometry_from_ct_args and packet_cap_from_ct_args read them by.
 inline void append_walk_ct_args(
-    std::vector<uint32_t>& args, const all_gather_walk::WalkGeometry& geo, uint32_t packet_cap) {
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs& args,
+    const all_gather_walk::WalkGeometry& geo,
+    uint32_t packet_cap) {
     args.insert(
         args.end(),
-        {geo.unit_bytes,
-         geo.in_page_units,
-         geo.out_page_units,
-         geo.stripe_units,
-         geo.num_devices,
-         geo.element_units,
-         geo.max_packet_bytes,
-         geo.out_pages_abut,
-         geo.in_pages_abut,
-         packet_cap});
+        {{"unit_bytes", geo.unit_bytes},
+         {"in_page_units", geo.in_page_units},
+         {"out_page_units", geo.out_page_units},
+         {"stripe_units", geo.stripe_units},
+         {"num_devices", geo.num_devices},
+         {"element_units", geo.element_units},
+         {"max_packet_bytes", geo.max_packet_bytes},
+         {"out_pages_abut", geo.out_pages_abut},
+         {"in_pages_abut", geo.in_pages_abut},
+         {"packet_cap", packet_cap}});
 }
 
 // The worker's slice of num_elements walk elements split over num_slices workers: contiguous, the first

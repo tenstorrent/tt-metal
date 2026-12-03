@@ -42,13 +42,14 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // COMPILE TIME ARGS
     ///////////////////////////////////////////////////
-    constexpr uint32_t unit_bytes = get_compile_time_arg_val(0);
-    constexpr uint32_t packet_cap = get_compile_time_arg_val(1);
-    constexpr uint32_t packets_per_slot = get_compile_time_arg_val(2);
-    constexpr uint32_t cb0_id = get_compile_time_arg_val(3);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t num_connections = get_compile_time_arg_val(5);
-    constexpr bool load_balance_across_alt_routes = get_compile_time_arg_val(6) != 0;
+    constexpr uint32_t unit_bytes = get_named_compile_time_arg_val("unit_bytes");
+    constexpr uint32_t packet_cap = get_named_compile_time_arg_val("packet_cap");
+    constexpr uint32_t packets_per_slot = get_named_compile_time_arg_val("packets_per_slot");
+    constexpr uint32_t cb0_id = get_named_compile_time_arg_val("cb0_id");
+    constexpr uint32_t slot_bytes = get_named_compile_time_arg_val("slot_bytes");
+    constexpr uint32_t num_connections = get_named_compile_time_arg_val("num_connections");
+    constexpr bool load_balance_across_alt_routes =
+        get_named_compile_time_arg_val("load_balance_across_alt_routes") != 0;
 
     // Headers come from the pool, so the slot holds none.
     constexpr ag::SlotLayout slot_layout =

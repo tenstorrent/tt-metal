@@ -49,10 +49,6 @@ struct WalkGeometry {
     bool in_pages_abut;         // the same for input pages
 };
 
-// Compile-time args the kernels read the geometry from: the WalkGeometry fields in declaration order, then the
-// packet cap.
-inline constexpr uint32_t kWalkCtArgCount = 10;
-
 struct WalkShape {
     uint32_t step;    // element step inside a run
     uint32_t height;  // elements per lane before the walk moves to the next lane

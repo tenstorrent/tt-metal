@@ -22,13 +22,13 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // COMPILE TIME ARGS
     ///////////////////////////////////////////////////
-    constexpr ag::WalkGeometry geo = ag::walk_geometry_from_ct_args<0>();
-    constexpr uint32_t packet_cap = ag::packet_cap_from_ct_args<0>();
-    constexpr uint32_t packets_per_slot = get_compile_time_arg_val(ag::kWalkCtArgCount + 0);
-    constexpr uint32_t packet_header_size = get_compile_time_arg_val(ag::kWalkCtArgCount + 1);
-    constexpr uint32_t cb0_id = get_compile_time_arg_val(ag::kWalkCtArgCount + 2);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(ag::kWalkCtArgCount + 3);
-    constexpr auto input_tensor_args = TensorAccessorArgs<ag::kWalkCtArgCount + 4>();
+    constexpr ag::WalkGeometry geo = ag::walk_geometry_from_ct_args();
+    constexpr uint32_t packet_cap = ag::packet_cap_from_ct_args<geo>();
+    constexpr uint32_t packets_per_slot = get_named_compile_time_arg_val("packets_per_slot");
+    constexpr uint32_t packet_header_size = get_named_compile_time_arg_val("packet_header_size");
+    constexpr uint32_t cb0_id = get_named_compile_time_arg_val("cb0_id");
+    constexpr uint32_t slot_bytes = get_named_compile_time_arg_val("slot_bytes");
+    constexpr auto input_tensor_args = TensorAccessorArgs<0>();
     constexpr auto output_tensor_args = TensorAccessorArgs<input_tensor_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t unit_bytes = geo.unit_bytes;

@@ -350,22 +350,28 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     const auto reader_noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
 
     // Reader
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs reader_named_compile_args;
+    append_walk_ct_args(reader_named_compile_args, geo, packet_cap);
+    reader_named_compile_args.insert(
+        reader_named_compile_args.end(),
+        {{"packets_per_slot", packets_per_slot},
+         {"packet_header_size", packet_header_size},
+         {"cb0_id", cb0_id},
+         {"slot_bytes", slot_bytes}});
     std::vector<uint32_t> reader_compile_args;
-    append_walk_ct_args(reader_compile_args, geo, packet_cap);
-    reader_compile_args.insert(reader_compile_args.end(), {packets_per_slot, packet_header_size, cb0_id, slot_bytes});
     tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
 
     // Writer
-    std::vector<uint32_t> writer_compile_args = {
-        unit_bytes,
-        packet_cap,
-        packets_per_slot,
-        packet_header_size,  // fabric packet header size
-        cb0_id,
-        slot_bytes,
-        mux_buffers_per_channel,  // mux buffers per channel
-        use_mux,                  // through the direction's mux, else straight to the fabric router
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_named_compile_args = {
+        {"unit_bytes", unit_bytes},
+        {"packet_cap", packet_cap},
+        {"packets_per_slot", packets_per_slot},
+        {"packet_header_size", packet_header_size},
+        {"cb0_id", cb0_id},
+        {"slot_bytes", slot_bytes},
+        {"mux_num_buffers_per_channel", mux_buffers_per_channel},
+        {"use_mux", use_mux},  // through the direction's mux, else straight to the fabric router
     };
 
     const auto reader_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
@@ -374,6 +380,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = worker_core_range;
     reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
+    reader_kernel_desc.named_compile_time_args = std::move(reader_named_compile_args);
     reader_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = reader_noc};
     desc.kernels.push_back(std::move(reader_kernel_desc));
@@ -383,7 +390,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     writer_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp";
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = worker_core_range;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_args);
+    writer_kernel_desc.named_compile_time_args = std::move(writer_named_compile_args);
     writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = writer_noc};
     desc.kernels.push_back(std::move(writer_kernel_desc));
