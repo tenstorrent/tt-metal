@@ -1,0 +1,125 @@
+
+ex6, chain B (task 1226, as served): kept fed-back frames
+first picture: luma 125.4 spread 72.7 sat 113.4 under24 7.3% over232 7.5%
+ lxhc-ex6_a-k1.client.png (ends clip 1): as fed back luma 114.5 spread 71.6 sat 119.0 under24 9.2% over232 9.6%
+   (0 ) off +11.40 k 1.0280 g 1.1423                                   -> luma 125.3 (+10.8) spread x1.01 sat x0.95 under24 -3.6pt over232 +3.9pt | F1 MISS luma +10.8; under24 -3.6pt; over232 +3.9pt | level gain 1.000 (detail 0.52 -> 0.52)
+   (a ) off +5.00 k 1.0198 g 1.0251 clamped luma_offset                -> luma 119.3 (+4.8) spread x1.01 sat x0.95 under24 -1.2pt over232 +2.1pt | F1 ok | level gain 1.000 (detail 0.52 -> 0.52)
+   (b1) off +11.40 k 1.0280 g 1.1423                                   -> luma 125.3 (+10.8) spread x1.01 sat x0.95 under24 -3.6pt over232 +3.9pt | F1 MISS luma +10.8; under24 -3.6pt; over232 +3.9pt | level gain 1.000 (detail 0.52 -> 0.52)
+   (b2) reset: no match (full would need off +11.4 k 1.028 g 1.142)    -> luma 114.5 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.50 -> 0.50)
+ lxhc-ex6_a-k2.client.png (ends clip 2): as fed back luma 111.7 spread 66.4 sat 143.2 under24 11.4% over232 1.9%
+   (0 ) off +14.05 k 1.1038 g 0.8455                                   -> luma 125.3 (+13.7) spread x1.09 sat x0.79 under24 -1.5pt over232 +8.2pt | F1 MISS luma +13.7; sat x0.79; over232 +8.2pt | level gain 0.789 (detail 1.30 -> 0.85)
+   (a ) off +5.00 k 1.1000 g 0.9000 clamped luma_offset,luma_gain,colour_gain -> luma 116.8 (+5.1) spread x1.09 sat x0.91 under24 +1.2pt over232 +4.7pt | F1 MISS over232 +4.7pt | level gain 0.789 (detail 1.30 -> 0.85)
+   (b1) off +2.62 k 1.0823 g 0.7629                                    -> luma 114.5 (+2.8) spread x1.08 sat x0.83 under24 +1.3pt over232 +3.6pt | F1 MISS sat x0.83; over232 +3.6pt | level gain 0.801 (detail 1.27 -> 0.85)
+   (b2) reset: no match (full would need off +2.6 k 1.082 g 0.763)     -> luma 111.7 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 0.872 (detail 1.09 -> 0.85)
+ lxhc-ex6_a-k3.client.png (ends clip 3): as fed back luma 104.7 spread 74.7 sat 142.9 under24 11.8% over232 3.2%
+   (0 ) off +20.92 k 0.9762 g 1.0803                                   -> luma 125.4 (+20.7) spread x0.97 sat x0.79 under24 -10.4pt over232 +10.5pt | F1 MISS luma +20.7; sat x0.79; under24 -10.4pt; over232 +10.5pt | level gain 1.000 (detail 0.44 -> 0.44)
+   (a ) off +5.00 k 0.9722 g 0.9000 clamped luma_offset,colour_gain    -> luma 109.7 (+5.0) spread x0.97 sat x0.83 under24 -3.5pt over232 +0.4pt | F1 MISS sat x0.83; under24 -3.5pt | level gain 1.000 (detail 0.44 -> 0.44)
+   (b1) off +7.09 k 0.8899 g 1.3328                                    -> luma 111.7 (+7.0) spread x0.89 sat x1.00 under24 -7.3pt over232 -2.0pt | F1 MISS spread x0.89; under24 -7.3pt | level gain 1.000 (detail 0.37 -> 0.37)
+   (b2) reset: no match (full would need off +7.1 k 0.890 g 1.333)     -> luma 104.7 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.47 -> 0.47)
+ lxhc-ex6_a-k4.client.png (ends clip 4): as fed back luma 110.6 spread 65.0 sat 133.7 under24 13.9% over232 0.2%
+   (0 ) off +15.13 k 1.1264 g 0.9338                                   -> luma 125.4 (+14.8) spread x1.12 sat x0.85 under24 -1.1pt over232 +4.2pt | F1 MISS luma +14.8; spread x1.12; sat x0.85; over232 +4.2pt | level gain 0.712 (detail 1.58 -> 0.85)
+   (a ) off +5.00 k 1.1000 g 0.9000 clamped luma_offset,luma_gain,colour_gain -> luma 115.9 (+5.3) spread x1.09 sat x0.88 under24 +1.1pt over232 +1.4pt | F1 MISS sat x0.88 | level gain 0.730 (detail 1.50 -> 0.85)
+   (b1) off -8.69 k 1.2238 g 1.3508                                    -> luma 106.2 (-4.3) spread x1.12 sat x1.07 under24 +5.4pt over232 +1.2pt | F1 MISS spread x1.12; under24 +5.4pt | level gain 0.697 (detail 1.63 -> 0.85)
+   (b2) reset: no match (full would need off -8.7 k 1.224 g 1.351)     -> luma 110.6 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 0.807 (detail 1.26 -> 0.85)
+ lxhc-ex6_a-k5.client.png (ends clip 5): as fed back luma 100.9 spread 69.4 sat 141.7 under24 17.4% over232 3.1%
+   (0 ) off +25.31 k 1.0688 g 1.1687                                   -> luma 125.1 (+24.2) spread x1.04 sat x0.80 under24 -10.1pt over232 +7.0pt | F1 MISS luma +24.2; sat x0.80; under24 -10.1pt; over232 +7.0pt | level gain 1.000 (detail 0.72 -> 0.72)
+   (a ) off +5.00 k 1.0481 g 0.9000 clamped luma_offset,colour_gain    -> luma 105.9 (+5.0) spread x1.05 sat x0.90 under24 -0.5pt over232 +2.6pt | F1 ok | level gain 1.000 (detail 0.72 -> 0.72)
+   (b1) off +9.72 k 0.9375 g 1.2625                                    -> luma 110.6 (+9.7) spread x0.94 sat x0.94 under24 -8.1pt over232 +0.2pt | F1 MISS luma +9.7; under24 -8.1pt | level gain 1.000 (detail 0.57 -> 0.57)
+   (b2) reset: no match (full would need off +9.7 k 0.938 g 1.262)     -> luma 100.9 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.65 -> 0.65)
+ lxhc-ex6_a-k6.client.png (ends clip 6): as fed back luma 103.0 spread 71.2 sat 138.6 under24 21.2% over232 0.7%
+   (0 ) off +23.41 k 1.0375 g 1.1692                                   -> luma 125.3 (+22.2) spread x1.02 sat x0.82 under24 -11.7pt over232 +5.8pt | F1 MISS luma +22.2; sat x0.82; under24 -11.7pt; over232 +5.8pt | level gain 0.763 (detail 1.39 -> 0.85)
+   (a ) off +5.00 k 1.0204 g 0.9000 clamped luma_offset,colour_gain    -> luma 108.1 (+5.0) spread x1.02 sat x0.86 under24 -1.2pt over232 +1.4pt | F1 MISS sat x0.86 | level gain 0.769 (detail 1.37 -> 0.85)
+   (b1) off -2.14 k 0.9732 g 1.0569                                    -> luma 101.0 (-2.0) spread x0.97 sat x1.02 under24 -0.1pt over232 -0.6pt | F1 ok | level gain 0.811 (detail 1.24 -> 0.85)
+   (b2) off -2.14 k 0.9732 g 1.0569                                    -> luma 101.0 (-2.0) spread x0.97 sat x1.02 under24 -0.1pt over232 -0.6pt | F1 ok | level gain 0.811 (detail 1.24 -> 0.85)
+ lxhc-ex6_a-k7.client.png (ends clip 7): as fed back luma 104.3 spread 74.7 sat 136.6 under24 20.3% over232 3.1%
+   (0 ) off +21.65 k 0.9828 g 1.2263                                   -> luma 125.3 (+20.9) spread x0.97 sat x0.83 under24 -17.0pt over232 +7.3pt | F1 MISS luma +20.9; sat x0.83; under24 -17.0pt; over232 +7.3pt | level gain 0.800 (detail 1.28 -> 0.85)
+   (a ) off +5.00 k 0.9732 g 0.9353 clamped luma_offset                -> luma 109.4 (+5.1) spread x0.97 sat x0.83 under24 -4.4pt over232 +0.3pt | F1 MISS sat x0.83; under24 -4.4pt | level gain 0.798 (detail 1.29 -> 0.85)
+   (b1) off -1.35 k 0.9537 g 1.1238                                    -> luma 103.0 (-1.3) spread x0.95 sat x1.01 under24 -1.4pt over232 -2.0pt | F1 ok | level gain 0.817 (detail 1.23 -> 0.85)
+   (b2) reset: no match (full would need off -3.6 k 0.930 g 1.162)     -> luma 104.3 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 0.775 (detail 1.35 -> 0.85)
+
+ex6, chain C (task 1226, the pick mlev085): kept fed-back frames
+first picture: luma 125.4 spread 72.7 sat 113.4 under24 7.3% over232 7.5%
+ lxhc-ex6_a-k1.client.png (ends clip 1): as fed back luma 114.5 spread 71.6 sat 119.0 under24 9.2% over232 9.6%
+   (0 ) off +11.40 k 1.0280 g 1.1423                                   -> luma 125.3 (+10.8) spread x1.01 sat x0.95 under24 -3.6pt over232 +3.9pt | F1 MISS luma +10.8; under24 -3.6pt; over232 +3.9pt | level gain 1.000 (detail 0.52 -> 0.52)
+   (a ) off +5.00 k 1.0198 g 1.0251 clamped luma_offset                -> luma 119.3 (+4.8) spread x1.01 sat x0.95 under24 -1.2pt over232 +2.1pt | F1 ok | level gain 1.000 (detail 0.52 -> 0.52)
+   (b1) off +11.40 k 1.0280 g 1.1423                                   -> luma 125.3 (+10.8) spread x1.01 sat x0.95 under24 -3.6pt over232 +3.9pt | F1 MISS luma +10.8; under24 -3.6pt; over232 +3.9pt | level gain 1.000 (detail 0.52 -> 0.52)
+   (b2) reset: no match (full would need off +11.4 k 1.028 g 1.142)    -> luma 114.5 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.50 -> 0.50)
+ lxhc-ex6_mlev085-k2.client.png (ends clip 2): as fed back luma 117.6 spread 62.8 sat 145.4 under24 8.1% over232 1.6%
+   (0 ) off +7.93 k 1.1732 g 0.7263                                    -> luma 125.4 (+7.8) spread x1.15 sat x0.78 under24 +2.2pt over232 +7.4pt | F1 MISS spread x1.15; sat x0.78; over232 +7.4pt | level gain 0.752 (detail 1.41 -> 0.85)
+   (a ) off +5.00 k 1.1000 g 0.9000 clamped luma_offset,luma_gain,colour_gain -> luma 122.5 (+5.0) spread x1.09 sat x0.92 under24 +1.2pt over232 +4.2pt | F1 MISS over232 +4.2pt | level gain 0.804 (detail 1.26 -> 0.85)
+   (b1) off -3.78 k 1.1600 g 0.7048                                    -> luma 114.6 (-2.9) spread x1.13 sat x0.82 under24 +4.6pt over232 +3.8pt | F1 MISS spread x1.13; sat x0.82; under24 +4.6pt; over232 +3.8pt | level gain 0.764 (detail 1.37 -> 0.85)
+   (b2) reset: no match (full would need off -3.8 k 1.160 g 0.705)     -> luma 117.6 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 0.889 (detail 1.05 -> 0.85)
+ lxhc-ex6_mlev085-k3.client.png (ends clip 3): as fed back luma 100.5 spread 78.7 sat 133.7 under24 14.9% over232 9.6%
+   (0 ) off +25.60 k 0.9376 g 1.4119                                   -> luma 125.2 (+24.7) spread x0.92 sat x0.85 under24 -14.9pt over232 +7.2pt | F1 MISS luma +24.7; sat x0.85; under24 -14.9pt; over232 +7.2pt | level gain 1.000 (detail 0.45 -> 0.45)
+   (a ) off +5.00 k 0.9234 g 1.0203 clamped luma_offset                -> luma 105.5 (+5.0) spread x0.92 sat x0.85 under24 -5.8pt over232 -4.1pt | F1 MISS sat x0.85; under24 -5.8pt; over232 -4.1pt | level gain 1.000 (detail 0.44 -> 0.44)
+   (b1) off +17.26 k 0.8001 g 1.9592                                   -> luma 117.5 (+17.1) spread x0.80 sat x1.09 under24 -14.9pt over232 -6.6pt | F1 MISS luma +17.1; spread x0.80; under24 -14.9pt; over232 -6.6pt | level gain 1.000 (detail 0.32 -> 0.32)
+   (b2) reset: no match (full would need off +17.3 k 0.800 g 1.959)    -> luma 100.5 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.52 -> 0.52)
+ lxhc-ex6_mlev085-k4.client.png (ends clip 4): as fed back luma 129.1 spread 58.8 sat 109.4 under24 4.4% over232 0.8%
+   (0 ) off -4.26 k 1.2677 g 0.9587                                    -> luma 125.6 (-3.5) spread x1.23 sat x1.04 under24 +8.1pt over232 +5.6pt | F1 MISS spread x1.23; under24 +8.1pt; over232 +5.6pt | level gain 0.813 (detail 1.24 -> 0.85)
+   (a ) off -3.80 k 1.1000 g 0.9104 clamped luma_gain                  -> luma 125.4 (-3.7) spread x1.10 sat x1.04 under24 +4.9pt over232 +1.3pt | F1 MISS under24 +4.9pt | level gain 0.931 (detail 0.97 -> 0.85)
+   (b1) off -33.74 k 1.4884 g 1.1619                                   -> luma 103.4 (-25.7) spread x1.28 sat x1.22 under24 +15.8pt over232 +2.3pt | F1 MISS luma -25.7; spread x1.28; sat x1.22; under24 +15.8pt | level gain 0.763 (detail 1.38 -> 0.85)
+   (b2) reset: no match (full would need off -33.7 k 1.488 g 1.162)    -> luma 129.1 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.81 -> 0.81)
+ lxhc-ex6_mlev085-k5.client.png (ends clip 5): as fed back luma 113.1 spread 70.6 sat 132.1 under24 13.5% over232 7.1%
+   (0 ) off +12.99 k 1.0488 g 1.0085                                   -> luma 125.2 (+12.1) spread x1.02 sat x0.86 under24 -3.0pt over232 +4.0pt | F1 MISS luma +12.1; sat x0.86; over232 +4.0pt | level gain 1.000 (detail 0.59 -> 0.59)
+   (a ) off +5.00 k 1.0377 g 0.9000 clamped luma_offset,colour_gain    -> luma 117.8 (+4.7) spread x1.03 sat x0.89 under24 -0.5pt over232 +1.8pt | F1 MISS sat x0.89 | level gain 1.000 (detail 0.58 -> 0.58)
+   (b1) off +15.99 k 0.8328 g 1.1262                                   -> luma 129.1 (+16.0) spread x0.83 sat x0.83 under24 -13.5pt over232 -1.0pt | F1 MISS luma +16.0; spread x0.83; sat x0.83; under24 -13.5pt | level gain 1.000 (detail 0.38 -> 0.38)
+   (b2) reset: no match (full would need off +16.0 k 0.833 g 1.126)    -> luma 113.1 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 1.000 (detail 0.54 -> 0.54)
+ lxhc-ex6_mlev085-k6.client.png (ends clip 6): as fed back luma 108.8 spread 74.0 sat 130.2 under24 19.4% over232 3.1%
+   (0 ) off +17.36 k 0.9935 g 1.2166                                   -> luma 125.3 (+16.4) spread x0.98 sat x0.87 under24 -9.2pt over232 +2.5pt | F1 MISS luma +16.4; sat x0.87; under24 -9.2pt | level gain 0.846 (detail 1.16 -> 0.85)
+   (a ) off +5.00 k 0.9820 g 0.9856 clamped luma_offset                -> luma 113.8 (+5.0) spread x0.98 sat x0.87 under24 -4.3pt over232 +0.3pt | F1 MISS sat x0.87; under24 -4.3pt | level gain 0.849 (detail 1.15 -> 0.85)
+   (b1) off +4.54 k 0.9566 g 1.3230                                    -> luma 113.1 (+4.3) spread x0.95 sat x1.01 under24 -5.0pt over232 -0.1pt | F1 MISS under24 -5.0pt | level gain 0.880 (detail 1.07 -> 0.85)
+   (b2) reset: no match (full would need off +4.5 k 0.957 g 1.323)     -> luma 108.8 (+0.0) spread x1.00 sat x1.00 under24 +0.0pt over232 +0.0pt | F1 ok | level gain 0.831 (detail 1.19 -> 0.85)
+ lxhc-ex6_mlev085-k7.client.png (ends clip 7): as fed back luma 106.0 spread 74.0 sat 133.0 under24 15.6% over232 6.1%
+   (0 ) off +20.34 k 0.9953 g 1.0920                                   -> luma 125.2 (+19.3) spread x0.98 sat x0.85 under24 -15.6pt over232 +6.5pt | F1 MISS luma +19.3; sat x0.85; under24 -15.6pt; over232 +6.5pt | level gain 1.000 (detail 0.63 -> 0.63)
+   (a ) off +5.00 k 0.9824 g 0.9000 clamped luma_offset,colour_gain    -> luma 111.0 (+5.1) spread x0.98 sat x0.87 under24 -7.2pt over232 +0.9pt | F1 MISS sat x0.87; under24 -7.2pt | level gain 1.000 (detail 0.63 -> 0.63)
+   (b1) off +2.86 k 1.0015 g 1.0222                                    -> luma 108.8 (+2.8) spread x1.00 sat x0.98 under24 -3.2pt over232 +1.0pt | F1 MISS under24 -3.2pt | level gain 1.000 (detail 0.66 -> 0.66)
+   (b2) off +2.86 k 1.0015 g 1.0222                                    -> luma 108.8 (+2.8) spread x1.00 sat x0.98 under24 -3.2pt over232 +1.0pt | F1 MISS under24 -3.2pt | level gain 1.000 (detail 0.66 -> 0.66)
+
+ex4, task 1205's pick chain: kept fed-back frames against the pick's kept start pictures
+first picture: luma 127.0 spread 51.4 sat 91.5 under24 1.5% over232 1.3%
+ lxhc-a-k1.client.png (ends clip 1): as fed back luma 122.7 spread 53.9 sat 99.6 under24 3.9% over232 1.8%
+   (0 ) off +4.18 k 0.9547 g 0.9695                                    -> luma 127.0 (+4.2) spread x0.95 sat x0.92 under24 -3.0pt over232 -0.1pt | F1 ok | level gain 0.711 (detail 1.53 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off +4.18 k 0.9547 g 0.9695                                    -> luma 127.0 (+4.2) spread x0.95 sat x0.92 under24 -3.0pt over232 -0.1pt | F1 ok | level gain 0.711 (detail 1.53 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off +4.18 k 0.9547 g 0.9695                                    -> luma 127.0 (+4.2) spread x0.95 sat x0.92 under24 -3.0pt over232 -0.1pt | F1 ok | level gain 0.711 (detail 1.53 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b2) off +4.18 k 0.9547 g 0.9695                                    -> luma 127.0 (+4.2) spread x0.95 sat x0.92 under24 -3.0pt over232 -0.1pt | F1 ok | level gain 0.711 (detail 1.53 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+ lxhc-mlev085-k2.client.png (ends clip 2): as fed back luma 128.5 spread 56.7 sat 95.4 under24 3.7% over232 5.3%
+   (0 ) off -1.66 k 0.9070 g 0.9773                                    -> luma 127.0 (-1.6) spread x0.91 sat x0.96 under24 -2.8pt over232 -4.2pt | F1 MISS over232 -4.2pt | level gain 0.807 (detail 1.23 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off -1.66 k 0.9070 g 0.9773                                    -> luma 127.0 (-1.6) spread x0.91 sat x0.96 under24 -2.8pt over232 -4.2pt | F1 MISS over232 -4.2pt | level gain 0.807 (detail 1.23 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off -5.87 k 0.9501 g 1.0085                                    -> luma 122.7 (-5.8) spread x0.95 sat x1.04 under24 +0.3pt over232 -4.1pt | F1 MISS over232 -4.1pt | level gain 0.764 (detail 1.35 -> 0.85) | F2 MISS (identical False, luma -4.22, spread x1.044, sat x1.084)
+   (b2) off -1.66 k 0.9070 g 0.9773                                    -> luma 127.0 (-1.6) spread x0.91 sat x0.96 under24 -2.8pt over232 -4.2pt | F1 MISS over232 -4.2pt | level gain 0.807 (detail 1.23 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+ lxhc-mlev085-k3.client.png (ends clip 3): as fed back luma 123.8 spread 54.9 sat 97.6 under24 3.3% over232 2.4%
+   (0 ) off +3.14 k 0.9363 g 0.9846                                    -> luma 127.0 (+3.2) spread x0.94 sat x0.94 under24 -2.7pt over232 -1.0pt | F1 ok | level gain 0.817 (detail 1.21 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off +3.14 k 0.9363 g 0.9846                                    -> luma 127.0 (+3.2) spread x0.94 sat x0.94 under24 -2.7pt over232 -1.0pt | F1 ok | level gain 0.817 (detail 1.21 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off +4.74 k 1.0328 g 1.0120                                    -> luma 128.6 (+4.8) spread x1.03 sat x0.98 under24 -0.7pt over232 +2.9pt | F1 ok | level gain 0.729 (detail 1.46 -> 0.85) | F2 MISS (identical False, luma +1.57, spread x1.094, sat x1.037)
+   (b2) off +3.14 k 0.9363 g 0.9846                                    -> luma 127.0 (+3.2) spread x0.94 sat x0.94 under24 -2.7pt over232 -1.0pt | F1 ok | level gain 0.817 (detail 1.21 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+ lxhc-mlev085-k4.client.png (ends clip 4): as fed back luma 125.5 spread 54.7 sat 97.5 under24 1.7% over232 2.1%
+   (0 ) off +1.48 k 0.9401 g 0.9626                                    -> luma 127.0 (+1.5) spread x0.94 sat x0.94 under24 -1.2pt over232 -0.9pt | F1 ok | level gain 0.757 (detail 1.38 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off +1.48 k 0.9401 g 0.9626                                    -> luma 127.0 (+1.5) spread x0.94 sat x0.94 under24 -1.2pt over232 -0.9pt | F1 ok | level gain 0.757 (detail 1.38 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off -1.74 k 1.0039 g 0.9783                                    -> luma 123.8 (-1.7) spread x1.00 sat x1.00 under24 +0.8pt over232 -0.2pt | F1 ok | level gain 0.700 (detail 1.58 -> 0.85) | F2 MISS (identical False, luma -3.21, spread x1.062, sat x1.061)
+   (b2) off +1.48 k 0.9401 g 0.9626                                    -> luma 127.0 (+1.5) spread x0.94 sat x0.94 under24 -1.2pt over232 -0.9pt | F1 ok | level gain 0.757 (detail 1.38 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+ lxhc-mlev085-k5.client.png (ends clip 5): as fed back luma 123.7 spread 54.9 sat 97.8 under24 2.0% over232 1.8%
+   (0 ) off +3.28 k 0.9361 g 0.9802                                    -> luma 127.0 (+3.3) spread x0.94 sat x0.94 under24 -1.7pt over232 -1.2pt | F1 ok | level gain 0.756 (detail 1.39 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off +3.28 k 0.9361 g 0.9802                                    -> luma 127.0 (+3.3) spread x0.94 sat x0.94 under24 -1.7pt over232 -1.2pt | F1 ok | level gain 0.756 (detail 1.39 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off +1.72 k 0.9957 g 1.0173                                    -> luma 125.4 (+1.8) spread x1.00 sat x1.00 under24 -0.5pt over232 +0.0pt | F1 ok | level gain 0.705 (detail 1.57 -> 0.85) | F2 MISS (identical False, luma -1.54, spread x1.058, sat x1.061)
+   (b2) off +3.28 k 0.9361 g 0.9802                                    -> luma 127.0 (+3.3) spread x0.94 sat x0.94 under24 -1.7pt over232 -1.2pt | F1 ok | level gain 0.756 (detail 1.39 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+ lxhc-mlev085-k6.client.png (ends clip 6): as fed back luma 125.3 spread 53.6 sat 98.5 under24 1.2% over232 1.4%
+   (0 ) off +1.68 k 0.9595 g 0.9436                                    -> luma 127.0 (+1.7) spread x0.96 sat x0.93 under24 -0.8pt over232 -1.0pt | F1 ok | level gain 0.724 (detail 1.50 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off +1.68 k 0.9595 g 0.9436                                    -> luma 127.0 (+1.7) spread x0.96 sat x0.93 under24 -0.8pt over232 -1.0pt | F1 ok | level gain 0.724 (detail 1.50 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off -1.63 k 1.0250 g 0.9626                                    -> luma 123.7 (-1.6) spread x1.02 sat x0.99 under24 +0.7pt over232 +0.1pt | F1 ok | level gain 0.670 (detail 1.72 -> 0.85) | F2 MISS (identical False, luma -3.32, spread x1.063, sat x1.064)
+   (b2) off +1.68 k 0.9595 g 0.9436                                    -> luma 127.0 (+1.7) spread x0.96 sat x0.93 under24 -0.8pt over232 -1.0pt | F1 ok | level gain 0.724 (detail 1.50 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+ lxhc-mlev085-k7.client.png (ends clip 7): as fed back luma 123.8 spread 53.9 sat 97.9 under24 1.7% over232 0.6%
+   (0 ) off +3.16 k 0.9547 g 0.9690                                    -> luma 127.0 (+3.2) spread x0.95 sat x0.93 under24 -1.2pt over232 -0.3pt | F1 ok | level gain 0.726 (detail 1.50 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (a ) off +3.16 k 0.9547 g 0.9690                                    -> luma 127.0 (+3.2) spread x0.95 sat x0.93 under24 -1.2pt over232 -0.3pt | F1 ok | level gain 0.726 (detail 1.50 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+   (b1) off +1.49 k 0.9959 g 1.0295                                    -> luma 125.2 (+1.5) spread x0.99 sat x1.01 under24 -0.4pt over232 +0.1pt | F1 ok | level gain 0.692 (detail 1.63 -> 0.85) | F2 MISS (identical False, luma -1.74, spread x1.039, sat x1.074)
+   (b2) off +3.16 k 0.9547 g 0.9690                                    -> luma 127.0 (+3.2) spread x0.95 sat x0.93 under24 -1.2pt over232 -0.3pt | F1 ok | level gain 0.726 (detail 1.50 -> 0.85) | F2 ok (identical True, luma +0.00, spread x1.000, sat x1.000)
+
+GO CHECK (RULE-1244.txt section C)
+ (0 ) F1 MISS (14 of 14 ex6 frames outside the bands) | F2 ok (0 of 7 ex4 frames off the pick's start picture) | FITS False
+ (a ) F1 MISS (11 of 14 ex6 frames outside the bands) | F2 ok (0 of 7 ex4 frames off the pick's start picture) | FITS False | clamp or reset on 14 of 14 ex6 frames
+ (b2) F1 MISS (1 of 14 ex6 frames outside the bands) | F2 ok (0 of 7 ex4 frames off the pick's start picture) | FITS False | clamp or reset on 12 of 14 ex6 frames
+ (b1) F1 MISS (12 of 14 ex6 frames outside the bands) | F2 MISS (6 of 7 ex4 frames off the pick's start picture) | FITS False
+PICK: none fits: no device job
+
+real	3m23.251s
+user	1m58.342s
+sys	0m56.961s

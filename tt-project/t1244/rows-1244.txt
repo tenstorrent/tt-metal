@@ -1,0 +1,102 @@
+ex6, fed-back frames of chain B (task 1226, as served)
+first picture: luma 125.4, spread 72.7, saturation 113.4, under 24 7.3%, over 232 7.5%
+ends clip | as fed back: luma spread sat under24 over232 | candidate | tone step | after it: luma, spread, sat, under24, over232 | F1
+1 | 114.5 71.6 119.0 9.2% 9.6% | (0) full match | off +11.4 k 1.03 g 1.14 | +10.8, x1.01, x0.95, -3.6pt, +3.9pt | MISS: luma +10.8; under24 -3.6pt; over232 +3.9pt
+1 | 114.5 71.6 119.0 9.2% 9.6% | (a) capped | off +5.0 k 1.02 g 1.03 [clamped] | +4.8, x1.01, x0.95, -1.2pt, +2.1pt | ok
+1 | 114.5 71.6 119.0 9.2% 9.6% | (b2) reset when far | no match (full needs off +11.4 k 1.03 g 1.14) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+1 | 114.5 71.6 119.0 9.2% 9.6% | (b1) previous ref | off +11.4 k 1.03 g 1.14 | +10.8, x1.01, x0.95, -3.6pt, +3.9pt | MISS: luma +10.8; under24 -3.6pt; over232 +3.9pt
+2 | 111.7 66.4 143.2 11.4% 1.9% | (0) full match | off +14.1 k 1.10 g 0.85 | +13.7, x1.09, x0.79, -1.5pt, +8.2pt | MISS: luma +13.7; sat x0.79; over232 +8.2pt
+2 | 111.7 66.4 143.2 11.4% 1.9% | (a) capped | off +5.0 k 1.10 g 0.90 [clamped] | +5.1, x1.09, x0.91, +1.2pt, +4.7pt | MISS: over232 +4.7pt
+2 | 111.7 66.4 143.2 11.4% 1.9% | (b2) reset when far | no match (full needs off +2.6 k 1.08 g 0.76) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+2 | 111.7 66.4 143.2 11.4% 1.9% | (b1) previous ref | off +2.6 k 1.08 g 0.76 | +2.8, x1.08, x0.83, +1.3pt, +3.6pt | MISS: sat x0.83; over232 +3.6pt
+3 | 104.7 74.7 142.9 11.8% 3.2% | (0) full match | off +20.9 k 0.98 g 1.08 | +20.7, x0.97, x0.79, -10.4pt, +10.5pt | MISS: luma +20.7; sat x0.79; under24 -10.4pt; over232 +10.5pt
+3 | 104.7 74.7 142.9 11.8% 3.2% | (a) capped | off +5.0 k 0.97 g 0.90 [clamped] | +5.0, x0.97, x0.83, -3.5pt, +0.4pt | MISS: sat x0.83; under24 -3.5pt
+3 | 104.7 74.7 142.9 11.8% 3.2% | (b2) reset when far | no match (full needs off +7.1 k 0.89 g 1.33) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+3 | 104.7 74.7 142.9 11.8% 3.2% | (b1) previous ref | off +7.1 k 0.89 g 1.33 | +7.0, x0.89, x1.00, -7.3pt, -2.0pt | MISS: spread x0.89; under24 -7.3pt
+4 | 110.6 65.0 133.7 13.9% 0.2% | (0) full match | off +15.1 k 1.13 g 0.93 | +14.8, x1.12, x0.85, -1.1pt, +4.2pt | MISS: luma +14.8; spread x1.12; sat x0.85; over232 +4.2pt
+4 | 110.6 65.0 133.7 13.9% 0.2% | (a) capped | off +5.0 k 1.10 g 0.90 [clamped] | +5.3, x1.09, x0.88, +1.1pt, +1.4pt | MISS: sat x0.88
+4 | 110.6 65.0 133.7 13.9% 0.2% | (b2) reset when far | no match (full needs off -8.7 k 1.22 g 1.35) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+4 | 110.6 65.0 133.7 13.9% 0.2% | (b1) previous ref | off -8.7 k 1.22 g 1.35 | -4.3, x1.12, x1.07, +5.4pt, +1.2pt | MISS: spread x1.12; under24 +5.4pt
+5 | 100.9 69.4 141.7 17.4% 3.1% | (0) full match | off +25.3 k 1.07 g 1.17 | +24.2, x1.04, x0.80, -10.1pt, +7.0pt | MISS: luma +24.2; sat x0.80; under24 -10.1pt; over232 +7.0pt
+5 | 100.9 69.4 141.7 17.4% 3.1% | (a) capped | off +5.0 k 1.05 g 0.90 [clamped] | +5.0, x1.05, x0.90, -0.5pt, +2.6pt | ok
+5 | 100.9 69.4 141.7 17.4% 3.1% | (b2) reset when far | no match (full needs off +9.7 k 0.94 g 1.26) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+5 | 100.9 69.4 141.7 17.4% 3.1% | (b1) previous ref | off +9.7 k 0.94 g 1.26 | +9.7, x0.94, x0.94, -8.1pt, +0.2pt | MISS: luma +9.7; under24 -8.1pt
+6 | 103.0 71.2 138.6 21.2% 0.7% | (0) full match | off +23.4 k 1.04 g 1.17 | +22.2, x1.02, x0.82, -11.7pt, +5.8pt | MISS: luma +22.2; sat x0.82; under24 -11.7pt; over232 +5.8pt
+6 | 103.0 71.2 138.6 21.2% 0.7% | (a) capped | off +5.0 k 1.02 g 0.90 [clamped] | +5.0, x1.02, x0.86, -1.2pt, +1.4pt | MISS: sat x0.86
+6 | 103.0 71.2 138.6 21.2% 0.7% | (b2) reset when far | off -2.1 k 0.97 g 1.06 | -2.0, x0.97, x1.02, -0.1pt, -0.6pt | ok
+6 | 103.0 71.2 138.6 21.2% 0.7% | (b1) previous ref | off -2.1 k 0.97 g 1.06 | -2.0, x0.97, x1.02, -0.1pt, -0.6pt | ok
+7 | 104.3 74.7 136.6 20.3% 3.1% | (0) full match | off +21.6 k 0.98 g 1.23 | +20.9, x0.97, x0.83, -17.0pt, +7.3pt | MISS: luma +20.9; sat x0.83; under24 -17.0pt; over232 +7.3pt
+7 | 104.3 74.7 136.6 20.3% 3.1% | (a) capped | off +5.0 k 0.97 g 0.94 [clamped] | +5.1, x0.97, x0.83, -4.4pt, +0.3pt | MISS: sat x0.83; under24 -4.4pt
+7 | 104.3 74.7 136.6 20.3% 3.1% | (b2) reset when far | no match (full needs off -3.6 k 0.93 g 1.16) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+7 | 104.3 74.7 136.6 20.3% 3.1% | (b1) previous ref | off -1.4 k 0.95 g 1.12 | -1.3, x0.95, x1.01, -1.4pt, -2.0pt | ok
+
+ex6, fed-back frames of chain C (task 1226, the pick)
+first picture: luma 125.4, spread 72.7, saturation 113.4, under 24 7.3%, over 232 7.5%
+ends clip | as fed back: luma spread sat under24 over232 | candidate | tone step | after it: luma, spread, sat, under24, over232 | F1
+1 | 114.5 71.6 119.0 9.2% 9.6% | (0) full match | off +11.4 k 1.03 g 1.14 | +10.8, x1.01, x0.95, -3.6pt, +3.9pt | MISS: luma +10.8; under24 -3.6pt; over232 +3.9pt
+1 | 114.5 71.6 119.0 9.2% 9.6% | (a) capped | off +5.0 k 1.02 g 1.03 [clamped] | +4.8, x1.01, x0.95, -1.2pt, +2.1pt | ok
+1 | 114.5 71.6 119.0 9.2% 9.6% | (b2) reset when far | no match (full needs off +11.4 k 1.03 g 1.14) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+1 | 114.5 71.6 119.0 9.2% 9.6% | (b1) previous ref | off +11.4 k 1.03 g 1.14 | +10.8, x1.01, x0.95, -3.6pt, +3.9pt | MISS: luma +10.8; under24 -3.6pt; over232 +3.9pt
+2 | 117.6 62.8 145.4 8.1% 1.6% | (0) full match | off +7.9 k 1.17 g 0.73 | +7.8, x1.15, x0.78, +2.2pt, +7.4pt | MISS: spread x1.15; sat x0.78; over232 +7.4pt
+2 | 117.6 62.8 145.4 8.1% 1.6% | (a) capped | off +5.0 k 1.10 g 0.90 [clamped] | +5.0, x1.09, x0.92, +1.2pt, +4.2pt | MISS: over232 +4.2pt
+2 | 117.6 62.8 145.4 8.1% 1.6% | (b2) reset when far | no match (full needs off -3.8 k 1.16 g 0.70) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+2 | 117.6 62.8 145.4 8.1% 1.6% | (b1) previous ref | off -3.8 k 1.16 g 0.70 | -2.9, x1.13, x0.82, +4.6pt, +3.8pt | MISS: spread x1.13; sat x0.82; under24 +4.6pt; over232 +3.8pt
+3 | 100.5 78.7 133.7 14.9% 9.6% | (0) full match | off +25.6 k 0.94 g 1.41 | +24.7, x0.92, x0.85, -14.9pt, +7.2pt | MISS: luma +24.7; sat x0.85; under24 -14.9pt; over232 +7.2pt
+3 | 100.5 78.7 133.7 14.9% 9.6% | (a) capped | off +5.0 k 0.92 g 1.02 [clamped] | +5.0, x0.92, x0.85, -5.8pt, -4.1pt | MISS: sat x0.85; under24 -5.8pt; over232 -4.1pt
+3 | 100.5 78.7 133.7 14.9% 9.6% | (b2) reset when far | no match (full needs off +17.3 k 0.80 g 1.96) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+3 | 100.5 78.7 133.7 14.9% 9.6% | (b1) previous ref | off +17.3 k 0.80 g 1.96 | +17.1, x0.80, x1.09, -14.9pt, -6.6pt | MISS: luma +17.1; spread x0.80; under24 -14.9pt; over232 -6.6pt
+4 | 129.1 58.8 109.4 4.4% 0.8% | (0) full match | off -4.3 k 1.27 g 0.96 | -3.5, x1.23, x1.04, +8.1pt, +5.6pt | MISS: spread x1.23; under24 +8.1pt; over232 +5.6pt
+4 | 129.1 58.8 109.4 4.4% 0.8% | (a) capped | off -3.8 k 1.10 g 0.91 [clamped] | -3.7, x1.10, x1.04, +4.9pt, +1.3pt | MISS: under24 +4.9pt
+4 | 129.1 58.8 109.4 4.4% 0.8% | (b2) reset when far | no match (full needs off -33.7 k 1.49 g 1.16) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+4 | 129.1 58.8 109.4 4.4% 0.8% | (b1) previous ref | off -33.7 k 1.49 g 1.16 | -25.7, x1.28, x1.22, +15.8pt, +2.3pt | MISS: luma -25.7; spread x1.28; sat x1.22; under24 +15.8pt
+5 | 113.1 70.6 132.1 13.5% 7.1% | (0) full match | off +13.0 k 1.05 g 1.01 | +12.1, x1.02, x0.86, -3.0pt, +4.0pt | MISS: luma +12.1; sat x0.86; over232 +4.0pt
+5 | 113.1 70.6 132.1 13.5% 7.1% | (a) capped | off +5.0 k 1.04 g 0.90 [clamped] | +4.7, x1.03, x0.89, -0.5pt, +1.8pt | MISS: sat x0.89
+5 | 113.1 70.6 132.1 13.5% 7.1% | (b2) reset when far | no match (full needs off +16.0 k 0.83 g 1.13) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+5 | 113.1 70.6 132.1 13.5% 7.1% | (b1) previous ref | off +16.0 k 0.83 g 1.13 | +16.0, x0.83, x0.83, -13.5pt, -1.0pt | MISS: luma +16.0; spread x0.83; sat x0.83; under24 -13.5pt
+6 | 108.8 74.0 130.2 19.4% 3.1% | (0) full match | off +17.4 k 0.99 g 1.22 | +16.4, x0.98, x0.87, -9.2pt, +2.5pt | MISS: luma +16.4; sat x0.87; under24 -9.2pt
+6 | 108.8 74.0 130.2 19.4% 3.1% | (a) capped | off +5.0 k 0.98 g 0.99 [clamped] | +5.0, x0.98, x0.87, -4.3pt, +0.3pt | MISS: sat x0.87; under24 -4.3pt
+6 | 108.8 74.0 130.2 19.4% 3.1% | (b2) reset when far | no match (full needs off +4.5 k 0.96 g 1.32) | +0.0, x1.00, x1.00, +0.0pt, +0.0pt | ok
+6 | 108.8 74.0 130.2 19.4% 3.1% | (b1) previous ref | off +4.5 k 0.96 g 1.32 | +4.3, x0.95, x1.01, -5.0pt, -0.1pt | MISS: under24 -5.0pt
+7 | 106.0 74.0 133.0 15.6% 6.1% | (0) full match | off +20.3 k 1.00 g 1.09 | +19.3, x0.98, x0.85, -15.6pt, +6.5pt | MISS: luma +19.3; sat x0.85; under24 -15.6pt; over232 +6.5pt
+7 | 106.0 74.0 133.0 15.6% 6.1% | (a) capped | off +5.0 k 0.98 g 0.90 [clamped] | +5.1, x0.98, x0.87, -7.2pt, +0.9pt | MISS: sat x0.87; under24 -7.2pt
+7 | 106.0 74.0 133.0 15.6% 6.1% | (b2) reset when far | off +2.9 k 1.00 g 1.02 | +2.8, x1.00, x0.98, -3.2pt, +1.0pt | MISS: under24 -3.2pt
+7 | 106.0 74.0 133.0 15.6% 6.1% | (b1) previous ref | off +2.9 k 1.00 g 1.02 | +2.8, x1.00, x0.98, -3.2pt, +1.0pt | MISS: under24 -3.2pt
+
+ex4, fed-back frames of task 1205's pick chain
+first picture: luma 127.0, spread 51.4, saturation 91.5, under 24 1.5%, over 232 1.3%
+ends clip | as fed back: luma spread sat under24 over232 | candidate | tone step | after it: luma, spread, sat, under24, over232 | F1 | F2 against the pick's start picture
+1 | 122.7 53.9 99.6 3.9% 1.8% | (0) full match | off +4.2 k 0.95 g 0.97 | +4.2, x0.95, x0.92, -3.0pt, -0.1pt | ok | ok (identical)
+1 | 122.7 53.9 99.6 3.9% 1.8% | (a) capped | off +4.2 k 0.95 g 0.97 | +4.2, x0.95, x0.92, -3.0pt, -0.1pt | ok | ok (identical)
+1 | 122.7 53.9 99.6 3.9% 1.8% | (b2) reset when far | off +4.2 k 0.95 g 0.97 | +4.2, x0.95, x0.92, -3.0pt, -0.1pt | ok | ok (identical)
+1 | 122.7 53.9 99.6 3.9% 1.8% | (b1) previous ref | off +4.2 k 0.95 g 0.97 | +4.2, x0.95, x0.92, -3.0pt, -0.1pt | ok | ok (identical)
+2 | 128.5 56.7 95.4 3.7% 5.3% | (0) full match | off -1.7 k 0.91 g 0.98 | -1.6, x0.91, x0.96, -2.8pt, -4.2pt | MISS: over232 -4.2pt | ok (identical)
+2 | 128.5 56.7 95.4 3.7% 5.3% | (a) capped | off -1.7 k 0.91 g 0.98 | -1.6, x0.91, x0.96, -2.8pt, -4.2pt | MISS: over232 -4.2pt | ok (identical)
+2 | 128.5 56.7 95.4 3.7% 5.3% | (b2) reset when far | off -1.7 k 0.91 g 0.98 | -1.6, x0.91, x0.96, -2.8pt, -4.2pt | MISS: over232 -4.2pt | ok (identical)
+2 | 128.5 56.7 95.4 3.7% 5.3% | (b1) previous ref | off -5.9 k 0.95 g 1.01 | -5.8, x0.95, x1.04, +0.3pt, -4.1pt | MISS: over232 -4.1pt | MISS (luma -4.22, spread x1.044, sat x1.084)
+3 | 123.8 54.9 97.6 3.3% 2.4% | (0) full match | off +3.1 k 0.94 g 0.98 | +3.2, x0.94, x0.94, -2.7pt, -1.0pt | ok | ok (identical)
+3 | 123.8 54.9 97.6 3.3% 2.4% | (a) capped | off +3.1 k 0.94 g 0.98 | +3.2, x0.94, x0.94, -2.7pt, -1.0pt | ok | ok (identical)
+3 | 123.8 54.9 97.6 3.3% 2.4% | (b2) reset when far | off +3.1 k 0.94 g 0.98 | +3.2, x0.94, x0.94, -2.7pt, -1.0pt | ok | ok (identical)
+3 | 123.8 54.9 97.6 3.3% 2.4% | (b1) previous ref | off +4.7 k 1.03 g 1.01 | +4.8, x1.03, x0.98, -0.7pt, +2.9pt | ok | MISS (luma +1.57, spread x1.094, sat x1.037)
+4 | 125.5 54.7 97.5 1.7% 2.1% | (0) full match | off +1.5 k 0.94 g 0.96 | +1.5, x0.94, x0.94, -1.2pt, -0.9pt | ok | ok (identical)
+4 | 125.5 54.7 97.5 1.7% 2.1% | (a) capped | off +1.5 k 0.94 g 0.96 | +1.5, x0.94, x0.94, -1.2pt, -0.9pt | ok | ok (identical)
+4 | 125.5 54.7 97.5 1.7% 2.1% | (b2) reset when far | off +1.5 k 0.94 g 0.96 | +1.5, x0.94, x0.94, -1.2pt, -0.9pt | ok | ok (identical)
+4 | 125.5 54.7 97.5 1.7% 2.1% | (b1) previous ref | off -1.7 k 1.00 g 0.98 | -1.7, x1.00, x1.00, +0.8pt, -0.2pt | ok | MISS (luma -3.21, spread x1.062, sat x1.061)
+5 | 123.7 54.9 97.8 2.0% 1.8% | (0) full match | off +3.3 k 0.94 g 0.98 | +3.3, x0.94, x0.94, -1.7pt, -1.2pt | ok | ok (identical)
+5 | 123.7 54.9 97.8 2.0% 1.8% | (a) capped | off +3.3 k 0.94 g 0.98 | +3.3, x0.94, x0.94, -1.7pt, -1.2pt | ok | ok (identical)
+5 | 123.7 54.9 97.8 2.0% 1.8% | (b2) reset when far | off +3.3 k 0.94 g 0.98 | +3.3, x0.94, x0.94, -1.7pt, -1.2pt | ok | ok (identical)
+5 | 123.7 54.9 97.8 2.0% 1.8% | (b1) previous ref | off +1.7 k 1.00 g 1.02 | +1.8, x1.00, x1.00, -0.5pt, +0.0pt | ok | MISS (luma -1.54, spread x1.058, sat x1.061)
+6 | 125.3 53.6 98.5 1.2% 1.4% | (0) full match | off +1.7 k 0.96 g 0.94 | +1.7, x0.96, x0.93, -0.8pt, -1.0pt | ok | ok (identical)
+6 | 125.3 53.6 98.5 1.2% 1.4% | (a) capped | off +1.7 k 0.96 g 0.94 | +1.7, x0.96, x0.93, -0.8pt, -1.0pt | ok | ok (identical)
+6 | 125.3 53.6 98.5 1.2% 1.4% | (b2) reset when far | off +1.7 k 0.96 g 0.94 | +1.7, x0.96, x0.93, -0.8pt, -1.0pt | ok | ok (identical)
+6 | 125.3 53.6 98.5 1.2% 1.4% | (b1) previous ref | off -1.6 k 1.02 g 0.96 | -1.6, x1.02, x0.99, +0.7pt, +0.1pt | ok | MISS (luma -3.32, spread x1.063, sat x1.064)
+7 | 123.8 53.9 97.9 1.7% 0.6% | (0) full match | off +3.2 k 0.95 g 0.97 | +3.2, x0.95, x0.93, -1.2pt, -0.3pt | ok | ok (identical)
+7 | 123.8 53.9 97.9 1.7% 0.6% | (a) capped | off +3.2 k 0.95 g 0.97 | +3.2, x0.95, x0.93, -1.2pt, -0.3pt | ok | ok (identical)
+7 | 123.8 53.9 97.9 1.7% 0.6% | (b2) reset when far | off +3.2 k 0.95 g 0.97 | +3.2, x0.95, x0.93, -1.2pt, -0.3pt | ok | ok (identical)
+7 | 123.8 53.9 97.9 1.7% 0.6% | (b1) previous ref | off +1.5 k 1.00 g 1.03 | +1.5, x0.99, x1.01, -0.4pt, +0.1pt | ok | MISS (luma -1.74, spread x1.039, sat x1.074)
+
+GO CHECK (RULE-1244.txt section C): F1 on the 14 kept ex6 frames, F2 on the 7 kept ex4 frames
+(0) full match: F1 misses on 14 of 14, F2 misses on 0 of 7, fits NO
+(a) capped: F1 misses on 11 of 14, F2 misses on 0 of 7, fits NO; it clamps or resets on 14 of 14 ex6 frames
+(b2) reset when far: F1 misses on 1 of 14, F2 misses on 0 of 7, fits NO; it clamps or resets on 12 of 14 ex6 frames
+(b1) previous ref: F1 misses on 12 of 14, F2 misses on 6 of 7, fits NO
+PICK: none fits: no device job
