@@ -333,7 +333,7 @@ ALWI void epilogue_stats_full_rows(uint32_t tile0, uint32_t rows, uint32_t col0)
 template <uint32_t out_cb, uint32_t num_sb_h, uint32_t num_sb_w, uint32_t sb_h, uint32_t sb_w>
 ALWI void epilogue_stats_block(uint32_t first_tile, uint32_t col_base, uint32_t row_base, uint32_t valid_rows) {
     constexpr uint32_t sb_tiles = sb_h * sb_w;
-    constexpr uint32_t scratch_pages = sb_tiles > 2 ? sb_tiles : 2;  // the host sizes STATS_SCRATCH the same
+    constexpr uint32_t scratch_pages = STATS_SCRATCH_PAGES;
     cb_wait_front(out_cb, first_tile + num_sb_h * num_sb_w * sb_tiles);
     const uint32_t valid_tile_rows = valid_rows / tt::constants::TILE_HEIGHT;
     const bool has_partial_row = valid_rows % tt::constants::TILE_HEIGHT != 0;

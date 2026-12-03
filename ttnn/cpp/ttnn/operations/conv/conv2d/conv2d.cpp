@@ -725,14 +725,21 @@ public:
                 .dev_pad_right = padding_n4[3]};
         }
 
-        const uint32_t output_slice_width = std::get<1>(output_slice_end) - std::get<1>(output_slice_start);
+        // Width slices are whole tiles except the last, so a sliced conv sums rounded columns only when its output
+        // width is ragged; checked on every slice, so the first one refuses before any slice runs.
+        const uint32_t output_width = std::get<1>(calculate_output_image_size(
+            std::array<uint32_t, 2>{std::get<0>(input_shape), std::get<1>(input_shape)},
+            kernel_size,
+            stride,
+            padding_n4,
+            dilation));
         TT_FATAL(
             !epilogue_stats.has_value() || conv_config.output_layout != Layout::TILE ||
-                output_slice_width % tt::constants::TILE_WIDTH == 0 ||
+                output_width % tt::constants::TILE_WIDTH == 0 ||
                 (input_slice_height == std::get<0>(input_shape) && input_slice_width == std::get<1>(input_shape)),
-            "conv2d epilogue_stats: a DRAM slice of {} output columns is rounded up to whole tiles, and the rounded "
-            "columns would be summed; use slices of a multiple of {} columns",
-            output_slice_width,
+            "conv2d epilogue_stats: a sliced conv with {} output columns rounds its slices up to whole tiles and "
+            "would sum the rounded columns; use an output width that is a multiple of {}",
+            output_width,
             tt::constants::TILE_WIDTH);
         auto conv2d_result = conv2d_L1(
             sliced_input_tensor,

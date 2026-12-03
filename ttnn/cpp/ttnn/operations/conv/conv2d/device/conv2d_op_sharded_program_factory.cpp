@@ -964,6 +964,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
                 std::to_string(get_cb_info_by_name(cb_info, Conv2dCb::STATS_SCRATCH).index);
             (*defines)["STATS_MASK_CB"] = std::to_string(get_cb_info_by_name(cb_info, Conv2dCb::STATS_MASK).index);
             (*defines)["STATS_NTILES"] = std::to_string(per_core_out_matrix_width_ntiles);
+            (*defines)["STATS_SCRATCH_PAGES"] =
+                std::to_string(get_cb_info_by_name(cb_info, Conv2dCb::STATS_SCRATCH).num_pages);
         }
     }
     // Output rows of input core k that are image pixels; the last cores' shards run past the image.
