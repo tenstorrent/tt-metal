@@ -20,7 +20,7 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // COMPILE TIME ARGS
     ///////////////////////////////////////////////////
-    constexpr ag::WalkGeo geo = ag::walk_geo_from_ct_args<0>();
+    constexpr ag::WalkGeometry geo = ag::walk_geometry_from_ct_args<0>();
     constexpr uint32_t packet_cap = ag::packet_cap_from_ct_args<0>();
     constexpr uint32_t packets_per_slot = get_compile_time_arg_val(ag::kWalkCtArgCount + 0);
     constexpr uint32_t cb0_id = get_compile_time_arg_val(ag::kWalkCtArgCount + 1);
@@ -30,7 +30,8 @@ void kernel_main() {
 
     constexpr uint32_t unit_bytes = geo.unit_bytes;
     // The multicast writer keeps no fabric headers in the slot.
-    constexpr ag::SlotLayout lay = ag::checked_slot_layout<packets_per_slot, unit_bytes, 0, packet_cap, slot_bytes>();
+    constexpr ag::SlotLayout slot_layout =
+        ag::checked_slot_layout<packets_per_slot, unit_bytes, 0, packet_cap, slot_bytes>();
 
     ///////////////////////////////////////////////////
     // RUNTIME ARGS
@@ -59,7 +60,7 @@ void kernel_main() {
     ///////////////////////////////////////////////////
 
     walk.init(device_idx, slice_start, slice_count, 0, slice_count);
-    ag::fill_slots(noc, cb, lay, unit_bytes, builder, /*local_copy=*/true, [](uint32_t) {});
+    ag::fill_slots(noc, cb, slot_layout, unit_bytes, builder, /*local_copy=*/true, [](uint32_t) {});
 
     ///////////////////////////////////////////////////
     // CLEANUP

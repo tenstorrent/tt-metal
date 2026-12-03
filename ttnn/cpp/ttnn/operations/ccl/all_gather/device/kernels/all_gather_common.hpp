@@ -4,24 +4,21 @@
 
 #pragma once
 
-// The all_gather page walk, packet builder, slot filler and sync helpers both algorithms' kernels share. The geometry
-// and the slot layout are shared with the host (all_gather_walk.hpp, which also defines the terms used here).
+// The all_gather page walk, packet builder, slot filler and sync helpers both algorithms' kernels share. The geometry,
+// the slot layout and the glossary are in all_gather_walk.hpp, shared with the host.
 //
-// The walk goes block by block (up to `height` elements down one lane, then the next lane), so one packet's chunks are
-// long runs in one bank instead of one page from each bank. A run is elements contiguous at the destination, sent as
-// one chunk.
+// The walk goes block by block, column by column, so one packet's chunks are long runs in one bank instead of one page
+// from each bank.
 //
-// Address rule. Two kinds of address, never mixed:
-//   - Fabric address: every address placed in a fabric command header. The header setters re-translate it for the NOC
-//     the receiving router writes with.
-//       - Record (data) addresses come from the walk (addrgen_detail::get_noc_address), the form the fabric write
-//         setters expect.
-//       - Semaphore and mirror addresses come from noc0_addr(x, y, l1). Never get_noc_addr(x, y, l1) on a NOC1
-//         writer: that is a NOC1 address.
-//   - Own-NOC address: every read or write a RISC issues itself (accessor addresses on its own NOC,
-//     DstRun::own_addr). A fabric address is not usable there: on BH a DRAM record address names the bank's NOC1
-//     endpoint, which a NOC0 read or write does not reach. So the reader re-reads relays from, and writes local copies
-//     to, the own-NOC chunk addresses PacketBuilder::next reports, never record addresses.
+// Addresses. Two kinds, never mixed:
+//   - Fabric address: every address placed in a fabric command header; the header setters re-translate it for the NOC
+//     the receiving router writes with. Record (data) addresses come from the walk (addrgen_detail::get_noc_address);
+//     semaphore and mirror addresses from noc0_addr(x, y, l1), never get_noc_addr(x, y, l1), which is a NOC1 address
+//     on a NOC1 writer.
+//   - Own-NOC address: every read or write a RISC issues itself (accessor addresses on its own NOC, DstRun::own_addr).
+//     A fabric address does not work there: on BH a DRAM record address names the bank's NOC1 endpoint, which a NOC0
+//     access does not reach. So the reader re-reads relays from, and writes local copies to, the own-NOC chunk
+//     addresses PacketBuilder::next reports.
 //
 // Sync protocol (counted units, subtract-consume, never reset: a reset could drop a fast neighbour's credits for the
 // next launch):
@@ -35,15 +32,15 @@
 //   - end: the reader waits for every unit (unicast) or done credit (multicast) it will receive, subtracts them, and
 //     barriers its atomics.
 //
-// Deadlock freedom. The writer's only semaphore wait is init, once, before its first send. Init is sent
-// unconditionally at every writer's start, before that writer waits on anything, so every init wait is met once every
-// writer has started. Beyond it, a writer waits only for its own reader's slots and for fabric / mux credits, which the
-// fabric drains. The reader waits for data_valid only holding no slot, for units its upstream sent in the previous
-// iteration; iteration 0 reads only the input. So by induction on the iteration every wait is met.
+// Deadlock freedom. A writer's only semaphore wait is init, once, after sending its own, so every init wait is met once
+// every writer has started. Beyond it, a writer waits only for its own reader's slots and for fabric / mux credits,
+// which the fabric drains. The reader waits for data_valid only holding no slot, for units its upstream sent in the
+// previous iteration; iteration 0 reads only the input. So by induction on the iteration every wait is met.
 //
-// The walk and the packet builder are always inlined (FORCE_INLINE) into the reader, so the compile-time geometry
-// folds into their arithmetic: divisions by stripe_units, out_page_units and step become shifts and multiplies instead
-// of hardware divides on every run.
+// The walk and the packet builder are inlined (FORCE_INLINE) into the reader, so the compile-time geometry folds into
+// their arithmetic: divisions by stripe_units and out_page_units become shifts and multiplies. Divisions by step fold
+// only where the output accessor's contiguous_page_stride() is a compile-time constant, as for interleaved outputs; for
+// a sharded output it can be a runtime value, and they stay hardware divides.
 
 #include <algorithm>
 #include <cstdint>
@@ -63,9 +60,9 @@ static_assert(kMaxChunksPerPacket <= NOC_SCATTER_WRITE_MAX_CHUNKS, "a packet has
 
 // ---- compile-time args ----
 
-// The WalkGeo the host appended at compile-time arg `base` (kWalkCtArgCount args with the packet cap).
+// The WalkGeometry the host appended at compile-time arg `base` (kWalkCtArgCount args with the packet cap).
 template <uint32_t base>
-constexpr WalkGeo walk_geo_from_ct_args() {
+constexpr WalkGeometry walk_geometry_from_ct_args() {
     return {
         .unit_bytes = get_compile_time_arg_val(base + 0),
         .in_page_units = get_compile_time_arg_val(base + 1),
@@ -74,14 +71,14 @@ constexpr WalkGeo walk_geo_from_ct_args() {
         .num_devices = get_compile_time_arg_val(base + 4),
         .element_units = get_compile_time_arg_val(base + 5),
         .max_packet_bytes = get_compile_time_arg_val(base + 6),
-        .dst_cross = get_compile_time_arg_val(base + 7) != 0,
-        .src_cross = get_compile_time_arg_val(base + 8) != 0};
+        .out_pages_abut = get_compile_time_arg_val(base + 7) != 0,
+        .in_pages_abut = get_compile_time_arg_val(base + 8) != 0};
 }
 
-// The packet cap that follows the WalkGeo at compile-time arg `base`.
+// The packet cap that follows the WalkGeometry at compile-time arg `base`.
 template <uint32_t base>
 constexpr uint32_t packet_cap_from_ct_args() {
-    constexpr WalkGeo geo = walk_geo_from_ct_args<base>();
+    constexpr WalkGeometry geo = walk_geometry_from_ct_args<base>();
     constexpr uint32_t cap = get_compile_time_arg_val(base + kWalkCtArgCount - 1);
     static_assert(
         cap % geo.unit_bytes == 0 && cap >= geo.unit_bytes && cap <= geo.max_packet_bytes,
@@ -92,9 +89,9 @@ constexpr uint32_t packet_cap_from_ct_args() {
 // The slot layout, checked against the CB page size (slot_bytes) the host sized it to.
 template <uint32_t packets, uint32_t unit_bytes, uint32_t header_bytes, uint32_t packet_cap, uint32_t slot_bytes>
 constexpr SlotLayout checked_slot_layout() {
-    constexpr SlotLayout lay = slot_offsets(packets, unit_bytes, header_bytes, packet_cap);
-    static_assert(lay.slot_bytes == slot_bytes, "host and kernel disagree on the slot layout");
-    return lay;
+    constexpr SlotLayout slot_layout = slot_offsets(packets, unit_bytes, header_bytes, packet_cap);
+    static_assert(slot_layout.slot_bytes == slot_bytes, "host and kernel disagree on the slot layout");
+    return slot_layout;
 }
 
 // ---- the walk ----
@@ -190,16 +187,16 @@ struct DstRun {
 template <class OutAcc>
 class Walk {
 public:
-    Walk(const OutAcc& out, const WalkGeo& g) :
+    Walk(const OutAcc& out, const WalkGeometry& geo) :
         out_(out),
-        unit_bytes_(g.unit_bytes),
-        out_page_units_(g.out_page_units),
-        stripe_units_(g.stripe_units),
-        num_devices_(g.num_devices),
-        element_units_(g.element_units),
+        unit_bytes_(geo.unit_bytes),
+        out_page_units_(geo.out_page_units),
+        stripe_units_(geo.stripe_units),
+        num_devices_(geo.num_devices),
+        element_units_(geo.element_units),
         out_page_stride_(out.contiguous_page_stride()),
-        dst_cross_(g.dst_cross) {
-        const WalkShape s = walk_shape(g, out_page_stride_);
+        out_pages_abut_(geo.out_pages_abut) {
+        const WalkShape s = walk_shape(geo, out_page_stride_);
         step_ = s.step;
         height_ = s.height;
         cross_row_ = s.cross_row;
@@ -219,10 +216,10 @@ public:
         body_ne_ = ne - head;
         if (skip < head) {
             head_left_ = head - skip;
-            bw_.init(e0, head, skip, step_, height_);
+            block_walk_.init(e0, head, skip, step_, height_);
         } else {
             head_left_ = 0;
-            bw_.init(body_first_, body_ne_, skip - head, step_, height_);
+            block_walk_.init(body_first_, body_ne_, skip - head, step_, height_);
         }
     }
 
@@ -233,14 +230,14 @@ public:
         if (left_ == 0) {
             return false;
         }
-        const uint32_t element = bw_.element();
+        const uint32_t element = block_walk_.element();
         const uint32_t unit = element * element_units_;
         const uint32_t row = unit / stripe_units_;
         const uint32_t out_unit =
             row * num_devices_ * stripe_units_ + stripe_offset_units_ + (unit - row * stripe_units_);
         const uint32_t page = out_unit / out_page_units_;
         const uint32_t off = out_unit - page * out_page_units_;
-        uint32_t n = std::min(bw_.run_limit(), left_);
+        uint32_t n = std::min(block_walk_.run_limit(), left_);
         if (n > 1 && !cross_row_) {
             // Elements of this row from `element` on, step apart.
             const uint32_t row_end = (row + 1) * (stripe_units_ / element_units_);
@@ -255,12 +252,12 @@ public:
             step_,
             tt::tt_fabric::linear::addrgen_detail::get_noc_address(out_, page, off * unit_bytes_),
             out_.get_noc_addr(page, off * unit_bytes_)};
-        bw_.advance(n);
+        block_walk_.advance(n);
         left_ -= n;
         if (head_left_ != 0) {
             head_left_ -= n;
             if (head_left_ == 0) {
-                bw_.init(body_first_, body_ne_, 0, step_, height_);
+                block_walk_.init(body_first_, body_ne_, 0, step_, height_);
             }
         }
         return true;
@@ -271,23 +268,23 @@ private:
     FORCE_INLINE uint32_t dst_contig(uint32_t page, uint32_t off, uint32_t n) const {
         if (element_units_ == out_page_units_) {
             // Element k is page + k * out_page_stride_.
-            return dst_cross_ ? out_.num_contiguous_pages(page, page + (n - 1) * out_page_stride_ + 1) : 1;
+            return out_pages_abut_ ? out_.num_contiguous_pages(page, page + (n - 1) * out_page_stride_ + 1) : 1;
         }
         // Unit elements, step == 1: the rest of this page, then whole pages if they follow it.
-        uint32_t m = out_page_units_ - off;
-        if (m < n && dst_cross_ && out_page_stride_ == 1) {
+        uint32_t contig_units = out_page_units_ - off;
+        if (contig_units < n && out_pages_abut_ && out_page_stride_ == 1) {
             const uint32_t end_page = page + (off + n + out_page_units_ - 1) / out_page_units_;
-            m += (out_.num_contiguous_pages(page, end_page) - 1) * out_page_units_;
+            contig_units += (out_.num_contiguous_pages(page, end_page) - 1) * out_page_units_;
         }
-        return m;
+        return contig_units;
     }
 
     const OutAcc& out_;
     uint32_t unit_bytes_, out_page_units_, stripe_units_, num_devices_, element_units_, out_page_stride_;
     uint32_t step_ = 1, height_ = 1;
-    bool dst_cross_, cross_row_ = false;
+    bool out_pages_abut_, cross_row_ = false;
     uint32_t stripe_offset_units_ = 0, left_ = 0, head_left_ = 0, body_first_ = 0, body_ne_ = 0;
-    BlockWalk bw_;
+    BlockWalk block_walk_;
 };
 
 // A piece linear in the source; bytes is a multiple of unit_bytes. A read stops at the source page's allocation
@@ -302,14 +299,14 @@ struct Piece {
 template <class InAcc>
 class InputPieces {
 public:
-    InputPieces(const InAcc& in, const WalkGeo& g) :
+    InputPieces(const InAcc& in, const WalkGeometry& geo) :
         in_(in),
-        unit_bytes_(g.unit_bytes),
-        in_page_units_(g.in_page_units),
-        element_units_(g.element_units),
+        unit_bytes_(geo.unit_bytes),
+        in_page_units_(geo.in_page_units),
+        element_units_(geo.element_units),
         in_page_stride_(in.contiguous_page_stride()),
         in_aligned_page_bytes_(in.get_aligned_page_size()),
-        src_cross_(g.src_cross) {}
+        in_pages_abut_(geo.in_pages_abut) {}
 
     FORCE_INLINE void start(const DstRun& r) {
         run_ = r;
@@ -324,7 +321,7 @@ public:
         }
         // Elements `step` apart continue in the input only as whole input pages at the input's own stride; then one
         // read covers the run.
-        whole_pages_ = src_cross_ && element_units_ == in_page_units_ && r.step == in_page_stride_;
+        whole_pages_ = in_pages_abut_ && element_units_ == in_page_units_ && r.step == in_page_stride_;
     }
 
     // True when next() has no piece of the run left.
@@ -337,11 +334,11 @@ public:
             }
             const uint32_t element = run_.first + next_ * run_.step;
             if (whole_pages_) {
-                const uint32_t m =
+                const uint32_t pages =
                     in_.num_contiguous_pages(element, element + (run_.count - next_ - 1) * run_.step + 1);
-                const uint32_t bytes = m * element_units_ * unit_bytes_;
+                const uint32_t bytes = pages * element_units_ * unit_bytes_;
                 p = {in_.get_noc_addr(element), bytes, bytes};
-                next_ += m;
+                next_ += pages;
                 return true;
             }
             unit_ = element * element_units_;
@@ -352,27 +349,27 @@ public:
         // when the input's stride is 1.
         const uint32_t page = unit_ / in_page_units_;
         const uint32_t off = unit_ - page * in_page_units_;
-        uint32_t m = in_page_units_ - off;
-        if (m < units_left_ && src_cross_ && in_page_stride_ == 1) {
-            m += (in_.num_contiguous_pages(page, (unit_ + units_left_ + in_page_units_ - 1) / in_page_units_) - 1) *
-                 in_page_units_;
+        uint32_t units = in_page_units_ - off;
+        if (units < units_left_ && in_pages_abut_ && in_page_stride_ == 1) {
+            units += (in_.num_contiguous_pages(page, (unit_ + units_left_ + in_page_units_ - 1) / in_page_units_) - 1) *
+                     in_page_units_;
         }
-        m = std::min(m, units_left_);
-        const uint32_t bytes = m * unit_bytes_;
-        // Without src_cross a piece is inside one page, so the allocation bounds it.
+        units = std::min(units, units_left_);
+        const uint32_t bytes = units * unit_bytes_;
+        // Without in_pages_abut a piece is inside one page, so the allocation bounds it.
         p = {
             in_.get_noc_addr(page, off * unit_bytes_),
             bytes,
-            src_cross_ ? bytes : std::min(bytes, in_aligned_page_bytes_ - off * unit_bytes_)};
-        unit_ += m;
-        units_left_ -= m;
+            in_pages_abut_ ? bytes : std::min(bytes, in_aligned_page_bytes_ - off * unit_bytes_)};
+        unit_ += units;
+        units_left_ -= units;
         return true;
     }
 
 private:
     const InAcc& in_;
     uint32_t unit_bytes_, in_page_units_, element_units_, in_page_stride_, in_aligned_page_bytes_;
-    bool src_cross_, whole_pages_ = false;
+    bool in_pages_abut_, whole_pages_ = false;
     DstRun run_{};
     uint32_t next_ = 0, unit_ = 0, units_left_ = 0;  // next_: the run's elements already split
 };
@@ -380,7 +377,7 @@ private:
 // Relay: the run is re-read from our own output, where upstream wrote it: one piece at the run's own-NOC address.
 class RelayPieces {
 public:
-    explicit RelayPieces(const WalkGeo& g) : element_bytes_(g.unit_bytes * g.element_units) {}
+    explicit RelayPieces(const WalkGeometry& geo) : element_bytes_(geo.unit_bytes * geo.element_units) {}
 
     FORCE_INLINE void start(const DstRun& r) {
         const uint32_t bytes = r.count * element_bytes_;
@@ -431,9 +428,9 @@ public:
             }
             // Both are multiples of unit_bytes, so every cut is on the unit.
             const uint32_t n = std::min(cur_.bytes, cap_ - used);
-            const uint32_t rd = std::min(n, cur_.readable_bytes);
-            if (rd != 0) {
-                read(cur_.src, used, rd);
+            const uint32_t read_bytes = std::min(n, cur_.readable_bytes);
+            if (read_bytes != 0) {
+                read(cur_.src, used, read_bytes);
             }
             if (merge) {
                 // Contiguous fabric addresses are the same bank and page run, so contiguous on our own NOC too.
@@ -451,7 +448,7 @@ public:
             own_ += n;
             cur_.src += n;
             cur_.bytes -= n;
-            cur_.readable_bytes -= rd;
+            cur_.readable_bytes -= read_bytes;
             have_ = cur_.bytes != 0;
         }
         if (used != 0) {
@@ -527,20 +524,22 @@ FORCE_INLINE void wait_and_consume(uint32_t sem_l1, uint32_t count) {
 }
 
 // The reader's slot loop, one walk pass, until the builder is exhausted: per slot, wait(units already pushed) ->
-// reserve -> up to lay.packets packets (records + payload reads) -> one read barrier -> [local copy, flushed] ->
-// SlotInfo -> push. The slot that exhausts the builder ends the pass (iter_end), and an empty pass pushes none.
+// reserve -> up to slot_layout.packets packets (records + payload reads) -> one read barrier -> [local copy, flushed]
+// -> SlotInfo -> push. The slot that exhausts the builder ends the pass (iter_end), and an empty pass pushes none.
 // local_copy also writes every packet into our own output, on a second VC so the writes do not queue behind the fabric
 // traffic on this NOC; the caller's final write barrier acks them.
 template <class Builder, class Wait>
 FORCE_INLINE void fill_slots(
     Noc& noc,
     CircularBuffer& cb,
-    const SlotLayout& lay,
+    const SlotLayout& slot_layout,
     uint32_t unit_bytes,
     Builder& builder,
     bool local_copy,
     Wait&& wait) {
-    auto own_addrs = [&](uint32_t slot, uint32_t j) { return reinterpret_cast<uint64_t*>(lay.own_addrs(slot, j)); };
+    auto own_addrs = [&](uint32_t slot, uint32_t j) {
+        return reinterpret_cast<uint64_t*>(slot_layout.own_addrs(slot, j));
+    };
     if (builder.exhausted()) {
         return;
     }
@@ -550,9 +549,9 @@ FORCE_INLINE void fill_slots(
         cb.reserve_back(1);
         const uint32_t slot = cb.get_write_ptr();
         uint32_t packets = 0, units = 0;
-        for (; packets < lay.packets; ++packets) {
-            auto* rec = reinterpret_cast<PacketRecord*>(lay.record(slot, packets));
-            const uint32_t payload = lay.payload(slot, packets);
+        for (; packets < slot_layout.packets; ++packets) {
+            auto* rec = reinterpret_cast<PacketRecord*>(slot_layout.record(slot, packets));
+            const uint32_t payload = slot_layout.payload(slot, packets);
             auto into_payload = [&](uint64_t src, uint32_t off, uint32_t n) {
                 noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
                     PrecomposedUnicastEndpoint{}, CoreLocalMem<uint32_t>(payload + off), n, {.noc_addr = src}, {});
@@ -566,11 +565,11 @@ FORCE_INLINE void fill_slots(
         noc.async_read_barrier();
         if (local_copy) {
             for (uint32_t j = 0; j < packets; ++j) {
-                const auto& rec = *reinterpret_cast<const PacketRecord*>(lay.record(slot, j));
+                const auto& rec = *reinterpret_cast<const PacketRecord*>(slot_layout.record(slot, j));
                 const uint64_t* dst = own_addrs(slot, j);
                 for (uint32_t i = 0, off = 0; i < rec.num_chunks; off += rec.chunk_bytes[i], ++i) {
                     noc.async_write<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-                        CoreLocalMem<uint32_t>(lay.payload(slot, j) + off),
+                        CoreLocalMem<uint32_t>(slot_layout.payload(slot, j) + off),
                         PrecomposedUnicastEndpoint{},
                         rec.chunk_bytes[i],
                         {},

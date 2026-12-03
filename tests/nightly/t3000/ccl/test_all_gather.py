@@ -1091,11 +1091,11 @@ def _dram_nd_sharded(
 @pytest.mark.parametrize(
     "ag_output_shape, dim, mem_config_input, mem_config_ag",
     [
-        # Reshard geometry of the packet walk (all_gather_walk.hpp): A = cut quantum (16 B on L1), S = a device's
-        # stripe per output row, E = one output page when S is whole output pages, else one A unit; a packet carries
-        # <= 4 segments, cap = min(payload, 4 x shortest segment); unequal pages whose content is not an A multiple
-        # move whole at align(content, A). Height-512 rows are >= 48 KB per device, so the 1-link ring runs unicast
-        # and the relay re-reads the resharded output; the rest run multicast.
+        # Reshard geometry of the packet walk (glossary in all_gather_walk.hpp): unit = the cut granularity (16 B on
+        # L1), stripe = a device's piece of one output row, element = one output page when a stripe is whole output
+        # pages, else one unit; a packet carries <= 4 chunks, cap = min(payload, 4 x shortest chunk); unequal pages
+        # whose content is not a unit multiple move whole at align(content, unit). Height-512 rows are >= 48 KB per
+        # device, so the 1-link ring runs unicast and the relay re-reads the resharded output; the rest run multicast.
         #
         # matched: RM last-dim, equal in/out shard widths.
         ([1, 1, 32, 512], -1, _l1_width_sharded(32, 64, 1), _l1_width_sharded(32, 64, 8)),
@@ -1103,7 +1103,7 @@ def _dram_nd_sharded(
         ([256], 0, _l1_width_sharded(1, 32, 1), _l1_width_sharded(1, 32, 8)),
         # concat full: sharded -> interleaved; every device's stripe packed into one output row.
         ([1, 1, 512, 512], -1, _l1_width_sharded(512, 64, 1), ttnn.L1_MEMORY_CONFIG),
-        # concat partial: 2 device contributions per output page (multiple pages/row).
+        # concat partial: 2 devices' stripes per output page (multiple pages/row).
         ([1, 1, 32, 512], -1, _l1_width_sharded(32, 64, 1), _l1_width_sharded(32, 128, 4)),
         # split: output sharded twice as finely as input.
         ([1, 1, 512, 512], -1, _l1_width_sharded(512, 64, 1), _l1_width_sharded(512, 32, 16)),
@@ -1122,7 +1122,7 @@ def _dram_nd_sharded(
         ([1, 1, 512, 512], -1, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
         # non-last-dim gather, RM interleaved both sides: gather along height.
         ([1, 1, 256, 64], 2, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
-        # composite: a padded split (16 B DRAM output rows < 32 B cut quantum).
+        # composite: a padded split (16 B DRAM output rows < 32 B unit).
         ([8, 1, 32, 16], 0, _dram_width_sharded(32, 16, 1), _dram_width_sharded(256, 8, 2)),
         # matched, padded, sharded -> interleaved, non-last-dim: a full-row DRAM shard
         # (content 136*2=272B, padded to the 32B DRAM page) gathered on the height dim into interleaved output.
@@ -1254,7 +1254,7 @@ def test_all_gather_page_indexing(
         #     rules must not be re-applied to the num_devices-times-larger output.
         ([8, 2, 64, 64], 0, ttnn.TILE_LAYOUT, _l1_nd_sharded([1, 1, 32, 64], num_cores=9), None),
         ([1, 1, 64, 512], -1, ttnn.ROW_MAJOR_LAYOUT, _l1_nd_sharded([1, 1, 8, 64]), None),
-        # --- native: 192 B rows into 256 B output pages; stripes straddle output pages (E = one unit)
+        # --- native: 192 B rows into 256 B output pages; stripes straddle output pages (element = one unit)
         ([1, 1, 32, 768], -1, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG, _l1_nd_sharded([1, 1, 32, 128])),
         # --- composite AG, since padding on the gather dim
         ([1, 1, 32, 384], -1, ttnn.ROW_MAJOR_LAYOUT, _l1_nd_sharded([1, 1, 8, 64]), _l1_nd_sharded([1, 1, 8, 64])),

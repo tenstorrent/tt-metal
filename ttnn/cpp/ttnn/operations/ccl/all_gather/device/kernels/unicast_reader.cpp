@@ -14,15 +14,15 @@ using address_t = uint32_t;
 namespace ag = ttnn::operations::ccl::all_gather_walk;
 
 // Store-and-forward reader: CB producer, no fabric. It starts at once: the init handshake gates only the writer's
-// remote sends, so the first slots and the local copy overlap it. Iteration 0 reads this device's stripe from the
-// input; iteration i >= 1 re-reads the stripe upstream relayed into our output in its iteration i - 1, gated on
-// data_valid. Each slot carries up to packets_per_slot packets behind one read barrier (see ag::fill_slots and the
-// protocol note in all_gather_common.hpp).
+// remote sends, so the first slots and the local copy overlap it. Iteration 0 reads this worker's slice of our
+// contribution from the input; iteration i >= 1 re-reads the slice upstream relayed into our output in its iteration
+// i - 1, gated on data_valid. Each slot carries up to packets_per_slot packets behind one read barrier (see
+// ag::fill_slots and the protocol note in all_gather_common.hpp).
 void kernel_main() {
     ///////////////////////////////////////////////////
     // COMPILE TIME ARGS
     ///////////////////////////////////////////////////
-    constexpr ag::WalkGeo geo = ag::walk_geo_from_ct_args<0>();
+    constexpr ag::WalkGeometry geo = ag::walk_geometry_from_ct_args<0>();
     constexpr uint32_t packet_cap = ag::packet_cap_from_ct_args<0>();
     constexpr uint32_t packets_per_slot = get_compile_time_arg_val(ag::kWalkCtArgCount + 0);
     constexpr uint32_t packet_header_size = get_compile_time_arg_val(ag::kWalkCtArgCount + 1);
@@ -34,7 +34,7 @@ void kernel_main() {
     constexpr uint32_t unit_bytes = geo.unit_bytes;
     constexpr uint32_t element_units = geo.element_units;
     constexpr uint32_t num_devices = geo.num_devices;
-    constexpr ag::SlotLayout lay =
+    constexpr ag::SlotLayout slot_layout =
         ag::checked_slot_layout<packets_per_slot, unit_bytes, packet_header_size, packet_cap, slot_bytes>();
     // The most units one slot carries.
     constexpr uint32_t slot_units = packets_per_slot * (packet_cap / unit_bytes);
@@ -45,8 +45,8 @@ void kernel_main() {
     size_t arg_idx = 0;
     const address_t input_tensor_address = get_arg_val<address_t>(arg_idx++);
     const address_t output_tensor_address = get_arg_val<address_t>(arg_idx++);
-    const uint32_t initial_stripe = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t stripe_step = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t initial_device_index = get_arg_val<uint32_t>(arg_idx++);  // iteration 0's contribution
+    const uint32_t device_index_step = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t num_iters = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t total_units = get_arg_val<uint32_t>(arg_idx++);  // units upstream delivers (completion wait)
     const uint32_t slice_start = get_arg_val<uint32_t>(arg_idx++);  // walk elements [start, start + count)
@@ -78,10 +78,11 @@ void kernel_main() {
         const bool last = iter + 1 == num_iters;
         const uint32_t skip = last ? final_skip : 0;
         const uint32_t take = last ? final_count : slice_count;
-        walk.init((initial_stripe + iter * stripe_step) % num_devices, slice_start, slice_count, skip, take);
+        walk.init(
+            (initial_device_index + iter * device_index_step) % num_devices, slice_start, slice_count, skip, take);
         if (iter == 0) {
             // Local data (our own input tensor)
-            ag::fill_slots(noc, cb, lay, unit_bytes, input_builder, local_copy, [](uint32_t) {});
+            ag::fill_slots(noc, cb, slot_layout, unit_bytes, input_builder, local_copy, [](uint32_t) {});
         } else {
             // Relay: upstream sent its iteration iter - 1 in walk order and signals cumulative units, so the first
             // `skip` elements of that pass precede ours. Wait before reserving: a slot holds at most slot_units, all
@@ -89,7 +90,7 @@ void kernel_main() {
             // ring would deadlock otherwise).
             const uint32_t relay_base = (iter - 1) * iter_units + skip * element_units;
             const uint32_t take_units = take * element_units;
-            ag::fill_slots(noc, cb, lay, unit_bytes, relay_builder, false, [&](uint32_t consumed) {
+            ag::fill_slots(noc, cb, slot_layout, unit_bytes, relay_builder, false, [&](uint32_t consumed) {
                 noc_semaphore_wait_min(data_valid_ptr, relay_base + std::min(consumed + slot_units, take_units));
             });
         }

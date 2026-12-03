@@ -51,7 +51,8 @@ void kernel_main() {
     constexpr bool load_balance_across_alt_routes = get_compile_time_arg_val(6) != 0;
 
     // Headers come from the pool, so the slot holds none.
-    constexpr ag::SlotLayout lay = ag::checked_slot_layout<packets_per_slot, unit_bytes, 0, packet_cap, slot_bytes>();
+    constexpr ag::SlotLayout slot_layout =
+        ag::checked_slot_layout<packets_per_slot, unit_bytes, 0, packet_cap, slot_bytes>();
     // E, W, N and S.
     constexpr uint32_t max_connections = 4;
     static_assert(num_connections >= 1 && num_connections <= max_connections, "no route to the other devices");
@@ -189,8 +190,8 @@ void kernel_main() {
         ag::slot_acquire();
         const ag::SlotInfo info = *reinterpret_cast<const ag::SlotInfo*>(slot);
         for (uint32_t j = 0; j < info.packets; ++j) {
-            const auto& rec = *reinterpret_cast<const ag::PacketRecord*>(lay.record(slot, j));
-            const uint32_t payload = lay.payload(slot, j);
+            const auto& rec = *reinterpret_cast<const ag::PacketRecord*>(slot_layout.record(slot, j));
+            const uint32_t payload = slot_layout.payload(slot, j);
             noc.async_writes_flushed();
             if (rec.num_chunks == 1) {
                 fabric_api::fabric_multicast_noc_unicast_write_with_state<

@@ -13,13 +13,13 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/ccl/common/host/descriptor_runtime_args.hpp"
-#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::ccl {
 
@@ -30,17 +30,13 @@ namespace {
 ////////////////////////////////////////////////////////////////
 // Store-and-forward AllGather (line/ring over a single mesh axis; for Fabric 1D and 2D)
 //
-// Every device relays stripes to its neighbor one hop at a time; a shard reaches far devices by being
+// Every device relays contributions to its neighbor one hop at a time; a contribution reaches far devices by being
 // re-forwarded at each hop. Forward and backward directions run on separate cores. Per direction: the reader
 // (CB producer, no fabric) reads iteration 0 from local input and later iterations from what upstream relayed
-// into our output; the writer (CB consumer) unicasts each stripe one hop to the neighbor's output (same
+// into our output; the writer (CB consumer) unicasts each packet one hop to the neighbor's output (same
 // address on every device). Direction/topology are runtime args, so both kernels compile once and run on all
 // cores. Two semaphores: barrier_sem (init handshake) and data_valid_sem (relay gate + completion).
-//
-// Glossary:
-//   relay    -- re-forward a received stripe from upstream one hop to downstream.
-//   slice    -- portion of tensor stripes allocated to this (link, worker)
-//   antipode -- on a ring, the device N/2 hops away.
+// Terms (relay, slice, iteration, antipode, ...): the glossary in shared_with_host/all_gather_walk.hpp.
 ////////////////////////////////////////////////////////////////
 
 // The unicast cores, flat per link: [dir 0: cores_per_dir][dir 1: cores_per_dir]. Each direction's cores sit on one
@@ -135,7 +131,8 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     auto bwd_coord =
         ::ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, sender_device_coord, -1, topology, axis);
 
-    // Stripes a direction sends from a device: ring -> N/2; line fwd -> d+1, bwd -> N-d; 0 at a dead endpoint.
+    // Iterations a direction runs on a device (contributions it sends): ring -> N/2; line fwd -> d+1, bwd -> N-d; 0 at
+    // a dead endpoint.
     auto relay_iters = [&](uint32_t idx, bool is_forward) -> uint32_t {
         if (is_ring) {
             return num_devices / 2;
@@ -146,8 +143,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     const uint32_t bwd_iters = relay_iters(device_idx, false);
     TT_FATAL(fwd_iters > 0 || bwd_iters > 0, "device participates in neither direction");
 
-    // Even-sized ring: for load balancing, the antipode device receives the antipode stripe as halves from both
-    // forward and backward directions.
+    // Even-sized ring: for load balancing, a contribution reaches its antipode as two halves, one over each direction.
     const bool ring_even_split = is_ring && (num_devices % 2 == 0);
 
     const uint32_t packet_size = operation_attributes.packet_size;
@@ -165,7 +161,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
         "reads",
         input_tensor.mesh_buffer().page_size(),
         output_tensor.mesh_buffer().page_size());
-    const all_gather_walk::WalkGeo& geo = *walk_geometry;
+    const all_gather_walk::WalkGeometry& geo = *walk_geometry;
     const uint32_t unit_bytes = geo.unit_bytes;
     const uint32_t num_elements = num_walk_elements(geo, input_tensor);
     const uint32_t packet_cap = compute_packet_cap(geo, output_tensor);
@@ -371,6 +367,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
         use_mux,                  // through the direction's mux, else straight to the fabric router
     };
 
+    const auto reader_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
     tt::tt_metal::KernelDescriptor reader_kernel_desc;
     reader_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_reader.cpp";
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
@@ -380,6 +377,7 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = reader_noc};
     desc.kernels.push_back(std::move(reader_kernel_desc));
 
+    auto writer_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
     tt::tt_metal::KernelDescriptor writer_kernel_desc;
     writer_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/unicast_writer.cpp";
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
@@ -388,9 +386,6 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = writer_noc};
     desc.kernels.push_back(std::move(writer_kernel_desc));
-
-    tt::tt_metal::KernelHandle reader_kernel_id = 0;
-    tt::tt_metal::KernelHandle writer_kernel_id = 1;
 
     ////////////////////////////////////////////////////////////////
     // Runtime args
@@ -450,14 +445,14 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                 const CoreCoord partner_core = mesh_device->worker_core_from_logical_core(partner);
                 const auto neighbor = dir_neighbor(dir);
 
-                const uint32_t stripe_step = is_forward ? num_devices - 1 : 1;
+                const uint32_t device_index_step = is_forward ? num_devices - 1 : 1;
                 const uint32_t num_iters = is_forward ? fwd_iters : bwd_iters;
                 const uint32_t num_recv =
                     is_ring ? num_devices / 2 : (is_forward ? device_idx : num_devices - 1 - device_idx);
                 const bool local_copy = is_forward ? (fwd_iters > 0) : (fwd_iters == 0);
 
                 // The last iteration walks [final_skip, final_skip + final_count) of the slice: on an even ring the
-                // antipode stripe as a half, the forward direction the first.
+                // half its antipode receives over this direction, the forward direction the first.
                 uint32_t final_skip = 0;
                 uint32_t final_count = num_iters == 0 ? 0 : slice_count;
                 if (ring_even_split) {
@@ -465,16 +460,17 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
                     final_count = is_forward ? half : (slice_count - half);
                 }
 
-                // Units the upstream delivers into our output (relayed full stripes plus the last, which stops here).
-                // The even-ring antipode arrives as a half, so it contributes final_count instead of a full stripe.
+                // Units the upstream delivers into our output: num_recv slices (relayed ones plus the last, which
+                // stops here). On an even ring the last arrives as a half, so it adds final_count elements instead of
+                // a whole slice.
                 const uint32_t total_units =
                     num_recv * iter_units - (ring_even_split ? (slice_count - final_count) * geo.element_units : 0);
 
                 std::vector<uint32_t> reader_rt_args = {
                     0u,                    // input tensor address (Buffer* binding)
                     0u,                    // output tensor address (Buffer* binding)
-                    device_idx,            // this device's index (initial stripe)
-                    stripe_step,           // stripe index step per iteration
+                    device_idx,            // this device's index (iteration 0's contribution)
+                    device_index_step,     // step of the relayed contribution's device index per iteration
                     num_iters,             // iterations this direction runs
                     total_units,           // units upstream delivers (completion wait)
                     slice_start,           // this worker's slice start (elements)

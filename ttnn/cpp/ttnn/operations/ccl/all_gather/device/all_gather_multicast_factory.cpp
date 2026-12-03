@@ -14,7 +14,6 @@
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/descriptor_runtime_args.hpp"
-#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::ccl {
 
@@ -190,10 +189,11 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         /*reads_output=*/false);
     TT_FATAL(
         walk_geometry.has_value(),
-        "all_gather multicast cannot cut {} B input pages and {} B output pages on the input's read alignment",
+        "all_gather multicast cannot cut {} B input pages and {} B output pages on the NOC write alignment and the "
+        "input's read alignment",
         input_tensor.mesh_buffer().page_size(),
         output_tensor.mesh_buffer().page_size());
-    const all_gather_walk::WalkGeo& geo = *walk_geometry;
+    const all_gather_walk::WalkGeometry& geo = *walk_geometry;
     const uint32_t unit_bytes = geo.unit_bytes;
     const uint32_t num_elements = num_walk_elements(geo, input_tensor);
     const uint32_t packet_cap = compute_packet_cap(geo, output_tensor);
@@ -224,7 +224,8 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
 
-    // Writer (covers every direction: E-line, W-line, S-rect, N-rect)
+    // Writer: one connection per direction with hops. The E and W lines run along axis 1; the S and N spines run along
+    // axis 0 and branch E and W at every hop, so on a 2D fabric they cover the rest of the mesh.
     const uint32_t num_connections = (e_hops > 0) + (w_hops > 0) + (s_hops > 0) + (n_hops > 0);
     std::vector<uint32_t> writer_compile_args = {
         unit_bytes,
@@ -236,6 +237,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         static_cast<uint32_t>(load_balance_across_alt_routes),
     };
 
+    const auto reader_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
     tt::tt_metal::KernelDescriptor reader_kernel_desc;
     reader_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_reader.cpp";
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
@@ -246,6 +248,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     desc.kernels.push_back(std::move(reader_kernel_desc));
 
     // Writer
+    auto writer_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
     tt::tt_metal::KernelDescriptor writer_kernel_desc;
     writer_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_writer.cpp";
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
@@ -254,9 +257,6 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = writer_noc};
     desc.kernels.push_back(std::move(writer_kernel_desc));
-
-    tt::tt_metal::KernelHandle reader_kernel_id = 0;
-    tt::tt_metal::KernelHandle writer_kernel_id = 1;
 
     ////////////////////////////////////////////////////////////////
     // Runtime args
@@ -297,16 +297,16 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
             virtual_core.x,         // semaphore location (core.x)
             virtual_core.y,         // semaphore location (core.y)
             num_peers,              // init credits to wait for
-            e_hops,                 // E line
-            w_hops,                 // W line
-            n_hops,                 // N spine
-            s_hops,                 // S spine
-            e_dir,
-            w_dir,
-            n_dir,
-            s_dir,
+            e_hops,                 // E line hops
+            w_hops,                 // W line hops
+            n_hops,                 // N spine hops
+            s_hops,                 // S spine hops
+            e_dir,                  // fabric direction (eth_chan_directions) to the E neighbor
+            w_dir,                  // fabric direction to the W neighbor
+            n_dir,                  // fabric direction to the N neighbor
+            s_dir,                  // fabric direction to the S neighbor
         };
-        // Writer connections, in the kernel's order: E-line, W-line (axis 1), then S-rect, N-rect (axis 0).
+        // Writer connections, in the kernel's order: the E and W lines (axis 1), then the S and N spines (axis 0).
         std::vector<tt::tt_fabric::FabricNodeId> writer_dst_nodes;
         if (e_hops > 0 && e_coord.has_value()) {
             writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*e_coord));

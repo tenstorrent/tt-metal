@@ -89,10 +89,10 @@ void AllGatherDeviceOperation::validate_on_program_cache_miss(
             output_shape);
     }
 
-    // NOTE: implementation-specific constraints (row-major page alignment, tile
-    // padding on the gather dim, input/output page-size ratios, concat vs multi-shard,
-    // etc.) are not checked here. use_composite_all_gather() checks those and routes
-    // to composite path if needed.
+    // NOTE: implementation-specific constraints (gather-dim padding, the output page grid, cutting pages on the NOC
+    // alignments) are not checked here. use_composite_all_gather() routes those to the composite path, and
+    // select_program_factory() fails a configuration only unicast may run (bent axis, NeighborExchange) when unicast
+    // cannot cut its pages or fit its cores.
 }
 
 AllGatherDeviceOperation::spec_return_value_t AllGatherDeviceOperation::compute_output_specs(
@@ -372,7 +372,7 @@ tt::tt_metal::TensorSpec compute_output_specs_helper(
         tt::tt_metal::TensorLayout(input_tensor.dtype(), input_tensor.tensor_spec().page_config(), output_mem_config));
 }
 
-std::optional<all_gather_walk::WalkGeo> compute_walk_geometry(
+std::optional<all_gather_walk::WalkGeometry> compute_walk_geometry(
     const Tensor& input_tensor,
     const tt::tt_metal::TensorSpec& output_spec,
     int32_t gather_dim_from_end,
@@ -461,7 +461,7 @@ std::optional<all_gather_walk::WalkGeo> compute_walk_geometry(
         num_devices,
         num_input_pages,
         in_page_units);
-    return all_gather_walk::WalkGeo{
+    return all_gather_walk::WalkGeometry{
         .unit_bytes = unit_bytes,
         .in_page_units = in_page_units,
         .out_page_units = out_page_units,
@@ -469,11 +469,11 @@ std::optional<all_gather_walk::WalkGeo> compute_walk_geometry(
         .num_devices = num_devices,
         .element_units = element_units,
         .max_packet_bytes = max_packet_bytes,
-        .dst_cross = out_page_units * unit_bytes == output_aligned_page_size,
-        .src_cross = in_page_units * unit_bytes == input_aligned_page_size};
+        .out_pages_abut = out_page_units * unit_bytes == output_aligned_page_size,
+        .in_pages_abut = in_page_units * unit_bytes == input_aligned_page_size};
 }
 
-uint32_t compute_packet_cap(const all_gather_walk::WalkGeo& geo, const Tensor& output_tensor) {
+uint32_t compute_packet_cap(const all_gather_walk::WalkGeometry& geo, const Tensor& output_tensor) {
     // The output's page stride between banks and its contiguous pages bound how long a packet chunk can be.
     const auto& dist_spec = output_tensor.mesh_buffer().device_local_config().sharding_args.buffer_distribution_spec();
     const uint32_t page_stride =
@@ -485,12 +485,12 @@ uint32_t compute_packet_cap(const all_gather_walk::WalkGeo& geo, const Tensor& o
     return all_gather_walk::packet_cap(geo, page_stride, contig_pages);
 }
 
-uint32_t num_walk_elements(const all_gather_walk::WalkGeo& geo, const Tensor& input_tensor) {
+uint32_t num_walk_elements(const all_gather_walk::WalkGeometry& geo, const Tensor& input_tensor) {
     return input_tensor.mesh_buffer().num_pages() * geo.in_page_units / geo.element_units;
 }
 
 uint32_t compute_packets_per_slot(
-    const all_gather_walk::WalkGeo& geo,
+    const all_gather_walk::WalkGeometry& geo,
     uint32_t packet_cap,
     uint32_t num_slices,
     uint32_t header_bytes,

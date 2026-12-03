@@ -119,9 +119,10 @@ void kernel_main() {
     constexpr uint32_t mux_num_buffers_per_channel = get_compile_time_arg_val(6);
     constexpr bool use_mux = get_compile_time_arg_val(7) != 0;  // else straight to the fabric router
 
-    constexpr ag::SlotLayout lay =
+    constexpr ag::SlotLayout slot_layout =
         ag::checked_slot_layout<packets_per_slot, unit_bytes, packet_header_size, packet_cap, slot_bytes>();
-    static_assert(sizeof(PACKET_HEADER_TYPE) <= lay.hdr_stride, "the slot has no room for the fabric packet headers");
+    static_assert(
+        sizeof(PACKET_HEADER_TYPE) <= slot_layout.header_stride, "the slot has no room for the fabric packet headers");
 
     ///////////////////////////////////////////////////
     // RUNTIME ARGS
@@ -176,10 +177,10 @@ void kernel_main() {
     // pages follow one another.
     for (uint32_t s = 0, slot = cb.get_read_ptr(); s < ag::kNumSlots; ++s, slot += slot_bytes) {
         for (uint32_t j = 0; j < packets_per_slot; ++j) {
-            auto* unicast_hdr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(lay.unicast_header(slot, j));
+            auto* unicast_hdr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot_layout.unicast_header(slot, j));
             fabric_api::fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::None>(unicast_hdr, num_hops);
             set_route(unicast_hdr, neighbor_chip_id, neighbor_mesh_id);
-            auto* scatter_hdr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(lay.scatter_header(slot, j));
+            auto* scatter_hdr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot_layout.scatter_header(slot, j));
             fabric_api::fabric_unicast_noc_scatter_write_set_state<UnicastScatterWriteUpdateMask::None>(
                 scatter_hdr, num_hops);
             set_route(scatter_hdr, neighbor_chip_id, neighbor_mesh_id);
@@ -204,13 +205,13 @@ void kernel_main() {
             ag::slot_acquire();
             const ag::SlotInfo info = *reinterpret_cast<const ag::SlotInfo*>(slot);
             for (uint32_t j = 0; j < info.packets; ++j) {
-                const auto& rec = *reinterpret_cast<const ag::PacketRecord*>(lay.record(slot, j));
-                const uint32_t payload = lay.payload(slot, j);
+                const auto& rec = *reinterpret_cast<const ag::PacketRecord*>(slot_layout.record(slot, j));
+                const uint32_t payload = slot_layout.payload(slot, j);
                 if (rec.num_chunks == 1) {
                     fabric_api::fabric_unicast_noc_unicast_write_with_state<
                         UnicastWriteUpdateMask::DstAddr | UnicastWriteUpdateMask::PayloadSize>(
                         sender,
-                        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(lay.unicast_header(slot, j)),
+                        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot_layout.unicast_header(slot, j)),
                         payload,
                         tt::tt_fabric::NocUnicastCommandHeader{rec.dst[0]},
                         rec.payload_bytes);
@@ -219,7 +220,7 @@ void kernel_main() {
                         UnicastScatterWriteUpdateMask::DstAddrs | UnicastScatterWriteUpdateMask::ChunkSizes |
                         UnicastScatterWriteUpdateMask::PayloadSize>(
                         sender,
-                        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(lay.scatter_header(slot, j)),
+                        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot_layout.scatter_header(slot, j)),
                         payload,
                         tt::tt_fabric::NocUnicastScatterCommandHeader(
                             rec.dst, rec.chunk_bytes, static_cast<uint8_t>(rec.num_chunks)),
