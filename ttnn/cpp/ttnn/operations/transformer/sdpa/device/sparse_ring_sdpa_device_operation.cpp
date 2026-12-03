@@ -156,9 +156,10 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         !args.scale.has_value() || (std::isfinite(*args.scale) && *args.scale > 0.0f),
         "SparseRingSDPA: scale must be finite and positive, got {}",
         args.scale.value_or(0.0f));
+    // fp32_dest_acc_en runs the step in an fp32 DEST with the accurate exponential (the fast one is 16-bit only).
     TT_FATAL(
-        !get_fp32_dest_acc_en(args.compute_kernel_config),
-        "SparseRingSDPA requires streaming compute; set fp32_dest_acc_en=false");
+        !get_fp32_dest_acc_en(args.compute_kernel_config) || !args.program_config.exp_approx_mode.value_or(false),
+        "SparseRingSDPA with fp32_dest_acc_en uses the accurate exponential: leave exp_approx_mode unset or False");
     TT_FATAL(
         !args.q_blocks_per_pass.has_value() || (*args.q_blocks_per_pass >= 1 && *args.q_blocks_per_pass <= 32),
         "SparseRingSDPA: q_blocks_per_pass must be in [1, 32], got {}",

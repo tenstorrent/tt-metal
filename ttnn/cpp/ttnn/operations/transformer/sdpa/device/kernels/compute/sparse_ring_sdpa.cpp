@@ -54,7 +54,7 @@ void kernel_main() {
     // One KV region per ring rank (no split KV).
     constexpr uint32_t kv_region_Nt = q_local_padded_Nt;
     static_assert(kv_region_Nt * ring_size == chunk_size_t, "chunk_size_t must span one KV region per ring rank");
-    static_assert(use_streaming_compute, "the resident step runs on the streaming compute path (fp32_dest_acc_en off)");
+    static_assert(use_streaming_compute, "the resident step runs on the streaming compute path");
 
     // Padding of the last K chunk of a shard (local padded tail) and of the shard holding logical_n.
     constexpr bool local_n_has_padding = kv_local_padded_Nt % Sk_chunk_t != 0;

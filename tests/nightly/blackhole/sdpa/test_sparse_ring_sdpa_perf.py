@@ -28,12 +28,14 @@ from tests.nightly.blackhole.sdpa.test_ring_joint_sdpa import (
 from tests.nightly.blackhole.sdpa.test_sparse_ring_sdpa import (
     BLOCK,
     D,
+    LONG_GLOBAL_ROWS,
     MASK_STRUCTURES,
     Case,
     Geometry,
     _density,
     balance_mask,
     frame_block_mask,
+    global_rows_mask,
     make_mask,
     make_structured_mask,
     pool,
@@ -177,7 +179,7 @@ class Bench:
 
         return fn
 
-    def sparse(self, t_mask, k_chunk, pooled):
+    def sparse(self, t_mask, k_chunk, pooled, ckc=None):
         rt, case = self.rt, self.case
         q, k, v = self.tensors
         pk, pv = self.pooled if pooled else (None, None)
@@ -199,7 +201,7 @@ class Bench:
             persistent_output_buffer_v=case.buf_v,
             logical_n=case.geo.logical_n,
             program_config=config,
-            compute_kernel_config=self.ckc,
+            compute_kernel_config=ckc or self.ckc,
             dim=2,
             multi_device_global_semaphore=rt.ccl_semaphore_handles,
             num_links=rt.num_links,
@@ -264,9 +266,11 @@ def record(results_file, rows, mode, times, *, k_chunk=None, density=None, dense
     return rec
 
 
-def time_mask(bench, results_file, rows, make, k_chunk, pooled, structure="random", logical_n=None, lofi=False):
+def time_mask(
+    bench, results_file, rows, make, k_chunk, pooled, structure="random", logical_n=None, lofi=False, ckc=None, tag=""
+):
     """Time the sparse op on the mask `make(case)` builds and record it against the bf16 dense op and the gather of
-    the same inputs."""
+    the same inputs. ckc: the sparse op's compute config (default the model's), named by `tag` in the mode."""
     dense, gather = bench.baseline(rows, logical_n)
     if lofi:
         gather = bench.lofi_gather(rows, logical_n)
@@ -276,10 +280,10 @@ def time_mask(bench, results_file, rows, make, k_chunk, pooled, structure="rando
     t_mask = case._upload(mask, case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     del mask
     try:
-        times = traced_ms(case.rt.mesh_device, bench.sparse(t_mask, k_chunk, pooled))
+        times = traced_ms(case.rt.mesh_device, bench.sparse(t_mask, k_chunk, pooled, ckc))
     finally:
         ttnn.deallocate(t_mask)
-    mode = ("sparse" if pooled else "kept") + ("-lofi" if lofi else "")
+    mode = ("sparse" if pooled else "kept") + ("-lofi" if lofi else "") + (f"-{tag}" if tag else "")
     return record(
         results_file,
         rows,
@@ -386,3 +390,54 @@ def test_balance_perf(bench, results_file, rows, structure, pooled):
         return balance_mask(case.geo, case.S, case.H, kind=structure, density=0.2, seed=rows, heavy_rows=n_heavy)
 
     time_mask(bench, results_file, rows, make, FAMILY_K_CHUNK, pooled, structure=f"balance_{structure}")
+
+
+# fp32 DEST (fp32_dest_acc_en) against the 16-bit default at the 5 s shape, on a density-0.2 kept-only mask and on
+# global rows (LONG_GLOBAL_ROWS query rows over every key, every other Q block only itself).
+FP32_MODES = {
+    "bf16-hifi2": (ttnn.MathFidelity.HiFi2, False),
+    "fp32-hifi2": (ttnn.MathFidelity.HiFi2, True),
+    "fp32-hifi4": (ttnn.MathFidelity.HiFi4, True),
+}
+
+
+def _ckc(rt, fidelity, fp32):
+    return ttnn.init_device_compute_kernel_config(
+        rt.mesh_device.arch(), math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=fp32
+    )
+
+
+@pytest.mark.parametrize("mode", list(FP32_MODES))
+@pytest.mark.parametrize("structure", ["d0.2", "global_rows"])
+def test_fp32_perf(bench, results_file, structure, mode):
+    rows = 4736
+
+    def make(case):
+        if structure == "global_rows":
+            return global_rows_mask(case.geo, case.S, case.H, max(1, LONG_GLOBAL_ROWS // (case.S * BLOCK)))
+        return make_mask(case.geo, case.S, case.H, density=0.2, seed=rows)
+
+    ckc = _ckc(bench.rt, *FP32_MODES[mode])
+    time_mask(bench, results_file, rows, make, FAMILY_K_CHUNK, False, structure=structure, ckc=ckc, tag=mode)
+
+
+def test_global_rows_dense_perf(bench, results_file):
+    """The global rows as a separate dense SDPA (fp32 DEST, HiFi4): each device's share of the rows against the
+    gathered K / V, as a model does without the fp32 mode."""
+    rows = 4736
+    bench.baseline(rows)  # the dense ring op leaves the gathered K / V in the persistent buffers
+    rt, case = bench.rt, bench.case
+    n = max(BLOCK, LONG_GLOBAL_ROWS // case.S)
+    q = case._upload(torch.randn(1, case.H, case.S * n, D), case.seq_dims)
+    config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=rt.sdpa_compute_grid, q_chunk_size=32, k_chunk_size=512, exp_approx_mode=False
+    )
+    ckc = _ckc(rt, ttnn.MathFidelity.HiFi4, True)
+    times = traced_ms(
+        rt.mesh_device,
+        lambda: ttnn.transformer.scaled_dot_product_attention(
+            q, case.buf_k, case.buf_v, is_causal=False, program_config=config, compute_kernel_config=ckc
+        ),
+    )
+    ttnn.deallocate(q)
+    record(results_file, rows, "dense-fp32-hifi4", times, k_chunk=512, structure="global_rows")

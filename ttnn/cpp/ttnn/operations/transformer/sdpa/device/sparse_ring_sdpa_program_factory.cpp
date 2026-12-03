@@ -514,7 +514,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         get_compute_kernel_config_args(mesh_device->arch(), args.compute_kernel_config);
 
     const CoreCoord grid_size = args.program_config.compute_with_storage_grid_size;
-    const bool exp_approx_mode = args.program_config.exp_approx_mode.value_or(true);
+    // With fp32_dest_acc_en the step's exps are accurate (validated), the online-softmax correction's too.
+    const bool exp_approx_mode = args.program_config.exp_approx_mode.value_or(!fp32_dest_acc_en);
 
     auto core_grid = CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1});
     CoreRangeSet core_grid_set(core_grid);
@@ -640,9 +641,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // now for out0
     const uint32_t out_in0_block_w = Sk_chunk_t;
 
-    // Validated: fp32_dest_acc_en is off, so compute takes the streaming path.
-    const bool use_streaming_compute = !fp32_dest_acc_en;
-    TT_ASSERT(use_streaming_compute);
+    // The resident step is the streaming path in both DEST modes (the writer drains cb_out at its cadence).
+    constexpr bool use_streaming_compute = true;
 
     auto [out_out_subblock_h, out_out_subblock_w] = detail::determine_largest_subblock_size(
         Sq_chunk_t,
@@ -1020,7 +1020,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     tt::DataFormat mask_df = tt::DataFormat::Float16_b;
     tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
     tt::DataFormat scalar_df = tt::DataFormat::Float16_b;
-    // Intermediates stay in bf16 to save L1 (fp32 dest accumulation is off).
+    // Intermediates stay in bf16 to save L1, also with fp32_dest_acc_en (the matmul sums, the max subtraction and the
+    // exp are then fp32 in DEST; scores and probabilities are stored in bf16).
     tt::DataFormat im_df = tt::DataFormat::Float16_b;
     tt::DataFormat stats_df = im_df;
     tt::DataFormat qk_im_df = tt::DataFormat::Float16_b;

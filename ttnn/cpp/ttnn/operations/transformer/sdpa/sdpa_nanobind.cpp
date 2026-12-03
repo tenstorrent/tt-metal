@@ -917,7 +917,10 @@ void bind_sdpa(nb::module_& mod) {
             program_config (ttnn.SDPAProgramConfig): q_chunk_size must equal block_size; k_chunk_size sets the K/V
                 piece size and must be a multiple of block_size.
             scale (float, optional): defaults to D to the power of -0.5.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): fp32_dest_acc_en=True computes in an
+                fp32 DEST with the accurate exponential (program_config.exp_approx_mode unset or False): fp32-grade
+                sums over long key ranges (tens of thousands of keys), at some speed. Defaults to a 16-bit DEST and
+                the fast exponential.
             dim (int): all-gather dimension; must be the sequence dimension (2 or -2).
             multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): all-gather semaphores.
             num_links (int), cluster_axis (int), mesh_device (ttnn.MeshDevice), topology (ttnn.Topology),

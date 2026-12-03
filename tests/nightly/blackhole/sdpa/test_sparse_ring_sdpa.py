@@ -37,8 +37,8 @@ SLOW = pytest.mark.skipif(os.environ.get("CI") == "true", reason="production-siz
 TRACE_REGION_SIZE = 8 * 1024 * 1024
 # On CI (a shared job with a tight time budget) only these cases run, about 2 minutes on a Galaxy: one per feature
 # (dense equivalence, one local head, a short last shard, ragged shards, partial blocks, LoFi block float, block
-# counts, several passes, no block 0, frame masks, per-head masks, load balancing, argument checks). The rest run
-# locally.
+# counts, several passes, no block 0, frame masks, per-head masks, load balancing, fp32 DEST, argument checks). The
+# rest run locally.
 CI_SUBSET = {
     "test_keep_all_matches_dense[r1024k256]",
     "test_keep_all_matches_dense[r1024k256-one_head]",
@@ -53,6 +53,8 @@ CI_SUBSET = {
     "test_heads_differ",
     "test_balance[r1024k256-prefix-kept_only]",
     "test_balance_masks_per_call",
+    "test_fp32_dest[ragged]",
+    "test_long_keys[fp32_dest]",
 }
 
 
@@ -335,11 +337,14 @@ def round_significand(x, bits):
 class Case:
     """Inputs, device buffers and both ops for one geometry on the module's mesh. dtype: of K, V and the pooled K / V
     (bf16, or block float), and of Q unless lofi. lofi: LoFi matmuls, on Q rounded to 7 significant bits (bf16) and
-    K / V to 5."""
+    K / V to 5. compute_kernel_config: the sparse op's (default the runtime's)."""
 
-    def __init__(self, rt, geo, dtype=ttnn.bfloat16, lofi=False, heads_per_device=HEADS_PER_DEVICE):
+    def __init__(
+        self, rt, geo, dtype=ttnn.bfloat16, lofi=False, heads_per_device=HEADS_PER_DEVICE, compute_kernel_config=None
+    ):
         self.rt, self.geo, self.dtype, self.lofi = rt, geo, dtype, lofi
         self.heads_per_device = heads_per_device
+        self.compute_kernel_config = compute_kernel_config or rt.compute_kernel_config
         self.q_dtype = ttnn.bfloat16 if lofi else dtype
         self.S, self.TP = MESH_CONFIG.sp_size, MESH_CONFIG.tp_size
         self.H = heads_per_device * self.TP  # heads in total
@@ -446,7 +451,7 @@ class Case:
             persistent_output_buffer_v=self.buf_v,
             logical_n=self.geo.logical_n,
             program_config=self.sparse_config,
-            compute_kernel_config=rt.compute_kernel_config,
+            compute_kernel_config=self.compute_kernel_config,
             dim=2,
             multi_device_global_semaphore=rt.ccl_semaphore_handles,
             num_links=rt.num_links,
@@ -1222,6 +1227,116 @@ def test_production_vsa_15s(runtime, pooled):
     _check_vs_dense_floor(f"vsa 15s {_mode(pooled)}", r, _density(mask, geo, case.S, counts))
 
 
+# fp32 DEST (fp32_dest_acc_en, with the accurate exponential): fp32-grade sums, also over tens of thousands of keys.
+# Gated on PCC and on the RMS error relative to the reference's standard deviation, against the fp64 reference.
+FP32_PCC_MIN = 0.99999
+FP32_REL_RMSE_MAX = 0.005
+
+
+def compute_config(rt, fp32):
+    return ttnn.init_device_compute_kernel_config(
+        rt.mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=fp32
+    )
+
+
+def _rel_rmse(ref, out):
+    keep = ~torch.isnan(ref)
+    r, o = ref[keep].double(), out[keep].double()
+    return ((o - r).pow(2).mean().sqrt() / r.std()).item()
+
+
+def _accuracy(tag, ref, out):
+    """(PCC, relative RMS error) of out against ref, logged."""
+    assert torch.isfinite(out).all(), f"{tag}: non-finite output"
+    pcc, rmse = _pcc(ref, out), _rel_rmse(ref, out)
+    logger.info(f"[{tag}] pcc vs reference {pcc:.7f}, rms error {100 * rmse:.3f} % of the reference's std")
+    return pcc, rmse
+
+
+def _check_fp32(tag, ref, out):
+    pcc, rmse = _accuracy(tag, ref, out)
+    assert pcc >= FP32_PCC_MIN, f"{tag}: pcc {pcc:.7f} < {FP32_PCC_MIN}"
+    assert rmse <= FP32_REL_RMSE_MAX, f"{tag}: rms error {100 * rmse:.3f} % > {100 * FP32_REL_RMSE_MAX} %"
+
+
+FP32_CASES = {  # id: (geometry, mask density, pooled route, passes, block_counts, heads per device)
+    "keepall": ("r1024k256", KEEP_ALL, True, 1, False, HEADS_PER_DEVICE),
+    "d0.2_short": ("r1024k128short", 0.2, True, 1, False, HEADS_PER_DEVICE),
+    "ragged": ("r1184k256", 0.2, True, 1, False, HEADS_PER_DEVICE),
+    "kept_only_k512": ("r1024k512", 0.2, False, 1, False, HEADS_PER_DEVICE),
+    "counts": ("r1024k256", 0.2, False, 1, True, HEADS_PER_DEVICE),
+    "passes_2": ("r1024k256", 0.2, True, 2, False, HEADS_PER_DEVICE),
+    "one_head": ("r1024k256", 0.2, True, 1, False, 1),
+}
+
+
+@pytest.mark.parametrize("name", list(FP32_CASES))
+def test_fp32_dest(runtime, name):
+    """fp32 DEST over the op's features (pooled and kept-only routes, partial blocks, block counts, passes, one local
+    head) at the fp32 bars."""
+    geom, density, pooled, passes, with_counts, heads_per_device = FP32_CASES[name]
+    geo = GEOMETRIES[geom]
+    case = Case(
+        runtime, geo, heads_per_device=heads_per_device, compute_kernel_config=compute_config(runtime, fp32=True)
+    )
+    counts = random_counts(geo, case.S, seed=31) if with_counts else None
+    mask = make_mask(geo, case.S, case.H, density=density, seed=31, keep_block0=not with_counts, counts=counts)
+    r = case.run(
+        *case.inputs(31),
+        mask,
+        want_dense=False,
+        pooled=pooled,
+        counts=counts,
+        q_blocks_per_pass=case.q_blocks_per_pass_for(passes),
+    )
+    _check_fp32(f"fp32 {name}", r["ref"], r["sparse"])
+
+
+def global_rows_mask(geo, S, H, global_blocks):
+    """Kept-only [S, H, nb_pad, S * nb_pad] mask of full blocks: the first `global_blocks` Q blocks of every shard keep
+    every block of the sequence, every other Q block only itself."""
+    nb, nb_pad = geo.nb(), geo.nb_pad()
+    assert geo.rows % BLOCK == 0 and geo.logical_n == S * geo.rows, "every block full"
+    mask = torch.zeros(S, H, nb_pad, S * nb_pad, dtype=torch.int64)
+    mask[:, :, :global_blocks] = (torch.arange(nb_pad) < nb).repeat(S).to(torch.int64)
+    own = torch.arange(global_blocks, nb)
+    for s in range(S):
+        mask[s, :, own, s * nb_pad + own] = 1
+    return mask
+
+
+LONG_KEYS = 38400  # keys every global row attends to
+LONG_GLOBAL_ROWS = 512  # global query rows, spread over the shards
+
+
+@pytest.mark.parametrize("fp32", [False, True], ids=["bf16_dest", "fp32_dest"])
+def test_long_keys(runtime, fp32):
+    """A few hundred query rows over ~38k keys at HiFi4 (kept-only, every block kept for those rows): a 16-bit DEST
+    with the fast exponential loses about 3 % RMS there; fp32 DEST meets the fp32 bars."""
+    S = MESH_CONFIG.sp_size
+    rows = -(-LONG_KEYS // (S * BLOCK)) * BLOCK
+    geo = Geometry(rows, S * rows, 256)
+    case = Case(runtime, geo, heads_per_device=2, compute_kernel_config=compute_config(runtime, fp32))
+    global_blocks = max(1, LONG_GLOBAL_ROWS // (S * BLOCK))
+    mask = global_rows_mask(geo, S, case.H, global_blocks)
+    q, k, v = case.inputs(30)
+    out = case.run(q, k, v, mask, want_dense=False, want_ref=False, pooled=False)["sparse"]
+    heads = [0, case.H - 1]
+    idx = torch.cat([s * rows + torch.arange(global_blocks * BLOCK) for s in range(S)])
+    ref = torch.stack(
+        [
+            torch.softmax((q[0, h, idx].double() @ k[0, h].double().T) * case.scale, dim=1) @ v[0, h].double()
+            for h in heads
+        ]
+    )
+    tag = f"long keys {'fp32' if fp32 else 'bf16'} DEST: {idx.numel()} rows x {geo.logical_n} keys"
+    if fp32:
+        _check_fp32(tag, ref, out[0, heads][:, idx])
+    else:
+        pcc, _ = _accuracy(tag, ref, out[0, heads][:, idx])
+        assert pcc > 0.999, f"{tag}: pcc {pcc:.7f}"
+
+
 # One invalid argument per call: the op rejects it before running (TT_FATAL raises RuntimeError).
 INVALID = {  # id: (the one invalid argument, the TT_FATAL text it must raise)
     "block_size_32": (dict(block_size=32), "block_size must be"),
@@ -1238,6 +1353,7 @@ INVALID = {  # id: (the one invalid argument, the TT_FATAL text it must raise)
     "q_blocks_per_pass_0": (dict(q_blocks_per_pass=0), "q_blocks_per_pass must be in"),
     "q_blocks_per_pass_33": (dict(q_blocks_per_pass=33), "q_blocks_per_pass must be in"),
     "batch_2": (dict(batch=2), "batch 1 only"),
+    "fp32_fast_exp": (dict(fp32_fast_exp=True), "with fp32_dest_acc_en uses the accurate exponential"),
 }
 
 
@@ -1268,6 +1384,14 @@ def test_invalid_args(runtime, expect_error, bad):
         counts = torch.full((1, 1, spec.pop("counts_rows"), S * geo.nb_pad()), BLOCK, dtype=torch.int32)
         spec["block_counts"] = case._upload(
             counts, case.dims(None, None), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
+    if spec.pop("fp32_fast_exp", False):
+        spec["compute_kernel_config"] = compute_config(runtime, fp32=True)
+        spec["program_config"] = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=BLOCK,
+            k_chunk_size=geo.k_chunk,
+            exp_approx_mode=True,
         )
     with expect_error(RuntimeError, message):
         case.call(q, k, v, t_mask, pk, pv, **bufs, **spec)
