@@ -12,7 +12,6 @@
 #include "ckernel_globals.h"
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
 #include "hal/counters/rwc.h"
 #include "hal/fpu.h"
@@ -23,7 +22,6 @@
 #include "llk_assert.h"
 #include "llk_math_common.h"
 #include "llk_math_reduce.h"
-#include "lltt.h"
 #include "tensor_shape.h"
 
 using namespace ckernel;
@@ -275,8 +273,7 @@ inline __attribute__((always_inline)) void run_tile(const std::uint32_t dst_inde
 
 inline void enable_clear_dvalid_and_reset_counters()
 {
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     reset_counters_abd_f();
 }
 

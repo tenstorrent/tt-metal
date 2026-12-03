@@ -209,9 +209,7 @@ inline void _llk_math_mul_reduce_scalar_init_()
     {
         static_assert(is_fp32_dest_acc_en, "FP32 Dest must be enabled for FP32 accumulation");
     }
-    // The whole word, both disable bits
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
     hal_lib::reset_counters_abd_f();
     ckernel::math::_configure_default_zero_flag_state_();
 }
@@ -336,8 +334,10 @@ inline void _llk_math_mul_reduce_scalar_clear_product_tile_(const std::uint32_t 
     LLK_ASSERT(dst_index < dst_capacity - 1, "product clear must preserve the accumulator");
 
     // Finish the preceding chunk's SFPU read before clearing its product slots.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    namespace sync = hal::sync;
+    namespace tr   = hal::tensix_registers;
+    sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SfpuIdle>();
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
     constexpr std::uint32_t tiles_per_bank = is_fp32_dest_acc_en ? 4 : 8;
     const std::uint32_t local_tile         = dst_index & (tiles_per_bank - 1);
     // ZEROACC selects the bank from the destination offset. Face indices must
@@ -347,6 +347,10 @@ inline void _llk_math_mul_reduce_scalar_clear_product_tile_(const std::uint32_t 
 #pragma GCC unroll 4
     for (std::uint32_t face = 0; face < 4; ++face)
     {
-        TT_ZEROACC(p_zeroacc::CLR_16, is_fp32_dest_acc_en, 0, ADDR_MOD_1, get_dest_index_in_faces(local_tile, face));
+        tr::Dst.mark_invalid(tr::DstMarkInvalid {
+            .scope            = tr::ZeroScope::Face,
+            .index            = get_dest_index_in_faces(local_tile, face),
+            .width            = is_fp32_dest_acc_en ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16,
+            .address_modifier = hal::AddressModifier::AddrMod1});
     }
 }
