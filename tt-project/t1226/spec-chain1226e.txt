@@ -1,0 +1,7 @@
+ID=t1226-chain1226e
+TASK=t1226
+CONFIG=t1226-lxhc
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1226
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1226/run1226.sh 51a4e808fa4cca47283d69986316456cc35e3467 lxhc 570 s2_a-k1,s2_mlev085-k2,s2_mlev085-k3,s2_mlev085-k4,s2_mlev085-k5,s2_mlev085-k6,s2_mlev085-k7,s2_mlev085-k8 -

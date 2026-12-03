@@ -1,2 +1,4 @@
 chain1226a.1 job=418 status=failed exit=7 rc=1 box=blx04: 19 clips kept under lxhc (lxhc-ex6_mlev085-k3: needs about 62 s, 62 s left before the job's limit (load took 120.5 s); missing lxhc-ex6_mlev085-k3, lxhc-ex6_mlev085-k4, lxhc-ex6_mlev085-k5, lxhc-ex6_mlev085-k6, lxhc-ex6_mlev085-k7, lxhc-ex6_mlev085-k8 ) 05:14 PST
 job 418 kept part of its plan: one more job renders the rest if a job is left 05:14 PST
+chain1226a.2 job=423 status=completed exit=0 rc=0 box=blx04: 25 clips kept under lxhc 05:52 PST
+chain done fail=0 jobs=2: 25 clips kept under lxhc 05:52 PST
