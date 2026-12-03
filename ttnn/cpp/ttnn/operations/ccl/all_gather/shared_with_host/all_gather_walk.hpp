@@ -34,6 +34,13 @@
 #include <algorithm>
 #include <cstdint>
 
+// The kernels round up with the kernel API's align, the host with tt-metalium's round_up.
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+#include "api/alignment.h"
+#else
+#include <tt-metalium/utils/math.hpp>
+#endif
+
 namespace ttnn::operations::ccl::all_gather_walk {
 
 // The geometry of one device's contribution; counts are in units of unit_bytes.
@@ -138,15 +145,18 @@ struct SlotLayout {
     constexpr uint32_t payload(uint32_t slot, uint32_t j) const { return slot + payloads_off + j * payload_stride; }
 };
 
-constexpr uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
-
 // `packets` per slot; header_bytes: the fabric packet header; packet_cap: a multiple of unit_bytes.
 constexpr SlotLayout slot_offsets(uint32_t packets, uint32_t unit_bytes, uint32_t header_bytes, uint32_t packet_cap) {
     // Records and own-NOC addresses hold uint64_t addresses, and SlotInfo is 8 bytes, so both start 8-aligned.
     const uint32_t records_off = sizeof(SlotInfo);
     const uint32_t own_addrs_off = records_off + packets * sizeof(PacketRecord);
-    const uint32_t headers_off = align_up(own_addrs_off + packets * kOwnAddrBytes, unit_bytes);
-    const uint32_t header_stride = align_up(header_bytes, unit_bytes);
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+    const uint32_t headers_off = align(own_addrs_off + packets * kOwnAddrBytes, unit_bytes);
+    const uint32_t header_stride = align(header_bytes, unit_bytes);
+#else
+    const uint32_t headers_off = tt::round_up(own_addrs_off + packets * kOwnAddrBytes, unit_bytes);
+    const uint32_t header_stride = tt::round_up(header_bytes, unit_bytes);
+#endif
     const uint32_t payloads_off = headers_off + 2 * packets * header_stride;
     return {
         packets,
