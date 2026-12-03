@@ -3,16 +3,17 @@
 
 // g6_zeros writer — the op's only kernel (no reader, no compute: the op has no input and no math).
 //
-// Regime R1 (bank-affine coalesced runs). This core owns `run_pages` contiguous bank-rows of ONE
-// DRAM bank, starting at page `first_page`. Interleaved bank-rows of one bank are contiguous bytes
-// `aps` apart, so the whole run is one contiguous DRAM byte range of run_pages * aps bytes, written
-// in ceil(run_bytes / burst_bytes) NoC writes of <= burst_bytes from one L1 zero source. The page is
-// a tile (TILE) or a row (ROW_MAJOR); burst_bytes is a whole number of pages when a page fits the
-// burst cap, and the cap itself when a page is wider (a wide ROW_MAJOR row).
+// Regime R1 (bank-affine coalesced runs). This core owns `runs_per_core` runs; run i is `run_pages_i`
+// contiguous bank-rows of ONE bank (DRAM or L1 interleaved), starting at page `first_page_i`. runs_per_core is
+// 1 for DRAM (one writer per bank or bank share) and the plan's banks_per_core for an output with many banks.
+// Interleaved bank-rows of one bank are contiguous bytes `aps` apart, so the whole run is one contiguous DRAM byte
+// range of run_pages * aps bytes, written in ceil(run_bytes / burst_bytes) NoC writes of <= burst_bytes from one L1
+// zero source. The page is a tile (TILE) or a row (ROW_MAJOR); burst_bytes is a whole number of pages when a page fits
+// the burst cap, and the cap itself when a page is wider (a wide ROW_MAJOR row).
 //
 // Block schedule (block = this core's whole run):
 //   fill_zero_source  — once: loopback zero-fill of cb_zero_source (Noc::async_write_zeros, overload 1)
-//   store_zero_run    — raw noc_async_write per burst, no barrier inside the run
+//   store_zero_run    — raw noc_async_write per burst, no barrier inside the run (once per run)
 //   drain_writes      — once: noc_async_write_barrier
 //
 // Raw-API note for store_zero_run: Noc::async_write_zeros overload 2 (TensorAccessor) is limited to a
@@ -33,16 +34,18 @@ void kernel_main() {
     constexpr uint32_t burst_bytes = get_compile_time_arg_val(1);        // bytes per NoC write
     constexpr uint32_t aligned_page_size = get_compile_time_arg_val(2);  // aps
     constexpr uint32_t cb_zero_source_id = get_compile_time_arg_val(3);
-    constexpr auto output_args = TensorAccessorArgs<4>();
+    constexpr uint32_t runs_per_core = get_compile_time_arg_val(4);  // banks_per_core of the plan
+    constexpr auto output_args = TensorAccessorArgs<5>();
 
-    // ---- runtime args ----
+    // ---- runtime args: runs_per_core (first_page, run_pages) pairs ----
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t first_page = get_arg_val<uint32_t>(0);
-    const uint32_t run_pages = get_arg_val<uint32_t>(1);
 
     // Ragged tail of the core grid: a core with no bank-rows does nothing.
-    const uint32_t num_blocks_this_core = run_pages > 0 ? 1 : 0;
-    if (num_blocks_this_core == 0) {
+    uint32_t pages_this_core = 0;
+    for (uint32_t i = 0; i < runs_per_core; ++i) {
+        pages_this_core += get_arg_val<uint32_t>(2 * i + 1);
+    }
+    if (pages_this_core == 0) {
         return;
     }
 
@@ -60,8 +63,13 @@ void kernel_main() {
     }
     const uint32_t zero_src_l1 = cb_zero_source.get_write_ptr();
 
-    for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
+    for (uint32_t block_idx = 0; block_idx < runs_per_core; ++block_idx) {
         DeviceZoneScopedN("store_zero_run");
+        const uint32_t first_page = get_arg_val<uint32_t>(2 * block_idx);
+        const uint32_t run_pages = get_arg_val<uint32_t>(2 * block_idx + 1);
+        if (run_pages == 0) {
+            continue;
+        }
         ASSERT(output.num_contiguous_pages(first_page, first_page + (run_pages - 1) * num_banks + 1) == run_pages);
 
         uint64_t dst_noc = output.get_noc_addr(first_page);

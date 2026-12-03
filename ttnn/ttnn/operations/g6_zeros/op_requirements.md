@@ -103,7 +103,7 @@ Rules for every form this refinement adds: the output must equal native ttnn's o
 
 Rules: the output must equal native ttnn's output exactly (values, shape, padded shape, dtype, layout, memory config, tensor topology). Where native serves a call with no device program, this op launches no program either (a tie is the best a creation op can do there; list those forms in the changelog). Where native launches a program, ours must be faster. Do not call the op itself through the public name `ttnn.zeros` from inside the op (a model shim may replace that name by this op): reach native through the API it is built on. No case that is faster than stock today may become slower, and the golden suite stays green.
 
-### [ ] Refinement 5 — g6_zeros answers every ttnn.zeros call itself (no native fallback)
+### [x] Refinement 5 — g6_zeros answers every ttnn.zeros call itself (no native fallback)
 
 **Type**: feature
 
@@ -117,3 +117,13 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 - The module has no fallback: `grep -n "ttnn\.zeros(" ttnn/ttnn/operations/g6_zeros/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.zeros` pass with the shim that switches `ttnn.zeros` to `g6_zeros` and every call is answered by `g6_zeros` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: every call form of ttnn's own unit tests is answered by `g6_zeros` itself: the ttnn.zeros signature
+(positional dtype, every default), every documented dtype, any rank (0 to 9 tested), list / tuple / torch.Size /
+ttnn.Shape, DRAM and L1 interleaved, sharded, and host tensors. Native's split is mirrored exactly: one program of
+ours where native fills on the device (interleaved TILE fp32/bf16 >= 128 KiB, bf8b non-empty; now also L1 and
+rank 0 / > 4), native's host path (no program) everywhere else. Fallback removed; `NATIVE_FALLBACK = False` stays
+only as an inert constant because the read-only golden conftest reads it. Shim over ttnn's tests: 112 calls,
+0 refusals, all tests pass. Host-inclusive wall-clock A/B (no device profiler in this build): every device-filled
+form is faster than stock (p1 580 vs 1403 us, 8192x3072 103 vs 264 us, L1 forms 46-49 vs 74-78 us); no form ties
+or loses. Host-written forms launch 0 programs on both sides (tie by construction).

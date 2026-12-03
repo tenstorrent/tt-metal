@@ -55,3 +55,14 @@ p1 1 092 860 → 559 495, p2 47 114 → 25 492, p3 24 271 → 13 139, p4 1 807 �
 The per-core footprint is unchanged (`zero_source_bytes ≤ 16 KiB`); per-core run length grows to
 `ceil(N/B)` pages, which appears in no capacity expression. Both knobs stay live
 (`make_plan(..., cores_per_bank=, placement=)`), and `test_g6_zeros_perf.py` sweeps them.
+
+## Refinement 5: L1-interleaved output and `banks_per_core`
+
+No CB added, resized or removed. An L1-interleaved output (native fills it on the device at the same gate
+as DRAM) is written by the same writer from the same `cb_zero_source`; the zero source is allocated in the
+CB region, below the L1 buffer region the output lives in, so the two never overlap. The new
+`banks_per_core` knob (L1 default 14: 110 L1 banks → 8 writers; DRAM 1) changes only how many runs one
+writer issues, never a capacity: per-core footprint stays `zero_source_bytes ≤ 16 384 B`. Data movement
+for an L1 output: 0 DRAM crossings; `N · aps` bytes written over the NoC into the L1 banks, once.
+Every other new form (integer dtypes, bfloat4_b, sharded, ROW_MAJOR, small TILE, host tensors) is a host
+write with no device program and no L1 of this op.

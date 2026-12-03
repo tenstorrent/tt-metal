@@ -57,6 +57,25 @@ MODEL_FORMS = [
     pytest.param((1, 24, 0, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT, id="flux370_empty"),
 ]
 
+# Refinement 5: the device-filled forms of ttnn's own unit tests (rank > 4, ttnn.Shape, L1 interleaved).
+TTNN_TEST_FORMS = [
+    pytest.param((1, 2, 3, 4, 5, 6, 7, 8, 9), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, id="rank9"),
+    pytest.param((1, 1, 8192, 3072), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, id="situ_glu_8192x3072"),
+    pytest.param((1, 1, 512, 128), ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG, id="l1_at_gate"),
+    pytest.param((1, 1, 2048, 1024), ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG, id="l1_4mib"),
+    pytest.param((2, 64, 64), ttnn.bfloat8_b, ttnn.L1_MEMORY_CONFIG, id="l1_bf8b_small"),
+]
+
+
+@pytest.mark.parametrize("shape, dtype, memory_config", TTNN_TEST_FORMS)
+def test_g6_zeros_ttnn_forms_vs_stock(shape, dtype, memory_config, device):
+    from ttnn.operations.g6_zeros import g6_zeros
+
+    for fn in (ttnn.zeros, g6_zeros):
+        out = fn(list(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+        ttnn.synchronize_device(device)
+        ttnn.deallocate(out)
+
 
 @pytest.mark.parametrize("shape, dtype, layout", MODEL_FORMS)
 def test_g6_zeros_vs_stock(shape, dtype, layout, device):

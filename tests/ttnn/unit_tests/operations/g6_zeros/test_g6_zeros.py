@@ -138,14 +138,13 @@ def test_g6_zeros_cache_order_and_repeat(device):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        # Refinement 3 accepts rank 1..4, zero dims, non-tile-aligned dims and ROW_MAJOR
-        # (test_g6_zeros_forms.py); these stay refused:
-        pytest.param({"shape": (1, 8, 12, 128, 128)}, id="rank5"),
-        pytest.param({"shape": ()}, id="rank0"),
+        # Refinement 3 accepts rank 1..4, zero dims, non-tile-aligned dims and ROW_MAJOR; Refinement 5 accepts every
+        # rank, L1 and sharded placements and no device (host tensor), as ttnn.zeros does
+        # (test_g6_zeros_ttnn_calls.py). These stay refused:
         pytest.param({"shape": (8, 12, -1, 128)}, id="negative_dim"),
         pytest.param({"dtype": ttnn.bfloat8_b, "layout": ttnn.ROW_MAJOR_LAYOUT}, id="bf8b_row_major"),
-        pytest.param({"memory_config": ttnn.L1_MEMORY_CONFIG}, id="l1"),
-        pytest.param({"device": None}, id="no_device"),
+        pytest.param({"dtype": ttnn.bfloat4_b, "layout": ttnn.ROW_MAJOR_LAYOUT}, id="bf4b_row_major"),
+        pytest.param({"device": "not a device"}, id="bad_device"),
     ],
 )
 def test_g6_zeros_validation(device, kwargs, expect_error):

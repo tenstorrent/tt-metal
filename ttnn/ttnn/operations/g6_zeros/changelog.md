@@ -94,3 +94,32 @@
   - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `zeros` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
   - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
 - **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 5 — g6_zeros answers every ttnn.zeros call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - The public `g6_zeros` now uses native's signature and defaults: `(shape, dtype=None, layout=None, device=None, memory_config=None)`, so bfloat16, ROW_MAJOR, a host tensor when no device is given, and DRAM interleaved. The 25 positional-dtype calls of test_prepare_conv_weights are host tensors. The shape may be a list, tuple, torch.Size or ttnn.Shape, of any rank ≥ 0.
+  - `SUPPORTED["dtype"]` now lists every dtype ttnn.zeros documents: fp32, bf16, bf8b, bf4b, uint8, uint16, uint32, int8, int32. Any MemoryConfig is accepted. The structural refusals that remain are negative dims, bf8b/bf4b with ROW_MAJOR, and a non-device `device`.
+  - Native's split is mirrored, as measured on BH with probes. Native fills on the device only for an interleaved (DRAM **or L1**) TILE output of bf8b with non-zero volume, or of fp32/bf16 with ≥128 KiB of padded tiles. Every other form is a host write with no program: integer dtypes and bf4b at any size, every sharded placement, ROW_MAJOR, small TILE, zero volume, and no device. `_native_writes_from_host` encodes this; host forms take `ttnn.full(..., 0.0)` with the caller's memory_config (native's host path, 0 programs).
+  - New device-filled forms:
+    - Rank 0 and rank > 4: `_pages` handles any rank.
+    - L1 interleaved: the plan takes `buffer_type`; the bank count comes from the L1 memory view (110), with row-major placement. The descriptor key and program hash include the buffer type.
+  - New knob `banks_per_core` (plan + kernel CT arg 4 `runs_per_core`): one writer writes the whole runs of several banks. The default is 1 for DRAM, which keeps the same plan and the same NoC writes as before. For L1 the default is 14, giving 8 writers instead of 110. Wall-clock sweep of L1 bf16 (1,1,512,128), µs: 110 writers 53, 55 → 37, 28 → 31, 14 → 27, 8 → 24, 4 → 23. 4 MiB loses at 1–2 writers.
+  - Fallback removed: no `ttnn.zeros(` call, no `FALLBACK_CALLS`, no `_g6_zeros_strict`. `NATIVE_FALLBACK = False` remains as an inert constant only because `eval/golden_tests/g6_zeros/conftest.py` (read-only here) saves and restores it; the same was done for g6_embedding. The unit-test conftest's fallback fixture was deleted.
+  - Reused: the writer kernel, plan, placement, descriptor cache and native-gate function. Added: the run loop in the kernel, `banks_per_core`, `buffer_type` in the plan, and the signature and host-path routing.
+- Performance: host-inclusive wall-clock, cached program, µs per call, stock → ours. This build has no Tracy/device profiler, so no device-ns could be taken. The DRAM device path is unchanged from Refinement 4 (`banks_per_core = 1`), so those device-ns figures stand.
+  - p1 1403 → 580
+  - p2 80 → 53
+  - p3 81 → 53
+  - p4 75 → 52
+  - rank 9 bf16 75 → 56
+  - (1,1,8192,3072) bf16 264 → 103
+  - L1 (1,1,512,128) bf16 74 → 46
+  - L1 4 MiB 78 → 49
+  - L1 bf8b (2,64,64) 78 → 49
+  - Ties: every host-written form, 0 programs on both sides by construction. Losses: none.
+- Accuracy achieved: exact, bit-identical to native on all 25 ttnn-test forms. That covers values, shape, padded shape, dtype, layout, storage, memory config, topology and program count. L1 dirty-destination is all +0.0. Golden PCC=1.0, relative RMS=0.
+- Golden test progress: 19/19 passing.
+- Shim over ttnn's tests that call ttnn.zeros: a pytest plugin, `tests/.../g6_zeros/shim/g6_zeros_shim_plugin.py`, counts any call where g6_zeros raises and native answers. It ran over test_creation, test_full, test_cumprod, test_cumsum, test_argmax, test_sort, test_composite, test_ternary_composite, test_multi_scale_deformable_attn, test_binary_backward_device_op, test_slice, test_binary_composite (situ_glu / clamped_silu_glu) and test_prepare_conv_weights (owned storage): 112 calls, 0 refusals, all selected tests pass.
+- Issues encountered: the Tracy profiler tools are missing from this build, so `--profile` fails. The `test_g6_zeros_validation` cases for rank 0, rank 5, L1 and `device=None` are now legal calls and were replaced by bf4b + ROW_MAJOR and a non-device `device`.
+- Tests added: `test_g6_zeros_ttnn_calls.py` (25 forms vs native, plus 2 L1 dirty-destination cases); `test_g6_zeros_perf.py::test_g6_zeros_ttnn_forms_vs_stock`; the shim plugin.
