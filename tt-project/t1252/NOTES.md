@@ -24,14 +24,24 @@
   Chain files: `tt-project/t1252/chain1252{e,m}.log/.state/.results/.done`; detach rc files
   `tt-project/state/runs/4575/chain1252{e,m}.rc`. Data folder `/home/smarton/fasth3/data/t1252` (ledger 7209).
 
-## Next step (after both chains wrote their .done)
-1. Read `chain1252{e,m}.results` and `.done`; a failed job: last 20 lines and first error line of
-   `/var/log/tt-device-broker/*_<id>.log`. A third job only for a cell that failed for a reason of the box.
-2. `tt-project/harness/bin/fasth3-cpu bash tt-project/t1252/post1252.sh v1t` and `... v1tm025`: exports to
-   `/home/smarton/fasth3/private/two-pass-recipe/clips/`, rows, crops, stills, sheets there.
-3. Read each cell by RULE-CONFIRM.txt (P1 record, P2 log lines, P3 look at the stills and sheet; L, D, F beside
-   task 1236's clip). `ttp note` the first result the minute a cell is read.
-4. W line from the read clips' `trace_captures` and `program_cache_misses` (no time figure).
-5. Write `/home/smarton/fasth3/private/two-pass-recipe/CONFIRM.txt`; ledger entry for the folder's new files;
-   `ttp note --reply ca203fcad80790a4` to sulphur; delete the .yuv frame dumps; tp-commit; `ttp obligation receipt
-   o478`; result.json with the L:/T:/S:/W:/N:/X: lines first.
+## Finished 12:15 PST 2026-12-03 (nothing left to resume)
+- Jobs: blx04 broker 480 (v1t) and 481 (v1tm025), both exit 0; 2 of the 3 allowed jobs used.
+- Read by RULE-CONFIRM.txt (commit 1b9ae7ac0e64), every row "head tree set like the served commit":
+  - start picture ErosMax (v1t): PASS, differs from the head clip (fur-window hair share at frame 24 is 1.14 of task
+    1236's; luma 0.3 grey levels darker at every frame; other shares 0.94-1.04).
+  - text ErosMax: PASS.
+  - start picture Mystic 0.25 (v1tm025): PASS, differs from the head clip (fur-window hair 0.82 and edge 0.75 at
+    frame 24, fur-window edge 0.88 at frame 8; luma 0.2-0.4 grey levels darker at frames 0, 8, 24; frame 120 not
+    compared).
+  - text Mystic: PASS.
+  - Neither start-picture clip is "worse than the head clip at the start". Sound present in all four.
+- Second request of a kind: no program cache miss and no trace captured. The first text job after start-picture
+  jobs built new programs (program cache misses: encoder 21, denoising 18).
+- The table with all rows: /home/smarton/fasth3/private/two-pass-recipe/CONFIRM.txt; clips, stills, sheets, crops and
+  rows beside it (ledger entry 7211). Job records and logs: /home/smarton/fasth3/data/t1252/out/ (ledger entry 7209).
+- Removed after export: the eight .yuv frame dumps and /home/smarton/fasth3/data/t1252/jit (a reflink copy of task
+  1249's kernel cache made for the jobs).
+- Notes to sulphur: 2dcebc9bbc7f2afa (lengths, note-lengths.txt) and 787953c0f5990036 (result, note-confirm.txt),
+  both replies to its ca203fcad80790a4.
+- Not run: the served commit's own compiled code (needs a C++ build), VBench, PSNR and PCC, any other length or size
+  on a device, references, first+last frames, other seeds or scenes.

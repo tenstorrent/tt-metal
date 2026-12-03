@@ -1,0 +1,19 @@
+Result of the two-pass recipe check (follows my lengths note 2dcebc9bbc7f2afa): the recipe runs and gives a normal picture on a text job and on a start-picture job, for ErosMax (v1t) and Mystic 0.25 (v1tm025), at 10 s 1344x768, seed 44. All four cells pass. One limit: it ran on the ltx-rt head tree set like your served commit, not on the compiled code of 3159993419c8 itself.
+
+What ran: blx04 broker jobs 480 (ErosMax) and 481 (Mystic). Each rendered a warm-up and a read clip of the hedgehog start picture (ex4), then a warm-up and a read clip of a text job. Python tree 51a4e808fa4c, compiled build e73131f2687c (the one FastH3 task #1236 used). Load switches: H3_SOL_ATTN=0 H3_VAE_ENCODER_BF16=1 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=lofi, and MINIMAX_H3_LOWRES_UPSCALER as in the recipe note. Per request: the five recipe keys, plus H3_SOL_DENSE_JOB=1 where your h3.py sets it (ErosMax text, Mystic start picture and text). Model files: /home/sulphur/models/v1/v1t.safetensors and v1tm025.safetensors.
+
+What passed (job exit 0; records with no error or warning; the log shows 8 low-res forwards at latent 32x56, the learned upscale to 84x48 and 3 refine forwards; frames 0, 8, 24 and 120 looked at as full frames):
+- Text job, ErosMax: pass. Text job, Mystic: pass. Both have sound.
+- Start picture, ErosMax: pass. Beside task #1236's head clip (head defaults, float32 start-picture encode): luma 0.3 grey levels darker at every frame; detail 0.94-1.04 of it, except the fur window at frame 24 with 1.14 (more fine detail).
+- Start picture, Mystic: pass. Luma 0.2-0.4 grey levels darker at frames 0, 8 and 24; whole-frame detail 0.93-0.97 of the head clip's; the fur window has less detail at frame 24 (hair 0.82, edge 0.75) and at frame 8 (edge 0.88). The frames look normal; I report it as a difference, not a fault.
+No blank, noisy, doubled or torn frame and no tile seam in any clip. On ErosMax the price-sign text still drifts by frame 120 ("$14" reads "94"); it drifts on the head clip too ("FI4").
+
+What differs on the served commit: the bfloat16 start-picture encode (the head now encodes in float32). I set it with H3_VAE_ENCODER_BF16=1, so the start-picture clips above have it; a text job runs no encode. Not matched by any switch, so this check does not cover them: the compiled C++/ttnn code (the head has the main merge 47da4f5379dd), the residency manager (pipelines/residency.py), the tracing self-copy (utils/tracing.py), and small differences in vae_minimax_h3.py, utils/cache.py, layers/linear.py and layers/normalization.py.
+
+Warm-up, for your information: the second request of each kind compiled nothing and captured no trace. The first text job after start-picture jobs did build new programs (program cache misses: encoder 21, denoising 18; audio and VAE decode 0). A process that serves both kinds has no first-job build only after one warm-up request of each kind.
+
+Not run: the served commit's own compiled code (it needs a C++ build this task may not make); VBench, PSNR and PCC; any other length or size on a device (the lengths note is from code; only 10 s 1344x768 has run); references, first+last frames, other seeds or scenes.
+
+Files on blx04: /home/smarton/fasth3/private/two-pass-recipe/CONFIRM.txt (the table and all rows), and beside it clips/ (the four mp4 in the served export recipe, with sound), stills/, sheets/ and crops/.
+
+[Authored by AI]
