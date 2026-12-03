@@ -38,10 +38,14 @@ CFG = {
 }
 
 _PROGRAMS: dict[tuple, tuple] = {}
+# Stress-test switches (test_stress_magi2.py), both default on (a29); "0" restores the candidate 1f25c5bc behaviour:
+# the reader's range check on x row ids, and the memory configs in the program keys / hashes.
+XN_CHECK = os.environ.get("MAGI2_EXPK_XN_CHECK", "1") != "0"
+LAYOUT_KEY = os.environ.get("MAGI2_EXPK_LAYOUT_KEY", "1") != "0"
 
 
 def _layouts(tensors) -> str:
-    return repr([str(t.memory_config()) for t in tensors])
+    return repr([str(t.memory_config()) for t in tensors]) if LAYOUT_KEY else ""
 
 
 def prepare_weights(w_gate: ttnn.Tensor, w_up: ttnn.Tensor, w_down_t: ttnn.Tensor, groups: int, d: int, inter: int,
@@ -168,7 +172,7 @@ def _build(key, io, groups, n, d, inter, nb, mt_max, xrows, wcost, il):
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ncores)), ("EX_GRID_Y", str(grid.y)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)), ("EX_IL", str(il)), ("EX_NOACT", str(CFG["noact"])),
-        ("EX_XN", str(x_rm.shape[0])),
+        ("EX_XN", str(x_rm.shape[0] if XN_CHECK else 0xFFFFFFFF)),
     ]  # fmt: skip
 
     def cb(index, pages, dtype, page):
