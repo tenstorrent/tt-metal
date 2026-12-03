@@ -11,7 +11,6 @@ import pytest
 import torch
 import ttnn
 
-from ttnn.operations._op_contract import ExcludedCell
 from ttnn.operations.g6_concat import g6_concat, g6_concat_plan
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
@@ -103,11 +102,12 @@ def test_g6_concat_row_major_plan(device):
     assert [c["pages"] for c in plan["cores"][:2]] == [(0, 1), (1, 2)]
 
 
-def test_g6_concat_row_major_last_dim_excluded(device, expect_error):
-    """stick_gather_row_major is deferred: a ROW_MAJOR join along the last dim is refused."""
-    _, tt_inputs = _inputs([(1, 3, 64), (1, 3, 128)], BF16, RM, ["dram"] * 2, device)
-    with expect_error(ExcludedCell, "stick_gather_row_major|concat_dim"):
-        g6_concat(tt_inputs, -1)
+def test_g6_concat_row_major_last_dim(device):
+    """A ROW_MAJOR join along the last dim runs the assemble regime (Refinement 5), bit exact."""
+    torch_inputs, tt_inputs = _inputs([(1, 3, 64), (1, 3, 128)], BF16, RM, ["dram"] * 2, device)
+    assert g6_concat_plan(tt_inputs, -1)["regime"] == "assemble"
+    out = ttnn.to_torch(g6_concat(tt_inputs, -1))
+    assert torch.equal(out, torch.cat(torch_inputs, dim=-1))
 
 
 @pytest.mark.parametrize("dtype", [pytest.param(BF16, id="bf16"), pytest.param(FP32, id="fp32")])

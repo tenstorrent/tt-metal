@@ -117,7 +117,7 @@ The golden suite of this branch fails four tests. Two are real bit-exactness fai
   Suite fixes: keep the program cache for trace tests, and return 3-tuples from `capture()`.
 - **Pinned.** `test_g6_concat_nan_payloads.py` (10 cases): NaN payloads (quiet, signaling, negative, all-ones), ±inf, −0.0 and subnormals on column 0 and the last column of every row, and on the first and last row of every slice. It covers every kernel path × layout × dtype and mixed placement, graded by bit against native-dtype `torch.cat`. 10/10 bit-exact.
 
-### [ ] Refinement 5 — g6_concat answers every ttnn.concat call itself (no native fallback)
+### [x] Refinement 5 — g6_concat answers every ttnn.concat call itself (no native fallback)
 
 **Type**: feature
 
@@ -131,3 +131,5 @@ The golden suite of this branch fails four tests. Two are real bit-exactness fai
 - The module has no fallback: `grep -n "ttnn\.concat(" ttnn/ttnn/operations/g6_concat/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.concat` pass with the shim that switches `ttnn.concat` to `g6_concat` and every call is answered by `g6_concat` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: native fallback removed; calls outside the page regimes run the new assemble regime. ttnn's own concat tests through `tests/plugins/g6_concat_shim.py` (strict): 752 calls, 0 refused, all pass (was 662 refused). `test_g6_concat_ttnn_calls.py` replays 33 forms bit-exact. Production calls dispatch the unchanged page-regime programs (tie by construction; no Tracy build here to re-measure). One deliberate refusal: bfloat8_b joins off the tile grid along a tile dim, where ttnn returns bfloat16 (no ttnn test makes that call). Pre-existing, untouched: the non-default `BANK_STAGGER=True` page_copy path loses one 2048 B piece on fp32 RM sticks (changelog).

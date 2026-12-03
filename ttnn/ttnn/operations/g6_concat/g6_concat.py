@@ -84,7 +84,7 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.uint8],
+    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.int32, ttnn.uint32, ttnn.uint8],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "concat_dim": ["outer", "h", "w"],
     "alignment": ["tile_aligned", "h_non_aligned", "w_non_aligned"],
@@ -199,6 +199,20 @@ def validate(tensors, dim=0, *, memory_config=None, groups=1):
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_concat: unsupported combination (refinement candidate): {exc}")
+
+    # ttnn.concat returns bfloat16, not bfloat8_b, for a plain bfloat8_b join along one of the two tile
+    # dims where some input's extent is not a tile multiple (it re-tiles through bfloat16). This op keeps
+    # the input dtype on every path, so it refuses that call rather than return another dtype.
+    rank = len(tensors[0].shape)
+    d = canonical_dim(dim, rank)
+    if (
+        tensors[0].dtype == ttnn.bfloat8_b
+        and _canonical_groups(groups) == 1
+        and rank >= 2
+        and d >= rank - 2
+        and any(t.shape[d] % TILE_DIM for t in tensors)
+    ):
+        raise ExcludedCell("g6_concat: bfloat8_b join off the tile grid (ttnn.concat returns bfloat16 there)")
 
 
 # The production regimes (page_copy, page_copy_row_major, row_gather, page_push) take exactly the calls

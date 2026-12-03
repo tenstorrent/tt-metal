@@ -395,3 +395,15 @@ phase B's reads from it, all on one thread.
   - Applies when every input is interleaved in L1 and the pull split is not column-major. Each worker writes the input pages of its own L1 bank straight to their output pages; the pages are dealt round-robin to BRISC/NOC1 and NCRISC/NOC0.
   - No CB and no NoC reads.
   - The work split follows bank ownership: the cores whose bank holds at least one input page.
+
+## Refinement 5 amendment: the assemble regime (changelog.md, Refinement 5)
+
+Every call outside the page regimes' domain (`_takes_page_regimes` in `g6_concat.py`) runs regime
+**assemble** (`g6_concat_assemble.py`): one reader + one writer per core, output split by page over
+the grid or `sub_core_grids`, block = `ASSEMBLE_BLOCK_BYTES / slot_bytes` pages, depth `ASSEMBLE_DEPTH`.
+The reader builds each output page from runs of source elements (modes TILE_W / TILE_H / TILE_OUTER /
+RM_W / RM_ROWS; whole aligned source pages are direct NoC reads, other runs are staged and RISC-copied).
+Inputs are per-core runtime entries (≤ `MAX_ENTRIES` = 78 inputs per core) with up to `NUM_CLASSES` = 4
+TensorAccessor classes, so each input keeps its own placement. RM last-dim joins of many inputs use
+segment mode (64 B-aligned column segments, segment-major order). The page regimes and their Blocking
+Model above are unchanged.

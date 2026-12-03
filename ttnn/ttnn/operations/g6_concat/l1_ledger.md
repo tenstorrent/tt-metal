@@ -101,3 +101,14 @@ Totals per tier for the cases that set the bar (bytes):
 ## Perf 1
 - **Pull path:** a block holds at most 4 KiB of L1-input reads (scaled by the L1 share of the input), so CBs with L1 inputs shrink. For example, Panoptic 23 uses 15 pages per block instead of 24.
 - **page_push** (all inputs in L1, not column-major) allocates no CB: its L1 per core is the output share only, when the output is in L1.
+
+## Refinement 5 amendment: assemble regime CBs
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_output_pages` (assemble) | `ASSEMBLE_DEPTH · block_pages`, `block_pages = min(core pages, ASSEMBLE_BLOCK_BYTES / slot_bytes)` | reader fills block `i+1` while the writer stores block `i` | `{out_page (or column segment in segment mode): block_pages × depth; rows/cols inside a page: whole slot}` | output dtype, raw bytes (no DEST) | assemble reader | assemble writer | whole program | **Not shared**: the only reader→writer CB. |
+| `cb_source_page` | 1 page of the largest input page | one staged source page | `{input k, source page: one at a time, reloaded only when a run needs another page}` | input dtype, raw bytes | assemble reader | assemble reader (private scratch) | one run | **Cannot share with `cb_output_pages`**: read while the output slot is written. Direct (whole-page) runs never touch it. |
+
+Data movement: every input byte crosses DRAM/NoC once into L1 per output page that needs it (a staged
+source page shared by several runs of one output page is read once; a source tile straddling two
+output tiles in TILE_W / TILE_H is read once per output tile), and every output byte is written once.

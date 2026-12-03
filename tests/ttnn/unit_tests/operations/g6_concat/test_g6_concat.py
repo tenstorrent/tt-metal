@@ -226,8 +226,8 @@ def _bf16(shape, device, *, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
     "case",
     [
         "empty_list",
-        "rank_2",
-        "rank_5",
+        "rank_9",
+        "groups_zero",
         "rank_mismatch",
         "dtype_mismatch",
         "layout_mismatch",
@@ -239,10 +239,13 @@ def _bf16(shape, device, *, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
 def test_g6_concat_validation(case, device, expect_error):
     if case == "empty_list":
         tensors, dim = [], 0
-    elif case == "rank_2":
-        tensors, dim = [_bf16((32, 64), device)] * 2, -1
-    elif case == "rank_5":
-        tensors, dim = [_bf16((1, 1, 1, 32, 64), device)] * 2, -1
+    elif case == "rank_9":
+        tensors, dim = [_bf16((1,) * 7 + (32, 64), device)] * 2, -1
+    elif case == "groups_zero":
+        # ttnn.concat raises RuntimeError("groups must be greater than 0") for groups <= 0.
+        with expect_error(RuntimeError, "groups must be greater than 0"):
+            g6_concat([_bf16((1, 1, 32, 64), device)] * 2, -1, groups=0)
+        return
     elif case == "rank_mismatch":
         tensors, dim = [_bf16((1, 1, 32, 64), device), _bf16((1, 32, 64), device)], -1
     elif case == "dtype_mismatch":
