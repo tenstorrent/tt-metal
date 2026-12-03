@@ -45,6 +45,11 @@ void ChipProgram::planner_args_named(
     named_arg(kernel_descriptor, names::kRoutingPlannerIdleTokens, dual ? kPlannerIdleTokens : 0);
     named_arg(kernel_descriptor, names::kRoutingPlannerIdleRowsCapacity, dual ? model.idle_rows_capacity : 0);
     named_arg(kernel_descriptor, names::kRoutingPlannerIdleEntriesCapacity, dual ? model.idle_entries_capacity : 0);
+    // (a (my expert, token)'s entries <= a pick of each chip's token per candidate of the expert: fold, top_k at most)
+    named_arg(
+        kernel_descriptor,
+        names::kRoutingPlannerByteCounts,
+        model.num_chips * std::min(model.top_k, model.config.shape.fold) < 256);
     routing_args(kernel_descriptor);
     for (const auto& [name, value] : std::vector<std::pair<const char*, int64_t>>{
              {names::kRoutingPlannerTokens, idle ? kPlannerIdleTokens : model.tokens_per_chip_all_blocks},
@@ -123,6 +128,11 @@ std::function<Args(uint32_t)> ChipProgram::planner_args() const {
     // (the planner cores: an instance on planner_cores[instance_slot(instance).first], its RISC
     // instance_slot(instance).second)
     auto on_risc0 = [this](uint32_t instance) { return model.instance_slot(instance).second == 0; };
+    // (a router core's BRISC instance without an NCRISC instance: the NCRISC, idle by then, takes part of its step 6)
+    auto step6_helper = [this](uint32_t instance) {
+        const auto [core, risc] = model.instance_slot(instance);
+        return risc == 0 && core < model.router_cores.size() && model.instance_at(core, 1) < 0;
+    };
     std::vector<uint32_t> planner_core_coordinates;
     for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
         const auto planner_core = model.virtual_core(model.planner_cores[model.instance_slot(instance).first]);
@@ -164,6 +174,7 @@ std::function<Args(uint32_t)> ChipProgram::planner_args() const {
     auto routing_words_copy = routing_words;
     return [this,
             on_risc0,
+            step6_helper,
             head,
             routing_words_copy,
             planner_core_coordinates,
@@ -184,6 +195,7 @@ std::function<Args(uint32_t)> ChipProgram::planner_args() const {
                 on_risc0(instance) ? routing_words_copy.at("go") : routing_words_copy.at("go2"),
                 routing_words_copy.at("parts"),
                 on_risc0(instance) ? routing_words_copy.at("ex") : routing_words_copy.at("ex2")});
+        add(args, Args{u32(step6_helper(instance))});
         return args;
     };
 }
@@ -211,8 +223,10 @@ Args ChipProgram::routing_output_writer_args(uint32_t router_core_index) const {
 Args ChipProgram::planner_risc_args(uint32_t core_index, uint32_t risc) const {
     const int32_t instance = model.instance_at(core_index, risc);
     const Arg rows = routing_words.at(risc ? "rows2" : "rows");
-    if (instance < 0) {
-        return {rows, 0u};
+    if (instance < 0) {  // (an NCRISC without an instance: its BRISC's step 6 helper, or not)
+        const bool helper =
+            risc == 1 && model.instance_at(core_index, 0) >= 0 && core_index < model.router_cores.size();
+        return {rows, 0u, u32(helper)};
     }
     Args args = {rows, arena_base + u32(planner_bases()[instance])};
     add(args, planner_args()(u32(instance)));

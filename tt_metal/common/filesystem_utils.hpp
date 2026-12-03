@@ -302,16 +302,19 @@ void async_sync_filesystem(const std::filesystem::path& path);
 // Block until any pending async_sync_filesystem() completes.
 void wait_for_pending_sync();
 
-// Remove empty directories from the given path, stopping at the first non-empty directory.
+// Remove empty directories from the given path upwards, stopping at the first non-empty
+// directory or at stop_at, whichever comes first. stop_at itself is never removed.
 // This is useful for cleaning up scratch directories after successful JIT builds.
 // Returns the number of directories removed.
 //
-// Example: if path is /tmp/tt-jit-build/123/kernels/my_kernel/brisc/
-// and only 'brisc' and 'my_kernel' are empty, removes those two directories
-// leaving /tmp/tt-jit-build/123/kernels/ intact.
+// Example: if path is /tmp/tt-jit-build/123/kernels/my_kernel/brisc/ and stop_at is
+// /tmp/tt-jit-build/123/, and only 'brisc' and 'my_kernel' are empty, removes those two
+// directories leaving /tmp/tt-jit-build/123/kernels/ intact. If 'kernels' were empty too,
+// it would be removed and /tmp/tt-jit-build/123/ would be kept.
 //
 // Safety: Only removes empty directories. Non-empty directories act as a barrier.
-// Does NOT remove the root of the path if it has no parent (path is at filesystem root).
-size_t remove_empty_parent_directories(const std::filesystem::path& path);
+// Both paths are made absolute and lexically normalized before comparison. If path is not
+// strictly inside stop_at (including when they are equal), nothing is removed.
+size_t remove_empty_parent_directories(const std::filesystem::path& path, const std::filesystem::path& stop_at);
 
 }  // namespace tt::filesystem

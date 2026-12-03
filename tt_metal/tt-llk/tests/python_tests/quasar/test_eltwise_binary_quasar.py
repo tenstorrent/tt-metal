@@ -38,7 +38,6 @@ from helpers.test_variant_parameters import (
     BROADCAST_TYPE,
     DEST_SYNC,
     ENABLE_DIRECT_INDEXING,
-    INPUT_TILE_CNT,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
@@ -61,8 +60,11 @@ from helpers.utils import passed_test, result_tensor
 
 
 def eltwise_binary_dest_acc(formats):
-    """Int8 -> Int32 and Float32 need the 32-bit Dest."""
-    if formats.input_format in (DataFormat.Int8, DataFormat.Float32):
+    """Int8 -> Int32 and Float32 on either side need the 32-bit Dest."""
+    if (
+        formats.input_format in (DataFormat.Int8, DataFormat.Float32)
+        or formats.output_format == DataFormat.Float32
+    ):
         return [DestAccumulation.Yes]
     return [DestAccumulation.No]
 
@@ -317,15 +319,17 @@ def test_eltwise_binary(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
             ),
             TILE_COUNT(tile_cnt_A),
-            INPUT_TILE_CNT(tile_cnt_A),
             OUTPUT_TILE_CNT(tile_cnt_res),
             NUM_FACES(num_faces, num_faces, num_faces),
             TEST_FACE_DIMS(tile_shape.face_r_dim),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim, tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim, tile_shape.num_faces_c_dim),
             NUM_BLOCKS(num_blocks),
+            # The unsuffixed value is output-based, as on WH/BH; the kernel reads the
+            # input_/output_ pair.
             NUM_TILES_IN_BLOCK(
-                input_tiles_in_block,
+                output_tiles_in_block,
+                input_num_tiles_in_block=input_tiles_in_block,
                 output_num_tiles_in_block=output_tiles_in_block,
             ),
             LOOP_FACTOR(loop_factor),
@@ -378,7 +382,10 @@ ELTWISE_BINARY_LOFI_HIFI4 = [MathFidelity.LoFi, MathFidelity.HiFi4]
 
 @pytest.mark.quasar
 @parametrize(
-    formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b)],
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    ],
     mathop=[
         MathOperation.Elwadd,
         MathOperation.Elwsub,
@@ -407,7 +414,7 @@ def test_eltwise_binary_float32_quasar(
     input_dimensions,
     acc_to_dest,
 ):
-    """Float32 L1 input packed to Float16_b; Float32 -> Float32 runs in test_eltwise_binary."""
+    """Mixed Float32/Float16_b pairs; Float32 -> Float32 runs in test_eltwise_binary."""
     test_eltwise_binary(
         formats,
         mathop,
