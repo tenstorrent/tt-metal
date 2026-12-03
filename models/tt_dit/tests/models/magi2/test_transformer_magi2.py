@@ -2010,3 +2010,103 @@ def test_refiner_layer(mesh_device, layer_idx):
           asserted=False, tokens=tok.n)  # fmt: skip
     check(f"refiner_layer[{layer_idx}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, tokens=tok.n, lowered=True)
     logger.info(f"refiner layer {layer_idx}: {tok.rows.rows_per_shard} rows per device, k chunk {tok.k_chunk}")
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_a36_kernels(mesh_device):
+    """a36 layer-chain kernels against the ttnn chains they replace, same inputs, bitwise: swiglu7 (shared expert and
+    dense MLP widths), the attention gate, q / k norm + RoPE (one-modality attention at 928 and 1888 rows per device),
+    and mhc_coef(res=True)'s Sinkhorn logits -> h_res. Logs each one's time (20 calls, host timed, ms per call)."""
+    import time
+
+    from models.tt_dit.models.transformers.magi2 import a36_kernels as a36k
+    from models.tt_dit.models.transformers.magi2 import eltwise_kernel as ek
+    from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
+    from models.tt_dit.models.transformers.magi2.mhc_stats import coef_consts, coef_res_consts, mhc_coef
+    from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
+
+    gen = torch.Generator().manual_seed(36)
+    results = {}
+
+    def dev(a, dtype=ttnn.bfloat16):
+        a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
+        shape = list(a.shape) if a.dim() == 4 else [1] * (4 - a.dim()) + list(a.shape)
+        return ttnn.from_torch(a.reshape(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+
+    def timed(fn):
+        fn()
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        for _ in range(20):
+            fn()
+        ttnn.synchronize_device(mesh_device)
+        return round((time.time() - t0) * 50, 3)
+
+    def cmp(name, fast, ref):
+        got, want = fast(), ref()
+        pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
+        same = [a36k.bitwise(a, b) for a, b in pairs]
+        diff = [float((ttnn.to_torch(ttnn.get_device_tensors(a)[0]).float()
+                       - ttnn.to_torch(ttnn.get_device_tensors(b)[0]).float()).abs().max()) for a, b in pairs]  # fmt: skip
+        r = dict(bitwise=all(same), max_diff=diff, ms_ttnn=timed(ref), ms_a36=timed(fast))
+        results[name] = r
+        logger.info(f"A36 {name}: {r}")
+
+    for rows in (928, 1888):
+        # swiglu7: shared expert (2 x 320 per device) and dense MLP (2 x 2048)
+        for width in (640, 4096):
+            h = dev(torch.randn(rows, width, generator=gen) * 4)
+            cmp(f"swiglu[{rows}x{width}]", lambda: a36k.swiglu7(h), lambda: lm._swiglu7_halves_ops(h, ttnn.bfloat16, True))
+        # attention gate: out bf16, gate fp32 (768 per device)
+        o, g = dev(torch.randn(rows, 768, generator=gen)), dev(torch.randn(rows, 768, generator=gen) * 3, ttnn.float32)
+        sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+        cmp(f"gate[{rows}]", lambda: a36k.gate_mul(o, g),
+            lambda: ttnn.multiply(lm.to_f32(o), g, input_tensor_b_activations=[sig], dtype=ttnn.bfloat16))
+        # q / k norm + RoPE: [1, 6, rows, 128] bf16, weights [32, 128], tables [rows, 128] (rot 96, half 48)
+        q = dev((torch.randn(1, 6, rows, 128, generator=gen) * torch.exp(torch.randn(1, 6, rows, 1, generator=gen))))
+        k = dev(torch.randn(1, 6, rows, 128, generator=gen) * 2)
+        wq_h, wk_h = 1 + torch.randn(128, generator=gen) * 0.2, 1 + torch.randn(128, generator=gen) * 0.2
+        wq, wk = (dev(w.view(1, 128).expand(32, 128).contiguous(), ttnn.float32) for w in (wq_h, wk_h))
+        ang = torch.rand(rows, 48, generator=gen) * 6.28
+        cos_h = torch.cat([ang.cos(), ang.cos(), torch.ones(rows, 32)], dim=-1)
+        sin_h = torch.cat([-ang.sin(), ang.sin(), torch.zeros(rows, 32)], dim=-1)
+        cos, sin_s = dev(cos_h, ttnn.float32), dev(sin_h, ttnn.float32)
+        eps = 1e-6
+
+        def ref_qk(x, w):
+            ss = lm.sumsq(x)
+            ms = ttnn.multiply(ss, 1.0 / 128, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.ADD_UNARY_SFPU, eps)])
+            n = ek.norm_apply(x, ttnn.rsqrt(ms), w, None, dtype=ttnn.float32)
+            return ek.rope_apply(n, None, cos, sin_s, half=48)
+
+        cmp(f"qk[{rows}]", lambda: a36k.qk_norm_rope(q, k, wq, wk, cos, sin_s, eps=eps, half=48),
+            lambda: (ref_qk(q, wq), ref_qk(k, wk)))
+        # mhc_coef(res=True): the Sinkhorn logits, then h_res as in PreviewLayer._post
+        n4 = 4
+        ss = dev(torch.rand(rows, 1, generator=gen) * 12288 * 3, ttnn.float32)
+        p = dev(torch.randn(rows, 24, generator=gen) * 30, ttnn.float32)
+        sk = MHCSinkhorn(mesh_device, 0.9, torch.randn(16, generator=gen), 1.0 / math.sqrt(12288))
+        scale, bias, factor = torch.zeros(24), torch.zeros(24), torch.ones(24)
+        scale[:8] = 0.01
+        bias[:8] = torch.randn(8, generator=gen)
+        factor[4:8] = 2.0
+        put = lambda t: ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device,  # noqa: E731
+                                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+        c5 = coef_consts(put, 1.0 / 12288, 1e-6, scale, bias, factor)
+        bias_h = ttnn.to_torch(ttnn.get_device_tensors(sk.bias)[0]).float().reshape(-1)[:16]
+        c7 = coef_res_consts(put, 1.0 / 12288, 1e-6, scale, bias, factor, sk.scale, bias_h, off=8)
+
+        def res_fast():
+            h_, hp_, hr_ = mhc_coef(ss, p, c7, res=True)
+            return h_, hp_, lm.to_bf16(sk.from_affine(hr_))
+
+        def res_ref():
+            h_, hp_ = mhc_coef(ss, p, c5)
+            r_ = h_.shape[2]
+            return h_, hp_, lm.to_bf16(sk(ttnn.slice(h_, [0, 0, 0, 2 * n4], [1, 1, r_, 2 * n4 + n4 * n4]), fused=True))
+
+        cmp(f"coefres[{rows}]", res_fast, res_ref)
+    for name, r in results.items():
+        assert r["bitwise"], (name, r)

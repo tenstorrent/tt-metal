@@ -55,9 +55,10 @@ from .layers_magi2 import (
     to_bf16,
     to_f32,
 )
+from . import a36_kernels as a36k
 from . import mhc_mix as mix_mod
 from .mhc_mix import mhc_mix
-from .mhc_stats import coef_consts, hres_consts, mhc_coef, mhc_hres, mhc_post_stats, mhc_stats
+from .mhc_stats import coef_consts, coef_res_consts, hres_consts, mhc_coef, mhc_hres, mhc_post_stats, mhc_stats
 from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
 from .router_kernel import router_logits as router_kernel_logits
 from . import expert_kernel
@@ -292,8 +293,10 @@ class PreviewAttention(Module):
         q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
                                                              transpose_k_heads=False)  # fmt: skip
         if not fused_qk:
-            q = rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16)
-            k = rope.apply(self.k_norm.exact(k_h, m), dtype=ttnn.bfloat16)
+            ref = lambda: (rope.apply(self.q_norm.exact(q_h, m), dtype=ttnn.bfloat16),  # noqa: E731
+                           rope.apply(self.k_norm.exact(k_h, m), dtype=ttnn.bfloat16))  # fmt: skip
+            got = self._qk_a36(q_h, k_h, rope, ref) if m is None and a36k.A36["qk"] else None
+            q, k = got if got is not None else ref()
         elif self.num_modality == 1 and QK_BATCHED:
             # [1, H, R, D]: one norm per row of each head, broadcast weight and RoPE tables
             q = self.q_norm.fused(q_h, None, dtype=ttnn.bfloat16, rope=rope, perm=perm)
@@ -308,8 +311,29 @@ class PreviewAttention(Module):
         out = ttnn.experimental.nlp_concat_heads(self._attend(q, k, v, logical_n))
         gate = ttnn.matmul(g, self.gate_expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
-        out = ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)
+        ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
+        got = None
+        if a36k.A36["gate"] and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
+            got = a36k.checked("gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
+        out = got if got is not None else ref()
         return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
+
+    def _qk_a36(self, q_h, k_h, rope, ref):
+        """a36: q / k norm + RoPE of a one-modality attention as one op (a36_kernels.qk_norm_rope), checked bitwise
+        against `ref` on the first call per shape; None when not applicable."""
+        from . import eltwise_kernel as ek
+        from . import layers_magi2 as lm
+
+        half = getattr(rope, "half", 0)
+        if not (ek.ROPE["on"] and ek.ROPE_ROT["on"] and lm.ELTWISE["on"] and lm.SUMSQ["on"]
+                and getattr(rope, "sin_s", None) is not None and half % 16 == 0 and half > 0
+                and self.q_norm.eps == self.k_norm.eps and q_h.shape[-1] == HEAD_DIM
+                and a36k._ok(q_h, ttnn.bfloat16) and a36k._ok(k_h, ttnn.bfloat16)
+                and all(a36k._ok(t, ttnn.float32) for t in (rope.cos, rope.sin_s))):  # fmt: skip
+            return None
+        wq, wk = self.q_norm._weight_bcast(), self.k_norm._weight_bcast()
+        fast = lambda: a36k.qk_norm_rope(q_h, k_h, wq, wk, rope.cos, rope.sin_s, eps=self.q_norm.eps, half=half)  # noqa: E731
+        return a36k.checked("qk", tuple(q_h.padded_shape), fast, ref)
 
 
 class PreviewMLP(Module):
@@ -1624,7 +1648,29 @@ class PreviewLayer(Module):
                 factor[n : 2 * n] = 2.0
                 consts = self.affine[where]["coef_consts"] = coef_consts(self.layout.replicated, 1.0 / norm.dim,
                                                                          norm.eps, scale, bias, factor)  # fmt: skip
-            h, hp = mhc_coef(ss, p, consts)
+            hr = None
+            if a36k.A36["coefres"] and self.fused_mix and not (LAYERFUSE["on"] and LAYERFUSE["hres"]):
+                try:  # a36: the coefficient pass also makes the Sinkhorn logits (no slice / pad / multiply / add)
+                    rc = self.affine[where].get("coef_res_consts")
+                    if rc is None:
+                        n, sk = MHC_STREAMS, self.affine[where]["res"]
+                        (s_pre, b_pre), (s_post, b_post) = self.affine[where]["pre"], self.affine[where]["post"]
+                        w = 2 * n + n * n
+                        scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
+                        scale[:n], scale[n : 2 * n] = s_pre, s_post
+                        host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(-1)  # noqa: E731
+                        bias[:n], bias[n : 2 * n] = host(b_pre)[:n], host(b_post)[:n]
+                        factor[n : 2 * n] = 2.0
+                        rc = self.affine[where]["coef_res_consts"] = coef_res_consts(
+                            self.layout.replicated, 1.0 / norm.dim, norm.eps, scale, bias, factor, sk.scale,
+                            host(sk.bias)[: n * n], off=2 * n)  # fmt: skip
+                    h, hp, hr = mhc_coef(ss, p, rc, res=True)
+                except Exception as e:  # noqa: BLE001 - the plain coefficient pass from then on
+                    a36k.A36["coefres"] = False
+                    hr = None
+                    logger.warning(f"a36 coefres failed, using mhc_coef: {type(e).__name__}: {e}")
+            if hr is None:
+                h, hp = mhc_coef(ss, p, consts)
             key = tuple(p.padded_shape)
             if key not in _COEF_CHECKED:
                 rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / norm.dim), norm.eps))
@@ -1642,6 +1688,7 @@ class PreviewLayer(Module):
                 LAYERFUSE["coef"] = False
                 return None
             self._coef_hp = (h, where, hp)
+            self._coef_hr = (h, where, hr) if hr is not None else None
             return h
         except Exception as e:  # noqa: BLE001 - any rejection: the ttnn ops
             LAYERFUSE["coef"] = False
@@ -1732,9 +1779,14 @@ class PreviewLayer(Module):
         if self.fused_mix and hit is not None and hit[0] == where and hit[1] is h:
             hp = hit[2]
             h_res = self._h_res_fused(h, where) if LAYERFUSE["on"] and LAYERFUSE["hres"] else None
+            ref = lambda: to_bf16(self.affine[where]["res"](  # noqa: E731
+                ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]), fused=True))  # fmt: skip
+            hr_hit, self._coef_hr = getattr(self, "_coef_hr", None), None
+            if h_res is None and a36k.A36["coefres"] and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where:
+                sk = self.affine[where]["res"]
+                h_res = a36k.checked("coefres", tuple(h.padded_shape), lambda: to_bf16(sk.from_affine(hr_hit[2])), ref)
             if h_res is None:
-                h_res = to_bf16(self.affine[where]["res"](ttnn.slice(h, [0, 0, 0, 2 * n], [1, 1, r, 2 * n + n * n]),
-                                                          fused=True))  # fmt: skip
+                h_res = ref()
             if out.memory_config().is_sharded():
                 out = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
             y = to_bf16(out)

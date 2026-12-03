@@ -376,6 +376,18 @@ def test_preview_pass_time(mesh_device):
         switches["mixfma"] = (lambda on: mix_mod.MIX.update(fma=on and _fma_ok()), lambda: [
             mix_mod.MIX["fma"], sorted(mix_mod._BAD_MODES), [int(v) for v in mix_mod._FMA_CHECKED.values()],
             [int(v) for (_, f), v in tm_mod._POST_CHECKED.items() if f]])  # fmt: skip
+        # a36 layer-chain kernels (bit-identical; each stays off once its first-call self-check failed): qkfuse,
+        # swigluk, gatek, coefres, or "a36" = all four together
+        from models.tt_dit.models.transformers.magi2 import a36_kernels as a36_mod
+
+        def _a36(names, on):
+            for nm in names:
+                a36_mod.A36[nm] = on and all(v for (k, _), v in a36_mod.CHECKED.items() if k == nm)
+
+        a36_state = lambda: (dict(a36_mod.A36), {f"{k}{list(s)}": v for (k, s), v in a36_mod.CHECKED.items()})  # noqa: E731
+        for sw, nm in (("qkfuse", "qk"), ("swigluk", "swiglu"), ("gatek", "gate"), ("coefres", "coefres")):
+            switches[sw] = (lambda on, nm=nm: _a36([nm], on), a36_state)
+        switches["a36"] = (lambda on: _a36(list(a36_mod.A36), on), a36_state)
         # SDPA chunk sizes (MAGI2_AB=sdpa_q64k256+...): off = the current config, on = q / k chunks as named
         from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
 
@@ -637,6 +649,20 @@ def test_preview_layer_profile(mesh_device):
     if "MAGI2_FUSED_PROF" in os.environ:  # 1: routed experts as one fused op (the default), 0: the tiered path
         for m in _moes(model):
             m.fused_experts = os.environ["MAGI2_FUSED_PROF"] == "1"
+    # MAGI2_PROF_AB=a36: the profiled forward twice, the a36 kernels off then on (warm-ups for both first)
+    prof_ab = os.environ.get("MAGI2_PROF_AB", "") == "a36"
+    if prof_ab:
+        from models.tt_dit.models.transformers.magi2 import a36_kernels as a36_mod
+
+        def _a36(on):
+            for nm in list(a36_mod.A36):
+                a36_mod.A36[nm] = on and all(v for (k, _), v in a36_mod.CHECKED.items() if k == nm)
+
+        _a36(True)
+        model(seq, rows, tv, ta, 500.0)
+        logger.info(f"PROF AB a36 self-checks: {a36_mod.CHECKED}, switches {a36_mod.A36}")
+        model(seq, rows, tv, ta, 500.0)
+        _a36(False)
     model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
@@ -664,6 +690,13 @@ def test_preview_layer_profile(mesh_device):
     model(seq, rows, tv, ta, 500.0)
     ttnn.synchronize_device(mesh_device)
     ttnn.ReadDeviceProfiler(mesh_device)
+    if prof_ab:
+        time.sleep(1.0)
+        _a36(True)
+        logger.info(f"PROF AB a36 on: {a36_mod.A36}")
+        model(seq, rows, tv, ta, 500.0)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
     for layer, fwd in originals:
         layer.forward = fwd
 

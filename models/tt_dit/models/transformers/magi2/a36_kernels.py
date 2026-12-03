@@ -1,0 +1,231 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Layer-chain kernels of the MAGI-2 preview layer (stage 4, a36), each one `ttnn.generic_op` replacing a chain of
+ttnn ops with the same fp32 SFPU arithmetic (bit-identical by construction; each is self-checked bitwise against the
+ttnn chain on its first call per shape by the caller and switched off for good on a mismatch):
+
+- `swiglu7`: swiglu7_halves on fp32 math (typecast, two slices, two multiplies with input activations) -> one op.
+- `gate_mul`: the attention output gate bf16(out * sigmoid(gate)) (typecast + multiply) -> one op.
+- `qk_norm_rope`: q and k of a one-modality attention: row_sumsq, (x / D + eps), rsqrt, norm_apply, rope_apply
+  (5 ops per tensor, fp32 [R, 128] in DRAM between them) -> one op for both tensors.
+
+Switches (default off; MAGI2_A36=1 turns all on, MAGI2_A36_<NAME>=0/1 each): A36["swiglu"], A36["gate"],
+A36["qk"], A36["coefres"] (the last: mhc_coef also makes the Sinkhorn input, mhc_stats.mhc_coef(res=...)).
+"""
+
+from __future__ import annotations
+
+import os
+import zlib
+
+import ttnn
+
+from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
+
+_ALL = os.environ.get("MAGI2_A36", "0") == "1"
+A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}", "1" if _ALL else "0") == "1"
+       for k in ("swiglu", "gate", "qk", "coefres")}  # fmt: skip
+CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
+
+F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
+_PROGRAMS: dict[tuple, tuple] = {}
+
+
+def _cb(cores, index, tiles, dtype, page):
+    return ttnn.CBDescriptor(
+        total_size=tiles * page,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+    )
+
+
+def _ok(t: ttnn.Tensor, dtype) -> bool:
+    return t.dtype == dtype and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
+
+
+def _rows(t: ttnn.Tensor) -> int:
+    rows = 1
+    for s in list(t.padded_shape)[:-1]:
+        rows *= s
+    return rows
+
+
+def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs):
+    kernels[0].common_runtime_args = [t.buffer_address() for t in reader_addrs]
+    kernels[1].common_runtime_args = [t.buffer_address() for t in writer_addrs]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
+EW_A, EW_B, EW_OUT = 0, 1, 16
+OP_SWIGLU, OP_GATE = 1, 2
+
+
+def _pair_op(op: int, a: ttnn.Tensor, b: ttnn.Tensor, ct: int, a_stride: int, a_off: int, b_stride: int, b_off: int,
+             out_shape) -> ttnn.Tensor:  # fmt: skip
+    """Per position p = r * ct + c: compute(A page r * a_stride + a_off + c, B page r * b_stride + b_off + c) -> out
+    page p (bf16)."""
+    device = a.device()
+    rt = _rows(a) // TILE
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         a.memory_config())  # fmt: skip
+    io = [a, out] if a is b else [a, b, out]
+    key = ("pair", op, id(device), rt, ct, a_stride, a_off, b_stride, b_off, a.dtype, b.dtype) + tuple(
+        t.memory_config().buffer_type for t in (a, b, out))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = rt * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        page = lambda t: F32_TILE if t.dtype == ttnn.float32 else BF16_TILE  # noqa: E731
+        cbs = [_cb(cores, EW_A, 2, a.dtype, page(a)), _cb(cores, EW_B, 2, b.dtype, page(b)),
+               _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
+        reader_ct = [EW_A, EW_B, ct, a_stride, a_off, b_stride, b_off]
+        reader_ct += ttnn.TensorAccessorArgs(a).get_compile_time_args() + ttnn.TensorAccessorArgs(b).get_compile_time_args()
+        writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx, t in ((EW_A, a), (EW_B, b)):
+            if t.dtype == ttnn.float32:
+                modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        bits = lambda v: f"{f32_bits(v)}u"  # noqa: E731
+        cd = wd + [("EW_OP", str(op)), ("B7", bits(7.0)), ("BM7", bits(-7.0)), ("B1702", bits(1.702)),
+                   ("B1", bits(1.0))]  # fmt: skip
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_pair.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_pair.cpp"), core_ranges=cores,
+                                  compile_time_args=[EW_A, EW_B, EW_OUT], runtime_args=ttnn.RuntimeArgs(),
+                                  config=cfg, defines=cd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:2] + key[3:]).encode()) | (0x6D686340 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch(io, kernels, cbs, phash, [a, b], [out])
+
+
+def swiglu7(h: ttnn.Tensor) -> ttnn.Tensor:
+    """layers_magi2.swiglu7_halves(h) (fp32 math, bf16 out) as one op: h [1, 1, R, 2n] bf16 -> [1, 1, R, n] bf16."""
+    assert _ok(h, ttnn.bfloat16), (h.dtype, h.layout)
+    w = h.padded_shape[-1]
+    assert w == h.shape[-1] and w % (2 * TILE) == 0, h.shape
+    ct = w // (2 * TILE)
+    return _pair_op(OP_SWIGLU, h, h, ct, 2 * ct, 0, 2 * ct, ct, list(h.shape)[:-1] + [w // 2])
+
+
+def gate_mul(out: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
+    """ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=bf16) as one op: out bf16,
+    gate fp32, both [1, 1, R, C] -> bf16."""
+    assert _ok(out, ttnn.bfloat16) and _ok(gate, ttnn.float32), (out.dtype, gate.dtype)
+    assert list(out.padded_shape) == list(gate.padded_shape) and out.shape[-1] == out.padded_shape[-1], (
+        out.padded_shape, gate.padded_shape)  # fmt: skip
+    ct = out.padded_shape[-1] // TILE
+    return _pair_op(OP_GATE, out, gate, ct, ct, 0, ct, 0, list(out.shape))
+
+
+QK_X, QK_CS, QK_W, QK_RS, QK_N, QK_NR, QK_ROT, QK_Z, QK_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 16
+
+
+def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tensor, cos: ttnn.Tensor,
+                 sin_s: ttnn.Tensor, *, eps: float, half: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
+    """rope.apply(norm.exact(x), dtype=bf16) for x = q (weight wq) and k (wk) in one op (one-modality norms, RoPE with
+    the in-reader rotation): q / k [1, H, R, D] bf16 (D = 128), wq / wk [1, 1, 32, D] fp32 (the norms' _weight_bcast),
+    cos / sin_s [1, 1, R, D] fp32 (PartialRope.cos / sin_s) -> (q', k') bf16 like q / k."""
+    for t in (q, k):
+        assert _ok(t, ttnn.bfloat16), (t.dtype, t.layout)
+    for t in (wq, wk, cos, sin_s):
+        assert _ok(t, ttnn.float32), (t.dtype, t.layout)
+    D = q.padded_shape[-1]
+    assert D == q.shape[-1] and D == 4 * TILE and list(k.padded_shape) == list(q.padded_shape), (q.shape, k.shape)
+    assert list(wq.padded_shape)[-2:] == [TILE, D] and list(wk.padded_shape)[-2:] == [TILE, D]
+    assert half > 0 and half % 16 == 0 and 2 * half <= D, half
+    assert cos.padded_shape[-1] == D and list(sin_s.padded_shape) == list(cos.padded_shape)
+    ut = _rows(q) // TILE  # row tiles per tensor (heads x row tiles)
+    rtm = _rows(cos) // TILE
+    assert ut % rtm == 0, (ut, rtm)
+    device = q.device()
+    alloc = lambda: ttnn.allocate_tensor_on_device(q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device,  # noqa: E731
+                                                   q.memory_config())  # fmt: skip
+    oq, ok = alloc(), alloc()
+    io = [q, k, wq, wk, cos, sin_s, oq, ok]
+    key = ("qknr", id(device), ut, rtm, half, f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = 2 * ut
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
+        cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 8), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
+               f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
+        reader_ct = [QK_X, QK_CS, QK_W, QK_NR, QK_ROT, QK_Z, ut, rtm, half // 16]
+        for t in (q, k, wq, wk, cos, sin_s):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [QK_OUT, ut] + ttnn.TensorAccessorArgs(oq).get_compile_time_args()
+        writer_ct += ttnn.TensorAccessorArgs(ok).get_compile_time_args()
+        compute_ct = [QK_X, QK_CS, QK_W, QK_RS, QK_N, QK_NR, QK_ROT, QK_OUT, ut, f32_bits(1.0 / D), f32_bits(eps)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (QK_CS, QK_W, QK_RS, QK_N, QK_ROT):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a36_qknr.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_a36_qknr.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_qknr.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686341 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    _launch(io, kernels, cbs, phash, [q, k, wq, wk, cos, sin_s], [oq, ok])
+    return oq, ok
+
+
+def bitwise(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
+    """Device 0's shards of a and b bit-identical (same shape and dtype)."""
+    import torch
+
+    x, y = (ttnn.to_torch(ttnn.get_device_tensors(t)[0]) for t in (a, b))
+    if list(x.shape) != list(y.shape) or x.dtype != y.dtype:
+        return False
+    view = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
+    return bool((x.contiguous().view(view) == y.contiguous().view(view)).all())
+
+
+def checked(name: str, key, fast, ref) -> ttnn.Tensor | tuple | None:
+    """fast() once checked bitwise against ref() on the first call per (name, key); None (and A36[name] off for good)
+    on a mismatch or an exception. ref's result is returned on that first call when they differ."""
+    from loguru import logger
+
+    ck = (name, key)
+    try:
+        got = fast()
+    except Exception as e:  # noqa: BLE001 - any rejection: the ttnn chain from then on
+        A36[name] = False
+        logger.warning(f"a36 {name} failed, using the ttnn ops: {type(e).__name__}: {e}")
+        return None
+    if ck not in CHECKED:
+        want = ref()
+        pairs = list(zip(got, want)) if isinstance(got, tuple) else [(got, want)]
+        same = all(bitwise(a, b) for a, b in pairs)
+        CHECKED[ck] = same
+        logger.info(f"a36 {name} self-check {key}: bitwise {same}")
+        if not same:
+            A36[name] = False
+            return want
+    return got

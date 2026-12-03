@@ -613,6 +613,18 @@ def swiglu7_bf16(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit
 def swiglu7_halves(h: ttnn.Tensor, *, dtype=ttnn.bfloat16, f32: bool = True) -> ttnn.Tensor:
     """[1, 1, R, 2n] bf16 (gate | up, de-interleaved) -> swiglu7 [1, 1, R, n] `dtype` (fp32 math; bf16 math with
     f32=False, low-precision configuration only)."""
+    from . import a36_kernels as a36k
+
+    if a36k.A36["swiglu"] and f32 and dtype == ttnn.bfloat16 and a36k._ok(h, ttnn.bfloat16) \
+            and h.shape[-1] == h.padded_shape[-1] and h.shape[-1] % 64 == 0:  # fmt: skip
+        got = a36k.checked("swiglu", tuple(h.padded_shape), lambda: a36k.swiglu7(h),
+                           lambda: _swiglu7_halves_ops(h, dtype, f32))  # fmt: skip
+        if got is not None:
+            return got
+    return _swiglu7_halves_ops(h, dtype, f32)
+
+
+def _swiglu7_halves_ops(h: ttnn.Tensor, dtype, f32: bool) -> ttnn.Tensor:
     h = to_f32(h) if f32 else h
     r, half = h.shape[2], h.shape[-1] // 2
     g = ttnn.slice(h, [0, 0, 0, 0], [1, 1, r, half])
