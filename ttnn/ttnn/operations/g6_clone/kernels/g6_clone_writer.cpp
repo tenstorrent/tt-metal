@@ -66,6 +66,7 @@ template <
     uint8_t bank_endpoint_noc,
     bool bank_stagger,
     uint32_t page_bytes,
+    uint32_t slot_bytes,
     typename Accessor,
     typename Walk>
 FORCE_INLINE void store_block(
@@ -139,7 +140,7 @@ FORCE_INLINE void store_block(
                 l1_block + NOC_MAX_BURST_SIZE, page0_noc_addr + NOC_MAX_BURST_SIZE, page_bytes - NOC_MAX_BURST_SIZE);
         }
         // Pages 1.. of the block.
-        uint32_t l1_read_addr = l1_block + page_bytes;
+        uint32_t l1_read_addr = l1_block + slot_bytes;
         for (uint32_t i = 1; i < block_extent; ++i) {
             page = first_page + i;
             if constexpr (bank_stagger) {
@@ -168,7 +169,7 @@ FORCE_INLINE void store_block(
             } else {
                 packets += g6_issue::write_span(l1_read_addr, page_noc_addr, page_bytes);
             }
-            l1_read_addr += page_bytes;
+            l1_read_addr += slot_bytes;
         }
     }
     g6_issue::count_writes(packets);
@@ -190,9 +191,14 @@ void kernel_main() {
     constexpr bool bank_stagger = get_compile_time_arg_val(5) != 0;
     constexpr bool noc_split = get_compile_time_arg_val(6) != 0;
     constexpr bool per_core_vc = get_compile_time_arg_val(7) != 0;
-    constexpr uint32_t walk_ct_base = 8;
+    // CB slot stride: >= this side's aligned page (the two sides' aligned pages differ when DRAM and L1
+    // alignments differ); equal to it on a bank run, which moves a block as one span.
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t walk_ct_base = 9;
     constexpr auto out_args = TensorAccessorArgs<walk_ct_base + g6_clone::PARTIAL_TILE_CT_ARGS>();
     constexpr uint32_t page_bytes = out_args.get_aligned_page_size();
+    static_assert(slot_bytes >= page_bytes, "g6_clone: a CB slot holds one aligned page");
+    static_assert(page_stride == 1 || slot_bytes == page_bytes, "g6_clone: a bank run moves its block as one span");
     static_assert(page_stride == 1 || page_stride == NUM_DRAM_BANKS, "g6_clone: a run steps 1 page or 1 bank cycle");
     static_assert(page_stride == 1 || !logical_rows, "g6_clone: logical_rows walks consecutive page ids");
     static_assert(
@@ -229,7 +235,8 @@ void kernel_main() {
                 page_stride,
                 bank_endpoint_noc,
                 bank_stagger,
-                page_bytes>(out_accessor, walk, first_page, block_extent, start_page, num_pages_this_core, bank_vc);
+                page_bytes,
+                slot_bytes>(out_accessor, walk, first_page, block_extent, start_page, num_pages_this_core, bank_vc);
         }
         first_page += block_extent * page_stride;
         pages_left -= block_extent;

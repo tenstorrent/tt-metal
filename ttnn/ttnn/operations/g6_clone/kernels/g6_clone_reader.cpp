@@ -36,6 +36,7 @@ template <
     bool bank_stagger,
     bool noc_split,
     uint32_t page_bytes,
+    uint32_t slot_bytes,
     typename Accessor,
     typename Walk>
 FORCE_INLINE void load_block(
@@ -119,7 +120,7 @@ FORCE_INLINE void load_block(
                 } else {
                     packets += g6_issue::read_span(page_noc_addr, l1_write_addr, page_bytes);
                 }
-                l1_write_addr += page_bytes;
+                l1_write_addr += slot_bytes;
             }
             g6_issue::count_reads(packets);
         }
@@ -150,9 +151,14 @@ void kernel_main() {
     constexpr bool bank_stagger = get_compile_time_arg_val(5) != 0;
     constexpr bool noc_split = get_compile_time_arg_val(6) != 0;
     constexpr bool per_core_vc = get_compile_time_arg_val(7) != 0;
-    constexpr uint32_t walk_ct_base = 8;
+    // CB slot stride: >= this side's aligned page (the two sides' aligned pages differ when DRAM and L1
+    // alignments differ); equal to it on a bank run, which moves a block as one span.
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t walk_ct_base = 9;
     constexpr auto x_args = TensorAccessorArgs<walk_ct_base + g6_clone::PARTIAL_TILE_CT_ARGS>();
     constexpr uint32_t page_bytes = x_args.get_aligned_page_size();
+    static_assert(slot_bytes >= page_bytes, "g6_clone: a CB slot holds one aligned page");
+    static_assert(page_stride == 1 || slot_bytes == page_bytes, "g6_clone: a bank run moves its block as one span");
     static_assert(page_stride == 1 || page_stride == NUM_DRAM_BANKS, "g6_clone: a run steps 1 page or 1 bank cycle");
     static_assert(page_stride == 1 || !logical_rows, "g6_clone: logical_rows walks consecutive page ids");
     static_assert(
@@ -187,7 +193,8 @@ void kernel_main() {
             bank_endpoint_noc,
             bank_stagger,
             noc_split,
-            page_bytes>(
+            page_bytes,
+            slot_bytes>(
             x_accessor,
             walk,
             first_page,

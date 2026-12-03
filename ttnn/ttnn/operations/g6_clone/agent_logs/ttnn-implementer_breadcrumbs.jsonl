@@ -1,0 +1,4 @@
+{"event":"hypothesis","refinement":4,"detail":"test_small_row_major_pages 1x1x1x30 DRAM->L1 wrong from elem 16: descriptor cache key lacks output aligned page (20B row: 32B L1 vs 64B DRAM) so [10] DRAM->L1 descriptor reused","ts":"2026-12-03T23:15:29+01:00"}
+{"event":"fix_applied","refinement":4,"detail":"output aligned page size added to _cache_key","ts":"2026-12-03T23:15:29+01:00"}
+{"event":"device_print_observation","refinement":4,"detail":"f32->bf16: stock default (no config) truncates (16-bit DEST); fp32 DEST rounds RNE, differs in 183878/368640; default switched to 16-bit, bit-exact vs stock under all 3 configs","ts":"2026-12-03T23:15:29+01:00"}
+{"event":"test_run","refinement":4,"status":"pass","tests":"g6_clone unit dir 203/203, golden 38/38, ttnn test_clone.py via shim 248 calls 0 refusals 122 pass 24 skip","ts":"2026-12-03T23:15:29+01:00"}

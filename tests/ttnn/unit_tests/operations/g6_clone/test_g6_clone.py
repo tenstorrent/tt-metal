@@ -200,27 +200,39 @@ def test_g6_clone_rejects_host_tensor(expect_error):
         g6_clone(host_tensor)
 
 
-def test_g6_clone_rejects_rank_above_4(device, expect_error):
+def test_g6_clone_rank5(device):
+    """Rank 5 was refused before Refinement 4; ttnn.clone takes any rank, so the op does too."""
     torch.manual_seed(42)
-    rank5 = ttnn.from_torch(
-        torch.randn((1, 1, 1, 32, 32), dtype=torch.float32),
-        dtype=ttnn.float32,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    torch_input = _random_bit_patterns((2, 1, 3, 32, 40))
+    ttnn_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, preserve_nan_values=True
     )
-    with expect_error((ValueError, RuntimeError), "g6_clone: input_tensor rank must be 1 to 4"):
-        g6_clone(rank5)
+    ttnn_output = g6_clone(ttnn_input)
+    assert list(ttnn_output.shape) == list(torch_input.shape)
+    assert torch.equal(_bits(ttnn.to_torch(ttnn_output)), _bits(ttnn.to_torch(ttnn_input)))
 
 
-def test_g6_clone_rejects_l1_input(device, expect_error):
+def test_g6_clone_l1_input(device):
+    """L1 interleaved input was refused before Refinement 4: the output keeps the input's placement."""
     torch.manual_seed(42)
+    torch_input = _random_bit_patterns((32, 32))
     in_l1 = ttnn.from_torch(
-        torch.randn((32, 32), dtype=torch.float32),
+        torch_input,
         dtype=ttnn.float32,
         layout=ttnn.TILE_LAYOUT,
         device=device,
         memory_config=ttnn.L1_MEMORY_CONFIG,
+        preserve_nan_values=True,
     )
-    with expect_error((ValueError, RuntimeError), "g6_clone: input_tensor must be DRAM interleaved"):
-        g6_clone(in_l1)
+    ttnn_output = g6_clone(in_l1)
+    assert ttnn_output.memory_config() == in_l1.memory_config()
+    assert torch.equal(_bits(ttnn.to_torch(ttnn_output)), _bits(ttnn.to_torch(in_l1)))
+
+
+def test_g6_clone_rejects_row_major_dtype_conversion(device, expect_error):
+    """ttnn.clone converts dtypes in TILE layout only; ttnn's own tests skip the ROW_MAJOR form."""
+    in_rm = ttnn.from_torch(
+        torch.randn((32, 32), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error((NotImplementedError, ValueError, RuntimeError), "g6_clone: dtype conversion needs TILE layout"):
+        g6_clone(in_rm, dtype=ttnn.float32)

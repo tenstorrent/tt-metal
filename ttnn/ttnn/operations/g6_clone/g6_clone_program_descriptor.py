@@ -34,6 +34,9 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 REGIME_BANK_AFFINE = "bank_affine_runs"
 REGIME_FLAT = "flat_page_range"
 REGIME_LOGICAL_ROWS = "logical_rows_partial_tile"
+# Input and output carry the same shard spec: each core clones the shard resident in its own L1
+# (kernels/g6_clone_shard.cpp), converting it through the compute kernel when the dtype changes.
+REGIME_LOCAL_SHARD = "local_shard"
 
 TILE_HW = 32
 FACE_HW = 16
@@ -50,6 +53,14 @@ CB_DEPTH_KNOB = 2
 # 1 keeps the whole assignment in flight behind one barrier; on p1, 2-7 blocks with depth 2 measured
 # within noise of 1 (63.5-64.4 us) and 28 blocks (one page each) 10% slower (70.3 us).
 BLOCKS_PER_CORE_KNOB = 1
+
+# Block-size knob of a dtype conversion (plan["convert"]): the reader, the compute kernel and the
+# writer pipeline through two CBs, so a core's assignment is cut into this many blocks for the three
+# stages to overlap. Blackhole p150b, [1,3,320,384] (360 tiles), median ns of launches 2-6 at 1 / 2 / 4
+# blocks / one page per block, stock ttnn.clone last: f32->bf16 5889 / 5288 / 5406 / 8784, stock 6807;
+# bf16->f32 5861 / 4758 / 4884 / 8372, stock 7013; f32->bf16 [8,12,128,128] (1536 tiles) 23943 / 21149 /
+# 21381 / 35118, stock 23041.
+CONVERT_BLOCKS_PER_CORE_KNOB = 2
 
 # Transfer-shape knob of logical_rows_partial_tile: two logical pieces of a page whose gap is at
 # most this many bytes move as one span through the gap, trading padding bytes for one fewer
@@ -136,6 +147,13 @@ ZONE_BUILD_DEFINE = "G6_CLONE_ZONES"
 L1_BUDGET_BYTES = 1347776
 
 CB_PAGE_STAGING = 0
+# dtype conversion: the reader fills CB_PAGE_STAGING in the input format, the compute kernel packs
+# each tile into CB_CONVERT_OUT in the output format, the writer drains CB_CONVERT_OUT.
+CB_CONVERT_OUT = 1
+
+# Modes of kernels/g6_clone_shard.cpp.
+SHARD_COPY = 0
+SHARD_PUSH = 1
 
 # Order of the kernels in the descriptor; patch_addresses indexes by it.
 READER_KERNEL_IDX = 0
@@ -386,28 +404,73 @@ def bank_route_args(roles, block_pages: int, vc_directions, noc_split: str) -> l
     return args
 
 
-def compute_plan(device, tensor_pages: int, aligned_page_bytes: int, geometry=None, num_banks: int = 1) -> dict:
-    """Work split, block knobs and regime for one (grid, page count, page size, tile geometry, DRAM
-    bank count)."""
-    grid = device.compute_with_storage_grid_size()
-    walk = partial_tile_walk(geometry, aligned_page_bytes)
+def _split_over_cores(cores, tensor_pages: int) -> list:
+    """split_work_to_cores(row_wise=True) over an explicit core list (sub_core_grids): the first
+    tensor_pages % n cores take one page more, start_page is the running count in list order."""
+    num_cores = min(len(cores), tensor_pages)
+    base, extra = divmod(tensor_pages, num_cores)
+    roles = []
+    start_page = 0
+    for idx, core in enumerate(cores[:num_cores]):
+        num_pages = base + (1 if idx < extra else 0)
+        roles.append((core, "reader+writer", start_page, num_pages))
+        start_page += num_pages
+    return roles
 
-    block_pages_l1_cap = L1_BUDGET_BYTES // (CB_DEPTH_KNOB * aligned_page_bytes)
+
+def compute_plan(
+    device,
+    tensor_pages: int,
+    aligned_page_bytes: int,
+    geometry=None,
+    num_banks: int = 1,
+    *,
+    out_page_bytes: int | None = None,
+    convert: bool = False,
+    cores: ttnn.CoreRangeSet | None = None,
+    bank_affine: bool = True,
+) -> dict:
+    """Work split, block knobs and regime for one (grid, page count, page size, tile geometry, DRAM
+    bank count) of the page-copy regimes.
+
+    out_page_bytes: the output's aligned page (default: the input's); the two differ when one side is
+    L1 and the other DRAM (alignment) or when `convert` changes the dtype. `convert` stages each page
+    twice (input CB, output CB) and walks whole pages. `cores` (sub_core_grids) restricts the flat split
+    to those cores. `bank_affine` is False unless both tensors are DRAM interleaved: the bank regimes
+    address DRAM bank endpoints."""
+    grid = device.compute_with_storage_grid_size()
+    out_page_bytes = aligned_page_bytes if out_page_bytes is None else out_page_bytes
+    # A converted tile's logical face rows sit at other offsets in the output format: whole pages.
+    walk = None if convert else partial_tile_walk(geometry, aligned_page_bytes)
+    bank_affine = bank_affine and cores is None and (convert or out_page_bytes == aligned_page_bytes)
+
+    # One CB slot per page: the larger aligned page of the two sides when one CB stages both; an input
+    # slot plus an output slot when the compute kernel converts between two CBs.
+    if convert:
+        reader_slot_bytes, writer_slot_bytes = aligned_page_bytes, out_page_bytes
+        staged_page_bytes = aligned_page_bytes + out_page_bytes
+    else:
+        reader_slot_bytes = writer_slot_bytes = staged_page_bytes = max(aligned_page_bytes, out_page_bytes)
+    block_pages_l1_cap = L1_BUDGET_BYTES // (CB_DEPTH_KNOB * staged_page_bytes)
     if block_pages_l1_cap < 1:
         raise RuntimeError(
-            f"g6_clone: a page of {aligned_page_bytes} B does not fit {CB_DEPTH_KNOB} staging slots "
+            f"g6_clone: a page of {staged_page_bytes} B does not fit {CB_DEPTH_KNOB} staging slots "
             f"in the {L1_BUDGET_BYTES} B per-core L1 budget"
         )
 
     # logical_rows walks consecutive page ids, so it keeps the flat split.
-    roles = _bank_affine_roles(device, grid, tensor_pages, num_banks) if walk is None and num_banks > 1 else None
+    roles = (
+        _bank_affine_roles(device, grid, tensor_pages, num_banks)
+        if walk is None and num_banks > 1 and bank_affine
+        else None
+    )
     if roles is not None:
         regime = REGIME_BANK_AFFINE
         page_stride = num_banks
         bank_endpoint_noc = BANK_AFFINE_ENDPOINT_NOC
         all_cores = _row_run_ranges([(core.x, core.y) for core, _, _, _ in roles])
         core_pages_g1 = core_pages_g2 = None
-    elif walk is not None and tensor_pages == 1 and num_banks > 1 and BANK_AFFINE_CORES_PER_BANK:
+    elif walk is not None and tensor_pages == 1 and num_banks > 1 and BANK_AFFINE_CORES_PER_BANK and bank_affine:
         # One logical-rows page: the first core of its bank (bank 0), both kernels on the bank's row
         # endpoint.
         regime = REGIME_LOGICAL_ROWS
@@ -424,25 +487,31 @@ def compute_plan(device, tensor_pages: int, aligned_page_bytes: int, geometry=No
         # NUM_NOCS: each kernel addresses its own NoC's endpoints; fixed so every flat descriptor
         # compiles one binary.
         bank_endpoint_noc = OWN_NOC_ENDPOINTS
-        _, all_cores, core_group_1, _, core_pages_g1, core_pages_g2 = ttnn.split_work_to_cores(
-            grid, tensor_pages, row_wise=True
-        )
-        # split_work_to_cores(row_wise=True) hands group 1 the first cores in row-major order and
-        # group 2 the rest; start_page is the running page count in that same order.
-        num_cores_g1 = core_group_1.num_cores()
-        roles = []
-        start_page = 0
-        for idx, core in enumerate(ttnn.grid_to_cores(all_cores.num_cores(), grid.x, grid.y, True)):
-            num_pages = core_pages_g1 if idx < num_cores_g1 else core_pages_g2
-            roles.append((core, "reader+writer", start_page, num_pages))
-            start_page += num_pages
+        if cores is not None:
+            roles = _split_over_cores(ttnn.corerange_to_cores(cores, row_wise=True), tensor_pages)
+            all_cores = _row_run_ranges([(core.x, core.y) for core, _, _, _ in roles])
+            core_pages_g1, core_pages_g2 = roles[0][3], roles[-1][3]
+        else:
+            _, all_cores, core_group_1, _, core_pages_g1, core_pages_g2 = ttnn.split_work_to_cores(
+                grid, tensor_pages, row_wise=True
+            )
+            # split_work_to_cores(row_wise=True) hands group 1 the first cores in row-major order and
+            # group 2 the rest; start_page is the running page count in that same order.
+            num_cores_g1 = core_group_1.num_cores()
+            roles = []
+            start_page = 0
+            for idx, core in enumerate(ttnn.grid_to_cores(all_cores.num_cores(), grid.x, grid.y, True)):
+                num_pages = core_pages_g1 if idx < num_cores_g1 else core_pages_g2
+                roles.append((core, "reader+writer", start_page, num_pages))
+                start_page += num_pages
 
     covered = sorted(start + page_stride * i for _, _, start, count in roles for i in range(count))
     if covered != list(range(tensor_pages)):
         raise RuntimeError(f"g6_clone: {regime} split does not cover pages 0..{tensor_pages - 1} exactly once")
     core_pages_max = max(count for _, _, _, count in roles)
 
-    block_pages = min(-(-core_pages_max // BLOCKS_PER_CORE_KNOB), block_pages_l1_cap)
+    blocks_per_core = CONVERT_BLOCKS_PER_CORE_KNOB if convert else BLOCKS_PER_CORE_KNOB
+    block_pages = min(-(-core_pages_max // blocks_per_core), block_pages_l1_cap)
     num_blocks_max = -(-core_pages_max // block_pages)
     cb_depth_blocks = min(CB_DEPTH_KNOB, num_blocks_max)
 
@@ -478,6 +547,10 @@ def compute_plan(device, tensor_pages: int, aligned_page_bytes: int, geometry=No
         "roles": roles,
         "tensor_pages": tensor_pages,
         "aligned_page_bytes": aligned_page_bytes,
+        "out_page_bytes": out_page_bytes,
+        "reader_slot_bytes": reader_slot_bytes,
+        "writer_slot_bytes": writer_slot_bytes,
+        "convert": convert,
         "zone_build": zone_build(),
     }
 
@@ -488,36 +561,83 @@ def stagger_rotate(core_idx: int, start_page: int, num_pages: int, num_banks: in
     return (core_idx - start_page) % num_banks % num_pages
 
 
+def convert_compute_config(input_dtype, fp32_dest_acc_en: bool) -> ttnn.ComputeConfigDescriptor:
+    """Compute config of the dtype-conversion kernel. A float32 input unpacks straight to a float32
+    DEST (UnpackToDestFp32), so the only rounding is the packer's into the output format."""
+    config = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=fp32_dest_acc_en)
+    if fp32_dest_acc_en and input_dtype == ttnn.float32:
+        modes = [ttnn.UnpackToDestMode.Default] * NUM_CIRCULAR_BUFFERS
+        modes[CB_PAGE_STAGING] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        config.unpack_to_dest_mode = modes
+    return config
+
+
+# Length of ComputeConfigDescriptor.unpack_to_dest_mode: one entry per circular buffer id.
+NUM_CIRCULAR_BUFFERS = 64
+
+
+def _convert_kernel(core_ranges, rt_args, fp32_dest_acc_en: bool, input_dtype) -> ttnn.KernelDescriptor:
+    return ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_clone_convert.cpp"),
+        core_ranges=core_ranges,
+        compile_time_args=[CB_PAGE_STAGING, CB_CONVERT_OUT],
+        runtime_args=rt_args,
+        config=convert_compute_config(input_dtype, fp32_dest_acc_en),
+    )
+
+
 def create_program_descriptor(
-    input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor, plan: dict
+    input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor, plan: dict, fp32_dest_acc_en: bool = False
 ) -> ttnn.ProgramDescriptor:
-    """Descriptor for `plan`. Buffer addresses sit in common RT args, slot 0 of each kernel,
-    so a cached descriptor is reused by patching two values (see patch_addresses)."""
+    """Descriptor for a page-copy `plan`. Buffer addresses sit in common RT args, slot 0 of each kernel,
+    so a cached descriptor is reused by patching two values (see patch_addresses).
+
+    Same dtype: reader -> cb_page_staging -> writer, one slot per page of max(input, output) aligned
+    page. plan["convert"]: reader -> cb_page_staging (input format) -> compute -> CB_CONVERT_OUT (output
+    format) -> writer, both CBs of the same block geometry."""
     all_cores = plan["core_ranges"]
     block_pages = plan["block_pages"]
-    aligned_page_bytes = plan["aligned_page_bytes"]
+    convert = plan["convert"]
+    reader_slot_bytes = plan["reader_slot_bytes"]
+    writer_slot_bytes = plan["writer_slot_bytes"]
 
-    cb_page_staging = ttnn.CBDescriptor(
-        total_size=plan["cb_depth_blocks"] * block_pages * aligned_page_bytes,
-        core_ranges=all_cores,
-        format_descriptors=[
-            ttnn.CBFormatDescriptor(
-                buffer_index=CB_PAGE_STAGING,
-                data_format=input_tensor.dtype,
-                page_size=aligned_page_bytes,
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=plan["cb_depth_blocks"] * block_pages * reader_slot_bytes,
+            core_ranges=all_cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(
+                    buffer_index=CB_PAGE_STAGING,
+                    data_format=input_tensor.dtype,
+                    page_size=reader_slot_bytes,
+                )
+            ],
+        )
+    ]
+    if convert:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=plan["cb_depth_blocks"] * block_pages * writer_slot_bytes,
+                core_ranges=all_cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=CB_CONVERT_OUT,
+                        data_format=output_tensor.dtype,
+                        page_size=writer_slot_bytes,
+                    )
+                ],
             )
-        ],
-    )
+        )
 
     input_accessor_args = ttnn.TensorAccessorArgs(input_tensor)
     output_accessor_args = ttnn.TensorAccessorArgs(output_tensor)
-    # Common RT slot 0 holds the buffer address; an interleaved accessor adds no common RT args.
+    # Common RT slot 0 holds the buffer address; interleaved and sharded accessors carry no common RT
+    # args (all compile time).
     if len(input_accessor_args.get_common_runtime_args()) or len(output_accessor_args.get_common_runtime_args()):
-        raise RuntimeError("g6_clone: interleaved TensorAccessorArgs unexpectedly carry common runtime args")
+        raise RuntimeError("g6_clone: TensorAccessorArgs unexpectedly carry common runtime args")
 
     walk = plan["partial_tile_walk"]
     shared_ct_args = [
-        CB_PAGE_STAGING,
         block_pages,
         int(walk is not None),
         plan["page_stride"],
@@ -525,16 +645,19 @@ def create_program_descriptor(
         int(plan["bank_stagger"]),
         int(plan["bank_noc_split"] != "none"),
     ]
-    # CT arg 7, per_core_vc, is per direction; the walk table follows it.
+    # CT arg 0 is the kernel's CB, 7 per_core_vc (per direction), 8 the CB slot stride; the walk table
+    # follows.
     reader_ct_args = (
-        shared_ct_args
-        + [int("read" in plan["bank_vc_directions"])]
+        [CB_PAGE_STAGING]
+        + shared_ct_args
+        + [int("read" in plan["bank_vc_directions"]), reader_slot_bytes]
         + _walk_ct_args(walk)
         + list(input_accessor_args.get_compile_time_args())
     )
     writer_ct_args = (
-        shared_ct_args
-        + [int("write" in plan["bank_vc_directions"])]
+        [CB_CONVERT_OUT if convert else CB_PAGE_STAGING]
+        + shared_ct_args
+        + [int("write" in plan["bank_vc_directions"]), writer_slot_bytes]
         + _walk_ct_args(walk)
         + list(output_accessor_args.get_compile_time_args())
     )
@@ -543,12 +666,15 @@ def create_program_descriptor(
 
     reader_rt_args = ttnn.RuntimeArgs()
     writer_rt_args = ttnn.RuntimeArgs()
+    compute_rt_args = ttnn.RuntimeArgs()
     for idx, ((core, _, start_page, num_pages), (read_vc, write_vc, other_noc_pages)) in enumerate(
         zip(plan["roles"], plan["route_args"])
     ):
         rotate = stagger_rotate(idx, start_page, num_pages, plan["num_banks"]) if plan["bank_stagger"] else 0
         reader_rt_args[core.x][core.y] = [start_page, num_pages, rotate, read_vc, other_noc_pages]
         writer_rt_args[core.x][core.y] = [start_page, num_pages, rotate, write_vc, other_noc_pages]
+        # The reader pushes (and the writer pops) whole blocks of block_pages, the last one included.
+        compute_rt_args[core.x][core.y] = [-(-num_pages // block_pages) * block_pages]
 
     if plan["bank_noc_split"] == "none":
         reader_config = ttnn.ReaderConfigDescriptor()
@@ -581,9 +707,91 @@ def create_program_descriptor(
         common_runtime_args=[output_tensor.buffer_address()],
         config=writer_config,
     )
+    kernels = [reader_kernel, writer_kernel]
+    if convert:
+        kernels.append(_convert_kernel(all_cores, compute_rt_args, fp32_dest_acc_en, input_tensor.dtype))
 
-    # List order is READER_KERNEL_IDX, WRITER_KERNEL_IDX.
-    return ttnn.ProgramDescriptor(kernels=[reader_kernel, writer_kernel], semaphores=[], cbs=[cb_page_staging])
+    # List order is READER_KERNEL_IDX, WRITER_KERNEL_IDX[, compute].
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def local_shard_bytes(tensor: ttnn.Tensor) -> int:
+    """Bytes of one core's shard of a sharded tensor (its bank: whole shard, padding included)."""
+    return ttnn.cb_descriptor_from_sharded_tensor(CB_PAGE_STAGING, tensor).total_size
+
+
+def _local_shard_cbs(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor) -> list:
+    return [
+        ttnn.cb_descriptor_from_sharded_tensor(CB_PAGE_STAGING, input_tensor),
+        ttnn.cb_descriptor_from_sharded_tensor(CB_CONVERT_OUT, output_tensor),
+    ]
+
+
+def create_local_shard_descriptor(
+    input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor, convert: bool, fp32_dest_acc_en: bool = False
+) -> ttnn.ProgramDescriptor:
+    """Regime local_shard: input and output share a shard spec (same grid, shard shape, orientation),
+    so each shard-grid core clones its own resident shard in place.
+
+    Same dtype: g6_clone_shard.cpp (SHARD_COPY) on both data movement RISCs, each moving half of the
+    shard bytes over its own NoC, addresses in common RT args (patch_addresses). Conversion: CBs backed
+    on both shards (zero copy); SHARD_PUSH publishes the input shard's tiles, the compute kernel packs
+    them into the output shard."""
+    core_ranges = input_tensor.memory_config().shard_spec.grid
+    in_shard_bytes = local_shard_bytes(input_tensor)
+    if not convert:
+        page_bytes = input_tensor.buffer_aligned_page_size()
+        shard_pages = in_shard_bytes // page_bytes
+        # The reader half ends on a page boundary; the writer takes the rest.
+        first_bytes = (shard_pages - shard_pages // 2) * page_bytes
+        halves = [(0, first_bytes), (first_bytes, in_shard_bytes - first_bytes)]
+        kernels = []
+        for (offset, length), config in zip(halves, (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "g6_clone_shard.cpp"),
+                    core_ranges=core_ranges,
+                    # Three CT args in every mode: the discarded branch still names CT args 1 and 2.
+                    compile_time_args=[SHARD_COPY, CB_PAGE_STAGING, 0],
+                    common_runtime_args=[
+                        input_tensor.buffer_address(),
+                        output_tensor.buffer_address(),
+                        offset,
+                        length,
+                    ],
+                    config=config,
+                )
+            )
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[])
+
+    shard_tiles = in_shard_bytes // input_tensor.buffer_aligned_page_size()
+    if local_shard_bytes(output_tensor) != shard_tiles * output_tensor.buffer_aligned_page_size():
+        raise RuntimeError("g6_clone: input and output shards hold different tile counts")
+    push_kernel = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_clone_shard.cpp"),
+        core_ranges=core_ranges,
+        compile_time_args=[SHARD_PUSH, CB_PAGE_STAGING, shard_tiles],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    compute_rt_args = ttnn.RuntimeArgs()
+    for core in ttnn.corerange_to_cores(core_ranges):
+        compute_rt_args[core.x][core.y] = [shard_tiles]
+    compute_kernel = _convert_kernel(core_ranges, compute_rt_args, fp32_dest_acc_en, input_tensor.dtype)
+    return ttnn.ProgramDescriptor(
+        kernels=[push_kernel, compute_kernel], semaphores=[], cbs=_local_shard_cbs(input_tensor, output_tensor)
+    )
+
+
+def patch_local_shard(
+    descriptor: ttnn.ProgramDescriptor, input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor, convert: bool
+) -> None:
+    """Point a cached local_shard descriptor at this call's shards, in place."""
+    if convert:
+        descriptor.cbs = _local_shard_cbs(input_tensor, output_tensor)
+        return
+    for kernel in descriptor.kernels:
+        kernel.common_runtime_args[0] = input_tensor.buffer_address()
+        kernel.common_runtime_args[1] = output_tensor.buffer_address()
 
 
 def patch_addresses(descriptor: ttnn.ProgramDescriptor, input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor) -> None:

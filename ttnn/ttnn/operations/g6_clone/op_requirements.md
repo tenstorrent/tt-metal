@@ -126,7 +126,7 @@
 - **Headroom gate.** If Refinement 2 lands p1 within about 1.05× of 54.61 µs (461 GB/s, 90% of the DRAM spec, close to the tech report's 92% practical ceiling), the residual is at the ceiling. Close this refinement as a measured null rather than forcing a lever.
 - **Kept out of Refinement 2 on purpose.** NoC selection and VC assignment interact with the bank-locality assignment. They can only be measured meaningfully on top of it, and the two together are more than one perf phase.
 
-### [ ] Refinement 4 — g6_clone answers every ttnn.clone call itself (no native fallback)
+### [x] Refinement 4 — g6_clone answers every ttnn.clone call itself (no native fallback)
 
 **Type**: feature
 
@@ -140,3 +140,5 @@
 - The module has no fallback: `grep -n "ttnn\.clone(" ttnn/ttnn/operations/g6_clone/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
 - ttnn's own unit tests that call `ttnn.clone` pass with the shim that switches `ttnn.clone` to `g6_clone` and every call is answered by `g6_clone` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: every refused call form is answered by g6_clone itself and the fallback is gone. ttnn's test_clone.py under the shim (`tests/ttnn/unit_tests/operations/g6_clone/ttnn_clone_shim.py`) makes 248 calls with 0 refusals (122 passed, 24 skipped by the test itself), and the batch_norm clone tests plus the graph-report test make 133 more calls with 0 refusals. The production (DRAM interleaved, same dtype) path is unchanged: p1 50530 ns (before 50473), Q6 24858, F4 20724, Q15 16025, Q13 3286. Every new path beats stock (g6/stock ns): L1→L1 TILE 2007/2093, L1→DRAM 3336/3488, DRAM→L1 2592/3560, L1 ROW_MAJOR 1998/3344, HEIGHT/BLOCK-sharded local copy 1115/7279 and 1136/7266, bf16→f32 4727/7058, f32→bf16 5481/6553, sharded bf16→f32 3985/8924, sub_core_grids 1697/3814. Nothing ties or loses. The mesh tests (test_multi_device, test_copy_point_to_point, test_attn_res_determinism, the reduce-scatter test) need several chips and were not run on this one-chip board.

@@ -19,6 +19,8 @@ Named block axes: `page` (extent knob `block_pages`) and `in_page` (extent `alig
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_page_staging` | `cb_depth_blocks · block_pages` pages of `aligned_page_bytes`, where `block_pages = min(ceil(core_pages_max / BLOCKS_PER_CORE_KNOB), floor(L1_BUDGET_BYTES / (CB_DEPTH_KNOB · aligned_page_bytes)))` and `cb_depth_blocks = min(CB_DEPTH_KNOB, ceil(core_pages_max / block_pages))` | `cb_depth_blocks · block_pages` pages. With ≥2 blocks per core, block k (being written) and block k+1 (being read) are live at once. With one block per core, `block_pages` pages are live. Capacity equals the live set in both cases. | `{page: spans → block_pages; in_page: spans → aligned_page_bytes (whole page); block walk (block_idx): streams → cb_depth_blocks slots; lead/h_tiles/w_tiles/rows: folded into page, streamed with it}` | `x.dtype` (float32, bfloat16, int32 or uint32; labels the descriptor only). This is a dataflow-only payload that never passes through DEST, and `fp32_dest_acc_en` does not exist (no compute kernel). That is audit 2's "dataflow-only payload" reason. | reader | writer | whole program (both kernels) | none: it is the only CB in the program, so there is no other buffer to share an allocation with |
+| `cb_convert_out` (CB 1, Refinement 4; dtype conversion only) | `cb_depth_blocks · block_pages` pages of the output's aligned page; `block_pages` from `CONVERT_BLOCKS_PER_CORE_KNOB` (2) and the cap `floor(L1_BUDGET_BYTES / (CB_DEPTH_KNOB · (in_page + out_page)))` | as `cb_page_staging`: the compute kernel packs block k+1 while the writer drains block k | same as `cb_page_staging` | the output dtype (the packer converts into it) | compute (`copy` helper) | writer | whole program | not with `cb_page_staging`: both are live at once (unpack from one, pack into the other, in different formats); only exists when the dtype changes |
+| `cb_shard_in` / `cb_shard_out` (CB 0 / 1, regime `local_shard` with a dtype change) | the whole shard (`cb_descriptor_from_sharded_tensor`): zero copy, backed on the input and output shards | the shard | one shard = the per-core block | input / output dtype | `g6_clone_shard.cpp` SHARD_PUSH / compute | compute / none (the output shard is the output) | whole program | allocate nothing: they are views of the tensors' own L1 banks |
 
 ### Symbol table
 
@@ -130,3 +132,14 @@ cores' row). Bytes per tensor are unchanged.
 The CB grows with the per-core assignment (p1: 28 → 77 → 192 pages) because 44, then (Perf 1, two cores
 per bank) 16 cores carry what 110 did. p1 is the one INPUTS shape the cap splits: blocks of 164 and 28
 pages in the depth-2 ring, 1343488 B, 4288 B under the budget.
+
+
+## Refinement 4 — placements, conversion, local shards
+
+- Page copy across placements: `cb_page_staging` slots are `max(input, output aligned page)` (the reader's
+  and writer's slot stride, CT arg 8), since an L1 and a DRAM page of the same row align differently
+  (20 B row: 32 B in L1, 64 B in DRAM). The L1 cap divides by that slot.
+- Same-dtype `local_shard` (input and output share a shard spec): no CB at all; one self-aimed NoC read per
+  data movement RISC copies its half of the resident shard onto the output shard.
+- Data movement budget: page copy reads and writes every page once (unchanged). `local_shard` crosses no
+  DRAM and no other core's L1: one L1 → L1 copy of the shard on its own core.
