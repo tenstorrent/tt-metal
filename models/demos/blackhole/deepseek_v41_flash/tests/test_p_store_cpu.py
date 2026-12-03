@@ -1863,3 +1863,64 @@ def test_ids_data_mode_same_views(fk, monkeypatch):
     test_kv_cache_append_every_chip(fk, monkeypatch, 1024)
     test_key_cache_append_and_load(fk, monkeypatch, 1024)
     test_paged_store_end_to_end(fk, monkeypatch, True, "fp4", 1024, 288, "static", "lut")
+
+
+@pytest.mark.parametrize("ids_mode", ["static", "data"])
+@pytest.mark.parametrize("n_tok", [3 * 1024 + 640, 3 * 1024 + 672, 4 * 1024])
+def test_pad_positions_never_reach_the_store(fk, monkeypatch, ids_mode, n_tok):
+    """Coordinator 12-03 (before resume_ok): with every pool row and key-slab entry of the user SENT before the request, after it:
+    pool rows of entries >= n: untouched in both modes; key-slab entries >= n: KC-1's static ids write the chunk's whole tiles
+    (zeros past its complete groups, on the user's later entries); exact ids (PONE_STORE_IDS_DATA=1) only the tile holding the
+    last valid entry. Returns the counts (the hand-off numbers)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1" if ids_mode == "data" else "0")
+    U, b, S = 2, 5, 1024
+    d = _dmodel(fk, U, True, max_ctx=8192, head_pos=1024)
+    for ix in d.index_owner.values():
+        for k in ix.k_cache.d:
+            ix.k_cache.d[k].fill_(SENT)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    store_api.install(st)
+    st.bind(b, None, 0, n_tok)
+    for lo in range(0, n_tok, S):
+        hi = min(lo + S, n_tok)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            for kind, rows, w in (
+                ("latents", _lat_rows(L, lo, hi, S, r), 512),
+                ("keys", _key_rows(L, lo, hi, S, r), 128),
+            ):
+                t = _rep(fk, rows, [1, 1, S // r, w])
+                store_api.publish((kind, L), t, lo, hi)
+                fk.deallocate(t)
+    st.finish()
+    mrow, u = b // U, b % U
+    counts = {}
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        En = n_tok // r
+        pages = PS.user_page_row(d.pool, b)
+        cap = int(pages.numel()) * PS.PAGE_TOKENS // r
+        e = torch.arange(En, cap)
+        rows = d.pool.phys_rows(b, L, e)
+        assert bool((d.pool.pool.d[(mrow, 0)][rows] == SENT).all()), (L, "a pool row of a position >= n was written")
+        if L in d.index_owner:
+            ix = d.index_owner[L]
+            changed = []
+            for c in range(COLS):
+                kc = ix.k_cache.d[(mrow, c)][u, 0]
+                ent = torch.arange(kc.shape[0]) * COLS + c
+                m = (ent >= En) & (kc != SENT).any(dim=1)
+                changed += ent[m].tolist()
+            counts[L] = (len(changed), max(changed) if changed else -1, En)
+            last_tile_end = (
+                -(-En // (32 * COLS)) * 32 * COLS
+            )  # (the cs tile holding the last valid entry: 32 slots x COLS entries)
+            if ids_mode == "data":
+                assert all(x < last_tile_end for x in changed), (L, counts[L])
+    print(f"PAD {ids_mode} n={n_tok}: {counts}")
