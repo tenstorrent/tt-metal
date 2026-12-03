@@ -48,7 +48,11 @@ def extra_pool_pages(users_per_row):
 
 
 def supported(model, chunk):
-    """-> (ok, why not). The wiring needs: the single chunk trace (one persistent key slab / halo set), the 512 grid as the model chunk, one prefill slot per user."""
+    """-> (ok, why not). The wiring needs: the single chunk trace (one persistent key slab / halo set), the 512 grid as the model chunk, one prefill slot per user.
+    pone (``DSV41_PONE_APC=1``, tt/p_apc.py): none of these: P writes the decode key slabs and the store's per-user halos directly (any chunk size, no prefill slot).
+    """
+    if os.environ.get("DSV41_PONE_APC", "0") == "1":
+        return True, ""
     from models.demos.blackhole.deepseek_v41_flash.tt import prefill_single as PSG
 
     if not PSG.enabled():

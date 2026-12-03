@@ -894,9 +894,23 @@ class BlockIndex:
     # ---- chunk commit ---------------------------------------------------------------------------------------------------------------------------------
     @_locked
     def begin_chunk(
-        self, req_id, start, end, key_tokens, prompt_len, salt=b"", spans=None, copy=None, force_halo=False
+        self,
+        req_id,
+        start,
+        end,
+        key_tokens,
+        prompt_len,
+        salt=b"",
+        spans=None,
+        copy=None,
+        force_halo=False,
+        halo=None,
+        halo_b=None,
     ):
-        """``copy`` (cross-row copy of a donor block, see ``_plan_xrow``): (want halo A, want halo B, b_zone of the donor's halo B); the halo policy is replaced by it, an existing block is left alone"""
+        """``copy`` (cross-row copy of a donor block, see ``_plan_xrow``): (want halo A, want halo B, b_zone of the donor's halo B); the halo policy is replaced by it, an existing block is left alone.
+        ``halo`` (pone, tt/p_apc.py; None = the policy below): True / False replaces the halo policy (P's chunks end at multiples of 1024, so a halo record exists only at a chunk end or a tap:
+        the caller decides; False publishes the block with its keys only). ``halo_b`` False (pone, until P runs layers 21-39): no halo B slot, whatever the zone says.
+        """
         req = self._reqs.get(req_id)
         if req is None or req.state != "bound":
             raise KeyError(f"request {req_id!r} is not bound")
@@ -916,6 +930,8 @@ class BlockIndex:
         row = self._rows[ri]
         z_new = zone_start(prompt_len, self.zone, c)
         full = start >= z_new
+        if halo_b is False and copy is None:
+            full = False
         tip = end == int(prompt_len) // c * c
         thin = self.halo_thin
         if self.halo_budget > 0:
@@ -928,6 +944,8 @@ class BlockIndex:
         )  # (force_halo: a snapshot of a prompt whose carried state is about to be evicted)
         if copy is not None:
             want_halo = bool(copy[0])
+        elif halo is not None:
+            want_halo = bool(halo)
         blk = row.blocks.get(key)
         if blk is not None and copy is not None:
             self._touch(row, blk, halos=False)
