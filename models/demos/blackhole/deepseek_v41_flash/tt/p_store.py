@@ -313,7 +313,6 @@ def copy_offs(dst, src, ids_hdr, n, base=0, n_cores=64, g=8, row_b=512):
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
 
-    md = dst.device()
     NT = int(ids_hdr.shape[-1])
     assert NT == HDR + int(n), (NT, n)
     n_cores = max(1, min(int(n_cores), int(n)))

@@ -10,7 +10,6 @@ The pieces are the serve loop's (pf_two_node/test_p_queue_v2.py): the adapter ru
 ``send`` takes whole frames (two_node_state frame format): the D side's tt/p7_handoff.LocalSink in the same process, or a file writer
 (``FrameFile``: the FAKE_D_SAVE layout, req_<rid>.frames + ids_<rid>.npy, that the demo's precs arms load).
 """
-import json
 import os
 import time
 

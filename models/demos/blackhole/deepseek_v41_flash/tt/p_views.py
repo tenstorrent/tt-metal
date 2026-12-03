@@ -429,7 +429,7 @@ class KVCache:
         """
         from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import row_copy_raw
 
-        ttnn, st = self.ttnn, self.store
+        st = self.store
         assert self._bcast is not None, "KVCache.rebuild: set_broadcast(all_gather over the mesh rows) first"
         b = st._bound()
         layer = int(layer)

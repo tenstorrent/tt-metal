@@ -428,7 +428,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         monkeypatch.setenv("DS41_TRACE_SAFE", "on")
         settings.refresh()
     sb = model.new_state(MAXSEQ)  # (P's slot state exists before rel7's captures, as the engine caches do)
-    guard = replay = None
+    guard = replay = keep_alive = None
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
 
@@ -447,12 +447,12 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         ttnn.deallocate(y_w)
         model.sync()
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        y_tr = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
+        keep_alive = [ttnn.multiply(ttnn.add(x_in, x_in), 0.5)]  # (the captured stand-in's output stays allocated)
         ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
         guard = TraceGuard(mesh_device, [tid], strict=False)  # (every leak listed: the gate fails at the end)
         n_replays, replay_errors = [0], []
 
-        def replay():
+        def _replay():
             try:  # (the tracker's execute_trace wrapper raises on a live unsafe buffer: recorded, the run goes on)
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
                 n_replays[0] += 1
@@ -463,6 +463,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                         str(e)
                     )  # (TRACEBACKS=1: allocation stacks + the tracker's Python referrer analysis, in full)
                 logger.info(f"PSTORE {ID}: replay refused (full message follows)\n{e}")
+
+        replay = _replay
 
     store.bind(USER, None, 0, NTOK)
     # (coordinator 12-03: pad positions (>= n) must never reach the store. Before run B: the user's pool rows of entries >= n
@@ -715,6 +717,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             res["carry_snapshot_eq_ring"] = eq2
             ok_carry_src &= all(eq2.values())
     res["run_b_s"] = round(time.time() - t1, 2)
+    res["stand_in_outputs_alive"] = keep_alive is not None and all(t.is_allocated() for t in keep_alive)
     if (
         pad_pre
     ):  # (after run B: pool rows of entries >= n untouched; key-slab entries >= n: which changed (by design KC-1's static
