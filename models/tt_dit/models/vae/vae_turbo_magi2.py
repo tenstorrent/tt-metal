@@ -528,7 +528,7 @@ class TurboVAEDDecoder(Module):
             t_lo, t_hi = keep if keep is not None else (0, t)
             y_tt = ttnn.slice(y_tt, [0, t_lo, 0, 0, 0], [b, t_hi, h, w, c])
             t = t_hi - t_lo
-            if os.environ.get("MAGI2_VAE_WIDE_OUT", "0") == "1":
+            if os.environ.get("MAGI2_VAE_WIDE_OUT", "1") == "1":
                 # one page per image row (w * c values) instead of one per pixel: the download is page-bound
                 y_tt = ttnn.reshape(y_tt, (b, t, h, w * c))
         if self.sync_stats:
@@ -538,7 +538,7 @@ class TurboVAEDDecoder(Module):
         if os.environ.get("MAGI2_VAE_DL_SPLIT") == "1":  # timing: device -> host shards, then the composition
             y_tt = ttnn.from_device(y_tt)
             self.stats["dl_device_s"] = self.stats.get("dl_device_s", 0.0) + time.time() - t2
-        if os.environ.get("MAGI2_VAE_FAST_D2H", "0") == "1" and ttnn.is_tensor_storage_on_device(y_tt):
+        if os.environ.get("MAGI2_VAE_FAST_D2H", "1") == "1" and ttnn.is_tensor_storage_on_device(y_tt):
             # async DMA from all 32 devices at once, zero-copy shards, host-side concat (as the LTX decoder)
             concat = [None, None]
             concat[pc.height_parallel.mesh_axis], concat[pc.width_parallel.mesh_axis] = 2, 3

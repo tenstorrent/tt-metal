@@ -454,10 +454,10 @@ class Magi2Pipeline:
         video = torch.empty(total, h, w, self.vae.out_channels, dtype=torch.uint8)
         post_wait, off, futures = 0.0, 0, []
         with ThreadPoolExecutor(max_workers=2) as pool:
-            trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "0") == "1"  # download only the kept frames
+            trim = os.environ.get("MAGI2_VAE_TRIM_OUT", "1") == "1"  # download only the kept frames
             # MAGI2_VAE_PIPELINE=1: non-blocking reads; chunk i's download finishes on a host thread while chunk
             # i + 1 is dispatched (kept frames only, row pages)
-            pipelined = os.environ.get("MAGI2_VAE_PIPELINE", "0") == "1"
+            pipelined = os.environ.get("MAGI2_VAE_PIPELINE", "1") == "1"  # 7.1 -> 3.5 s, identical (job 254104)
             finishes = []
 
             def post(finish, out):
@@ -521,7 +521,7 @@ class Magi2Pipeline:
         t0 = time.time()
         lat = audio_latent[0].T.unsqueeze(0).float()
         if getattr(self, "audio_chunked", False):
-            halo = int(os.environ.get("MAGI2_AUDIO_HALO", 16))
+            halo = int(os.environ.get("MAGI2_AUDIO_HALO", 10))  # 10 and 16 both bit-identical (job 254104)
             wave = self.audio_decoder.forward_chunked(lat, halo=halo)  # (1, 2, A * 2048)
         else:
             wave = self.audio_decoder(lat)
