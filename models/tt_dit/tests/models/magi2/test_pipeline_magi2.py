@@ -347,8 +347,6 @@ def test_preview_pass_time(mesh_device):
         # FAST with the exp_21f SwiGLU exp (~2^-21 relative error in an fp32 intermediate): off = FAST, on = + act 2
         switches["expkact2"] = (lambda on: (expk_mod.FAST.update(on=True), expk_mod.FAST["cfg"].update(act=2 if on else 1)),
                                 lambda: [expk_mod.FAST["on"], expk_mod.cfg()])  # fmt: skip
-        # a35: MoE row-major x by to_layout of the local rows + row-major all-gather (same values)
-        switches["xrm"] = (lambda on: tm_mod.MOE_XRM.update(on=on), lambda: tm_mod.MOE_XRM["on"])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])
         # routing index as kernels (bit-identical; a24): off vs on, the expert / combine kernels on
         switches["expidx"] = (lambda on: tm_mod.EXPIDX.update(on=on), lambda: tm_mod.EXPIDX["on"])

@@ -649,7 +649,8 @@ def test_expert_kernel_l1_cache(mesh_device):
 def test_moe_x_rm_gather(mesh_device):
     """a35: the MoE's row-major x for the expert kernel, [hl * n, d]: today all-gather of the tile x_heads over SP then
     to_layout of all n rows (the gathered tensor); candidate: to_layout of this device's R = n / sp rows first, then
-    the all-gather in row-major. Same values (bitwise); device time of each (traced)."""
+    the all-gather in row-major. Same values (bitwise); device time of each (traced). Result (job a35-xrm22, n = 14,848):
+    bitwise equal, but the row-major all-gather takes 1.85 ms vs 0.36 ms for tile gather + to_layout: rejected."""
     from models.tt_dit.models.transformers.magi2.layers_magi2 import CCL_HYPER
     from models.tt_dit.utils import tensor
 
