@@ -37,7 +37,7 @@ State, run 4633 (14:35 PST 2026-12-03):
   their headers, SOURCE.json has its end line, 62 GiB = 66.3 GB); the cache folder dit_cache-v1nm025 holds only the
   five links: the adapter leaf is not written yet (the first job writes it and ends by itself).
 - The four script edits of run 4612 are committed (5a4e16f3517d).
-- Relaunched 14:36 PST: chain1261 with plan ex4s-10-f4-b-s44,ex4s-10-f4-d-s44 (arm b first, so the two-pass clip is
+- Relaunched 14:27 PST (run 4633, detached jobs chain1261 pid 3684246 and after1261 pid 3692606; the chain adopted job 513 as no try and waits for job 516 to end before its next submit): chain1261 with plan ex4s-10-f4-b-s44,ex4s-10-f4-d-s44 (arm b first, so the two-pass clip is
   kept even if only one clip fits; job 450's clip stands in for arm a if d is not kept), no optional arm (arm c is
   left out by the 14:12 PST update). The chain takes job 513's cancel as no try and submits when no job of tasks
   1252, 1253, 1257, 1260 waits and no job of 1253 runs. after1261.sh runs the export and measures when it ends.
