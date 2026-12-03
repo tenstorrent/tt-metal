@@ -270,13 +270,7 @@ GroupNormParams check_support(
             throw ExcludedCell(
                 fmt::format("{}: unsupported combination: {{'memory_layout': {}, {}}}", kOp, mem_layout, cell));
         };
-        const auto check_dtype = [&] {
-            if (dtype == DataType::FLOAT32) {
-                excluded("'dtype': FLOAT32");
-            }
-        };
         if (block) {
-            check_dtype();
             if (aff_tile) {
                 excluded("'affine_layout': TILE");
             }
@@ -287,7 +281,6 @@ GroupNormParams check_support(
                 excluded("'affine_dtype': BFLOAT8_B");
             }
         } else {
-            check_dtype();
             if (dtype == DataType::BFLOAT8_B) {
                 excluded("'dtype': BFLOAT8_B");
             }

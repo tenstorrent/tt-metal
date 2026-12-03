@@ -44,7 +44,7 @@ struct SupportRefusal : std::runtime_error {
 struct UnsupportedAxisValue : SupportRefusal {
     using SupportRefusal::SupportRefusal;
 };
-// Reachable: e.g. BLOCK_SHARDED with a float32 input passes SUPPORTED and hits EXCLUSIONS.
+// Reachable: e.g. BLOCK_SHARDED with a bfloat8_b input passes SUPPORTED and hits EXCLUSIONS.
 struct ExcludedCell : SupportRefusal {
     using SupportRefusal::SupportRefusal;
 };

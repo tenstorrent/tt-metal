@@ -32,7 +32,7 @@
 // C % 32 != 0 (interleaved): the last slice holds only VC_LAST channels in ceil(VC_LAST / 32) tiles;
 // pilot, stick, tile and affine reads and the output writes cover just those (RM: the stick's last vc * elem bytes).
 //
-// Formats: the input is bf16 or Float32 (IN_TILE_BYTES; DRAM interleaved only for Float32), gamma /
+// Formats: the input is bf16 or Float32 (IN_TILE_BYTES; a sharded Float32 input always has SFPU_SHIFT), gamma /
 // beta bf16 or Float32 (AFF_ELEM), ROW_MAJOR or TILE (AFF_TILE: row 0 of each (1, C) tile carries the values, read
 // as one 64 B row-0 run of faces 0 / 1 per channel tile). The pilot k is bf16, except for a Float32 input with
 // compute's SFPU shift (SFPU_SHIFT): there it is the sample truncated to 9 explicit mantissa bits (K32_MASK), and the
@@ -237,8 +237,8 @@ void kernel_main() {
     static_assert(AFF_ELEM == 2 || AFF_ELEM == 4, "bf16 or Float32 affine maps");
     static_assert(!AFF_BFP8 || (AFF_TILE && AFF_ELEM == 2), "bfloat8_b gamma / beta: TILE, decoded into bf16 maps");
     static_assert(
-        !SHARDED || (IN_ELEM == 2 && !AFF_TILE),
-        "sharded: bf16 input with bf16 or Float32 ROW_MAJOR gamma / beta (the op's EXCLUSIONS)");
+        !SHARDED || ((IN_ELEM == 2 || F32_IN) && !AFF_TILE),
+        "sharded: bf16 input, or Float32 input with the SFPU shift, and bf16 or Float32 ROW_MAJOR gamma / beta");
     constexpr uint32_t T = CHUNK_HT * W;
     // hw_non_aligned: valid rows of each image's last tile row (0 = whole tile rows). Its pad rows are
     // k-filled in pass 1 (x - k = 0 and x * (x - k) = 0 add nothing to either moment); RM reads only the valid sticks.
@@ -569,10 +569,10 @@ void kernel_main() {
         // an image's row 0). Lane l's first channel is l * CG past the unit's first column. The unit root reads
         // every lane (its group shift), others only their own. RM: one read per source column of the 16 B-aligned
         // span of stick 0 holding its lanes' channels (packed from the staging base); TILE: one 16 B slot per lane
-        // (tile row 0 of faces 0/1: not contiguous across tiles). kv[l] = the lane's halfword in the staging until
-        // the barrier. The pilot gates pass 1's moments (the unpacker waits on it right after its tilize), so the
-        // reads go out first and the pass-1 credit push below covers their flight (measured:
-        // per-lane RM reads cost ~200 ns of issue on a 4-lane core).
+        // (tile row 0 of faces 0/1: not contiguous across tiles). kv[l] = the staging halfword index of the lane's
+        // sample (its low halfword for Float32) until the barrier. The pilot gates pass 1's moments (the unpacker
+        // waits on it right after its tilize), so the reads go out first and the pass-1 credit push below covers
+        // their flight (measured: per-lane RM reads cost ~200 ns of issue on a 4-lane core).
         const uint32_t n_own = (sh_off0 + sh_vc + CG - 1) / CG;
         const uint32_t la = is_root ? 0 : sh_l0;
         const uint32_t lb = is_root ? g_unit : sh_l0 + n_own;
@@ -587,13 +587,13 @@ void kernel_main() {
                     for (; l < lb && c < col_base + P; ++l, c += CG) {
                         kv[l] = c - col_base;  // local channel in the source stick
                     }
-                    const uint32_t b0 = (kv[lc] * 2) & ~15u;
-                    const uint32_t b1 = (kv[l - 1] * 2 + 2 + 15) & ~15u;
+                    const uint32_t b0 = (kv[lc] * IN_ELEM) & ~15u;
+                    const uint32_t b1 = (kv[l - 1] * IN_ELEM + IN_ELEM + 15) & ~15u;
                     const uint32_t src_x = get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col);
                     const uint32_t src_y = get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1);
                     noc_async_read(get_noc_addr(src_x, src_y, in_addr + b0), staging + pos, b1 - b0);
                     for (uint32_t j = lc; j < l; ++j) {
-                        kv[j] = (pos + kv[j] * 2 - b0) >> 1;
+                        kv[j] = (pos + kv[j] * IN_ELEM - b0) >> 1;
                     }
                     pos += b1 - b0;
                 }
@@ -636,7 +636,11 @@ void kernel_main() {
 
         noc_async_read_barrier();
         for (uint32_t l = la; l < lb; ++l) {
-            kv[l] = sv[kv[l]];
+            if constexpr (F32_IN) {
+                kv[l] = ((static_cast<uint32_t>(sv[kv[l] + 1]) << 16) | sv[kv[l]]) & K32_MASK;
+            } else {
+                kv[l] = sv[kv[l]];
+            }
         }
         build_shift_rows(sh_l0, sh_off0, sh_vc, g_unit, 0);
 
@@ -644,24 +648,35 @@ void kernel_main() {
             // ---------------- Staged tile rows (RM): partial tail / image-mixed rows ----------------
             // A staged row = the segment's sticks of one tile-row position, every other stick the k stick (x - k = 0
             // and x * (x - k) = 0: contributes nothing to the moments). The k stick (channel c -> k of its group, 0 on
-            // padding channels) is built over the pilot slots, doubled into a full template row after the staged
-            // rows, then each staged row = template prefix + shard sticks + template suffix (local NoC copies).
+            // padding channels; in the input's format) is built over the pilot slots, doubled into a full template
+            // row after the staged rows, then each staged row = template prefix + shard sticks + template suffix
+            // (local NoC copies).
             MaybeDeviceZoneScope("r_stage_rows");
             constexpr uint32_t STICK = P * IN_ELEM;
             constexpr uint32_t TR_BYTES = W * IN_TILE_BYTES;  // 32k sticks
             {
+                [[maybe_unused]] volatile tt_l1_ptr uint32_t* sv32 =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging);
                 uint32_t a = 0, lane = sh_l0, gend = CG - sh_off0;
                 while (a < sh_vc) {
                     const uint32_t b = gend < sh_vc ? gend : sh_vc;
                     for (uint32_t ch = a; ch < b; ++ch) {
-                        sv[ch] = kv[lane];
+                        if constexpr (F32_IN) {
+                            sv32[ch] = kv[lane];
+                        } else {
+                            sv[ch] = kv[lane];
+                        }
                     }
                     a = b;
                     gend += CG;
                     ++lane;
                 }
                 for (uint32_t ch = sh_vc; ch < P; ++ch) {
-                    sv[ch] = 0;
+                    if constexpr (F32_IN) {
+                        sv32[ch] = 0;
+                    } else {
+                        sv[ch] = 0;
+                    }
                 }
             }
             cb_reserve_back(cb_rm_stage_in, n_staged * W);

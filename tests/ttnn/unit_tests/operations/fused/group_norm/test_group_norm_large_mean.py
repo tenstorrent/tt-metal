@@ -98,6 +98,11 @@ PATHS = [
     ("fp32_dram_512x768", (1, 1, 512, 768), 32, dict(dtype=F32), (0.00138, 0.00138, 0.00138, 0.00138)),
     # ROW_MAJOR Float32 is tilized on device (lossless: UnpackToDestFp32); Welford's bar is the TILE case's.
     ("fp32_dram_rm_512x768", (1, 1, 512, 768), 32, dict(dtype=F32, layout=RM), (0.00138, 0.00138, 0.00138, 0.00138)),
+    # Sharded Float32 (the interleaved SFPU shift on the shard); Welford's bar is the DRAM TILE case's.
+    ("fp32_sharded_tile_512x1280_8x8", (1, 1, 512, 1280), 32, dict(dtype=F32, grid=(8, 8)),
+     (0.00138, 0.00138, 0.00138, 0.00138)),
+    ("fp32_sharded_rm_inplace_2x1024x512_8x8", (2, 1, 1024, 512), 32,
+     dict(dtype=F32, layout=RM, grid=(8, 8), inplace=True), (0.00138, 0.00138, 0.00138, 0.00138)),
 ]
 # fmt: on
 

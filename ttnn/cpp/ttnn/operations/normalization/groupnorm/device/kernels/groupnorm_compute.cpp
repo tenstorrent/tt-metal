@@ -170,7 +170,7 @@ static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair need
 // Float32 pilot rows miss L1 (planner solve_uncached): the FPU shift then runs, with that floor.
 constexpr bool SFPU_SHIFT = get_compile_time_arg_val(compute_ct::SFPU_SHIFT) != 0;
 static_assert(!SFPU_SHIFT || EXACT_MOMENTS, "the SFPU shift runs on Float32 input, with the exact moments");
-static_assert(!SFPU_SHIFT || !SHARDED, "Float32 input is DRAM / L1 interleaved only");
+static_assert(!SHARDED || !EXACT_MOMENTS || SFPU_SHIFT, "sharded Float32 input runs the SFPU shift");
 constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
 constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
 constexpr uint32_t OP_SEG_END = gn_args::OP_SEG_END;
@@ -1087,8 +1087,9 @@ ALWI void normalize_chunk(uint32_t rows_valid, uint32_t q, bool centred) {
 // Sharded RM (UNTILIZE_OUT): the same normalize, packed straight to the row-major output shard with
 // pack_untilize_dest. Bypasses PackTile -> cb_output_tiles ->
 // untilize<>() (unpack + datacopy + pack again per tile): the normalized DEST block is untilized by the packer.
-// DEST block = UB_RT tile rows x UB_CT tile columns (UB_CT | W, UB_CT * UB_RT <= DEST window); the packer writes
-// row r of the block at r * W pages and column block b at b * UB_CT tiles of the reserved tile rows.
+// DEST block = UB_RT tile rows x UB_CT tile columns (UB_CT | W, UB_CT * UB_RT <= P2_BLOCK, so the Float32 centred
+// window keeps its -k slot); the packer writes row r of the block at r * W pages and column block b at b * UB_CT tiles
+// of the reserved tile rows.
 constexpr uint32_t largest_divisor_le(uint32_t n, uint32_t m) {
     for (uint32_t b = m; b > 1; --b) {
         if (n % b == 0) {
@@ -1097,8 +1098,8 @@ constexpr uint32_t largest_divisor_le(uint32_t n, uint32_t m) {
     }
     return 1;
 }
-constexpr uint32_t UB_CT = largest_divisor_le(W, CHAIN_BLOCK);
-constexpr uint32_t UB_RT = CHAIN_BLOCK / UB_CT;
+constexpr uint32_t UB_CT = largest_divisor_le(W, P2_BLOCK);
+constexpr uint32_t UB_RT = P2_BLOCK / UB_CT;
 constexpr uint32_t UB_NB = W / UB_CT;
 
 // rows tile rows of x_cb from ring tile row x_row0 -> out_cb, untilized (rows x W pages). The caller waits x, a, b'.
@@ -1107,6 +1108,7 @@ constexpr uint32_t UB_NB = W / UB_CT;
 // the pack thread's kernel start, measured).
 template <uint32_t out_cb>
 ALWI void normalize_untilize_rows(uint32_t x_cb, uint32_t x_row0, uint32_t rows, bool centred) {
+    centred = SFPU_SHIFT || centred;
     if (!centred) {
         p2_init(x_cb);
     }

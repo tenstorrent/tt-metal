@@ -248,7 +248,11 @@ void kernel_main() {
             if constexpr (HAS_STAGE) {
                 // Staged tile rows: compute untilizes each into cb_rm_stage_out (in op order, between the shard's
                 // own tile rows); its valid sticks go back to the output shard by a local NoC copy.
-                constexpr uint32_t STICK = P * 2;
+                // A sharded ROW_MAJOR page is one shard stick (P channels): bf16 2 P bytes, Float32 4 P.
+                constexpr uint32_t STICK = OUT_PAGE_BYTES;
+                // kernel_main is not a template: a discarded if-constexpr branch still evaluates its static_assert.
+                static_assert(
+                    !HAS_STAGE || STICK == P * 2 || STICK == P * 4, "sharded RM: the output page is one shard stick");
                 for (uint32_t i = 0; i < n_staged; ++i) {
                     const uint32_t row_arg = staged_arg + gn_args::STAGED_ROW_WORDS * i;
                     const uint32_t dst = get_arg_val<uint32_t>(row_arg) * STICK;

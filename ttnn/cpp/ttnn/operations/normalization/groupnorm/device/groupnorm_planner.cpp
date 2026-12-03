@@ -534,7 +534,7 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
     return s;
 }
 
-Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
+Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift) {
     const ShardGeom s = shard_geom(in);
     const auto& fmt = in.fmt;
     const int64_t R = tt::div_up(gather_rows * s.unit_cores, GN_TILE_DIM);
@@ -553,6 +553,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
     common.NU = s.NU;
     common.NSEG = s.NSEG;
     common.pilot_cols = s.cl_cols;
+    common.sfpu_shift = sfpu_shift;
     const bool col_mask = s.is_rm && s.vcols.back() < s.sw;
 
     int64_t h_ops = 0, max_ring_rows = 0, stage_pages_rm = 0, fp_ops = 0;
@@ -688,8 +689,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows) {
 Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift) {
     if (in.sharded) {
         TT_FATAL(!in.out_l1, "group_norm: a sharded input's output keeps the input's shard spec");
-        TT_FATAL(!sfpu_shift, "group_norm: the SFPU shift is interleaved only");
-        return plan_sharded(in, gather_rows);
+        return plan_sharded(in, gather_rows, sfpu_shift);
     }
     return plan_interleaved(in, gather_rows, in_depth, sfpu_shift);
 }
@@ -708,8 +708,12 @@ Plan solve_uncached(const PlanInputs& in) {
         (in.sharded || in.is_rm) ? std::vector<int64_t>{D_IN} : std::vector<int64_t>{D_IN, D_IN_MIN};
     // A Float32 input takes the SFPU shift where some plan fits it, else the FPU shift: the SFPU shift's Float32
     // pilot rows add W * 2 KB, which pushes some wide slices (WH: C = 1400 G = 10, C = 2240 G = 2, ROW_MAJOR) off
-    // every plan. The FPU shift is less accurate at a large mean, but refusing the shape would be worse.
-    const std::vector<bool> shifts = (exact && !in.sharded) ? std::vector<bool>{true, false} : std::vector<bool>{false};
+    // every plan. The FPU shift is less accurate at a large mean, but refusing the shape would be worse. A sharded
+    // Float32 input always takes the SFPU shift: the sharded kernels have no Float32 FPU-shift path.
+    std::vector<bool> shifts{false};
+    if (exact) {
+        shifts = in.sharded ? std::vector<bool>{true} : std::vector<bool>{true, false};
+    }
     for (size_t s = 0; s < shifts.size(); ++s) {
         for (size_t d = 0; d < depths.size(); ++d) {
             for (size_t i = 0; i < choices.size(); ++i) {

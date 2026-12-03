@@ -173,7 +173,13 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         }
     }
     if (sharded && !is_rm) {
-        desc.cbs.push_back(shard_backed_cb(input, plan, {cb::INPUT_TILES, cb::INPUT_KEEP}, in_df));
+        if (plan.sfpu_shift) {
+            // Float32: compute's UnpackToDestFp32 view of the shard (f32_view_at reads it at the walked view's
+            // read pointer, so it must share the shard's base, size and page).
+            desc.cbs.push_back(shard_backed_cb(input, plan, {cb::INPUT_TILES, cb::INPUT_KEEP, cb::INPUT_F32}, in_df));
+        } else {
+            desc.cbs.push_back(shard_backed_cb(input, plan, {cb::INPUT_TILES, cb::INPUT_KEEP}, in_df));
+        }
         desc.cbs.push_back(shard_backed_cb(output, plan, {cb::OUTPUT_TILES}, in_df));
     } else {
         const uint32_t ring_pages = plan.ring_pages != 0 ? plan.ring_pages : planner::input_ring_pages(plan);
@@ -476,8 +482,12 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         compute_config.unpack_to_dest_mode[cb::INPUT_F32] = UnpackToDestMode::UnpackToDestFp32;
         compute_config.unpack_to_dest_mode[cb::PILOT_ROWS] = UnpackToDestMode::UnpackToDestFp32;
         if (is_rm) {
-            // Lossless tilize: through srcA the ring would already hold x as tf32.
+            // Lossless tilize: through srcA the ring would already hold x as tf32. Sharded staged rows tilize from
+            // RM_STAGE_IN; its alias RM_STAGE_OUT is only packed to, so the unpack mode is RM_STAGE_IN's alone.
             compute_config.unpack_to_dest_mode[cb::INPUT_RM] = UnpackToDestMode::UnpackToDestFp32;
+            if (has_stage) {
+                compute_config.unpack_to_dest_mode[cb::RM_STAGE_IN] = UnpackToDestMode::UnpackToDestFp32;
+            }
         }
     }
     std::vector<KernelDescriptor> compute_kernels;
