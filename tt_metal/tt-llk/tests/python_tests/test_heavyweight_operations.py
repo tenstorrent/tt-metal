@@ -151,17 +151,33 @@ def _reuse_dest(tiles_a, tiles_b=None, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "tiles, kwargs",
+    "tiles, kwargs, match",
     [
-        ([1] * 3, dict(inner_dim=2)),  # tile 2 would go unused
-        ([1] * 6, dict(inner_dim=2, output_tiles_in_block=2)),  # would read tile 6
-        ([1] * 2, dict(inner_dim=0)),
-        ([1] * 2, dict(inner_dim=2, output_tiles_in_block=-1)),
+        # tile 2 would go unused
+        ([1] * 3, dict(inner_dim=2), "not a whole number of 2-tile blocks"),
+        # would read tile 6
+        (
+            [1] * 6,
+            dict(inner_dim=2, output_tiles_in_block=2),
+            "not a whole number of 4-tile blocks",
+        ),
+        ([1] * 2, dict(inner_dim=0), "must be positive"),
+        ([1] * 2, dict(inner_dim=2, output_tiles_in_block=0), "must be positive"),
+        ([1] * 2, dict(inner_dim=2, output_tiles_in_block=-1), "must be positive"),
     ],
-    ids=["leftover_tile", "past_the_end", "zero_inner_dim", "negative_block"],
+    ids=[
+        "leftover_tile",
+        "past_the_end",
+        "zero_inner_dim",
+        "zero_block",
+        "negative_block",
+    ],
 )
-def test_an_incomplete_reuse_dest_block_is_refused(tiles, kwargs):
-    with pytest.raises(ValueError):  # allow-pytest.raises: host-only test
+def test_an_incomplete_reuse_dest_block_is_refused(tiles, kwargs, match):
+    """`match` per case on purpose. Without it a non-positive block size still
+    raises, but from decoding an empty tile slice rather than from the guard,
+    so the case passes while pinning nothing."""
+    with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
         _reuse_dest(tiles, **kwargs)
 
 
