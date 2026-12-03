@@ -1,0 +1,1410 @@
+{
+ "note": "after the go check; not a candidate of RULE-1244.txt",
+ "ex6_B": [
+  {
+   "frame": "lxhc-ex6_a-k1.client.png",
+   "ends_clip": 1,
+   "as_fed_back": {
+    "luma": 114.46581268310547,
+    "spread": 71.56343841552734,
+    "sat": 119.00337219238281,
+    "dark": 9.219990079365079,
+    "bright": 9.554423983134921
+   },
+   "match": {
+    "reset": true,
+    "nearest": "first picture",
+    "need": 2.28,
+    "would_need": {
+     "to": [
+      125.39,
+      72.67,
+      113.43
+     ],
+     "before": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "after": [
+      125.26,
+      72.44,
+      113.43
+     ],
+     "luma_gain": 1.028,
+     "luma_offset": 11.4,
+     "colour_gain": 1.1423
+    }
+   },
+   "after_tone": {
+    "luma": 114.46581268310547,
+    "spread": 71.56343841552734,
+    "sat": 119.00337219238281,
+    "dark": 9.219990079365079,
+    "bright": 9.554423983134921
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.501,
+    "detail_after": 0.501
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     2.28
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_a-k2.client.png",
+   "ends_clip": 2,
+   "as_fed_back": {
+    "luma": 111.6826171875,
+    "spread": 66.43509674072266,
+    "sat": 143.17974853515625,
+    "dark": 11.391097780257937,
+    "bright": 1.8901522197420635
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 1",
+    "need": 2.37,
+    "would_need": {
+     "to": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "before": [
+      111.68,
+      66.44,
+      143.18
+     ],
+     "after": [
+      114.49,
+      71.49,
+      118.98
+     ],
+     "luma_gain": 1.0823,
+     "luma_offset": 2.62,
+     "colour_gain": 0.7629
+    }
+   },
+   "after_tone": {
+    "luma": 111.6826171875,
+    "spread": 66.43509674072266,
+    "sat": 143.17974853515625,
+    "dark": 11.391097780257937,
+    "bright": 1.8901522197420635
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8723,
+    "detail_before": 1.088,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     2.81
+    ],
+    [
+     "frame ending clip 1",
+     2.37
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_a-k3.client.png",
+   "ends_clip": 3,
+   "as_fed_back": {
+    "luma": 104.66152954101562,
+    "spread": 74.73829650878906,
+    "sat": 142.9320831298828,
+    "dark": 11.7950923859127,
+    "bright": 3.226434616815476
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 1",
+    "need": 1.96,
+    "would_need": {
+     "to": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "before": [
+      104.66,
+      74.74,
+      142.93
+     ],
+     "after": [
+      114.47,
+      71.57,
+      119.0
+     ],
+     "luma_gain": 0.9576,
+     "luma_offset": 9.81,
+     "colour_gain": 0.9939
+    }
+   },
+   "after_tone": {
+    "luma": 104.66152954101562,
+    "spread": 74.73829650878906,
+    "sat": 142.9320831298828,
+    "dark": 11.7950923859127,
+    "bright": 3.226434616815476
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.468,
+    "detail_after": 0.468
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     4.18
+    ],
+    [
+     "frame ending clip 1",
+     1.96
+    ],
+    [
+     "frame ending clip 2",
+     3.33
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_a-k4.client.png",
+   "ends_clip": 4,
+   "as_fed_back": {
+    "luma": 110.59185791015625,
+    "spread": 64.95084381103516,
+    "sat": 133.7454833984375,
+    "dark": 13.909815228174601,
+    "bright": 0.22098601810515875
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 1",
+    "need": 1.15,
+    "would_need": {
+     "to": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "before": [
+      110.59,
+      64.95,
+      133.75
+     ],
+     "after": [
+      114.64,
+      71.26,
+      119.01
+     ],
+     "luma_gain": 1.1152,
+     "luma_offset": 3.42,
+     "colour_gain": 0.9207
+    }
+   },
+   "after_tone": {
+    "luma": 110.59185791015625,
+    "spread": 64.95084381103516,
+    "sat": 133.7454833984375,
+    "dark": 13.909815228174601,
+    "bright": 0.22098601810515875
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8073,
+    "detail_before": 1.257,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     3.03
+    ],
+    [
+     "frame ending clip 1",
+     1.15
+    ],
+    [
+     "frame ending clip 2",
+     1.71
+    ],
+    [
+     "frame ending clip 3",
+     3.51
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_a-k5.client.png",
+   "ends_clip": 5,
+   "as_fed_back": {
+    "luma": 100.92327880859375,
+    "spread": 69.3760986328125,
+    "sat": 141.7474822998047,
+    "dark": 17.401413690476193,
+    "bright": 3.0691964285714284
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 3",
+    "need": 1.32,
+    "would_need": {
+     "to": [
+      104.66,
+      74.74,
+      142.93
+     ],
+     "before": [
+      100.92,
+      69.38,
+      141.75
+     ],
+     "after": [
+      104.85,
+      74.44,
+      142.93
+     ],
+     "luma_gain": 1.0898,
+     "luma_offset": 3.33,
+     "colour_gain": 1.1321
+    }
+   },
+   "after_tone": {
+    "luma": 100.92327880859375,
+    "spread": 69.3760986328125,
+    "sat": 141.7474822998047,
+    "dark": 17.401413690476193,
+    "bright": 3.0691964285714284
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.654,
+    "detail_after": 0.654
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     5.06
+    ],
+    [
+     "frame ending clip 1",
+     2.75
+    ],
+    [
+     "frame ending clip 2",
+     4.15
+    ],
+    [
+     "frame ending clip 3",
+     1.32
+    ],
+    [
+     "frame ending clip 4",
+     2.62
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_a-k6.client.png",
+   "ends_clip": 6,
+   "as_fed_back": {
+    "luma": 103.04632568359375,
+    "spread": 71.22754669189453,
+    "sat": 138.57229614257812,
+    "dark": 21.19847857762897,
+    "bright": 0.6896003844246033
+   },
+   "match": {
+    "reset": false,
+    "ref": "frame ending clip 5",
+    "need": 0.57,
+    "to": [
+     100.92,
+     69.38,
+     141.75
+    ],
+    "before": [
+     103.05,
+     71.23,
+     138.57
+    ],
+    "after": [
+     101.0,
+     69.27,
+     141.74
+    ],
+    "luma_gain": 0.9732,
+    "luma_offset": -2.14,
+    "colour_gain": 1.0569
+   },
+   "after_tone": {
+    "luma": 100.99674987792969,
+    "spread": 69.27257537841797,
+    "sat": 141.73509216308594,
+    "dark": 21.125430152529763,
+    "bright": 0.07188585069444445
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8114,
+    "detail_before": 1.238,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     4.68
+    ],
+    [
+     "frame ending clip 1",
+     2.34
+    ],
+    [
+     "frame ending clip 2",
+     4.78
+    ],
+    [
+     "frame ending clip 3",
+     1.88
+    ],
+    [
+     "frame ending clip 4",
+     2.98
+    ],
+    [
+     "frame ending clip 5",
+     0.57
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_a-k7.client.png",
+   "ends_clip": 7,
+   "as_fed_back": {
+    "luma": 104.33966827392578,
+    "spread": 74.68215942382812,
+    "sat": 136.57485961914062,
+    "dark": 20.33904544890873,
+    "bright": 3.079853360615079
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 3",
+    "need": 1.06,
+    "would_need": {
+     "to": [
+      104.66,
+      74.74,
+      142.93
+     ],
+     "before": [
+      104.34,
+      74.68,
+      136.57
+     ],
+     "after": [
+      104.66,
+      74.73,
+      142.92
+     ],
+     "luma_gain": 1.0025,
+     "luma_offset": 0.22,
+     "colour_gain": 1.1057
+    }
+   },
+   "after_tone": {
+    "luma": 104.33966827392578,
+    "spread": 74.68215942382812,
+    "sat": 136.57485961914062,
+    "dark": 20.33904544890873,
+    "bright": 3.079853360615079
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.7746,
+    "detail_before": 1.348,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     4.33
+    ],
+    [
+     "frame ending clip 1",
+     2.05
+    ],
+    [
+     "frame ending clip 2",
+     5.39
+    ],
+    [
+     "frame ending clip 3",
+     1.06
+    ],
+    [
+     "frame ending clip 4",
+     3.58
+    ],
+    [
+     "frame ending clip 5",
+     1.62
+    ]
+   ]
+  }
+ ],
+ "ex6_C": [
+  {
+   "frame": "lxhc-ex6_a-k1.client.png",
+   "ends_clip": 1,
+   "as_fed_back": {
+    "luma": 114.46581268310547,
+    "spread": 71.56343841552734,
+    "sat": 119.00337219238281,
+    "dark": 9.219990079365079,
+    "bright": 9.554423983134921
+   },
+   "match": {
+    "reset": true,
+    "nearest": "first picture",
+    "need": 2.28,
+    "would_need": {
+     "to": [
+      125.39,
+      72.67,
+      113.43
+     ],
+     "before": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "after": [
+      125.26,
+      72.44,
+      113.43
+     ],
+     "luma_gain": 1.028,
+     "luma_offset": 11.4,
+     "colour_gain": 1.1423
+    }
+   },
+   "after_tone": {
+    "luma": 114.46581268310547,
+    "spread": 71.56343841552734,
+    "sat": 119.00337219238281,
+    "dark": 9.219990079365079,
+    "bright": 9.554423983134921
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.501,
+    "detail_after": 0.501
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     2.28
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_mlev085-k2.client.png",
+   "ends_clip": 2,
+   "as_fed_back": {
+    "luma": 117.56544494628906,
+    "spread": 62.77883529663086,
+    "sat": 145.3734588623047,
+    "dark": 8.079601469494047,
+    "bright": 1.620725601438492
+   },
+   "match": {
+    "reset": true,
+    "nearest": "first picture",
+    "need": 2.74,
+    "would_need": {
+     "to": [
+      125.39,
+      72.67,
+      113.43
+     ],
+     "before": [
+      117.57,
+      62.78,
+      145.37
+     ],
+     "after": [
+      125.4,
+      72.45,
+      113.42
+     ],
+     "luma_gain": 1.1732,
+     "luma_offset": 7.93,
+     "colour_gain": 0.7263
+    }
+   },
+   "after_tone": {
+    "luma": 117.56544494628906,
+    "spread": 62.77883529663086,
+    "sat": 145.3734588623047,
+    "dark": 8.079601469494047,
+    "bright": 1.620725601438492
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8888,
+    "detail_before": 1.053,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     2.74
+    ],
+    [
+     "frame ending clip 1",
+     2.95
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_mlev085-k3.client.png",
+   "ends_clip": 3,
+   "as_fed_back": {
+    "luma": 100.4583969116211,
+    "spread": 78.69647979736328,
+    "sat": 133.6792449951172,
+    "dark": 14.862351190476192,
+    "bright": 9.642198350694445
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 1",
+    "need": 2.92,
+    "would_need": {
+     "to": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "before": [
+      100.46,
+      78.7,
+      133.68
+     ],
+     "after": [
+      114.47,
+      71.56,
+      119.01
+     ],
+     "luma_gain": 0.9107,
+     "luma_offset": 14.05,
+     "colour_gain": 1.2917
+    }
+   },
+   "after_tone": {
+    "luma": 100.4583969116211,
+    "spread": 78.69647979736328,
+    "sat": 133.6792449951172,
+    "dark": 14.862351190476192,
+    "bright": 9.642198350694445
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.517,
+    "detail_after": 0.517
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     5.12
+    ],
+    [
+     "frame ending clip 1",
+     2.92
+    ],
+    [
+     "frame ending clip 2",
+     9.59
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_mlev085-k4.client.png",
+   "ends_clip": 4,
+   "as_fed_back": {
+    "luma": 129.1086883544922,
+    "spread": 58.77055740356445,
+    "sat": 109.35273742675781,
+    "dark": 4.401022290426587,
+    "bright": 0.8332752046130952
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 2",
+    "need": 2.5,
+    "would_need": {
+     "to": [
+      117.57,
+      62.78,
+      145.37
+     ],
+     "before": [
+      129.11,
+      58.77,
+      109.35
+     ],
+     "after": [
+      117.64,
+      62.7,
+      145.38
+     ],
+     "luma_gain": 1.0804,
+     "luma_offset": -11.99,
+     "colour_gain": 1.2502
+    }
+   },
+   "after_tone": {
+    "luma": 129.1086883544922,
+    "spread": 58.77055740356445,
+    "sat": 109.35273742675781,
+    "dark": 4.401022290426587,
+    "bright": 0.8332752046130952
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.808,
+    "detail_after": 0.808
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     2.68
+    ],
+    [
+     "frame ending clip 1",
+     3.24
+    ],
+    [
+     "frame ending clip 2",
+     2.5
+    ],
+    [
+     "frame ending clip 3",
+     6.75
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_mlev085-k5.client.png",
+   "ends_clip": 5,
+   "as_fed_back": {
+    "luma": 113.11100769042969,
+    "spread": 70.5927734375,
+    "sat": 132.0563507080078,
+    "dark": 13.459705171130953,
+    "bright": 7.057214161706349
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 1",
+    "need": 1.43,
+    "would_need": {
+     "to": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "before": [
+      113.11,
+      70.59,
+      132.06
+     ],
+     "after": [
+      114.46,
+      71.54,
+      119.01
+     ],
+     "luma_gain": 1.0157,
+     "luma_offset": 1.38,
+     "colour_gain": 0.8567
+    }
+   },
+   "after_tone": {
+    "luma": 113.11100769042969,
+    "spread": 70.5927734375,
+    "sat": 132.0563507080078,
+    "dark": 13.459705171130953,
+    "bright": 7.057214161706349
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.541,
+    "detail_after": 0.541
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     2.6
+    ],
+    [
+     "frame ending clip 1",
+     1.43
+    ],
+    [
+     "frame ending clip 2",
+     4.72
+    ],
+    [
+     "frame ending clip 3",
+     3.16
+    ],
+    [
+     "frame ending clip 4",
+     3.2
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_mlev085-k6.client.png",
+   "ends_clip": 6,
+   "as_fed_back": {
+    "luma": 108.81588745117188,
+    "spread": 74.04166412353516,
+    "sat": 130.18548583984375,
+    "dark": 19.37585255456349,
+    "bright": 3.1006828187003967
+   },
+   "match": {
+    "reset": true,
+    "nearest": "frame ending clip 1",
+    "need": 1.16,
+    "would_need": {
+     "to": [
+      114.47,
+      71.56,
+      119.0
+     ],
+     "before": [
+      108.82,
+      74.04,
+      130.19
+     ],
+     "after": [
+      114.45,
+      71.54,
+      119.01
+     ],
+     "luma_gain": 0.9681,
+     "luma_offset": 5.78,
+     "colour_gain": 1.1042
+    }
+   },
+   "after_tone": {
+    "luma": 108.81588745117188,
+    "spread": 74.04166412353516,
+    "sat": 130.18548583984375,
+    "dark": 19.37585255456349,
+    "bright": 3.1006828187003967
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8311,
+    "detail_before": 1.19,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     3.47
+    ],
+    [
+     "frame ending clip 1",
+     1.16
+    ],
+    [
+     "frame ending clip 2",
+     9.08
+    ],
+    [
+     "frame ending clip 3",
+     2.82
+    ],
+    [
+     "frame ending clip 4",
+     4.16
+    ],
+    [
+     "frame ending clip 5",
+     3.23
+    ]
+   ]
+  },
+  {
+   "frame": "lxhc-ex6_mlev085-k7.client.png",
+   "ends_clip": 7,
+   "as_fed_back": {
+    "luma": 105.95328521728516,
+    "spread": 74.01607513427734,
+    "sat": 132.9647216796875,
+    "dark": 15.57491241939484,
+    "bright": 6.104968843005952
+   },
+   "match": {
+    "reset": false,
+    "ref": "frame ending clip 6",
+    "need": 0.57,
+    "to": [
+     108.82,
+     74.04,
+     130.19
+    ],
+    "before": [
+     105.95,
+     74.02,
+     132.96
+    ],
+    "after": [
+     108.8,
+     74.0,
+     130.19
+    ],
+    "luma_gain": 1.0015,
+    "luma_offset": 2.86,
+    "colour_gain": 1.0222
+   },
+   "after_tone": {
+    "luma": 108.80239868164062,
+    "spread": 74.00130462646484,
+    "sat": 130.1939697265625,
+    "dark": 12.359522259424603,
+    "bright": 7.100035652281746
+   },
+   "f1_miss": [
+    "under24 -3.2pt"
+   ],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 1.0,
+    "detail_before": 0.655,
+    "detail_after": 0.655
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     4.07
+    ],
+    [
+     "frame ending clip 1",
+     1.72
+    ],
+    [
+     "frame ending clip 2",
+     5.7
+    ],
+    [
+     "frame ending clip 3",
+     2.3
+    ],
+    [
+     "frame ending clip 4",
+     4.72
+    ],
+    [
+     "frame ending clip 5",
+     1.73
+    ],
+    [
+     "frame ending clip 6",
+     0.57
+    ]
+   ]
+  }
+ ],
+ "ex4": [
+  {
+   "frame": "lxhc-a-k1.client.png",
+   "ends_clip": 1,
+   "as_fed_back": {
+    "luma": 122.74932861328125,
+    "spread": 53.87786865234375,
+    "sat": 99.60086822509766,
+    "dark": 3.8862924727182535,
+    "bright": 1.797727554563492
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.84,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     122.75,
+     53.88,
+     99.6
+    ],
+    "after": [
+     126.97,
+     51.42,
+     91.5
+    ],
+    "luma_gain": 0.9547,
+    "luma_offset": 4.18,
+    "colour_gain": 0.9695
+   },
+   "after_tone": {
+    "luma": 126.97420501708984,
+    "spread": 51.420650482177734,
+    "sat": 91.49576568603516,
+    "dark": 0.9228903149801588,
+    "bright": 1.711793929811508
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.7108,
+    "detail_before": 1.534,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.84
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  },
+  {
+   "frame": "lxhc-mlev085-k2.client.png",
+   "ends_clip": 2,
+   "as_fed_back": {
+    "luma": 128.5498504638672,
+    "spread": 56.71494674682617,
+    "sat": 95.43250274658203,
+    "dark": 3.732542007688492,
+    "bright": 5.314708891369048
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.93,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     128.55,
+     56.71,
+     95.43
+    ],
+    "after": [
+     126.98,
+     51.41,
+     91.51
+    ],
+    "luma_gain": 0.907,
+    "luma_offset": -1.66,
+    "colour_gain": 0.9773
+   },
+   "after_tone": {
+    "luma": 126.98075103759766,
+    "spread": 51.41079330444336,
+    "sat": 91.51445007324219,
+    "dark": 0.9461418030753967,
+    "bright": 1.1212061321924605
+   },
+   "f1_miss": [
+    "over232 -4.2pt"
+   ],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8073,
+    "detail_before": 1.231,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.93
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  },
+  {
+   "frame": "lxhc-mlev085-k3.client.png",
+   "ends_clip": 3,
+   "as_fed_back": {
+    "luma": 123.7762222290039,
+    "spread": 54.93305969238281,
+    "sat": 97.59615325927734,
+    "dark": 3.285919673859127,
+    "bright": 2.3819211929563493
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.64,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     123.78,
+     54.93,
+     97.6
+    ],
+    "after": [
+     126.99,
+     51.42,
+     91.5
+    ],
+    "luma_gain": 0.9363,
+    "luma_offset": 3.14,
+    "colour_gain": 0.9846
+   },
+   "after_tone": {
+    "luma": 126.9868392944336,
+    "spread": 51.42030715942383,
+    "sat": 91.49657440185547,
+    "dark": 0.615873790922619,
+    "bright": 1.3773600260416665
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.8174,
+    "detail_before": 1.205,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.64
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  },
+  {
+   "frame": "lxhc-mlev085-k4.client.png",
+   "ends_clip": 4,
+   "as_fed_back": {
+    "luma": 125.46514129638672,
+    "spread": 54.71046447753906,
+    "sat": 97.50517272949219,
+    "dark": 1.710146949404762,
+    "bright": 2.1291581411210316
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.6,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     125.47,
+     54.71,
+     97.51
+    ],
+    "after": [
+     126.99,
+     51.41,
+     91.5
+    ],
+    "luma_gain": 0.9401,
+    "luma_offset": 1.48,
+    "colour_gain": 0.9626
+   },
+   "after_tone": {
+    "luma": 126.9862289428711,
+    "spread": 51.41192626953125,
+    "sat": 91.50027465820312,
+    "dark": 0.49758184523809523,
+    "bright": 1.1832101004464286
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.7572,
+    "detail_before": 1.381,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.6
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  },
+  {
+   "frame": "lxhc-mlev085-k5.client.png",
+   "ends_clip": 5,
+   "as_fed_back": {
+    "luma": 123.66799926757812,
+    "spread": 54.932125091552734,
+    "sat": 97.82982635498047,
+    "dark": 2.0148383246527777,
+    "bright": 1.8192351810515872
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.66,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     123.67,
+     54.93,
+     97.83
+    ],
+    "after": [
+     126.98,
+     51.41,
+     91.51
+    ],
+    "luma_gain": 0.9361,
+    "luma_offset": 3.28,
+    "colour_gain": 0.9802
+   },
+   "after_tone": {
+    "luma": 126.98074340820312,
+    "spread": 51.41494369506836,
+    "sat": 91.51216125488281,
+    "dark": 0.3502255394345238,
+    "bright": 0.5839998759920635
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.7561,
+    "detail_before": 1.39,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.66
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  },
+  {
+   "frame": "lxhc-mlev085-k6.client.png",
+   "ends_clip": 6,
+   "as_fed_back": {
+    "luma": 125.26543426513672,
+    "spread": 53.59980392456055,
+    "sat": 98.52717590332031,
+    "dark": 1.2210906498015874,
+    "bright": 1.388307601686508
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.56,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     125.27,
+     53.6,
+     98.53
+    ],
+    "after": [
+     126.98,
+     51.42,
+     91.52
+    ],
+    "luma_gain": 0.9595,
+    "luma_offset": 1.68,
+    "colour_gain": 0.9436
+   },
+   "after_tone": {
+    "luma": 126.98283386230469,
+    "spread": 51.421897888183594,
+    "sat": 91.51696014404297,
+    "dark": 0.421142578125,
+    "bright": 0.3430563306051587
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.7236,
+    "detail_before": 1.505,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.56
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  },
+  {
+   "frame": "lxhc-mlev085-k7.client.png",
+   "ends_clip": 7,
+   "as_fed_back": {
+    "luma": 123.78691864013672,
+    "spread": 53.88117980957031,
+    "sat": 97.88182067871094,
+    "dark": 1.6794356088789684,
+    "bright": 0.617036365327381
+   },
+   "match": {
+    "reset": false,
+    "ref": "first picture",
+    "need": 0.63,
+    "to": [
+     126.98,
+     51.41,
+     91.5
+    ],
+    "before": [
+     123.79,
+     53.88,
+     97.88
+    ],
+    "after": [
+     126.99,
+     51.42,
+     91.51
+    ],
+    "luma_gain": 0.9547,
+    "luma_offset": 3.16,
+    "colour_gain": 0.969
+   },
+   "after_tone": {
+    "luma": 126.98602294921875,
+    "spread": 51.420413970947266,
+    "sat": 91.50559997558594,
+    "dark": 0.4861498635912698,
+    "bright": 0.2678765190972222
+   },
+   "f1_miss": [],
+   "level": {
+    "target": 0.85,
+    "sigma": 3.0,
+    "gain": 0.726,
+    "detail_before": 1.503,
+    "detail_after": 0.85
+   },
+   "refs_tried": [
+    [
+     "first picture",
+     0.63
+    ]
+   ],
+   "f2": {
+    "identical": true,
+    "d_luma": 0.0,
+    "spread": 1.0,
+    "sat": 1.0
+   },
+   "f2_ok": true
+  }
+ ],
+ "f1_missed": 1,
+ "ex6_frames": 14,
+ "f2_missed": 0,
+ "ex4_frames": 7,
+ "ex6_no_match": 12
+}

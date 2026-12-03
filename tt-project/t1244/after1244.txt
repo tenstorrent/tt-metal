@@ -1,0 +1,31 @@
+(b3) nearest kept reference: computed after the go check, not a candidate of RULE-1244.txt, judged by no rule here
+
+ex6, fed-back frames of chain B (task 1226, as served)
+ ends clip 1: no match, new reference (nearest: first picture, 2.28 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 2: no match, new reference (nearest: frame ending clip 1, 2.37 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 0.872
+ ends clip 3: no match, new reference (nearest: frame ending clip 1, 1.96 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 4: no match, new reference (nearest: frame ending clip 1, 1.15 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 0.807
+ ends clip 5: no match, new reference (nearest: frame ending clip 3, 1.32 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 6: full match to frame ending clip 5 (off -2.1 k 0.97 g 1.06, 0.57 x the cap) -> luma -2.0, spread x0.97, sat x1.02, under24 -0.1pt, over232 -0.6pt | F1 ok | level gain 0.811
+ ends clip 7: no match, new reference (nearest: frame ending clip 3, 1.06 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 0.775
+
+ex6, fed-back frames of chain C (task 1226, the pick)
+ ends clip 1: no match, new reference (nearest: first picture, 2.28 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 2: no match, new reference (nearest: first picture, 2.74 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 0.889
+ ends clip 3: no match, new reference (nearest: frame ending clip 1, 2.92 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 4: no match, new reference (nearest: frame ending clip 2, 2.50 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 5: no match, new reference (nearest: frame ending clip 1, 1.43 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 1.000
+ ends clip 6: no match, new reference (nearest: frame ending clip 1, 1.16 x the cap) -> luma +0.0, spread x1.00, sat x1.00, under24 +0.0pt, over232 +0.0pt | F1 ok | level gain 0.831
+ ends clip 7: full match to frame ending clip 6 (off +2.9 k 1.00 g 1.02, 0.57 x the cap) -> luma +2.8, spread x1.00, sat x0.98, under24 -3.2pt, over232 +1.0pt | F1 MISS: under24 -3.2pt | level gain 1.000
+
+ex4, fed-back frames of task 1205's pick chain
+ ends clip 1: full match to first picture (off +4.2 k 0.95 g 0.97, 0.84 x the cap) -> luma +4.2, spread x0.95, sat x0.92, under24 -3.0pt, over232 -0.1pt | F1 ok | level gain 0.711 | F2 ok (identical)
+ ends clip 2: full match to first picture (off -1.7 k 0.91 g 0.98, 0.93 x the cap) -> luma -1.6, spread x0.91, sat x0.96, under24 -2.8pt, over232 -4.2pt | F1 MISS: over232 -4.2pt | level gain 0.807 | F2 ok (identical)
+ ends clip 3: full match to first picture (off +3.1 k 0.94 g 0.98, 0.64 x the cap) -> luma +3.2, spread x0.94, sat x0.94, under24 -2.7pt, over232 -1.0pt | F1 ok | level gain 0.817 | F2 ok (identical)
+ ends clip 4: full match to first picture (off +1.5 k 0.94 g 0.96, 0.60 x the cap) -> luma +1.5, spread x0.94, sat x0.94, under24 -1.2pt, over232 -0.9pt | F1 ok | level gain 0.757 | F2 ok (identical)
+ ends clip 5: full match to first picture (off +3.3 k 0.94 g 0.98, 0.66 x the cap) -> luma +3.3, spread x0.94, sat x0.94, under24 -1.7pt, over232 -1.2pt | F1 ok | level gain 0.756 | F2 ok (identical)
+ ends clip 6: full match to first picture (off +1.7 k 0.96 g 0.94, 0.56 x the cap) -> luma +1.7, spread x0.96, sat x0.93, under24 -0.8pt, over232 -1.0pt | F1 ok | level gain 0.724 | F2 ok (identical)
+ ends clip 7: full match to first picture (off +3.2 k 0.95 g 0.97, 0.63 x the cap) -> luma +3.2, spread x0.95, sat x0.93, under24 -1.2pt, over232 -0.3pt | F1 ok | level gain 0.726 | F2 ok (identical)
+
+(b3): F1 misses on 1 of 14 ex6 frames, F2 misses on 0 of 7 ex4 frames; no match on 12 of 14 ex6 frames, on 0 of 7 ex4 frames
+sheet: /home/smarton/fasth3/private/lx-chain-runaway/sheets/t1244-fed-pictures.jpg (rows: the three frames; columns: as fed back, (0), (a), (b2), (b3); every picture after level 0.85 but the first column)
