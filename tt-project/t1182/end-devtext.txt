@@ -1,0 +1,6 @@
+video forward 1 clean estimate, device against ComfyUI's saved x0-0 (each side on its own text rows): PCC 0.9940306  rel err 0.109255  scale 0.99881
+video forward 1 clean estimate, ComfyUI on the device's text rows against ComfyUI's saved x0-0: PCC 0.9983599  rel err 0.057030  scale 0.99887
+video forward 1 clean estimate, device against ComfyUI on the device's text rows (equal text rows): PCC 0.9948878  rel err 0.101105  scale 0.99916
+audio forward 1 clean estimate, device against ComfyUI's saved x0-0 (each side on its own text rows): PCC 0.9577126  rel err 0.305359  scale 1.01460
+audio forward 1 clean estimate, ComfyUI on the device's text rows against ComfyUI's saved x0-0: PCC 0.9972934  rel err 0.074121  scale 1.00441
+audio forward 1 clean estimate, device against ComfyUI on the device's text rows (equal text rows): PCC 0.9474126  rel err 0.336757  scale 0.99659

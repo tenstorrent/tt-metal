@@ -1,0 +1,23 @@
+[01:20:17 UTC +      4s] comfyui 89f6f3d5e3c60deb13d82573bd1aeb85908f12e7, torch 2.14.1+cpu, 4 threads, device cpu, MemAvailable 496 GB, forward 1 only
+[01:20:17 UTC +      4s] start noise equals the reference's; packed latent (1, 1, 355456), parts [(1, 24, 32, 16, 28), (1, 32, 2, 178)]
+[01:20:38 UTC +     26s] text encoder loaded in 22s
+[01:22:00 UTC +    108s] text encoded in 82s: cond (1, 270, 5120) sha256 2dceb3804f297fa7, bit-equal to the reference's cond.npy: True (PCC 1.00000000, largest difference 0)
+[01:22:33 UTC +    141s] diffusion model loaded in 29s: MiniMaxH3 / MiniMaxH3Model, dtype torch.float32, MemAvailable 409 GB
+[01:22:33 UTC +    141s] sigmas equal the reference's: [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0]
+[01:22:33 UTC +    141s] 50 blocks; rope.inv_freq 16 values, left as the file has them
+[01:22:33 UTC +    141s] sampling starts
+[01:22:35 UTC +    143s] forward 1: the input is the reference's own (sha256 f1cb58c4a5e55542), sigma 1.000000
+[01:22:38 UTC +    145s] text rows 0-270: the device's against ComfyUI's PCC 0.9992880, rel err 0.0377, row PCC median 0.999763, lowest 0.9667, 266 rows under 0.9999 (task #1176: 0.9992880, 0.0377, lowest 0.9667, 266 rows)
+[01:22:38 UTC +    145s] text rows swapped: block 1 gets the device's 270 text rows (fp32 of bfloat16) and ComfyUI's own audio and video rows
+[01:22:38 UTC +    146s] rows entering block 1 saved: (4210, 5376) torch.float32, spans [('text', 0, 270), ('audio', 270, 626), ('video', 626, 4210)]
+[01:22:56 UTC +    164s] block 1 of 50 saved
+[01:25:58 UTC +    346s] block 10 of 50 saved
+[01:28:40 UTC +    508s] block 20 of 50 saved
+[01:31:44 UTC +    692s] block 30 of 50 saved
+[01:35:12 UTC +    900s] block 40 of 50 saved
+[01:38:16 UTC +   1084s] block 50 of 50 saved
+[01:38:17 UTC +   1084s] forward 1 computed in 940s with 50 blocks saved; bit-equal to the saved output: False (not expected: the text rows are the device's); MemAvailable 410 GB
+[01:38:17 UTC +   1084s] clean estimate, audio: ComfyUI on the device's text rows against ComfyUI's saved x0-0: PCC 0.9972934, rel err 0.07412, scale 1.00441, largest difference 0.4889
+[01:38:17 UTC +   1084s] clean estimate, video: ComfyUI on the device's text rows against ComfyUI's saved x0-0: PCC 0.9983599, rel err 0.05703, scale 0.99887, largest difference 0.5994
+[01:38:17 UTC +   1084s] forward 1 done; the sampler stopped before forward 2
+[01:38:17 UTC +   1084s] BLOCKS1182 ok
