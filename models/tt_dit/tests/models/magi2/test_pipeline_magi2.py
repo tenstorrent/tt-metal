@@ -399,7 +399,7 @@ def test_preview_pass_time(mesh_device):
         def _set_duo(on):
             expk_mod.FAST["on"] = True
             expk_mod.FAST["cfg"].clear()
-            expk_mod.FAST["cfg"].update({**fast_cfg0, **(expk_mod.DUO_CFG if on else {})})
+            expk_mod.FAST["cfg"].update({**fast_cfg0, **(expk_mod.DUO_CFG if on else {"duo": 0})})
 
         switches["expkduo"] = (_set_duo, lambda: [expk_mod.FAST["on"], expk_mod.cfg()])
         switches["combk"] = (lambda on: tm_mod.COMBINE_KERNEL.update(on=on), lambda: tm_mod.COMBINE_KERNEL["on"])

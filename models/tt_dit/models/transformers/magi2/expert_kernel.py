@@ -85,7 +85,7 @@ FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1",
 
 
 # a39: DUO on top of FAST (pass A/B name "expkduo": FAST vs FAST + DUO_CFG)
-DUO_CFG = {"duo": 1, "wcost": 0, "wauto": 0}
+DUO_CFG = {"duo": 1, "wcost": 1, "wauto": 0}  # a39-time1: wcost 1 best (traced rows -4 / -10 / -5 % at Zipf 1.2 / 0.6 / 0)
 
 
 def cfg() -> dict:
