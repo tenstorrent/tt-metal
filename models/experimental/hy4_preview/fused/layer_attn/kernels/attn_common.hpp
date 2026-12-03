@@ -35,6 +35,13 @@ constexpr uint32_t A_STATUS = 18;  // any core: the last wait that ran out here 
 constexpr uint32_t A_RUNS = 19;    // hubs: launches
 constexpr uint32_t C_GROUP = 20;   // .. 27, sender core: attention cores of head group g that have packed their partial
 constexpr uint32_t C_ROW = 28;     // sender core: merge cores that have handed their column result to the row staging
+// a merge core's two data-movement processors between themselves (HY4A_CTX2; plain stores, both zero at rest)
+constexpr uint32_t A_CTX_GO = 29;    // merge kernel -> relay: the address of the normalised result (0: none)
+constexpr uint32_t A_CTX_DONE = 30;  // relay -> merge kernel: the second head's rows are written
+// a merge core's relay in a timing build (words with no other use on a merge core, not among the words at rest):
+// the wall clock when the column partner's / the row partner's payload was seen landed
+constexpr uint32_t A_T_COLARR = 11;
+constexpr uint32_t A_T_ROWARR = 19;
 constexpr uint32_t A_WORDS = 32;
 
 constexpr uint32_t ST_QA = 0xD1u << 24;      // the query hub: q_a tiles missing

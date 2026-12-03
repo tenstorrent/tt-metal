@@ -4,11 +4,12 @@
 // The hub of the post group in program P2 of the attention half (fused/layer_attn/program.py): the projections
 // piece's hub (proj_hub.cpp, included as it is) between the merge X4 and the reduce X5.
 //
+//   0. before the wait (nothing of it needs ctx): the gate of the chip's 2 heads, which the pre group of P1 left in
+//      the pre hub core's output buffer (P1 has ended on this chip: this is its next program), is read behind ctx's
+//      place in the x buffer, and the piece's hub prepares (hy4_proj_hub_prepare).
 //   1. wait (bounded) until the chip's merge cores have written their rows of ctx (the merged attention output of
 //      the chip's 2 heads in latent space) into this core's x buffer: word A_CTX, one count per merge core.
-//   2. the gate of the chip's 2 heads, which the pre group of P1 left in the pre hub core's output buffer, is read
-//      behind ctx in the x buffer.
-//   3. the piece's hub: x and the parameter page to the group's cores, release.
+//   3. the piece's hub: x and the parameter page to the group's cores, release (hy4_proj_hub_send).
 //   4. wait (bounded) for the o_proj units; the chip's partial of the sublayer output goes on (hy4l::feed_reduce):
 //      to this chip's sender core, or into its own reduce cores' stage-1 landing when the chip heads its mesh row.
 // A wait that runs out leaves its code in this core's status word and the kernel carries on, so the program ends.
@@ -55,16 +56,17 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* runs = hy4a::word(hy4a::A_RUNS);
     runs[0] = runs[0] + 1;
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_in)[0] = 1;
-    if (hy4a::wait_word(hy4a::A_CTX, merges, hy4a::ST_CTX)) {
-        hy4a::take_word(hy4a::A_CTX, merges);
-    }
-    hy4l::stamp(1);
     noc_async_read(
         get_noc_addr(pre_hub & 0xFFFF, pre_hub >> 16, gate_addr),
         x_addr + gate_tile * hy4proj::ROW_TILE_BYTES,
         gate_bytes);
     noc_async_read_barrier();
-    hy4_proj_hub_main();
+    hy4_proj_hub_prepare();
+    if (hy4a::wait_word(hy4a::A_CTX, merges, hy4a::ST_CTX)) {
+        hy4a::take_word(hy4a::A_CTX, merges);
+    }
+    hy4l::stamp(1);
+    hy4_proj_hub_send();
     hy4l::stamp(2);
     hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
     hy4l::stamp(3);
