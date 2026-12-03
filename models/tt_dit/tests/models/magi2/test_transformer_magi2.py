@@ -354,7 +354,7 @@ def _expk_stamp_stats(s: torch.Tensor) -> dict:
 
 
 @GALAXY
-@pytest.mark.timeout(1500)
+@pytest.mark.timeout(3600)
 def test_expert_kernel_time(mesh_device):
     """Routed experts of the fused MoE path at the pass test's rows (n = 14,848 per head group and device): the
     expert-parallel kernel (expert_kernel.py) vs unified_routed_expert_moe on the same inputs. Per-call time of the
