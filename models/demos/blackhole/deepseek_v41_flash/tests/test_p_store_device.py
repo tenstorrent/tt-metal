@@ -48,7 +48,9 @@ HEAD_POS = int(
 TRACE = (
     os.environ.get("PSTORE_TRACE", "0") == "1"
 )  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
+CSRC = os.environ.get("PONE_STORE_CARRY_SRC", "ring")  # the carry hand-off's source (tt/store_api.carry_source)
 ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
+ID += "-csnap" if CSRC == "snapshot" else ""
 PAD_ID = 0xFFFFFFFF
 
 
@@ -304,6 +306,10 @@ def test_p_store(mesh_device, device_params, monkeypatch):
     if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
         from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
 
+        if (
+            CSRC == "snapshot"
+        ):  # (the carry hand-off's page copy built before the capture; it writes the store's own buffer)
+            store_api.snapshot_carry(sb.window[LAYERS[0]], 0, store.carry_buf, warm=True)
         x_in = ttnn.from_torch(
             torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
         )
@@ -365,15 +371,18 @@ def test_p_store(mesh_device, device_params, monkeypatch):
                 tail_keep=tail is not None and tail[1] is wc._keep_buf,
                 pending=getattr(wc, "_pending", None) is not None,
             )
-        c = wc.carry(NTOK)
+        c = store_api.snapshot_carry(wc, NTOK, store.carry_buf) if CSRC == "snapshot" else wc.carry(NTOK)
         if guard is not None:
             d1 = guard.snapshot()
             path["alive_after_carry"] = sorted(set(d1[tid]) - set(d0[tid]))
             path["c_addr"] = c.buffer_address() if c.is_allocated() else None
         if MODE != "mock":
-            carries[L] = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
-        store.put_carry(L, c, NTOK)
-        if c is not wc.tables.zero_carry and c.is_allocated():
+            x = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
+            if CSRC == "snapshot":  # (natural order: row i = position NTOK - 128 + i, at snapshot row p % 128)
+                x = x[torch.arange(NTOK - 128, NTOK) % 128]
+            carries[L] = x
+        store.put_carry(L, c, NTOK, order="snapshot" if CSRC == "snapshot" else "natural")
+        if CSRC != "snapshot" and c is not wc.tables.zero_carry and c.is_allocated():
             ttnn.deallocate(c)
         if guard is not None:
             import gc
@@ -403,7 +412,35 @@ def test_p_store(mesh_device, device_params, monkeypatch):
             trace_safe="on",
         )
         logger.info(f"PSTORE {ID}: trace guard {res['trace']}")
+        # (hypothesis of g1_t3: a buffer a program build leaves (its binary), not a tensor, is what stays tracked when a program
+        # is first built after the capture. Probe, after the last replay and outside the gate: a never-built op twice)
+        probe = {}
+        for rep in ("first", "second"):
+            guard.begin()
+            xp = ttnn.from_torch(
+                torch.ones(1, 1, 64, 96), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+            )
+            yp = ttnn.exp(xp)
+            ttnn.deallocate(yp)
+            ttnn.deallocate(xp)
+            found = guard.check(f"probe {rep}: ttnn.exp of a new shape after the capture, outputs freed")
+            probe[rep] = {str(k): v[:300] for _l, _t, ids in found for k, v in ids.items()}
+        res["probe_new_program"] = probe
+        logger.info(f"PSTORE {ID}: probe {probe}")
     model.sync()
+    if (
+        CSRC == "snapshot" and MODE != "mock"
+    ):  # (the snapshot's rows == the ring path's, natural order; after the last replay)
+        eq = {}
+        for L in LAYERS:
+            c = sb.window[L].carry(NTOK)
+            eq[L] = bool(torch.equal(_dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16), carries[L]))
+            if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+                ttnn.deallocate(c)
+        res["carry_snapshot_eq_ring"] = eq
+        ok_carry_src = all(eq.values())
+    else:
+        ok_carry_src = True
     res["run_b_s"] = round(time.time() - t1, 2)
     res["store"] = store.finish()
     store_api.install(prev)
@@ -555,6 +592,7 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
+    ok &= ok_carry_src
     if TRACE:
         ok &= res["trace"]["leaks"] == 0 and not res["trace"]["replay_errors"]
     res["ok"] = bool(ok)

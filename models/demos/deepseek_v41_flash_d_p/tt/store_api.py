@@ -17,7 +17,9 @@ Protocol (one request at a time; ST-5 makes the binding per user):
     chunk(lo, hi, chunk_size)                     before each chunk runs (host only): the chunk's id tables (h2d)
     write_latents(layer, rows_dev, lo, hi)        the chunk's compressed-KV rows of KV source ``layer``
     write_keys(layer, keys_dev, lo, hi)           the chunk's index keys of KV source ``layer``
-    put_carry(layer, rows, end)                   a layer's window rows of positions [end - 128, end) (the hand-off)
+    put_carry(layer, rows, end, order)            a layer's window rows of positions [end - 128, end) (the hand-off);
+                                                  order "natural" (row i = position end - 128 + i) or "snapshot" (row k =
+                                                  the position p with p % 128 == k: ``snapshot_carry``'s rows)
     kv_view / key_view / carry                    ST-2 / ST-3 reads: TODO(D1-D3), not built
     finish()                                      after the request's last chunk; -> stats dict
 
@@ -97,7 +99,7 @@ class Store:
     def write_keys(self, layer: int, keys_dev, lo: int, hi: int) -> None:
         raise NotImplementedError(self.name)
 
-    def put_carry(self, layer: int, rows, end: int) -> None:
+    def put_carry(self, layer: int, rows, end: int, order: str = "natural") -> None:
         raise NotImplementedError(self.name)
 
     # ---- reads (ST-2 / ST-3)
@@ -132,7 +134,7 @@ class SlabStore(Store):
         self._bound()
         self.stats["key_writes"] += 1
 
-    def put_carry(self, layer: int, rows, end: int) -> None:
+    def put_carry(self, layer: int, rows, end: int, order: str = "natural") -> None:
         self._bound()
         self.stats["carries"] += 1
 
@@ -179,3 +181,46 @@ def publish(role: tuple, rows_dev, lo: int, hi: int) -> bool:
     else:
         st.write_keys(int(layer), rows_dev, int(lo), int(hi))
     return True
+
+
+# ---- the carry hand-off's source (P side)
+CARRY_SOURCES = ("ring", "snapshot")
+
+
+def carry_source() -> str:
+    """PONE_STORE_CARRY_SRC (env, read per call; default ring = TtWindowCache.carry as before): where the request's
+    end-of-prefill window carry handed to ``put_carry`` comes from. ring: ``wc.carry(cap)``, the ring path (a slice /
+    tilize / gather / slice / untilize chain whose slices take the cap's ring slot and owner chip as compile-time
+    values: new programs per cap pattern, built on the request path; a program built after rel7's trace capture leaves
+    its binary buffer alive across the replays, g1_t3 [M .32]). snapshot: ``snapshot_carry``."""
+    import os
+
+    v = os.environ.get("PONE_STORE_CARRY_SRC", "ring")
+    assert v in CARRY_SOURCES, v
+    return v
+
+
+def snapshot_carry(wc, cap: int, out, warm: bool = False):
+    """pone D7: window cache ``wc``'s rows of positions [cap - 128, cap) in SNAPSHOT order (row k = the position p
+    with p % 128 == k), copied into ``out`` ([1, 1, 128, 512] bf16 ROW_MAJOR on every chip: the store's persistent
+    carry buffer) from the cache's served snapshot (WINDOW_KV_KEEP=snapshot128, P.42: written after every chunk by
+    write_snapshot; CHEAP_CCL's one prepared program for every cap) by one page copy (tt/page_copy: offsets are runtime
+    values, one program per geometry). Nothing is allocated and no program depends on the cap: safe after rel7's
+    captures once warmed. The rows equal ``wc.carry(cap)``'s, reordered (the snapshot is read from the same ring).
+    ``warm``: copy whatever the snapshot holds (build the program before any capture). -> ``out``."""
+    from .attention import WINDOW, snapshot_cap
+    from .page_copy import page_copy
+
+    snap = wc.snap
+    if snap is None:
+        raise ValueError("snapshot_carry: the window cache keeps no served snapshot (WINDOW_KV_KEEP=snapshot128)")
+    if not warm:
+        cap = int(cap)
+        if snapshot_cap(cap) != cap or wc.snap_cap != cap:
+            raise ValueError(
+                f"snapshot_carry: the snapshot holds cap {wc.snap_cap}, not {cap} (cap must be a KV block)"
+            )
+        if wc.snap_missing is not None:
+            raise ValueError(f"snapshot_carry: the snapshot misses positions {wc.snap_missing} (truncated window)")
+    page_copy(snap.tensor, out, snap.batch * snap.rows, 0, WINDOW)
+    return out

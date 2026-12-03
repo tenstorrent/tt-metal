@@ -113,13 +113,23 @@ def deinterleave_ids(n: int, cols: int) -> torch.Tensor:
     return torch.stack([torch.arange(c, n, cols) for c in range(cols)], dim=0).reshape(1, -1).to(torch.int32)
 
 
-def ring_ids(end: int, ring_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+def carry_positions(end: int, order: str = "natural") -> torch.Tensor:
+    """int64 [128]: the position of each carry row. natural: row i = end - 128 + i. snapshot (P's served window
+    snapshot, store_api.snapshot_carry): row k = the position p in [end - 128, end) with p % 128 == k."""
+    k = torch.arange(WINDOW)
+    if order == "natural":
+        return int(end) - WINDOW + k
+    assert order == "snapshot", order
+    return int(end) - WINDOW + torch.remainder(k - int(end), WINDOW)
+
+
+def ring_ids(end: int, ring_rows: int, order: str = "natural") -> tuple[torch.Tensor, torch.Tensor]:
     """(carry ids int64 [128], zero ids int64 [ring_rows]) relative to the user's ring base: carry row i (position
-    end - 128 + i) -> slot p % ring_rows (SKIP for p < 0); every slot no position fills -> zeroed (SKIP for the filled).
-    """
+    p = carry_positions(end, order)[i]) -> slot p % ring_rows (SKIP for p < 0); every slot no position fills -> zeroed
+    (SKIP for the filled)."""
     R = int(ring_rows)
     assert R >= WINDOW, R
-    p = int(end) - WINDOW + torch.arange(WINDOW)
+    p = carry_positions(end, order)
     car = torch.where(p >= 0, p % R, torch.full_like(p, SKIP))
     filled = torch.zeros(R, dtype=torch.bool)
     filled[car[car >= 0]] = True
@@ -183,9 +193,9 @@ def scatter_lut(pool, src, row_ids, lut, n_cores=64, base_offset=0):
     """In place: pool[row_ids[i] + base_offset] = e4m3(src[i]) through the 32 KiB table ``lut`` (paged_kernels/row_scatter_lut.cpp):
     rel7's paged_scatter_rows into an fp8 pool with the conversion as table lookups instead of row_scatter.cpp's branchy
     bf16_to_e4m3 (fp8_micro [M .32]: that conversion is ~0.25 us a row on 64 cores, the store's whole per-chunk overhead).
-    Same bytes by construction. src: bf16 ROW_MAJOR [.., N, 512]; row_ids: uint32 [1, N] (0xFFFFFFFF = skip); lut: uint8 [1, 32768]."""
+    Same bytes by construction. src: bf16 ROW_MAJOR [.., N, 512]; row_ids: uint32 [1, N] (0xFFFFFFFF = skip); lut: uint8 [1, 32768].
+    """
     import ttnn
-
     from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import KDIR, _acc
 
     md = pool.device()
@@ -212,7 +222,13 @@ def scatter_lut(pool, src, row_ids, lut, n_cores=64, base_offset=0):
         core_ranges=core_set,
         compile_time_args=ct,
         runtime_args=rt,
-        common_runtime_args=[src.buffer_address(), row_ids.buffer_address(), lut.buffer_address(), pool.buffer_address(), int(base_offset)],
+        common_runtime_args=[
+            src.buffer_address(),
+            row_ids.buffer_address(),
+            lut.buffer_address(),
+            pool.buffer_address(),
+            int(base_offset),
+        ],
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
@@ -270,7 +286,9 @@ class TraceGuard:
         if found:
             self.leaks += found
             if self.strict:
-                raise RuntimeError(f"pone trace guard: P left {sum(len(f[2]) for f in found)} tracked buffer(s) alive after {label}: {found}")
+                raise RuntimeError(
+                    f"pone trace guard: P left {sum(len(f[2]) for f in found)} tracked buffer(s) alive after {label}: {found}"
+                )
         return found
 
 
@@ -328,6 +346,11 @@ class PagedPStore(Store):
         R = int(self.pool.ring_rows)
         self._ids[("ring", 0, 0)] = self._alloc(WINDOW)
         self._ids[("ringz", 0, 0)] = self._alloc(R)
+        # (the carry hand-off's source buffer: P copies a layer's snapshot rows here, store_api.snapshot_carry; persistent,
+        # made before any capture)
+        self.carry_buf = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, WINDOW, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+        )
         self._zeros = ttnn.zeros(
             [1, 1, R, 512],
             dtype=ttnn.bfloat16,
@@ -335,7 +358,9 @@ class PagedPStore(Store):
             device=self.md,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        self._lut = None  # (PONE_STORE_LAT_KERNEL=lut: the 32 KiB conversion table, persistent, made before any capture)
+        self._lut = (
+            None  # (PONE_STORE_LAT_KERNEL=lut: the 32 KiB conversion table, persistent, made before any capture)
+        )
         if self.pool.pool.dtype == ttnn.fp8_e4m3:
             self._lut = ttnn.from_torch(
                 fp8_lut15().reshape(1, -1),
@@ -345,7 +370,9 @@ class PagedPStore(Store):
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
             )
-        self.stats.update(h2d=0, key_skipped=0, host_ms_chunk=0.0, host_ms_latents=0.0, host_ms_keys=0.0, host_ms_carry=0.0)
+        self.stats.update(
+            h2d=0, key_skipped=0, host_ms_chunk=0.0, host_ms_latents=0.0, host_ms_keys=0.0, host_ms_carry=0.0
+        )
 
     # ---- device helpers
     def _key_pages(self, r, n):
@@ -519,7 +546,9 @@ class PagedPStore(Store):
             row_copy_raw(self.pool.pool, y, ids, n, base_offset=SRC_OFF[int(layer)])
             self._free(tmp, keep=(rows_dev,))
         elif self._lut is not None and os.environ.get("PONE_STORE_LAT_KERNEL", "stock") == "lut":
-            scatter_lut(self.pool.pool, rows_dev, ids, self._lut, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)])
+            scatter_lut(
+                self.pool.pool, rows_dev, ids, self._lut, n_cores=self._scatter_cores(), base_offset=SRC_OFF[int(layer)]
+            )
         else:
             # (the fp8 conversion runs on scalar RISC code, ~6 us a row a core (paged_ops): PONE_STORE_SCATTER_CORES, default 64,
             #  spreads a chunk's 5120 / 2560 rows; DSV41_PF_SCATTER_CORES, when set, still overrides it inside paged_scatter_rows)
@@ -568,13 +597,16 @@ class PagedPStore(Store):
 
     def warm(self):
         """Build every program the writes use, with every id table SKIP (nothing is written): call it before rel7's first trace capture
-        (no program build on the request path, PLAN item D). Unbound only; the tables are left SKIP (the next request refreshes them)."""
+        (no program build on the request path, PLAN item D). Unbound only; the tables are left SKIP (the next request refreshes them).
+        """
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
 
         ttnn = self.ttnn
         assert self.binding is None, "warm() before a request is bound"
         for key, t in self._ids.items():  # (all SKIP, every mesh row)
-            ttnn.copy_host_to_device_tensor(self._host(torch.full((self.rows, int(t.shape[-1])), SKIP), dims=(0, None)), t)
+            ttnn.copy_host_to_device_tensor(
+                self._host(torch.full((self.rows, int(t.shape[-1])), SKIP), dims=(0, None)), t
+            )
         self._cur, self._plans = {}, {}
         tmp = []
         for S in self.sizes:
@@ -582,23 +614,36 @@ class PagedPStore(Store):
                 n = S // r
                 rows = ttnn.zeros([1, 1, n, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
                 tmp.append(rows)
-                paged_scatter_rows(self.pool.pool, rows, self._ids[("lat", r, S)], n_cores=self._scatter_cores(), base_offset=0)
+                paged_scatter_rows(
+                    self.pool.pool, rows, self._ids[("lat", r, S)], n_cores=self._scatter_cores(), base_offset=0
+                )
                 if self._lut is not None:  # (both latent kernels warm: PONE_STORE_LAT_KERNEL may switch per call)
-                    scatter_lut(self.pool.pool, rows, self._ids[("lat", r, S)], self._lut, n_cores=self._scatter_cores())
+                    scatter_lut(
+                        self.pool.pool, rows, self._ids[("lat", r, S)], self._lut, n_cores=self._scatter_cores()
+                    )
                 owners = [ix for ix in self.owners.values() if int(ix.ratio) == r]
                 if owners:
-                    keys = ttnn.zeros([1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+                    keys = ttnn.zeros(
+                        [1, 1, n, KEY_DIM], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md
+                    )
                     tmp.append(keys)
                     ix = owners[0]
-                    tabs = {k: (self._ids[(kind, r, S)], 0) if (kind, r, S) in self._ids else None for k, kind in (("cs", "kcs"), ("nat", "knat"))}
+                    tabs = {
+                        k: (self._ids[(kind, r, S)], 0) if (kind, r, S) in self._ids else None
+                        for k, kind in (("cs", "kcs"), ("nat", "knat"))
+                    }
                     tabs["target_nat"] = "k_head" if ix.cs else "k_cache"
                     if ix.cs and ix.k_head is None:
                         tabs["nat"] = None
                     self._key_ops(ix, keys, n, tabs)
         carry = ttnn.zeros([1, 1, WINDOW, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
         tmp.append(carry)
-        paged_scatter_rows(self.pool.pool, carry, self._ids[("ring", 0, 0)], n_cores=self._scatter_cores(), base_offset=0)
-        paged_scatter_rows(self.pool.pool, self._zeros, self._ids[("ringz", 0, 0)], n_cores=self._scatter_cores(), base_offset=0)
+        paged_scatter_rows(
+            self.pool.pool, carry, self._ids[("ring", 0, 0)], n_cores=self._scatter_cores(), base_offset=0
+        )
+        paged_scatter_rows(
+            self.pool.pool, self._zeros, self._ids[("ringz", 0, 0)], n_cores=self._scatter_cores(), base_offset=0
+        )
         self._free(tmp, keep=())
 
     def _key_tiles(self, rows_rm, tmp):
@@ -615,16 +660,17 @@ class PagedPStore(Store):
         tmp.append(out)
         return out
 
-    def _put_carry_body(self, layer, rows, end):
+    def _put_carry_body(self, layer, rows, end, order="natural"):
         """A layer's window rows of positions [end - 128, end) ([1, 1, 128, 512] bf16 ROW_MAJOR on every chip, rows of
-        positions < 0 ignored) -> the user's ring slots of that layer; every other slot zero."""
+        positions < 0 ignored; ``order``: natural or snapshot, see carry_positions) -> the user's ring slots of that
+        layer; every other slot zero."""
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import paged_scatter_rows
 
         b = self._bound()
         assert (int(rows.shape[-2]), int(rows.shape[-1])) == (WINDOW, 512), rows.shape  # (ttnn.Shape: no slices)
         R = int(self.pool.ring_rows)
-        car, zero = ring_ids(end, R)
-        tag = (b.user, "ring", int(end))
+        car, zero = ring_ids(end, R, order)
+        tag = (b.user, "ring", int(end), order)
         ids_c = self._refresh(("ring", 0, 0), lambda: car, tag)
         ids_z = self._refresh(("ringz", 0, 0), lambda: zero, tag)
         attns = getattr(self.d, "attns", None)
@@ -657,10 +703,10 @@ class PagedPStore(Store):
         finally:
             self.stats["host_ms_keys"] += 1e3 * (time.perf_counter() - t)
 
-    def put_carry(self, layer, rows, end):
+    def put_carry(self, layer, rows, end, order="natural"):
         t = time.perf_counter()
         try:
-            return self._put_carry_body(layer, rows, end)
+            return self._put_carry_body(layer, rows, end, order)
         finally:
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
 
@@ -673,7 +719,12 @@ class PagedPStore(Store):
 
     def free(self):
         """The store's persistent tensors (process end / tests)."""
-        for t in list(self._ids.values()) + list(self._emb.values()) + [self._zeros] + ([self._lut] if self._lut is not None else []):
+        for t in (
+            list(self._ids.values())
+            + list(self._emb.values())
+            + [self._zeros, self.carry_buf]
+            + ([self._lut] if self._lut is not None else [])
+        ):
             if t.is_allocated():
                 self.ttnn.deallocate(t)
         self._ids, self._emb = {}, {}

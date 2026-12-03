@@ -307,7 +307,9 @@ class PInProc:
                 ttnn.synchronize_device(self.md)
             tc = time.perf_counter()
             guard = getattr(store, "trace_guard", None) if os.environ.get("DS41_P_TRACE_GUARD", "0") == "1" else None
-            host_s = 0.0  # (host time inside the chunk loop: store tables + the chunk's enqueue; is the driver host-bound?)
+            host_s = (
+                0.0  # (host time inside the chunk loop: store tables + the chunk's enqueue; is the driver host-bound?)
+            )
             for lo, hi, last in chunks:
                 th = time.perf_counter()
                 if guard is not None:  # (pone D7: rel7's tracked ids before the chunk; checked after it)
@@ -329,7 +331,9 @@ class PInProc:
                 )
                 ttnn.deallocate(inp)
                 host_s += time.perf_counter() - th
-                if guard is not None:  # (TRACE_SAFE's end_chunk ran in the runtime: nothing of the chunk may stay tracked)
+                if (
+                    guard is not None
+                ):  # (TRACE_SAFE's end_chunk ran in the runtime: nothing of the chunk may stay tracked)
                     guard.check(f"rid {rid} chunk [{lo}, {hi})")
                 if ctimes is not None:  # (P7_P_CHUNK_TIMES=1: the chunk's device time alone)
                     ttnn.synchronize_device(self.md)
@@ -343,8 +347,16 @@ class PInProc:
             if carry:
                 nwin = min(self.n_layers, 20) if os.environ.get("DS41_DECODER_SKIP") == "decode" else self.n_layers
                 st = self.runtime.state(self.kv, slot)
+                src = (
+                    store_api.carry_source()
+                )  # (PONE_STORE_CARRY_SRC: ring = wc.carry as before; snapshot = trace-safe, D7)
                 for L in range(nwin):
                     wc = st.window[L]
+                    if (
+                        src == "snapshot"
+                    ):  # (the served snapshot's rows -> the store's persistent buffer: no allocation, one program)
+                        store.put_carry(L, store_api.snapshot_carry(wc, cap, store.carry_buf), cap, order="snapshot")
+                        continue
                     c = wc.carry(cap)
                     store.put_carry(L, c, cap)
                     _free_carry(ttnn, wc, c)
@@ -359,7 +371,12 @@ class PInProc:
             ttnn.synchronize_device(self.md)
         t2 = time.perf_counter()
         tm = dict(
-            chunks=len(chunks), compute_s=round(t1 - t0, 4), read_s=0.0, window_s=round(t2 - t1, 4), carries=nwin, store=sstats
+            chunks=len(chunks),
+            compute_s=round(t1 - t0, 4),
+            read_s=0.0,
+            window_s=round(t2 - t1, 4),
+            carries=nwin,
+            store=sstats,
         )
         tm["host_ms_per_chunk"] = round(1e3 * host_s / max(1, len(chunks)), 2)
         if ctimes:
