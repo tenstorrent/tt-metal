@@ -17,6 +17,9 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[4]
 
+# Each case runs Metal in a process of its own: the mock cache warm gains no kernel from it.
+pytestmark = pytest.mark.mock_warm(skip=True)
+
 # Main's QuietBox 2 descriptor. It has no bus ids, and the motherboard rule picks a chip's tray by its bus id, so
 # the test gives the chips made-up bus ids, one per slot.
 QB2_DESCRIPTOR = (
