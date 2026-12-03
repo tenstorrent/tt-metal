@@ -371,7 +371,7 @@ def test_preview_pass_time(mesh_device):
         # construction; stays off if a first-call bitwise self-check failed or the build failed)
         def _fma_ok():
             return (3 not in mix_mod._BAD_MODES and all(mix_mod._FMA_CHECKED.values())
-                    and all(v for (_, f), v in tm_mod._POST_CHECKED.items() if f))  # fmt: skip
+                    and all(v for k, v in tm_mod._POST_CHECKED.items() if k[1]))  # fmt: skip
 
         switches["mixfma"] = (lambda on: mix_mod.MIX.update(fma=on and _fma_ok()), lambda: [
             mix_mod.MIX["fma"], sorted(mix_mod._BAD_MODES), [int(v) for v in mix_mod._FMA_CHECKED.values()],
