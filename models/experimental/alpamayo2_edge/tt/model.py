@@ -32,7 +32,7 @@ from models.tt_dit.utils import tensor
 class Prediction:
     xyz: torch.Tensor  # [B, n_waypoints, 3]
     rot: torch.Tensor  # [B, n_waypoints, 3, 3]
-    cot_tokens: torch.Tensor  # [B, T]
+    cot_tokens: torch.Tensor  # [B, T], `PAST_ANCHOR` (-1) after each row's first anchor
     actions: torch.Tensor  # [B, n_waypoints, 2] normalized (accel, curvature)
 
 
@@ -107,7 +107,8 @@ class Alpamayo2EdgeTT:
                 contain the anchor.
             noise: `[num_samples, n_waypoints, action_dim]` flow start; drawn from `seed` when omitted.
             seed: Seeds the CoT sampling and the default noise.
-            keep_intermediates: Also reads back the vision embeddings and every step's logits.
+            keep_intermediates: Keeps every step's logits in `TtRun.cot`, which sampling reads back on every step
+                anyway, and adds one readback, the vision embeddings, to `TtRun.vision_embeds`.
 
         Raises:
             ValueError: Arguments that do not fit the prompt (checked before any device work), or a sample has no
@@ -120,6 +121,7 @@ class Alpamayo2EdgeTT:
         check_generation_args(
             inp,
             tokens=self.cfg.tokens,
+            vocab=self.lm.config.vocab_size,
             image_rows=int(inp.image_grid_thw.prod(-1).sum()) // self.cfg.vision.merge**2,
             num_samples=num_samples,
             max_new_tokens=max_new_tokens,

@@ -13,11 +13,14 @@ import torch
 from loguru import logger
 from tokenizers import Tokenizer
 
+import ttnn
+
 from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
 from models.experimental.alpamayo2_edge.tests._util import full_depth_only, pcc
 from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
+from models.experimental.alpamayo2_edge.tt.generate import PAST_ANCHOR
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils.check import assert_quality
@@ -25,6 +28,13 @@ from models.tt_dit.utils.check import assert_quality
 # Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
 # error (README), rounded up.
 POSITION_BOUND_M = 0.12
+# Row 0 of the two-anchor test anchors after this many of the driving text's 127 tokens, so its anchor sits more than
+# a cache tile before row 1's, and it decodes the rest of the text past its anchor while row 1 reaches its own.
+EARLY_ANCHOR_TEXT = 40
+# Max Euclidean waypoint error of a row of the two-anchor run against its one-sample run: about three times the worst
+# measured error (3.2 mm; the rows are not bit-identical to B = 1), rounded up. An expert mask that lets row 0 attend
+# to its text past the anchor moves it 8.1 cm, while its actions PCC stays at 99.4 %: this bound is the gate.
+ROWS_POSITION_BOUND_M = 0.01
 
 
 def _assert_finite(**tensors: torch.Tensor) -> None:
@@ -176,3 +186,47 @@ def test_e2e_two_samples_smoke(device, cfg, sample_inputs, golden):
         # Forward motion dominates the xyz PCC, so it barely separates the two noise draws; the error does.
         assert own < other, f"sample {row} is closer to the other sample's official trajectory"
         assert own < POSITION_BOUND_M, f"sample {row}: max position error {own:.4f} m >= {POSITION_BOUND_M} m"
+
+
+@pytest.mark.timeout(1500)
+def test_e2e_rows_with_different_anchors(device, cfg, sample_inputs):
+    """Two samples whose anchors fall in different tiles of the cache: each row matches a one-sample run of its own
+    CoT and noise.
+
+    Row 0 decodes past its anchor until row 1 has one, so the expert's per-row mask and RoPE positions, its masking of
+    row 0's text after the anchor, and the per-row action rows all differ between the two rows.
+    """
+    inputs = sample_inputs
+    seq, n = inputs.input_ids.shape[1], cfg.action.n_waypoints
+    full = driving_text_cot(cfg)
+    early = torch.cat([full[:EARLY_ANCHOR_TEXT], full[-1:]])
+    # Row 0's filler after its anchor is the rest of the driving text, which holds no anchor.
+    forced = torch.stack([torch.cat([early, full[EARLY_ANCHOR_TEXT:-1]]), full])
+    cots = (early, full)
+    noise = torch.randn(2, n, cfg.action.action_dim, generator=torch.Generator().manual_seed(cases.SEED))
+
+    model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
+    run = model.run(inputs, num_samples=2, forced_cot=forced, noise=noise)
+    pred = run.prediction
+
+    offsets = run.cot.offsets.tolist()
+    assert offsets == [seq + len(early), seq + len(full)]
+    assert offsets[0] // ttnn.TILE_SIZE != offsets[1] // ttnn.TILE_SIZE
+    assert pred.cot_tokens[0].tolist() == early.tolist() + [PAST_ANCHOR] * (len(full) - len(early))
+    assert torch.equal(pred.cot_tokens[1], full)
+    _assert_finite(rot=pred.rot)
+
+    for row, cot in enumerate(cots):
+        single = model.infer(inputs, forced_cot=cot, noise=noise[row : row + 1])
+        assert torch.equal(single.cot_tokens[0], cot)
+        error = _position_error(single.xyz[0], pred.xyz[row])
+        logger.info(
+            f"row {row} (offset {offsets[row]}) vs its one-sample run: "
+            f"bit-identical actions {torch.equal(single.actions[0], pred.actions[row])}, "
+            f"actions PCC {pcc(single.actions[0], pred.actions[row]) * 100:.6f} %, "
+            f"max position error {error.max():.6f} m at waypoint {int(error.argmax())}"
+        )
+        assert_quality(single.actions[0], pred.actions[row], pcc=PCC, ccc=PCC)
+        assert (
+            error.max() < ROWS_POSITION_BOUND_M
+        ), f"row {row}: max position error {error.max():.4f} m >= {ROWS_POSITION_BOUND_M} m"
