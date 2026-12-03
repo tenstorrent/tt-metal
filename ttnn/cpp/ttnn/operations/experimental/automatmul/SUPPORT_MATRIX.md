@@ -17,7 +17,7 @@ QB2 demo on main; 2026-12-01, about 124 rows, +-2). Tests are in `tests/ttnn/uni
 ## Validation
 
 * QB2 (TTOP qb2-120-p04t03, branch tcheda/automatmul-io built in tree on main 21a3626, 2026-12-02; job run-20261202T031839-309a80): test_automatmul_io 421 passed; raw 110 / 1 skipped; l1s 81 / 2 skipped; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 170 / 2 skipped (incl. the uneven DRAM-sharded weight cases). 1378 passed, 0 failed. (io / raw / l1s / epi / act ran on 1ed7b27f108's build; the later files on 55d44071a1e's, which adds only the uneven-shard wrap.)
-* QB2 test_automatmul_ccl in one pytest process: 25 passed, then a segfault in test_matmul_reduce_scatter[op=down-S=1024-priced] (inside the collective entry). The release protocol runs ccl one process per case (cpp-op run_suite_c4.sh); that run is queued.
+* QB2 test_automatmul_ccl, one process per case (the release protocol; job run-20261202T061242-525a4b, qb2-120-p04t03, reset first): 49 / 49 passed. In one pytest process (job run-20261202T031839-309a80): 25 passed, then a segfault inside matmul_reduce_scatter at test_matmul_reduce_scatter[op=down-S=1024-priced]; open (IO_HANDOVER.md).
 * BH Galaxy chip (TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): io 421; l1s 81 / 2 skipped; raw 110 / 1; epi 118; act 127; act_fast 241; 1d 82; l1room 11; mlp 17; test_automatmul 163 / 2 skipped / 1 deselected (GLX-11). 1371 passed, 0 failed.
 * test_automatmul_kargs (device-free, TTOP sandbox, this branch): AMM_KARGS_QUICK=1 7 passed (51 min); full sweep 7 passed (90 min, --timeout=14400: with --timeout=3600 its module planning fixture timed out on the loaded sandbox, 7 errors, all 'Timeout >3600 s', none an assertion).
 
@@ -62,18 +62,18 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | L1 width-sharded, non-rectangular core set | **native** | as L1 width-sharded (ranges in order) | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_nonrect-*]` |
 | L1 height-sharded | **native** | as L1 width-sharded | L1S_GATHER / conversion route | - | native | 2 | `test_automatmul_io.py::test_io_placement[*-l1_hs-*]` |
 | L1 block-sharded, ROW_MAJOR | **native** | as L1 width-sharded (bounding box of the grid) | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_bs-*]` |
-| L1 block-sharded, COL_MAJOR | **converted** | to_memory_config -> L1 interleaved (DRAM if L1 is full) | BANDS / 1D / 2D / ROWS | GLX M=32 2560x4096: +1.72; GLX M=32 4096x2048: +2.31; GLX M=512 2560x4096: +8.59; GLX M=128 2048x3072: +2.69 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
-| L1 sharded with a spec the gather does not address (ND shard spec, more shards than cores) | **converted** | to_memory_config -> L1 interleaved | BANDS / 1D / 2D / ROWS | GLX M=32 2560x4096: +1.72; GLX M=32 4096x2048: +2.31; GLX M=512 2560x4096: +8.59; GLX M=128 2048x3072: +2.69 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*] (same path)` |
-| DRAM width-sharded | **converted** | to_memory_config -> DRAM interleaved | BANDS / 1D / 2D / ROWS | GLX M=32 2560x4096: +4.37; GLX M=32 4096x2048: +5.91; GLX M=512 2560x4096: +15.0; GLX M=128 2048x3072: +7.28 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_ws-*]` |
-| DRAM height-sharded | **converted** | to_memory_config -> DRAM interleaved | BANDS / 1D / 2D / ROWS | GLX M=32 2560x4096: +4.37; GLX M=32 4096x2048: +5.91; GLX M=512 2560x4096: +15.0; GLX M=128 2048x3072: +7.28 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_hs-*]` |
+| L1 block-sharded, COL_MAJOR | **converted** | to_memory_config -> L1 interleaved (DRAM if L1 is full) | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +1.83; QB2 M=32 4096x2048: +2.32; QB2 M=512 2560x4096: +7.83; QB2 M=128 2048x3072: -2.8; GLX M=32 2560x4096: +1.72; GLX M=32 4096x2048: +2.31; GLX M=512 2560x4096: +8.59; GLX M=128 2048x3072: +2.69 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
+| L1 sharded with a spec the gather does not address (ND shard spec, more shards than cores) | **converted** | to_memory_config -> L1 interleaved | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +1.83; QB2 M=32 4096x2048: +2.32; QB2 M=512 2560x4096: +7.83; QB2 M=128 2048x3072: -2.8; GLX M=32 2560x4096: +1.72; GLX M=32 4096x2048: +2.31; GLX M=512 2560x4096: +8.59; GLX M=128 2048x3072: +2.69 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*] (same path)` |
+| DRAM width-sharded | **converted** | to_memory_config -> DRAM interleaved | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +4.6; QB2 M=32 4096x2048: +5.62; QB2 M=512 2560x4096: +12.1; QB2 M=128 2048x3072: +6.41; GLX M=32 2560x4096: +4.37; GLX M=32 4096x2048: +5.91; GLX M=512 2560x4096: +15.0; GLX M=128 2048x3072: +7.28 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_ws-*]` |
+| DRAM height-sharded | **converted** | to_memory_config -> DRAM interleaved | BANDS / 1D / 2D / ROWS | QB2 M=32 2560x4096: +4.6; QB2 M=32 4096x2048: +5.62; QB2 M=512 2560x4096: +12.1; QB2 M=128 2048x3072: +6.41; GLX M=32 2560x4096: +4.37; GLX M=32 4096x2048: +5.91; GLX M=512 2560x4096: +15.0; GLX M=128 2048x3072: +7.28 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_hs-*]` |
 | DRAM block-sharded | **refused** | ttnn cannot create it ("We don't support DRAM block sharding") | - | - | refused | - | `-` |
 | bfloat16 | **native** | read in place | any | - | native | 103 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
-| bfloat8_b | **converted** | typecast -> bfloat16 (same values: bf8 converts exactly) | any | GLX M=32 2560x4096: +4.67; GLX M=32 4096x2048: +9.66; GLX M=512 2560x4096: +12.97; GLX M=128 2048x3072: +12.31 | refused (ValueError) | 17 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
-| bfloat4_b | **converted** | typecast -> bfloat16 (exact) | any | GLX M=32 2560x4096: +4.67; GLX M=32 4096x2048: +9.66; GLX M=512 2560x4096: +12.97; GLX M=128 2048x3072: +12.31 | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
-| float32 | **converted** | typecast -> bfloat16 (rounds the mantissa to 8 bits; tt-metal's fp32 in0 unpacks as tf32) | any | GLX M=32 2560x4096: +4.87; GLX M=32 4096x2048: +10.9; GLX M=512 2560x4096: +20.26; GLX M=128 2048x3072: +15.15 | refused (ValueError) | 4 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
+| bfloat8_b | **converted** | typecast -> bfloat16 (same values: bf8 converts exactly) | any | QB2 M=32 2560x4096: +4.73; QB2 M=32 4096x2048: +10.69; QB2 M=512 2560x4096: +13.31; QB2 M=128 2048x3072: +11.11; GLX M=32 2560x4096: +4.67; GLX M=32 4096x2048: +9.66; GLX M=512 2560x4096: +12.97; GLX M=128 2048x3072: +12.31 | refused (ValueError) | 17 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
+| bfloat4_b | **converted** | typecast -> bfloat16 (exact) | any | QB2 M=32 2560x4096: +4.73; QB2 M=32 4096x2048: +10.69; QB2 M=512 2560x4096: +13.31; QB2 M=128 2048x3072: +11.11; GLX M=32 2560x4096: +4.67; GLX M=32 4096x2048: +9.66; GLX M=512 2560x4096: +12.97; GLX M=128 2048x3072: +12.31 | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
+| float32 | **converted** | typecast -> bfloat16 (rounds the mantissa to 8 bits; tt-metal's fp32 in0 unpacks as tf32) | any | QB2 M=32 2560x4096: +4.9; QB2 M=32 4096x2048: +11.69; QB2 M=512 2560x4096: +22.61; QB2 M=128 2048x3072: +13.51; GLX M=32 2560x4096: +4.87; GLX M=32 4096x2048: +10.9; GLX M=512 2560x4096: +20.26; GLX M=128 2048x3072: +15.15 | refused (ValueError) | 4 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
 | int / uint dtypes | **refused** | ValueError: input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32 | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | TILE | **native** | read in place | any | - | native | 124 | `test_automatmul_io.py::test_io_placement` |
-| ROW_MAJOR | **converted** | to_layout -> TILE (sharded: to interleaved first) | any | GLX M=32 2560x4096: +15.72; GLX M=32 4096x2048: +16.28; GLX M=512 2560x4096: +48.94; GLX M=128 2048x3072: +28.2 | refused (ValueError) | - | `test_automatmul_io.py::test_io_row_major_input` |
+| ROW_MAJOR | **converted** | to_layout -> TILE (sharded: to interleaved first) | any | QB2 M=32 2560x4096: +15.87; QB2 M=32 4096x2048: +16.49; QB2 M=512 2560x4096: +47.9; QB2 M=128 2048x3072: +27.72; GLX M=32 2560x4096: +15.72; GLX M=32 4096x2048: +16.28; GLX M=512 2560x4096: +48.94; GLX M=128 2048x3072: +28.2 | refused (ValueError) | - | `test_automatmul_io.py::test_io_row_major_input` |
 | 32x32 tiles | **native** | read in place | any | - | native | 124 | `test_automatmul_io.py::test_io_tiles[tile0-32-True]` |
 | 16x32 / 8x32 tiles, M <= 32, no batch | **native** | BANDS tiny-tile plans (16x32 without a plan: converted to 32x32; 8x32 without a plan: refused) | BANDS P=1 | - | native (M <= 32) | - | `test_automatmul_io.py::test_io_tiles[tile1-16-True]` |
 | 16x32 tiles, M > 32 or batched | **converted** | to_layout -> ROW_MAJOR -> TILE 32x32 | any | see 'Costs' | refused (tiny tiles above M = 32) | - | `test_automatmul_io.py::test_io_tiles[*-16, 32-64-converted]` |
@@ -81,11 +81,11 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | tile width != 32 (32x16, ...) | **refused** | ValueError: tile width must be 32 (ttnn's device untilize is wrong for 32x16 tiles, measured) | - | - | refused | - | `test_automatmul_io.py::test_io_tiles[*-32, 16-32-refused]` |
 | rank 2 [M, K] | **native** | read in place | any | - | native | 1 | `test_automatmul_io.py::test_io_rank_batch[64x1024-*]` |
 | rank 3 [1, M, K] | **native** | read in place | any | - | native | 12 | `test_automatmul_io.py::test_io_rank_batch[1x64x1024-*]` |
-| leading dims > 1 against one weight ([1, B, M, K], [B, 1, M, K], rank 5; ttnn's fuse_batch) | **native** | folded into M as a view of the same buffer (each batch's padded tile rows ride along) | any (M = B x padded M) | GLX M=32 2560x4096: +1.4; GLX M=32 4096x2048: +1.13; GLX M=512 2560x4096: +0.63; GLX M=128 2048x3072: +0.44 | refused (leading dims must be 1) | 18 | `test_automatmul_io.py::test_io_rank_batch` |
+| leading dims > 1 against one weight ([1, B, M, K], [B, 1, M, K], rank 5; ttnn's fuse_batch) | **native** | folded into M as a view of the same buffer (each batch's padded tile rows ride along) | any (M = B x padded M) | QB2 M=32 2560x4096: +1.44; QB2 M=32 4096x2048: +1.13; QB2 M=512 2560x4096: -0.34; QB2 M=128 2048x3072: -0.27; GLX M=32 2560x4096: +1.4; GLX M=32 4096x2048: +1.13; GLX M=512 2560x4096: +0.63; GLX M=128 2048x3072: +0.44 | refused (leading dims must be 1) | 18 | `test_automatmul_io.py::test_io_rank_batch` |
 | batched and L1 sharded | **native** | the view keeps the shard spec of the folded [B Mp, K] rows | L1S_GATHER / conversion route | 0 (view) | refused (leading dims must be 1) | 2 | `test_automatmul_io.py::test_io_batch_sharded` |
 | rank 1 | **refused** | ValueError: input must be [..., M, K] | - | - | refused | - | `-` |
 | M not a multiple of 32 (1, 7, 33, 100, 1000) | **native** | padded tile rows computed and dropped | any | - | native | 40 | `test_automatmul_io.py::test_io_unaligned_mn` |
-| transpose_a=True | **converted** | ttnn.transpose(-2, -1) into interleaved | any | GLX M=32 2560x4096: +4.83; GLX M=32 4096x2048: +6.29; GLX M=512 2560x4096: +13.28; GLX M=128 2048x3072: +7.77 | refused (no argument) | - | `test_automatmul_io.py::test_io_transpose_a` |
+| transpose_a=True | **converted** | ttnn.transpose(-2, -1) into interleaved | any | QB2 M=32 2560x4096: +4.77; QB2 M=32 4096x2048: +5.91; QB2 M=512 2560x4096: +12.65; QB2 M=128 2048x3072: +6.92; GLX M=32 2560x4096: +4.83; GLX M=32 4096x2048: +6.29; GLX M=512 2560x4096: +13.28; GLX M=128 2048x3072: +7.77 | refused (no argument) | - | `test_automatmul_io.py::test_io_transpose_a` |
 
 ### Weight (in1)
 
@@ -114,19 +114,19 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | L1 width-sharded, odd grid, uneven last shard | **native** | as width-sharded | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_ws_odd-*]` |
 | L1 height-sharded, explicit spec | **native** | as width-sharded | L1S_GATHER / conversion route | - | native | 2 | `test_automatmul_io.py::test_io_placement[*-l1_hs-*]` |
 | L1 block-sharded ROW_MAJOR, explicit spec | **native** | as width-sharded | L1S_GATHER / conversion route | - | native | - | `test_automatmul_io.py::test_io_placement[*-l1_bs-*]` |
-| L1 block-sharded COL_MAJOR (or a spec the writers do not address) | **converted** | written L1 interleaved, then to_memory_config | any | GLX M=32 2560x4096: +3.34; GLX M=32 4096x2048: +2.49; GLX M=512 2560x4096: +18.17; GLX M=128 2048x3072: +3.31 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
+| L1 block-sharded COL_MAJOR (or a spec the writers do not address) | **converted** | written L1 interleaved, then to_memory_config | any | QB2 M=32 2560x4096: +3.32; QB2 M=32 4096x2048: +2.33; QB2 M=512 2560x4096: +16.3; QB2 M=128 2048x3072: +5.81; GLX M=32 2560x4096: +3.34; GLX M=32 4096x2048: +2.49; GLX M=512 2560x4096: +18.17; GLX M=128 2048x3072: +3.31 | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_placement[*-l1_bs_cm-*]` |
 | L1 height / block-sharded without a shard spec | **refused** | ValueError: needs a shard spec (only width-sharded is derived) | - | - | refused (TT_FATAL) | - | `test_automatmul_io.py::test_io_refusals` |
-| DRAM width / height-sharded | **converted** | written DRAM interleaved, then to_memory_config | any | GLX M=32 2560x4096: +3.85; GLX M=32 4096x2048: +2.83; GLX M=512 2560x4096: +43.17; GLX M=128 2048x3072: +9.56 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_ws-*]` |
+| DRAM width / height-sharded | **converted** | written DRAM interleaved, then to_memory_config | any | QB2 M=32 2560x4096: +3.87; QB2 M=32 4096x2048: +2.64; QB2 M=512 2560x4096: +42.52; QB2 M=128 2048x3072: +8.6; GLX M=32 2560x4096: +3.85; GLX M=32 4096x2048: +2.83; GLX M=512 2560x4096: +43.17; GLX M=128 2048x3072: +9.56 | refused (ValueError) | - | `test_automatmul_io.py::test_io_placement[*-dram_ws-*]` |
 | DRAM block-sharded | **refused** | ValueError (ttnn does not support DRAM block sharding) | - | - | refused | - | `-` |
 | bfloat16 | **native** | packed by the kernels | any | - | native | 90 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
-| float32 | **native** | the fp32 accumulator packed as is | any | GLX M=32 2560x4096: +1.08; GLX M=32 4096x2048: +0.31; GLX M=512 2560x4096: +12.48; GLX M=128 2048x3072: +0.51 | native | 3 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
-| bfloat8_b | **converted** | bf16 from the kernels, then typecast (sharded / DRAM-sharded: to_memory_config with the dtype) | any | GLX M=32 2560x4096: +2.12; GLX M=32 4096x2048: +1.64; GLX M=512 2560x4096: +16.13; GLX M=128 2048x3072: +4.84 | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
-| bfloat4_b | **converted** | as bfloat8_b | any | GLX M=32 2560x4096: +2.36; GLX M=32 4096x2048: +1.65; GLX M=512 2560x4096: +13.87; GLX M=128 2048x3072: +3.81 | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
+| float32 | **native** | the fp32 accumulator packed as is | any | QB2 M=32 2560x4096: +1.18; QB2 M=32 4096x2048: +0.28; QB2 M=512 2560x4096: +13.42; QB2 M=128 2048x3072: -0.2; GLX M=32 2560x4096: +1.08; GLX M=32 4096x2048: +0.31; GLX M=512 2560x4096: +12.48; GLX M=128 2048x3072: +0.51 | native | 3 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
+| bfloat8_b | **converted** | bf16 from the kernels, then typecast (sharded / DRAM-sharded: to_memory_config with the dtype) | any | QB2 M=32 2560x4096: +2.49; QB2 M=32 4096x2048: +1.66; QB2 M=512 2560x4096: +15.28; QB2 M=128 2048x3072: +4.29; GLX M=32 2560x4096: +2.12; GLX M=32 4096x2048: +1.64; GLX M=512 2560x4096: +16.13; GLX M=128 2048x3072: +4.84 | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
+| bfloat4_b | **converted** | as bfloat8_b | any | QB2 M=32 2560x4096: +2.46; QB2 M=32 4096x2048: +1.64; QB2 M=512 2560x4096: +12.66; QB2 M=128 2048x3072: +4.03; GLX M=32 2560x4096: +2.36; GLX M=32 4096x2048: +1.65; GLX M=512 2560x4096: +13.87; GLX M=128 2048x3072: +3.81 | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
 | dtype=None | **native** | the input's dtype, as ttnn.matmul (bf16 in -> bf16; bf8 in -> bf8, converted) | any | - | bf16 always | 40 | `test_automatmul_io.py::test_io_dtypes[*-None-*]` |
 | ROW_MAJOR (program_config.untilize_out) | **converted** | to_layout after the call (Python) | any | see 'Costs' | ignored (no argument) | 2 | `-` |
 | output_tile | **native** | the input's tile height x 32; any other output_tile refused (ValueError) | any | - | no argument | 7 | `test_automatmul_io.py::test_io_refusals` |
 | output_tensor = the default output's spec | **native** | written in place | any | - | native | - | `test_automatmul_io.py::test_io_output_tensor[native]` |
-| output_tensor of another dtype / placement / layout | **converted** | computed, then copy into it | any | GLX M=32 2560x4096: +2.44; GLX M=32 4096x2048: +1.96; GLX M=512 2560x4096: +16.15; GLX M=128 2048x3072: +4.08 | refused (ValueError) | - | `test_automatmul_io.py::test_io_output_tensor` |
+| output_tensor of another dtype / placement / layout | **converted** | computed, then copy into it | any | QB2 M=32 2560x4096: +2.47; QB2 M=32 4096x2048: +1.9; QB2 M=512 2560x4096: +15.75; QB2 M=128 2048x3072: +4.28; GLX M=32 2560x4096: +2.44; GLX M=32 4096x2048: +1.96; GLX M=512 2560x4096: +16.15; GLX M=128 2048x3072: +4.08 | refused (ValueError) | - | `test_automatmul_io.py::test_io_output_tensor` |
 
 ### Arguments
 
@@ -134,7 +134,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 |---|---|---|---|---|---|---|---|
 | activation= / program_config.fused_activation: relu, silu, gelu, gelu_tanh, tanh, sigmoid, relu6, hardsigmoid, hardtanh | **native** | fused in the pack (SFPU form H / packer ReLU) | any | - | native (activation=; program_config not accepted) | 13 | `test_automatmul_act.py; test_automatmul_io.py::test_io_program_config` |
 | SwiGLU on a paired weight | **native** | fused pair fold | any | - | native | 2 | `test_automatmul_epi.py` |
-| bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **converted** | ttnn.add after the matmul, with the activation as its post-activation (act(a W + b)) | any | GLX M=32 2560x4096: +3.57; GLX M=32 4096x2048: +2.59; GLX M=512 2560x4096: +22.85; GLX M=128 2048x3072: +6.07 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias` |
+| bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **converted** | ttnn.add after the matmul, with the activation as its post-activation (act(a W + b)) | any | QB2 M=32 2560x4096: +3.52; QB2 M=32 4096x2048: +2.28; QB2 M=512 2560x4096: +21.8; QB2 M=128 2048x3072: +4.88; GLX M=32 2560x4096: +3.57; GLX M=32 4096x2048: +2.59; GLX M=512 2560x4096: +22.85; GLX M=128 2048x3072: +6.07 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias` |
 | bias with activation='swiglu' | **refused** | ValueError | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32 accumulation always; the rest are the planner's choice | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config` |
 | program_config (1D / 2D / DRAMSharded / ...), core_grid | **native** | accepted and ignored except fused_activation and untilize_out (automatmul plans the grid) | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |
@@ -192,83 +192,95 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 
 ## Costs
 
-Traced device time per call (one call captured, 50 replays, us), bf8 HiFi2 weight. Costs measured on a BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0, 2026-12-02); the QB2 cost bench is queued. ttnn.linear: the same input / output configuration, program_config None, the plain ttnn weight (DRAM interleaved), HiFi2 fp32 accumulation; an error there is a configuration ttnn.linear itself refuses.
+Traced device time per call (one call captured, 50 replays, us), bf8 HiFi2 weight. QB2: TTOP qb2-120-p04t03 die 0 (job run-20261202T061242-525a4b); GLX: a BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0); 2026-12-02. ttnn.linear: the same input / output configuration, program_config None, the plain ttnn weight (DRAM interleaved), HiFi2 fp32 accumulation; an error there is a configuration ttnn.linear itself refuses.
 
-| cell | M x K x N | GLX automatmul | GLX conversion | GLX ttnn.linear |
-|---|---|---|---|---|
-| in_l1_reshard | 32 x 2560 x 4096 | 30.3 | +1.7 | 138.8 |
-| out_reshard | 32 x 2560 x 4096 | 31.9 | +3.3 | refused |
-| out_copy | 32 x 2560 x 4096 | 31.0 | +2.4 | 59.0 |
-| native | 32 x 2560 x 4096 | 28.6 | - | 60.0 |
-| in_bf8 | 32 x 2560 x 4096 | 33.2 | +4.7 | 59.1 |
-| in_fp32 | 32 x 2560 x 4096 | 33.4 | +4.9 | 63.9 |
-| in_row_major | 32 x 2560 x 4096 | 44.3 | +15.7 | refused |
-| in_dram_ws | 32 x 2560 x 4096 | 32.9 | +4.4 | refused |
-| in_batch4 | 32 x 2560 x 4096 | 30.0 | +1.4 | 104.9 |
-| in_transpose_a | 32 x 2560 x 4096 | 33.4 | +4.8 | 59.8 |
-| out_bf8 | 32 x 2560 x 4096 | 30.7 | +2.1 | 59.1 |
-| out_bf4 | 32 x 2560 x 4096 | 30.9 | +2.4 | 58.7 |
-| out_fp32 | 32 x 2560 x 4096 | 29.6 | +1.1 | 61.5 |
-| out_dram_ws | 32 x 2560 x 4096 | 32.4 | +3.8 | refused |
-| bias | 32 x 2560 x 4096 | 32.1 | +3.6 | 59.7 |
-| bias_silu | 32 x 2560 x 4096 | 33.5 | +4.9 | 63.3 |
-| bf8_in_bias_bf8_out | 32 x 2560 x 4096 | 38.9 | +10.4 | 57.6 |
-| in_l1_reshard | 32 x 4096 x 2048 | 26.2 | +2.3 | 109.3 |
-| out_reshard | 32 x 4096 x 2048 | 26.4 | +2.5 | refused |
-| out_copy | 32 x 4096 x 2048 | 25.9 | +2.0 | 84.4 |
-| native | 32 x 4096 x 2048 | 23.9 | - | 84.8 |
-| in_bf8 | 32 x 4096 x 2048 | 33.6 | +9.7 | 82.6 |
-| in_fp32 | 32 x 4096 x 2048 | 34.8 | +10.9 | 92.0 |
-| in_row_major | 32 x 4096 x 2048 | 40.2 | +16.3 | refused |
-| in_dram_ws | 32 x 4096 x 2048 | 29.8 | +5.9 | refused |
-| in_batch4 | 32 x 4096 x 2048 | 25.0 | +1.1 | 156.1 |
-| in_transpose_a | 32 x 4096 x 2048 | 30.2 | +6.3 | 85.1 |
-| out_bf8 | 32 x 4096 x 2048 | 25.5 | +1.6 | 84.3 |
-| out_bf4 | 32 x 4096 x 2048 | 25.6 | +1.6 | 84.2 |
-| out_fp32 | 32 x 4096 x 2048 | 24.2 | +0.3 | 86.4 |
-| out_dram_ws | 32 x 4096 x 2048 | 26.7 | +2.8 | refused |
-| bias | 32 x 4096 x 2048 | 26.5 | +2.6 | 85.7 |
-| bias_silu | 32 x 4096 x 2048 | 27.3 | +3.4 | 88.2 |
-| bf8_in_bias_bf8_out | 32 x 4096 x 2048 | 38.0 | +14.1 | 82.2 |
-| in_l1_reshard | 512 x 2560 x 4096 | 78.1 | +8.6 | 648.9 |
-| out_reshard | 512 x 2560 x 4096 | 87.7 | +18.2 | refused |
-| out_copy | 512 x 2560 x 4096 | 85.6 | +16.2 | 127.3 |
-| native | 512 x 2560 x 4096 | 69.5 | - | 135.5 |
-| in_bf8 | 512 x 2560 x 4096 | 82.5 | +13.0 | 135.1 |
-| in_fp32 | 512 x 2560 x 4096 | 89.7 | +20.3 | 138.7 |
-| in_row_major | 512 x 2560 x 4096 | 118.4 | +48.9 | refused |
-| in_dram_ws | 512 x 2560 x 4096 | 84.5 | +15.0 | refused |
-| in_batch4 | 512 x 2560 x 4096 | 70.1 | +0.6 | 268.5 |
-| in_transpose_a | 512 x 2560 x 4096 | 82.8 | +13.3 | 152.0 |
-| out_bf8 | 512 x 2560 x 4096 | 85.6 | +16.1 | 128.0 |
-| out_bf4 | 512 x 2560 x 4096 | 83.4 | +13.9 | 123.1 |
-| out_fp32 | 512 x 2560 x 4096 | 82.0 | +12.5 | 153.0 |
-| out_dram_ws | 512 x 2560 x 4096 | 112.7 | +43.2 | refused |
-| bias | 512 x 2560 x 4096 | 92.3 | +22.9 | 135.8 |
-| bias_silu | 512 x 2560 x 4096 | 94.3 | +24.8 | 162.3 |
-| bf8_in_bias_bf8_out | 512 x 2560 x 4096 | 120.0 | +50.5 | 126.0 |
-| in_l1_reshard | 128 x 2048 x 3072 | 29.7 | +2.7 | 117.5 |
-| out_reshard | 128 x 2048 x 3072 | 30.4 | +3.3 | refused |
-| out_copy | 128 x 2048 x 3072 | 31.1 | +4.1 | 66.9 |
-| native | 128 x 2048 x 3072 | 27.0 | - | 69.3 |
-| in_bf8 | 128 x 2048 x 3072 | 39.4 | +12.3 | 63.2 |
-| in_fp32 | 128 x 2048 x 3072 | 42.2 | +15.2 | 82.4 |
-| in_row_major | 128 x 2048 x 3072 | 55.2 | +28.2 | refused |
-| in_dram_ws | 128 x 2048 x 3072 | 34.3 | +7.3 | refused |
-| in_batch4 | 128 x 2048 x 3072 | 27.5 | +0.4 | 189.2 |
-| in_transpose_a | 128 x 2048 x 3072 | 34.8 | +7.8 | 68.1 |
-| out_bf8 | 128 x 2048 x 3072 | 31.9 | +4.8 | 66.9 |
-| out_bf4 | 128 x 2048 x 3072 | 30.8 | +3.8 | 66.5 |
-| out_fp32 | 128 x 2048 x 3072 | 27.6 | +0.5 | 73.4 |
-| out_dram_ws | 128 x 2048 x 3072 | 36.6 | +9.6 | refused |
-| bias | 128 x 2048 x 3072 | 33.1 | +6.1 | 68.8 |
-| bias_silu | 128 x 2048 x 3072 | 34.0 | +7.0 | 74.2 |
-| bf8_in_bias_bf8_out | 128 x 2048 x 3072 | 48.7 | +21.7 | 61.1 |
+| cell | M x K x N | QB2 automatmul | QB2 conversion | QB2 ttnn.linear | GLX automatmul | GLX conversion | GLX ttnn.linear |
+|---|---|---|---|---|---|---|---|
+| in_l1_reshard | 32 x 2560 x 4096 | 29.8 | +1.8 | 137.8 | 30.3 | +1.7 | 138.8 |
+| out_reshard | 32 x 2560 x 4096 | 31.3 | +3.3 | refused | 31.9 | +3.3 | refused |
+| out_copy | 32 x 2560 x 4096 | 30.5 | +2.5 | 59.2 | 31.0 | +2.4 | 59.0 |
+| native | 32 x 2560 x 4096 | 28.0 | - | 59.8 | 28.6 | - | 60.0 |
+| in_bf8 | 32 x 2560 x 4096 | 32.7 | +4.7 | 58.3 | 33.2 | +4.7 | 59.1 |
+| in_fp32 | 32 x 2560 x 4096 | 32.9 | +4.9 | 63.4 | 33.4 | +4.9 | 63.9 |
+| in_row_major | 32 x 2560 x 4096 | 43.9 | +15.9 | refused | 44.3 | +15.7 | refused |
+| in_dram_ws | 32 x 2560 x 4096 | 32.6 | +4.6 | refused | 32.9 | +4.4 | refused |
+| in_batch4 | 32 x 2560 x 4096 | 29.5 | +1.4 | 104.9 | 30.0 | +1.4 | 104.9 |
+| in_transpose_a | 32 x 2560 x 4096 | 32.8 | +4.8 | 60.1 | 33.4 | +4.8 | 59.8 |
+| out_bf8 | 32 x 2560 x 4096 | 30.5 | +2.5 | 59.1 | 30.7 | +2.1 | 59.1 |
+| out_bf4 | 32 x 2560 x 4096 | 30.5 | +2.5 | 58.7 | 30.9 | +2.4 | 58.7 |
+| out_fp32 | 32 x 2560 x 4096 | 29.2 | +1.2 | 61.5 | 29.6 | +1.1 | 61.5 |
+| out_dram_ws | 32 x 2560 x 4096 | 31.9 | +3.9 | refused | 32.4 | +3.8 | refused |
+| bias | 32 x 2560 x 4096 | 31.5 | +3.5 | 59.7 | 32.1 | +3.6 | 59.7 |
+| bias_silu | 32 x 2560 x 4096 | 32.7 | +4.7 | 63.2 | 33.5 | +4.9 | 63.3 |
+| bf8_in_bias_bf8_out | 32 x 2560 x 4096 | 38.3 | +10.3 | 57.5 | 38.9 | +10.4 | 57.6 |
+| in_l1_reshard | 32 x 4096 x 2048 | 26.0 | +2.3 | 108.6 | 26.2 | +2.3 | 109.3 |
+| out_reshard | 32 x 4096 x 2048 | 26.0 | +2.3 | refused | 26.4 | +2.5 | refused |
+| out_copy | 32 x 4096 x 2048 | 25.6 | +1.9 | 84.4 | 25.9 | +2.0 | 84.4 |
+| native | 32 x 4096 x 2048 | 23.7 | - | 84.8 | 23.9 | - | 84.8 |
+| in_bf8 | 32 x 4096 x 2048 | 34.3 | +10.7 | 82.4 | 33.6 | +9.7 | 82.6 |
+| in_fp32 | 32 x 4096 x 2048 | 35.3 | +11.7 | 91.0 | 34.8 | +10.9 | 92.0 |
+| in_row_major | 32 x 4096 x 2048 | 40.1 | +16.5 | refused | 40.2 | +16.3 | refused |
+| in_dram_ws | 32 x 4096 x 2048 | 29.3 | +5.6 | refused | 29.8 | +5.9 | refused |
+| in_batch4 | 32 x 4096 x 2048 | 24.8 | +1.1 | 155.1 | 25.0 | +1.1 | 156.1 |
+| in_transpose_a | 32 x 4096 x 2048 | 29.6 | +5.9 | 85.0 | 30.2 | +6.3 | 85.1 |
+| out_bf8 | 32 x 4096 x 2048 | 25.3 | +1.7 | 84.3 | 25.5 | +1.6 | 84.3 |
+| out_bf4 | 32 x 4096 x 2048 | 25.3 | +1.6 | 84.2 | 25.6 | +1.6 | 84.2 |
+| out_fp32 | 32 x 4096 x 2048 | 23.9 | +0.3 | 85.6 | 24.2 | +0.3 | 86.4 |
+| out_dram_ws | 32 x 4096 x 2048 | 26.3 | +2.6 | refused | 26.7 | +2.8 | refused |
+| bias | 32 x 4096 x 2048 | 25.9 | +2.3 | 84.8 | 26.5 | +2.6 | 85.7 |
+| bias_silu | 32 x 4096 x 2048 | 26.9 | +3.2 | 88.1 | 27.3 | +3.4 | 88.2 |
+| bf8_in_bias_bf8_out | 32 x 4096 x 2048 | 38.2 | +14.5 | 82.1 | 38.0 | +14.1 | 82.2 |
+| in_l1_reshard | 512 x 2560 x 4096 | 80.5 | +7.8 | 648.3 | 78.1 | +8.6 | 648.9 |
+| out_reshard | 512 x 2560 x 4096 | 89.0 | +16.3 | refused | 87.7 | +18.2 | refused |
+| out_copy | 512 x 2560 x 4096 | 88.5 | +15.8 | 127.0 | 85.6 | +16.2 | 127.3 |
+| native | 512 x 2560 x 4096 | 72.7 | - | 134.6 | 69.5 | - | 135.5 |
+| in_bf8 | 512 x 2560 x 4096 | 86.0 | +13.3 | 132.3 | 82.5 | +13.0 | 135.1 |
+| in_fp32 | 512 x 2560 x 4096 | 95.3 | +22.6 | 140.5 | 89.7 | +20.3 | 138.7 |
+| in_row_major | 512 x 2560 x 4096 | 120.6 | +47.9 | refused | 118.4 | +48.9 | refused |
+| in_dram_ws | 512 x 2560 x 4096 | 84.8 | +12.1 | refused | 84.5 | +15.0 | refused |
+| in_batch4 | 512 x 2560 x 4096 | 72.4 | -0.3 | 269.0 | 70.1 | +0.6 | 268.5 |
+| in_transpose_a | 512 x 2560 x 4096 | 85.3 | +12.6 | 149.9 | 82.8 | +13.3 | 152.0 |
+| out_bf8 | 512 x 2560 x 4096 | 88.0 | +15.3 | 127.4 | 85.6 | +16.1 | 128.0 |
+| out_bf4 | 512 x 2560 x 4096 | 85.4 | +12.7 | 123.2 | 83.4 | +13.9 | 123.1 |
+| out_fp32 | 512 x 2560 x 4096 | 86.1 | +13.4 | 152.5 | 82.0 | +12.5 | 153.0 |
+| out_dram_ws | 512 x 2560 x 4096 | 115.2 | +42.5 | refused | 112.7 | +43.2 | refused |
+| bias | 512 x 2560 x 4096 | 94.5 | +21.8 | 136.2 | 92.3 | +22.9 | 135.8 |
+| bias_silu | 512 x 2560 x 4096 | 94.0 | +21.3 | 163.7 | 94.3 | +24.8 | 162.3 |
+| bf8_in_bias_bf8_out | 512 x 2560 x 4096 | 123.3 | +50.6 | 125.1 | 120.0 | +50.5 | 126.0 |
+| in_l1_reshard | 128 x 2048 x 3072 | 24.6 | -2.8 | 116.5 | 29.7 | +2.7 | 117.5 |
+| out_reshard | 128 x 2048 x 3072 | 33.2 | +5.8 | refused | 30.4 | +3.3 | refused |
+| out_copy | 128 x 2048 x 3072 | 31.6 | +4.3 | 70.6 | 31.1 | +4.1 | 66.9 |
+| native | 128 x 2048 x 3072 | 27.4 | - | 72.6 | 27.0 | - | 69.3 |
+| in_bf8 | 128 x 2048 x 3072 | 38.5 | +11.1 | 66.6 | 39.4 | +12.3 | 63.2 |
+| in_fp32 | 128 x 2048 x 3072 | 40.9 | +13.5 | 85.8 | 42.2 | +15.2 | 82.4 |
+| in_row_major | 128 x 2048 x 3072 | 55.1 | +27.7 | refused | 55.2 | +28.2 | refused |
+| in_dram_ws | 128 x 2048 x 3072 | 33.8 | +6.4 | refused | 34.3 | +7.3 | refused |
+| in_batch4 | 128 x 2048 x 3072 | 27.1 | -0.3 | 192.5 | 27.5 | +0.4 | 189.2 |
+| in_transpose_a | 128 x 2048 x 3072 | 34.3 | +6.9 | 71.6 | 34.8 | +7.8 | 68.1 |
+| out_bf8 | 128 x 2048 x 3072 | 31.6 | +4.3 | 70.6 | 31.9 | +4.8 | 66.9 |
+| out_bf4 | 128 x 2048 x 3072 | 31.4 | +4.0 | 69.4 | 30.8 | +3.8 | 66.5 |
+| out_fp32 | 128 x 2048 x 3072 | 27.2 | -0.2 | 76.9 | 27.6 | +0.5 | 73.4 |
+| out_dram_ws | 128 x 2048 x 3072 | 36.0 | +8.6 | refused | 36.6 | +9.6 | refused |
+| bias | 128 x 2048 x 3072 | 32.2 | +4.9 | 72.5 | 33.1 | +6.1 | 68.8 |
+| bias_silu | 128 x 2048 x 3072 | 33.2 | +5.8 | 78.9 | 34.0 | +7.0 | 74.2 |
+| bf8_in_bias_bf8_out | 128 x 2048 x 3072 | 48.8 | +21.4 | 64.7 | 48.7 | +21.7 | 61.1 |
 
 The conversion ops alone (traced, us):
 
 | where | op | M x K | us |
 |---|---|---|---|
+| QB2 | typecast bf8->bf16 | 32 x 4096 | 13.8 |
+| QB2 | typecast bf16->bf8 | 32 x 4096 | 13.8 |
+| QB2 | tilize | 32 x 4096 | 19.8 |
+| QB2 | to DRAM width-sharded | 32 x 4096 | 14.5 |
+| QB2 | add bias | 32 x 4096 | 10.1 |
+| QB2 | transpose | 32 x 4096 | 9.4 |
+| QB2 | typecast bf8->bf16 | 512 x 4096 | 30.8 |
+| QB2 | typecast bf16->bf8 | 512 x 4096 | 27.5 |
+| QB2 | tilize | 512 x 4096 | 93.9 |
+| QB2 | to DRAM width-sharded | 512 x 4096 | 52.7 |
+| QB2 | add bias | 512 x 4096 | 28.7 |
+| QB2 | transpose | 512 x 4096 | 29.2 |
 | GLX | typecast bf8->bf16 | 32 x 4096 | 13.3 |
 | GLX | typecast bf16->bf8 | 32 x 4096 | 13.1 |
 | GLX | tilize | 32 x 4096 | 20.2 |

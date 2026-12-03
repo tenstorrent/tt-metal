@@ -4451,8 +4451,9 @@ call caches key on every property their programs depend on. Handover with the ex
   - Verified [M] (BH Galaxy chip, TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): test_automatmul_io 421
     passed, the rest of the suite 950 passed (GLX-11's node deselected), 0 failed. QB2 (TTOP qb2-120-p04t03, main
     21a3626, 2026-12-02): 1378 passed, 0 failed over every file but ccl (incl. the uneven DRAM-sharded weight cases);
-    ccl in one process: 25 passed, then a segfault inside matmul_reduce_scatter (priced, S = 1024); the release
-    protocol (one process per case) is queued. kargs (device-free, sandbox): quick 7 passed; full 7 passed
+    ccl one process per case (the release protocol): 49 / 49; in one process: 25 passed, then a segfault inside
+    matmul_reduce_scatter (priced, S = 1024), open (§4 IO-6). QB2 conversion costs agree with the Galaxy's within ~1 us
+    at decode (SUPPORT_MATRIX.md "Costs"). kargs (device-free, sandbox): quick 7 passed; full 7 passed
     (--timeout=14400; 3600 s is too short for its planning fixture on the loaded sandbox).
     Converted-cell cost (traced, us over the native call, `fp_model/io/io_cost.py`): bf8 out +1.6..+2.1 at M = 32,
     +16 at M = 512 (2560 x 4096); bf8 in +4.6..+9.7 / +13; bias +2.6..+3.5 / +23; fp32 in +4.8..+20; batch fold
@@ -4735,6 +4736,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   `fp_model/io/dbg_tiles.py` on a BH Galaxy chip, 2026-12-01: to_torch of the tensor is right, to_layout(ROW_MAJOR)
   of it is not; 16x32 is exact). So 8x32 inputs above M = 32 (or without an 8-row plan) and 32x16 inputs are refused,
   not converted. Fix in ttnn (untilize for 8-row / 16-wide tiles), then let matmul_io retile them.
+- **IO-6: test_automatmul_ccl segfaults in one pytest process** (QB2, 2026-12-02): 25 cases pass, then a segfault
+  inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
+  base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
+  origin/tcheda/automatmul (GCL).
 - **IO-5: in-place reads of any interleaved weight.** A DRAM-interleaved weight with ceil(N/32) % 8 != 0 (Qwen3.8 GDN
   N = 4120, the 62080-column head; 6 rows) and `[N, K]` weights for transpose_b (DeepSeek, 9 rows) need
   `prepare_weight` (host). The 1D mode already reads an interleaved weight tile by tile through its accessor
