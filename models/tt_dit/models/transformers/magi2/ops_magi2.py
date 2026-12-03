@@ -178,11 +178,12 @@ class ExpSDPAConfig:
 def exp_sdpa_config(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 256,
                     max_q_tiles: int = 4) -> ExpSDPAConfig | None:  # fmt: skip
     """The exp-ring config for `rows` local rows and `heads` local heads, or None (use ring_joint_sdpa): the
-    smallest Q chunk (<= max_q_tiles tiles) whose chunk count fits one grid row next to the MUX column; one head per
-    grid row (an even row count, at most 3 heads per row)."""
+    smallest Q chunk (3 to max_q_tiles tiles) whose chunk count fits one grid row next to the MUX column; one head
+    per grid row (an even row count, at most 3 heads per row)."""
     nt = rows // TILE
     sdpa_cols = grid_x - 1
-    q_tiles = -(-nt // sdpa_cols)
+    # >= 3 tiles: the op's streaming compute (which it requires) needs more than one QK subblock row per chunk
+    q_tiles = max(3, -(-nt // sdpa_cols))
     if q_tiles > max_q_tiles or rows % TILE:
         return None
     chunks = -(-nt // q_tiles)

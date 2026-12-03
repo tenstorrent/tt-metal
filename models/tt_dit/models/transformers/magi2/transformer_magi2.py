@@ -531,12 +531,20 @@ class PreviewAttention(Module):
         for a, b, n_tokens in segments:
             part = (lambda t: t) if (a, b) == (0, r) else (lambda t: ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]))
             program_config, offset = self._sdpa_config(b - a, hl)
-            outs.append(ring_attention_with_sink(
+            call = lambda exp: ring_attention_with_sink(  # noqa: E731
                 part(q), part(k), part(v), self.sink, ccl_manager=ccl,
                 sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
-                compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
-                exp=self._exp_config(b - a, hl, ccl),
-            ))  # fmt: skip
+                compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset, exp=exp,
+            )  # fmt: skip
+            exp = self._exp_config(b - a, hl, ccl)
+            try:
+                outs.append(call(exp))
+            except RuntimeError as e:  # exp config refused by the op (program build): the ring from now on
+                if exp is None:
+                    raise
+                logger.warning(f"exp SDPA {exp} at {b - a} rows failed, using ring_joint_sdpa: {str(e).splitlines()[0]}")
+                self._exp_configs[b - a] = None
+                outs.append(call(None))
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
     def _forward_fused(self, x: ttnn.Tensor, rope: PartialRope, masks, logical_n, fused_qk: bool, *,
