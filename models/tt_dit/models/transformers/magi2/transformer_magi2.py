@@ -2096,6 +2096,22 @@ class Magi2PreviewTransformer(Module):
                 module.load_torch_state_dict(state, strict=False)
         self._mark_loaded()
 
+    def prepare_expert_weights(self) -> int:
+        """The expert kernel's gate / up and down weights of every MoE layer (CoreMultiHeadMoE._expk_weights), made
+        now and followed by one device sync, instead of on each layer's first call: the first denoising step then
+        does no weight preparation in front of the kernels (MAGI2_EXPK_PREBUILD=0: on the first call, as before).
+        Returns the number of layers prepared."""
+        if os.environ.get("MAGI2_EXPK_PREBUILD", "1") == "0" or not EXPERT_KERNEL["on"]:
+            return 0
+        count = 0
+        for module in self._all_modules():
+            if isinstance(module, CoreMultiHeadMoE) and module.fused_compute is None and not module.bf8_experts:
+                module._expk_weights()
+                count += 1
+        if count:
+            ttnn.synchronize_device(self.layout.mesh_device)
+        return count
+
     def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor) -> ttnn.Tensor:
         """Text rows of the PreAdapter output (fp32 [1, 1, padded, 12288], zero on other rows), once per prompt."""
         x = torch.zeros(seq.n_video + seq.n_audio + seq.n_text, self.pre_adapter.channels[2])
