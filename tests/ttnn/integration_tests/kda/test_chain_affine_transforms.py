@@ -186,7 +186,6 @@ def _production_compute_config(device: ttnn.Device) -> ttnn.DeviceComputeKernelC
 def test_chain_affine_transforms_contract(zero_actual_start, device: ttnn.Device) -> None:
     case = _SMALL_CASE
     host = _host_inputs(case.batch_heads, case.key_dim, case.value_dim)
-    expected = _oracle(*host)
     transforms_tt, initial_tt = _device_inputs(*host, device)
     snapshots = (ttnn.to_torch(transforms_tt).clone(), ttnn.to_torch(initial_tt).clone())
 
@@ -199,41 +198,8 @@ def test_chain_affine_transforms_contract(zero_actual_start, device: ttnn.Device
         assert output.buffer_address() not in (transforms_tt.buffer_address(), initial_tt.buffer_address())
     assert first[0].buffer_address() != first[1].buffer_address()
 
-    for name, golden, actual_tt in zip(("entry", "final"), expected, first, strict=True):
-        actual = ttnn.to_torch(actual_tt)
-        assert_accurate(golden, actual, name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.004)
-
     assert_equal(snapshots[0], ttnn.to_torch(transforms_tt), name="transforms immutability", bitwise=True)
     assert_equal(snapshots[1], ttnn.to_torch(initial_tt), name="initial_state immutability", bitwise=True)
-
-
-@pytest.mark.parametrize(
-    ("batch_heads", "key_dim", "value_dim"),
-    [
-        pytest.param(1, 32, 32, id="bh1-k32-v32"),
-        pytest.param(3, 32, 64, id="bh3-k32-v64"),
-        pytest.param(2, 64, 32, id="bh2-k64-v32"),
-        pytest.param(2, 160, 32, id="bh2-k160-v32"),
-        pytest.param(2, 32, 160, id="bh2-k32-v160"),
-        pytest.param(24, 128, 128, id="bh24-k128-v128"),
-    ],
-)
-def test_chain_affine_transforms_shape_accuracy(
-    zero_actual_start, device: ttnn.Device, batch_heads: int, key_dim: int, value_dim: int
-) -> None:
-    host = _host_inputs(batch_heads, key_dim, value_dim)
-    expected = _oracle(*host)
-
-    outputs = _run(*_device_inputs(*host, device), actual_start=zero_actual_start)
-
-    for name, golden, output in zip(("entry", "final"), expected, outputs, strict=True):
-        assert_accurate(
-            golden,
-            ttnn.to_torch(output),
-            name=f"shape-sweep chained {name}",
-            pcc_threshold=0.999,
-            nrmse_threshold=0.005,
-        )
 
 
 # Input seed of the small case per case: the accuracy test's, and the contract test's (the helper's default).
@@ -253,18 +219,34 @@ def test_chain_affine_transforms_is_deterministic(zero_actual_start, device: ttn
     )
 
 
-def test_chain_affine_transforms_is_accurate(zero_actual_start, device: ttnn.Device) -> None:
-    case = _SMALL_CASE
-    host = _host_inputs(case.batch_heads, case.key_dim, case.value_dim, seed=1441)
-    transforms_tt, initial_tt = _device_inputs(*host, device)
-    expected = _oracle(*host)
-    reference_outputs = _run(transforms_tt, initial_tt, actual_start=zero_actual_start)
-    for name, golden, output in zip(("entry", "final"), expected, reference_outputs, strict=True):
-        assert_accurate(
-            golden, ttnn.to_torch(output), name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.005
+# Per case: (batch_heads, key_dim, value_dim, input seed, NRMSE threshold of entry and final). The determinism test's
+# small-case seeds and a shape sweep.
+_ACCURACY_CASES = {
+    "seed-1441": (_SMALL_CASE.batch_heads, _SMALL_CASE.key_dim, _SMALL_CASE.value_dim, 1441, 0.005),
+    "contract-seed-914": (_SMALL_CASE.batch_heads, _SMALL_CASE.key_dim, _SMALL_CASE.value_dim, 914, 0.004),
+    **{
+        f"bh{batch_heads}-k{key_dim}-v{value_dim}": (batch_heads, key_dim, value_dim, 914, 0.005)
+        for batch_heads, key_dim, value_dim in (
+            (1, 32, 32),
+            (3, 32, 64),
+            (2, 64, 32),
+            (2, 160, 32),
+            (2, 32, 160),
+            (24, 128, 128),
         )
-    for output in reference_outputs:
-        ttnn.deallocate(output)
+    },
+}
+
+
+@pytest.mark.parametrize("case", list(_ACCURACY_CASES))
+def test_chain_affine_transforms_is_accurate(zero_actual_start, device: ttnn.Device, case: str) -> None:
+    batch_heads, key_dim, value_dim, seed, threshold = _ACCURACY_CASES[case]
+    host = _host_inputs(batch_heads, key_dim, value_dim, seed=seed)
+    outputs = _run(*_device_inputs(*host, device), actual_start=zero_actual_start)
+    for name, golden, output in zip(("entry", "final"), _oracle(*host), outputs, strict=True):
+        assert_accurate(
+            golden, ttnn.to_torch(output), name=f"{case} {name}", pcc_threshold=0.999, nrmse_threshold=threshold
+        )
 
 
 def test_chain_affine_transforms_cache_hit_rebinds_fresh_tensors(
