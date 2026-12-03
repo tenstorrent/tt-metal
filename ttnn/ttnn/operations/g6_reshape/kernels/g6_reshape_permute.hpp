@@ -76,4 +76,143 @@ FORCE_INLINE void permute_block(
     fence_image(last_byte);
 }
 
+// Refinement 6c: bfloat8_b element-run permute with re-quantization. Native serves a bfloat8_b reshape whose output
+// face-rows gather pieces of several input face-rows as typecast -> reshape -> fill pad -> typecast, so each output
+// face-row gets a new shared exponent and re-rounded mantissas. This reproduces the packer bit for bit (probed against
+// native, probe_028/029): the shared exponent is the largest exponent of the row's nonzero values (tile padding is 0);
+// each mantissa is the exact value scaled to that exponent, rounded half-up on the magnitude; a mantissa that rounds
+// to 0 is stored as byte 0 (sign cleared). A source element (sign | 7-bit mantissa m, shared exponent es) is worth
+// m * 2^(es - 133); its own exponent is es - (6 - msb(m)).
+// copies: {src L1 addr, (image offset << 8) | bytes} per piece; a piece whose image offset is face-row aligned opens a
+// new output face-row. ecopies: {src exponent byte addr, dst exponent byte addr} per piece (parallel to copies).
+// Four packed bfloat8_b elements (sign | 7-bit mantissa; bytes not in use are 0) rescaled from their shared exponent to
+// one d larger: d > 0 shifts right rounding half-up (a byte never carries into its neighbour: 127 + 64 < 256),
+// d <= 0 shifts left (exact: a value's own exponent never exceeds the new shared one, so every byte stays < 128).
+// A byte whose mantissa becomes 0 is 0 (sign cleared).
+FORCE_INLINE uint32_t rescale_bfp8x4(uint32_t v, int32_t d) {
+    const uint32_t m = v & 0x7F7F7F7Fu;
+    uint32_t q;
+    if (d <= 0) {
+        q = m << (-d);
+    } else if (d >= 8) {
+        return 0;
+    } else {
+        q = ((m + (0x01010101u << (d - 1))) >> d) & ((0xFFu >> d) * 0x01010101u);
+    }
+    return q | (v & (q + 0x7F7F7F7Fu) & 0x80808080u);
+}
+
+// Mask of the bytes [lo, hi) of a 16-byte row inside its 32-bit word w (the range overlaps the word).
+FORCE_INLINE uint32_t row_word_mask(uint32_t lo, uint32_t hi, uint32_t w) {
+    const uint32_t base = 4 * w;
+    uint32_t m = ~0u;
+    if (lo > base) {
+        m <<= 8 * (lo - base);
+    }
+    if (hi < base + 4) {
+        m &= (1u << (8 * (hi - base))) - 1;
+    }
+    return m;
+}
+
+template <uint32_t kFaceRowBytes>
+FORCE_INLINE void requant_bfp8_block(
+    volatile tt_l1_ptr uint32_t* copies,
+    const uint32_t* ecopies,
+    uint32_t num_copies,
+    uint32_t image_base,
+    uint8_t noc) {
+    static_assert(kFaceRowBytes == 16, "bfloat8_b face-row: 16 mantissa bytes");
+    constexpr uint32_t kWords = kFaceRowBytes / 4;
+    begin_image(noc);
+    // Every piece lies in one source face-row, staged 16-byte aligned (staging keeps the DRAM address phase), so it is
+    // read as aligned words. The DM RISC-V runs ~0.6 IPC with ~11-cycle L1 loads, so the work is word-wide (SWAR) and
+    // touches only the words a piece overlaps: pass 1 ORs a piece's source words for the row's shared exponent; pass 2
+    // assembles each output word the piece covers from its source words, masks it to the piece and rescales it.
+    const uint32_t* const cp = const_cast<const uint32_t*>(copies);
+    uint32_t last_byte = image_base;
+    uint32_t i = 0;
+    while (i < num_copies) {
+        const uint32_t row_off = cp[2 * i + 1] >> 8;
+        int32_t pes[kFaceRowBytes];  // each piece's source shared exponent (<= 16 pieces per face-row)
+        uint32_t np = 0;
+        int32_t e_out = 0;
+        uint32_t p = i;
+        // Pass 1: the shared exponent is that of the row's largest nonzero magnitude.
+        do {
+            const uint32_t src = cp[2 * p];
+            const uint32_t lo = src & (kFaceRowBytes - 1);
+            const uint32_t hi = lo + (cp[2 * p + 1] & 0xFF);
+            const uint32_t* row = reinterpret_cast<const uint32_t*>(src - lo);
+            const int32_t es = *reinterpret_cast<const uint8_t*>(ecopies[2 * p]);
+            uint32_t mag_or = 0;
+            if (hi - lo < 4) {  // a few elements (e.g. W_out == 1): bytes
+                const uint8_t* sb = reinterpret_cast<const uint8_t*>(src);
+                for (uint32_t n = 0; n < hi - lo; ++n) {
+                    mag_or |= sb[n];
+                }
+            } else if (((lo | hi) & 3) == 0) {  // whole words: no edge masks
+                for (uint32_t w = lo >> 2; w < hi >> 2; ++w) {
+                    mag_or |= row[w];
+                }
+            } else {
+                for (uint32_t w = lo >> 2; w <= (hi - 1) >> 2; ++w) {
+                    mag_or |= row[w] & row_word_mask(lo, hi, w);
+                }
+            }
+            mag_or &= 0x7F7F7F7Fu;
+            mag_or |= mag_or >> 16;
+            mag_or |= mag_or >> 8;
+            mag_or &= 0x7F;
+            if (mag_or != 0) {
+                const int32_t e = es - static_cast<int32_t>(__builtin_clz(mag_or) - 25);
+                e_out = e > e_out ? e : e_out;
+            }
+            pes[np++] = es;
+            ++p;
+        } while (p < num_copies && ((cp[2 * p + 1] >> 8) & (kFaceRowBytes - 1)) != 0);
+        // Pass 2: each piece's output words, rescaled to e_out; the row's tail stays 0 (tile padding).
+        uint32_t out[kWords] = {0, 0, 0, 0};
+        for (uint32_t q = 0; q < np; ++q) {
+            const uint32_t src = cp[2 * (i + q)];
+            const uint32_t packed = cp[2 * (i + q) + 1];
+            const uint32_t lo = src & (kFaceRowBytes - 1);
+            const uint32_t len = packed & 0xFF;
+            const uint32_t k = (packed >> 8) & (kFaceRowBytes - 1);
+            const int32_t d = e_out - pes[q];
+            // Output byte k + n is source byte lo + n: output word j starts at source byte 4j + lo - k, so with
+            // b = (lo - k) mod 4 it straddles source words at a constant word offset.
+            const uint32_t b = (lo - k) & 3;
+            const uint32_t* srcw =
+                reinterpret_cast<const uint32_t*>((src - k) & ~3u);  // source word under output word 0
+            if (len < 4) {                                           // a few elements: bytes
+                const uint8_t* sb = reinterpret_cast<const uint8_t*>(src);
+                for (uint32_t n = 0; n < len; ++n) {
+                    out[(k + n) >> 2] |= rescale_bfp8x4(sb[n], d) << (8 * ((k + n) & 3));
+                }
+                continue;
+            }
+            if (((lo | k | len) & 3) == 0) {  // whole words in, whole words out: no funnel, no masks
+                for (uint32_t j = k >> 2; j < (k + len) >> 2; ++j) {
+                    out[j] = rescale_bfp8x4(srcw[j], d);
+                }
+                continue;
+            }
+            for (uint32_t j = k >> 2; j <= (k + len - 1) >> 2; ++j) {
+                const uint32_t lw = srcw[j];
+                const uint32_t v = b == 0 ? lw : (lw >> (8 * b)) | (srcw[j + 1] << (32 - 8 * b));
+                out[j] |= rescale_bfp8x4(v & row_word_mask(k, k + len, j), d);
+            }
+        }
+        volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(image_base + row_off);
+        for (uint32_t w = 0; w < kWords; ++w) {
+            dst[w] = out[w];
+        }
+        *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(ecopies[2 * i + 1]) = static_cast<uint8_t>(e_out);
+        last_byte = image_base + row_off + kFaceRowBytes - 1;
+        i = p;
+    }
+    fence_image(last_byte);
+}
+
 }  // namespace g6_reshape

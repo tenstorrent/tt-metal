@@ -303,3 +303,27 @@ Helpers considered and rejected:
 | Trace replay (BB-16) | a cached descriptor reused under capture | no allocation besides the output tensor; descriptor cache built before capture by the eager call; no kernel build on replay |
 | Two movers, one core | both movers issue reads and writes; each must stay on its own NoC | mover NoC = its config's NoC (`noc_index`); every `get_noc_addr` / barrier passes that NoC |
 | Device-side misalignment hides in release builds | wrong alignment corrupts silently without watcher | implementer runs the acceptance test once with `--dev` (NoC sanitizer) |
+
+## Refinement 6 addendum: placements, rm_page_runs, bfloat8_b
+
+- **Call forms.** `g6_reshape(x, shape, padded_shape=None)`.
+  - A natural `padded_shape` is the two-argument call.
+  - A relabel of the input's padded shape is a metadata view, as in native.
+- **View rule.** Unchanged, and probed identical to native on L1 interleaved, sharded and bfloat8_b inputs: views
+  launch nothing on any placement.
+- **Placements for copies.**
+  - DRAM / L1 interleaved: both movers address L1 through TensorAccessor.
+  - The RM mover's bank groups and alignment follow the buffer type (`NUM_L1_BANKS`, 16 B on L1).
+  - Sharded copies are refused until native's output shard rule is reproduced (Refinement 6b). The movers are already
+    bit-exact on sharded tensors.
+- **`rm_page_runs`** (new ROW_MAJOR regime, both row sizes multiples of the alignment).
+  - Atom = one output page.
+  - Block operation: the block's stream range is read into staging with one read per input row, then each page is
+    written from staging. No image, permute or plan.
+  - Work split knob: `RM_PAGE_RUNS_MIN_CORE_BYTES`.
+- **bfloat8_b `tile_face_row`.**
+  - The tile mover moves 16-byte mantissa face-rows and carries each face-row's shared exponent byte through a second
+    staging run and a per-tile exponent image.
+  - It writes 16-byte face exponent rows.
+  - Atom = one face band (16 rows), so exponent rows are never shared between movers.
+  - Partial-face-row bfloat8_b moves re-quantize in native and are refused (Refinement 6c).

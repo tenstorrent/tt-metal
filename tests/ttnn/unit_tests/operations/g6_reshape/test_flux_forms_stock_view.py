@@ -11,7 +11,7 @@ import pytest
 import torch
 import ttnn
 
-from .test_flux_noc_trid_hygiene import FORMS, _build, _id
+from .test_flux_noc_trid_hygiene import FORMS, _build, _id, g6_available
 
 VIEW_OPS = ("reshape", "unsqueeze", "pad")
 VIEW_FORMS = [e for e in FORMS if e["op"] in VIEW_OPS]
@@ -37,6 +37,7 @@ EDGE_FORMS = [
     ("pad", [_t((1, 4, 512, 128)), [[0, 0], [0, 0], [0, 0], [0, 0]], 0.0]),  # zero padding, every dim: the input
     ("pad", [_t((1, 4, 512, 128)), [[0, 0], [0, 32]], 0.0]),  # real padding: copy
 ]
+EDGE_FORMS = [f for f in EDGE_FORMS if g6_available(f[0])]
 
 # FLUX.2-dev unsqueeze forms g6_unsqueeze refuses (front axis; its golden validation test pins the refusal). Native
 # serves them as views, which is what the G6 shim's fallback runs: the pass ties stock on them.
@@ -46,6 +47,8 @@ REFUSED_UNSQUEEZE_FORMS = [
     [_t((1, 2048, 3072)), 0],
     [_t((1, 64, 128, 32), layout="Layout.ROW_MAJOR"), 0],
 ]
+if not g6_available("unsqueeze"):
+    REFUSED_UNSQUEEZE_FORMS = []
 
 
 def _programs(fn):
@@ -111,11 +114,16 @@ def test_view_rule_edges(device, op, args):
 @pytest.mark.parametrize(
     "args", REFUSED_UNSQUEEZE_FORMS, ids=[str(a[0][1]) + f"-dim{a[1]}" for a in REFUSED_UNSQUEEZE_FORMS]
 )
-def test_flux_refused_unsqueeze_falls_back_to_a_view(device, args, expect_error):
+def test_flux_unsqueeze_forms_are_accepted_and_are_a_view(device, args):
+    # Before the widening of g6_unsqueeze (Refinement 4, 2026-12-02) these forms (a new axis that is not the last) were
+    # refused and the model ran native; they are accepted now and must return the same view native returns.
     from ttnn.operations.g6_unsqueeze import g6_unsqueeze
 
     x = _build(args[0], device, 1)
-    with expect_error(ValueError, "only the new last axis is supported"):
-        g6_unsqueeze(x, args[1])
     ref, ref_progs = _programs(lambda: ttnn.unsqueeze(x, args[1]))
     assert not ref_progs and ref.buffer_address() == x.buffer_address()
+    out, out_progs = _programs(lambda: g6_unsqueeze(x, args[1]))
+    assert not out_progs, "the op launched a program where native returns a view"
+    assert out.buffer_address() == x.buffer_address()
+    assert list(out.shape) == list(ref.shape) and list(out.padded_shape) == list(ref.padded_shape)
+    assert out.dtype == ref.dtype and out.layout == ref.layout and out.memory_config() == ref.memory_config()

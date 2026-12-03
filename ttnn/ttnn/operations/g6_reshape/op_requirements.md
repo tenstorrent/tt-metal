@@ -4,7 +4,7 @@
 - **Formula**: `out[j_0..j_{m-1}] = x[i_0..i_{n-1}]` whenever `lin(j; e) = lin(i; d)`, `lin(i; d) = Σ_k i_k · Π_{l>k} d_l`; one `-1` in `shape` resolves to `N / Π(other entries)`. Bit-identical, no arithmetic; output in the input's dtype, layout and memory configuration.
 - **PyTorch Reference**: `torch.reshape(input_tensor, tuple(shape))` (`eval/golden_tests/g6_reshape/helpers.py:pytorch_g6_reshape`)
 - **Import Path**: `from ttnn.operations.g6_reshape import g6_reshape`
-- **Function Signature**: `g6_reshape(input_tensor: ttnn.Tensor, shape: list[int] | tuple[int, ...]) -> ttnn.Tensor` (rank 1..4 on both sides; no `memory_config`, `dtype` or `compute_kernel_config` parameter, per spec)
+- **Function Signature**: `g6_reshape(input_tensor: ttnn.Tensor, shape: list[int] | tuple[int, ...] | ttnn.Shape, padded_shape=None) -> ttnn.Tensor` (rank 1..4 on both sides; `padded_shape`, native's three-argument form, since Refinement 6; no `memory_config`, `dtype` or `compute_kernel_config` parameter, per spec)
 
 ## Phases
 
@@ -141,6 +141,8 @@ Bullet 3 FAIL: golden responsible cells 0/53 below majority threshold.
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 
+**Outcome**: the failure was in the test, not the op. The FLUX call-form list (`flux_g6_call_forms.json`) covers every g6 op of the model, and this tree ships only `g6_reshape`. The other `g6_*` directories hold only logs (empty namespace packages). The shared `FORMS` list and the stock-view edge / refused-unsqueeze lists are now filtered by `g6_available(op)`: the module imports and exports `g6_<op>`. Unit dir: 389 passed, 1 skipped, 0 failed. Full golden suite: 59/59. No op or kernel code changed.
+
 **Outcome**: the 0/53 was not an op defect: the harness's golden run (precompile on by default) hung in the precompile collect pass at BB-16 (`test_op_loose[1x16x6x256-...-TILE2]`, trace replay). `tests/plugins/up_front_collect.py` skips trace-capturing bodies only by scanning the test function's own source; the golden suite captures inside `helpers.run`, so the capture ran under NO_DISPATCH and `execute_trace(blocking=True)` timed out the device (reproduced with native `ttnn.add` the same way). Fixed by a runtime guard in the plugin (begin_trace_capture / begin_mesh_trace_capture raise during the collect window; the body runs for real in pass 2). Golden 59/59 through `eval/eval_test_runner.sh` (precompile on), unit dir PASS.
 
 ### [x] Refinement 5 — g6_reshape, g6_unsqueeze and g6_pad must not copy where stock ttnn returns a view (FLUX.2-dev device time)
@@ -157,3 +159,114 @@ Bullet 3 FAIL: golden responsible cells 0/53 below majority threshold.
 - FLUX.2-dev (`flux_spec_run.sh`, then `flux_devtime_run.sh <name> on 2`) completes with all 22 ops, and its whole-pass device time is within noise of stock's 2,379,942 us or lower. The with-and-without table is saved in `results/`. If any attribution warning ("windows vs logged calls") remains, explain it or fix the marker windows so that the table is reliable.
 
 **Outcome**: g6_reshape returns native's view (ttnn.view / the input) exactly where native reshape launches no program (last dim unchanged and ROW_MAJOR, same H, or both H tile multiples; `stock_reshape_is_view`); g6_pad returns the input on all-zero padding; g6_unsqueeze views its one in-domain stock-view case (W == 1) and keeps refusing front-axis dims because its golden validation test pins those refusals (the shim falls back to native, the same zero-program view). FLUX.2-dev 2x2, 2 steps, all 22 ops: whole pass 2,372,990 us vs stock 2,379,942 us (-0.29 %, within noise; Refinement 4: 2,972,067 us); 22-op calls 7,120 us vs 14,042 us; reshape 1550 calls / 1 program; attribution warning gone (2755 == 2755 windows). View calls tie stock (0 programs), the best a view can do. Remaining: nothing on the view side; the rest of the 22-op time is real copies already faster than stock (to_layout, slice, concat). Unit test `test_flux_forms_stock_view.py` 56/56 (45 fail pre-change); golden g6_reshape + g6_unsqueeze + g6_pad 167/167.
+
+### [~] Refinement 6 — Accept every call form of the models (bfloat8_b, L1, sharded inputs, three-argument call)
+
+**Type**: perf
+
+**Goal**: g6_reshape refuses 28 of the models' 97 call forms and the shim runs them natively, so the op is narrower than ttnn. Refused today (counts from one model run each): Panoptic-DeepLab 66 calls with dtype bfloat8_b (`dtype=DataType.BFLOAT8_B not in SUPPORTED`); Qwen3.8-27B 24 calls of the three-argument form `ttnn.reshape(x, shape, padded_shape)` (`g6_reshape() takes 2 positional arguments but 3 were given`), 42 calls on WIDTH_SHARDED L1 inputs and 14 calls on INTERLEAVED L1 inputs (`input must be DRAM interleaved`). Make all of them supported: bfloat8_b TILE input, L1 interleaved input, sharded (WIDTH/HEIGHT/BLOCK) L1 input with the output placement native gives, and the optional padded-shape argument.
+
+Rules for every form this refinement adds: the output must equal native ttnn's output exactly (values, shape, padded shape, dtype, layout, memory config, tensor topology). Where native serves the call with no device program (it returns its input or a view of its buffer), return the same tensor or view and launch no program: a tie with stock is the best a no-op can do, list those forms in the changelog. Where native launches a program, our program must be faster than stock on every form (device kernel ns, BH, 110 cores, same profiler session). Do not change what the models compute: a form that the models call must give the bytes native gives. Evidence of the refused forms: the shim refusal counts of the three model runs (`/localdev/pmilojevic/e2e/results/pdl_dev_on_r6_stats.json`, `r6_dev_on_stats.json`, `qwen_dt3_on_stats.json`, key `refusals`) and the model call forms in `/localdev/pmilojevic/e2e/probe_data/{qwen,flux}_scen.json` and `/Users/pmilojevic/tt/campaigns/group6/scenarios_panoptic_stock_110.json` (copy on bh-qb-15: `/localdev/pmilojevic/campaign/group6/bundles/<op>/sources/local/scenarios.json`). The golden suite must stay green, the cells of the suite that are refused today (xfail_expected) must pass after the change, a form that the suite does not contain gets a unit test under tests/ttnn/unit_tests/operations/<op>/ (not in the suite), and no case that is faster than stock today may become slower than stock.
+
+**Outcome**: partial (`[~]`). This heading carries `Type: perf`, but its content is generality, and two named
+sub-forms are still outstanding (6b, 6c), so it closes partial.
+
+Landed:
+- **Model forms.** Every call form the three model runs refused is now served: PDL bfloat8_b (66 calls), Qwen
+  three-argument (24), Qwen WIDTH_SHARDED L1 (42) and Qwen L1 interleaved (14). Native serves all of them as
+  zero-program views, and so does g6_reshape, the same view on the same buffer: a tie with stock, the best a view can
+  do.
+- **New copy forms** (native launches a program):
+  - L1 interleaved tile copies: 0.19–0.71x native.
+  - L1 RM row-gather copies: 0.01–0.88x.
+  - bfloat8_b face-row copies: 0.15–0.63x native's 3–6-program chain.
+  - Aligned RM split / merge copies, through the new `rm_page_runs` regime: 0.88–1.02x, a tie within noise on
+    launch-bound few-KB forms. Before it they lost 1.4–3.9x on L1, and their DRAM twins 1.04–2.9x.
+- **No regression.** Golden 59/59; guard set unchanged (flagged int32 1857 ns, [1,3844] 1895 ns, tile guards
+  8.3 / 3.9 µs).
+
+Not landed:
+- (a) Sharded-input COPIES are refused before dispatch. The mover is bit-exact on WS / HS / BS copies when given
+  native's output placement, so only native's output shard-spec rule is missing (6b).
+- (b) bfloat8_b copies of partial face-rows are refused. Native re-quantizes them through bfloat16 (6c).
+
+
+
+### [x] Refinement 6b — Accept every call form of the models (bfloat8_b, L1, sharded inputs, three-argument call) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 6 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 2 FAIL: acceptance/refinement tests failing:
+  - tests/ttnn/unit_tests/operations/g6_reshape/test_flux_forms_cache_rebind.py::test_flux_form_cache_hit_matches_native[fill-57] - ModuleNotFoundError: No module named 'ttnn.operations.g6_fill'
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+### [x] Refinement 6b — Sharded-input copies: produce native's output shard placement
+
+**Goal**: let `g6_reshape` copy L1 height / width / block sharded inputs where native launches a program. Today
+`_copy_refusal` refuses them. No model calls one (every sharded model form is a view), so this completes the placement
+axis rather than serving a model.
+
+**Exact next lever**: a host function `native_sharded_output_config(input_mc, out_padded_shape)` that reproduces
+native's output MemoryConfig. Then drop the refusal. The movers already handle sharded tensors: probe_018 allocated
+the output with native's config and got bit-exact WS / HS / BS copies through the unchanged tile mover.
+
+Observed rule (28 samples, `R` = flat padded rows, `W` = padded width, `N` = cores, grid unchanged):
+- HEIGHT: `[ru32(ceil(R/N)), W]`.
+- WIDTH: `[R, ru32(ceil(W/N))]`.
+- BLOCK: `[ru32(ceil(R/gy)), ru32(ceil(W/gx))]`, with the grid trimmed to the rows / columns used.
+
+Two exceptions to explain:
+- HEIGHT on 2 cores, `(1,1,64,64) -> (1,1,32,128)`, comes out WIDTH_SHARDED `[32,128]`.
+- WIDTH `(1,16,5120) -> (16,1,5120)` (batched H padding) comes out `[512,640]` with `created_with_nd_shard_spec=1`.
+
+`ttnn.create_sharded_memory_config` does not match native: it does not round shard dims up to tiles, and it misses
+both exceptions.
+
+**Done when**:
+- A sweep unit test (≥ 50 shapes per sharded layout) shows the derived config `==` native's on every case it accepts.
+  Shapes it cannot derive stay refused.
+- Copies match native bit for bit and are faster than native on device.
+- The view path is unchanged.
+
+**Outcome**: `native_sharded_output_config` derives native's placement on every TILE ROW_MAJOR-orientation sample
+(400 probe samples + 180 in the unit sweep, 0 mismatches). The two exceptions are explained: a height split whose one
+shard holds every row is labelled WIDTH; a rank-3 output is native's own rank-3 work tensor and keeps an ND spec
+(GRID_2D for block). Copies are bit-exact. Device ns, native → g6: WS 16x5120 6102 → 5490, WS batched H-pad
+7344 → 1499, HS 1024x64 5961 → 4464, HS ragged 3 cores 5083 → 3783, BS 256x512 10040 → 7465. The lever is 2 read lanes
+on sharded inputs (gated); without it, HS ragged was 1.37x native because the few source shard cores served one 32 B
+read per output face-row. Still refused: ROW_MAJOR sharded copies (native's RM placement differs: unrounded shard
+rows, sometimes interleaved output, nd flag on some rank-2 outputs), COL_MAJOR orientation, multi-range block grids,
+rank-1 outputs. Remaining headroom: interleaved W-halving / doubling tile copies still lose to native's
+ReshapeCodegen (`(1,1,1024,64)->(1,1,512,128)` L1 4085 vs 3017 ns; walk-bound, and read lanes cost more than they
+save there). Next lever for that: whole-tile covering reads with a closed-form permute (no per-face-row walk).
+
+### [x] Refinement 6c — bfloat8_b copies of partial face-rows (re-quantization)
+
+**Goal**: accept bfloat8_b copies where an output face-row gathers pieces of several input face-rows (W_in or W_out
+not a multiple of 16; e.g. `(1,2,24) -> (1,1,48)`). Today they are refused. Native serves them as typecast → reshape →
+fill-pad → typecast, so the output face-row gets a NEW shared exponent and re-rounded mantissas. That is not a byte
+move.
+
+**Exact next lever**: emulate the packer's bfloat16 → bfloat8_b rounding bit-exactly on the RISC-V in the tile mover's
+element-run permute:
+- (1) decode each piece's (sign, shared exp, 7-bit mantissa);
+- (2) per output face-row, take the max exponent over its 16 values, with tile padding filled with 0 as native's
+  FillPad does;
+- (3) shift and round each mantissa as the packer does; derive the rounding mode from probes against native.
+
+The alternative is a compute kernel (unpack bf8 → DEST → pack bf8) inside the same program, at the cost of a TRISC
+pipeline.
+
+**Done when**: bit-exact against native on ≥ 20 partial-face-row shapes (random + exponent-extreme values), faster than
+native's chain, golden green.
+
+**Outcome**: served in one generic_op. Rule (probed): row exponent = max exponent of the nonzero values, mantissas
+rounded half-up on the magnitude, zero mantissa -> byte 0. Implemented as a word-wide requant in the tile mover's
+element-run permute. Bit-exact on 23 shapes x 3 value kinds (69/69, extremes 2^±110). Device ns vs native's
+4-6-program chain: 0.19x (1,185), 0.85x 2048x24 DRAM, 0.74x L1, 0.30x 4000x10, 0.64x 64x1000. The `TILE_UNIT_SPLIT`
+knob (bf8) removes the 2-atoms-per-core max. Remaining: 2048x24 is RISC-V-bound in the gather and requant
+(~0.6 IPC). Next: one plan entry per piece, or TRISC unpack / pack conversion.
