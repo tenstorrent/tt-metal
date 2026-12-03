@@ -14,3 +14,7 @@ Own copies (reflink copies of task 1187's, so this task's jobs write nothing int
       (made by task 1187's job 331 at ltx-rt b6a77fd244e6 from s3.safetensors, 40,225,724,328 bytes). The one weight-cache
       leaf this task may hold; removed at the task's hand-off once the twin is kept.
   jit-tip/   kernel cache, reflink copy of task 1187's (build e73131f2687c); kernels of the 448x256 shapes compile in the job.
+
+Removed at the hand-off of run 4433 (01:30 PST 2026-12-03), after the twin was kept:
+  dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln (the Sulphur 3 transformer leaf copy), jit-tip/ and
+  tree-b6a77fd244e6/. Task 1187's leaf, the source of the copy, was not touched. The links and the VAE encoder leaf copy stay.

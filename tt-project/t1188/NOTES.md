@@ -130,3 +130,29 @@ All times PST (logs print UTC; PST = UTC - 8 h). Run 4370 (`tt-project/state/run
 - The coordinator's 23:47 PST state entry for the urgent LightX2V orders says CPU chains run on (#1194, #1188):
   nothing of this task was paused. No device job is left to submit (job 345 is done).
 - Next steps: the list above (1-7), run dir 4394 for the logs.
+
+## State at 01:30 PST 2026-12-03 (run 4433: done)
+
+- `after1188` (run 4394) ended rc 0 at 01:08:30 PST: reference rc 0, twin chain 0, post ok, VBench lines R 1, T 1.
+- Conclusion: **does not** reproduce the authors' code as the same clip (rule line i), written to
+  `/home/smarton/fasth3/private/sulphur3/cpu-full/CONCLUSION.txt`. Same scene, sharpness, levels and VBench; the store
+  sign, rabbit and price sign match at frames 0, 8, 21; the hedgehog differs (R: dark half-closed eyes, arms drawn
+  in; T: blue wide-open eyes, arms spread). Rule lines: a holds (latent PCC 0.99664), e holds, b fails (frames PCC
+  0.9783, frame 21 at 25.4 dB), c fails by a hair in W1 (0.054, 0.051, 0.046 against 0.05), d fails, i holds.
+- `regions1188.py` (new, reported and never deciding) wrote `REGIONS.txt` and `crops/hedgehog-all-frames.png`:
+  inside a box around the hedgehog 24.1 dB / PCC 0.9370, the frame without it 37.4 dB / PCC 0.9968, the store sign
+  41-42 dB in every frame; frame 0 37.5 dB, frame 1 31.9 dB, frames 2-16 29-30.5 dB, frames 17-21 down to 25.4 dB.
+- `vbench.txt` written (R 0.98730 / 0.99419 / 0.75637, T 0.98678 / 0.99337 / 0.77138), `post1188.py` rerun: TABLE.txt
+  and the sheet carry VBench and the conclusion. RULE.txt unchanged (sha256 c53690256893...).
+- Cause not found: the twin kept only its final latent. The reference kept each forward's input and output
+  (`ref/ex4-s44-f22/x-in-N-video.npy`, `x0-N-video.npy`, N = 0..48, with the audio rows beside them), so a device job
+  that runs each forward from ComfyUI's input can tell growing number differences from a fault in one forward.
+  Not run here: Sulphur 3 device jobs wait on `/home/smarton/fasth3/private/urgent-2698-answered` (user msg 2698).
+  Device plan used: 1 job of 2 (job 345), 2.1 of 15 box-minutes. Handed off as a follow-up.
+- `ttp notify` (low) with the pair's paths queued once; `ttp obligation progress o426` recorded.
+- Removed at hand-off (looked at first, literal paths): the Sulphur 3 leaf copy
+  `/home/smarton/fasth3/data/t1188/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln` (39 G on disk),
+  `/home/smarton/fasth3/data/t1188/tree-b6a77fd244e6`, `/home/smarton/fasth3/data/t1188/jit-tip`, and under
+  `/home/smarton/fasth3/data/t1188/tmp`: `generated`, `posttest`, `.benchmarks`, `torchinductor_smarton`. Task 1187's
+  leaf is untouched. Kept: `out/`, `ref/`, `frames/`, `vb/`, `tmp/post/` (logs), the links and the 237 M VAE encoder
+  leaf copy under `dit_cache/`; the data folder is 323 M. A rerun of the twin needs `prep1188.sh` again.
