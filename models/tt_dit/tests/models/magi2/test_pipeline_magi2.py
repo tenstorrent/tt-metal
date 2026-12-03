@@ -1289,6 +1289,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["mm"] = "mm" in toks
     rm.RF["addss"] = "addss" in toks
     rm.RF["rows"] = "rows" in toks
+    rm.RF["nochain"] = "nochain" in toks
     lm.MMRS["on"] = "mmrs" in toks
 
 

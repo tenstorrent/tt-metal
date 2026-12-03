@@ -70,6 +70,16 @@ RF = {"on": os.environ.get("MAGI2_RF", "0") == "1", "hpc": int(os.environ.get("M
 
 
 RF["addss"] = os.environ.get("MAGI2_RF_ADDSS", "0") == "1"
+# a45 "nochain": sparse_ring_sdpa without its head-group K/V chains (TT_SPARSE_RING_KV_CHAINS=0, read by the op on
+# every call and keyed in its program hash): with chains every Q pass streams every live K/V piece of every shard,
+# which at full size (64 Q passes per core) is ~all of the attention time
+RF["nochain"] = os.environ.get("MAGI2_RF_NOCHAIN", "0") == "1"
+
+
+def _set_chains() -> None:
+    os.environ["TT_SPARSE_RING_KV_CHAINS"] = "0" if RF["nochain"] else "1"
+
+
 # a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)
 RF["rows"] = os.environ.get("MAGI2_RF_ROWS", "0") == "1"
 # a45 "addss": id(h) -> (h, ss) of the residual add that made h (rf_kernels.add_sumsq), read by the next norm_bf16 of
@@ -154,6 +164,7 @@ class RefinerAttention(Module):
         q = to_bf16(rope(self.q_norm(q, m)))
         k = to_bf16(rope(self.k_norm(k, m)))
         hc, group = self.heads_per_call, self.hq // self.hkv
+        _set_chains()
         outs = []
         for a in range(0, self.hq, hc):
             qa = ttnn.slice(q, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM]) if hc < self.hq else q
@@ -226,6 +237,7 @@ class RefinerAttention(Module):
             if hc not in by:
                 by[hc] = routing["_upload"](hc)
             routing = by[hc]
+        _set_chains()
         outs = []
         for a in range(0, self.hq, hc):
             sl = (lambda t: ttnn.slice(t, [0, a, 0, 0], [1, a + hc, r, HEAD_DIM])) if hc < self.hq else (lambda t: t)
