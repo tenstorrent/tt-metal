@@ -63,12 +63,42 @@ void kernel_main() {
     constexpr uint32_t ct = 2;
 
     constexpr bool transpose = false;
+#ifdef HY4_GATE_UP_SHARED  // layout.py order "shared": a block is [kb gate tiles][kb up tiles] (stream_reader.cpp)
+    constexpr bool read_transposed = true;
+#else
+    constexpr bool read_transposed = false;
+#endif
+#if ROWS == 16
+    // 16 token rows (program.py rows=16): x and the partial sums are [16, 32] tiles through hifi_mm16 (8 MVMULs per K
+    // tile, output tile and pass on the same weight tile; a whole 32-row DEST slot per output tile, no split
+    // accumulators, nothing to merge): one pass over the weights for the 16 rows.
+    constexpr auto dest_layout = CustomMmDestLayout::Dense;
+    constexpr uint32_t passes = HY4_FID_PASSES;
+    static_assert(!transpose, "hifi_mm16 has no transposed in1");
+    hifi_mm16_block_init<passes, HY4_FID_STEP, dest_layout>(cb_x, cb_w, cb_out, ct);
+#else
     constexpr auto dest_layout = CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t passes = HY4_FID_PASSES;
     hifi_mm_block_init<passes, HY4_FID_STEP, transpose, dest_layout>(cb_x, cb_w, cb_out, ct);
     hifi_mm_merge_init();
+#endif
 
     uint32_t n_items = 0;
+#ifdef HY4_PLAIN_EARLY
+    // (program.py plain_early) The plain slots are the union's first HY4_PLAIN_EARLY slots, so a core's plain item
+    // (at most one: asserted) is its item 0 and is computed BEFORE the release: the BRISC's first word says that x
+    // is in place (1; 0: it never came and this core has no item in this launch), the weight streamer has the
+    // item's blocks in flight since the launch. The item count (this one included) follows with the release.
+    // (HY4_PRE_SLOTS: the early slots are the plain ones and the guessed routed ones: moe_common.hpp)
+    static_assert(PLAIN_TERMS > 1 && HY4_PRE_SLOTS * pb <= modulus, "plain_early: one early item a core at most");
+    uint32_t x_in = 0;
+    UNPACK(x_in = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(x_in = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(x_in = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    const uint32_t early_items = (x_in != 0 && residue < HY4_PRE_SLOTS * pb) ? 1 : 0;
+    n_items = early_items;
+    constexpr uint32_t first_plain = HY4_PLAIN_EARLY;
+#else
     UNPACK(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -76,15 +106,31 @@ void kernel_main() {
     UNPACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#endif
 
     if (n_items > 0) {
         cb_wait_front(cb_x, x_tiles);
     }
-    for (uint32_t it = 0; it < n_items; ++it) {
+    for (uint32_t it = 0;; ++it) {
+#ifdef HY4_PLAIN_EARLY
+        if (it == early_items) {  // the release (or the BRISC gave up: 0)
+            uint32_t all = 0;
+            UNPACK(all = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+            MATH(all = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+            PACK(all = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+            n_items = all > early_items ? all : early_items;
+            if (n_items > early_items) {
+                cb_wait_front(cb_x, x_tiles);  // (pushed when x came: a release implies it)
+            }
+        }
+#endif
+        if (it >= n_items) {
+            break;
+        }
         tile_regs_acquire();
 #if PLAIN_TERMS > 1
         const uint32_t n_blocks =
-            (residue + it * modulus) / pb >= first_plain ? PLAIN_TERMS * item_blocks : item_blocks;
+            HY4_IS_PLAIN((residue + it * modulus) / pb, first_plain) ? PLAIN_TERMS * item_blocks : item_blocks;
 #else
         constexpr uint32_t n_blocks = item_blocks;
 #endif
@@ -92,11 +138,15 @@ void kernel_main() {
             const uint32_t blk = b % item_blocks;  // a plain slot's second term covers the same K range again
             cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
-            hifi_mm_block<passes, dest_layout, false>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+#if ROWS == 16
+            hifi_mm16_block<dest_layout, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+#else
+            hifi_mm_block<passes, dest_layout, false, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+#endif
 #endif
             cb_pop_front(cb_w, kb * ct);
         }
-#ifndef HY4_NO_MATH
+#if !defined(HY4_NO_MATH) && ROWS != 16
         hifi_mm_merge<ct, dest_layout>();  // the FP32 partials go out as they are
 #endif
         tile_regs_commit();
