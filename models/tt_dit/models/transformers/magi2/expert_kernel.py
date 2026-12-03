@@ -84,6 +84,7 @@ FAST = {"on": os.environ.get("MAGI2_EXPK_FAST", "0") == "1",
         "cfg": {"act": 1, "dnw": 1, "wcost": 6, "wauto": 20, "gallop": 1, "iscan": 1, "cdense": 1, "cmask": 1}}  # fmt: skip
 
 
+FAST_CFG0 = dict(FAST["cfg"])  # FAST as defined (A/B switches may change FAST["cfg"])
 # a39: DUO on top of FAST (pass A/B name "expkduo": FAST vs FAST + DUO_CFG)
 DUO_CFG = {"duo": 1, "wcost": 1, "wauto": 0}  # a39-time1: wcost 1 best (traced rows -4 / -10 / -5 % at Zipf 1.2 / 0.6 / 0)
 
@@ -138,8 +139,12 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
     d = x_rm.shape[-1]
     inter = dn.shape[0] // groups
     c = cfg()
-    nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     fidelity = ttnn.MathFidelity.HiFi4 if fidelity is None else fidelity
+    if c["duo"] and (gu.dtype, fidelity) != (ttnn.bfloat16, ttnn.MathFidelity.HiFi4):
+        # DUO is lossless-only: in low precision 0.367 -> 0.386 s per CFG step (252912; the pair sync costs more than
+        # the cheaper LoFi / bf8 work it balances): FAST's deal instead
+        c = {**c, "duo": 0, "wcost": FAST_CFG0["wcost"], "wauto": FAST_CFG0["wauto"]}
+    nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
     assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b), (gu.dtype, dn.dtype)
     assert d % TILE == 0 and inter % (TILE * nb) == 0
