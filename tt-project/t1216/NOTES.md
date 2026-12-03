@@ -50,8 +50,11 @@ No code lands from this task (renders, measures, notes only).
 ## Measure
 - dstat1216.py copies chat-run/chainstat.py's D (variance of the 4-neighbour Laplacian, ffmpeg grey 672x384, share
   of the first picture's). Check: it reads the chat's LightX2V clips 1, 4, 8 as 1.40, 3.31, 5.24 (the chat's figures).
-- Flicker windows, stills and the difference-video page: measure1216.py (copy of #1203's; `clips_mp4` assumes 4
-  clips: adapt to 8 before use).
+- Flicker windows, stills and the difference-video page: look1216.py (tested on two of #1203's LightX2V clips, 18 s
+  for two clips): `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1216/look1216.py
+  /home/smarton/fasth3/data/t1216/out/hfhc /home/smarton/fasth3/private/hyperflow-chain8` writes flicker.txt/.json,
+  stills.png, crop-<window>.png, page/c<k>-diff.mp4 and index.html. Run it only while no job of the chain renders.
+  measure1216.py (copy of #1203's, 4-clip joins) is not used.
 
 ## Next step
 - When probe1216.sh 4 passes (4 clips kept) or the chain ended: read STATE.txt/d-rows.txt, make the stills of clips
