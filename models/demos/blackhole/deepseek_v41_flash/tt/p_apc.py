@@ -1175,6 +1175,30 @@ class PoneApc(APM.PagedApc):
         self.zf.pop(int(user), None)
         self.bcarry.pop(int(user), None)
 
+    # ---- rel7's PagedApc entry points that rel7's model / generator still call (A-9, state/pone_apc_to_wire.md) ------------------
+    # (they use rel7's key-store / halo API and rel7's prefill; PoneApc's stores differ and build() already allocated + warmed everything,
+    # cross-row buffers included (PoneXrow); P is the only prefill)
+    def init_d2d(self):
+        """rel7's ``apc_paged_build`` calls it after ``build``: PoneXrow owns the cross-row buffers (allocated in ``build``)"""
+        return None
+
+    def warm_xrow(self, user=0, tokens=1024):
+        """rel7's pre-capture warm (DSV41_WARM_XROW): PoneXrow's programs were warmed in ``build``"""
+        return 0.0
+
+    def warm_xrow_late(self):
+        """rel7's post-capture warm (DSV41_WARM_XROW_LATE): nothing is built after the captures in pone (D8)"""
+        return 0.0
+
+    def snapshot(self, user, end):
+        """rel7's prefill slot eviction (``on_evict``): rel7's prefill does not run under pone; P's records come from ``commit``"""
+        return False
+
+    def prepare_hits(self, items, rids, tots, rep=False, vis=None):
+        raise RuntimeError(
+            "pone APC: rel7's prefill path called prepare_hits; under DSV41_PONE_APC=1 every prefill runs on P (ApcBackend)"
+        )
+
     def line(self):
         s = self.idx.stats()
         return (

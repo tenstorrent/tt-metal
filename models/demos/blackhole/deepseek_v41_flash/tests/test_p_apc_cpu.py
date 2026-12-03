@@ -1307,6 +1307,26 @@ class _OpIx:
         self.mc = MC()
 
 
+def test_rel7_entry_points_are_inert_under_pone(fk, monkeypatch, expect_error):
+    """A-9 (state/pone_apc_to_wire.md): rel7's model / generator call build() again, init_d2d(), warm_xrow() before the captures and
+    warm_xrow_late() after them, snapshot() on a prefill slot eviction: under PoneApc none of them touches the device or allocates (D8),
+    rel7's d2d buffers are never made (PoneXrow owns the cross-row copy); rel7's prefill hit path refuses loudly"""
+    monkeypatch.setenv("DSV41_APC_PAGED_XROW", "1")
+    monkeypatch.setenv("DSV41_XROW_D2D", "1")
+    monkeypatch.setenv("DSV41_WARM_XROW_LATE", "1")
+    m, pa, p, be = _mk(fk)
+    assert pa.xr is not None
+    live0 = set(fk.live)
+    fk.calls.clear()
+    pa.build()
+    pa.init_d2d()
+    assert pa.warm_xrow() == 0.0 and pa.warm_xrow_late() == 0.0
+    assert pa.snapshot(0, 512) is False
+    assert pa.d2d is None and not fk.calls and set(fk.live) == live0
+    with expect_error(RuntimeError, "rel7's prefill path"):
+        pa.prepare_hits([], {}, {})
+
+
 def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
     """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
     then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
