@@ -10,6 +10,16 @@
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1230; P=/home/smarton/fasth3/tt-metal/tt-project
 N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-2}
+# One driver a chain (added 06:55 PST 12-03): leg m's chain is started while leg r's still runs, so its job takes its
+# place in the broker's line at once (a ready job waits in the broker's queue, not here). all1230.sh's later call for
+# the same leg finds that driver, waits for it to end and keeps its result: never two drivers on one state file.
+PIDF=$D/$N.pid; other=$(cat $PIDF 2>/dev/null || true)
+if [ -n "$other" ] && [ "$other" != $$ ] && tr '\0' ' ' < /proc/$other/cmdline 2>/dev/null | grep -q "chain1230.sh $N "; then
+  echo "$N: driver $other of this chain already runs; waiting for it $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.log
+  while tr '\0' ' ' < /proc/$other/cmdline 2>/dev/null | grep -q "chain1230.sh $N "; do sleep 20; done
+  exit 0
+fi
+echo $$ > $PIDF
 # The task's cap is 6 jobs (the spec: at most 6 blx04 jobs and 55 box-minutes), counted over every chain's .ran file.
 CAP=6
 SHA=$(cat $R/tree-51a4e808fa4c/COMMIT); RUN=run1230.sh; TREE="ltx-rt commit"
