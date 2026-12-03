@@ -1,4 +1,4 @@
-# Task 1254: notes (state at 13:40 PST 12-03, run 4616)
+# Task 1254: notes (state at 13:22 PST 12-03, run 4616)
 
 Rule: /home/smarton/fasth3/private/flicker-17/vae/RULE-VAE17.txt (written 11:45 PST, before any decode; never rewritten).
 Result files: /home/smarton/fasth3/private/flicker-17/vae/ (rows-<stage>.txt, look-*.png, diff-*.png, map-*.png).
