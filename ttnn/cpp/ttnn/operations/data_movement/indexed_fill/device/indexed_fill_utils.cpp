@@ -25,6 +25,21 @@ const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal:
 
 }  // namespace
 
+uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec) {
+    const auto& shard = *get_shard_spec(input_a_spec);
+    return shard.shape[1] * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_a_spec.data_type()));
+}
+
+bool packed_shard_rows_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
+    if (row_bytes % tt::tt_metal::hal::get_l1_alignment() != 0) {
+        return false;
+    }
+    // A DRAM input_b page lands in the packed rows at an offset that is congruent with its source
+    // address only when the row is a multiple of the DRAM alignment, which the NoC requires.
+    return input_b_spec.memory_config().buffer_type() != tt::tt_metal::BufferType::DRAM ||
+           row_bytes % tt::tt_metal::hal::get_dram_alignment() == 0;
+}
+
 bool is_uneven(const tt::tt_metal::TensorSpec& t) {
     if (!t.memory_config().is_sharded()) {
         return false;
@@ -51,7 +66,7 @@ bool is_uneven(const tt::tt_metal::TensorSpec& t) {
 
 bool is_native_indexed_fill_sharding(
     const tt::tt_metal::TensorSpec& input_a_spec,
-    const tt::tt_metal::TensorSpec& /*input_b_spec*/,
+    const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::TensorSpec& batch_id_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using tt::tt_metal::BufferType;
@@ -120,6 +135,12 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
 
+    // The data DFB is borrowed from the output, whose shard stores rows packed.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        !packed_shard_rows_readable(row_major_shard_row_bytes(input_a_spec), input_b_spec)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -173,14 +194,10 @@ bool is_shard_local_indexed_fill(
         return false;
     }
 
-    // ROW_MAJOR shard rows are stored packed and read through direct L1 addresses, so each row
-    // must start on an L1 NoC alignment boundary (e.g. a 40-byte row would not).
-    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
-        const uint32_t row_bytes =
-            a_shard.shape[1] * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_a_spec.data_type()));
-        if (row_bytes % tt::tt_metal::hal::get_l1_alignment() != 0) {
-            return false;
-        }
+    // The data DFB is borrowed from the output, whose shard stores rows packed.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        !packed_shard_rows_readable(row_major_shard_row_bytes(input_a_spec), input_b_spec)) {
+        return false;
     }
 
     if (layout == TensorMemoryLayout::BLOCK_SHARDED) {
@@ -200,6 +217,15 @@ bool is_shard_local_indexed_fill(
         const uint32_t B = padded[0];
         const uint32_t n_y = a_shard.grid.bounding_box().grid_size().y;
         if (n_y == 0 || B % n_y != 0) {
+            return false;
+        }
+        // The factory also assumes every grid row holds a shard row; a taller grid leaves rows
+        // without data and gives each used row too few batches.
+        uint64_t height = 1;
+        for (int i = 0; i < static_cast<int>(padded.rank()) - 1; ++i) {
+            height *= padded[i];
+        }
+        if (n_y != tt::div_up(height, a_shard.shape[0])) {
             return false;
         }
     }
