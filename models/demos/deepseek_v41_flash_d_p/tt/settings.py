@@ -1481,6 +1481,16 @@ TABLE = {
         "table, rel7's decode key slabs k_cache / k_head; on the device, no host read-back, no sync). ST-1 writes only: "
         "P still reads its own slab",
     ),
+    "TRACE_SAFE": Setting(
+        "off",
+        ("off", "on"),
+        "pone trace-order rows D1 / D2 / D4 / D5 (relpf/pone/audit_mem.md section D; track store): on = the runtime ends every "
+        "chunk with TtDS41Model.end_chunk, which frees everything the chunk allocated that would otherwise stay alive to a "
+        "later chunk (DeviceScalars memos, the kept srv_row, RoPE row memos, top-k / candidate stores, ChunkMemo, window "
+        "tails / pending carries, the history gather's per-length buffers). Needed in rel7's process, where rel7 replays "
+        "its traces between P's chunks: a buffer allocated after a capture and alive at a replay can be overwritten by it. "
+        "Values are rebuilt from persistent state: bit-identical. off = the path before",
+    ),
     "WINDOW_RING_CORES": Setting(
         8,
         None,

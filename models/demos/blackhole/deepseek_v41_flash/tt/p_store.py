@@ -167,6 +167,50 @@ def key_plan(ix, u: int, e0: int, n_rows: int, n_valid: int, cols: int, static: 
     return plan
 
 
+# ---- pone D7: the per-chunk trace guard ------------------------------------------------------------------------------------
+class TraceGuard:
+    """pone D7 (DS41_P_TRACE_GUARD=1, tests / gates): around each P chunk, the buffers the allocation tracker
+    (TT_METAL_TRACE_ALLOC_TRACKING=1, set before ttnn's import) holds against rel7's traces; any buffer the chunk added and
+    left alive is a P allocation made after a capture and alive at the next replay (the replay may overwrite it). The
+    C++ query ``get_unsafe_tracked_ids`` is read directly: rel7's tt/trace_alloc_diag.py replaces
+    TraceAllocationTracker.verify_before_replay with a logger that filters frames to rel7's own model dir, so a check
+    through it never sees P's buffers. ``strict``: raise at the first leak (with the allocating ops), else record it."""
+
+    def __init__(self, mesh, trace_ids, strict=True):
+        from ttnn._ttnn.operations.trace import get_unsafe_tracked_ids, trace_allocation_tracking_enabled
+
+        assert trace_allocation_tracking_enabled(), "TT_METAL_TRACE_ALLOC_TRACKING=1 must be set before ttnn's import"
+        self._q, self.md, self.trace_ids, self.strict = get_unsafe_tracked_ids, mesh, list(trace_ids), bool(strict)
+        self._before = None
+        self.leaks = []  # [(label, trace id, {buffer id: allocating op})]
+        self.checks = 0
+
+    def snapshot(self):
+        return {tid: dict(self._q(self.md, tid)) for tid in self.trace_ids}
+
+    def begin(self):
+        self._before = self.snapshot()
+
+    def check(self, label):
+        import gc
+
+        assert self._before is not None, "TraceGuard.check without begin"
+        gc.collect()  # (unreachable tensors in reference cycles are not leaks)
+        after = self.snapshot()
+        self.checks += 1
+        found = []
+        for tid in self.trace_ids:
+            new = {k: v for k, v in after[tid].items() if k not in self._before[tid]}
+            if new:
+                found.append((label, tid, new))
+        self._before = None
+        if found:
+            self.leaks += found
+            if self.strict:
+                raise RuntimeError(f"pone trace guard: P left {sum(len(f[2]) for f in found)} tracked buffer(s) alive after {label}: {found}")
+        return found
+
+
 # ---- the store ----------------------------------------------------------------------------------------------------------
 class PagedPStore(Store):
     """rel7's paged pool + decode key slabs + rings as P's store (write path, ST-1).

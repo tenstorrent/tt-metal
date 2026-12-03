@@ -834,3 +834,69 @@ def test_inproc_store_steps_unbinds_on_error(fk, monkeypatch):
     with pytest.raises(RuntimeError, match="boom"):
         P.prefill_store(1, list(range(3000)), 2048, st, user=0)
     assert store_api.active() is None and st.binding is None
+
+
+# ==================================================================================================== pone D7: the trace guard
+def test_trace_guard_flags_buffers_left_alive(monkeypatch):
+    """TraceGuard reads the tracker's C++ query directly (rel7's trace_alloc_diag patches the Python verifier and filters P out):
+    a buffer a chunk allocated and left alive is reported with its op; one it freed, or one that existed before, is not"""
+    live = {7: {101: "Slice (rel7 prefix cache)"}}  # trace 7: rel7's own buffer, alive before the chunk
+    trace = types.ModuleType("ttnn._ttnn.operations.trace")
+    trace.get_unsafe_tracked_ids = lambda md, tid: dict(live.get(tid, {}))
+    trace.trace_allocation_tracking_enabled = lambda: True
+    for name in ("ttnn", "ttnn._ttnn", "ttnn._ttnn.operations"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "ttnn._ttnn.operations.trace", trace)
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
+
+    g = TraceGuard(object(), [7], strict=False)
+    g.begin()
+    live[7][202] = "AllocateTensor (P: freed in the chunk)"
+    del live[7][202]
+    assert g.check("chunk [0, 5120)") == [] and not g.leaks
+    g.begin()
+    live[7][303] = "Slice (P: DeviceScalars memo)"
+    found = g.check("chunk [5120, 10240)")
+    assert found == [("chunk [5120, 10240)", 7, {303: "Slice (P: DeviceScalars memo)"})] and g.checks == 2
+    strict = TraceGuard(object(), [7], strict=True)
+    strict.begin()
+    live[7][404] = "HighBwAllGather (P: history gather)"
+    with pytest.raises(RuntimeError, match="1 tracked buffer"):
+        strict.check("chunk [10240, 12800)")
+    trace.trace_allocation_tracking_enabled = lambda: False
+    with pytest.raises(AssertionError, match="TT_METAL_TRACE_ALLOC_TRACKING"):
+        TraceGuard(object(), [7])
+
+
+def test_inproc_store_guard_and_warm(fk, monkeypatch):
+    """DS41_P_TRACE_GUARD=1: the driver checks the store's guard around every chunk; warm_store runs one junk request on a free
+    user and releases its pages"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from pf_two_node import p7_inproc as PI
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("DS41_DECODER_SKIP", "decode")
+    monkeypatch.setenv("DS41_P_TRACE_GUARD", "1")
+    fk.synchronize_device = lambda md: None
+    C = types.ModuleType("caches")
+    C.payload_tensor = lambda md, p: _rep(fk, torch.zeros(1, 8), [1, 8])
+    Rm = types.ModuleType("server_rules")
+    Rm.server_payload = lambda ids, lo, hi, chunk, sp: (lo, hi)
+    base = "models.demos.deepseek_v41_flash_d_p.tests.bringup.contract"
+    contract = types.ModuleType(base)
+    contract.caches, contract.server_rules = C, Rm
+    for k, v in ((base, contract), (base + ".caches", C), (base + ".server_rules", Rm)):
+        monkeypatch.setitem(sys.modules, k, v)
+    S = 1024
+    P = PI.PInProc.__new__(PI.PInProc)
+    P.ttnn, P.md, P.log, P.chunk, P.sp, P.n_layers = fk, fk.md, print, S, ROWS, 21
+    P.runtime, P.kv, P.ids_ctx = _Runtime(fk, S), None, object()
+    P.model = types.SimpleNamespace(skip_mode="decode", last_start=lambda end, *a: max(0, (end - 1) // 32 * 32))
+    d = _dmodel(fk, 2, True)
+    st = PS.PagedPStore(d, chunk_sizes=(S,))
+    calls = []
+    st.trace_guard = types.SimpleNamespace(begin=lambda: calls.append("b"), check=lambda label: calls.append(label))
+    P.prefill_store(1, list(range(2 * S + 1)), 2 * S, st, user=3)
+    assert calls == ["b", "rid 1 chunk [0, 1024)", "b", "rid 1 chunk [1024, 2048)"]
+    tm = P.warm_store(st, user=4, n_chunks=1)
+    assert tm["chunks"] == 2 and 4 not in d.pool.allocs[2].pages  # (released)

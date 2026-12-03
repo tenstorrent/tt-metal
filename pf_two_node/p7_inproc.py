@@ -266,6 +266,18 @@ class PInProc:
             except StopIteration as e:
                 return e.value
 
+    def warm_store(self, store, user, n_chunks=2):
+        """pone D6: one store-path request of junk ids on a FREE ``user`` (n_chunks whole chunks + a partial one), before
+        rel7's first capture: every program and every lazily made buffer of the store path (P's chunk kinds: cold, continued,
+        partial last; the store's writes and carries) exists before the capture. Builds nothing on a later request of
+        the same chunk size. The user's pages are released afterwards."""
+        cap = int(n_chunks) * self.chunk + self.chunk // 2
+        ids = np.full(cap + 1, 100, dtype=np.int64)
+        tm = self.prefill_store(-1, ids, cap, store, user)
+        store.pool.release(int(user))
+        store.pool.sync_page_table()
+        return tm
+
     def store_steps(self, rid, ids, cap, store, user, slot=0, carry=None):
         """pone ST-1 (relpf/pone/PLAN.md): compute [0, cap) of ``ids`` for rel7's global user ``user`` with the chunk rows going to ``store`` (rel7's
         tt/p_store.PagedPStore, installed for the request: tt/store_api.publish from P's compressor) on the device. Per chunk: the store's id tables (h2d),
@@ -294,7 +306,10 @@ class PInProc:
             if ctimes is not None:
                 ttnn.synchronize_device(self.md)
             tc = time.perf_counter()
+            guard = getattr(store, "trace_guard", None) if os.environ.get("DS41_P_TRACE_GUARD", "0") == "1" else None
             for lo, hi, last in chunks:
+                if guard is not None:  # (pone D7: rel7's tracked ids before the chunk; checked after it)
+                    guard.begin()
                 store.chunk(lo, hi, self.chunk)
                 inp = C.payload_tensor(
                     self.md, R.server_payload(ids[lo : lo + self.chunk], lo, hi, chunk=self.chunk, sp=self.sp)
@@ -311,6 +326,8 @@ class PInProc:
                     req_ids=req_ids,
                 )
                 ttnn.deallocate(inp)
+                if guard is not None:  # (TRACE_SAFE's end_chunk ran in the runtime: nothing of the chunk may stay tracked)
+                    guard.check(f"rid {rid} chunk [{lo}, {hi})")
                 if ctimes is not None:  # (P7_P_CHUNK_TIMES=1: the chunk's device time alone)
                     ttnn.synchronize_device(self.md)
                     ctimes.append(round(1e3 * (time.perf_counter() - tc), 2))

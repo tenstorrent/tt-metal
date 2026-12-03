@@ -45,7 +45,8 @@ RING = int(os.environ.get("PSTORE_RING", "288"))
 HEAD_POS = int(
     os.environ.get("PSTORE_HEAD_POS", "4096")
 )  # (small: the later chunks skip the head slab, as past 32k in production)
-ID = f"L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
+TRACE = os.environ.get("PSTORE_TRACE", "0") == "1"  # pone D7 gate: needs TT_METAL_TRACE_ALLOC_TRACKING=1 in the process env
+ID = f"{'trace-' if TRACE else ''}L{'-'.join(map(str, LAYERS))}-{R_}x{C_}-{CHUNK}-n{NTOK}-{MODE}-{os.environ.get('PONE_STORE_KEYS', 'fp4')}"
 PAD_ID = 0xFFFFFFFF
 
 
@@ -60,6 +61,8 @@ def _params():
     }[FAB]
     if os.environ.get("PSTORE_L1_SMALL"):
         p["l1_small_size"] = int(os.environ["PSTORE_L1_SMALL"])
+    if TRACE:  # (the stand-in for rel7's traces)
+        p["trace_region_size"] = max(int(p.get("trace_region_size", 0) or 0), 16 << 20)
     return p
 
 
@@ -165,9 +168,15 @@ def _chunks():
     return [(lo, min(lo + CHUNK, NTOK)) for lo in range(0, NTOK, CHUNK)]
 
 
-def _run(model, tokens, state, store=None, capture=None):
-    """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end)"""
+def _run(model, tokens, state, store=None, guard=None, replay=None):
+    """P's chunks [0, NTOK) through LAYERS (the adapter's per-chunk sequence: begin_chunk, embed, layers with the chunk's end,
+    TRACE_SAFE's end_chunk). ``guard`` (pone D7): tracked ids checked after each chunk; ``replay``: rel7's stand-in trace
+    replayed between chunks (as rel7's decode runs between P's chunks)."""
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
     for lo, hi in _chunks():
+        if guard is not None:
+            guard.begin()
         if store is not None:
             store.chunk(lo, hi, CHUNK)
         ids = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
@@ -180,6 +189,12 @@ def _run(model, tokens, state, store=None, capture=None):
             model.free(h)
             h = h2
         model.free(h)
+        if settings.get("TRACE_SAFE") == "on":
+            model.end_chunk(state)
+        if guard is not None:
+            guard.check(f"chunk [{lo}, {hi})")
+        if replay is not None:
+            replay()
     model.sync()
 
 
@@ -248,16 +263,44 @@ def test_p_store(mesh_device, device_params, monkeypatch):
 
         store.write_keys = write_keys
     prev = store_api.install(store)
-    sb = model.new_state(MAXSEQ)
+    sb = model.new_state(MAXSEQ)  # (P's slot state exists before rel7's captures, as the engine caches do)
+    guard = replay = None
+    if TRACE:  # ---- pone D7 gate: a stand-in for rel7's traces, captured after everything persistent exists
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_store import TraceGuard
+
+        monkeypatch.setenv("DS41_TRACE_SAFE", "on")
+        settings.refresh()
+        x_in = ttnn.from_torch(torch.ones(1, 1, 32, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        model.sync()
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        y_tr = ttnn.multiply(ttnn.add(x_in, x_in), 0.5)
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        guard = TraceGuard(mesh_device, [tid], strict=True)
+        n_replays = [0]
+
+        def replay():
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)  # (the tracker's wrapper raises on a live unsafe buffer)
+            n_replays[0] += 1
+
     store.bind(USER, None, 0, NTOK)
     t1 = time.time()
-    _run(model, tokens, sb, store=store)
+    _run(model, tokens, sb, store=store, guard=guard, replay=replay)
     carries = {}
+    if guard is not None:
+        guard.begin()
     for L in LAYERS:
         c = sb.window[L].carry(NTOK)
         if MODE != "mock":
             carries[L] = _dev(c, 0, 0).reshape(128, 512).to(torch.bfloat16)
         store.put_carry(L, c, NTOK)
+        if c is not sb.window[L].tables.zero_carry and c.is_allocated():
+            ttnn.deallocate(c)
+    if guard is not None:
+        guard.check("carries")
+        replay()
+        model.sync()
+        res["trace"] = dict(tracker_checks=guard.checks, leaks=len(guard.leaks), replays=n_replays[0], trace_safe="on")
+        logger.info(f"PSTORE {ID}: trace guard {res['trace']}")
     model.sync()
     res["run_b_s"] = round(time.time() - t1, 2)
     res["store"] = store.finish()
@@ -371,6 +414,8 @@ def test_p_store(mesh_device, device_params, monkeypatch):
         median=med, reps={k: [round(x, 2) for x in v] for k, v in lat_ms.items()}
     )
     res["store_overhead_pct"] = round(100.0 * (med["paged"] - med["slab"]) / med["slab"], 2)
+    if TRACE:
+        ok &= res["trace"]["leaks"] == 0
     res["ok"] = bool(ok)
     json.dump(res, open(os.path.join(OUT, f"pstore_{ID}.json"), "w"), indent=1, default=str)
     logger.info(f"PSTORE_RESULT {ID}: ok={ok} {json.dumps(res, default=str)}")
