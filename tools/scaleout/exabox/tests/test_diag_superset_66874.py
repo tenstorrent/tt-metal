@@ -57,12 +57,9 @@ def _scan() -> tuple[set[str], set[str], set[str]]:
 NAMES, OPTS, TESTS = _scan()
 
 
-REPO_ROOT = EXABOX.parents[2]
-
-
 def _own_opts(path: str) -> set[str] | None:
     """The options quoted in the file itself, None when that file is gone (its options are then looked for anywhere)."""
-    f = REPO_ROOT / path
+    f = REPO / path
     return set(OPT_RE.findall(f.read_text(errors="ignore"))) if f.is_file() else None
 
 

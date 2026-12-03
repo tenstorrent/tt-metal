@@ -105,6 +105,9 @@ BUSBAR_CLI_KNOBS = (
     ("--heavy-x-s", "x_s", int, "seconds at the end that also run the extra DIDT ops"),
     ("--burst-gap-ms", "gap_ms", int, "pause after each burst of heavy ops, ms"),
     ("--trays", "trays", str, "load only these trays, 1-4 comma-separated"),
+    ("--heavy-ops", "ops", str, "the DIDT ops of the heavy part, comma-separated"),
+    ("--heavy-x-ops", "x_ops", str, "the extra DIDT ops of the heavy part's last seconds, comma-separated"),
+    ("--mm-throttle", "mm_throttle", int, "matmul di/dt throttle, TT_MM_THROTTLE_PERF 1-5"),
 )
 
 
@@ -113,17 +116,22 @@ def _cli_knobs(args) -> dict:
 
 
 def _with_cli_knobs(args, chosen) -> str:
-    """The stage config text with the bus-bar knob options merged into its busbar_parts (the tier's own mode when it
-    names none); the options need a tier with a bus-bar load and no busbar_steps of the caller's."""
+    """The stage config text with the bus-bar knob options applied: to the caller's busbar_parts when it names one,
+    else to the parts inside the tier's own bus-bar steps. They need a tier with a bus-bar load and no busbar_steps
+    of the caller's."""
     cfg = json.loads(args.stage_config.read_text()) if args.stage_config else {}
     knobs = _cli_knobs(args)
     if knobs:
-        bp = cfg.get("busbar_parts") or chosen.load_mode
-        if not chosen.load_mode or "busbar_steps" in cfg or not bp:
+        if not chosen.load_mode or "busbar_steps" in cfg:
             raise ValueError(
                 f"{', '.join(o for o, k, _, _ in BUSBAR_CLI_KNOBS if k in knobs)}: need a tier with a bus-bar load and no busbar_steps"
             )
-        cfg["busbar_parts"] = {**({"mode": bp} if isinstance(bp, str) else bp), **knobs}
+        if bp := cfg.get("busbar_parts"):
+            cfg["busbar_parts"] = {**({"mode": bp} if isinstance(bp, str) else bp), **knobs}
+        else:
+            cfg["busbar_steps"] = [
+                {**s._asdict(), "argv": list(s.argv)} for s in default_steps(chosen.load_mode, **knobs)
+            ]
     return json.dumps(cfg)
 
 

@@ -233,7 +233,7 @@ ap.add_argument(
 )
 ap.add_argument("--pre-warm-s", type=float, default=0.0, help="more full load after the top-up is set, before chunk 0")
 ap.add_argument(
-    "--topup-telem", default=None, help="C8 telemetry file (lib/fleet.sh's c8_telemetry.txt) for the top-up"
+    "--topup-telem", default=None, help="C8 telemetry file (c8_telemetry.txt of the fleet run) for the top-up"
 )
 ap.add_argument("--topup-limits", default=None, help="C8 limits file (c8_limits.txt), read only")
 ap.add_argument(
@@ -1457,7 +1457,7 @@ try:
     def util(k, n, blocks, secs):
         if secs <= 0:
             return {}
-        f = sum(fl[p] for p in parts) * n / secs
+        f = (sum(fl[p] for p in parts) * n + (TU[0].flops(k) if TU else 0)) / secs  # the top-up's ops count too
         return dict(
             launch_per_s=round(n / secs, 3),
             tflops_chip=round(f * 1e-12, 2),

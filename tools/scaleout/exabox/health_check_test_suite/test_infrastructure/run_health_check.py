@@ -84,10 +84,11 @@ LAUNCH_MODES = ("slurm", "orchestration")
 # sweep (300 s cap). weekly's other steps take ~51 min (the GDDR ACT screen runs
 # twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage and the QSFP phase
 # ~7 min each); full adds ~30 min of GDDR ACT patterns. daily fits in ~45 min on a
-# healthy unit. The deprecated names map to daily (light, medium) and weekly
-# (deploy).
+# healthy unit. Worst cases add up to ~230 min weekly and ~320 min full, so the
+# limits leave about 40 min of margin. The deprecated names map to daily (light,
+# medium) and weekly (deploy).
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 240, "deploy": 240, "full": 300}
+TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 270, "deploy": 270, "full": 360}
 
 
 # ---------------------------------------------------------------------------

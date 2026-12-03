@@ -377,7 +377,7 @@ def run_pytest_test(
         if summary.get("details"):
             details += f" {summary['details']}"
     parts: list[str] = []
-    if status == FAIL:
+    if status == FAIL and not details.startswith("not run:"):
         details, parts = name_faults(log_path, details, data, (summary or {}).get("hits") or ())
     phase.add(Check(name=name, status=status, details=details, data=data, ip=spec["ip"], parts=parts))
 

@@ -283,7 +283,7 @@ daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads, then
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
 every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
-daily 120 min, weekly and deploy 240, full 300) cover the runner's whole step timeout and the galaxy load after it.
+daily 120 min, weekly and deploy 270, full 360) cover the runner's whole step timeout and the galaxy load after it.
 The fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's
 report is lost with the killed run.
 

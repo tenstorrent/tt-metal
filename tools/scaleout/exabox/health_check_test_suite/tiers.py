@@ -326,11 +326,11 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
     return tuple(by.get(m) or Step(m, q, f"hook:{m}", ov.get("hook_s", {}).get(m, 0)) for m in order)
 
 
-def default_steps(mode: str) -> tuple[Step, ...]:
-    """The bus-bar steps a tier runs by default: BUSBAR_STEPS[mode], then the galaxy programs' parts of parts_plan(mode)
-    (named part_<name>, as `step` is also a BUSBAR_STEPS name). A caller's stage config busbar_steps/busbar_parts
-    replaces them."""
-    return (*BUSBAR_STEPS[mode], *(s._replace(name=f"part_{s.name}") for s in parts_plan(mode)))
+def default_steps(mode: str, **knobs) -> tuple[Step, ...]:
+    """The bus-bar steps a tier runs by default: BUSBAR_STEPS[mode], then the galaxy programs' parts of
+    parts_plan(mode, **knobs) (named part_<name>, as `step` is also a BUSBAR_STEPS name). A caller's stage config
+    busbar_steps/busbar_parts replaces them."""
+    return (*BUSBAR_STEPS[mode], *(s._replace(name=f"part_{s.name}") for s in parts_plan(mode, **knobs)))
 
 
 _WEEKLY = Tier(

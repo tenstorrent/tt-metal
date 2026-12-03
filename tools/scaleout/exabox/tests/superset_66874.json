@@ -1,23 +1,5 @@
 {
  "covered": {
-  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-ops": {
-   "by": "--heavy",
-   "kind": "relocated",
-   "test": "test_busbar_parts_takes_a_mode_or_its_knobs",
-   "why": "the heavy op list is galaxy/chunk_load.py --heavy"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--heavy-x-ops": {
-   "by": "--heavy-x",
-   "kind": "relocated",
-   "test": "test_busbar_parts_takes_a_mode_or_its_knobs",
-   "why": "the extra op list is galaxy/chunk_load.py --heavy-x"
-  },
-  "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::--mm-throttle": {
-   "by": "--mm",
-   "kind": "relocated",
-   "test": "test_busbar_parts_takes_a_mode_or_its_knobs",
-   "why": "the matmul di/dt throttle is chunk_load.py TT_MM_THROTTLE_PERF"
-  },
   "tools/scaleout/exabox/health_check_test_suite/diag/busbar.py::LOAD_TESTS": {
    "by": "run_busbar",
    "kind": "relocated",
@@ -185,18 +167,6 @@
    "kind": "relocated",
    "test": "test_every_tier_with_the_didt_runner_runs_it_after_the_other_device_tests",
    "why": "the galaxy load is the bus-bar stage plan (parts_plan); the DIDT runner runs right before it"
-  },
-  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::--heavy-ops": {
-   "by": "--heavy",
-   "kind": "relocated",
-   "test": "test_run_busbar_runs_only_the_steps_named",
-   "why": "see busbar --heavy-ops"
-  },
-  "tools/scaleout/exabox/tests/test_diag_galaxy_load.py::--mm-throttle": {
-   "by": "--mm",
-   "kind": "relocated",
-   "test": "test_run_busbar_runs_only_the_steps_named",
-   "why": "see busbar --mm-throttle"
   },
   "tools/scaleout/exabox/tests/test_diag_resets.py::FAKE_TT_SMI": {
    "by": "reset_loop",
