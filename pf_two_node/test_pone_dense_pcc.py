@@ -3,7 +3,8 @@ wo_b (ATTN_SP32_PROJ=on: the whole matrices on every chip, weight-bound at small
 default) vs bf16 (the checkpoint's fp8 values exactly), in ONE load: the three matrices of every loaded layer are
 re-uploaded in place between arms (DENSE_WEIGHTS + P7_DENSE_BFP4, settings.refresh(); tt/common.dense_dtype). Layers 21-39
 (rel7's shards under pone) are not loaded or touched.
-Per arm (DP_ARMS, default bfp8,bfp4,bf16,bfp8: the last arm re-uploads bfp8 and must equal the first, the swap's check):
+Per arm (DP_ARMS, default bfp8,bfp4,bf16,bfp8: the last arm re-uploads bfp8 and must equal the first, the swap's check;
+"bfp4:wq_b+wo_b" = only those matrices in bfloat4_b):
   1. a fresh state; the predecessor chunk [0, chunk) then the gate chunk [chunk, 2 chunk), eager, DP_WARM + 1 times; the
      last gate chunk's per-layer outputs (the mHC streams) and each layer's window ring (the KV rows decode reads) kept on
      the host; the gate chunk's synced wall (median);
@@ -106,7 +107,10 @@ def test_pone_dense_pcc(mesh_device, device_params):
     def set_dense(arm: str) -> int:
         """the three matrices of every loaded layer re-uploaded as ``arm``; returns how many layers"""
         os.environ["DS41_DENSE_WEIGHTS"] = "bf16" if arm == "bf16" else "bfp8"
-        os.environ["P7_DENSE_BFP4"] = BFP4_SET if arm == "bfp4" else ""
+        if arm.startswith("bfp4:"):  # (a subset: "bfp4:wq_b+wo_b" -> attn.wq_b, attn.wo_b in bfloat4_b, the rest bfp8)
+            os.environ["P7_DENSE_BFP4"] = ",".join(f"attn.{m}" for m in arm[5:].split("+") if m)
+        else:
+            os.environ["P7_DENSE_BFP4"] = BFP4_SET if arm == "bfp4" else ""
         settings.refresh()
         n = 0
         for i in layers:
@@ -230,7 +234,8 @@ def test_pone_dense_pcc(mesh_device, device_params):
         return None
 
     cmp = dict(hdr)
-    pairs = [(a, "bf16") for a in ("bfp8", "bfp4")] + [("bfp4", "bfp8")]
+    names = list(dict.fromkeys(ARMS))
+    pairs = [(a, "bf16") for a in names if a != "bf16"] + [(a, "bfp8") for a in names if a not in ("bf16", "bfp8")]
     for a, b in pairs:
         ra, rb = ref_of(a), ref_of(b)
         if ra is None or rb is None:
