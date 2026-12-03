@@ -404,7 +404,7 @@ def test_dram_sweep_stress():
     assert all(a in ("on", "off") for a in cfg["arms"]), cfg["arms"]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     logger.info(f"chips {chips}, config {cfg}")
-    results, margins, (host, asics) = run_chips(chips, cfg)
+    results, margins, (asics, host) = run_chips(chips, cfg)
     report = {"host": host, "asics": asics, "config": cfg, "results": results, "gddr_margins": margins}
     (OUT_DIR / f"sweep_{os.environ.get('SLURM_JOB_ID', 'local')}.json").write_text(
         json.dumps(report, indent=1, default=str)

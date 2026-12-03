@@ -547,7 +547,7 @@ def write_results(cfg, timings, runs, name, started, completed, identity, margin
     # The host name keeps the reports of a multi-host job apart on a shared file system.
     parts = [name, socket.gethostname(), os.environ.get("SLURM_JOB_ID"), time.strftime("%Y%m%d_%H%M%S")]
     out_path = out_dir / f"{'_'.join(part for part in parts if part)}.json"
-    host, asics = identity
+    asics, host = identity
     report = {"completed": completed, "host": host, "asics": asics, "config": cfg, "timings": timings}
     report["results"] = results
     if margins is not None:
@@ -565,7 +565,7 @@ def test_gddr_retention():
     timings, runs, completed = {}, [], False
     devices = ttnn.CreateDevices(chips)
     margins = {}
-    identity = (None, {})
+    identity = ({}, None)
     try:
         identity = log_chip_identities(chips)
         margins["open"] = gddr.snapshot(chips, "open")
@@ -596,7 +596,7 @@ def test_gddr_retention():
         for result in results
         for failure in result["failures"]
     ]
-    where = "; ".join(f"chip {c} = {ident_str(identity[1].get(c))}" for c in sorted({f[0] for f in failed}))
+    where = "; ".join(f"chip {c} = {ident_str(identity[0].get(c))}" for c in sorted({f[0] for f in failed}))
     assert not failed, f"{len(failed)} failing words, first {failed[:10]}; {where}"
 
 
@@ -708,7 +708,7 @@ def test_gddr_retention_detects_changes():
     logger.info(f"negative test on chips {chips}, seed {cfg['seed0']:#x}: the miscompares logged below are planted")
     timings, runs, completed = {}, [], False
     devices = ttnn.CreateDevices(chips)
-    identity = (None, {})
+    identity = ({}, None)
     try:
         identity = log_chip_identities(chips)
         for chip in chips:
