@@ -2690,6 +2690,44 @@ tasks:
 
       THIS TASK: ttnn.bringup.ds41.mhc_post: an option for the feed ports'' NOC pairing (mhc_post_stats_program_factory.cpp:389 reader NOC0, :391 sender NOC1 today) -> reader NOC1, sender NOC0. Setting
       FFN_FEED_NOC (default | swapped), default default (today).'
+- id: CU.4
+  title: 'Cleanup check after the node reset: the cleanup commits (stale paths, framework F332-F336, the Python versions of ds41-native ops deleted) are bit-identical at 5120 vs bt_cc1_5120 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - NB.2
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_cu4_5120 CROSS_REF_LABEL=bt_cc1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+  brief:
+    prior_work: DS.Z8, NB.1, NB.2
+    details: Gate only (identity expected; comments, deletions of unused Python, the hbag NOC flip already gated in NB.1). A failure goes to the overseer.
+- id: CU.4P
+  title: 'Cleanup check after the node reset, 8192: the cleanup commits are bit-identical vs bt_cc1_8192 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - CU.4
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_cu4_8192 CROSS_REF_LABEL=bt_cc1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+  brief:
+    prior_work: CU.4
+    details: Gate only (identity expected). A failure goes to the overseer.
 - id: PK.1
   title: 'OWNER 2026-12-03: why is the packed path with ONE segment (1x8k) 2-4 ms a chunk slower than one 8192 request on the single path? Op-by-op device profile + host, every ms attributed, 4x2k checked
     too; report and proposed packed-path fixes (investigation, no model change)'
@@ -2699,7 +2737,7 @@ tasks:
   device: true
   ab_mode: none
   deps:
-  - NB.2
+  - CU.4P
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PK.1_report.md
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md

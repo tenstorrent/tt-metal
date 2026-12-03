@@ -1,0 +1,77 @@
+{
+ "used": [
+  {
+   "id": "DS41-355",
+   "how": "the feed's send tail is ~30-35 us link-bound: set the expected saving at <= ~2 us a call, <= 0.1 ms a chunk",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-463",
+   "how": "PM.1's feed_ports_beyond is what puts the ports in column 11: the swap is applied only when ports_beyond() is true",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-480",
+   "how": "NB.1's lesson that a NoC switch can miss its calls: added the once-per-kind log and confirmed every gate feed call took feed_noc_swap",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-225",
+   "how": "one program for every chip: the option is a program attribute in the hash, no per-chip program",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that the gate box is Blackhole (the brief and NB.1 say Galaxy / column 11 by Wormhole NoC routing rules); the op probe's mesh id said blackhole-box-8x4",
+  "that the ReaderConfigDescriptor / WriterConfigDescriptor NoCs are fixed NOC_0 / NOC_1 (tt_metal/impl/kernels/kernel_types.cpp)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded or inflated: the change only picks the port kernels' NoCs (mhc_post_stats_program_factory.cpp add_feed_ports)"
+  }
+ ],
+ "cited_only": [
+  "DS41-481"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "NB.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-03T18:56:16",
+  "head": "7061159637c",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NB.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NB.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/NB.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_feed_noc.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ffn_feed.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/mhc_post/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/mhc_post/README.md",
+   "ttnn/ttnn/bringup/ds41/mhc_post/device/mhc_post_stats_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/device/mhc_post_stats_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/device/mhc_post_stats_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/kernels/mhc_post_feed_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/kernels/mhc_post_feed_sender.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/mhc_post_ttnn.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/mhc_post_ttnn.hpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/mhc_post_ttnn_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/tests/unit/test_mhc_post_feed_noc.py"
+  ]
+ }
+}

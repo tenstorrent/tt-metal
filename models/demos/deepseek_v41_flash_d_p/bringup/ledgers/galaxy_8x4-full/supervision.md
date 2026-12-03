@@ -1897,3 +1897,7 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - OWNER: no Python versions of ops migrated to C++: delete them (after NB.2, with refs/pending/cleanup).
 - 19:1x OWNER: reject NB.2 (mhc_post feed NOC swap: no measurable gain). Resume --until NB.2 to apply the revert; then cleanup + hand-off for the owner's reset.
 - 19:4x NB.2 rejected and reverted; cleanup applied (1b00e592818, 8c262f5bc8b F332-F336), Python versions of ds41-native ops deleted (8e87688f88e); build OK, selftests 927/0, tree imports 0 errors, fork_scope 0. Hand-off committed (results/HANDOFF_20261203.md); owner resets the node. Not pushed (7 commits since 31ede48ef96).
+
+## 2026-12-03 evening, new overseer session after the node reset (job 253318, booted 20:07 UTC, HEAD 75753fabfe4)
+- 20:2x Box: chip locks free, recover-hosts --skip-reset OK (store-write quota warning on /data/dcamp, not ours), test_box PASS 23 s. RAM baseline: 328 GB available before and after the box test's device open (377 total, 43 used).
+- 20:3x Queued the cleanup check (gate only, identity expected): CU.4 at 5120 vs bt_cc1_5120, CU.4P at 8192 vs bt_cc1_8192 (one load per gate, owner rule); PK.1 now waits on CU.4P. validate clean. Resuming --until PK.1 --attempts 3 (default host-memory reserve).
