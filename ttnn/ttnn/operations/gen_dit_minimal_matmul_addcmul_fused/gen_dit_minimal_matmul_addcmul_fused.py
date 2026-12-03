@@ -111,8 +111,10 @@ SUPPORTED = {
     # dtype by contract) B's; the L1 solve prices each operand's tile bytes.
     "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
     "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
-    # Phase 0: the gate in bfloat16 (cb_gate_row / cb_gate_tiles take its format; other dtypes are knob-turns).
-    "gate_dtype": [ttnn.bfloat16],
+    # Every gate dtype: cb_gate_row / cb_gate_tiles take the gate's own format. A float32 gate under fp32 DEST is
+    # multiplied at fp32: unpacked straight to DEST (UnpackToDestFp32), the broadcast row materialized as a replicated
+    # tile by the reader (Refinement 1). Under 16-bit DEST (and for the other dtypes) the srcA / srcB path is exact.
+    "gate_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
     "layout": [ttnn.TILE_LAYOUT],
     # 16-bit DEST: cb_partials in Float16_b, dest_limit 8, block_k <= DEST16_BLOCK_K_MAX, Addcmul<Float16_b>.
     "fp32_dest_acc_en": [True, False],
