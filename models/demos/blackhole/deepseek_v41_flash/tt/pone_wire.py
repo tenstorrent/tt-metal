@@ -413,6 +413,7 @@ class PoneBackend:
         self.done = {}
         self.last = {}
         self._payload = payload
+        self._inp = None  # (the persistent P input: _input)
         self.engram = (os.environ.get("PONE_WIRE_ENGRAM", "1") == "1") if engram is None else bool(engram)
         rows, cols = (int(v) for v in tuple(self.md.shape))
         self.chips = rows * cols
@@ -482,9 +483,25 @@ class PoneBackend:
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as SR
 
-        return C.payload_tensor(
-            self.md, SR.server_payload(ids[lo : lo + self.csize], lo, hi, chunk=self.csize, sp=int(self.p.sp))
-        )
+        pay = SR.server_payload(ids[lo : lo + self.csize], lo, hi, chunk=self.csize, sp=int(self.p.sp))
+        if os.environ.get("PONE_WIRE_PERSIST_INPUT", "1") != "1":
+            return C.payload_tensor(self.md, pay)
+        # (one persistent input, made at the first chunk (the warm, before rel7's and P's captures) and rewritten in place: the server's
+        # Phase B boot [M .44 ~18:30Z] died on ttnn's trace allocation tracker, a per-chunk ttnn.to_device payload alive across P's replay)
+        if self._inp is None or not self._inp.is_allocated():
+            self._inp = C.payload_tensor(self.md, pay)
+            return self._inp
+        tt = self.tt
+        host = tt.from_torch(
+            torch.from_numpy(np.asarray(pay).astype(np.int64)).to(torch.uint32),
+            dtype=tt.uint32,
+            layout=tt.ROW_MAJOR_LAYOUT,
+            mesh_mapper=tt.create_mesh_mapper(
+                self.md, tt.MeshMapperConfig(placements=[tt.PlacementShard(0), tt.PlacementReplicate()])
+            ),
+        )  # (the same layout as payload_tensor's, on the host: one h2d into the persistent input)
+        tt.copy_host_to_device_tensor(host, self._inp)
+        return self._inp
 
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
         from models.demos.deepseek_v41_flash_d_p.tt import store_api, tail_api
@@ -562,7 +579,7 @@ class PoneBackend:
                 rt.ptraces = pt_saved
             if no_snap:
                 self.p.model.__dict__.pop("_snapshot", None)
-            if inp is not None:
+            if inp is not None and inp is not self._inp:
                 tt.deallocate(inp)
             store_api.install(prev_s)
             if self.tail is not None:
