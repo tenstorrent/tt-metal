@@ -89,6 +89,15 @@ research jobs until it is answered."
     No `.done` file of either row exists; `chains/look-v1nm025lx.rc.skipped-job351` is the old skipped look.
 - Wait: `test -e /home/smarton/fasth3/private/urgent-2698-answered || exit 1` (the coordinator writes that file).
 
+## RUN 4415 (23:25-23:32 PST 12-02): empty wake, still paused, hand-off `waiting` again
+
+- 23:25 PST: `/home/smarton/fasth3/private/urgent-2698-answered` does not exist; no new update from `ttp steer`.
+- 23:27 PST, read-only: `tt-device-mcp status` shows job 362 (another project's) running and 365 (sulphur's) queued;
+  no job of `t1123/run1123s.sh` queued or running; 363 is `killed` (withdrawn in the queue), 357 `failed 7` (the
+  leaf-writing job). `ttp detach --list`: all five of this task's jobs ended. /home 383 G free; the base folder and
+  both leaves are there (the three paths of R2). Nothing submitted, built or deleted in this run.
+- Same wait and the same resume steps R1-R4 below. The next wake carries no `next_step` (it needs judgment).
+
 ### Resume (the wake after `urgent-2698-answered` exists), before the 'Next step' list
 
 R1. `ttp steer`; `tp-commit --check`; `tt-device-mcp status` (no job of t1123/run1123s.sh may be in it);
