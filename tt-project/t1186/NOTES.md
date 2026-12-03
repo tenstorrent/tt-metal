@@ -74,13 +74,27 @@ What the result means:
 - Job 226's clip: banner-l mid 129 (min pcc 0.35), banner-r mid 125 (min 0.19); frame difference (x8) in the
   banner windows 1.4 before, 6.7-7.2 at frames 100-160, 1.4 after. Base H3 + HyperFlow: no mid, 0.8-1.2 throughout.
 
-## Next steps (after chain b ends: `s3hfd2.done`)
+## Result (run 4385, 22:20 PST 2026-12-02): the task is finished, nothing runs
 
-1. Read `s3hfe.results`, `s3hfd2.results`, both records (`noise_same_as_job_226`, sigmas, prompt sha f5588a0c87f7,
-   load switches, warnings) and the job logs; name every speed default on in each clip. A failed job: its last 20
-   log lines and first error line.
-2. Read `hf8-main/read/*.txt`; open the crops and sheets under `hf8-main/tcrop/` and write one line on each.
-   Apply RULE.txt as written.
-3. TABLE.txt, CONCLUSION.txt, the pair page in the result folder (page writer from `t1177/page1177.py`).
-4. `ttp obligation receipt o425`, then the hand-off: remove this task's weight leaf, the link to it and the lossless
-   frames (literal paths), keep clips, crops, tables.
+- Jobs: 323 (the leaf job on main, ended at its time guard as planned, 19:42 PST), 334 (main's clip, 20:35 PST),
+  343 (our leg on today's head b6a77fd244e6, 21:30 PST). 3 of the 4 allowed. Read done 21:32 PST.
+- Conclusion by RULE.txt: **ours**. Main keeps the banner (pcc against its own frame 60 at 0.999 or more in both
+  windows; frame difference in the banner flat at 1.2-1.4). Our branch with every switchable change off dissolves it
+  at about frames 112-128 (pcc down to 0.35 and 0.19), on job 226's head and, bit-identically, on today's head.
+  Job 226 read our own weight conversion and job 343 main's, so the weights and the adapter merge are not the cause.
+- "Ours" is not proof that our branch is wrong: no render with the authors' code exists for this pairing, and the
+  all-off leg is not set like main (accurate against balanced attention matmuls, HiFi4 against HiFi2, bucketed
+  padding to 76800 against dynamic length to 75776, plus what the branch changed without a switch).
+- Files in `/home/smarton/fasth3/private/sulphur3/hf8-main/`: `RULE.txt`, `CONCLUSION.txt`, `TABLE.txt`, `index.html`
+  (written by `page1186.py`; run it again after any edit of CONCLUSION.txt), the clips `s3hf-ex4s-10-f8-e-s44.mp4`
+  (main) and `s3hf-ex4s-10-f8-d2-s44.mp4` (ours, today's head), `diff/`, `read/`, `tcrop/`.
+- VBench of main's clip: `/home/smarton/fasth3/data/t1186/vb/s3hf-ex4s-10-f8-e-s44.log` (0.9832 / 0.9909 / 0.7894);
+  ours and base H3 + HyperFlow from task 1177's logs.
+- Removed at hand-off (literal paths, looked at first): the 63 G weight leaf under `dit_cache-main-s3hf`, the link to
+  it under `dit_cache-ours-s3hf`, both `.yuv` files, and this task's own copies `jit-main`, `jit-ours` and
+  `tree-b6a77fd244e6`. The data folder is 40 M now (records, logs, sound, VBench log). Ledger entries on blx04: 7054
+  (data folder) and 7055 (result folder).
+- Proposed, not started: one blx04 job with our branch set like main where a switch exists (dynamic length on,
+  attention mode balanced, matmul fidelities at main's, the rest off) from the same start noise, read by the same
+  rule; then flip back one at a time, or compare the first forward's output between the trees. A second seed, and a
+  CPU run with the authors' code at the short size.

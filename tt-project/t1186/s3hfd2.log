@@ -1,0 +1,4 @@
+T1140 check ok: s3hf.d2 on b6a77fd244e658b1e9f53b40cd31b5b95cfa887f, build e73131f2687c957020102f8e93ead747e17b0cb2, plan ex4s-10-f8-d2-s44, optional none, adapter /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors, file none, model folder /home/smarton/models/sulphur-3/h3-layout, transformer leaf converted, load switches H3_VAE_DECODER_MM_FIDELITY=HiFi4 H3_VAE_ENCODER_BF16=1 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 
+[chain] 2026-12-03 04:36:34 s3hfd2.1: submitted job 343
+[chain] 2026-12-03 05:30:14 s3hfd2.1: job 343 ended: status completed exit 0
+queued for the user: it is sent when this run ends; say so in the hand-off

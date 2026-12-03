@@ -1,0 +1,7 @@
+T1186 main: inputs ok for s3hf.e at ef845e9eb28a, start noise to match 3cf73970d8b8d41b (video) 2661cf4b2d127018 (audio), kernels 2 entries, own transformer leaf 0
+[chain] 2026-12-03 03:03:31 s3hfe.1: submitted job 323
+[chain] 2026-12-03 03:41:17 s3hfe.1: job 323 ended: status failed exit 7
+T1186 main: inputs ok for s3hf.e at ef845e9eb28a, start noise to match 3cf73970d8b8d41b (video) 2661cf4b2d127018 (audio), kernels 2 entries, own transformer leaf 1
+[chain] 2026-12-03 03:43:22 s3hfe.2: submitted job 334
+[chain] 2026-12-03 04:35:36 s3hfe.2: job 334 ended: status completed exit 0
+queued for the user: it is sent when this run ends; say so in the hand-off

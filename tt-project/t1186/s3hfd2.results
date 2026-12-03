@@ -1,0 +1,4 @@
+gates passed: box time used 0 s, budget 570 s, leaf layout 4e8e162e9d0726a9 (535 files) 20:36 PST
+s3hfd2.1 job=343 status=completed exit=0 rc=0 box=blx04: 1 clips kept under s3hf.d2 21:30 PST
+read: read1186: done rc=0 starts '60 117 200' clips 4 -> /home/smarton/fasth3/private/sulphur3/hf8-main/read 21:32 PST
+chain b done fail=0 jobs of the task=3 21:32 PST
