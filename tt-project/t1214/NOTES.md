@@ -73,3 +73,22 @@ over 49 forwards, or a fault in one forward or a range of them.
   PCC 0.99959, 49.2 dB, relative error 0.0287. Task 1188's Sulphur 3 twin: 0.99664, 40.2 dB. Task 1166 kept the
   reference's forward outputs but its twins kept only the final latent, and its base H3 run (Y) was a device run with
   no ComfyUI reference: no per-forward error is on record for base H3 or ErosMax full. Say so if the answer is growth.
+
+## Run 4499 (05:55-06:20 PST 12-03): job 425 ran, the answer is written. TASK FINISHED: nothing is left to do.
+
+- Job 425 was already running (from 05:57:02 PST) when the order to cancel a job that had not started arrived, so it
+  was left to finish, as the update says. It ended 06:00:34 PST, exit 0, 212 s on the box: 1 of 2 jobs, 3.5 of 10
+  box-minutes. All three passes kept (/home/smarton/fasth3/data/t1214/out/s3.d).
+- post1214.py on the kept files: validity V1-V6 pass; conclusion by RULE.txt: **undecided**. 49 of 49 forwards pass
+  R1 (e_N 0.027-0.060, median 0.030; PCC >= 0.9991); no spike (1.51) and no range (1.27); the only bar that trips is
+  R2 d at forward 49 (G rises 0.0225, bar 0.0205), which does not count under R3 (0.0273).
+- extra1214.py (reads beside the rule, never deciding; EXTRA.txt): the clean picture the forwards predict is 0.04 from
+  ComfyUI's until forward 30, doubles to 0.08 between forwards 30 and 42, then stays (x1.01 at forward 49): the jump
+  of G at the last step is the step size (c_48 = 0.2), not the forward. Pass B and pass F end 0.022 apart and 0.082
+  from the reference on the same side (cosine 0.96). So the reading is growth, the rule's word stays 'undecided'.
+- Written: TABLE.txt, numbers.json, conclusion-inputs.txt, EXTRA.txt, CONCLUSION.txt in
+  /home/smarton/fasth3/private/sulphur3/cpu-full/per-forward/ (RULE.txt and RULE-EXT-F.txt unchanged, hashes checked).
+- Removed (looked at first): the leaf copy, jit-tip and tree-b6a77fd244e6 under /home/smarton/fasth3/data/t1214
+  (LEAVES.txt). Ledger entries #7169 and #7170 stay (the data folder and the result folder are kept).
+- Not done, for a later task if ordered: which part inside a forward gives its 3%; the tree's float32 CPU code
+  against ComfyUI on one forward; the same per-forward check on base H3 (none on record).

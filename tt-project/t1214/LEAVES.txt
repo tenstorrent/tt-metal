@@ -17,3 +17,13 @@ Own copies (reflink copies of task 1187's, so this task's job writes nothing int
 
 The reference's kept files (/home/smarton/fasth3/data/t1188/ref/ex4-s44-f22) and job 345's twin record
 (/home/smarton/fasth3/data/t1188/out/s3.d) are read in place and never written.
+
+Removed at the hand-off, 2026-12-03 06:07 PST (looked at first: plain folders of this task, no links out; job 425 had
+ended and no job of this task was queued or running):
+  /home/smarton/fasth3/data/t1214/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln  (the leaf copy, 531 files)
+  /home/smarton/fasth3/data/t1214/jit-tip                                                          (the kernel cache copy)
+  /home/smarton/fasth3/data/t1214/tree-b6a77fd244e6                                                (the tree copy)
+Kept: out/ (job 425's records and kept forwards, 157 M), frames/, cases.json, box-seconds.txt, tmp/, the small own copy
+of the VAE encoder leaf and the links. Task 1187's own Sulphur 3 leaf (the source of the copy) was already gone when
+this was written (its folder changed at 05:59 PST, not by this task): no converted Sulphur 3 transformer leaf is left
+on blx04, so a later device job on Sulphur 3 converts it again in its first job, as task 1187's job 331 did.
