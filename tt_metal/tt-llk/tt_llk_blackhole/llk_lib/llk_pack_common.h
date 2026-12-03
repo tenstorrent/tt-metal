@@ -15,9 +15,9 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
-#include "ckernel_mutex_guard.h" // not used here: kept for production-copy headers that include llk_pack_common.h
+#include "ckernel_mutex_guard.h" // not used here: kept for headers that include llk_pack_common.h and use the mutex guard
 #include "ckernel_ops.h"
-#include "cpack_common.h" // types, constants and pure helpers only; no production instruction path is called
+#include "cpack_common.h" // types, constants and pure helpers only; none of its instruction-issuing helpers is called
 #include "hal/cfg.h"
 #include "hal/counters/adc.h"
 #include "hal/nop.h"
@@ -65,10 +65,8 @@ inline void _llk_packer_wait_for_math_done_()
     // mutex::THREAD2_ADC, the SETADC behind it blocks head-of-line, and the ATRELM is stranded behind that. The packer
     // then waits on MATH_PACK holding the mutex the unpack thread needs every iteration: deadlock. Naming the Sync
     // class costs nothing when unmutexed.
-    hal::sync::wait::semaphore<
-        hal::sync::StallTarget::Tdma | hal::sync::StallTarget::Sync,
-        hal::sync::SemaphoreCondition::WhileZero,
-        static_cast<hal::sync::Semaphore>(semaphore::MATH_PACK)>();
+    hal::sync::wait::
+        semaphore<hal::sync::StallTarget::Tdma | hal::sync::StallTarget::Sync, hal::sync::SemaphoreCondition::WhileZero, hal::sync::Semaphore::S1>();
 }
 
 /**
@@ -86,7 +84,7 @@ inline void _llk_packer_set_math_semaphore_()
     {
         hal::sync::wait::stall<hal::sync::StallTarget::Sync, static_cast<hal::sync::StallCondition>(WaitRes)>();
     }
-    hal::sync::semaphore::get<static_cast<hal::sync::Semaphore>(semaphore::MATH_PACK)>(); // Indicate that packer is done and header is written into L1
+    hal::sync::semaphore::get<hal::sync::Semaphore::S1>(); // Indicate that packer is done and header is written into L1
 }
 
 /**
@@ -212,7 +210,7 @@ TT_ALWAYS_INLINE void _llk_pack_relu_config_(const ckernel::ReluConfig& relu_con
     // SETDMAREG->WRCFG producer to fence -- the THCON wait the old whole-word path used is no longer needed.
     sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::PackerIdle>();
     sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
-    // ApplyRelu and ReluThreshold share one CFG word: one grouped RMW, as production's combined mask.
+    // ApplyRelu and ReluThreshold share one CFG word: one grouped RMW.
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<cfg::StaccRelu::ApplyRelu, cfg::Sec::S0>(mode), cfg::set<cfg::StaccRelu::ReluThreshold, cfg::Sec::S0>(relu_config.get_threshold()));
     sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
@@ -318,7 +316,7 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
     {
         cfg::write<cfg::Access::TensixCfgUnit, cfg::TileRowSetMapping[0][0], cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
             hal::gpr<p_gpr::ZERO>());
-        // Row-set table per face, repeating over the 16 entries: [1] (production 0x55555555), [1,0] (0x11111111),
+        // Row-set table per face, repeating over the 16 entries: [1] (0x55555555), [1,0] (0x11111111),
         // [1,1,0,0] (0x05050505) or [1,0,0,0] (0x01010101).
         static_assert(dim == ReduceDim::REDUCE_ROW || dim == ReduceDim::REDUCE_COL || dim == ReduceDim::REDUCE_SCALAR, "Invalid reduction dimension");
         constexpr auto faces = std::make_index_sequence<16> {};
