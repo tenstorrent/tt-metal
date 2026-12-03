@@ -86,7 +86,7 @@ No chain job was in line before 00:13:38 PST: 16 submits were refused by the TTP
   00:59:26-01:03:52 (266 s); 377 queued 00:40:20.
 - The wake after it: steps 1-3 of "Next" above; X/read/flip.txt and the er-snap tiles are then already there.
 
-## Run 4438 (01:42-02:10 PST 12-03): both chains read, CONCLUSION.txt written, task done (no_push)
+## Run 4438 (01:42-02:00 PST 12-03): both chains read, CONCLUSION.txt written, task done (no_push)
 - Job 377 (h3-10eros chain) ran 01:35:58-01:38:56 PST (178 s), exit 0. 3 jobs, 12.1 box-minutes in all. No device job
   in this run; step 4 of "Next" (a chain on tt-metal main) was not run: the urgent order asked only for this pair.
 - Verdict by RULE.txt: no difference at the joins. No flash in either arm. Where the arms differ at a join h3-10eros
