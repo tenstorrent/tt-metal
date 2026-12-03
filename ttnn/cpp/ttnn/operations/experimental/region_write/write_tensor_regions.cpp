@@ -30,6 +30,7 @@ void write_tensor_regions(
     auto& mesh_buffer = const_cast<MeshBuffer&>(device_tensor.mesh_buffer());
     const auto coords = device_tensor.device_storage().get_coords();
     const uint64_t page_size = mesh_buffer.page_size();
+    const uint64_t shard_size = mesh_buffer.device_local_size();
     std::vector<ShardDataTransfer> transfers;
     transfers.reserve(writes.size());
     for (const auto& w : writes) {
@@ -37,9 +38,6 @@ void write_tensor_regions(
             std::ranges::find(coords, w.coord) != coords.end(),
             "Coordinate {} is not a device of this tensor",
             w.coord);
-        if (w.data.empty()) {
-            continue;
-        }
         TT_FATAL(
             w.byte_offset % page_size == 0 && w.data.size() % page_size == 0,
             "Region [{}, {}) is not whole pages of {} bytes",
@@ -47,11 +45,14 @@ void write_tensor_regions(
             w.byte_offset + w.data.size(),
             page_size);
         TT_FATAL(
-            w.byte_offset + w.data.size() <= mesh_buffer.device_local_size(),
-            "Region [{}, {}) exceeds the shard size {}",
+            w.byte_offset <= shard_size && w.data.size() <= shard_size - w.byte_offset,
+            "Region of {} bytes at {} exceeds the shard size {}",
+            w.data.size(),
             w.byte_offset,
-            w.byte_offset + w.data.size(),
-            mesh_buffer.device_local_size());
+            shard_size);
+        if (w.data.empty()) {
+            continue;
+        }
         transfers.push_back(ShardDataTransfer{w.coord}
                                 .host_data(const_cast<std::byte*>(w.data.data()))
                                 .region(tt::tt_metal::BufferRegion(w.byte_offset, w.data.size())));

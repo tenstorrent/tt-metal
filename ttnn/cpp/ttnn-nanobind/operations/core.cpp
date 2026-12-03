@@ -414,9 +414,8 @@ void py_module(nb::module_& mod) {
         Copies host buffers into page-aligned regions of an interleaved device tensor, per device.
 
         Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. Offset and size
-        must be whole pages (one row of a ROW_MAJOR tensor, one tile of a TILE tensor: TILE data must already be
-        tilized), the region must fit inside that device's part, and the coordinate must be one of the tensor's
-        devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
+        must be whole pages (for the ROW_MAJOR tensors it is tested with, one row), the region must fit inside that
+        device's part, and the coordinate must be one of the tensor's devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
         buffers are copied into the command queue before this returns, so they can be released right after. With
         ``blocking`` false it never waits for queued device work, unless one device's writes do not fit in its command
         queue's free space: then it waits until the device frees enough of it.

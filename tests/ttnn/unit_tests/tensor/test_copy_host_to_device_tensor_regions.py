@@ -52,11 +52,14 @@ def test_copy_host_to_device_tensor_regions_refuses_a_region_past_the_shard(mesh
         ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), (ROWS - 1) * WIDTH * 2, data)])
 
 
-def test_copy_host_to_device_tensor_regions_refuses_a_region_that_is_not_whole_pages(mesh_device, expect_error):
+@pytest.mark.parametrize("byte_offset, row_width", [(2, WIDTH), (0, WIDTH // 2)], ids=["offset", "size"])
+def test_copy_host_to_device_tensor_regions_refuses_a_region_that_is_not_whole_pages(
+    mesh_device, expect_error, byte_offset, row_width
+):
     tensor = _zeros_on_mesh(mesh_device)
-    data = np.zeros((1, WIDTH), dtype=np.uint16)
+    data = np.zeros((1, row_width), dtype=np.uint16)
     with expect_error(RuntimeError, "is not whole pages"):
-        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 2, data)])
+        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), byte_offset, data)])
 
 
 def test_copy_host_to_device_tensor_regions_refuses_a_sharded_tensor(mesh_device, expect_error):
@@ -85,8 +88,9 @@ def test_copy_host_to_device_tensor_regions_refuses_a_coordinate_outside_the_ten
         ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(rows, cols), 0, data)])
 
 
-def test_copy_host_to_device_tensor_regions_skips_an_empty_write(mesh_device):
+def test_copy_host_to_device_tensor_regions_skips_empty_writes(mesh_device):
     tensor = _zeros_on_mesh(mesh_device)
+    ttnn.copy_host_to_device_tensor_regions(tensor, [])
     ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 0, np.zeros((0, WIDTH), np.uint16))])
     rows, cols = tuple(mesh_device.shape)
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
