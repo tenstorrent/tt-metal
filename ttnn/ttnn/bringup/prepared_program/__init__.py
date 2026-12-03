@@ -29,3 +29,26 @@ def generic_op(io_tensors, mesh_program_descriptor):
 
 def clear():
     _prepared.clear()
+
+
+# (indirect option, pone perf-trace Blocker 1) ---------------------------------------------------------------------
+TABLE_WORDS = 64  # the scalar table: uint32 [1, 64] (kernels/pp_scalars.hpp)
+
+
+def indirect(word: int, shift: int = 0) -> int:
+    """The run value of an indirect value slot (prepare_program(..., indirect=[slots], scalar_table=j)): read word
+    ``word`` of the scalar table, shifted right by ``shift``; run_prepared's ``affine`` (mul, add) then applies."""
+    word, shift = int(word), int(shift)
+    if not 0 <= word < TABLE_WORDS:
+        raise ValueError(f"indirect: word {word} is outside the {TABLE_WORDS}-word table")
+    if not 0 <= shift < 32:
+        raise ValueError(f"indirect: shift {shift} is outside [0, 32)")
+    return word | (shift << 16)
+
+
+def constant(value: int) -> tuple:
+    """(spec, (mul, add)) of an indirect slot that should read a constant: word 0 times 0, plus ``value``."""
+    value = int(value)
+    if not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError(f"constant: {value} is not a uint32")
+    return indirect(0), (0, value)
