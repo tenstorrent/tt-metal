@@ -1,0 +1,7 @@
+ID=t1183-s2030
+TASK=t1183
+CONFIG=t1183-v1n.d
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1183
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1183/run1183.sh 4e1ea29b1714b0c15ccbcf8f19fb4981a3c03b08 v1n.d 570 ex4s-10-f19-d-s44,ex4s-10-f29-d-s44
