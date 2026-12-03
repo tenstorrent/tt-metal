@@ -360,7 +360,7 @@ def combine_idx(y: ttnn.Tensor, wl: ttnn.Tensor, tables, slots: int) -> ttnn.Ten
         if pipe:
             scr = 2 * (F32_TILE + 128) + 32 * d * 2 + 2 * 32 * slots * 4 + p * 128 + 128
         if dense:
-            scr = 2 * (F32_TILE + 256) + max(32 * d * 2, F32_TILE) + 3 * 32 * slots * 4 + p * 128 + 128
+            scr = 2 * (F32_TILE + 256) + max(d * 2, F32_TILE) + 3 * 32 * slots * 4 + p * 128 + 128
         cbs = [
             cb(CC_XRM, xrm_pages, ttnn.bfloat16, BF16_TILE),
             cb(CC_W, 2 * slots, ttnn.float32, F32_TILE),

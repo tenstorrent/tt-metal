@@ -60,7 +60,9 @@ void kernel_main() {
     // cnt rows
     const uint32_t buf_l1 = cbs.get_write_ptr();
     constexpr uint32_t BUF = TILE_BYTES + 2 * ROW;  // wl tile | ltab row | mtab row (CMASK)
-    constexpr uint32_t ZERO_BYTES = 32 * ROW_BYTES > TILE_BYTES ? 32 * ROW_BYTES : TILE_BYTES;
+    // zero buffer: one fp32 tile (the W tiles' zero source; also >= one zero row), re-zeroed for every token tile
+    constexpr uint32_t ZERO_BYTES = TILE_BYTES > ROW_BYTES ? TILE_BYTES : ROW_BYTES;
+    constexpr uint32_t ZERO_ROWS = ZERO_BYTES / ROW_BYTES;
     const uint32_t zero_l1 = buf_l1 + 2 * BUF;
     const uint32_t rows_l1 = zero_l1 + ZERO_BYTES;
     const uint32_t tok_l1 = rows_l1 + 32 * MAX_SLOTS * 4;
@@ -187,6 +189,12 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbm.get_write_ptr())[0] = kt;
         EX_STORE_FENCE();  // the meta store lands before the push
         cbm.push_back(1);
+#if CZERO_REFRESH
+        for (uint32_t i = 0; i < ZERO_BYTES / 4; ++i) {  // the zero buffer again (read all kernel long otherwise)
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1)[i] = 0;
+        }
+        EX_STORE_FENCE();
+#endif
         // W tiles: zeroed by reads from the zero buffer, the entries written after the barrier
         cbw.reserve_back(KTMAX);
         const uint32_t w_l1 = cbw.get_write_ptr();
@@ -211,8 +219,9 @@ void kernel_main() {
                                {.page_id = rowsv[j]}, {});  // fmt: skip
             }
             const uint32_t used = j1 > j0 ? j1 - j0 : 0;
-            if (used < 32) {
-                noc_async_read(zero_noc, xs + used * ROW_BYTES, (32 - used) * ROW_BYTES);
+            for (uint32_t r = used; r < 32; r += ZERO_ROWS) {  // zero rows from the ZERO_BYTES zero buffer
+                const uint32_t nr = 32 - r < ZERO_ROWS ? 32 - r : ZERO_ROWS;
+                noc_async_read(zero_noc, xs + r * ROW_BYTES, nr * ROW_BYTES);
             }
         }
         noc.async_read_barrier();
