@@ -1,7 +1,7 @@
-# Task #1227 notes (state at 10:50 PST 12-03, run 4565)
+# Task #1227 notes (final state at 11:30 PST 12-03, run 4580)
 
 Head 51a4e808fa4c = origin/ltx-rt, no code change. Device use: jobs 426, 434, 443, 456 (about 11.3 of 30
-box-minutes) and the 5th and last, job 477 (chain `lxy`, submitted 10:41 PST). No job is left after it.
+box-minutes) and the 5th and last, job 477 (chain `lxy`, ended 11:20 PST, completed, 16 clips kept under lxd). No job is left.
 
 ## Settled
 - J = no. Serving's `H3_ANCHORED_REFS = False` at ltx_server/config.py:443 in all four 12-02 commits (b0f2ea6bd,
@@ -30,47 +30,31 @@ box-minutes) and the 5th and last, job 477 (chain `lxy`, submitted 10:41 PST). N
 - Coordinator's 10:31 PST gate (user msg 2848's jobs first): met, /home/smarton/fasth3/private/urgent-2848-submitted
   exists since 10:24 PST; job 456 ended failed after running, not pulled: no resubmit.
 
-## Open: port or model at size (job 477, chain lxy)
-State at 10:47 PST: job 477 is QUEUED, 4th in blx04's line behind quad's job 473 (running, 25 min job, 8 min in) and
-FastH3 jobs 474, 475, 476 (user msg 2848's jobs first). Likely end of job 477 11:20-11:45 PST, then `posty` (about 5
-min). If job 477 ends cancelled and its id is in /home/smarton/fasth3/private/urgent-2848-pulled.txt: no failure, no
-result; resubmit the same job unchanged (`chain1227.sh lxy2 lxd sa-d sp-d,fp-d,f22a-d,ha-d,f124a-d,sl-d 1` through
-`ttp detach ... --idle-ok`, then `wait-post1227.sh lxy2 postsz1227.sh`) and `ttp note` one line.
+## Job 477 (chain lxy): the size and length ladder, ex4 at full brightness, dddd
+y0 / lowest / frames under 0.85 x frame 0 (lossless yuv; meas/lxz.jsonl):
+- sa-d (448x256 x 124 anchored): 120.57 / 118.76 at 101 / 0 (0.985 x). CPU twin `anchored`: 121.10 / 119.01 / 0.
+  cmp1227.py: final latent PCC 0.9881 (per latent frame 0.974-0.999), start noise equal, picture rows PCC 0.9999.
+- sp-d (448x256 x 124, both pictures plain): 114.55 / 112.27 at 101 / 0. CPU twin `plain`: 115.75 / 112.64 at 101 / 0.
+- sl-d (448x256 x 158 anchored): 120.43 / 118.98 / 0 (0.988 x).
+- ha-d (896x512 x 124 anchored): 121.83 / 120.13 / 0 (0.986 x).
+- f124a-d (1344x768 x 124 anchored, sequence 42014, rung 46848): 121.61 / 119.60 / 0 (0.983 x).
+- fp-d (1344x768 x 158, both ex4 pictures plain, sequence 52206, rung 55296): 75.64 at frame 0, last 78.94, 0 frames
+  by RULE, but the whole clip sits about 49 grey levels under the pictures (125.05).
+- f22a-d: not runnable, `ValueError: num_frames 22 aligns to 22 (0.92 s); served lengths are 107 to 362 frames`.
 
-The CPU reference's timestep elements are [video, audio, pictures] (forward 0: [video = audio = 0, pictures 0.999]):
-its video rows step by 0.027, 0.0499, 0.1231 (= the device's video sigmas 1, 0.973, 0.923, 0.8), audio by 0.1, 0.15,
-0.25 (= the device's audio sigmas 1, 0.9, 0.75, 0.5), the pictures' rows by 0. So device and authors' code run the same
-two schedules: no lead there. cmp1227.py now takes element 0 (tp-commit 71811e5ba610); run it when sa-d is kept:
-`fasth3-cpu python_env/bin/python tt-project/t1227/cmp1227.py /home/smarton/fasth3/data/t1227/out/lxd/lxd-sa-d-s44
-/home/smarton/fasth3/data/t1227/ref/ex4-anchored-s44` (sp-d against ref/ex4-plain-s44: same forward files, but check
-the row count first, its two pictures are plain references). The lxd-sa-d-s44.*.npy files dated 17:31 UTC are job
-456's stale full-size ones: only files newer than 18:41 UTC count.
-Run folder 4565: lxy.rc, posty.rc. Plan `sa-d` (448x256 x 124 anchored, the CPU reference's pictures and noise),
-optional in this order: `sp-d` (448x256 x 124, both pictures plain: twin of CPU `plain`), `fp-d` (1344x768 x 158, both
-pictures plain), `f22a-d` (1344x768 x 22 anchored), `ha-d` (896x512 x 124 anchored), `f124a-d` (1344x768 x 124
-anchored), `sl-d` (448x256 x 158 anchored). `posty` then runs postsz1227.sh: clips/lxd-<tok>-s44.mp4, meas/lxz.jsonl,
-meas/lxz-first.jsonl, look/strip-<tok>.png under /home/smarton/fasth3/private/lx-ref-dark.
+## Reading (W)
+- The port matches the authors' code at 448x256 x 124 in both layouts.
+- Dark needs all three: 1344x768, 158 frames (47 video latent frames, sequence 52206), ex4's pictures at full
+  brightness. 1344x768 x 124, 896x512 x 124 and 448x256 x 158 hold; bright ex2 anchors hold at 1344x768 x 158.
+- It is not the anchored layout: both pictures plain at 1344x768 x 158 renders the whole clip at 76-79, the sheet-only
+  clips at 78-80. With anchors the two ends are pinned to 121 and the middle falls to that level (65-69).
+- The bucket rung is no lead: the jobs ran bucketed (`dynamic_length` False, as serving must for this adapter: no FSDP
+  leaf); the dark clip's rung 55296 is the rung of every 1344x768 x 158 clip that holds (x2a-d, bx2a-d, da-d, 1115's).
+- Not settled: model's own at that size (the adapter past 124 frames) or our device path at 52k rows. A CPU reference
+  there takes days; the five device jobs are used. Follow-up in result.json (run 4580).
+- F: no code change (cause not shown to be ours). Text only: serving keeps H3_ANCHORED_REFS off for LightX2V reference
+  mode; first+last pictures with no subject reference go to first+last-frame mode (holds ex4 at 121).
 
-Next step when it ends (`test -e tt-project/t1227/lxy.done`, then posty.rc):
-1. `cat tt-project/t1227/lxy.results`; a failed job: quote its last 20 log lines and first error line. A failed clip:
-   `grep "clip failed" /home/smarton/fasth3/data/t1227/out/lxd/setup.jsonl`.
-2. Read `luma_first_look` and `warnings` in /home/smarton/fasth3/data/t1227/out/lxd/lxd-<tok>-s44.json and
-   meas/lxz.jsonl; look at look/strip-<tok>.png.
-3. Reading:
-   - sa-d or sp-d dark while the CPU twins hold: a port difference at every size. Compare the device's final rows
-     (lxd-sa-d-s44.rows.npy; row order from lxd-sa-d-s44.noise-video.npy against ref/noise-video.pt) with the CPU's
-     final latent (ref/ex4-anchored-s44/forward03.pt: x - (timestep/1000) * v). No device job is left: the capture
-     that says where is a follow-up.
-   - sa-d and sp-d hold: the port matches the authors' code at 448x256. fp-d says whether the anchored layout (ours,
-     task 1115's) or the size brings the darkening: fp-d holds -> the anchored position ids at full size (fix: pack
-     first+last pictures as plain references or refuse anchors in LightX2V reference mode); fp-d dark -> the size
-     with ex4's pictures whatever the layout (model at size, or port at size: a CPU reference at the smallest dark
-     size says which; 1344x768 x 22 about 4.3 h, through fasth3-cpu). The ladder says area or length.
-4. page1227.py reads meas/lxd.jsonl and lxz.jsonl and has the sized arms (tp-commit 71811e5ba610).
-   Rewrite TEXT.html, rerun `page1227.py /home/smarton/fasth3/private/lx-ref-dark`.
-5. Hand-off: W, J, A, F, S, X first in `message`; cells serving-read, kept-records, ddss, plain-plus-anchors,
-   ex2-anchors, fix; list the paths written outside the worktree, task folder and data folder
-   (/home/smarton/fasth3/private/lx-ref-dark/*, run folders 4500, 4513, 4545, 4565) and say none is under
-   /home/smarton/sulphur, a served tree, chat-run or chat-int. tp-commit the task folder; `tp-commit --check`.
-   Fix candidate if not ours or not found: keep anchored pictures off for LightX2V reference mode (serving's switch
-   is already off); first+last pictures with no subject reference go to first+last-frame mode (holds ex4 at 121).
+Page: /home/smarton/fasth3/private/lx-ref-dark/index.html (TEXT.html rewritten 11:26 PST).
+Paths written outside the worktree, task folder and data folder: /home/smarton/fasth3/private/lx-ref-dark/* and run
+folders 4500, 4513, 4545, 4565, 4580. None under /home/smarton/sulphur, a served tree, chat-run or chat-int.
