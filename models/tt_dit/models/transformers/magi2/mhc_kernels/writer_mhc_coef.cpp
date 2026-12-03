@@ -41,6 +41,9 @@ void kernel_main() {
     const auto s_hr = TensorAccessor(hr_args, hr_addr);
     CircularBuffer cbhr(cb_hr);
 #endif
+#if PF_SIGNAL
+    uint32_t pf_ai = 0;
+#endif
     for (uint32_t r = start; r < start + count; ++r) {
         cbh.wait_front(1);
         noc.async_write(cbh, s_h, h_page, {.offset_bytes = 0}, {.page_id = r});
@@ -68,10 +71,26 @@ void kernel_main() {
         noc.async_write(cbhr, s_hr, h_page, {.offset_bytes = 0}, {.page_id = r});
 #endif
         noc.async_write_barrier();
+#if PF_SIGNAL
+        // a42 "pfuse": row r's h / hp / hr are in DRAM: signal the cores that wait for them (runtime args per row:
+        // count, then (noc x, noc y, semaphore id) per target)
+        {
+            const uint32_t nt = get_arg_val<uint32_t>(pf_ai++);
+            for (uint32_t t = 0; t < nt; ++t) {
+                const uint32_t tx = get_arg_val<uint32_t>(pf_ai++);
+                const uint32_t ty = get_arg_val<uint32_t>(pf_ai++);
+                const uint32_t sid = get_arg_val<uint32_t>(pf_ai++);
+                noc_semaphore_inc(get_noc_addr(tx, ty, get_semaphore(sid)), 1);
+            }
+        }
+#endif
         cbh.pop_front(1);
         cbhp.pop_front(1);
 #if COEF_RES
         cbhr.pop_front(1);
 #endif
     }
+#if PF_SIGNAL
+    noc_async_atomic_barrier();
+#endif
 }

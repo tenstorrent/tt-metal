@@ -56,10 +56,12 @@ NEW_SET = ("nrs", "hsk", "skq", "rtw", "emb", "rte", "fincoef", "coef3")
 # is DRAM bound too, 0.185 ms without the stats), postdeep bitwise but slower (0.334 ms): those three stay out.
 # postrb: mhc_post_stats' unit reads / writes under one barrier each (a42dm1: bitwise, 0.266 -> 0.253 ms at 928 rows,
 # 0.474 -> 0.453 at 1888)
-A42_SET = ("presk", "prev3", "postrb")
-# postrm (opt-in until measured): mhc_post_stats' units dealt row-major (coefficient setup once per row tile per core)
-# skmx (opt-in until measured): the Sinkhorn kernel's row maxima made in the kernel (no ttnn.max op)
-A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "skmx")
+# skmx: the Sinkhorn kernel's row maxima made in the kernel (no ttnn.max op; a42dm6 bitwise, presk 0.098 -> 0.096 ms)
+A42_SET = ("presk", "prev3", "postrb", "skmx")
+# postrm (rejected, a42dm4: slower): mhc_post_stats' units dealt row-major
+# pfuse (opt-in until measured): the coefficient pass (fincoef) and presk in ONE op, the mix / Sinkhorn cores waiting
+# per row tile on in-op semaphores signalled by the coefficient cores
+A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "pfuse")
 _A42 = os.environ.get("MAGI2_A42", "0") == "1"
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
                          "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"

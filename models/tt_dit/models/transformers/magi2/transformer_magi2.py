@@ -1961,7 +1961,7 @@ class PreviewLayer(Module):
         if hit is not None and hit[0] is s and hit[1] is phi:
             ss, p = hit[2], hit[3]  # from the post mix that made s (mhc_post_stats; local: already summed over TP)
             if isinstance(ss, PendingStats):  # a36 fincoef: the finish op inside the coefficient pass
-                got = self._fincoef(ss, phi)
+                got = self._fincoef(ss, phi, s)
                 if got is not None:
                     return got
                 ss, p = ss.finish()
@@ -2108,7 +2108,7 @@ class PreviewLayer(Module):
             off(e)
             return None
 
-    def _fincoef(self, pend: PendingStats, phi: Parameter) -> ttnn.Tensor | None:
+    def _fincoef(self, pend: PendingStats, phi: Parameter, s: ttnn.Tensor | None = None) -> ttnn.Tensor | None:
         """a36 "fincoef": _coef_fused's h / hp (/ hr) from mhc_post_stats' unfinished partials in one op
         (mhc_fincoef), once the coefficient pass is set up and checked for this shape; checked bitwise against the
         finish op + mhc_coef once. None: not used (the caller finishes the partials)."""
@@ -2122,8 +2122,27 @@ class PreviewLayer(Module):
         key = tuple(pend.p.padded_shape)
         if consts is None or not _COEF_CHECKED.get(key, False):
             return None
-        got = a36k.checked("fincoef", key + (res,), lambda: mhc_fincoef(pend, consts, res),
-                           lambda: mhc_coef(*pend.finish(), consts, res=res))  # fmt: skip
+        got = None
+        if (s is not None and res and a36k.A36["pfuse"] and MHC_STREAMS == 4 and a36k.A36["hsk"] and a36k.A36["skq"]
+                and mix_mod.MIX["mode"] == 0 and not mix_mod.MIX["fma"]):  # fmt: skip
+            # a42 "pfuse": the coefficient pass + the pre mix + the Sinkhorn in one op (checked: h / hp / hr here
+            # against the finish op + mhc_coef, the mix output in _pre, h_res in _post)
+            from .mhc_stats import mhc_fincoef_presk
+
+            sk = self.affine[where]["res"]
+            got = a36k.checked("pfuse", key, lambda: mhc_fincoef_presk(
+                pend, consts, s, MHC_STREAMS, sk, MHC_STREAMS * MHC_STREAMS, sk_cores=PRESK_CORES,
+                mode=4 if a36k.A36["prev3"] else 0), lambda: mhc_coef(*pend.finish(), consts, res=res))  # fmt: skip
+            if got is not None and len(got) == 5:
+                self._pfuse = (got[0], where, got[3], got[4])
+            elif got is not None:  # the self-check failed: ref's (h, hp, hr)
+                pend.release()
+                self._coef_hp = (got[0], where, got[1])
+                self._coef_hr = (got[0], where, got[2])
+                return got[0]
+        if got is None:
+            got = a36k.checked("fincoef", key + (res,), lambda: mhc_fincoef(pend, consts, res),
+                               lambda: mhc_coef(*pend.finish(), consts, res=res))  # fmt: skip
         if got is None:
             return None
         pend.release()
@@ -2180,7 +2199,22 @@ class PreviewLayer(Module):
         if self.fused_mix and MHC_COEF["on"]:
             try:
                 hp = self._hp(h, where)
-                out = self._pre_ss(s, hp) if a36k.A36["pmss"] else None
+                out = None
+                pf, self._pfuse = getattr(self, "_pfuse", None), None
+                if pf is not None and pf[0] is h and pf[1] == where:  # a42 pfuse: made with h in one op
+                    out = pf[2]
+                    ck = ("pfuse_mix", tuple(s.padded_shape))
+                    if ck not in a36k.CHECKED and a36k.SELFCHECK:
+                        ref = mhc_mix(s, hp, MHC_STREAMS, mode=0, n_out=1)
+                        a36k.CHECKED[ck] = a36k.bitwise(out, ref)
+                        logger.info(f"a42 pfuse pre mix self-check {ck[1]}: bitwise {a36k.CHECKED[ck]}")
+                        if not a36k.CHECKED[ck]:
+                            a36k.A36["pfuse"] = False
+                            out = ref
+                    if a36k.CHECKED.get(ck, True):
+                        self._presk = (h, where, pf[3], "pfuse")
+                if out is None and a36k.A36["pmss"]:
+                    out = self._pre_ss(s, hp)
                 if out is None and a36k.A36["presk"]:
                     out = self._pre_sk(s, h, hp, where)
                 if (out is None and a36k.A36["prev3"] and MHC_STREAMS == 4 and mix_mod.MIX["mode"] == 0
@@ -2239,7 +2273,7 @@ class PreviewLayer(Module):
             if not same:
                 a36k.A36["presk"] = False
                 return ref
-        self._presk = (h, where, h_res)
+        self._presk = (h, where, h_res, "presk")
         return out
 
     def _pre_ss(self, s: ttnn.Tensor, hp: ttnn.Tensor) -> ttnn.Tensor | None:
@@ -2295,7 +2329,7 @@ class PreviewLayer(Module):
             hr_hit, self._coef_hr = getattr(self, "_coef_hr", None), None
             pk_hit, self._presk = getattr(self, "_presk", None), None
             if h_res is None and pk_hit is not None and pk_hit[0] is h and pk_hit[1] == where:  # a42 presk
-                h_res = a36k.checked("presk", tuple(h.padded_shape), lambda: pk_hit[2], ref)
+                h_res = a36k.checked(pk_hit[3], tuple(h.padded_shape), lambda: pk_hit[2], ref)
             if h_res is None and a36k.A36["coefres"] and hr_hit is not None and hr_hit[0] is h and hr_hit[1] == where:
                 sk = self.affine[where]["res"]
                 if a36k.A36["hsk"]:  # checked against the whole ttnn path from h (coefres + hsk)

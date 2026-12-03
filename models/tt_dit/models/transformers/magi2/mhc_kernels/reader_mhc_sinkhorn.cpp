@@ -73,6 +73,13 @@ void kernel_main() {
     }
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t r = u >> 1, off = (u & 1) * 2 * FACE;
+#if PF_WAIT
+        {  // a42 "pfuse": row r's logits come from the coefficient cores of this op (semaphore r - first row)
+            volatile tt_l1_ptr uint32_t* sem =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(r - (start >> 1)));
+            noc_semaphore_wait_min(sem, 1);
+        }
+#endif
         if constexpr (READ_MM) {
             cbmm.reserve_back(1);
             noc_async_read(s_mm.get_noc_addr(r, off), get_write_ptr(cb_mm), FACE);
@@ -87,6 +94,13 @@ void kernel_main() {
     }
 #else
     for (uint32_t r = start; r < start + count; ++r) {
+#if PF_WAIT
+        {
+            volatile tt_l1_ptr uint32_t* sem =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(r - start));
+            noc_semaphore_wait_min(sem, 1);
+        }
+#endif
         if constexpr (READ_MM) {
             cbmm.reserve_back(1);
             noc.async_read(s_mm, cbmm, page, {.page_id = r}, {.offset_bytes = 0});

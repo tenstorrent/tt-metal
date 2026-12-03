@@ -2887,6 +2887,40 @@ def test_a42_dm(mesh_device):
             lambda: mix_mod.mhc_mix_sk(xs, hpre, n4, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, 16, 29),
             lambda: mix_mod.mhc_mix_sk(xs, hpre, n4, hr, ttnn.max(hr, dim=-1, keepdim=True), sk.col_sum, sk.row_sum,
                                        sk.num_iters, sk.eps, 16, 29), time_ref=True)  # fmt: skip
+    # pfuse: the coefficient pass (fincoef) + pre mix + Sinkhorn in one op (in-op semaphores) vs fincoef + presk
+    from models.tt_dit.models.transformers.magi2.mhc_stats import (coef_res_consts, mhc_fincoef, mhc_fincoef_presk,
+                                                                   mhc_post_stats as mps)  # fmt: skip
+
+    put = lambda t: ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device,  # noqa: E731
+                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
+    scale, bias_c, factor = torch.zeros(24), torch.zeros(24), torch.ones(24)
+    scale[:8] = 0.01
+    bias_c[:8] = torch.randn(8, generator=gen)
+    factor[4:8] = 2.0
+    bias_h = ttnn.to_torch(ttnn.get_device_tensors(sk.bias)[0]).float().reshape(-1)[:16]
+    c7 = coef_res_consts(put, 1.0 / 12288, 1e-6, scale, bias_c, factor, sk.scale, bias_h, off=8)
+    for rows in (928, 1888):
+        xs = dev(torch.randn(rows, n4 * c, generator=gen) * torch.exp(torch.randn(rows, 1, generator=gen)))
+        ys = dev(torch.randn(rows, c, generator=gen) * 4)
+        res4 = dev(torch.rand(rows, 16, generator=gen) ** 3 - 0.1)
+        hps = dev(torch.rand(rows, 24, generator=gen) * 2)
+        phi24 = dev(torch.randn(n4 * c, 24, generator=gen) * 3, ttnn.float32)
+        s2 = mps(xs, res4, ys, hps, phi24, post_off=n4, n=n4)[0]  # the streams the partials describe
+
+        def pf_new():
+            pend = mps(xs, res4, ys, hps, phi24, post_off=n4, n=n4, defer=True)[1]
+            got = mhc_fincoef_presk(pend, c7, s2, n4, sk, 16, sk_cores=29)
+            pend.release()
+            return got
+
+        def pf_ref():
+            pend = mps(xs, res4, ys, hps, phi24, post_off=n4, n=n4, defer=True)[1]
+            h, hp, hr = mhc_fincoef(pend, c7, True)
+            pend.release()
+            x, h_res = mix_mod.mhc_mix_sk(s2, hp, n4, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, 16, 29)
+            return h, hp, hr, x, h_res
+
+        cmp(f"pfuse[{rows}]", pf_new, pf_ref, time_ref=True)
     # rgc4: router2 with 4 steps per SFPI pass (accumulators in LREGs), alone and with rgres
     from models.tt_dit.models.transformers.magi2 import router_kernel as rk
 

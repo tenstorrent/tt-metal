@@ -341,13 +341,31 @@ def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor, res: bool = False):
     hr = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, p.shape[-2], TILE]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                         mem) if res else None  # fmt: skip
     outs = (h, hp, hr) if res else (h, hp)
-    rt, nq = pend.rt, pend.nq
-    key = ("fincoef", id(device), rt, nq, res) + tuple(t.memory_config().buffer_type for t in (part, consts) + outs)
+    kernels, cbs, phash = _fincoef_build(part, consts, outs, pend.rt, pend.nq, res, nc)
+    kernels[0].common_runtime_args = [part.buffer_address(), consts.buffer_address()]
+    kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op([part, consts, *outs], program)
+    return outs
+
+
+def _fincoef_build(part, consts, outs, rt, nq, res, nc, split=None, signal=None):
+    """mhc_fincoef's kernel and CB descriptors (cached). split = (ncores, 0): the deal over the first ncores cores;
+    signal (a42 pfuse): ttnn.RuntimeArgs for the writer's per-row semaphore signals (PF_SIGNAL)."""
+    device = part.device()
+    key = ("fincoef", id(device), rt, nq, res) + tuple(t.memory_config().buffer_type for t in (part, consts) + outs) + (
+        (("split",) + tuple(split) + ("signal",)) if split else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        _, cores = _plan(rt, grid)
-        wd = _work_defines(rt, grid)
+        if split:
+            from .mhc_mix import _split_defines
+
+            cores, wd = _split_defines(rt, split[0], split[1], grid)
+        else:
+            _, cores = _plan(rt, grid)
+            wd = _work_defines(rt, grid)
         cbs = [_cb(CB_FP, 4, ttnn.float32, F32_TILE, cores), _cb(CB_CC, nc, ttnn.float32, F32_TILE, cores),
                _cb(CB_FIN, 2, ttnn.float32, F32_TILE, cores), _cb(CB_CRS, 2, ttnn.float32, F32_TILE, cores),
                _cb(CB_CH, 2, ttnn.float32, F32_TILE, cores), _cb(CB_CHP, 2, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
@@ -357,10 +375,11 @@ def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor, res: bool = False):
         reader_ct = [CB_FP, CB_CC, nq, 2, nc]
         for t in (part, consts):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        writer_ct = [CB_CH, CB_CHP] + ([CB_CHR] if res else []) + ttnn.TensorAccessorArgs(h).get_compile_time_args()
-        writer_ct += ttnn.TensorAccessorArgs(hp).get_compile_time_args()
+        writer_ct = [CB_CH, CB_CHP] + ([CB_CHR] if res else []) + ttnn.TensorAccessorArgs(outs[0]).get_compile_time_args()
+        writer_ct += ttnn.TensorAccessorArgs(outs[1]).get_compile_time_args()
         if res:
-            writer_ct += ttnn.TensorAccessorArgs(hr).get_compile_time_args()
+            writer_ct += ttnn.TensorAccessorArgs(outs[2]).get_compile_time_args()
+        wwd = wd + ([("PF_SIGNAL", "1")] if signal is not None else [])
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         cfg.dst_full_sync_en = True
         modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -373,22 +392,121 @@ def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor, res: bool = False):
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_coef.cpp"), core_ranges=cores,
-                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  compile_time_args=writer_ct,
+                                  runtime_args=signal if signal is not None else ttnn.RuntimeArgs(),
                                   common_runtime_args=[0, 0] + ([0] if res else []),
-                                  config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  config=ttnn.WriterConfigDescriptor(), defines=wwd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_fincoef.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
                                   defines=wd),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686345 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
-    kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [part.buffer_address(), consts.buffer_address()]
-    kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return hit
+
+
+PF_SEMS = 4  # a42 pfuse: semaphores per waiting core (rows of that core)
+
+
+def mhc_fincoef_presk(pend: PendingStats, consts: ttnn.Tensor, s: ttnn.Tensor, n: int, sk, nn: int, *,
+                      coef_cores: int = 29, sk_cores: int = 29, mode: int = 0):
+    """a42 "pfuse": mhc_fincoef(pend, consts, res=True) and mhc_mix.mhc_mix_sk(s, hp, n, hr, None (skmx), ...) as ONE
+    op: the coefficient kernels on the first `coef_cores` cores (one row tile at a time), the pre mix on the next
+    cores and the Sinkhorn (half tiles, row maxima in the kernel) on the last `sk_cores`; after writing row tile r's
+    h / hp / hr the coefficient core increments a semaphore on every mix / Sinkhorn core that reads row r, which waits
+    for it before reading hp / hr. The same kernels and arithmetic as the separate ops (bit-identical).
+    Returns (h, hp, hr, pre-mix output, h_res)."""
+    from .mhc_mix import _build as mix_build
+    from .mhc_mix import _check, _sk_build
+
+    part, ss, p = pend.part, pend.ss, pend.p
+    assert pend.wt == 1 and not pend.done, (pend.wt, pend.done)
+    nc = COEF_RES_CONSTS
+    assert consts.padded_shape[-1] == nc * TILE, consts.padded_shape
+    _check("s", s)
+    device, mem = p.device(), p.memory_config()
+    grid = device.compute_with_storage_grid_size()
+    ncores, gy = grid.x * grid.y, grid.y
+    rt, nq = pend.rt, pend.nq
+    oc = min(rt, coef_cores)
+    n_mix = ncores - oc - sk_cores
+    assert n_mix > 0, (ncores, oc, sk_cores)
+    h = ttnn.allocate_tensor_on_device(p.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mem)
+    hp = ttnn.allocate_tensor_on_device(p.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mem)
+    hr = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, p.shape[-2], TILE]), ttnn.float32, ttnn.TILE_LAYOUT, device,
+                                        mem)  # fmt: skip
+    T, C = s.padded_shape[-2], s.padded_shape[-1] // n
+    ct = C // TILE
+    x = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, s.shape[-2], C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                       s.memory_config())  # fmt: skip
+    h_res = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, p.shape[-2], nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                           device, mem)  # fmt: skip
+    key = ("pfuse", id(device), rt, nq, T, C, n, oc, sk_cores, mode) + tuple(
+        t.memory_config().buffer_type for t in (part, consts, s, h, x))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+
+        def deal(total, cores_n):
+            nc_ = min(total, cores_n)
+            base, rem = divmod(total, nc_)
+            return [(i * base + min(i, rem), base + (1 if i < rem else 0)) for i in range(nc_)]
+
+        def noc(i):
+            c = device.worker_core_from_logical_core(ttnn.CoreCoord(i // gy, i % gy))
+            return c.x, c.y
+
+        mix_deal = deal(rt * ct, n_mix)  # positions r * ct + c
+        sk_deal = deal(2 * rt, sk_cores)  # half row tiles
+        targets = {r: [] for r in range(rt)}
+        for m, (st, cnt) in enumerate(mix_deal):
+            r0, r1 = st // ct, (st + cnt - 1) // ct
+            assert r1 - r0 < PF_SEMS, (r0, r1)
+            for r in range(r0, r1 + 1):
+                targets[r].append(noc(oc + m) + (r - r0,))
+        for k, (st, cnt) in enumerate(sk_deal):
+            r0, r1 = st // 2, (st + cnt - 1) // 2
+            assert r1 - r0 < PF_SEMS, (r0, r1)
+            for r in range(r0, r1 + 1):
+                targets[r].append(noc(oc + n_mix + k) + (r - r0,))
+        signal = ttnn.RuntimeArgs()
+        for o, (st, cnt) in enumerate(deal(rt, oc)):
+            args = []
+            for r in range(st, st + cnt):
+                args.append(len(targets[r]))
+                for t in targets[r]:
+                    args += list(t)
+            signal[o // gy][o % gy] = args
+        fk, fcbs, fhash = _fincoef_build(part, consts, (h, hp, hr), rt, nq, True, nc, split=(oc, 0), signal=signal)
+        mkey = ("pfuse_mix", id(device), T, C, n, mode, oc, n_mix)
+        mk, mcbs, mhash = mix_build(mkey, s, s, hp, hp, x, n, 1, False, mode, split=(n_mix, oc))
+        mk = list(mk)
+        mk[0] = ttnn.KernelDescriptor(kernel_source=mk[0].kernel_source, core_ranges=mk[0].core_ranges,
+                                      compile_time_args=mk[0].compile_time_args, runtime_args=ttnn.RuntimeArgs(),
+                                      common_runtime_args=[0, 0, 0, 0], config=ttnn.ReaderConfigDescriptor(),
+                                      defines=list(mk[0].defines) + [("PF_WAIT", "1")])  # fmt: skip
+        sio = [hr, sk.col_sum, sk.row_sum, h_res]
+        sk_k, scbs, shash = _sk_build(device, T, sio, sk.num_iters, sk.eps, True, True, split=(sk_cores, oc + n_mix),
+                                      mxk=True)  # fmt: skip
+        sk_k = list(sk_k)
+        sk_k[0] = ttnn.KernelDescriptor(kernel_source=sk_k[0].kernel_source, core_ranges=sk_k[0].core_ranges,
+                                        compile_time_args=sk_k[0].compile_time_args, runtime_args=ttnn.RuntimeArgs(),
+                                        common_runtime_args=[0, 0, 0], config=ttnn.ReaderConfigDescriptor(),
+                                        defines=list(sk_k[0].defines) + [("PF_WAIT", "1")])  # fmt: skip
+        all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, gy - 1))])
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in range(PF_SEMS)]
+        phash = zlib.crc32(repr((key[:1] + key[2:], fhash, mhash, shash)).encode()) | (0x6D686346 << 32)
+        hit = _PROGRAMS[key] = (list(fk), list(mk), sk_k, list(fcbs) + list(mcbs) + list(scbs), sems, phash)
+    fk, mk, sk_k, cbs, sems, phash = hit
+    fk[0].common_runtime_args = [part.buffer_address(), consts.buffer_address()]
+    fk[1].common_runtime_args = [h.buffer_address(), hp.buffer_address(), hr.buffer_address()]
+    mk[0].common_runtime_args = [s.buffer_address(), s.buffer_address(), hp.buffer_address(), hp.buffer_address()]
+    mk[1].common_runtime_args = [x.buffer_address()]
+    sk_k[0].common_runtime_args = [hr.buffer_address(), sk.col_sum.buffer_address(), sk.row_sum.buffer_address()]
+    sk_k[1].common_runtime_args = [h_res.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=fk + mk + sk_k, semaphores=sems, cbs=cbs)
     program.custom_program_hash = phash
-    ttnn.generic_op([part, consts, *outs], program)
-    return outs
+    ttnn.generic_op([part, consts, s, sk.col_sum, sk.row_sum, h, hp, hr, h_res, x], program)
+    return h, hp, hr, x, h_res
 
 
 HR_X, HR_C, HR_ONE, HR_K, HR_RAW, HR_M0R, HR_M0C, HR_MX, HR_AMM, HR_ACP, HR_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16

@@ -82,6 +82,15 @@ void kernel_main() {
         const uint32_t r = p / Ct;
         const uint32_t c = p - r * Ct;
 
+#if PF_WAIT
+        // a42 "pfuse": row r's coefficients come from the coefficient cores of this op: wait for their signal
+        // (semaphore r - this core's first row)
+        if (r != cur_r) {
+            volatile tt_l1_ptr uint32_t* sem =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(r - start_pos / Ct));
+            noc_semaphore_wait_min(sem, 1);
+        }
+#endif
 #if MHC_PRE_V3
         // a42 "prev3" (compute MHC_MODE 4): one compact coefficient tile per row tile, element (t, c) = coefficient
         // k = 2 (c / 16) + c % 2 of row t (magi_pre_v3_sfpu.hpp), written as 32-bit pairs (c even, c odd)
