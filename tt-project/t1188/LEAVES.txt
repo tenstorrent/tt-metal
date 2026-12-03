@@ -1,0 +1,16 @@
+t1188: converted-weight leaves and caches under /home/smarton/fasth3/data/t1188 (made by prep1188.sh, before any job)
+
+Links (read in place, owners unchanged; never deleted through this folder):
+  dit_cache/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP                        -> /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/...
+  dit_cache/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 -> /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/...
+  dit_cache/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1               -> /home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/...
+  dit_cache/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de  -> task 828's leaf
+
+Own copies (reflink copies of task 1187's, so this task's jobs write nothing into another task's folder):
+  dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  (237 M, kept)
+  dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+      the Sulphur 3 transformer leaf (531 files, 62-63 G), copied from
+      /home/smarton/fasth3/data/t1187/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+      (made by task 1187's job 331 at ltx-rt b6a77fd244e6 from s3.safetensors, 40,225,724,328 bytes). The one weight-cache
+      leaf this task may hold; removed at the task's hand-off once the twin is kept.
+  jit-tip/   kernel cache, reflink copy of task 1187's (build e73131f2687c); kernels of the 448x256 shapes compile in the job.
