@@ -74,6 +74,9 @@ RF["addss"] = os.environ.get("MAGI2_RF_ADDSS", "0") == "1"
 # every call and keyed in its program hash): with chains every Q pass streams every live K/V piece of every shard,
 # which at full size (64 Q passes per core) is ~all of the attention time
 RF["nochain"] = os.environ.get("MAGI2_RF_NOCHAIN", "0") == "1"
+# a45 "kc": the window attention's K chunk (0: vsa_k_chunk_size of the rows, 1024 at full size; smaller ones need the
+# op's 256-piece limit and fit more Q blocks per pass)
+RF["kc"] = int(os.environ.get("MAGI2_RF_KC", "0"))
 
 
 def _set_chains() -> None:
@@ -513,7 +516,7 @@ class Magi2RefinerTransformer(Module):
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""
-        self._set_k_chunk(seq.k_chunk)
+        self._set_k_chunk(RF["kc"] or seq.k_chunk)
         if RF["rows"]:
             from .refiner_rows import model_forward_rows
 

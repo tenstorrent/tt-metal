@@ -1290,6 +1290,9 @@ def _refiner_switch(cfg: str, model=None) -> None:
     rm.RF["addss"] = "addss" in toks
     rm.RF["rows"] = "rows" in toks
     rm.RF["nochain"] = "nochain" in toks
+    rm.RF["kc"] = next((int(t[2:]) for t in toks if t.startswith("kc") and t[2:].isdigit()), 0)
+    if model is not None and hasattr(model, "_seq_kc"):  # layer-level tests call the layers directly
+        model._set_k_chunk(rm.RF["kc"] or model._seq_kc)
     lm.MMRS["on"] = "mmrs" in toks
 
 
@@ -1531,6 +1534,7 @@ def test_refiner_op_times(mesh_device):
     text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
     seq = model.sequence(thw, TEXT_TOKENS[0])
     model._set_k_chunk(seq.k_chunk)
+    model._seq_kc = seq.k_chunk
     rows = model.prepare_text(seq, text)
     tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
     x = torch.zeros(seq.n, model.pre_adapter.channels[0])
@@ -1632,6 +1636,7 @@ def test_refiner_layer_profile(mesh_device):
     text = torch.randn(TEXT_TOKENS[0], 5120, generator=gen) * 0.5
     seq = model.sequence(thw, TEXT_TOKENS[0])
     model._set_k_chunk(seq.k_chunk)
+    model._seq_kc = seq.k_chunk
     rows = model.prepare_text(seq, text)
     tv = torch.randn(thw[0] * thw[1] * thw[2], 48, generator=gen)
     x = torch.zeros(seq.n, model.pre_adapter.channels[0])
