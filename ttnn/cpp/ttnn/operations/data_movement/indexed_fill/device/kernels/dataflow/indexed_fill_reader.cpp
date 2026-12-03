@@ -39,8 +39,8 @@ void kernel_main() {
     constexpr bool IS_SHARD_LOCAL = (mode >= 2);
     constexpr bool IS_B_SAME_SHARDED = (mode == 3);
 
-    // page_size rounded up to ROW_MAJOR_DFB_SLOT_ALIGNMENT by the host, so shard-local direct address
-    // arithmetic produces aligned base addresses on every core and matches the host's DFB slot size.
+    // Shards store pages packed (no per-page padding), so the host passes the page size as the stride.
+    // The host rejects ROW_MAJOR shard rows that are not a multiple of the L1 NoC alignment.
     constexpr uint32_t shard_page_stride = get_arg(args::shard_page_stride);
 
     const auto s0 = TensorAccessor(tensor::input_a);

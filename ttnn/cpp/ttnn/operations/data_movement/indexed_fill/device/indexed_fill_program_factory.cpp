@@ -250,10 +250,11 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // Use shard geometry for the shard_local path, full aligned pages for the generic path.
     const uint32_t kernel_page_size =
         is_shard_local ? shard_page_size : (is_native ? page_size : generic_aligned_page_size);
-    const uint32_t kernel_rounded_page_size = is_shard_local
-                                                  ? tt::round_up(shard_page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT)
-                                              : is_native ? rounded_page_size
-                                                          : generic_aligned_page_size;
+    // Shard-local: the data DFB is borrowed from the output, whose shard stores rows packed, so
+    // entries are exactly one shard page (tile sizes are already multiples of 32B).
+    const uint32_t kernel_rounded_page_size = is_shard_local ? shard_page_size
+                                              : is_native    ? rounded_page_size
+                                                             : generic_aligned_page_size;
     const uint32_t batch_size_in_pages = is_shard_local ? shard_ppb : inner_count;
     const uint32_t total_pages_in_shard = total_batches_per_core * shard_ppb;
     const uint32_t batch_page_size = tt::round_up(static_cast<uint32_t>(b * sizeof(uint32_t)), 32u);
@@ -332,7 +333,7 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
             },
         .compile_time_args =
             {{"page_size", kernel_page_size},
-             {"shard_page_stride", tt::round_up(kernel_page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT)},
+             {"shard_page_stride", kernel_page_size},
              {"mode", kernel_mode}},
         .runtime_arg_schema =
             {.runtime_arg_names =
