@@ -243,12 +243,7 @@ def test_matmul_unpack_step(formats, in1_format, dims, reconfig_after_init):
 def test_matmul_unpack_step_kernel_broadcast(
     formats, in1_format, dims, kernel_broadcast
 ):
-    """test_matmul_unpack_step with kernel_broadcast_a or kernel_broadcast_b set to 1.
-
-    The broadcast operand is read from its tile 0 for every tile of the block: on its streamed path
-    the MOP leaves its base alone and the execute replays a pre-MOP sequence with no step load, on
-    its reused path the execute wraps the tile index. Both reuse_a and !reuse_a are run for each.
-    """
+    """test_matmul_unpack_step with kernel_broadcast_a or kernel_broadcast_b set to 1."""
     _run_matmul_unpack_step(formats, in1_format, dims, False, kernel_broadcast)
 
 
