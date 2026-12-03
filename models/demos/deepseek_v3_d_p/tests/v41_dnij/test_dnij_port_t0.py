@@ -11,7 +11,7 @@
 
 Run (no conftest: the tree's root conftest imports the real ttnn):
     cd models/demos/deepseek_v3_d_p/tests/v41_dnij
-    python -m pytest -p no:cacheprovider -p no:benchmark --noconftest -c /dev/null --rootdir . test_dnij_*.py -q
+    python -m pytest -p no:cacheprovider -p no:benchmark --noconftest -c /dev/null --rootdir . test_dnij_cp2_writer.py test_dnij_port_t0.py -q
 """
 
 from __future__ import annotations
@@ -608,3 +608,25 @@ def test_registry_and_migration_hooks(plain):
 def test_cfg_matches_the_1017_checkpoint():
     real = V41Config.load("/mnt/tt-data/sdawle/models/DeepSeek-V4.1-Flash-1017")
     assert [real.role(L) for L in range(40)] == [CFG.role(L) for L in range(40)]
+
+
+def test_dump_compare_uses_the_rings_rows():
+    """dnij_compare (the T1 / T2 helper): equal dumps compare 1.0; a changed row the ring does not read at ``end`` (an older
+    carry of the 256-row window ring) is ignored; a changed row it reads is caught."""
+    import dnij_compare as dc
+
+    end, n = 5120, 2560
+    a = {
+        "swa_window:0": golden(WIN, 0, range(256), 512),
+        "csa_unified:2": golden(ENT, 2, range(256 + n), 512),
+        "index_k:2": golden(KEY, 2, range(n), 128),
+    }
+    assert dc.used_rows("swa_window:0", 256, end).tolist() == list(range(128, 256))
+    same = dc.compare_dumps(a, {k: v.clone() for k, v in a.items()}, end)
+    assert all(abs(v[0] - 1.0) < 1e-12 and v[1] == 0.0 for v in same.values()), same
+    b = {k: v.clone() for k, v in a.items()}
+    b["swa_window:0"][5] += 1  # (ring row 5: an older carry at end 5120)
+    assert dc.compare_dumps(a, b, end)["swa_window:0"][1] == 0.0
+    b["csa_unified:2"][256 + 7] += 1  # (entry 7)
+    p, d, rows = dc.compare_dumps(a, b, end)["csa_unified:2"]
+    assert p < 1.0 - 1e-6 and d == 1.0 and rows == 128 + n

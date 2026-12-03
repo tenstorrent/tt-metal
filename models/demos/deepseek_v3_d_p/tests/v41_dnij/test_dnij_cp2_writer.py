@@ -10,7 +10,7 @@ and an aligned chunk to the pre-fix two writes.
 
 Run (no conftest: the tree's root conftest imports the real ttnn):
     cd models/demos/deepseek_v3_d_p/tests/v41_dnij
-    python -m pytest -p no:cacheprovider -p no:benchmark --noconftest -c /dev/null --rootdir . test_dnij_*.py -q
+    python -m pytest -p no:cacheprovider -p no:benchmark --noconftest -c /dev/null --rootdir . test_dnij_cp2_writer.py test_dnij_port_t0.py -q
 """
 
 from __future__ import annotations
