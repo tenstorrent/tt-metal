@@ -2592,6 +2592,11 @@ class Orchestrator:
         REJECTED (a done status: its dependents run), and the decision is committed."""
         tid, repo = task["id"], self.spec.repo
         owned = [p for p in rec.get("changed") or [] if allowed(p, list(task.get("paths") or []))]
+        # F337 (DeepSeek-V4.1 PF.1 / NB.2, 2026-12-03): the task's records in the ledger's results/ (its report, its
+        # knowledge-use) are the evidence of the decision, not the change: they stay and are committed with it
+        res = self.led.results_dir.resolve()
+        kept = [p for p in owned if (repo / p).resolve().is_relative_to(res) and (repo / p).exists()]
+        owned = [p for p in owned if p not in kept]
         tracked = [p for p in owned if subprocess.run(["git", "cat-file", "-e", f"HEAD:{p}"], cwd=repo).returncode == 0]
         if tracked:
             subprocess.run(["git", "checkout", "HEAD", "--", *tracked], cwd=repo, check=True)
@@ -2605,7 +2610,7 @@ class Orchestrator:
         with self.led.locked():
             sha = git_commit(
                 self.spec,
-                [rel(self.spec, p) for p in self.led.record_paths()],  # F265: the state's chunks
+                [rel(self.spec, p) for p in self.led.record_paths()] + kept,  # F265: the state's chunks; F337
                 f"[{self.spec.tag}][{tid}] {task['title']} (rejected by the owner)",
                 why,
             )

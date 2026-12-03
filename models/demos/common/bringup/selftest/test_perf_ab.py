@@ -7,6 +7,7 @@ the owner, whose decision it applies.
 And the profile guard: a perf pick whose frozen test failed in this attempt is never profiled. CPU only, no device."""
 
 import json
+import os
 import re
 import shlex
 import sys
@@ -243,6 +244,21 @@ def test_reject_reverts_the_change_and_lets_the_dependents_run(mk, sandbox):
     assert (sandbox.repo / "src/impl.txt").read_text() == "hifi4\n" and not (sandbox.repo / "src/new_path.py").exists()
     assert o.led.status("P.1") == "REJECTED" and o.led.status("X.3") == "PASS"
     assert "[toy][P.1] experts at HiFi2 (rejected by the owner)" in sandbox.git("log", "--format=%s")
+
+
+def test_reject_keeps_the_task_report_in_results(mk, sandbox):
+    """F337 (DeepSeek-V4.1 PF.1, 2026-12-03): a reject reverted every changed file under the task's paths, so the agent's
+    report in the ledger's results/ was deleted with the code. The report stays and is committed with the decision."""
+    o = mk([pick()], CHANGE)
+    report = os.path.relpath(o.led.results_dir / "P.1_report.md", sandbox.repo)
+    change = {"P.1.perf.1.md": {"write": dict(CHANGE["P.1.perf.1.md"]["write"], **{report: "# P.1 report\n"})}}
+    o = mk([pick(paths=["src", report])], change)
+    assert o.run() == HUMAN
+    assert decide(o, "P.1", "reject") == 0
+    assert o.run() == DONE, mk.lines
+    assert not (sandbox.repo / "src/new_path.py").exists()
+    assert (sandbox.repo / report).read_text() == "# P.1 report\n"
+    assert sandbox.git("show", f"HEAD:{report}") == "# P.1 report"
 
 
 def test_a_decided_pick_is_applied_before_a_queued_fix_is_placed(mk, sandbox):

@@ -3276,3 +3276,9 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   (ttnn/ttnn/bringup/<ns>/) are per-model copies: one is synced to its source (its Origin line) only for its own model,
   the owner deciding per model, and re-verified with that model's tests. Legacy flat forks stay as they are (no sync;
   only what the new base breaks is ported).
+
+## F337: a reject keeps the task's records (2026-12-03, DeepSeek-V4.1 PF.1 / NB.2)
+- `perf_reject` reverted every changed file under the task's paths, the agent's report in the ledger's results/
+  (`<task>_report.md`, knowledge-use) included: PF.1's and NB.2's reports were deleted with the code. Files under
+  `led.results_dir` now stay and are committed with the decision. Selftest:
+  `test_perf_ab.py::test_reject_keeps_the_task_report_in_results`.
