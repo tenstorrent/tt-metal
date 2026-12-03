@@ -403,6 +403,11 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
         q_rm_options.push_back(0);
     }
     for (uint32_t passes = 1; passes <= d.Sqt && !found; ++passes) {
+        // Passes split the head tile rows evenly: a padded last pass (H96 in two passes of two tile rows) left one row of
+        // the next token's second tile row non-finite.
+        if (d.Sqt % passes != 0) {
+            continue;
+        }
         for (const uint32_t g : {group, 1u}) {
             for (const bool fused : {true, false}) {
                 for (const uint32_t q_rm_rows : q_rm_options) {
