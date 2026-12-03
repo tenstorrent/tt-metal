@@ -366,7 +366,8 @@ PrecisionPolicy resolve_recipe_policy(
 
 tt::tt_metal::MathFidelity recipe_math_fidelity(
     std::optional<ttnn::transformer::SDPAPrecision> precision, DataType kv_type) {
-    return resolve_precision_policy(select_recipe(precision.value_or(ttnn::transformer::SDPAPrecision::STANDARD), kv_type))
+    return resolve_precision_policy(
+               select_recipe(precision.value_or(ttnn::transformer::SDPAPrecision::STANDARD), kv_type))
         .pv_fidelity;
 }
 

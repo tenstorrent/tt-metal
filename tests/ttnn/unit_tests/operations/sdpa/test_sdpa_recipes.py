@@ -405,4 +405,3 @@ def test_sdpa_recipe_requires_sfploadmacro(expect_error, device, monkeypatch):
     with expect_error(RuntimeError, "SFPLOADMACRO"):
         ttnn.transformer.scaled_dot_product_attention(*tensors, is_causal=False, precision=ttnn.SDPAPrecision.BALANCED)
     assert device.num_program_cache_entries() == before
-
