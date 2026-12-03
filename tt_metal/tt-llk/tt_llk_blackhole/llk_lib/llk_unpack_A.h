@@ -52,13 +52,14 @@ constexpr hal::Operation unpack(const hal::unpack::Engine engine, const std::uin
     });
 }
 
-inline constexpr std::uint32_t unpack_srca                = unpack(hal::unpack::Engine::Unpacker0, 1, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
-inline constexpr std::uint32_t unpack_srca_to_dest        = unpack(hal::unpack::Engine::Unpacker0, 1, 1, hal::unpack::SrcHandoff::Keep); // ch0/ch1 z_inc
-inline constexpr std::uint32_t unpack_srca_to_dest_column = unpack(hal::unpack::Engine::Unpacker0, 2, 2, hal::unpack::SrcHandoff::Keep); // ch0/ch1 z_inc
+inline constexpr std::uint32_t unpack_srca = unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+inline constexpr std::uint32_t unpack_srca_to_dest        = unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+inline constexpr std::uint32_t unpack_srca_to_dest_column = unpack(hal::unpack::Engine::Unpacker0, 2 /*ch0_z*/, 2 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
 inline constexpr std::uint32_t unpack_srca_to_dest_transpose_of_faces =
-    unpack(hal::unpack::Engine::Unpacker0, 2, 1, hal::unpack::SrcHandoff::Keep); // ch1_z+=1, ch0_z+=2
-inline constexpr std::uint32_t unpack_srcb         = unpack(hal::unpack::Engine::Unpacker1, 1, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
-inline constexpr std::uint32_t unpack_srcb_inc_z_0 = unpack(hal::unpack::Engine::Unpacker1, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+    unpack(hal::unpack::Engine::Unpacker0, 2 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
+inline constexpr std::uint32_t unpack_srcb = unpack(hal::unpack::Engine::Unpacker1, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+inline constexpr std::uint32_t unpack_srcb_inc_z_0 =
+    unpack(hal::unpack::Engine::Unpacker1, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
 // Transpose-of-faces SrcA unpacks: ch0_z += 2 (down a column of faces) or += 1 (2-face tile).
 inline constexpr hal::unpack::Transfer unpack_srca_z2 {.increments = {.channel0 = {.z = 2}}, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid};
 inline constexpr hal::unpack::Transfer unpack_srca_z1 {.increments = {.channel0 = {.z = 1}}, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid};
@@ -293,7 +294,7 @@ inline void _llk_unpack_A_mop_config_(
                 constexpr std::uint32_t innerloop = 1;
                 // Datacopy moves all 16 rows of a face. With a partial face, zero the unpacker's own SrcA bank before
                 // each face, so the rows past the face hold zeros and not the previous op's data. One template either
-                // way (production edits its template in place), so the function stays small enough to inline.
+                // way, selecting the ops instead of patching a programmed template, so the function stays small enough to inline.
                 const bool partial_face = tensor_shape.face_r_dim < FACE_R_DIM;
                 hal::mop::program(hal::mop::loop(
                     outerloop,

@@ -9,7 +9,6 @@
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
 #include "cmath_common.h" // ckernel::math globals (src_zero_flag_*, replay_buf_offset) and pure helpers only
-#include "hal/cfg.h"
 #include "hal/counters/rwc.h"
 #include "hal/fpu.h"
 #include "hal/mop.h"
@@ -101,7 +100,6 @@ inline void matmul_configure_addrmod(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    namespace cfg = hal::cfg;
     static_assert(!(ROW_MOP && THROTTLE_LEVEL), "The row MOP and the throttled MOP both own ADDR_MOD_6");
     constexpr std::uint32_t fidelity_increment = is_high_fidelity(math_fidelity) ? 1 : 0;
     // 16x16 inputs not supported - no dedicated math path; falls to 32x32 default which is incorrect for < 4 faces
@@ -176,7 +174,6 @@ inline void matmul_configure_addrmod(
             }
             else
             {
-                //.srca = {.incr = srca_increment, .clr = 0, .cr = 0},
                 constexpr hal_lib::addr_mod::Math next_srca_face_rewind_srcb {.srca = {.incr = 16}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
                 hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();
             }
@@ -276,7 +273,6 @@ inline void matmul_configure_addrmod(
         }
         else
         {
-            //.srca = {.incr = srca_set, .clr = 0, .cr = 1},
             // cr=32 before, cr+48=16 after wrapping
             constexpr hal_lib::addr_mod::Math wrap_srcb {.srca = {.incr = 32, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
             hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb>();
@@ -437,7 +433,7 @@ inline void matmul_configure_mop(
         // (reset srca/srcb, dest to the tile base, increment phase: addr_mod_5).
         const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
         // B3A3 of a tile's last phase: clear the per-tile source, reset srca/srcb/fidelity, dest to the next tile (addr_mod_6).
-        // Stored for a single-tile row too, as production does; the MOP never issues it there.
+        // Stored for a single-tile row too; the MOP never issues it there.
         const std::uint32_t last_phase_op = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA>
                                                     : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB>;
         // B3A3 of the row's last tile: also release the reused source and reset all counters to the block base

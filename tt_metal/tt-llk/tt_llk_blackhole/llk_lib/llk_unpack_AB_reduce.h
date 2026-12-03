@@ -133,16 +133,17 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
 
     // Whole tile / rest of the scaler, handed to math.
     static constexpr hal::Operation unpack_srca_whole =
-        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker0, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker0, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
     static constexpr hal::Operation unpack_srcb_whole =
-        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker1, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker1, 0 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
     // First scaler face, bank kept.
-    static constexpr hal::Operation unpack_srca_first_face = hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker0, 1, 1, hal::unpack::SrcHandoff::Keep);
+    static constexpr hal::Operation unpack_srca_first_face =
+        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 1 /*ch1_z*/, hal::unpack::SrcHandoff::Keep);
     // One face, handed to math.
     static constexpr hal::Operation unpack_srca_face =
-        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker0, 1, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
     static constexpr hal::Operation unpack_srcb_face =
-        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker1, 1, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+        hal_lib::reduce_unpack(hal::unpack::Engine::Unpacker1, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
     static constexpr hal::Operation clear_srca = hal_lib::reduce_clear_src(hal::unpack::Engine::Unpacker0, hal::unpack::ClearValue::Zero);
     static constexpr hal::Operation clear_data = hal_lib::reduce_clear_src(data_unpacker, data_clear_val);
 
@@ -163,7 +164,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
                     hal::run(unpack_srca_whole);
                     hal::run(unpack_srcb_whole);
                 });
-            hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, hal::replay::get_operation<whole_tile_replay>())));
+            hal::mop::program(hal::mop::loop(1 /*count*/, hal::mop::loop(1 /*count*/, hal::replay::get_operation<whole_tile_replay>())));
             return;
         }
         const hal::replay::BufferRange replay_range {0 /*start*/, (clear_scaler ? 1u : 0u) + 3};
@@ -180,7 +181,7 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
                 hal::run(unpack_srcb_whole);
             });
 
-        hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, hal::replay::get_operation(replay_range))));
+        hal::mop::program(hal::mop::loop(1 /*count*/, hal::mop::loop(1 /*count*/, hal::replay::get_operation(replay_range))));
         return;
     }
 

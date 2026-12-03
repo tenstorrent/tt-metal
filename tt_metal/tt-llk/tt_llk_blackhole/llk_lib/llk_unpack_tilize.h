@@ -82,7 +82,7 @@ inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
 {
     // SrcB SET_DVALID + UNP_ZEROSRC: math's ELWADD branch (FP32 dest-accumulate) reads SrcB,
     // so it must be both dvalid and zeroed. MOVA2D branch ignores it (harmless handshake).
-    // Unpack to dest: no start op (NOP), as production leaves it unset.
+    // Unpack to dest: no start op (NOP).
     hal::mop::program(hal::mop::loop(
         1 /*outerloop*/,
         unpack_to_dest ? hal::nop::thread_operation() : hal_lib::unpack_tilize::unpack_srca,

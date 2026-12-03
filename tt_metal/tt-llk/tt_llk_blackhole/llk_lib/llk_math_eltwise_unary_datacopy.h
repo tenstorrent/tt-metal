@@ -560,8 +560,6 @@ template <
 inline void _llk_math_eltwise_unary_datacopy_init_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t dst_format = 255)
 {
-    namespace cfg = hal::cfg;
-
     static_assert(!acc_to_dest || (type == DataCopyType::B2D && src_b_bcast_type != BroadcastType::NONE), "acc_to_dest is supported only for B2D broadcasts");
     if constexpr (acc_to_dest)
     {
@@ -600,9 +598,7 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
             p_movb2d::MOV_4_ROWS, 16, tensor_shape, dst_format);
     }
 
-    // Both fields of the word
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
+    hal_lib::enable_src_dvalid_clear();
 
     hal_lib::reset_counters_abd_f();
 }
