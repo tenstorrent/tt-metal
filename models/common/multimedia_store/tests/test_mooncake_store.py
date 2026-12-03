@@ -244,6 +244,9 @@ def test_failed_buffer_registration_is_unavailable(setup, expect_error):
     client.registrable = 6000  # doubling to 8192 B does not register
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
     assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
+    with expect_error(StoreUnavailable, "registering a 7000 B"):  # neither 10000 nor 7000 B registers
+        reader.fetch_batch([FetchRequest(_key(2), 0, 7000)])
+    assert list(client.registered.values()) == [5000] and reader.stats.snapshot()["read_buffer_bytes"] == 5000
 
 
 def test_missing_key(setup, expect_error):
@@ -363,9 +366,10 @@ def test_failed_start_closes_the_client(monkeypatch, expect_error, fail, message
     else:
         client.get_hostname = _raise
     monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", lambda: client)
-    with expect_error(StoreUnavailable, message):
+    with expect_error(StoreUnavailable, message) as e:
         MooncakeEmbeddingReader.open(CONFIG)
     assert client.closed
+    assert (type(e.value) is StoreUnreachable) == (fail == "master unreachable")
 
 
 def test_failing_to_create_a_client_is_unavailable(monkeypatch, expect_error):

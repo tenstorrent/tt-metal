@@ -136,8 +136,8 @@ def _fetch_media(reader, hidden: int, media_refs: list, isolate: bool) -> tuple[
                 logger.warning(f"prefill: fetching {len(keys)} media value(s) failed: {batch_error!r}")
             if isinstance(batch_error, StoreUnreachable):  # retried once, never probed key by key
                 bad = {} if not retried else dict.fromkeys(keys, batch_error)
-            else:
-                bad = _probe(reader, keys)
+            else:  # after the retry the single reads below isolate the bad keys, so probing again finds nothing new
+                bad = {} if retried else _probe(reader, keys)
             if not bad and not retried:
                 retried = True
                 continue

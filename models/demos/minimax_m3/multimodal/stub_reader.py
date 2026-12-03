@@ -10,7 +10,7 @@ from collections import OrderedDict
 
 import torch
 
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnreachable
 from models.demos.common.prefill.media.stub_keys import stub_key_tokens
 from models.demos.minimax_m3.multimodal import format
 
@@ -38,7 +38,7 @@ class StubEmbeddingReader:
 
     def size(self, media_key: bytes) -> int:
         if self._closed:
-            raise StoreUnavailable("the stub reader is closed")
+            raise StoreUnreachable("the stub reader is closed")
         try:
             return format.stored_nbytes(stub_key_tokens(media_key), self.hidden)
         except (ValueError, struct.error) as e:
@@ -51,7 +51,7 @@ class StubEmbeddingReader:
 
     def _value(self, media_key: bytes) -> memoryview:
         if self._closed:
-            raise StoreUnavailable("the stub reader is closed")
+            raise StoreUnreachable("the stub reader is closed")
         cached = self._values.get(media_key)
         if cached is not None:
             self._values.move_to_end(media_key)

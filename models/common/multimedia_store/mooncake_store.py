@@ -322,7 +322,8 @@ class MooncakeEmbeddingReader:
         if nbytes <= self._read_buffer.nbytes:
             return
         doubled = max(nbytes, 2 * self._read_buffer.nbytes)
-        if self._read_buffer.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
+        old = self._read_buffer
+        if old.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
             rc = self._client.unregister_buffer(self._read_buffer.ctypes.data)
             if rc != 0:  # Mooncake may still hold the registration, so keep the buffer it points at
                 raise StoreUnavailable(f"unregistering the {self._read_buffer.nbytes} B read buffer failed: {rc}")
@@ -334,6 +335,9 @@ class MooncakeEmbeddingReader:
             if rc == 0:
                 break
         else:
+            # Registering the old buffer again keeps reads that fit it from registering one per read.
+            if old.nbytes and self._client.register_buffer(old.ctypes.data, old.nbytes) == 0:
+                self._read_buffer, self.stats.read_buffer_bytes = old, old.nbytes
             raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size
