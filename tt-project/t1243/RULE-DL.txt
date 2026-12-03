@@ -1,0 +1,43 @@
+RULE-DL.txt of task #1243, written 2026-12-03 08:08 PST, before any clip of this task was rendered and before any
+clip was opened or measured by this task. Read before it: task #1230's rows file (rows-v1t.txt: ErosMax Euler at value 0,
+sign text 0.38 at 6 forwards and 0.40 at 4, leaves 0.25 and 0.29) and the relayed figures (ErosMax 0.42-0.50,
+LightX2V 0.14-0.17 on the sign text). Never rewritten after a result; an addition is a new dated paragraph at the
+end that says what it adds.
+
+What is compared
+Clips: hedgehog case ex4 start picture, seed 44, 10 s (243 frames), 1344x768, ErosMax low-step file (v1t), Euler, one
+pass, tree and load switches as task #1230's job 430 (ltx-rt 51a4e808fa4c, serving's list), at 6 and at 4 forwards.
+One thing differs inside a pair: MINIMAX_H3_DYNAMIC_LENGTH=0 ("value 0", what serving runs) against main's value
+("value M", the value that gives tt-metal main's path). A pair counts only when both records show the same start
+noise (sha256) and the same switch list apart from this one; a pair that fails this is "not a pair" and that
+forwards count is undecided.
+Measured file: the served export of the lossless frames (x264 veryfast crf 17, yuv420p, no sharpen).
+Numbers: /home/smarton/chat-run/first.py, run unchanged: mean change per frame in grey levels, frames 24 to the end,
+each frame's mean step removed, on the sign text (1150,300,192) and on the leaves (0,270,192).
+ratio = sign-text flicker at value M / sign-text flicker at value 0, per forwards count.
+Repeat spread: this task's value-0 clip against task #1230's value-0 clip of the same forwards count (same tree,
+switches and noise). A gap between the two values smaller than twice that spread is no gap.
+Looks: (a) the difference video (each frame minus the one before, absolute, times 8) of both arms side by side,
+its sign window; (b) the sign-text crop pair played side by side, and stills of it at frames 24, 60, 120, 180, 240.
+
+Verdict per forwards count
+"the switch is behind the wobble": ratio 0.70 or lower (value M at least 30% steadier on the sign text), the gap is
+    more than twice the repeat spread, AND the sign window of the difference video is visibly weaker at value M, AND
+    in the crop pair the text holds its shape at value M where it wobbles at value 0. All four.
+"not behind it": ratio 0.90 or higher (value M less than 10% steadier, or worse), AND the sign window of the
+    difference video shows the same kind and strength of change in both arms, AND the text wobbles in both crops.
+"undecided": anything else: ratio between 0.70 and 0.90; number and looks disagree; not a pair; an arm that could
+    not be rendered; or the sign's text changes to other text during the clip in one arm and not in the other (a
+    scene difference, not a wobble), unless the number over the frames before that change gives the same word.
+"partly": is not a verdict. A ratio between 0.70 and 0.90 that the looks confirm is reported as "undecided, value M
+    steadier by N%", with the number.
+The leaves flicker is reported beside the sign text for each arm; it decides nothing by itself. If the leaves move
+with the sign text (both lower at value M by the same share) that is said: the switch then acts on the whole
+picture, not on the text.
+The luma and detail rows (frames 0, 8, 24, 120 against the start picture) are reported per arm and decide nothing
+about the wobble.
+A number is quoted only after the difference video and the crop were looked at and show the same thing. What "looked
+at" means here: stills and frame strips read by the worker (a model), not a person watching the motion; the hand-off
+says so.
+Against LightX2V: the relayed 0.14-0.17 is not re-measured here. "Behind it" does not need value M to reach that
+level; whether it does is said beside the verdict.
