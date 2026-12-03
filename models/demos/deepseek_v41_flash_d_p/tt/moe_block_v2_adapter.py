@@ -494,12 +494,18 @@ class TtMoEBlockV2Layer:
         # same layout (matmul cores, row tiles, K step, the shared expert's dtype: kimi_k3 moe_block_ffn._packing's head key);
         # else this chunk prepares its own at its first call (the replay128 path's behaviour)
         try:
-            if _head_key(self.block()) == _head_key(blk):
+            k_main, k_out = _head_key(self.block()), _head_key(blk)
+            if k_main == k_out:
                 if self.head_w is None:  # (the main block's head, prepared now: it is lazily made at the first call)
                     self._head_weights(self.block())
                 out.head_w = self.head_w
                 logger.info(
                     f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head weights shared with chunk {self.chunk}"
+                )
+            else:
+                logger.info(
+                    f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: another head layout ({k_out} vs chunk "
+                    f"{self.chunk}'s {k_main}): own head weights"
                 )
         except Exception as e:  # noqa: BLE001 (no head plan to compare: prepare as before)
             logger.info(f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head key unavailable ({e}); own head weights")
