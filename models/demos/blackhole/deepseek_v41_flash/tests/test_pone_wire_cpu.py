@@ -698,3 +698,15 @@ def test_rel7_paged_apc_is_refused(env, expect_error):
         PW.apc_of(m)
     m.__dict__["apc_paged"] = None
     assert PW.apc_of(m) is None
+
+
+def test_rel7_experts_dict_has_the_consumers_keys(env):
+    """tail's provider -> share's consumer (moe_block_v2_adapter: perm = a permutation of the 384 experts, ring 40); G0m m1 caught it missing"""
+    es = type("ES", (), {"tt_w0_w1": "w01", "tt_w2": "w2"})()
+    lay = type("L", (), {})()
+    lay.moe = type("M", (), {})()
+    lay.moe.decode = type("D", (), {"expert_state": es})()
+    m = type("Rel7", (), {"built": [(L, lay, None) for L in range(40)]})()
+    d = PT.Rel7Weights(m).experts(7)
+    assert sorted(d["perm"]) == list(range(384)) and d["ring"] == 40 and d["layout"] == "ring40"
+    assert d["w0_w1"] == "w01" and d["w2"] == "w2" and d["fmt"] == "bfp4"

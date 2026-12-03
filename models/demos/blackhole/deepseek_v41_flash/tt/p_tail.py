@@ -222,7 +222,18 @@ class Rel7Weights:
             raise NotImplementedError("Rel7Weights.experts: standalone mode has no rel7 experts")
         es = self._expert_state(int(layer))
         fmt = "d_mse" if os.environ.get("DSV41_MOE_QUANT") == "mse" else "bfp4"
-        return {"w0_w1": es.tt_w0_w1, "w2": es.tt_w2, "layout": "ring40", "fmt": fmt, "layer": int(layer)}
+        # (pone wire: the consumer's keys, state/pone_share_to_tail.md 03:40Z / 03:43Z: perm = P's router-row order under rel7's placement, ring 40)
+        from models.demos.blackhole.deepseek_v41_flash.tt import moe_place
+
+        return {
+            "w0_w1": es.tt_w0_w1,
+            "w2": es.tt_w2,
+            "perm": moe_place.p_router_perm(int(layer)),
+            "ring": int(os.environ.get("MOE_COMPUTE_RING", "40")),
+            "layout": "ring40",
+            "fmt": fmt,
+            "layer": int(layer),
+        }
 
     def _expert_state(self, layer: int):
         for L, lay, _ in getattr(self.m, "built", []):
