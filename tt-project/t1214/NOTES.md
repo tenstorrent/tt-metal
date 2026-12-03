@@ -1,0 +1,53 @@
+# Task 1214: Sulphur 3 at 50 steps, per-forward device check against ComfyUI's kept forwards
+
+Order o426 (user msg #2385). Goal: say why the blx04 twin of Sulphur 3 at 50 steps (task 1188, job 345, final latent
+PCC 0.99664 / 40.2 dB against the ComfyUI CPU reference) parts from the reference: small number differences that grow
+over 49 forwards, or a fault in one forward or a range of them.
+
+## State (run 4475, 2026-12-03)
+
+- rule-first: done. `/home/smarton/fasth3/private/sulphur3/cpu-full/per-forward/RULE.txt`
+  (sha256 6e1e8974...) and `RULE-EXT-F.txt` (sha256 5c61448b..., the float32-step pass F; decides nothing in RULE.txt)
+  were written and hashed before any device result. Never rewrite them.
+- setup: done. `prep1214.sh` ran (tree of ltx-rt b6a77fd244e6 on the build of task 1140's worktree e73131f2687c; a
+  reflink copy of task 1187's Sulphur 3 leaf, see LEAVES.txt); `run1214.sh s3.d check <plan>` ok; collect-only ok.
+  `post1214.py --selftest` gives the expected conclusion on three made-up cases.
+- per-forward and free-run-steps: ONE blx04 broker job, submitted by `chain1214.sh pf` (detached as chain1214-pf in
+  run 4475). Three clips in the one job, model loaded once, variant d of task 1188 (every change of ours off):
+  - `ex4r-r-f49-b-s44` pass B: the free run, input and output of each forward and the latent after each step kept;
+  - `ex4r-r-f49-a-s44` pass A: each of the 49 forwards fed ComfyUI's own x-in-N (the driver uploads it after each step);
+  - `ex4r-r-f49-f-s44` pass F: the free run with the Euler step kept in float32 on the host (RULE-EXT-F.txt).
+  Job ids: `pf.state` (chain), `pf.log`; the chain's exit code lands in `pf.done`. Kept files:
+  `/home/smarton/fasth3/data/t1214/out/s3.d/` (`*.fwd.npz`, `*.lat.npy`, `*.json`, `setup.jsonl`, `run.log`).
+  Box time: `/home/smarton/fasth3/data/t1214/box-seconds.txt` (a killed job leaves no line: count from the broker).
+  Limits: at most 2 jobs and 10 box-minutes; the chain submits a second job only after exit 7 (stopped by the clock
+  or a preempt; kept clips are skipped).
+- table, conclusion: open.
+
+## Next step (after `pf.done` exists)
+
+1. Read `pf.done`, `pf.log`, `out/s3.d/run.log`. A failed job: quote its last 20 log lines and first error line.
+2. `cd /home/smarton/fasth3/data/t1214/tmp && /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu
+   /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/tt-metal/tt-project/t1214/post1214.py
+   --out /home/smarton/fasth3/data/t1214/out/s3.d --ref /home/smarton/fasth3/data/t1188/ref/ex4-s44-f22
+   --twin /home/smarton/fasth3/data/t1188/out/s3.d/s3.d-ex4r-r-f49-t-s44.lat.npy
+   --dest /home/smarton/fasth3/private/sulphur3/cpu-full/per-forward`
+   writes TABLE.txt, numbers.json, conclusion-inputs.txt.
+3. Before trusting a validity failure, check these points of post1214.py against the real record:
+   - `check_v4` (pass B) also fails when the latent after step N is not bit-equal to the input of forward N+1; that is
+     stricter than RULE.txt's V4 and must be report-only if it trips;
+   - `check_v1` assumes `step_cache` is a list of falsy values and `video_shift`/`audio_shift` 12.0/3.0 in the record;
+   - R2(c) names whole windows of 5, so a bad range is named about 2 forwards wider on each side.
+4. Write CONCLUSION.txt in the output folder: one of 'growth of small differences', 'a fault at forward(s) N',
+   'undecided'. If growth: say from task 1166's records only whether base H3 or ErosMax full shows the same per-forward
+   error (none found on record so far: say so).
+5. Hand-off housekeeping: remove the leaf copy
+   `/home/smarton/fasth3/data/t1214/dit_cache/minimax-h3/comfy_pruned_s3_40225724328_resident_adaln` (look first),
+   `/home/smarton/fasth3/data/t1214/jit-tip` and `/home/smarton/fasth3/data/t1214/tree-b6a77fd244e6`; add the removal
+   to LEAVES.txt; ledger entries #7169 (data folder) and #7170 (result folder) stay; `tp-commit --check`;
+   `ttp obligation receipt o426`; result.json with `no_push`, `cells` and the chat `message`.
+
+## Log
+
+- 05:26 PST chain1214-pf launched; its first submit was refused (blx04-submit.sh was not executable); fixed with
+  chmod +x at 05:28 PST, the chain retries by itself every 180 s.
