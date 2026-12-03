@@ -653,3 +653,151 @@ def test_ring_sdpa_perf(mesh_device):
                     f"({kind}, q {qc} k {kc}, {reserve}, {case}, {heads} heads{', traced' if trace else ''}){detail}")  # fmt: skip
         _record(name=f"sdpa_perf[{label}]", metric="us_per_call", value=us, threshold=None, passed=True, asserted=False)
     logger.info(f"SDPA_PERF summary: {json.dumps({k: (round(v, 1) if v else None) for k, v in results.items()})}")
+
+
+# ---------------------------------------------------------------- collectives speed (stage 4, a38)
+
+# The preview DiT's collectives per layer at R local rows (1888: CFG cond + uncond in one pass; 928: one sequence):
+#   ar  TP all-reduce of a row-parallel linear's output [1, 1, R, 3072] bf16 (reduce-scatter + all-gather, TP 4)
+#   ag  MoE input all-gather over SP of the local heads [1, 3, R, 256] bf16 (dim 2, SP 8)
+#   rs  MoE output reduce-scatter over SP of the combined expert rows [1, 3, 8 R, 256] bf16 (dim 2, SP 8)
+#   rsf the same bytes as rs with the rows outermost [1, 1, 8 R, 768] (contiguous chunks)
+CCL_CASES = {"ar": ("tp", [1, 1, 1, 3072], 2), "ag": ("sp", [1, 3, 1, 256], 2), "rs": ("sp", [1, 3, 8, 256], 2),
+             "rsf": ("sp", [1, 1, 8, 768], 2)}  # fmt: skip
+
+
+def _ccl_label(label: str):
+    """<case><rows>:<impl>[:<opts>]: impl rsag (reduce-scatter + all-gather, ar only), rs, ag, direct
+    (reduce_scatter_minimal_direct; ar: + all-gather), allreduce (ttnn.all_reduce, ar only); opts comma-separated:
+    rw<n> / rc<n> / rb<n> (reduce-scatter workers per link / chunks per sync / buffers per channel), aw / ac / ab (the
+    all-gather's), lin (reduce-scatter Linear topology), bc (all-gather use_broadcast), l<n> (links)."""
+    parts = label.split(":")
+    m = re.fullmatch(r"([a-z]+)(\d+)", parts[0])
+    assert m and m[1] in CCL_CASES, label
+    opts = {}
+    for o in (parts[2].split(",") if len(parts) > 2 else []):
+        mm = re.fullmatch(r"([a-z]+)(\d*)", o)
+        assert mm, label
+        opts[mm[1]] = int(mm[2]) if mm[2] else True
+    return m[1], int(m[2]), parts[1], opts
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 64_000_000}, id="4x8")],
+    indirect=True,
+)
+def test_ccl_perf(mesh_device):
+    """Time per call (traced, MAGI2_CCL_TRACE=0 untraced) of the preview's collectives with several hyperparameter /
+    op choices (MAGI2_CCL_SWEEP: labels as `_ccl_label`, "+" separated); outputs vs the first label of the same case
+    and rows (max diff: bf16 sum order of the reduce-scatter only)."""
+    trace = os.environ.get("MAGI2_CCL_TRACE", "1") == "1"
+    n = int(os.environ.get("MAGI2_CCL_ITERS", "20"))
+    default = ("ar1888:rsag+ar1888:rsag:rw4,rc8+ar1888:rsag:rw4,rc4+ar1888:rsag:rw1+ar1888:rsag:rc8+ar1888:rsag:rc1"
+               "+ar1888:rsag:aw4,ac16+ar1888:rsag:aw3,ac16,ab2+ar1888:rsag:lin+ar1888:direct+ar1888:allreduce"
+               "+ag1888:ag+ag1888:ag:aw3,ac16,ab2+ag1888:ag:aw4,ac32+ag1888:ag:aw4,ac8+ag1888:ag:bc"
+               "+rs1888:rs+rs1888:rs:rw4,rc8+rs1888:rs:rw4,rc2+rs1888:rs:rw2,rc8+rs1888:rs:rw1+rs1888:rs:lin"
+               "+rs1888:direct+rsf1888:rs+rsf1888:rs:rw4,rc8")  # fmt: skip
+    labels = [s for s in os.environ.get("MAGI2_CCL_SWEEP", default).replace(",+", "+").split("+") if s]
+    extra_file = os.path.join(os.path.dirname(__file__), "ccl_sweep_extra.txt")
+    if os.path.exists(extra_file):
+        with open(extra_file) as f:
+            labels += [s.strip() for s in f.read().replace("\n", "+").split("+") if s.strip()]
+    sp, tp = tuple(mesh_device.shape)[SP_AXIS], tuple(mesh_device.shape)[TP_AXIS]
+    managers = {}
+
+    def manager(links, lin=False):
+        key = (links, lin)
+        if key not in managers:
+            managers[key] = CCLManager(mesh_device=mesh_device, num_links=links, topology=ttnn.Topology.Ring,
+                                       reduce_scatter_topology=ttnn.Topology.Linear if lin else None)  # fmt: skip
+        return managers[key]
+
+    inputs = {}
+
+    def device_input(case, rows):
+        if (case, rows) not in inputs:
+            axis, shape, _ = CCL_CASES[case]
+            shape = list(shape)
+            shape[2] *= rows
+            g = torch.Generator().manual_seed(11 + rows)
+            # per device a different [shape]: the mesh holds [tp, 1, sp * rows, C] split over both axes
+            full = torch.randn([tp * shape[0], shape[1], sp * shape[2], shape[3]], generator=g)
+            inputs[(case, rows)] = tensor.from_torch(full, device=mesh_device, dtype=ttnn.bfloat16,
+                                                     mesh_axes=[TP_AXIS, None, SP_AXIS, None])  # fmt: skip
+        return inputs[(case, rows)]
+
+    def rs(ccl, x, axis, o):
+        params = {**ccl.get_rs_hyperparams(x.shape)}
+        for k, name in (("rw", "num_workers_per_link"), ("rc", "chunks_per_sync"), ("rb", "num_buffers_per_channel")):
+            if k in o:
+                params[name] = o[k]
+        return ttnn.experimental.reduce_scatter_minimal_async(
+            x, persistent_output_buffers=None, barrier_semaphore=ccl.get_barrier_semaphore(axis),
+            dim=CCL_AXIS_DIM[axis], multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(axis),
+            num_links=ccl.num_links, memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=ccl.reduce_scatter_topology,
+            cluster_axis=axis, **params,
+        )  # fmt: skip
+
+    def ag(ccl, x, axis, o):
+        params = {}
+        for k, name in (("aw", "num_workers_per_link"), ("ac", "chunks_per_sync"), ("ab", "num_buffers_per_channel")):
+            if k in o:
+                params[name] = o[k]
+        return ttnn.experimental.all_gather_async(
+            x, persistent_output_buffer=None, barrier_semaphore=ccl.get_barrier_semaphore(axis),
+            dim=CCL_AXIS_DIM[axis], multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(axis),
+            num_links=ccl.num_links, topology=ccl.topology, cluster_axis=axis, use_broadcast=bool(o.get("bc")), **params,
+        )  # fmt: skip
+
+    def direct(x, axis, o):
+        return ttnn.experimental.reduce_scatter_minimal_direct(
+            x, CCL_AXIS_DIM[axis], cluster_axis=axis, num_links=o.get("l", NUM_LINKS),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )  # fmt: skip
+
+    CCL_AXIS_DIM = {TP_AXIS: 3, SP_AXIS: 2}
+    results, base = {}, {}
+    for label in labels:
+        case, rows, impl, o = _ccl_label(label)
+        axis = TP_AXIS if CCL_CASES[case][0] == "tp" else SP_AXIS
+        x = device_input(case, rows)
+        try:
+            ccl = manager(o.get("l", NUM_LINKS), bool(o.get("lin")))
+            if impl == "rsag":
+                fn = lambda: ag(ccl, rs(ccl, x, axis, o), axis, o)  # noqa: E731
+            elif impl == "rs":
+                fn = lambda: rs(ccl, x, axis, o)  # noqa: E731
+            elif impl == "ag":
+                fn = lambda: ag(ccl, x, axis, o)  # noqa: E731
+            elif impl == "direct":
+                fn = (lambda: ag(ccl, direct(x, axis, o), axis, o)) if case == "ar" else (lambda: direct(x, axis, o))  # noqa: E731
+            elif impl == "allreduce":
+                fn = lambda: ttnn.all_reduce(x, cluster_axis=axis, num_links=ccl.num_links, topology=ttnn.Topology.Ring,
+                                             memory_config=ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731  # fmt: skip
+            else:
+                raise ValueError(impl)
+            out = tensor.to_torch(fn(), mesh_axes=[TP_AXIS, None, SP_AXIS, None]).float()
+            us_u = _timed(mesh_device, fn, n, False)
+            us = us_u
+            if trace:
+                try:
+                    us = _timed(mesh_device, fn, n, True)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"CCL_PERF {label}: trace failed ({type(e).__name__}): untraced only")
+                    trace = False
+        except Exception as e:  # noqa: BLE001 - a config the op refuses: recorded, the sweep goes on
+            logger.warning(f"CCL_PERF {label}: failed: {type(e).__name__}: {str(e).splitlines()[0][:300]}")
+            results[label] = None
+            continue
+        key = (case, rows)
+        detail = ""
+        if key not in base:
+            base[key] = (label, out)
+        elif base[key][1].shape == out.shape:
+            d = (out - base[key][1]).abs().max().item()
+            pcc, _ = _metrics(out, base[key][1])
+            detail = f", vs {base[key][0]}: max diff {d:.3g}, PCC {pcc:.7f}"
+        results[label] = us
+        logger.info(f"CCL_PERF {label}: {us:.1f} us per call{' traced' if trace else ''}, untraced {us_u:.1f}{detail}")
+    logger.info(f"CCL_PERF summary: {json.dumps({k: (round(v, 1) if v else None) for k, v in results.items()})}")
