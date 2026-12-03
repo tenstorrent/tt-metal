@@ -307,7 +307,9 @@ class PInProc:
                 ttnn.synchronize_device(self.md)
             tc = time.perf_counter()
             guard = getattr(store, "trace_guard", None) if os.environ.get("DS41_P_TRACE_GUARD", "0") == "1" else None
+            host_s = 0.0  # (host time inside the chunk loop: store tables + the chunk's enqueue; is the driver host-bound?)
             for lo, hi, last in chunks:
+                th = time.perf_counter()
                 if guard is not None:  # (pone D7: rel7's tracked ids before the chunk; checked after it)
                     guard.begin()
                 store.chunk(lo, hi, self.chunk)
@@ -326,6 +328,7 @@ class PInProc:
                     req_ids=req_ids,
                 )
                 ttnn.deallocate(inp)
+                host_s += time.perf_counter() - th
                 if guard is not None:  # (TRACE_SAFE's end_chunk ran in the runtime: nothing of the chunk may stay tracked)
                     guard.check(f"rid {rid} chunk [{lo}, {hi})")
                 if ctimes is not None:  # (P7_P_CHUNK_TIMES=1: the chunk's device time alone)
@@ -358,6 +361,7 @@ class PInProc:
         tm = dict(
             chunks=len(chunks), compute_s=round(t1 - t0, 4), read_s=0.0, window_s=round(t2 - t1, 4), carries=nwin, store=sstats
         )
+        tm["host_ms_per_chunk"] = round(1e3 * host_s / max(1, len(chunks)), 2)
         if ctimes:
             tm["chunk_ms"] = ctimes
         tm["total_s"] = round(time.perf_counter() - t0, 4)
@@ -416,7 +420,9 @@ class PInProc:
         if ctimes is not None:
             ttnn.synchronize_device(self.md)
         tc = time.perf_counter()
+        host_s = 0.0
         for lo, hi, last in [] if chunks_done else chunks:
+            th = time.perf_counter()
             inp = C.payload_tensor(
                 self.md, R.server_payload(ids[lo : lo + self.chunk], lo, hi, chunk=self.chunk, sp=self.sp)
             )
@@ -435,6 +441,7 @@ class PInProc:
                 req_ids=ids,
             )
             ttnn.deallocate(inp)
+            host_s += time.perf_counter() - th
             if zone:
                 self.runtime.t1_last, self.runtime.keep_last_out = False, False
                 dev.t1_take(lo, hi, self.runtime.last_out)
@@ -487,6 +494,7 @@ class PInProc:
         ex.window(rings)
         t2 = time.perf_counter()
         tm = dict(chunks=len(chunks), compute_s=round(t1 - t0, 4), read_s=round(t_read, 4), window_s=round(t2 - t1, 4))
+        tm["host_ms_per_chunk"] = round(1e3 * host_s / max(1, len(chunks)), 2)
         if ctimes:
             tm["chunk_ms"] = ctimes
         send(F.pack_json(F.T_REQ_END, ex.end_payload(timing=tm), rid))
