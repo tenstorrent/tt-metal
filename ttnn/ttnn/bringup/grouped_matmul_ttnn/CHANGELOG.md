@@ -4,6 +4,16 @@ Source: none (new op), deepseek_v41_flash_d_p P.81 (OWNER 2026-11-18: attention 
 
 ## Changes
 
+### w_k0: skip a weight's leading rows in place (2026-12-03)
+- What: `grouped_matmul(..., w_k0=0)`, `plan` / `supported` / `program` take `w_k0`. w may be [1, G, w_k0 + K, N]: the reader starts each group's
+  weight rows at row tile w_k0 / 32 (define GMM_W_K0T; not set when w_k0 = 0, so that kernel and its compile args are the ones before).
+- Why: deepseek_v41_flash pone T-tp (DENSE_SRC=rel7). rel7's wo_a shard has 512 zero rows first. P concatenated a zero head in front of
+  wo_a's input ([1280, 4096] -> [1280, 4608] a layer, +12.5 % of wo_a's K); with w_k0 = 512 the input stays [1280, 4096].
+- Tests: tests/unit/test_grouped_matmul.py::test_grouped_matmul_w_k0 (device, not run yet): == the same call on w[:, :, w_k0:] bit for bit
+  and == the zero-head form ([zeros | x] @ w) bit for bit (block widths dividing w_k0 / 32: the same K block grouping), every chip equal.
+- Needed by: models/demos/deepseek_v41_flash_d_p tt/attention.py (setting TP_WO_A_K0)
+- Files: grouped_matmul.py, kernels/gmm_reader.cpp, tests/unit/test_grouped_matmul.py, README.md
+
 ### Initial op (2026-11-19)
 - What: `ttnn.bringup.grouped_matmul(x, w, dtype=None, compute_kernel_config=None, output_tensor=None,
   memory_config=None, max_grid=None, block_w=None, depth=2, rt=1)`: y[g] = x[g] @ w[g] for x [1, G, M, K], w

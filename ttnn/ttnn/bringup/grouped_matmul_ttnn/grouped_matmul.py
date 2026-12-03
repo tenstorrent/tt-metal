@@ -59,13 +59,16 @@ def _grid(device, max_grid=None) -> tuple[int, int]:
     return max(1, min(g.x, mx)), max(1, min(g.y, my))
 
 
-def plan(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None):
+def plan(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None, w_k0=0):
     """(G, MT, KT, NT, GX, pns, BW) of a call, or None when the layout does not apply (more groups than grid rows, a
-    batch shape other than [1, G], dims not tile multiples, nothing fits L1)."""
+    batch shape other than [1, G], dims not tile multiples, nothing fits L1). ``w_k0``: the weight's first w_k0 rows of
+    each group are skipped (w [1, G, w_k0 + K, N]; a multiple of 32)."""
     if len(x_shape) != 4 or len(w_shape) != 4 or x_shape[0] != 1 or w_shape[0] != 1:
         return None
     G, M, K = x_shape[1], x_shape[2], x_shape[3]
-    if w_shape[1] != G or w_shape[2] != K or M % 32 or K % 32 or w_shape[3] % 32:
+    if w_k0 < 0 or w_k0 % 32:
+        return None
+    if w_shape[1] != G or w_shape[2] != K + w_k0 or M % 32 or K % 32 or w_shape[3] % 32:
         return None
     MT, KT, NT = M // 32, K // 32, w_shape[3] // 32
     gx, gy = _grid(device, max_grid)
@@ -87,21 +90,21 @@ def plan(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, b
 _SUPPORTED = {}
 
 
-def supported(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None) -> bool:
+def supported(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid=None, block_w=None, w_k0=0) -> bool:
     """Whether the call has a layout (``plan``); cached by its arguments (a model asks on every call)."""
     mg = None if max_grid is None else ((max_grid.x, max_grid.y) if hasattr(max_grid, "x") else tuple(max_grid))
-    key = (tuple(x_shape), tuple(w_shape), str(x_dtype), str(w_dtype), str(out_dtype), device.id(), mg, block_w)
+    key = (tuple(x_shape), tuple(w_shape), str(x_dtype), str(w_dtype), str(out_dtype), device.id(), mg, block_w, w_k0)
     hit = _SUPPORTED.get(key)
     if hit is None:
         hit = _SUPPORTED[key] = (
-            plan(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid, block_w) is not None
+            plan(x_shape, w_shape, x_dtype, w_dtype, out_dtype, device, max_grid, block_w, w_k0) is not None
         )
     return hit
 
 
-def program(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1) -> ttnn.ProgramDescriptor:
+def program(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0) -> ttnn.ProgramDescriptor:
     dev = x.device()
-    p = plan(tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, out.dtype, dev, max_grid, block_w)
+    p = plan(tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, out.dtype, dev, max_grid, block_w, w_k0)
     assert p is not None, f"grouped_matmul: no layout for {tuple(x.shape)} x {tuple(w.shape)}"
     G, MT, KT, NT, GX, pns, BW = p
     n0s = [sum(pns[:i]) for i in range(GX)]
@@ -169,6 +172,8 @@ def program(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1) -> ttnn.
                 runtime_args=rd,
                 common_runtime_args=[x.buffer_address(), w.buffer_address()],
                 config=ttnn.ReaderConfigDescriptor(),
+                # (w_k0: the weight row tiles skipped a group; a define, so the w_k0 = 0 kernel is the one before)
+                defines=[("GMM_W_K0T", str(w_k0 // 32))] if w_k0 else [],
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "gmm_writer.cpp"),
@@ -193,7 +198,7 @@ def _ckc_key(ckc):
     return tuple(str(getattr(ckc, k, None)) for k in ("math_fidelity", "fp32_dest_acc_en", "math_approx_mode"))
 
 
-def _prepared(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1):
+def _prepared(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0):
     mesh = x.device()
     mg = None if max_grid is None else ((max_grid.x, max_grid.y) if hasattr(max_grid, "x") else tuple(max_grid))
     key = (
@@ -211,12 +216,13 @@ def _prepared(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1):
         depth,
         rt,
         _ckc_key(ckc),
+        w_k0,
     )
     hit = _PREPARED.get(key)
     if hit is not None:
         _PREPARED.move_to_end(key)
         return hit[1]
-    desc = program(x, w, out, ckc, max_grid, block_w, depth, rt)
+    desc = program(x, w, out, ckc, max_grid, block_w, depth, rt, w_k0)
     shape = mesh.shape
     md = ttnn.MeshProgramDescriptor()
     md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))] = desc
@@ -242,6 +248,7 @@ def grouped_matmul(
     block_w: int | None = None,
     depth: int = 2,
     rt: int = 1,
+    w_k0: int = 0,
 ) -> ttnn.Tensor:
     """x [1, G, M, K] @ w [1, G, K, N] -> [1, G, M, N] (TILE, DRAM interleaved; any tile dtypes, e.g. bfloat8_b
     operands and output). ``dtype`` (default x's): the output dtype. ``compute_kernel_config``: its math fidelity,
@@ -249,7 +256,9 @@ def grouped_matmul(
     returned as is. ``max_grid`` (default the whole compute grid): the cores come from (0, 0) .. (max_grid - 1) (a
     Galaxy's 110-core matmul cap). ``block_w`` (default the widest of 32 / 16 / 8 / .. tiles that fits L1): K tiles a
     block. ``depth`` (default 2): K blocks of x and of w buffered a core. ``rt`` (default 1): row tiles a DST block
-    (rt x the core's column tiles; full-sync DEST when that exceeds half of it). Needs G <= the grid's rows
+    (rt x the core's column tiles; full-sync DEST when that exceeds half of it). ``w_k0`` (default 0; a multiple of
+    32): w is [1, G, w_k0 + K, N] and its first w_k0 rows of each group are skipped (y[g] = x[g] @ w[g, w_k0:]: a
+    weight with leading rows the input has no columns for, e.g. zeros, read in place). Needs G <= the grid's rows
     (``supported``)."""
     for t in (x, w):
         assert t.layout == ttnn.TILE_LAYOUT, t.layout
@@ -265,6 +274,6 @@ def grouped_matmul(
         o = output_tensor
         assert o.dtype == odt and o.layout == ttnn.TILE_LAYOUT and list(o.shape) == shape, (o.dtype, o.shape)
         assert o.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, o.memory_config()
-    pp = _prepared(x, w, output_tensor, compute_kernel_config, max_grid, block_w, depth, rt)
+    pp = _prepared(x, w, output_tensor, compute_kernel_config, max_grid, block_w, depth, rt, w_k0)
     ttnn.bringup.run_prepared(pp, [x, w, output_tensor])
     return output_tensor

@@ -42,6 +42,10 @@ OUT = os.environ.get("TAILG1_OUT", "/tmp")
 REPS = int(os.environ.get("TAILG1_REPS", "3"))
 PCC_MIN = float(os.environ.get("TAILG1_PCC", "0.999"))
 PAD_ID = 0xFFFFFFFF
+# pone T-tp: TP-path variants of the rel7 arm, each A/B'd in the same process after the base runs: "name=SETTING:val+SETTING:val,..."
+# (e.g. "q=TP_Q_CHAIN:on,out8=TP_OUT_CHAIN:bfp8,k0=TP_WO_A_K0:on"); each: its layer outputs bit-equal to the base rel7 arm's
+# (logged), PCC vs own >= TAILG1_PCC (gated), ms/layer; an op error is recorded, not raised (the base result stands)
+VARIANTS = [v for v in os.environ.get("TAILG1_TP_VARIANTS", "").split(",") if v.strip()]
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -229,6 +233,17 @@ def test_tail_g1(mesh_device, monkeypatch):
     if MODE == "mock":
         run("rel7", False)[1].free()
         run("own", False)[1].free()
+        for spec_ in VARIANTS:  # (every variant's programs built and enqueued)
+            sets = [kv.split(":", 1) for kv in spec_.partition("=")[2].split("+") if kv]
+            for k, v in sets:
+                monkeypatch.setenv(settings.env_name(k), v)
+            settings.refresh()
+            try:
+                run("rel7", False)[1].free()
+            finally:
+                for k, _ in sets:
+                    monkeypatch.delenv(settings.env_name(k), raising=False)
+                settings.refresh()
         res["result"] = "BUILD_OK"
         logger.info(f"TAILG1_RESULT {rid}: BUILD_OK (mock: rel7-shard TP path + own sp32 path built and enqueued)")
         json.dump(res, open(os.path.join(OUT, f"tail_g1_{rid}.json"), "w"), indent=1)
@@ -252,7 +267,37 @@ def test_tail_g1(mesh_device, monkeypatch):
             finite=bool(torch.isfinite(b).all()),
         )
         ok &= v >= PCC_MIN and bool(torch.isfinite(b).all())
+    var = {}
+    for spec_ in VARIANTS:
+        name, _, kvs = spec_.partition("=")
+        sets = [kv.split(":", 1) for kv in kvs.split("+") if kv]
+        rec = dict(settings={k: v for k, v in sets})
+        try:
+            for k, v in sets:
+                monkeypatch.setenv(settings.env_name(k), v)
+            settings.refresh()
+            out_v, st_v = run("rel7", True)
+            ms_v, all_v = layer_ms("rel7", st_v)
+            st_v.free()
+            rec.update(
+                bit_equal_base={f"L{L}@{lo}": bool(torch.equal(out_v[(L, lo)], out_b[(L, lo)])) for (L, lo) in out_b},
+                pcc_own={f"L{L}@{lo}": round(_pcc(out_a[(L, lo)], out_v[(L, lo)]), 6) for (L, lo) in out_b},
+                ms=ms_v,
+                ms_reps=all_v,
+            )
+            rec["ok"] = min(rec["pcc_own"].values()) >= PCC_MIN and all(
+                bool(torch.isfinite(t).all()) for t in out_v.values()
+            )
+        except Exception as e:  # noqa: BLE001  (an unsupported op: recorded, the next variant runs)
+            rec.update(ok=False, error=f"{type(e).__name__}: {str(e)[:400]}")
+        finally:
+            for k, _ in sets:
+                monkeypatch.delenv(settings.env_name(k), raising=False)
+            settings.refresh()
+        var[name] = rec
+        logger.info(f"TAILG1 {rid} variant {name}: {json.dumps(rec, default=str)}")
     res.update(pcc=pcc, ms_rel7=ms_b, ms_own=ms_a, ms_rel7_reps=all_b, ms_own_reps=all_a, ok=ok, pcc_min=PCC_MIN)
+    res["variants"] = var
     res["result"] = "PASS" if ok else "FAIL"
     for k, v in pcc.items():
         logger.info(f"TAILG1 {rid} {k}: {v}")

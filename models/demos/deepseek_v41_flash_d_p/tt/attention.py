@@ -2123,7 +2123,14 @@ class TtWindowAttention:
                 # pone Ph3 (DENSE_SRC=rel7) on an own-rows model (ATTN_SP32): the SP row's rows for the TP
                 # projection, gathered over TP in column order (= the SP block's natural order; a data move)
                 xr = ccl.all_gather(q_resid, 2, TP_AXIS)
-            qb = self._q_stock(xr, cos, sin) if self.stock else self._q_glue(xr, cos, sin)
+            if self.ext is not None and self.stock and rope_chains() and settings.get("TP_Q_CHAIN") == "on":
+                # pone T-tp (TP_Q_CHAIN): ONE chain call reads the chip's heads in place from wq_b's output and ropes
+                # them, TILE out (= nlp_create_q_heads_split + rope_stock bit for bit, the fork's chain test)
+                qp = self._q_proj(xr)
+                qb = rope_chain(qp, cos, sin, self.rope.trans, self.d - self.rd, input_heads=self.h_l)
+                dealloc(qp)
+            else:
+                qb = self._q_stock(xr, cos, sin) if self.stock else self._q_glue(xr, cos, sin)
             if xr is not q_resid:
                 dealloc(xr)
             qa = self._reshard(qb, in_dim=1, out_dim=2)
@@ -2235,6 +2242,8 @@ class TtWindowAttention:
                 group_heads=self.hpg,
             )
             return self._out_wo(oa, rows)
+        if self.ext is not None and self.geo.tp > 1 and rope_chains() and settings.get("TP_OUT_CHAIN") != "off":
+            return self._out_chain_tp(o_rm, cos, sin)
         ot = ttnn.to_layout(o_rm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(o_rm))
         if self.sp32:  # ATTN_SP32_PROJ=on (P.9): every head of the chip's rows stays here
             oq = rope_stock(
@@ -2254,6 +2263,62 @@ class TtWindowAttention:
         of = ttnn.typecast(oh, ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores_tiled(oh))
         dealloc(oh)
         return self._out_heads(of, cos, sin)
+
+    def _out_chain_tp(self, o_rm: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
+        """pone T-tp (TP_OUT_CHAIN, DENSE_SRC=rel7 on an own-rows model): sparse_sdpa's output of the chip's own rows,
+        every head [1, H, S/(SP TP), 512] ROW_MAJOR -> sp32's ONE chain call (tilize, inverse rope on the own rows'
+        cos / sin, the heads of each wo_a group side by side, TP_OUT_CHAIN's dtype) -> [1, G, S/(SP TP), hpg 512] ->
+        ONE all_to_all over TP (group g to mesh column g; rows concatenated in column order = the SP block's order)
+        -> wo_a's input [1, 1, S/SP, hpg 512] -> wo_a / wo_b as ``_out_wo``. Replaces to_layout -> reshard ->
+        rope_stock -> nlp_concat_heads -> typecast (the same values: the fork's chain is bit-identical to them; bfp8
+        halves the reshard's bytes)."""
+        bfp8 = settings.get("TP_OUT_CHAIN") == "bfp8"
+        odt = gemm_dtype() if bfp8 else ttnn.bfloat16
+        # (cos / sin are the SP block's rows here: the chip's own rows are mesh column c's block of them)
+        co = ttnn.mesh_partition(cos, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
+        so = ttnn.mesh_partition(sin, dim=2, cluster_axis=TP_AXIS, memory_config=DRAM)
+        og = rope_chain(o_rm, co, so, self.rope.trans_inv, self.d - self.rd, output_dtype=odt, group_heads=self.hpg)
+        dealloc(co)
+        dealloc(so)
+        oa = self._reshard(og, in_dim=1, out_dim=2)  # [1, G/TP = 1, S/SP, hpg 512]
+        if oa is not og:
+            dealloc(og)
+        rows = int(oa.shape[2])
+        if self.zero_head is not None and not self._wo_a_k0():
+            zh = self._zero_head_as(oa.dtype)
+            oz = ttnn.concat([zh, oa], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
+            dealloc(oa)
+            oa = oz
+        if oa.dtype != gemm_dtype():
+            oq = gemm_input(oa, host_alloc.out(self.mesh, "attn.oa", oa.shape, gemm_dtype()))
+            if oq is not oa:
+                dealloc(oa)
+            oa = oq
+        return self._out_wo(oa, rows)
+
+    def _wo_a_k0(self) -> int:
+        """pone T-tp (TP_WO_A_K0): the zero rows wo_a's grouped_matmul skips in place of the zero head (rel7's ``lead``),
+        0 = the zero head concatenated (off, own weights)."""
+        return self.lead if (self.zero_head is not None and settings.get("TP_WO_A_K0") == "on") else 0
+
+    def _zero_head_as(self, dtype) -> ttnn.Tensor:
+        """The zero head in ``dtype`` (the bf16 one from the load; another dtype made once per mesh and shape at the
+        first call, pinned, shared by every rel7 layer: zeros in any tile format)."""
+        if dtype == self.zero_head.dtype:
+            return self.zero_head
+        key = (id(self.mesh), int(self.zero_head.shape[-2]), self.lead, str(dtype))
+        z = _ZERO_HEADS.get(key)
+        if z is None or z[0] is not self.mesh:
+            t = ttnn.zeros(
+                [1, 1, int(self.zero_head.shape[-2]), self.lead],
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=DRAM,
+            )
+            ccl.pin(self.mesh, t)
+            z = _ZERO_HEADS[key] = (self.mesh, t)
+        return z[1]
 
     def _out_glue(self, oh: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """ATTN_GLUE=on: the bf16 attention output of the chip's heads [1, H/TP, S/SP, 512] (consumed) -> attn_out.
@@ -2301,7 +2366,8 @@ class TtWindowAttention:
         )
         dealloc(oq)
         og = ttnn.reshape(og, [1, self.g_l, rows, self.hpg * self.d], sub_core_grids=sub_cores(og))
-        if self.zero_head is not None:  # pone Ph3 (DENSE_SRC=rel7): rel7's wo_a reads ``lead`` zero columns first
+        # pone Ph3 (DENSE_SRC=rel7): rel7's wo_a reads ``lead`` zero columns first (TP_WO_A_K0: skipped in the weight instead)
+        if self.zero_head is not None and not self._wo_a_k0():
             assert self.g_l == 1 and int(self.zero_head.shape[-2]) == rows, (
                 self.g_l,
                 tuple(self.zero_head.shape),
@@ -2324,7 +2390,9 @@ class TtWindowAttention:
         ydt = gemm_dtype() if (self.glue and bf16_activations()) else ttnn.float32
         out = host_alloc.mm_out(self.mesh, "attn.wo_a", oa, self.wo_a, ydt)
         grid = max_grid()
-        bw, depth, rt = mm.gmm_knobs(oa.shape, self.wo_a.shape)  # (MB.9: GMM160 under MM_TUNED160=on)
+        k0 = self._wo_a_k0()  # (pone T-tp: wo_a's zero rows skipped in place, no zero head in oa)
+        wshape = self.wo_a.shape if not k0 else [1, 1, int(self.wo_a.shape[-2]) - k0, int(self.wo_a.shape[-1])]
+        bw, depth, rt = mm.gmm_knobs(oa.shape, wshape)  # (MB.9: GMM160 under MM_TUNED160=on)
         use_gmm = True
         if (
             self.ext is not None
@@ -2337,7 +2405,7 @@ class TtWindowAttention:
             use_gmm
             and settings.get("ATTN_ROOFLINE")
             and gmm_supported(
-                tuple(oa.shape), tuple(self.wo_a.shape), oa.dtype, self.wo_a.dtype, ydt, self.mesh, grid, bw
+                tuple(oa.shape), tuple(self.wo_a.shape), oa.dtype, self.wo_a.dtype, ydt, self.mesh, grid, bw, k0
             )
         ):
             # ATTN_ROOFLINE (P.81): one grid row a group, each core its own weight columns (ttnn.bringup.grouped_matmul)
@@ -2351,8 +2419,15 @@ class TtWindowAttention:
                 block_w=bw,
                 depth=depth,
                 rt=rt,
+                w_k0=k0,
             )
         else:
+            if k0:  # (the stock matmul has no row offset: the zero head after all)
+                oz = ttnn.concat(
+                    [self._zero_head_as(oa.dtype), oa], dim=-1, memory_config=DRAM, sub_core_grids=sub_cores()
+                )
+                dealloc(oa)
+                oa = oz
             y = mm.matmul(
                 oa,
                 self.wo_a,
